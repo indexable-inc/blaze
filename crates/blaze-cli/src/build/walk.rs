@@ -395,7 +395,7 @@ mod window_tests {
     #[test]
     fn dense_walk_barrier_drains_tail_and_remounts_committed_shards() {
         use super::{
-            AsyncShardFlusher, CrateIdx, DenseShardId, GuardedShards, InRamShardWorld, LinearGuard,
+            AsyncShardFlusher, CrateIdx, DenseShardId, InRamShardWorld, LinearGuard,
             LocalItemIdx, ShardPhase, WalkShardSink, drain_shards,
         };
         use blaze_build::compiled_world::ShardId;
@@ -414,8 +414,7 @@ mod window_tests {
         let mut keys = with alloc = *lent.alloc() { crate::guarded::Scratch::new() };
         let world = InRamShardWorld::new_in(&[1, 1], 2, heap.shared()).expect("world");
         let driver = AsyncShardFlusher::new(world, WalkShardSink { lent: &lent, keys: &mut keys });
-        let mut guard: GuardedShards<'_, Sim> = LinearGuard::new((driver, &cx), drain_shards::<Sim>);
-        let driver = &mut guard.0;
+        let mut driver = LinearGuard::new(driver, |pending| drain_shards((pending, &cx)));
         let item = LocalItemIdx(0);
         for krate in [CrateIdx(1), CrateIdx(0)] {
             let name: &[u8] = if krate.0 == 1 { b"callee" } else { b"caller" };
@@ -426,7 +425,7 @@ mod window_tests {
         }
         // The barrier returns any step error with its shard address.
         let submitted = matches!(driver.step(), Ok(true));
-        let synced = LinearGuard::dismiss(guard).0.finish_and_sync();
+        let synced = LinearGuard::dismiss(driver).finish_and_sync();
         assert_eq!(synced.expect("barrier").shards, 2);
         assert!(submitted);
         assert_eq!(keys.len(), 2);
@@ -729,9 +728,9 @@ fn index_instances(
             previous = Some(prefix);
         }
         row.krate = krate;
-        let count = counts.last_mut().ok_or(CliError::Text { what: "walk shard has no crate for instance" })?;
+        let count = counts.last_mut().ok_or_else(|| CliError::Text { what: "walk shard has no crate for instance" })?;
         row.item = LocalItemIdx(*count);
-        *count = count.checked_add(1).ok_or(CliError::Text { what: "walk shard item count exceeds u32" })?;
+        *count = count.checked_add(1).ok_or_else(|| CliError::Text { what: "walk shard item count exceeds u32" })?;
     }
     Ok(counts)
 }
@@ -1654,7 +1653,7 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                 let instance = pend.key();
                 self.window.admit(WalkSlot::Worker(pend, None));
                 if let Some(under) = delayed {
-                    let key = instance.ok_or(CliError::Text { what: "deferred store lookup has no instance key" })?;
+                    let key = instance.ok_or_else(|| CliError::Text { what: "deferred store lookup has no instance key" })?;
                     let hit = if key != under && self.edge_recorder.prev.get(symbol, under.0.0).is_some() {
                         true
                     } else {

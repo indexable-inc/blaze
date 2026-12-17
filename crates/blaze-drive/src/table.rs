@@ -28,11 +28,7 @@ pub trait Hashed: Copy + Eq {
 /// Select the low pointer-width bits, independent of host byte order.
 #[blaze::pure]
 fn home(hash: u64, mask: usize) -> usize {
-    let mut bytes = [0; core::mem::size_of::<usize>()];
-    for (dest, byte) in bytes.iter_mut().zip(hash.to_le_bytes()) {
-        *dest = byte;
-    }
-    usize::from_le_bytes(bytes) & mask
+    usize::from_le_bytes(crate::key::low_bytes(&hash.to_le_bytes())) & mask
 }
 
 /// Fibonacci hashing: a counter's low bits spread over the word.

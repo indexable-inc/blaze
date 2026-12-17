@@ -337,7 +337,6 @@ impl ComptimeAlias<'_> {
 /// Match blaze-consteval's eval_type_fn instance key, including the function
 /// prefix. The outer AIR key always names the original function, even when a
 /// nested transform produced the returned arena entry.
-#[blaze::pure]
 pub fn comptime_call_key(
     arena: &ComptimeTypeArena,
     function: TypeKey,

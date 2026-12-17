@@ -295,9 +295,15 @@ pub fn check_generic_capability_params<W: World>(
         return Ok(());
     }
     let predicates = reads.predicates(body.owner)?;
+    if predicates.clauses.is_empty() {
+        return Ok(());
+    }
     let mut bounds = crate::scratch_vec(alloc);
     let mut layout = crate::zir::Guarded::new(ParamSet::new(), alloc);
     let copy = reads.lang_item(LangItem::Copy)?;
+    // A bounded scan stays linear when either side of the lookup is small.
+    let scan = capability_traits.len().min(predicates.clauses.len()) <= 8;
+    let mut capabilities = crate::zir::Guarded::new(blaze_hash::cap::Set::new(), alloc);
     for &clause in predicates.clauses {
         let PClause::Trait { trait_, args } = clause else { continue };
         let Some(&self_ty) = predicates.types.list(args)?.first() else { continue };
@@ -307,7 +313,19 @@ pub fn check_generic_capability_params<W: World>(
         }
         if Some(trait_) == copy {
             with alloc = alloc { layout.value_mut().try_insert(index) }.map_err(|r| table_alloc(r.why))?;
-        } else if capability_traits.contains(&trait_) || reads.attrs(trait_)?.is_capability() {
+            continue;
+        }
+        let listed = if scan {
+            capability_traits.contains(&trait_)
+        } else {
+            if capabilities.is_empty() {
+                for &key in capability_traits {
+                    with alloc = alloc { capabilities.value_mut().try_insert(key) }.map_err(|r| table_alloc(r.why))?;
+                }
+            }
+            capabilities.contains(&trait_)
+        };
+        if listed || reads.attrs(trait_)?.is_capability() {
             with alloc = alloc { bounds.try_push((index, trait_)) }.map_err(|r| table_alloc(r.why))?;
         }
     }

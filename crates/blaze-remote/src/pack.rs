@@ -767,6 +767,13 @@ struct PlannedSegment {
     wire_state: WireSlotState,
 }
 
+fn planned_segment_mut(
+    segments: &mut CapVec<PlannedSegment>,
+    index: usize,
+) -> Result<&mut PlannedSegment, PackFetchError> {
+    segments.get_mut_at(index).ok_or(PackFetchError::Misuse { what: "missing planned segment" })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ActiveKind {
     PeerWire { seg_idx: u32 },
@@ -972,7 +979,7 @@ impl<'a> PackFetchMachine<'a> {
                     idx
                 }
             };
-            let seg = self.segments.as_mut_slice().get_mut(slot).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
+            let seg = planned_segment_mut(&mut self.segments, slot)?;
             let records = &mut seg.records;
             with alloc = alloc { records.try_reserve(1) }.map_err(PackFetchError::Allocation)?;
             self.record_slots.try_insert(row.key, (slot, records.len()))
@@ -985,7 +992,7 @@ impl<'a> PackFetchMachine<'a> {
             // order, then release only the segment tables created for this pack.
             for (_, row) in additions.iter().rev() {
                 if let Some((slot, at)) = self.record_slots.remove(&row.key) {
-                    let seg = self.segments.as_mut_slice().get_mut(slot)
+                    let seg = self.segments.get_mut_at(slot)
                         .ok_or(PackFetchError::Misuse { what: "missing segment during pack rollback" })?;
                     seg.records.truncate(at);
                 }
@@ -1034,7 +1041,8 @@ impl<'a> PackFetchMachine<'a> {
         let mut by_off = LinearGuard::new(CapVec::<PlannedRecord>::new(), |v| v.drop_with(alloc));
         let mut seg_ranges = LinearGuard::new(CapVec::<(u64, u32, usize, usize)>::new(), |v| v.drop_with(alloc));
 
-        for (seg_idx, seg) in self.segments.iter_mut().enumerate() {
+        for seg_idx in 0..self.segments.len() {
+            let seg = planned_segment_mut(&mut self.segments, seg_idx)?;
             if seg.records.is_empty() {
                 seg.wire_state = WireSlotState::Done;
                 continue;
@@ -1182,10 +1190,12 @@ impl<'a> PackFetchMachine<'a> {
         // Only wire delivery needs key order. Freeze after the last fallible
         // planning step, since add_pack can still run after a refused plan.
         self.record_slots.clear();
-        for seg in self.segments.iter_mut() {
+        let mut idx = 0;
+        while let Some(seg) = self.segments.get_mut_at(idx) {
             if seg.strategy == SegmentStrategy::WireWhole {
                 seg.records.sort_unstable_by_key(|row| row.key);
             }
+            idx += 1;
         }
         self.committed_bytes = summary.planned_wire_bytes;
         self.planned = true;
@@ -1293,7 +1303,8 @@ impl<'a> PackFetchMachine<'a> {
                 self.probe_digests.try_reserve(slots).map_err(PackFetchError::Allocation)?;
                 self.probe_seg_indices.try_reserve(slots).map_err(PackFetchError::Allocation)?;
             }
-            for (idx, seg) in self.segments.iter_mut().enumerate().skip(self.next_wire) {
+            let mut idx = self.next_wire;
+            while let Some(seg) = self.segments.get_mut_at(idx) {
                 if seg.strategy == SegmentStrategy::WireWhole
                     && seg.wire_state == WireSlotState::NeedsProbe
                 {
@@ -1304,6 +1315,7 @@ impl<'a> PackFetchMachine<'a> {
                         break;
                     }
                 }
+                idx += 1;
             }
             if !self.probe_digests.is_empty() {
                 let wave_id = self.next_wave_id;
@@ -1328,7 +1340,7 @@ impl<'a> PackFetchMachine<'a> {
         with alloc = self.alloc { self.active.try_reserve(slots) }.map_err(PackFetchError::Allocation)?;
         while self.next_wire < self.segments.len() && self.active.len() < cap {
             let idx = self.next_wire;
-            let seg = self.segments.as_mut_slice().get_mut(idx).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
+            let seg = planned_segment_mut(&mut self.segments, idx)?;
             match seg.wire_state {
                 WireSlotState::PeerPending if !self.peer_disabled => {
                     let id = self.next_action_id;
@@ -1441,7 +1453,7 @@ impl<'a> PackFetchMachine<'a> {
         match hit_mask {
             Some(mask) => {
                 for (bit, &seg_idx) in self.probe_seg_indices.iter().enumerate() {
-                    let seg = self.segments.as_mut_slice().get_mut(crate::index(seg_idx)).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
+                    let seg = planned_segment_mut(&mut self.segments, crate::index(seg_idx))?;
                     if bit < 32 && (mask & (1u32 << bit)) != 0 {
                         seg.wire_state = WireSlotState::PeerPending;
                     } else {
@@ -1452,16 +1464,10 @@ impl<'a> PackFetchMachine<'a> {
             None => {
                 self.peer_disabled = true;
                 for &seg_idx in self.probe_seg_indices.iter() {
-                    self.segments.as_mut_slice().get_mut(crate::index(seg_idx))
+                    self.segments.get_mut_at(crate::index(seg_idx))
                         .ok_or(PackFetchError::Misuse { what: "missing probed segment" })?.wire_state = WireSlotState::OriginPending;
                 }
-                for seg in self.segments.iter_mut() {
-                    if seg.strategy == SegmentStrategy::WireWhole
-                        && matches!(seg.wire_state, WireSlotState::NeedsProbe | WireSlotState::PeerPending)
-                    {
-                        seg.wire_state = WireSlotState::OriginPending;
-                    }
-                }
+                self.route_pending_to_origin();
             }
         }
         Ok(())
@@ -1497,7 +1503,7 @@ impl<'a> PackFetchMachine<'a> {
                 });
             }
         };
-        let seg = self.segments.as_mut_slice().get_mut(seg_idx).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
+        let seg = planned_segment_mut(&mut self.segments, seg_idx)?;
         let meta = seg.meta;
         let expected_ns = seg.namespace;
         let object = Object::SegmentWire(meta.segment);
@@ -1614,7 +1620,7 @@ impl<'a> PackFetchMachine<'a> {
         pos: usize,
     ) -> Result<(), PackFetchError> {
         // The peer request already spent the segment's planned allowance.
-        let failed = self.segments.as_mut_slice().get_mut(failed_seg_idx).ok_or(PackFetchError::Misuse { what: "missing planned segment" })?;
+        let failed = planned_segment_mut(&mut self.segments, failed_seg_idx)?;
         let extra = failed.meta.wire_len;
         let most = self.limits.wire_bytes_most;
         self.committed_bytes = self.committed_bytes.checked_add(extra)
@@ -1628,14 +1634,20 @@ impl<'a> PackFetchMachine<'a> {
         self.peer_disabled = true;
         self.stats.peer_wire_failures = self.stats.peer_wire_failures.saturating_add(1);
         failed.wire_state = WireSlotState::OriginPending;
-        for seg in self.segments.iter_mut() {
+        self.route_pending_to_origin();
+        Ok(())
+    }
+
+    fn route_pending_to_origin(&mut self) {
+        let mut idx = 0;
+        while let Some(seg) = self.segments.get_mut_at(idx) {
             if seg.strategy == SegmentStrategy::WireWhole
                 && matches!(seg.wire_state, WireSlotState::NeedsProbe | WireSlotState::PeerPending)
             {
                 seg.wire_state = WireSlotState::OriginPending;
             }
+            idx += 1;
         }
-        Ok(())
     }
 
     /// Delivers raw bytes for a `FetchOriginRange` action `id`, verifying EVERY record inside the

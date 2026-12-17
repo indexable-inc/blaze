@@ -68,18 +68,19 @@ pub enum Event {
     Stop,
 }
 
-type Storage<T> = (blaze_own::cap::Vec<T>, SharedAlloc<'static>);
+type Storage<'a, T> = (blaze_own::cap::Vec<T>, SharedAlloc<'a>);
 
 /// An owning guard for a capability vector crossing the control-thread queue.
 /// The shared provider outlives producers, consumers and queued messages.
-pub struct SharedBuffer<T>(blaze_own::LinearGuard<Storage<T>, fn(Storage<T>)>);
+pub struct SharedBuffer<T>(blaze_own::LinearGuard<Storage<'static, T>, for<'a> fn(Storage<'a, T>)>);
 
 impl<T> SharedBuffer<T> {
     pub(crate) fn new(alloc: SharedAlloc<'static>) -> Self {
-        fn release<T>(#[blaze::consumes] (items, alloc): Storage<T>) {
+        fn release<T>(#[blaze::consumes] (items, alloc): Storage<'_, T>) {
             with alloc = alloc.local() { items.free() };
         }
-        Self(blaze_own::LinearGuard::new((blaze_own::cap::Vec::new(), alloc), release::<T>))
+        let cleanup: for<'a> fn(Storage<'a, T>) = release::<T>;
+        Self(blaze_own::LinearGuard::new((blaze_own::cap::Vec::new(), alloc), cleanup))
     }
 
     pub fn as_slice(&self) -> &[T] {

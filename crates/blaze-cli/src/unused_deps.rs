@@ -1422,7 +1422,7 @@ pub(crate) fn collect<'a>(
             let start = files.partition_point(|&(owner, ..)| owner < member_idx);
             let end = files.partition_point(|&(owner, ..)| owner <= member_idx);
             for &(_, i, path) in files.get(start..end).ok_or_else(invalid_owner)? {
-                let one = outlined.get(i).ok_or(CliError::Text { what: "invalid outline index while checking unused dependencies" })?;
+                let one = outlined.get(i).ok_or_else(|| CliError::Text { what: "invalid outline index while checking unused dependencies" })?;
                 let is_build_file = member.build_script_path == Some(path);
                 let entry = (one.name, is_build_file);
                 member_files.push(entry);
@@ -1826,36 +1826,26 @@ mod tests {
     /// `BodyCheck` (`Bodies`), and `BMD1` (`Units`), while the planted legacy `(task_name, task_out)`
     /// key MUST trigger `TwoValues` on the exact same store.
     #[test]
-    fn bsd1_and_bmd1_prevent_two_values_across_target_switches_and_edits() -> Result<(), blaze_drive::record::EncodeError> {
+    fn bsd1_and_bmd1_prevent_two_values_across_target_switches_and_edits() -> Result<(), CliError> {
         use blaze_cas::plain::Settings;
         use bstd::io::{Io, Limits, SimWorld};
         use bstd::mem::TASK_FRAME;
         use bstd::test::BUDGET;
 
+        use crate::engine_check::EngineCheckError;
         use crate::store::{CommandStore, Facts, Home, Store};
 
-        fn ok_must<T, E: core::fmt::Debug>(result: Result<T, E>, message: &str) -> T {
-            result.expect(message)
-        }
-
         let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
-        let fs = io.need_fs().expect("fs");
-        let err = io.need_err().expect("err");
-        let clock = io.need_clock().expect("clock");
-        let home =
-            ok_must(Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))), "home");
+        let cx = io.cx(BUDGET, TASK_FRAME).map_err(EngineCheckError::FrontendStopped)?;
+        let fs = io.need_fs().map_err(CliError::Missing)?;
+        let err = io.need_err().map_err(CliError::Missing)?;
+        let clock = io.need_clock().map_err(CliError::Missing)?;
+        let home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h")))?;
         let heap = blaze_own::testing::heap();
-        let lent = ok_must(
-            home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 41 }, heap.alloc()),
-            "open store"
-        );
+        let lent = home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 41 }, heap.alloc())?;
         let frame = cx.frame();
         let erased = blaze_own::Erased::new(frame);
-        let mut store = ok_must(
-            CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()),
-            "command store"
-        );
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle())?;
 
         let mk_prefix = |i: u8| [i, i.wrapping_mul(3), i.wrapping_mul(7), 0, 0, 0, 0, i];
 
@@ -1885,7 +1875,7 @@ mod tests {
         // Put all three BSD1 records and their listed Signature BDR4 records into the SAME store.
         let mut head_record_keys = std::vec::Vec::new();
         for (k, bytes) in [(k_40, &bsd_40), (k_160, &bsd_160), (k_184, &bsd_184)] {
-            ok_must(store.put(&cx, k, bytes.as_slice()), "put BSD1 without TwoValues");
+            store.put(&cx, k, bytes.as_slice())?;
             let part = blaze_drive::Part {
                 name: semantic_deps_part_name(sig_name),
                 locate: blaze_drive::Locate::Source(k.0),
@@ -1912,31 +1902,19 @@ mod tests {
                 core::slice::from_ref(&part),
                 sig_payload,
             );
-            ok_must(
-                store.put_parts(&cx, rec_key, &[head.try_as_slice()?, sig_payload]),
-                "put listed Signature BDR4 without TwoValues"
-            );
+            store.put_parts(&cx, rec_key, &[head.try_as_slice().map_err(CliError::RecordEncode)?, sig_payload])?;
             head_record_keys.push((rec_key, k));
         }
-        ok_must(store.commit_puts(), "commit Heads wave 0");
+        store.commit_puts()?;
         assert_ne!(head_record_keys[0].0, head_record_keys[1].0);
         assert_ne!(head_record_keys[0].0, head_record_keys[2].0);
 
         // Verify each Signature BDR4 record resolves back to its exact BSD1 payload.
         let mut kept: blaze_engine::SVec<'_, Key> = blaze_engine::SVec::new_in(heap.shared());
         let mut used_22 = [false; 22];
-        assert!(ok_must(
-            check_bdr4_part_semantic_deps(
-                &cx,
-                &mut store,
-                sig_name,
-                head_record_keys[2].0,
-                &p22,
-                &mut used_22,
-                &mut kept
-            ),
-            "read Signature BSD1"
-        ));
+        assert!(check_bdr4_part_semantic_deps(
+            &cx, &mut store, sig_name, head_record_keys[2].0, &p22, &mut used_22, &mut kept,
+        )?);
         assert!(used_22.iter().all(|&u| u));
 
         // --- 2. Bodies (`Kind::BodyCheck`): clean body edit (32 B = 3 deps -> 16 B = 1 dep)
@@ -1956,7 +1934,7 @@ mod tests {
 
         let mut body_rec_keys = std::vec::Vec::new();
         for (k, bytes) in [(k_32, &bsd_32), (k_16, &bsd_16)] {
-            ok_must(store.put(&cx, k, bytes.as_slice()), "put body BSD1 without TwoValues");
+            store.put(&cx, k, bytes.as_slice())?;
             let mut brf2 = Vec::new_in(heap.alloc());
             crate::engine_body_facts::write_with_body_ir(
                 crate::engine_body_facts::Class::Clean,
@@ -1966,7 +1944,10 @@ mod tests {
                 Some(k),
                 &mut brf2,
             )
-            .expect("write BRF2 Form 5");
+            .map_err(|why| EngineCheckError::BodyFacts {
+                body: body_name,
+                why: crate::engine_body_facts::MakeError::Bytes(why),
+            })?;
             let rec_key = crate::engine_store::record_key(
                 body_task_key,
                 clean_verdict_out,
@@ -1981,47 +1962,28 @@ mod tests {
                 brf2.len(),
                 heap.alloc(),
             );
-            ok_must(
-                store.put_parts(&cx, rec_key, &[head.try_as_slice()?, brf2.as_slice()]),
-                "put BRF2 Form 5 without TwoValues"
-            );
+            store.put_parts(&cx, rec_key, &[head.try_as_slice().map_err(CliError::RecordEncode)?, brf2.as_slice()])?;
             body_rec_keys.push(rec_key);
         }
-        ok_must(store.commit_puts(), "commit Bodies wave 0");
+        store.commit_puts()?;
         assert_ne!(body_rec_keys[0], body_rec_keys[1]);
 
         let mut used_b3 = [false; 3];
-        assert!(ok_must(
-            check_body_facts_semantic_deps(
-                &cx,
-                &mut store,
-                body_rec_keys[0],
-                &b3,
-                &mut used_b3,
-                &mut kept
-            ),
-            "read body 3-dep BSD1"
-        ));
+        assert!(check_body_facts_semantic_deps(
+            &cx, &mut store, body_rec_keys[0], &b3, &mut used_b3, &mut kept,
+        )?);
         assert_eq!(used_b3, [true, true, true]);
         let mut used_b1 = [false; 3];
-        assert!(ok_must(
-            check_body_facts_semantic_deps(
-                &cx,
-                &mut store,
-                body_rec_keys[1],
-                &b3,
-                &mut used_b1,
-                &mut kept
-            ),
-            "read body 1-dep BSD1"
-        ));
+        assert!(check_body_facts_semantic_deps(
+            &cx, &mut store, body_rec_keys[1], &b3, &mut used_b1, &mut kept,
+        )?);
         assert_eq!(used_b1, [true, false, false]);
 
         // --- 3. Rule-25 deduplication: identical BSD1 payload re-put under same key succeeds.
         let bsd_16_dup = encode_semantic_deps(&b1, std::alloc::Global);
         assert_eq!(semantic_deps_key(&bsd_16_dup), k_16);
-        ok_must(store.put(&cx, k_16, bsd_16_dup.as_slice()), "idempotent duplicate BSD1 put");
-        ok_must(store.commit_puts(), "commit idempotent duplicate BSD1");
+        store.put(&cx, k_16, bsd_16_dup.as_slice())?;
+        store.commit_puts()?;
 
         // --- 4. BMD1 (`Units`): editing Cargo.toml changes `units_key` even with same `units_out`.
         let units_key_before = Key(ContentId([0x31; 32]));
@@ -2038,8 +2000,8 @@ mod tests {
             h.update(&sig_out.0);
             Key(h.finish())
         };
-        ok_must(store.put(&cx, legacy_key, bsd_40.as_slice()), "legacy first put");
-        ok_must(store.flush_puts(), "legacy commit");
+        store.put(&cx, legacy_key, bsd_40.as_slice())?;
+        store.flush_puts()?;
         let conflict = match store.put(&cx, legacy_key, bsd_184.as_slice()) {
             Ok(()) => store.flush_puts(),
             Err(e) => Err(e),
@@ -2057,9 +2019,8 @@ mod tests {
             Err(e @ CliError::Store(crate::store::StoreFailure::TwoValues { .. })) => {
                 bstd::error::ignored(e, TestIgnore::ExpectedTwoValuesControl);
             }
-            other => panic!(
-                "Rule-23 control: legacy (task_name, task_out) key MUST refuse TwoValues when 184 B collides with committed 40 B, got: {other:?}"
-            ),
+            Err(error) => return Err(error),
+            Ok(()) => return Err(CliError::Text { what: "the legacy key accepted conflicting BSD1 payloads" }),
         }
         Ok(())
     }

@@ -527,61 +527,14 @@ impl Env {
     /// allocation of that many pairs, one scan to fill. An allocator that refuses is
     /// [`Stopped::OutOfMemory`] naming `bstd::env pairs_in` and the bytes asked; nothing is
     /// read from the process here, the world's environment was read when it was made.
-    #[blaze::nonblocking]
+    /// The allocator may block. Use [`Env::each_os`] for nonblocking iteration.
     pub fn pairs_in(&self) -> Result<blaze_own::cap::Vec<(&OsStr, &OsStr)>, Stopped>
     using alloc: blaze_own::Alloc<'_> {
-        let mut count = 0usize;
-        match &self.vars.0 {
-            Source::Process(entries) => {
-                for entry in *entries {
-                    if let Some((name, _)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
-                        if self.may_read_bytes(name.as_bytes()) {
-                            count += 1;
-                        }
-                    }
-                }
-            }
-            Source::Given(vars) => {
-                for (name, _) in vars.iter() {
-                    if self.may_read_bytes(name.as_bytes()) {
-                        count += 1;
-                    }
-                }
-            }
-            Source::Owned(vars) => {
-                for (name, _) in vars.iter() {
-                    if self.may_read_bytes(name.as_bytes()) {
-                        count += 1;
-                    }
-                }
-            }
-        }
+        let count = self.each_os().count();
         let mut pairs = blaze_own::cap::Vec::try_with_capacity(count)
             .map_err(|error| crate::mem::scratch_oom(error, "bstd::env pairs_in"))?;
-        match &self.vars.0 {
-            Source::Process(entries) => {
-                for entry in *entries {
-                    if let Some((name, value)) = OsStr::from_bytes(entry.to_bytes()).split_once(b'=') {
-                        if self.may_read_bytes(name.as_bytes()) {
-                            pairs.push((name, value));
-                        }
-                    }
-                }
-            }
-            Source::Given(vars) => {
-                for (name, value) in vars.iter() {
-                    if self.may_read_bytes(name.as_bytes()) {
-                        pairs.push((OsStr::from_text(name), OsStr::from_text(value)));
-                    }
-                }
-            }
-            Source::Owned(vars) => {
-                for (name, value) in vars.iter() {
-                    if self.may_read_bytes(name.as_bytes()) {
-                        pairs.push((OsStr::from_text(name.as_str()), OsStr::from_text(value.as_str())));
-                    }
-                }
-            }
+        for pair in self.each_os() {
+            pairs.push(pair);
         }
         Ok(pairs)
     }

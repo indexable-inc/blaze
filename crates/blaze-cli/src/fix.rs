@@ -400,7 +400,7 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
     let mut texts: GuardedVec<'_, &[u8]> = GuardedVec::new_in(frame.arena().alloc());
     let groups = || crate::adjacent_runs(chosen.as_slice(), |a, b| a.path == b.path);
     for group in groups() {
-        let first = group.first().ok_or(CliError::Text { what: "empty file fix group" })?;
+        let first = group.first().ok_or_else(|| CliError::Text { what: "empty file fix group" })?;
         let Some(path) = first.path else { return Ok(Err(Refusal::NoFix { id: first.id, code: first.code() })) };
         let mut now = Bytes::new_in(frame, "a file to fix");
         root.read_all(cx, &Path::new(path)?, &mut now)?;
@@ -424,8 +424,8 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
     let files = u32::try_from(texts.len()).map_err(|_| CliError::Text { what: "too many files to fix" })?;
     let mut texts = texts.iter().copied();
     for group in groups() {
-        let first = group.first().ok_or(CliError::Text { what: "empty file fix group" })?;
-        let text = texts.next().ok_or(CliError::Text { what: "missing validated file for a fix" })?;
+        let first = group.first().ok_or_else(|| CliError::Text { what: "empty file fix group" })?;
+        let text = texts.next().ok_or_else(|| CliError::Text { what: "missing validated file for a fix" })?;
         let mut bytes: GuardedVec<'_, u8> = GuardedVec::with_capacity_in(text.len(), frame.arena().alloc());
         let mut from = 0usize;
         for finding in group {
@@ -439,8 +439,8 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
             from = bstd::int::idx(change.end);
             fixed.push(finding.id);
         }
-        bytes.extend_from_slice(text.get(from..).ok_or(CliError::Text { what: "a fix's range is outside its file" })?);
-        let path = first.path.ok_or(CliError::Text { what: "missing validated path for a fix" })?;
+        bytes.extend_from_slice(text.get(from..).ok_or_else(|| CliError::Text { what: "a fix's range is outside its file" })?);
+        let path = first.path.ok_or_else(|| CliError::Text { what: "missing validated path for a fix" })?;
         writer.replace(cx, root, &Path::new(path)?, &bytes)?;
     }
     Ok(Ok(Applied { fixed, files }))

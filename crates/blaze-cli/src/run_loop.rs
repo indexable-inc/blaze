@@ -400,7 +400,7 @@ fn drive_with<C: RunChild, S: ParentSignals, R: Resolve + ?Sized, A: Allocator>(
                         resolve.watch().see(Step::Waits);
                         let taken = needs.serve(resolve, &inbox[..], out).map_err(LoopError::Parent)?;
                         resolve.watch().see(Step::Answers);
-                        let prefix = inbox.get(..taken).ok_or(LoopError::Parent(ParentError::Wire(
+                        let prefix = inbox.get(..taken).ok_or_else(|| LoopError::Parent(ParentError::Wire(
                             blaze_launch::wire::WireError::Short { at: inbox.len() },
                         )))?;
                         served += count(prefix).map_err(LoopError::Parent)?;
@@ -959,7 +959,7 @@ mod tests {
     #[test]
     fn foreground_guard_coexists_with_command_interrupt_and_relays_sigterm() {
         use blaze_sys::posix::signal as sig;
-        use bstd::procs::{By, CommandInterrupt, CommandInterruptOpts, ForegroundGuard};
+        use bstd::procs::{By, CommandInterrupt, CommandInterruptOpts, ForegroundGuard, ParentSignals};
 
         // Ensure SIGINT and SIGTERM start as SIG_DFL (e.g. if an older test runner spawned us
         // with SIG_IGN inherited across execve).

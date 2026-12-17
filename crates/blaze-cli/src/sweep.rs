@@ -1604,7 +1604,7 @@ impl<'f> Looked<'f> {
                 return Err(CliError::Text { what: "sweep path index collides with the missing look marker" });
             }
             *at.get_mut(idx(*row)).and_then(|slots| slots.get_mut(usize::from(*which)))
-                .ok_or(CliError::Text { what: "invalid sweep row or path variant" })? = index;
+                .ok_or_else(|| CliError::Text { what: "invalid sweep row or path variant" })? = index;
         }
         let mut counts = LookCounts { asked: u32::try_from(paths.len()).unwrap_or(u32::MAX), ..LookCounts::default() };
         if let Some(workers) = workers.filter(|workers| {
@@ -1626,7 +1626,7 @@ impl<'f> Looked<'f> {
             let mut shard_start = 0usize;
             let mut cursor = 0usize;
             while let Some(&idx) = dir_order.get(cursor) {
-                let dir = directory(idx).ok_or(CliError::Text { what: "invalid sweep directory index" })?;
+                let dir = directory(idx).ok_or_else(|| CliError::Text { what: "invalid sweep directory index" })?;
                 let mut dir_end = cursor + 1;
                 while dir_order.get(dir_end).and_then(|&i| directory(i)) == Some(dir) {
                     dir_end += 1;
@@ -1655,7 +1655,7 @@ impl<'f> Looked<'f> {
                 // Sort each shard's original indices ascending so each shard's `Path` slice is
                 // strictly byte-sorted and unique for `Dir::facts_of`.
                 for &(start, end) in bounds.iter() {
-                    dir_order.get_mut(start..end).ok_or(CliError::Text { what: "invalid sweep shard bounds" })?.sort_unstable();
+                    dir_order.get_mut(start..end).ok_or_else(|| CliError::Text { what: "invalid sweep shard bounds" })?.sort_unstable();
                 }
                 struct DirShard<'a> {
                     indices: &'a [u32],
@@ -1668,7 +1668,7 @@ impl<'f> Looked<'f> {
                 let mut shards = GuardedVec::with_capacity_in(bounds.len(), alloc);
                 let mut rest = flat_looks.as_mut_slice();
                 for &(start, end) in bounds.iter() {
-                    let indices = dir_order.get(start..end).ok_or(CliError::Text { what: "invalid sweep shard bounds" })?;
+                    let indices = dir_order.get(start..end).ok_or_else(|| CliError::Text { what: "invalid sweep shard bounds" })?;
                     if indices.len() > rest.len() {
                         return Err(CliError::Text { what: "sweep shard exceeds the look buffer" });
                     }
@@ -1725,8 +1725,8 @@ impl<'f> Looked<'f> {
                 let mut looks = GuardedVec::with_capacity_in(paths.len(), alloc);
                 looks.resize(paths.len(), gone);
                 for (&orig, slot) in dir_order.iter().zip(flat_looks.iter()) {
-                    *looks.get_mut(idx(orig)).ok_or(CliError::Text { what: "invalid sweep look index" })? =
-                        (*slot).ok_or(CliError::Text { what: "sweep shard omitted a look" })?;
+                    *looks.get_mut(idx(orig)).ok_or_else(|| CliError::Text { what: "invalid sweep look index" })? =
+                        (*slot).ok_or_else(|| CliError::Text { what: "sweep shard omitted a look" })?;
                 }
                 return Ok(Looked { at, looks, counts });
             }
@@ -2554,7 +2554,7 @@ impl<'f> Leaves<'f> {
         let mut end = 0u32;
         for r in order.iter() {
             end = end.checked_add(u32::try_from(rows.path(r).len()).map_err(too_big)?)
-                .ok_or(CliError::Text { what: "leaf name offset overflow" })?;
+                .ok_or_else(|| CliError::Text { what: "leaf name offset overflow" })?;
             bytes.extend_from_slice(&end.to_le_bytes());
         }
         for &leaf in order.iter() {
@@ -2618,7 +2618,7 @@ mod tests {
     use super::{
         ABSENT, AT_MOD_RS, BOTH, Bytes, CapTexts, CliError, ContentId, DIRECT_PATH,
         Dir, FILE_DOMAIN, Follow, FromMeta, FsKind, LEAVES_MAGIC, LeafKind, Leaves, MODULE, Meta,
-        Path, Plant, ReadWrite, Rows, SNAPSHOT_BYTES, Stamp, Stamps, TARGET_TAG, Unread, WireError,
+        Path, Plant, REPLY_FILES, ReadWrite, Rows, SNAPSHOT_BYTES, Stamp, Stamps, TARGET_TAG, Unread, WireError,
         idx, list_dir, listing_id, opened, probe_slot, read_c_probe_reply_with, read_checkout_file,
         read_home_listing, read_listing, read_manifest, stat_checkout_entry, units_source,
     };
@@ -2816,20 +2816,20 @@ mod tests {
         }
     }
 
-    fn harness<E: core::fmt::Display>(what: &str) -> impl Fn(E) -> Broke + '_ {
-        move |error| Broke::Harness(format!("{what}: {error}"))
+    fn harness<E: core::fmt::Display>(what: &str, #[blaze::consumes] error: E) -> Broke {
+        Broke::Harness(format!("{what}: {error}"))
     }
 
     fn rounds(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let io = Io::simulated(SimWorld::new(tape.next_u64("sim seed"), Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).map_err(harness("a root context"))?;
-        let fs = io.need_fs().map_err(harness("the file system"))?;
-        let root = fs.open_dir(&cx, &Path::new("data").map_err(harness("a path"))?).map_err(harness("open"))?;
+        let cx = io.cx(BUDGET, TASK_FRAME).map_err(|error| harness("a root context", error))?;
+        let fs = io.need_fs().map_err(|error| harness("the file system", error))?;
+        let root = fs.open_dir(&cx, &Path::new("data").map_err(|error| harness("a path", error))?).map_err(|error| harness("open", error))?;
         let model = Model { now: Cell::new(10 * TICK), mtimes: RefCell::new(StdMap::new()) };
         let content: RefCell<StdMap<&str, std::vec::Vec<u8>>> = RefCell::new(StdMap::new());
         let write = |path: &'static str, bytes: &[u8]| -> Result<(), Broke> {
-            let at = Path::new(path).map_err(harness("a path"))?;
-            root.publish(&cx, &at, Content::bytes(bytes), Durable::No).map_err(harness("a write"))?;
+            let at = Path::new(path).map_err(|error| harness("a path", error))?;
+            root.publish(&cx, &at, Content::bytes(bytes), Durable::No).map_err(|error| harness("a write", error))?;
             let now = model.now.get();
             model.mtimes.borrow_mut().insert(path.to_string(), now - now % TICK);
             content.borrow_mut().insert(path, bytes.to_vec());
@@ -2842,14 +2842,14 @@ mod tests {
         let frame = cx.frame();
         let mut first = Rows::new_in(frame);
         let mut text = Bytes::new_in(frame, "a manifest");
-        read_manifest(&cx, &root, &&model, "Cargo.toml", &mut first, &mut text).map_err(harness("a manifest"))?;
-        read_manifest(&cx, &root, &&model, "m/Cargo.toml", &mut first, &mut text).map_err(harness("a manifest"))?;
-        read_listing(&cx, &root, &&model, "src", &mut first, frame).map_err(harness("a listing"))?;
+        read_manifest(&cx, &root, &&model, "Cargo.toml", &mut first, &mut text).map_err(|error| harness("a manifest", error))?;
+        read_manifest(&cx, &root, &&model, "m/Cargo.toml", &mut first, &mut text).map_err(|error| harness("a manifest", error))?;
+        read_listing(&cx, &root, &&model, "src", &mut first, frame).map_err(|error| harness("a listing", error))?;
         for (slot, module) in [("src/main.rs", false), ("src/a.rs", true)] {
-            let probed = probe_slot(&cx, &root, &&model, slot, module, frame).map_err(CliError::from).map_err(harness("an open"))?;
+            let probed = probe_slot(&cx, &root, &&model, slot, module, frame).map_err(CliError::from).map_err(|error| harness("an open", error))?;
             opened(slot, probed, &mut first);
         }
-        let table: RefCell<std::vec::Vec<u8>> = RefCell::new(Leaves::bytes_in(&first, frame).map_err(harness("the table"))?.to_vec());
+        let table: RefCell<std::vec::Vec<u8>> = RefCell::new(Leaves::bytes_in(&first, frame).map_err(|error| harness("the table", error))?.to_vec());
         // Today's id of a row, from the content model: the oracle.
         let expected = |kind: LeafKind, path: &str| -> (u8, ContentId) {
             let content = content.borrow();
@@ -2884,10 +2884,10 @@ mod tests {
         let sweep = |round: &str| -> Result<(std::vec::Vec<(LeafKind, String)>, u64), Broke> {
             let frame = cx.frame();
             let kept = table.borrow().clone();
-            let (last, _) = Leaves::of(&kept).map_err(harness("the leaf table"))?;
+            let (last, _) = Leaves::of(&kept).map_err(|error| harness("the leaf table", error))?;
             let reads = || io.disk().map(|disk| disk.read).ok_or(Broke::Harness("the world is not simulated".to_string()));
             let before = reads()?;
-            let followed = Follow { stamps: &model, plant }.follow(&cx, &root, None, &last, frame).map_err(harness("the sweep"))?;
+            let followed = Follow { stamps: &model, plant }.follow(&cx, &root, None, &last, frame).map_err(|error| harness("the sweep", error))?;
             let read = reads()? - before;
             let mut changed = std::vec::Vec::new();
             for (i, leaf) in followed.now.rows.iter().enumerate() {
@@ -2904,7 +2904,7 @@ mod tests {
             if moved != followed.layout_moved {
                 return Err(Broke::Oracle(format!("{round}: layout moved {} with {changed:?} changed", followed.layout_moved)));
             }
-            *table.borrow_mut() = Leaves::bytes_in(&followed.now, frame).map_err(harness("the table's write"))?.to_vec();
+            *table.borrow_mut() = Leaves::bytes_in(&followed.now, frame).map_err(|error| harness("the table's write", error))?.to_vec();
             Ok((changed, read))
         };
         sweep("the first repeat")?;

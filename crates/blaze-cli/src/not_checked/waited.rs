@@ -201,7 +201,11 @@ mod tests {
         for (from, to) in [(1, 2), (2, 3), (3, 2)] {
             with alloc = alloc { waits.push(Wait { name: task(from), on: task(to), label: "", file: None }); }
         }
-        assert!(matches!(groups(&mut waits, &frame), Err(crate::CliError::Text { .. })));
+        let Err(error) = groups(&mut waits, &frame) else {
+            panic!("a cycle cannot have a root");
+        };
+        assert!(matches!(&error, crate::CliError::Text { .. }));
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
     }
 
     #[test]

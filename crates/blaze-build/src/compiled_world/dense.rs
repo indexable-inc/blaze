@@ -10,7 +10,7 @@
 //!   order within each phase. The caller binds the root to a crate, so session
 //!   crate numbering and the order of completion never enter the bytes.
 
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 use blaze_own::cap::Vec;
 
 use blaze_ids::ContentId;
@@ -90,6 +90,16 @@ enum Storage<'a> {
     Mounted { offsets: &'a [u8], payload: &'a [u8] },
 }
 
+impl DropWith<Alloc<'_>> for Storage<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        match self {
+            Storage::Hot { slots, .. } => slots.drop_with(alloc),
+            Storage::Vacant | Storage::Mounted { .. } => {}
+        }
+    }
+}
+
 pub(super) struct DenseShardWorld<'a> {
     crates: Vec<CrateRange>,
     shards: Vec<Storage<'a>>,
@@ -121,11 +131,7 @@ impl<'a> DenseShardWorld<'a> {
     }
 
     pub(super) fn release(&mut self, alloc: Alloc<'_>) {
-        let shards = core::mem::replace(&mut self.shards, Vec::new());
-        shards.drop_with_fn(alloc, |storage| match storage {
-            Storage::Hot { slots, .. } => slots.drop_with(alloc),
-            Storage::Vacant | Storage::Mounted { .. } => {}
-        });
+        replace_linear(&mut self.shards, Vec::new()).drop_with_alloc_elems(alloc);
         with alloc = alloc { self.crates.clear_and_free(); }
     }
 
@@ -181,11 +187,13 @@ impl<'a> DenseShardWorld<'a> {
         queue_full: bool,
     ) -> Result<Option<DenseShardId>, InsertError> using alloc: Alloc<'_> {
         let Slot { id, index, count, row } = self.slot(krate, item, phase).ok_or(InsertError::InvalidIndex)?;
-        let storage = self.shards.get_mut(index).ok_or(InsertError::InvalidIndex)?;
+        let Some(storage) = self.shards.get_mut_at(index) else {
+            return Err(InsertError::InvalidIndex);
+        };
         if matches!(storage, Storage::Vacant) {
             let remaining = PHASES * count;
             let slots = Vec::try_from_elem(None, remaining).map_err(InsertError::Allocation)?;
-            *storage = Storage::Hot { slots, remaining };
+            replace_linear(storage, Storage::Hot { slots, remaining }).drop_with(alloc);
         }
         let Storage::Hot { slots, remaining } = storage else {
             return Err(InsertError::Occupied);
@@ -251,9 +259,13 @@ impl<'a> DenseShardWorld<'a> {
         Ok(ContentId(root))
     }
 
-    pub(super) fn mount(&mut self, id: DenseShardId, expected: ContentId, bytes: &'a [u8]) -> WorldResult<()> {
+    pub(super) fn mount(
+        &mut self, id: DenseShardId, expected: ContentId, bytes: &'a [u8],
+    ) -> WorldResult<()> using alloc: Alloc<'_> {
         let (index, count) = self.locate(id).ok_or(Invalid("dense shard id"))?;
-        let storage = self.shards.get_mut(index).ok_or(Invalid("dense shard id"))?;
+        let Some(storage) = self.shards.get_mut_at(index) else {
+            return Err(Invalid("dense shard id"));
+        };
         if !matches!(storage, Storage::Vacant) {
             return Err(Invalid("occupied dense shard"));
         }
@@ -291,7 +303,7 @@ impl<'a> DenseShardWorld<'a> {
                 return Err(Invalid("dense offset order"));
             }
         }
-        *storage = Storage::Mounted { offsets, payload };
+        replace_linear(storage, Storage::Mounted { offsets, payload }).drop_with(alloc);
         self.unfinished -= 1;
         Ok(())
     }

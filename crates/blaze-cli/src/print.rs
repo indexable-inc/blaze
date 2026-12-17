@@ -215,8 +215,8 @@ fn placed_in<'f>(path: &'f str, text: &str, read: blaze_ids::ContentId, grammar:
     let end = place.saturating_add(range.1).clamp(start, len);
     let (item, item_end, chain) = crate::fix::item_in(grammar, text, start);
     let bytes = text.as_bytes().get(bstd::int::idx(item)..bstd::int::idx(item_end))
-        .ok_or(CliError::Text { what: "finding item lies outside its source" })?;
-    let relative = start.checked_sub(item).ok_or(CliError::Text { what: "finding starts before its item" })?;
+        .ok_or_else(|| CliError::Text { what: "finding item lies outside its source" })?;
+    let relative = start.checked_sub(item).ok_or_else(|| CliError::Text { what: "finding starts before its item" })?;
     let id = Id::of(path.as_bytes(), chain, bytes, code, (relative, end - item))?;
     let fix = match (area, finding.rule) {
         (Area::Cli, crate::units::TOOLCHAIN_NAMED) => {
@@ -679,14 +679,14 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                     Place::Chain(chain, edition) | Place::Tokens(chain, edition, _) => {
                         // That edition's facts of the file, made the first time a finding asks.
                         let slot = of_edition.get_mut(usize::from(edition.byte()))
-                            .ok_or(CliError::Text { what: "finding edition outside the outline table" })?;
+                            .ok_or_else(|| CliError::Text { what: "finding edition outside the outline table" })?;
                         let slot = slot.get_or_insert_with(|| OfEdition {
                             outline: (edition != crate::fix::ITEM_GRAMMAR || grammar.is_none()).then(|| blaze_zir::file_items::outline(text, edition, erased.handle())),
                             chains: None,
                             tokens: None,
                         });
                         let OfEdition { outline, chains, tokens } = slot;
-                        let outline = outline.as_ref().or(grammar.as_ref()).ok_or(CliError::Text { what: "missing edition outline for finding" })?;
+                        let outline = outline.as_ref().or(grammar.as_ref()).ok_or_else(|| CliError::Text { what: "missing edition outline for finding" })?;
                         match item_range(outline, chains, text, chain, many, file) {
                             None => None,
                             Some(range) => if let Place::Tokens(_, _, at) = wanted[i].place {
@@ -711,7 +711,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                                         .map_err(|_| too_long())?;
                                     *tokens = Some((keys, comments));
                                 }
-                                let (keys, comments) = tokens.as_ref().ok_or(CliError::Text { what: "missing edition tokens for finding" })?;
+                                let (keys, comments) = tokens.as_ref().ok_or_else(|| CliError::Text { what: "missing edition tokens for finding" })?;
                                 let file_tokens = parser::token_key::FileTokens { keys: keys.as_slice(), comments: comments.as_slice() };
                                 let item = range.get(text).ok_or_else(not_in_item)?;
                                 let item_tokens = file_tokens.item_range(range.start..range.end).ok_or_else(not_at_token)?;
@@ -727,14 +727,14 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                     // A lint unit's own range, given its children's lengths from today's outline.
                     Place::Own(chain, edition) => {
                         let slot = of_edition.get_mut(usize::from(edition.byte()))
-                            .ok_or(CliError::Text { what: "finding edition outside the outline table" })?;
+                            .ok_or_else(|| CliError::Text { what: "finding edition outside the outline table" })?;
                         let slot = slot.get_or_insert_with(|| OfEdition {
                             outline: (edition != crate::fix::ITEM_GRAMMAR || grammar.is_none()).then(|| blaze_zir::file_items::outline(text, edition, erased.handle())),
                             chains: None,
                             tokens: None,
                         });
                         let OfEdition { outline, chains, .. } = slot;
-                        let outline = outline.as_ref().or(grammar.as_ref()).ok_or(CliError::Text { what: "missing edition outline for finding" })?;
+                        let outline = outline.as_ref().or(grammar.as_ref()).ok_or_else(|| CliError::Text { what: "missing edition outline for finding" })?;
                         match chain {
                             Some(chain) => item_range(outline, chains, text, chain, many, file).and_then(|range| crate::lints::own_to_item(outline, Some(range.start), own)),
                             None => crate::lints::own_to_item(outline, None, own),

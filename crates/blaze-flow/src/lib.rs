@@ -64,7 +64,6 @@ use blaze_own::blaze_int::Cast;
 use blaze_own::blaze_int::idx as wide;
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap};
 use core::alloc::Allocator;
-use core::mem::ManuallyDrop;
 
 /// Preserve the low native word of a packed index on targets without blaze_int::idx.
 #[cfg(target_pointer_width = "16")]
@@ -98,8 +97,7 @@ using alloc: Alloc<'a> {
 #[doc(hidden)]
 #[blaze::covariant(T, A)]
 pub struct ScratchVec<T, A: Allocator> {
-    // Shield the linear owner without a callback type that would make T and A invariant.
-    values: ManuallyDrop<cap::Vec<T>>,
+    values: cap::Vec<T>,
     alloc: A,
 }
 
@@ -112,12 +110,8 @@ impl<T, A: Allocator> Drop for ScratchVec<T, A> {
 }
 
 impl<T, A: Allocator> ScratchVec<T, A> {
-    // Only the allocation-free initial state is constructed under ManuallyDrop.
-    // No live linear buffer passes through ManuallyDrop::new at runtime.
-    const EMPTY: ManuallyDrop<cap::Vec<T>> = ManuallyDrop::new(cap::Vec::new());
-
     pub fn new_in(alloc: A) -> Self {
-        Self { values: Self::EMPTY, alloc }
+        Self { values: cap::Vec::new(), alloc }
     }
 
     pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {

@@ -1337,7 +1337,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     fn fn_sig_once(&self, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
         if let Some(f) = self.store.fns.get(&item) {
             if item != self.owner && self.store.has_unresolved_inferred_output(item) {
-                if self.store.inferring_output_stack.scan_for(&item).is_some() {
+                if self.store.inferring_output_stack.contains(&item) {
                     return self.gap(Gap::InferredOutputCycle { owner: self.owner, callee: item });
                 }
                 return self.fill(Fill::InferredOutput(item));

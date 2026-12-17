@@ -160,11 +160,20 @@ impl<'t, 'a> LibFeatures<'t, 'a> {
 /// The containing directory, preserving an absolute root.
 #[blaze::pure]
 fn parent(path: &str) -> &str {
-    match path.rsplit_once('/') {
-        Some(("", _)) => "/",
-        Some((dir, _)) => dir,
-        None => "",
+    let mut bytes = path.as_bytes();
+    while let Some((&byte, prefix)) = bytes.split_last() {
+        if byte == b'/' {
+            // An ASCII slash always starts on a UTF-8 boundary.
+            if prefix.is_empty() {
+                return "/";
+            }
+            if let Some((dir, _)) = path.split_at_checked(prefix.len()) {
+                return dir;
+            }
+        }
+        bytes = prefix;
     }
+    ""
 }
 
 /// Normalize source paths by text alone. An absolute component resets the base.

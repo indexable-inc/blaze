@@ -10261,7 +10261,7 @@ impl<'n> Store<'n> {
             bound_misses.extend(found.iter().copied());
         }
         bound_misses.sort_by_key(|m| (m.1.start, m.1.end));
-        bound_misses.dedup_by_key(|m| (m.1.start, m.1.end));
+        crate::guarded::dedup_sorted_by(&mut bound_misses, |a, b| a.1 == b.1);
         for &(e, at) in bound_misses.iter() {
             let miss = TypeMiss::of_trait(names, text, e, at, alloc).ok_or(Why::Resolve(crate::resolve::ResolveError::Path(e), at))?;
             kept.push_in(miss.kept_as(MissOf::Trait));

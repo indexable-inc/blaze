@@ -470,7 +470,8 @@ impl<'a, A: Allocator + Copy> ShardSetBuilder<'a, A> {
     pub fn push_item(&mut self, key: ItemKey, content_hash: u128, payload: &'a [u8]) {
         if self.failure.is_none() {
             let item = ShardItem { key, content_hash, payload };
-            if let Err(refused) = with alloc = self.alloc.handle() { self.items.try_push(item) } {
+            let result = with alloc = self.alloc.handle() { self.items.try_push(item) };
+            if let Err(refused) = result {
                 self.failure = Some(refused.why);
             }
         }

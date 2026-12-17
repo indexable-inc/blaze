@@ -36,11 +36,13 @@ pub(crate) const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 #[derive(Clone, Copy)]
 enum Ignore {
     ManifestScanIo,
+    UnderVirtualRead,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::UnderVirtualRead => "under-virtual-read: a later virtual manifest read failure takes precedence over an invalid manifest",
             Ignore::ManifestScanIo => {
                 "pkg-selector-manifest-scan-io: workspace member manifest or directory was absent or unreadable while building the package graph"
             }
@@ -623,37 +625,43 @@ fn load_workspace_graph(
             let mut path_refs = Scratch::with_capacity(pending.len());
             path_refs.extend_from_iter(manifest_paths.iter().map(|path| path.as_str()));
             let mut read = Covariant::new(Vec::from_elem(false, pending.len()), alloc);
-            let mut invalid = None;
             let mut on_file = |idx: usize, toml: &str| {
                 read[idx] = true;
-                if invalid.is_none() {
-                    let parsed = Document::with_parsed(toml, Limits::CARGO, alloc, |doc| {
-                        graph.add_package(pending[idx].dir.as_str(), doc.root(), &inherited_paths)
-                    });
-                    let new_err = match parsed {
-                        Ok(Ok(())) => None,
-                        Ok(Err(err)) => Some(err),
-                        Err(error) => Some(invalid_manifest(path_refs[idx], toml, &error)),
-                    };
-                    if let Some(err) = new_err
-                        && let Some(prev) = blaze_own::replace_linear(&mut invalid, Some(err))
-                    {
-                        bstd::error::ignored(prev, Ignore::ManifestScanIo);
-                    }
+                match Document::with_parsed(toml, Limits::CARGO, alloc, |doc| {
+                    graph.add_package(pending[idx].dir.as_str(), doc.root(), &inherited_paths)
+                }) {
+                    Ok(result) => result,
+                    Err(error) => Err(invalid_manifest(path_refs[idx], toml, &error)),
                 }
             };
+            let mut invalid = None;
             if let Some(tree) = tree {
-                // At most MAX_WORKSPACE_MEMBERS distinct paths, each bounded above.
+                // Keep reading after a parse failure. A read failure takes precedence.
                 for (idx, path) in path_refs.iter().enumerate() {
-                    if let Some(toml) = virtual_manifest(tree, path, read_buf)? {
-                        on_file(idx, toml);
+                    match virtual_manifest(tree, path, read_buf) {
+                        Ok(Some(toml)) => {
+                            if invalid.is_none() && let Err(err) = on_file(idx, toml) {
+                                crate::engine_names::keep_first(&mut invalid, err);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            if let Some(err) = invalid {
+                                bstd::error::ignored(err, Ignore::UnderVirtualRead);
+                            }
+                            return Err(error);
+                        }
                     }
                 }
             } else {
                 let loader = loader.get_or_insert_with(|| crate::source_io::WorkspaceSourceLoader::open(cx, root));
                 loader.read_batch_utf8_lenient(
                     cx, path_refs.as_slice(), MAX_MANIFEST_BYTES, max_total,
-                    &mut total_manifest_bytes, read_buf, Ignore::ManifestScanIo, on_file,
+                    &mut total_manifest_bytes, read_buf, Ignore::ManifestScanIo, |idx, toml| {
+                        if invalid.is_none() && let Err(err) = on_file(idx, toml) {
+                            crate::engine_names::keep_first(&mut invalid, err);
+                        }
+                    },
                 );
             }
             if let Some(error) = invalid {

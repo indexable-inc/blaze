@@ -228,9 +228,10 @@ pub enum PlaceDomain<'a, 's> {
 }
 
 impl DropWith<Alloc<'_>> for PlaceDomain<'_, '_> {
-    fn drop_with(self, alloc: Alloc<'_>) {
-        if let Self::Union(members) = self {
-            members.drop_with(alloc);
+    fn drop_with(#[blaze::consumes] self, alloc: Alloc<'_>) {
+        match self {
+            Self::Union(members) => members.drop_with(alloc),
+            Self::Option { .. } | Self::Result { .. } | Self::LiteralUnion(_) | Self::Other(_) => {}
         }
     }
 }
@@ -320,9 +321,16 @@ pub enum NarrowFact<'a, 's> {
 }
 
 impl DropWith<Alloc<'_>> for NarrowFact<'_, '_> {
-    fn drop_with(self, alloc: Alloc<'_>) {
-        if let Self::UnionResidual(members) = self {
-            members.drop_with(alloc);
+    fn drop_with(#[blaze::consumes] self, alloc: Alloc<'_>) {
+        match self {
+            Self::UnionResidual(members) => members.drop_with(alloc),
+            Self::Exact(_)
+            | Self::OptionSome { .. }
+            | Self::OptionNone { .. }
+            | Self::ResultOk { .. }
+            | Self::ResultErr { .. }
+            | Self::LiteralUnion(_)
+            | Self::Never => {}
         }
     }
 }
@@ -464,8 +472,9 @@ pub struct CondArena<'s> {
 }
 
 impl blaze_own::DropWith<Alloc<'_>> for CondArena<'_> {
-    fn drop_with(self, alloc: Alloc<'_>) {
-        blaze_own::DropWith::drop_with(self.nodes, alloc);
+    fn drop_with(#[blaze::consumes] self, alloc: Alloc<'_>) {
+        let Self { nodes } = self;
+        nodes.drop_with(alloc);
     }
 }
 
@@ -570,8 +579,8 @@ impl<'a, 's> NarrowMap<'a, 's> {
     fn set(&mut self, place: PlaceKey, #[blaze::consumes] fact: NarrowFact<'a, 's>) -> Result<(), AllocFailure> {
         let idx = match self.entries.binary_search_by_key(&place, |e| e.place) {
             Ok(idx) => {
-                if let Some(entry) = self.entries.get_mut(idx) {
-                    core::mem::replace(&mut entry.fact, fact).drop_with(self.alloc);
+                if let Some(entry) = self.entries.get_mut_at(idx) {
+                    blaze_own::replace_linear(&mut entry.fact, fact).drop_with(self.alloc);
                     return Ok(());
                 }
                 idx

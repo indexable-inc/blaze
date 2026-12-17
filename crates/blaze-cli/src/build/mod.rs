@@ -456,9 +456,10 @@ fn build_target(
                         phases,
                         watch,
                     )?;
-                    let stream = bundle_dir
-                        .map(|dir| output.snapshot(cx, fs, frame, heap).map(|bytes| (dir, bytes)))
-                        .transpose()?;
+                    let stream = match bundle_dir {
+                        Some(dir) => Some((dir, output.snapshot(cx, fs, frame, heap)?)),
+                        None => None,
+                    };
                     drop(output);
                     if let Some((bundle_dir, artifact)) = stream {
                         emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, artifact.as_slice(), flags.quiet, out, frame)?;
@@ -1089,7 +1090,15 @@ fn export_program_core<'f>(
         };
         (front_res, export_task_result(prefetch, settled, "release profile and PGO prefetch", heap))
     };
-    let (at, owner, found, native_export) = front_res?;
+    let (at, owner, found, native_export) = match front_res {
+        Ok(front) => front,
+        Err(front_err) => {
+            if let Err(prefetch_err) = export_prefetch {
+                bstd::error::ignored(prefetch_err, Ignore::AfterFailure);
+            }
+            return Err(front_err);
+        }
+    };
     let export_prefetch = export_prefetch?;
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
     let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;

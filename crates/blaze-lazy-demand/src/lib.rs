@@ -2295,12 +2295,14 @@ fn is_builtin_safe_macro(name: &str) -> bool {
     )
 }
 
-fn tokenize_non_ws<'a, 'f>(slice: &'a str, arena: Arena<'f>) -> Option<LinearGuard<cap::Vec<(TokenKind, &'a str)>, impl FnOnce(cap::Vec<(TokenKind, &'a str)>) + 'f>> {
+fn tokenize_non_ws<'a>(
+    slice: &'a str,
+    tokens: &mut cap::Vec<(TokenKind, &'a str)>,
+) -> Option<()> using alloc: Alloc<'_> {
     // The lexer represents each token's byte length in u32.
     if u32::try_from(slice.len()).is_err() {
         return None;
     }
-    let mut tokens = scratch::<(TokenKind, &'a str)>(arena, 0)?;
     let mut pos = 0usize;
     for tok in tokenize(slice, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
@@ -2312,11 +2314,11 @@ fn tokenize_non_ws<'a, 'f>(slice: &'a str, arena: Arena<'f>) -> Option<LinearGua
         ) {
             continue;
         }
-        if (with alloc = arena.alloc() { tokens.try_push((tok.kind, slice.get(start..pos)?)) }).is_err() {
+        if tokens.try_push((tok.kind, slice.get(start..pos)?)).is_err() {
             return None;
         }
     }
-    Some(tokens)
+    Some(())
 }
 
 fn attr_inner_tokens<'a>(slice: &'a [(TokenKind, &'a str)]) -> &'a [(TokenKind, &'a str)] {
@@ -2329,7 +2331,8 @@ fn attr_inner_tokens<'a>(slice: &'a [(TokenKind, &'a str)]) -> &'a [(TokenKind, 
 }
 
 fn attr_is_macro_use(attr_text: &str, arena: Arena<'_>) -> Option<bool> {
-    let tokens = tokenize_non_ws(attr_text, arena)?;
+    let mut tokens = scratch(arena, 0)?;
+    with alloc = arena.alloc() { tokenize_non_ws(attr_text, &mut tokens)?; }
     let inner = attr_inner_tokens(tokens.as_slice());
     Some(matches!(inner.first(), Some(&(TokenKind::Ident, "macro_use"))))
 }
@@ -2487,7 +2490,8 @@ pub fn attr_requires_eager_pull<'f>(attr_text: &str, frame: &'f impl Provide<'f,
 }
 
 fn try_attr_requires_eager_pull(attr_text: &str, arena: Arena<'_>) -> Option<bool> {
-    let tokens = tokenize_non_ws(attr_text, arena)?;
+    let mut tokens = scratch(arena, 0)?;
+    with alloc = arena.alloc() { tokenize_non_ws(attr_text, &mut tokens)?; }
     let inner = attr_inner_tokens(tokens.as_slice());
     Some(meta_list_requires_eager_pull(inner, 64))
 }
@@ -2500,7 +2504,8 @@ fn impl_header_needs_eager_pull<'a, 'f>(
     arena: Arena<'f>,
 ) -> Option<bool> {
     use TokenKind::*;
-    let tokens = tokenize_non_ws(sig, arena)?;
+    let mut tokens = scratch(arena, 0)?;
+    with alloc = arena.alloc() { tokenize_non_ws(sig, &mut tokens)?; }
     let slice = tokens.as_slice();
     let mut idx = 0usize;
     let mut bracket_depth = 0usize;
@@ -2656,7 +2661,8 @@ fn parse_use_paths<'a, 'f>(
     arena: Arena<'f>,
 ) -> Option<()> {
     use TokenKind::*;
-    let tokens = tokenize_non_ws(use_slice, arena)?;
+    let mut tokens = scratch(arena, 0)?;
+    with alloc = arena.alloc() { tokenize_non_ws(use_slice, &mut tokens)?; }
     let slice = tokens.as_slice();
     let use_pos = slice.iter().position(|&(k, w)| k == TokenKind::Ident && w == "use")?;
     let mut prefix = scratch::<&'a str>(arena, 0)?;

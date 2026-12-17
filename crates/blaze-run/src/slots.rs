@@ -504,8 +504,10 @@ impl<'id> Slots<'id> {
         if !self.threads.remove(&thread) {
             return Err(Error::NoThread { thread });
         }
-        for batch in self.batches.iter_mut() {
+        let mut at = 0;
+        while let Some(batch) = self.batches.get_mut_at(at) {
             batch.waiting.remove(&thread);
+            at += 1;
         }
         Ok(())
     }
@@ -535,13 +537,15 @@ impl<'id> Slots<'id> {
         for body in frames {
             self.bodies.get_mut(idx(body.0)).ok_or(Error::NoBody { thread, body: *body })?.on_stack = true;
         }
-        for batch in self.batches.iter_mut() {
+        let mut at = 0;
+        while let Some(batch) = self.batches.get_mut_at(at) {
             if batch.stamp > epoch {
                 break;
             }
             if self.bodies.get(idx(batch.body.0)).is_some_and(|placed| !placed.on_stack) {
                 batch.waiting.remove(&thread);
             }
+            at += 1;
         }
         for body in frames {
             self.bodies.get_mut(idx(body.0)).ok_or(Error::NoBody { thread, body: *body })?.on_stack = false;
@@ -571,8 +575,10 @@ impl<'id> Slots<'id> {
                 placed.life = Life::Freed;
                 out.push(Write::Free { body });
             } else {
-                if let Some([dst, .., src]) = self.batches.get_mut(kept..=at) {
-                    blaze_own::swap_linear(dst, src);
+                with alloc = *alloc.alloc() {
+                    if let Some([dst, .., src]) = self.batches.get_mut(kept..=at) {
+                        blaze_own::swap_linear(dst, src);
+                    }
                 }
                 kept += 1;
             }

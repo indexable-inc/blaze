@@ -1674,7 +1674,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
                 || Ok::<(), SyncWalkError>(()),
                 |_wcx, _base, slots, ()| {
                     for slot in slots.iter_mut() {
-                        for &parent in frontier_slice.get(slot.start..slot.end).ok_or(SyncWalkError::Table(TableError::Size { expected: slot.end.widen_to::<u64>(), found: frontier_slice.len() }))? {
+                        for &parent in frontier_slice.get(slot.start..slot.end).ok_or_else(|| SyncWalkError::Table(TableError::Size { expected: slot.end.widen_to::<u64>(), found: frontier_slice.len() }))? {
                             slot.edges.push(Edge::Walked(parent));
                             let known = answer.open(parent, &mut |seen| {
                                 if let Seen::Part(part) = seen {
@@ -1794,7 +1794,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
             || Ok::<Vec<ItemKey, blaze_mem::Kept>, SyncWalkError>(Vec::new_in(PAR_ALLOC)),
             |_wcx, _base, slots, covers| {
                 for slot in slots.iter_mut() {
-                    for &check in checks_slice.get(slot.start..slot.end).ok_or(SyncWalkError::Table(TableError::Size { expected: slot.end.widen_to::<u64>(), found: checks_slice.len() }))? {
+                    for &check in checks_slice.get(slot.start..slot.end).ok_or_else(|| SyncWalkError::Table(TableError::Size { expected: slot.end.widen_to::<u64>(), found: checks_slice.len() }))? {
                         covers.clear();
                         if let Some(held) = answer.body(check, tool, &mut |item| covers.push(item))? {
                             for &item in covers.iter() {
@@ -1901,7 +1901,7 @@ pub(crate) fn workspace_of_scoped_sync<'a>(
             || Ok::<Vec<ItemKey, blaze_mem::Kept>, SyncWalkError>(Vec::new_in(PAR_ALLOC)),
             |_wcx, _base, slots, covers| {
                 for slot in slots.iter_mut() {
-                    for &(view, prefix) in views_slice.get(slot.start..slot.end).ok_or(SyncWalkError::Table(TableError::Size { expected: slot.end.widen_to::<u64>(), found: views_slice.len() }))? {
+                    for &(view, prefix) in views_slice.get(slot.start..slot.end).ok_or_else(|| SyncWalkError::Table(TableError::Size { expected: slot.end.widen_to::<u64>(), found: views_slice.len() }))? {
                         covers.clear();
                         if let Some(held) = answer.body(view, tool, &mut |item| covers.push(item))? {
                             for &item in covers.iter() {
@@ -3764,13 +3764,13 @@ fn partition_into_shards<'a>(
         }
         for &row in bodies {
             let slot = usize::from(bucket_to_work[usize::from(body_bucket(row.item))]);
-            work_items.as_mut_slice().get_mut(slot).ok_or(SyncWalkError::Table(TableError::Size {
+            work_items.as_mut_slice().get_mut(slot).ok_or_else(|| SyncWalkError::Table(TableError::Size {
                 expected: slot.widen_to::<u64>() + 1, found: non_empty,
             }))?.bodies.push(row);
         }
         for &e in edges {
             let slot = usize::from(bucket_to_work[usize::from(edge_bucket(e.parent()))]);
-            work_items.as_mut_slice().get_mut(slot).ok_or(SyncWalkError::Table(TableError::Size {
+            work_items.as_mut_slice().get_mut(slot).ok_or_else(|| SyncWalkError::Table(TableError::Size {
                 expected: slot.widen_to::<u64>() + 1, found: non_empty,
             }))?.edges.push(e);
         }
@@ -3803,7 +3803,7 @@ fn partition_into_shards<'a>(
                     // of one crate prefix are contiguous: one binary search per distinct crate.
                     let mut cur: Option<(usize, [u8; 8], u32, [u64; 4])> = None;
                     let encoded = raw.get(SHARD_HEADER..bodies_end)
-                        .ok_or(SyncWalkError::Table(TableError::Short { len: raw.len() }))?;
+                        .ok_or_else(|| SyncWalkError::Table(TableError::Short { len: raw.len() }))?;
                     for row_bytes in encoded.chunks_exact(BODY_ROW) {
                         let mut prefix = [0u8; 8];
                         prefix.copy_from_slice(&row_bytes[..8]);
@@ -3840,7 +3840,7 @@ fn partition_into_shards<'a>(
             for &(at, count, acc) in w.digest_terms.iter() {
                 let found = crate_digests.len();
                 let digest = crate_digests.as_mut_slice().get_mut(at)
-                    .ok_or(SyncWalkError::Table(TableError::Size { expected: at.widen_to::<u64>() + 1, found }))?;
+                    .ok_or_else(|| SyncWalkError::Table(TableError::Size { expected: at.widen_to::<u64>() + 1, found }))?;
                 digest.body_count = digest.body_count.wrapping_add(count);
                 for (lane, term) in digest.acc.iter_mut().zip(acc) {
                     *lane = lane.wrapping_add(term);
@@ -3851,8 +3851,8 @@ fn partition_into_shards<'a>(
             let v = VerifiedShard {
                 bucket: w.bucket,
                 raw,
-                bodies: raw.get(SHARD_HEADER..bodies_end).ok_or(SyncWalkError::Table(TableError::Short { len: raw.len() }))?,
-                edges: raw.get(bodies_end..).ok_or(SyncWalkError::Table(TableError::Short { len: raw.len() }))?,
+                bodies: raw.get(SHARD_HEADER..bodies_end).ok_or_else(|| SyncWalkError::Table(TableError::Short { len: raw.len() }))?,
+                edges: raw.get(bodies_end..).ok_or_else(|| SyncWalkError::Table(TableError::Short { len: raw.len() }))?,
             };
             let unchanged_in_prev = previous
                 .and_then(|prev| prev.shards.dir_row(w.bucket))
@@ -4495,7 +4495,7 @@ impl<'a> RunIds<'a> {
                                 } else {
                                     // No external snapshot provided: copy raw shard bytes into `bump` (no re-encoding).
                                     let prev_slot = previous.shards.slot_index(d.bucket)
-                                        .ok_or(RunIdsError::Table(TableError::MissingShard { bucket: d.bucket, key: d.key }))?;
+                                        .ok_or_else(|| RunIdsError::Table(TableError::MissingShard { bucket: d.bucket, key: d.key }))?;
                                     let shard = previous.shards.mount_slot(prev_slot).map_err(RunIdsError::Table)?;
                                     let copied: &'a [u8] = bump.alloc_slice_copy(shard.raw);
                                     let v = verify_shard(copied, &d).map_err(RunIdsError::Table)?;

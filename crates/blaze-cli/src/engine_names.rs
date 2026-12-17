@@ -1119,7 +1119,7 @@ impl<'f> NamesStage<'f> {
         target_crates.reserve(tasks.len());
         for task in tasks.iter() {
             if let Some(at) = names.crate_at(task.planned.name.subject) {
-                if !*self.closed.get(at).ok_or(CliError::Text { what: "invalid Names target crate index" })? {
+                if !*self.closed.get(at).ok_or_else(|| CliError::Text { what: "invalid Names target crate index" })? {
                     target_crates.push(at);
                 }
             }
@@ -1193,23 +1193,23 @@ impl<'f> NamesStage<'f> {
             let completed = bstd::sync::Seq::new();
             let in_flight = |submitted: usize| -> Result<usize, CliError> {
                 let done = usize::try_from(completed.now()).map_err(|_| CliError::Text { what: "Names completion count exceeds usize" })?;
-                submitted.checked_sub(done).ok_or(CliError::Text { what: "more Names jobs completed than were submitted" })
+                submitted.checked_sub(done).ok_or_else(|| CliError::Text { what: "more Names jobs completed than were submitted" })
             };
             let scope = cx.scope();
             // The admission count enforces a one-worker request. A threaded scope
             // narrowed to one would run even submitted work on its coordinator.
             scope.narrow_workers(handles.workers.max(core::num::NonZeroU32::MIN.saturating_add(1)), Class::Foreground);
-            let width = usize::try_from(handles.workers.get().min(scope.workers()))
-                .map_err(|_| CliError::Text { what: "Names worker count exceeds usize" })?;
             let mut running = blaze_scope::GuardedVec::new_in(wave);
             running.reserve(tasks.len());
             let checkout = crate::source_tree::CheckoutBinding::capture();
             // Store reads require the coordinator's exclusive handle. Queue each crate in
             // Graham/Hu Critical-Path + LPT priority order as soon as its last mapping is ready.
             let dispatch = (|| -> Result<(), CliError> {
+                let width = usize::try_from(handles.workers.get().min(scope.workers()))
+                    .map_err(|_| CliError::Text { what: "Names worker count exceeds usize" })?;
                 while let Some(i) = kahn.pop_ready() {
                     if board.stopping().is_some() { break; }
-                    let task = tasks.get(i).ok_or(CliError::Text { what: "invalid ready Names task index" })?;
+                    let task = tasks.get(i).ok_or_else(|| CliError::Text { what: "invalid ready Names task index" })?;
                     let name = task.planned.name;
                     self.admissions.admit(name)?;
                     let Some(at) = names.crate_at(name.subject) else {
@@ -1251,7 +1251,7 @@ impl<'f> NamesStage<'f> {
                     };
                     // The first visit maps this branch for the entire wave. A worker starts
                     // only after every slot reachable from its crate has been published.
-                    let current = crates.get(at).ok_or(CliError::Text { what: "invalid Names crate index" })?;
+                    let current = crates.get(at).ok_or_else(|| CliError::Text { what: "invalid Names crate index" })?;
                     if gate.is_ok() { with alloc = wave { stack.extend_from_iter(edges_of(current, all, at)); } }
                     while let Some(g) = stack.pop() {
                         let invalid = || CliError::Text { what: "invalid Names dependency index" };
@@ -1443,7 +1443,7 @@ impl<'f> NamesStage<'f> {
         self.parallel_stats.add_preparse(preparsed.stats());
         order_completions(&mut answered);
         for (i, answer) in answered {
-            let task = tasks.get(i).ok_or(CliError::Text { what: "invalid completed Names task index" })?;
+            let task = tasks.get(i).ok_or_else(|| CliError::Text { what: "invalid completed Names task index" })?;
             self.file(task, answer, buffer)?;
         }
         let depth = tasks.first().map_or(0, |task| task.planned.phase.wave);
@@ -2247,7 +2247,7 @@ impl<'j> ProducerWalk<'j> {
 
     fn pop(&mut self) -> Result<Option<usize>, CliError> {
         while let Some(index) = self.stack.pop() {
-            let seen = self.seen.get_mut(index).ok_or(CliError::Text { what: "invalid Names producer index" })?;
+            let seen = self.seen.get_mut(index).ok_or_else(|| CliError::Text { what: "invalid Names producer index" })?;
             if !core::mem::replace(seen, true) {
                 self.touched.push(index);
                 return Ok(Some(index));
@@ -2929,16 +2929,16 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let mut error = None;
         while let Some((_, run)) = self.running.pop_first() {
             if let Err(why) = run.handle.join(cx) {
-                error.get_or_insert(CliError::Pool(why));
+                keep_first(&mut error, CliError::Pool(why));
             }
             drop(run.output.lock().take());
             if let Err(why) = self.slots.release() {
-                error.get_or_insert(why);
+                keep_first(&mut error, why);
             }
         }
         while let Some(handle) = self.ended.pop() {
             if let Err(why) = handle.join(cx) {
-                error.get_or_insert(CliError::Pool(why));
+                keep_first(&mut error, CliError::Pool(why));
             }
         }
         // A failed admission can leave jobs that never started.
@@ -3238,7 +3238,8 @@ impl Job<'_, '_> {
         } else {
             0
         };
-        let mut uncommitted_bitmaps = blaze_scope::GuardedVec::new_in(alloc.local());
+        let mut uncommitted_bitmaps: blaze_scope::GuardedVec<'_, (usize, ModuleBitmap<'_>)> =
+            blaze_scope::GuardedVec::new_in(alloc.local());
         uncommitted_bitmaps.reserve(uncommitted_count);
         if let Some(snap) = snap_ref {
             for (idx, dep) in self.deps.iter().enumerate() {

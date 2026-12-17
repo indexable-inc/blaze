@@ -632,12 +632,14 @@ impl<'b, 'a> Remote<'b, 'a> {
 
 pub(crate) fn sketch_error(error: blaze_cas::iblt::Error) -> Why {
     use blaze_cas::iblt::Error;
-    Why::Malformed(match error {
-        Error::Frame => "invalid bundle reconciliation frame",
-        Error::Corrupt => "inconsistent bundle reconciliation symbols",
-        Error::Incomplete => "incomplete bundle reconciliation stream",
-        Error::Capacity => "bundle reconciliation capacity exceeded",
-    })
+    match error {
+        Error::Frame => Why::Malformed("invalid bundle reconciliation frame"),
+        Error::Corrupt => Why::Malformed("inconsistent bundle reconciliation symbols"),
+        Error::Incomplete => Why::Malformed("incomplete bundle reconciliation stream"),
+        Error::Capacity => Why::Malformed("bundle reconciliation capacity exceeded"),
+        Error::Allocation(cause) => Why::Allocation(cause),
+        Error::Narrow(_) => Why::Malformed("bundle reconciliation count or index out of range"),
+    }
 }
 
 /// A name built from parts already validated: one that fails is a bug here, said as one.

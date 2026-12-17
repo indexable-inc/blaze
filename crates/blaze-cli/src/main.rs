@@ -1019,7 +1019,7 @@ fn parse_flags<'a>(args: &'a Args, package: impl FnMut(&'a str)) -> Result<Flags
 fn flags_frame(words: usize) -> Result<Frame, CliError> {
     // An inline repeatable option needs an argv slice, a name/value pair
     // and an opt_all entry, plus spare capacity as both lists grow.
-    let reserve = words.checked_mul(256).ok_or(CliError::Usage("too many CLI arguments"))?.max(1 << 16);
+    let reserve = words.checked_mul(256).ok_or_else(|| CliError::Usage("too many CLI arguments"))?.max(1 << 16);
     Frame::with_reserve(reserve, bstd::mem::Tag::Other)
         .map_err(|_| CliError::Text { what: "cannot reserve scratch frame for CLI flags" })
 }
@@ -1048,7 +1048,7 @@ fn parse_command_words<'a>(
     // A missing option value must never consume the separator and expose guest flags.
     let guest = matches!(words.first().copied(), Some("run" | "test"));
     let mut parts = words.splitn(2, |word| guest && *word == "--");
-    let command = parts.next().ok_or(CliError::Usage("expected a command"))?;
+    let command = parts.next().ok_or_else(|| CliError::Usage("expected a command"))?;
     let erased = blaze_own::Erased::new(frame);
     let parsed = match bstd::cli::parse_in(
         &blaze_cli_spec::blaze_app::BLAZE_APP,
@@ -1086,7 +1086,7 @@ fn parse_command_words<'a>(
             let source = package_words.find(|word| {
                 word.len().checked_sub(name.len()).and_then(|at| word.get(at..))
                     .map_or(false, |suffix| core::ptr::eq(suffix, name))
-            }).ok_or(CliError::Usage("cannot locate package selector in command arguments"))?;
+            }).ok_or_else(|| CliError::Usage("cannot locate package selector in command arguments"))?;
             if source.starts_with('-') && !source.starts_with("--") { bare } else { name }
         } else {
             name

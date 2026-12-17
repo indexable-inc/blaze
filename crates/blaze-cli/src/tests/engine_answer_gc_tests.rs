@@ -1,8 +1,8 @@
 //! Engine answer publication and collection share a real CAS on a simulated filesystem.
 
 use super::{
-    CliError, CommandStore, ContentId, Cx, Kept, Key, Name, PagesError, Printed, Rows, SaveBase,
-    Sealed, SharedAlloc, Stored, StoredPages, Tools, Unreadable, held_root_bytes,
+    ANSWER_ROOT, CliError, CommandStore, ContentId, Cx, Kept, Key, Name, OMIT_PAGE_PAYLOAD, PagesError,
+    Printed, REACH_ROOT, Rows, SaveBase, Sealed, SharedAlloc, Stored, StoredPages, Tools, Unreadable, held_root_bytes,
     load_pointer_from_lent, open_root_from_lent, pages, save_edit,
 };
 use super::reach_shard_tests::{test_head_payload, test_run_facts};
@@ -54,6 +54,12 @@ fn encode_failure(error: blaze_drive::record::EncodeError) -> Broke {
     Broke::Harness(format!("encode GC fixture: {error}"))
 }
 
+fn put_failure(action: &str, error: CliError) -> Broke {
+    let failure = Broke::Harness(format!("{action}: {error}"));
+    bstd::error::ignored(error, CheckedRefusal);
+    failure
+}
+
 struct Records {
     tasks: [(Name, Key); 3],
     expansion: Key,
@@ -88,7 +94,7 @@ impl Records {
         for (name, key, payload) in [(signature, head, test_head_payload(alloc)), (body, checked, test_run_facts(alloc))] {
             let bytes = blaze_drive::record::write_plain(name, name.subject, key.0, &[], &payload, alloc.into());
             let bytes = bytes.try_as_slice().map_err(encode_failure)?;
-            store.put(cx, key, bytes).map_err(|error| Broke::Harness(format!("put task payload: {error}")))?;
+            store.put(cx, key, bytes).map_err(|error| put_failure("put task payload", error))?;
         }
         Ok(())
     }
@@ -301,7 +307,7 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let signature_bytes = blaze_drive::record::write_plain(signature, signature.subject, head.0, &[], &head_payload, alloc.into());
     let signature_bytes = signature_bytes.try_as_slice().map_err(encode_failure)?;
     if plant == Plant::DeduplicateCurrentHead {
-        heads_store.put(&cx, head, signature_bytes).map_err(|error| Broke::Harness(format!("put using older equal record: {error}")))?;
+        heads_store.put(&cx, head, signature_bytes).map_err(|error| put_failure("put using older equal record", error))?;
     } else {
         let mut puts = [crate::engine_store::Put {
             key: head,
@@ -385,11 +391,11 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 
     // Restore both facts-bearing records so the missing scope is the only possible refusal.
     let mut store = CommandStore::new(&cx, &reader, false, 0, None, clock.clone(), &err, erased.handle()).expect("retry writer");
-    store.put(&cx, head, signature_bytes).map_err(|error| Broke::Harness(format!("rebuild signature: {error}")))?;
+    store.put(&cx, head, signature_bytes).map_err(|error| put_failure("rebuild signature", error))?;
     let check = old.tasks[2].0;
     let body_bytes = blaze_drive::record::write_plain(check, check.subject, body.0, &[], &test_run_facts(alloc), alloc.into());
     let body_bytes = body_bytes.try_as_slice().map_err(encode_failure)?;
-    store.put(&cx, body, body_bytes).map_err(|error| Broke::Harness(format!("rebuild body: {error}")))?;
+    store.put(&cx, body, body_bytes).map_err(|error| put_failure("rebuild body", error))?;
     drop(store);
     let before = reader.uncommitted_bytes();
     let missing = save(&reader, "old", &old_kept, None).expect_err("evicted names payload bars publication");
@@ -527,7 +533,7 @@ fn unit_graph_gc_history(tape: &Tape, plant: UnitGraphPlant) -> Result<(), Broke
         let mut store = CommandStore::new(&cx, &writer, false, 0, None, clock.clone(), &err, erased.handle()).expect("writer");
         let bytes_a = blaze_drive::record::write_plain(graph_name, graph_name.subject, graph_a_key.0, &[], &[], alloc.into());
         let bytes_a = bytes_a.try_as_slice().map_err(encode_failure)?;
-        store.put(&cx, graph_a_key, bytes_a).map_err(|error| Broke::Harness(format!("put unit graph a: {error}")))?;
+        store.put(&cx, graph_a_key, bytes_a).map_err(|error| put_failure("put unit graph a", error))?;
         let padding = [0x5Au8; 48 << 10];
         store.put(&cx, blaze_drive::key::content_key(&padding), &padding).expect("put dead padding");
         drop(store);
@@ -610,7 +616,7 @@ fn unit_graph_gc_history(tape: &Tape, plant: UnitGraphPlant) -> Result<(), Broke
         let mut store = CommandStore::new(&cx, &writer_b, false, 0, None, clock.clone(), &err, erased.handle()).expect("writer b");
         let bytes_b = blaze_drive::record::write_plain(graph_name, graph_name.subject, graph_b_key.0, &[], &[], alloc.into());
         let bytes_b = bytes_b.try_as_slice().map_err(encode_failure)?;
-        store.put(&cx, graph_b_key, bytes_b).map_err(|error| Broke::Harness(format!("put unit graph b: {error}")))?;
+        store.put(&cx, graph_b_key, bytes_b).map_err(|error| put_failure("put unit graph b", error))?;
         let pad_b = [0xA5u8; 48 << 10];
         store.put(&cx, blaze_drive::key::content_key(&pad_b), &pad_b).expect("put evictable padding");
         drop(store);

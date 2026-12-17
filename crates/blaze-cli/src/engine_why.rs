@@ -292,7 +292,7 @@ pub(crate) fn explain(
             Ok((kept, _)) => {
                 let editions = crate::engine_units::stored_editions(cx, &mut store, &kept.records, frame)?;
                 let mut names = Names {
-                    cx, root, leaves: &pointer.leaves, kept: &kept, editions: &editions, frame,
+                    cx, root, leaves: &pointer.leaves, kept: &kept, editions, frame,
                     paths: blaze_hash::HashMap::new_in(frame), next_leaf: 0,
                     outlined: blaze_hash::HashSet::new_in(frame), chains: blaze_hash::HashMap::new_in(frame),
                 };
@@ -325,7 +325,7 @@ struct Names<'n, 'm, 'a> {
     chains: blaze_hash::HashMap<Name, blaze_own::String<&'n Frame>, &'n Frame>,
     kept: &'n Kept<'a>,
     /// Each member crate's edition, from the stored unit graph, or why that graph did not read.
-    editions: &'n Result<crate::engine_units::Editions<'n>, crate::engine_units::BackRefused>,
+    editions: Result<crate::engine_units::Editions<'n>, crate::engine_units::BackRefused>,
     frame: &'n Frame,
 }
 
@@ -334,7 +334,7 @@ impl<'n, 'm> Names<'n, 'm, '_> {
     /// says why there is none (rule 3).
     fn edition_of(&self, path: &str) -> Result<blaze_surface::Edition, blaze_own::String<&'n Frame>> {
         let mut why = blaze_own::String::new_in(self.frame);
-        match self.editions {
+        match &self.editions {
             Ok(editions) => match editions.of(path) {
                 Some(edition) => return Ok(edition),
                 None => line_into(&mut why, format_args!("`{path}` is a file of no member crate of the stored unit graph, so no edition reads it")),

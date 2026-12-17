@@ -75,16 +75,19 @@ fn printed(now: &[(&str, &str)], findings: &[(&str, &str, &str)]) -> Result<(std
 }
 
 #[test]
-fn a_stale_token_place_cannot_land_in_the_next_item() {
+fn a_stale_token_place_cannot_land_in_the_next_item() -> Result<(), CliError> {
     // Token seven of first used to be y. In an unbounded suffix it now names second.
     let before = "fn prior() {} fn first() { x; y; } fn second() {}";
     let now = [("a.rs", "fn prior() {} fn first() {} fn second() {}")];
     let rows = [("a.rs", before, "y"), ("a.rs", before, "second")];
     for findings in [&rows[..1], &rows[..]] {
-        assert!(matches!(printed(&now, findings), Err(CliError::Text {
-            what: "a body finding's token place is not in its item's text today (rule 71)"
-        })));
+        match printed(&now, findings) {
+            Err(CliError::Text { what }) => assert_eq!(what, "a body finding's token place is not in its item's text today (rule 71)"),
+            Err(error) => return Err(error),
+            Ok(_) => panic!("printed a stale token place"),
+        }
     }
+    Ok(())
 }
 
 /// ONE LEX A FILE: three token places in two files are made bytes from two lexes, one a file,

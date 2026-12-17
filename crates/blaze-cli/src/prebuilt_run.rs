@@ -1863,7 +1863,7 @@ mod tests {
         // --- Scenario C: Tampered attestation over live loopback HTTP MUST abort with SecurityRefusal! ---
         let mut tamper_spec_arg = FixedString::<160>::new();
         let _ = tamper_spec_arg.str("github:indexable-inc/live-tamper@").str(SAMPLE_SHA);
-        let err_c = resolve_for_run(
+        let Err(err_c) = resolve_for_run(
             &cx,
             &|| {},
             Some(tamper_spec_arg.as_str()),
@@ -1879,17 +1879,12 @@ mod tests {
             &mut transport,
             Some(&mut chunk_store),
             &frame,
-        )
-            .err().unwrap_or_else(|| panic!("tampered loopback attestation MUST abort with SecurityRefusal"));
-        match err_c {
-            CliError::Prebuilt(msg) => {
-                assert!(msg.as_str().contains("SECURITY REFUSAL"), "expected SECURITY REFUSAL");
-            }
-            other => {
-                let _ = other;
-                panic!("expected CliError::Prebuilt for tampered attestation");
-            }
-        }
+        ) else {
+            panic!("tampered loopback attestation MUST abort with SecurityRefusal");
+        };
+        assert!(matches!(&err_c, CliError::Prebuilt(msg) if msg.as_str().contains("SECURITY REFUSAL")),
+            "expected SECURITY REFUSAL, got {err_c}");
+        bstd::error::ignored(err_c, crate::Ignore::AssertedFailure);
 
         // Clean shutdown of loopback server & temp directories.
         stop.store(true, Ordering::Release);

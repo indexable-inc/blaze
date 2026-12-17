@@ -126,6 +126,7 @@ pub(crate) const TEMPS: &str = TEMPS_PATH.as_str();
 /// Why test_drive.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
+    SpeculativeRetry,
     /// The guard has no return channel. The event and stderr report the failure.
     CleanupReported,
     /// A refusal met after the run had already stopped with its own error ([`stopped`]).
@@ -143,6 +144,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::SpeculativeRetry => "speculative-retry: demand can retry failed speculative verification or publication",
             Ignore::CleanupReported => "cleanup-reported: the guard reported the failed code flush during cleanup",
             Ignore::AfterStop => "after-stop: the run already stopped and its own error is the one returned; saying the stop, its summary or saving verified binary pairs failed after it",
             Ignore::SecondStop => "second-stop: the pool already stopped on its first cause, which is kept and said; a cause met after it is not the stop's",
@@ -1897,7 +1899,7 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
 }
 
 fn test_row<'m>(tests: TestRows<'m>, row: u32) -> Result<blaze_scope::tests_record::TestRow<'m>, OneError> {
-    tests.row(bstd::int::idx(row)).map_err(OneError::Record)?.ok_or(OneError::NoRow { row })
+    tests.row(bstd::int::idx(row)).map_err(OneError::Record)?.ok_or_else(|| OneError::NoRow { row })
 }
 
 /// The last segment `blaze_sim::kind_test!` gives a process test's path (blaze-sim kind.rs
@@ -1940,7 +1942,7 @@ mod pool_tests {
         Heard, How, ItemKey, LoopConfig, MAX_CODE_WORKERS, Nanos, OneEach, OneError, Output, Postings,
         ReadDigest, ReadName, RunError, RunOne, RunOutcome, Runner, Said, Scratch, Signals, Status,
         SuiteEdges, SuiteId, SuiteWave, TestHost, TestId, TestLoop, Zygotes, cap, desired_code_workers,
-        run_parent,
+        next_turn, run_parent,
     };
 
     #[test]
@@ -2051,7 +2053,9 @@ mod pool_tests {
             pool.clear();
         }
         assert_eq!(children.started.get(), 0);
-        assert!(matches!(pool.wait(Nanos(100)), Err(RunError::Seam { .. })));
+        let error = bstd::test::expect_err(pool.wait(Nanos(100)));
+        assert!(matches!(&error, RunError::Seam { .. }), "unexpected error waiting on an empty pool: {error:?}");
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
     }
 
     /// Each child's first turn occurs before any child's second. A serial adapter, an
@@ -2915,8 +2919,8 @@ impl<'q, 'h, 'p, 's, 'n> SuitePrefetch<'q, 'h, 'p, 's, 'n> {
         let suite = run.suite;
         let index = usize::try_from(suite.0).map_err(|_| OneError::PrefetchState { suite, missing: "suite index" })?;
         let suite_cache = self.caches.get(index).and_then(Option::as_ref)
-            .ok_or(OneError::PrefetchState { suite, missing: "launched suite cache" })?;
-        let slot = self.suites.get_mut(index).ok_or(OneError::PrefetchState { suite, missing: "suite slot" })?;
+            .ok_or_else(|| OneError::PrefetchState { suite, missing: "launched suite cache" })?;
+        let slot = self.suites.get_mut(index).ok_or_else(|| OneError::PrefetchState { suite, missing: "suite slot" })?;
         let state = slot.get_or_insert_with(|| PrefetchSuite {
             wave: SuiteWave::new(self.slots.len(), self.tables),
             store: FlushCodes {
@@ -2934,8 +2938,8 @@ impl<'q, 'h, 'p, 's, 'n> SuitePrefetch<'q, 'h, 'p, 's, 'n> {
             let Some(flight) = slot.as_ref() else { continue };
             let suite = flight.suite;
             let state = usize::try_from(suite.0).ok().and_then(|at| self.suites.get_mut(at)).and_then(Option::as_mut)
-                .ok_or(OneError::PrefetchState { suite, missing: "active suite" })?;
-            let codes = state.store.codes.as_mut().ok_or(OneError::PrefetchState { suite, missing: "active code store" })?;
+                .ok_or_else(|| OneError::PrefetchState { suite, missing: "active suite" })?;
+            let codes = state.store.codes.as_mut().ok_or_else(|| OneError::PrefetchState { suite, missing: "active code store" })?;
             let answered = self.code.answer(Child(self.base + index), |producer, reply| {
                 let made = match reply {
                     Reply::Made(made) => made,
@@ -2946,13 +2950,23 @@ impl<'q, 'h, 'p, 's, 'n> SuitePrefetch<'q, 'h, 'p, 's, 'n> {
                 if producer.map_or(false, |suite| suite != flight.suite) {
                     match sc.verify_cross_suite_in_flight(flight.row, flight.epoch, entry, run.ids, self.tables) {
                         Ok(CrossSuiteVerdict::AlreadyDone) => return true,
-                        Ok(CrossSuiteVerdict::Retry) | Err(_) => return false,
+                        Ok(CrossSuiteVerdict::Retry) => return false,
                         Ok(CrossSuiteVerdict::Holds) => {}
+                        Err(why) => {
+                            bstd::error::ignored(why, Ignore::SpeculativeRetry);
+                            return false;
+                        }
                     }
                 }
-                sc.finish_in_flight(
+                match sc.finish_in_flight(
                     flight.row, flight.epoch, entry, made.poly_artifact.as_ref(), run.ids, codes, run.cx, run.watch,
-                ).is_ok()
+                ) {
+                    Ok(()) => true,
+                    Err(why) => {
+                        bstd::error::ignored(why, Ignore::SpeculativeRetry);
+                        false
+                    }
+                }
             }).map_err(multi_suite_one_error)?;
             if let Some(ok) = answered {
                 state.wave.frontier.finish_speculative(flight.symbol, ok);
@@ -2969,10 +2983,10 @@ impl<'q, 'h, 'p, 's, 'n> SuitePrefetch<'q, 'h, 'p, 's, 'n> {
 
         let suite = run.suite;
         let slot = usize::try_from(suite.0).ok().and_then(|at| self.suites.get_mut(at))
-            .ok_or(OneError::PrefetchState { suite, missing: "suite slot" })?;
+            .ok_or_else(|| OneError::PrefetchState { suite, missing: "suite slot" })?;
         let Some(state) = slot.as_mut() else { return Ok(()) };
         let cache = state.store.suite_cache;
-        let codes = state.store.codes.as_mut().ok_or(OneError::PrefetchState { suite, missing: "active code store" })?;
+        let codes = state.store.codes.as_mut().ok_or_else(|| OneError::PrefetchState { suite, missing: "active code store" })?;
         let mut steps = run_parent::MAX_CACHED_PASSTHROUGH_STEPS;
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if slot.is_some() {
@@ -3297,7 +3311,7 @@ struct StderrCapture<'d> {
 
 impl StderrCapture<'_> {
     fn push(&mut self, cx: &Cx, bytes: &[u8]) -> Result<(), OneError> {
-        let end = self.bytes.checked_add(bytes.len().widen_to::<u64>()).ok_or(OneError::CaptureBounds)?;
+        let end = self.bytes.checked_add(bytes.len().widen_to::<u64>()).ok_or_else(|| OneError::CaptureBounds)?;
         if !self.spilled && end <= OUTPUT_CAP.widen_to::<u64>() {
             self.prefix.extend_from_slice(bytes);
         } else {
@@ -3330,8 +3344,8 @@ impl StderrCapture<'_> {
             if n == 0 {
                 return Err(OneError::ShortCapture { read: self.prefix.len().widen_to::<u64>() + at, written: self.bytes });
             }
-            let bytes = chunk.get(..n).ok_or(OneError::CaptureBounds)?;
-            at = at.checked_add(n.widen_to::<u64>()).filter(|&end| end <= spilled).ok_or(OneError::CaptureBounds)?;
+            let bytes = chunk.get(..n).ok_or_else(|| OneError::CaptureBounds)?;
+            at = at.checked_add(n.widen_to::<u64>()).filter(|&end| end <= spilled).ok_or_else(|| OneError::CaptureBounds)?;
             err.write_all(cx, bytes).map_err(OneError::Diagnostic)?;
         }
         Ok(())
@@ -3344,8 +3358,8 @@ impl StderrCapture<'_> {
         let want = usize::try_from(want_u64).map_err(|_| OneError::CaptureBounds)?;
         let mut buf = with alloc = alloc { Scratch::with_capacity(want) };
         if !self.spilled {
-            let start = self.prefix.len().checked_sub(want).ok_or(OneError::CaptureBounds)?;
-            with alloc = alloc { buf.extend_from_slice(self.prefix.get(start..).ok_or(OneError::CaptureBounds)?); }
+            let start = self.prefix.len().checked_sub(want).ok_or_else(|| OneError::CaptureBounds)?;
+            with alloc = alloc { buf.extend_from_slice(self.prefix.get(start..).ok_or_else(|| OneError::CaptureBounds)?); }
             return Ok(buf);
         }
         let prefix_len_u64 = self.prefix.len().widen_to::<u64>();
@@ -3353,7 +3367,7 @@ impl StderrCapture<'_> {
         let mut file_off = 0u64;
         if start < prefix_len_u64 {
             let prefix_start = usize::try_from(start).map_err(|_| OneError::CaptureBounds)?;
-            with alloc = alloc { buf.extend_from_slice(self.prefix.get(prefix_start..).ok_or(OneError::CaptureBounds)?); }
+            with alloc = alloc { buf.extend_from_slice(self.prefix.get(prefix_start..).ok_or_else(|| OneError::CaptureBounds)?); }
         } else {
             file_off = start - prefix_len_u64;
         }
@@ -3366,13 +3380,13 @@ impl StderrCapture<'_> {
         let mut read = 0usize;
         while read < remain {
             let take = (remain - read).min(chunk.len());
-            let slice = chunk.get_mut(..take).ok_or(OneError::CaptureBounds)?;
-            let off = file_off.checked_add(read.widen_to::<u64>()).ok_or(OneError::CaptureBounds)?;
+            let slice = chunk.get_mut(..take).ok_or_else(|| OneError::CaptureBounds)?;
+            let off = file_off.checked_add(read.widen_to::<u64>()).ok_or_else(|| OneError::CaptureBounds)?;
             let n = file.read_into(slice, off).wait(cx).map_err(OneError::Capture)?;
             if n == 0 {
-                return Err(OneError::ShortCapture { read: prefix_len_u64.checked_add(off).ok_or(OneError::CaptureBounds)?, written: self.bytes });
+                return Err(OneError::ShortCapture { read: prefix_len_u64.checked_add(off).ok_or_else(|| OneError::CaptureBounds)?, written: self.bytes });
             }
-            with alloc = alloc { buf.extend_from_slice(slice.get(..n).ok_or(OneError::CaptureBounds)?); }
+            with alloc = alloc { buf.extend_from_slice(slice.get(..n).ok_or_else(|| OneError::CaptureBounds)?); }
             read += n;
         }
         Ok(buf)
@@ -3499,9 +3513,9 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         let mut codes_guard = FlushCodes {
             codes: Some(HomeCodeStore::new(self.lent)), suite_cache: self.suite_cache, cx, symbol: test_entry,
         };
-        let codes = codes_guard.codes.as_mut().ok_or(OneError::PrefetchState { suite: self.suite, missing: "active code store" })?;
+        let codes = codes_guard.codes.as_mut().ok_or_else(|| OneError::PrefetchState { suite: self.suite, missing: "active code store" })?;
         // Its place in the relay, opened for this run and told its end however the run ends (D194).
-        let child = Child(self.child_base.checked_add(bstd::int::idx(row)).ok_or(OneError::NoRow { row })?);
+        let child = Child(self.child_base.checked_add(bstd::int::idx(row)).ok_or_else(|| OneError::NoRow { row })?);
         let _asking = match self.codes {
             Some(code) => Some(code.asker(child).map_err(multi_suite_one_error)?),
             None => None,
@@ -3537,14 +3551,16 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         let can_boot = cfg!(target_arch = "aarch64")
             && self.boot.visible
             && may_load_test_image(keep, head.line.form);
-        let probe = can_boot.then(|| {
+        let probe = if can_boot {
             let geom = crate::boot_image::Geometry::for_host().map_err(OneError::BootImage)?;
             let key = crate::boot_image::ImageKey::for_test(
                 &self.boot.certificate, self.suite_cert, head, geom, self.builder.isa,
                 self.native.map(|send| send.library.0),
             );
-            Ok::<_, OneError>((key, geom))
-        }).transpose()?;
+            Some((key, geom))
+        } else {
+            None
+        };
         let mut boot_path = None;
         let mut boot_digest = None;
         let warm_image = if let Some((key, geom)) = probe {
@@ -4283,14 +4299,14 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                     // A full buffer is already oversized. Files omit the four-byte frame prefix.
                     let mut used = 0;
                     while used < buf.len() {
-                        let rest = buf.get_mut(used..).ok_or(OneError::CaptureBounds)?;
+                        let rest = buf.get_mut(used..).ok_or_else(|| OneError::CaptureBounds)?;
                         let n = file.read_into(rest, used.widen_to::<u64>()).wait(cx).map_err(OneError::Capture)?;
                         if n == 0 {
                             break;
                         }
-                        used = used.checked_add(n).ok_or(OneError::CaptureBounds)?;
+                        used = used.checked_add(n).ok_or_else(|| OneError::CaptureBounds)?;
                     }
-                    buf.get(..used).ok_or(OneError::CaptureBounds)?
+                    buf.get(..used).ok_or_else(|| OneError::CaptureBounds)?
                 }
                 Err(error) if error.kind == FsKind::NotFound => b"",
                 Err(error) => return Err(OneError::Capture(error)),
@@ -4426,13 +4442,13 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             let file = stderr.dir.open_read(cx, &stderr.path).map_err(OneError::Capture)?;
             let mut read = held;
             while read < wanted {
-                let slice = first.get_mut(read..wanted).ok_or(OneError::CaptureBounds)?;
+                let slice = first.get_mut(read..wanted).ok_or_else(|| OneError::CaptureBounds)?;
                 let off = (read - held).widen_to::<u64>();
                 let n = file.read_into(slice, off).wait(cx).map_err(OneError::Capture)?;
                 if n == 0 {
                     return Err(OneError::ShortCapture { read: read.widen_to::<u64>(), written: stderr.bytes });
                 }
-                read = read.checked_add(n).filter(|&end| end <= wanted).ok_or(OneError::CaptureBounds)?;
+                read = read.checked_add(n).filter(|&end| end <= wanted).ok_or_else(|| OneError::CaptureBounds)?;
             }
         }
         let mut line = [0u8; 101];
@@ -4520,7 +4536,11 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         if let Some(fault) = fault {
             let mut bytes = bstd::mem::Bytes::new_in(frame, "the code record a test struck in");
             let record = match fault.at {
-                Some(spot) if spot.placed == blaze_launch::wire::fault::Placed::Code => Some(read_record(places, &spot.record, &mut bytes).map(|()| bytes.as_slice())),
+                Some(spot) if spot.placed == blaze_launch::wire::fault::Placed::Code => Some(
+                    read_record(places, &spot.record, &mut bytes)
+                        .map(|()| bytes.as_slice())
+                        .map_err(|why| why.into_fault_detail(frame)),
+                ),
                 Some(_) | None => None,
             };
             err.line(cx, format_args!("{}", crate::run_fault::report(fault, places, record))).map_err(diagnostic)?;
@@ -4832,7 +4852,7 @@ fn drain_pipes(cx: &Cx, pipes: &mut [Option<OutPipe>; 2], output: &mut Output<'_
             let Some(pipe) = slot.as_ref() else { break };
             match pipe.read(&mut chunk, by).map_err(OneError::Pipe)? {
                 Piped::Bytes(n) => {
-                    let bytes = chunk.get(..n).ok_or(OneError::CaptureBounds)?;
+                    let bytes = chunk.get(..n).ok_or_else(|| OneError::CaptureBounds)?;
                     active = true;
                     if stream == 1 {
                         output.stderr.push(bytes);
@@ -5665,7 +5685,7 @@ fn pooled<'h, 'id: 'h, 'p>(
     let prefetch_child_base = test_children.saturating_add(bin_children);
     let prefetch_slots = most.get().saturating_sub(1);
     let total_children = prefetch_child_base.checked_add(prefetch_slots)
-        .ok_or(DriveError::TooManyRows { count: prefetch_child_base })?;
+        .ok_or_else(|| DriveError::TooManyRows { count: prefetch_child_base })?;
     let mut config = MultiSuiteConfig::new(total_children, most.get(), hash_seed);
     config.code_wait = CODE_WAIT;
 
@@ -5694,7 +5714,7 @@ fn pooled<'h, 'id: 'h, 'p>(
     };
     let ending = pool_cx.until(Deadline::after(clock.now().since_start(), END_WAIT));
     let joined = scope.join(&ending).map_err(DriveError::CodeWorkers);
-    let mut result = started.map_err(multi_suite_drive_error).and_then(|ran| ran);
+    let result = started.map_err(multi_suite_drive_error).and_then(|ran| ran);
     let (workers, relay) = match ended {
         Some((workers, fault)) => (
             workers.map(|_| ()).map_err(DriveError::CodeWorkers),
@@ -5707,18 +5727,22 @@ fn pooled<'h, 'id: 'h, 'p>(
     };
     // Keep the original error (especially Interrupted, which controls the exit
     // status) and report every additional failure at its own shutdown step.
-    for (step, close) in [("joining code workers", workers), ("closing the code relay", relay), ("joining the worker scope", joined)] {
-        if let Err(error) = close {
-            if result.is_err() {
+    let finish = |result: Result<Status, DriveError>, step: &str, close: Result<(), DriveError>| {
+        match (result, close) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(primary), Err(error)) => {
                 if let Err(write_error) = err.line(cx, format_args!("additional failure while {step}: {error}")) {
                     bstd::error::ignored(write_error, Ignore::SecondClose);
                 }
-            } else {
-                result = Err(error);
+                bstd::error::ignored(error, Ignore::SecondClose);
+                Err(primary)
             }
         }
-    }
-    result
+    };
+    let result = finish(result, "joining code workers", workers);
+    let result = finish(result, "closing the code relay", relay);
+    finish(result, "joining the worker scope", joined)
 }
 
 /// Before the first run of a suite's test (row `flat`), loads that suite's verified pairs into
@@ -6122,7 +6146,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
                 temps: dir, temp: temp.as_str(), env: vars.as_slice(), place: suite.place, tests, names: suite.names, ids,
                 builder: suite.builder, lent, tables, shared_alloc, watch,
                 boot: &boot,
-                suite_cert: cache.suite_cert(suite_id).ok_or(DriveError::NoSuite { suite: suite_id })?,
+                suite_cert: cache.suite_cert(suite_id).ok_or_else(|| DriveError::NoSuite { suite: suite_id })?,
                 args: if tests.harnessed() { &[] } else { args },
                 native: suite.native.ok().flatten(),
                 codes: pool.map(|(p, ..)| p),
@@ -6337,7 +6361,7 @@ mod package_run_tests {
 
 #[cfg(test)]
 mod native_tests {
-    use super::{Duration, NotKept, OneError, Signals, base_profile, current_until, may_load_test_image, with_native};
+    use super::{Duration, NotKept, OneError, Signals, TEMPS, base_profile, current_until, may_load_test_image, with_native};
     use crate::engine_native::NativeSend;
 
     #[test]
@@ -6829,8 +6853,8 @@ mod zero_spawn_tests {
         Heard, How, ItemKey, LibKey, LoopConfig, Nanos, NotKept, OneEach, OneError, Output, Postings,
         PreparedSuites, ReadDigest, RefCell, Refuse, RootsCache, RunError, RunOne, RunOutcome, Runner, Said,
         Scratch, Signals, Start, Status, SuiteId, SuiteSpec, TestHost, TestId, TestLoop, TestRows, TestUnit,
-        Zygotes, cap, drive_pending, format_test_provider, prepare_suites_with, prepare_suites_with_opts,
-        suite_matches_plan,
+        Zygotes, cap, drive_pending, format_test_provider, next_turn, prepare_suites_with,
+        prepare_suites_with_opts, suite_matches_plan,
     };
     use blaze_cas::plain::{Lent, Settings as StoreSettings};
     use blaze_core::FileName;
@@ -8163,7 +8187,7 @@ mod process_per_test_tests {
         Cell, ContentId, Covariant, Cx, Deadline, DriveError, Duration, Effect, Event, Head, How, LoopConfig,
         Nanos, OneEach, OneError, Output, ParentDeath, Piped, Postings, RefCell, Refuse, RunIds, RunOne,
         RunOutcome, RunSpec, Runner, Said, Scratch, Signals, Started, Status, Streams, SuiteId, TestHost,
-        TestId, TestLoop, Waited, Zygotes, cap, child_outcome, drive_pending, failure_short_label, list,
+        TestId, TestLoop, Waited, Zygotes, cap, child_outcome, drive_pending, failure_short_label, list, next_turn,
     };
 
     /// Forks a real OS child process that swaps `counter` to `42` and returns `(prev, after)`

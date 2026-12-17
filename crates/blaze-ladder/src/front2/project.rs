@@ -2881,7 +2881,7 @@ fn project_effect_operands<'a>(
     }
     let mut projected = LinearGuard::dismiss(builder).0.finish();
     let result = projected.check();
-    core::mem::replace(&mut air.body, projected).drop_with(output);
+    blaze_own::replace_linear(&mut air.body, projected).drop_with(output);
     result.map_err(BuildError::AirBody)?;
     Ok(callbacks)
 }

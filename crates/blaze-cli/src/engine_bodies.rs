@@ -3561,7 +3561,7 @@ fn queue_or_complete_stage1_member<'f, 'r, 'h, 'snap>(
     if slot.again.is_none() {
         let mut held_slots = blaze_hash::HashSet::new_in(g);
         for &(file, at) in files.iter() {
-            let one = ctx.handles.outlined.get(bstd::int::idx(at)).ok_or(CliError::Text { what: "held member outline missing" })?;
+            let one = ctx.handles.outlined.get(bstd::int::idx(at)).ok_or_else(|| CliError::Text { what: "held member outline missing" })?;
             held_slots.insert(one.name);
             with alloc = g { held_kept.push(rec::Held { file, slot: one.name, path: one.path.as_slice(), entries: crate::engine_listing_record::entries_of(one) }); }
         }
@@ -3644,7 +3644,7 @@ fn queue_or_complete_stage1_member<'f, 'r, 'h, 'snap>(
         if !owed_files.is_empty() {
             let (why, reads) = refused.unwrap_or((RULE, empty));
             for &(_, outline_at) in owed_files.iter() {
-                let file_name = ctx.handles.outlined.get(bstd::int::idx(outline_at)).ok_or(CliError::Text { what: "owed member outline missing" })?.name;
+                let file_name = ctx.handles.outlined.get(bstd::int::idx(outline_at)).ok_or_else(|| CliError::Text { what: "owed member outline missing" })?.name;
                 state.member_files.push(FileClaim { file: file_name, unit: slot.unit, is: FileIs::Refused(why), reads });
             }
         }
@@ -3881,7 +3881,7 @@ fn groups_stage1_collect<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
                 let Some(&(member, unit)) = below.get(below_at) else { break };
                 below_at += 1;
                 let kept = ctx.stood_view.and_then(|view| view.member(u32::try_from(member).unwrap_or(u32::MAX)));
-                let row = state.units.get(bstd::int::idx(unit)).ok_or(CliError::Text { what: "deferred member has no unit" })?;
+                let row = state.units.get(bstd::int::idx(unit)).ok_or_else(|| CliError::Text { what: "deferred member has no unit" })?;
                 let rank = ctx.plan_reach.and_then(|reach| reach.rank_of(row.name));
                 let visit = ctx.deferral != Deferral::NeverVisited && kept.map_or(true, |kept| own_row_entered(kept, ctx.rows_index, rank));
                 if !visit {
@@ -4686,7 +4686,7 @@ fn scope_by_need<'f, 'r>(
     let own = Crate { records: own_records, name: CrateGraph::name(list, at), package: list.shown_from(at), world_at: at };
     // The no_core bit is part of the shared own records. A deferred input row may differ
     // from a resolved row because a missing Names input cuts the resolved scope.
-    let slots = scopes.rows.get(at).ok_or(CliError::Text { what: "member scope row missing" })?;
+    let slots = scopes.rows.get(at).ok_or_else(|| CliError::Text { what: "member scope row missing" })?;
     let [resolved, deferred] = slots;
     let slot = if defer_inputs { deferred } else { resolved };
     if let Some(&row) = slot.get() {
@@ -4870,7 +4870,7 @@ fn task_outline(outlined: &[Outlined<'_>], task: &Task) -> Result<u32, EngineChe
 
 /// Resolve body and lint findings against the outlines supplied to the printer.
 pub(crate) fn placement<'o, 'h>(outlined: &'o [Outlined<'h>], file: Name, body: Name) -> Result<(&'o Outlined<'h>, blaze_surface::Edition), EngineCheckError> {
-    let file = outline_for(outlined, file).ok_or(EngineCheckError::Unplaced { body, what: "its file is none of the planner's outlines" })?;
+    let file = outline_for(outlined, file).ok_or_else(|| EngineCheckError::Unplaced { body, what: "its file is none of the planner's outlines" })?;
     let edition = work::FileEdition::from_byte(file.edition).ok_or_else(|| {
         // Unplaced outlives the request's frames and requires a static reason.
         let path = reported_path(outlined, file.name);
@@ -6946,8 +6946,8 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
         let mut count = 0usize;
         // prepare sorts by group, so every active member is visited exactly once.
         for entries in crate::adjacent_runs(&self.ones, |left, right| left.group == right.group) {
-            let first = entries.first().ok_or(CliError::Text { what: "empty member run during lang crate setup" })?;
-            let group = usize::try_from(first.group).ok().and_then(|at| found.groups.get(at)).ok_or(EngineCheckError::Unplaced {
+            let first = entries.first().ok_or_else(|| CliError::Text { what: "empty member run during lang crate setup" })?;
+            let group = usize::try_from(first.group).ok().and_then(|at| found.groups.get(at)).ok_or_else(|| EngineCheckError::Unplaced {
                 body: first.task.planned.name,
                 what: "its member group is missing during lang crate setup",
             })?;
@@ -7759,7 +7759,7 @@ impl<'f> BodiesStage<'f> {
                         (_, None) => Decision::Refused { why: NO_CLAIM, took: None },
                     };
                     let label_of = |took: Option<u32>| took.and_then(|at| found.took.get(bstd::int::idx(at))).map_or("", |one| one.label);
-                    let cells = unit_cells.as_deref().ok_or(EngineCheckError::Unplaced { body: name, what: "the body plan has no unit cells" })?;
+                    let cells = unit_cells.as_deref().ok_or_else(|| EngineCheckError::Unplaced { body: name, what: "the body plan has no unit cells" })?;
                     let ordered = || crate::engine_body_plan::Holders::cells(cells, decided, &passed, &met, frame);
                     match decided {
                         Decision::Taken { took, .. } => {
@@ -7770,7 +7770,7 @@ impl<'f> BodiesStage<'f> {
                             match found.took.get(bstd::int::idx(took)).map(|one| (one, one.item)) {
                                 Some((one, Ok((group, items)))) => {
                                     let owner = usize::try_from(group).ok().and_then(|at| found.groups.get(at)).and_then(|entry| entry.crates.own())
-                                        .ok_or(EngineCheckError::Unplaced { body: name, what: "its member group has no checking crate" })?;
+                                        .ok_or_else(|| EngineCheckError::Unplaced { body: name, what: "its member group has no checking crate" })?;
                                     let edition = owner.records.edition;
                                     let held = ordered();
                                     ones.push(One { task: *task, items, group, edition, file: task_outline(handles.outlined, task)?, label: one.label, place: one.place, held, part: None, costs: one.costs, asked: one.asked });
@@ -7989,7 +7989,7 @@ impl<'f> BodiesStage<'f> {
                 tiny_batch_max,
             );
             let batch = ones.get(from..).and_then(|tail| tail.get(..len)).filter(|batch| !batch.is_empty())
-                .ok_or(CliError::Text { what: "invalid body batch length" })?;
+                .ok_or_else(|| CliError::Text { what: "invalid body batch length" })?;
             runs.push(batch);
             from += len;
         }
@@ -8031,7 +8031,7 @@ impl<'f> BodiesStage<'f> {
         let shared = runner.over(&view);
         if run_inline {
             // Exactly one run. Use the Ready driver's fixed-slice path without waking a pool.
-            let run = *runs.first().ok_or(CliError::Text { what: "inline body run missing" })?;
+            let run = *runs.first().ok_or_else(|| CliError::Text { what: "inline body run missing" })?;
             let mut out = Buffer::new_in(alloc);
             let mut ran = SVec::new_in(at_phase);
             let mut run_out = RunOut::new(at_phase);
@@ -8053,7 +8053,7 @@ impl<'f> BodiesStage<'f> {
         } else if !runs.is_empty() {
             let mut keyed = Vec::with_capacity_in(runs.len(), heap.alloc());
             for (at, &run) in runs.iter().enumerate() {
-                let first = run.first().ok_or(CliError::Text { what: "empty body run" })?;
+                let first = run.first().ok_or_else(|| CliError::Text { what: "empty body run" })?;
                 keyed.push(RunPriority {
                     group: first.group,
                     cost: run.iter().map(|one| predicted(one.costs, 0, one.items.len())).sum(),
@@ -8110,7 +8110,7 @@ impl<'f> BodiesStage<'f> {
                 } else {
                     let taken = queues.cursor.load(Ordering::Acquire).min(queues.priority.len());
                     for &(_, at) in &queues.priority[taken..] {
-                        let run = runs.get(at).ok_or(CliError::Text { what: "missing unclaimed body run" })?;
+                        let run = runs.get(at).ok_or_else(|| CliError::Text { what: "missing unclaimed body run" })?;
                         unpulled = unpulled.saturating_add(run.len().widen_to::<u64>());
                     }
                 }
@@ -8174,7 +8174,7 @@ impl<'f> BodiesStage<'f> {
                 self.slices.get_or_insert_with(|| blaze_own::BTreeMap::new_in(frame)).entry(name).or_insert(label);
             }
             let owner = usize::try_from(whole.group).ok().and_then(|at| found.groups.get(at))
-                .ok_or(EngineCheckError::Sliced { body: whole.task.planned.name, what: "the entry has no check group" })?;
+                .ok_or_else(|| EngineCheckError::Sliced { body: whole.task.planned.name, what: "the entry has no check group" })?;
             let widening = (!prepared.plants.fine_buckets).then(|| SliceWidening {
                 own_tables: owner.crates.own().map(|c| blaze_ladder::front2::buckets::impl_tables_name(c.records.key)),
                 view: &view,
@@ -8254,10 +8254,10 @@ impl<'f> BodiesStage<'f> {
             run.check_records(heap)?;
             // The exclusive end of every row's range must fit in u32. Name the first
             // unrepresentable finding's body before reserving or merging any of the runs.
-            let remaining = bstd::int::idx(u32::MAX).checked_sub(total).ok_or(CliError::Text { what: "body findings exceed u32" })?;
+            let remaining = bstd::int::idx(u32::MAX).checked_sub(total).ok_or_else(|| CliError::Text { what: "body findings exceed u32" })?;
             if let Some(&(row, ..)) = run.found.get(remaining) {
                 return Err(EngineCheckError::Unplaced {
-                    body: ran.get(row).ok_or(CliError::Text { what: "body finding references a missing result" })?.name,
+                    body: ran.get(row).ok_or_else(|| CliError::Text { what: "body finding references a missing result" })?.name,
                     what: "the Bodies stage exceeds its limit of 4294967295 retained findings",
                 }.into());
             }
@@ -8310,7 +8310,7 @@ impl<'f> BodiesStage<'f> {
                     let text = blaze_own::text::format(frame, core::format_args!("{error}"));
                     &*text.into_bump_str()
                 });
-                ran.get_mut(row).ok_or(CliError::Text { what: "body note references a missing result" })?.note = Some(frame.alloc(BodyNote { said, head_failed }));
+                ran.get_mut(row).ok_or_else(|| CliError::Text { what: "body note references a missing result" })?.note = Some(frame.alloc(BodyNote { said, head_failed }));
             }
             self.clean += run_out.clean;
             if !run_out.data_files.is_empty() {
@@ -8354,14 +8354,14 @@ impl<'f> BodiesStage<'f> {
             let messages: &'f [u8] = frame.alloc_slice_copy(&run_out.messages);
             let mut from = 0usize;
             for &(body, rule, at, end) in &run_out.found {
-                let row = ran.get_mut(body).ok_or(CliError::Text { what: "body finding references a missing result" })?;
+                let row = ran.get_mut(body).ok_or_else(|| CliError::Text { what: "body finding references a missing result" })?;
                 let name = row.name;
                 let range = &mut row.found;
                 if range.len == 0 {
                     range.start = u32::try_from(findings.len()).map_err(|_| EngineCheckError::Unplaced { body: name, what: "finding index exceeds u32" })?;
                 }
-                range.len = range.len.checked_add(1).ok_or(EngineCheckError::Unplaced { body: name, what: "finding count exceeds u32" })?;
-                let message = messages.get(from..end).ok_or(EngineCheckError::Unplaced { body: name, what: "invalid finding message range" })?;
+                range.len = range.len.checked_add(1).ok_or_else(|| EngineCheckError::Unplaced { body: name, what: "finding count exceeds u32" })?;
+                let message = messages.get(from..end).ok_or_else(|| EngineCheckError::Unplaced { body: name, what: "invalid finding message range" })?;
                 findings.push(BodyFinding { rule, at, message });
                 from = end;
             }
@@ -8370,7 +8370,7 @@ impl<'f> BodiesStage<'f> {
                 made.bytes.extend_from_slice(&run_out.facts_bytes);
                 made.index.reserve(run_out.facts_index.len());
                 for &(at, from, to) in run_out.facts_index.iter() {
-                    let one = ran.get(at).ok_or(CliError::Text { what: "body facts reference a missing result" })?;
+                    let one = ran.get(at).ok_or_else(|| CliError::Text { what: "body facts reference a missing result" })?;
                     if from > to || to > run_out.facts_bytes.len() {
                         return Err(EngineCheckError::BodyEncoding { body: one.name, what: "invalid encoded fact bounds" }.into());
                     }
@@ -8384,7 +8384,7 @@ impl<'f> BodiesStage<'f> {
                     if let Ok(idx) = run_out.facts_index.binary_search_by_key(&at, |entry| entry.0) {
                         let (_, start, end) = run_out.facts_index[idx];
                         let slice = run_out.facts_bytes.get(start..end)
-                            .ok_or(EngineCheckError::BodyEncoding { body: one.name, what: "invalid encoded fact bounds" })?;
+                            .ok_or_else(|| EngineCheckError::BodyEncoding { body: one.name, what: "invalid encoded fact bounds" })?;
                         let from = made.bytes.len();
                         made.bytes.extend_from_slice(slice);
                         made.index.push((one.name, from, made.bytes.len()));
@@ -8786,17 +8786,17 @@ impl<'f> BodiesStage<'f> {
             // The body's holders (its file's reachers less those its cfg cuts), whose places
             // `row.at` counts among.
             for rank in reach.body_ranks(row.file, row.cut) {
-                units.push(reach.label(rank).ok_or(EngineCheckError::Unplaced { body: name, what: "a unit that holds a row of the body has no label in the plan's reach (engine_body_plan.rs `Reach::label`)" })?);
+                units.push(reach.label(rank).ok_or_else(|| EngineCheckError::Unplaced { body: name, what: "a unit that holds a row of the body has no label in the plan's reach (engine_body_plan.rs `Reach::label`)" })?);
             }
             lines.view(name, row.base, row.at, &units);
         }
         if let Some((file, _)) = placed {
-            let (chain, edition) = one.origin.ok_or(EngineCheckError::Unplaced {
+            let (chain, edition) = one.origin.ok_or_else(|| EngineCheckError::Unplaced {
                 body: name, what: "its findings have no checking member's outline",
             })?;
             let start = bstd::int::idx(one.found.start);
             let findings = self.findings.as_deref().and_then(|all| all.get(start..)?.get(..bstd::int::idx(one.found.len)))
-                .ok_or(EngineCheckError::Unplaced { body: name, what: "its finding range is outside the Bodies stage's list" })?;
+                .ok_or_else(|| EngineCheckError::Unplaced { body: name, what: "its finding range is outside the Bodies stage's list" })?;
             for found in findings {
                 match found.at {
                     FoundAt::Start => lines.placed(name, found.rule, 0, 0, &file.path, chain, edition, &found.message),
@@ -8931,7 +8931,7 @@ impl<'f> BodiesStage<'f> {
         drop(cache_slot);
         let mut units: Vec<crate::engine_lines::ViewUnit<'s>, &'r Frame> = Vec::new_in(frame);
         for r in reach.body_ranks(file, entry.cut) {
-            units.push(reach.label(r).ok_or(EngineCheckError::Unplaced {
+            units.push(reach.label(r).ok_or_else(|| EngineCheckError::Unplaced {
                 body: name,
                 what: "a unit that holds a row of the body has no label in the plan's reach (engine_body_plan.rs `Reach::label`)",
             })?);
@@ -10306,7 +10306,7 @@ impl<'p> RunQueues<'p> {
         let order = crate::engine_heads::ready_order(runs.iter().map(|run| (run.cost, run.reachable)), g)?;
         let mut priority = SVec::with_capacity_in(runs.len(), alloc);
         for at in order {
-            let run = runs.get(at).ok_or(CliError::Text { what: "invalid body dispatch index" })?;
+            let run = runs.get(at).ok_or_else(|| CliError::Text { what: "invalid body dispatch index" })?;
             priority.push((run.group, run.at));
         }
         Ok(Self { priority, cursor: CachePadded::new(AtomicUsize::new(0)), demand: None })
@@ -10316,7 +10316,7 @@ impl<'p> RunQueues<'p> {
         let mut demand = BodyDemand::new(runs.len(), alloc);
         let calls = checked.map(|set| set.pin());
         for (rank, &run) in self.priority.iter().enumerate() {
-            let batch = runs.get(run.1).copied().ok_or(CliError::Text { what: "missing body demand run" })?;
+            let batch = runs.get(run.1).copied().ok_or_else(|| CliError::Text { what: "missing body demand run" })?;
             for one in batch {
                 if roots.binary_search(&one.task.planned.name).is_ok()
                     || calls.as_ref().map_or(false, |set| one.asked.iter().any(|key| set.contains(key)))
@@ -10920,7 +10920,7 @@ fn join_slices<'a, 'b, 'f>(
         let (mut ns, mut bytes, mut stretch) = (0u64, 0u64, InStretch::No);
         let mut stopped = None;
         for (at, (out, ran, run_out)) in slices.iter_mut().enumerate() {
-            let first = ran.first().ok_or(EngineCheckError::Sliced { body: name, what: "missing slice result" })?;
+            let first = ran.first().ok_or_else(|| EngineCheckError::Sliced { body: name, what: "missing slice result" })?;
             ns = ns.saturating_add(first.ns);
             bytes = bytes.max(first.bytes);
             if at == 0 {
@@ -10928,10 +10928,13 @@ fn join_slices<'a, 'b, 'f>(
             }
             joined.scratch_most = joined.scratch_most.max(run_out.scratch_most);
             joined.frames.fold(run_out.frames);
-            let done = out.done.first().ok_or(EngineCheckError::Sliced { body: name, what: "missing slice row" })?;
+            let done = out.done.first().ok_or_else(|| EngineCheckError::Sliced { body: name, what: "missing slice row" })?;
             raw_reads.extend_from_slice(&done.reads);
             joined.locals.extend(run_out.locals.iter().map(|local| (0, local.1)));
-            joined.mod_blooms.extend(run_out.mod_blooms.drain(..).map(|(cell, _, bloom)| (cell, name, bloom)));
+            for &(cell, _, bloom) in run_out.mod_blooms.iter() {
+                joined.mod_blooms.push((cell, name, bloom));
+            }
+            run_out.mod_blooms.clear();
             joined.untyped_clean = joined.untyped_clean.saturating_add(run_out.untyped_clean);
             joined.d189_held_bodies = joined.d189_held_bodies.saturating_add(run_out.d189_held_bodies);
             joined.setup.add(run_out.setup);
@@ -10971,7 +10974,7 @@ fn join_slices<'a, 'b, 'f>(
             // A stopped slice has no complete masks. A partial mask from an earlier
             // slice could exclude a binding read in the stopped slice's prefix.
             joined.mod_blooms.clear();
-            let (out, _, run_out) = slices.get_mut(at).ok_or(EngineCheckError::Sliced { body: name, what: "missing stopped slice" })?;
+            let (out, _, run_out) = slices.get_mut(at).ok_or_else(|| EngineCheckError::Sliced { body: name, what: "missing stopped slice" })?;
             let Some(mut done) = out.done.pop() else {
                 return Err(EngineCheckError::Sliced { body: name, what: "its stopped slice filed no row" });
             };
@@ -10996,7 +10999,7 @@ fn join_slices<'a, 'b, 'f>(
         let mut seen_calls = blaze_own::BTreeSet::new_in(scratch);
         let (mut noted, mut types_short) = (false, false);
         for (out, _, run_out) in slices.iter() {
-            let done = out.done.first().ok_or(EngineCheckError::Sliced { body: name, what: "missing joined slice row" })?;
+            let done = out.done.first().ok_or_else(|| EngineCheckError::Sliced { body: name, what: "missing joined slice row" })?;
             for out in run_out.outs.iter() {
                 whole.update(&out.0);
             }
@@ -11052,7 +11055,7 @@ fn join_slices<'a, 'b, 'f>(
             merged_semantic_deps.extend_from_slice(&run_out.slice_semantic_deps);
             let mut from = 0;
             for &(_, rule, at, end) in run_out.found.iter() {
-                let message = run_out.messages.get(from..end).ok_or(EngineCheckError::Sliced { body: name, what: "invalid slice finding message bounds" })?;
+                let message = run_out.messages.get(from..end).ok_or_else(|| EngineCheckError::Sliced { body: name, what: "invalid slice finding message bounds" })?;
                 found.push((at, rule, message));
                 from = end;
             }
@@ -11453,7 +11456,9 @@ where
         Some(source) => TableSet::paged(shared.stage.shelf, source, fa),
         None => TableSet::lent(shared.stage.shelf, fa),
     };
-    let impls: &'n TableSet<'n> = frame.alloc(match shared_any {
+    // Records, tables and BodyFrame share one lifetime, bounded by the stack-owned
+    // head seeder below even though their frame storage lives for all of 'n.
+    let impls: &TableSet<'_> = frame.alloc(match shared_any {
         Some(any) => impls_val.with_shared_any(any),
         None => impls_val,
     });
@@ -11602,43 +11607,46 @@ where
     // The same preparation table serves bodies and their dependency constants. ScopedBy
     // calls Tables::macro_at (including the definition text read) before probing this table.
     let prepared = PreparedStretch::new(stretch_bump);
-    let seed_owner: Option<LazyBodySeed<'_, '_, '_, '_, '_, '_, '_>> = stretch_heads.as_ref().map(|table| LazyBodySeed {
-        names: opened.records,
-        heads: table,
-        dep_flights: shared.dep_flights,
-        tables,
-        evaluated,
-        lang_crates: group.lang,
-        frame,
-        prepared,
-        g,
-        freeze_alloc,
-        freeze_reset,
-        freeze_exhausted: &freeze_exhausted,
-        freeze_depth: core::cell::Cell::new(0),
-        body_locals: table.body_locals(),
-        import_cache: &import_cache,
-        front: front_ref,
-        index_reads: core::cell::Cell::new(0),
-        lang_refused: core::cell::Cell::new(None),
-        inner: core::cell::OnceCell::new(),
-        failures: core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts {
-            hasher: blaze_hash::FixedState,
-            alloc: g,
-            capacity: None,
-        })),
-    });
-    let seed: Option<&LazyBodySeed<'_, '_, '_, '_, '_, '_, '_>> = seed_owner.as_ref();
+    let seed_owner = match &stretch_heads {
+        None => None,
+        Some(table) => Some(LazyBodySeed {
+            names: opened.records,
+            heads: table,
+            dep_flights: shared.dep_flights,
+            tables,
+            evaluated,
+            lang_crates: group.lang,
+            frame,
+            prepared,
+            g,
+            freeze_alloc,
+            freeze_reset,
+            freeze_exhausted: &freeze_exhausted,
+            freeze_depth: core::cell::Cell::new(0),
+            body_locals: table.body_locals(),
+            import_cache: &import_cache,
+            front: front_ref,
+            index_reads: core::cell::Cell::new(0),
+            lang_refused: core::cell::Cell::new(None),
+            inner: core::cell::OnceCell::new(),
+            failures: core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts {
+                hasher: blaze_hash::FixedState,
+                alloc: g,
+                capacity: None,
+            })),
+        }),
+    };
+    let seed = seed_owner.as_ref();
     // Clock-backed `Cost` meter reporting the 7 internal `cost::Part` buckets (`setup`, `lower`,
     // `heads`, `rounds`, `impls`, `borrows`, `reads`) and rounds into `.blaze/profile.txt`.
-    let gauge: &'n BodyGauge<'n> = frame.alloc(BodyGauge { clock });
-    let cost: &'n Cost<'n> = frame.alloc(Cost::new(gauge));
+    let gauge: &BodyGauge<'_> = frame.alloc(BodyGauge { clock });
+    let cost: &Cost<'_> = frame.alloc(Cost::new(gauge));
     // D189 record-backed `BodyScopes`: lazily initializes `RecordBodyScopes` only when a body in
     // this stretch actually has held block scopes in `BZHB`, skipping per-body re-parsing.
     let scope_failure = &*frame.alloc(core::cell::Cell::new(None));
-    let body_scopes_ref: Option<&'n (dyn blaze_ladder::front2::locals::BodyScopes + 'n)> =
+    let body_scopes_ref: Option<&dyn blaze_ladder::front2::locals::BodyScopes> =
         d189_held.as_ref().map(|held| {
-            let lazy: &'n LazyRecordBodyScopes<'n, 'f, 'r> = frame.alloc(LazyRecordBodyScopes {
+            let lazy: &LazyRecordBodyScopes<'_, 'f, 'r> = frame.alloc(LazyRecordBodyScopes {
                 snapshot: snapshot.as_ref(),
                 failure: scope_failure,
                 held: crate::engine_body_plan::OpenedHeldBodies::clone_view(held),
@@ -11652,7 +11660,7 @@ where
                 stretch: stretch_bump,
                 inner: core::cell::OnceCell::new(),
             });
-            lazy as &'n (dyn blaze_ladder::front2::locals::BodyScopes + 'n)
+            lazy as &dyn blaze_ladder::front2::locals::BodyScopes
         });
     // Per-group shared trait goals table (rule 70: dropped when `Bodies` ends; never shared
     // across member groups; uses `ReplayMode::SameScope` so verified reads memoize per body;

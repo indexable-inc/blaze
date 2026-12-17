@@ -259,7 +259,7 @@ pub(crate) fn note_once<D: Driver>(cx: &Cx, blaze: &Dir<ReadWrite>, lent: &Lent<
     let found = list(cx, blaze, &root()?)?;
     if found.len() > 0 {
         let total_bytes = found.iter().try_fold(0u64, |total, it| total.checked_add(it.bytes))
-            .ok_or(CliError::Text { what: "old store byte count overflow" })?;
+            .ok_or_else(|| CliError::Text { what: "old store byte count overflow" })?;
         let noun = if found.len() == 1 { "store" } else { "stores" };
         let frame = cx.frame();
         let headline = blaze_own::text::format(

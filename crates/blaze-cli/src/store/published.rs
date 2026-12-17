@@ -52,6 +52,7 @@ use super::roots::{RootName, TOOLCHAIN_LIFE_NS};
 /// Why store/published.rs drops an error on purpose ([`bstd::error::ignored`]).
 #[derive(Clone, Copy)]
 enum Ignore {
+    UnderDecode,
     /// A later store error inside a workspace-base decode callback after the first was kept.
     AfterFirstWalkStoreError,
     /// An AIR probe also sees records of other kinds during the walk.
@@ -61,8 +62,9 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::UnderDecode => "under-decode: the workspace-base decoder failure takes precedence over a store read failure",
             Ignore::AfterFirstWalkStoreError => {
-                "after-first-walk-store-error: the workspace-base walk already holds the first store refusal, which is returned; this later one was met while finishing the decode callback"
+                "after-first-walk-store-error: the workspace-base walk already holds the first store refusal"
             }
             Ignore::AirClassificationProbe => {
                 "air-classification-probe: records that fail the AIR wire check are classified by the remaining record formats"
@@ -424,8 +426,16 @@ pub fn walk_workspace_base<'l, D: Driver>(
             }
         },
         shared,
-    )
-    .map_err(|why| PublishedError::WorkspaceBase { what: "BER7 root", why })?;
+    );
+    let root = match root {
+        Ok(root) => root,
+        Err(why) => {
+            if let Some(err) = dir_err {
+                bstd::error::ignored(err, Ignore::UnderDecode);
+            }
+            return Err(PublishedError::WorkspaceBase { what: "BER7 root", why });
+        }
+    };
     if let Some(err) = dir_err {
         return Err(err);
     }
@@ -468,8 +478,16 @@ pub fn walk_workspace_base<'l, D: Driver>(
                 }
             },
             shared,
-        )
-        .map_err(|why| PublishedError::WorkspaceBase { what: "BEXT TaskTable", why })?;
+        );
+        let decoded = match decoded {
+            Ok(decoded) => decoded,
+            Err(why) => {
+                if let Some(err) = chunk_err {
+                    bstd::error::ignored(err, Ignore::UnderDecode);
+                }
+                return Err(PublishedError::WorkspaceBase { what: "BEXT TaskTable", why });
+            }
+        };
         if let Some(err) = chunk_err {
             return Err(err);
         }

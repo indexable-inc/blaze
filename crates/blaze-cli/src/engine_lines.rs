@@ -1270,7 +1270,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
                 if let Some(row_view) = view {
                     held_by.push((first, row_view.base, row_view.at));
                 }
-                let prior = prints.get_mut(first).ok_or(CliError::Text { what: "missing first occurrence of a finding" })?;
+                let prior = prints.get_mut(first).ok_or_else(|| CliError::Text { what: "missing first occurrence of a finding" })?;
                 if prior.name != name && !prior.also.contains(&name) {
                     prior.also.push(name);
                 }
@@ -1764,7 +1764,7 @@ impl<'m, 'a> Previous<'m, 'a> {
 
 /// `row`'s ids.
 fn ids_of<'i>(ids: &'i [(crate::fix::Id, bool)], row: &FileRow<'_>) -> Result<&'i [(crate::fix::Id, bool)], CliError> {
-    ids.get(row.ids.0..row.ids.1).ok_or(CliError::Text { what: "stored file section exceeds its id table" })
+    ids.get(row.ids.0..row.ids.1).ok_or_else(|| CliError::Text { what: "stored file section exceeds its id table" })
 }
 
 impl<'m> Rendered<'m> {
@@ -2323,8 +2323,8 @@ impl<'p, 'm, 'a, 's, 'f> Files<'f, Capture<'m, 'a, 's, 'f>> for Sectioned<'p, 'm
         let mut plans: SVec<'a, Plan<'m, 'f>> = SVec::new_in(alloc);
         let mut read: SSet<'a, &'f str> = SSet::new_in(alloc);
         for &(path, from, past) in runs {
-            let run_prints = prints.get(from..past).ok_or(CliError::Text { what: "file run exceeds its findings" })?;
-            let run_wanted = wanted.get(from..past).ok_or(CliError::Text { what: "file run exceeds its placements" })?;
+            let run_prints = prints.get(from..past).ok_or_else(|| CliError::Text { what: "file run exceeds its findings" })?;
+            let run_wanted = wanted.get(from..past).ok_or_else(|| CliError::Text { what: "file run exceeds its placements" })?;
             let plan = match path {
                 None => Plan::Drawn,
                 Some(path) => match self.texts.and_then(|texts| texts.get(path).copied().flatten()) {
@@ -3131,9 +3131,16 @@ mod section_tests {
         refused.append(name, |_| Err(error));
         refused.note(name, Class::Told, b"fits");
         assert_eq!(refused.written, Err(error));
-        assert!(matches!(refused.validated(), Err(crate::CliError::Text { what: "oversized finding path" })));
-        let result = slot7.render(&cx, &root, &mut store, &refused, &mut rows5, &mut listing, frame, &out);
-        assert!(matches!(result, Err(crate::CliError::Text { what: "oversized finding path" })));
+        match refused.validated() {
+            Err(crate::CliError::Text { what }) => assert_eq!(what, "oversized finding path"),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(crate::CliError::Text { what: "validation accepted an oversized finding path" }),
+        }
+        match slot7.render(&cx, &root, &mut store, &refused, &mut rows5, &mut listing, frame, &out) {
+            Err(crate::CliError::Text { what }) => assert_eq!(what, "oversized finding path"),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(crate::CliError::Text { what: "rendering accepted an oversized finding path" }),
+        }
         Ok(())
     }
 

@@ -165,7 +165,7 @@ struct LayerBuffers {
 }
 
 impl LayerBuffers {
-    fn release((buffers, alloc): (Self, Alloc<'static>)) {
+    fn release((buffers, alloc): (Self, Alloc<'_>)) {
         let Self { frame, argv, environ, words, envp, gather, dirents, copies, free_copies } = buffers;
         // The nested vectors need element teardown. Keep them guarded while
         // tuple DropWith releases the flat buffers, including on unwind.
@@ -295,11 +295,12 @@ pub(crate) fn install_layer(
         copies: Vec::new(),
         free_copies: Vec::new(),
     };
+    let release: fn((LayerBuffers, Alloc<'static>)) = LayerBuffers::release;
     let mut layer = Layer {
         sys: Sys::new(SysOpts { os, limits, alloc, .. }),
         transport,
         real,
-        buffers: LinearGuard::new((buffers, alloc), LayerBuffers::release),
+        buffers: LinearGuard::new((buffers, alloc), release),
     };
     start(&mut layer).map_err(InstallError::Fault)?;
     if let Err(fault) = layer.sys.args() {

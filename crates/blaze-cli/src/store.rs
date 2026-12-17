@@ -489,7 +489,8 @@ impl blaze_cas::plain::Par for CxPar<'_> {
             let mut stripes = stripes.as_mut_slice().iter_mut();
             let first = stripes.next();
             let run_ref = &run;
-            for (at, mine, result) in stripes {
+            // The handle drain is LIFO. Spawn from the end to join in stripe order.
+            for (at, mine, result) in stripes.rev() {
                 let handle = scope.may_overlap("cas: par chunks", CAS_PAR_FRAME, move |_cx: &Cx| -> Result<(), core::convert::Infallible> {
                     *result = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_ref(*at, mine))));
                     Ok(())
@@ -499,8 +500,6 @@ impl blaze_cas::plain::Par for CxPar<'_> {
             if let Some((at, mine, result)) = first {
                 *result = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(*at, mine))));
             }
-            // Task handles are linear. Drain in spawn order before joining the scope.
-            handles.as_mut_slice().reverse();
             handles.drop_with_fn(STORE_BUFFERS.handle(), |handle| {
                 if let Err(error) = handle.join(self.cx) {
                     bstd::error::ignored(error, StripeResults);

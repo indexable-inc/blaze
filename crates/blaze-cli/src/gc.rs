@@ -710,7 +710,7 @@ pub(crate) fn run_with_probe(
                 lent.compact_foreground_par(1, &par)
             }
             .map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
-            let slice = *ran.first().ok_or(CliError::Text { what: "GC compaction returned no slice" })?;
+            let slice = *ran.first().ok_or_else(|| CliError::Text { what: "GC compaction returned no slice" })?;
             if slice.aborted {
                 if retries == GC_CONFLICT_RETRIES_MOST {
                     break;

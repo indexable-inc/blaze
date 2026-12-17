@@ -653,7 +653,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         let mut index = blaze_hash::HashMap::new_in(self.alloc);
                         for (ix, &raw) in self.expr_ty.iter().enumerate() {
                             let t = self.ty.shallow_resolve(raw);
-                            if let TyView::Adt(k, _) = self.view(t) {
+                            if let TyView::Adt(k, _) = self.ty.view(t) {
                                 let id = crate::table_index(ix)?;
                                 index.entry(k).or_insert((ExprId(id), t));
                             }

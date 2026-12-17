@@ -688,7 +688,7 @@ impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T> {
     }
 
     // A public mutable reference would let callers swap storage independently of its allocator.
-    pub(crate) fn value_mut(&mut self) -> &mut T {
+    pub(crate) fn value_mut(#[blaze::consumes] &mut self) -> &mut T {
         &mut self.inner.0
     }
 }

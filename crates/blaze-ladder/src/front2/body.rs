@@ -823,6 +823,18 @@ impl<'d, M: MacroNames<'d>, L: Fn(blaze_id::CrateItemKey) -> bool> MacroNames<'d
     }
 }
 
+/// Keep the resolver and its expansion buffers local to one lowering. Only
+/// the lowered record and owned diagnostics survive the resolver borrow.
+pub(super) fn with_expander<'d, C: ExpandCx, R, E>(
+    names: &'d dyn MacroNames<'d>,
+    host: C,
+    alloc: Alloc<'d>,
+    lower: impl FnOnce(&mut ByName<'d, 'd, C>) -> Result<R, E>,
+) -> Result<R, E> {
+    let mut expand = ByName::with_names(names, host, alloc);
+    lower(&mut expand)
+}
+
 /// Signature expansion knows the caller's edition but refuses all host reads.
 pub(super) struct NoHost(pub(super) Option<edition::BlazeEdition>);
 
@@ -2711,49 +2723,84 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let mut included_sites = Covariant::new(blaze_hash::cap::Map::new(), arena.bump().alloc());
     let host = super::body_host::BodyHost::of_body(names, store.sources, krate, item, at, module, Some(&includes), alloc);
     let body_sources = store.sources;
-    let mut expand = ByName::with_names(&scoped, host, alloc);
-    let mut values = ModuleValues { names, module, store: &mut *store, keys: &mut *keys, failed: None, krate, item, owner, text, blocks: None };
-    let extensions = super::body_host::item_extensions(names, krate, item).with(extra_extensions);
-    let context = if matches!(self_, SelfTy::Trait(_)) {
-        blaze_zir::body::ItemContext::Trait
-    } else {
-        blaze_zir::body::ItemContext::TopLevel
-    };
-    let mut crate_cfg = CrateCfg::of(names, krate, atoms).for_parser();
-    let lowered = {
-        let mut tracked = includes.track(&mut expand, &mut included_sites);
-        match marks {
-            Some(marks) => blaze_zir::body::lower_body_expanding_marked_in_context_with_extensions(marks, edition, context, extensions, &mut crate_cfg, &mut values, &mut tracked, alloc),
-            None => blaze_zir::body::lower_body_expanding_in_context_with_extensions(text, edition, context, extensions, &mut crate_cfg, &mut values, &mut tracked, alloc),
-        }
-    };
-    // D111: a body call's proc-macro read outside the member is a finding at the call, filed
-    // through the item host's one filing (body_left.rs), whatever the body's own outcome.
-    if let Some(sources) = body_sources {
-        let file_read = !expand.call_reads().is_empty() && expand.reads().list().iter().any(|read| {
-            use blaze_expand::{ReadAnswer, ReadKind};
-            (read.kind == ReadKind::ProcMacro && expand.reads().subject(read).starts_with("file:"))
-                || (matches!(read.kind, ReadKind::IncludeBytes | ReadKind::IncludeStr) && matches!(read.answer, ReadAnswer::Digest(_)))
-        });
-        let file = core::cell::OnceCell::new();
-        let calling = || file.get_or_init(|| {
-            let package = sources.folder(krate)?;
-            super::body_host::body_file(names, krate, item)?.package.in_package(package, alloc)
-        }).as_deref();
-        let place = if file_read {
-            super::body_left::body_place(names, krate, item, text.len(), calling)
+    let record = |why: Why| BodyError::Record { item, owner, why };
+    let malformed = |cause| record(Why::body_source(item, cause));
+    let (lowered, mut findings, calls) = with_expander(&scoped, host, alloc, |expand| {
+        let mut values = ModuleValues { names, module, store: &mut *store, keys: &mut *keys, failed: None, krate, item, owner, text, blocks: None };
+        let extensions = super::body_host::item_extensions(names, krate, item).with(extra_extensions);
+        let context = if matches!(self_, SelfTy::Trait(_)) {
+            blaze_zir::body::ItemContext::Trait
         } else {
-            None
+            blaze_zir::body::ItemContext::TopLevel
         };
-        super::body_left::file_body_left_reads(sources, krate, place, expand.call_reads(), expand.reads(), alloc);
-        super::body_left::file_body_left_includes(sources, krate, place, calling, &included_sites, expand.call_reads(), expand.reads(), alloc);
-    }
-    match values.failed {
-        Some(ValuesFail::Resolve(error)) => return Err(BodyError::PatternName { item, error }),
-        Some(ValuesFail::Head(error)) => return Err(BodyError::Head { item, error }),
-        None => {}
-    }
-    let lowered = lowered.map_err(|need| BodyError::Head { item, error: HeadError::lowering(item, need.atoms.as_slice()) })?;
+        let mut crate_cfg = CrateCfg::of(names, krate, atoms).for_parser();
+        let lowered = {
+            let mut tracked = includes.track(expand, &mut included_sites);
+            match marks {
+                Some(marks) => blaze_zir::body::lower_body_expanding_marked_in_context_with_extensions(marks, edition, context, extensions, &mut crate_cfg, &mut values, &mut tracked, alloc),
+                None => blaze_zir::body::lower_body_expanding_in_context_with_extensions(text, edition, context, extensions, &mut crate_cfg, &mut values, &mut tracked, alloc),
+            }
+        };
+        // D111: a body call's proc-macro read outside the member is a finding at the call, filed
+        // through the item host's one filing (body_left.rs), whatever the body's own outcome.
+        if let Some(sources) = body_sources {
+            let file_read = !expand.call_reads().is_empty() && expand.reads().list().iter().any(|read| {
+                use blaze_expand::{ReadAnswer, ReadKind};
+                (read.kind == ReadKind::ProcMacro && expand.reads().subject(read).starts_with("file:"))
+                    || (matches!(read.kind, ReadKind::IncludeBytes | ReadKind::IncludeStr) && matches!(read.answer, ReadAnswer::Digest(_)))
+            });
+            let file = core::cell::OnceCell::new();
+            let calling = || file.get_or_init(|| {
+                let package = sources.folder(krate)?;
+                super::body_host::body_file(names, krate, item)?.package.in_package(package, alloc)
+            }).as_deref();
+            let place = if file_read {
+                super::body_left::body_place(names, krate, item, text.len(), calling)
+            } else {
+                None
+            };
+            super::body_left::file_body_left_reads(sources, krate, place, expand.call_reads(), expand.reads(), alloc);
+            super::body_left::file_body_left_includes(sources, krate, place, calling, &included_sites, expand.call_reads(), expand.reads(), alloc);
+        }
+        match values.failed {
+            Some(ValuesFail::Resolve(error)) => return Err(BodyError::PatternName { item, error }),
+            Some(ValuesFail::Head(error)) => return Err(BodyError::Head { item, error }),
+            None => {}
+        }
+        let lowered = lowered.map_err(|need| BodyError::Head { item, error: HeadError::lowering(item, need.atoms.as_slice()) })?;
+        let mut findings = Vec::new_in(Global);
+        // The calls whose finding is a program error ([`call_error`]): each also stays a
+        // finding below, so a lowering with any other finding is refused exactly as before.
+        let mut calls: Vec<CallError, Global> = Vec::new_in(Global);
+        for m in expand.findings() {
+            if call_error(&m.why) {
+                // At its site (rule 71): the call itself, or the outermost call in the item's text
+                // whose expansion wrote it (`dep::missing_of!()` writing `env!("UNSET")`), the range
+                // the lowering's own note of it is mapped to below. Before, the raw range (past the
+                // item's text) never equalled that site, so the note stayed a finding of its own and
+                // an unset `env!` a macro wrote printed "not checked" (check_body_env.rs, t82).
+                let at = lowered.view().call_site(m.at).map_err(malformed)?;
+                calls.push(CallError { at, path: Box::from(m.path.as_str()), why: format!("{}", m.why).into_boxed_str() });
+            }
+            let cause = match &m.why {
+                NotExpanded::NoMacro(NoMacro::Names(MacroLookupError::Refused { category, .. })) => {
+                    format!("NoMacro(Names(Refused({category}").into_boxed_str()
+                }
+                why => {
+                    let debug = format!("{why:?}");
+                    // The host's ask follows the variant chain when a host refused.
+                    let ask = debug.split_once("ask: ").map(|(_, rest)| crate::class_chain::class_chain(rest, 1));
+                    let chain = crate::class_chain::class_chain(&debug, 4);
+                    match ask {
+                        Some(ask) => format!("{chain} {ask}").into_boxed_str(),
+                        None => chain,
+                    }
+                }
+            };
+            findings.push(BodyFinding::Macro { at: m.at, path: Box::from(m.path.as_str()), why: format!("{}", m.why).into_boxed_str(), cause });
+        }
+        Ok((lowered, findings, calls))
+    })?;
     // The body converter reads the mode from the view's copy of the header.
     // Restore the signature's erased mode here so borrow checking and code
     // selection see the same mode as type checking, including for ghost fn.
@@ -2761,39 +2808,6 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     if let Some(head) = store.fns.get(&owner) {
         let flags = view.head.get_mut(blaze_zir::body::head::FLAGS).ok_or(BodyError::NoHead(owner))?;
         *flags = blaze_zir::body::machine::sig::with_fn_mode(*flags, head.qualifiers.fn_mode());
-    }
-    let mut findings = Vec::new_in(Global);
-    // The calls whose finding is a program error ([`call_error`]): each also stays a
-    // finding below, so a lowering with any other finding is refused exactly as before.
-    let mut calls: Vec<CallError, Global> = Vec::new_in(Global);
-    let record = |why: Why| BodyError::Record { item, owner, why };
-    let malformed = |cause| record(Why::body_source(item, cause));
-    for m in expand.findings() {
-        if call_error(&m.why) {
-            // At its site (rule 71): the call itself, or the outermost call in the item's text
-            // whose expansion wrote it (`dep::missing_of!()` writing `env!("UNSET")`), the range
-            // the lowering's own note of it is mapped to below. Before, the raw range (past the
-            // item's text) never equalled that site, so the note stayed a finding of its own and
-            // an unset `env!` a macro wrote printed "not checked" (check_body_env.rs, t82).
-            let at = view.call_site(m.at).map_err(malformed)?;
-            calls.push(CallError { at, path: Box::from(m.path.as_str()), why: format!("{}", m.why).into_boxed_str() });
-        }
-        let cause = match &m.why {
-            NotExpanded::NoMacro(NoMacro::Names(MacroLookupError::Refused { category, .. })) => {
-                format!("NoMacro(Names(Refused({category}").into_boxed_str()
-            }
-            why => {
-                let debug = format!("{why:?}");
-                // The host's ask follows the variant chain when a host refused.
-                let ask = debug.split_once("ask: ").map(|(_, rest)| crate::class_chain::class_chain(rest, 1));
-                let chain = crate::class_chain::class_chain(&debug, 4);
-                match ask {
-                    Some(ask) => format!("{chain} {ask}").into_boxed_str(),
-                    None => chain,
-                }
-            }
-        };
-        findings.push(BodyFinding::Macro { at: m.at, path: Box::from(m.path.as_str()), why: format!("{}", m.why).into_boxed_str(), cause });
     }
     for u in view.unhandled() {
         let range = view.site(u.range).map_err(malformed)?;

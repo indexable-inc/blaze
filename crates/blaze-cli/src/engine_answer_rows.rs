@@ -1330,14 +1330,14 @@ impl<D: Driver, S: Sharing> StoreSink<'_, '_, '_, '_, D, S> {
             if !shared && group.iter().any(|&(task, _)| task != name) {
                 return Err(PublishError::InvalidPayload { record, what: "unshared signature belongs to another task" });
             }
-            let children = cas_buf.get(start..).ok_or(PublishError::InvalidPayload { record, what: "missing child records" })?;
+            let children = cas_buf.get(start..).ok_or_else(|| PublishError::InvalidPayload { record, what: "missing child records" })?;
             if group.iter().any(|&(task, _)| self.store.is_toolchain(task)) {
                 for child in children {
                     self.store.keep_with_toolchain(Key(child.0)).map_err(PublishError::Command)?;
                 }
             }
             if owned != 0 {
-                let prefix = children.get(..owned).ok_or(PublishError::InvalidPayload { record, what: "invalid owned child count" })?;
+                let prefix = children.get(..owned).ok_or_else(|| PublishError::InvalidPayload { record, what: "invalid owned child count" })?;
                 let index = self.lent.index_beside(blaze_cas::Key(record.0), prefix).map_err(PublishError::Cas)?;
                 cas_buf.push(index);
             }

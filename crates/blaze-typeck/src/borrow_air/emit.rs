@@ -29,6 +29,7 @@ pub struct EmittedBorrowAir<'m> {
 }
 
 impl DropWith<Alloc<'_>> for EmittedBorrowAir<'_> {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
         self.locals_by_pat.drop_with(alloc);
         self.identities.drop_with(alloc);

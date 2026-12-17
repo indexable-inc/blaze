@@ -2402,8 +2402,9 @@ impl<'n> Consts<'n> {
                 Ok(_) => None,
             };
             let asked = world.project.into_asked();
+            let table_error = world.table_error.into_inner();
             let inputs = r.store.maps.finish_capture(capture);
-            if let Some((owner, error)) = world.table_error.into_inner() {
+            if let Some((owner, error)) = table_error {
                 out = Err(ConstFail::body_table(owner, error));
                 break;
             }

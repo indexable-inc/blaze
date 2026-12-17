@@ -99,12 +99,12 @@ impl Fresh {
         key: Key, head: &[u8], payload: &[u8], extras: &crate::work::Extras,
     ) -> Result<Self, CliError> {
         let len = head.len().checked_add(payload.len()).filter(|&n| isize::try_from(n).is_ok())
-            .ok_or(CliError::Text { what: "global Names record exceeds the address space" })?;
+            .ok_or_else(|| CliError::Text { what: "global Names record exceeds the address space" })?;
         let mut record = GuardedVec::with_capacity_in(len, blaze_own::Alloc::global());
         record.extend_from_slice(head);
         record.extend_from_slice(payload);
         let count = extras.records.len().checked_add(1)
-            .ok_or(CliError::Text { what: "global Names record count overflow" })?;
+            .ok_or_else(|| CliError::Text { what: "global Names record count overflow" })?;
         let mut rows = GuardedVec::with_capacity_in(count, blaze_own::Alloc::global());
         rows.push(item(key.0, &record));
         for (id, bytes) in extras.records.iter() {

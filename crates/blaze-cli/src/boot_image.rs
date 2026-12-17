@@ -75,6 +75,7 @@ enum Ignore {
     /// A refusal met after the first one `BuildBinder::refused` already holds.
     AfterFirstRefusal,
     AfterEarlierChunk,
+    DuplicateChunk,
 }
 
 impl bstd::error::Why for Ignore {
@@ -82,6 +83,7 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::AfterFirstRefusal => "after-first-refusal: BuildBinder::refused already holds the first failure that the build returns; this later one was met on the way out",
             Ignore::AfterEarlierChunk => "after-earlier-chunk: the build returns the placement failure at the earliest image offset",
+            Ignore::DuplicateChunk => "duplicate-chunk: running a chunk twice invalidates its earlier placement result",
         }
     }
 }
@@ -990,10 +992,10 @@ fn build_image_with_cx(
     with alloc = alloc { group_code_off.resize(groups.len(), 0u32); }
     for gi in code_order.clone() {
         let gi = gi?;
-        let view = *code_views.get(gi).ok_or(BootImageError::BadSection { what: "group index" })?;
+        let view = *code_views.get(gi).ok_or_else(bad_group)?;
         // The record reader checks LEAST_CODE_ALIGN. Pad between bodies, never inside a PC range.
         let align = 1usize.checked_shl(u32::from(view.code_align()))
-            .ok_or(BootImageError::Overflow { what: "code_align shift" })?;
+            .ok_or_else(|| BootImageError::Overflow { what: "code_align shift" })?;
         let off = aligned_offset(code_cursor, align).ok_or_else(|| BootImageError::Overflow { what: "code align" })?;
         let end = off.checked_add(view.code().len()).ok_or_else(|| BootImageError::Overflow { what: "code len" })?;
         *group_code_off.get_mut(gi).ok_or_else(bad_group)? =
@@ -1071,7 +1073,7 @@ fn build_image_with_cx(
             }
         } else {
             let align = 1usize.checked_shl(u32::from(view.relro_align()))
-                .ok_or(BootImageError::Overflow { what: "relro_align shift" })?;
+                .ok_or_else(|| BootImageError::Overflow { what: "relro_align shift" })?;
             let off = aligned_offset(area_cursor, align).ok_or_else(|| BootImageError::Overflow { what: "relro align" })?;
             area_cursor = off.checked_add(view.relro().len()).ok_or_else(|| BootImageError::Overflow { what: "relro len" })?;
             with alloc = alloc {
@@ -1139,7 +1141,7 @@ fn build_image_with_cx(
         let desc_total = usize::try_from(TLS_CAP).map_err(|_| BootImageError::Overflow { what: "tls cap" })?
             .checked_mul(TLS_ROW_BYTES)
             .and_then(|rows| TLS_DESC_BYTES.checked_add(rows))
-            .ok_or(BootImageError::Overflow { what: "tls desc size" })?;
+            .ok_or_else(|| BootImageError::Overflow { what: "tls desc size" })?;
         let desc_end = desc_off.checked_add(desc_total).ok_or_else(|| BootImageError::Overflow { what: "tls desc end" })?;
         for (vi, &sym) in tls_symbols.iter().enumerate() {
             let Some(&tpl_idx) = static_map.0.get(&sym) else {
@@ -1314,7 +1316,7 @@ fn build_image_with_cx(
         }
         let slot = usize::try_from(*group_slots.get(gi).ok_or_else(bad_group)?)
             .map_err(|_| BootImageError::Overflow { what: "slot index" })?;
-        *slot_list.get_mut(slot).ok_or(BootImageError::BadSection { what: "slot index" })? = SlotEntry {
+        *slot_list.get_mut(slot).ok_or_else(|| BootImageError::BadSection { what: "slot index" })? = SlotEntry {
             symbol: g.symbol,
             record_id: g.record_id,
             code_off,
@@ -1598,12 +1600,12 @@ fn build_image_with_cx(
         pad8(out, start_pos);
     }
 
-    let total_len = out.len().checked_sub(start_pos).ok_or(BootImageError::BadSection { what: "image start" })?;
+    let total_len = out.len().checked_sub(start_pos).ok_or_else(|| BootImageError::BadSection { what: "image start" })?;
     if total_len > MOST_IMAGE_BYTES {
         out.truncate(start_pos);
         return Err(BootImageError::Oversized { len: total_len });
     }
-    let bytes = out.as_mut_slice().get_mut(start_pos..).ok_or(BootImageError::BadSection { what: "image start" })?;
+    let bytes = out.as_mut_slice().get_mut(start_pos..).ok_or_else(|| BootImageError::BadSection { what: "image start" })?;
     let sealed = if let Some((par, _)) = workers {
         blaze_launch_rt::bzex::seal_image_with(bytes, |jobs| {
             // CxPar assigns contiguous ranges. Separate the code and RO slabs.
@@ -1673,7 +1675,7 @@ fn place_rows<T: Send>(
     let count = rows.len() / grain + usize::from(rows.len() % grain != 0);
     let mut results = with alloc = alloc { Scratch::with_capacity(count) };
     for _ in 0..count {
-        with alloc = alloc { results.push(None); }
+        with alloc = alloc { results.push((None, false)); }
     }
     {
         let mut jobs = with alloc = alloc { Scratch::with_capacity(count) };
@@ -1681,21 +1683,28 @@ fn place_rows<T: Send>(
             with alloc = alloc { jobs.push((chunk, slot)); }
         }
         par.for_each_mut_chunks(jobs.as_mut_slice(), 1, |start, batch| {
-            for (i, (chunk, slot)) in batch.iter_mut().enumerate() {
-                **slot = Some(if slot.is_some() {
-                    Err(BootImageError::BadSection { what: "placement chunk ran twice" })
+            for (i, (chunk, (slot, duplicate))) in batch.iter_mut().enumerate() {
+                if slot.is_none() {
+                    *slot = Some(run((start + i) * grain, chunk, heap.local()));
                 } else {
-                    run((start + i) * grain, chunk, heap.local())
-                });
+                    *duplicate = true;
+                }
             }
         });
     }
     let mut first = Ok(());
-    while let Some(result) = results.pop() {
-        let why = match result {
-            Some(Ok(())) => continue,
-            Some(Err(why)) => why,
-            None => BootImageError::BadSection { what: "unfinished placement chunk" },
+    while let Some((result, duplicate)) = results.pop() {
+        let why = if duplicate {
+            if let Some(Err(previous)) = result {
+                bstd::error::ignored(previous, Ignore::DuplicateChunk);
+            }
+            BootImageError::BadSection { what: "placement chunk ran twice" }
+        } else {
+            match result {
+                Some(Ok(())) => continue,
+                Some(Err(why)) => why,
+                None => BootImageError::BadSection { what: "unfinished placement chunk" },
+            }
         };
         if let Err(later) = first {
             bstd::error::ignored(later, Ignore::AfterEarlierChunk);
@@ -2501,7 +2510,7 @@ const READ_ONLY: FileMode = match BOOT_MODE {
 };
 
 fn boot_mode() -> Result<FileMode, BootImageError> {
-    BOOT_MODE.ok_or(BootImageError::BadSection { what: "invalid boot extent permissions" })
+    BOOT_MODE.ok_or_else(|| BootImageError::BadSection { what: "invalid boot extent permissions" })
 }
 
 /// The digest path comes from the authenticated LocalStore manifest. Only borrow the

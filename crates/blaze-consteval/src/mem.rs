@@ -223,8 +223,8 @@ impl<A: Allocator + Clone> Memory<A> {
 
     /// Empty, for a new evaluation under `limit`: no allocation is live and none is known.
     pub(crate) fn reset(&mut self, limit: u64) {
-        let used = self.allocs.len().min(self.relocs.len());
-        for r in self.relocs.iter_mut().take(used) {
+        for i in 0..self.allocs.len() {
+            let Some(r) = self.relocs.get_mut_at(i) else { break };
             r.clear();
         }
         self.allocs.clear();
@@ -499,7 +499,7 @@ impl<A: Allocator + Clone> Memory<A> {
             if a.live {
                 self.live_bytes = self.live_bytes.saturating_sub(a.len);
                 a.live = false;
-                if let Some(r) = self.relocs.get_mut(host_index(id.0)) {
+                if let Some(r) = self.relocs.get_mut_at(host_index(id.0)) {
                     r.clear();
                 }
             }
@@ -660,7 +660,7 @@ impl<A: Allocator + Clone> Memory<A> {
     /// Reserve the replacement slots before mutating bytes or provenance.
     fn prepare_relocs(&mut self, p: Pointer, end: u64, incoming: usize) -> Result<(usize, usize), Refusal<'static>> {
         let limit = self.limit;
-        let r = self.relocs.get_mut(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
+        let r = self.relocs.get_mut_at(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
         if p.offset == end {
             return Ok((0, 0));
         }
@@ -723,7 +723,7 @@ impl<A: Allocator + Clone> Memory<A> {
             }
         }
         self.deinit_clobbered_reloc_fragments(p, end, lo, hi)?;
-        let r = self.relocs.get_mut(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
+        let r = self.relocs.get_mut_at(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
         with alloc = self.alloc.handle() {
             match v {
                 Scalar::Int(_) => splice_relocs_shifted(r, lo, hi, &[], p.offset)?,
@@ -750,7 +750,7 @@ impl<A: Allocator + Clone> Memory<A> {
         let end = p.offset + size;
         let (lo, hi) = self.prepare_relocs(p, end, 0)?;
         self.deinit_clobbered_reloc_fragments(p, end, lo, hi)?;
-        let r = self.relocs.get_mut(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
+        let r = self.relocs.get_mut_at(host_index(p.alloc.0)).ok_or(BAD_RELOC)?;
         with alloc = self.alloc.handle() { splice_relocs_shifted(r, lo, hi, &[], p.offset)?; }
         self.set_init(start + p.offset, start + end, false)?;
         Ok(())
@@ -767,7 +767,7 @@ impl<A: Allocator + Clone> Memory<A> {
         let alloc_ix = host_index(p.alloc.0);
         let (lo, hi) = self.prepare_relocs(p, end, 0)?;
         self.deinit_clobbered_reloc_fragments(p, end, lo, hi)?;
-        let r = self.relocs.get_mut(alloc_ix).ok_or(Refusal::Malformed { what: "allocation index" })?;
+        let r = self.relocs.get_mut_at(alloc_ix).ok_or(Refusal::Malformed { what: "allocation index" })?;
         with alloc = self.alloc.handle() { splice_relocs_shifted(r, lo, hi, &[], p.offset)?; }
         let lo = heap_index(start + p.offset)?;
         let hi = heap_index(start + end)?;
@@ -839,7 +839,7 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         // A destination fragment can be part of the source until the copy is complete.
         self.deinit_clobbered_reloc_fragments(dst, dst.offset + size, lo, hi)?;
-        let d = self.relocs.get_mut(host_index(dst.alloc.0)).ok_or(BAD_RELOC)?;
+        let d = self.relocs.get_mut_at(host_index(dst.alloc.0)).ok_or(BAD_RELOC)?;
         with alloc = self.alloc.handle() {
             splice_relocs_shifted(d, lo, hi, &self.scratch, dst.offset)?;
         }
@@ -926,7 +926,7 @@ impl<A: Allocator + Clone> Memory<A> {
             }
         }
         let limit = self.limit;
-        let r = self.relocs.get_mut(host_index(id.0)).ok_or(BAD_RELOC)?;
+        let r = self.relocs.get_mut_at(host_index(id.0)).ok_or(BAD_RELOC)?;
         with alloc = self.alloc.handle() {
             r.try_reserve(relocs.len().saturating_sub(r.len())).map_err(|error| memory_failure(error, limit))?;
             self.heap.get_mut(heap_index(start)?..heap_index(start + len)?).ok_or(BAD_HEAP)?.copy_from_slice(bytes);

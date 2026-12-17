@@ -368,8 +368,8 @@ impl<'a> Ready<'a> {
 
     fn finish(&mut self, readers: &[usize]) -> Result<(), CliError> {
         for &reader in readers {
-            let left = self.left.get_mut(reader).ok_or(CliError::Text { what: "unknown build script reader" })?;
-            *left = left.checked_sub(1).ok_or(CliError::Text { what: "build script input completed twice" })?;
+            let left = self.left.get_mut(reader).ok_or_else(|| CliError::Text { what: "unknown build script reader" })?;
+            *left = left.checked_sub(1).ok_or_else(|| CliError::Text { what: "build script input completed twice" })?;
             if *left == 0 {
                 self.queue.push(reader);
             }
@@ -734,7 +734,7 @@ impl PoolSlots {
     pub(crate) fn free_slots(&self) -> usize { self.width - self.used.get() }
     pub(crate) fn used(&self) -> usize { self.used.get() }
     pub(crate) fn take(&self) -> Result<(), CliError> {
-        self.take_n(1).then_some(()).ok_or(CliError::Text { what: "no worker slot available for Names" })
+        self.take_n(1).then_some(()).ok_or_else(|| CliError::Text { what: "no worker slot available for Names" })
     }
     fn take_n(&self, n: usize) -> bool {
         if n == 0 || n > self.free_slots() {
@@ -744,7 +744,7 @@ impl PoolSlots {
         true
     }
     pub(crate) fn release(&self) -> Result<(), CliError> {
-        self.release_n(1).then_some(()).ok_or(CliError::Text { what: "no reserved Names worker slot to release" })
+        self.release_n(1).then_some(()).ok_or_else(|| CliError::Text { what: "no reserved Names worker slot to release" })
     }
     fn release_n(&self, n: usize) -> bool {
         let used = self.used.get();
@@ -952,11 +952,11 @@ impl<'s> ScriptQueue<'s> {
         self.cold_waiting.clear();
         let mut failure = None;
         while let Some((_, run)) = self.running.pop_first() {
-            if let Err(error) = run.handle.join(cx) { failure.get_or_insert(CliError::Pool(error)); }
+            if let Err(error) = run.handle.join(cx) { crate::engine_names::keep_first(&mut failure, CliError::Pool(error)); }
             // Frame cells have no destructor. Drop an unconsumed worker result on error.
             drop(run.output.lock().take());
             if !self.slots.release_n(run.reserved_slots) {
-                failure.get_or_insert(CliError::Text { what: "invalid Scripts reservation during drain" });
+                crate::engine_names::keep_first(&mut failure, CliError::Text { what: "invalid Scripts reservation during drain" });
             }
             if let Some(mode) = run.cold_mode {
                 self.cold_running_by_mode[mode.index()] =
@@ -964,7 +964,7 @@ impl<'s> ScriptQueue<'s> {
             }
         }
         while let Some(handle) = self.joined_later.pop() {
-            if let Err(error) = handle.join(cx) { failure.get_or_insert(CliError::Pool(error)); }
+            if let Err(error) = handle.join(cx) { crate::engine_names::keep_first(&mut failure, CliError::Pool(error)); }
         }
         match failure {
             Some(error) => Err(error),
@@ -2044,8 +2044,8 @@ impl<'f> ScriptsStage<'f> {
         let at = self.reads.binary_search_by_key(&name, |(name, _)| *name).map_err(|_| EngineCheckError::MissingEntry { task: name, table: Table::ScriptReads, key: name })?;
         let mut inputs = Vec::new_in(heap);
         let mut failed = Vec::new_in(heap);
-        for &read in &self.reads.get(at).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptReads, key: name })?.1 {
-            match self.output(read).ok_or(EngineCheckError::Unseen { task: name, read })? {
+        for &read in &self.reads.get(at).ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptReads, key: name })?.1 {
+            match self.output(read).ok_or_else(|| EngineCheckError::Unseen { task: name, read })? {
                 Some((key, out)) => inputs.push(Input { name: read, at: key, out }),
                 None => failed.push(read),
             }
@@ -2186,7 +2186,7 @@ impl<'f> ScriptsStage<'f> {
         }
         // The `Script` kind's tool keys the library-features records the shared setup reads
         // (scripts.rs `CommandFeatures`); the plan handed the tools with the unit graph.
-        let tool = self.tools.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?.of(name);
+        let tool = self.tools.ok_or_else(|| EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?.of(name);
         let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
         let made = work::unwinding(|| {
             crate::scripts::job(
@@ -2214,7 +2214,7 @@ impl<'f> ScriptsStage<'f> {
                         let world = names.names.as_ref().ok_or_else(|| CliError::Text { what: "missing source script world" })?;
                         let made = world.made_or_make(cx, handles.root, store, handles.env, crate::names::NeededBy::ScriptJob)?
                             .map_err(EngineCheckError::NamesWorld)?;
-                        let module = made.script_module(input.name.subject).ok_or(EngineCheckError::MissingEntry {
+                        let module = made.script_module(input.name.subject).ok_or_else(|| EngineCheckError::MissingEntry {
                             task: name, table: Table::WorldScriptModules, key: input.name,
                         })?;
                         let planned = self.planned_script_probes.binary_search_by_key(&input.name.subject, |(s, _)| *s)
@@ -2420,7 +2420,7 @@ impl<'f> ScriptsStage<'f> {
                 .find(|(_, _, name)| matches!(name.kind, Kind::Given | Kind::MacroModule))
                 .copied();
             let Some((lane, leaf, name)) = candidate else { break };
-            let task = queue.waiting.remove(&(lane, leaf, name)).ok_or(CliError::Text { what: "the selected task is missing from the Scripts queue" })?;
+            let task = queue.waiting.remove(&(lane, leaf, name)).ok_or_else(|| CliError::Text { what: "the selected task is missing from the Scripts queue" })?;
             let began = crate::engine_times::ns(handles.env.clock.now().since_start());
             if name.kind == Kind::Given {
                 let board = handles.board;
@@ -2471,7 +2471,7 @@ impl<'f> ScriptsStage<'f> {
         let headroom = loop {
             match queue.cold_admission(fast, max_native_roots) {
                 Admission::Start(key, slots) => {
-                    let cold = queue.cold_waiting.remove(&key).ok_or(CliError::Text { what: "the selected cold module is missing from the Scripts queue" })?;
+                    let cold = queue.cold_waiting.remove(&key).ok_or_else(|| CliError::Text { what: "the selected cold module is missing from the Scripts queue" })?;
                     self.spawn_worker(handles, queue, SpawnWorkerArgs {
                         task: cold.task,
                         lane: cold.lane,
@@ -2488,14 +2488,14 @@ impl<'f> ScriptsStage<'f> {
         // Both queues use the same free-slot test. Hold back only the slots that
         // must drain for the next eligible compile, including during Names dispatch.
         let held = queue.slots.free_slots().checked_sub(headroom)
-            .ok_or(CliError::Text { what: "Scripts headroom exceeds free worker slots" })?;
+            .ok_or_else(|| CliError::Text { what: "Scripts headroom exceeds free worker slots" })?;
         if held != 0 && !queue.slots.take_n(held) {
             return Err(CliError::Text { what: "cannot reserve Scripts headroom" });
         }
         let result = (|| {
             while queue.slots.free() {
                 let Some((lane, leaf, name)) = queue.next_dispatchable(max_native_roots) else { break };
-                let task = queue.waiting.remove(&(lane, leaf, name)).ok_or(CliError::Text { what: "the selected script is missing from the Scripts queue" })?;
+                let task = queue.waiting.remove(&(lane, leaf, name)).ok_or_else(|| CliError::Text { what: "the selected script is missing from the Scripts queue" })?;
                 let began = crate::engine_times::ns(handles.env.clock.now().since_start());
                 match self.prepare_run(cx, store, handles, names, task, frame, queue.jobs)? {
                     Dispatch::Answered(done) => {
@@ -2530,7 +2530,8 @@ impl<'f> ScriptsStage<'f> {
             Ok(())
         })();
         if held != 0 && !queue.slots.release_n(held) {
-            return result.and(Err(CliError::Text { what: "cannot release Scripts headroom" }));
+            result?;
+            return Err(CliError::Text { what: "cannot release Scripts headroom" });
         }
         result
     }
@@ -2550,7 +2551,7 @@ impl<'f> ScriptsStage<'f> {
             wait_finished(cx, &handles.env.clock, queue.waiter,
                 || queue.running.values().any(|run| run.finished.is_set()),
                 "a ready build script to finish", queue.running.len())?;
-            Ok(*queue.running.iter().find(|(_, run)| run.finished.is_set()).ok_or(CliError::Text { what: "no script is ready after a Scripts completion signal" })?.0)
+            Ok(*queue.running.iter().find(|(_, run)| run.finished.is_set()).ok_or_else(|| CliError::Text { what: "no script is ready after a Scripts completion signal" })?.0)
         };
         #[cfg(test)]
         let name = match runner_clock() {
@@ -2566,7 +2567,7 @@ impl<'f> ScriptsStage<'f> {
         };
         #[cfg(not(test))]
         let name = next()?;
-        let finished = queue.running.get(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?.finished;
+        let finished = queue.running.get(&name).ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?.finished;
         // A simulated completion still waits for the real worker to hand over its bytes.
         wait_finished(cx, queue.clock, queue.waiter, || finished.is_set(), "the selected Scripts worker to return", 1)?;
         let Running { source, task, drive, handle, output, lane, reserved_slots, cold_mode, .. } = queue.running.remove(&name)
@@ -2584,10 +2585,10 @@ impl<'f> ScriptsStage<'f> {
         let released = queue.slots.release_n(reserved_slots);
         // The task is no longer in queue.running. Retire its admission even on a join error.
         queue.native_running = queue.native_running.checked_sub(usize::from(lane == ScriptLane::Native))
-            .ok_or(CliError::Text { what: "native worker finished without admission" })?;
+            .ok_or_else(|| CliError::Text { what: "native worker finished without admission" })?;
         if let Some(mode) = cold_mode {
             let running = &mut queue.cold_running_by_mode[mode.index()];
-            *running = running.checked_sub(1).ok_or(CliError::Text { what: "cold worker finished without admission" })?;
+            *running = running.checked_sub(1).ok_or_else(|| CliError::Text { what: "cold worker finished without admission" })?;
         }
         if let Some(err) = join_err {
             return Err(CliError::Pool(err));
@@ -2595,7 +2596,7 @@ impl<'f> ScriptsStage<'f> {
         if !released {
             return Err(CliError::Text { what: "invalid Scripts worker release" });
         }
-        let (answer, start, end) = taken.ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
+        let (answer, start, end) = taken.ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
         if matches!(&answer, WorkerOutput::Run(run) if matches!(&run.did, Ok(Ran::NeedsModule))) {
             let mut resume = source.ok_or_else(|| CliError::Text { what: "a native script requested another compile" })?;
             let Some(wanted) = resume.admission.pending_module() else {
@@ -2604,7 +2605,7 @@ impl<'f> ScriptsStage<'f> {
             let Some(Ok(scripts)) = self.scripts.as_mut() else {
                 return Err(CliError::Text { what: "resuming script has no setup" });
             };
-            let tool = self.tools.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?.of(name);
+            let tool = self.tools.ok_or_else(|| EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?.of(name);
             resume.native_table = Some(scripts.native_table(cx, names.names.as_ref(), store, tool, handles.env.heap.alloc(), frame));
             let graph_key = self.output(Name::unit_graph()).flatten().map(|(key, _)| key);
             let compile = queue.ensure_compile_inputs(cx, store, graph_key, handles)?;
@@ -2663,7 +2664,7 @@ impl<'f> ScriptsStage<'f> {
     ) -> Result<EngineTask, CliError>
     where 'f: 's,
     {
-        let (task, start, end) = queue.answered.remove(&name).ok_or(CliError::Text { what: "the selected script has no answer" })?;
+        let (task, start, end) = queue.answered.remove(&name).ok_or_else(|| CliError::Text { what: "the selected script has no answer" })?;
         times.interval(name, start, end);
         if queue.order.remove(&(false, name)).is_none() && queue.order.remove(&(true, name)).is_none() {
             return Err(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOrder, key: name }.into());
@@ -2671,11 +2672,11 @@ impl<'f> ScriptsStage<'f> {
         if name.kind == Kind::Given {
             let at = self.given.binary_search_by_key(&name, |(name, _, _)| *name)
                 .map_err(|_| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsGiven, key: name })?;
-            let given = self.given.get(at).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsGiven, key: name })?;
+            let given = self.given.get(at).ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsGiven, key: name })?;
             buffer.done.push(crate::engine_script_reads::given_done(&task, given.1, alloc));
         } else {
             let task = &task;
-            let done = self.completed.remove(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsCompleted, key: name })?;
+            let done = self.completed.remove(&name).ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsCompleted, key: name })?;
             let Completed { drive, mut made, mut owed, mut worker } = done;
             // Codex #4730283376: revalidate the pinned Linux host sysroot on the coordinator
             // right before filing and publishing a `Kind::Script` record so a sysroot mutation
@@ -2710,7 +2711,7 @@ impl<'f> ScriptsStage<'f> {
                     if let Some(why) = run.unkept {
                         let (unit, package, version, side) = self.runs.binary_search_by_key(&name, |run| run.task.planned.name)
                             .ok().and_then(|at| self.runs.get(at)).and_then(|run| run.script)
-                            .ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptRuns, key: name })?;
+                            .ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptRuns, key: name })?;
                         self.unkept.push((name, unit, package, version, side, why));
                     } else {
                         self.fresh.extend(run.checkout.into_iter().map(|read| (name, read)));
@@ -2748,7 +2749,7 @@ impl<'f> ScriptsStage<'f> {
                         }
                         // Each read no task of today's plan defines (new this request) is made by
                         // its reader, at wave 0, keyed as next request's planned task.
-                        let tools = self.tools.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
+                        let tools = self.tools.ok_or_else(|| EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
                         for (_, read) in self.fresh.iter().skip(first_read) {
                             let cell = read.name();
                             let diverged = match self.given.binary_search_by_key(&cell, |(cell, _, _)| *cell) {
@@ -2856,7 +2857,7 @@ impl<'f> ScriptsStage<'f> {
                 Ok(made) => made,
                 Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
             };
-            let module = made.script_module(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldScriptModules, key: name })?;
+            let module = made.script_module(name.subject).ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::WorldScriptModules, key: name })?;
             let planned_entry = self
                 .planned_script_probes
                 .binary_search_by_key(&name.subject, |(s, _)| *s)
@@ -2943,7 +2944,7 @@ impl<'f> ScriptsStage<'f> {
         let elided_macros = queue.elided_macros.unwrap_or(handles.elided_macros);
         let elided = elided_macros.binary_search(&name.subject).is_ok();
         if let Some(home_root) = side.place.home_root.filter(|_| !elided && self.macros.is_none()) {
-            let graph = graph.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
+            let graph = graph.ok_or_else(|| EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
             let scratch = Frame::with_reserve(crate::scripts::SCRIPT_FRAME, bstd::mem::Tag::Other)
                 .map_err(|_| CliError::Text { what: "a proc-macro lookup scratch frame could not be reserved" })?;
             let read = work::payload(cx, store, &graph, &scratch)?;
@@ -4184,7 +4185,10 @@ mod readiness_tests {
         let standalone_subject = crate::macros::subject_of("thiserror-impl", "2.0.21");
         let bytes_with = with alloc = alloc { encode_empty_with_macros(&[standalone_subject.0]) };
         let list_with = blaze_world::crate_list::CrateList::open(&bytes_with).expect("open list_with");
-        bstd::test::assert_eq!(list_with.len(), 0, "standalone proc-macro has no target row in CrateList");
+        bstd::test::assert_eq!(
+            blaze_world::crate_list::CrateGraph::len(&list_with), 0,
+            "standalone proc-macro has no target row in CrateList"
+        );
         assert!(
             has_unscoped_proc_macros(&list_with, &[]),
             "standalone proc-macro in list.macros() must trigger dep-probe planning"
@@ -4345,7 +4349,7 @@ mod readiness_tests {
     }
 
     #[test]
-    fn cold_leader_overlaps_fast_work_and_seven_modules_refill_without_a_barrier() {
+    fn cold_leader_overlaps_fast_work_and_seven_modules_refill_without_a_barrier() -> Result<(), crate::CliError> {
         use crate::native_module_compile::{CompileMode, steady_max_compiles};
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
         let mode = CompileMode::BuildScript;
@@ -4376,7 +4380,7 @@ mod readiness_tests {
                         } else {
                             assert_eq!(choice, Admission::Fast(0));
                         }
-                        assert!(pool.release().is_ok());
+                        pool.release()?;
                     }
                 }
                 assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, fast), Admission::Start(0, leader));
@@ -4385,14 +4389,14 @@ mod readiness_tests {
                 running[m] = 1;
                 assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, fast), Admission::Fast(overlap));
                 if overlap != 0 {
-                    assert!(pool.take().is_ok());
+                    pool.take()?;
                 }
                 assert_eq!(pool.used(), width);
                 assert!(pool.release_n(leader));
                 running[m] = 0;
                 warmed[m] = true;
                 if overlap != 0 {
-                    assert!(pool.release().is_ok());
+                    pool.release()?;
                 }
 
                 // Complete one job per step. Refill before the other workers finish.
@@ -4417,10 +4421,11 @@ mod readiness_tests {
                 assert_eq!(pool.used(), 0);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn warmed_tail_boosts_and_another_mode_can_use_slots_while_the_leader_drains() {
+    fn warmed_tail_boosts_and_another_mode_can_use_slots_while_the_leader_drains() -> Result<(), crate::CliError> {
         use crate::native_module_compile::CompileMode;
         let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
         let pool = PoolSlots { width: 8, used: core::cell::Cell::new(0) };
@@ -4439,12 +4444,13 @@ mod readiness_tests {
         waiting.remove(&2);
         let names = FastWork { names_ready: true, ..fast };
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, names), Admission::Fast(1));
-        assert!(pool.take().is_ok());
+        pool.take()?;
         let busy = FastWork { running: 1, ..names };
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, busy), Admission::Fast(0));
         assert!(pool.release_n(2));
         running[pm.index()] = 0;
         assert_eq!(cold_admission(&waiting, |&m| Some(m), &pool, &running, &warmed, busy), Admission::Start(1, 7));
+        Ok(())
     }
 
     #[test]

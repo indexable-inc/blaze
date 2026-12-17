@@ -129,9 +129,9 @@ fn binder_var(
         let Ok(entry) = view.effect_entry(node) else { return None };
         (entry.kind == EffectEntryKind::RowVar).then_some(entry.name)
     });
-    // Keep the common case linear without an allocator. MAX_ROW_VARS limits
-    // one union, not the number of separate variables in a whole signature.
-    let mut seen = [None; blaze_ty::effect_ty::MAX_ROW_VARS];
+    // Four inline slots cover a typical signature without an allocator.
+    // Unlike a single union, the signature can have arbitrarily many tails.
+    let mut seen = [None; 4];
     let mut distinct = 0usize;
     for (index, var) in tails.clone().enumerate() {
         let key = view.name(var)?;
@@ -140,7 +140,9 @@ fn binder_var(
             return blaze_own::blaze_int::len32(slot).map(EffectVar)
                 .map_err(|cause| EffectRowDecodeError::VariableIndex { name, cause });
         }
-        if Some(key) == owner || seen.contains(&Some(key)) {
+        let [a, b, c, d] = seen;
+        let candidate = Some(key);
+        if candidate == owner || candidate == a || candidate == b || candidate == c || candidate == d {
             continue;
         }
         if let Some(next) = seen.get_mut(distinct) {
@@ -454,6 +456,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     }
 
     fn callable_traits(&mut self, traits: &[crate::ItemKey]) -> Result<bool, Stop> {
+        if traits.is_empty() {
+            return Ok(false);
+        }
+        // CALL_METHODS is fixed, so scanning the bounds stays linear.
         for method in &super::closure::CALL_METHODS {
             if self.lang(method.trait_)?.is_some_and(|key| traits.contains(&key)) {
                 return Ok(true);

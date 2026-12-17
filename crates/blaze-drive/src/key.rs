@@ -411,14 +411,24 @@ pub fn fact_of(what: &[u8]) -> Name {
     Name { kind: Kind::Given, subject: ContentId::of(FACT_DOMAIN, what) }
 }
 
+/// Resize a little-endian word by truncating or zero-extending its high bytes.
+#[blaze::pure]
+pub(crate) fn low_bytes<const N: usize>(mut word: &[u8]) -> [u8; N] {
+    let mut bytes = [0; N];
+    let mut out = bytes.as_mut_slice();
+    while let Some((&byte, rest)) = word.split_first() {
+        let Some((dest, tail)) = out.split_first_mut() else { break };
+        *dest = byte;
+        word = rest;
+        out = tail;
+    }
+    bytes
+}
+
 /// Lengths always occupy one little-endian word, including on 32-bit hosts.
 #[blaze::pure]
 pub(crate) fn count_bytes(count: usize) -> [u8; 8] {
-    let mut bytes = [0; 8];
-    for (dest, byte) in bytes.iter_mut().zip(count.to_le_bytes()) {
-        *dest = byte;
-    }
-    bytes
+    low_bytes(&count.to_le_bytes())
 }
 
 /// The digest of the ask's facts (sorted by name): part of the certificate's key, so a moved

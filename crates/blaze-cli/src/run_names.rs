@@ -593,7 +593,7 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 
 fn mapped_unit(bytes: &[u8], index: usize) -> Result<usize, RunNamesError> {
     let raw = index.checked_mul(4).and_then(|at| u32_at(bytes, at))
-        .ok_or(RunNamesError::TestMap { unit: index, why: "unit outside the crate index map" })?;
+        .ok_or_else(|| RunNamesError::TestMap { unit: index, why: "unit outside the crate index map" })?;
     usize::try_from(raw).map_err(|_| RunNamesError::TestMap { unit: index, why: "crate index exceeds usize" })
 }
 
@@ -1192,14 +1192,14 @@ fn test_map(
 ) -> Result<Scratch<'static, u8>, RunNamesError> {
     let world = names.made().ok_or_else(|| RunNamesError::WorldNotMade)?.world();
     let capacity = world.crate_of_unit.len().checked_mul(4)
-        .ok_or(RunNamesError::TestMap { unit: world.crate_of_unit.len(), why: "unit map byte length overflows usize" })?;
+        .ok_or_else(|| RunNamesError::TestMap { unit: world.crate_of_unit.len(), why: "unit map byte length overflows usize" })?;
     let mut bytes = with alloc = alloc { Scratch::with_capacity(capacity) };
     for (unit, krate) in world.crate_of_unit.iter().enumerate() {
         let row = match krate {
             None => u32::MAX,
             Some(at) => {
                 let index = usize::try_from(*at).map_err(|_| RunNamesError::TestMap { unit, why: "its crate index exceeds usize" })?;
-                let key = world.crates.get(index).ok_or(RunNamesError::TestMap { unit, why: "its crate index is outside the world" })?.input.key;
+                let key = world.crates.get(index).ok_or_else(|| RunNamesError::TestMap { unit, why: "its crate index is outside the world" })?.input.key;
                 let row = list.find(key).ok_or_else(|| RunNamesError::TestMap { unit, why: "the world's crate key is absent from its crate list" })?;
                 u32::try_from(row).map_err(|_| RunNamesError::TestMap { unit, why: "its crate index exceeds u32" })?
             }

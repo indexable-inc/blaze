@@ -539,7 +539,7 @@ fn a_git_db_without_the_pinned_commit_or_tampered_is_refused_and_named() {
 /// Expected: `test fetch::tests::a_symlink_inside_cargos_git_db_is_refused_by_confined_reads ... ok`
 #[cfg(unix)]
 #[test]
-fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
+fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() -> Result<(), crate::CliError> {
     use blaze_git_fetch::{Kind as GitKind, Oid, oid_of};
 
     let base = std::env::temp_dir().join(std::format!("blaze-git-db-confined-{}", std::process::id()));
@@ -625,7 +625,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
         let unit = unit_g(lockfile.units).expect("git unit");
         let mut cargo = CargoCache::new();
         let mut tries = with alloc = native_env.heap.alloc() { crate::guarded::Scratch::new() };
-        let adopted = adopt_local(&cx, &root, &mut cargo, &native_env, unit, &mut tries).expect("no tool error");
+        let adopted = adopt_local(&cx, &root, &mut cargo, &native_env, unit, &mut tries)?;
         assert!(!adopted, "no symlinked repo, pack dir, or pack/idx file may be followed or adopted");
         assert!(held_bytes(&cx, &root, unit).is_none(), "nothing written to sources store");
         assert!(
@@ -641,7 +641,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
         std::fs::write(real_pack_dir.join(idx_name), idx.as_slice()).expect("write real idx");
         let mut cargo_ok = CargoCache::new();
         let mut tries_ok = with alloc = native_env.heap.alloc() { crate::guarded::Scratch::new() };
-        let adopted_ok = adopt_local(&cx, &root, &mut cargo_ok, &native_env, unit, &mut tries_ok).expect("no tool error");
+        let adopted_ok = adopt_local(&cx, &root, &mut cargo_ok, &native_env, unit, &mut tries_ok)?;
         assert!(adopted_ok, "pack-only Cargo git/db must adopt over native confined reads");
         let held = held_bytes(&cx, &root, unit).expect("record written");
         let view = blaze_fetch::PackView::open_source(&unit.source(), &held).expect("record opens");
@@ -666,12 +666,14 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
             Err(words) => panic!("lock refused: {}", words.as_str()),
         };
         let other_unit = unit_g(other_lockfile.units).expect("other git unit");
-        let mut prime_tries = with alloc = native_env.heap.alloc() { crate::guarded::Scratch::new() };
-        assert!(!adopt_local(&cx, &root, &mut cargo_bad, &native_env, other_unit, &mut prime_tries).expect("prime"));
+        {
+            let mut prime_tries = with alloc = native_env.heap.alloc() { crate::guarded::Scratch::new() };
+            assert!(!adopt_local(&cx, &root, &mut cargo_bad, &native_env, other_unit, &mut prime_tries)?);
+        }
         std::fs::remove_file(bad_pack_dir.join(pack_name)).expect("remove real pack");
         std::os::unix::fs::symlink(outside.join("objects/pack").join(pack_name), bad_pack_dir.join(pack_name)).expect("symlink pack");
         let mut tries_bad = with alloc = native_env.heap.alloc() { crate::guarded::Scratch::new() };
-        let adopted_bad = adopt_local(&cx, &root, &mut cargo_bad, &native_env, unit, &mut tries_bad).expect("no tool error");
+        let adopted_bad = adopt_local(&cx, &root, &mut cargo_bad, &native_env, unit, &mut tries_bad)?;
         assert!(!adopted_bad, "symlinked .pack must be refused");
         assert!(
             tries_bad.iter().any(|t| t.place.contains("g-0000000000000005") && matches!(t.miss, Miss::Unreadable)),
@@ -680,6 +682,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
     }
     drop((root, native_env, cx, io));
     let _ = std::fs::remove_dir_all(&base);
+    Ok(())
 }
 
 /// Deterministic crash, fault-injection, and tape-driven concurrent-interleaving DST exercising

@@ -20,14 +20,13 @@ use std::format;
 use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
-use blaze_zir::body::by_name::ByName;
 use blaze_zir::body::{ZirBody, ZirBodyView, form as lf};
 use blaze_own::Alloc;
 use blaze_surface::Range;
 
 use crate::guarded::Covariant;
 
-use super::body::NoHost;
+use super::body::{NoHost, with_expander};
 use super::heads::CrateCfg;
 use super::scoped::ScopedBy;
 use super::source::NamesSource;
@@ -93,7 +92,6 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
     let atoms = names.cfg_atoms(krate).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the cfg of the crate of module {module:x} is not read").into_boxed_str(), r))?;
     let edition = names.edition_of(krate).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the edition of the crate of module {module:x} is not read").into_boxed_str(), r))?;
     let scoped = ScopedBy { names, module, prepared: None, blocks: None }.with_owner(owner);
-    let mut expand = ByName::with_names(&scoped, NoHost(names.blaze_edition(krate)), alloc);
     // Each word of the type keeps the mark the item's text gives it (drive.md, "A token keeps
     // its mark"; blaze-zir `lower_type_text_expanding_marked`): a macro call's path is read
     // where its first word's mark says (pin-project-lite's `pin_project!` writes
@@ -119,19 +117,22 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
     };
     let extensions = super::body_host::item_extensions(names, krate, owner);
     let mut cfg = CrateCfg::of(names, krate, atoms).for_parser();
-    let lowered = match marked {
-        Some(item) => blaze_zir::body::lower_type_text_expanding_marked_with_extensions(
-            item, edition, extensions, &mut cfg, &mut expand, alloc,
-        ),
-        None => blaze_zir::body::lower_type_text_expanding_with_extensions(
-            text, edition, extensions, &mut cfg, &mut expand, alloc,
-        ),
-    }
-    .map_err(|e| Why::TypeMacro(format!("`{text}`: {e}").into_boxed_str(), r))?;
-    // Recovery can still produce a type root after a refused nested call.
-    if let Some(finding) = expand.findings().iter().find(|m| super::body::call_error(&m.why)) {
-        return Err(Why::TypeMacro(format!("`{text}`: {}", finding.why).into_boxed_str(), r));
-    }
+    let lowered = with_expander(&scoped, NoHost(names.blaze_edition(krate)), alloc, |expand| {
+        let lowered = match marked {
+            Some(item) => blaze_zir::body::lower_type_text_expanding_marked_with_extensions(
+                item, edition, extensions, &mut cfg, expand, alloc,
+            ),
+            None => blaze_zir::body::lower_type_text_expanding_with_extensions(
+                text, edition, extensions, &mut cfg, expand, alloc,
+            ),
+        }
+        .map_err(|e| Why::TypeMacro(format!("`{text}`: {e}").into_boxed_str(), r))?;
+        // Recovery can still produce a type root after a refused nested call.
+        if let Some(finding) = expand.findings().iter().find(|m| super::body::call_error(&m.why)) {
+            return Err(Why::TypeMacro(format!("`{text}`: {}", finding.why).into_boxed_str(), r));
+        }
+        Ok(lowered)
+    })?;
     let view = lowered.view();
     if let Some(diag) = view.diags().next() {
         let diag = diag?;

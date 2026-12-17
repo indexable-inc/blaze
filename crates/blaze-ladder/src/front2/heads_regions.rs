@@ -769,8 +769,12 @@ pub fn written_types(v: &ZirBodyView<'_>, preds: &Preds, out: &mut OwnedVec<'sta
 /// pre-laying local parameter bounds before laying the item's other types (e.g. `M::Visitor`
 /// under `where M: MakeOutput<Writer<'writer>, Out>`).
 pub fn param_bound_types(v: &ZirBodyView<'_>, tys: PTys<'_>, preds: &Preds, out: &mut OwnedVec<'static, lf::TypeId>) -> Result<(), RegionsRefusal> {
-    let add = |t: lf::TypeId, out: &mut OwnedVec<'static, lf::TypeId>| {
-        if out.scan_for(&t).is_none() {
+    let mut seen = blaze_hash::HashSet::new_in(*out.allocator());
+    for &t in out.iter() {
+        seen.insert(t);
+    }
+    let mut add = |t: lf::TypeId, out: &mut OwnedVec<'static, lf::TypeId>| {
+        if seen.insert(t) {
             out.push_in(t);
         }
     };
@@ -1622,8 +1626,10 @@ pub fn captures(v: &ZirBodyView<'_>, scope: &Scope, alloc: Mem, bounds: Option<l
     // One slot per captured lifetime, in `Param` order (the order a `use<..>` lists them in is
     // no input of what is captured).
     let missing = RegionsRefusal::Text { what: "the opaque type's capture list" };
-    out.get_mut(start..).ok_or(missing)?.sort_unstable();
-    out.dedup_range(start..);
+    let suffix = out.get_mut(start..).ok_or(missing)?;
+    suffix.sort_unstable();
+    let kept = crate::guarded::unique_prefix_by(suffix, Region::eq).len();
+    out.truncate(start + kept);
     for &r in out.as_slice().get(start..).ok_or(missing)? {
         if let Region::Param(index) = r {
             if index >= count {

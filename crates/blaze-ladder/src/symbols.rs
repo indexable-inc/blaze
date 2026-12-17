@@ -356,15 +356,18 @@ impl<'s> Forest<'s> {
         if self.by_ty.is_empty() {
             return None;
         }
-        let memo = &self.memo;
-        let row = probe(&self.by_ty, ty_hash(t), |row| memo.get(row).is_some_and(|m| m.0 == t)).ok()?;
+        let memo = self.memo.as_slice();
+        let Ok(row) = probe(&self.by_ty, ty_hash(t), |row| memo.get(row).is_some_and(|m| m.0 == t)) else {
+            return None;
+        };
         Some(memo.get(row)?.1)
     }
 
     fn memo_put(&mut self, t: PTy, node: u32) -> Result<(), SymbolError> using alloc: Alloc<'_> {
         let Forest { memo, by_ty, .. } = self;
-        room(by_ty, memo.len(), |row| Some(ty_hash(memo.get(row)?.0)))?;
-        if let Err(at) = probe(by_ty, ty_hash(t), |row| memo.get(row).is_some_and(|m| m.0 == t)) {
+        let rows = memo.as_slice();
+        room(by_ty, rows.len(), |row| Some(ty_hash(rows.get(row)?.0)))?;
+        if let Err(at) = probe(by_ty, ty_hash(t), |row| rows.get(row).is_some_and(|m| m.0 == t)) {
             *by_ty.as_mut_slice().get_mut(at).ok_or(SymbolError::TableFull)? =
                 u32::try_from(memo.len() + 1).map_err(|_| SymbolError::TableFull)?;
             memo.push((t, node));
@@ -386,7 +389,7 @@ impl<'s> Forest<'s> {
             let have = self.done.len().checked_sub(blaze_own::blaze_int::idx(f.done_at)).ok_or(SymbolError::TableFull)?;
             if have < blaze_own::blaze_int::idx(f.kids_len) {
                 let at = (blaze_own::blaze_int::idx(f.kids_at)).checked_add(have).ok_or(SymbolError::TableFull)?;
-                let child = *self.kids.get(at).ok_or(SymbolError::TableFull)?;
+                let child = *self.kids.as_slice().get(at).ok_or(SymbolError::TableFull)?;
                 match self.memo_get(child) {
                     Some(node) => self.done.push(node),
                     None => self.open(child, ground)?,

@@ -182,8 +182,9 @@ impl<'a, T> IntoIterator for OwnedVec<'a, T> {
 
     fn into_iter(mut self) -> Self::IntoIter {
         let owner = self.get().1;
-        let values = ManuallyDrop::new(core::mem::replace(&mut *self, Vec::new()));
-        SharedVec { values, owner }.into_iter()
+        let mut shared = SharedVec::new_in(owner);
+        blaze_own::swap_linear(&mut shared.values, &mut *self);
+        shared.into_iter()
     }
 }
 
@@ -365,27 +366,26 @@ impl<'a> blaze_format::WriteBuffer for Covariant<'a, Vec<u8>> {
 /// Keep the allocator's thread-safety guarantees when a buffer crosses workers.
 /// Only the temporary growth and teardown handles are erased.
 pub struct SharedVec<T, A: Allocator + Copy = SharedAlloc<'static>> {
-    values: ManuallyDrop<Vec<T>>,
+    values: Vec<T>,
     owner: A,
 }
 
 impl<T, A: Allocator + Copy> SharedVec<T, A> {
     pub fn new_in(owner: A) -> Self {
-        Self { values: ManuallyDrop::new(Vec::new()), owner }
+        Self { values: Vec::new(), owner }
     }
 
     pub fn with_capacity_in(capacity: usize, owner: A) -> Self {
         let provider = Erased::new(owner);
-        with alloc = provider.handle() {
-            Self { values: ManuallyDrop::new(Vec::with_capacity(capacity)), owner }
-        }
+        let mut out = Self::new_in(owner);
+        with alloc = provider.handle() { out.values.reserve_exact(capacity); }
+        out
     }
 
     pub fn from_slice_in(slice: &[T], owner: A) -> Self where T: Clone {
-        let provider = Erased::new(owner);
-        with alloc = provider.handle() {
-            Self { values: ManuallyDrop::new(Vec::from_slice(slice)), owner }
-        }
+        let mut out = Self::with_capacity_in(slice.len(), owner);
+        out.extend_from_slice_in(slice);
+        out
     }
 
     pub fn push_in(&mut self, #[blaze::consumes] value: T) {
@@ -437,8 +437,7 @@ impl<T, A: Allocator + Copy> SharedVec<T, A> {
 impl<T, A: Allocator + Copy> Drop for SharedVec<T, A> {
     fn drop(&mut self) {
         let provider = Erased::new(self.owner);
-        let values = core::mem::replace(&mut self.values, ManuallyDrop::new(Vec::new()));
-        ManuallyDrop::into_inner(values).drop_with(provider.handle());
+        with alloc = provider.handle() { self.values.clear_and_free(); }
     }
 }
 

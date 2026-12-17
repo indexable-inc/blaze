@@ -557,7 +557,11 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
                 let listing = source.as_ref().map_or(Lookup::Miss, |tree| tree.list_dir(dir));
                 let tagged = dir.is_empty() && matches!(&listing, Lookup::Miss)
                     && crate::sweep::cargo_target_tagged(self.cx, self.root, frame)
-                        .map_err(|error| unread(format_args!("{error}")))?;
+                        .map_err(|error| {
+                            let cause = unread(format_args!("{error}"));
+                            bstd::error::ignored(error, crate::Ignore::ReturnedAsText);
+                            cause
+                        })?;
                 let relative = if dir == parent { "" } else {
                     dir.strip_prefix(prefix).ok_or_else(|| unread(format_args!("directory outside crate: {dir}")))?
                 };

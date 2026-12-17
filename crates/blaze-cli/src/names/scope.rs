@@ -676,7 +676,7 @@ impl Par for FilePar<'_> {
                         }
                     }
                     let mut failed = None;
-                    jobs.as_mut_slice().reverse();
+                    // The drain is LIFO. Keep the earliest spawned worker's failure.
                     jobs.drop_with_fn(alloc, |job| {
                         match job.join(self.cx) {
                             Ok(local) => {
@@ -687,7 +687,7 @@ impl Par for FilePar<'_> {
                                 }
                             }
                             Err(why) => {
-                                failed.get_or_insert((krate, why));
+                                failed = Some((krate, why));
                             }
                         }
                     });
@@ -768,7 +768,7 @@ impl Par for FilePar<'_> {
             }
         }
         let mut failed = None;
-        jobs.as_mut_slice().reverse();
+        // The drain is LIFO. Keep the earliest spawned worker's failure.
         jobs.drop_with_fn(alloc, |job| {
             match job.join(self.cx) {
                 Ok(local) => {
@@ -779,7 +779,7 @@ impl Par for FilePar<'_> {
                     }
                 }
                 Err(why) => {
-                    failed.get_or_insert((krate, why));
+                    failed = Some((krate, why));
                 }
             }
         });
