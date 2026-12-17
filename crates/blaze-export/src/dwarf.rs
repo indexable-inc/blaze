@@ -616,7 +616,11 @@ fn close_row<'r>(
             return Err(DwarfError::Invalid("DWARF line sequence goes backwards"));
         }
         if line.address < end {
-            ranges.try_push(LineRange { line, end, max_end: end }).map_err(refused)?;
+            // Until index() fills max_end, use its slot for the input ordinal. Equal
+            // ranges then resolve to the last row without allocating a stable sort.
+            let ordinal = u64::try_from(ranges.len())
+                .map_err(|cause| DwarfError::Integer { what: "DWARF line range count", cause })?;
+            ranges.try_push(LineRange { line, end, max_end: ordinal }).map_err(refused)?;
         }
     }
     Ok(())
@@ -768,7 +772,7 @@ pub fn decode_debug_line<'r: 'a, 'a>(
             decode_unit(section.take(unit_len)?, dwarf64, &mut ranges)?;
         }
     }
-    ranges.sort_unstable_by_key(|range| (range.line.address, range.end));
+    ranges.sort_unstable_by_key(|range| (range.line.address, range.end, range.max_end));
     // Store each balanced subtree's largest end at its midpoint. One long sequence
     // overlapping many short ones can otherwise force a linear scan per lookup.
     fn index(ranges: &mut [LineRange<'_>]) -> u64 {

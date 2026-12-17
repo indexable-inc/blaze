@@ -2452,17 +2452,6 @@ mod par_tests {
         }
     }
 
-    fn push_outside(r: &mut Emitted<'_>, name: &str) -> u32 {
-        let sym = Symbol::of_name(name);
-        let idx = u32::try_from(r.targets.len()).unwrap();
-        r.targets.push(Target { space: Space::Outside, symbol: sym });
-        let at = u32::try_from(r.text.len()).unwrap();
-        let len = u32::try_from(name.len()).unwrap();
-        r.text.extend_from_slice(name.as_bytes());
-        r.names.push((sym, at, len));
-        idx
-    }
-
     fn encode_test_record(record: Emitted<'_>) -> CapVec<u8> using alloc: Alloc<'_> {
         encoded(&seal(record).unwrap(), alloc).into_vec()
     }
@@ -2510,7 +2499,7 @@ mod par_tests {
             let mut r = Emitted::new_in(alloc);
             r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes());
             r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes());
-            let ext = push_outside(&mut r, if idx % 2 == 0 { "puts" } else { "exit" });
+            let ext = r.outside(if idx % 2 == 0 { "puts" } else { "exit" });
             r.code.extend_from_slice(&0x9000_0010u32.to_le_bytes());
             r.code.extend_from_slice(&0xF940_0210u32.to_le_bytes());
             r.code.extend_from_slice(&0xD63F_0200u32.to_le_bytes());

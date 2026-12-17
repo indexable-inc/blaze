@@ -3679,13 +3679,17 @@ mod tests {
         let bss_sym = Symbol::of_name("bss_buf");
 
         let mut x64_e = Emitted::new_in(alloc);
-        x64_e.code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0xC3]);
+        with alloc = alloc {
+            x64_e.code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0xC3]);
+        }
         let x64_sealed = ok(seal_x86_64(x64_e), "seal x64 main");
         let x64_rec_bytes = encoded(&x64_sealed, alloc);
 
         let mut a64_e = Emitted::new_in(alloc);
-        a64_e.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
-        a64_e.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+        with alloc = alloc {
+            a64_e.code.extend_from_slice(&0x5280_0540u32.to_le_bytes()); // mov w0, #42
+            a64_e.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
+        }
         let a64_sealed = ok(seal(a64_e), "seal a64 main");
         let a64_rec_bytes = encoded(&a64_sealed, alloc);
 

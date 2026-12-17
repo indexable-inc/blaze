@@ -144,7 +144,7 @@ pub enum ResolveError<'a> {
     Ar { from: Origin<'a>, why: ArError },
     /// A member (or a plain object, named by its file) is not an object W1's reader takes.
     Read { from: Origin<'a>, member: &'a [u8], why: ReadError },
-    /// Two strong definitions of `name` (lld: "duplicate symbol").
+    /// Two strong definitions of `name`, or a definition of the reserved image descriptor.
     Duplicate { name: &'a [u8], first: Origin<'a>, second: Origin<'a> },
     /// A Rust export also defined by a pulled member.
     RustAndNative { name: &'a [u8], from: Origin<'a> },
@@ -562,6 +562,17 @@ impl<'i, 'a> Resolver<'i, 'a> {
     /// walking the sorted lists together (both are subsequences of the sorted names).
     fn finish(self) -> Result<(), ResolveError<'a>> using alloc: Alloc<'_> {
         use crate::synthetic::NonsharedStub;
+
+        // Layout always exports the descriptor. A second definition would give
+        // one name two addresses, leaving the loader's choice to symbol order.
+        let descriptor = crate::image::descriptor_name(self.platform);
+        if let Some(def) = self.names.get(&descriptor).and_then(|state| state.def) {
+            return Err(ResolveError::Duplicate {
+                name: descriptor,
+                first: Origin { package: "blaze-native", file: "<image descriptor>" },
+                second: def.from,
+            });
+        }
 
         let mut active_stubs = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         for (&name, state) in self.names.iter() {

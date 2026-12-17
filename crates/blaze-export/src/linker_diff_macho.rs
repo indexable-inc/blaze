@@ -233,7 +233,7 @@ fn sort_symbols_by(
     }
     {
         let view = symbols.as_slice();
-        order.as_mut_slice().sort_unstable_by(|&a, &b| cmp(&view[a], &view[b]));
+        order.as_mut_slice().sort_unstable_by(|&a, &b| cmp(&view[a], &view[b]).then(a.cmp(&b)));
     }
     let mut rev_sorted: Vec<SymbolInfo> = Vec::with_capacity(n);
     for &orig in order.as_slice().iter().rev() {
@@ -433,13 +433,13 @@ fn chained_fixups(
     for row in rows.chunks_exact(usize::from(import_stride)) {
         let (offset, addend, lib_ordinal, weak_import) = if import_stride == 16 {
             let bits = get64(row, 0);
-            (bits >> 32, get64(row, 8).cast_signed(), get16(row, 0), bits & (1 << 16) != 0)
+            (bits >> 32, i64::from_le_bytes(get64(row, 8).to_le_bytes()), get16(row, 0), bits & (1 << 16) != 0)
         } else {
             let bits = get32(row, 0);
             let ordinal = u16::from(row[0]);
             // Dyld reserves the top fifteen ordinals for special lookups.
             let ordinal = if ordinal > 0xf0 { ordinal | 0xff00 } else { ordinal };
-            let addend = if import_stride == 8 { i64::from(get32(row, 4).cast_signed()) } else { 0 };
+            let addend = if import_stride == 8 { i64::from(i32::from_le_bytes(get32(row, 4).to_le_bytes())) } else { 0 };
             (u64::from(bits >> 9), addend, ordinal, bits & (1 << 8) != 0)
         };
         let name = zstr(tail(names, offset, "Mach-O chained import name")?)?;
@@ -535,7 +535,7 @@ fn walk_chain(
             (import.name, addend, reloc_kind)
         } else {
             let target = (word & 0xf_ffff_ffff) | (((word >> 36) & 0xff) << 56);
-            ("", target.cast_signed(), u32::from(kind))
+            ("", i64::from_le_bytes(target.to_le_bytes()), u32::from(kind))
         };
         budget.charge_relocation(name.len())?;
         image.relocs.push(RelocInfo { offset, kind: reloc_kind, symbol: String::from_str(name), addend, is_bind });

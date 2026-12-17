@@ -1253,7 +1253,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                         return Err(ExportError::TooLarge { what: "ELF native import", len: u64::from(import) });
                     }
                     let sym = native_sym_base + u64::from(import);
-                    ((sym << 32) | kind, addend.cast_unsigned())
+                    ((sym << 32) | kind, u64::from_le_bytes(addend.to_le_bytes()))
                 }
                 ElfRelaKind::TlsDesc { offset } => (rel_tlsdesc, offset),
                 ElfRelaKind::TlsTpRel { offset } => (rel_tls_tprel, offset),

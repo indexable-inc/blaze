@@ -46,7 +46,8 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// 6: invalidate images that accepted misaligned branches or truncated unwind records.
 /// 7: invalidate images with overlapping relocations, invalid TLS offsets or split EH fields.
 /// 8: invalidate images with wrapped addends or invalid instruction relocations.
-pub const LAYOUT_VERSION: u32 = 8;
+/// 9: invalidate images with a second definition of the descriptor export.
+pub const LAYOUT_VERSION: u32 = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS arm64: 0x4000; Linux arm64: 0x10000; Linux x86-64: 0x1000
@@ -2576,6 +2577,29 @@ mod x86_64_tests {
                 push_shdr(&mut out, rela_name, 4, 0, rela_off, 24, 7, target, 8, 24);
             }
             out
+        }
+    }
+
+    #[test]
+    fn descriptor_export_has_one_definition() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = ElfObjBuilder::new(EM_X86_64);
+        b.text.push(0xc3);
+        b.sym("__blaze_native_v1", 1, 2, 1, 0, 1);
+        let bytes = b.build();
+        let from = Origin { package: "test", file: "collision.o" };
+        let inputs = [Input { from, kind: InputKind::Object, bytes: &bytes }];
+        let wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
+        match plan(Platform::LinuxX86_64, &inputs, wanted, FixedState, alloc) {
+            Err(crate::resolve::ResolveError::Duplicate { name, second, .. }) => {
+                assert_eq!(name, b"__blaze_native_v1");
+                assert_eq!(second, from);
+            }
+            Err(error) => panic!("unexpected resolution error: {error:?}"),
+            Ok(resolved) => {
+                resolved.drop_with(alloc);
+                panic!("accepted a second descriptor export");
+            }
         }
     }
 
