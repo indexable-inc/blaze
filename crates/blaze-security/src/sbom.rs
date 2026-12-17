@@ -377,7 +377,7 @@ using alloc: Alloc<'_>
             *mark = VISITING;
             path.push(cur);
             match fns.get(cur).ok_or((idx, None))?.caller_idx {
-                Some(parent) => cur = usize::try_from(parent).map_err(|_| (idx, Some(parent)))?,
+                Some(parent) => cur = bstd::int::idx(parent),
                 None => break,
             }
         }
@@ -450,8 +450,8 @@ using alloc: Alloc<'_>
     });
 
     // Canonical reachable function permutation + inverse index map for `caller_idx`.
-    let mut fn_order = LinearGuard::new(Vec::<(usize, &ReachableFn)>::new(), |v| v.drop_with(cap));
-    for entry in fns.iter().enumerate() {
+    let mut fn_order = LinearGuard::new(Vec::<(u32, &ReachableFn)>::new(), |v| v.drop_with(cap));
+    for entry in (0..fn_count).zip(fns) {
         fn_order.push(entry);
     }
     fn_order.as_mut_slice().sort_by(|(_, a), (_, b)| {
@@ -468,8 +468,7 @@ using alloc: Alloc<'_>
         old_to_new.push(0);
     }
     for (new_idx, &(old_idx, _)) in (0..fn_count).zip(fn_order.as_slice()) {
-        // old_idx comes directly from enumerating fns, with one slot per function.
-        *old_to_new.as_mut_slice().get_mut(old_idx).ok_or(too_many_fns)? = new_idx;
+        *old_to_new.as_mut_slice().get_mut(bstd::int::idx(old_idx)).ok_or(too_many_fns)? = new_idx;
     }
 
     let mut out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
@@ -496,12 +495,11 @@ using alloc: Alloc<'_>
         let remapped_caller = match f.caller_idx {
             Some(old_parent) => {
                 let invalid = SbomBuildError::InvalidCallerIndex {
-                    fn_index: u32::try_from(old_idx).map_err(|_| too_many_fns)?,
+                    fn_index: old_idx,
                     caller_idx: old_parent,
                     fn_count,
                 };
-                let parent = usize::try_from(old_parent).map_err(|_| invalid)?;
-                *old_to_new.as_slice().get(parent).ok_or(invalid)?
+                *old_to_new.as_slice().get(bstd::int::idx(old_parent)).ok_or(invalid)?
             }
             None => NO_CALLER_SENTINEL,
         };
@@ -538,46 +536,6 @@ using alloc: Alloc<'_>
     })
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
-    fn take_exact<const N: usize>(&mut self) -> Result<[u8; N], SbomVerifyError> {
-        let end = self.pos.checked_add(N).ok_or(SbomVerifyError::Truncated)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(SbomVerifyError::Truncated)?;
-        self.pos = end;
-        slice.try_into().map_err(|_| SbomVerifyError::Truncated)
-    }
-
-    fn take_u8(&mut self) -> Result<u8, SbomVerifyError> {
-        let [b] = self.take_exact::<1>()?;
-        Ok(b)
-    }
-
-    fn take_u32(&mut self) -> Result<u32, SbomVerifyError> {
-        Ok(u32::from_le_bytes(self.take_exact::<4>()?))
-    }
-
-    fn take_str(&mut self) -> Result<String, SbomVerifyError> using alloc: Alloc<'_> {
-        let len = usize::try_from(self.take_u32()?).map_err(|_| SbomVerifyError::Truncated)?;
-        let end = self.pos.checked_add(len).ok_or(SbomVerifyError::Truncated)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(SbomVerifyError::Truncated)?;
-        self.pos = end;
-        let text = core::str::from_utf8(slice).map_err(|_| SbomVerifyError::InvalidUtf8)?;
-        Ok(String::from_str(text))
-    }
-}
-
 /// Verifies `attestation` against `public_key` **before** parsing or trusting any SBOM field:
 /// 1. Enforces [`MAX_SBOM_BYTES`].
 /// 2. Checks `attestation.signer_pubkey == *public_key`.
@@ -611,7 +569,8 @@ using alloc: Alloc<'_>
     .map_err(SbomVerifyError::InvalidSignature)?;
 
     // Cryptographic authenticity is now proven; parse `BZSBM01` strictly.
-    let mut cur = Cursor::new(payload);
+    let mut cur = crate::Cursor::new(payload, SbomVerifyError::Truncated);
+    let invalid_utf8 = SbomVerifyError::InvalidUtf8;
     let magic = cur.take_exact::<7>()?;
     if magic != SBOM_MAGIC {
         return Err(SbomVerifyError::InvalidMagic);
@@ -621,8 +580,8 @@ using alloc: Alloc<'_>
         return Err(SbomVerifyError::UnsupportedVersion { version });
     }
 
-    let binary_name = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
-    let target_triple = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
+    let binary_name = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
+    let target_triple = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
     let binary_sha256 = cur.take_exact::<32>()?;
 
     let pkg_count = cur.take_u32()?;
@@ -633,10 +592,10 @@ using alloc: Alloc<'_>
         v.drop_with_alloc_elems(cap);
     });
     for _ in 0..pkg_count {
-        let name = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
-        let version_str = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
+        let name = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
+        let version_str = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
         let source_digest = cur.take_exact::<32>()?;
-        let license = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
+        let license = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
         packages.push(SbomPackage {
             name: LinearGuard::dismiss(name),
             version: LinearGuard::dismiss(version_str),
@@ -654,8 +613,8 @@ using alloc: Alloc<'_>
     });
     for _ in 0..fn_count {
         let def_hash = cur.take_exact::<32>()?;
-        let crate_name = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
-        let symbol_path = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
+        let crate_name = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
+        let symbol_path = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
         let emitted_bytes = cur.take_u32()?;
         let caller_raw = cur.take_u32()?;
         let caller_idx = if caller_raw == NO_CALLER_SENTINEL { None } else { Some(caller_raw) };
@@ -668,8 +627,8 @@ using alloc: Alloc<'_>
         });
     }
 
-    if cur.remaining() != 0 {
-        return Err(SbomVerifyError::TrailingBytes { remaining: cur.remaining() });
+    if !cur.wire.is_empty() {
+        return Err(SbomVerifyError::TrailingBytes { remaining: cur.wire.remaining() });
     }
 
     if let Err((fn_index, bad_caller)) = validate_caller_graph(reachable_fns.as_slice(), fn_count) {
@@ -746,9 +705,7 @@ using alloc: Alloc<'_>
         let mut current = Some(start);
         while let Some(f) = current {
             chain.push(String::from_str(f.symbol_path.as_str()));
-            current = f.caller_idx.and_then(|parent| {
-                fns.get(usize::try_from(parent).unwrap_or(usize::MAX))
-            });
+            current = f.caller_idx.and_then(|parent| fns.get(bstd::int::idx(parent)));
         }
         chain.as_mut_slice().reverse();
         call_chains.push(LinearGuard::dismiss(chain));

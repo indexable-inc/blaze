@@ -333,15 +333,20 @@ fn truncated_and_flipped_bytes_never_panic() {
     // Every byte flipped: a format error, a refusal or (a flip the check cannot see, as in a
     // reserved bit of a def key it then finds missing) a check result; never a panic.
     let mut m = b;
+    let mut refusals = 0usize;
     for i in 0..m.0.len() {
         m.0[i] ^= 0xff;
         if let Ok(view) = View::read(&m.0) {
             let mut tys = TestTys::new();
             let mut checker = Checker::new_in(alloc());
-            let _ = checker.check(view, &mut tys, &fx.world, fx.solver.env_clauses(fx.env));
+            match checker.check(view, &mut tys, &fx.world, fx.solver.env_clauses(fx.env)) {
+                Ok(checked) => assert_eq!(checked.cost().rows, u64::from(view.rows())),
+                Err(_) => refusals += 1,
+            }
         }
         m.0[i] ^= 0xff;
     }
+    assert!(refusals > 0, "no structurally valid mutation was refused");
 }
 
 const ENV: &str = "

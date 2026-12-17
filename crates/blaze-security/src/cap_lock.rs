@@ -930,52 +930,6 @@ using alloc: Alloc<'_>
     Ok(LinearGuard::dismiss(out))
 }
 
-struct LockCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> LockCursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
-    }
-
-    fn take_exact<const N: usize>(&mut self) -> Result<[u8; N], CapLockCodecError> {
-        let end = self.pos.checked_add(N).ok_or(CapLockCodecError::Truncated)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(CapLockCodecError::Truncated)?;
-        self.pos = end;
-        slice.try_into().map_err(|_| CapLockCodecError::Truncated)
-    }
-
-    fn take_u8(&mut self) -> Result<u8, CapLockCodecError> {
-        let [b] = self.take_exact::<1>()?;
-        Ok(b)
-    }
-
-    fn take_u16(&mut self) -> Result<u16, CapLockCodecError> {
-        Ok(u16::from_le_bytes(self.take_exact::<2>()?))
-    }
-
-    fn take_u32(&mut self) -> Result<u32, CapLockCodecError> {
-        Ok(u32::from_le_bytes(self.take_exact::<4>()?))
-    }
-
-    fn take_str(&mut self) -> Result<String, CapLockCodecError>
-    using alloc: Alloc<'_>
-    {
-        let len = usize::try_from(self.take_u32()?).map_err(|_| CapLockCodecError::Truncated)?;
-        let end = self.pos.checked_add(len).ok_or(CapLockCodecError::Truncated)?;
-        let slice = self.bytes.get(self.pos..end).ok_or(CapLockCodecError::Truncated)?;
-        self.pos = end;
-        let text = core::str::from_utf8(slice).map_err(|_| CapLockCodecError::InvalidUtf8)?;
-        Ok(String::from_str(text))
-    }
-}
-
 /// Decodes and strictly validates a canonical `BZCLK01` capability lockfile.
 ///
 /// Rejects oversized inputs, invalid magic/version, truncated or trailing bytes, invalid UTF-8,
@@ -992,7 +946,8 @@ using alloc: Alloc<'_>
         });
     }
 
-    let mut cur = LockCursor::new(bytes);
+    let mut cur = crate::Cursor::new(bytes, CapLockCodecError::Truncated);
+    let invalid_utf8 = CapLockCodecError::InvalidUtf8;
     let magic = cur.take_exact::<7>()?;
     if magic != CAP_LOCK_MAGIC {
         return Err(CapLockCodecError::InvalidMagic);
@@ -1004,7 +959,7 @@ using alloc: Alloc<'_>
     let count = cur.take_u32()?;
     if count > MAX_CAP_LOCK_ENTRIES {
         return Err(CapLockCodecError::TooManyEntries {
-            count: usize::try_from(count).unwrap_or(usize::MAX),
+            count: bstd::int::idx(count),
         });
     }
 
@@ -1012,8 +967,8 @@ using alloc: Alloc<'_>
         v.drop_with_alloc_elems(cap);
     });
     for entry_index in 0..count {
-        let crate_name = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
-        let version_str = LinearGuard::new(cur.take_str()?, |s| s.drop_with(cap));
+        let crate_name = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
+        let version_str = LinearGuard::new(cur.take_str(invalid_utf8)?, |s| s.drop_with(cap));
         let blake3_tree_hash = cur.take_exact::<32>()?;
         let raw_bits = cur.take_u16()?;
         let granted_caps = CapMask::from_raw(raw_bits)
@@ -1046,8 +1001,8 @@ using alloc: Alloc<'_>
         });
     }
 
-    if cur.remaining() != 0 {
-        return Err(CapLockCodecError::TrailingBytes { remaining: cur.remaining() });
+    if !cur.wire.is_empty() {
+        return Err(CapLockCodecError::TrailingBytes { remaining: cur.wire.remaining() });
     }
 
     Ok(LinearGuard::dismiss(entries))

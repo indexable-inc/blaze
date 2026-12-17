@@ -344,6 +344,12 @@ impl fmt::Display for KernelError {
 
 impl core::error::Error for KernelError {}
 
+/// Kernel tables, proof nodes and export line numbers share a 32-bit limit.
+/// Running out of indices is a resource limit, never evidence of an unsolvable goal.
+pub(super) fn kernel_index(index: usize) -> Result<u32, KernelError> {
+    u32::try_from(index).map_err(|_| KernelError::DepthExceeded)
+}
+
 /// Proof verification summary returned by [`KernelEnv::verify_theorem`].
 #[derive(Debug)]
 pub struct VerifiedTheorem<'a> {
@@ -1176,8 +1182,8 @@ impl<'a> KernelEnv<'a> {
         if names.is_empty() {
             return Ok(NameRange { start: 0, len: 0 });
         }
-        let start = len32(self.name_lists.0.len()).map_err(|_| KernelError::DepthExceeded)?;
-        let len = len32(names.len()).map_err(|_| KernelError::DepthExceeded)?;
+        let start = kernel_index(self.name_lists.0.len())?;
+        let len = kernel_index(names.len())?;
         start.checked_add(len).ok_or(KernelError::DepthExceeded)?;
         with alloc = self.alloc {
             self.name_lists.0.extend_from_slice(names);
@@ -1189,8 +1195,8 @@ impl<'a> KernelEnv<'a> {
         if rules.is_empty() {
             return Ok(RuleRange { start: 0, len: 0 });
         }
-        let start = len32(self.rec_rules.0.len()).map_err(|_| KernelError::DepthExceeded)?;
-        let len = len32(rules.len()).map_err(|_| KernelError::DepthExceeded)?;
+        let start = kernel_index(self.rec_rules.0.len())?;
+        let len = kernel_index(rules.len())?;
         start.checked_add(len).ok_or(KernelError::DepthExceeded)?;
         with alloc = self.alloc {
             self.rec_rules.0.extend_from_slice(rules);
@@ -3764,7 +3770,7 @@ impl<'a> KernelEnv<'a> {
         for (line_idx, raw_line) in src.lines().enumerate() {
             // Each line increments at most one summary counter. Reject the first
             // unrepresentable line before any counter can wrap.
-            let line_no = len32(line_idx + 1).map_err(|_| KernelError::DepthExceeded)?;
+            let line_no = kernel_index(line_idx + 1)?;
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with("--") || line.starts_with("//") {
                 continue;
@@ -3902,8 +3908,9 @@ impl<'a> KernelEnv<'a> {
                         let value = lookup_export_expr(&exp_exprs, val_idx, line_no)?;
 
                         // Optional lean4export reducibility hint (`O`, `A`, or `R <height>`).
-                        if let Some(hint @ ("O" | "A" | "R")) = tokens.clone().next() {
-                            let _ = tokens.next();
+                        let mut after_hint = tokens.clone();
+                        if let Some(hint @ ("O" | "A" | "R")) = after_hint.next() {
+                            tokens = after_hint;
                             if hint == "R" {
                                 let _height = parse_u32_tok(&mut tokens, line_no)?;
                             }
@@ -3959,7 +3966,7 @@ impl<'a> KernelEnv<'a> {
                 }
             } else {
                 // Indexed item line: `<id> <TAG> <args...>`.
-                let id = parse_u32_str(first, line_no)?;
+                let id = parse_export_uint::<u32>(first, line_no)?;
                 let tag = tokens.next().ok_or(KernelError::ExportParseError {
                     line: line_no,
                     kind: ExportParseKind::MissingToken,
@@ -4073,7 +4080,7 @@ impl<'a> KernelEnv<'a> {
                         let lvls = with alloc = self.alloc {
                             let mut lvls = guard(Vec::new(), alloc);
                             for tok in &mut tokens {
-                                let uidx = parse_u32_str(tok, line_no)?;
+                                let uidx = parse_export_uint::<u32>(tok, line_no)?;
                                 lvls.0.push(lookup_export_level(&exp_levels, uidx, line_no)?);
                             }
                             lvls
@@ -4146,31 +4153,23 @@ impl<'a> KernelEnv<'a> {
                         summary.exprs += 1;
                     }
                     "#ELS" => {
+                        let invalid_hex = KernelError::ExportParseError {
+                            line: line_no,
+                            kind: ExportParseKind::InvalidHexString,
+                        };
                         let bytes = with alloc = self.alloc {
                             let mut bytes = guard(Vec::new(), alloc);
                             for hex_tok in &mut tokens {
-                                if hex_tok.len() != 2 || !hex_tok.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                    return Err(KernelError::ExportParseError {
-                                        line: line_no,
-                                        kind: ExportParseKind::InvalidHexString,
-                                    });
+                                // from_str_radix accepts a leading plus, but #ELS requires two digits.
+                                if hex_tok.len() != 2 || hex_tok.starts_with('+') {
+                                    return Err(invalid_hex);
                                 }
-                                let b = u8::from_str_radix(hex_tok, 16).map_err(|_| {
-                                    KernelError::ExportParseError {
-                                        line: line_no,
-                                        kind: ExportParseKind::InvalidHexString,
-                                    }
-                                })?;
+                                let b = u8::from_str_radix(hex_tok, 16).map_err(|_| invalid_hex)?;
                                 bytes.0.push(b);
                             }
                             bytes
                         };
-                        let text = core::str::from_utf8(bytes.0.as_slice()).map_err(|_| {
-                            KernelError::ExportParseError {
-                                line: line_no,
-                                kind: ExportParseKind::InvalidHexString,
-                            }
-                        })?;
+                        let text = core::str::from_utf8(bytes.0.as_slice()).map_err(|_| invalid_hex)?;
                         let s_id = self.intern_name(text);
                         if s_id.0 == u32::MAX {
                             return Err(KernelError::DepthExceeded);
@@ -4796,12 +4795,15 @@ fn is_export_name(text: &str) -> bool {
         && !text.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
-fn parse_u32_str(s: &str, line: u32) -> Result<u32, KernelError> {
+fn parse_export_uint<T: core::str::FromStr<Err = core::num::ParseIntError>>(
+    s: &str,
+    line: u32,
+) -> Result<T, KernelError> {
+    let invalid = KernelError::ExportParseError { line, kind: ExportParseKind::InvalidInteger };
     if s.starts_with('+') {
-        return Err(KernelError::ExportParseError { line, kind: ExportParseKind::InvalidInteger });
+        return Err(invalid);
     }
-    s.parse::<u32>()
-        .map_err(|_| KernelError::ExportParseError { line, kind: ExportParseKind::InvalidInteger })
+    s.parse::<T>().map_err(|_| invalid)
 }
 
 fn parse_u32_tok<'s>(
@@ -4812,7 +4814,7 @@ fn parse_u32_tok<'s>(
         line,
         kind: ExportParseKind::MissingToken,
     })?;
-    parse_u32_str(tok, line)
+    parse_export_uint(tok, line)
 }
 
 fn parse_u64_tok<'s>(
@@ -4823,11 +4825,7 @@ fn parse_u64_tok<'s>(
         line,
         kind: ExportParseKind::MissingToken,
     })?;
-    if tok.starts_with('+') {
-        return Err(KernelError::ExportParseError { line, kind: ExportParseKind::InvalidInteger });
-    }
-    tok.parse::<u64>()
-        .map_err(|_| KernelError::ExportParseError { line, kind: ExportParseKind::InvalidInteger })
+    parse_export_uint(tok, line)
 }
 
 fn lookup_export_name<'a>(
@@ -4871,7 +4869,7 @@ fn parse_export_name_list<'buf, 's>(
 ) -> Result<&'buf [NameId], KernelError> using alloc: Alloc<'_> {
     out.clear();
     for tok in tokens {
-        let idx_val = parse_u32_str(tok, line)?;
+        let idx_val = parse_export_uint::<u32>(tok, line)?;
         out.push(lookup_export_name(map, idx_val, line)?);
     }
     Ok(out.as_slice())
@@ -4997,7 +4995,6 @@ mod tests {
         let b2 = env.mk_bvar(2);
         let b3 = env.mk_bvar(3);
         let b4 = env.mk_bvar(4);
-        let b5 = env.mk_bvar(5);
 
         // motive : ∀ (x : α [b1]), Eq α [b2] a [b1] x [b0] → Sort v
         let eq_a_x = env.mk_apps(eq_u, &[b2, b1, b0]);
@@ -5025,7 +5022,6 @@ mod tests {
         let rhs_l2 = env.mk_lam(motive_ty, rhs_l3);
         let rhs_l1 = env.mk_lam(b0, rhs_l2);
         let rhs = env.mk_lam(sort_u, rhs_l1);
-        let _ = b5;
 
         env.check_decl(Decl::Recursor {
             name: eq_rec_n,
@@ -5922,14 +5918,12 @@ mod tests {
         //   - `b = Flat`: `hab : Dir.sub Subtree Flat` reduces to `False`, eliminate via `False.rec`!
         let sub_sub_flat = env.mk_apps(dir_sub_c, &[subtree_c, flat_c]);
         let sub_flat_c_1 = env.mk_apps(dir_sub_c, &[flat_c, b1]);
-        let goal_sub_c = env.mk_apps(dir_sub_c, &[subtree_c, b2]); // under (c=b2, hab=b1, hbc=b0)
         let sub_sub_c_3 = env.mk_apps(dir_sub_c, &[subtree_c, b3]);
         let false_elim_motive = env.mk_lam(false_c, sub_sub_c_3);
         let elim_hab = env.mk_apps(false_rec_0, &[false_elim_motive, b1]);
         let case_sub_flat_l2 = env.mk_lam(sub_flat_c_1, elim_hab);
         let case_sub_flat_l1 = env.mk_lam(sub_sub_flat, case_sub_flat_l2);
         let case_sub_flat = env.mk_lam(dir_c, case_sub_flat_l1);
-        let _ = goal_sub_c;
 
         //   - `b = Subtree`: `hbc : Dir.sub Subtree c`, which IS the goal `Dir.sub Subtree c`!
         let sub_sub_sub = env.mk_apps(dir_sub_c, &[subtree_c, subtree_c]);

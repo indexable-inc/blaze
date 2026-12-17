@@ -284,10 +284,11 @@ fn validate_func(func: &AirFunc) -> Result<(), AirMalformedError> {
     if func.nodes.is_empty() {
         return Err(AirMalformedError::EmptyFunction);
     }
-    if func.nodes.len() > MAX_AIR_NODES {
+    let max = MAX_AIR_NODES.min(usize::from(u16::MAX));
+    if func.nodes.len() > max {
         return Err(AirMalformedError::TooManyNodes {
             count: func.nodes.len(),
-            max: MAX_AIR_NODES,
+            max,
         });
     }
     if usize::from(func.root.0) >= func.nodes.len() {
@@ -296,13 +297,10 @@ fn validate_func(func: &AirFunc) -> Result<(), AirMalformedError> {
             node_count: func.nodes.len(),
         });
     }
-    for (idx, &op) in func.nodes.iter().enumerate() {
-        let node_id = AirNodeId(u16::try_from(idx).map_err(|_| AirMalformedError::TooManyNodes {
-            count: func.nodes.len(),
-            max: MAX_AIR_NODES,
-        })?);
+    for (idx, &op) in (0..u16::MAX).zip(func.nodes.iter()) {
+        let node_id = AirNodeId(idx);
         let check_ref = |target: AirNodeId| -> Result<(), AirMalformedError> {
-            if usize::from(target.0) >= idx {
+            if target.0 >= idx {
                 return Err(AirMalformedError::NonTopologicalRef { node: node_id, target });
             }
             Ok(())

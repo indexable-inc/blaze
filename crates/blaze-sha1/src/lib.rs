@@ -226,59 +226,47 @@ fn compress(state: &mut [u32; 5], block: &[u8]) {
         }
     }
 
-    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    let mut working = *state;
+    let choose = |b: u32, c: u32, d: u32| d ^ (b & (c ^ d));
+    let parity = |b: u32, c: u32, d: u32| b ^ c ^ d;
+    let majority = |b: u32, c: u32, d: u32| (b & c) | (d & (b | c));
 
-    macro_rules! expand {
-        () => {{
-            // Oldest word first. Each round consumes the word at distance 16.
-            let v = (w[13] ^ w[8] ^ w[2] ^ w[0]).rotate_left(1);
-            w.rotate_left(1);
-            w[15] = v;
-            v
-        }};
-    }
-
-    macro_rules! step {
-        ($f:expr, $k:expr, $wi:expr) => {{
-            let t = a.rotate_left(5).wrapping_add($f).wrapping_add(e).wrapping_add($k).wrapping_add($wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = t;
-        }};
-    }
-
-    // Rounds 0..20: Ch(b, c, d) = (b & c) | (!b & d), written d ^ (b & (c ^ d)).
     for &word in &w {
-        step!(d ^ (b & (c ^ d)), 0x5a82_7999, word);
+        step(&mut working, choose, 0x5a82_7999, word);
     }
     for _ in 16..20 {
-        let wi = expand!();
-        step!(d ^ (b & (c ^ d)), 0x5a82_7999, wi);
+        step(&mut working, choose, 0x5a82_7999, expand(&mut w));
     }
-    // Rounds 20..40: Parity.
     for _ in 20..40 {
-        let wi = expand!();
-        step!(b ^ c ^ d, 0x6ed9_eba1, wi);
+        step(&mut working, parity, 0x6ed9_eba1, expand(&mut w));
     }
-    // Rounds 40..60: Maj(b, c, d), written (b & c) | (d & (b | c)).
     for _ in 40..60 {
-        let wi = expand!();
-        step!((b & c) | (d & (b | c)), 0x8f1b_bcdc, wi);
+        step(&mut working, majority, 0x8f1b_bcdc, expand(&mut w));
     }
-    // Rounds 60..80: Parity.
     for _ in 60..80 {
-        let wi = expand!();
-        step!(b ^ c ^ d, 0xca62_c1d6, wi);
+        step(&mut working, parity, 0xca62_c1d6, expand(&mut w));
     }
 
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
+    for (word, add) in state.iter_mut().zip(working) {
+        *word = word.wrapping_add(add);
+    }
     wipe(&mut w);
+}
+
+// Oldest word first. Each round consumes the word at distance 16.
+#[inline(always)]
+fn expand(w: &mut [u32; 16]) -> u32 {
+    let v = (w[13] ^ w[8] ^ w[2] ^ w[0]).rotate_left(1);
+    w.rotate_left(1);
+    w[15] = v;
+    v
+}
+
+#[inline(always)]
+fn step(working: &mut [u32; 5], f: impl FnOnce(u32, u32, u32) -> u32, k: u32, word: u32) {
+    let [a, b, c, d, e] = *working;
+    let t = a.rotate_left(5).wrapping_add(f(b, c, d)).wrapping_add(e).wrapping_add(k).wrapping_add(word);
+    *working = [t, a, b.rotate_left(30), c, d];
 }
 
 #[cfg(test)]

@@ -76,6 +76,7 @@
     "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-int and blaze-sim (dev blaze-hex unused in src)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run.",
     "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. The as_array call in lanes.rs is on Simd. deny(unsafe_code), conditional forbid(unsafe_code), Mode key comparison and keyed state and output scrubbing are unchanged.",
     "H304 static review of all six production safety rules found no remaining violations. Nine in-source tests now check sticky stream rejection, unchanged XOF and batch buffers, checked stripe errors and first-block truncation. No compilation or tests run.",
-    "H350 static review found no production as casts. No stored-allocator vectors. Numeric casts occur only in the test module. The target and Miri conditions on unsafe code and SIMD dispatch are unchanged. No compilation or tests ran."
+    "H350 static review found no production as casts. No stored-allocator vectors. Numeric casts occur only in the test module. The target and Miri conditions on unsafe code and SIMD dispatch are unchanged. No compilation or tests ran.",
+    "H357 static review of 8 source files found no allow attributes, ignored results, production as casts or legacy containers. Replaced 5 macros with functions sharing round logic across scalar, paired and SIMD paths. No compilation or tests ran."
   ]
 }

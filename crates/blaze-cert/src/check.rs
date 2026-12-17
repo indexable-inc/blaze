@@ -936,11 +936,11 @@ impl<'a> Checker<'a> {
                         if at.own_generics == 0 && idx(args.len) != tail.len() {
                             return Err(CheckError::ObjectProjections { step });
                         }
-                        for (i, &slot) in tail.iter().enumerate() {
+                        // list_into copied exactly witness.len entries, including self.
+                        for (i, &slot) in (0..witness.len).zip(tail) {
                             if !is_region(tys.kind(slot)) {
                                 break;
                             }
-                            let i = len32(i).map_err(|_| refuse)?;
                             if i >= args.len || !(with alloc = self.alloc {
                                 same(tys, slot, tys.list_get(args, i), &mut w.pairs.0, cost)
                             }).map_err(solve(step))? {
@@ -1190,7 +1190,7 @@ fn fold_object<T: Tys>(
     let mut pending = 1usize;
     fold::fold(tys, scratch, root, |tys, t| {
         while exits.0.last() == Some(&pending) {
-            let _ = exits.0.pop();
+            exits.0.pop().ok_or(SolveError::Malformed(bad_pred()))?;
         }
         pending = pending.checked_sub(1).ok_or(SolveError::Malformed(bad_pred()))?;
         if !tys.flags(t).has(Flags::HAS_ALIAS) {
@@ -1824,7 +1824,7 @@ fn same_with<T: Tys>(
         cost.nodes_compared += 1;
         let (x, y) = (tys.shallow_resolve(x), tys.shallow_resolve(y));
         while binders.0.last().is_some_and(|&(base, _)| base > pairs.len()) {
-            let _ = binders.0.pop();
+            binders.0.pop().ok_or(SolveError::Malformed(bad_pred()))?;
         }
         let (kx, ky) = (tys.kind(x), tys.kind(y));
         for (t, k) in [(x, kx), (y, ky)] {

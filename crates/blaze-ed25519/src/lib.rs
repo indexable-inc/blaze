@@ -198,24 +198,26 @@ impl VerifyingKey {
         signature: &[u8; 64],
         plant: impl Planted<Plant>,
     ) -> Result<(), Refused> {
-        let (r, s) = signature.split_at(32);
-        let r_bytes: &[u8; 32] = r.try_into().map_err(|_| Refused::Mismatch)?;
-        let s_bytes: &[u8; 32] = s.try_into().map_err(|_| Refused::Mismatch)?;
-        if !scalar::is_canonical_planted(s_bytes, plant) && !plant.has(Plant::SRangeUnchecked) {
+        let mut r_bytes = [0u8; 32];
+        let mut s_bytes = [0u8; 32];
+        let (r, s) = signature.split_at(r_bytes.len());
+        r_bytes.copy_from_slice(r);
+        s_bytes.copy_from_slice(s);
+        if !scalar::is_canonical_planted(&s_bytes, plant) && !plant.has(Plant::SRangeUnchecked) {
             return Err(Refused::SNotBelowOrder);
         }
-        let r = decode_r(r_bytes, plant).map_err(Refused::REncoding)?;
+        let r = decode_r(&r_bytes, plant).map_err(Refused::REncoding)?;
         if r.is_small_order_planted(plant) {
             return Err(Refused::RSmallOrder);
         }
         let mut hasher = sha512::Sha512::new();
-        hasher.update(r_bytes);
+        hasher.update(&r_bytes);
         hasher.update(&self.bytes);
         for part in parts {
             hasher.update(part);
         }
         let k = scalar::reduce_wide(&hasher.finalize());
-        let s = scalar::from_bytes(s_bytes);
+        let s = scalar::from_bytes(&s_bytes);
         let r_check = point::double_scalar_mul_basepoint(&k, &self.minus_a, &s);
         if same_point(&r_check, &r, plant) { Ok(()) } else { Err(Refused::Mismatch) }
     }

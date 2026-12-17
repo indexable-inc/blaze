@@ -299,7 +299,6 @@ impl Prelude {
     /// `Nat` literal iota reduction and `Nat.zero`/`Nat.succ` definitional equality.
     #[inline]
     pub fn mk_nat(&self, env: &mut KernelEnv<'_>, n: u64) -> ExprId {
-        let _ = self.ty_nat;
         env.mk_lit_nat(n)
     }
 
