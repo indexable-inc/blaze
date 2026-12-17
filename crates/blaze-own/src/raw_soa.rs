@@ -14,6 +14,7 @@ use core::{
 };
 
 use crate::{
+    blaze_int::idx,
     brand::{Brand, BrandedAlloc, BrandedBump, DropWith},
     error::{AllocFailure, fail_in},
     soa::{
@@ -39,7 +40,7 @@ impl<C: Columns> CompactRaw<'_, C> {
         let unseen = c.total - c.read;
         if unseen > 0 && c.read != c.write {
             // SAFETY: rows `read..total` hold values; `write..` below them are empty.
-            unsafe { shift::<C>(c.cols, c.read as usize, c.write as usize, unseen as usize) };
+            unsafe { shift::<C>(c.cols, idx(c.read), idx(c.write), idx(unseen)) };
         }
         *c.len = c.write + unseen;
     }
@@ -54,9 +55,9 @@ impl<C: Columns> CompactRaw<'_, C> {
 ///   allocated.
 /// - When `C::ROW_SIZE != 0 && cap == 0`: `len == 0`, `base == dangling_for::<C>()`, and nothing
 ///   is allocated.
-/// - Otherwise `base` is a live block allocated for `layout_for::<C>(cap as usize)` by the
+/// - Otherwise `base` is a live block allocated for `layout_for::<C>(idx(cap))` by the
 ///   matching branded allocator/arena, column `field` starts at
-///   `col_start_in::<C>(base, cap as usize, field)`, `len <= cap`, and rows `0..len` of every
+///   `col_start_in::<C>(base, idx(cap), field)`, `len <= cap`, and rows `0..len` of every
 ///   column hold initialized values.
 pub(crate) struct RawSoa<C: Columns> {
     base: NonNull<u8>,
@@ -78,12 +79,12 @@ impl<C: Columns> RawSoa<C> {
 
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
-        self.len as usize
+        idx(self.len)
     }
 
     #[inline(always)]
     pub(crate) fn capacity(&self) -> usize {
-        self.cap as usize
+        idx(self.cap)
     }
 
     #[inline(always)]
@@ -93,22 +94,22 @@ impl<C: Columns> RawSoa<C> {
 
     #[inline(always)]
     pub(crate) fn cols(&self) -> Cols {
-        starts_in::<C>(self.base, self.cap as usize)
+        starts_in::<C>(self.base, self.capacity())
     }
 
     #[inline(always)]
     fn col_start(&self, field: usize) -> *mut u8 {
-        col_start_in::<C>(self.base, self.cap as usize, field)
+        col_start_in::<C>(self.base, self.capacity(), field)
     }
 
     #[inline(always)]
     fn raw_parts(&self) -> (NonNull<u8>, usize, usize) {
-        (self.base, self.len as usize, self.cap as usize)
+        (self.base, self.len(), self.capacity())
     }
 
     #[inline(always)]
     pub(crate) fn needs_to_grow(&self, additional: usize) -> bool {
-        additional > (self.cap - self.len) as usize
+        additional > idx(self.cap - self.len)
     }
 
     #[inline]
@@ -116,7 +117,7 @@ impl<C: Columns> RawSoa<C> {
         if C::ROW_SIZE == 0 || self.cap == 0 {
             return None;
         }
-        layout_for::<C>(self.cap as usize)
+        layout_for::<C>(self.capacity())
     }
 
     pub(crate) fn checked_len(len: usize) -> Result<u32, AllocFailure> {
@@ -127,17 +128,17 @@ impl<C: Columns> RawSoa<C> {
 
     fn plan_grow(&self, additional: usize, exact: bool) -> Result<(u32, Layout), AllocFailure> {
         let what = type_name::<C>();
-        let len = self.len as usize;
+        let len = self.len();
         let overflow = AllocFailure::CapacityOverflow { what, len, additional };
         let needed = len.checked_add(additional).ok_or(overflow)?;
-        if needed > u32::MAX as usize {
+        if needed > idx(u32::MAX) {
             return Err(overflow);
         }
-        debug_assert!(C::ROW_SIZE != 0 && needed > self.cap as usize);
+        debug_assert!(C::ROW_SIZE != 0 && needed > self.capacity());
         let target = if exact {
             needed
         } else {
-            growth_capacity::<C>(self.capacity(), needed).min(u32::MAX as usize)
+            growth_capacity::<C>(self.capacity(), needed).min(idx(u32::MAX))
         };
         let layout = layout_for::<C>(target).ok_or(overflow)?;
         let cap_u32 = u32::try_from(target).map_err(|_| overflow)?;
@@ -154,7 +155,7 @@ impl<C: Columns> RawSoa<C> {
     /// can be trivially cloned.
     #[inline]
     unsafe fn copy_columns_to(&self, new_base: NonNull<u8>, new_cap: usize) {
-        let len = self.len as usize;
+        let len = self.len();
         if len == 0 {
             return;
         }
@@ -206,7 +207,7 @@ impl<C: Columns> RawSoa<C> {
             .map_err(|_| AllocFailure::Refused { what: type_name::<C>(), layout: new_layout })?;
         let new_base = block.cast::<u8>();
         // SAFETY: `new_base` is a fresh slab for `new_cap >= self.len()`.
-        unsafe { self.copy_columns_to(new_base, new_cap as usize) };
+        unsafe { self.copy_columns_to(new_base, idx(new_cap)) };
         // SAFETY: all rows are in the replacement and the caller supplies the old allocator.
         unsafe { self.install_slab(alloc, new_base, new_cap) };
         Ok(())
@@ -261,7 +262,7 @@ impl<C: Columns> RawSoa<C> {
     /// `self.len < self.cap`, so row `self.len` of every column is in bounds and empty.
     #[inline]
     pub(crate) unsafe fn push_unchecked(&mut self, row: C) {
-        let len = self.len as usize;
+        let len = self.len();
         debug_assert!(self.len < self.cap);
         // SAFETY: caller guarantees `len < cap`.
         unsafe { row.write(self.cols(), len) };
@@ -275,12 +276,12 @@ impl<C: Columns> RawSoa<C> {
         }
         self.len -= 1;
         // SAFETY: row `self.len` held initialized values no longer counted by `self.len`.
-        Some(unsafe { C::read(self.cols(), self.len as usize) })
+        Some(unsafe { C::read(self.cols(), self.len()) })
     }
 
     #[inline]
     pub(crate) fn get(&self, row: usize) -> Option<C::Ref<'_>> {
-        if row >= self.len as usize {
+        if row >= self.len() {
             return None;
         }
         // SAFETY: `row < self.len` holds initialized values; `&self` prevents mutation.
@@ -289,7 +290,7 @@ impl<C: Columns> RawSoa<C> {
 
     #[inline]
     pub(crate) fn get_mut(&mut self, row: usize) -> Option<C::Mut<'_>> {
-        if row >= self.len as usize {
+        if row >= self.len() {
             return None;
         }
         // SAFETY: `row < self.len` holds initialized values; `&mut self` ensures exclusive access.
@@ -298,8 +299,8 @@ impl<C: Columns> RawSoa<C> {
 
     #[track_caller]
     pub(crate) fn replace(&mut self, row: usize, new: C) -> C {
-        if row >= self.len as usize {
-            out_of_bounds("Soa::replace", row, self.len as usize);
+        if row >= self.len() {
+            out_of_bounds("Soa::replace", row, self.len());
         }
         let cols = self.cols();
         // SAFETY: `row < self.len` holds initialized values; read out then immediately written.
@@ -317,7 +318,7 @@ impl<C: Columns> RawSoa<C> {
 
     #[track_caller]
     pub(crate) fn remove_swap(&mut self, row: usize) -> C {
-        let len = self.len as usize;
+        let len = self.len();
         if row >= len {
             out_of_bounds("Soa::remove_swap", row, len);
         }
@@ -337,7 +338,7 @@ impl<C: Columns> RawSoa<C> {
 
     #[track_caller]
     pub(crate) fn remove_shift(&mut self, row: usize) -> C {
-        let len = self.len as usize;
+        let len = self.len();
         if row >= len {
             out_of_bounds("Soa::remove_shift", row, len);
         }
@@ -357,8 +358,8 @@ impl<C: Columns> RawSoa<C> {
     ///
     /// `row <= self.len()` and `self.len() < self.capacity()`.
     pub(crate) unsafe fn insert_shift_unchecked(&mut self, row: usize, new: C) {
-        let len = self.len as usize;
-        debug_assert!(row <= len && len < self.cap as usize);
+        let len = self.len();
+        debug_assert!(row <= len && len < self.capacity());
         let cols = self.cols();
         // SAFETY: `len < cap`: rows `row..len` move to `row + 1..len + 1` in bounds, then `row`
         // is written.
@@ -371,7 +372,7 @@ impl<C: Columns> RawSoa<C> {
 
     pub(crate) fn truncate(&mut self, new_len: usize) {
         let Ok(shorter) = u32::try_from(new_len) else { return };
-        let old = self.len as usize;
+        let old = self.len();
         if shorter >= self.len {
             return;
         }
@@ -390,7 +391,7 @@ impl<C: Columns> RawSoa<C> {
         unsafe {
             slice::from_raw_parts(
                 self.col_start(I).cast::<<C as ColumnAt<I>>::T>(),
-                self.len as usize,
+                self.len(),
             )
         }
     }
@@ -404,7 +405,7 @@ impl<C: Columns> RawSoa<C> {
         unsafe {
             slice::from_raw_parts_mut(
                 self.col_start(I).cast::<<C as ColumnAt<I>>::T>(),
-                self.len as usize,
+                self.len(),
             )
         }
     }
@@ -412,22 +413,22 @@ impl<C: Columns> RawSoa<C> {
     #[inline]
     pub(crate) fn columns(&self) -> C::Slices<'_> {
         // SAFETY: rows `0..len` hold values; `&self` forbids writes.
-        unsafe { C::slices(self.cols(), self.len as usize) }
+        unsafe { C::slices(self.cols(), self.len()) }
     }
 
     #[inline]
     pub(crate) fn columns_mut(&mut self) -> C::SlicesMut<'_> {
         // SAFETY: rows `0..len` hold values; every non-ZST column is disjoint in the single slab.
-        unsafe { C::slices_mut(self.cols(), self.len as usize) }
+        unsafe { C::slices_mut(self.cols(), self.len()) }
     }
 
     #[inline]
     pub(crate) fn iter(&self) -> Iter<'_, C> {
-        Iter { cols: self.cols(), at: 0, end: self.len as usize, _rows: PhantomData }
+        Iter { cols: self.cols(), at: 0, end: self.len(), _rows: PhantomData }
     }
 
     fn retain_with_flags(&mut self, kept: &[bool]) {
-        let len = self.len as usize;
+        let len = self.len();
         debug_assert_eq!(kept.len(), len);
         if kept.iter().all(|&k| k) {
             return;
@@ -451,7 +452,7 @@ impl<C: Columns> RawSoa<C> {
                 drop(unsafe { C::read(cols, read) });
                 continue;
             }
-            let write = at.write as usize;
+            let write = idx(at.write);
             if read != write {
                 // SAFETY: row `read` holds initialized values; row `write < read` was emptied.
                 unsafe { shift::<C>(cols, read, write, 1) };
@@ -469,7 +470,7 @@ impl<C: Columns> RawSoa<C> {
     where
         C: CloneColumns,
     {
-        let len = src.len as usize;
+        let len = src.len();
         if len == 0 {
             return;
         }
@@ -504,7 +505,7 @@ impl<C: Columns> RawSoa<C> {
     /// `alloc` for `layout`, freed at most once.
     pub(crate) unsafe fn free_in<A: Allocator>(mut self, alloc: &A) {
         let base = self.base;
-        let len = self.len as usize;
+        let len = self.len();
         let cols = self.cols();
         let layout = self.current_layout();
         self.len = 0;
@@ -1012,7 +1013,7 @@ impl<'a, C: Columns> FrameSoa<'a, C> {
             .map_err(|_| AllocFailure::Refused { what: type_name::<C>(), layout: new_layout })?;
         let new_base = block.cast::<u8>();
         // SAFETY: `new_base` is a fresh non-overlapping slab for `new_cap >= self.raw.len()`.
-        unsafe { self.raw.copy_columns_to(new_base, new_cap as usize) };
+        unsafe { self.raw.copy_columns_to(new_base, idx(new_cap)) };
         self.raw.base = new_base;
         self.raw.cap = new_cap;
         Ok(())

@@ -38,6 +38,7 @@ use core::{
 };
 
 use crate::{
+    blaze_int::idx,
     error::{AllocFailure, abort_count_overflow, fail},
     spec::CloneSlice,
 };
@@ -50,7 +51,7 @@ use crate::{
 pub(crate) const IMMORTAL_MARK: u32 = 0xC000_0000;
 
 /// Public sentinel value reported by `strong_count` for immortal handles.
-pub(crate) const IMMORTAL_COUNT: usize = u32::MAX as usize;
+pub(crate) const IMMORTAL_COUNT: usize = idx(u32::MAX);
 
 /// Maximum mortal strong count before aborting to prevent overflow into the immortal range.
 const MAX_REFCOUNT: u32 = 1 << 30;
@@ -307,7 +308,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     /// Reference to the inline slice `[T]`.
     #[inline]
     pub fn slice(&self) -> &[T] {
-        let len = self.prefix().len as usize;
+        let len = idx(self.prefix().len);
         if len == 0 {
             &[]
         } else {
@@ -325,7 +326,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     /// Number of elements in the inline slice.
     #[inline]
     pub fn len(&self) -> usize {
-        self.prefix().len as usize
+        idx(self.prefix().len)
     }
 
     /// Whether the inline slice has zero elements.
@@ -352,11 +353,11 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
         unsafe { &(*self.ptr.as_ptr().cast::<ThinArcHeader<H, A>>()).alloc }
     }
 
-    /// Current strong reference count (`u32::MAX as usize` when immortal).
+    /// Current strong reference count (`u32::MAX` when immortal).
     #[inline]
     pub fn strong_count(&self) -> usize {
         let count = self.strong().load(Relaxed);
-        if is_immortal_count(count) { IMMORTAL_COUNT } else { count as usize }
+        if is_immortal_count(count) { IMMORTAL_COUNT } else { idx(count) }
     }
 
     /// Marks this allocation as immortal so all future [`Clone`] and [`Drop`] calls skip atomic
@@ -390,7 +391,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
         if self.strong().load(Acquire) != 1 {
             return None;
         }
-        let len = self.prefix().len as usize;
+        let len = idx(self.prefix().len);
         // SAFETY: `strong == 1` and we hold `&mut self`, so no other handle exists. `header` and
         // `[T; len]` occupy disjoint byte ranges inside the allocation.
         unsafe {
@@ -509,7 +510,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     #[inline(never)]
     fn drop_slow(&mut self) {
         let block = self.ptr;
-        let len = self.prefix().len as usize;
+        let len = idx(self.prefix().len);
         let (layout, offset, _) = block_layout::<ThinArcHeader<H, A>, T>(len).unwrap_or_else(|why| fail(why));
         let hdr = block.as_ptr().cast::<ThinArcHeader<H, A>>();
         // SAFETY: we are the sole owner; move `alloc` out once so it stays available to
@@ -655,7 +656,7 @@ impl<A: Allocator> ThinStr<A> {
         self.inner.is_empty()
     }
 
-    /// Current strong reference count (`u32::MAX as usize` when immortal).
+    /// Current strong reference count (`u32::MAX` when immortal).
     #[inline]
     pub fn strong_count(&self) -> usize {
         self.inner.strong_count()

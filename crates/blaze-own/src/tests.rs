@@ -78,7 +78,7 @@ mod heap4;
 // Arena placement, branded growth and drop accounting against std models.
 mod arena;
 // Zero-stored-allocator data-oriented primitives (`cap::Soa`, `FrameSoa`, `UnmanagedLists`,
-// `UnmanagedBuckets`, `FrameBuckets`, `UnmanagedBitCol`, `UnmanagedSmallTagCol`, branded indexing,
+// `cap::Buckets`, `UnmanagedBitCol`, `cap::SmallTagCol`, branded indexing,
 // and ergonomics helpers) with zero-leak `Counting::assert_empty()` and `blaze-sim` property tests.
 mod unmanaged_dod;
 
@@ -706,7 +706,7 @@ fn over_aligned_values_are_aligned() -> Result<(), Broke> {
             Box::as_ptr(&b) as usize,
             Arc::as_ptr(&a) as usize,
             Rc::as_ptr(&r) as usize,
-            core::ptr::from_ref(&ring[0]) as usize,
+            &ring[0] as *const Wide as usize,
         ];
         if addrs.iter().any(|addr| addr % 64 != 0) {
             return Err(Broke::Oracle(format!("misaligned `Wide`s at {addrs:x?}")));

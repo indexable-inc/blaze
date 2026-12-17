@@ -71,7 +71,7 @@ pub(crate) fn growth_capacity<T>(cap: usize, required: usize) -> usize {
     } else {
         1
     };
-    let limit = (isize::MAX as usize) / size_of::<T>().max(1);
+    let limit = crate::error::MOST_COUNT / size_of::<T>().max(1);
     cap.saturating_mul(2).max(minimum).min(limit).max(required)
 }
 

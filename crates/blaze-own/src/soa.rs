@@ -404,7 +404,7 @@ pub(crate) fn scratch_layout<C: Columns>(len: usize) -> Layout {
 /// intact for `layout_for` to reject. Growing by one near this limit copies every row per push.
 #[inline]
 pub(crate) fn growth_capacity<C: Columns>(cap: usize, needed: usize) -> usize {
-    let max_bytes = (isize::MAX as usize) & !(C::ALIGN - 1);
+    let max_bytes = crate::error::MOST_COUNT & !(C::ALIGN - 1);
     let max_rows = if C::ROW_SIZE == 0 { usize::MAX } else { max_bytes / C::ROW_SIZE };
     cap.saturating_mul(2).max(4).min(max_rows).max(needed)
 }
@@ -2940,7 +2940,7 @@ mod tests {
         let erased = crate::Erased::new(&inline);
         let arena = crate::Arena::of_frame(&erased);
         let mut entries = Entries::from_elem_in(Entry { big: 10, tag: 2, unit: () }, 5, &inline);
-        let mut active = crate::FrameBitCol::from_elem_in(&arena, false, 5);
+        let mut active = with alloc = arena.alloc() { crate::cap::BitCol::from_elem(false, 5) };
 
         let updated = with_soa_cols!(
             |len|
@@ -2979,6 +2979,7 @@ mod tests {
         );
         // Active rows: 1 (11 + 1 = 12) and 3 (13 + 3 = 16) => 28.
         assert_eq!(active_sum, Ok(28));
+        crate::DropWith::drop_with(active, arena);
 
         // Lifetime-parameterized `soa!` also binds directly in `with_soa_cols!`.
         let mut named = Nameds::from_elem_in(Named { name: "x", weight: 5 }, 3, &inline);

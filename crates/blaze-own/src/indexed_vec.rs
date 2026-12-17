@@ -23,13 +23,14 @@ use core::{
     hash::{Hash, Hasher},
     iter::FusedIterator,
     marker::PhantomData,
-    mem::{DropGuard, ManuallyDrop, MaybeUninit},
+    mem::{DropGuard, ManuallyDrop},
     ops::{Deref, DerefMut, Index, IndexMut},
     ptr::{self, NonNull},
     slice::{self, SliceIndex},
 };
 
 use crate::{
+    blaze_int::Cast,
     brand::{Brand, BrandedAlloc, BrandedBump, DropWith},
     error::{AllocFailure, fail_in},
     raw::{growth_capacity, is_zst},
@@ -119,11 +120,11 @@ impl LenIdx for u16 {
     type Ptr<T> = Align4NonNull<T>;
     const ZERO: Self = 0;
     const MAX: Self = u16::MAX;
-    const MAX_USIZE: usize = u16::MAX as usize;
+    const MAX_USIZE: usize = Cast::<u16, usize>::widen(u16::MAX);
 
     #[inline(always)]
     fn to_usize(self) -> usize {
-        self as usize
+        usize::from(self)
     }
 
     #[inline(always)]
@@ -137,11 +138,11 @@ impl LenIdx for u32 {
     type Ptr<T> = NonNull<T>;
     const ZERO: Self = 0;
     const MAX: Self = u32::MAX;
-    const MAX_USIZE: usize = u32::MAX as usize;
+    const MAX_USIZE: usize = Cast::<u32, usize>::widen(u32::MAX);
 
     #[inline(always)]
     fn to_usize(self) -> usize {
-        self as usize
+        Cast::<u32, usize>::widen(self)
     }
 
     #[inline(always)]
@@ -391,6 +392,74 @@ impl<T, I: LenIdx> RawParts<T, I> {
         .map_err(|_| refused)?;
         self.ptr = I::Ptr::<T>::from_non_null(block.cast());
         self.cap = new_cap;
+        Ok(())
+    }
+
+    /// Grows a full or undersized buffer without returning the old block to an allocator.
+    ///
+    /// # Safety
+    /// Any current block must be arena storage live for `'id`, and `additional`
+    /// must exceed spare capacity. Leave all backing blocks to their arenas.
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn try_grow_in_bump<'id, A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'id, A>,
+        additional: usize,
+        exact: bool,
+    ) -> Result<(), AllocFailure> {
+        let (new_cap, new_layout) = self.plan_grow(additional, exact)?;
+        let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
+        // The newest block of the arena grows where it lies: the bytes stay, nothing is copied
+        // and no old block is left behind (`Arena`'s point 1).
+        if let Some(old) = self.current_layout() {
+            // SAFETY: `ptr` is this vector's block of `old` (`current_layout` is `Some` only for
+            // a sized `T` with `cap > 0`, so `old.size() > 0`), from an arena live for `'id`
+            // (the brand), owned by `&mut self`; `new_layout` is `Layout::array::<T>` too, so the
+            // same alignment, and of more elements, so no smaller.
+            let grown = unsafe { arena.try_extend_top(self.ptr_non_null().cast(), old, new_layout) };
+            if let Some(block) = grown.map_err(|_| refused)? {
+                // The first `old.size()` bytes are the old block's (`try_extend_top`), so slots
+                // `0..len` still hold the values; the arena's pointer is the one used from here.
+                self.ptr = I::Ptr::<T>::from_non_null(block.cast());
+                self.cap = new_cap;
+                return Ok(());
+            }
+        }
+        // Allocate a fresh slice from the bump arena; never call `deallocate` on the old slice.
+        let block = arena.inner().allocate(new_layout).map_err(|_| refused)?;
+        let new_ptr: NonNull<T> = block.cast();
+        let len = self.len();
+        if len > 0 {
+            // SAFETY: `self.as_ptr()` holds `len` initialized `T`s; `new_ptr` is a freshly
+            // allocated non-overlapping block with room for `new_cap >= len` elements.
+            unsafe { ptr::copy_nonoverlapping(self.as_ptr(), new_ptr.as_ptr(), len) };
+        }
+        self.ptr = I::Ptr::<T>::from_non_null(new_ptr);
+        self.cap = new_cap;
+        Ok(())
+    }
+
+    /// Appends `value`, returning `Err(Refused { value, why })` if growing fails.
+    ///
+    /// # Safety
+    /// Any current block must be arena storage live for `'id`. The caller must
+    /// preserve this lifetime and leave all backing blocks to their arenas.
+    #[inline]
+    pub(crate) unsafe fn try_push_in_bump<'id, A: Allocator>(
+        &mut self,
+        arena: &BrandedBump<'id, A>,
+        value: T,
+    ) -> Result<(), Refused<T>> {
+        if self.len == self.cap {
+            // SAFETY: the caller guarantees the block lives for the arena borrow,
+            // and a full buffer needs one additional slot.
+            if let Err(why) = unsafe { self.try_grow_in_bump(arena, 1, false) } {
+                return Err(Refused { value, why });
+            }
+        }
+        // SAFETY: `self.len < self.cap` now holds.
+        unsafe { self.push_unchecked(value) };
         Ok(())
     }
 
@@ -695,44 +764,16 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         self.try_grow_cold(arena, additional, true)
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn try_grow_cold<A: Allocator>(
         &mut self,
         arena: &BrandedBump<'id, A>,
         additional: usize,
         exact: bool,
     ) -> Result<(), AllocFailure> {
-        let (new_cap, new_layout) = self.raw.plan_grow(additional, exact)?;
-        let refused = AllocFailure::Refused { what: type_name::<T>(), layout: new_layout };
-        // The newest block of the arena grows where it lies: the bytes stay, nothing is copied
-        // and no old block is left behind (`Arena`'s point 1).
-        if let Some(old) = self.raw.current_layout() {
-            // SAFETY: `ptr` is this vector's block of `old` (`current_layout` is `Some` only for
-            // a sized `T` with `cap > 0`, so `old.size() > 0`), from an arena live for `'id`
-            // (the brand), owned by `&mut self`; `new_layout` is `Layout::array::<T>` too, so the
-            // same alignment, and of more elements, so no smaller.
-            let grown = unsafe { arena.try_extend_top(self.raw.ptr_non_null().cast(), old, new_layout) };
-            if let Some(block) = grown.map_err(|_| refused)? {
-                // The first `old.size()` bytes are the old block's (`try_extend_top`), so slots
-                // `0..len` still hold the values; the arena's pointer is the one used from here.
-                self.raw.ptr = I::Ptr::<T>::from_non_null(block.cast());
-                self.raw.cap = new_cap;
-                return Ok(());
-            }
-        }
-        // Allocate a fresh slice from the bump arena; never call `deallocate` on the old slice.
-        let block = arena.inner().allocate(new_layout).map_err(|_| refused)?;
-        let new_ptr: NonNull<T> = block.cast();
-        let len = self.raw.len();
-        if len > 0 {
-            // SAFETY: `self.raw.as_ptr()` holds `len` initialized `T`s; `new_ptr` is a freshly
-            // allocated non-overlapping block with room for `new_cap >= len` elements.
-            unsafe { ptr::copy_nonoverlapping(self.raw.as_ptr(), new_ptr.as_ptr(), len) };
-        }
-        self.raw.ptr = I::Ptr::<T>::from_non_null(new_ptr);
-        self.raw.cap = new_cap;
-        Ok(())
+        // SAFETY: the brand keeps this arena block live for `'id`. Every caller
+        // has checked that the requested growth exceeds the spare capacity.
+        unsafe { self.raw.try_grow_in_bump(arena, additional, exact) }
     }
 
     /// Appends `value`, returning `Err(Refused { value, why })` if growing fails.
@@ -743,14 +784,8 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
         arena: &BrandedBump<'id, A>,
         value: T,
     ) -> Result<(), Refused<T>> {
-        if self.raw.len == self.raw.cap {
-            if let Err(why) = self.try_grow_cold(arena, 1, false) {
-                return Err(Refused { value, why });
-            }
-        }
-        // SAFETY: `self.raw.len < self.raw.cap` now holds.
-        unsafe { self.raw.push_unchecked(value) };
-        Ok(())
+        // SAFETY: the brand keeps every block live for `'id` and Drop only drops elements.
+        unsafe { self.raw.try_push_in_bump(arena, value) }
     }
 
     /// Appends `value`; panics with [`AllocFailure`], naming the arena, on overflow or OOM.
@@ -1205,66 +1240,6 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         T: DropWith<&'a BrandedAlloc<'id, A>>,
     {
         self.drop_with_each(alloc, alloc);
-    }
-}
-
-impl<'id, T, I: LenIdx> FrameVecIdx<'id, MaybeUninit<T>, I> {
-    /// Sets `len` to `new_len` without initializing slots.
-    ///
-    /// # Safety
-    ///
-    /// `new_len <= self.capacity()`.
-    #[inline]
-    pub(crate) unsafe fn set_len_uninit(&mut self, new_len: usize) {
-        debug_assert!(new_len <= self.capacity());
-        // SAFETY: `new_len <= capacity <= I::MAX_USIZE`.
-        self.raw.len = unsafe { I::from_usize(new_len).unwrap_unchecked() };
-    }
-
-    /// Reinterprets a fully initialized `FrameVecIdx<'id, MaybeUninit<T>, I>` as
-    /// `FrameVecIdx<'id, T, I>` in O(1) with zero copies.
-    ///
-    /// # Safety
-    ///
-    /// Every element in `0..self.len()` must be initialized.
-    #[inline]
-    pub(crate) unsafe fn assume_init(self) -> FrameVecIdx<'id, T, I> {
-        let this = ManuallyDrop::new(self);
-        let ptr = this.raw.ptr;
-        FrameVecIdx {
-            raw: RawParts { ptr, len: this.raw.len, cap: this.raw.cap, _owns: PhantomData },
-            _brand: PhantomData,
-        }
-    }
-}
-
-impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, MaybeUninit<T>, I> {
-    /// Sets `len` to `new_len` without initializing slots.
-    ///
-    /// # Safety
-    ///
-    /// `new_len <= self.capacity()`.
-    #[inline]
-    pub(crate) unsafe fn set_len_uninit(#[blaze::consumes] &mut self, new_len: usize) {
-        debug_assert!(new_len <= self.capacity());
-        // SAFETY: `new_len <= capacity <= I::MAX_USIZE`.
-        self.raw.len = unsafe { I::from_usize(new_len).unwrap_unchecked() };
-    }
-
-    /// Reinterprets a fully initialized `UnmanagedVecIdx<'id, MaybeUninit<T>, I>` as
-    /// `UnmanagedVecIdx<'id, T, I>` in O(1) with zero copies.
-    ///
-    /// # Safety
-    ///
-    /// Every element in `0..self.len()` must be initialized.
-    #[inline]
-    #[blaze::consumes]
-    pub(crate) unsafe fn assume_init(self) -> UnmanagedVecIdx<'id, T, I> {
-        let ptr = self.raw.ptr;
-        UnmanagedVecIdx {
-            raw: RawParts { ptr, len: self.raw.len, cap: self.raw.cap, _owns: PhantomData },
-            _brand: PhantomData,
-        }
     }
 }
 

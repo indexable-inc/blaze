@@ -20,6 +20,7 @@ use core::{
 };
 
 use crate::{
+    blaze_int::idx,
     error::{AllocFailure, fail},
     vec::Refused,
 };
@@ -36,14 +37,14 @@ const FIRST_SHIFT: u32 = 3;
 /// The first segment's length: 8 values.
 const FIRST: usize = 1 << FIRST_SHIFT;
 /// Segments enough for every index through `usize::MAX - FIRST`.
-pub(crate) const SEGMENTS: usize = (usize::BITS - FIRST_SHIFT) as usize;
+pub(crate) const SEGMENTS: usize = idx(usize::BITS - FIRST_SHIFT);
 
 /// The segment and the offset in it of index `i`: a leading-zeros count and a shift.
 #[inline(always)]
 pub(crate) const fn locate(i: usize) -> (usize, usize) {
     let j = i + FIRST;
     let top = usize::BITS - 1 - j.leading_zeros();
-    let segment = (top - FIRST_SHIFT) as usize;
+    let segment = idx(top - FIRST_SHIFT);
     (segment, j - (1 << top))
 }
 

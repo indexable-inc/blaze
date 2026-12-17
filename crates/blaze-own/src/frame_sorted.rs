@@ -67,11 +67,6 @@ impl<'a, K, V> FrameSortedMap<'a, K, V> {
         self.entries.as_slice()
     }
 
-    // Only for indices held by an occupied entry or just found/inserted.
-    fn entry_at(&self, at: usize) -> &(K, V) {
-        self.as_slice().get(at).unwrap_or_else(|| out_of_bounds("FrameSortedMap entry", at, self.len()))
-    }
-
     fn value_mut_at(&mut self, at: usize) -> &mut V {
         let len = self.len();
         let entry = self.entries.as_mut_slice().get_mut(at)
@@ -234,27 +229,6 @@ impl<'a, K: Ord, V> FrameSortedMap<'a, K, V> {
         }
     }
 
-    /// The place of `key`, found once; a vacant place already has room for the entry, so
-    /// nothing after takes the arena. A refusal gives the key back.
-    pub fn try_entry<'m>(&'m mut self, arena: &Arena<'a>, key: K) -> Result<FrameSortedEntry<'m, 'a, K, V>, Refused<K>> {
-        match self.find(&key) {
-            Ok(at) => Ok(FrameSortedEntry::Occupied(OccupiedFrameSortedEntry { map: self, at })),
-            Err(at) => match self.entries.try_reserve(arena, 1) {
-                Ok(()) => Ok(FrameSortedEntry::Vacant(VacantFrameSortedEntry { map: self, at, key, arena: *arena })),
-                Err(why) => Err(Refused { value: key, why }),
-            },
-        }
-    }
-
-    /// [`FrameSortedMap::try_entry`], panicking with a refusal naming the arena.
-    #[track_caller]
-    pub fn entry<'m>(&'m mut self, arena: &Arena<'a>, key: K) -> FrameSortedEntry<'m, 'a, K, V> {
-        match self.try_entry(arena, key) {
-            Ok(entry) => entry,
-            Err(refused) => arena.fail(refused.why),
-        }
-    }
-
     pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
@@ -299,117 +273,6 @@ impl<'m, K, V> IntoIterator for &'m FrameSortedMap<'_, K, V> {
 
     fn into_iter(self) -> Iter<'m, K, V> {
         self.iter()
-    }
-}
-
-/// A key's place in a [`FrameSortedMap`] ([`FrameSortedMap::entry`]).
-pub enum FrameSortedEntry<'m, 'a, K, V> {
-    Occupied(OccupiedFrameSortedEntry<'m, 'a, K, V>),
-    Vacant(VacantFrameSortedEntry<'m, 'a, K, V>),
-}
-
-/// A key the map holds, at index `at`.
-pub struct OccupiedFrameSortedEntry<'m, 'a, K, V> {
-    map: &'m mut FrameSortedMap<'a, K, V>,
-    at: usize,
-}
-
-/// A key the map does not hold, the index its search left off at, and room for it already had
-/// (the arena kept only to put it in, without growth).
-pub struct VacantFrameSortedEntry<'m, 'a, K, V> {
-    map: &'m mut FrameSortedMap<'a, K, V>,
-    at: usize,
-    key: K,
-    arena: Arena<'a>,
-}
-
-impl<'m, 'a, K: Ord, V> FrameSortedEntry<'m, 'a, K, V> {
-    pub fn key(&self) -> &K {
-        match self {
-            FrameSortedEntry::Occupied(entry) => entry.key(),
-            FrameSortedEntry::Vacant(entry) => entry.key(),
-        }
-    }
-
-    pub fn or_insert(self, value: V) -> &'m mut V {
-        match self {
-            FrameSortedEntry::Occupied(entry) => entry.into_mut(),
-            FrameSortedEntry::Vacant(entry) => entry.insert(value),
-        }
-    }
-
-    pub fn or_insert_with(self, make: impl FnOnce() -> V) -> &'m mut V {
-        match self {
-            FrameSortedEntry::Occupied(entry) => entry.into_mut(),
-            FrameSortedEntry::Vacant(entry) => entry.insert(make()),
-        }
-    }
-
-    pub fn or_default(self) -> &'m mut V
-    where
-        V: Default,
-    {
-        self.or_insert_with(V::default)
-    }
-
-    pub fn and_modify(self, change: impl FnOnce(&mut V)) -> Self {
-        match self {
-            FrameSortedEntry::Occupied(mut entry) => {
-                change(entry.get_mut());
-                FrameSortedEntry::Occupied(entry)
-            }
-            FrameSortedEntry::Vacant(entry) => FrameSortedEntry::Vacant(entry),
-        }
-    }
-}
-
-impl<'m, 'a, K, V> OccupiedFrameSortedEntry<'m, 'a, K, V> {
-    pub fn key(&self) -> &K {
-        &self.map.entry_at(self.at).0
-    }
-
-    pub fn get(&self) -> &V {
-        &self.map.entry_at(self.at).1
-    }
-
-    pub fn get_mut(&mut self) -> &mut V {
-        self.map.value_mut_at(self.at)
-    }
-
-    pub fn into_mut(self) -> &'m mut V {
-        self.map.value_mut_at(self.at)
-    }
-
-    pub fn insert(&mut self, value: V) -> V {
-        mem::replace(self.get_mut(), value)
-    }
-
-    pub fn remove_entry(self) -> (K, V) {
-        self.map.entries.remove_shift(self.at)
-    }
-
-    pub fn remove(self) -> V {
-        self.remove_entry().1
-    }
-}
-
-impl<'m, 'a, K: Ord, V> VacantFrameSortedEntry<'m, 'a, K, V> {
-    pub fn key(&self) -> &K {
-        &self.key
-    }
-
-    pub fn into_key(self) -> K {
-        self.key
-    }
-
-    /// Puts the key in with `value` where the search left off; the room was had, so this
-    /// cannot be refused.
-    pub fn insert(self, value: V) -> &'m mut V {
-        let VacantFrameSortedEntry { map, at, key, arena } = self;
-        if let Err(refused) = map.put(&arena, at, (key, value)) {
-            arena.fail(refused.why);
-        }
-        map.value_mut_at(at)
     }
 }
 
