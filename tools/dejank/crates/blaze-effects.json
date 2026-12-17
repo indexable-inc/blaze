@@ -71,6 +71,7 @@
     },
     {
       "lane": "H183",
+      "pr": 4049,
       "severity": "P2",
       "summary": "Remove byte indexing from trusted reason parsing",
       "mechanism": "Consume the opening quote, escapes and closing quote through a bounded byte iterator. Reject a trailing escape or any bytes after the closing quote.",
@@ -80,6 +81,7 @@
     },
     {
       "lane": "H215",
+      "pr": 4076,
       "severity": "P1",
       "summary": "Include deferred cleanup edges in divergence inference",
       "mechanism": "Static audit of call, closure, suspension, drop and CFG propagation found that reachability followed Defer but cycle detection omitted it. Include deferred targets in the iterative DFS and add cyclic and acyclic AIR fixtures. No requested Stage-0 patterns found.",
@@ -90,6 +92,7 @@
     },
     {
       "lane": "H243",
+      "pr": 4120,
       "severity": "P2",
       "summary": "Preserve signed scalar bits and checked overflow decisions",
       "mechanism": "Reinterpret equal-width integers through native bytes and keep missing results conservative. Reviewed typeck expression and successor APIs, policy and effect facts. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
@@ -103,13 +106,14 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "All blaze_typeck imports come from blaze_typeck::typed_body. Each symbol is defined in typed_body/mod.rs directly or by local macros. None is a re-export. Production facts.rs imports AirTy, Callee, ItemId. Production scan.rs imports AggregateKind, AirBodyView, AirTy, BinOp, Block, Callee, CalleeId, CastKind, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, Proj, Range, Span, StmtKind, SuspendKind, UnOp, Value, VerifiedAirBody, air_stmt_succs. Test-only tests.rs imports AirBody, AirBodyBuilder, AirBodyView, AirTy, AssertKind, BinOp, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId, CastKind, ClosureKind, ConstDecl, ConstId, ConstKind, ItemId, LoanDecl, Local, LocalDecl, LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Proj, Range, RefEntry, Span, Statement, StmtKind, SuspendKind, SwitchCase, Unwind, Value, ref_kind. Extracting blaze-air allows all three import blocks and the blaze-typeck dependency to move together."
+    "notes": "Effect inference and checking consume verified bodies directly from blaze-air."
   },
   "conclusions": [
     "Float equality folding respects NaN/-0.0 semantics in scan.rs (#3879).",
     "SubBuf dense indexing removes push_sub quadratic cliff (#3902).",
     "Destructor aliases, external write-backs, foreign FFI effects (BLOCKING/FS/NET), monotonic pure-policy attenuation, deterministic witness/error selection, and sub-quadratic scan/solve/check paths verified with Stage-0/no_std compliance (#3943).",
     "H110 static audit for blaze-air found only blaze_typeck::typed_body definitions, including macro-generated items in typed_body/mod.rs. No re-exports or other blaze_typeck references remain. Production facts.rs imports AirTy, Callee, ItemId. Production scan.rs imports AggregateKind, AirBodyView, AirTy, BinOp, Block, Callee, CalleeId, CastKind, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, Proj, Range, Span, StmtKind, SuspendKind, UnOp, Value, VerifiedAirBody, air_stmt_succs. Test-only tests.rs imports AirBody, AirBodyBuilder, AirBodyView, AirTy, AssertKind, BinOp, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId, CastKind, ClosureKind, ConstDecl, ConstId, ConstKind, ItemId, LoanDecl, Local, LocalDecl, LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Proj, Range, RefEntry, Span, Statement, StmtKind, SuspendKind, SwitchCase, Unwind, Value, ref_kind.",
-    "H183 reviewed all production modules without compilation. AIR validation and private worklist invariants guard remaining indexing and assertions. No Stage-0 syntax traps or finite-enum catchalls found."
+    "H183 reviewed all production modules without compilation. AIR validation and private worklist invariants guard remaining indexing and assertions. No Stage-0 syntax traps or finite-enum catchalls found.",
+    "H285 verified all 42 AIR imports in facts.rs, scan.rs and tests.rs and removed the direct blaze-typeck dependency. Static review only."
   ]
 }

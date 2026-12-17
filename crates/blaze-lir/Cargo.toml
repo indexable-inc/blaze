@@ -29,6 +29,7 @@ blaze-hex.workspace = true
 blaze-ids = { path = "../blaze-ids", default-features = false }
 # `Vec<T, A>` for the simplify passes' scratch: blaze's own, never std's (std-alloc ratchet).
 blaze-own.workspace = true
+blaze-portable-pgo.workspace = true
 # `Tape`: what `blaze_lir::random`'s generated functions are drawn from; only under `random`.
 blaze-sim = { workspace = true, optional = true }
 

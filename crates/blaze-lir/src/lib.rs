@@ -151,7 +151,7 @@ pub mod persist;
 pub mod pgo;
 pub mod polyhedral;
 /// Portable, content-addressed, join-semilattice `.blzpgo` (`BLZPGO01`) profile format.
-pub mod portable_pgo;
+pub use blaze_portable_pgo as portable_pgo;
 /// GVN-PRE / Knoop-Rüthing-Steffen Lazy Code Motion over pure non-trapping LIR expressions.
 pub mod pre;
 pub mod print;

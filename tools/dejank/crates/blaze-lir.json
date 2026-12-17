@@ -248,10 +248,8 @@
   "open": [],
   "placement": {
     "optimal": true,
-    "split_candidates": [
-      "blaze-portable-pgo"
-    ],
-    "notes": "Core LIR passes share internal invariants and exhaustive Op/Ty classifiers. H128 prepared the rank-7 blaze-portable-pgo split. pgo.rs now defines MatchConfidence, StaleMatchPolicy and StaleMatchStats. portable_pgo.rs re-exports them and its tests use blaze-own guards. Extraction and CLI migration remain pending."
+    "split_candidates": [],
+    "notes": "LIR owns CFG digests, static estimates and optimizer integration. Shared profile tables and portable records live in blaze-portable-pgo."
   },
   "conclusions": [
     "Volatile memop flags are preserved through LIR lowering (#3865).",
@@ -262,6 +260,7 @@
     "H128 (#3996, static review only). lib.rs declares #![forbid(unsafe_code)]. Changes cover allocation IDs, pointer fragments, target-width offsets, empty bulk alignment, relocation bounds, interpreter stack lifetimes and load promises. pack_wire shares literal width, vector padding and switch case width checks with verify. Only verify checks duplicate switch cases. PGO decay uses widened products and indirect target counts are scaled to fit BPG1 totals.",
     "H128 (#3996) revises integer division, remainder, shifts, rotates, high products and overflow handling. The evaluator adds casts, comparisons, selects and float extrema reductions for fixed numeric vectors that fit in 128 bits. The shared soft-float code covers f16/f32/f64/f128, including NaN and signed-zero handling, fused multiply-add, square root and conversions. Float-to-int reports range validity separately from the saturated result.",
     "H211 (#4091, static review only, building on #4046 H163) audited all blaze-lir optimizer passes and test files, fixing memory/alias/effect/barrier/speculation holes, algebraic/FP-promise/Uninit/coroutine-rebound/vector/validator soundness bugs, SSA/CFG/inline/TCO/devirt/BCE/loop-fault holes across 46 files, and removing all 10 remaining Stage-0 split_at_checked/checked_next_multiple_of calls while preserving #![no_std], #![forbid(unsafe_code)], and 100% public API.",
-    "H258 static audit of all 131 source and inline test files found no signature drift across eight workspace dependencies. Local and portable PGO now resolve ambiguous indirect targets by strongest match then lowest BodyId. Replaced 225 Stage-0 method uses, including chunk splits and a cast function reference. No public API or portable profile dependency changes. Stage 3 and Stage 4 were not run."
+    "H258 static audit of all 131 source and inline test files found no signature drift across eight workspace dependencies. Local and portable PGO now resolve ambiguous indirect targets by strongest match then lowest BodyId. Replaced 225 Stage-0 method uses, including chunk splits and a cast function reference. No public API or portable profile dependency changes. Stage 3 and Stage 4 were not run.",
+    "H285 re-exports blaze-portable-pgo as portable_pgo and preserves body::BodyId and pgo table imports. Static review only."
   ]
 }

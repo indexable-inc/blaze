@@ -21,8 +21,8 @@ cap = ["dep:blaze-cap"]
 
 # core only beside the crates it names; the allocator is a value the caller passes in.
 [dependencies]
-# Verified Stage A rows without optional checker extensions.
-blaze-typeck = { path = "../blaze-typeck", default-features = false }
+# Verified Stage A rows.
+blaze-air.workspace = true
 # `CapabilityPolicy` / `ResourceLimits`: bridged directly from unified `EffectSet` rows.
 blaze-cap = { workspace = true, optional = true }
 # A static's identity survives the body-local reference directory.

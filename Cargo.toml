@@ -214,6 +214,7 @@ blaze-borrow.opt-level = 2
 blaze-consteval.opt-level = 2
 blaze-build.opt-level = 2
 blaze-lir.opt-level = 2
+blaze-portable-pgo.opt-level = 2
 blaze-emit.opt-level = 2
 blaze-ed25519.opt-level = 2
 blaze-pqc.opt-level = 2
@@ -463,6 +464,7 @@ blaze-paths = { path = "crates/blaze-paths" }
 blaze-pbr = { path = "crates/blaze-pbr" }
 blaze-phf = { path = "crates/blaze-phf", version = "0.0.0" }
 blaze-pins = { path = "crates/blaze-pins" }
+blaze-portable-pgo = { path = "crates/blaze-portable-pgo" }
 blaze-pqc = { path = "crates/blaze-pqc" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
 blaze-profile = { path = "crates/blaze-profile" }

@@ -33,7 +33,7 @@
 //! (effect-check.md, "Not seen").
 #![blaze::sans_io]
 
-use blaze_typeck::typed_body::{
+use blaze_air::{
     AggregateKind, AirBodyView, AirTy, BinOp, Block, Callee, CalleeId, CastKind, ConstKind, Local,
     LocalKind, Operand, PlaceId, PortableTy, Proj, Range, Span, StmtKind, SuspendKind, UnOp,
     Value, VerifiedAirBody, air_stmt_succs,

@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-portable-pgo",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Portable BLZPGO01 profiles project into BPG1 site tables without depending on LIR. The compiler supplies static estimates."
+  },
+  "conclusions": [
+    "H285 extracted portable profile encoding, verification, merging, stale matching and projection from blaze-lir.",
+    "Production dependencies are blaze-ids and blaze-own. Static review only."
+  ]
+}

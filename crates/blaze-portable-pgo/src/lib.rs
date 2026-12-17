@@ -39,23 +39,34 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, no production
 //! formatting or stored allocators (`cap::Vec` + `BrandedAlloc` + `DropWith`).
 
-#![blaze::sans_io]
+#![no_std]
 #![forbid(unsafe_code)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
+
+#[cfg(test)]
+extern crate alloc;
+
+pub mod table;
 
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::iter::FusedIterator;
+use core::marker::PhantomData;
 
 use blaze_ids::ContentId;
 use blaze_own::cap::Vec;
-use core::marker::PhantomData;
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard};
 
-use crate::body::BodyId;
-pub use crate::pgo::{MatchConfidence, StaleMatchPolicy, StaleMatchStats};
-use crate::pgo::{
-    BodyIdentity, BodyWeight, IndirectSiteEntry, IndirectTargetCount, MAX_INDIRECT_TARGETS,
+pub use crate::table::{MatchConfidence, StaleMatchPolicy, StaleMatchStats};
+use crate::table::{
+    BodyId, BodyIdentity, BodyWeight, IndirectSiteEntry, IndirectTargetCount, MAX_INDIRECT_TARGETS,
     PgoSiteTable, PgoTier, SiteEntry,
 };
 
@@ -2169,7 +2180,7 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt;
+    use core::fmt;
 
     use blaze_own::testing::{Counting, TestHeap};
     use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, cap};
@@ -2191,8 +2202,7 @@ mod tests {
         SourceBucketWeights, StaleBodyQuery, StaleMatchPolicy, StaleMatchStats, decode_blzpgo,
         decode_blzpgo_planted, encode_blzpgo, project_verified_weights, project_weights,
     };
-    use crate::body::BodyId;
-    use crate::pgo::PgoTier;
+    use crate::table::{BodyId, PgoTier};
 
     fn encoded<'a>(
         pgo: &PortablePgo<'_>,
@@ -2293,14 +2303,14 @@ mod tests {
         let ni = usize::try_from(tape.range(0..4, "ni")).expect("small");
         let nbr = usize::try_from(tape.range(0..5, "nbr")).expect("small");
 
-        let mut bodies = std::vec::Vec::with_capacity(nb);
+        let mut bodies = alloc::vec::Vec::with_capacity(nb);
         for _ in 0..nb {
             let key = draw_body_key(tape);
             let source = draw_bucket(tape);
             let count = tape.range(1..200, "body_count");
             bodies.push(BodyObservation { key, source, count });
         }
-        let mut calls = std::vec::Vec::with_capacity(nc);
+        let mut calls = alloc::vec::Vec::with_capacity(nc);
         for _ in 0..nc {
             let caller = draw_body_key(tape);
             let callee = draw_body_key(tape);
@@ -2313,7 +2323,7 @@ mod tests {
                 count,
             });
         }
-        let mut indirects = std::vec::Vec::with_capacity(ni);
+        let mut indirects = alloc::vec::Vec::with_capacity(ni);
         for _ in 0..ni {
             let caller = draw_body_key(tape);
             let target = draw_body_key(tape);
@@ -2326,7 +2336,7 @@ mod tests {
                 count,
             });
         }
-        let mut branches = std::vec::Vec::with_capacity(nbr);
+        let mut branches = alloc::vec::Vec::with_capacity(nbr);
         for _ in 0..nbr {
             let body = draw_body_key(tape);
             let block_ordinal = u32::try_from(tape.below(4, "blk_ord")).expect("small");
@@ -2364,7 +2374,7 @@ mod tests {
             let c = LinearGuard::new(draw_profile(tape, alloc, plant), |p| p.free(alloc));
 
             // 1. Permutation determinism of construction/encoding (catches SkipCanonicalSort).
-            let mut rev_bodies: std::vec::Vec<BodyObservation> = a.bodies().to_vec();
+            let mut rev_bodies: alloc::vec::Vec<BodyObservation> = a.bodies().to_vec();
             rev_bodies.reverse();
             let a_rev = LinearGuard::new(
                 must_ok(
@@ -2456,7 +2466,7 @@ mod tests {
             }
 
             // 8. Negative control: duplicate body key with re-sealed valid trailer MUST be rejected (catches SkipOrderCheck).
-            let mut dup_buf = std::vec::Vec::with_capacity(
+            let mut dup_buf = alloc::vec::Vec::with_capacity(
                 PORTABLE_PGO_HEADER_SIZE + 2 * BODY_OBS_WIRE_SIZE + PORTABLE_PGO_TRAILER_SIZE,
             );
             dup_buf.extend_from_slice(&PORTABLE_PGO_MAGIC);
@@ -2658,7 +2668,7 @@ mod tests {
         assert!(decode_blzpgo(&buf) == Err(PortablePgoError::LengthMismatch));
 
         // 6. Unsorted body rows (with valid trailer)
-        let mut unsorted = std::vec::Vec::with_capacity(
+        let mut unsorted = alloc::vec::Vec::with_capacity(
             PORTABLE_PGO_HEADER_SIZE + 2 * BODY_OBS_WIRE_SIZE + PORTABLE_PGO_TRAILER_SIZE,
         );
         unsorted.extend_from_slice(&PORTABLE_PGO_MAGIC);
@@ -2682,7 +2692,7 @@ mod tests {
         assert!(decode_blzpgo(&unsorted) == Err(PortablePgoError::UnsortedOrDuplicateEntry));
 
         // 7. Zero observation (with valid trailer)
-        let mut zero_obs = std::vec::Vec::with_capacity(
+        let mut zero_obs = alloc::vec::Vec::with_capacity(
             PORTABLE_PGO_HEADER_SIZE + BODY_OBS_WIRE_SIZE + PORTABLE_PGO_TRAILER_SIZE,
         );
         zero_obs.extend_from_slice(&PORTABLE_PGO_MAGIC);
@@ -2711,7 +2721,7 @@ mod tests {
 
         // A valid digest cannot authorize nonzero bucket padding. Decode from a
         // one-byte offset to exercise unaligned little-endian loads as well.
-        let mut padded = std::vec![0u8];
+        let mut padded = alloc::vec![0u8];
         padded.extend_from_slice(&bad_tag);
         let row = &mut padded[1..];
         row[PORTABLE_PGO_HEADER_SIZE + 64] = 0;
@@ -2929,7 +2939,7 @@ mod tests {
             assert_eq!(site_table.body_weight(bar_id), 200);
             assert_eq!(site_table.body_weight(new_baz_id), 400);
             assert_eq!(
-                crate::inline::SiteWeights::weight(&site_table, new_foo_id, 7),
+                site_table.site_weight(new_foo_id, 7),
                 450,
                 "stale-shape direct call site must decay 600 * 75% = 450"
             );
