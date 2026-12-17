@@ -150,3 +150,32 @@ fn an_error_outranks_the_answer_beside_it() {
     assert!(Answer::<u8, Q>::absent().outranked_by(Stop::Failed) == Stop::Failed);
     assert!(read(Answer::<u8, Q>::need(5).map(|_| "x")) == Err(Stop::Unmade(5)), "the control: the same need read alone is the need");
 }
+
+#[test]
+fn deep_zip_keeps_first_need_across_duplicates_and_absences() {
+    let mut answer = Answer::<(), Q>::absent();
+    let mut mapped = 0_u32;
+    for key in [Q::MAX, Q::MAX, 0, 1].into_iter().cycle().take(65_536) {
+        answer = answer.zip(Answer::<(), Q>::need(key)).map(|_| {
+            mapped = mapped.saturating_add(1);
+        });
+    }
+    assert!(read(answer.map(|_| "unexpected")) == Err(Stop::Unmade(Q::MAX)));
+    assert_eq!(mapped, 0);
+}
+
+#[test]
+fn opaque_keys_survive_transpose_and_map_need_once() {
+    for key in ["", "\0\\\"\n", "量e\u{301}🙂אב\u{10ffff}", "(((["] {
+        let answer: Answer<Result<&'static str, Stop>, &str> = Answer::need(key);
+        let mut seen = None;
+        let renamed = answer.map_need(|original| {
+            assert!(seen.is_none());
+            seen = Some(original);
+            0_u32
+        });
+        assert!(read_fallible(renamed.transpose()) == Err(Stop::Unmade(0)));
+        assert_eq!(seen, Some(key));
+        assert!(read(Answer::have(key)) == Ok(Some(key)));
+    }
+}

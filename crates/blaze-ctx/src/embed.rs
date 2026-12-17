@@ -111,8 +111,19 @@ impl<'a> EmbeddingStore<'a> {
         self.vectors.0.is_empty()
     }
 
+    pub(crate) fn node_ids(&self) -> impl Iterator<Item = &str> {
+        self.vectors.0.iter().map(|(id, _)| id.as_str())
+    }
+
+    pub(crate) fn validate_cache_dim(dim: usize) -> Result<(), EmbedError> {
+        core::alloc::Layout::array::<f32>(dim).map(|_| ()).map_err(|_| EmbedError::MalformedCache)
+    }
+
     /// Inserts or replaces the embedding vector for `node_id`.
     pub fn insert(&mut self, node_id: &str, vec: &[f32]) -> Result<(), EmbedError> {
+        if node_id.trim().is_empty() {
+            return Err(EmbedError::MalformedCache);
+        }
         self.validate_query(vec)?;
         with alloc = self.vectors.1 {
             let mut owned = Scratch::with_capacity(vec.len().min(MAX_CACHE_RESERVE));
@@ -181,6 +192,7 @@ impl<'a> EmbeddingStore<'a> {
         };
         let dim = n.as_u64().ok_or(EmbedError::MalformedCache)?;
         let dim = usize::try_from(dim).map_err(|cause| EmbedError::DimensionOverflow { dim, cause })?;
+        Self::validate_cache_dim(dim)?;
         let Some(Value::Map(vecs_map)) = map.get("vectors") else {
             return Err(EmbedError::MalformedCache);
         };
@@ -192,7 +204,7 @@ impl<'a> EmbeddingStore<'a> {
             if raw.is_empty() {
                 return Err(EmbedError::EmptyVector);
             }
-            if dim == 0 || raw.len() % 4 != 0 {
+            if k.trim().is_empty() || dim == 0 || raw.len() % 4 != 0 {
                 return Err(EmbedError::MalformedCache);
             }
             let found = raw.len() / 4;

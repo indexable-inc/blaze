@@ -117,6 +117,8 @@
     "H361 static audit. No macro definitions or allow attributes. The testing-only atomic fetch_update closure always returns Some, so contention retries and only the prior state is discarded.",
     "H392 removed the formatter's lossy map_err and simplified checked counter access. Preserved public meter APIs used by blaze-core and blaze-mem. No legacy containers, trivial macros or blaze-std dependency.",
     "H414 static audit confirmed blaze-sys counter signatures and telemetry callers. Added unrun tests for const counter lookup, both missing-index cases, decimal padding through u64::MAX and writer errors. No production changes.",
-    "H446 edition_2026_11_ready=true (static review only). Group::FrameTagBytes retains the frame_bytes label. Formatting and collection fixtures use a stack writer and arrays. The std_use rule exempts test code. Two TLS isolation tests use std::thread::scope and retain the test-only std import."
+    "H446 edition_2026_11_ready=true (static review only). Group::FrameTagBytes retains the frame_bytes label. Formatting and collection fixtures use a stack writer and arrays. The std_use rule exempts test code. Two TLS isolation tests use std::thread::scope and retain the test-only std import.",
+    "H466 P2 (lib.rs, print.rs, tests.rs). Preserve wait totals and expose lock saturation across worker merges. Saturate counter cells, detect overflow before lock aggregation and carry fractional averages into the remainder row. Retain count-only and time-only waits in reports.",
+    "H466 edition_2026_11_ready=true (static review only). Added unrun tests for counter saturation, fractional wait averages, zero-time waits and single-slot lock overflow."
   ]
 }

@@ -205,7 +205,7 @@ impl fmt::Display for Used {
         }
         for call in Call::ALL {
             let (count, ns) = self.calls(call);
-            if count > 0 {
+            if count > 0 || ns > 0 {
                 sep(f, first)?;
                 write!(f, "{} {}", Grouped(count), call.name())?;
                 if ns > 0 {
@@ -214,7 +214,7 @@ impl fmt::Display for Used {
             }
         }
         // The stretch's waits, by what they waited on (D171): charged at each wait's way out.
-        if self.waited.total().0 > 0 {
+        if self.waited.total() != (0, 0) {
             sep(f, first)?;
             write!(f, "{}", self.waited)?;
         }
@@ -284,10 +284,7 @@ impl fmt::Display for LocksReport<'_> {
         if self.used.lock_overflowed() {
             return f.write_str("locks: OVERFLOWED lock wait count or nanoseconds");
         }
-        let total = locks.rows.iter().flatten().try_fold((locks.other_count, locks.other_ns), |(count, ns), row| {
-            Some((count.checked_add(row.contended)?, ns.checked_add(row.ns)?))
-        });
-        let Some((count, ns)) = total else {
+        let Some((count, ns)) = locks.checked_total() else {
             return f.write_str("locks: OVERFLOWED lock wait count or nanoseconds");
         };
         write!(f, "locks: {} contended, {} waits {}", locks.named(), Grouped(count), Ns(ns))?;
@@ -314,7 +311,7 @@ impl fmt::Display for LocksReport<'_> {
                 write!(f, "; {} with no holder seen", Grouped(row.unseen_holder))?;
             }
         }
-        if rest > 0 {
+        if rest > 0 || rest_ns > 0 {
             write!(f, "\n  {:<24} {} waits {}", "other", Grouped(rest), Ns(rest_ns))?;
         }
         f.write_str("\n  never contended: not counted (counting acquires would cost the uncontended path)")?;

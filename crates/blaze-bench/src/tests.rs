@@ -140,6 +140,20 @@ fn unpaired_distinguishes_adjacent_constant_times_above_f64_precision() {
 }
 
 #[test]
+fn unpaired_adjacent_times_retain_dispersion() -> Result<(), StatsError> {
+    let hi = u64::MAX;
+    let stats = analyze_unpaired(&[hi - 3, hi - 2], &[hi - 1, hi])?;
+    assert_eq!(stats.baseline_iqr_ns, 0.5);
+    assert_eq!(stats.candidate_iqr_ns, 0.5);
+    assert!(stats.speedup_pct < 0.0);
+    assert!(stats.welch_t > 0.0 && stats.welch_t < f64::MAX);
+    let separated = analyze_unpaired(&[1, 1], &[hi - 1, hi])?;
+    assert_eq!(separated.candidate_iqr_ns, 0.5);
+    assert!(separated.welch_t > 0.0 && separated.welch_t < f64::MAX);
+    Ok(())
+}
+
+#[test]
 fn unpaired_quantized_times_keep_finite_statistics() {
     let singleton = analyze_unpaired(&[100], &[200, 201]).expect("positive samples");
     assert_eq!((singleton.welch_t, singleton.two_sided_p), (0.0, 1.0));
@@ -521,4 +535,83 @@ fn validation_refuses_invalid_inputs_cleanly() {
     };
     let frozen_res = bench.run_with_clock(&mut frozen, |_clk| 1u64, |_clk| 2u64, None, None);
     assert!(matches!(frozen_res, Err(BenchError::ClockFrozen { .. })));
+}
+
+#[test]
+fn tied_signed_ranks_use_exact_small_sample_tails() {
+    let tiny = f64::from_bits(1);
+    let tied = wilcoxon_signed_rank(&[tiny, tiny, tiny, tiny, f64::NAN, f64::INFINITY]);
+    assert_eq!(tied.non_zero_n, 4);
+    assert_eq!(tied.two_sided_p, 0.125);
+    // Ranks 1.5, 1.5, 3 give three of eight sign assignments in each tail.
+    // Treating these as ranks 1, 2, 3 would give only two per tail.
+    let mixed = wilcoxon_signed_rank(&[1.0, -1.0, 2.0]);
+    assert_eq!((mixed.w_plus, mixed.w_minus, mixed.two_sided_p), (4.5, 1.5, 0.75));
+    assert_eq!(wilcoxon_signed_rank(&[tiny, -tiny]).two_sided_p, 1.0);
+    assert_eq!(normal_two_sided_p(-0.0), 1.0);
+}
+
+#[test]
+fn paired_extreme_times_preserve_direction_and_finite_ci() -> Result<(), StatsError> {
+    let mut policy = GatePolicy::strict();
+    policy.bootstrap_resamples = 64;
+    for baseline_ns in [1, u64::MAX - 1] {
+        let sample = PairedSample { baseline_ns, candidate_ns: u64::MAX, order: PairOrder::Ab };
+        let stats = analyze_paired(&[sample], DEFAULT_SEED, &policy, None)?;
+        assert_eq!(stats.wilcoxon.non_zero_n, 1);
+        assert!(stats.speedup_pct.is_finite() && stats.speedup_pct < 0.0);
+        assert_eq!(stats.ci.lower_speedup_pct, stats.speedup_pct);
+        assert_eq!(stats.ci.upper_speedup_pct, stats.speedup_pct);
+        assert_eq!(stats.verdict, BenchVerdict::Inconclusive);
+        if baseline_ns == 1 {
+            assert_eq!(stats.speedup_bps, i64::MIN);
+        }
+    }
+    assert_eq!(crate::log_ratio_to_speedup_pct(f64::MAX), -f64::MAX);
+    assert!(crate::log_ratio_to_speedup_pct(f64::NAN).is_nan());
+    Ok(())
+}
+
+#[test]
+fn noisy_clock_rejects_invalid_work_and_saturates_unsigned_time() {
+    let mut profile = NoisyVmProfile::hostile_shared_vm(1);
+    profile.drift_period_us = f64::from_bits(1);
+    let mut clock = NoisyVmClock::new(profile);
+    let mut control = clock.clone();
+    let start = clock.exact_now_ns();
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0] {
+        clock.record_work(invalid);
+    }
+    assert_eq!(clock.exact_now_ns(), start);
+    control.record_work(100_000_000.0);
+    clock.record_work(100_000_000.0);
+    assert_eq!(clock.exact_now_ns(), control.exact_now_ns());
+    assert!(clock.exact_now_ns() > start + 1);
+
+    profile.throttle_ramp_per_ms = 0.0;
+    profile.drift_amplitude = 0.0;
+    profile.jitter_amplitude = 0.0;
+    profile.spike_prob_bps = 0;
+    let mut clock = NoisyVmClock::new(profile);
+    let duration = 3u64 << 62;
+    clock.record_work(crate::math::u64_to_f64(duration));
+    assert_eq!(clock.exact_now_ns(), start + duration);
+    clock.record_work(f64::MAX);
+    assert_eq!(clock.exact_now_ns(), u64::MAX);
+    assert!(fabs(crate::math::sin(f64::MAX)) <= 1.0);
+}
+
+#[test]
+fn backward_batch_fails_before_calibration_retries() -> Result<(), BenchError> {
+    let bench = InterleavedBench::new(BenchConfig::standard(DEFAULT_SEED))?;
+    let mut clock = SyntheticClock::new(100, 1);
+    let result = bench.run_with_clock(
+        &mut clock,
+        |c| *c = SyntheticClock::new(0, 1),
+        |c| c.advance_ns(100),
+        None,
+        None,
+    );
+    assert!(matches!(result, Err(BenchError::ClockFrozen { batch_iters: 1, .. })));
+    Ok(())
 }

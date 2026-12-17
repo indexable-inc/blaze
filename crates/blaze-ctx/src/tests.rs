@@ -961,3 +961,126 @@ fn entry_outline_keeps_functions_after_the_old_export_limit() {
     assert_eq!(outline.headings.len(), 65);
     assert_eq!(outline.headings[64].ptr.as_str(), "crates/shapes/src/lib.rs#L65-L66");
 }
+
+#[test]
+fn nested_comments_hide_declarations_and_inner_docs_until_the_outer_close() {
+    let a = heap();
+    let mut src = with alloc = a {
+        let mut text = Text::new();
+        for _ in 0..4096 {
+            text.push_str("/*");
+        }
+        text.push_str("\n//! fake docs/plan/fake.md\npub fn phantom() {}\n");
+        for _ in 0..4095 {
+            text.push_str("*/");
+        }
+        text
+    };
+    assert!(crate::source::inner_docs(src.as_str()).next().is_none());
+    src.push_str("pub fn still_hidden() {} */\n  //! real\npub fn visible() {}");
+    let index = source_index(src.as_str(), a);
+    assert!(index.crates.as_slice().iter().any(|node| {
+        node.summary.as_str() == "real"
+            && node.design_docs.is_empty()
+            && node.exports.as_slice().iter().map(|item| item.name.as_str()).eq(["visible"])
+    }));
+}
+
+#[test]
+fn raw_and_escaped_literals_keep_fake_docs_and_items_opaque() {
+    let a = heap();
+    let src = r#####"r####"α /* */ // "###
+    //! fake
+    pub fn hidden() {}"####;
+br####""### /* pub fn hidden_byte() {}"####;
+cr####"雪 "## // pub fn hidden_c() {}"####;
+let ch = '\u{1F642}';
+let text = "\"pub fn escaped() {}\\";
+pub fn visible() {}
+r####"unterminated "###
+    //! also fake
+    pub fn hidden_tail() {}"#####;
+    assert!(crate::source::inner_docs(src).next().is_none());
+    let index = source_index(src, a);
+    assert!(index.crates.as_slice().iter().any(|node| {
+        node.exports.as_slice().iter().map(|item| (item.name.as_str(), item.line)).eq([("visible", 8)])
+    }));
+    assert!(crate::source::inner_docs("b'x\n//! unfinished byte literal").next().is_none());
+}
+
+#[test]
+fn cache_rejects_truncated_trailing_and_hostile_cbor() {
+    let a = heap();
+    let mut bytes = CtxIndex::empty_in(a).to_cbor();
+    for end in 0..bytes.len() {
+        assert!(bytes.as_slice().get(..end).is_some_and(|prefix| CtxIndex::from_cbor(prefix, a).is_err()));
+    }
+    with alloc = a { bytes.push(0); }
+    assert!(CtxIndex::from_cbor(bytes.as_slice(), a).is_err());
+    let hostile: &[&[u8]] = &[
+        &[0xbb, 255, 255, 255, 255, 255, 255, 255, 255],
+        &[0xa1, 0x61, b'x', 0x9b, 255, 255, 255, 255, 255, 255, 255, 255],
+        &[0xa1, 0x61, 255, 0x00],
+        &[0xa2, 0x61, b'x', 0x00, 0x61, b'x', 0x00],
+    ];
+    for bytes in hostile {
+        assert!(matches!(CtxIndex::from_cbor(bytes, a), Err(CacheError::Cbor(_))));
+    }
+    for invalid_item in [0x00, 0xf5, 0xf6, 0x80] {
+        let mut root = CtxIndex::empty_in(a).to_value(a);
+        let Some(blaze_data::Value::List(crates)) = root.get_mut("crates") else {
+            panic!("fixture needs a crates list")
+        };
+        let Ok(item) = blaze_cbor::read_in(&[invalid_item], blaze_cbor::Limits::SHIPPED, a) else {
+            panic!("fixture item must be valid CBOR")
+        };
+        crates.push(item);
+        let bytes = blaze_cbor::to_vec_in(&root, a);
+        assert!(matches!(CtxIndex::from_cbor(bytes.as_slice(), a),
+            Err(CacheError::Malformed(reason)) if reason.as_str() == "invalid cache structure"));
+    }
+}
+
+#[test]
+fn cache_rejects_unknown_edges_embeddings_and_zero_note_lines() {
+    let a = heap();
+    let mut index = fixture_index(a);
+    assert!(index.embeddings.insert("crate:missing", &[1.0]).is_ok());
+    assert!(index.to_cache_cbor().is_err());
+    assert!(CtxIndex::from_cbor(index.to_cbor().as_slice(), a).is_err());
+
+    let mut index = fixture_index(a);
+    with alloc = a {
+        let Some(edge) = index.edges.as_mut_slice().first_mut() else { panic!("fixture needs edges") };
+        edge.to = Text::from_str("doc:absent.md");
+    }
+    assert!(index.to_cache_cbor().is_err());
+    assert!(CtxIndex::from_cbor(index.to_cbor().as_slice(), a).is_err());
+
+    let mut index = fixture_index(a);
+    let Some(note) = index.notes.as_mut_slice().first_mut() else { panic!("fixture needs notes") };
+    note.line = 0;
+    assert!(CtxIndex::from_cbor(index.to_cbor().as_slice(), a).is_err());
+}
+
+#[test]
+fn cache_rejects_impossible_dimensions_and_nonfinite_vector_bytes() {
+    let a = heap();
+    let mut index = CtxIndex::empty_in(a);
+    index.embeddings = EmbeddingStore::with_dim_in(usize::MAX, a);
+    assert!(matches!(index.to_cache_cbor(), Err(CacheError::Embed(EmbedError::MalformedCache))));
+    assert!(matches!(CtxIndex::from_cbor(index.to_cbor().as_slice(), a),
+        Err(CacheError::Embed(EmbedError::MalformedCache))));
+    let mut store = EmbeddingStore::new_in(a);
+    assert_eq!(store.insert("  ", &[1.0, 2.0]), Err(EmbedError::MalformedCache));
+    assert!(store.insert("doc:test", &[1.0]).is_ok());
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut value = store.to_value(a);
+        let Some(blaze_data::Value::Bytes(raw)) = value.get_mut("vectors").and_then(|v| v.get_mut("doc:test"))
+            else { panic!("fixture needs vector bytes") };
+        for (dst, byte) in raw.as_mut_slice().iter_mut().zip(bad.to_le_bytes()) {
+            *dst = byte;
+        }
+        assert!(matches!(EmbeddingStore::from_value(&value, a), Err(EmbedError::NonFiniteValue { index: 0 })));
+    }
+}

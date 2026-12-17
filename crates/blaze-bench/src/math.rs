@@ -292,24 +292,31 @@ pub fn sin(x: f64) -> f64 {
         return f64::NAN;
     }
     let two_pi = 2.0 * PI;
-    let turns = i64_to_f64(f64_to_i64_round(x / two_pi));
-    let mut r = x - turns * two_pi;
+    // Reduce before rounding turns. A saturated integer quotient otherwise
+    // leaves an unbounded argument for the drift polynomial.
+    let reduced = x % two_pi;
+    let turns = i64_to_f64(f64_to_i64_round(reduced / two_pi));
+    let mut r = reduced - turns * two_pi;
     if r > FRAC_PI_2 {
         r = PI - r;
     } else if r < -FRAC_PI_2 {
         r = -PI - r;
     }
     let r2 = r * r;
-    r * (1.0
+    let estimate = r * (1.0
         - r2 * (1.0 / 6.0
             - r2 * (1.0 / 120.0
                 - r2 * (1.0 / 5_040.0
                     - r2 * (1.0 / 362_880.0
-                        - r2 * (1.0 / 39_916_800.0 - r2 * (1.0 / 6_227_020_800.0)))))))
+                        - r2 * (1.0 / 39_916_800.0 - r2 * (1.0 / 6_227_020_800.0)))))));
+    estimate.clamp(-1.0, 1.0)
 }
 
 /// Complementary error function `erfc(x)` using Abramowitz & Stegun 7.1.26 (max error `< 1.5e-7`).
 pub fn erfc(x: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0;
+    }
     if x.is_nan() {
         return f64::NAN;
     }

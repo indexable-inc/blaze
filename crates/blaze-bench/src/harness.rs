@@ -104,7 +104,7 @@ pub enum BenchError {
     InvalidConfig { reason: &'static str },
     /// Underlying [`ClockSource`] returned an OS/target error.
     Clock(ClockError),
-    /// Clock failed to advance even at `max_batch_iters` (frozen timer or zero-cost loop).
+    /// Clock moved backwards or failed to advance at the required batch size.
     ClockFrozen { batch_iters: u64, clock_name: &'static str },
     /// Baseline and candidate silicon costs did not match the same microarchitecture.
     Silicon(SiliconError),
@@ -467,5 +467,8 @@ where
         i += 1;
     }
     let end = clock.now_ns().map_err(BenchError::Clock)?;
-    Ok(end.saturating_sub(start))
+    end.checked_sub(start).ok_or_else(|| BenchError::ClockFrozen {
+        batch_iters,
+        clock_name: clock.name(),
+    })
 }

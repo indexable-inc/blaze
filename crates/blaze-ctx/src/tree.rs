@@ -6,7 +6,7 @@
 
 use core::fmt;
 
-use blaze_cbor::Limits as CborLimits;
+use blaze_cbor::{Decoder, Event, Limits as CborLimits};
 use blaze_data::{Map, ToValue, Value};
 use blaze_own::cap::{BTreeMap, BTreeSet};
 use blaze_own::{Alloc, DropWith, LinearGuard, Vec as DataVec};
@@ -780,14 +780,49 @@ impl<'a> CtxIndex<'a> {
         crates: &[CrateNode<'a>],
         docs: &[DocNode<'a>],
         notes: &[AgentNoteNode<'a>],
+        edges: &[GraphEdge<'a>],
+        embeddings: &EmbeddingStore<'a>,
         alloc: Alloc<'a>,
     ) -> Result<(), CacheError<'a>> {
         with alloc = alloc {
+            if crates.iter().any(|c| c.name.as_str().trim().is_empty() || c.entry_lines == 0
+                || c.id.as_str().strip_prefix("crate:") != Some(c.name.as_str()))
+                || docs.iter().any(|d| d.path.as_str().trim().is_empty()
+                    || d.id.as_str().strip_prefix("doc:") != Some(d.path.as_str()))
+                || notes.iter().any(|n| n.note_id.as_str().trim().is_empty() || n.line == 0
+                    || n.id.as_str().strip_prefix("note:").and_then(|s| s.split_once(':'))
+                        != Some((n.kind.as_str(), n.note_id.as_str())))
+            {
+                return Err(CacheError::Malformed(Text::from_str("invalid canonical node identity or note line")));
+            }
             let ids = embedding_inputs(crates, docs, notes);
             let node_count = crates.len().checked_add(docs.len()).and_then(|n| n.checked_add(notes.len()))
                 .ok_or_else(|| CacheError::Malformed(Text::from_str("node count overflow")))?;
             if ids.0.len() != node_count {
                 return Err(CacheError::Malformed(Text::from_str("duplicate canonical node ID")));
+            }
+            if embeddings.node_ids().any(|id| ids.0.get(id).is_none()) {
+                return Err(CacheError::Malformed(Text::from_str("embedding references unknown node")));
+            }
+            let mut previous = None;
+            for edge in edges {
+                let from = edge.from.as_str();
+                let to = edge.to.as_str();
+                let key = (from, to, edge.kind);
+                let valid_kind = match edge.kind {
+                    EdgeKind::DesignedBy => from.starts_with("crate:") && to.starts_with("doc:"),
+                    EdgeKind::ImplementedIn => from.starts_with("doc:") && to.starts_with("crate:"),
+                    EdgeKind::DependsOn => from.starts_with("crate:") && to.starts_with("crate:"),
+                    EdgeKind::AppliesTo => matches!(ids.0.get(from), Some(EmbeddingInput::Note(n)) if n.fresh)
+                        && (to.starts_with("crate:") || to.starts_with("doc:")),
+                    EdgeKind::ReferencesDoc => from.starts_with("doc:") && to.starts_with("doc:"),
+                };
+                if !valid_kind || from == to || ids.0.get(from).is_none() || ids.0.get(to).is_none()
+                    || previous.is_some_and(|prev| prev >= key)
+                {
+                    return Err(CacheError::Malformed(Text::from_str("invalid or unordered graph edge")));
+                }
+                previous = Some(key);
             }
             Ok(())
         }
@@ -795,7 +830,9 @@ impl<'a> CtxIndex<'a> {
 
     /// Reject ambiguous node identities before replacing an existing cache.
     pub fn to_cache_cbor(&self) -> Result<Scratch<'a, u8>, CacheError<'a>> {
-        Self::validate_node_ids(self.crates.as_slice(), self.docs.as_slice(), self.notes.as_slice(), self.alloc)?;
+        EmbeddingStore::validate_cache_dim(self.embeddings.dim()).map_err(CacheError::Embed)?;
+        Self::validate_node_ids(self.crates.as_slice(), self.docs.as_slice(), self.notes.as_slice(),
+            self.edges.as_slice(), &self.embeddings, self.alloc)?;
         Ok(self.to_cbor())
     }
 
@@ -811,7 +848,52 @@ impl<'a> CtxIndex<'a> {
 
     /// Decodes a [`CtxIndex`] from deterministic CBOR bytes, validating `schema_version`.
     pub fn from_cbor(bytes: &[u8], alloc: Alloc<'a>) -> Result<Self, CacheError<'a>> {
-        let val = blaze_cbor::read_in(bytes, CborLimits::SHIPPED, alloc).map_err(CacheError::Cbor)?;
+        // Deepest v4 path: root -> crates -> crate -> exports -> item.
+        // Stream first so malformed tails and large arrays of nulls never allocate a Value tree.
+        let limits = CborLimits { most_depth: 5, ..CborLimits::SHIPPED };
+        let mut decoder = Decoder::new_in(bytes, limits, alloc).map_err(CacheError::Cbor)?;
+        let mut depth = 0usize;
+        let mut embeddings = false;
+        while let Some(item) = decoder.next().map_err(CacheError::Cbor)? {
+            let valid = match item.event {
+                Event::StartMap { len } => {
+                    depth = depth.saturating_add(1);
+                    match depth {
+                        1 => (1..=6).contains(&len),
+                        2 => embeddings && len == 2,
+                        // Each vector must have a distinct node, costing at least 14 fields.
+                        3 if embeddings => len <= CborLimits::MOST_VALUES / 14,
+                        3 => (3..=17).contains(&len),
+                        5 => len == 5,
+                        _ => false,
+                    }
+                }
+                Event::StartList { .. } => {
+                    depth = depth.saturating_add(1);
+                    !embeddings && matches!(depth, 2 | 4)
+                }
+                Event::EndMap | Event::EndList => {
+                    depth = depth.saturating_sub(1);
+                    true
+                }
+                Event::Key(key) => {
+                    if depth == 1 {
+                        embeddings = key == "embeddings";
+                    }
+                    !key.is_empty()
+                }
+                Event::Int(n) => n.as_u64().is_some()
+                    && (matches!(depth, 1 | 5) || (depth == 2 && embeddings) || (depth == 3 && !embeddings)),
+                Event::Bool(_) => depth == 3 && !embeddings,
+                Event::Bytes(raw) => depth == 3 && !raw.is_empty(),
+                Event::Text(_) => !embeddings && matches!(depth, 3..=5),
+                Event::Null | Event::Float(_) => false,
+            };
+            if !valid {
+                return with alloc = alloc { Err(CacheError::Malformed(Text::from_str("invalid cache structure"))) };
+            }
+        }
+        let val = blaze_cbor::read_in(bytes, limits, alloc).map_err(CacheError::Cbor)?;
         Self::from_value(&val, alloc)
     }
 
@@ -856,7 +938,6 @@ impl<'a> CtxIndex<'a> {
             for item in notes_raw {
                 notes.push(note_from_value(item)?);
             }
-            Self::validate_node_ids(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc)?;
 
             let edges_raw = req_list(root, "edges")?;
             let mut edges = Scratch::with_capacity(edges_raw.len().min(MAX_CACHE_RESERVE));
@@ -875,8 +956,10 @@ impl<'a> CtxIndex<'a> {
 
             let embeddings = match root.get("embeddings") {
                 Some(v) => EmbeddingStore::from_value(v, alloc).map_err(CacheError::Embed)?,
-                None => EmbeddingStore::new_in(alloc),
+                None => return Err(CacheError::Malformed(Text::from_str("missing embeddings"))),
             };
+            Self::validate_node_ids(crates.as_slice(), docs.as_slice(), notes.as_slice(),
+                edges.as_slice(), &embeddings, alloc)?;
 
             let domains = build_domains(
                 crates.as_slice(),
@@ -1129,6 +1212,7 @@ fn hash_crate_snapshot(snap: &CrateSnapshot<'_>, is_excluded: bool) -> [u8; 32] 
         None => [0u8; 32],
     };
     let mut hasher = blaze_blake3::Hasher::new();
+    hasher.update(b"ctx:source:inner-docs:v1");
     hasher.update(&manifest_hash);
     hasher.update(&entry_hash);
     hasher.update(&[u8::from(is_excluded)]);
@@ -1204,20 +1288,14 @@ fn parse_crate<'a>(
     let mut entry_doc_summary = Text::new();
 
     if let Some(Ok(src)) = snap.entry_bytes.map(core::str::from_utf8) {
-        let mut line_num = 0u32;
-        for line in src.lines() {
-            line_num = line_num.saturating_add(1);
-            let trimmed = line.trim();
-            if let Some(doc_line) = trimmed.strip_prefix("//!") {
-                let cleaned = doc_line.trim();
-                extract_doc_paths_from_text(cleaned, &mut design_docs);
-                if entry_doc_summary.is_empty() && !cleaned.is_empty() && !cleaned.starts_with('#') {
-                    entry_doc_summary = clean_single_line(cleaned, 220);
-                }
+        for cleaned in crate::source::inner_docs(src) {
+            extract_doc_paths_from_text(cleaned, &mut design_docs);
+            if entry_doc_summary.is_empty() && !cleaned.is_empty() && !cleaned.starts_with('#') {
+                entry_doc_summary = clean_single_line(cleaned, 220);
             }
         }
         crate::source::index_source(src, &mut exports, &mut private_fns, &mut source_terms, alloc);
-        entry_lines = line_num.max(1);
+        entry_lines = u32::try_from(src.lines().count()).unwrap_or(u32::MAX).max(1);
     }
 
     let summary = if !description.is_empty() {
@@ -2328,12 +2406,15 @@ fn req_bool<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<bool, CacheError<'a>>
 }
 
 fn req_text<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<Text<'a>, CacheError<'a>> using alloc: Alloc<'a> {
-    opt_text(map, key)
+    opt_text(map, key)?
         .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("missing text field '{key}'"))))
 }
 
-fn opt_text<'a>(map: &Map<Alloc<'a>>, key: &str) -> Option<Text<'a>> using alloc: Alloc<'a> {
-    Some(Text::from_str(map.get(key)?.as_str()?))
+fn opt_text<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<Option<Text<'a>>, CacheError<'a>> using alloc: Alloc<'a> {
+    let Some(value) = map.get(key) else { return Ok(None) };
+    let text = value.as_str()
+        .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("invalid text field '{key}'"))))?;
+    Ok(Some(Text::from_str(text)))
 }
 
 fn req_u64<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<u64, CacheError<'a>> using alloc: Alloc<'a> {
@@ -2416,9 +2497,6 @@ fn crate_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<CrateNode<'a>, CacheErro
     let entry_lines = req_u32(m, "entry_lines")?;
     let id = req_text(m, "id")?;
     let name = req_text(m, "name")?;
-    if id.as_str().strip_prefix("crate:") != Some(name.as_str()) {
-        return Err(CacheError::Malformed(Text::from_str("crate ID does not match name")));
-    }
     Ok(CrateNode {
         id,
         name,
@@ -2446,9 +2524,6 @@ fn doc_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<DocNode<'a>, CacheError<'a
         .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad doc status '{}'", status_s.as_str()))))?;
     let id = req_text(m, "id")?;
     let path = req_text(m, "path")?;
-    if id.as_str().strip_prefix("doc:") != Some(path.as_str()) {
-        return Err(CacheError::Malformed(Text::from_str("document ID does not match path")));
-    }
     let line_count = req_u32(m, "line_count")?;
     if line_count == 0 {
         return Err(CacheError::Malformed(Text::from_str("zero document line count")));
@@ -2480,10 +2555,10 @@ fn doc_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<DocNode<'a>, CacheError<'a
         id,
         path,
         status,
-        phase: opt_text(m, "phase"),
+        phase: opt_text(m, "phase")?,
         unbuilt_count: req_u32(m, "unbuilt_count")?,
-        date: opt_text(m, "date"),
-        superseded_by: opt_text(m, "superseded_by"),
+        date: opt_text(m, "date")?,
+        superseded_by: opt_text(m, "superseded_by")?,
         domain: req_text(m, "domain")?,
         title: req_text(m, "title")?,
         summary: req_text(m, "summary")?,
@@ -2505,18 +2580,13 @@ fn note_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<AgentNoteNode<'a>, CacheE
         .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad note kind '{}'", kind_s.as_str()))))?;
     let id = req_text(m, "id")?;
     let note_id = req_text(m, "note_id")?;
-    if id.as_str().strip_prefix("note:").and_then(|rest| rest.split_once(':'))
-        != Some((kind.as_str(), note_id.as_str()))
-    {
-        return Err(CacheError::Malformed(Text::from_str("note ID does not match kind and key")));
-    }
     Ok(AgentNoteNode {
         id,
         path: req_text(m, "path")?,
         kind,
         note_id,
-        date: opt_text(m, "date"),
-        state: opt_text(m, "state"),
+        date: opt_text(m, "date")?,
+        state: opt_text(m, "state")?,
         area: req_text(m, "area")?,
         domain: req_text(m, "domain")?,
         summary: req_text(m, "summary")?,

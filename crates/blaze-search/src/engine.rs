@@ -988,7 +988,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         let mut branch_terms = LinearGuard::new(BrandedVec::new(), |v| v.drop_with(cx));
         let mut ranked = LinearGuard::new(BrandedVec::new(), |v| v.drop_with(cx));
         for (branch_idx, branch) in branches.iter().enumerate() {
-            if !branch.weight.is_finite() || branch.weight <= 0.0 {
+            if !branch.weight.is_normal() || branch.weight <= 0.0 {
                 continue;
             }
             let b_sig = query_signature(branch.terms);
@@ -1010,6 +1010,9 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 continue;
             }
 
+            // Floating-point sums must visit the same terms in the same
+            // order for every permutation of a bag-of-words query.
+            branch_terms.sort_unstable_by_key(|entry| entry.0);
             let mut branch_scores = LinearGuard::new(Map::<DocId, f32>::new(), |v| v.drop_with(scratch));
 
             for &(tid, first_branch) in branch_terms.iter() {
@@ -1092,19 +1095,21 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 if !Self::matches_filters(rec, query) {
                     continue;
                 }
-                ranked.push(cx, (doc_id, score));
+                let cand = with alloc = scratch { candidates.entry(doc_id).or_insert_with(new_candidate) };
+                cand.external_raw = cand.external_raw.max(score);
+            }
+            // Only distinct documents consume scratch space and rank slots.
+            for (&doc_id, cand) in candidates.iter() {
+                if cand.external_raw > 0.0 {
+                    ranked.push(cx, (doc_id, cand.external_raw));
+                }
             }
             ranked.sort_unstable_by(|a, b| {
                 cmp_f32_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0))
             });
-            let mut rank_one = 0usize;
-            for &(doc_id, score) in ranked.iter() {
-                let cand = with alloc = scratch { candidates.entry(doc_id).or_insert_with(new_candidate) };
-                // Sorted strongest first. The RRF term is strictly positive and
-                // the signed callback runs later, so zero means unranked here.
-                if cand.external_raw == 0.0 {
-                    rank_one += 1;
-                    let rank = u64_to_f64(u64::try_from(rank_one).unwrap_or(u64::MAX));
+            for (rank_zero, &(doc_id, score)) in ranked.iter().enumerate() {
+                if let Some(cand) = candidates.get_mut(&doc_id) {
+                    let rank = u64_to_f64(u64::try_from(rank_zero + 1).unwrap_or(u64::MAX));
                     let ext_rrf = (rrf_k + 1.0) / (rrf_k + narrow(rank));
                     cand.external_raw = blaze_math::lnf(1.0 + score) + ext_rrf;
                 }
@@ -1126,7 +1131,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             ordered.sort_unstable_by_key(|entry| entry.0);
             for (doc_id, cand) in ordered.iter_mut() {
                 let s = scorer(*doc_id);
-                if s.is_finite() {
+                if s.is_normal() {
                     cand.external_raw += s;
                 }
             }
@@ -1188,6 +1193,8 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             let total = narrow(
                 lexical + rrf + graph_authority + frecency + navboost_vote + recency + external,
             );
+            // Signed zero and underflow must tie by document ID.
+            let total = if total.is_normal() { total } else { 0.0 };
 
             let mut matched_terms = cap::Vec::with_capacity(cand.matched_term_ids.len().min(MAX_INITIAL_ROWS));
             for &tid in cand.matched_term_ids.iter() {

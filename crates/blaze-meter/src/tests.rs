@@ -564,3 +564,78 @@ fn doing_is_set_and_restored() {
     assert_eq!(set_doing(was), "a.task");
     assert_eq!(doing(), was);
 }
+
+#[test]
+fn worker_and_combined_cells_saturate_at_the_counter_limit() {
+    let local = Cell::new(u64::MAX);
+    bump(core::slice::from_ref(&local), 0, 1);
+    assert_eq!(local.get(), u64::MAX);
+    let mut tally = Tally::ZERO;
+    tally.add(Count::StoreRead, u64::MAX);
+    tally.call_took(Call::Read, u64::MAX);
+    tally.frame_reset(usize::MAX, u64::MAX);
+    let before = *tally.cells();
+    tally.add(Count::StoreRead, 1);
+    tally.call_took(Call::Read, 1);
+    tally.frame_reset(usize::MAX, 1);
+    let combined = tally.cells().plus(&before);
+    for cells in [*tally.cells(), combined] {
+        assert_eq!(cells.counts.get(Count::StoreRead.index()), Some(&u64::MAX));
+        assert_eq!(cells.call_ns.get(Call::Read.index()), Some(&u64::MAX));
+        assert_eq!(cells.frame_bytes.last(), Some(&u64::MAX));
+        assert!(cells.since(&before).is_ok());
+    }
+}
+
+#[test]
+fn mean_preserves_fractional_rows_and_time_without_a_whole_call() {
+    let mut tally = Tally::ZERO;
+    let mut used = Used::ZERO;
+    for name in ["first", "second"] {
+        tally.add(Count::LockWaits, 1);
+        tally.add(Count::LockWaitNs, 3);
+        used.locks.charge(name, Behind::Holder, 3, None);
+        used.waited.charge(name, None, 1, 3);
+    }
+    tally.call(Call::Read);
+    tally.call_took(Call::Read, 10);
+    used.cells = *tally.cells();
+    let mean = used.divided(2);
+    assert_eq!(mean.waited.total(), (1, 3));
+    assert_eq!(mean.locks.total(), (1, 3));
+    assert!(mean.locks_reconcile());
+    assert!(Output::new().render(mean).contains("0 read 5 ns"));
+    let rounded = used.divided(4);
+    assert_eq!(rounded.waited.longest(), None);
+    assert_eq!(rounded.locks.named(), 0);
+    assert_eq!(rounded.waited.total(), (0, 1));
+    assert_eq!(rounded.locks.total(), (0, 1));
+    assert!(rounded.locks_reconcile());
+    assert_eq!(used.divided(0), used);
+}
+
+#[test]
+fn zero_time_waits_survive_spread_and_zero_worker_time() {
+    let mut used = Used::ZERO;
+    used.waited.charge("ready", None, 1, 0);
+    used.locks.charge("ready", Behind::Holder, 0, None);
+    let mut spread = Spread::NONE;
+    spread.take(&used);
+    assert_eq!(spread.most.locks.total(), (1, 0));
+    assert_eq!(spread.most.waited.total(), (1, 0));
+    assert!(!Output::new().render(LocksReport { used: &used, worker_ns: Some(0) }).contains('%'));
+    assert_eq!(Reading::Got(0).since(Reading::Got(u64::MAX)), Reading::Got(0));
+    assert_eq!(Reading::Got(7).since(Reading::Got(7)), Reading::Got(0));
+}
+
+#[test]
+fn lock_table_merge_marks_hidden_single_slot_overflow() {
+    let mut locks = Locks::ZERO;
+    locks.charge("hot", Behind::Holder, u64::MAX, None);
+    assert!(!locks.plus(&Locks::ZERO).overflowed);
+    let sum = locks.plus(&locks);
+    assert_eq!(sum.total(), (2, u64::MAX));
+    assert!(sum.overflowed);
+    let used = Used { locks: sum, ..Used::ZERO };
+    assert!(Output::new().render(LocksReport { used: &used, worker_ns: Some(1) }).contains("OVERFLOWED"));
+}
