@@ -84,10 +84,7 @@ pub fn synthesize_struct_slab(
     )?;
 
     // Child fields (items 1..=field_count, instructions 1..=field_count).
-    let mut ty_buf = LinearGuard::new(
-        CapVec::<u8>::new(),
-        move |v: CapVec<u8>| with alloc = alloc { v.free() },
-    );
+    let mut ty_buf = crate::scratch::vector::<u8>(alloc);
     for (idx, field) in fields.iter().enumerate() {
         let field_item = u32::try_from(idx + 1).map_err(|_| ParseError::TooLarge)?;
         topology.open().map_err(|_| ParseError::BadExpansion("synthesized field topology open"))?;

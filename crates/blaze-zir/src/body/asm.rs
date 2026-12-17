@@ -22,7 +22,7 @@
 //! nodes inside those read through (their tokens and lowered children are the part's).
 
 use blaze_hash::cap::Map;
-use blaze_own::{Alloc, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::Range;
 use parser::LexedStr;
 use parser::SyntaxKind::{self, *};
@@ -639,7 +639,7 @@ impl Machine<'_, '_, '_, '_> {
                 self.close_asm_part(node, rule, r);
             }
             AsmPart::ClobberAbi => {
-                let mut strings = LinearGuard::new(Vec::new(), move |v: Vec<Range>| with alloc = alloc { v.free() });
+                let mut strings = crate::scratch::vector::<Range>(alloc);
                 let mut rule = None;
                 for v in values {
                     if v.v == V::Tok(STRING) {
@@ -797,9 +797,9 @@ impl Machine<'_, '_, '_, '_> {
     fn asm_expr_in(&mut self, f: &Frame, r: Range) -> Expr using alloc: Alloc<'_> {
         let base = f.base as usize;
         let mut keyword = None;
-        let mut templates = LinearGuard::new(Vec::new(), move |v: Vec<(ExprId, Range)>| with alloc = alloc { v.free() });
-        let mut operands = LinearGuard::new(Vec::new(), move |v: Vec<(Node, Range)>| with alloc = alloc { v.free() });
-        let mut clobbers = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
+        let mut templates = crate::scratch::vector::<(ExprId, Range)>(alloc);
+        let mut operands = crate::scratch::vector::<(Node, Range)>(alloc);
+        let mut clobbers = crate::scratch::vector::<u32>(alloc);
         let mut options = 0u16;
         let mut broken = false;
         let mut malformed = false;
@@ -828,7 +828,7 @@ impl Machine<'_, '_, '_, '_> {
         self.vals.0.truncate(base);
         // Only a template's text is read: no node holds its literal, so its slot becomes a
         // hole the checker and the writeback skip (as `fmt.rs` does for `format_args!`).
-        let mut kinds = LinearGuard::new(Vec::new(), move |v: Vec<TemplateKind>| with alloc = alloc { v.free() });
+        let mut kinds = crate::scratch::vector::<TemplateKind>(alloc);
         for &(t, _) in templates.iter() {
             let Some(slot) = self.out.buffers.0.exprs.get_mut(t.0 as usize) else {
                 self.diag(DiagKind::Asm(AsmRule::Malformed), r);
@@ -904,7 +904,7 @@ impl Machine<'_, '_, '_, '_> {
             options |= AsmForm::NAKED | AsmForm::NORETURN;
         }
         let mut named = crate::scratch::guard(Map::<u64, u32>::new(), alloc);
-        let mut used = LinearGuard::new(Vec::new(), move |v: Vec<bool>| with alloc = alloc { v.free() });
+        let mut used = crate::scratch::vector::<bool>(alloc);
         let mut npos = 0u32;
         let mut past_positional = false;
         let mut outputs = false;
@@ -977,7 +977,7 @@ impl Machine<'_, '_, '_, '_> {
         // ("treated as if all the strings were concatenated").
         let pe = crate::body::parser_edition(self.edition);
         let text = self.text();
-        let mut pieces = LinearGuard::new(Vec::new(), move |v: Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut pieces = crate::scratch::vector::<(Node, Range)>(alloc);
         let mut next = 0u32;
         for (k, (&(_, tr), &kind)) in templates.iter().zip(kinds.iter()).enumerate() {
             match kind {

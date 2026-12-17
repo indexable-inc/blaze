@@ -840,8 +840,8 @@ fn dispatch_syntax_survives_the_record() {
 
 #[test]
 fn record_view_borrows_the_encoded_columns() {
-    use blaze_format::{FormatError, Header, Verified};
-    use core::mem::offset_of;
+    use blaze_format::{FormatError, Verified};
+    use core::ptr::addr_of;
 
     #[repr(align(16))]
     struct Page([u8; 16384]);
@@ -863,6 +863,12 @@ fn record_view_borrows_the_encoded_columns() {
         mapped.copy_from_slice(&bytes);
         let root = blaze_format::open::<ZirRecord>(mapped).unwrap();
         let root_at = Verified::at(root);
+        let record = Verified::get(root);
+        let base = mapped.as_ptr() as usize;
+        let data = addr_of!(record.data) as usize - base;
+        let column_fields = [addr_of!(record.flags) as usize - base, addr_of!(record.holes) as usize - base];
+        let header = blaze_format::header(mapped).unwrap();
+        let header_base = addr_of!(header) as usize;
         let view = ZirFlatView::open_verified(root).expect("valid BZZIR01 record");
         assert!(view == file.view());
         assert!(ZirFlatView::from_bytes(mapped).unwrap() == view);
@@ -874,7 +880,6 @@ fn record_view_borrows_the_encoded_columns() {
             assert!(mapped.as_ptr_range().contains(&column));
             assert_eq!(column as usize & 7, 0);
         }
-        let base = mapped.as_ptr() as usize;
         let lines = view.line_starts.as_ptr() as usize - base;
         let source = view.strings.as_ptr() as usize - base;
         let kind = view.item_kind.as_ptr() as usize - base;
@@ -888,24 +893,23 @@ fn record_view_borrows_the_encoded_columns() {
         mapped[root_at] ^= 1;
         assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("BZZIR01 magic"))));
         mapped.copy_from_slice(&bytes);
-        mapped[offset_of!(Header, schema)] ^= 1;
+        mapped[addr_of!(header.schema) as usize - header_base] ^= 1;
         assert!(matches!(ZirFlatView::from_bytes(mapped),
             Err(ZirRecordError::Format(FormatError::Schema { .. }))));
         mapped.copy_from_slice(&bytes);
         // The envelope fixes byte order. A big-endian length must fail before the root walk.
-        let len = offset_of!(Header, len);
+        let len = addr_of!(header.len) as usize - header_base;
         mapped[len..len + 8].reverse();
         assert!(matches!(ZirFlatView::from_bytes(mapped),
             Err(ZirRecordError::Format(FormatError::Header(_)))));
         mapped.copy_from_slice(&bytes);
-        let root_field = offset_of!(Header, root);
+        let root_field = addr_of!(header.root) as usize - header_base;
         mapped[root_field..root_field + 8].fill(0xff);
         assert!(matches!(ZirFlatView::from_bytes(mapped),
             Err(ZirRecordError::Format(FormatError::OutOfBounds { .. }))));
         mapped.copy_from_slice(&bytes);
         mapped[source] ^= 1;
         assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("surface source digest"))));
-        let data = root_at + offset_of!(ZirRecord, data);
         for (at, bad) in [(data, i32::MIN.to_le_bytes()), (data + 4, u32::MAX.to_le_bytes())] {
             mapped.copy_from_slice(&bytes);
             mapped[at..at + 4].copy_from_slice(&bad);
@@ -918,9 +922,8 @@ fn record_view_borrows_the_encoded_columns() {
             assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("line table"))));
         }
         // These offsets are individually in bounds but overlap, or refer to an empty column.
-        for offset in [offset_of!(ZirRecord, flags), offset_of!(ZirRecord, holes)] {
+        for field in column_fields {
             mapped.copy_from_slice(&bytes);
-            let field = root_at + offset;
             let relative = blaze_format::HEADER_LEN as i32 - field as i32;
             mapped[field..field + 4].copy_from_slice(&relative.to_le_bytes());
             assert!(matches!(ZirFlatView::from_bytes(mapped), Err(ZirRecordError::Invalid("ZIR column offset"))));
