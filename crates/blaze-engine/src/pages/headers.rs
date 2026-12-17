@@ -46,6 +46,7 @@ fn shard_full(index: usize) -> bool {
     index < 8 || (16..24).contains(&index)
 }
 
+#[derive(Clone, Copy)]
 enum HeaderChange<'k> {
     Set { name: Name, row: &'k Row<'k>, record: Option<Key> },
     Remove(Name),
@@ -67,7 +68,14 @@ pub struct HeaderShardJob<'k, 'b, 'a> {
     index: usize,
     old_key: Key,
     base: Option<&'b IndexedHeaders<'b>>,
-    changes: SVec<'a, HeaderChange<'k>>,
+    alloc: SharedAlloc<'a>,
+    changes: CapVec<HeaderChange<'k>>,
+}
+
+impl Drop for HeaderShardJob<'_, '_, '_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() { self.changes.clear_and_free() };
+    }
 }
 
 /// The merged and hashed result of one [`HeaderShardJob`].
@@ -113,26 +121,23 @@ impl HeaderShardJob<'_, '_, '_> {
         table.extend_from_slice(MAGIC);
         table.push(u8::try_from(index).map_err(|_| PagesError::Magic { page })?);
         table.extend_from_slice(&0u32.to_le_bytes());
-        let mut payload = if has_payload {
-            SVec::with_capacity_in(changes::wire_reserve::<u8>(base_payload.len()), alloc)
-        } else {
-            SVec::new_in(alloc)
-        };
+        let payload_capacity = if has_payload { changes::wire_reserve::<u8>(base_payload.len()) } else { 0 };
+        let mut payload = guarded_column(payload_capacity, alloc.local());
         let mut bi = 0usize;
         // A head-only open does not rule out overlapping extents. Never let
         // repeated references amplify a small payload into a large allocation.
         let mut next_extent = 0;
-        let append_base = |payload: &mut SVec<'a, u8>, raw: &[u8], next: &mut usize| -> Result<usize, PagesError> {
+        let append_base = |payload: &mut CapVec<u8>, raw: &[u8], next: &mut usize| -> Result<usize, PagesError> {
             let (old, len) = base_extent(raw, base_payload, page)?;
             let (start, _) = extent_fields(raw, page)?;
             if start < *next || has_payload != (len != 0) {
                 return Err(PagesError::Magic { page });
             }
             *next = start.checked_add(len).ok_or(PagesError::Magic { page })?;
-            payload.extend_from_slice(old);
+            with alloc = alloc.local() { payload.extend_from_slice(old) };
             Ok(len)
         };
-        let emit_base_run = |table: &mut SVec<'a, u8>, payload: &mut SVec<'a, u8>, from: usize, to: usize, next: &mut usize| -> Result<(), PagesError> {
+        let emit_base_run = |table: &mut SVec<'a, u8>, payload: &mut CapVec<u8>, from: usize, to: usize, next: &mut usize| -> Result<(), PagesError> {
             if from >= to {
                 return Ok(());
             }
@@ -183,7 +188,7 @@ impl HeaderShardJob<'_, '_, '_> {
                     if row.reads.len() > crate::READS_CAP {
                         return Err(PagesError::Reads { page, at: bep7::sat_u32(table.len()), count: header.reads });
                     }
-                    if has_payload { put_row(&mut payload, name, row, &header); }
+                    if has_payload { with alloc = alloc.local() { put_row(&mut payload, name, row, &header) }; }
                     put_header(&mut table, name, header, start, payload.len() - start, page)?;
                 }
                 HeaderChange::Remove(_) => {
@@ -503,12 +508,13 @@ impl HeaderPages {
             }
         };
         let batch = super::next_batch()?;
-        let mut jobs: SVec<'_, HeaderShardJob<'_, '_, '_>> = SVec::with_capacity_in(Self::COUNT, alloc);
+        let mut jobs = job_buffer(Self::COUNT, alloc);
         if let (Some(work), Some(last)) = (work, last) {
-            let mut names: [SVec<'a, Name>; Self::COUNT] = core::array::from_fn(|_| SVec::new_in(alloc));
+            let mut names: [_; Self::COUNT] = core::array::from_fn(|_| guarded_column(0, alloc.local()));
             for name in work.rows.keys().chain(kept.causes.keys()) {
                 if let Some(index) = Self::slot(*name) {
-                    names.get_mut(index).ok_or(PagesError::Magic { page: bep7::sat_u32(index) })?.push(*name);
+                    let shard = names.get_mut(index).ok_or(PagesError::Magic { page: bep7::sat_u32(index) })?;
+                    with alloc = alloc.local() { shard.push(*name) };
                 }
             }
             for (index, mut shard_names) in names.into_iter().enumerate() {
@@ -517,15 +523,17 @@ impl HeaderPages {
                 let base = last.checked_shard(index, &mut get)?;
                 shard_names.sort_unstable();
                 shard_names.dedup();
-                let mut changes = SVec::with_capacity_in(shard_names.len(), alloc);
-                for name in shard_names {
-                    match work.rows.get(&name) {
-                        Some(Some(row)) => changes.push(HeaderChange::Set { name, row, record: kept.records.get(&name).copied() }),
-                        Some(None) => changes.push(HeaderChange::Remove(name)),
-                        None => changes.push(HeaderChange::RecordOnly { name, record: kept.records.get(&name).copied() }),
-                    }
+                let mut changes = guarded_column(shard_names.len(), alloc.local());
+                for &name in shard_names.iter() {
+                    let change = match work.rows.get(&name) {
+                        Some(Some(row)) => HeaderChange::Set { name, row, record: kept.records.get(&name).copied() },
+                        Some(None) => HeaderChange::Remove(name),
+                        None => HeaderChange::RecordOnly { name, record: kept.records.get(&name).copied() },
+                    };
+                    with alloc = alloc.local() { changes.push(change) };
                 }
-                jobs.push(HeaderShardJob { batch, index, old_key, base, changes });
+                let job = HeaderShardJob { batch, index, old_key, base, alloc, changes: LinearGuard::dismiss(changes) };
+                with alloc = alloc.local() { jobs.push(job) };
             }
         } else {
             // Cold fast path (`work.is_none()`): `kept.answer.rows` and `kept.records` are both
@@ -533,7 +541,7 @@ impl HeaderPages {
             // every shard's `HeaderChange::Set` list already sorted and deduplicated with zero
             // `shard_names` vecs, zero sorts, and zero B-tree point lookups (`O(N + |records|)`
             // instead of `O(N log N)`).
-            let mut shard_changes: [SVec<'a, HeaderChange<'_>>; Self::COUNT] = core::array::from_fn(|_| SVec::new_in(alloc));
+            let mut shard_changes: [_; Self::COUNT] = core::array::from_fn(|_| guarded_column(0, alloc.local()));
             let mut rec_iter = kept.records.iter();
             let mut cur_rec = rec_iter.next();
             for (&name, row) in kept.answer.rows.iter() {
@@ -548,13 +556,14 @@ impl HeaderPages {
                     }
                     Some(_) | None => None,
                 };
-                shard_changes.get_mut(index).ok_or(PagesError::Magic { page: bep7::sat_u32(index) })?
-                    .push(HeaderChange::Set { name, row, record });
+                let changes = shard_changes.get_mut(index).ok_or(PagesError::Magic { page: bep7::sat_u32(index) })?;
+                with alloc = alloc.local() { changes.push(HeaderChange::Set { name, row, record }) };
             }
             for (index, changes) in shard_changes.into_iter().enumerate() {
                 if changes.is_empty() { continue; }
                 let old_key = last.map_or(Key::default(), |last| last.keys.get(index).copied().unwrap_or_default());
-                jobs.push(HeaderShardJob { batch, index, old_key, base: None, changes });
+                let job = HeaderShardJob { batch, index, old_key, base: None, alloc, changes: LinearGuard::dismiss(changes) };
+                with alloc = alloc.local() { jobs.push(job) };
             }
         }
         let mut built = run_shards(&jobs);
@@ -828,13 +837,13 @@ mod cold_fast_path_tests {
             let old_key = last.map_or(Key::default(), |l| l.keys.get(index).copied().unwrap_or_default());
             shard_names.sort_unstable();
             shard_names.dedup();
-            let mut changes = SVec::with_capacity_in(shard_names.len(), alloc);
+            let mut changes = guarded_column(shard_names.len(), alloc.local());
             for name in shard_names {
                 if let Some(row) = kept.answer.rows.get(&name) {
-                    changes.push(HeaderChange::Set { name, row, record: kept.records.get(&name).copied() });
+                    with alloc = alloc.local() { changes.push(HeaderChange::Set { name, row, record: kept.records.get(&name).copied() }) };
                 }
             }
-            let built = HeaderShardJob { batch: 0, index, old_key, base: None, changes }.run(alloc)?;
+            let built = HeaderShardJob { batch: 0, index, old_key, base: None, alloc, changes: LinearGuard::dismiss(changes) }.run(alloc)?;
             next.keys[built.index] = built.key;
             if built.changed {
                 puts.push((built.key, built.bytes));

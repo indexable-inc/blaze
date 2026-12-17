@@ -4,6 +4,7 @@ use ::alloc::{format, vec, vec::Vec};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::*;
+use crate::pages::bep7::sat_u64;
 use crate::sim::{alloc, oracle};
 
 const ROOT: usize = 0;
@@ -23,7 +24,7 @@ const NODES: usize = 16;
 // Every key collides on the probe word. Only the last byte distinguishes these instances.
 fn key(i: usize) -> CodeKey {
     let mut bytes = [19; 32];
-    bytes[31] = i as u8;
+    bytes[31] = i.to_le_bytes()[0];
     CodeKey(ContentId(bytes))
 }
 
@@ -59,7 +60,7 @@ impl Graph {
             for _ in 0..tape.range(0..6, "direct calls") {
                 // The address-taken INDIRECT is declared by the program but is never a direct
                 // call. GRANDCHILD is reachable only through the never-entered generic.
-                let j = tape.range(0..NODES as u64, "callee") as usize;
+                let j = tape.index(NODES, "callee");
                 if j != INDIRECT && j != GRANDCHILD {
                     direct[i].push(key(j));
                 }
@@ -71,15 +72,15 @@ impl Graph {
     }
 
     fn record(&self, k: CodeKey) -> Record<'_> {
-        Record { identity: ContentId([node(k) as u8; 32]), direct: &self.direct[node(k)] }
+        Record { identity: ContentId([node(k).to_le_bytes()[0]; 32]), direct: &self.direct[node(k)] }
     }
 
     fn producer(k: CodeKey) -> Producer {
-        Producer(ContentId([node(k) as u8 + 32; 32]))
+        Producer(ContentId([node(k).to_le_bytes()[0] + 32; 32]))
     }
 
     fn diagnostic(k: CodeKey) -> ContentId {
-        ContentId([node(k) as u8 + 64; 32])
+        ContentId([node(k).to_le_bytes()[0] + 64; 32])
     }
 
     fn outcome(&self, k: CodeKey) -> Outcome {
@@ -285,7 +286,7 @@ impl<'g> Run<'g> {
 
     fn one(&mut self, tape: &Tape) -> Result<(), Broke> {
         if !self.jobs.is_empty() {
-            let i = tape.range(0..self.jobs.len() as u64, "next completion") as usize;
+            let i = tape.index(self.jobs.len(), "next completion");
             let job = self.jobs.swap_remove(i);
             self.perform(job)?;
         }
@@ -406,12 +407,12 @@ fn scenario(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     contested(tape, &graph, seed, plant)?;
     promotion(tape, &graph, seed)?;
     sponsor_exit(tape, &graph, seed)?;
-    let workers = tape.range(1..6, "workers") as usize;
-    let frontier = tape.range(0..8, "frontier") as usize;
+    let workers = 1 + tape.index(5, "workers");
+    let frontier = tape.index(8, "frontier");
     let mut trace = vec![(0, 0, ROOT), (1, 0, ROOT)];
     for thread in 1..tape.range(4..32, "demands") {
         let child = usize::from(tape.coin("demanding child"));
-        let i = tape.range(0..NODES as u64, "demanded instance") as usize;
+        let i = tape.index(NODES, "demanded instance");
         let i = if matches!(i, UNUSED_GENERIC | GRANDCHILD) { LEAF } else { i };
         trace.push((child, thread, i));
     }
@@ -461,7 +462,7 @@ fn a_producer_wait_keeps_the_request_deadline() {
     let mut out = SVec::new_in(alloc());
     for (i, (event, waiting)) in steps.into_iter().enumerate() {
         out.clear();
-        pool.step(Time(i as u64 + 1), event, &mut out).unwrap();
+        pool.step(Time(sat_u64(i) + 1), event, &mut out).unwrap();
         assert_eq!(pool.next_wait(), Some((waiting, deadline)));
     }
     out.clear();
@@ -669,7 +670,7 @@ fn multi_suite_demands_route_by_suite_affinity_with_bounded_skip() {
     let mut running = busy;
     for i in 0..usize::from(MAX_AFFINITY_SKIPS) {
         let s0_next = key(40 + i);
-        step(&mut single, Event::Demand { child: Child(0), thread: Thread(2 + i as u64), key: s0_next, affinity: Affinity(0) }, &mut out);
+        step(&mut single, Event::Demand { child: Child(0), thread: Thread(2 + sat_u64(i)), key: s0_next, affinity: Affinity(0) }, &mut out);
         step(&mut single, Event::Looked { key: s0_next, result: Ok(None) }, &mut out);
         step(&mut single, Event::Finished { key: running, worker: Worker(0), result: Finished::Made(Record { identity: running.0, direct: &[] }) }, &mut out);
         step(&mut single, Event::Free(Worker(0)), &mut out);

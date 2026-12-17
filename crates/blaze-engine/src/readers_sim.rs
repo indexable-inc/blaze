@@ -22,7 +22,9 @@ use blaze_drive::key::{self, Kind, Name, Tool};
 use blaze_id::ContentId;
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
+use crate::action_sched::u64_to_f64;
 use crate::engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Everything, Finished, Phase, Plant, Planned, Pool, Report, SVec, Stage, Task, Tools, drive};
+use crate::pages::bep7::{sat_u32, sat_u64, sat_usize};
 use crate::pages::Kept;
 use crate::readers::{FLOOR_BYTES_PER_EDGE, IndexCost, Mapped, Paired, ReaderIndex, ReaderIndexOverflow};
 use crate::sim::{Crates, POISON, Pools, World, alloc, edit, first_world, grow_names, oracle, work};
@@ -191,8 +193,8 @@ fn scale_cell(j: u32) -> CellId {
 fn membership_history(tape: &Tape, plant: Plant, rows: u32, common: u32) -> Result<(), Broke> {
     let owner = scale_name(rows);
     let file = scale_name(rows + 1);
-    let special = tape.index(rows as usize, "reader changing a selector") as u32;
-    let first = tape.index(common as usize, "first common observation") as u32;
+    let special = sat_u32(tape.index(sat_usize(rows), "reader changing a selector"));
+    let first = sat_u32(tape.index(sat_usize(common), "first common observation"));
     let selector = |n: u32| {
         let mut bytes = [0u8; 16];
         bytes[..4].copy_from_slice(&n.to_be_bytes());
@@ -286,7 +288,7 @@ fn control_a_lost_tombstone_leaves_the_next_edit_owed() {
 fn membership_reversed_in_a_later_wave_is_absent_from_the_fold() {
     check(SimConfig::cases(4), |tape| -> Result<(), Broke> {
         let file = scale_name(70);
-        let owner = scale_name(tape.index(2, "which name merges first") as u32);
+        let owner = scale_name(sat_u32(tape.index(2, "which name merges first")));
         let reader = if owner == scale_name(0) { scale_name(1) } else { scale_name(0) };
         let trigger = CellId { of: owner, cell: Cell([0; 16]) };
         let mut answer = Answer::new_in(alloc());
@@ -357,7 +359,7 @@ fn audit_history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let owner = scale_name(80);
     let signature = Name::new(Kind::Signature, owner.subject);
     let file = scale_name(81);
-    let rows = 10 + tape.index(8, "rows that read absent selectors") as u32;
+    let rows = 10 + sat_u32(tape.index(8, "rows that read absent selectors"));
     let mut answer = Answer::new_in(alloc());
     for revision in 0u8..5 {
         let mut plan = StdVec::new();
@@ -386,7 +388,7 @@ fn audit_history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 let mut reads = SVec::new_in(alloc());
                 if name != owner && name != signature {
                     for of in [signature, owner, owner] {
-                        let id = CellId { of, cell: Cell([reads.len() as u8; 16]) };
+                        let id = CellId { of, cell: Cell([reads.len().to_le_bytes()[0]; 16]) };
                         reads.push((id, view.cell(&id)));
                     }
                     if revision == 4 {
@@ -455,7 +457,7 @@ fn scale<R: ReaderIndex<'static>>() -> Result<(IndexCost, u64), ReaderIndexOverf
     let per = TASKS / PHASES;
     for phase in 0..PHASES {
         let before = index.cost().allocations;
-        index.reserve((per * READS) as usize);
+        index.reserve(sat_usize(per * READS));
         for t in phase * per..(phase + 1) * per {
             let reader = scale_name(t);
             for r in 0..READS {
@@ -466,7 +468,7 @@ fn scale<R: ReaderIndex<'static>>() -> Result<(IndexCost, u64), ReaderIndexOverf
         }
         for q in 0..QUESTIONS {
             index.edits_of(scale_cell((phase * QUESTIONS + q).wrapping_mul(31) % CELLS), &mut out)?;
-            answered += out.len() as u64;
+            answered += sat_u64(out.len());
         }
         phase_max = phase_max.max(index.cost().allocations - before);
     }
@@ -485,7 +487,7 @@ fn say(strategy: &str, cost: &IndexCost) -> String {
         "{strategy}: {} edges, {} bytes ({bound}), {per_edge} bytes an edge (floor {FLOOR_BYTES_PER_EDGE}, ratio {:.2}), {} allocations ({bound}), at most {} in a phase, {} runs, {} seals",
         cost.edges,
         cost.bytes,
-        per_edge as f64 / FLOOR_BYTES_PER_EDGE as f64,
+        u64_to_f64(per_edge) / u64_to_f64(sat_u64(FLOOR_BYTES_PER_EDGE)),
         cost.allocations,
         cost.phase_allocations_max,
         cost.runs,
@@ -509,14 +511,14 @@ fn scale_twenty_thousand_tasks_of_five_hundred_reads() -> Result<(), ReaderIndex
     // Each seal allocates a page and directory. A merge cascade rewrites a
     // geometric series of pages, including at most one partial page per run.
     let log2 = u64::from(64 - columns.edges.leading_zeros());
-    let page = crate::readers::EDGE_PAGE as u64;
+    let page = sat_u64(crate::readers::EDGE_PAGE);
     let pages_for = |n: u64| n / page + u64::from(n % page != 0);
     let batches = pages_for(columns.edges / u64::from(PHASES));
     let budget = 4 + (batches + 2) * log2 + 3 * pages_for(columns.edges);
     assert!(columns.phase_allocations_max <= budget, "a phase made {} allocations, past {budget}", columns.phase_allocations_max);
     // Bytes an edge: the pair, its flag, and the tail's place, within 25% of the floor at the end
     // (the merged runs hold one entry an edge; the tail keeps a phase's capacity).
-    assert!(columns.bytes_per_edge() * 4 <= FLOOR_BYTES_PER_EDGE as u64 * 5 + 4 * 32, "{} bytes an edge against a floor of {FLOOR_BYTES_PER_EDGE}", columns.bytes_per_edge());
+    assert!(columns.bytes_per_edge() * 4 <= sat_u64(FLOOR_BYTES_PER_EDGE) * 5 + 4 * 32, "{} bytes an edge against a floor of {FLOOR_BYTES_PER_EDGE}", columns.bytes_per_edge());
     Ok(())
 }
 
@@ -611,7 +613,7 @@ fn bloom_wake_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mod_cell = CellId { of: definer, cell: Cell([0xB1; 16]) };
     let symbol_hashes: StdVec<u64> = (0..SYMBOLS)
         .map(|s| {
-            let dig = ContentId::of("mod bloom sym", &(s as u64).to_le_bytes());
+            let dig = ContentId::of("mod bloom sym", &sat_u64(s).to_le_bytes());
             let mut w = [0u8; 8];
             w.copy_from_slice(&dig.0[..8]);
             u64::from_le_bytes(w)
@@ -622,7 +624,7 @@ fn bloom_wake_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut reader_pairs = blaze_own::Vec::with_capacity_in(READERS_N, a);
     let mut reader_syms: StdVec<(Name, StdVec<usize>)> = StdVec::with_capacity(READERS_N);
     for r in 0..READERS_N {
-        let reader = scale_name(r as u32);
+        let reader = scale_name(sat_u32(r));
         let k = 4 + tape.index(3, "lookups per reader");
         let mut syms = StdVec::with_capacity(k);
         let mut bloom = crate::ModBloom::EMPTY;
@@ -651,8 +653,8 @@ fn bloom_wake_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             .wake_with_mask(delta, &mut woken)
             .map_err(|e| Broke::Harness(format!("wake_with_mask failed: {e}")))?;
         let woken_set: BTreeSet<Name> = woken.iter().copied().collect();
-        total_candidates += READERS_N as u64;
-        total_woken += woken_set.len() as u64;
+        total_candidates += sat_u64(READERS_N);
+        total_woken += sat_u64(woken_set.len());
         for (reader, syms) in reader_syms.iter() {
             if syms.contains(&mutated_sym) && !woken_set.contains(reader) {
                 return Err(Broke::Oracle(format!(

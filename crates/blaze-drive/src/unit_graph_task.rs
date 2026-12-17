@@ -391,12 +391,13 @@ mod session_tests {
         );
         let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
         let sink = Fixed::new(bytes.as_mut_slice());
-        let mut b = Builder::with_sink(PackKind::Crate, sha256, limits, total as u64, sink, alloc).expect("pack builder");
+        let total = u64::try_from(total).expect("pack size");
+        let mut b = Builder::with_sink(PackKind::Crate, sha256, limits, total, sink, alloc).expect("pack builder");
         for &(path, bytes) in files {
             b.file(path, Mode::File, bytes).expect("pack file");
         }
         let written = b.finish().expect("pack finish").written();
-        bytes.truncate(written as usize);
+        bytes.truncate(usize::try_from(written).expect("fixed sink length"));
         LinearGuard::dismiss(bytes)
     }
 

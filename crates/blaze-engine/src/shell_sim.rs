@@ -55,9 +55,11 @@ use blaze_id::ContentId;
 use blaze_own::Vec;
 use blaze_sim::{Broke, Broken, Config as SimConfig, NoPlant, Point, Tape, check, controls};
 
+use crate::action_sched::u64_to_f64;
 use crate::code_pool::Time;
 use crate::engine::{Answer, CellId, Edit, Engine, EngineError, Everything, Finished, Phase, Plant as EnginePlant, Planned, SVec, Stage, Stands, Task, Tools};
 use crate::kinds::{Ask, Defines, KindFacts, Kinds, Out, Outcome, Ran, Recorded, Refusal, TaskKind};
+use crate::pages::bep7::{sat_u32, sat_u64};
 use crate::ready::{Error, Limits, Options, Ready, ReadyPlant};
 use crate::ready_sim::{CLEAN, Counts, Run, Stop, biased_edit, biased_world, models, ready_request, same_tables, table};
 use crate::shell::{self, Drove, Job, Pool};
@@ -229,7 +231,7 @@ impl Pool<'static> for SimPool<'_> {
         // Each job's draw, by its place among the batch's names.
         let mut drawn: StdVec<u64> = (0..jobs.len()).map(|_| 0).collect();
         for (rank, at) in by_name.iter().enumerate() {
-            drawn[*at] = mix(seed, batch, rank as u64);
+            drawn[*at] = mix(seed, batch, sat_u64(rank));
         }
         let mut order = by_name;
         order.sort_unstable_by_key(|at| (drawn[*at], *at));
@@ -349,7 +351,7 @@ fn shell_request<P: Pool<'static, Cx = ()>>(request: &Request<'_>, answer: Answe
         .map_err(|error| ShellStop::Ready(Error::Engine(error)))?;
     let options = Options { alloc: alloc(), workers, kinds: kinds_table, limits };
     let ready = Ready::new(engine, options, plant).map_err(ShellStop::Ready)?;
-    let list: StdVec<&dyn TaskKind<'static>> = models.iter().map(|model| model as &dyn TaskKind<'static>).collect();
+    let list: StdVec<&dyn TaskKind<'static>> = models.iter().map(|model| -> &dyn TaskKind<'static> { model }).collect();
     let kinds = Kinds::new(&list).map_err(|error| ShellStop::Harness(format!("{error}")))?;
     let Drove { quiet, panicked } = shell::drive(ready, &kinds, pool, alloc()).map_err(ShellStop::Ready)?;
     let report = quiet.report();
@@ -578,7 +580,7 @@ fn histories(tape: &Tape, plant: ShellPlant, pools: Pools, tally: Option<&Tally>
     let mut same_answer = Some(Answer::new_in(alloc()));
     let mut shipped_answer = Some(Answer::new_in(alloc()));
     let mut last_plans: BTreeMap<Name, StdVec<Planned>> = BTreeMap::new();
-    for request in 0..2 + tape.below(5, "requests") as u32 {
+    for request in 0..2 + sat_u32(tape.index(5, "requests")) {
         if request > 0 {
             world = biased_edit(tape, &world);
         }
@@ -608,7 +610,7 @@ fn histories(tape: &Tape, plant: ShellPlant, pools: Pools, tally: Option<&Tally>
                 if let (0, Some(tally)) = (request, tally) {
                     Tally::add(&tally.slowed, u64::from(schedule.slow.is_some()));
                     Tally::add(&tally.stretched, u64::from(!probe.stretches.is_empty()));
-                    Tally::add(&tally.stretches, probe.stretches.len() as u64);
+                    Tally::add(&tally.stretches, sat_u64(probe.stretches.len()));
                 }
                 (shell, pool.parked, Some(probe))
             }
@@ -733,7 +735,7 @@ impl Tally {
     fn report(&self) -> String {
         let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let (cases, stretched, stretches) = (get(&self.cases), get(&self.stretched), get(&self.stretches));
-        let mean = if cases == 0 { 0.0 } else { stretches as f64 / cases as f64 };
+        let mean = if cases == 0 { 0.0 } else { u64_to_f64(stretches) / u64_to_f64(cases) };
         let other = format!("{:?}", *self.other.lock().expect("shell simulation tally poisoned"));
         format!(
             "the deadline chain (clean runs, replays and shrinks included):\n  \

@@ -31,7 +31,9 @@ use blaze_id::ContentId;
 use blaze_own::{SharedAlloc, Vec};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
+use crate::action_sched::u64_to_f64;
 use crate::engine::{Cause, CellId, Gen, Phase, Row, Stage};
+use crate::pages::bep7::{sat_u32, sat_u64, sat_usize};
 use crate::pages::{Kept, PAGE_MAGIC, PagesError, PagesPlant, Sealed, StoreProof, decode, encode_planted};
 
 fn alloc() -> SharedAlloc<'static> {
@@ -195,7 +197,7 @@ impl Store {
         if recorded || segment.sealed {
             return Ok(SimProof);
         }
-        counts.hashed += segment.bytes.len() as u64;
+        counts.hashed += sat_u64(segment.bytes.len());
         if ContentId::of("pages sim segment", &segment.bytes) != segment.digest {
             // Refused whole and set aside: a later put of one of its records writes it again
             // ([`Store::commit`]); a root still naming it is refused again, by the same name.
@@ -251,7 +253,7 @@ impl Store {
             let place = *places.get(&key)?;
             if key != root {
                 counts.pages += 1;
-                counts.bytes += place.2 as u64;
+                counts.bytes += sat_u64(place.2);
             }
             Some(Ok(Sealed::by_store(key, store.bytes(place), SimProof)))
         }, alloc());
@@ -291,12 +293,17 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
         let me = name(Kind::ModuleScope, seed, i);
         let file = name(Kind::FileItems, seed, i % 7);
         let mut defines: crate::engine::SVec<'static, (Cell, ContentId)> = Vec::new_in(a);
-        for c in 0..(version % 3) {
-            defines.push((Cell([c as u8; 16]), id(seed ^ version, i, c as u8)));
-            kept.answer.cells.insert(CellId { of: me, cell: Cell([c as u8; 16]) }, (id(seed ^ version, i, c as u8), Gen(serial)));
+        for c in 0..u8::try_from(version % 3).expect("three fixture cells") {
+            defines.push((Cell([c; 16]), id(seed ^ version, i, c)));
+            kept.answer.cells.insert(CellId { of: me, cell: Cell([c; 16]) }, (id(seed ^ version, i, c), Gen(serial)));
         }
         let mut reads: crate::engine::SVec<'static, (CellId, ContentId)> = Vec::new_in(a);
-        let mut read_ids: StdVec<CellId> = (0..(version % 4)).map(|k| CellId { of: name(Kind::ModuleScope, seed, names[((i + k * 13) as usize) % names.len()]), cell: Cell([0; 16]) }).collect();
+        let mut read_ids: StdVec<CellId> = (0..(version % 4))
+            .map(|k| {
+                let at = usize::try_from(i + k * 13).expect("fixture name index") % names.len();
+                CellId { of: name(Kind::ModuleScope, seed, names[at]), cell: Cell([0; 16]) }
+            })
+            .collect();
         read_ids.sort();
         read_ids.dedup();
         for read in read_ids {
@@ -312,7 +319,7 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
             me,
             Row {
                 key: Key(id(seed, version, 1)),
-                phase: Phase::new(Stage::Names, (i % 3) as u16),
+                phase: Phase::new(Stage::Names, u16::try_from(i % 3).expect("three phases")),
                 file,
                 source: id(seed, version, 2),
                 out: id(seed, version, 3),
@@ -331,7 +338,11 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
         }
         // Each file's place, by the file alone (a driver's place is the file's, not a row's).
         let at = i % 7;
-        kept.places.insert(file, crate::pages::FilePlace { unit: name(Kind::FileItems, seed, 0), edition: (at % 3) as u8, flags: (at % 4) as u8 });
+        kept.places.insert(file, crate::pages::FilePlace {
+            unit: name(Kind::FileItems, seed, 0),
+            edition: u8::try_from(at % 3).expect("three editions"),
+            flags: u8::try_from(at % 4).expect("four flags"),
+        });
         let cause = match version % 3 {
             0 => Cause::New,
             1 => Cause::KeyMoved,
@@ -344,17 +355,17 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
 }
 
 fn writes(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let seed = tape.index(1 << 16, "seed") as u64;
-    let mut rows: BTreeMap<u64, u64> = (0..tape.index(1200, "rows") as u64).map(|i| (i, i)).collect();
+    let seed = sat_u64(tape.index(1 << 16, "seed"));
+    let mut rows: BTreeMap<u64, u64> = (0..sat_u64(tape.index(1200, "rows"))).map(|i| (i, i)).collect();
     let mut store = Store::default();
     let mut committed: Option<Key> = None;
     let mut last_root = None;
     // The last read found the answer whole: every record a root names was proved this boot.
     let mut last_whole = false;
-    for serial in 1..2 + tape.index(4, "requests") as u64 {
+    for serial in 1..2 + sat_u64(tape.index(4, "requests")) {
         // An edit: a few rows changed, removed or added.
         for _ in 0..tape.index(8, "rows edited") {
-            let i = tape.index(1300, "the row") as u64;
+            let i = sat_u64(tape.index(1300, "the row"));
             match tape.index(3, "how") {
                 0 => {
                     rows.remove(&i);
@@ -499,7 +510,7 @@ fn a_page_is_hashed_once_a_boot_by_its_segment_and_a_torn_one_is_refused_by_name
     store.boot += 1;
     let (outcome, first) = store.read(Plant::None).expect("the oracle holds");
     assert!(whole(&outcome));
-    let segment_bytes = store.segments[0].bytes.len() as u64;
+    let segment_bytes = sat_u64(store.segments[0].bytes.len());
     assert_eq!(first.hashed, segment_bytes, "the first read after a reboot checks the segment whole, once: {}", first.line());
     let (outcome, again) = store.read(Plant::None).expect("the oracle holds");
     assert!(whole(&outcome));
@@ -571,7 +582,7 @@ fn a_flipped_or_cut_page_is_refused_by_name() {
     let back = decode(encoded.root, |key| records.get(&key).map(|bytes| Sealed::hashed(key, bytes)), alloc()).expect("the answer reads back");
     assert_eq!(crate::pages::encode(&back, None, alloc()).root, encoded.root, "a restore equals the write in bytes (rule 26)");
     let page = *encoded.pages.iter().find(|key| **key != Key::default()).expect("a page");
-    let index = encoded.pages.iter().position(|key| *key == page).expect("its index") as u32;
+    let index = sat_u32(encoded.pages.iter().position(|key| *key == page).expect("its index"));
     // A flipped bit.
     let mut flipped = records.clone();
     flipped.get_mut(&page).expect("the page")[40] ^= 1;
@@ -638,7 +649,7 @@ fn previous_page_magic_bep5_is_rejected() {
 fn bep7_compact_soa_page_density_and_task_table() {
     let kept = answer(&(0..600).map(|i| (i, i)).collect(), 11, 1);
     let encoded = crate::pages::encode(&kept, None, alloc());
-    let task_puts = encoded.task_puts as usize;
+    let task_puts = sat_usize(encoded.task_puts);
     assert!(task_puts > 0);
     for (key, bytes) in encoded.puts.iter().take(task_puts) {
         assert!(bytes.starts_with(b"BEP9"), "page must use BEP9 magic");
@@ -660,7 +671,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
     let mut ws = Kept::new_in(a);
     ws.answer.serial = Gen(1);
     let shared_cells: StdVec<(CellId, ContentId)> = (0..16u64)
-        .map(|k| (CellId { of: name(Kind::CrateScope, 7, k / 4), cell: Cell([k as u8; 16]) }, id(7, k, 1)))
+        .map(|k| (CellId { of: name(Kind::CrateScope, 7, k / 4), cell: Cell([u8::try_from(k).expect("16 shared cells"); 16]) }, id(7, k, 1)))
         .collect();
     for &(cid, dig) in shared_cells.iter() {
         ws.answer.cells.insert(cid, (dig, Gen(1)));
@@ -750,7 +761,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
         "compact BEP7/BER7 must achieve >= 4.0x compression over BEP5: got {} bytes vs {} bytes ({:.2}x)",
         compact_enc.bytes,
         bep5_lower_bound,
-        bep5_lower_bound as f64 / compact_enc.bytes.max(1) as f64,
+        u64_to_f64(bep5_lower_bound) / u64_to_f64(compact_enc.bytes.max(1)),
     );
     assert!(
         compact_enc.bytes < ws_enc.bytes,
@@ -910,7 +921,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
         cold.places.insert(fl, crate::pages::FilePlace { unit: name(Kind::Units, 99, 0), edition: 3, flags: 1 });
     }
     for i in 0..320u64 {
-        let fl = all_files[(i as usize) % all_files.len()];
+        let fl = all_files[usize::try_from(i).expect("fixture file index") % all_files.len()];
         let tn = name(Kind::BodyCheck, 99, i);
         file_tasks.entry(fl).or_default().push(tn);
         cold.answer.rows.insert(tn, Row {
@@ -967,10 +978,10 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
     let mut picked_tasks: StdVec<Name> = StdVec::new();
     let mut used_shards: BTreeSet<usize> = BTreeSet::new();
     let file_page = crate::pages::content_page_of(chosen_file, 16);
-    used_shards.insert(crate::pages::Root::shard_of(file_page as usize).0);
+    used_shards.insert(crate::pages::Root::shard_of(sat_usize(file_page)).0);
     for &tn in cold.answer.by_file[&chosen_file].iter() {
         let p = crate::pages::content_page_of(tn, 16);
-        let (s, _) = crate::pages::Root::shard_of(p as usize);
+        let (s, _) = crate::pages::Root::shard_of(sat_usize(p));
         if used_shards.insert(s) {
             picked_tasks.push(tn);
             if picked_tasks.len() == 3 {
@@ -986,14 +997,14 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
         if preloaded_pages.contains_key(&p_idx) {
             return;
         }
-        let (shard_idx, slot_idx) = crate::pages::Root::shard_of(p_idx as usize);
+        let (shard_idx, slot_idx) = crate::pages::Root::shard_of(sat_usize(p_idx));
         let shard_key = root_v1.page_shards[shard_idx];
         if shard_key == Key::default() {
             return;
         }
         let shard = crate::pages::decode_radix_shard(
             Sealed::hashed(shard_key, &store[&shard_key]).expect("shard"),
-            shard_idx as u32,
+            sat_u32(shard_idx),
             root_v1.bits,
             alloc(),
         )
@@ -1069,7 +1080,7 @@ fn radix_65536_page_root_round_trips_and_four_page_edit_writes_under_45kb_metada
 
     assert_eq!(shards_fetched, 4, "4-page edit across 4 shards must fetch only those 4 leaf shards");
     assert_eq!(edited.task_puts, 4, "only the 4 changed task pages (3 tasks + 1 file) were written");
-    let task_puts = edited.task_puts as usize;
+    let task_puts = sat_usize(edited.task_puts);
     let meta_bytes: usize = edited.puts[task_puts..].iter().map(|(_, b)| b.len()).sum();
     // 4 leaf shards (4 * 8,201 = 32,804 B) + 1 file shard (~300 B) + 1 top root (~8,814 B) = ~41.9 KiB <= 45 KiB!
     // (places, summary, and the other 15 file shards were UNCHANGED -> 0 bytes written!)
@@ -1110,11 +1121,11 @@ enum CompactBug {
 /// wake + store crash/compaction against an unpruned in-memory `Answer` oracle.
 fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
     let a = alloc();
-    let seed = tape.index(1 << 16, "compact dst seed") as u64;
+    let seed = sat_u64(tape.index(1 << 16, "compact dst seed"));
     let sym_count = 32usize;
     let sym_hashes: StdVec<u64> = (0..sym_count)
         .map(|s| {
-            let dig = ContentId::of("compact dst sym", &[seed.to_le_bytes().as_slice(), &(s as u64).to_le_bytes()].concat());
+            let dig = ContentId::of("compact dst sym", &[seed.to_le_bytes().as_slice(), &sat_u64(s).to_le_bytes()].concat());
             let mut w = [0u8; 8];
             w.copy_from_slice(&dig.0[..8]);
             u64::from_le_bytes(w)
@@ -1159,13 +1170,13 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
         live_readers.insert(tid_num, (Gen(1), mod_digest, syms));
     }
 
-    let requests = 3 + tape.index(4, "compact requests") as u64;
+    let requests = 3 + sat_u64(tape.index(4, "compact requests"));
     for serial in 1..=requests {
         // 1. Mutate a module symbol on requests > 1.
         let mutated_sym = tape.index(sym_count, "mutated sym");
         let mut cell_changed = false;
         if serial > 1 && tape.one_in(2, "mutate module cell") {
-            let next_dig = id(seed ^ serial, mutated_sym as u64, 77);
+            let next_dig = id(seed ^ serial, sat_u64(mutated_sym), 77);
             if next_dig != mod_digest {
                 mod_digest = next_dig;
                 cell_changed = true;
@@ -1352,7 +1363,7 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
 
         // Verify compact cell prefix & generation-checked staleness rule (`cell.moved_at <= row.serial`)!
         let cell_page_idx = crate::pages::content_page_of(mod_cell.of, root_decoded.bits);
-        let cell_page_key = root_decoded.pages[cell_page_idx as usize];
+        let cell_page_key = root_decoded.pages[sat_usize(cell_page_idx)];
         let cell_vp = crate::pages::VerifiedPage::open_whole_compact(
             Sealed::hashed(cell_page_key, &store[&cell_page_key]).expect("cell page"),
             cell_page_idx,
@@ -1382,7 +1393,7 @@ fn compact_bep7_dst(tape: &Tape, bug: CompactBug) -> Result<(), Broke> {
 
         // Verify SoA READERS Bloom-filtered wake directly from the compact BEP7 page (catches DropBloomBit)!
         let rpage_idx = crate::pages::readers_page_of(&mod_cell, root_decoded.bits);
-        let rpage_key = root_decoded.pages[rpage_idx as usize];
+        let rpage_key = root_decoded.pages[sat_usize(rpage_idx)];
         let rpage = crate::pages::VerifiedPage::open_whole_compact(
             Sealed::hashed(rpage_key, &store[&rpage_key]).expect("readers page"),
             rpage_idx,
@@ -1462,7 +1473,7 @@ fn bench_compact_answer_scale() {
     let n_tasks: u64 = 10_000;
     let cells_per_task: u64 = 4;
     let reads_per_task: usize = 300;
-    let n_cells = (n_tasks * cells_per_task) as usize; // 40,000 unique cells
+    let n_cells = usize::try_from(n_tasks * cells_per_task).expect("fixture cell count"); // 40,000 unique cells
 
     let mut kept = Kept::new_in(a);
     kept.answer.serial = Gen(1);
@@ -1473,21 +1484,22 @@ fn bench_compact_answer_scale() {
     for (ti, &tn) in tasks_names.iter().enumerate() {
         for c in 0..cells_per_task {
             let mut raw = [0u8; 16];
-            raw[..8].copy_from_slice(&(ti as u64).to_le_bytes());
+            raw[..8].copy_from_slice(&sat_u64(ti).to_le_bytes());
             raw[8..].copy_from_slice(&c.to_le_bytes());
             let cid = CellId { of: tn, cell: Cell(raw) };
-            let dig = id(42, ti as u64, (c as u8) + 10);
+            let dig = id(42, sat_u64(ti), u8::try_from(c).expect("four cells per task") + 10);
             all_cells.push((cid, dig));
             kept.answer.cells.insert(cid, (dig, Gen(1)));
         }
     }
 
-    let mut reader_pairs: Vec<(CellId, Name), _> = Vec::with_capacity_in((n_tasks as usize) * reads_per_task, a);
+    let cells_per_task = usize::try_from(cells_per_task).expect("four cells per task");
+    let mut reader_pairs: Vec<(CellId, Name), _> = Vec::with_capacity_in(tasks_names.len() * reads_per_task, a);
     for (ti, &tn) in tasks_names.iter().enumerate() {
-        let file = files[ti % (n_files as usize)];
-        let mut defines = Vec::with_capacity_in(cells_per_task as usize, a);
-        for c in 0..(cells_per_task as usize) {
-            let (cid, dig) = all_cells[ti * (cells_per_task as usize) + c];
+        let file = files[ti % files.len()];
+        let mut defines = Vec::with_capacity_in(cells_per_task, a);
+        for c in 0..cells_per_task {
+            let (cid, dig) = all_cells[ti * cells_per_task + c];
             defines.push((cid.cell, dig));
         }
         defines.sort_unstable_by_key(|(c, _)| *c);
@@ -1522,11 +1534,11 @@ fn bench_compact_answer_scale() {
         kept.answer.rows.insert(
             tn,
             Row {
-                key: Key(id(42, ti as u64, 1)),
+                key: Key(id(42, sat_u64(ti), 1)),
                 phase: Phase::new(Stage::Bodies, 0),
                 file,
-                source: id(42, ti as u64, 2),
-                out: id(42, ti as u64, 3),
+                source: id(42, sat_u64(ti), 2),
+                out: id(42, sat_u64(ti), 3),
                 serial: Gen(1),
                 defines,
                 reads,
@@ -1537,7 +1549,7 @@ fn bench_compact_answer_scale() {
             },
         );
         kept.causes.insert(tn, (Gen(1), Cause::New));
-        kept.records.insert(tn, Key(id(42, ti as u64, 1)));
+        kept.records.insert(tn, Key(id(42, sat_u64(ti), 1)));
         kept.answer.by_file.entry(file).or_insert_with(|| Vec::new_in(a)).push(tn);
     }
     // Rebuild reader_pairs strictly from deduped rows so oracle matches exact edge count.
@@ -1557,30 +1569,30 @@ fn bench_compact_answer_scale() {
     let mut tasks = crate::TaskTable::new_in(a);
     let encoded = crate::pages::encode_compact(&kept, &mut tasks, None, a).expect("encode_compact");
 
-    let total_put_bytes: u64 = encoded.puts.iter().map(|(_, b)| b.len() as u64).sum();
+    let total_put_bytes: u64 = encoded.puts.iter().map(|(_, b)| sat_u64(b.len())).sum();
     let chunk_bytes: u64 = encoded
         .puts
         .iter()
         .filter(|(k, _)| encoded.task_chunks.contains(k))
-        .map(|(_, b)| b.len() as u64)
+        .map(|(_, b)| sat_u64(b.len()))
         .sum();
-    let task_page_bytes: u64 = encoded.puts.iter().take(encoded.task_puts as usize).map(|(_, b)| b.len() as u64).sum();
+    let task_page_bytes: u64 = encoded.puts.iter().take(sat_usize(encoded.task_puts)).map(|(_, b)| sat_u64(b.len())).sum();
     let mut sum_cells_dict_bytes = 0u64;
     let mut sum_ids_dict_bytes = 0u64;
     let mut sum_content_pages_bytes = 0u64;
     let mut sum_readers_pages_bytes = 0u64;
     let half = crate::pages::half_pages(encoded.bits);
-    for (_, b) in encoded.puts.iter().take(encoded.task_puts as usize) {
+    for (_, b) in encoded.puts.iter().take(sat_usize(encoded.task_puts)) {
         if b.len() >= 22 && &b[0..4] == PAGE_MAGIC {
             let idx = u32::from_le_bytes([b[5], b[6], b[7], b[8]]);
-            let cells_cnt = u32::from_le_bytes([b[14], b[15], b[16], b[17]]) as u64;
-            let ids_cnt = u32::from_le_bytes([b[18], b[19], b[20], b[21]]) as u64;
+            let cells_cnt = u64::from(u32::from_le_bytes([b[14], b[15], b[16], b[17]]));
+            let ids_cnt = u64::from(u32::from_le_bytes([b[18], b[19], b[20], b[21]]));
             sum_cells_dict_bytes += cells_cnt * 20;
             sum_ids_dict_bytes += ids_cnt * 32;
             if idx < half {
-                sum_content_pages_bytes += b.len() as u64;
+                sum_content_pages_bytes += sat_u64(b.len());
             } else {
-                sum_readers_pages_bytes += b.len() as u64;
+                sum_readers_pages_bytes += sat_u64(b.len());
             }
         }
     }
@@ -1596,15 +1608,15 @@ fn bench_compact_answer_scale() {
         encoded.live_pages,
         encoded.puts.len(),
         encoded.task_chunks.len(),
-        total_put_bytes as f64 / (1024.0 * 1024.0),
+        u64_to_f64(total_put_bytes) / (1024.0 * 1024.0),
         total_put_bytes,
-        task_page_bytes as f64 / (1024.0 * 1024.0),
-        sum_content_pages_bytes as f64 / (1024.0 * 1024.0),
-        sum_readers_pages_bytes as f64 / (1024.0 * 1024.0),
-        chunk_bytes as f64 / (1024.0 * 1024.0),
-        sum_cells_dict_bytes as f64 / (1024.0 * 1024.0),
-        sum_ids_dict_bytes as f64 / (1024.0 * 1024.0),
-        total_put_bytes as f64 / (total_reads.max(1) as f64),
+        u64_to_f64(task_page_bytes) / (1024.0 * 1024.0),
+        u64_to_f64(sum_content_pages_bytes) / (1024.0 * 1024.0),
+        u64_to_f64(sum_readers_pages_bytes) / (1024.0 * 1024.0),
+        u64_to_f64(chunk_bytes) / (1024.0 * 1024.0),
+        u64_to_f64(sum_cells_dict_bytes) / (1024.0 * 1024.0),
+        u64_to_f64(sum_ids_dict_bytes) / (1024.0 * 1024.0),
+        u64_to_f64(total_put_bytes) / u64_to_f64(sat_u64(total_reads.max(1))),
     );
     assert_eq!(sum_cells_dict_bytes, 0, "compact BEP9 must emit zero per-page cells_dict bytes");
     assert!(encoded.live_pages <= 256, "compact BEP9 live_pages should stay <= 256 (was 2,048 in BEP7)");

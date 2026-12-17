@@ -157,12 +157,12 @@ use core::fmt;
 use blaze_drive::key::{self, Key, Kind, Name};
 use blaze_id::ContentId;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{BTreeMap, BTreeSet, SharedAlloc, Vec};
+use blaze_own::{BTreeMap, BTreeSet, DropWith, LinearGuard, SharedAlloc, Vec, brand::replace_linear, cap::Vec as CapVec};
 
 use crate::code_pool::{Time, Worker};
 use crate::engine::{Answer, Buffer, Cause, CellId, Decision, Engine, EngineError, Finished, Planned, SMap, SSet, STAGES, SVec, Scope, Stage, Standing, Task};
 use crate::kinds::{KindTable, Needs, Out, Ran, Recorded, Refusal, Source};
-use crate::last::LastAnswer;
+use crate::last::{LastAnswer, guard_column, guarded_column};
 use crate::overlay::{Fold, RowFacts};
 use crate::readers::{Paired, ReaderIndex};
 
@@ -581,6 +581,27 @@ struct Acc<'a> {
     largest: Option<(Name, u64)>,
 }
 
+// Owned separately so Ready can hand the engine to Quiet without moving out of a Drop type.
+struct TickQueues<'a> {
+    alloc: SharedAlloc<'a>,
+    /// The open tick's tasks in name order, those from Ready::next on have no worker yet.
+    queue: CapVec<Name>,
+    /// Free workers, lowest id last.
+    free: CapVec<Worker>,
+    /// Completion order for the planted control (c).
+    completed: CapVec<Name>,
+}
+
+impl Drop for TickQueues<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() {
+            self.queue.clear_and_free();
+            self.free.clear_and_free();
+            self.completed.clear_and_free();
+        }
+    }
+}
+
 /// One request's ready-set driver over its engine.
 pub struct Ready<'a, S: Scope, L = Answer<'a>, R = Paired<'a>, P = NoPlant> {
     engine: Engine<'a, S, L, R>,
@@ -615,13 +636,8 @@ pub struct Ready<'a, S: Scope, L = Answer<'a>, R = Paired<'a>, P = NoPlant> {
     dormant: SSet<'a, Name>,
     /// Rows proved final (R1), for the rest of the request.
     finals: SSet<'a, Name>,
-    /// The open tick's tasks in name order; those from `next` on have no worker yet.
-    queue: SVec<'a, Name>,
+    tick: TickQueues<'a>,
     next: usize,
-    /// Free workers, the lowest id last (given first).
-    free: SVec<'a, Worker>,
-    /// The open tick's results in the order they came: kept only for the planted control (c).
-    completed: SVec<'a, Name>,
     /// Merged growers that owe their growth (R4).
     to_grow: SSet<'a, Name>,
     /// Each kind's account, by [`Kind::index`] (rule 15).
@@ -647,10 +663,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         }
         engine.ready_path()?;
         let alloc = options.alloc;
-        let mut free = Vec::new_in(alloc);
-        free.try_reserve_exact(options.workers).map_err(|_| Error::Accounting("worker capacity"))?;
-        for at in (0..options.workers).rev() {
-            free.push(Worker(at));
+        let mut tick = TickQueues { alloc, queue: CapVec::new(), free: CapVec::new(), completed: CapVec::new() };
+        with alloc = alloc.local() {
+            tick.free.try_reserve_exact(options.workers).map_err(|_| Error::Accounting("worker capacity"))?;
+            for at in (0..options.workers).rev() {
+                tick.free.push(Worker(at));
+            }
         }
         Ok(Ready {
             engine,
@@ -674,10 +692,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             held: BTreeSet::new_in(alloc),
             dormant: BTreeSet::new_in(alloc),
             finals: BTreeSet::new_in(alloc),
-            queue: Vec::new_in(alloc),
+            tick,
             next: 0,
-            free,
-            completed: Vec::new_in(alloc),
             to_grow: BTreeSet::new_in(alloc),
             account: core::array::from_fn(|_| None),
             ticks: 0,
@@ -791,16 +807,16 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         let Some(round) = settled else { return Err(Error::Unsettled { rounds }) };
         self.most_rounds = self.most_rounds.max(round);
         // The tick: the first `tick` ready tasks by name; the rest wait for the next one.
-        self.queue.clear();
+        self.tick.queue.clear();
         let mut cut = false;
         for name in self.ready_set.iter() {
-            if self.queue.len() == self.limits.tick {
+            if self.tick.queue.len() == self.limits.tick {
                 cut = true;
                 break;
             }
-            self.queue.push(*name);
+            with alloc = self.alloc.local() { self.tick.queue.push(*name) };
         }
-        if self.queue.is_empty() {
+        if self.tick.queue.is_empty() {
             if let Some(&name) = self.waiting_set.first() {
                 let Some(TaskState::Waiting(_, mark)) = self.tasks.get(&name).map(|entry| &entry.state) else {
                     return Err(Error::PendingLeft { name });
@@ -818,9 +834,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             self.cut_ticks = self.cut_ticks.saturating_add(1);
         }
         self.next = 0;
-        self.state = State::Ticking { left: self.queue.len() };
-        while self.next < self.queue.len() {
-            let Some(worker) = self.free.pop() else { break };
+        self.state = State::Ticking { left: self.tick.queue.len() };
+        while self.next < self.tick.queue.len() {
+            let Some(worker) = self.tick.free.pop() else { break };
             self.start(worker, out)?;
         }
         Ok(Stepped::Going(self))
@@ -828,7 +844,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
 
     /// Gives the tick's next task to `worker`.
     fn start(&mut self, worker: Worker, out: &mut SVec<'_, Action>) -> Result<(), Error<'a>> {
-        let name = *self.queue.get(self.next).ok_or(Error::Idle)?;
+        let name = *self.tick.queue.get(self.next).ok_or(Error::Idle)?;
         self.next += 1;
         let entry = self.tasks.get_mut(&name).ok_or(Error::NotRunning { name, worker })?;
         self.ready_set.remove(&name);
@@ -861,7 +877,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 let (done, stands) = outcome.into_done(name, key, findings);
                 buffer.push(done, stands);
                 if self.plant.has(ReadyPlant::MergeInCompletionOrder) {
-                    self.completed.push(name);
+                    with alloc = self.alloc.local() { self.tick.completed.push(name) };
                 }
                 TaskState::Answered(buffer)
             }
@@ -885,10 +901,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             entry.state = next;
         }
         // The worker serves the tick's next task, or is free.
-        if self.next < self.queue.len() {
+        if self.next < self.tick.queue.len() {
             self.start(worker, out)?;
         } else {
-            self.free.push(worker);
+            with alloc = self.alloc.local() { self.tick.free.push(worker) };
         }
         let left = left.checked_sub(1).ok_or(Error::NotRunning { name, worker })?;
         if left > 0 {
@@ -1011,11 +1027,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             if self.gated(stage) {
                 continue;
             }
-            let mut names: SVec<'a, Name> = Vec::with_capacity_in(held, self.alloc);
+            let mut names = guarded_column(held, self.alloc.local());
             for name in self.held.iter() {
                 match self.kinds.of(name.kind) {
                     None => return Err(Error::NoKind { name: *name }),
-                    Some(facts) if facts.stage == stage => names.push(*name),
+                    Some(facts) if facts.stage == stage => with alloc = self.alloc.local() { names.push(*name) },
                     Some(_) => {}
                 }
             }
@@ -1045,9 +1061,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             return Ok(());
         }
         let alloc = self.alloc;
-        let mut found: SVec<'a, Name> = Vec::new_in(alloc);
+        let mut found = guarded_column(0, alloc.local());
         // Each waiting task and the first of its needs not final now (`None`: woken).
-        let mut looked: SVec<'a, (Name, Option<CellId>)> = Vec::with_capacity_in(self.waiting_set.len(), alloc);
+        let mut looked = guarded_column(self.waiting_set.len(), alloc.local());
         let mut memo: SMap<'a, Name, Memo> = BTreeMap::new_in(alloc);
         {
             let facts = self.facts();
@@ -1061,7 +1077,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                         waits_on = Some(*read);
                     }
                 }
-                looked.push((*name, waits_on));
+                with alloc = alloc.local() { looked.push((*name, waits_on)) };
             }
         }
         self.absorb(&memo);
@@ -1203,24 +1219,29 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         if self.merge_planted()? {
             return Ok(());
         }
-        self.completed.clear();
+        self.tick.completed.clear();
         if self.answered_set.is_empty() {
             return Ok(());
         }
         let alloc = self.alloc;
         let answered = core::mem::replace(&mut self.answered_set, BTreeSet::new_in(alloc));
         let count = answered.len();
-        let mut entered: SVec<'a, (Task, Cause)> = Vec::with_capacity_in(count, alloc);
-        let mut buffers: SVec<'a, Buffer<'a>> = Vec::with_capacity_in(count, alloc);
-        let mut merged: SVec<'a, Name> = Vec::with_capacity_in(count, alloc);
+        let mut entered = guarded_column(count, alloc.local());
+        let mut buffers = LinearGuard::new(
+            with alloc = alloc.local() { CapVec::with_capacity(count) },
+            |v: CapVec<Buffer<'a>>| v.drop_with(alloc.local()),
+        );
+        let mut merged = guarded_column(count, alloc.local());
         for name in answered.iter() {
             let Some(entry) = self.tasks.get_mut(name) else { continue };
             if let TaskState::Answered(buffer) = core::mem::replace(&mut entry.state, TaskState::Merged) {
                 let count = self.live_by_stage.get_mut(entry.stage.index()).ok_or(Error::Accounting("live_by_stage"))?;
                 *count = count.checked_sub(1).ok_or(Error::Accounting("live_by_stage"))?;
-                entered.push((entry.task, entry.cause));
-                buffers.push(buffer);
-                merged.push(*name);
+                with alloc = alloc.local() {
+                    entered.push((entry.task, entry.cause));
+                    buffers.push(buffer);
+                    merged.push(*name);
+                }
             }
         }
         // A tick whose every run needed something merges nothing.
@@ -1238,7 +1259,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         if !self.plant.has(ReadyPlant::MergeInCompletionOrder) {
             return Ok(false);
         }
-        let completed = core::mem::replace(&mut self.completed, Vec::new_in(self.alloc));
+        let completed = guard_column(replace_linear(&mut self.tick.completed, CapVec::new()), self.alloc.local());
         for name in completed.iter() {
             let Some(entry) = self.tasks.get_mut(name) else { continue };
             if let TaskState::Answered(buffer) = core::mem::replace(&mut entry.state, TaskState::Merged) {
@@ -1358,13 +1379,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         // Active nodes record their stack depth. Close a node only after exploring
         // every need, so a dead end cannot hide a cycle on a later edge.
         let mut visited: SMap<'a, Name, Option<usize>> = BTreeMap::new_in(self.alloc);
-        let mut path: SVec<'a, (Name, usize)> = Vec::new_in(self.alloc);
+        let mut path = guarded_column(0, self.alloc.local());
         for start in self.waiting_set.iter() {
             if visited.contains_key(start) {
                 continue;
             }
             visited.insert(*start, Some(0));
-            path.push((*start, 0));
+            with alloc = self.alloc.local() { path.push((*start, 0)) };
             while let Some((at, next)) = path.last_mut() {
                 let Some(TaskState::Waiting(needs, _)) = self.tasks.get(at).map(|entry| &entry.state) else {
                     return Error::PendingLeft { name: *at };
@@ -1391,7 +1412,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                     Some(None) => {}
                     None => {
                         visited.insert(of, Some(path.len()));
-                        path.push((of, 0));
+                        with alloc = self.alloc.local() { path.push((of, 0)) };
                     }
                 }
             }
@@ -1433,7 +1454,7 @@ impl<'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Facts<'r, 'a, S, L, R>
     /// R1: whether `of`'s cells are final (the module's rule, as code), with `memo` the caller's
     /// own record of rows proved or found not final over these facts. With `found`, the walk goes
     /// on past the first row that is not final and gathers every row to enter on demand.
-    fn settled(&self, of: Name, memo: &mut SMap<'a, Name, Memo>, mut found: Option<&mut SVec<'a, Name>>) -> Result<bool, EngineError> {
+    fn settled(&self, of: Name, memo: &mut SMap<'a, Name, Memo>, mut found: Option<&mut CapVec<Name>>) -> Result<bool, EngineError> {
         // A kind no registered kind runs is never entered this request: its row is final when it
         // stands as the last answer stored it with nothing to move it, and never else (R5 then
         // refuses a Need of it as `Unplanned`). Of a kind the table stands (kinds.rs
@@ -1467,10 +1488,10 @@ impl<'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Facts<'r, 'a, S, L, R>
         }
         // Within the stage: every row reached through reads of this stage is final.
         let mut seen: SSet<'a, Name> = BTreeSet::new_in(self.alloc);
-        let mut stack: SVec<'a, Name> = Vec::new_in(self.alloc);
-        let mut reads: SVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut stack = guarded_column(0, self.alloc.local());
+        let mut reads = guarded_column(0, self.alloc.local());
         seen.insert(of);
-        stack.push(of);
+        with alloc = self.alloc.local() { stack.push(of) };
         let mut all = true;
         while let Some(at) = stack.pop() {
             match self.local(of, at, memo)? {
@@ -1484,15 +1505,18 @@ impl<'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Facts<'r, 'a, S, L, R>
                 Local::Moves => {
                     all = false;
                     match &mut found {
-                        Some(found) => found.push(at),
+                        Some(found) => with alloc = self.alloc.local() { found.push(at) },
                         None => break,
                     }
                 }
                 Local::Stands => {
-                    self.engine.producers_into(at, &mut reads)?;
+                    reads.clear();
+                    self.engine.visit_producers(at, |name| with alloc = self.alloc.local() { reads.push(name) })?;
+                    reads.sort_unstable();
+                    reads.dedup();
                     for producer in reads.iter() {
                         if *producer != at && kinds.of(producer.kind).is_some_and(|facts| facts.stage == stage) && seen.insert(*producer) {
-                            stack.push(*producer);
+                            with alloc = self.alloc.local() { stack.push(*producer) };
                         }
                     }
                 }
@@ -1555,13 +1579,14 @@ impl<'f, 'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Host<'f, 'r, 'a, S
 
     /// What the run's host proved final, and the engine error it met, for [`Returned::learned`].
     pub fn learned(self) -> Learned<'a> {
-        let mut finals = Vec::new_in(self.facts.alloc);
+        let mut learned = Learned::nothing(self.facts.alloc);
         for (name, known) in self.memo.into_inner().iter() {
             if matches!(known, Memo::Final) {
-                finals.push(*name);
+                with alloc = self.facts.alloc.local() { learned.finals.push(*name) };
             }
         }
-        Learned { finals, fault: self.fault.into_inner() }
+        learned.fault = self.fault.into_inner();
+        learned
     }
 }
 
@@ -1599,13 +1624,20 @@ impl<'f, 'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Source for Host<'f
 /// What one run's host learned (R1): the rows it proved final, kept by the driver for the rest
 /// of the request, and the first engine error its walk met, which stops the request.
 pub struct Learned<'a> {
-    finals: SVec<'a, Name>,
+    alloc: SharedAlloc<'a>,
+    finals: CapVec<Name>,
     fault: Option<EngineError>,
+}
+
+impl Drop for Learned<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() { self.finals.clear_and_free() };
+    }
 }
 
 impl<'a> Learned<'a> {
     /// Nothing learned: a run whose host was lost with an unwind (shell.rs).
     pub fn nothing(alloc: SharedAlloc<'a>) -> Learned<'a> {
-        Learned { finals: Vec::new_in(alloc), fault: None }
+        Learned { alloc, finals: CapVec::new(), fault: None }
     }
 }

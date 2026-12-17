@@ -694,7 +694,7 @@ mod head_tests {
     fn a_plain_record_is_its_head_then_its_payload() {
         let heap = blaze_own::testing::heap();
         let reads = [(Name::units(), ContentId([3; 32]))];
-        let bytes: [u8; 101] = core::array::from_fn(|at| at as u8);
+        let bytes: [u8; 101] = core::array::from_fn(|at| u8::try_from(at).expect("101-byte fixture"));
         for len in [0usize, 1, 15, 16, 17, 100] {
             let payload = &bytes[..len];
             let whole = write_plain(Name::units(), ContentId([1; 32]), ContentId([2; 32]), &reads, payload, heap.alloc());

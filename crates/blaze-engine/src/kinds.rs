@@ -35,7 +35,7 @@ use core::fmt;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name};
 use blaze_id::ContentId;
-use blaze_own::{SharedAlloc, Vec};
+use blaze_own::{SharedAlloc, Vec, cap::Vec as CapVec};
 
 use crate::engine::{CellId, Done, Made, Planned, SVec, Stage, Stands, Task};
 use crate::overlay::RowFacts;
@@ -277,18 +277,38 @@ impl<'a> Outcome<'a> {
 
 /// The cells a task still needs (K2): non-empty by construction, sorted, each once, at most
 /// [`NEEDS_CAP`].
-#[derive(PartialEq, Eq, Debug)]
 pub struct Needs<'a> {
     first: CellId,
-    cells: SVec<'a, CellId>,
+    cells: CapVec<CellId>,
+    alloc: SharedAlloc<'a>,
+}
+
+impl PartialEq for Needs<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.first == other.first && self.cells == other.cells
+    }
+}
+
+impl Eq for Needs<'_> {}
+
+impl fmt::Debug for Needs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Needs").field("first", &self.first).field("cells", &self.cells).finish()
+    }
+}
+
+impl Drop for Needs<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() { self.cells.clear_and_free() };
+    }
 }
 
 impl<'a> Needs<'a> {
     /// A need of `first`.
     pub fn new(first: CellId, alloc: SharedAlloc<'a>) -> Needs<'a> {
-        let mut cells = Vec::new_in(alloc);
-        cells.push(first);
-        Needs { first, cells }
+        let mut needs = Needs { first, cells: CapVec::new(), alloc };
+        with alloc = alloc.local() { needs.cells.push(first) };
+        needs
     }
 
     /// Adds `cell`; a cell already held is held once. `Err` when [`NEEDS_CAP`] are held.
@@ -297,7 +317,7 @@ impl<'a> Needs<'a> {
             Ok(_) => Ok(()),
             Err(_) if self.cells.len() >= NEEDS_CAP => Err(NeedsFull),
             Err(at) => {
-                self.cells.insert_shift(at, cell);
+                with alloc = self.alloc.local() { self.cells.insert_shift(at, cell) };
                 if at == 0 {
                     self.first = cell;
                 }
@@ -344,12 +364,19 @@ struct MadeRecord<'a> {
 /// run, made by the thin driver, dropped on a [`Ran::Need`].
 pub struct Out<'a> {
     findings: u32,
-    made: SVec<'a, MadeRecord<'a>>,
+    made: CapVec<MadeRecord<'a>>,
+    alloc: SharedAlloc<'a>,
+}
+
+impl Drop for Out<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() { self.made.clear_and_free() };
+    }
 }
 
 impl<'a> Out<'a> {
     pub fn new_in(alloc: SharedAlloc<'a>) -> Out<'a> {
-        Out { findings: 0, made: Vec::new_in(alloc) }
+        Out { findings: 0, made: CapVec::new(), alloc }
     }
 
     /// The result's findings: what its row counts and a print shows (engine.rs invariant 6).
@@ -364,21 +391,23 @@ impl<'a> Out<'a> {
     /// The run's allocator: what its result and made records are built in (the driver's, handed
     /// at [`Out::new_in`]), so a kind needs no second handle to it (rule 75).
     pub fn alloc(&self) -> SharedAlloc<'a> {
-        *self.made.allocator()
+        self.alloc
     }
 
     /// A record made inline under `planned` and `key` (the key its kind's tool gives its
     /// source; the merge refuses another). Its read list comes from a host of its own
     /// ([`Recorded::record`]); the maker must read one of its cells (engine.rs invariant 12).
     pub fn make(&mut self, planned: Planned, key: Key, outcome: Outcome<'a>, findings: u32) {
-        self.made.push(MadeRecord { planned, key, outcome, findings });
+        with alloc = self.alloc.local() { self.made.push(MadeRecord { planned, key, outcome, findings }) };
     }
 
     /// The made records in the engine's form, made `by` the task this run was of. A record said
     /// to be owed is refused.
-    pub(crate) fn into_made(self, by: Name, into: &mut SVec<'a, Made<'a>>) -> Result<u32, Refusal> {
+    pub(crate) fn into_made(mut self, by: Name, into: &mut SVec<'a, Made<'a>>) -> Result<u32, Refusal> {
         let findings = self.findings;
-        for one in self.made.into_iter() {
+        // Visit in insertion order. A refusal drops the remaining records with Out.
+        self.made.reverse();
+        while let Some(one) = self.made.pop() {
             let (done, stands) = one.outcome.into_done(one.planned.name, one.key, one.findings);
             if stands == Stands::OwedNextRequest {
                 return Err(Refusal::MadeOwed { name: one.planned.name, by });

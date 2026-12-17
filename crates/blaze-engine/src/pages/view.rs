@@ -1448,7 +1448,7 @@ impl<'b> VerifiedPage<'b> {
     pub(super) fn restore<'r>(
         &self,
         kept: &mut Kept<'r>,
-        reader_pairs: &mut SVec<'r, (CellId, Name)>,
+        reader_pairs: &mut CapVec<(CellId, Name)>,
         alloc: SharedAlloc<'r>,
     ) -> Result<(), PagesError> {
         let page = self.page;
@@ -1506,7 +1506,7 @@ impl<'b> VerifiedPage<'b> {
                 Some(bs) => {
                     for (raw_idx, bloom) in ids.iter().zip(bs.iter()) {
                         let reader = name_at(raw_idx)?;
-                        reader_pairs.push((id, reader));
+                        with alloc = alloc.local() { reader_pairs.push((id, reader)) };
                         if bloom != ModBloom::ALL {
                             kept.answer.reader_blooms.insert((id, reader), bloom);
                         }
@@ -1515,7 +1515,7 @@ impl<'b> VerifiedPage<'b> {
                 None => {
                     for raw_idx in ids.iter() {
                         let reader = name_at(raw_idx)?;
-                        reader_pairs.push((id, reader));
+                        with alloc = alloc.local() { reader_pairs.push((id, reader)) };
                     }
                 }
             }
@@ -1528,7 +1528,7 @@ impl<'b> VerifiedPage<'b> {
         &self,
         tasks: &TaskTable<'_>,
         kept: &mut Kept<'r>,
-        reader_pairs: &mut SVec<'r, (CellId, Name)>,
+        reader_pairs: &mut CapVec<(CellId, Name)>,
         alloc: SharedAlloc<'r>,
     ) -> Result<(), PagesError> {
         let page = self.page;
@@ -1591,7 +1591,7 @@ impl<'b> VerifiedPage<'b> {
                 Some(bs) => {
                     for (raw_tid, bloom) in ids.iter().zip(bs.iter()) {
                         if let Some(reader) = tasks.name_of(TaskId(raw_tid)) {
-                            reader_pairs.push((id, reader));
+                            with alloc = alloc.local() { reader_pairs.push((id, reader)) };
                             if bloom != ModBloom::ALL {
                                 kept.answer.reader_blooms.insert((id, reader), bloom);
                             }
@@ -1601,7 +1601,7 @@ impl<'b> VerifiedPage<'b> {
                 None => {
                     for raw_tid in ids.iter() {
                         if let Some(reader) = tasks.name_of(TaskId(raw_tid)) {
-                            reader_pairs.push((id, reader));
+                            with alloc = alloc.local() { reader_pairs.push((id, reader)) };
                         }
                     }
                 }
@@ -2694,15 +2694,18 @@ mod field_tests {
         let entry = bep7::EntrySource::CellVal { id, digest: ContentId([3; ID]), moved: Gen(1) };
         let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
         sections[CELLS] = core::slice::from_ref(&entry);
-        let (bytes, _) = bep7::encode_page_from_sources(
-            1, index, bep7::PAGE_FLAG_COMPACT, Some(&tasks), sections, alloc, alloc,
-        ).expect("compact page");
+        let shared = alloc;
+        let (bytes, _) = with alloc = shared.local() {
+            bep7::encode_page_from_sources(1, index, bep7::PAGE_FLAG_COMPACT, Some(&tasks), sections, shared)
+                .expect("compact page")
+        };
         tasks.tombstone(owner).expect("retire owner");
         assert_ne!(tasks.intern_cell(id).expect("replacement"), old);
         let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
         let page = VerifiedPage::open_whole_compact(sealed, index, 1, &tasks).expect("historical page");
         let mut kept = Kept::new_in(alloc);
-        page.restore_compact(&tasks, &mut kept, &mut SVec::new_in(alloc), alloc).expect("restore");
+        let mut pairs = guarded_column(0, alloc.local());
+        page.restore_compact(&tasks, &mut kept, &mut pairs, alloc).expect("restore");
         assert_eq!(page.cell_prefix(&id, Some(&tasks)), None);
         assert!(kept.answer.cells.is_empty());
     }

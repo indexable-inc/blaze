@@ -37,7 +37,7 @@
 use blaze_drive::table::{Hashed, Table};
 pub use blaze_drive::Key as CodeKey;
 use blaze_id::ContentId;
-use blaze_own::{SharedAlloc, VecDeque};
+use blaze_own::{SharedAlloc, VecDeque, cap::Vec as CapVec};
 
 use crate::{SMap, SSet, SVec};
 
@@ -239,7 +239,7 @@ struct Row<'a> {
     callers: SSet<'a, Child>,
     /// Live children sponsoring preparation of this key.
     sponsors: SSet<'a, Child>,
-    direct: SVec<'a, CodeKey>,
+    direct: CapVec<CodeKey>,
 }
 
 struct ChildState<'a> {
@@ -259,14 +259,14 @@ enum WorkerState {
 pub struct CodePool<'a> {
     opts: Options<'a>,
     index: Table<Probe, RowId, SharedAlloc<'a>>,
-    rows: SVec<'a, Row<'a>>,
-    children: SVec<'a, ChildState<'a>>,
+    rows: CapVec<Row<'a>>,
+    children: CapVec<ChildState<'a>>,
     live: SSet<'a, Child>,
     waiting: SSet<'a, Child>,
     /// Demanded rows still draining, including after their last child exited.
     outstanding: SSet<'a, RowId>,
-    workers: SVec<'a, WorkerState>,
-    worker_affinity: SVec<'a, [Option<Affinity>; WORKER_AFFINITY_SLOTS]>,
+    workers: CapVec<WorkerState>,
+    worker_affinity: CapVec<[Option<Affinity>; WORKER_AFFINITY_SLOTS]>,
     idle: VecDeque<Worker, SharedAlloc<'a>>,
     // Demands sort before hints. Tickets order each priority by enqueue time,
     // including retries and promotions, independently of row discovery order.
@@ -280,35 +280,50 @@ pub struct CodePool<'a> {
     plant: Plant,
 }
 
+impl Drop for CodePool<'_> {
+    fn drop(&mut self) {
+        with alloc = self.opts.alloc.local() {
+            // Direct-call storage belongs to the pool, like the row array itself.
+            for row in self.rows.iter_mut() {
+                row.direct.clear_and_free();
+            }
+            self.rows.clear_and_free();
+            self.children.clear_and_free();
+            self.workers.clear_and_free();
+            self.worker_affinity.clear_and_free();
+        }
+    }
+}
+
 impl<'a> CodePool<'a> {
     pub fn new(opts: Options<'a>) -> Result<Self, Error> {
         if opts.workers == 0 {
             return Err(Error::NoWorkers);
         }
         let a = opts.alloc;
-        let mut children = SVec::new_in(a);
-        let mut workers = SVec::new_in(a);
-        let mut worker_affinity = SVec::new_in(a);
-        children.try_reserve_exact(opts.children).map_err(|_| Error::Capacity("children"))?;
-        workers.try_reserve_exact(opts.workers).map_err(|_| Error::Capacity("workers"))?;
-        worker_affinity.try_reserve_exact(opts.workers).map_err(|_| Error::Capacity("affinity"))?;
-        workers.resize(opts.workers, WorkerState::Unavailable { warm: false });
-        worker_affinity.resize(opts.workers, [None; WORKER_AFFINITY_SLOTS]);
-        children.resize_with(opts.children, || ChildState { slots: SMap::new_in(a), pending: VecDeque::new_in(a) });
-        let mut live = SSet::new_in(a);
-        for i in 0..opts.children {
-            live.insert(Child(i));
-        }
-        Ok(Self {
-            opts, index: Table::new_in(a), rows: SVec::new_in(a), children,
-            live, waiting: SSet::new_in(a), outstanding: SSet::new_in(a),
-            workers, worker_affinity,
+        // Install the owner before any allocation can fail.
+        let mut pool = Self {
+            opts, index: Table::new_in(a), rows: CapVec::new(), children: CapVec::new(),
+            live: SSet::new_in(a), waiting: SSet::new_in(a), outstanding: SSet::new_in(a),
+            workers: CapVec::new(), worker_affinity: CapVec::new(),
             idle: VecDeque::new_in(a),
             queue: SSet::new_in(a), next_ticket: 0, frontier: SSet::new_in(a),
             background: 0, demands: 0, spec_claims: 0,
             #[cfg(test)]
             plant: Plant::None,
-        })
+        };
+        with alloc = a.local() {
+            pool.children.try_reserve_exact(opts.children).map_err(|_| Error::Capacity("children"))?;
+            pool.workers.try_reserve_exact(opts.workers).map_err(|_| Error::Capacity("workers"))?;
+            pool.worker_affinity.try_reserve_exact(opts.workers).map_err(|_| Error::Capacity("affinity"))?;
+            pool.workers.resize(opts.workers, WorkerState::Unavailable { warm: false });
+            pool.worker_affinity.resize(opts.workers, [None; WORKER_AFFINITY_SLOTS]);
+            for i in 0..opts.children {
+                pool.children.push(ChildState { slots: SMap::new_in(a), pending: VecDeque::new_in(a) });
+                pool.live.insert(Child(i));
+            }
+        };
+        Ok(pool)
     }
 
     /// The first child's head demand names the critical wait. With no waiter, outstanding
@@ -358,22 +373,24 @@ impl<'a> CodePool<'a> {
         Some(())
     }
 
-    fn claim(&mut self, key: CodeKey, out: &mut SVec<'_, Action>) -> RowId {
+    fn claim(&mut self, key: CodeKey, out: &mut impl FnMut(Action)) -> RowId {
         let id = self.rows.len();
         let a = self.opts.alloc;
-        self.rows.push(Row {
-            key,
-            state: State::Lookup,
-            unkeyed: false,
-            demanded: false,
-            affinity: None,
-            affinity_skips: 0,
-            callers: SSet::new_in(a),
-            sponsors: SSet::new_in(a),
-            direct: SVec::new_in(a),
-        });
+        with alloc = a.local() {
+            self.rows.push(Row {
+                key,
+                state: State::Lookup,
+                unkeyed: false,
+                demanded: false,
+                affinity: None,
+                affinity_skips: 0,
+                callers: SSet::new_in(a),
+                sponsors: SSet::new_in(a),
+                direct: CapVec::new(),
+            });
+        };
         self.index.insert(Probe { key, seed: self.opts.hash_seed }, id);
-        out.push(Action::Lookup(key));
+        out(Action::Lookup(key));
         id
     }
 
@@ -386,6 +403,10 @@ impl<'a> CodePool<'a> {
     }
 
     pub fn step(&mut self, now: Time, event: Event<'_>, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+        self.step_into(now, event, &mut |action| out.push(action))
+    }
+
+    fn step_into(&mut self, now: Time, event: Event<'_>, out: &mut impl FnMut(Action)) -> Result<(), Error> {
         if now.0 >= self.opts.deadline.0 {
             if let Some((waiting, deadline)) = self.next_wait() {
                 return Err(Error::Deadline { waiting, deadline });
@@ -438,7 +459,7 @@ impl<'a> CodePool<'a> {
                         } else {
                             self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?.state = State::Dormant(Some(producer));
                             self.frontier.remove(&id);
-                            out.push(Action::Cancel(key));
+                            out(Action::Cancel(key));
                         }
                     }
                 }
@@ -473,7 +494,7 @@ impl<'a> CodePool<'a> {
         Ok(())
     }
 
-    fn demand(&mut self, child: Child, thread: Thread, key: CodeKey, affinity: Affinity, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+    fn demand(&mut self, child: Child, thread: Thread, key: CodeKey, affinity: Affinity, out: &mut impl FnMut(Action)) -> Result<(), Error> {
         self.live(child)?;
         self.check_demand_limit(child, key)?;
         self.demands += 1;
@@ -515,7 +536,7 @@ impl<'a> CodePool<'a> {
         Ok(())
     }
 
-    fn edges(&mut self, id: RowId, direct: &[CodeKey], out: &mut SVec<'_, Action>) -> Result<(), Error> {
+    fn edges(&mut self, id: RowId, direct: &[CodeKey], out: &mut impl FnMut(Action)) -> Result<(), Error> {
         if direct.iter().zip(direct.iter().skip(1)).any(|(a, b)| a > b) {
             return Err(Error::UnsortedDirect(self.rows.get(id).ok_or(Error::InvalidRow(id))?.key));
         }
@@ -527,7 +548,7 @@ impl<'a> CodePool<'a> {
                     break;
                 }
                 if callee != row.key && row.direct.last() != Some(&callee) {
-                    row.direct.push(callee);
+                    with alloc = self.opts.alloc.local() { row.direct.push(callee) };
                 }
             }
         }
@@ -537,7 +558,7 @@ impl<'a> CodePool<'a> {
         expanded
     }
 
-    fn expand(&mut self, caller: RowId, child: Child, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+    fn expand(&mut self, caller: RowId, child: Child, out: &mut impl FnMut(Action)) -> Result<(), Error> {
         for i in 0..self.rows.get(caller).ok_or(Error::InvalidRow(caller))?.direct.len() {
             let key = *self.rows.get(caller).ok_or(Error::InvalidRow(caller))?.direct.get(i).ok_or(Error::InvalidRow(caller))?;
             let known = self.find(key);
@@ -567,7 +588,7 @@ impl<'a> CodePool<'a> {
         Ok(())
     }
 
-    fn resume(&mut self, id: RowId, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+    fn resume(&mut self, id: RowId, out: &mut impl FnMut(Action)) -> Result<(), Error> {
         match self.rows.get(id).ok_or(Error::InvalidRow(id))?.state {
             State::Dormant(Some(producer)) => self.await_producer(id, producer, out)?,
             State::Dormant(None) => self.queue_miss(id)?,
@@ -576,10 +597,10 @@ impl<'a> CodePool<'a> {
         Ok(())
     }
 
-    fn await_producer(&mut self, id: RowId, producer: Producer, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+    fn await_producer(&mut self, id: RowId, producer: Producer, out: &mut impl FnMut(Action)) -> Result<(), Error> {
         let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
         row.state = State::WaitingForProducer(producer);
-        out.push(Action::AwaitProducer { key: row.key, producer });
+        out(Action::AwaitProducer { key: row.key, producer });
         Ok(())
     }
 
@@ -598,7 +619,7 @@ impl<'a> CodePool<'a> {
         Ok(())
     }
 
-    fn settle(&mut self, id: RowId, state: State, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+    fn settle(&mut self, id: RowId, state: State, out: &mut impl FnMut(Action)) -> Result<(), Error> {
         let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
         row.state = state;
         row.sponsors.clear();
@@ -608,7 +629,7 @@ impl<'a> CodePool<'a> {
         Ok(())
     }
 
-    fn record(&mut self, id: RowId, record: Record<'_>, source: Source, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+    fn record(&mut self, id: RowId, record: Record<'_>, source: Source, out: &mut impl FnMut(Action)) -> Result<(), Error> {
         self.edges(id, record.direct, out)?;
         self.settle(id, State::Ready { record: record.identity, source }, out)?;
         Ok(())
@@ -658,7 +679,7 @@ impl<'a> CodePool<'a> {
         self.idle.pop_front()
     }
 
-    fn dispatch(&mut self, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+    fn dispatch(&mut self, out: &mut impl FnMut(Action)) -> Result<(), Error> {
         while let Some(&first) = self.queue.first() {
             let (speculative, _, head_id) = first;
             if speculative && self.background >= self.opts.workers - 1 {
@@ -695,13 +716,13 @@ impl<'a> CodePool<'a> {
             self.background = self.background.checked_add(usize::from(speculative)).ok_or(Error::Capacity("background workers"))?;
             let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
             row.state = State::Building(worker);
-            out.push(Action::Build { worker, key: row.key, speculative });
+            out(Action::Build { worker, key: row.key, speculative });
         }
         Ok(())
     }
 
     /// Only a new demand on a settled key or settlement itself can unblock a head.
-    fn deliver(&mut self, id: RowId, new_caller: Option<Child>, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+    fn deliver(&mut self, id: RowId, new_caller: Option<Child>, out: &mut impl FnMut(Action)) -> Result<(), Error> {
         #[cfg(test)]
         let plant = self.plant;
         let rows = &self.rows;
@@ -742,14 +763,14 @@ impl<'a> CodePool<'a> {
         Ok(())
     }
 
-    fn reply(demand: Demand, result: Outcome, out: &mut SVec<'_, Action>) {
-        out.push(match result {
+    fn reply(demand: Demand, result: Outcome, out: &mut impl FnMut(Action)) {
+        out(match result {
             Ok(record) => Action::Publish { demand, record },
             Err(cause) => Action::Refuse { demand, cause },
         });
     }
 
-    fn exit(&mut self, child: Child, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+    fn exit(&mut self, child: Child, out: &mut impl FnMut(Action)) -> Result<(), Error> {
         self.live(child)?;
         self.live.remove(&child);
         self.waiting.remove(&child);
@@ -774,7 +795,7 @@ impl<'a> CodePool<'a> {
             if !row.sponsors.remove(&child) || !row.sponsors.is_empty() || matches!(row.state, State::Building(_)) {
                 return true;
             }
-            out.push(Action::Cancel(row.key));
+            out(Action::Cancel(row.key));
             if let State::Queued(ticket) = row.state {
                 self.queue.remove(&(true, ticket, id));
                 row.state = State::Dormant(None);
