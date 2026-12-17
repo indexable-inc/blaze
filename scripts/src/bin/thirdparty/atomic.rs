@@ -1,4 +1,4 @@
-//! Publish a complete generated file with one same-directory rename.
+//! Publish a complete generated file with one same-directory rename or hard link.
 //! Shared by the standalone scripts and their blaze_scripts modules.
 use std::{
     fs::{self, OpenOptions},
@@ -31,11 +31,22 @@ pub(crate) fn write_with(
     path: &Path,
     emit: impl FnOnce(&mut fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    publish_with(path, true, emit)
+}
+
+/// With replacement disabled, only the hard link can claim the destination.
+/// Another writer may have won since the initial metadata lookup.
+pub(crate) fn publish_with(
+    path: &Path,
+    replace: bool,
+    emit: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     if path.file_name().is_none() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing destination name"));
     }
     let permissions = match fs::symlink_metadata(path) {
+        Ok(_) if !replace => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
         Ok(meta) if meta.is_file() && !meta.permissions().readonly() => Some(meta.permissions()),
         Ok(_) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "expected a writable regular file")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -45,7 +56,9 @@ pub(crate) fn write_with(
     let mut attempts = 128;
     let (tmp, mut file) = loop {
         if attempts == 0 {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("no free temporary name after 128 attempts for {}", path.display())));
+            // In first-snapshot mode AlreadyExists identifies the destination alone.
+            let kind = if replace { io::ErrorKind::AlreadyExists } else { io::ErrorKind::Other };
+            return Err(io::Error::new(kind, format!("no free temporary name after 128 attempts for {}", path.display())));
         }
         attempts -= 1;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -74,7 +87,11 @@ pub(crate) fn write_with(
         }
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path)
+        if replace {
+            fs::rename(&tmp, path)
+        } else {
+            fs::hard_link(&tmp, path)
+        }
     };
     let result = publish();
     // Never retry removal by name after the path could have been reused.
@@ -84,6 +101,12 @@ pub(crate) fn write_with(
             return Err(io::Error::new(e.kind(), format!("{e}; removing {}: {cleanup}", tmp.display())));
         }
         return Err(e);
+    }
+    if !replace {
+        fs::remove_file(&tmp).map_err(|e| io::Error::new(
+            e.kind(),
+            format!("published {} but failed to remove {}: {e}", path.display(), tmp.display()),
+        ))?;
     }
     Ok(())
 }

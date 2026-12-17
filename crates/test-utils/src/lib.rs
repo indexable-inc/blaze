@@ -4,7 +4,7 @@
 //! * Snapshot tests: [`expect!`] and [`expect_file!`] ([`expect`]).
 //! * Rich text comparison, which outputs a diff: [`assert_eq_text!`].
 //! * A range marked by two `$0` markers in a fixture string: [`extract_range`].
-//! * The workspace root ([`project_root`]), the benchmarks' inputs ([`bench_fixture`]) and a
+//! * The workspace root ([`repo_root`]), the benchmarks' inputs ([`bench_fixture`]) and a
 //!   benchmark's timer ([`bench`]).
 //!
 //! Test tooling reads the process's environment and files by design (`UPDATE_EXPECT`, snapshot
@@ -21,7 +21,6 @@ pub mod expect;
 use std::{path::PathBuf, time::Instant};
 
 use blaze_text_size::{TextRange, TextSize};
-use paths::Utf8PathBuf;
 
 pub use crate::diff::{Chunk, diff as __diff};
 
@@ -105,12 +104,14 @@ pub fn repo_root() -> std::io::Result<PathBuf> {
     })
 }
 
-/// Returns the path to the root directory of the workspace.
+/// UTF-8 workspace root for the syntax tests. Once they use [`repo_root`], remove this
+/// function, its equality assertion below and the single `paths.workspace = true` manifest line.
 #[track_caller]
-pub fn project_root() -> Utf8PathBuf {
+pub fn project_root() -> paths::Utf8PathBuf {
     // Every ancestor is a component prefix of the UTF-8 manifest directory.
     let root = repo_root().unwrap_or_else(|error| panic!("{error}"));
-    Utf8PathBuf::from(root.to_string_lossy().as_ref())
+    paths::Utf8PathBuf::from_path_buf(root)
+        .unwrap_or_else(|path| panic!("workspace root is not UTF-8: {path:?}"))
 }
 
 pub fn format_diff(chunks: Vec<Chunk<'_>>) -> String {
@@ -199,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_root_and_project_root_resolve_workspace_root() -> std::io::Result<()> {
+    fn resolves_workspace_root_at_any_depth() -> std::io::Result<()> {
         let root = repo_root()?;
         assert!(root.join("Cargo.toml").is_file());
         assert!(root.join("crates").is_dir());

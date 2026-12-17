@@ -7,7 +7,7 @@
   ],
   "status": "clean",
   "wave": 4,
-  "last_pr": 4071,
+  "last_pr": 4286,
   "fixed": [
     {
       "pr": 3919,
@@ -124,6 +124,7 @@
     "H317 source-only sign-off for all six safe-by-default rules in production code. Reviewed key widths, SIMD lanes, deterministic ordering and scratch bounds.",
     "H368 source review. Replaced both SIMD lane macros with functions and migrated six scratch buffers to cap::BrandedVec.",
     "H407 source audit. Scratch uses cap::BrandedVec under LinearGuard and allocation errors already propagate through the public _in APIs. The internal MSD depth assertion covers at most eight u64 digits or sixteen u128 digits, bounded by varying. No stored blaze-own allocator containers or public signature changes. blaze-std re-exports the sort and search APIs.",
-    "H428 source audit removed seven internal macros, production bracket indexing and numeric casts in test data. Explicit RadixKey implementations retain signed offsets, total float ordering and wide tuple comparisons. Wide dedup compares by reference and moves displaced keys within the slice. Added an unsafe_code expectation alongside blaze::trust. Public signatures used by blaze-engine and re-exported by blaze-std are unchanged. No builds or tests run."
+    "H428 source audit removed seven internal macros, production bracket indexing and numeric casts in test data. Explicit RadixKey implementations retain signed offsets, total float ordering and wide tuple comparisons. Wide dedup compares by reference and moves displaced keys within the slice. Added an unsafe_code expectation alongside blaze::trust. Public signatures used by blaze-engine and re-exported by blaze-std are unchanged. No builds or tests run.",
+    "H456 reviewed all seven source files changed by #4286. Signed images flip the source sign bit after zero extension, tuple digits run from the last field to the first, and wide dedup only copies to earlier slots. Reviewed SIMD block sizes, merge tails, radix bucket bounds, panic probes and the blaze-own Int conversion pairs used under cfg(test). No source defect or caller mismatch found in blaze-engine, blaze-std or examples/cost.rs. Static review only."
   ]
 }

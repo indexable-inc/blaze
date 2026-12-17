@@ -585,34 +585,31 @@ fn rebuilt_path(root: &Path) -> Result<BTreeSet<String>, TreeError> {
     Ok(reached)
 }
 
+fn first_snapshot(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    atomic::publish_with(path, false, |file| file.write_all(text.as_bytes()))
+}
+
 /// Runs `tests-check`, `tests-write` or `tests-report` on the tree at `root`.
 pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
     let counts = count_tests(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let path = root.join(TESTS_LIST);
     match command {
         "tests-write" => {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap_or_else(|e| {
+            let exceptions: BTreeMap<String, String> =
+                FIRST_EXCEPTIONS.iter().map(|(krate, reason)| ((*krate).to_owned(), (*reason).to_owned())).collect();
+            if let Err(e) = first_snapshot(&path, &render_tests(&counts, &exceptions)) {
                 if e.kind() != std::io::ErrorKind::AlreadyExists {
-                    fail(SCRIPT, &format!("{TESTS_LIST} could not be created: {e}"));
+                    fail(SCRIPT, &format!("publishing {TESTS_LIST}: {e}"));
                 }
                 fail(
                     SCRIPT,
                     &format!(
                         "{TESTS_LIST} exists: `tests-write` makes the FIRST snapshot only (D72); after it a row is lowered by \
                          hand as its crate's tests move to bstd, and `tests-check` holds it (delete the file to take the first \
-                         snapshot again)"
+                         snapshot again): {e}"
                     ),
                 )
-            });
-            let exceptions: BTreeMap<String, String> =
-                FIRST_EXCEPTIONS.iter().map(|(krate, reason)| ((*krate).to_owned(), (*reason).to_owned())).collect();
-            if let Err(e) = file.write_all(render_tests(&counts, &exceptions).as_bytes()).and_then(|()| file.sync_all()) {
-                drop(file);
-                if let Err(cleanup) = std::fs::remove_file(&path) {
-                    fail(SCRIPT, &format!("{TESTS_LIST} is not written: {e}; removing incomplete snapshot: {cleanup}"));
-                }
-                fail(SCRIPT, &format!("{TESTS_LIST} is not written: {e}"));
             }
             println!("{SCRIPT}: wrote {TESTS_LIST}: {}", totals_line(&counts));
         }
@@ -780,7 +777,21 @@ pub(super) fn selftest() {
     );
     let said = check(BTreeMap::from([("y".to_owned(), sites(to, 2)), ("z".to_owned(), sites("crates/z/tests/n.rs", 1))]));
     expect(said.iter().any(|it| it.contains("the row `z`'s `fs` is 1 and was 0 at the base")), &format!("a new test file in a new crate: {said:?}"));
-    let back = parse_tests_list(&render_tests(&counts, &list.exceptions)).unwrap_or_else(|e| failed(&e));
+    let path = tmp.path().join("snapshot.txt");
+    let text = render_tests(&counts, &list.exceptions);
+    // Let another publisher win between the metadata lookup and the hard link.
+    let second = atomic::publish_with(&path, false, |file| {
+        use std::io::Write;
+        file.write_all(b"replacement")?;
+        first_snapshot(&path, &text)
+    });
+    expect(
+        matches!(&second, Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+        &format!("a second snapshot is refused: {second:?}"),
+    );
+    let saved = std::fs::read_to_string(&path).unwrap_or_else(|e| failed(&e));
+    expect(saved == text, "the first snapshot stays intact");
+    let back = parse_tests_list(&saved).unwrap_or_else(|e| failed(&e));
     expect(
         back.rows.get("a") == row.as_ref() && back.exceptions == list.exceptions,
         &format!("the list reads back as written: {back:?}"),
