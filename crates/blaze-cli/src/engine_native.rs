@@ -1154,7 +1154,7 @@ pub(crate) fn image_for_mode<'r>(
         }
         None => None,
     };
-    let (image, payload) = image_in_with_payload(&cx, &mut OnStore(store), &prepared.crates, prepared.platform, sdk, ask, need_send, need_send, &scratch)?;
+    let (image, payload) = image_in_with_payload(&cx, &mut OnStore(store), &prepared.crates, platform, sdk, ask, need_send, need_send, &scratch)?;
     let send = match payload {
         Some(decoded) => send_of(&cx, image.key, decoded, &prepared.crates, platform, ask, &scratch)?,
         None => None,
@@ -1276,7 +1276,7 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     sort_inits(&mut inits);
 
     let producer: &'s ProducerId<Native> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(ask.producer, out_frame));
-    let installs = match native_links::program_libraries(linked, prepared.platform, producer, alloc) {
+    let installs = match native_links::program_libraries(linked, platform, producer, alloc) {
         Ok(asked) => stubs_read(&cx, &asked, prepared.sdk, ask, out_frame)?.installs,
         Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(blaze_own::text::format(out_frame, core::format_args!("{error:?}")).as_str(), ask) }),
     };

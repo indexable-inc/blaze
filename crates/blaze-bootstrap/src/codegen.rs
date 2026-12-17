@@ -1329,7 +1329,7 @@ fn encode_function<'s, 'a>(
             ).map_err(|err| BootstrapError::Record(fmt_msg(
                 format_args!("function cache key for `{display_name}`: {err:?}"), alloc,
             )))?;
-            if let Some(hit) = cache.get(&key, alloc) {
+            if let Some((hit, code_len)) = cache.get(&key, alloc) {
                 // Sync covers the cache, not the allocator inside its result.
                 // Reject foreign storage here so it drops on the calling lane.
                 if !hit.allocator().same(alloc) {
@@ -1337,7 +1337,7 @@ fn encode_function<'s, 'a>(
                         format_args!("cache returned a record from a different allocator for `{display_name}`"), alloc,
                     )));
                 }
-                return Ok((hit, LazyEmitKind::CacheHit));
+                return Ok((hit, LazyEmitKind::CacheHit, code_len));
             }
             Some((cache, key))
         } else {
@@ -2052,15 +2052,16 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     if trace {
         progress("blaze-bootstrap: phase=link\n")?;
     }
+    // PE keeps escaped and entry symbols distinct during compact folding.
     // Independent slots preserve escaped functions and prevent read-only
     // payload deduplication from aliasing distinct exported static objects.
-    let need_placements = stats.address_taken != 0 || data_exports != 0;
+    let need_placements = target != TargetSpec::WindowsArm64 && (stats.address_taken != 0 || data_exports != 0);
     let slots = need_placements
         .then_some(IncrementalLayoutConfig::padded_fixed(SlotPadding::None));
     let (mut exported, _, captured) = with alloc = alloc {
         export_records_par_vec(
             &program_in, &[], None, target.platform(), ElfLinkMode::DynamicGlibc,
-            &mut out_bytes, slots, runner,
+            &mut out_bytes, slots, pinned.as_slice(), runner,
         )
     }.map_err(|err| BootstrapError::Export(fmt_msg(format_args!("{err}"), alloc)))?;
     if need_placements {
@@ -2473,4 +2474,102 @@ fn macho_data_symbols(
     write_field(image, link + 48, &link_size.to_le_bytes())?;
     write_field(image, id, identity)?;
     Ok(text)
+}
+
+#[cfg(test)]
+#[test]
+fn windows_arm64_links_verified_lir_and_rejects_a_truncated_image_or_dll() {
+    use blaze_build::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
+    use blaze_export::{export_records, export_records_dylib};
+    use blaze_lir::builder::{Param, Variadic};
+    use blaze_lir::func::{BlockKind, Conv};
+    use blaze_lir::{Builder, Full, Ty};
+
+    let arena = HeapArena::new();
+    let alloc = arena.alloc();
+    let target = TargetSpec::parse("aarch64-pc-windows-msvc", alloc).unwrap();
+    let mut builder = Builder::<Alloc<'_>, Full>::new_in(64, alloc);
+    let params = [Param::of(Ty::I32), Param::of(Ty::PTR)];
+    let sig = builder.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I32)]);
+    builder.set_signature(sig);
+    let entry = builder.create_block(BlockKind::Normal);
+    builder.begin(entry);
+    let _argc = builder.param(Ty::I32);
+    let _argv = builder.param(Ty::PTR);
+    let answer = builder.iconst(Ty::I32, 42);
+    builder.ret(&[answer]);
+    let func = builder.finish_verified().expect("verified C main");
+    let main = Symbol::of_name("main");
+    let mut world = CompiledWorldBuilder::new_in(alloc);
+    world.push_outline(OutlineRow { item_key: 1, parent_item: u32::MAX, ..OutlineRow::default() }).unwrap();
+    world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
+    world.push_air(AirRow::default(), &[], &[]).unwrap();
+    let view = world.view().unwrap();
+    let mut functions = Buffer::new_in(alloc);
+    functions.push(CompiledFn {
+        symbol: main, display_name: "main",
+        export_c_name: None, func, traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[],
+    });
+    let emit = EmitData {
+        entry: Entry::CMain { main }, functions, statics: Buffer::new_in(alloc),
+        static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        files: Buffer::new_in(alloc),
+    };
+    let runtime = BootstrapDeclares {
+        shapes: ShapeDeduper::new_in(alloc),
+        view: &view, program: &emit, files: Buffer::new_in(alloc),
+        descriptor: target_tls_descriptor(target),
+        getter: tls_getter(),
+        items: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(0) }),
+    };
+    let row = view.fn_emit_view(WorldFnId(0)).unwrap();
+    let body = &emit.functions[0];
+    let names = BootstrapNames { refs: (body, row.air_deps), imports: &[], runtime: &runtime };
+    assert_eq!(names.name(Outside::TlsDesc), Some(Named::Symbol(blaze_code::tls::windows_descriptor())));
+    let tier = emission_tier(body.func.view().head.attrs);
+    let emitted = emit_record(body.func.verified(), &names, tier, &[], target, alloc).unwrap();
+    let sealed = seal_record(emitted, &runtime, "main", target, alloc).unwrap();
+    let record = encoded(&sealed, alloc);
+    let functions = [RecordFunction { symbol: main, record: read(record.as_slice()).unwrap(), tier }];
+    let program = RecordsProgramIn {
+        name: "win_arm64",
+        functions: &functions,
+        data: &[],
+        entry: emit.entry,
+        panic: Panic::Abort,
+        personality: None,
+        tls: None,
+        profile: None,
+        natives: None,
+        exports: &[],
+        inits: &[],
+        bootstrap_init: None,
+        symbol_names: &[],
+        producer: None,
+    };
+    let mut image = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
+    with alloc = alloc { export_records(&program, target.platform(), &mut image) }.unwrap();
+    target.verify_image(image.as_slice(), alloc).unwrap();
+    assert!(target.verify_image(&image.as_slice()[..64], alloc).is_err());
+    with alloc = alloc {
+        export_records_dylib(&program, target.platform(), &[("main", main)], "example.dll", &mut image)
+    }.unwrap();
+    assert!(target.verify_image(image.as_slice(), alloc).is_err());
+
+    // The escaping instance has the same code as two private instances. Only
+    // the two whose addresses are unobserved may fold together.
+    let escaped = Symbol::of_name("escaped");
+    let copies = [main, escaped, Symbol::of_name("a"), Symbol::of_name("b")]
+        .map(|symbol| RecordFunction { symbol, ..functions[0] });
+    let twins = RecordsProgramIn { functions: &copies, ..program };
+    let (result, _, slots) = with alloc = alloc {
+        export_records_par_vec(
+            &twins, &[], None, target.platform(), ElfLinkMode::DynamicGlibc,
+            &mut image, None, &[escaped, main], &blaze_export::SequentialExportRunner,
+        )
+    }.unwrap();
+    assert!(slots.is_none());
+    assert_eq!(result.folded, 1);
+    assert_eq!(blaze_export::pe::verify_pe32plus(image.as_slice()).unwrap().export_count, 0);
 }

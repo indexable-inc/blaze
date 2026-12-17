@@ -1801,13 +1801,10 @@ uint64_t mb_sys_mono_ns(void) {
     }
 #elif MB_SYS_OS_WINDOWS
     {
-        LARGE_INTEGER counter;
-        LARGE_INTEGER freq;
-        if (QueryPerformanceCounter(&counter) &&
-            QueryPerformanceFrequency(&freq) &&
-            counter.QuadPart >= 0 &&
-            freq.QuadPart > 0) {
-            return mb_os_ticks_ns((uint64_t)counter.QuadPart, (uint64_t)freq.QuadPart);
+        int64_t counter;
+        int64_t freq;
+        if (mb_sys_qpc_sample(&counter, &freq) == ERROR_SUCCESS) {
+            return mb_os_ticks_ns((uint64_t)counter, (uint64_t)freq);
         }
     }
 #endif

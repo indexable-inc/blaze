@@ -495,7 +495,7 @@ pub fn duplicate_inheritable(source: Handle) -> Result<super::OwnedHandle, WinEr
 /// Duplicate within this process. Here -1 means the current process pseudo-handle.
 #[blaze::noalloc]
 #[blaze::nopanic]
-pub(super) fn duplicate_handle(source: Handle, inherit: bool) -> Result<super::OwnedHandle, WinError> {
+pub fn duplicate_handle(source: Handle, inherit: bool) -> Result<super::OwnedHandle, WinError> {
     let current = super::threading::get_current_process();
     let mut dup = Handle::NULL;
     // SAFETY: both processes are current, the kernel validates the source token,

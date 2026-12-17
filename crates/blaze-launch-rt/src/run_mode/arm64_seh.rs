@@ -21,7 +21,7 @@ pub(super) fn test_entry(
     use blaze_code::a64::{self, Reg};
     use blaze_code::unwind::{Action, Frame, Row};
     use blaze_tier::record::{Emitted, encoded, seal};
-    use super::{At, CodeSymbol, RecordId, Step, prepare_placing, read_record};
+    use super::{At, CodeSymbol, RecordId, Step, prepare_placing, read_executable_record};
 
     // The test thunk sees argc/argv in x0/x1 for a report shim. A unit
     // entry ignores them. Keep every possible i32 distinct from the catch.
@@ -47,7 +47,8 @@ pub(super) fn test_entry(
     let sealed = seal(body).map_err(|_| RunModeError::NotBuilt { what: "Windows test entry record" })?;
     let bytes = encoded(&sealed, alloc);
     let record = RecordId(blaze_blake3::hash(bytes.as_slice()));
-    let view = read_record(bytes.as_slice()).map_err(|why| RunModeError::Decode { record, why })?;
+    let view = read_executable_record(bytes.as_slice(), memory.execution_arch())
+        .map_err(|why| RunModeError::Decode { record, why })?;
     let unwind = view.unwind().map_err(|why| RunModeError::Unwind { record, why })?;
     let at = At { code: memory.reserve(view.code().len(), 16)?, relro: memory.reserve(0, 8)? };
     let name = CodeSymbol::of_name("blaze_windows_test_entry");

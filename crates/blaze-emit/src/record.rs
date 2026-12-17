@@ -186,7 +186,7 @@ pub(crate) fn emit_record_sourced<'a>(
                     });
                 }
                 SiteTo::Import(to) => {
-                    let target = target_of(&mut record, names, to, 0)?;
+                    let target = target_of(&mut record, names, isa.os, to, 0)?;
                     record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
                     record.relocs.push(Reloc { at: low_at, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
                 }

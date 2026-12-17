@@ -263,6 +263,8 @@ pub struct ParamScope<'a> {
     pub macro_owner: Option<ScopeItemKey>,
     pub body_modules: Buffer<'a, ScopeItemKey>,
     pub signature_owner: Option<ItemKey>,
+    /// The lexical block declaring a local item, outside its signature ZIR.
+    pub signature_block: Option<(ItemKey, ScopeId)>,
     pub pending_exprs: Buffer<'a, (ItemKey, BodyRange, Option<ScopeId>, ConstContext)>,
     pub pending_bound: Option<ItemKey>,
     /// Set only while walking the output. Nested `impl Trait` occurrences
@@ -290,6 +292,7 @@ impl<'a> ParamScope<'a> {
             macro_owner: None,
             body_modules: Buffer::new_in(alloc),
             signature_owner: None,
+            signature_block: None,
             pending_exprs: Buffer::new_in(alloc),
             pending_bound: None,
             return_owner: None,

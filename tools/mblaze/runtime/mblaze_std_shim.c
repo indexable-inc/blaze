@@ -2797,7 +2797,6 @@ void mb_std_run_workers(uint8_t *base, size_t count, size_t stride, void (*run)(
         return;
     }
 #if MB_STD_PARALLEL
-    pthread_attr_t attr;
     if (count - 1u > SIZE_MAX / sizeof(MbStdWorker)) {
         mb_std_panic("worker allocation overflow", __FILE__, __LINE__);
     }

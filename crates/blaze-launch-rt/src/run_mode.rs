@@ -469,6 +469,80 @@ pub struct Placing<'p> {
     /// The unwind entry's address, bytes and parts; `None` for a record with no frame
     /// description (blaze-code unwind.rs: the frame word 0 has nothing to unwind through).
     pub(crate) entry: Option<(u64, &'p [u8], Entry)>,
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    arm64: Option<Arm64Table<'p>>,
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug)]
+struct Arm64Table<'p> {
+    at: u64,
+    count: u32,
+    bytes: &'p [u8],
+}
+
+/// Plan before publication, including tier-up, OSR and transaction bodies.
+/// The Windows run view holds both code and tables within one 2 GiB mapping.
+/// Simulations without a native mapping continue to exercise DWARF placement.
+fn prepare_placing<'p>(
+    memory: &mut impl Memory,
+    slot: SlotId,
+    record: RecordId,
+    _symbol: CodeSymbol,
+    _view: RecordView<'_>,
+    unwind: &blaze_code::unwind::Unwind<'_>,
+    at: At,
+    code: &'p [u8],
+    relro: &'p [u8],
+    personality: Option<u64>,
+    bytes: &'p mut Guarded<'_, cap::Vec<u8>>,
+) -> Result<Placing<'p>, RunModeError> {
+    let alloc = bytes.get().1;
+    let bytes = &mut bytes.get_mut().0;
+    let mut placing = Placing {
+        slot, code_at: at.code, code, relro_at: at.relro, relro, entry: None,
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        arm64: None,
+    };
+    // The guest personality's immutable function address is a cookie only.
+    // Allocate the resident handler before asking where the table will go.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let handler = if unwind.lands() && memory.arm64_table_location().is_some()
+        && let Some(cookie) = personality && cookie != memory.thunk(slot)
+    {
+        Some(memory.arm64_dispatcher(cookie)?)
+    } else {
+        None
+    };
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    if let Some((base, table)) = memory.arm64_table_location() {
+        use blaze_export::pe::{PeEmitError, arm64_jit_unwind_with_handler};
+        let error = |why| RunModeError::Arm64Unwind { record, why };
+        let rva = |addr: u64| addr.checked_sub(base).and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| error(PeEmitError::UnwindOutOfBounds));
+        let code_rva = rva(at.code)?;
+        let table_rva = rva(table)?;
+        let handler_rva = handler.map(rva).transpose()?;
+        let count = with alloc = alloc {
+            arm64_jit_unwind_with_handler(_symbol, _view, code, code_rva, table_rva, handler_rva, bytes)
+        }.map_err(error)?;
+        if count != 0 {
+            let reserved = memory.reserve(bytes.len(), 8)?;
+            if reserved != table { return Err(error(PeEmitError::UnwindOutOfBounds)); }
+            placing.arm64 = Some(Arm64Table { at: table, count, bytes });
+        }
+        return Ok(placing);
+    }
+    if unwind.frame().is_some() {
+        let error = |why| RunModeError::Eh { record, why };
+        let code_at = at.code;
+        // Every DWARF address is an 8-byte absptr. Size once, then relocate.
+        eh::entry(unwind, Placed { entry_at: 0, code_at, personality }, &mut (&mut *bytes, alloc)).map_err(error)?;
+        let entry_at = memory.reserve(bytes.len(), 8)?;
+        let parts = eh::entry(unwind, Placed { entry_at, code_at, personality }, &mut (&mut *bytes, alloc)).map_err(error)?;
+        placing.entry = Some((entry_at, bytes, parts));
+    }
+    Ok(placing)
 }
 
 /// The run's memory, as the driver has it: the slot words, their stubs and thunks, the C
@@ -480,6 +554,14 @@ pub trait Memory {
         None
     }
 
+    /// Run-view base and next 8-byte aligned reservation, only for native Windows ARM64.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn arm64_table_location(&self) -> Option<(u64, u64)> { None }
+    /// One pinned SEH tail thunk per run, shared by every protected generation.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    fn arm64_dispatcher(&mut self, _cookie: u64) -> Result<u64, RunModeError> {
+        Err(RunModeError::NotBuilt { what: "resident ARM64 SEH on this memory implementation" })
+    }
     /// Writes `slot`'s stub and entry thunk, then stores its word (the stub's address) and its
     /// address word (the thunk's): before any placed code names the slot.
     fn stub(&mut self, slot: SlotId) -> Result<(), RunModeError>;
@@ -4268,6 +4350,11 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     #[cfg(all(windows, target_arch = "aarch64"))]
+    fn arm64_table_location(&self) -> Option<(u64, u64)> {
+        Some((self.base, self.at(self.next.next_multiple_of(8))))
+    }
+
+    #[cfg(all(windows, target_arch = "aarch64"))]
     fn arm64_dispatcher(&mut self, cookie: u64) -> Result<u64, RunModeError> {
         if let Some((bound, at)) = self.arm64_handler {
             return if bound == cookie { Ok(at) } else {
@@ -4387,20 +4474,28 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 };
                 #[cfg(not(unix))]
                 let reserved_poll: Option<u64> = None;
-                let address = match reserved_poll {
-                    Some(addr) => addr,
-                    None => match self.bind.intercept(name) {
-                        Some(addr) => match (name, self.natives.as_ref().and_then(crate::native_lib::DlNatives::base)) {
-                            ("__dso_handle", Some(native_base)) => native_base,
-                            (_, None) | (_, Some(_)) => addr,
-                        },
-                        None => match self.natives.as_mut() {
-                            Some(natives) => crate::native_lib::bind(Some(natives), record, symbol, name, weak)?,
-                            None => match self.bind.address(name, cname) {
-                                Ok(addr) => addr,
-                                Err(bind::BindError::NotFound) if weak => 0,
-                                Err(err) => return Err(refused(err.reason())),
-                            },
+                let intercepted = reserved_poll.or_else(|| self.bind.intercept(name));
+                #[cfg(all(windows, target_arch = "aarch64"))]
+                let intercepted = if intercepted.is_none() && self.natives.is_none() && self.bind.arm64_runtime() {
+                    if !self.lazy_native_pending && let Some(shim) = blaze_export::pe::ucrt::Shim::named(name) {
+                        Some(self.arm64_crt(record, symbol, name, shim, weak)?)
+                    } else {
+                        self.arm64_builtin(name)?
+                    }
+                } else {
+                    intercepted
+                };
+                let address = match intercepted {
+                    Some(addr) => match (name, self.natives.as_ref().and_then(crate::native_lib::DlNatives::base)) {
+                        ("__dso_handle", Some(native_base)) => native_base,
+                        (_, None) | (_, Some(_)) => addr,
+                    },
+                    None => match self.natives.as_mut() {
+                        Some(natives) => crate::native_lib::bind(Some(natives), record, symbol, name, weak)?,
+                        None => match self.bind.address(name, cname) {
+                            Ok(addr) => addr,
+                            Err(bind::BindError::NotFound) if weak => 0,
+                            Err(err) => return Err(refused(err.reason())),
                         },
                     },
                 };
@@ -4445,6 +4540,11 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             Some((at, bytes, _)) => Some((self.reserved_offset(at, bytes.len(), Region::Area)?, bytes)),
             None => None,
         };
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let arm64 = match placing.arm64 {
+            Some(table) => Some((self.reserved_offset(table.at, table.bytes.len(), Region::Area)?, table)),
+            None => None,
+        };
         match step {
             Step::Copy => {
                 // Stage executable code into `BatchedCode` (0 per-helper flush; coalesced with
@@ -4457,8 +4557,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     self.code.copy_data(entry_off, bytes).map_err(RunModeError::Sys)?;
                 }
                 #[cfg(all(windows, target_arch = "aarch64"))]
-                if let Some(table) = placing.arm64 {
-                    let offset = self.offset(table.at);
+                if let Some((offset, table)) = arm64 {
                     self.code.copy_data(offset, table.bytes).map_err(RunModeError::Sys)?;
                 }
             }
@@ -4467,7 +4566,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             }
             Step::Register => {
                 #[cfg(all(windows, target_arch = "aarch64"))]
-                if let Some(table) = placing.arm64 {
+                if let Some((_, table)) = arm64 {
                     self.register_arm64(placing.code_at, placing.code.len(), table, u64::from(placing.slot.0))?;
                 }
                 if let Some(span) = personality::span_of(placing) {
@@ -6835,6 +6934,120 @@ mod weak_outside_tests {
         assert_eq!(memory.code.pending_words.as_slice()[1], (memory.layout.address_words, memory.thunk(slot)));
         memory.finish_code_batch().expect("flush before publishing both words");
         assert!(memory.code.pending_words.as_slice().is_empty());
+    }
+
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    #[test]
+    fn windows_arm64_builtins_respect_the_comptime_table() {
+        let heap = blaze_own::testing::heap();
+        let registry = crate::unwind_reg::RunRegistry::install(4, heap.shared()).expect("registry");
+        let writer = registry.writer().expect("single writer");
+        let table = super::Table::no_data(blaze_comptime_sys::Os::Linux);
+        let mut memory = NativeMemory::new(table, heap.alloc(), heap.shared(), writer).expect("native memory");
+        for name in ["__umodti3", "snprintf", "ldexpf"] {
+            let symbol = CodeSymbol::of_name(name);
+            for weak in [false, true] {
+                let result = memory.outside(RecordId([0x12; 32]), symbol, name, weak);
+                assert!(matches!(result, Err(RunModeError::Outside { why, .. }) if why == BindError::NotInTable.reason()));
+            }
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    #[test]
+    fn windows_arm64_cold_and_hot_frames_walk_until_explicit_retirement() {
+        use blaze_code::a64::{self, Reg};
+        use blaze_code::place::At;
+        use blaze_code::unwind::Frame;
+        use blaze_sys::windows::diagnostics::{
+            CONTEXT, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+        };
+        use super::{SlotId, Step, cap, guard, prepare_placing};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let registry = crate::unwind_reg::RunRegistry::install(8, heap.shared()).expect("registry");
+        let writer = registry.writer().expect("single writer");
+        let mut memory = NativeMemory::new(FakeBind, alloc, heap.shared(), writer).expect("native memory");
+        let mut rec = Emitted::new_in(alloc);
+        for op in [a64::STP_FP_LR, a64::MOV_FP_SP, a64::NOP,
+            a64::mov_sp(Reg::SP, Reg::FP), a64::LDP_FP_LR, a64::RET]
+        {
+            with alloc = alloc { rec.code.extend_from_slice(&op.to_le_bytes()); }
+        }
+        rec.unwind_frame = Some(Frame::PLAIN);
+        let Ok(sealed) = seal(rec) else { panic!("seal ARM64 frame") };
+        let bytes = encoded(&sealed, alloc);
+        let Ok(view) = read_record(bytes.as_slice()) else { panic!("read ARM64 frame") };
+        let unwind = view.unwind().expect("frame");
+        let slot = SlotId(0);
+        let name = CodeSymbol::of_name("arm64_stack_walk");
+        let record = RecordId([0x41; 32]);
+        let lookup = |pc: usize| {
+            let mut base = 0;
+            // SAFETY: base is writable and no history cache is retained.
+            let entry = unsafe { RtlLookupFunctionEntry(pc, &mut base, core::ptr::null_mut()) };
+            (entry, base)
+        };
+        let mut bodies = [0; 2];
+        let mut tables = [0; 2];
+        for (i, body) in bodies.iter_mut().enumerate() {
+            *body = if i == 0 { memory.reserve(24, 16) } else { memory.reserve_hot(24, 16) }.expect("body");
+            let at = At { code: *body, relro: memory.reserve(0, 8).expect("relro") };
+            let mut entry = guard(cap::Vec::new(), alloc);
+            let placing = prepare_placing(&mut memory, slot, record, name, view, &unwind, at,
+                view.code(), &[], None, &mut entry).expect("prepare table");
+            tables[i] = placing.arm64.expect("native table").at;
+            memory.carry(Step::Copy, &placing).expect("copy");
+            memory.carry(Step::Flush, &placing).expect("flush");
+            assert!(lookup(*body as usize + 8).0.is_null());
+            memory.carry(Step::Register, &placing).expect("register");
+            assert!(matches!(memory.carry(Step::Register, &placing),
+                Err(RunModeError::Unwinder(crate::unwind_reg::RegError::Overlaps { .. }))));
+            memory.carry(Step::Store, &placing).expect("publish");
+        }
+        // Promotion must not invalidate the earlier generation. The hot body
+        // also has its table below its code address in the cold area.
+        for (i, &body) in bodies.iter().enumerate() {
+            let pc = body as usize + 8;
+            let (entry, base) = lookup(pc);
+            assert!(!entry.is_null());
+            assert_eq!(base, memory.base as usize);
+            assert_eq!(entry as u64, tables[i]);
+            #[repr(C, align(16))]
+            struct Saved([u64; 2]);
+            let frame = Saved([0, body + 20]);
+            let sp = frame.0.as_ptr() as u64;
+            // SAFETY: CONTEXT consists solely of integer fields, arrays and unions thereof.
+            let mut ctx: CONTEXT = unsafe { core::mem::zeroed() };
+            ctx.Sp = sp;
+            ctx.Pc = pc as u64;
+            let mut data = core::ptr::null_mut();
+            let mut establisher = 0;
+            // SAFETY: the live table describes a plain frame at the NOP. The
+            // aligned stack record above supplies exactly the saved FP and LR.
+            unsafe {
+                ctx.Anonymous.X[29] = sp;
+                let handler = RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, entry, &mut ctx,
+                    &mut data, &mut establisher, core::ptr::null_mut());
+                assert!(handler.is_none());
+            }
+            assert_eq!(ctx.Sp, sp + 16);
+            assert_eq!(ctx.Pc, body + 20);
+        }
+        // SAFETY: this test never executes the published slot. Both stack
+        // walks have finished and no live frame references the retired body.
+        let retired = unsafe { memory.unwind.remove_arm64(bodies[0]) }.expect("retire");
+        assert_eq!(retired.eh_at, tables[0]);
+        assert!(lookup(bodies[0] as usize + 8).0.is_null());
+
+        // Simulate early control exit. The guest still owns the run until
+        // its thread and the guest's TLS destructors have joined.
+        drop(memory);
+        let hot_pc = bodies[1] as usize + 8;
+        assert!(!lookup(hot_pc).0.is_null());
+        drop(registry);
+        assert!(lookup(hot_pc).0.is_null());
     }
 
     /// Rule 23 test for `NativeMemory::outside` + `Binder` on `Space::WeakOutside` vs `Space::Outside`:

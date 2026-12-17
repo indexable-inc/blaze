@@ -10,7 +10,7 @@
 //!   `{"enabled": true, "bucket": {"endpoint": "https://<account>.r2.cloudflarestorage.com",
 //!   "name": "<bucket>", "public_url": "https://<public host>", "cas": true}, "namespaces":
 //!   [{"name": "public", "anchors": ["<64 hex>"]}], "root": "main", "sample_per_1024": 64}`.
-//! - `<root>/remote-credentials.json`, owner-only (checked via mode bits on Unix), for a machine
+//! - `<root>/remote-credentials.json`, private (Unix mode 0600 or a restricted Windows ACL), for a machine
 //!   that writes: `{"access_key_id": ..., "secret_access_key": ..., "signing_seed": ...,
 //!   "key_list": "<path>"}`.
 //! - In CI the same come from the environment: `BLAZE_CACHE_ENDPOINT`, `BLAZE_CACHE_BUCKET`,

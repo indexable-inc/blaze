@@ -65,6 +65,7 @@ static void em_index_insert(MbArena *arena, MbEmitIndex *index, MbStr key, void 
 typedef struct MbDropLocal {
     MbStr name;
     const MbPat *provisional;
+    bool capture;
     const MbDropWith *contextual;
     MbStr flag;
     const MbType *ty;
@@ -2587,6 +2588,7 @@ static void emit_drop_flag(MbEmitter *em, const MbDropLocal *local, bool live) {
                  "cannot move or replace a droppable pattern binding in a match guard");
         return;
     }
+    if (!live && local->capture) { em->moved_capture = true; }
     emit_drop_flags(em, local, live, false);
 }
 
@@ -6479,6 +6481,61 @@ static const MbDropLocal *project_drop_path(MbEmitter *em, const MbExpr *e, Drop
         ? walk_drop_path(em, e, mode, NULL) : path;
 }
 
+/* A consuming call transfers ownership of every capture to the call frame.
+ * Bind the fields in reverse order so scope exit drops them in declaration
+ * order. A move of a single projection must still leave its siblings live. */
+static void mark_capture_path(MbDropLocal *path) {
+    path->capture = true;
+    if (path->element != NULL) { mark_capture_path(path->element); }
+    for (MbDropLocal *child = path->fields; child != NULL; child = child->next_field) {
+        mark_capture_path(child);
+    }
+}
+
+static void bind_owned_captures(MbEmitter *em, const MbItem *env) {
+    for (size_t i = env->field_count; i-- > 0u;) {
+        const MbFieldDecl *field = &env->fields[i];
+        MbStr ident = escape_c99_ident(em->arena, field->name);
+        MbStr name = iter_format(em, "self->%.*s", (int)ident.len, ident.ptr);
+        MbDropLocal *local = emit_drop_path(em, field->ty, name, true, 0u, NULL, mb_str_from_cstr(""), NULL);
+        if (local == NULL) { continue; }
+        mark_capture_path(local);
+        local->prev = em->drop_locals;
+        em->drop_locals = local;
+    }
+}
+
+/* Only a move out of an owned capture makes a closure one-shot. Classify
+ * destructible environments once with the same place/borrow rules used by
+ * the emitted body. Nested closures can be synthesized in either order. */
+static bool closure_consumes_env(MbEmitter *em, size_t index) {
+    const MbItem *fn = em->prog->fns[index];
+    if (em->env_use[index] != ENV_UNKNOWN) { return em->env_use[index] == ENV_CONSUME; }
+    em->env_use[index] = ENV_BORROW;
+    if (!fn->is_closure_fn || fn->self_kind != MB_SELF_REF_MUT || fn->resolve_failed ||
+        fn->comptime_erased != NULL || fn->body == NULL || fn->body->tail == NULL ||
+        !type_needs_drop(em, fn->impl_target_ty)) {
+        return false;
+    }
+    MbStrBuf scratch = {0};
+    MbEmitter probe = *em;
+    probe.cur_fn = fn;
+    probe.out = &scratch;
+    probe.local_aliases = NULL;
+    probe.drop_locals = NULL;
+    probe.result_storage = NULL;
+    probe.label_depth = probe.place_depth = probe.drop_depth = 0u;
+    probe.has_providers = fn->using_count != 0u;
+    probe.moved_capture = false;
+    bind_owned_captures(&probe, drop_type_item(&probe, fn->impl_target_ty));
+    (void)emit_expr_as(&probe, fn->body->tail, fn->ret_ty);
+    mb_strbuf_free(&scratch);
+    em->const_env = probe.const_env;
+    em->has_const_slice_pat = probe.has_const_slice_pat;
+    if (probe.moved_capture) { em->env_use[index] = ENV_CONSUME; }
+    return probe.moved_capture;
+}
+
 static MbStr emit_projection_base(MbEmitter *em, const MbExpr *e) {
     MbStr base = emit_place(em, e->lhs);
     if (!e->receiver_is_ptr && e->resolved_ty != NULL && e->resolved_ty->kind == MB_TY_ARRAY &&
@@ -10268,7 +10325,9 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
             /* Closure call */
             if (e->resolved_closure_call_id >= 0) {
                 const MbItem *fn = em->prog->fns[e->resolved_fn_idx];
-                MbStr cval = emit_place(em, e->callee);
+                const MbDropLocal *owner = closure_consumes_env(em, (size_t)e->resolved_fn_idx)
+                    ? project_drop_path(em, e->callee, DROP_MOVE) : NULL;
+                MbStr cval = owner != NULL ? owner->name : emit_place(em, e->callee);
                 if (e->callee->resolved_ty->kind != MB_TY_REF &&
                     e->callee->kind != MB_EXPR_IDENT && e->callee->kind != MB_EXPR_FIELD &&
                     e->callee->kind != MB_EXPR_TUPLE_INDEX && e->callee->kind != MB_EXPR_INDEX &&
@@ -25019,6 +25078,7 @@ bool mb_emit_c99_shards(
     em.arena = arena;
     em.prog = prog;
     em_index_closures(&em);
+    em.env_use = mb_arena_alloc_array(arena, prog->fn_count, sizeof(*em.env_use), 8u);
     em.filename = (prog->mod != NULL) ? prog->mod->filename : "<input>";
     em.out = out_c;
     em.err_out = err_out;

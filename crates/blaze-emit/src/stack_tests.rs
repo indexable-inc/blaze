@@ -304,7 +304,6 @@ fn sret_beside_a_stacked_argument_both_ways() {
 #[test]
 fn windows_probes_a_full_page_of_outgoing_arguments() {
     use crate::enc::{self, SP, Size, ZR};
-    use crate::enc_probe::X17;
 
     // Eight register arguments, then 514 slots occupying 4096 + 16 bytes.
     let mut b = Builder::<Global, Full>::new_in(64, Global);
@@ -322,13 +321,10 @@ fn windows_probes_a_full_page_of_outgoing_arguments() {
     let code = emitted_for(func.view(), &[], isa).expect("stacked arguments");
     let words: Vec<u32> = code.bytes.chunks_exact(4)
         .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-    assert!(words.windows(6).any(|w| w == [
-        enc::movz(X17, 1, 0),
+    assert!(words.windows(3).any(|w| w == [
+        enc::stp_pre(ZR, ZR, SP, -16),
         enc::sub_imm(SP, SP, 1, true),
         enc::str(Size::X, ZR, SP, 0),
-        enc::sub_imm(X17, X17, 1, false),
-        enc::cbnz(X17, -3),
-        enc::sub_imm(SP, SP, 16, false),
     ]));
 }
 

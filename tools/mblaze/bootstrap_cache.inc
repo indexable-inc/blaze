@@ -280,7 +280,7 @@ static bool cache_obj_key(const Sha256Ctx *base, const char *const *argv,
         char path[BOOTSTRAP_PATH_CAP], fi[BOOTSTRAP_PATH_CAP + 3u];
         bool ok;
         if (i >= BOOTSTRAP_MAX_ARGV || !format_text(path, sizeof(path), "%s.i", out_path)) { return false; }
-        memcpy(cpp, argv, (i + 1u) * sizeof(*cpp));
+        for (size_t j = 0u; j <= i; ++j) { cpp[j] = argv[j]; }
         if (msvc_out != 0u) {
             if (strcmp(argv[msvc_out - 1u], "/c") != 0 ||
                 !format_text(fi, sizeof(fi), "/Fi%s", path)) { return false; }

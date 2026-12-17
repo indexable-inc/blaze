@@ -438,6 +438,8 @@ enum Back {
 /// What the driver's threads are given.
 enum Work {
     File { effect: Effect, changed: [Option<FileName>; 2] },
+    Resolve { tag: Tag, name: String, port: u16 },
+    Roots { tag: Tag, cert_file: Option<String>, cert_dir: Option<String> },
     Connect {
         tag: Tag,
         at: Address,
@@ -2698,6 +2700,16 @@ fn work_on(
     };
     while let Ok(work) = queue.recv() {
         let sent = match work {
+            // At most the already running lookups can delay a driver drop.
+            Work::Resolve { .. } | Work::Roots { .. } if handback.closing.load(Ordering::Acquire) => continue,
+            Work::Resolve { tag, name, port } => back.send(Back::Done {
+                completion: Completion { tag, done: crate::host::resolve(name, port) },
+                changed: [None, None],
+            }),
+            Work::Roots { tag, cert_file, cert_dir } => back.send(Back::Done {
+                completion: Completion { tag, done: crate::host::roots(cert_file, cert_dir) },
+                changed: [None, None],
+            }),
             Work::File { effect, changed } => {
                 let tag = effect.tag();
                 #[cfg(test)]

@@ -1554,9 +1554,9 @@ static bool cc_compile_logged(
     int rc = -1;
 
     /* Reserve the fixed arguments, including the terminator, before copying
-     * either variable-length list. The longest form has eight fixed slots. */
-    if (source_count == 0u || source_count > BOOTSTRAP_MAX_ARGV - 8u ||
-        extra_flag_count > BOOTSTRAP_MAX_ARGV - 8u - source_count) {
+     * either variable-length list. Windows Clang links with three extra flags. */
+    if (source_count == 0u || source_count > BOOTSTRAP_MAX_ARGV - 11u ||
+        extra_flag_count > BOOTSTRAP_MAX_ARGV - 11u - source_count) {
         (void)fprintf(stderr, "error[cc]: invalid argument count for '%s'\n", out_path);
         if (cache != NULL) { cache->error = true; }
         return false;
@@ -1567,11 +1567,22 @@ static bool cc_compile_logged(
         argv[argc++] = "/nologo";
         /* /TC would also treat .o linker inputs as C sources. */
         if (compile_only) { argv[argc++] = "/TC"; }
+        argv[argc++] = "/Zc:preprocessor";
         argv[argc++] = (strcmp(opt_flag, "-O0") == 0) ? "/Od" : "/O2";
         if (compile_only) {
             argv[argc++] = "/c";
             n = snprintf(msvc_out, sizeof(msvc_out), "/Fo%s", out_path);
         } else {
+            /* /Fe only moves the binary. Keep cl's intermediate objects beside it. */
+            const char *slash = strrchr(out_path, '/');
+            const char *backslash = strrchr(out_path, '\\');
+            if (backslash != NULL && (slash == NULL || backslash > slash)) { slash = backslash; }
+            if (slash != NULL) {
+                n = snprintf(msvc_obj_dir, sizeof(msvc_obj_dir), "/Fo%.*s\\",
+                             (int)(slash - out_path), out_path);
+                if (n < 0 || (size_t)n >= sizeof(msvc_obj_dir)) { return false; }
+                argv[argc++] = msvc_obj_dir;
+            }
             n = snprintf(msvc_out, sizeof(msvc_out), "/Fe%s", out_path);
         }
         if (n < 0 || (size_t)n >= sizeof(msvc_out)) { return false; }
@@ -1588,7 +1599,6 @@ static bool cc_compile_logged(
             argv[argc++] = sources[i];
         }
         if (!compile_only) {
-            if (argc + 2u >= BOOTSTRAP_MAX_ARGV) { return false; }
             argv[argc++] = "/link";
             argv[argc++] = "/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
         }
@@ -1613,7 +1623,18 @@ static bool cc_compile_logged(
         for (i = 0u; i < source_count; i += 1u) {
             argv[argc++] = sources[i];
         }
-#ifndef _WIN32
+#ifdef _WIN32
+        if (!compile_only && cc->clang_msvc_target) {
+            argv[argc++] = "-Wl,/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
+            argv[argc++] = "-Wl,/DEFAULTLIB:bcrypt.lib";
+            argv[argc++] = "-Wl,/DEFAULTLIB:synchronization.lib";
+        } else if (!compile_only && (cc->family == CC_FAMILY_CLANG || cc->family == CC_FAMILY_GCC)) {
+            argv[argc++] = "-Wl,--stack," BOOTSTRAP_WINDOWS_STACK_RESERVE;
+            /* GNU-style linkers need the Windows bridge's imports after the objects. */
+            argv[argc++] = "-lbcrypt";
+            argv[argc++] = "-lsynchronization";
+        }
+#else
         if (!compile_only) { argv[argc++] = "-lm"; }
 #endif
         argv[argc++] = "-o";
@@ -2618,7 +2639,6 @@ typedef struct ObjectSymbol {
     size_t owner;
 } ObjectSymbol;
 
-#ifndef _WIN32
 static int compare_object_symbols(const void *a, const void *b) {
     const ObjectSymbol *sa = (const ObjectSymbol *)a;
     const ObjectSymbol *sb = (const ObjectSymbol *)b;
@@ -2673,6 +2693,7 @@ static bool audit_object_collisions(const ParallelCompileTask *tasks, size_t cou
     ok = true;
     goto cleanup;
 #else
+    size_t cap = 0u;
     if (capture == NULL) { goto cleanup; }
     for (i = 0u; i < count; i += 1u) {
         const char *args[] = {"nm", "-g", "-P", tasks[i].o_path, NULL};
@@ -3103,12 +3124,13 @@ static bool check_stage1_layout(const CompilerInfo *cc, const char *dir) {
     bool ok;
     if (!path_join2(source, sizeof(source), dir, "stage1_layout.c") ||
         !path_join2(object, sizeof(object), dir, "stage1_layout.obj") ||
+        !clear_stage_output(source) || !clear_stage_output(object) ||
         !write_binary_file(source, (const uint8_t *)probe, sizeof(probe) - 1u)) {
         return false;
     }
     ok = cc_compile(cc, "-O0", true, NULL, sources, 1u, object);
-    os_remove_if_exists(source);
-    os_remove_if_exists(object);
+    (void)clear_stage_output(source);
+    (void)clear_stage_output(object);
     if (!ok) {
         (void)fprintf(stderr, "error[stage1]: '%s' failed the zero-size PhantomData layout check. "
                       "Set CC to the LLVM-MinGW clang.exe for your architecture or pass --cc.\n",

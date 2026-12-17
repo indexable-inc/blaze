@@ -824,6 +824,38 @@ impl Drop for AttrListGuard {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, WinError> {
+    spawn_with_attributes(spec, None)
+}
+
+/// Start a suspended test child in a less privileged AppContainer without capabilities.
+/// The job, LPAC opt-out, package SID and handle allowlist all take effect at creation.
+/// Unsupported attributes fail the launch before any child code can execute.
+#[cfg(target_arch = "aarch64")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub fn spawn_with_lpac(
+    spec: SpawnStdio<'_>,
+    package: &super::confine::AppContainerSid,
+    job: &super::confine::JobObject,
+) -> Result<super::SpawnedProcess, WinError> {
+    if spec.flags & CREATE_SUSPENDED == 0
+        || spec.inherit_handles.is_empty()
+        || spec.environment.is_none()
+        || spec.application.is_none()
+        || spec.current_dir.is_none()
+    {
+        return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
+    }
+    let capabilities = package.security_capabilities(&mut [])?;
+    spawn_with_attributes(spec, Some((&capabilities, &job.handle())))
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn spawn_with_attributes(
+    spec: SpawnStdio<'_>,
+    lpac: Option<(&super::confine::SECURITY_CAPABILITIES, &Handle)>,
+) -> Result<super::SpawnedProcess, WinError> {
     // CreateProcessW counts the terminator in the 32,767 UTF-16 unit limit.
     if spec.command_line.len() > 32_767 || spec.command_line.last() != Some(&0) {
         return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
@@ -866,8 +898,10 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
         None => (0, Handle::NULL, Handle::NULL, Handle::NULL),
     };
 
-    // Pointer-aligned storage. Check the runtime's required byte size before initializing.
-    let mut attr_buf = [0usize; 16];
+    // At most four attributes. Ask Windows for the actual size and refuse if it doesn't fit.
+    let count = if lpac.is_some() { 4 } else { 1 };
+    let mut attr_buf = [0usize; 32];
+    let opt_out = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let mut _attr_guard: Option<AttrListGuard> = None;
     let use_inherit = !spec.inherit_handles.is_empty();
     let attr_list: LPPROC_THREAD_ATTRIBUTE_LIST = if use_inherit {
@@ -899,8 +933,8 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
             InitializeProcThreadAttributeList(list_ptr, 1, 0, core::ptr::addr_of_mut!(needed))
         })?;
         _attr_guard = Some(AttrListGuard(list_ptr));
-        // SAFETY: the list has one free slot. The nonempty HANDLE array is passed in
-        // bytes and stays borrowed through list deletion. Both reserved outputs are null.
+        // SAFETY: `list_ptr` has at least one slot and `spec.inherit_handles`
+        // outlives the `CreateProcessW` call below.
         super::foundation::check_bool(unsafe {
             UpdateProcThreadAttribute(
                 list_ptr,

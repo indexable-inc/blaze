@@ -120,7 +120,8 @@ const MAGIC: [u8; 4] = *b"BZIT";
 /// 24: complete code identity inventory between the header and the files.
 /// 25: regenerate v24 records that omitted the inventory for held bodies.
 /// 26: module rows carry block origin. WASM_IMPORT and export flags use parsed attributes.
-pub const VERSION: u32 = 26;
+/// 27: raw-dylib declarations include the enclosing block's DLL in the value table.
+pub const VERSION: u32 = 27;
 const KEY_TAIL: usize = 24;
 const ALIGN: usize = blaze_format::ALIGN;
 const HEADER: usize = 256;
@@ -1005,38 +1006,18 @@ fn foreign_block_with<'t>(
     item: ItemKey,
     cache: Option<&mut ForeignBlocks<'t, '_>>,
 ) -> Result<Option<ForeignBlock<'t>>, ItemsRecordError> {
-    // Bounded by expansion count + 1 so even a malformed cycle cannot loop forever (rule 18).
-    for _ in 0..=names.expansions.len() {
-        let (whole, outline) = names.outline_at(at).ok_or(ItemsRecordError::NoOutline { item })?;
-        let entry = usize::try_from(idx.0)
-            .ok()
-            .and_then(|i| outline.items().get(i))
-            .ok_or(ItemsRecordError::NoOutline { item })?;
-        if let Some(parent) = entry.parent {
-            let block = outline.item(parent);
-            let ItemDetail::ExternBlock { abi } = block.detail else { return Ok(None) };
-            if let Some(&found) = cache.as_ref().and_then(|entries| entries.get(&(at, parent))) {
-                return Ok(Some(found));
-            }
-            let found = read_foreign_block(whole, outline, block, abi, item, names)?;
-            if let Some(cache) = cache {
-                cache.insert((at, parent), found);
-            }
-            return Ok(Some(found));
-        }
-        let At::Expansion(call) = at else {
-            return Ok(None);
-        };
-        let Some(place) = names.tables.calls.get(&call).and_then(|src| src.place) else {
-            return Ok(None);
-        };
-        let Some(parent_at) = place.text else {
-            return Ok(None);
-        };
-        at = parent_at;
-        idx = place.item;
+    let Some((at, parent)) = names.foreign_block_site(at, idx).map_err(|_| ItemsRecordError::NoOutline { item })? else { return Ok(None) };
+    if let Some(&found) = cache.as_ref().and_then(|entries| entries.get(&(at, parent))) {
+        return Ok(Some(found));
     }
-    Err(ItemsRecordError::NoOutline { item })
+    let (whole, outline) = names.outline_at(at).ok_or(ItemsRecordError::NoOutline { item })?;
+    let block = outline.item(parent);
+    let ItemDetail::ExternBlock { abi } = block.detail else { return Ok(None) };
+    let found = read_foreign_block(whole, outline, block, abi, item, names)?;
+    if let Some(cache) = cache {
+        cache.insert((at, parent), found);
+    }
+    Ok(Some(found))
 }
 
 /// The ABI of the `extern` block that declares `item` (at `at`, outline entry `idx`) in `names`:

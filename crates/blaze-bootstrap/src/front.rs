@@ -1223,6 +1223,8 @@ struct BootstrapWorld<'s, 'n> {
     lowering_revision: usize,
     settling_signatures: Buffer<'n, ItemKey>,
     adts: Map<ItemKey, LoweredAdt<'n>, FixedState, Alloc<'n>>,
+    // Keep diagnostics for unreachable fields until their layouts are actually requested.
+    field_errors: Map<(ItemKey, u32), Refused, FixedState, Alloc<'n>>,
     // Written spellings are not recoverable from type hashes. Keep raw ZIR row
     // ordinals even if a malformed field or variant was skipped by type lowering.
     field_names: Map<(ItemKey, u32, u32), &'n str, FixedState, Alloc<'n>>,
@@ -1243,6 +1245,8 @@ struct BootstrapWorld<'s, 'n> {
     buckets: ImplBuckets<'n>,
     langs_by_name: Map<&'n str, ItemKey, FixedState, Alloc<'n>>,
     receivers: ReceiverItems,
+    /// The selected binary's transitive link closure includes Rust's std.
+    std_linked: bool,
     /// Foreign declarations of the weak panic_impl lang item in core.
     panic_declarations: Buffer<'n, ItemKey>,
     /// Rust library declarations are bound before LIR lowering so calls use
@@ -2373,6 +2377,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 hasher: FixedState, alloc, capacity: Some(32),
             })),
             adts: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(1024) }),
+            field_errors: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) }),
             field_names: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(1024) }),
             impl_paths: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) }),
             inherent_vis: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
@@ -2390,6 +2395,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             buckets: ImplBuckets::new_in(alloc),
             langs_by_name,
             receivers,
+            std_linked: crates.sysroot.std.is_some_and(|id| linked[id.index()]),
             panic_declarations,
             runtime_declarations: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) }),
             runtime_definitions: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) }),
@@ -4064,6 +4070,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         preds.extend_from_slice(parent_preds);
 
         scope.signature_owner = Some(tc_key);
+        scope.signature_block = self.enclosing_blocks.get(&tc_key).copied();
         let (inputs, using_params, self_param, receiver, output) = {
             let ctx = head_ctx!(self, marks, tc_key, self.declaration_imports(tc_key)?);
             collect_generic_params(&view, info.module, &ctx, scope, &mut self.tys, self.alloc)
@@ -4612,12 +4619,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
     /// Keep both entry roots on the ordinary instance walk. A Rust aggregate
     /// return may require a hidden result pointer even when its size is one byte.
-    fn program_entry(
+    fn windows_entry(
         &self,
         item: ItemKey,
+        output: PTy,
         ground: &mut PortableTys<'n>,
         seen: &mut Reachability<'_, 'n>,
-        lazy: bool,
         alloc: Alloc<'n>,
     ) -> Result<Entry, BootstrapError<'n>> {
         let refuse = |why: &str| BootstrapError::Front(fmt_msg(format_args!("invalid `main`: {why}"), alloc));
@@ -4631,14 +4638,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let row = seen.enqueue(self, Instance { item, args: List::EMPTY }, ground, &callees)?;
         let (key, _) = seen.queue[row];
         let main = Symbol(key.0.0);
-        // The signature's PTy indexes the world's declaration table. Resolve
-        // projections and opaque returns exactly as the body builder does.
         let scratch = seen.scratch.alloc();
-        let output = blaze_build::ground(
-            self.tys.view(), sig.output, &[], ground, scratch, &WorldLayoutFacts::new(self, scratch),
-        ).map_err(|error| BootstrapError::Build(fmt_msg(
-            format_args!("grounding `main` return type: {error:?}"), alloc,
-        )))?;
         let node = ground.view().node(output).map_err(|_| refuse("missing ground return type"))?;
         use blaze_typeck::Abi;
         match sig.header.abi {
@@ -4661,14 +4661,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         if !sig.inputs.is_empty() || sig.header.safety != blaze_typeck::Safety::Safe {
             return Err(refuse("expected a safe Rust function with no arguments"));
         }
-        // The lazy runner calls main directly. Only the standalone startup
-        // stub passes a typed Rust main to lang_start for Termination.
-        if lazy || !self.std_linked {
+        if !self.std_linked {
             if matches!(node, PNode::Tuple(fields) if fields.len == 0) || matches!(node, PNode::Never) {
                 return Ok(Entry::RustMain { main });
-            }
-            if lazy {
-                return Err(refuse("the bootstrap JIT requires Rust main to return () or !"));
             }
             return Err(refuse("Rust entry without std must return () or !"));
         }
@@ -4738,6 +4733,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             if self.items.get(&key).is_some() {
                 // The export pass filed this declaration and its lexical binding.
                 continue;
+            }
+            if let Some(dll) = block_attrs.raw_dylib {
+                self.raw_dylibs.insert(key, dll);
             }
             let decl = IndexedItem {
                 scope_key,
@@ -9302,8 +9300,8 @@ struct Lowering<'s, 'a> {
     codes: Codes<Alloc<'a>>,
     entry_instance: Instance,
     status: Option<MainStatus>,
-    entry_symbol: Symbol,
-    entry_kind: EntryKind,
+    entry: Entry,
+    entry_roots: usize,
     seen: Reachability<'s, 'a>,
     seen_statics: ReachedStatics<'s, 'a>,
     tables: Tables<'s, 'a>,
@@ -9588,9 +9586,10 @@ fn prepare_lowering<'s, 'a>(
         BootstrapError::Build(fmt_msg(format_args!("intern empty args: {e:?}"), alloc))
     })?;
     let entry_instance = Instance { item: main_item, args: empty_args };
-    // Keep the user function callable with its original ABI. Only the process
-    // entry gets the C signature, shared by the image writer and lazy loader.
-    let status = if entry_kind == EntryKind::RustMain {
+    use blaze_typeck::Abi;
+    let c_main = matches!(world.fn_sigs[&main_item].header.abi, Abi::C | Abi::CUnwind | Abi::System | Abi::SystemUnwind);
+    let windows = !lazy && names.krate(bin_krate).cfg.atoms().binary_search(&("target_os", Some("windows"))).is_ok();
+    let output = if windows || !c_main {
         world.settle_signature(main_item, &mut ground_tys, &mut layouts, &mut codes)?;
         let missing_main = || BootstrapError::Front(fmt_msg(format_args!("missing main signature"), alloc));
         let sig = world.fn_sigs.get(&main_item).ok_or_else(missing_main)?;
@@ -9615,6 +9614,14 @@ fn prepare_lowering<'s, 'a>(
                 format_args!("grounding main return type: {err:?}"), alloc,
             )))?;
         };
+        Some(output_ty)
+    } else {
+        None
+    };
+    // Keep the user function callable with its original ABI. Only the process
+    // entry gets the C signature, shared by the image writer and lazy loader.
+    // On Windows, lang_start handles Termination and initializes std instead.
+    let status = if let Some(output_ty) = output.filter(|_| !windows) {
         let output = ground_tys.view().node(output_ty).map_err(|err| {
             BootstrapError::Front(fmt_msg(format_args!("main return type: {err:?}"), alloc))
         })?;
@@ -9634,10 +9641,6 @@ fn prepare_lowering<'s, 'a>(
     } else {
         None
     };
-    let (root, entry_kind) = match status {
-        None => (entry_instance, entry_kind),
-        Some(_) => (Instance { item: anon_const_key(main_item, 14, 0), args: empty_args }, EntryKind::CMain),
-    };
     // Reserve from callable declarations, excluding module and type rows.
     // Stay on the vector's doubling sequence to avoid a larger final allocation.
     let instance_capacity = if lazy {
@@ -9648,11 +9651,21 @@ fn prepare_lowering<'s, 'a>(
         ))?
     };
     let mut seen = with alloc = work { Reachability::new(instance_capacity) };
-    let entry_key = instance_key(item_symbol_id(root.item), empty_args, ground_tys.view(), work)
-        .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("entry key: {e:?}"), alloc)))?;
-    let entry_symbol = Symbol(entry_key.0.0);
-    seen.keys.insert(root, entry_key);
-    seen.discover(&world.items, entry_key, root, alloc)?;
+    let entry = if windows {
+        world.windows_entry(main_item, output.expect("grounded Windows main"), &mut ground_tys, &mut seen, alloc)?
+    } else {
+        let root = match status {
+            None => entry_instance,
+            Some(_) => Instance { item: anon_const_key(main_item, 14, 0), args: empty_args },
+        };
+        let entry_key = instance_key(item_symbol_id(root.item), empty_args, ground_tys.view(), work)
+            .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("entry key: {e:?}"), alloc)))?;
+        let main = Symbol(entry_key.0.0);
+        seen.keys.insert(root, entry_key);
+        seen.discover(&world.items, entry_key, root, alloc)?;
+        if c_main || status.is_some() { Entry::CMain { main } } else { Entry::RustMain { main } }
+    };
+    let entry_roots = seen.queue.len();
     let mut seen_statics = ReachedStatics {
         names: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
         definitions: Buffer::new_in(work),
@@ -9671,7 +9684,7 @@ fn prepare_lowering<'s, 'a>(
     }
 
     Ok(Some(Lowering {
-        world, ground_tys, layouts, codes, entry_instance, status, entry_symbol, entry_kind, seen, seen_statics,
+        world, ground_tys, layouts, codes, entry_instance, status, entry, entry_roots, seen, seen_statics,
         scratch_arena: blaze_own::HeapArena::new(),
         tables: Tables::new(alloc, work),
         functions: Buffer::with_capacity_in(instance_capacity, alloc),
@@ -9694,6 +9707,7 @@ fn walk<'a>(
 ) -> Result<(), BootstrapError<'a>> {
     let entry_instance = state.entry_instance;
     let status = state.status;
+    let entry_roots = state.entry_roots;
     let Lowering {
         world, ground_tys, layouts, codes, seen, seen_statics, functions, statics, tables, scratch_arena, ..
     } = state;
@@ -10664,8 +10678,8 @@ impl<'s, 'a> ReachedStatics<'s, 'a> {
                 )));
             }
             let link = explicit.ok_or_else(missing)?;
-            let name = link.raw;
-            if let Some(&owner) = world.exports.get(&link.symbol) {
+            let name = world.foreign_name(item, link.raw)?;
+            if let Some(&owner) = world.exports.get(&link.symbol).filter(|_| !world.raw_dylibs.contains_key(&item)) {
                 let definition = world.statics.get(&owner).ok_or_else(|| BootstrapError::Build(fmt_msg(
                     format_args!("foreign static {name:?} names an exported function"), alloc,
                 )))?;

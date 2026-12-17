@@ -141,6 +141,12 @@ fn slice(text: &str, r: Range) -> Result<&str, Refused> {
 /// text for its signature's lowering, which applies them under the same cfg
 /// (`blaze_zir::body::lower_signature`).
 pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, alloc: Alloc<'a>) -> Result<(&'t str, Covariant<'a, Vec<Declared<'t>>>), Refused> {
+    declared_for_target(block, edition, cfg, &[], alloc)
+}
+
+pub fn declared_for_target<'t, 'a>(
+    block: &'t str, edition: Edition, cfg: &mut dyn Cfg, atoms: &[(&str, Option<&str>)], alloc: Alloc<'a>,
+) -> Result<(&'t str, Covariant<'a, Vec<Declared<'t>>>), Refused> {
     let outline = blaze_zir::file_items::outline_with_syntax(
         block, edition, blaze_zir::Bodies::Skipped, parser::Extensions::NONE, cfg.verification_enabled(), alloc,
     );

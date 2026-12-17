@@ -27,15 +27,18 @@ pub(super) fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
     };
-    let Ok(view) = ToolchainView::open(&manifest_bytes, expected_id) else {
-        return Ok(false);
-    };
+    let view = ToolchainView::open(&manifest_bytes, expected_id)
+        .map_err(|e| format!("{}: invalid pinned toolchain manifest: {e:?}", src_manifest.display()))?;
     let mut pack_names: Vec<String> = Vec::new();
     for krate in view.crates() {
         let hex_name = blaze_hex::Hex(&krate.pack).to_string();
         if !pack_names.iter().any(|seen| seen == &hex_name) {
-            if !src_toolchain.join(&hex_name).is_file() {
-                return Ok(false);
+            let pack = src_toolchain.join(&hex_name);
+            match pack.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => return Err(format!("{}: expected a regular pack", pack.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(format!("{}: {e}", pack.display())),
             }
             pack_names.push(hex_name);
         }

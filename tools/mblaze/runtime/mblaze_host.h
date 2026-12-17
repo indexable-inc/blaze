@@ -216,7 +216,7 @@ static inline MbStrSlice mb_host_join(MbStrSlice base, MbStrSlice part) {
     if (part.len != 0u) { memcpy(text + len - part.len, part.ptr, part.len); }
 #if MBLAZE_OS_WINDOWS
     /* Win32 skips slash conversion for verbatim paths. */
-    if (base.len >= 4u && memcmp(base.ptr, "\\\\?\\", 4u) == 0) {
+    if (mb_host_literal_path(base)) {
         for (size_t i = len - part.len; i < len; ++i) {
             if (text[i] == '/') { text[i] = '\\'; }
         }
