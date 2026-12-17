@@ -251,7 +251,7 @@ impl Renderer {
             params: [0.0; 4],
         }];
         let clips = if frame.clips.is_empty() { fallback_clip.as_slice() } else { frame.clips };
-        let clip_count = u32::try_from(clips.len()).map_err(|_| RenderError::RenderEncoder)?;
+        let clip_count = u32::try_from(clips.len()).map_err(RenderError::Count)?;
         let (Some(vpb), Some(clipb), Some(frag_sizes)) = (
             self.buffer(&[frame.vp]),
             self.buffer(clips),
@@ -267,7 +267,7 @@ impl Renderer {
             if n == 0 {
                 return Ok(());
             }
-            let count = u32::try_from(n).map_err(|_| RenderError::RenderEncoder)?;
+            let count = u32::try_from(n).map_err(RenderError::Count)?;
             let (Some(insts), Some(vert_sizes)) = (insts, self.buffer(&[count, 0, 0, 0])) else {
                 return Err(RenderError::RenderEncoder);
             };
@@ -361,15 +361,15 @@ impl Renderer {
             let resources = self.resources.as_ref().ok_or(RenderError::RenderEncoder)?;
             let w = width_px.max(1);
             let h = height_px.max(1);
-            let target_error = RenderError::OffscreenTarget { width: w, height: h };
+            let target_error = || RenderError::OffscreenTarget { width: w, height: h };
             // Metal's 2D texture limit also keeps the single PNG IDAT below 2 GiB.
             if w > 16_384 || h > 16_384 {
-                return Err(target_error);
+                return Err(target_error());
             }
-            let row_bytes = w.checked_mul(4).ok_or(target_error)?;
-            let byte_len = row_bytes.checked_mul(h).ok_or(target_error)?;
+            let row_bytes = w.checked_mul(4).ok_or_else(target_error)?;
+            let byte_len = row_bytes.checked_mul(h).ok_or_else(target_error)?;
             if byte_len > MAX_FRAME_BYTES {
-                return Err(target_error);
+                return Err(target_error());
             }
             // SAFETY: both dimensions are in 1..=16384 for a 2D BGRA8Unorm descriptor.
             let td = unsafe {
@@ -385,7 +385,7 @@ impl Renderer {
             let tex = self
                 .dev
                 .newTextureWithDescriptor(&td)
-                .ok_or(target_error)?;
+                .ok_or_else(target_error)?;
 
             let rpd = MTLRenderPassDescriptor::new();
             // SAFETY: color attachment 0 always exists.
@@ -413,7 +413,7 @@ impl Renderer {
             cb.waitUntilCompleted();
 
             let mut pixels = Vec::new();
-            pixels.try_reserve_exact(byte_len).map_err(|_| target_error)?;
+            pixels.try_reserve_exact(byte_len).map_err(|source| RenderError::Buffer { width: w, height: h, source })?;
             pixels.resize(byte_len, 0u8);
             let region = MTLRegion {
                 origin: MTLOrigin { x: 0, y: 0, z: 0 },
@@ -432,14 +432,14 @@ impl Renderer {
 
             // Convert BGRA8 -> RGBA8.
             for pixel in pixels.chunks_exact_mut(4) {
-                let [blue, _, red, alpha] = pixel else { return Err(target_error) };
+                let [blue, _, red, alpha] = pixel else { return Err(target_error()) };
                 core::mem::swap(blue, red);
                 *alpha = 0xff;
             }
 
             encode_png_rgba(
-                u32::try_from(w).map_err(|_| target_error)?,
-                u32::try_from(h).map_err(|_| target_error)?,
+                u32::try_from(w).map_err(RenderError::Count)?,
+                u32::try_from(h).map_err(RenderError::Count)?,
                 &pixels,
             )
         })
@@ -447,10 +447,14 @@ impl Renderer {
 }
 
 /// Why [`Renderer::render_png`] made no image.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum RenderError {
-    /// The offscreen target or its CPU-side pixel buffers could not be allocated.
+    /// The requested frame dimensions, storage size or Metal texture are invalid.
     OffscreenTarget { width: usize, height: usize },
+    /// A CPU-side pixel or PNG buffer could not be allocated.
+    Buffer { width: usize, height: usize, source: std::collections::TryReserveError },
+    /// A Metal or PNG count exceeded the corresponding integer field.
+    Count(core::num::TryFromIntError),
     /// The command queue gave no command buffer.
     CommandBuffer,
     /// The offscreen pass could not create an encoder or fit its draw buffers.
@@ -462,8 +466,12 @@ impl blaze_text::Show for RenderError {
         use blaze_text::Writes;
         match *self {
             RenderError::OffscreenTarget { width, height } => {
-                _ = out.str("failed to allocate offscreen Metal render target of ").int(width).str("x").int(height)
+                _ = out.str("invalid or unavailable offscreen target of ").int(width).str("x").int(height)
             }
+            RenderError::Buffer { width, height, ref source } => {
+                _ = out.str("allocating buffers for ").int(width).str("x").int(height).str(": ").str(&source.to_string())
+            }
+            RenderError::Count(ref source) => _ = out.str("Metal or PNG count: ").str(&source.to_string()),
             RenderError::CommandBuffer => _ = out.str("Metal commandBuffer failed"),
             RenderError::RenderEncoder => _ = out.str("Metal render encoder or frame buffer allocation failed"),
         }
@@ -481,16 +489,16 @@ impl core::fmt::Display for RenderError {
 fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, RenderError> {
     let w = crate::u32_to_usize(width);
     let h = crate::u32_to_usize(height);
-    let error = RenderError::OffscreenTarget { width: w, height: h };
-    let row_bytes = w.checked_mul(4).ok_or(error)?;
+    let error = || RenderError::OffscreenTarget { width: w, height: h };
+    let row_bytes = w.checked_mul(4).ok_or_else(error)?;
     if row_bytes == 0 || height == 0 || rgba.len() > MAX_FRAME_BYTES
         || row_bytes.checked_mul(h) != Some(rgba.len())
     {
-        return Err(error);
+        return Err(error());
     }
     let mut raw = Vec::new();
-    raw.try_reserve_exact(rgba.len().checked_add(h).ok_or(error)?)
-        .map_err(|_| error)?;
+    raw.try_reserve_exact(rgba.len().checked_add(h).ok_or_else(error)?)
+        .map_err(|source| RenderError::Buffer { width: w, height: h, source })?;
     for row in rgba.chunks_exact(row_bytes) {
         raw.push(0); // filter type 0 (None)
         raw.extend_from_slice(row);
@@ -499,15 +507,15 @@ fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Rend
     // Wrap raw scanlines in valid zlib stream using uncompressed stored DEFLATE blocks (<= 65535B).
     let overhead = (raw.len() / 65535 + 1) * 5 + 6;
     let mut zlib = Vec::new();
-    zlib.try_reserve_exact(raw.len().checked_add(overhead).ok_or(error)?)
-        .map_err(|_| error)?;
+    zlib.try_reserve_exact(raw.len().checked_add(overhead).ok_or_else(error)?)
+        .map_err(|source| RenderError::Buffer { width: w, height: h, source })?;
     zlib.push(0x78); // CMF: deflate, 32K window
     zlib.push(0x01); // FLG: no dict, check bits (0x7801 % 31 == 0)
     let mut chunks = raw.chunks(65_535).peekable();
     while let Some(chunk) = chunks.next() {
         let is_final = chunks.peek().is_none();
         zlib.push(if is_final { 0x01 } else { 0x00 });
-        let len_u16 = u16::try_from(chunk.len()).map_err(|_| error)?;
+        let len_u16 = u16::try_from(chunk.len()).map_err(RenderError::Count)?;
         let nlen_u16 = !len_u16;
         zlib.extend_from_slice(&len_u16.to_le_bytes());
         zlib.extend_from_slice(&nlen_u16.to_le_bytes());
@@ -518,17 +526,17 @@ fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Rend
     drop(raw);
 
     let mut out = Vec::new();
-    out.try_reserve_exact(zlib.len().checked_add(64).ok_or(error)?)
-        .map_err(|_| error)?;
+    out.try_reserve_exact(zlib.len().checked_add(64).ok_or_else(error)?)
+        .map_err(|source| RenderError::Buffer { width: w, height: h, source })?;
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
     let [w0, w1, w2, w3] = width.to_be_bytes();
     let [h0, h1, h2, h3] = height.to_be_bytes();
     // Width, height, 8-bit RGBA, standard compression and filter, no interlace.
     let ihdr = [w0, w1, w2, w3, h0, h1, h2, h3, 8, 6, 0, 0, 0];
-    write_png_chunk(&mut out, b"IHDR", &ihdr).map_err(|_| error)?;
-    write_png_chunk(&mut out, b"IDAT", &zlib).map_err(|_| error)?;
-    write_png_chunk(&mut out, b"IEND", &[]).map_err(|_| error)?;
+    write_png_chunk(&mut out, b"IHDR", &ihdr).map_err(RenderError::Count)?;
+    write_png_chunk(&mut out, b"IDAT", &zlib).map_err(RenderError::Count)?;
+    write_png_chunk(&mut out, b"IEND", &[]).map_err(RenderError::Count)?;
     Ok(out)
 }
 

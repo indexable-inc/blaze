@@ -2667,6 +2667,31 @@ fn eval_store_usage_call<H: PipelineHost>(
         .map_err(|message| PipelineError { message })
 }
 
+fn integer_option<T: Copy + TryFrom<i64, Error = core::num::TryFromIntError>>(
+    value: &PipelineValue,
+    requirement: &str,
+    valid: impl FnOnce(T) -> bool,
+) -> Result<T, PipelineError> using alloc: Alloc<'_> {
+    let PipelineValue::Int(n) = value else {
+        return Err(PipelineError::new_in(requirement));
+    };
+    match T::try_from(*n) {
+        Ok(number) => {
+            if valid(number) {
+                return Ok(number);
+            }
+            let mut message = CompactString::from_str(requirement);
+            message.push_str(", got ");
+            push_i64(&mut message, *n);
+            Err(PipelineError { message })
+        }
+        Err(err) => {
+            let message = blaze_own::format_in!(alloc, "{requirement}, got {n}: {err}");
+            Err(PipelineError::new_in(message.as_str()))
+        }
+    }
+}
+
 fn decode_store_usage_query(
     val: &PipelineValue,
 ) -> Result<StoreUsageQuery, PipelineError> using alloc: Alloc<'_> {
@@ -2684,14 +2709,18 @@ fn decode_store_usage_query(
     for f in fields.iter() {
         match f.key.as_str() {
             "depth" => {
-                let invalid = || PipelineError::new_in("`store.usage` `depth` must be an integer in 0..=16");
-                let PipelineValue::Int(n @ 0..=16) = f.value else { return Err(invalid()) };
-                query.depth = usize::try_from(n).map_err(|_| invalid())?;
+                query.depth = integer_option(
+                    &f.value,
+                    "`store.usage` `depth` must be an integer in 0..=16",
+                    |n| n <= 16,
+                )?;
             }
             "top" => {
-                let invalid = || PipelineError::new_in("`store.usage` `top` must be an integer in 1..=256");
-                let PipelineValue::Int(n @ 1..=256) = f.value else { return Err(invalid()) };
-                query.top = usize::try_from(n).map_err(|_| invalid())?;
+                query.top = integer_option(
+                    &f.value,
+                    "`store.usage` `top` must be an integer in 1..=256",
+                    |n| (1..=256).contains(&n),
+                )?;
             }
             "by" => {
                 let PipelineValue::Text(s) = &f.value else {
@@ -2886,17 +2915,18 @@ fn decode_ab_request(
                 cmd = Some(s.as_str());
             }
             "pairs" => {
-                let invalid = || PipelineError::new_in("`runs.ab` `pairs` must be an integer in 1..=64");
-                let PipelineValue::Int(n) = f.value else { return Err(invalid()) };
-                pairs = usize::try_from(n).map_err(|_| invalid())?;
-                if !(1..=MAX_AB_PAIRS).contains(&pairs) {
-                    return Err(invalid());
-                }
+                pairs = integer_option(
+                    &f.value,
+                    "`runs.ab` `pairs` must be an integer in 1..=64",
+                    |n| (1..=MAX_AB_PAIRS).contains(&n),
+                )?;
             }
             "seed" => {
-                let invalid = || PipelineError::new_in("`runs.ab` `seed` must be a non-negative integer");
-                let PipelineValue::Int(n) = f.value else { return Err(invalid()) };
-                seed = u64::try_from(n).map_err(|_| invalid())?;
+                seed = integer_option(
+                    &f.value,
+                    "`runs.ab` `seed` must be a non-negative integer",
+                    |_| true,
+                )?;
             }
             unknown => {
                 let mut msg = CompactString::from_str("unknown `runs.ab` option `");
@@ -3640,9 +3670,7 @@ fn dispatch_test_batch<H: PipelineHost>(
 }
 
 fn worker_count(value: &PipelineValue) -> Result<u32, PipelineError> using alloc: Alloc<'_> {
-    let invalid = || PipelineError::new_in("`workers` must be an integer >= 1 within u32 range");
-    let PipelineValue::Int(n @ 1..) = value else { return Err(invalid()) };
-    u32::try_from(*n).map_err(|_| invalid())
+    integer_option(value, "`workers` must be an integer >= 1 within u32 range", |n| n > 0)
 }
 
 fn build_spec_from_value<'a>(
@@ -3769,8 +3797,12 @@ fn build_spec_from_value<'a>(
         }
     }
 
-    if let Err(msg) = spec.validate() {
-        return Err(PipelineError::new_in(msg));
+    if let Err((field, reason)) = spec.validate() {
+        let mut message = CompactString::from_str("invalid build option `");
+        message.push_str(field);
+        message.push_str("`: ");
+        message.push_str(reason);
+        return Err(PipelineError { message });
     }
     Ok(spec)
 }

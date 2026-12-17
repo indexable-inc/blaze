@@ -5,12 +5,12 @@ use core::fmt;
 
 use blaze_data::ToValue;
 use blaze_own::cap::{BTreeMap, BTreeSet};
-use blaze_own::{ABTreeSet, Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 
 use crate::Text;
 use crate::embed::EmbedError;
-use crate::format::{OutputFormat, render_value, search_result_to_value};
+use crate::format::{render_tab, search_result_to_value};
 use crate::graph::{EdgeKind, expand_1hop};
 use crate::math::{ln_f64, round3};
 use crate::tree::{AgentNoteNode, CrateNode, CrateStatus, CtxIndex, DocNode, DocStatus, NoteKind, format_slice_ptr};
@@ -85,28 +85,32 @@ pub struct AreaOpts {
 }
 
 /// Typed search errors (Rule 3: no silent fallback on dense query mismatch).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SearchError {
+#[derive(PartialEq, Eq, Debug)]
+pub enum SearchError<'a> {
     EmptyQuery,
     NoEmbeddingsLoaded,
     Embed(EmbedError),
-    BudgetRender,
+    BudgetRender(blaze_tab::WriteError<Alloc<'a>>),
+    BudgetSize,
+    DigitCount(core::num::TryFromIntError),
 }
 
-impl fmt::Display for SearchError {
+impl fmt::Display for SearchError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
             SearchError::EmptyQuery => f.write_str("search query contains no indexable tokens"),
             SearchError::NoEmbeddingsLoaded => {
                 f.write_str("dense query vector provided, but index has no embeddings loaded")
             }
             SearchError::Embed(e) => write!(f, "{e}"),
-            SearchError::BudgetRender => f.write_str("failed to render search results as blaze-tab for budgeting"),
+            SearchError::BudgetRender(e) => write!(f, "failed to render results for budgeting: {e}"),
+            SearchError::BudgetSize => f.write_str("invalid search budget size or prefix"),
+            SearchError::DigitCount(e) => write!(f, "invalid token count width: {e}"),
         }
     }
 }
 
-impl core::error::Error for SearchError {}
+impl core::error::Error for SearchError<'_> {}
 
 /// Concept kind of a ranked search hit.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -266,9 +270,9 @@ pub fn tokenize<'a>(text: &str, alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
 }
 
 /// Extracts unique lowercase ASCII character 3-grams from `tokens`.
-pub fn extract_trigrams<'a>(tokens: &[Text<'_>], alloc: Alloc<'a>) -> ABTreeSet<'a, [u8; 3]> {
-    let mut tris: ABTreeSet<'a, [u8; 3]> = ABTreeSet::new_in(alloc);
-    visit_trigrams(tokens, |tri| { tris.insert(tri); });
+pub fn extract_trigrams(tokens: &[Text<'_>]) -> BTreeSet<[u8; 3]> using alloc: Alloc<'_> {
+    let mut tris = BTreeSet::new();
+    visit_trigrams(tokens, |tri| with alloc = alloc { tris.insert(tri); });
     tris
 }
 
@@ -537,7 +541,7 @@ pub fn search<'a>(
     index: &CtxIndex<'_>,
     opts: &QueryOpts<'_>,
     alloc: Alloc<'a>,
-) -> Result<SearchResult<'a>, SearchError> {
+) -> Result<SearchResult<'a>, SearchError<'a>> {
     with alloc = alloc {
         let raw_tokens = tokenize(opts.query, alloc);
         let mut query_tokens: Scratch<'a, Text<'a>> = Scratch::new();
@@ -564,8 +568,7 @@ pub fn search<'a>(
             None => HybridWeights::LEXICAL,
         });
 
-        let mut query_tris = LinearGuard::new(BTreeSet::new(), |s| s.drop_with(alloc));
-        visit_trigrams(query_tokens.as_slice(), |tri| with alloc = alloc { query_tris.insert(tri); });
+        let query_tris = LinearGuard::new(extract_trigrams(query_tokens.as_slice()), |s| s.drop_with(alloc));
         let mut unique_qterms = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
         for t in query_tokens {
             unique_qterms.insert(t);
@@ -969,8 +972,7 @@ fn score_heading<'a>(
     }
     let denom = score_count(query_terms.len().max(1));
     let lex = 0.65 * (score_count(title_hits) / denom) + 0.35 * (score_count(exc_hits) / denom);
-    let mut tris = LinearGuard::new(BTreeSet::new(), |s| s.drop_with(alloc));
-    visit_trigrams(title_toks.as_slice(), |tri| with alloc = alloc { tris.insert(tri); });
+    let tris = LinearGuard::new(extract_trigrams(title_toks.as_slice()), |s| s.drop_with(alloc));
     let tri = trigram_similarity(query_tris, &tris);
     0.70 * lex + 0.30 * tri
 }
@@ -1033,7 +1035,7 @@ fn pack_to_budget<'a>(
     primary_hits: Scratch<'a, SearchHit<'a>>,
     kb_hits: Scratch<'a, SearchHit<'a>>,
     all_sections: Scratch<'a, SectionHit<'a>>,
-) -> Result<SearchResult<'a>, SearchError> using alloc: Alloc<'a> {
+) -> Result<SearchResult<'a>, SearchError<'a>> using alloc: Alloc<'a> {
     let kb_budget = (budget_tokens / 100) * QUERY_KB_BUDGET_PCT
         + (budget_tokens % 100) * QUERY_KB_BUDGET_PCT / 100;
     let mut kept_primary = primary_hits;
@@ -1044,8 +1046,7 @@ fn pack_to_budget<'a>(
     while !kept_kb.is_empty() && !(kept_primary.is_empty() && kept_kb.len() == 1) {
         let ranked_kb = merge_ranked_hits(&[], kept_kb.as_slice());
         let kb_val = ranked_kb.as_slice().to_value(alloc);
-        let rendered_kb = render_value(&kb_val, OutputFormat::Tab, alloc)
-            .map_err(|_| SearchError::BudgetRender)?;
+        let rendered_kb = render_tab(&kb_val, alloc).map_err(SearchError::BudgetRender)?;
         let raw_tokens = estimate_tokens(rendered_kb.as_str());
         let marginal_tokens = if kept_primary.is_empty() {
             raw_tokens
@@ -1063,9 +1064,9 @@ fn pack_to_budget<'a>(
     // additional row costs more than the possible one-digit decrease in omitted.
     let mut primary_count = kept_primary.len();
     let mut last_fit = 0;
-    let mut first_over = primary_count.checked_add(1).ok_or(SearchError::BudgetRender)?;
+    let mut first_over = primary_count.checked_add(1).ok_or(SearchError::BudgetSize)?;
     loop {
-        let prefix = kept_primary.as_slice().get(..primary_count).ok_or(SearchError::BudgetRender)?;
+        let prefix = kept_primary.as_slice().get(..primary_count).ok_or(SearchError::BudgetSize)?;
         let hits = merge_ranked_hits(prefix, kept_kb.as_slice());
         let mut probe = SearchResult {
             query: Text::from_str(query),
@@ -1078,14 +1079,13 @@ fn pack_to_budget<'a>(
             sections: kept_sections,
         };
         let val = search_result_to_value(&probe, alloc);
-        let rendered = render_value(&val, OutputFormat::Tab, alloc)
-            .map_err(|_| SearchError::BudgetRender)?;
+        let rendered = render_tab(&val, alloc).map_err(SearchError::BudgetRender)?;
         probe.used_tokens = estimate_tokens(rendered.as_str());
         // The probe rendered a single '0'. Account for the extra decimal digits
         // until writing the count no longer changes its own token estimate.
         loop {
-            let extra = usize::try_from(probe.used_tokens.max(1).ilog10()).map_err(|_| SearchError::BudgetRender)?;
-            let bytes = rendered.len().checked_add(extra).ok_or(SearchError::BudgetRender)?;
+            let extra = usize::try_from(probe.used_tokens.max(1).ilog10()).map_err(SearchError::DigitCount)?;
+            let bytes = rendered.len().checked_add(extra).ok_or(SearchError::BudgetSize)?;
             let actual = tokens_for_bytes(bytes);
             if actual == probe.used_tokens {
                 break;
@@ -1111,7 +1111,7 @@ fn pack_to_budget<'a>(
             // Even a single hit exceeded a tiny budget: truncate its summary so we still stay within budget.
             let sole = kept_primary.first_mut().or_else(|| kept_kb.first_mut());
             if let Some(first) = sole.filter(|h| h.summary.len() > 40) {
-                let cut = floor_char_boundary(first.summary.as_str(), first.summary.len() / 2);
+                let cut = bstd::safety::truncate_utf8(first.summary.as_str(), first.summary.len() / 2).len();
                 first.summary.truncate(cut);
                 first.summary.push_str("...");
             } else if primary_count == 1 {
@@ -1149,14 +1149,6 @@ fn merge_ranked_hits<'a>(
         h.score = round3(h.score);
     }
     out
-}
-
-pub(crate) fn floor_char_boundary(s: &str, max_len: usize) -> usize {
-    let mut idx = max_len.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
 }
 
 fn clone_hit<'a>(h: &SearchHit<'_>) -> SearchHit<'a> using alloc: Alloc<'a> {
@@ -1221,7 +1213,12 @@ pub fn doc_outline<'a>(index: &CtxIndex<'_>, doc_path: &str, alloc: Alloc<'a>) -
 /// Builds a focused subsystem card (`blaze-ctx area <crate-or-topic>`) combining the crate node,
 /// dependencies, reverse dependents, top exports, linked design docs, and a budgeted KB section
 /// (top 5 fresh entries, <= 350 tokens, priority `DeadEnd > Gotcha > Invariant > Howto`).
-pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc: Alloc<'a>) -> AreaReport<'a> {
+pub fn area_report<'a>(
+    index: &CtxIndex<'_>,
+    target: &str,
+    opts: AreaOpts,
+    alloc: Alloc<'a>,
+) -> Result<AreaReport<'a>, SearchError<'a>> {
     with alloc = alloc {
         let clean = target.trim().trim_start_matches("crates/").trim_end_matches('/');
 
@@ -1325,9 +1322,9 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
                 kb_cands.push((tier, idx, n));
             }
 
-            let kb = pack_area_kb(kb_cands);
+            let kb = pack_area_kb(kb_cands)?;
 
-            return AreaReport {
+            return Ok(AreaReport {
                 target: Text::from_str(target),
                 found_crate: true,
                 crate_name: Some(Text::from_str(c.name.as_str())),
@@ -1341,7 +1338,7 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
                 design_docs,
                 kb,
                 kb_stale_omitted,
-            };
+            });
         }
 
         // Topic / domain fallback: gather matching docs and budgeted KB notes for the topic string.
@@ -1385,9 +1382,9 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
             kb_cands.push((tier, idx, n));
         }
 
-        let kb = pack_area_kb(kb_cands);
+        let kb = pack_area_kb(kb_cands)?;
 
-        AreaReport {
+        Ok(AreaReport {
             target: Text::from_str(target),
             found_crate: false,
             crate_name: None,
@@ -1401,7 +1398,7 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
             design_docs,
             kb,
             kb_stale_omitted,
-        }
+        })
     }
 }
 
@@ -1409,7 +1406,7 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
 /// [`AREA_KB_MAX_ENTRIES`] entries within [`AREA_KB_BUDGET_TOKENS`] rendered `blaze-tab` tokens.
 fn pack_area_kb<'a>(
     mut cands: Scratch<'a, (u8, usize, &AgentNoteNode<'_>)>,
-) -> Scratch<'a, AreaNote<'a>> using alloc: Alloc<'a> {
+) -> Result<Scratch<'a, AreaNote<'a>>, SearchError<'a>> using alloc: Alloc<'a> {
     cands.sort_unstable_by(|&(ta, ia, na), &(tb, ib, nb)| {
         ta.cmp(&tb)
             .then_with(|| nb.fresh.cmp(&na.fresh))
@@ -1432,14 +1429,13 @@ fn pack_area_kb<'a>(
         });
         let val = kb.as_slice().to_value(alloc);
         // Admit a candidate only if its complete rendered prefix fits the budget.
-        if !render_value(&val, OutputFormat::Tab, alloc)
-            .is_ok_and(|rendered| estimate_tokens(rendered.as_str()) <= AREA_KB_BUDGET_TOKENS)
-        {
+        let rendered = render_tab(&val, alloc).map_err(SearchError::BudgetRender)?;
+        if estimate_tokens(rendered.as_str()) > AREA_KB_BUDGET_TOKENS {
             kb.pop();
             break;
         }
     }
-    kb
+    Ok(kb)
 }
 
 fn contains_ci(haystack: &str, needle: &str) -> bool {

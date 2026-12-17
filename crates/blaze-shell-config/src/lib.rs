@@ -22,6 +22,8 @@ use core::fmt;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 use blaze_toml::Item;
+/// The cause in a config parse error, including transient allocator refusals.
+pub use blaze_toml::What as ParseFailure;
 
 /// Starter `~/.config/blaze-shell/config.toml` written by the thin host driver on first launch.
 pub const STARTER_CONFIG: &str = r#"# blaze-shell configuration (~/.config/blaze-shell/config.toml)
@@ -322,17 +324,15 @@ impl<'a> UserConfig<'a> {
     }
 
     /// Parse a TOML document into [`UserConfig`] using `blaze-toml` and explicit `alloc`.
-    pub fn parse_in(toml_src: &str, alloc: Alloc<'a>) -> Self {
+    /// Return the TOML error and byte offset so a failed reload can retain the last valid config.
+    pub fn parse_in(toml_src: &str, alloc: Alloc<'a>) -> Result<Self, blaze_toml::Error> {
         // Read typed nodes in place. Lowering the whole document to a data map
         // duplicates ignored subtrees and turns datetimes into command strings.
-        match blaze_toml::Document::with_parsed(toml_src, blaze_toml::Limits::SHIPPED, alloc, |doc| {
+        blaze_toml::Document::with_parsed(toml_src, blaze_toml::Limits::SHIPPED, alloc, |doc| {
             with alloc = alloc {
                 Self::parse(doc.root())
             }
-        }) {
-            Ok(owner) => owner,
-            Err(_) => Self::empty_in(alloc),
-        }
+        })
     }
 
     fn parse(root: Item<'_, '_, '_>) -> Self using alloc: Alloc<'a> {
@@ -673,22 +673,27 @@ mod tests {
     }
 
     #[test]
-    fn rejected_entries_retain_no_buffers_in_cached_config() {
+    fn malformed_document_is_distinct_from_empty_config() {
+        assert!(UserConfig::parse_in("[editor", test_alloc()).is_err());
+    }
+
+    #[test]
+    fn rejected_entries_retain_no_buffers_in_cached_config() -> Result<(), blaze_toml::Error> {
         let counting = blaze_own::testing::Counting::new(test_alloc());
         let erased = blaze_own::Erased::new(&counting);
         let cfg = UserConfig::parse_in(
             "[hosts]\na = false\n[projects]\nb = 2\n[abbreviations]\nc = []\n[completions.d.flags]\ne = false\n[editor]\nauto_popup = true\n",
             erased.handle(),
-        );
-        // A parse error returns an empty config and must not pass this check.
+        )?;
         let mut expected = UserConfig::empty_in(erased.handle());
         expected.0.0.auto_popup = true;
         assert_eq!(cfg, expected);
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn decoded_controls_and_shell_syntax_do_not_enter_completion_words() {
+    fn decoded_controls_and_shell_syntax_do_not_enter_completion_words() -> Result<(), blaze_toml::Error> {
         let cfg = UserConfig::parse_in(
             r#"
 [host]
@@ -703,29 +708,31 @@ good = "echo ok"
 "--hidden" = "bad\rdescription"
 "#,
             test_alloc(),
-        );
+        )?;
         assert!(cfg.host.label.is_none());
         assert_eq!(cfg.abbreviations.len(), 1);
         assert_eq!(cfg.abbreviations[0].name.as_str(), "good");
         let spec = cfg.completion_override("tool").expect("safe flag");
         assert_eq!(spec.flags.len(), 1);
         assert_eq!(spec.flags[0].name.as_str(), "--ok");
+        Ok(())
     }
 
     #[test]
-    fn project_rules_preserve_spaces_and_distinguish_missing_home_from_root() {
+    fn project_rules_preserve_spaces_and_distinguish_missing_home_from_root() -> Result<(), blaze_toml::Error> {
         let cfg = UserConfig::parse_in(
             "[projects]\n\"~/work\" = \"repo\"\n\"/other \" = \"space\"\n",
             test_alloc(),
-        );
+        )?;
         assert!(cfg.resolve_project("/work", "").is_none());
         assert!(cfg.resolve_project("/work", "/").is_some());
         assert!(cfg.resolve_project("/other", "/").is_none());
         assert!(cfg.resolve_project("/other ", "/").is_some());
+        Ok(())
     }
 
     #[test]
-    fn only_quoted_dates_are_command_strings() {
+    fn only_quoted_dates_are_command_strings() -> Result<(), blaze_toml::Error> {
         let cfg = UserConfig::parse_in(
             r#"
 [abbreviations]
@@ -739,16 +746,17 @@ show_processes = true
 auto_popup = true
 "#,
             test_alloc(),
-        );
+        )?;
         assert_eq!(cfg.abbreviations.len(), 1);
         assert_eq!(cfg.abbreviations[0].name.as_str(), "literal");
         assert_eq!(cfg.abbreviations[0].desc.as_str(), "2026-01-02");
         assert!(cfg.completion_override("tool").is_none());
         assert!(cfg.show_processes && cfg.auto_popup);
+        Ok(())
     }
 
     #[test]
-    fn parses_host_project_abbreviations_and_completions_no_std() {
+    fn parses_host_project_abbreviations_and_completions_no_std() -> Result<(), blaze_toml::Error> {
         let counting = blaze_own::testing::Counting::new(test_alloc());
         let erased = blaze_own::Erased::new(&counting);
         let alloc = erased.handle();
@@ -782,7 +790,7 @@ cl = "claude --dangerously-skip-permissions"
 ignored = false
 "#,
             alloc,
-        );
+        )?;
         let h = cfg.resolve_host("hydra", false).expect("host rule");
         assert_eq!(h.symbol_str(), Some("🦑"));
         assert_eq!(h.label_str(), Some(""));
@@ -811,39 +819,41 @@ ignored = false
         counting.assert_empty();
         assert_eq!(symbol_cluster_count("🦑"), 1);
         assert_eq!(symbol_cluster_count("👋🌎"), 2);
+        Ok(())
     }
 
     #[test]
-    fn terminal_alt_screen_defaults_to_pane_and_names_a_bad_value() {
+    fn terminal_alt_screen_defaults_to_pane_and_names_a_bad_value() -> Result<(), blaze_toml::Error> {
         let alloc = test_alloc();
-        let cfg = UserConfig::parse_in("", alloc);
+        let cfg = UserConfig::parse_in("", alloc)?;
         assert_eq!(cfg.alt_screen, AltScreenPlacement::Pane);
         assert!(cfg.alt_screen_rejected.is_none());
 
-        let cfg = UserConfig::parse_in("[terminal]\nalt_screen = \"inline\"\n", alloc);
+        let cfg = UserConfig::parse_in("[terminal]\nalt_screen = \"inline\"\n", alloc)?;
         assert_eq!(cfg.alt_screen, AltScreenPlacement::Inline);
         assert!(cfg.alt_screen_rejected.is_none());
 
-        let cfg = UserConfig::parse_in("[terminal]\nalt_screen = \"tab\"\n", alloc);
+        let cfg = UserConfig::parse_in("[terminal]\nalt_screen = \"tab\"\n", alloc)?;
         assert_eq!(cfg.alt_screen_rejected.as_ref().map(String::as_str), Some("tab"));
+        Ok(())
     }
 
     #[test]
-    fn external_capture_deadline_defaults_reads_and_names_a_bad_value() {
+    fn external_capture_deadline_defaults_reads_and_names_a_bad_value() -> Result<(), blaze_toml::Error> {
         let alloc = test_alloc();
-        let cfg = UserConfig::parse_in("", alloc);
+        let cfg = UserConfig::parse_in("", alloc)?;
         assert_eq!(cfg.external_capture_deadline_secs, EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT);
         assert!(cfg.external_capture_deadline_rejected.is_none());
 
-        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 90\n", alloc);
+        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 90\n", alloc)?;
         assert_eq!(cfg.external_capture_deadline_secs, 90);
         assert!(cfg.external_capture_deadline_rejected.is_none());
 
-        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 0\n", alloc);
+        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 0\n", alloc)?;
         assert_eq!(cfg.external_capture_deadline_secs, EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT);
         assert!(cfg.external_capture_deadline_rejected.is_some());
 
-        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 4294967295\n", alloc);
+        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 4294967295\n", alloc)?;
         assert_eq!(cfg.external_capture_deadline_secs, u64::from(u32::MAX));
         assert!(cfg.external_capture_deadline_rejected.is_none());
 
@@ -856,15 +866,16 @@ ignored = false
             "[external]\ncapture_deadline_secs = 4294967296\n",
             "[external]\ncapture_deadline_secs = 9223372036854775807\n",
         ] {
-            let cfg = UserConfig::parse_in(src, alloc);
+            let cfg = UserConfig::parse_in(src, alloc)?;
             assert_eq!(cfg.external_capture_deadline_secs, EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT);
             assert!(cfg.external_capture_deadline_rejected.is_some());
         }
 
-        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = \"5m\"\n", alloc);
+        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = \"5m\"\n", alloc)?;
         assert_eq!(
             cfg.external_capture_deadline_rejected.as_ref().map(String::as_str),
             Some("5m")
         );
+        Ok(())
     }
 }

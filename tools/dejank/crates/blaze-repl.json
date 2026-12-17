@@ -161,6 +161,16 @@
         "crates/blaze-repl/src/pipeline.rs",
         "crates/blaze-repl/src/session.rs"
       ]
+    },
+    {
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Keep integer conversion errors and build option names in pipeline diagnostics.",
+      "mechanism": "Validate five numeric options together and include the rejected number and conversion cause. Report the field from BuildSpec::validate. Share snapshot and socket path assembly and append validated ASCII digits without a second UTF-8 conversion.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/session_wire.rs"
+      ]
     }
   ],
   "open": [],
@@ -180,6 +190,7 @@
     "H302 static sweep replaced panic paths, unchecked indexing and narrowing casts with checked access and conversions, capped initial reservations, and reviewed recursion limits, deterministic ordering and Stage-0 compatibility.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 static review retained Value list encoders and public API types. Cursor traversal preserves indexed errors and guards release partially decoded lists.",
-    "H361 static audit found no allow attributes. The generated crate-local __blaze_declare_cells macro must emit module items inside defs so separately compiled cells can access private definitions. Remaining discards ignore replaced entries, popped values, unused cell parameters or replay output."
+    "H361 static audit found no allow attributes. The generated crate-local __blaze_declare_cells macro must emit module items inside defs so separately compiled cells can access private definitions. Remaining discards ignore replaced entries, popped values, unused cell parameters or replay output.",
+    "H392 Preserved option diagnostics and unified session paths. Kept cap storage, blaze-data wire containers and externally used session path signatures. The generated cell macro emits modules. No blaze-std dependency."
   ]
 }

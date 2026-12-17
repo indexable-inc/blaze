@@ -54,6 +54,21 @@ pub(crate) enum Control<'a> {
     Error(ShellError<'a>),
 }
 
+impl<'a> Control<'a> {
+    pub(crate) fn integer<T, U>(
+        value: U, kind: ErrorKind, context: &str, span: Span, alloc: Alloc<'a>,
+    ) -> Result<T, Self>
+    where
+        U: Copy + core::fmt::Display,
+        T: TryFrom<U>,
+        T::Error: core::fmt::Display,
+    {
+        T::try_from(value).map_err(|error| {
+            Self::Error(ShellError::formatted(kind, span, format_args!("{context} ({value}): {error}"), alloc))
+        })
+    }
+}
+
 impl<'a> ExternalResult<'a> {
     fn capture_bytes(&self) -> usize {
         if self.chunks.len() > MAX_ITEMS {
@@ -469,9 +484,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         self.copy_bytes_left = self.copy_bytes_left.checked_sub(bytes).ok_or_else(|| {
             Control::Error(ShellError::new(ErrorKind::Budget, span, "copy budget exceeded", self.alloc))
         })?;
-        let cost = u32::try_from(bytes / 64 + usize::from(bytes % 64 != 0)).map_err(|_| {
-            Control::Error(ShellError::new(ErrorKind::Budget, span, "output exceeds execution fuel", self.alloc))
-        })?;
+        let cost: u32 = Control::integer(
+            bytes / 64 + usize::from(bytes % 64 != 0), ErrorKind::Budget, "output exceeds execution fuel", span, self.alloc,
+        )?;
         self.charge(cost, span)
     }
 
@@ -483,9 +498,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         self.cells_left = self.cells_left.checked_sub(count).ok_or_else(|| {
             Control::Error(ShellError::new(ErrorKind::Budget, span, "cell budget exceeded", self.alloc))
         })?;
-        let cells = u32::try_from(count).map_err(|_| {
-            Control::Error(ShellError::new(ErrorKind::Budget, span, "table exceeds execution fuel", self.alloc))
-        })?;
+        let cells: u32 = Control::integer(count, ErrorKind::Budget, "table exceeds execution fuel", span, self.alloc)?;
         self.charge(cells, span)
     }
 
@@ -1517,12 +1530,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             Value::Int(i) => {
                 let resolve_idx = |len: usize| -> Result<usize, Control<'a>> {
-                    let pos = if i < 0 {
-                        let distance = usize::try_from(i.unsigned_abs()).map_err(|_| out_of_bounds())?;
-                        len.checked_sub(distance)
-                    } else {
-                        Some(usize::try_from(i).map_err(|_| out_of_bounds())?)
-                    };
+                    let distance = Control::integer::<usize, _>(
+                        i.unsigned_abs(), ErrorKind::IndexOutOfBounds, "index out of bounds", span, alloc,
+                    )?;
+                    let pos = if i < 0 { len.checked_sub(distance) } else { Some(distance) };
                     match pos {
                         Some(p) if p < len => Ok(p),
                         Some(_) | None => Err(out_of_bounds()),
@@ -1859,9 +1870,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     if n <= 0 || s.is_empty() {
                         return Ok(Value::string("", alloc));
                     }
-                    let count = usize::try_from(n).map_err(|_| {
-                        Control::Error(ShellError::new(ErrorKind::Budget, span, "repeat count too large", alloc))
-                    })?;
+                    let count: usize = Control::integer(n, ErrorKind::Budget, "repeat count too large", span, alloc)?;
                     let total = s.len().saturating_mul(count);
                     if total > MAX_STRING_REPEAT {
                         return Err(Control::Error(ShellError::new(
@@ -2095,9 +2104,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             BinaryOp::Pow => match (lhs, rhs) {
                 (Value::Int(a), Value::Int(b)) => {
                     if b >= 0 {
-                        let exp = u32::try_from(b).map_err(|_| {
-                            Control::Error(ShellError::new(ErrorKind::Overflow, span, "exponent overflow", alloc))
-                        })?;
+                        let exp: u32 = Control::integer(b, ErrorKind::Overflow, "exponent overflow", span, alloc)?;
                         a.checked_pow(exp).map(Value::Int).ok_or_else(|| {
                             Control::Error(ShellError::new(ErrorKind::Overflow, span, "power overflow", alloc))
                         })

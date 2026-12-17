@@ -156,7 +156,7 @@ fn encode_b64(bytes: &[u8]) -> Result<String, String> {
         .ok_or("base64 symbol exceeds terminal message limit")?;
     let mut buf = vec![0u8; len];
     let n = blaze_base64::STANDARD.encode_into(bytes, &mut buf)
-        .map_err(|_| "failed encoding terminal symbol")?;
+        .map_err(|error| format!("failed encoding terminal symbol: {error}"))?;
     buf.truncate(n);
     String::from_utf8(buf).map_err(|e| format!("invalid base64 output: {e}"))
 }
@@ -388,10 +388,10 @@ impl TermServer {
         apply: impl FnOnce(&mut TermRegistry<'static>) -> Result<(T, bool), String>,
     ) -> Result<T, UpdateFailure<T>> {
         let mut seq = self.save_seq.lock()
-            .map_err(|_| UpdateFailure::Rejected("store lock poisoned".to_owned()))?;
+            .map_err(|error| UpdateFailure::Rejected(format!("store lock: {error}")))?;
         let (value, bytes) = {
             let mut guard = self.registry.lock()
-                .map_err(|_| UpdateFailure::Rejected("registry lock poisoned".to_owned()))?;
+                .map_err(|error| UpdateFailure::Rejected(format!("registry lock: {error}")))?;
             let reg = &mut guard.0;
             let (value, mutated) = apply(reg).map_err(UpdateFailure::Rejected)?;
             let bytes = mutated.then(|| {

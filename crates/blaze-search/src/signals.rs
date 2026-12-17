@@ -314,16 +314,11 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     /// Encodes the ledger into the compact `BSG1` binary format with a trailing 32-byte
     /// BLAKE3 integrity checksum, using the ledger's own allocator.
     pub fn encode_bsg1(&self) -> Vec<u8, A> {
-        self.encode_bsg1_in(self.alloc.clone())
-    }
-
-    /// Encodes the ledger into the compact `BSG1` binary format in `alloc`.
-    pub fn encode_bsg1_in<B: Allocator>(&self, alloc: B) -> Vec<u8, B> {
         let count = u32::try_from(self.events.len()).unwrap_or(u32::MAX);
         let emit_len = usize::try_from(count).unwrap_or(self.events.len());
         let initial_len =
             BSG1_HEADER_LEN + emit_len.min(4096) * BSG1_RECORD_LEN + blaze_blake3::OUT_LEN;
-        let mut out = Vec::with_capacity_in(initial_len, alloc);
+        let mut out = Vec::with_capacity_in(initial_len, self.alloc.clone());
 
         out.extend_from_slice(&BSG1_MAGIC);
         out.extend_from_slice(&BSG1_VERSION.to_le_bytes());
@@ -380,8 +375,11 @@ impl<A: Allocator + Clone> SignalLedger<A> {
         if version != 1 && version != BSG1_VERSION {
             return Err(LedgerError::UnsupportedVersion(version));
         }
-        let count = usize::try_from(read_u32_le(bytes, 8).ok_or(LedgerError::Truncated)?)
-            .map_err(|_| LedgerError::Truncated)?;
+        let declared = read_u32_le(bytes, 8).ok_or(LedgerError::Truncated)?;
+        // A count wider than usize cannot fit even one byte per record in this slice.
+        let Ok(count) = usize::try_from(declared) else {
+            return Err(LedgerError::Truncated);
+        };
         let payload_len = count
             .checked_mul(BSG1_RECORD_LEN)
             .and_then(|n| n.checked_add(BSG1_HEADER_LEN))
@@ -407,7 +405,9 @@ impl<A: Allocator + Clone> SignalLedger<A> {
         let mut ledger = Self::new_in(alloc);
         // A decoded event is larger than its wire record. Check addressability
         // and limit speculative space until record tags and v1 filtering are known.
-        core::alloc::Layout::array::<SignalEvent>(count).map_err(|_| LedgerError::Truncated)?;
+        if count > isize::MAX.unsigned_abs() / core::mem::size_of::<SignalEvent>() {
+            return Err(LedgerError::Truncated);
+        }
         {
             let owner = Erased::new(&ledger.alloc);
             with alloc = owner.handle() {

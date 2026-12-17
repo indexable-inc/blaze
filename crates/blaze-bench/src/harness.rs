@@ -166,12 +166,9 @@ impl PairSchedule {
         if index >= self.len {
             return None;
         }
-        let offset = index / 64;
-        if offset >= self.bits.len() {
+        let Some((_, [word, ..])) = self.bits.split_at_checked(index / 64) else {
             return None;
-        }
-        let (_, words) = self.bits.split_at(offset);
-        let [word, ..] = words else { return None };
+        };
         let bit = index % 64;
         if ((*word >> bit) & 1) == 1 {
             Some(PairOrder::Ba)

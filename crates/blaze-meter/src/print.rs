@@ -55,21 +55,20 @@ pub struct Grouped(pub u64);
 
 impl fmt::Display for Grouped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let n = self.0;
-        let mut groups = [0u16; 7];
+        // A u64 has at most 20 decimal digits. Keep the leading group in rest.
+        let mut groups = [0u64; 6];
+        let mut rest = self.0;
         let mut len = 0;
-        let mut rest = n;
-        loop {
-            *groups.get_mut(len).ok_or(fmt::Error)? = u16::try_from(rest % 1000).map_err(|_| fmt::Error)?;
-            len += 1;
-            rest /= 1000;
-            if rest == 0 {
+        for group in &mut groups {
+            if rest < 1000 {
                 break;
             }
+            *group = rest % 1000;
+            rest /= 1000;
+            len += 1;
         }
-        let (first, tail) = groups.get(..len).and_then(|digits| digits.split_last()).ok_or(fmt::Error)?;
-        write!(f, "{first}")?;
-        for group in tail.iter().rev() {
+        write!(f, "{rest}")?;
+        for group in groups.iter().take(len).rev() {
             write!(f, ",{group:03}")?;
         }
         Ok(())

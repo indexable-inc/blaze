@@ -1363,12 +1363,10 @@ impl Used {
 
     // Stage 0 cannot call slice::get in a const fn.
     const fn counter(cells: &[u64], index: usize) -> u64 {
-        if index < cells.len() {
-            if let [value, ..] = cells.split_at(index).1 {
-                return *value;
-            }
+        match cells.split_at_checked(index) {
+            Some((_, [value, ..])) => *value,
+            Some((_, [])) | None => 0,
         }
-        0
     }
 
     pub const fn count(&self, count: Count) -> u64 {

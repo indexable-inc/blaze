@@ -257,7 +257,7 @@ fn summary_text<'s>(clean: &str, joined: &'s mut String) -> Option<&'s str> usin
 
     let after_sep = extract_after_dash_sep(full).trim();
     let chosen = if after_sep.is_empty() { full } else { after_sep };
-    let truncated = truncate_utf8_bytes(chosen, MAX_SUMMARY_BYTES).trim_end();
+    let truncated = bstd::safety::truncate_utf8(chosen, MAX_SUMMARY_BYTES).trim_end();
     if truncated.is_empty() {
         return None;
     }
@@ -320,20 +320,6 @@ fn extract_after_dash_sep(s: &str) -> &str {
         }
     }
     best.map_or(s, |(_, _, after)| after)
-}
-
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 {
-        if let Some(prefix) = s.get(..end) {
-            return prefix;
-        }
-        end -= 1;
-    }
-    ""
 }
 
 fn split_shell_words(line: &str) -> Vec<String> using alloc: Alloc<'_> {

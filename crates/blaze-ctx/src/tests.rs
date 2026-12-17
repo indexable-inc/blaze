@@ -9,6 +9,7 @@
 //! - Incremental BLAKE3 cache reuse & deterministic `blaze-cbor` round-trip + schema version refusal
 
 use blaze_own::Alloc;
+use blaze_tool_rt::guarded::guard;
 
 use crate::{
     AREA_KB_BUDGET_TOKENS, AREA_KB_MAX_ENTRIES, AreaOpts, CacheError, CrateSnapshot, CrateStatus, CtxIndex,
@@ -243,7 +244,7 @@ fn tokenizer_splits_identifiers_camel_snake_kebab_and_paths() {
         ]
     );
 
-    let tris = extract_trigrams(toks.as_slice(), a);
+    let tris = with alloc = a { guard(extract_trigrams(toks.as_slice()), a) };
     assert!(tris.contains(b"ref"));
     assert!(tris.contains(b"ser"));
     assert!(tris.contains(b"bla"));
@@ -451,7 +452,7 @@ fn token_budget_truncation_and_blaze_tab_round_trip() {
     let outline_tab = render_value(&outline_val, OutputFormat::Tab, a).unwrap();
     assert_eq!(blaze_tab::read(outline_tab.as_bytes(), blaze_tab::Limits::SHIPPED, a).unwrap(), outline_val);
 
-    let area = area_report(&index, "blaze-ty", AreaOpts::default(), a);
+    let area = area_report(&index, "blaze-ty", AreaOpts::default(), a).unwrap();
     assert!(area.found_crate);
     assert!(!area.design_docs.is_empty());
     assert!(!area.kb.is_empty());
@@ -553,7 +554,7 @@ fn kb_fresh_auto_surfacing_priority_and_budget_in_area_and_query() {
 
     // `area blaze-ty` surfaces fresh KB entries in priority order: DeadEnd > Gotcha > Invariant > Howto,
     // with exact Level-2 `agents/kb/<file>.jsonl#L<line>-L<line>` pointers and within budget.
-    let area = area_report(&index, "blaze-ty", AreaOpts::default(), a);
+    let area = area_report(&index, "blaze-ty", AreaOpts::default(), a).unwrap();
     assert_eq!(area.kb_stale_omitted, 1, "planted stale fact must increment kb_stale_omitted");
     assert_eq!(area.kb.len(), 3);
     assert_eq!(area.kb[0].kind.as_str(), "dead_end");
@@ -594,7 +595,7 @@ fn kb_fresh_auto_surfacing_priority_and_budget_in_area_and_query() {
     assert!(kb_hits.iter().all(|h| h.ptr.as_str().contains(".jsonl#L")));
 
     // Host-scoped invariant with empty `path_hashes` is fresh and surfaced in `area blaze-data`.
-    let data_area = area_report(&index, "blaze-data", AreaOpts::default(), a);
+    let data_area = area_report(&index, "blaze-data", AreaOpts::default(), a).unwrap();
     assert!(data_area.kb.as_slice().iter().any(|n| {
         n.note_id.as_str() == "host-arm64-invariant" && n.kind.as_str() == "invariant" && n.state.as_str() == "fresh"
     }));
@@ -607,12 +608,13 @@ fn planted_stale_kb_fact_excluded_by_default_and_surfaced_with_include_stale() {
 
     // Verify anchor path scanner finds the anchored path from facts.jsonl.
     let sample_facts = br#"{"id":"x","path_hashes":{"crates/blaze-ty/src/lib.rs":"abababababababababababababababababababababababababababababababab"}}"#;
-    let scanned = collect_kb_anchor_paths(&[sample_facts], a);
+    let invalid = br#"{"path_hashes":{"../outside":"x","/root":"x","a/NUL":"x","a:b":"x"}}"#;
+    let scanned = collect_kb_anchor_paths(&[sample_facts, invalid], a);
     assert_eq!(scanned.len(), 1);
     assert_eq!(scanned[0].as_str(), "crates/blaze-ty/src/lib.rs");
 
     // 1. Default `area` excludes the planted stale fact and increments `kb_stale_omitted`.
-    let area_default = area_report(&index, "blaze-ty", AreaOpts::default(), a);
+    let area_default = area_report(&index, "blaze-ty", AreaOpts::default(), a).unwrap();
     assert_eq!(area_default.kb_stale_omitted, 1);
     assert!(
         area_default.kb.as_slice().iter().all(|n| n.note_id.as_str() != "ty-stale-gotcha"),
@@ -620,7 +622,7 @@ fn planted_stale_kb_fact_excluded_by_default_and_surfaced_with_include_stale() {
     );
 
     // 2. `area` with `include_stale: true` surfaces the planted stale fact marked `"stale"`.
-    let area_stale = area_report(&index, "blaze-ty", AreaOpts { include_stale: true }, a);
+    let area_stale = area_report(&index, "blaze-ty", AreaOpts { include_stale: true }, a).unwrap();
     assert_eq!(area_stale.kb_stale_omitted, 0);
     assert!(
         area_stale
@@ -689,6 +691,19 @@ fn planted_stale_kb_fact_excluded_by_default_and_surfaced_with_include_stale() {
     assert_eq!(drift_stats.reused, 0, "anchor hash drift must invalidate cached KB note");
     assert_eq!(drift_stats.reindexed, 1);
     assert!(!idx_drifted.notes[0].fresh, "fact must flip to stale after anchor file hash drifts");
+
+    // Direct snapshots must not make an invalid anchor fresh even with a matching digest.
+    let invalid_snapshot = RepoSnapshot {
+        kb_facts: Some(FileSnapshot {
+            path: "agents/kb/facts.jsonl",
+            bytes: br#"{"id":"outside","summary":"Invalid anchor.","path_hashes":{"../outside":"abababababababababababababababababababababababababababababababab"}}"#,
+        }),
+        anchor_sha256: &[("../outside", ANCHOR_TY_LIB_HASH)],
+        ..snap_drifted
+    };
+    let (invalid_index, _) = CtxIndex::build_incremental(None, &invalid_snapshot, a);
+    assert_eq!(invalid_index.notes.len(), 1);
+    assert!(!invalid_index.notes[0].fresh);
 }
 
 #[test]
@@ -746,7 +761,7 @@ Details without phase.
         .unwrap();
     assert_eq!(hit.status.as_str(), "plan:partial");
 
-    let area = area_report(&index, "partial-feature", AreaOpts::default(), a);
+    let area = area_report(&index, "partial-feature", AreaOpts::default(), a).unwrap();
     let doc_row = area
         .design_docs
         .as_slice()
@@ -808,7 +823,10 @@ fn unicode_queries_and_close_dense_scores_survive_cache_round_trip() {
     }
     let parts = tokenize("數據庫", a);
     assert_eq!(parts[0].as_str(), "数据");
-    assert!(extract_trigrams(parts.as_slice(), a).is_empty());
+    with alloc = a {
+        let tris = guard(extract_trigrams(parts.as_slice()), a);
+        assert!(tris.is_empty());
+    }
 
     let mut opts = QueryOpts::new("", 2000);
     opts.dense = Some(&[1.0, 0.0]);

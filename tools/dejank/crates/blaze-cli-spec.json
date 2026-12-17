@@ -79,6 +79,15 @@
         "crates/blaze-cli-spec/src/help_doc.rs",
         "crates/blaze-cli-spec/src/help_parser.rs"
       ]
+    },
+    {
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Share the UTF-8 byte limit for man page summaries.",
+      "mechanism": "Replace the local boundary scan with bstd::safety::truncate_utf8, available with default features disabled.",
+      "files": [
+        "crates/blaze-cli-spec/src/man_parser.rs"
+      ]
     }
   ],
   "open": [],
@@ -96,6 +105,7 @@
     "H302 static review verified bounds checks on token and help slices, fallible cache formatting and bounded preallocation.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 reviewed all nine source files. Vectors, strings and tree indexes already use blaze_own::cap. No legacy container wrappers, allow attributes or lossy map_err calls were found.",
-    "H361 static audit. No macro definitions or allow attributes. Compact counts fit the 20-byte FixedString and the writer records overflow. The scanner discard appears only in a regression comment."
+    "H361 static audit. No macro definitions or allow attributes. Compact counts fit the 20-byte FixedString and the writer records overflow. The scanner discard appears only in a regression comment.",
+    "H392 Man summaries use bstd truncation. Kept the help parser's tab, newline and backspace handling because terminal sanitization removes them. Containers already use cap. CLI and tool callers retain their public signatures."
   ]
 }

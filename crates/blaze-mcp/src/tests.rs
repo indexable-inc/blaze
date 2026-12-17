@@ -242,7 +242,7 @@ fn tools_call_blaze_rpc_delegates_strictly_to_blaze_api() {
                 expected_id.free();
                 match request {
                     Request::Build { target, mode, .. } => {
-                        assert_eq!(target, Target::package("blaze-mcp", &counting));
+                        assert_eq!(target, Target::package("blaze-mcp", &counting).expect("wire text"));
                         assert_eq!(mode, CompileMode::Jit { eager: true });
                     }
                     Request::Check { .. } | Request::Run { .. } | Request::Test { .. }

@@ -311,7 +311,9 @@ pub fn send_process_signal(pid: u32, sigkill: bool) -> Result<(), SignalError> {
     if pid == 0 {
         return Err(SignalError::PidZero);
     }
-    let raw_pid = i32::try_from(pid).map_err(|_| SignalError::PidOutOfRange { pid })?;
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return Err(SignalError::PidOutOfRange { pid });
+    };
 
     const SIGKILL: i32 = 9;
     const SIGTERM: i32 = 15;

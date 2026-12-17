@@ -126,11 +126,24 @@ pub fn workspace_hash_hex(workspace_root: &str) -> [u8; WORKSPACE_HASH_HEX_LEN] 
     out
 }
 
-fn validate_workspace_hash_hex(ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN]) -> Result<&str, &'static str> {
+fn session_path(
+    ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN],
+    name: &str,
+    suffix: &str,
+) -> Result<CompactString, &'static str> using alloc: Alloc<'_> {
     if !ws_hex.iter().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
         return Err("workspace hash must be 12 lowercase ASCII hex characters");
     }
-    core::str::from_utf8(ws_hex).map_err(|_| "workspace hash must be valid ASCII")
+    validate_session_name(name)?;
+    let mut out = CompactString::from_str(REPL_SESSION_FOLDER);
+    out.push('/');
+    for &digit in ws_hex {
+        out.push(char::from(digit));
+    }
+    out.push('-');
+    out.push_str(name);
+    out.push_str(suffix);
+    Ok(out)
 }
 
 /// Relative path beneath `~/.blaze/` for the file-backed `.blzrepl` snapshot:
@@ -139,15 +152,7 @@ pub fn session_snapshot_rel(
     ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN],
     name: &str,
 ) -> Result<CompactString, &'static str> using alloc: Alloc<'_> {
-    let ws = validate_workspace_hash_hex(ws_hex)?;
-    validate_session_name(name)?;
-    let mut out = CompactString::from_str(REPL_SESSION_FOLDER);
-    out.push('/');
-    out.push_str(ws);
-    out.push('-');
-    out.push_str(name);
-    out.push_str(".blzrepl");
-    Ok(out)
+    session_path(ws_hex, name, ".blzrepl")
 }
 
 /// Relative path beneath `~/.blaze/` for the optional private `0600` Unix socket:
@@ -156,15 +161,7 @@ pub fn session_socket_rel(
     ws_hex: &[u8; WORKSPACE_HASH_HEX_LEN],
     name: &str,
 ) -> Result<CompactString, &'static str> using alloc: Alloc<'_> {
-    let ws = validate_workspace_hash_hex(ws_hex)?;
-    validate_session_name(name)?;
-    let mut out = CompactString::from_str(REPL_SESSION_FOLDER);
-    out.push('/');
-    out.push_str(ws);
-    out.push('-');
-    out.push_str(name);
-    out.push_str(".sock");
-    Ok(out)
+    session_path(ws_hex, name, ".sock")
 }
 
 /// Validate decoded source before dispatching an eval that may reset the session.

@@ -4,7 +4,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::cap::{self, BrandedVec};
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, Vec, replace_linear};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, Vec, replace_linear};
 
 use crate::model::{DocId, Edge, EdgeKind};
 use crate::{narrow, u64_to_f64};
@@ -33,7 +33,7 @@ pub struct EntityGraph<A: Allocator + Clone> {
     edges: cap::Vec<Edge>,
     // Keep the cache with the public, replaceable graph. The same edges can
     // yield different ranks for different document counts.
-    pub(crate) authority: Vec<f32, A>,
+    pub(crate) authority: cap::Vec<f32>,
     pub(crate) authority_doc_count: Option<usize>,
     max_cochange_group: usize,
     alloc: A,
@@ -42,6 +42,7 @@ pub struct EntityGraph<A: Allocator + Clone> {
 impl<A: Allocator + Clone> Drop for EntityGraph<A> {
     fn drop(&mut self) {
         let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.authority, cap::Vec::new()).drop_with(storage.handle());
         replace_linear(&mut self.edges, cap::Vec::new()).drop_with(storage.handle());
     }
 }
@@ -51,7 +52,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
             edges: cap::Vec::new(),
-            authority: Vec::new_in(alloc.clone()),
+            authority: cap::Vec::new(),
             authority_doc_count: None,
             max_cochange_group: MAX_COCHANGE_GROUP,
             alloc,
@@ -136,7 +137,23 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         max_iters: usize,
         eps: f32,
     ) -> Vec<f32, A> {
-        self.personalized_pagerank(doc_count, &[], damping, max_iters, eps)
+        if doc_count == 0 || doc_count > MAX_RANK_DOCS {
+            return Vec::new_in(self.alloc.clone());
+        }
+        let mut result = Vec::from_elem_in(0.0, doc_count, self.alloc.clone());
+        BrandedAlloc::scope(&self.alloc, |cx| {
+            self.rank(result.as_mut_slice(), &[], damping, max_iters, eps, cx);
+        });
+        result
+    }
+
+    pub(crate) fn refresh_authority(&mut self, count: usize, damping: f32, iters: usize, eps: f32) {
+        let storage = Erased::new(&self.alloc);
+        let ranks = with alloc = storage.handle() {
+            self.personalized_pagerank(count, &[], damping, iters, eps)
+        };
+        replace_linear(&mut self.authority, ranks).drop_with(storage.handle());
+        self.authority_doc_count = Some(count);
     }
 
     /// Computes deterministic seed-biased Personalized PageRank over `0..doc_count`,
@@ -152,26 +169,27 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         damping: f32,
         max_iters: usize,
         eps: f32,
-    ) -> Vec<f32, A> {
+    ) -> cap::Vec<f32> using alloc: Alloc<'_> {
         if doc_count == 0 || doc_count > MAX_RANK_DOCS {
-            return Vec::new_in(self.alloc.clone());
+            return cap::Vec::new();
         }
+        let mut result = cap::Vec::from_elem(0.0, doc_count);
         BrandedAlloc::scope(&self.alloc, |cx| {
-            self.rank(doc_count, seeds, damping, max_iters, eps, cx)
-        })
+            self.rank(result.as_mut_slice(), seeds, damping, max_iters, eps, cx);
+        });
+        result
     }
 
     fn rank(
         &self,
-        doc_count: usize,
+        result: &mut [f32],
         seeds: &[(DocId, f32)],
         damping: f32,
         max_iters: usize,
         eps: f32,
         cx: &BrandedAlloc<'_, &A>,
-    ) -> Vec<f32, A> {
-        // Either buffer can become the public result after the final swap.
-        let mut rank = Vec::with_capacity_in(doc_count, self.alloc.clone());
+    ) {
+        let doc_count = result.len();
 
         let d = if damping.is_finite() {
             damping.clamp(0.0, 0.999)
@@ -222,11 +240,18 @@ impl<A: Allocator + Clone> EntityGraph<A> {
             }
         }
 
-        rank.resize(doc_count, narrow(inv_n));
-        let mut next = Vec::with_capacity_in(doc_count, self.alloc.clone());
-        next.resize(doc_count, 0.0f32);
-
+        result.fill(narrow(inv_n));
+        let mut scratch = LinearGuard::new(
+            BrandedVec::from_elem_in(cx, 0.0f32, doc_count),
+            |v| v.drop_with(cx),
+        );
+        let mut in_scratch = false;
         for _ in 0..max_iters {
+            let (rank, next) = if in_scratch {
+                (scratch.as_slice(), &mut *result)
+            } else {
+                (&*result, scratch.as_mut_slice())
+            };
             let mut dangling_mass = 0.0f64;
             for (&r, &os) in rank.iter().zip(out_sum.iter()) {
                 if os <= 0.0 {
@@ -257,25 +282,28 @@ impl<A: Allocator + Clone> EntityGraph<A> {
             for (&old, &new_val) in rank.iter().zip(next.iter()) {
                 diff += blaze_math::abs(f64::from(new_val) - f64::from(old));
             }
-            core::mem::swap(&mut rank, &mut next);
+            in_scratch = !in_scratch;
             if diff < f64::from(tol) {
                 break;
             }
         }
 
         // Normalize so mean authority across all documents equals 1.0.
-        let total_mass: f64 = rank.iter().map(|&v| f64::from(v)).sum();
+        let final_ranks = if in_scratch { scratch.as_slice() } else { &*result };
+        let total_mass: f64 = final_ranks.iter().map(|&v| f64::from(v)).sum();
         if total_mass > 0.0 {
             let scale = n / total_mass;
-            for slot in rank.iter_mut() {
-                *slot = narrow(f64::from(*slot) * scale);
+            if in_scratch {
+                for (slot, &rank) in result.iter_mut().zip(scratch.iter()) {
+                    *slot = narrow(f64::from(rank) * scale);
+                }
+            } else {
+                for slot in result.iter_mut() {
+                    *slot = narrow(f64::from(*slot) * scale);
+                }
             }
         } else {
-            for slot in rank.iter_mut() {
-                *slot = 1.0;
-            }
+            result.fill(1.0);
         }
-
-        rank
     }
 }
