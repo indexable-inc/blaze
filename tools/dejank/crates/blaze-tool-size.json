@@ -82,6 +82,7 @@
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 5 to zero. No local compilation.",
     "H360 P2 (src/size_command.rs). Use a guarded buffer for JSON escaping. Report length, reservation, encoding and rendering failures and retain serializer-owned values.",
     "H411 diff_rows uses key_runs for equal sorted keys with checked byte totals. JSON rows retain Value::List storage. No public panic targets found.",
-    "H443 Used allocator-aware text formatting for wide deltas and guarded formatting for unexpected test errors."
+    "H443 Used allocator-aware text formatting for wide deltas and guarded formatting for unexpected test errors.",
+    "H476 capped individual string-table names at 1 MiB and charged expanded names and section copies together. Baseline JSON checks row and key counts before tree allocation. File paths use the shared file_location resolver, reject ambiguous Windows roots and are limited to 4096 bytes and 128 components. Saving rechecks the original input identity and rejects links and special files. Added name, JSON shape, path and save-target regression cases and simplified test assertions. Static review only."
   ]
 }

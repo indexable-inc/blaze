@@ -124,13 +124,14 @@ impl Analysis {
 ///
 /// Fails on a malformed rules file, an unloadable or unparseable source path,
 /// an invalid tree-sitter query, an unbound variable at evaluation, or
-/// overlapping rewrites.
+/// overlapping rewrites. Resource limits include 64 MiB of unique replacement text.
 pub fn analyze(rules: &str, paths: &[PathBuf]) -> Result<Analysis, Error> {
+    const MAX_REPLACEMENT_BYTES: usize = 64 << 20;
     let program = Program::parse(rules)?;
     let corpus = Corpus::load(paths)?;
     let facts = eval::TreeFacts::new(&program, &corpus)?;
     let (database, planned) = astlog_engine::run(&program, &facts)?;
-    let edits = rewrite::collect(&corpus, &planned)?;
+    let edits = rewrite::collect(&corpus, &planned, MAX_REPLACEMENT_BYTES)?;
     drop(planned);
     drop(facts);
     Ok(Analysis { program, corpus, database, edits })

@@ -32,6 +32,8 @@ pub enum SourceError {
 
     Query { line: usize, source: tree_sitter::QueryError },
 
+    QueryLimit { line: usize, path: PathBuf, resource: &'static str, cap: usize },
+
     PredicateUnsupported { line: usize },
 
     CaptureIndex { line: usize, index: u32 },
@@ -71,6 +73,9 @@ impl fmt::Display for SourceError {
                 write!(f, "rules:{line}: unknown language `{name}`")
             }
             Self::Query { line, .. } => write!(f, "rules:{line}: invalid tree-sitter query"),
+            Self::QueryLimit { line, path, resource, cap } => write!(
+                f, "rules:{line}: {resource} limit exceeded in {} (cap {cap})", path.display()
+            ),
             Self::PredicateUnsupported { line } => write!(
                 f,
                 "rules:{line}: `#` predicates are not supported in match queries; constrain with \
@@ -110,6 +115,7 @@ impl core::error::Error for SourceError {
             | Self::PathNotUtf8 { .. }
             | Self::ParseFile { .. }
             | Self::CorpusLimit { .. }
+            | Self::QueryLimit { .. }
             | Self::UnknownLangName { .. }
             | Self::PredicateUnsupported { .. }
             | Self::CaptureIndex { .. }

@@ -77,9 +77,10 @@ impl Reader<'_> {
             match c {
                 '"' => return Ok(Sexpr::Str { text, line }),
                 '\\' => {
+                    let escape_line = self.line;
                     let Some(escaped) = self.bump() else {
                         return Err(Error::Dsl {
-                            line: self.line,
+                            line: escape_line,
                             message: "dangling `\\` at end of input".to_owned(),
                         });
                     };
@@ -89,8 +90,8 @@ impl Reader<'_> {
                         '"' | '\\' => text.push(escaped),
                         other => {
                             return Err(Error::Dsl {
-                                line: self.line,
-                                message: format!("unknown escape `\\{other}`"),
+                                line: escape_line,
+                                message: format!("unknown escape `\\{}`", other.escape_debug()),
                             });
                         }
                     }
@@ -106,6 +107,12 @@ impl Reader<'_> {
         while let Some(&c) = self.chars.peek() {
             if c.is_whitespace() || matches!(c, '(' | ')' | '"' | ';') {
                 break;
+            }
+            if c.is_control() {
+                return Err(Error::Dsl {
+                    line,
+                    message: format!("control character {c:?} in bare atom"),
+                });
             }
             text.push(c);
             if text.len() > 256 {
@@ -132,7 +139,7 @@ impl Reader<'_> {
         match c {
             '(' => {
                 let line = self.line;
-                if depth == MAX_DEPTH {
+                if depth >= MAX_DEPTH {
                     return Err(Error::TooDeep { line, max: MAX_DEPTH });
                 }
                 self.bump();

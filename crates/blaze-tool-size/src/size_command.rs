@@ -18,12 +18,13 @@ use bstd::cli::ParseOutcome;
 use bstd::data::{Int, Map, Value};
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Dir, Fs, ReadWrite};
+use bstd::fs::{Dir, EntryKind, Fs, Look, ReadWrite};
 use bstd::mem::{Bytes, Frame, Tag};
 use bstd::out::Out;
 use bstd::path::Path;
 
 use crate::CliError;
+use blaze_tool_rt::checkout::file_location;
 use blaze_tool_rt::guarded::{Guarded, Scratch, format_scratch, guard};
 
 // Bound owned rows independently of file size. A small on-disk symbol can
@@ -291,18 +292,44 @@ fn parse_report_rows(value: &Value<Alloc<'_>>, symbols: bool, rows: &mut Vec<Row
 }
 
 fn parse_baseline<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Guarded<'a, SizeReport>, CliError> {
+    use bstd::json::Event;
+
     let invalid = |err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
         &format_args!("blaze size: invalid baseline JSON: {err}"),
     ));
     let limits = bstd::json::Limits { most_depth: 3, ..bstd::json::Limits::SHIPPED };
-    // Check before building a tree. A dense list of scalar values can amplify
-    // the JSON byte limit many times over. Each three-field row uses 8 events.
+    // Bound actual allocations before building the tree. An event count alone
+    // allows eight scalar list entries per row, or millions of keys in one map.
     let mut reader = bstd::json::Reader::new_in(bytes, limits, alloc).map_err(invalid)?;
-    let mut remaining = 12 + 8 * MAX_REPORT_ROWS;
-    while reader.next().map_err(invalid)?.is_some() {
-        remaining = remaining.checked_sub(1).ok_or(CliError::Text {
-            what: "blaze size: baseline exceeds the report limit",
-        })?;
+    let bad_shape = || CliError::Text { what: "blaze size: invalid baseline structure" };
+    let mut depth = 0usize;
+    let mut root_keys = 4usize;
+    let mut row_keys = 0usize;
+    let mut remaining = MAX_REPORT_ROWS;
+    while let Some(item) = reader.next().map_err(invalid)? {
+        match item.event {
+            Event::StartMap if depth == 0 => depth = 1,
+            Event::StartList if depth == 1 => depth = 2,
+            Event::StartMap if depth == 2 => {
+                remaining = remaining.checked_sub(1).ok_or(CliError::Text {
+                    what: "blaze size: baseline exceeds the report limit",
+                })?;
+                row_keys = 3;
+                depth = 3;
+            }
+            Event::EndMap | Event::EndList => depth = depth.checked_sub(1).ok_or_else(bad_shape)?,
+            Event::Key(key) => {
+                // Each ASCII byte of a known key can occupy six JSON bytes.
+                if key.raw().len() > 6 * "top_symbols".len() {
+                    return Err(bad_shape());
+                }
+                let left = if depth == 1 { &mut root_keys } else { &mut row_keys };
+                *left = left.checked_sub(1).ok_or_else(bad_shape)?;
+            }
+            Event::Text(_) | Event::Int(_) if depth == 1 || depth == 3 => {}
+            Event::StartMap | Event::StartList | Event::Text(_) | Event::Int(_)
+            | Event::Null | Event::Float(_) | Event::Bool(_) => return Err(bad_shape()),
+        }
     }
     let value = bstd::json::read_in(bytes, limits, alloc).map_err(invalid)?;
     baseline_report(&value, alloc).ok_or(CliError::Text { what: "blaze size: invalid baseline report" })
@@ -445,46 +472,6 @@ fn render_diff_human<'a>(diff: &SizeDiff<'_, '_>, caps: Caps, alloc: Alloc<'a>) 
     Ok(out)
 }
 
-fn file_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<ReadWrite>, Path), CliError> {
-    let is_separator = |ch| ch == '/' || (cfg!(windows) && ch == '\\');
-    if matches!(raw.rsplit(is_separator).next(), None | Some("" | "." | "..")) {
-        return Err(CliError::Usage("blaze size: expected a file path"));
-    }
-    let absolute = blaze_paths::strip_absolute_prefix(raw)
-        .filter(|_| cfg!(windows) || raw.starts_with('/'));
-    if cfg!(windows) && absolute.is_none() && raw.starts_with('\\') {
-        return Err(CliError::Usage("blaze size: use a workspace-relative or drive-absolute path"));
-    }
-    let relative = absolute.unwrap_or(raw);
-    if cfg!(windows) && relative.contains(':') {
-        return Err(CliError::Usage("blaze size: nested drive names and alternate streams are unsupported"));
-    }
-    let normalized = with alloc = alloc {
-        let mut normalized = guard(String::new(), alloc);
-        for part in relative.split(is_separator) {
-            if part.is_empty() || part == "." {
-                continue;
-            }
-            if !normalized.is_empty() {
-                normalized.0.push('/');
-            }
-            normalized.0.push_str(part);
-        }
-        normalized
-    };
-    let Some(relative) = absolute else {
-        return Ok((fs.root(), Path::new(normalized.as_str())?));
-    };
-    let root = raw.strip_suffix(relative)
-        .ok_or(CliError::Usage("blaze size: invalid absolute path prefix"))?;
-    let Some((folder, leaf)) = normalized.as_str().rsplit_once('/') else {
-        return Err(CliError::Usage("blaze size: absolute paths must name a file below a directory"));
-    };
-    let dir = fs.home(cx, root, &Path::new(folder)?)
-        .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
-    Ok((dir, Path::new(leaf)?))
-}
-
 // A sparse file's metadata alone must not authorize an address-space-sized frame.
 const MAX_BINARY_BYTES: usize = 1 << 30;
 
@@ -494,9 +481,9 @@ fn read_input<T>(
     path: &Path,
     limit: usize,
     decode: impl FnOnce(&[u8]) -> Result<T, CliError>,
-) -> Result<T, CliError> {
+) -> Result<(T, Look), CliError> {
     let before = dir.look(cx, path)?;
-    if before.look.kind != bstd::fs::EntryKind::File {
+    if before.look.kind != EntryKind::File {
         return Err(CliError::Usage("blaze size: expected a regular input file"));
     }
     let oversized = || CliError::Text { what: "blaze size: input exceeds this machine's address space" };
@@ -521,7 +508,7 @@ fn read_input<T>(
     {
         return Err(CliError::Text { what: "blaze size: input changed while reading" });
     }
-    decode(bytes.as_slice())
+    Ok((decode(bytes.as_slice())?, before.look))
 }
 
 pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, heap: &Heap) -> Result<Status, CliError> {
@@ -538,7 +525,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
         return Err(CliError::Usage("blaze size requires exactly one binary path"));
     };
     let (bin_dir, bin_path) = file_location(cx, fs, bin, alloc)?;
-    let mut report = read_input(cx, &bin_dir, &bin_path, MAX_BINARY_BYTES, |bytes| match formats::analyze(bytes, alloc) {
+    let (mut report, input) = read_input(cx, &bin_dir, &bin_path, MAX_BINARY_BYTES, |bytes| match formats::analyze(bytes, alloc) {
         Some(report) => Ok(report),
         None => Err(CliError::Text { what: "blaze size: malformed or unsupported binary (expected Mach-O 64, ELF 64, or PE)" }),
     })?;
@@ -546,9 +533,10 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
 
     let baseline = if let Some(path) = parsed.opt("diff") {
         let (dir, path) = file_location(cx, fs, path, alloc)?;
-        Some(read_input(cx, &dir, &path, bstd::json::Limits::SHIPPED.most_bytes, |bytes| {
+        let (report, _) = read_input(cx, &dir, &path, bstd::json::Limits::SHIPPED.most_bytes, |bytes| {
             parse_baseline(bytes, alloc)
-        })?)
+        })?;
+        Some(report)
     } else {
         None
     };
@@ -581,14 +569,6 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
     };
     if let Some(path) = parsed.opt("save-baseline") {
         let (dir, path) = file_location(cx, fs, path, alloc)?;
-        let input = bin_dir.stat(cx, &bin_path)?.ok_or(CliError::Text {
-            what: "blaze size: input vanished before saving baseline",
-        })?;
-        if let Some(output) = dir.stat(cx, &path)? {
-            if (input.stamp.dev, input.stamp.ino) == (output.stamp.dev, output.stamp.ino) {
-                return Err(CliError::Usage("blaze size: baseline output would overwrite the input binary"));
-            }
-        }
         let baseline_json;
         let json = if baseline.is_none() && parsed.flag("json") {
             rendered
@@ -598,6 +578,21 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
         };
         if json.len() > bstd::json::Limits::SHIPPED.most_bytes {
             return Err(CliError::Text { what: "blaze size: report exceeds the baseline JSON input limit" });
+        }
+        if bin_dir.look(cx, &bin_path)?.look != input {
+            return Err(CliError::Text { what: "blaze size: input changed before saving baseline" });
+        }
+        let output = dir.look(cx, &path)?.look;
+        match output.kind {
+            EntryKind::Gone => {}
+            EntryKind::File => {
+                if (input.dev, input.ino) == (output.dev, output.ino) {
+                    return Err(CliError::Usage("blaze size: baseline output would overwrite the input binary"));
+                }
+            }
+            EntryKind::Link | EntryKind::Dir | EntryKind::Other | EntryKind::Unknown => {
+                return Err(CliError::Usage("blaze size: expected a regular baseline output file"));
+            }
         }
         blaze_tool_rt::env_files::replace_synced(cx, &dir, &path, json.as_bytes())?;
     }
@@ -615,21 +610,6 @@ mod tests {
     use bstd::args::ArgList;
     use bstd::fs::{Content, Durable};
     use bstd::io::{Io, Limits, SimWorld};
-
-    #[derive(Clone, Copy)]
-    enum TestIgnore {
-        UnexpectedInAssert,
-    }
-
-    impl bstd::error::Why for TestIgnore {
-        fn id(self) -> &'static str {
-            match self {
-                TestIgnore::UnexpectedInAssert => {
-                    "unexpected-in-assert: test assertion formatted an unexpected error before panicking"
-                }
-            }
-        }
-    }
 
     fn fixture<'a>(total: u64, symbols: &[(&str, u64)], alloc: Alloc<'a>) -> Guarded<'a, SizeReport> {
         let mut report = SizeReport::new(total, Format::Elf, alloc);
@@ -656,9 +636,7 @@ mod tests {
         ];
         diff.total.bytes() == 100
             && diff.percent() == Some(50.0)
-            && diff.sections.len() == 1
-            && diff.sections[0].name == ".text"
-            && diff.sections[0].bytes() == 50
+            && matches!(diff.sections.as_slice(), [row] if row.name == ".text" && row.bytes() == 50)
             && diff.symbols.len() == expected.len()
             && diff.symbols.iter().zip(expected).all(|(row, expected)| (row.name, row.bytes(), row.status()) == expected)
     }
@@ -688,6 +666,18 @@ mod tests {
     }
 
     #[test]
+    fn baseline_rejects_scalars_in_row_lists_and_wide_maps_before_tree_allocation() {
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        for input in [r#"{"sections":[1]}"#, r#"{"sections":[{"a":1,"b":2,"c":3,"d":4}]}"#] {
+            assert!(matches!(
+                parse_baseline(input.as_bytes(), erased.handle()),
+                Err(CliError::Text { what: "blaze size: invalid baseline structure" })
+            ));
+        }
+    }
+
+    #[test]
     fn duplicate_symbols_aggregate_before_diff_and_fail_on_overflow() {
         let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
@@ -697,6 +687,33 @@ mod tests {
         assert!(diff(&before.0, &after.0, alloc).expect("diff").symbols.is_empty());
         let overflow = fixture(100, &[("x", u64::MAX), ("x", 1)], alloc);
         assert!(diff(&overflow.0, &after.0, alloc).is_none());
+    }
+
+    #[test]
+    fn file_locations_bound_prefix_walks_and_reject_device_names_on_windows() {
+        let io = Io::simulated(SimWorld::new(2, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("files");
+        let alloc = blaze_own::testing::heap().alloc();
+        let locate = |path: &str| file_location(&cx, &fs, path, alloc);
+        let long = [b'a'; bstd::vfs::MAX_PATH_LEN + 1];
+        assert!(matches!(locate(core::str::from_utf8(&long).expect("ASCII")), Err(CliError::Usage(_))));
+        let mut deep = guard(String::new(), alloc);
+        with alloc = alloc {
+            for _ in 0..128 {
+                deep.0.push_str("a/");
+            }
+            deep.0.push('b');
+        }
+        assert!(matches!(locate(deep.as_str()), Err(CliError::Usage(_))));
+        assert!(locate(deep.as_str().strip_prefix("a/").expect("first directory")).is_ok());
+        let drive_leaf = if cfg!(windows) { "C:/dir/D:other" } else { "/dir/D:other" };
+        assert!(matches!(locate(drive_leaf), Err(CliError::Path(_))));
+        if cfg!(windows) {
+            for path in ["//server/share/file", "/folder/file", "dir/NUL.exe", "C:/dir/.. /file", "file:stream"] {
+                assert!(locate(path).is_err(), "{path}");
+            }
+        }
     }
 
     #[test]
@@ -716,16 +733,15 @@ mod tests {
         let bin = Path::new("program").expect("path");
         let dir = fs.root();
         let extra = args(&["blaze", "size", "program", "--", "extra"]);
-        match run(&cx, &extra, &fs, None, &out, heap) {
-            Err(CliError::Usage(_)) => {}
-            Err(err) => {
-                let shown = format_scratch(alloc.local(), format_args!("{err:?}"));
-                bstd::error::ignored(err, TestIgnore::UnexpectedInAssert);
-                panic!("expected CliError::Usage, got Err({shown})");
-            }
-            Ok(status) => panic!("expected CliError::Usage, got Ok({status:?})"),
-        }
+        let result = run(&cx, &extra, &fs, None, &out, heap);
+        assert!(matches!(&result, Err(CliError::Usage(_))), "unexpected extra-argument result {result:?}");
         dir.publish(&cx, &bin, Content::bytes(&elf[..64]), Durable::No).expect("initial binary");
+        let link = dir.name().child("link.json").expect("link name");
+        io.with_sim(|sim| sim.symlink(&link, "missing")).expect("simulation");
+        for path in ["link.json", "program"] {
+            let rejected = args(&["blaze", "size", "program", "--save-baseline", path, "--json"]);
+            assert!(matches!(run(&cx, &rejected, &fs, None, &out, heap), Err(CliError::Usage(_))));
+        }
         let save = args(&["blaze", "size", "program", "--save-baseline", "baseline.json", "--json"]);
         assert_eq!(run(&cx, &save, &fs, None, &out, heap).expect("save baseline"), Status::OK);
         io.script(|host| host.out.clear()).expect("stdout");
@@ -750,7 +766,7 @@ mod tests {
         let report = fixture(100, &[("name\u{1b}╭│", 2)], alloc);
         let size = render_size_json(&report.0, alloc).expect("size JSON");
         let parsed = parse_baseline(size.as_bytes(), alloc).expect("baseline");
-        assert_eq!(parsed.0.symbols[0].name.as_str(), "name\u{1b}╭│");
+        assert!(matches!(parsed.0.symbols.as_slice(), [row] if row.name.as_str() == "name\u{1b}╭│"));
         let before = fixture(100, &[], alloc);
         let change = diff(&before.0, &report.0, alloc).expect("diff");
         let diff = render_diff_json(&change, alloc).expect("diff JSON");

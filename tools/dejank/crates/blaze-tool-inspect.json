@@ -75,6 +75,7 @@
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 3 to zero. No local compilation.",
     "H360 P2 (src/inspect_command.rs). Keep a single guarded list of context files. Share paths in the request frame, deduplicate with cap::Set and preserve UTF-8 and edition errors.",
     "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found. Path normalization accepts dot and repeated separators that SafeRelPath rejects.",
-    "H443 Clarified filesystem and allocator documentation. The excluded integration test still uses host APIs."
+    "H443 Clarified filesystem and allocator documentation. The excluded integration test still uses host APIs.",
+    "H476 Static audit bounded target and import names before path expansion, rejected control characters and empty item segments, and surfaced confined read failures after positive context probes. Added selector boundary coverage, propagated test setup and decoding failures, and derived the expected line count from the fixture. No local compilation or tests."
   ]
 }

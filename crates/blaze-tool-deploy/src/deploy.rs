@@ -77,8 +77,13 @@ const MAX_DEPLOY_FILE_BYTES: u64 = 16 << 20;
 const MAX_DEPLOY_TOTAL_BYTES: u64 = 128 << 20;
 /// Maximum byte length of a server HTTP response body (4 MiB, rule 18).
 const MAX_RESPONSE_BYTES: usize = 4 << 20;
+const MAX_ENDPOINT_TEXT_BYTES: usize = 4096;
+const MAX_TOKEN_BYTES: usize = 8192;
+const MAX_REASON_BYTES: usize = 16 << 10;
+const MAX_RESPONSE_ITEMS: usize = 16_384;
 const RESPONSE_LIMITS: JsonLimits = JsonLimits {
     most_bytes: MAX_RESPONSE_BYTES,
+    most_depth: 8,
     ..JsonLimits::SHIPPED
 };
 /// Maximum number of HTTP exchanges in one deploy session: negotiate + upload + build (rule 18).
@@ -316,6 +321,11 @@ pub(crate) struct ServerUrl<'a> {
 
 impl<'a> ServerUrl<'a> {
     pub(crate) fn parse_in(raw: &str, alloc: Alloc<'a>) -> Result<Self, DeployError<'a>> {
+        if raw.len() > MAX_ENDPOINT_TEXT_BYTES || raw.chars().any(char::is_control) {
+            return Err(DeployError::InvalidServerUrl {
+                why: "deploy server URL exceeds 4096 bytes or contains control characters",
+            });
+        }
         let trimmed = raw.trim().trim_end_matches('/');
         if !trimmed.is_ascii() || trimmed.contains(['?', '#', '%']) {
             return Err(DeployError::InvalidServerUrl {
@@ -388,6 +398,9 @@ impl<'a> DeployToken<'a> {
     pub(crate) fn parse_in(raw: &str, alloc: Alloc<'a>) -> Result<Self, DeployError<'a>> {
         if raw.is_empty() {
             return Err(DeployError::InvalidToken { why: "deploy auth token cannot be empty" });
+        }
+        if raw.len() > MAX_TOKEN_BYTES {
+            return Err(DeployError::InvalidToken { why: "deploy auth token exceeds 8192 bytes" });
         }
         if raw.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
             return Err(DeployError::InvalidToken {
@@ -562,7 +575,7 @@ fn cli_error(err: DeployError<'static>) -> CliError {
 
 /// Returns `true` when `name` is an excluded directory at any depth.
 pub(crate) fn is_excluded_dir(name: &str) -> bool {
-    EXCLUDED_DIRS.contains(&name)
+    EXCLUDED_DIRS.iter().any(|excluded| excluded.eq_ignore_ascii_case(name))
 }
 
 /// Validates that `rel_path` is a strictly relative POSIX path (no leading/trailing `/`,
@@ -986,9 +999,43 @@ pub(crate) fn encode_build_request_in<'a>(
     Ok(with alloc = alloc { copy_bytes(out.as_bytes()) })
 }
 
+/// Bound each collection and the entire tree before allocating values. The byte
+/// limit alone admits millions of small numbers or empty containers.
+fn read_response_in<'a>(
+    body: &[u8],
+    alloc: Alloc<'a>,
+) -> Result<Value<Alloc<'a>>, Guarded<'a, CapString>> {
+    let invalid = |err: bstd::json::Error| format_scratch(alloc, format_args!("{err}"));
+    let mut reader = bstd::json::Reader::new_in(body, RESPONSE_LIMITS, alloc).map_err(invalid)?;
+    let mut counts = [0usize; RESPONSE_LIMITS.most_depth + 1];
+    // Allow a full services list with five fields per record and room for stats.
+    let mut remaining = MAX_RESPONSE_ITEMS * 8;
+    loop {
+        let depth = reader.depth();
+        let Some(item) = reader.next().map_err(invalid)? else { break };
+        let count = counts.get_mut(depth).ok_or_else(|| diagnostic(alloc, "response nesting limit exceeded"))?;
+        match item.event {
+            Event::EndMap | Event::EndList => *count = 0,
+            Event::Key(_) => {}
+            Event::StartList | Event::StartMap | Event::Null | Event::Bool(_)
+            | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                if *count >= MAX_RESPONSE_ITEMS || remaining == 0 {
+                    return Err(diagnostic(alloc, "response item limit exceeded"));
+                }
+                *count += 1;
+                remaining -= 1;
+            }
+        }
+    }
+    read_json_in(body, RESPONSE_LIMITS, alloc).map_err(invalid)
+}
+
 /// Extracts `"error"` (and optional `"detail"`) from a JSON error body, or falls back to trimmed UTF-8 text.
 fn extract_error_reason<'a>(body: &[u8], alloc: Alloc<'a>) -> Guarded<'a, CapString> {
-    if let Ok(Value::Map(ref map)) = read_json_in(body, RESPONSE_LIMITS, alloc) {
+    if body.len() > MAX_REASON_BYTES {
+        return diagnostic(alloc, "server error body exceeds 16 KiB");
+    }
+    if let Ok(Value::Map(ref map)) = read_response_in(body, alloc) {
         if let Some(Value::Text(err)) = map.get("error") {
             let message = err.as_str().trim();
             if !message.is_empty() {
@@ -1015,7 +1062,7 @@ fn response_string<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Guarded<'a, CapString>, DeployError<'a>> {
     let text = map.get(key).and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+        .filter(|s| s.len() <= MAX_ENDPOINT_TEXT_BYTES && !s.trim().is_empty() && !s.chars().any(char::is_control))
         .ok_or_else(|| DeployError::Protocol {
             endpoint,
             detail: format_scratch(alloc, format_args!("missing or invalid response string `{key}`")),
@@ -1031,7 +1078,7 @@ fn response_string<'a>(
     if matches!(key, "url" | "direct_url") {
         let url = Url::parse(text).map_err(|err| DeployError::Protocol {
             endpoint,
-            detail: format_scratch(alloc, format_args!("invalid response URL `{key}`: {err}")),
+            detail: format_scratch(alloc, format_args!("invalid response URL `{key}`: {}", err.why.says())),
         })?;
         if url.origin().is_none() || !matches!(url.scheme().as_str(), "http" | "https") {
             return Err(DeployError::Protocol {
@@ -1072,7 +1119,7 @@ pub(crate) fn decode_negotiate_response_in<'a>(
     body: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<Scratch<'a, FileDigest>, DeployError<'a>> {
-    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_response_in(body, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::Negotiate,
         detail: format_scratch(alloc, format_args!("invalid JSON in negotiate response: {err}")),
     })?;
@@ -1127,7 +1174,7 @@ fn decode_upload_receipt<'a>(
             reason: extract_error_reason(body, alloc),
         });
     }
-    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_response_in(body, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::Upload,
         detail: format_scratch(alloc, format_args!("invalid JSON in upload response: {err}")),
     })?;
@@ -1182,7 +1229,7 @@ pub(crate) fn decode_build_response_in<'a>(
         });
     }
     let endpoint = DeployEndpoint::Build;
-    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_response_in(body, alloc).map_err(|err| DeployError::Protocol {
         endpoint,
         detail: format_scratch(alloc, format_args!("invalid JSON in build response: {err}")),
     })?;
@@ -1494,7 +1541,7 @@ pub(crate) fn decode_binary_deploy_response_in<'a>(
             reason: extract_error_reason(body, alloc),
         });
     }
-    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_response_in(body, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::V1Deploy,
         detail: format_scratch(alloc, format_args!("invalid JSON in /v1/deploy response: {err}")),
     })?;
@@ -1599,7 +1646,7 @@ pub(crate) fn decode_rollback_response_in<'a>(
             reason: extract_error_reason(body, alloc),
         });
     }
-    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_response_in(body, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::V1Rollback,
         detail: format_scratch(alloc, format_args!("invalid JSON in /v1/rollback response: {err}")),
     })?;
@@ -1687,7 +1734,7 @@ pub(crate) fn decode_services_response_in<'a>(
             reason: extract_error_reason(body, alloc),
         });
     }
-    let val = read_json_in(body, RESPONSE_LIMITS, alloc).map_err(|err| DeployError::Protocol {
+    let val = read_response_in(body, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::V1Services,
         detail: format_scratch(alloc, format_args!("invalid JSON in /v1/services response: {err}")),
     })?;
@@ -2714,14 +2761,15 @@ mod tests {
     }
 
     #[test]
-    fn dns_label_validation_and_normalization() {
+    fn dns_label_validation_and_normalization() -> Result<(), core::str::Utf8Error> {
         // Valid labels and Cargo-name normalization (`A-Z` -> `a-z`, `_` -> `-`).
-        assert_eq!(AppName::parse_normalized("my-app").unwrap().as_str(), "my-app");
-        assert_eq!(AppName::parse_normalized("My_Cool_App").unwrap().as_str(), "my-cool-app");
-        assert_eq!(AppName::parse_normalized("a").unwrap().as_str(), "a");
-        assert_eq!(AppName::parse_normalized("app01").unwrap().as_str(), "app01");
-        let max_len = core::str::from_utf8(&[b'a'; 63]).unwrap();
-        assert_eq!(AppName::parse_normalized(max_len).unwrap().as_str(), max_len);
+        let max_len = core::str::from_utf8(&[b'a'; 63])?;
+        for (raw, expected) in [
+            ("my-app", "my-app"), ("My_Cool_App", "my-cool-app"), ("a", "a"),
+            ("app01", "app01"), (max_len, max_len),
+        ] {
+            assert_eq!(AppName::parse_normalized(raw).as_ref().map(AppName::as_str), Ok(expected));
+        }
 
         // Rejects empty, `..`, `.`, leading/trailing `-` or `_`, >63 chars, and invalid chars.
         assert_eq!(AppName::parse_normalized(""), Err(AppNameError::Empty));
@@ -2732,7 +2780,7 @@ mod tests {
         assert_eq!(AppName::parse_normalized("trailing-"), Err(AppNameError::LeadingOrTrailingHyphen));
         assert_eq!(AppName::parse_normalized("_leading"), Err(AppNameError::LeadingOrTrailingHyphen));
         assert_eq!(AppName::parse_normalized("trailing_"), Err(AppNameError::LeadingOrTrailingHyphen));
-        let too_long = core::str::from_utf8(&[b'a'; 64]).unwrap();
+        let too_long = core::str::from_utf8(&[b'a'; 64])?;
         assert_eq!(
             AppName::parse_normalized(too_long),
             Err(AppNameError::TooLong { len: 64, max: 63 })
@@ -2751,18 +2799,20 @@ mod tests {
         ));
 
         // Domain validation protects `https://<app>.<domain>`.
-        assert_eq!(DeployDomain::parse("app.ix.dev").unwrap().as_str(), "app.ix.dev");
-        assert_eq!(DeployDomain::parse("Staging.IX.Dev").unwrap().as_str(), "staging.ix.dev");
+        for (raw, expected) in [("app.ix.dev", "app.ix.dev"), ("Staging.IX.Dev", "staging.ix.dev")] {
+            assert_eq!(DeployDomain::parse(raw).as_ref().map(DeployDomain::as_str), Ok(expected));
+        }
         assert!(DeployDomain::parse("").is_err());
         assert!(DeployDomain::parse("..").is_err());
         assert!(DeployDomain::parse(".app.ix.dev").is_err());
         assert!(DeployDomain::parse("app..ix.dev").is_err());
         assert!(DeployDomain::parse("https://app.ix.dev").is_err());
         assert!(DeployDomain::parse("bad_label.ix.dev").is_err());
+        Ok(())
     }
 
     #[test]
-    fn deterministic_blake3_manifest_and_exclusions() {
+    fn deterministic_blake3_manifest_and_exclusions() -> Result<(), DeployError<'static>> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
 
@@ -2781,6 +2831,8 @@ mod tests {
         assert!(!should_include_path("node_modules/pkg/index.js"));
         assert!(!should_include_path("crates/sub/target/debug/lib.rlib"));
         assert!(!should_include_path("src/.git/config"));
+        assert!(!should_include_path("crates/sub/.GiT/config"));
+        assert!(!should_include_path("src/.BLAZE/cache"));
         assert!(!should_include_path("src/.blaze-write.lock"));
         assert!(!should_include_path("crates/sub/src/.blaze-write.lock"));
         assert!(!should_include_path("/abs/path/src/main.rs"));
@@ -2794,18 +2846,17 @@ mod tests {
             ("src/main.rs", b"fn main() {}"),
             ("Cargo.toml", manifest),
             ("Cargo.lock", b"version = 4\n"),
-        ], alloc);
+        ], alloc)?;
         let snap_b = snapshot_fixture(&[
             ("Cargo.lock", b"version = 4\n"),
             ("Cargo.toml", manifest),
             ("src/main.rs", b"fn main() {}"),
-        ], alloc);
+        ], alloc)?;
 
         assert_eq!(snap_a.manifest_digest, snap_b.manifest_digest);
         assert_eq!(snap_a.files.len(), 3);
-        assert_eq!(snap_a.files[0].path.0.as_str(), "Cargo.lock");
-        assert_eq!(snap_a.files[1].path.0.as_str(), "Cargo.toml");
-        assert_eq!(snap_a.files[2].path.0.as_str(), "src/main.rs");
+        assert!(snap_a.files.iter().map(|file| file.path.as_str())
+            .eq(["Cargo.lock", "Cargo.toml", "src/main.rs"]));
         for (fa, fb) in snap_a.files.iter().zip(snap_b.files.iter()) {
             assert_eq!(fa.path.0.as_str(), fb.path.0.as_str());
             assert_eq!(fa.digest, fb.digest);
@@ -2813,23 +2864,37 @@ mod tests {
         }
 
         // Package name extraction from Cargo.toml.
-        let pkg = parse_package_name_from_cargo_toml(snap_a.root_cargo_toml().unwrap(), alloc).unwrap();
+        let toml = snap_a.root_cargo_toml().ok_or(DeployError::Usage("fixture missing Cargo.toml"))?;
+        let pkg = parse_package_name_from_cargo_toml(toml, alloc)?;
         assert_eq!(pkg.0.as_str(), "demo_app");
-        assert_eq!(AppName::parse_normalized(pkg.0.as_str()).unwrap().as_str(), "demo-app");
+        assert_eq!(fixture_app(pkg.as_str(), alloc)?.as_str(), "demo-app");
 
         // Changing 1 byte in 1 file changes only that file's digest and the aggregate manifest digest.
         let snap_c = snapshot_fixture(&[
             ("Cargo.lock", b"version = 4\n"),
             ("Cargo.toml", manifest),
             ("src/main.rs", b"fn main() { }"),
-        ], alloc);
+        ], alloc)?;
         assert_ne!(snap_a.manifest_digest, snap_c.manifest_digest);
-        assert_eq!(snap_a.files[0].digest, snap_c.files[0].digest);
-        assert_eq!(snap_a.files[1].digest, snap_c.files[1].digest);
-        assert_ne!(snap_a.files[2].digest, snap_c.files[2].digest);
+        assert_eq!(snap_a.files.len(), snap_c.files.len());
+        for (before, after) in snap_a.files.iter().zip(snap_c.files.iter()) {
+            assert_eq!(before.path.as_str(), after.path.as_str());
+            assert_eq!(before.digest != after.digest, before.path.as_str() == "src/main.rs");
+        }
+        Ok(())
     }
 
-    fn snapshot_fixture<'a>(entries: &[(&str, &[u8])], alloc: Alloc<'a>) -> DeploySnapshot<'a> {
+    fn fixture_app<'a>(raw: &str, alloc: Alloc<'a>) -> Result<AppName, DeployError<'a>> {
+        AppName::parse_normalized(raw).map_err(|err| DeployError::InvalidAppName {
+            raw: diagnostic(alloc, raw),
+            err,
+        })
+    }
+
+    fn snapshot_fixture<'a>(
+        entries: &[(&str, &[u8])],
+        alloc: Alloc<'a>,
+    ) -> Result<DeploySnapshot<'a>, DeployError<'a>> {
         let raw_entries = with alloc = alloc {
             let mut raw = Scratch::with_capacity(entries.len());
             for &(path, body) in entries {
@@ -2840,11 +2905,11 @@ mod tests {
             }
             raw
         };
-        DeploySnapshot::from_entries_in(raw_entries, alloc).expect("valid deploy snapshot")
+        DeploySnapshot::from_entries_in(raw_entries, alloc)
     }
 
     #[test]
-    fn protocol_json_codec_and_negotiation_delta() {
+    fn protocol_json_codec_and_negotiation_delta() -> Result<(), DeployError<'static>> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let snap = snapshot_fixture(&[
@@ -2852,44 +2917,51 @@ mod tests {
             ("src/a.rs", b"pub const X: u32 = 1;"),
             // Identical content to src/a.rs to verify blob deduplication.
             ("src/b.rs", b"pub const X: u32 = 1;"),
-        ], alloc);
-        let app = AppName::parse_normalized("payments").unwrap();
-        let domain = DeployDomain::parse(DEFAULT_DOMAIN).unwrap();
+        ], alloc)?;
+        let app = fixture_app("payments", alloc)?;
+        let domain = DeployDomain::parse(DEFAULT_DOMAIN).map_err(|err| DeployError::InvalidDomain {
+            raw: diagnostic(alloc, DEFAULT_DOMAIN), err,
+        })?;
 
         // Case 1: Only the duplicate digest is missing -> uploads 1 blob, counts 2 synced files.
         let mut proto = DeployProtocol::new(app.clone(), domain.clone(), &snap, alloc);
         {
-            let DeployStep::Post { endpoint, body } = proto.start().unwrap() else {
-                panic!("expected negotiate post");
+            let DeployStep::Post { endpoint, body } = proto.start()? else {
+                return Err(DeployError::Usage("expected negotiate post"));
             };
             assert_eq!(endpoint, DeployEndpoint::Negotiate);
-            let neg_json = core::str::from_utf8(body.as_slice()).unwrap();
+            let neg_json = core::str::from_utf8(body.as_slice()).map_err(|err| DeployError::Protocol {
+                endpoint, detail: format_scratch(alloc, format_args!("{err}")),
+            })?;
             assert!(neg_json.contains("\"app\":\"payments\""));
             assert!(neg_json.contains("\"path\":\"Cargo.toml\""));
             assert!(neg_json.contains("\"path\":\"src/a.rs\""));
         }
 
-        let shared_digest = snap.files[1].digest;
+        let shared_digest = FileDigest::hash_bytes(b"pub const X: u32 = 1;");
         let neg_reply = format(TestHeap, format_args!(r#"{{"missing":["{shared_digest}","{shared_digest}"]}}"#));
         {
-            let DeployStep::Post { endpoint, body } = proto.on_response(200, neg_reply.as_bytes()).unwrap() else {
-                panic!("expected upload post");
+            let DeployStep::Post { endpoint, body } = proto.on_response(200, neg_reply.as_bytes())? else {
+                return Err(DeployError::Usage("expected upload post"));
             };
             assert_eq!(endpoint, DeployEndpoint::Upload);
-            let up_val = read_json_in(body.as_slice(), JsonLimits::SHIPPED, alloc).unwrap();
-            let Value::Map(ref up_map) = up_val else { panic!("expected map") };
-            let Some(Value::List(blobs)) = up_map.get("blobs") else { panic!("expected blobs list") };
+            let up_val = read_json_in(body.as_slice(), JsonLimits::SHIPPED, alloc)
+                .map_err(|err| DeployError::Protocol {
+                    endpoint, detail: format_scratch(alloc, format_args!("{err}")),
+                })?;
+            let blobs = up_val.as_map().and_then(|map| map.get("blobs")).and_then(Value::as_list)
+                .ok_or(DeployError::Usage("expected upload blobs list"))?;
             assert_eq!(blobs.len(), 1, "identical missing blobs must be deduplicated");
         }
 
-        let DeployStep::Post { endpoint, .. } = proto.on_response(200, br#"{"ok":true,"stored":1}"#).unwrap() else {
-            panic!("expected build post");
-        };
-        assert_eq!(endpoint, DeployEndpoint::Build);
+        assert!(matches!(
+            proto.on_response(200, br#"{"ok":true,"stored":1}"#)?,
+            DeployStep::Post { endpoint: DeployEndpoint::Build, .. }
+        ));
 
         let build_reply = br#"{"ok":true,"app":"payments","url":"https://payments.app.ix.dev","code_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","generation":2,"migrated_instances":4,"exec_mode":"native","direct_url":"http://localhost/payments"}"#;
-        let DeployStep::Done(outcome) = proto.on_response(200, build_reply).unwrap() else {
-            panic!("expected Done");
+        let DeployStep::Done(outcome) = proto.on_response(200, build_reply)? else {
+            return Err(DeployError::Usage("expected completed deployment"));
         };
         assert_eq!(outcome.synced_files, 2);
         assert_eq!(outcome.total_files, 3);
@@ -2904,11 +2976,11 @@ mod tests {
 
         // Case 2: 0 missing blobs -> skips upload completely!
         let mut proto2 = DeployProtocol::new(app.clone(), domain.clone(), &snap, alloc);
-        drop(proto2.start().unwrap());
-        let DeployStep::Post { endpoint, .. } = proto2.on_response(200, br#"{"missing":[]}"#).unwrap() else {
-            panic!("expected direct build post");
-        };
-        assert_eq!(endpoint, DeployEndpoint::Build, "0 missing blobs must skip /_deploy/upload");
+        drop(proto2.start()?);
+        assert!(matches!(
+            proto2.on_response(200, br#"{"missing":[]}"#)?,
+            DeployStep::Post { endpoint: DeployEndpoint::Build, .. }
+        ), "0 missing blobs must skip /_deploy/upload");
 
         // Case 3: Server refuses incompatible schema migration loudly (combining error + detail).
         let err = proto2
@@ -2917,62 +2989,90 @@ mod tests {
                 br#"{"ok":false,"app":"payments","error":"incompatible schema migration","detail":"missing field balance"}"#,
             )
             .err()
-            .expect("expected BuildRefused");
+            .ok_or(DeployError::Usage("expected BuildRefused"))?;
         let msg = format(TestHeap, format_args!("{err}"));
         assert!(msg.contains("incompatible schema migration: missing field balance"), "{msg}");
 
         // Case 4: Server asks for a digest not in our snapshot -> loud Protocol error.
         let mut proto3 = DeployProtocol::new(app, domain, &snap, alloc);
-        drop(proto3.start().unwrap());
+        drop(proto3.start()?);
         let bad = proto3
             .on_response(
                 200,
                 br#"{"missing":["ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]}"#,
             )
             .err()
-            .expect("unknown digest must fail loudly");
+            .ok_or(DeployError::Usage("unknown digest must fail loudly"))?;
         assert!(matches!(bad, DeployError::Protocol { endpoint: DeployEndpoint::Negotiate, .. }));
+        Ok(())
     }
 
     #[test]
-    fn refuses_partial_upload_and_malformed_success() {
+    fn refuses_partial_upload_and_malformed_success() -> Result<(), DeployError<'static>> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let snap = snapshot_fixture(&[("src/main.rs", b"fn main() {}")], alloc);
-        let app = AppName::parse_normalized("demo").unwrap();
-        let domain = DeployDomain::parse(DEFAULT_DOMAIN).unwrap();
+        let snap = snapshot_fixture(&[("src/main.rs", b"fn main() {}")], alloc)?;
+        let app = fixture_app("demo", alloc)?;
+        let domain = DeployDomain::parse(DEFAULT_DOMAIN).map_err(|err| DeployError::InvalidDomain {
+            raw: diagnostic(alloc, DEFAULT_DOMAIN), err,
+        })?;
         let mut protocol = DeployProtocol::new(app.clone(), domain, &snap, alloc);
-        drop(protocol.start().unwrap());
-        let reply = format(TestHeap, format_args!(r#"{{"missing":["{}"]}}"#, snap.files[0].digest));
-        drop(protocol.on_response(200, reply.as_bytes()).unwrap());
+        drop(protocol.start()?);
+        let digest = FileDigest::hash_bytes(b"fn main() {}");
+        let reply = format(TestHeap, format_args!(r#"{{"missing":["{digest}"]}}"#));
+        drop(protocol.on_response(200, reply.as_bytes())?);
         assert!(matches!(
             protocol.on_response(200, br#"{"ok":true,"stored":0}"#),
             Err(DeployError::Protocol { endpoint: DeployEndpoint::Upload, .. })
         ));
         assert!(decode_upload_receipt(&app, 200, br#"{"ok":true,"stored":-1}"#, alloc).is_err());
         assert!(decode_services_response_in(200, br#"{"services":[],"stats":{}}"#, alloc).is_err());
-        assert!(decode_services_response_in(200, br#"{"services":[],"stats":null}"#, alloc).unwrap().stats.is_none());
+        assert!(decode_services_response_in(200, br#"{"services":[],"stats":null}"#, alloc)?.stats.is_none());
         let build = decode_build_response_in(
             &app,
             200,
             br#"{"ok":true,"app":"demo","url":"https://demo.app.ix.dev","code_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","generation":1,"migrated_instances":0,"exec_mode":null,"direct_url":null}"#,
             alloc,
-        ).unwrap();
+        )?;
         assert!(build.exec_mode.is_none() && build.direct_url.is_none());
         assert!(decode_negotiate_response_in(br#"{"ok":false,"missing":[]}"#, alloc).is_err());
+        Ok(())
     }
 
     #[test]
-    fn rejects_ambiguous_base_urls_and_handles_maximum_sizes() {
+    fn response_limits_apply_before_tree_allocation() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        for url in ["https://host?secret", "http://host#secret", "https://secret@host", "https://host/../secret"] {
-            let Err(error) = ServerUrl::parse_in(url, alloc) else { panic!("accepted invalid URL") };
-            assert!(!format(TestHeap, format_args!("{error:?}")).contains("secret"));
+        let mut list = OwnString::from_str_in("[0", TestHeap);
+        for _ in 1..MAX_RESPONSE_ITEMS {
+            list.push_str(",0");
         }
+        let at_limit = format(TestHeap, format_args!("{list}]"));
+        assert!(read_response_in(at_limit.as_bytes(), alloc).is_ok());
+        list.push_str(",0]");
+        assert!(read_response_in(list.as_bytes(), alloc).is_err());
+        assert!(read_response_in(b"[[[[[[[[[]]]]]]]]]", alloc).is_err());
+        assert!(read_response_in(b"[[1,2],[3,4]]", alloc).is_ok());
+        assert_eq!(extract_error_reason(list.as_bytes(), alloc).as_str(), "server error body exceeds 16 KiB");
+    }
+
+    #[test]
+    fn rejects_ambiguous_base_urls_and_handles_maximum_sizes() -> Result<(), core::str::Utf8Error> {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for url in ["https://host?secret", "http://host#secret", "https://secret@host", "https://host/../secret", "https://host\r\n"] {
+            assert!(ServerUrl::parse_in(url, alloc).is_err_and(|error| {
+                !format(TestHeap, format_args!("{error:?}")).contains("secret")
+            }));
+        }
+        let text = core::str::from_utf8(&[b'a'; MAX_TOKEN_BYTES + 1])?;
+        let url = format(TestHeap, format_args!("https://host/{text}"));
+        assert!(ServerUrl::parse_in(url.as_str(), alloc).is_err());
+        assert!(DeployToken::parse_in(text, alloc).is_err());
         assert!(!is_valid_relative_posix_path("C:/file"));
         assert!(!is_valid_relative_posix_path("src/foo\0bar"));
         assert_eq!(format_bytes_human_in(u64::MAX, alloc).as_str(), "17179869184.0 GiB");
+        Ok(())
     }
 
     #[test]
@@ -3002,50 +3102,37 @@ mod tests {
     }
 
     #[test]
-    fn deploy_token_validation_precedence_and_redaction() {
+    fn deploy_token_validation_precedence_and_redaction() -> Result<(), DeployError<'static>> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
 
-        // Explicit `--token` overrides `BLAZE_DEPLOY_TOKEN` and `IX_TOKEN`.
-        let from_flag = resolve_deploy_token_in(
-            Some("flag-tok-123"),
-            Some("env-tok-456"),
-            Some("ix-tok-789"),
-            alloc,
-        )
-        .expect("valid flag token")
-        .expect("Some token");
-        assert!(from_flag.bearer_header_value_in(alloc).0.as_str() == "Bearer flag-tok-123");
-
-        // Explicit `BLAZE_DEPLOY_TOKEN` overrides `IX_TOKEN`; blank env falls through.
-        let from_env = resolve_deploy_token_in(None, Some("env-tok-456"), Some("ix-tok-789"), alloc)
-            .expect("valid env token")
-            .expect("Some token");
-        assert!(from_env.bearer_header_value_in(alloc).0.as_str() == "Bearer env-tok-456");
-
-        let from_ix = resolve_deploy_token_in(None, Some("   "), Some("ix-tok-789"), alloc)
-            .expect("valid IX_TOKEN")
-            .expect("Some token");
-        assert!(from_ix.bearer_header_value_in(alloc).0.as_str() == "Bearer ix-tok-789");
-
-        assert!(resolve_deploy_token_in(None, Some("   "), Some("  "), alloc).expect("blank env").is_none());
-        assert!(resolve_deploy_token_in(None, None, None, alloc).expect("unset").is_none());
+        // Check flag, BLAZE_DEPLOY_TOKEN and IX_TOKEN precedence without printing tokens.
+        for (flag, env, expected) in [
+            (Some("flag-tok-123"), "env-tok-456", "Bearer flag-tok-123"),
+            (None, "env-tok-456", "Bearer env-tok-456"),
+            (None, "   ", "Bearer ix-tok-789"),
+        ] {
+            let token = resolve_deploy_token_in(flag, Some(env), Some("ix-tok-789"), alloc)?;
+            assert!(token.is_some_and(|value| value.bearer_header_value_in(alloc).as_str() == expected));
+        }
+        assert!(resolve_deploy_token_in(None, Some("   "), Some("  "), alloc)?.is_none());
+        assert!(resolve_deploy_token_in(None, None, None, alloc)?.is_none());
 
         // Empty `--token ""` is refused loudly (never silently falls back to env).
-        let Err(empty_flag) = resolve_deploy_token_in(Some("   "), Some("env-tok-456"), Some("ix-tok-789"), alloc) else {
-            panic!("empty --token must be refused");
-        };
-        assert!(matches!(empty_flag, DeployError::InvalidToken { .. }));
+        assert!(matches!(
+            resolve_deploy_token_in(Some(""), Some("env-tok-456"), Some("ix-tok-789"), alloc),
+            Err(DeployError::InvalidToken { .. })
+        ));
 
         // Control chars / CR / LF / whitespace inside token are refused without echoing the secret.
         for bad in ["secret-val\r\nX-Injected: 1", "secret-val\nnext", "secret-val with space", "secret-val\0nul", "secret-val\r"] {
-            let Err(err) = DeployToken::parse_in(bad, alloc) else {
-                panic!("invalid token must be refused");
-            };
+            let err = DeployToken::parse_in(bad, alloc).err()
+                .ok_or(DeployError::Usage("invalid token must be refused"))?;
             assert!(matches!(err, DeployError::InvalidToken { .. }));
             let rendered = format_scratch(alloc, format_args!("{err}"));
             assert!(!rendered.as_str().contains("Injected") && !rendered.as_str().contains("secret-val"), "{}", rendered.as_str());
         }
+        Ok(())
     }
 
     #[test]
@@ -3077,9 +3164,8 @@ mod tests {
                 panic!("expected Source target");
             };
             assert_eq!(fallback_name, stem);
-            assert_eq!(snapshot.files.len(), 1);
-            assert_eq!(snapshot.files[0].path.0.as_str(), entry);
-            assert_eq!(snapshot.files[0].bytes.as_slice(), b"fn main() {}");
+            assert!(matches!(snapshot.files.as_slice(), [file]
+                if file.path.as_str() == entry && file.bytes.as_slice() == b"fn main() {}"));
         }
 
         let DeployTarget::Binary { bytes, digest, fallback_name } =
@@ -3119,13 +3205,15 @@ mod tests {
     }
 
     #[test]
-    fn v1_binary_deploy_rollback_and_services_codecs_and_formatters() {
+    fn v1_binary_deploy_rollback_and_services_codecs_and_formatters() -> Result<(), DeployError<'static>> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let app = AppName::parse_normalized("my_svc").unwrap();
+        let app = fixture_app("my_svc", alloc)?;
 
-        assert_eq!(parse_port_opt(None, alloc).unwrap(), 0);
-        assert_eq!(parse_port_opt(Some("8080"), alloc).unwrap(), 8080);
+        assert_eq!(parse_port_opt(None, alloc)?, 0);
+        assert_eq!(parse_port_opt(Some("8080"), alloc)?, 8080);
+        assert_eq!(parse_port_opt(Some("65535"), alloc)?, u16::MAX);
+        assert!(matches!(parse_port_opt(Some("65536"), alloc), Err(DeployError::InvalidPort { .. })));
         assert!(matches!(parse_port_opt(Some("99999"), alloc), Err(DeployError::InvalidPort { .. })));
 
         assert_eq!(
@@ -3146,8 +3234,7 @@ mod tests {
             200,
             br#"{"service":"my-svc","reloaded":false,"addr":"0.0.0.0:8080","code_hash":"0123456789abcdef0123456789abcdef","epoch":1,"supervisor":true}"#,
             alloc,
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             format_binary_deploy_summary_in(&dep, 2048, alloc).0.as_str(),
             "deployed my-svc (2.0 KiB) -> 0.0.0.0:8080 [live, epoch #1, code 0123456789ab]"
@@ -3158,8 +3245,7 @@ mod tests {
             200,
             br#"{"service":"my-svc","rolled_back":true,"code_hash":"fedcba9876543210fedcba9876543210","epoch":2}"#,
             alloc,
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             format_rollback_summary_in(&rb, alloc).0.as_str(),
             "rolled back my-svc -> code fedcba987654 [epoch #2]"
@@ -3169,15 +3255,13 @@ mod tests {
             200,
             br#"{"services":[{"name":"my-svc","addr":"0.0.0.0:8080","code_hash":"0123456789abcdef","epoch":2,"deploys":3}],"stats":{"turns":50,"turn_p50_us":12,"turn_p99_us":45,"missed_50ms_deadlines":0}}"#,
             alloc,
-        )
-        .unwrap();
+        )?;
         let lines = format_services_status_in(&svcs, None, alloc);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(
-            lines[0].0.as_str(),
-            "my-svc -> 0.0.0.0:8080 [epoch #2, deploys=3, code 0123456789ab]"
-        );
-        assert_eq!(lines[1].0.as_str(), "stats: turns=50 p50=12us p99=45us missed_50ms=0");
+        assert!(lines.iter().map(|line| line.as_str()).eq([
+            "my-svc -> 0.0.0.0:8080 [epoch #2, deploys=3, code 0123456789ab]",
+            "stats: turns=50 p50=12us p99=45us missed_50ms=0",
+        ]));
+        Ok(())
     }
 
     #[test]
@@ -3958,7 +4042,8 @@ mod tests {
         // 4. `--rollback` rolls back to v1 hash.
         let out4 = run_cli(&["blaze", "deploy", "--rollback", "--app", "my-game"]).expect("v1 rollback");
         let v1_hex_arr = FileDigest::hash_bytes(&bin_v1).to_hex_array();
-        let v1_short = &core::str::from_utf8(&v1_hex_arr).unwrap()[..12];
+        let v1_short = core::str::from_utf8(&v1_hex_arr).expect("hexadecimal digest")
+            .get(..12).expect("digest prefix");
         assert!(out4.contains(format(TestHeap, format_args!("rolled back my-game -> code {v1_short} [epoch #3]")).as_str()), "{out4}");
 
         // 5. Server verification rejection returns error + detail without leaking token.

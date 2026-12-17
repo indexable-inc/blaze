@@ -34,6 +34,10 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_EXEC_EXPR_BYTES: usize = 32 * 1024;
 /// Matches ix `host_core::MAX_EXEC_FUEL`.
 const MAX_EXEC_FUEL: u64 = 100_000;
+/// Code DB table limit, excluding the blaze-tab header.
+const MAX_EXEC_ROWS: usize = 8192;
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_PATH_COMPONENTS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExecOutputFormat {
@@ -265,10 +269,12 @@ impl QueryStdin for HostQueryStdin<'_> {
             #[cfg(not(unix))]
             if !self.cx.is_simulated() {
                 use std::io::{ErrorKind, Read};
+                const MAX_INTERRUPTED_READS: usize = 64;
                 let mut stdin = std::io::stdin().lock();
+                let mut retries = MAX_INTERRUPTED_READS;
                 loop {
                     match stdin.read(into) {
-                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(err) if err.kind() == ErrorKind::Interrupted && retries > 0 => retries -= 1,
                         result => return result.map_err(|err| failed(&err)),
                     }
                 }
@@ -368,7 +374,7 @@ fn sanitize_single_line<'a>(raw: &str) -> Option<Guarded<'a, CapString>> using a
     let mut out = guard(CapString::with_capacity(raw.len().min(MAX_ERROR_BODY_BYTES)), alloc);
     let mut prev_ws = false;
     for ch in raw.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') {
+        if matches!(ch, '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}') {
             if !prev_ws && !out.0.is_empty() {
                 out.0.push(' ');
                 prev_ws = true;
@@ -406,7 +412,9 @@ fn validate_ok_response<'a>(
             }
             let text = core::str::from_utf8(bytes)
                 .map_err(|err| format_usage_text(&format_args!("{invalid_tab}: {err}")))?;
-            if token.appears_in(text) || has_unsafe_tab_control(text) {
+            if token.appears_in(text) || has_unsafe_tab_control(text)
+                || text.lines().nth(MAX_EXEC_ROWS + 1).is_some()
+            {
                 return Err(format_usage_text(&invalid_tab));
             }
             Ok(text)
@@ -431,19 +439,65 @@ fn validate_ok_response<'a>(
             if !matches!(first.event, Event::StartMap) {
                 return Err(format_usage_text(&invalid_json));
             }
-            let mut pending_ok = false;
+            enum Field {
+                Other,
+                Ok,
+                RowCount,
+            }
+            let mut pending = Field::Other;
+            let mut declared_rows = None;
             let mut saw_ok_true = false;
+            enum Rows {
+                Absent,
+                Pending,
+                Reading,
+                Done,
+            }
+            let mut rows = Rows::Absent;
+            let mut actual_rows = 0usize;
             // Str::decode_into takes the JSON crate's allocator-backed output buffer.
             let mut decoded = blaze_own::String::new_in(alloc);
             while let Some(item) = reader.next().map_err(malformed_json)? {
                 // Reader validates syntax but does not detect duplicate keys.
-                if pending_ok {
-                    if saw_ok_true || !matches!(item.event, Event::Bool(true)) {
-                        return Err(format_usage_text(&invalid_json));
+                match pending {
+                    Field::Other => {}
+                    Field::Ok => {
+                        if saw_ok_true || !matches!(item.event, Event::Bool(true)) {
+                            return Err(format_usage_text(&invalid_json));
+                        }
+                        saw_ok_true = true;
                     }
-                    saw_ok_true = true;
+                    Field::RowCount => {
+                        let Event::Int(count) = item.event else {
+                            return Err(format_usage_text(&invalid_json));
+                        };
+                        let count = usize::try_from(count.as_i128()).map_err(|err| {
+                            format_usage_text(&format_args!("{invalid_json}: invalid row_count: {err}"))
+                        })?;
+                        if count > MAX_EXEC_ROWS || declared_rows.replace(count).is_some() {
+                            return Err(format_usage_text(&invalid_json));
+                        }
+                    }
                 }
-                pending_ok = false;
+                pending = Field::Other;
+                // Reader reports depth after each event. Count completed direct
+                // elements, including the closing event of a composite row.
+                match rows {
+                    Rows::Pending => {
+                        if !matches!(item.event, Event::StartList) {
+                            return Err(format_usage_text(&invalid_json));
+                        }
+                        rows = Rows::Reading;
+                    }
+                    Rows::Reading if reader.depth() == 1 => rows = Rows::Done,
+                    Rows::Reading if reader.depth() == 2 => {
+                        if actual_rows == MAX_EXEC_ROWS {
+                            return Err(format_usage_text(&invalid_json));
+                        }
+                        actual_rows += 1;
+                    }
+                    Rows::Absent | Rows::Reading | Rows::Done => {}
+                }
                 match item.event {
                     Event::StartMap | Event::StartList | Event::EndMap | Event::EndList => {}
                     Event::Key(value) => {
@@ -452,7 +506,15 @@ fn validate_ok_response<'a>(
                         if token.appears_in(decoded.as_str()) || has_unsafe_control(decoded.as_str()) {
                             return Err(format_usage_text(&invalid_json));
                         }
-                        pending_ok = reader.depth() == 1 && decoded.as_str() == "ok";
+                        if reader.depth() == 1 {
+                            match decoded.as_str() {
+                                "ok" => pending = Field::Ok,
+                                "row_count" => pending = Field::RowCount,
+                                "rows" if matches!(rows, Rows::Absent) => rows = Rows::Pending,
+                                "rows" => return Err(format_usage_text(&invalid_json)),
+                                _ => {}
+                            }
+                        }
                     }
                     Event::Text(value) => {
                         if value.has_escapes() {
@@ -466,7 +528,7 @@ fn validate_ok_response<'a>(
                     Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) => {}
                 }
             }
-            if !saw_ok_true {
+            if !saw_ok_true || declared_rows.is_some_and(|count| count != actual_rows) {
                 return Err(format_usage_text(&invalid_json));
             }
             Ok(text)
@@ -506,6 +568,8 @@ fn parse_server_error<'a>(
     }
 
     let mut pending = Field::None;
+    let mut saw_error = false;
+    let mut saw_detail = false;
     let mut code = None;
     let mut detail = None;
     let mut decoded = blaze_own::String::new_in(alloc);
@@ -527,8 +591,15 @@ fn parse_server_error<'a>(
                     return empty();
                 }
                 pending = match decoded.as_str() {
-                    "error" => Field::Error,
-                    "detail" => Field::Detail,
+                    "error" if !saw_error => {
+                        saw_error = true;
+                        Field::Error
+                    }
+                    "detail" if !saw_detail => {
+                        saw_detail = true;
+                        Field::Detail
+                    }
+                    "error" | "detail" => return empty(),
                     _ => Field::None,
                 };
             }
@@ -541,15 +612,14 @@ fn parse_server_error<'a>(
                 if !decoded.is_empty() {
                     match pending {
                         Field::Error
-                            if code.is_none()
-                                && !decoded.chars().any(char::is_control) =>
+                            if !decoded.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) =>
                         {
                             code = Some(guard(CapString::from_str(decoded.as_str()), alloc));
                         }
-                        Field::Detail if detail.is_none() => {
+                        Field::Detail => {
                             detail = sanitize_single_line(decoded.as_str());
                         }
-                        Field::None | Field::Error | Field::Detail => {}
+                        Field::None | Field::Error => {}
                     }
                 }
                 pending = Field::None;
@@ -674,6 +744,10 @@ fn read_script_file(
     frame: &Frame,
     out: &mut CapString,
 ) -> Result<(), CliError> using alloc: Alloc<'_> {
+    // Confined reads may materialize a separate path for every directory prefix.
+    if raw_path.len() > MAX_PATH_BYTES || raw_path.split('/').nth(MAX_PATH_COMPONENTS).is_some() {
+        return Err(CliError::Usage("blaze query: --file exceeds 4096 bytes or 128 path components"));
+    }
     if raw_path.chars().any(char::is_control) {
         return Err(CliError::Usage(
             "blaze query: --file path must not contain control characters",
@@ -846,6 +920,9 @@ fn command_with_transport_and_stdin(
         return Err(CliError::Usage(
             "blaze query: expression exceeds the 32 KiB Code DB limit",
         ));
+    }
+    if has_unsafe_control(expr) {
+        return Err(CliError::Usage("blaze query: expression contains unsafe control characters"));
     }
     let expr = expr.trim();
     if expr.is_empty() {

@@ -34,12 +34,17 @@ const MAX_TEXT_ENTRIES: usize = 128;
 
 /// Maximum bytes kept per metadata string tag.
 const MAX_TAG_BYTES: usize = 4_096;
+/// Cap scans of padded, NUL-filled or invalid container text before decoding.
+const MAX_TAG_INPUT: usize = 8 * MAX_TAG_BYTES;
 
 /// Maximum decompressed bytes for a single PNG `zTXt`/`iTXt` chunk.
 const MAX_PNG_TEXT_DECODED: usize = 64 * 1024;
 
 /// Maximum text bytes kept per subtitle cue.
 const MAX_CUE_TEXT_BYTES: usize = 2_048;
+const MAX_SUBTITLE_BYTES: usize = 8 << 20;
+const MAX_SUBTITLE_LINE: usize = 64 << 10;
+const MAX_CUES: usize = 8_192;
 
 /// Typed error for malformed or unsupported media containers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,10 +130,21 @@ pub fn extract_video_metadata<'a>(
     data: &[u8],
     alloc: SharedAlloc<'a>,
 ) -> Result<MediaMetadata<'a>, MediaError> {
+    extract_video_prefix(data, data.len().widen_to::<u64>(), alloc)
+}
+
+/// Extract metadata from a bounded read of a video or aligned movie box.
+/// The full length bounds declared sizes even when only a prefix is resident.
+pub fn extract_video_prefix<'a>(
+    data: &[u8],
+    full_len: u64,
+    alloc: SharedAlloc<'a>,
+) -> Result<MediaMetadata<'a>, MediaError> {
+    let input = Prefix::new(data, full_len)?;
     if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        extract_webm_metadata(data, alloc)
+        webm_metadata(input, alloc)
     } else {
-        extract_mp4_metadata(data, alloc)
+        mp4_metadata(input, alloc)
     }
 }
 
@@ -137,11 +153,21 @@ pub fn extract_image_metadata<'a>(
     data: &[u8],
     alloc: SharedAlloc<'a>,
 ) -> Result<LinearGuard<ImageMetadata<'a>, impl FnOnce(ImageMetadata<'a>) + use<'a>>, MediaError> {
+    extract_image_prefix(data, data.len().widen_to::<u64>(), alloc)
+}
+
+/// Extract image metadata from a bounded read, validating chunks against the file size.
+pub fn extract_image_prefix<'a>(
+    data: &[u8],
+    full_len: u64,
+    alloc: SharedAlloc<'a>,
+) -> Result<LinearGuard<ImageMetadata<'a>, impl FnOnce(ImageMetadata<'a>) + use<'a>>, MediaError> {
+    let input = Prefix::new(data, full_len)?;
     let mut entries = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc.local()));
-    let (width, height) = if let Some(rest) = data.strip_prefix(&PNG_SIGNATURE) {
-        extract_png_metadata(rest, &mut entries, alloc)?
-    } else if let Some(rest) = data.strip_prefix(&[0xFF, 0xD8]) {
-        extract_jpeg_metadata(rest, &mut entries, alloc)?
+    let (width, height) = if data.starts_with(&PNG_SIGNATURE) {
+        extract_png_metadata(input.skip(8)?, &mut entries, alloc)?
+    } else if data.starts_with(&[0xFF, 0xD8]) {
+        extract_jpeg_metadata(input.skip(2)?, &mut entries, alloc)?
     } else {
         return Err(MediaError::InvalidSignature);
     };
@@ -151,13 +177,45 @@ pub fn extract_image_metadata<'a>(
     Ok(LinearGuard::new(image, move |img| img.drop_with(alloc.local())))
 }
 
+/// Resident bytes and logical size of a single container or remaining sibling list.
+#[derive(Clone, Copy)]
+struct Prefix<'d> {
+    bytes: &'d [u8],
+    len: u64,
+}
+
+impl<'d> Prefix<'d> {
+    fn new(bytes: &'d [u8], len: u64) -> Result<Self, MediaError> {
+        if bytes.len().widen_to::<u64>() > len {
+            return Err(MediaError::MalformedHeader);
+        }
+        Ok(Self { bytes, len })
+    }
+
+    fn partial(self) -> bool {
+        self.bytes.len().widen_to::<u64>() < self.len
+    }
+
+    fn split(self, len: u64) -> Result<(Self, Self), MediaError> {
+        let remaining = self.len.checked_sub(len).ok_or(MediaError::MalformedHeader)?;
+        let resident = len.min(self.bytes.len().widen_to::<u64>())
+            .narrow::<usize>().map_err(|_| MediaError::MalformedHeader)?;
+        let (head, tail) = self.bytes.split_at_checked(resident).ok_or(MediaError::MalformedHeader)?;
+        Ok((Self { bytes: head, len }, Self { bytes: tail, len: remaining }))
+    }
+
+    fn skip(self, len: u64) -> Result<Self, MediaError> {
+        self.split(len).map(|(_, tail)| tail)
+    }
+}
+
 // ============================================================================
 // ISO BMFF (MP4 / MOV / M4V / M4A)
 // ============================================================================
 
 #[derive(Clone, Copy)]
 struct BmffFrame<'d> {
-    rest: &'d [u8],
+    rest: Prefix<'d>,
     parent_fourcc: [u8; 4],
 }
 
@@ -172,7 +230,14 @@ pub fn extract_mp4_metadata<'a>(
     data: &[u8],
     alloc: SharedAlloc<'a>,
 ) -> Result<MediaMetadata<'a>, MediaError> {
-    if data.len() < 8 {
+    mp4_metadata(Prefix::new(data, data.len().widen_to::<u64>())?, alloc)
+}
+
+fn mp4_metadata<'a>(
+    data: Prefix<'_>,
+    alloc: SharedAlloc<'a>,
+) -> Result<MediaMetadata<'a>, MediaError> {
+    if data.bytes.len() < 8 {
         return Err(MediaError::TooShort);
     }
 
@@ -185,9 +250,13 @@ pub fn extract_mp4_metadata<'a>(
     let mut saw_valid_top_box = false;
 
     while let Some(mut frame) = stack.pop() {
-        let Some((fourcc, payload, remaining)) = parse_next_bmff_box(frame.rest) else {
+        if frame.rest.bytes.is_empty() {
+            continue;
+        }
+        let Some((fourcc, body, remaining)) = parse_next_bmff_box(frame.rest)? else {
             continue;
         };
+        let payload = body.bytes;
         if stack.is_empty() && is_known_top_bmff_box(fourcc) {
             saw_valid_top_box = true;
         }
@@ -201,12 +270,12 @@ pub fn extract_mp4_metadata<'a>(
         }
 
         let children = match &fourcc {
-            b"meta" => unwrap_meta_box(payload),
-            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"udta" | b"ilst" => Some(payload),
-            tag if is_ilst_tag(*tag) => Some(payload),
+            b"meta" => unwrap_meta_box(body),
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"udta" | b"ilst" => Some(body),
+            tag if &frame.parent_fourcc == b"ilst" && is_ilst_tag(*tag) => Some(body),
             _ => None,
         };
-        if let Some(rest) = children.filter(|bytes| !bytes.is_empty()) {
+        if let Some(rest) = children.filter(|child| !child.bytes.is_empty()) {
             stack.push(BmffFrame { rest, parent_fourcc: fourcc })
                 .map_err(box_depth_limit)?;
         }
@@ -214,8 +283,10 @@ pub fn extract_mp4_metadata<'a>(
         match &fourcc {
             b"mvhd" => parse_mvhd(payload, &mut meta),
             b"tkhd" => parse_tkhd(payload, &mut meta),
-            b"stsd" => parse_stsd(payload, &mut meta),
-            b"data" => parse_ilst_data(frame.parent_fourcc, payload, alloc, &mut meta)?,
+            b"stsd" => parse_stsd(body, &mut meta, &mut boxes_visited)?,
+            b"data" if !body.partial() && is_ilst_tag(frame.parent_fourcc) => {
+                parse_ilst_data(frame.parent_fourcc, payload, alloc, &mut meta)?;
+            }
             _ => {}
         }
     }
@@ -240,27 +311,25 @@ fn field<const N: usize>(input: &[u8], offset: usize) -> Option<[u8; N]> {
     }
 }
 
-fn parse_next_bmff_box(input: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
-    let size32 = u32::from_be_bytes(field(input, 0)?);
-    let fourcc = field(input, 4)?;
-
-    let (header_len, total_size): (usize, usize) = match size32 {
-        0 => (8, input.len()),
-        1 => {
-            let size64 = u64::from_be_bytes(field(input, 8)?);
-            let total = size64.narrow::<usize>().ok()?;
-            (16, total)
-        }
-        n => (8, n.widen_to::<usize>()),
-    };
-
-    if total_size < header_len {
-        return None;
+fn parse_next_bmff_box<'d>(
+    input: Prefix<'d>,
+) -> Result<Option<([u8; 4], Prefix<'d>, Prefix<'d>)>, MediaError> {
+    if input.bytes.len() < 8 && input.len >= 8 {
+        return Ok(None);
     }
-    let clamped_total = total_size.min(input.len());
-    let (box_bytes, remaining) = input.split_at_checked(clamped_total)?;
-    let payload = box_bytes.get(header_len..)?;
-    Some((fourcc, payload, remaining))
+    let size32 = u32::from_be_bytes(field(input.bytes, 0).ok_or(MediaError::MalformedHeader)?);
+    let fourcc = field(input.bytes, 4).ok_or(MediaError::MalformedHeader)?;
+    let (header_len, total_size) = match size32 {
+        0 => (8, input.len),
+        1 if input.bytes.len() < 16 && input.len >= 16 => return Ok(None),
+        1 => {
+            let size64 = u64::from_be_bytes(field(input.bytes, 8).ok_or(MediaError::MalformedHeader)?);
+            (16, size64)
+        }
+        n => (8, u64::from(n)),
+    };
+    let (box_bytes, remaining) = input.split(total_size)?;
+    Ok(Some((fourcc, box_bytes.skip(header_len)?, remaining)))
 }
 
 fn is_known_top_bmff_box(tag: [u8; 4]) -> bool {
@@ -278,14 +347,14 @@ fn is_ilst_tag(tag: [u8; 4]) -> bool {
     )
 }
 
-fn unwrap_meta_box(payload: &[u8]) -> Option<&[u8]> {
+fn unwrap_meta_box(payload: Prefix<'_>) -> Option<Prefix<'_>> {
     // ISO BMFF `meta` is a FullBox (4-byte version+flags followed by child boxes).
     // QuickTime `meta` sometimes omits the 4-byte version+flags header.
     for offset in [4, 0] {
-        let Some(children) = payload.get(offset..) else {
+        let Ok(children) = payload.skip(offset) else {
             continue;
         };
-        let Some(tag) = field::<4>(children, 4) else {
+        let Some(tag) = field::<4>(children.bytes, 4) else {
             continue;
         };
         if tag.iter().all(|&b| b.is_ascii_graphic() || b == b' ' || b == 0xA9) {
@@ -347,16 +416,29 @@ fn parse_tkhd(payload: &[u8], meta: &mut MediaMetadata<'_>) {
     }
 }
 
-fn parse_stsd(payload: &[u8], meta: &mut MediaMetadata<'_>) {
-    let (Some(count), Some(mut rest)) = (field(payload, 4), payload.get(8..)) else {
-        return;
+fn parse_stsd(
+    payload: Prefix<'_>,
+    meta: &mut MediaMetadata<'_>,
+    boxes_visited: &mut usize,
+) -> Result<(), MediaError> {
+    let mut rest = payload.skip(8)?;
+    let Some(count) = field(payload.bytes, 4) else {
+        return Ok(());
     };
-    let entry_count = u32::from_be_bytes(count).min(64);
+    let entry_count = u32::from_be_bytes(count);
+    if entry_count > 64 {
+        return Err(MediaError::BoxLimitExceeded);
+    }
 
     for _ in 0..entry_count {
-        let Some((codec_tag, entry_payload, remaining)) = parse_next_bmff_box(rest) else {
+        let Some((codec_tag, entry, remaining)) = parse_next_bmff_box(rest)? else {
             break;
         };
+        if *boxes_visited >= MAX_BOX_COUNT {
+            return Err(MediaError::BoxLimitExceeded);
+        }
+        *boxes_visited += 1;
+        let entry_payload = entry.bytes;
         rest = remaining;
 
         if let Some(vcodec) = classify_bmff_video_codec(codec_tag) {
@@ -380,6 +462,7 @@ fn parse_stsd(payload: &[u8], meta: &mut MediaMetadata<'_>) {
             meta.audio_codec = classify_bmff_audio_codec(codec_tag);
         }
     }
+    Ok(())
 }
 
 fn classify_bmff_video_codec(tag: [u8; 4]) -> Option<&'static str> {
@@ -417,6 +500,9 @@ fn parse_ilst_data<'a>(
     let (Some(kind), Some(value_bytes)) = (field(payload, 0), payload.get(8..)) else {
         return Ok(());
     };
+    if value_bytes.len() > MAX_TAG_INPUT {
+        return Ok(());
+    }
     let mut out = OwnString::new_in(alloc);
     match u32::from_be_bytes(kind) {
         0 | 1 => append_lossy_utf8_bounded(value_bytes, &mut out, MAX_TAG_BYTES)?,
@@ -448,7 +534,7 @@ fn parse_ilst_data<'a>(
 
 #[derive(Clone, Copy)]
 struct EbmlFrame<'d> {
-    rest: &'d [u8],
+    rest: Prefix<'d>,
 }
 
 /// Extract metadata from a WebM / Matroska (EBML) byte slice.
@@ -456,7 +542,14 @@ pub fn extract_webm_metadata<'a>(
     data: &[u8],
     alloc: SharedAlloc<'a>,
 ) -> Result<MediaMetadata<'a>, MediaError> {
-    if !data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+    webm_metadata(Prefix::new(data, data.len().widen_to::<u64>())?, alloc)
+}
+
+fn webm_metadata<'a>(
+    data: Prefix<'_>,
+    alloc: SharedAlloc<'a>,
+) -> Result<MediaMetadata<'a>, MediaError> {
+    if !data.bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         return Err(MediaError::InvalidSignature);
     }
 
@@ -469,9 +562,13 @@ pub fn extract_webm_metadata<'a>(
     let mut elements_visited: usize = 0;
 
     while let Some(mut frame) = stack.pop() {
-        let Some((id, payload, remaining)) = parse_next_ebml_element(frame.rest) else {
+        if frame.rest.bytes.is_empty() {
+            continue;
+        }
+        let Some((id, body, remaining)) = parse_next_ebml_element(frame.rest)? else {
             continue;
         };
+        let payload = body.bytes;
         frame.rest = remaining;
         stack.push(frame).map_err(box_depth_limit)?;
 
@@ -484,9 +581,10 @@ pub fn extract_webm_metadata<'a>(
             // Segment, Info, Tracks, TrackEntry, Video
             0x1853_8067 | 0x1549_A966 | 0x1654_AE6B | 0xAE | 0xE0 => {
                 if !payload.is_empty() {
-                    stack.push(EbmlFrame { rest: payload }).map_err(box_depth_limit)?;
+                    stack.push(EbmlFrame { rest: body }).map_err(box_depth_limit)?;
                 }
             }
+            _ if body.partial() => {}
             // TimestampScale
             0x002A_D7B1 => {
                 if let Some(scale) = parse_ebml_uint(payload).filter(|&scale| scale > 0) {
@@ -495,11 +593,15 @@ pub fn extract_webm_metadata<'a>(
             }
             // Duration (f32 or f64 BE)
             0x4489 => {
-                raw_duration = parse_ebml_float(payload);
+                let dur = parse_ebml_float(payload).ok_or(MediaError::MalformedHeader)?;
+                if !dur.is_finite() || dur < 0.0 {
+                    return Err(MediaError::MalformedHeader);
+                }
+                raw_duration = Some(dur);
             }
             // Title (UTF-8)
             0x7BA9 => {
-                if meta.title.is_none() {
+                if meta.title.is_none() && payload.len() <= MAX_TAG_INPUT {
                     let mut s = OwnString::new_in(alloc);
                     append_lossy_utf8_bounded(payload, &mut s, MAX_TAG_BYTES)?;
                     if !s.is_empty() {
@@ -536,61 +638,41 @@ pub fn extract_webm_metadata<'a>(
     }
 
     if let Some(dur) = raw_duration {
-        meta.duration_secs = Some(dur * ticks_f64(timestamp_scale_ns) / 1_000_000_000.0);
+        let secs = dur * (ticks_f64(timestamp_scale_ns) / 1_000_000_000.0);
+        if !secs.is_finite() {
+            return Err(MediaError::MalformedHeader);
+        }
+        meta.duration_secs = Some(secs);
     }
 
     Ok(meta)
 }
 
-fn parse_next_ebml_element(input: &[u8]) -> Option<(u32, &[u8], &[u8])> {
-    let (id, after_id) = read_ebml_id(input)?;
-    let (size_opt, after_size) = read_ebml_size(after_id)?;
-    let payload_len = match size_opt {
-        Some(n) => n.min(after_size.len()),
-        None => after_size.len(),
+fn parse_next_ebml_element<'d>(
+    input: Prefix<'d>,
+) -> Result<Option<(u32, Prefix<'d>, Prefix<'d>)>, MediaError> {
+    let id_first = input.bytes.first().ok_or(MediaError::MalformedHeader)?;
+    let id_width = u64::from(id_first.leading_zeros()) + 1;
+    if id_width > 4 || input.len <= id_width {
+        return Err(MediaError::MalformedHeader);
+    }
+    let (id_bytes, after_id) = input.split(id_width)?;
+    let Some(&first) = after_id.bytes.first() else {
+        return Ok(None);
     };
-    let (payload, remaining) = after_size.split_at_checked(payload_len)?;
-    Some((id, payload, remaining))
-}
-
-fn read_ebml_id(input: &[u8]) -> Option<(u32, &[u8])> {
-    let (&first, _) = input.split_first()?;
     if first == 0 {
-        return None;
+        return Err(MediaError::MalformedHeader);
     }
-    let width = first.leading_zeros().widen_to::<usize>().saturating_add(1);
-    if width > 4 {
-        return None;
+    let width = u64::from(first.leading_zeros()) + 1;
+    let (size, body) = after_id.split(width)?;
+    if size.partial() {
+        return Ok(None);
     }
-    let (bytes, rest) = (input.get(..width)?, input.get(width..)?);
-    let id = bytes.iter().fold(0u32, |acc, &b| (acc << 8) | b.widen_to::<u32>());
-    Some((id, rest))
-}
-
-fn read_ebml_size(input: &[u8]) -> Option<(Option<usize>, &[u8])> {
-    let (&first, _) = input.split_first()?;
-    if first == 0 {
-        return None;
-    }
-    let leading = first.leading_zeros();
-    let width = leading.widen_to::<usize>().saturating_add(1);
-    if width > 8 {
-        return None;
-    }
-    let (bytes, rest) = (input.get(..width)?, input.get(width..)?);
-    let mask = if width >= 8 { 0u8 } else { 0xFFu8 >> width };
-    let first_val = (first & mask).widen_to::<u64>();
-    let val = bytes
-        .get(1..)
-        .unwrap_or(b"")
-        .iter()
-        .fold(first_val, |acc, &b| (acc << 8) | b.widen_to::<u64>());
+    let id = id_bytes.bytes.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
     let unknown_sentinel = (1u64 << (7 * width)) - 1;
-    if val == unknown_sentinel {
-        return Some((None, rest));
-    }
-    let len = val.narrow::<usize>().ok()?;
-    Some((Some(len), rest))
+    let val = size.bytes.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b)) & unknown_sentinel;
+    let (payload, remaining) = body.split(if val == unknown_sentinel { body.len } else { val })?;
+    Ok(Some((id, payload, remaining)))
 }
 
 fn parse_ebml_uint(bytes: &[u8]) -> Option<u64> {
@@ -616,7 +698,7 @@ const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
 /// Extract dimensions and text metadata (`tEXt`, `iTXt`, `zTXt`) from a PNG byte slice.
 fn extract_png_metadata<'a>(
-    mut rest: &[u8],
+    mut rest: Prefix<'_>,
     text_entries: &mut Vec<TextEntry<'a>>,
     alloc: SharedAlloc<'a>,
 ) -> Result<(Option<u32>, Option<u32>), MediaError> {
@@ -625,33 +707,51 @@ fn extract_png_metadata<'a>(
     // blaze_deflate::unzlib requires a stored-allocator output vector.
     let mut inflated = blaze_own::Vec::new_in(alloc);
 
-    for _ in 0..MAX_IMAGE_CHUNKS {
-        let (Some(length), Some(chunk_type), Some(after_hdr)) =
-            (field(rest, 0), field::<4>(rest, 4), rest.get(8..))
-        else {
-            break;
-        };
-        let chunk_len = u32::from_be_bytes(length).widen_to::<usize>();
-        let (Some(payload), Some(after_payload)) =
-            (after_hdr.get(..chunk_len), after_hdr.get(chunk_len..))
-        else {
-            break;
-        };
-        // Skip 4-byte CRC (tolerate truncated trailing CRC cleanly).
-        rest = after_payload.get(4..).unwrap_or(b"");
+    let mut inflations = 0;
+    for index in 0..MAX_IMAGE_CHUNKS {
+        let (header, after_hdr) = rest.split(8)?;
+        if header.partial() {
+            return Ok((width, height));
+        }
+        let length = field(header.bytes, 0).ok_or(MediaError::MalformedHeader)?;
+        let chunk_type = field::<4>(header.bytes, 4).ok_or(MediaError::MalformedHeader)?;
+        let chunk_len = u32::from_be_bytes(length);
+        if chunk_len > 0x7fff_ffff
+            || (index == 0) != (&chunk_type == b"IHDR")
+            || (&chunk_type == b"IHDR" && chunk_len != 13)
+            || (&chunk_type == b"IEND" && chunk_len != 0)
+        {
+            return Err(MediaError::MalformedHeader);
+        }
+        let (chunk, after_payload) = after_hdr.split(u64::from(chunk_len))?;
+        let (crc, remaining) = after_payload.split(4)?;
+        if chunk.partial() || crc.partial() {
+            return Ok((width, height));
+        }
+        rest = remaining;
+        let payload = chunk.bytes;
 
         match &chunk_type {
             b"IHDR" => {
-                if let (Some(w), Some(h)) = (field(payload, 0), field(payload, 4)) {
-                    width = Some(u32::from_be_bytes(w));
-                    height = Some(u32::from_be_bytes(h));
+                let w = u32::from_be_bytes(field(payload, 0).ok_or(MediaError::MalformedHeader)?);
+                let h = u32::from_be_bytes(field(payload, 4).ok_or(MediaError::MalformedHeader)?);
+                if !(1..=0x7fff_ffff).contains(&w) || !(1..=0x7fff_ffff).contains(&h) {
+                    return Err(MediaError::InvalidDimensions);
                 }
+                width = Some(w);
+                height = Some(h);
             }
-            b"tEXt" | b"zTXt" | b"iTXt" if text_entries.len() < MAX_TEXT_ENTRIES => {
+            b"tEXt" | b"zTXt" | b"iTXt"
+                if text_entries.len() < MAX_TEXT_ENTRIES && payload.len() <= 2 * MAX_PNG_TEXT_DECODED => {
                 let Some((kw, compressed, value)) = png_text(chunk_type, payload) else {
                     continue;
                 };
                 let text = if compressed {
+                    // Count attempts, including empty or over-budget results.
+                    if inflations >= MAX_TEXT_ENTRIES {
+                        return Err(MediaError::BoxLimitExceeded);
+                    }
+                    inflations += 1;
                     inflated.clear();
                     let limits = DeflateLimits {
                         most_out: MAX_PNG_TEXT_DECODED.widen_to::<u64>(),
@@ -674,12 +774,12 @@ fn extract_png_metadata<'a>(
                 };
                 push_text_entry(text_entries, kw, text, alloc)?;
             }
-            b"IEND" => break,
+            b"IEND" => return Ok((width, height)),
             _ => {}
         }
     }
 
-    Ok((width, height))
+    Err(MediaError::BoxLimitExceeded)
 }
 
 fn png_text(kind: [u8; 4], payload: &[u8]) -> Option<(&[u8], bool, &[u8])> {
@@ -711,55 +811,61 @@ const XMP_HEADER: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 
 /// Extract dimensions (`SOF0`/`SOF2`), comments (`COM`), and XMP (`APP1`) metadata from JPEG bytes.
 fn extract_jpeg_metadata<'a>(
-    mut rest: &[u8],
+    mut rest: Prefix<'_>,
     text_entries: &mut Vec<TextEntry<'a>>,
     alloc: SharedAlloc<'a>,
 ) -> Result<(Option<u32>, Option<u32>), MediaError> {
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
+    let mut fill_budget = 64 * 1024usize;
 
     for _ in 0..MAX_IMAGE_CHUNKS {
-        // Skip until 0xFF marker prefix.
-        let Some(ff_pos) = memchr(0xFF, rest) else {
-            break;
-        };
-        rest = rest.get(ff_pos..).unwrap_or(b"");
-        // Skip fill 0xFF bytes.
-        while let Some(after) = rest.strip_prefix(&[0xFF]) {
-            rest = after;
+        if rest.bytes.is_empty() && rest.partial() {
+            return Ok((width, height));
         }
-        let Some((&marker, after_marker)) = rest.split_first() else {
-            break;
+        if !rest.bytes.starts_with(&[0xFF]) {
+            return Err(MediaError::MalformedHeader);
+        }
+        while rest.bytes.starts_with(&[0xFF]) {
+            fill_budget = fill_budget.checked_sub(1).ok_or(MediaError::BoxLimitExceeded)?;
+            rest = rest.skip(1)?;
+        }
+        let (code, after_marker) = rest.split(1)?;
+        let Some(&marker) = code.bytes.first() else {
+            return Ok((width, height));
         };
         rest = after_marker;
 
         match marker {
-            0x00 | 0x01 | 0xD0..=0xD8 => continue,
-            // EOI or SOS (entropy-coded image scan starts here).
-            0xD9 | 0xDA => break,
+            0x00 | 0xD8 => return Err(MediaError::MalformedHeader),
+            0x01 | 0xD0..=0xD7 => continue,
+            0xD9 => return Ok((width, height)),
             _ => {}
         }
 
-        let Some(length) = field(rest, 0) else {
-            break;
-        };
-        let seg_len = u16::from_be_bytes(length).widen_to::<usize>();
-        let (Some(payload), Some(next_rest)) = (rest.get(2..seg_len), rest.get(seg_len..)) else {
-            break;
-        };
+        let (size, _) = rest.split(2)?;
+        if size.partial() {
+            return Ok((width, height));
+        }
+        let length = field(size.bytes, 0).ok_or(MediaError::MalformedHeader)?;
+        let (segment, next_rest) = rest.split(u64::from(u16::from_be_bytes(length)))?;
+        let body = segment.skip(2)?;
+        if body.partial() || marker == 0xDA {
+            return Ok((width, height));
+        }
+        let payload = body.bytes;
         rest = next_rest;
 
         match marker {
             // SOF0 (baseline), SOF1 (extended sequential), SOF2 (progressive)
             0xC0 | 0xC1 | 0xC2 => {
-                if let (Some(h), Some(w)) = (field(payload, 1), field(payload, 3)) {
-                    let h = u16::from_be_bytes(h).widen_to::<u32>();
-                    let w = u16::from_be_bytes(w).widen_to::<u32>();
-                    if w > 0 && h > 0 {
-                        width = Some(w);
-                        height = Some(h);
-                    }
+                let h = u16::from_be_bytes(field(payload, 1).ok_or(MediaError::MalformedHeader)?);
+                let w = u16::from_be_bytes(field(payload, 3).ok_or(MediaError::MalformedHeader)?);
+                if h == 0 || w == 0 {
+                    return Err(MediaError::InvalidDimensions);
                 }
+                width = Some(u32::from(w));
+                height = Some(u32::from(h));
             }
             // COM (comment)
             0xFE if text_entries.len() < MAX_TEXT_ENTRIES => {
@@ -775,7 +881,7 @@ fn extract_jpeg_metadata<'a>(
         }
     }
 
-    Ok((width, height))
+    Err(MediaError::BoxLimitExceeded)
 }
 
 fn extract_xmp_text<'a>(
@@ -923,6 +1029,7 @@ fn push_text_entry<'a>(
 // ============================================================================
 
 /// Parse timed cues from an SRT or WebVTT subtitle/transcript byte buffer.
+/// Accept up to 8 MiB of UTF-8 and 8192 cues. Skip malformed and oversized blocks.
 /// Under allocation pressure return only the complete cues collected so far.
 pub fn parse_subtitles<'a>(
     input: &[u8],
@@ -930,7 +1037,7 @@ pub fn parse_subtitles<'a>(
     alloc: SharedAlloc<'a>,
 ) -> LinearGuard<Vec<Cue<'a>>, impl FnOnce(Vec<Cue<'a>>) + use<'a>> {
     let mut cues = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc.local()));
-    if max_cues == 0 || input.is_empty() {
+    if max_cues == 0 || input.is_empty() || input.len() > MAX_SUBTITLE_BYTES {
         return cues;
     }
 
@@ -943,10 +1050,14 @@ pub fn parse_subtitles<'a>(
     let mut lines = text.lines();
     let mut skipping_block = false;
 
-    while cues.len() < max_cues {
+    while cues.len() < max_cues.min(MAX_CUES) {
         let Some(raw_line) = lines.next() else {
             break;
         };
+        if raw_line.len() > MAX_SUBTITLE_LINE || raw_line.contains('\0') {
+            skipping_block = true;
+            continue;
+        }
         let line = raw_line.trim();
         if line.is_empty() {
             skipping_block = false;
@@ -966,11 +1077,16 @@ pub fn parse_subtitles<'a>(
         }
 
         let Some((start_ms, end_ms)) = parse_timing_line(line) else {
+            skipping_block = line.contains("-->");
             continue;
         };
 
         let mut cue_text = OwnString::new_in(alloc);
         for text_line in lines.by_ref() {
+            if text_line.len() > MAX_SUBTITLE_LINE || text_line.contains('\0') {
+                skipping_block = true;
+                break;
+            }
             let trimmed = text_line.trim();
             if trimmed.is_empty() {
                 break;
@@ -984,7 +1100,7 @@ pub fn parse_subtitles<'a>(
         }
 
         let final_trim = cue_text.as_str().trim();
-        if final_trim.is_empty() {
+        if skipping_block || final_trim.is_empty() {
             continue;
         }
         let text = if final_trim.len() == cue_text.len() {
@@ -1029,7 +1145,7 @@ fn parse_timing_line(line: &str) -> Option<(u64, u64)> {
     let start_ms = parse_subtitle_ts(left.trim())?;
     let right_token = right_all.split_whitespace().next()?;
     let end_ms = parse_subtitle_ts(right_token)?;
-    Some((start_ms, end_ms))
+    (end_ms > start_ms).then_some((start_ms, end_ms))
 }
 
 fn parse_subtitle_ts(ts: &str) -> Option<u64> {
@@ -1051,13 +1167,13 @@ fn parse_subtitle_ts(ts: &str) -> Option<u64> {
         }
         None => (0, first, second),
     };
-    Some(
-        hours
-            .saturating_mul(3_600_000)
-            .saturating_add(mins.saturating_mul(60_000))
-            .saturating_add(secs.saturating_mul(1_000))
-            .saturating_add(ms),
-    )
+    if mins >= 60 || secs >= 60 {
+        return None;
+    }
+    hours.checked_mul(3_600_000)?
+        .checked_add(mins.checked_mul(60_000)?)?
+        .checked_add(secs.checked_mul(1_000)?)?
+        .checked_add(ms)
 }
 
 fn parse_millis_part(s: &str) -> Option<u64> {
@@ -1092,7 +1208,7 @@ fn parse_u64_digits(s: &str) -> Option<u64> {
         if !b.is_ascii_digit() {
             return None;
         }
-        acc = acc.saturating_mul(10).saturating_add((b - b'0').widen_to::<u64>());
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
     }
     Some(acc)
 }

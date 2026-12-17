@@ -216,13 +216,18 @@ fn read_sibling_pipe(
     let mut bounded = pipe.take(limit.checked_add(1).ok_or_else(|| Error::other("invalid pipe limit"))?);
     let mut bytes = blaze_own::Vec::new_in(alloc);
     let mut chunk = [0; 8192];
+    let mut retries = crate::MAX_INTERRUPTED_READS;
     loop {
         let n = match bounded.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted && retries > 0 => {
+                retries -= 1;
+                continue;
+            }
             Err(e) => return Err(pipe_error(alloc, format_args!("reading {name}: {e}"))),
         };
+        retries = crate::MAX_INTERRUPTED_READS;
         if n > max_bytes.saturating_sub(bytes.len()) {
             return Err(pipe_error(alloc, format_args!("{name} exceeds {max_bytes} bytes")));
         }
@@ -360,11 +365,24 @@ pub fn parse_store_usage_json_to_table(
     json_text: &str,
     tty_view: Option<&str>,
 ) -> Result<TableValue, CompactString> using alloc: Alloc<'_> {
-    let limits = bstd::json::Limits { most_bytes: MAX_SESSION_FRAME_BYTES, ..bstd::json::Limits::SHIPPED };
-    let parsed = bstd::json::read_in(json_text.as_bytes(), limits, alloc)
-        .map_err(|err| CompactString::from_str(format_usage_text(&format_args!(
+    let limits = bstd::json::Limits {
+        most_bytes: MAX_SESSION_FRAME_BYTES,
+        most_depth: 8,
+        ..bstd::json::Limits::SHIPPED
+    };
+    let invalid = |err: bstd::json::Error| {
+        CompactString::from_str(format_usage_text(&format_args!(
             "invalid JSON from `blaze store --json`: {err}"
-        )).as_str()))?;
+        )).as_str())
+    };
+    // Small scalars and unknown fields can cost far more in a Value tree than on the wire.
+    let mut reader = bstd::json::Reader::new_in(json_text.as_bytes(), limits, alloc).map_err(invalid)?;
+    let mut remaining = 65_536usize;
+    while reader.next().map_err(invalid)?.is_some() {
+        remaining = remaining.checked_sub(1)
+            .ok_or_else(|| CompactString::from_str("store report exceeds the JSON event limit"))?;
+    }
+    let parsed = bstd::json::read_in(json_text.as_bytes(), limits, alloc).map_err(invalid)?;
     let Value::Map(ref root) = parsed else {
         return Err(CompactString::from_str(
             "expected JSON object from `blaze store --json`",
@@ -377,6 +395,9 @@ pub fn parse_store_usage_json_to_table(
     };
 
     // Validate the complete wire report before constructing any linear table cells.
+    if row_vals.len() > 4096 || tty_view.is_some_and(|text| text.len() > MAX_SESSION_FRAME_BYTES) {
+        return Err(CompactString::from_str("store report exceeds the row or display limit"));
+    }
     let mut checked = Scratch::new();
     for item in row_vals.iter() {
         let Value::Map(ref m) = *item else {
@@ -502,7 +523,8 @@ pub mod pkg_selector {
     ) -> Result<Option<Guarded<'a, CompactString>>, CliError> using alloc: Alloc<'a> {
         let path = Path::new(rel_path)?;
         read_buf.clear();
-        match root.read_range_confined(cx, &path, 0, max_bytes.saturating_add(1), read_buf) {
+        let probe = max_bytes.checked_add(1).ok_or(CliError::Usage("invalid file read limit"))?;
+        match root.read_range_confined(cx, &path, 0, probe, read_buf) {
             Ok(_) => {}
             Err(err) if err.kind == bstd::fs::FsKind::NotFound => return Ok(None),
             Err(err) => return Err(CliError::Fs(err)),
@@ -656,7 +678,7 @@ mod tests {
             b' ', MAX_SESSION_FRAME_BYTES + 1, blaze_own::testing::heap().shared(),
         );
         assert!(read_sibling_pipe(oversized.as_slice(), "stderr", MAX_SESSION_FRAME_BYTES, shared).is_err());
-        assert!(read_sibling_pipe(&oversized[..MAX_SESSION_FRAME_BYTES], "stdout", MAX_SESSION_FRAME_BYTES, shared).is_ok());
+        assert!(read_sibling_pipe(oversized.as_slice(), "stdout", oversized.len(), shared).is_ok());
     }
 
     #[test]
@@ -666,17 +688,15 @@ mod tests {
             for json in [
                 r#"{"rows":[null]}"#,
                 r#"{"rows":[{}]}"#,
+                r#"{"rows":[],"extra":[[[[[[[[0]]]]]]]]}"#,
                 r#"{"rows":[{"pct":101,"path":"x","kind":"file","bytes":1,"human":"1","records":0,"reclaimable_bytes":0}]}"#,
                 r#"{"rows":[{"pct":0,"path":"x","kind":"file","bytes":9223372036854775808,"human":"1","records":0,"reclaimable_bytes":0}]}"#,
                 r#"{"rows":[{"pct":0,"path":"x","kind":"file","bytes":1,"human":"1","records":-1,"reclaimable_bytes":0}]}"#,
             ] {
-                match parse_store_usage_json_to_table(json, None) {
-                    Err(msg) => drop(guard(msg, alloc)),
-                    Ok(table) => {
-                        drop(guard(table, alloc));
-                        panic!("accepted malformed store report");
-                    }
-                }
+                let parsed = parse_store_usage_json_to_table(json, None)
+                    .map(|table| guard(table, alloc))
+                    .map_err(|msg| guard(msg, alloc));
+                assert!(parsed.is_err(), "accepted malformed store report");
             }
         }
     }

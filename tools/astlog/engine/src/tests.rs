@@ -211,7 +211,8 @@ fn semi_naive_derives_what_naive_derives() {
         };
         let edges = Edges(edges);
         let fast = semi_naive(&program, &edges).unwrap_or_else(|error| panic!("{error}\n{text}"));
-        let reference = crate::naive::fixpoint(&program, &edges);
+        let reference = crate::naive::fixpoint(&program, &edges)
+            .unwrap_or_else(|error| panic!("{error}\n{text}"));
         assert_eq!(fast, reference, "{text}");
     });
 }
@@ -609,14 +610,77 @@ fn a_run_past_its_row_cap_stops_naming_the_relation_and_the_rule() -> Result<(),
 }
 
 #[test]
+fn direct_and_mutual_recursion_stop_at_the_least_fixpoint() -> Result<(), Error<GraphError>> {
+    let program = Program::<Graph>::parse(
+        "(rule (p a) (edge a b))
+         (rule (p a) (p a))
+         (rule (q a) (p a))
+         (rule (p a) (q a))
+         (rule (empty a) (empty a))",
+    )?;
+    let edges = Edges(vec![(1, 2)]);
+    let sets = semi_naive(&program, &edges)?;
+    assert_eq!(sets, crate::naive::fixpoint(&program, &edges)?);
+    assert_eq!(rows(&sets, "p"), [["1"]]);
+    assert_eq!(rows(&sets, "q"), [["1"]]);
+    assert!(rows(&sets, "empty").is_empty());
+    Ok(())
+}
+
+#[test]
+fn round_limit_requires_a_complete_no_growth_pass() -> Result<(), Error<GraphError>> {
+    let program = Program::<Graph>::parse(
+        "(rule (p a) (edge a b))
+         (rule (p a) (p a))",
+    )?;
+    let edges = Edges(vec![(1, 2)]);
+    let run = |cap| {
+        crate::Evaluator::new(&program, &edges, crate::Limits::DEFAULT)?.fixpoint_with_rounds(cap)
+    };
+    assert!(matches!(
+        run(1),
+        Err(Error::Limit { line: 1, resource: "fixpoint rounds", cap: 1 })
+    ));
+    run(2)
+}
+
+#[test]
+fn negative_and_count_self_dependencies_are_rejected() {
+    for text in [
+        "(rule (p a) (edge a b) (not (p a)))",
+        "(rule (p a) (edge a b) (count n (p a)))",
+    ] {
+        assert!(matches!(
+            Program::<Graph>::parse(text),
+            Err(Error::UnstratifiableProgram { line: 1, .. })
+        ));
+    }
+}
+
+#[test]
+fn empty_rows_still_spend_fuel_at_the_exact_boundary() -> Result<(), Error<GraphError>> {
+    let budget = crate::Budget::<GraphError>::with_cap(32);
+    budget.charge(1, 0)?;
+    budget.charge(2, 0)?;
+    assert!(matches!(
+        budget.charge(3, 0),
+        Err(Error::Limit { line: 3, cap: 32, .. })
+    ));
+    Ok(())
+}
+
+#[test]
 fn rejected_cross_product_spends_work_even_without_derived_rows() -> Result<(), Error<GraphError>> {
     let program = Program::<Graph>::parse(
         "(rule (empty a) (edge a b) (edge c d) (lt 1 0))",
     )?;
     let edges = Edges(vec![(1, 2); 32]);
     let mut evaluator = crate::Evaluator::new(&program, &edges, crate::Limits::DEFAULT)?;
-    evaluator.budget.0.set(32 * 1024);
-    assert!(matches!(evaluator.fixpoint(), Err(Error::Dsl { line: 1, .. })));
+    evaluator.budget = crate::Budget::with_cap(32 * 1024);
+    assert!(matches!(
+        evaluator.fixpoint(),
+        Err(Error::Limit { line: 1, resource: "evaluation work or allocation", cap: 32768 })
+    ));
     Ok(())
 }
 
@@ -628,8 +692,8 @@ fn recursive_replacement_is_bounded_before_expansion() -> Result<(), Error<Graph
     )?;
     let edges = Edges(vec![(1, 2)]);
     let mut evaluator = crate::Evaluator::new(&program, &edges, crate::Limits::DEFAULT)?;
-    evaluator.budget.0.set(32 * 1024);
-    assert!(matches!(evaluator.fixpoint(), Err(Error::Dsl { .. })));
+    evaluator.budget = crate::Budget::with_cap(32 * 1024);
+    assert!(matches!(evaluator.fixpoint(), Err(Error::Limit { cap: 32768, .. })));
     Ok(())
 }
 
@@ -639,4 +703,45 @@ fn out_of_range_integer_and_oversized_rule_body_are_refused() {
     assert!(matches!(overflow, Err(Error::Dsl { line: 1, .. })));
     let wide = format!("(rule (r a) {})", "(edge a b)".repeat(129));
     assert!(matches!(Program::<Graph>::parse(&wide), Err(Error::Dsl { line: 1, .. })));
+}
+
+#[test]
+fn malformed_forms_report_the_offending_line_and_context() {
+    for (src, context) in [
+        ("\n()", "top-level form cannot be empty"),
+        ("(rule\n ())", "rule head cannot be empty"),
+        ("(rule (\n \"π\"))", "rule head must start with an atom"),
+        ("(rewrite edit\n ())", "rewrite body atom or action cannot be empty"),
+        ("(rule (r)\n (not))", "not form"),
+        ("(rule (r)\n (edge π\0 x))", "control character"),
+        ("; π\n \"π\\q\"", "unknown escape"),
+        ("; π\n \"π\\\n\"", "unknown escape"),
+        ("; π\n \"π\\", "dangling"),
+        ("; π\n \"π", "unterminated string"),
+        ("; π\n (rule (r)", "unclosed"),
+        ("; π\n )", "unexpected"),
+    ] {
+        let error = Program::<Graph>::parse(src).expect_err("malformed rules");
+        assert!(
+            matches!(&error, Error::Dsl { line: 2, message } if message.contains(context)),
+            "{src:?}: {error}"
+        );
+    }
+    let wrong = Program::<Graph>::parse("(rule (r))\n(rule (s) (r π))");
+    assert!(matches!(
+        wrong,
+        Err(Error::ArityMismatch { line: 2, expected: 0, got: 1, name }) if name == "r"
+    ));
+}
+
+#[test]
+fn rule_compiler_rejects_nested_filters_and_excess_actions() {
+    let src = format!("(rule (r) (not\n {}(r){}))", "(count n ".repeat(60), ")".repeat(60));
+    let error = Program::<Graph>::parse(&src).expect_err("count inside not");
+    assert!(matches!(error, Error::Dsl { line: 2, message } if message.contains("cannot nest")));
+
+    let rewrite = |n| format!("(rewrite edit (edge a b) {})", "(delete a)".repeat(n));
+    assert!(Program::<Graph>::parse(&rewrite(128)).is_ok());
+    let error = Program::<Graph>::parse(&rewrite(129)).expect_err("too many rewrite actions");
+    assert!(matches!(error, Error::Dsl { message, .. } if message.contains("128 actions")));
 }

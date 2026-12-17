@@ -6,7 +6,7 @@ use blaze_tool_rt::entry::CliError;
 use blaze_tool_rt::guarded::Scratch;
 use blaze_tool_rt::monitor::{LIVE_SLOT_LOCK, LiveDirectory, valid_slot_name, valid_slot_text};
 use bstd::Cx;
-use bstd::fs::FsKind;
+use bstd::fs::{EntryKind, FsKind};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
@@ -37,10 +37,18 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
     let mut reaped = 0usize;
     let mut raw = Bytes::new_in(frame, "live slot read");
 
-    for i in 0..entries.len() {
-        let name = entries.name(i);
+    for (name, kind) in entries.iter() {
         if !name.ends_with(".slot") {
             continue;
+        }
+        // Never try to open a FIFO or device as a slot. The confined read
+        // still verifies the opened file if it changed after the listing.
+        match kind {
+            EntryKind::File => {}
+            EntryKind::Gone => continue,
+            EntryKind::Dir | EntryKind::Other | EntryKind::Link | EntryKind::Unknown => {
+                return Err(CliError::Text { what: "blaze top: expected a regular live slot file" });
+            }
         }
         let rel = Path::new(name)?;
         // Publishers atomically replace the record. Read a single generation,
@@ -161,9 +169,7 @@ mod tests {
         write_slot_file(&cx, dir, "2147483647.slot", &dead_slot).expect("write dead slot");
 
         let (found, reaped) = scan().expect("scan");
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].pid, self_pid);
-        assert_eq!(found[0].target_str(), "blaze-cli");
+        assert!(matches!(found.as_slice(), [slot] if slot.pid == self_pid && slot.target_str() == "blaze-cli"));
         assert_eq!(reaped, 1);
 
         // Second scan sees zero stale slots left to reap.

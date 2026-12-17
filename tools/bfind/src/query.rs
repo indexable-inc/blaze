@@ -12,7 +12,7 @@
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, zero `unsafe`, explicit allocators.
 
-use bfind_expr::{GuardedVec, QueryHints};
+use bfind_expr::{GuardedVec, ParseError, QueryHints};
 use blaze_own::{AllocFailure, SharedAlloc, String as OwnString};
 use blaze_search::normalize::{ScriptKind, dominant_script, fold_text_in};
 
@@ -20,6 +20,9 @@ use crate::tokenize::{TokenIter, is_compound_identifier, pick_rarest_byte_index,
 
 /// Maximum positive terms tracked in bitmasks (`u64`) for O(1) multi-term coverage tracking.
 pub const MAX_TERMS: usize = 64;
+
+/// Extension filters are copied into every compiled search branch.
+pub(crate) const MAX_EXT_FILTERS: usize = 1024;
 
 /// A single normalized search term with precomputed SIMD anchor metadata.
 #[derive(Clone, Debug)]
@@ -166,6 +169,16 @@ pub struct Query<'a> {
 impl<'a> Query<'a> {
     /// Parses a free-form Google-style search query string into a normalized [`Query`].
     pub fn parse(
+        input: &str,
+        case_sensitive: bool,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, ParseError> {
+        bfind_expr::parser::check_query_input(input)?;
+        Self::parse_bounded(input, case_sensitive, alloc)
+            .map_err(|source| ParseError::AllocationFailed { offset: 0, source })
+    }
+
+    fn parse_bounded(
         input: &str,
         case_sensitive: bool,
         alloc: SharedAlloc<'a>,

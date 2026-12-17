@@ -152,6 +152,71 @@ fn rewrite_splices_template() -> TestResult {
 }
 
 #[test]
+fn rewrite_rejects_invalid_target_spans_before_insertions() -> TestResult {
+    let dir = TempDir::new()?;
+    write_sample(&dir, "sample.rs", "é")?;
+    let mut corpus = crate::Corpus::load(&[dir.path().join("sample.rs")])?;
+    let template = astlog_engine::Template { line: 3, segments: Vec::new() };
+    let plan = astlog_engine::Planned {
+        rule: "mark",
+        line: 3,
+        action: astlog_engine::PlannedAction::Text {
+            kind: astlog_engine::TextKind::InsertBefore,
+            node: crate::NodeRef { file: 0, node: 0 },
+            text: "prefix".to_owned(),
+            template: &template,
+            binding: astlog_engine::Binding::new_in(std::alloc::Global),
+        },
+    };
+    let plans = [plan];
+    for (start, end) in [(0, 1), (2, 0), (0, usize::MAX)] {
+        let root = &mut corpus.files[0].nodes[0];
+        root.start = start;
+        root.end = end;
+        assert!(matches!(
+            crate::rewrite::collect(&corpus, &plans, 6),
+            Err(crate::Error::Internal { what }) if what.contains("rules:3") && what.contains("mark")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn rewrite_budget_charges_only_distinct_edits() -> TestResult {
+    let dir = TempDir::new()?;
+    write_sample(&dir, "sample.rs", "fn f() {}")?;
+    let rules = r#"(rewrite mark (match rust "(identifier) @x")
+        (insert-before x "abc") (insert-before x "abc") (insert-after x "d"))"#;
+    let program = crate::Program::parse(rules)?;
+    let corpus = crate::Corpus::load(&[dir.path().join("sample.rs")])?;
+    let facts = crate::eval::TreeFacts::new(&program, &corpus)?;
+    let (_, plans) = astlog_engine::run(&program, &facts)?;
+    assert_eq!(crate::rewrite::collect(&corpus, &plans, 4)?.len(), 2);
+    assert!(matches!(
+        crate::rewrite::collect(&corpus, &plans, 3),
+        Err(crate::Error::Limit { line: 1, resource: "rewrite replacement bytes", cap: 3 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn overlapping_rewrites_report_both_ranges() -> TestResult {
+    let dir = TempDir::new()?;
+    write_sample(&dir, "sample.rs", "fn f() {}")?;
+    let rules = r#"(rewrite conflicting (match rust "(identifier) @x")
+        (replace x "first") (replace x "second"))"#;
+    assert!(matches!(
+        analyze(rules, &[dir.path().join("sample.rs")]),
+        Err(crate::Error::Source {
+            source: crate::SourceError::OverlappingEdits {
+                first_start: 3, first_end: 4, second_start: 3, second_end: 4, ..
+            }
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn insertions_at_one_offset_keep_rule_then_action_order_whatever_their_text() -> TestResult {
     let inserted = |first: &str, second: &str, third: &str| -> Result<String, Box<dyn std::error::Error>> {
         let rules = format!(
@@ -441,6 +506,21 @@ fn unsafe_negation_forms_are_rejected() {
             "{name}: expected unsafe-negation error, got {error}"
         );
     }
+}
+
+#[test]
+fn analysis_preserves_parser_and_mutual_negation_errors() {
+    assert!(matches!(
+        analyze("\n)", &[]),
+        Err(crate::Error::Dsl { line: 2, .. })
+    ));
+    let rules = r#"(rule (p x) (match rust "(identifier) @x") (not (q x)))
+                   (rule (q x) (p x))"#;
+    assert!(matches!(
+        analyze(rules, &[]),
+        Err(crate::Error::UnstratifiableProgram { cycle, .. })
+            if cycle.contains('p') && cycle.contains('q')
+    ));
 }
 
 #[test]
@@ -828,6 +908,42 @@ fn a_negated_match_filters_rows_it_holds_for() -> TestResult {
 "#;
     let text = only_node_text("sample.rs", "fn a() { b(); }\nfn b() {}\n", rules, "calls-nothing")?;
     assert_eq!(text, "fn b() {}");
+    Ok(())
+}
+
+#[test]
+fn rule_and_source_readers_reject_invalid_utf8_and_oversized_files() -> TestResult {
+    let dir = TempDir::new()?;
+    let path = dir.path().join("input.rs");
+    std::fs::write(&path, [0xff])?;
+    assert_eq!(crate::read_rules(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    let load = || crate::Corpus::load(std::slice::from_ref(&path));
+    assert!(matches!(
+        load(),
+        Err(crate::Error::Source { source: crate::SourceError::ReadFile { source, .. } })
+            if source.kind() == std::io::ErrorKind::InvalidData
+    ));
+    std::fs::File::create(&path)?.set_len((8 << 20) + 1)?;
+    assert!(crate::read_rules(&path).unwrap_err().to_string().contains("byte budget"));
+    assert!(matches!(
+        load(),
+        Err(crate::Error::Source { source: crate::SourceError::ReadFile { source, .. } })
+            if source.to_string().contains("byte budget")
+    ));
+    Ok(())
+}
+
+#[test]
+fn deeply_nested_source_reports_syntax_depth() -> TestResult {
+    let dir = TempDir::new()?;
+    let source = format!("fn f() {{ let x = {}0{}; }}", "(".repeat(514), ")".repeat(514));
+    write_sample(&dir, "deep.rs", &source)?;
+    assert!(matches!(
+        crate::Corpus::load(&[dir.path().join("deep.rs")]),
+        Err(crate::Error::Source {
+            source: crate::SourceError::CorpusLimit { resource: "syntax depth", .. }
+        })
+    ));
     Ok(())
 }
 

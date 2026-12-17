@@ -75,6 +75,7 @@
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 5 to zero. No local compilation.",
     "H360 P2 (src/replay_command.rs). Preserve trace and numeric parsing errors. Share integer parsing and report size conversion and buffer reservation failures.",
     "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
-    "H443 Reviewed command and test paths. No removable host standard library paths or casts."
+    "H443 Reviewed command and test paths. No removable host standard library paths or casts.",
+    "H476 static audit bounded trace paths to 4096 bytes, 128 components and 255 bytes per name via the shared file_location resolver. Rejected nested drives, ambiguous Windows roots, devices, streams and trailing dots or spaces. Checked the EOF probe and capped inspection at 16384 rows. Extended invalid-input coverage for paths and row limits."
   ]
 }

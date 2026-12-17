@@ -156,7 +156,7 @@ where
     let len = pattern.clone().count();
     let periodic = pattern.clone().take(cut).map(|(_, s)| s)
         .eq(pattern.clone().skip(period).take(cut).map(|(_, s)| s));
-    let shift = if periodic { period } else { cut.max(len - cut) + 1 };
+    let shift = if periodic { period } else { cut.max(len.checked_sub(cut)?).checked_add(1)? };
     let mut suffix = pattern.clone();
     let mut right = window.clone();
     if cut != 0 {
@@ -165,7 +165,7 @@ where
     }
     // After a periodic shift the suffix overlap is already verified.
     let mut tail = suffix.clone();
-    let overlap = if periodic { len - period } else { 0 };
+    let overlap = if periodic { len.checked_sub(period)? } else { 0 };
     if overlap > cut {
         tail.nth(overlap - cut - 1)?;
     }
@@ -182,10 +182,10 @@ where
                 break;
             }
             i += 1;
-            end = at + 1;
+            end = at.checked_add(1)?;
         }
         let step = if i < len {
-            i - cut + 1
+            i.checked_sub(cut)?.checked_add(1)?
         } else {
             // cut <= shift, so even a full left comparison costs at most
             // the distance advanced on failure.
@@ -199,8 +199,9 @@ where
             }
             shift
         };
-        window.nth(step - 1)?;
-        right.nth(step - 1)?;
+        let skip = step.checked_sub(1)?;
+        window.nth(skip)?;
+        right.nth(skip)?;
     }
 }
 
@@ -237,13 +238,14 @@ pub(crate) fn find_literal_anchored(
         let mut from = anchor;
         while from <= last {
             let rest = haystack.get(from..=last)?;
-            let pos = from + if lo == hi {
+            let offset = if lo == hi {
                 blaze_memchr::memchr(lo, rest)?
             } else {
                 blaze_memchr::memchr2(lo, hi, rest)?
             };
-            let start = pos - anchor;
-            let w = haystack.get(start..start + needle.len())?;
+            let pos = from.checked_add(offset)?;
+            let start = pos.checked_sub(anchor)?;
+            let w = haystack.get(start..)?.get(..needle.len())?;
             let matches = if case_sensitive { w == needle } else { w.eq_ignore_ascii_case(needle) };
             if matches {
                 return Some(start);

@@ -210,9 +210,16 @@ fn command_help(name: &str) -> Result<&'static str, ArgError> {
 }
 
 /// Read `<RULES>` and its paths. Only commands with optional paths default to `.`.
-fn rules_and_paths(mut args: Args, required: bool) -> Result<(PathBuf, Vec<PathBuf>), ArgError> {
-    let rules = args.positional().ok_or(ArgError::Missing { what: "<RULES>" })?;
-    let mut paths: Vec<PathBuf> = args.finish()?.into_iter().map(PathBuf::from).collect();
+fn rules_and_paths(args: Args, required: bool) -> Result<(PathBuf, Vec<PathBuf>), ArgError> {
+    let mut rest = args.finish()?.into_iter();
+    let rules = rest.next().filter(|arg| !arg.is_empty()).ok_or(ArgError::Missing { what: "<RULES>" })?;
+    let mut paths = Vec::new();
+    for path in rest {
+        if path.is_empty() {
+            return Err(ArgError::Missing { what: "nonempty source path" });
+        }
+        paths.push(PathBuf::from(path));
+    }
     if paths.is_empty() {
         if required {
             return Err(ArgError::Missing { what: "<PATHS>..." });
@@ -288,7 +295,8 @@ fn main() -> ExitCode {
             // A command line the command refuses exits 2, as a usage error does.
             let _diagnostic = writeln!(
                 io::stderr().lock(),
-                "astlog: {error}\n\nFor more information, try `astlog --help`."
+                "astlog: {}\n\nFor more information, try `astlog --help`.",
+                error_chain::format(&error)
             );
             return ExitCode::from(2);
         }
@@ -808,6 +816,27 @@ mod tests {
     use astlog_core::{Finding, Severity};
 
     use super::blocking_count;
+
+    #[test]
+    fn rejects_empty_paths_and_reports_unread_flags() -> Result<(), super::ArgError> {
+        let parse = |line: &[&str]| super::Args::new(line.iter().map(Into::into)).and_then(super::parse);
+        assert!(matches!(
+            parse(&["scan", ""]),
+            Err(super::ArgError::Missing { what: "<RULES>" })
+        ));
+        assert!(matches!(
+            parse(&["scan", "rules.astlog", ""]),
+            Err(super::ArgError::Missing { what: "nonempty source path" })
+        ));
+        assert!(matches!(
+            parse(&["query", "--jsn"]),
+            Err(super::ArgError::UnknownFlag { flag }) if flag == "--jsn"
+        ));
+        let args = super::Args::new(["rules.astlog".into(), "--".into(), "--jsn".into()])?;
+        let (_, paths) = super::rules_and_paths(args, true)?;
+        assert_eq!(paths, [PathBuf::from("--jsn")]);
+        Ok(())
+    }
 
     #[test]
     fn only_optional_paths_default_to_current_directory() -> Result<(), super::ArgError> {

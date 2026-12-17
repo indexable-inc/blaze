@@ -255,11 +255,15 @@ pub(crate) fn unified(
     let new_count = new.split_inclusive('\n').count();
     let mut old_lines = Vec::new();
     let mut new_lines = Vec::new();
-    let ops = if *remaining > 0
-        && old_count.saturating_add(new_count) <= MAX_LINES
+    // Budget indexing before allocating the line tables and frontiers. Even
+    // a search that fails on its first comparison pays for this linear work.
+    let lines = old_count.saturating_add(new_count);
+    let ops = if lines <= MAX_LINES
+        && lines < *remaining
         && old_lines.try_reserve_exact(old_count).is_ok()
         && new_lines.try_reserve_exact(new_count).is_ok()
     {
+        *remaining -= lines;
         old_lines.extend(old.split_inclusive('\n'));
         new_lines.extend(new.split_inclusive('\n'));
         diff(&old_lines, &new_lines, remaining)
@@ -401,6 +405,19 @@ mod tests {
         let mut out = String::new();
         unified(&mut out, "a\nb\n", "a\nc\n", "a", "b", 3, &mut remaining);
         assert!(out.ends_with("-a\n-b\n+a\n+c\n"));
+    }
+
+    #[test]
+    fn line_index_is_charged_before_an_unaffordable_comparison() {
+        let mut remaining = 5;
+        let mut out = String::new();
+        unified(&mut out, "abc\nx\n", "abc\ny\n", "a", "b", 3, &mut remaining);
+        assert_eq!(remaining, 1);
+        assert!(out.ends_with("-abc\n-x\n+abc\n+y\n"));
+        out.clear();
+        unified(&mut out, "a\n", "b\n", "a", "b", 3, &mut remaining);
+        assert_eq!(remaining, 1);
+        assert!(out.ends_with("-a\n+b\n"));
     }
 
     #[test]

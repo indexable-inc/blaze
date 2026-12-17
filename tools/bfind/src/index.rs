@@ -339,7 +339,8 @@ fn metadata_end(bytes: &[u8], payload_end: usize) -> Result<usize, IndexError> {
 
 /// The index stores slash-separated names relative to its root. Empty paths,
 /// absolute paths and traversal components must never reach a filesystem join.
-fn validate_relative_path(path: &str, depth: u16) -> Result<(), IndexError> {
+fn validate_relative_path(path: &str, depth: u16) -> Result<u16, IndexError> {
+    let len = u16::try_from(path.len()).map_err(out_of_range("oversized relative path"))?;
     let mut components = 0usize;
     for part in path.split('/') {
         if matches!(part, "" | "." | "..") || part.contains('\0') {
@@ -350,7 +351,15 @@ fn validate_relative_path(path: &str, depth: u16) -> Result<(), IndexError> {
     if components != usize::from(depth) {
         return Err(IndexError::CorruptLayout("path depth mismatch"));
     }
-    Ok(())
+    Ok(len)
+}
+
+fn bucket_len(name: &str) -> Result<u16, IndexError> {
+    let len = u16::try_from(name.len()).map_err(out_of_range("oversized project bucket"))?;
+    if name.contains('\0') {
+        return Err(IndexError::CorruptLayout("NUL in project bucket"));
+    }
+    Ok(len)
 }
 
 /// Computes the deterministic 32-byte BLAKE3 hash of a canonical root path.
@@ -905,15 +914,11 @@ impl<'buf> IndexView<'buf> {
             if read_size(rec, 0)? != end {
                 return Err(IndexError::CorruptLayout("bucket offset"));
             }
-            let len = read_size(rec, 4)?;
-            if len > usize::from(u16::MAX) {
-                return Err(IndexError::CorruptLayout("oversized project bucket"));
-            }
-            end = end.checked_add(len)
+            let start = end;
+            end = start.checked_add(read_size(rec, 4)?)
                 .ok_or(IndexError::CorruptLayout("bucket length"))?;
-            if !self.bucket_str.is_char_boundary(end) {
-                return Err(IndexError::CorruptLayout("bucket boundary"));
-            }
+            let name = self.bucket_str.get(start..end).ok_or(IndexError::CorruptLayout("bucket boundary"))?;
+            bucket_len(name)?;
         }
         if end != self.bucket_str.len() {
             return Err(IndexError::CorruptLayout("bucket arena length"));
@@ -2046,6 +2051,9 @@ impl PendingFile<'_> {
 }
 
 fn validate_file_postings(content_indexed: bool, always_scan: bool, trigrams: &[u16]) -> Result<(), IndexError> {
+    if trigrams.len() > MAX_TRIGRAMS_PER_FILE {
+        return Err(IndexError::CorruptLayout("too many trigrams for one file"));
+    }
     if (!content_indexed && always_scan) || ((!content_indexed || always_scan) && !trigrams.is_empty()) {
         return Err(IndexError::CorruptLayout("inconsistent file postings"));
     }
@@ -2118,6 +2126,13 @@ impl<'a> IndexBuilder<'a> {
         is_project_root: bool,
         dir_mtime_secs: u64,
     ) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Err(error) = validate_relative_path(rel_path, depth).and_then(|_| bucket_len(project_bucket)) {
+            self.error = Some(error);
+            return;
+        }
         let mut rp = OwnString::new_in(self.alloc);
         let mut pb = OwnString::new_in(self.alloc);
         if let Err(error) = rp.try_push_str(rel_path).and_then(|()| pb.try_push_str(project_bucket)) {
@@ -2142,6 +2157,9 @@ impl<'a> IndexBuilder<'a> {
         content: Option<&[u8]>,
         extractor: &mut TrigramExtractor,
     ) {
+        if self.error.is_some() {
+            return;
+        }
         let tri_start = self.trigram_pool.len();
         let (doc_len_approx, always_scan, content_indexed) = match content {
             Some(bytes) if !bytes.is_empty() && !file.file_class.skip_content_scan() && !is_likely_binary(bytes) => {
@@ -2165,6 +2183,9 @@ impl<'a> IndexBuilder<'a> {
         content_indexed: bool,
         trigrams: &[u16],
     ) {
+        if self.error.is_some() {
+            return;
+        }
         if let Err(error) = validate_file_postings(content_indexed, always_scan, trigrams) {
             self.error = Some(error);
             return;
@@ -2185,6 +2206,12 @@ impl<'a> IndexBuilder<'a> {
         content_indexed: bool,
         tri_start: usize,
     ) {
+        if let Err(error) = validate_relative_path(file.rel_path, file.depth)
+            .and_then(|_| bucket_len(file.project_bucket))
+        {
+            self.error = Some(error);
+            return;
+        }
         let mut rp = OwnString::new_in(self.alloc);
         let mut pb = OwnString::new_in(self.alloc);
         if let Err(error) = rp.try_push_str(file.rel_path).and_then(|()| pb.try_push_str(file.project_bucket)) {
@@ -2452,6 +2479,7 @@ fn update_scoped<'a>(
     let mut merged = scratch(cx);
     let count = kept_files.len().checked_add(changed_files.len())
         .ok_or(IndexError::CorruptLayout("merged file count"))?;
+    u32::try_from(count).map_err(out_of_range("file_count"))?;
     merged.try_reserve(cx, count)?;
     for kf in kept_files.into_iter() {
         merged.try_push(cx, MergedFile {
@@ -2487,7 +2515,6 @@ fn update_scoped<'a>(
     // Pop from the back in ascending order so each input moves directly into its final record.
     merged.as_mut_slice().reverse();
 
-    u32::try_from(merged.len()).map_err(out_of_range("file_count"))?;
     let mut old_to_new = index_buffer(u32::MAX, old_view.file_count(), cx)?;
     let mut previous_kept = None;
     let mut changed_pairs = scratch(cx); // (packed_trigram, new_fid)
@@ -2723,10 +2750,10 @@ fn serialize_bfx1<'a>(
     for name in inp.dirs.iter().map(|dir| dir.project_bucket.as_str())
         .chain(inp.files.iter().map(|file| file.project_bucket.as_str()))
     {
+        let len = bucket_len(name)?;
         if ids.get(name).is_some() {
             continue;
         }
-        let len = u16::try_from(name.len()).map_err(out_of_range("oversized project bucket"))?;
         let id = u32::try_from(buckets.len()).map_err(out_of_range("bucket_count"))?;
         if ids.try_insert(cx, name, id)?.is_some() {
             return Err(IndexError::CorruptLayout("duplicate bucket ID"));
@@ -2817,8 +2844,7 @@ fn serialize_bfx1<'a>(
     // 2. Dirs
     let mut dir_off = 0u32;
     for d in inp.dirs.iter() {
-        validate_relative_path(d.rel_path.as_str(), d.depth)?;
-        let plen = u16::try_from(d.rel_path.len()).map_err(out_of_range("dir path > 64 KiB"))?;
+        let plen = validate_relative_path(d.rel_path.as_str(), d.depth)?;
         let bid = lookup(d.project_bucket.as_str())?;
         let flags = if d.is_project_root { DIR_FLAG_PROJECT_ROOT } else { 0 };
         push_u32(&mut out, dir_off)?;
@@ -2836,8 +2862,7 @@ fn serialize_bfx1<'a>(
     // 3. Files
     let mut file_off = 0u32;
     for f in inp.files.iter() {
-        validate_relative_path(f.rel_path.as_str(), f.depth)?;
-        let plen = u16::try_from(f.rel_path.len()).map_err(out_of_range("file path > 64 KiB"))?;
+        let plen = validate_relative_path(f.rel_path.as_str(), f.depth)?;
         let bid = lookup(f.project_bucket.as_str())?;
         let mut flags = 0u8;
         if f.always_scan {

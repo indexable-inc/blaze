@@ -172,7 +172,7 @@ fn pin_directory(root: &str, children: &[&str]) -> Result<OwnedFd, Errno> {
     let flags = OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
     let mut dir = open(blaze_sys::Path::in_buffer(root.as_bytes(), &mut buf)?, flags, 0)?;
     for &child in children {
-        if matches!(child, "" | "." | "..") || child.contains('/') {
+        if ["", ".", ".."].contains(&child) || child.contains('/') {
             return Err(Errno::Inval);
         }
         let path = blaze_sys::Path::in_buffer(child.as_bytes(), &mut buf)?;
@@ -279,7 +279,7 @@ impl LiveSlotGuard {
         }
 
         let mut name_buf = blaze_screen::LineBuf::<32>::new();
-        if let Err(err) = write!(name_buf, "{pid}.slot") {
+        if let Err(err) = name_buf.write_fmt(format_args!("{pid}.slot")) {
             bstd::error::ignored(err, Ignore::SlotOptional);
             return LiveSlotGuard::inert();
         }
@@ -433,7 +433,7 @@ fn summarize_args<'a>(kind: LiveKind, args: &'a Args) -> (u8, &'a str, &'static 
         }
     }
 
-    if matches!(kind, LiveKind::Run | LiveKind::Build) && (flags & LIVE_FLAG_AOT) == 0 {
+    if (kind == LiveKind::Run || kind == LiveKind::Build) && (flags & LIVE_FLAG_AOT) == 0 {
         flags |= LIVE_FLAG_JIT;
     }
 
@@ -543,7 +543,7 @@ fn read_complete(
             len = len.checked_add(n).ok_or(Errno::Overflow)?;
         }
         Err(Errno::FBig)
-    }, |err| matches!(err, Errno::Intr))
+    }, |err| *err == Errno::Intr)
 }
 
 /// Bounded write-all helper over `blaze_sys::posix::io::write`.
@@ -581,12 +581,12 @@ mod tests {
                 return Ok(0);
             }
             remaining -= 1;
-            out[0] = b' ';
+            *out.first_mut().ok_or(Errno::Overflow)? = b' ';
             Ok(1)
         });
-        assert_eq!(result, Ok(32));
-        assert_eq!(read_complete(&mut buf, |out| Ok(out.len())), Err(Errno::FBig));
-        assert_eq!(read_complete(&mut buf, |_| Err(Errno::Intr)), Err(Errno::Intr));
+        assert!(result == Ok(32));
+        assert!(read_complete(&mut buf, |out| Ok(out.len())) == Err(Errno::FBig));
+        assert!(read_complete(&mut buf, |_| Err(Errno::Intr)) == Err(Errno::Intr));
     }
 
     #[test]
@@ -602,8 +602,8 @@ mod tests {
             *byte = b'x';
             Ok(1)
         });
-        assert_eq!(result, Err(Errno::Intr));
-        assert_eq!(calls, 33);
-        assert_eq!(buf.iter().take_while(|&&byte| byte == b'x').count(), 16);
+        assert!(result == Err(Errno::Intr));
+        assert!(calls == 33);
+        assert!(buf.iter().take_while(|&&byte| byte == b'x').count() == 16);
     }
 }

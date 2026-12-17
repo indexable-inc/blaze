@@ -16,6 +16,7 @@ use core::fmt::Write as _;
 use core::time::Duration;
 
 use blaze_launch_rt::jit_telemetry::JitTelemetryReport;
+use blaze_launch_rt::symbolize::SYMBOL_TEXT_CAP;
 use blaze_mem::{Child, ChildOpts, Share};
 use blaze_own::Erased;
 use blaze_own::cap::String;
@@ -42,6 +43,7 @@ use bstd::telemetry::{
     },
 };
 
+use blaze_tool_rt::checkout::checked_path;
 use blaze_tool_rt::home::HomeRoot;
 use blaze_tool_rt::entry::check_cancelled;
 use blaze_tool_rt::guarded::guard;
@@ -114,6 +116,13 @@ const RPC_WAIT: Duration = Duration::from_secs(2);
 const PROBE_WAIT: Duration = Duration::from_millis(250);
 const HANGUP_WAIT: Duration = Duration::from_millis(200);
 const RECV_CHUNK: usize = 4096;
+// Match the receiver's private MAX_DECODE_TEXT_BYTES for both Annotate fields.
+const MAX_ANNOTATION_BYTES: usize = 4096;
+const MAX_TRACE_BYTES: usize = 32 << 20;
+const MAX_TRACE_LINES: usize = 1_000_000;
+const MAX_TRACE_LINE_BYTES: usize = 4096;
+const MAX_PROFILE_ENTRIES: usize = 65_536;
+const MAX_LIVE_ENTRIES: usize = 256;
 
 /// Parsed options for `blaze prof <action> [args...]`.
 pub(crate) struct ProfArgs<'a> {
@@ -159,8 +168,8 @@ fn rpc_roundtrip<'f>(
     let Ok(expected_pid) = pid.parse::<u32>() else {
         return Err(prof_err("blaze prof: expected a positive numeric PID"));
     };
-    if expected_pid == 0 || !pid.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(prof_err("blaze prof: expected a positive numeric PID"));
+    if pid.starts_with('0') || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(prof_err("blaze prof: expected a positive decimal PID without leading zeros"));
     }
     // A decimal u32 and ".sock" fit in 15 bytes.
     let mut sock_name = FixedString::<15>::new();
@@ -183,13 +192,23 @@ fn rpc_roundtrip<'f>(
     }
     // In particular, never publish a snapshot under a different process's name.
     let actual_pid = match &reply {
-        RpcResponse::Status(status) => Some(status.meta.pid),
+        RpcResponse::Status(status) => {
+            if status.meta.program.as_str().chars().any(char::is_control) {
+                return Err(prof_err("blaze prof: control character in RPC program name"));
+            }
+            Some(status.meta.pid)
+        }
         RpcResponse::Snapshot(snapshot) => Some(snapshot.meta.pid),
+        RpcResponse::Error { message, .. } => {
+            if message.as_str().chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+                return Err(prof_err("blaze prof: unsafe control character in RPC error"));
+            }
+            None
+        }
         RpcResponse::ProfilingSet { .. }
         | RpcResponse::Analysis { .. }
         | RpcResponse::Annotated { .. }
-        | RpcResponse::Snapshots(_)
-        | RpcResponse::Error { .. } => None,
+        | RpcResponse::Snapshots(_) => None,
     };
     if actual_pid.is_some_and(|actual| actual != expected_pid) {
         return Err(prof_err("blaze prof: RPC reply PID does not match requested process"));
@@ -251,10 +270,14 @@ pub(crate) fn save_snapshot_file<'f>(
     Ok(name)
 }
 
-fn profile_entries(cx: &Cx, dir: &Dir<ReadWrite>) -> Result<Option<Entries>, CliError> {
+fn profile_entries(cx: &Cx, dir: &Dir<ReadWrite>, limit: usize) -> Result<Option<Entries>, CliError> {
     let name = dir.name().name().ok_or_else(|| prof_err("blaze prof: missing profiles directory name"))?;
     let path = Path::new(name.as_str())?;
-    Ok(dir.world().need_fs()?.root().entries_confined(cx, &path)?)
+    let entries = dir.world().need_fs()?.root().entries_confined(cx, &path)?;
+    if entries.as_ref().is_some_and(|listing| listing.len() > limit) {
+        return Err(prof_err("blaze prof: profile directory exceeds scan limit"));
+    }
+    Ok(entries)
 }
 
 fn read_profile<'f>(
@@ -268,11 +291,13 @@ fn read_profile<'f>(
     // Bound the driver request itself, including one byte to detect growth.
     // For a missing or inaccessible path, let the confined read name the failure.
     let too_large = || prof_err("blaze prof: profile exceeds input budget");
-    let size = if before.kind == EntryKind::File {
-        usize::try_from(before.len)
-            .map_err(|err| CliError::context("blaze prof: profile size exceeds address space", err))?
-    } else {
-        0
+    let size = match before.kind {
+        EntryKind::File => usize::try_from(before.len)
+            .map_err(|err| CliError::context("blaze prof: profile size exceeds address space", err))?,
+        EntryKind::Gone | EntryKind::Unknown => 0,
+        EntryKind::Link | EntryKind::Dir | EntryKind::Other => {
+            return Err(CliError::context("blaze prof: expected a regular profile file", path.as_str()));
+        }
     };
     let len = size.checked_add(1)
         .filter(|&n| n <= input.bound())
@@ -298,7 +323,7 @@ fn load_snapshot_file<'f>(
     let mut suffixed;
     let target_name = if selector.is_empty() || selector == "latest" {
         let no_snapshots = || prof_err("blaze prof: no saved `.cbor` snapshots in the profiles directory");
-        entries = profile_entries(cx, profiles_dir)?.ok_or_else(no_snapshots)?;
+        entries = profile_entries(cx, profiles_dir, MAX_PROFILE_ENTRIES)?.ok_or_else(no_snapshots)?;
         // Names start with the PID. Use the listing's mtime, breaking ties by sorted name.
         let latest = (0..entries.len())
             .filter(|&i| entries.kind(i) == EntryKind::File && entries.name(i).ends_with(".cbor"))
@@ -312,7 +337,7 @@ fn load_snapshot_file<'f>(
         write!(suffixed, "{selector}.cbor").map_err(format_error)?;
         suffixed.as_str()
     };
-    let rel = Path::new(target_name)
+    let rel = checked_path(target_name)
         .map_err(|err| CliError::context("blaze prof: invalid snapshot selector path", err))?;
     let input = input_frame(frame, "prof snapshot", MAX_RPC_FRAME_BYTES + 1)?;
     let bytes = read_profile(cx, profiles_dir, &rel, &input, CliError::Fs)?;
@@ -396,6 +421,13 @@ pub(crate) fn command(
     };
     // Validate before selecting the JIT branch or issuing a state-changing RPC.
     let jit = prof_args.jit || prof_args.jit_trace.is_some();
+    if matches!(action, "show" | "advise") || jit {
+        if let Some(name) = prof_args.jit_trace.or_else(|| rest.first().copied()) {
+            if name.is_empty() || name.len() > 4096 || name.split('/').count() > 64 {
+                return Err(CliError::Usage("blaze prof: expected a nonempty profile path within 4096 bytes and 64 components"));
+            }
+        }
+    }
     if jit && !pos.is_empty() && action != "show" {
         return Err(CliError::Usage("blaze prof: JIT telemetry cannot be combined with this action"));
     }
@@ -428,10 +460,24 @@ pub(crate) fn command(
 fn analyze_trace(text: &str) -> Result<JitTelemetryReport, CliError> {
     // The shared analyzer skips malformed rows. Count non-comment records independently
     // so a partial report cannot masquerade as a complete one.
-    let records = text.lines()
-        .map(|line| line.trim_end_matches('\r'))
-        .filter(|line| !line.is_empty() && !line.starts_with('@') && !line.starts_with('#'))
-        .count();
+    let mut records = 0usize;
+    for (index, raw) in text.lines().enumerate() {
+        if index >= MAX_TRACE_LINES || raw.len() > MAX_TRACE_LINE_BYTES {
+            return Err(prof_err("blaze prof --jit: telemetry line count or length exceeds limit"));
+        }
+        let line = raw.trim_end_matches('\r');
+        if !line.is_empty() && !line.starts_with('@') && !line.starts_with('#') {
+            // The analyzer accepts both prefixed and legacy rows, and truncates
+            // symbols to InlineText capacity. Reject ambiguous names first.
+            let fields = line.strip_prefix("fn\t").unwrap_or(line);
+            let (symbol, _) = fields.split_once('\t')
+                .ok_or_else(|| prof_err("blaze prof --jit: malformed telemetry record"))?;
+            if symbol.len() > SYMBOL_TEXT_CAP || symbol.chars().any(char::is_control) {
+                return Err(prof_err("blaze prof --jit: invalid telemetry symbol"));
+            }
+            records += 1;
+        }
+    }
     let report = JitTelemetryReport::analyze_tab_lines(text);
     if usize::try_from(report.total_functions) != Ok(records) {
         return Err(prof_err("blaze prof --jit: malformed telemetry record"));
@@ -459,11 +505,11 @@ fn run_jit_prof(
 
     // The sibling has no access to the profiled process's in-memory JIT counters.
     let name = selector.filter(|s| !s.is_empty() && *s != "latest").unwrap_or("jit-latest.tab");
-    let rel = Path::new(name)
+    let rel = checked_path(name)
         .map_err(|err| CliError::context("blaze prof --jit: invalid JIT trace file path", err))?;
     let report = {
         // Leave room for the confined reader's component checks in cx.frame().
-        let input = input_frame(frame, "prof JIT", frame.reserved() / 8 * 7)?;
+        let input = input_frame(frame, "prof JIT", (frame.reserved() / 8 * 7).min(MAX_TRACE_BYTES + 1))?;
         let bytes = read_profile(cx, profiles_dir, &rel, &input, |why| CliError::Tool(ProfError::Trace(why)))?;
         let text = core::str::from_utf8(bytes.as_slice())
             .map_err(|err| CliError::context("blaze prof --jit: JIT trace file is not valid UTF-8", err))?;
@@ -526,7 +572,7 @@ pub(crate) fn run(
             let live_path = home.format_subpath(blaze_paths::home::PROFILES_LIVE, frame);
             out.line(cx, format_args!("Live processes ({}):", live_path.as_str()))?;
             let mut live_count = 0usize;
-            if let Some(entries) = profile_entries(cx, &live_dir)? {
+            if let Some(entries) = profile_entries(cx, &live_dir, MAX_LIVE_ENTRIES)? {
                 for i in 0..entries.len() {
                     check_cancelled()?;
                     let name = entries.name(i);
@@ -573,10 +619,13 @@ pub(crate) fn run(
             let profiles_path = home.format_subpath(blaze_paths::home::PROFILES, frame);
             out.line(cx, format_args!("\nSaved snapshots ({}):", profiles_path.as_str()))?;
             let mut saved_count = 0usize;
-            if let Some(entries) = profile_entries(cx, &profiles_dir)? {
+            if let Some(entries) = profile_entries(cx, &profiles_dir, MAX_PROFILE_ENTRIES)? {
                 for (name, kind) in entries.iter() {
                     check_cancelled()?;
                     if kind == EntryKind::File && name.ends_with(".cbor") {
+                        if name.chars().any(char::is_control) {
+                            return Err(prof_err("blaze prof: control character in snapshot filename"));
+                        }
                         out.line(cx, format_args!("  {name}"))?;
                         saved_count += 1;
                     }
@@ -739,8 +788,18 @@ pub(crate) fn run(
             };
             let (&tag, note_parts) = parts.split_first()
                 .ok_or_else(|| prof_err("blaze prof annotate: missing <tag>"))?;
+            if tag.is_empty() || tag.len() > MAX_ANNOTATION_BYTES || tag.chars().any(char::is_control) {
+                return Err(CliError::Usage("blaze prof annotate: expected a printable tag of 1..=4096 bytes"));
+            }
+            // Count the spaces inserted between parts before allocating the note.
+            let mut remaining = MAX_ANNOTATION_BYTES;
+            for (i, part) in note_parts.iter().enumerate() {
+                remaining = remaining.checked_sub(usize::from(i > 0))
+                    .and_then(|left| left.checked_sub(part.len()))
+                    .ok_or(CliError::Usage("blaze prof annotate: note exceeds 4096 bytes"))?;
+            }
             // RpcRequest owns both strings in the wire codec's allocator.
-            let mut note = blaze_own::String::new_in(frame);
+            let mut note = blaze_own::String::with_capacity_in(MAX_ANNOTATION_BYTES - remaining, frame);
             for (i, part) in note_parts.iter().enumerate() {
                 if i > 0 {
                     note.push(' ');
@@ -817,12 +876,26 @@ mod tests {
             invoke(&["blaze", "prof", "snapshot", "1", "--pid", "2", "--reset"]),
             Err(CliError::Usage(_))
         ));
+        let full = [b'a'; MAX_ANNOTATION_BYTES - 1];
+        let part = core::str::from_utf8(&full).expect("ASCII");
+        assert!(matches!(
+            invoke(&["blaze", "prof", "annotate", "1", "tag", part, "x"]),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            invoke(&["blaze", "prof", "annotate", "1", "bad\x1b"]),
+            Err(CliError::Usage(_))
+        ));
     }
 
     #[test]
     fn malformed_jit_row_cannot_hide_among_valid_records() {
         let valid = "@jit_trace\r\n# comment\nfn\tα\ttier1\t1\t2\t3\t4\t0\tcold\r\n";
-        assert_eq!(analyze_trace(valid).unwrap().total_functions, 1);
+        assert!(analyze_trace(valid).is_ok_and(|report| report.total_functions == 1));
+        assert!(analyze_trace("fn\tx\x1b\ttier1\t1\t2\t3\t4\t0\tcold").is_err());
+        let long = [b'#'; MAX_TRACE_LINE_BYTES + 1];
+        let comment = core::str::from_utf8(&long).expect("ASCII");
+        assert!(analyze_trace(comment).is_err());
         assert!(analyze_trace("fn\tx\ttier1\t1\t2\t3\t4\t0\tcold\nfn\tbad").is_err());
         assert!(analyze_trace("fn\tx\ttier1\t18446744073709551616\t2\t3\t4\t0\tcold").is_err());
     }
@@ -832,10 +905,14 @@ mod tests {
         let io = Io::simulated(SimWorld::new(19, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
         let fs = io.need_fs().expect("fs");
-        let profiles = fs.open_dir(&cx, &Path::new("profiles").unwrap()).expect("profiles");
+        let profiles = fs.open_dir(&cx, &Path::new("profiles").expect("profile path")).expect("profiles");
         let out = io.need_out().expect("stdout");
         let err = io.need_err().expect("stderr");
         let long = blaze_own::text::format(cx.frame(), format_args!("{:0180}.tab", 1));
+        assert!(matches!(
+            run_jit_prof(&cx, &profiles, Some("nested/C:trace.tab"), false, false, &out, &err, cx.frame()),
+            Err(CliError::Context(_))
+        ));
         for (selector, name) in [
             (None, "jit-latest.tab"),
             (Some("saved.tab"), "saved.tab"),

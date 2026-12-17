@@ -105,6 +105,7 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     let heap = heap.root();
     let out = io.need_out()?;
     let args = io.need_args()?;
+    blaze_tool_rt::entry::validate_args(&args).map_err(CliError::Usage)?;
     let fs = io.need_fs()?;
     drop(io);
 

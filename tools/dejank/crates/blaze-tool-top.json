@@ -79,6 +79,7 @@
     "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 14 to zero. No local compilation.",
     "H360 P2 (src/live_slot.rs, src/top_command.rs). Guard live slot storage and terminal rendering. Use Scratch for live slots, write serialized snapshots directly and preserve sampling, terminal and encoding errors.",
     "H411 ScopeGuard restores the alternate screen on interactive exit. Snapshot processes retain Value::List storage. No public panic targets found.",
-    "H443 Reviewed monitor and live-slot paths including platform tests. No removable host standard library paths or casts."
+    "H443 Reviewed monitor and live-slot paths including platform tests. No removable host standard library paths or casts.",
+    "H476 Static audit added a regular-file check before opening live slots and retained confined reads. Added interval clamp and overflow cases, removed unchecked test indexing and simplified snapshot assertions."
   ]
 }

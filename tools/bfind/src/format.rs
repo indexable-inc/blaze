@@ -518,6 +518,7 @@ pub struct RenderMeta<'a> {
 /// A failed render must never publish a partial spill file or truncated JSON.
 #[derive(Debug)]
 pub enum RenderError<'a> {
+    ControlInPath,
     Allocation(AllocFailure),
     Format(fmt::Error),
     Json(blaze_json::WriteError<SharedAlloc<'a>>),
@@ -528,6 +529,7 @@ pub enum RenderError<'a> {
 impl fmt::Display for RenderError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ControlInPath => f.write_str("control character in path, use JSON for lossless output"),
             Self::Allocation(err) => write!(f, "allocating output: {err}"),
             Self::Format(err) => write!(f, "formatting output: {err}"),
             Self::Json(err) => write!(f, "encoding JSON: {err}"),
@@ -555,6 +557,28 @@ type RenderValue<'a> = Result<Value<SharedAlloc<'a>>, RenderError<'a>>;
 /// Fallible formatting for renderers and driver snippets. Retains the allocation
 /// error even when a nested Display implementation only returns fmt::Error.
 pub struct Output<'a>(pub OwnString<SharedAlloc<'a>>);
+
+/// Escape controls only in human-readable fields. Highlight offsets refer
+/// to the original UTF-8, so escape each fragment after splitting it.
+pub(crate) struct DisplayText<'a>(pub(crate) &'a str);
+
+impl fmt::Display for DisplayText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.0.chars().any(char::is_control) {
+            return f.write_str(self.0);
+        }
+        for ch in self.0.chars() {
+            if ch.is_control() {
+                for escaped in ch.escape_default() {
+                    f.write_char(escaped)?;
+                }
+            } else {
+                f.write_char(ch)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 impl<'a> Output<'a> {
     pub(crate) fn write_str(&mut self, text: &str) -> Result<(), AllocFailure> {
@@ -630,8 +654,8 @@ pub fn try_render_spill_file<'a>(
     writeln!(
         out,
         "# bfind full ranked results\n# query: {}\n# root: {}\n# total_matches: {} (showing top {} in this file) across {} projects · {} ms ({} files, {} dirs scanned, {} files read)",
-        meta.query,
-        meta.root_display,
+        DisplayText(meta.query),
+        DisplayText(meta.root_display),
         outcome.all_ranked.len(),
         written,
         outcome.total_projects,
@@ -653,12 +677,12 @@ pub fn try_render_spill_file<'a>(
             "{:>4}. [{:>6.1}] {}{}  [{}]",
             idx + 1,
             hit.score,
-            hit.rel_path.as_str(),
+            DisplayText(hit.rel_path.as_str()),
             slash,
             tag_buf.as_str(),
         )?;
         for snip in hit.snippets.iter() {
-            writeln!(out, "      L{}: {}", snip.line_no, snip.text.as_str())?;
+            writeln!(out, "      L{}: {}", snip.line_no, DisplayText(snip.text.as_str()))?;
         }
     }
     Ok(out.0)
@@ -697,7 +721,7 @@ fn render_pretty<'a>(
             out,
             "{stone}No matches for {:?} in {} ({} files, {} dirs scanned in {} ms){reset}",
             meta.query,
-            meta.root_display,
+            DisplayText(meta.root_display),
             stats.total_files_scanned,
             stats.total_dirs_scanned,
             meta.elapsed_ms
@@ -841,7 +865,7 @@ fn render_pretty<'a>(
                     " {}(+{} more '{}*' folded){reset}",
                     style.folded_note.as_str(),
                     hit.folded_similar,
-                    hit.canonical_stem.as_str()
+                    DisplayText(hit.canonical_stem.as_str())
                 )?;
             }
             out.write_char('\n')?;
@@ -884,10 +908,10 @@ fn render_pretty<'a>(
             }
             match cl.kind {
                 ClusterKind::Stem => {
-                    write!(out, "{stone}+{} '{}*'{reset}", cl.omitted_count, cl.label.as_str())?;
+                    write!(out, "{stone}+{} '{}*'{reset}", cl.omitted_count, DisplayText(cl.label.as_str()))?;
                 }
                 ClusterKind::Project => {
-                    write!(out, "{stone}+{} in {}/{reset}", cl.omitted_count, cl.label.as_str())?;
+                    write!(out, "{stone}+{} in {}/{reset}", cl.omitted_count, DisplayText(cl.label.as_str()))?;
                 }
             }
         }
@@ -928,6 +952,7 @@ fn render_pretty<'a>(
         )?;
     }
     if let Some(spill) = meta.spill_path {
+        let spill = DisplayText(spill);
         writeln!(
             out,
             "{bold}{warn}── TRUNCATED ({} more matches): full ranked output saved to {spill}{reset}",
@@ -1067,7 +1092,7 @@ pub fn collect_highlight_spans<'a>(
 /// and basename (`basename_start..`), while wrapping merged match spans across the full path in
 /// `match_color`. Emits zero ANSI codes when `meta.color == ColorSupport::None`.
 fn write_highlighted_path<'a>(
-    out: &mut Output<'_>,
+    out: &mut Output<'a>,
     rel_path: &str,
     parent_color: &str,
     basename_color: &str,
@@ -1076,7 +1101,7 @@ fn write_highlighted_path<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Result<(), RenderError<'a>> {
     if !meta.color.is_enabled() {
-        out.write_str(rel_path)?;
+        write!(out, "{}", DisplayText(rel_path))?;
         return Ok(());
     }
     let basename_start = rel_path.rfind('/').map(|i| i + 1).unwrap_or(0);
@@ -1095,7 +1120,7 @@ fn write_highlighted_path<'a>(
             out.write_str(match_color)?;
         }
         if let Some(part) = rel_path.get(s..e) {
-            out.write_str(part)?;
+            write!(out, "{}", DisplayText(part))?;
         }
         if !match_color.is_empty() {
             out.write_str(ANSI_RESET)?;
@@ -1108,15 +1133,15 @@ fn write_highlighted_path<'a>(
     Ok(())
 }
 
-fn push_path_gap(
-    out: &mut Output<'_>,
+fn push_path_gap<'a>(
+    out: &mut Output<'a>,
     rel_path: &str,
     start: usize,
     end: usize,
     basename_start: usize,
     parent_color: &str,
     basename_color: &str,
-) -> Result<(), AllocFailure> {
+) -> Result<(), RenderError<'a>> {
     if start >= end {
         return Ok(());
     }
@@ -1126,7 +1151,7 @@ fn push_path_gap(
             out.write_str(parent_color)?;
         }
         if let Some(part) = rel_path.get(start..split) {
-            out.write_str(part)?;
+            write!(out, "{}", DisplayText(part))?;
         }
         if !parent_color.is_empty() {
             out.write_str(ANSI_RESET)?;
@@ -1136,7 +1161,7 @@ fn push_path_gap(
                 out.write_str(basename_color)?;
             }
             if let Some(part) = rel_path.get(split..end) {
-                out.write_str(part)?;
+                write!(out, "{}", DisplayText(part))?;
             }
             if !basename_color.is_empty() {
                 out.write_str(ANSI_RESET)?;
@@ -1147,7 +1172,7 @@ fn push_path_gap(
             out.write_str(basename_color)?;
         }
         if let Some(part) = rel_path.get(start..end) {
-            out.write_str(part)?;
+            write!(out, "{}", DisplayText(part))?;
         }
         if !basename_color.is_empty() {
             out.write_str(ANSI_RESET)?;
@@ -1160,7 +1185,7 @@ fn push_path_gap(
 /// unmatched segments with `base_color` (if non-empty). Emits zero ANSI codes when
 /// `meta.color == ColorSupport::None`.
 fn write_highlighted<'a>(
-    out: &mut Output<'_>,
+    out: &mut Output<'a>,
     text: &str,
     base_color: &str,
     match_color: &str,
@@ -1168,17 +1193,17 @@ fn write_highlighted<'a>(
     alloc: SharedAlloc<'a>,
 ) -> Result<(), RenderError<'a>> {
     if !meta.color.is_enabled() {
-        out.write_str(text)?;
+        write!(out, "{}", DisplayText(text))?;
         return Ok(());
     }
     let spans = collect_highlight_spans(text, meta.highlight_terms, meta.case_sensitive, alloc)?;
     if spans.is_empty() {
         if !base_color.is_empty() {
             out.write_str(base_color)?;
-            out.write_str(text)?;
+            write!(out, "{}", DisplayText(text))?;
             out.write_str(ANSI_RESET)?;
         } else {
-            out.write_str(text)?;
+            write!(out, "{}", DisplayText(text))?;
         }
         return Ok(());
     }
@@ -1190,7 +1215,7 @@ fn write_highlighted<'a>(
                 out.write_str(base_color)?;
             }
             if let Some(part) = text.get(cursor..s) {
-                out.write_str(part)?;
+                write!(out, "{}", DisplayText(part))?;
             }
             if !base_color.is_empty() {
                 out.write_str(ANSI_RESET)?;
@@ -1200,7 +1225,7 @@ fn write_highlighted<'a>(
             out.write_str(match_color)?;
         }
         if let Some(part) = text.get(s..e) {
-            out.write_str(part)?;
+            write!(out, "{}", DisplayText(part))?;
         }
         if !match_color.is_empty() {
             out.write_str(ANSI_RESET)?;
@@ -1212,7 +1237,7 @@ fn write_highlighted<'a>(
             out.write_str(base_color)?;
         }
         if let Some(part) = text.get(cursor..) {
-            out.write_str(part)?;
+            write!(out, "{}", DisplayText(part))?;
         }
         if !base_color.is_empty() {
             out.write_str(ANSI_RESET)?;
@@ -1223,10 +1248,10 @@ fn write_highlighted<'a>(
 
 fn render_paths<'a>(outcome: &SearchOutcome<'_>, alloc: SharedAlloc<'a>) -> Rendered<'a> {
     let mut out = Output(OwnString::new_in(alloc));
-    for d in outcome.top_dirs.iter() {
-        writeln!(out, "{}/", d.rel_path.as_str())?;
-    }
-    for hit in outcome.top_results.iter() {
+    for hit in outcome.top_dirs.iter().chain(outcome.top_results.iter()) {
+        if hit.rel_path.as_str().chars().any(char::is_control) {
+            return Err(RenderError::ControlInPath);
+        }
         if hit.kind == EntryKind::Dir {
             writeln!(out, "{}/", hit.rel_path.as_str())?;
         } else {

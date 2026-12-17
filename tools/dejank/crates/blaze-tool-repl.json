@@ -81,7 +81,8 @@
     "H360 static review (2026-12-17 UTC) covered 3 changed source files. Wildcard error mappings went from 16 to zero. No local compilation.",
     "H360 P2 (src/host.rs, src/repl_command.rs, src/repl_driver.rs). Use guarded session paths, markers and diagnostics. Report worker, socket, frame and decoding failures and distinguish a connection failure before request delivery.",
     "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
-    "H443 Migrated buffered input, session paths and maps, worker environment, cell delimiters, executable discovery, pipe buffers and errors, path and error macros. Static review only."
+    "H443 Migrated buffered input, session paths and maps, worker environment, cell delimiters, executable discovery, pipe buffers and errors, path and error macros. Static review only.",
+    "H476 Static audit applied shared argv bounds and session control-character checks before reset, bounded interrupted stdin and pipe retries, interactive nesting, Git refs and path records, session listings and store report JSON depth, events, rows and display bytes. Checked file read probe overflow, preserved JSON errors and extended malformed input and boundary tests. No builds or tests run."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [

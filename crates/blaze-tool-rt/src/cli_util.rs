@@ -18,8 +18,8 @@ pub enum EnvReadError {
 impl fmt::Display for EnvReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EnvReadError::Name(err) => write!(f, "{err}"),
-            EnvReadError::NotAllowed(err) => write!(f, "{err}"),
+            EnvReadError::Name(err) => fmt::Display::fmt(err, f),
+            EnvReadError::NotAllowed(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -97,9 +97,9 @@ mod tests {
     fn truncation_reserves_the_ellipsis_across_writes() {
         let prefix = core::str::from_utf8(&[b'a'; 156]).expect("ASCII prefix");
         let exact = format_usage_text(&format_args!("{prefix}𐐀"));
-        assert_eq!(exact.len(), 160);
+        assert!(exact.len() == 160);
         assert!(exact.as_str().ends_with('𐐀'));
         let cut = format_usage_text(&format_args!("{prefix}𐐀{}", 1));
-        assert_eq!(cut.as_str().strip_suffix("..."), Some(prefix));
+        assert!(cut.as_str().strip_suffix("...") == Some(prefix));
     }
 }

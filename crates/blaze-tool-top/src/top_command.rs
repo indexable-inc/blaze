@@ -610,6 +610,24 @@ mod tests {
         assert_eq!(viewport(u16::MAX, u16::MAX), (1024, 512));
     }
 
+    #[test]
+    fn interval_clamps_to_documented_bounds_and_rejects_overflow() {
+        use bstd::io::{Io, Limits, SimWorld};
+
+        let io = Io::simulated(SimWorld::new(85, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let out = io.need_out().expect("stdout");
+        let alloc = blaze_own::testing::heap().shared();
+        let parse = |ms: &str| {
+            let words = ["blaze", "top", "--interval-ms", ms];
+            let args = Args::from_list(bstd::args::ArgList::from_slices_in(&words, alloc));
+            parse_top_opts(&cx, &args, &out, cx.frame()).map(|opts| opts.map(|o| o.interval_ms))
+        };
+        assert!(matches!(parse("0"), Ok(Some(MIN_TOP_INTERVAL_MS))));
+        assert!(matches!(parse("18446744073709551615"), Ok(Some(MAX_TOP_INTERVAL_MS))));
+        assert!(parse("18446744073709551616").is_err());
+    }
+
     fn fixture_snapshot() -> TopSnapshot {
         let mut snap = TopSnapshot::empty(1_764_800_123_456);
         snap.host.set_core_busy_pct(&[20, 40, 60, 80]);
@@ -667,38 +685,21 @@ mod tests {
         let alloc = erased.handle();
         let snap = fixture_snapshot();
 
-        let tab_text = match render_snapshot_tab(&snap, TopSort::Cpu, alloc) {
-            Ok(text) => text,
-            Err(err) => panic!("tab: {err}"),
-        };
+        let tab_text = render_snapshot_tab(&snap, TopSort::Cpu, alloc).expect("render tab");
         assert!(!tab_text.as_str().contains('\x1b'), "tab output must contain zero ANSI escapes");
         assert!(tab_text.as_str().contains("blaze-cli"));
         assert!(tab_text.as_str().contains("blaze-screen"));
         let parsed_tab = bstd::tab::read(tab_text.as_bytes(), bstd::tab::Limits::SHIPPED, alloc)
             .expect("tab output must parse cleanly via bstd::tab::read");
-        if let Value::Map(ref root) = parsed_tab {
-            assert!(root.get("host").is_some());
-            assert!(root.get("summary").is_some());
-            assert!(root.get("processes").is_some());
-        } else {
-            panic!("expected root map in blaze-tab output");
-        }
+        assert!(matches!(&parsed_tab, Value::Map(root)
+            if root.get("host").is_some() && root.get("summary").is_some() && root.get("processes").is_some()));
 
-        let json_text = match render_snapshot_json(&snap, TopSort::Cpu, alloc) {
-            Ok(text) => text,
-            Err(err) => panic!("json: {err}"),
-        };
+        let json_text = render_snapshot_json(&snap, TopSort::Cpu, alloc).expect("render JSON");
         assert!(!json_text.as_str().contains('\x1b'), "json output must contain zero ANSI escapes");
         let parsed_json = bstd::json::read_in(json_text.as_bytes(), bstd::json::Limits::SHIPPED, alloc)
             .expect("json output must parse cleanly via bstd::json::read_in");
-        if let Value::Map(ref root) = parsed_json {
-            let Some(Value::List(procs)) = root.get("processes") else {
-                panic!("expected processes array in JSON");
-            };
-            assert_eq!(procs.len(), 2);
-        } else {
-            panic!("expected root map in JSON output");
-        }
+        assert!(matches!(&parsed_json, Value::Map(root)
+            if matches!(root.get("processes"), Some(Value::List(procs)) if procs.len() == 2)));
     }
 
     #[test]
@@ -739,10 +740,7 @@ mod tests {
         let alloc = erased.handle();
 
         let out_tab = io.need_out().expect("stdout");
-        let st = match command(&cx, &args_tab, &fs, Some(&env), &out_tab) {
-            Ok(s) => s,
-            Err(err) => panic!("blaze top --once failed: {err}"),
-        };
+        let st = command(&cx, &args_tab, &fs, Some(&env), &out_tab).expect("blaze top --once");
         assert_eq!(st, Status::OK);
         let tab_bytes = io.script(|host| host.out.clone()).expect("sim stdout");
         let tab_str = core::str::from_utf8(&tab_bytes).expect("utf8 tab");
@@ -766,10 +764,7 @@ mod tests {
             "running",
         );
         let out_json = io_json.need_out().expect("stdout json");
-        let st_j = match command(&cx_j, &args_json, &fs_j, Some(&env), &out_json) {
-            Ok(s) => s,
-            Err(err) => panic!("blaze top --once --format json failed: {err}"),
-        };
+        let st_j = command(&cx_j, &args_json, &fs_j, Some(&env), &out_json).expect("blaze top --once --format json");
         assert_eq!(st_j, Status::OK);
         let json_bytes = io_json.script(|host| host.out.clone()).expect("sim json stdout");
         let json_str = core::str::from_utf8(&json_bytes).expect("utf8 json");

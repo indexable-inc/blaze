@@ -6,6 +6,7 @@ use core::fmt;
 use blaze_own::cap::{BTreeSet, String};
 use blaze_own::Alloc;
 use blaze_report::frame::{Caps, FixBox, FixOption, fix_box};
+use bstd::vfs::MAX_NAME_LEN;
 
 use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 
@@ -201,8 +202,9 @@ impl SiblingTool {
 /// An external command must be a single portable token, never a path or flag.
 pub fn valid_subcommand(name: &str) -> bool {
     !name.is_empty()
+        && name.len() <= MAX_NAME_LEN - "blaze-".len()
         && !name.starts_with('-')
-        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// Ordered candidate filesystem paths searched for a sibling binary:
@@ -254,7 +256,10 @@ pub fn candidate_paths<'a>(
     alloc: Alloc<'a>,
 ) -> CandidatePaths<'a> {
     // Both pieces must stay inside a single filename on either host.
-    if matches!(binary_name, "" | "." | "..")
+    if ["", ".", ".."].contains(&binary_name)
+        || binary_name.len().saturating_add(exe_suffix.len()) > MAX_NAME_LEN
+        || [exe_path, blaze_home_dir, user_home_dir, path_env].into_iter().flatten()
+            .any(|input| input.len() > 128 * 1024 || input.contains('\0'))
         || [binary_name, exe_suffix].iter().any(|part| part.contains(['/', '\\', ':', '\0']))
     {
         return CandidatePaths { paths: with alloc = alloc { Scratch::new() } };
@@ -345,12 +350,11 @@ impl MissingTool<'_> {
 
 impl fmt::Display for MissingTool<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
+        f.write_fmt(format_args!(
             "sibling tool `{}` is not installed (required for `blaze {}`)",
             self.tool.binary_name(),
             self.tool.subcommand()
-        )?;
+        ))?;
         write_searched(f, self.searched.as_slice())
     }
 }
@@ -509,7 +513,7 @@ mod tests {
             alloc,
         )
         .expect("should resolve beside current_exe");
-        assert_eq!(resolved.as_str(), "/opt/blaze/bin/blaze-prove");
+        assert!(resolved.as_str() == "/opt/blaze/bin/blaze-prove");
     }
 
     #[test]
@@ -526,7 +530,7 @@ mod tests {
             alloc,
         )
         .expect("should resolve in BLAZE_HOME/bin");
-        assert_eq!(resolved.as_str(), "/custom/blaze-home/bin/blaze-repl");
+        assert!(resolved.as_str() == "/custom/blaze-home/bin/blaze-repl");
     }
 
     #[test]
@@ -544,13 +548,13 @@ mod tests {
         )
         .expect_err("absent tool must return MissingTool");
 
-        assert_eq!(err.tool, SiblingTool::Mcp);
-        assert_eq!(err.binary_name(), "blaze-mcp");
-        assert_eq!(err.package_name(), "blaze-tool-mcp");
-        assert_eq!(err.build_command(), "blaze build -p blaze-tool-mcp");
-        assert_eq!(err.searched.len(), 2);
-        assert_eq!(err.searched[0].as_str(), "/usr/local/bin/blaze-mcp");
-        assert_eq!(err.searched[1].as_str(), "/Users/dev/.blaze/bin/blaze-mcp");
+        assert!(err.tool == SiblingTool::Mcp);
+        assert!(err.binary_name() == "blaze-mcp");
+        assert!(err.package_name() == "blaze-tool-mcp");
+        assert!(err.build_command() == "blaze build -p blaze-tool-mcp");
+        assert!(err.searched.len() == 2);
+        assert!(err.searched.as_slice().first().is_some_and(|path| path.as_str() == "/usr/local/bin/blaze-mcp"));
+        assert!(err.searched.as_slice().get(1).is_some_and(|path| path.as_str() == "/Users/dev/.blaze/bin/blaze-mcp"));
 
         let rendered = render_missing_tool_fix_box(&err, Caps::LINES, alloc);
         assert!(
@@ -569,17 +573,17 @@ mod tests {
 
         let from_dispatch =
             normalize_tool_argv("repl", &["repl", "eval"], &["blaze-repl", "eval", "-e", "1 + 1"], alloc);
-        assert_eq!(from_dispatch.as_slice(), &["blaze", "eval", "-e", "1 + 1"]);
+        assert!(from_dispatch.as_slice() == &["blaze", "eval", "-e", "1 + 1"]);
 
         let direct =
             normalize_tool_argv("prove", &["prove"], &["blaze-prove", "--fuel", "100", "src/lib.rs"], alloc);
-        assert_eq!(direct.as_slice(), &["blaze", "prove", "--fuel", "100", "src/lib.rs"]);
+        assert!(direct.as_slice() == &["blaze", "prove", "--fuel", "100", "src/lib.rs"]);
 
         let empty = normalize_tool_argv("query", &["query"], &[], alloc);
-        assert_eq!(empty.as_slice(), &["blaze", "query"]);
+        assert!(empty.as_slice() == &["blaze", "query"]);
         let tail = ["blaze-query", "", "--", "--grant", "", "--help"];
         let normalized = normalize_tool_argv("query", &["query"], &tail, alloc);
-        assert_eq!(normalized.as_slice(), &["blaze", "query", "", "--", "--grant", "", "--help"]);
+        assert!(normalized.as_slice() == &["blaze", "query", "", "--", "--grant", "", "--help"]);
     }
 
     #[test]
@@ -594,8 +598,8 @@ mod tests {
             "",
             alloc,
         );
-        assert_eq!(cands.paths.len(), 1);
-        assert_eq!(cands.paths[0].as_str(), "/Users/dev/.blaze/bin/blaze-codemod");
+        assert!(cands.paths.len() == 1);
+        assert!(cands.paths.as_slice().first().is_some_and(|path| path.as_str() == "/Users/dev/.blaze/bin/blaze-codemod"));
     }
 
     #[test]
@@ -605,14 +609,17 @@ mod tests {
             None, None, None, Some(r#""C:\one;two";D:\bin;"C:\one;two\""#),
             "blaze-query", ".exe", alloc,
         );
-        assert_eq!(cands.paths.len(), 2);
-        assert_eq!(cands.paths[0].as_str(), r"C:\one;two\blaze-query.exe");
-        assert_eq!(cands.paths[1].as_str(), r"D:\bin\blaze-query.exe");
+        assert!(cands.paths.len() == 2);
+        assert!(cands.paths.as_slice().first().is_some_and(|path| path.as_str() == r"C:\one;two\blaze-query.exe"));
+        assert!(cands.paths.as_slice().get(1).is_some_and(|path| path.as_str() == r"D:\bin\blaze-query.exe"));
     }
 
     #[test]
     fn rejects_non_filename_components() {
         let alloc = blaze_own::testing::heap().alloc();
+        assert!(candidate_paths(None, None, None, Some("/bad\0:/bin"), "blaze", "", alloc).paths.is_empty());
+        let oversized = core::str::from_utf8(&[b'a'; MAX_NAME_LEN]).expect("ASCII name");
+        assert!(!valid_subcommand(oversized));
         for (name, suffix) in [("..", ""), ("../foo", ""), ("blaze", r"\..\foo")] {
             assert!(candidate_paths(None, None, None, Some("/bin"), name, suffix, alloc).paths.is_empty());
         }
@@ -630,10 +637,10 @@ mod tests {
             ".exe",
             alloc,
         );
-        assert_eq!(cands.paths.len(), 3);
-        assert_eq!(cands.paths[2].as_str(), r"D:\other\blaze-deploy.exe");
-        assert_eq!(cands.paths[0].as_str(), r"C:\tools\blaze\blaze-deploy.exe");
-        assert_eq!(cands.paths[1].as_str(), r"C:\Users\dev\.blaze\bin\blaze-deploy.exe");
+        assert!(cands.paths.len() == 3);
+        assert!(cands.paths.as_slice().get(2).is_some_and(|path| path.as_str() == r"D:\other\blaze-deploy.exe"));
+        assert!(cands.paths.as_slice().first().is_some_and(|path| path.as_str() == r"C:\tools\blaze\blaze-deploy.exe"));
+        assert!(cands.paths.as_slice().get(1).is_some_and(|path| path.as_str() == r"C:\Users\dev\.blaze\bin\blaze-deploy.exe"));
     }
 
     #[test]
@@ -649,11 +656,11 @@ mod tests {
             |_| false,
             alloc,
         ).expect_err("all candidates should be reported");
-        assert_eq!(missing.searched.len(), 4);
-        assert_eq!(missing.searched[0].as_str(), "/out/blaze-replay");
-        assert_eq!(missing.searched[1].as_str(), "/custom/bin/blaze-replay");
-        assert_eq!(missing.searched[2].as_str(), "/other/blaze-replay");
-        assert_eq!(missing.searched[3].as_str(), "/last/blaze-replay");
+        assert!(missing.searched.len() == 4);
+        assert!(missing.searched.as_slice().first().is_some_and(|path| path.as_str() == "/out/blaze-replay"));
+        assert!(missing.searched.as_slice().get(1).is_some_and(|path| path.as_str() == "/custom/bin/blaze-replay"));
+        assert!(missing.searched.as_slice().get(2).is_some_and(|path| path.as_str() == "/other/blaze-replay"));
+        assert!(missing.searched.as_slice().get(3).is_some_and(|path| path.as_str() == "/last/blaze-replay"));
         let message = format_scratch(alloc, format_args!("{missing}"));
         for path in missing.searched.as_slice() {
             assert!(message.as_str().contains(path.as_str()));
@@ -677,8 +684,8 @@ mod tests {
             },
             alloc,
         ).expect("first PATH hit");
-        assert_eq!(path.as_str(), "/first/blaze-custom_2-x");
-        assert_eq!(probes, 3);
+        assert!(path.as_str() == "/first/blaze-custom_2-x");
+        assert!(probes == 3);
     }
 
     #[test]
@@ -687,7 +694,7 @@ mod tests {
         for sub in ["", ".", "..", "../foo", "/foo", r"a\b", "--foo", "-h", "x y", "ü", "x:y"] {
             let rejected = resolve_external_with(
                 sub, Some("/out/blaze"), None, None, Some("/bin"), "",
-                |_| panic!("invalid subcommand reached filesystem"), alloc,
+                |_| true, alloc,
             ).expect_err("invalid command");
             assert!(rejected.paths.is_empty());
         }
@@ -696,18 +703,18 @@ mod tests {
     #[test]
     fn all_registered_commands_round_trip_and_render_actionable_fixes() {
         let alloc = blaze_own::testing::heap().alloc();
-        assert_eq!(SiblingTool::from_subcommand("eval"), Some(SiblingTool::Repl));
-        assert_eq!(SiblingTool::from_subcommand("unknown"), None);
+        assert!(SiblingTool::from_subcommand("eval") == Some(SiblingTool::Repl));
+        assert!(SiblingTool::from_subcommand("unknown").is_none());
         for &tool in SiblingTool::ALL {
-            assert_eq!(SiblingTool::from_subcommand(tool.subcommand()), Some(tool));
-            assert_eq!(tool.binary_name().strip_prefix("blaze-"), Some(tool.subcommand()));
+            assert!(SiblingTool::from_subcommand(tool.subcommand()) == Some(tool));
+            assert!(tool.binary_name().strip_prefix("blaze-") == Some(tool.subcommand()));
             let mut words = tool.build_command().split_ascii_whitespace();
-            assert_eq!(words.nth(3), Some(tool.package_name()));
+            assert!(words.nth(3) == Some(tool.package_name()));
             if SiblingTool::ALL.iter().any(|other| *other != tool && other.package_name() == tool.package_name()) {
-                assert_eq!(words.next(), Some("--bin"));
-                assert_eq!(words.next(), Some(tool.binary_name()));
+                assert!(words.next() == Some("--bin"));
+                assert!(words.next() == Some(tool.binary_name()));
             }
-            assert_eq!(words.next(), None);
+            assert!(words.next().is_none());
             assert!(tool.fix_label().contains(tool.binary_name()));
             let missing = resolve_tool_with(
                 tool, None, None, None, Some("/bin"), "", |_| false, alloc,

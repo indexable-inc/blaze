@@ -15,7 +15,11 @@ pub use edit_applier::{Edit, FileRewrite};
 pub(crate) fn collect(
     corpus: &Corpus,
     planned: &[Planned<'_, NodeRef, Action>],
+    replacement_bytes: usize,
 ) -> Result<Vec<Edit>, Error> {
+    // The source corpus is bounded separately. Limit the additional bytes
+    // retained by unique edits before copying them out of the engine's plans.
+    let mut remaining = replacement_bytes;
     let mut edits = Vec::new();
     // Borrow the planned replacements. A long run of distinct insertions at
     // one offset must not rescan all preceding insertions for each new one.
@@ -24,7 +28,10 @@ pub(crate) fn collect(
         match &plan.action {
             PlannedAction::Text { kind, node, text, .. } => {
                 let (_, info, _) = corpus.lookup(*node).ok_or_else(|| Error::Internal {
-                    what: format!("invalid rewrite target {node:?}"),
+                    what: format!(
+                        "rules:{}: rewrite `{}` has invalid target or UTF-8 span at {node:?}",
+                        plan.line, plan.rule
+                    ),
                 })?;
                 let (start, end) = match kind {
                     TextKind::Replace | TextKind::Delete => (info.start, info.end),
@@ -32,6 +39,11 @@ pub(crate) fn collect(
                     TextKind::InsertAfter => (info.end, info.end),
                 };
                 if seen.insert((node.file, start, end, text.as_str())) {
+                    remaining = remaining.checked_sub(text.len()).ok_or(Error::Limit {
+                        line: plan.line,
+                        resource: "rewrite replacement bytes",
+                        cap: replacement_bytes,
+                    })?;
                     edits.push(Edit { file: node.file, start, end, replacement: text.clone() });
                 }
             }

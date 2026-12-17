@@ -11,6 +11,17 @@ use crate::range::{NumRange, RangeFilter};
 pub enum ExplainError {
     Allocation(AllocFailure),
     Format(fmt::Error),
+    Limit(crate::ParseError),
+}
+
+// Diagnostics must also be safe for a directly constructed, invalid tree.
+impl fmt::Debug for QueryExpr<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.validate() {
+            Ok(()) => write_inner(self, out),
+            Err(error) => out.debug_tuple("InvalidQueryExpr").field(&error).finish(),
+        }
+    }
 }
 
 /// Renders a complete explanation, preserving any string allocation refusal.
@@ -18,7 +29,8 @@ pub fn explain_ast<'a>(
     expr: &QueryExpr<'_>,
     alloc: SharedAlloc<'a>,
 ) -> Result<OwnString<SharedAlloc<'a>>, ExplainError> {
-    render_in(alloc, |sink| write_explain_ast(expr, sink))
+    expr.validate().map_err(ExplainError::Limit)?;
+    render_in(alloc, |sink| write_inner(expr, sink))
 }
 
 pub(crate) fn render_in<'a>(
@@ -51,12 +63,17 @@ pub fn write_explain_ast<W: fmt::Write + ?Sized>(
     expr: &QueryExpr<'_>,
     out: &mut W,
 ) -> fmt::Result {
+    expr.validate().map_err(|_| fmt::Error)?;
+    write_inner(expr, out)
+}
+
+fn write_inner<W: fmt::Write + ?Sized>(expr: &QueryExpr<'_>, out: &mut W) -> fmt::Result {
     match expr {
         QueryExpr::And(items) => {
             out.write_str("(AND")?;
             for item in items.iter() {
                 out.write_char(' ')?;
-                write_explain_ast(item, out)?;
+                write_inner(item, out)?;
             }
             out.write_char(')')
         }
@@ -64,13 +81,13 @@ pub fn write_explain_ast<W: fmt::Write + ?Sized>(
             out.write_str("(OR")?;
             for item in items.iter() {
                 out.write_char(' ')?;
-                write_explain_ast(item, out)?;
+                write_inner(item, out)?;
             }
             out.write_char(')')
         }
         QueryExpr::Not(inner) => {
             out.write_str("(NOT ")?;
-            write_explain_ast(inner, out)?;
+            write_inner(inner, out)?;
             out.write_char(')')
         }
         QueryExpr::Term { raw, fuzzy_max_dist, boost, .. } => {
@@ -105,7 +122,7 @@ pub fn write_explain_ast<W: fmt::Write + ?Sized>(
         QueryExpr::Field { field, inner } => {
             out.write_str(field.as_str())?;
             out.write_char(':')?;
-            write_explain_ast(inner, out)
+            write_inner(inner, out)
         }
         QueryExpr::Range(filter) => write_range_filter(*filter, out),
         QueryExpr::SimilarTo { path } => {

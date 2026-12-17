@@ -38,7 +38,15 @@ const MAX_CONTEXT_BYTES: usize = 2 * 1024 * 1024;
 // Leave space in the request frame for indexes, import hints and rendering.
 const MAX_SOURCE_BYTES: usize = 8 << 20;
 const MAX_CONTEXT_HINTS: usize = 256;
-const INITIAL_PATH_BYTES: usize = 4096;
+const MAX_PATH_BYTES: usize = 4096;
+
+// Bound names before copying them into every candidate in the request frame.
+fn check_name(raw: &str) -> Result<(), CliError> {
+    if raw.len() > MAX_PATH_BYTES || raw.chars().any(char::is_control) {
+        return Err(CliError::Usage("inspect paths and selectors must fit in 4096 bytes and contain no control characters"));
+    }
+    Ok(())
+}
 
 fn read_source(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, out: &mut Bytes<'_>) -> Result<(), CliError> {
     let before = dir.look(cx, path)?;
@@ -61,11 +69,12 @@ fn read_source(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, out: &mut Bytes<'_>) 
 
 /// Splits `<path[::item_filter]>` or `<path:line-range>` into `(path, target_slice)`.
 fn split_target<'a>(raw: &'a str, lines_flag: Option<LineRange>) -> Result<(&'a str, InspectTarget<'a>), CliError> {
+    check_name(raw)?;
     if raw.is_empty() || raw.starts_with(':') {
         return Err(CliError::Usage("blaze inspect requires a nonempty path before a slice"));
     }
     if let Some((path, item)) = raw.split_once("::") {
-        if item.is_empty() {
+        if item.split("::").any(|part| part.trim().is_empty()) {
             return Err(CliError::Usage("blaze inspect requires an item name after `::`"));
         }
         if lines_flag.is_some() {
@@ -164,7 +173,7 @@ fn read_target_source<'f>(
         let display = read_absolute(cx, fs, raw, out)?;
         return Ok((display, false));
     }
-    let mut clean = guard(String::with_capacity(raw.len().min(INITIAL_PATH_BYTES)), alloc);
+    let mut clean = guard(String::with_capacity(raw.len()), alloc);
     for part in raw.split('/').filter(|p| !p.is_empty() && *p != ".") {
         if !clean.is_empty() {
             clean.0.push('/');
@@ -220,6 +229,7 @@ fn load_workspace_context<'f>(
         if loaded.len() >= MAX_CONTEXT_FILES || total_bytes >= MAX_CONTEXT_BYTES {
             return Ok(());
         }
+        check_name(rel)?;
         let cleaned = clean_rel_path(rel);
         // An import can expand to many paths with the same missing prefix.
         // Cache misses and over-budget files too, before performing any I/O.
@@ -254,12 +264,10 @@ fn load_workspace_context<'f>(
         }
         // Read one sentinel byte beyond the stated length, bounding even a growing file.
         let mut buf = Bytes::new_in(frame, "inspect context");
-        match root.read_range_confined(cx, &path, 0, len + 1, &mut buf) {
-            Ok(_) => {}
-            Err(e) if matches!(e.kind, FsKind::NotFound | FsKind::NotADirectory | FsKind::IsADirectory) => {
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
+        // A positive stamp commits us to this candidate. A subsequent disappearance
+        // or replacement is a failed read, not a speculative miss.
+        if root.read_range_confined(cx, &path, 0, len + 1, &mut buf)? != len {
+            return Err(CliError::Text { what: "inspect context file changed length during read" });
         }
         let text_str = context_text(buf.as_slice(), len)?;
         if root.look(cx, &path)? != stamp {
@@ -291,6 +299,7 @@ fn load_workspace_context<'f>(
     // Missing candidates also consume path storage and filesystem probes.
     for (mod_name, explicit_path) in hints.mods.iter().take(MAX_CONTEXT_HINTS) {
         if let Some(explicit) = explicit_path {
+            check_name(explicit.as_str())?;
             if explicit.as_str().starts_with('/') {
                 continue;
             }
@@ -298,6 +307,7 @@ fn load_workspace_context<'f>(
             try_load(joined.as_str(), "crate")?;
             continue;
         }
+        check_name(mod_name.as_str())?;
         for ext in edition::SOURCE_EXTENSIONS {
             let mut c1 = join_rel(child_dir.as_str(), mod_name.as_str());
             c1.0.push_str(ext);
@@ -316,6 +326,9 @@ fn load_workspace_context<'f>(
         let Some(first) = path_segs.first().map(|segment| segment.as_str()) else { continue };
         let second = path_segs.get(1).map(|segment| segment.as_str());
         let third = path_segs.get(2).map(|segment| segment.as_str());
+        for segment in [Some(first), second, third].into_iter().flatten() {
+            check_name(segment)?;
+        }
 
         if first == "crate" {
             saw_crate_or_super = true;
@@ -373,7 +386,7 @@ fn load_workspace_context<'f>(
         } else if !matches!(first, "core" | "alloc" | "std" | "self") {
             // Map Rust crate ident (`blaze_core`, `bstd`) to workspace crate folder (`crates/blaze-core`, `crates/blaze-std`).
             let folder_name = workspace_crate_folder(first);
-            let mut ws_src = guard(String::with_capacity(7 + folder_name.0.len().min(INITIAL_PATH_BYTES) + 4), alloc);
+            let mut ws_src = guard(String::with_capacity(7 + folder_name.0.len() + 4), alloc);
             ws_src.0.push_str("crates/");
             ws_src.0.push_str(folder_name.as_str());
             ws_src.0.push_str("/src");
@@ -439,7 +452,7 @@ fn workspace_crate_folder<'f>(ident: &str) -> Guarded<'f, String> using alloc: A
     if ident == "bstd" {
         return guard(String::from_str("blaze-std"), alloc);
     }
-    let mut out = guard(String::with_capacity(ident.len().min(INITIAL_PATH_BYTES)), alloc);
+    let mut out = guard(String::with_capacity(ident.len()), alloc);
     for ch in ident.chars() {
         out.0.push(if ch == '_' { '-' } else { ch });
     }
@@ -450,7 +463,7 @@ fn join_rel<'f>(dir: &str, leaf: &str) -> Guarded<'f, String> using alloc: Alloc
     if dir.is_empty() {
         return guard(String::from_str(leaf), alloc);
     }
-    let capacity = dir.len().saturating_add(leaf.len()).min(INITIAL_PATH_BYTES) + 1;
+    let capacity = dir.len().saturating_add(leaf.len()).min(MAX_PATH_BYTES) + 1;
     let mut out = guard(String::with_capacity(capacity), alloc);
     out.0.push_str(dir);
     out.0.push('/');
@@ -463,7 +476,7 @@ fn clean_rel_path<'f>(raw: &str) -> Guarded<'f, String> using alloc: Alloc<'f> {
     if raw.starts_with('/') || raw.contains('\\') || raw.split('/').any(|seg| seg == "..") {
         return guard(String::new(), alloc);
     }
-    let mut out = guard(String::with_capacity(raw.len().min(INITIAL_PATH_BYTES)), alloc);
+    let mut out = guard(String::with_capacity(raw.len().min(MAX_PATH_BYTES)), alloc);
     for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
@@ -568,22 +581,32 @@ mod tests {
     use super::{LineRange, clean_rel_path, context_text, split_target};
 
     #[test]
-    fn context_paths_reject_parent_and_root_components() {
-        let frame = bstd::mem::Frame::with_reserve(64 << 10, bstd::mem::Tag::Other).expect("frame");
+    fn context_paths_reject_parent_and_root_components() -> Result<(), bstd::mem::MemError> {
+        let frame = bstd::mem::Frame::with_reserve(64 << 10, bstd::mem::Tag::Other)?;
         with alloc = frame.arena().alloc() {
             for path in ["/absolute.rs", "../escape.rs", "src/../sibling.rs", r"src\..\escape.rs"] {
                 assert!(clean_rel_path(path).is_empty());
             }
             assert_eq!(clean_rel_path("src/./a//é.rs").as_str(), "src/a/é.rs");
         }
+        Ok(())
     }
 
     #[test]
     fn invalid_slices_do_not_select_the_current_project_or_drop_an_item() {
-        for target in ["", ":42", "::foo", "file.rs::"] {
+        for target in ["", ":42", "::foo", "file.rs::", "file.rs::x::", "file.rs:: ", "a\0b", "a\nb"] {
             assert!(split_target(target, None).is_err());
         }
         assert!(split_target("file.rs::foo", Some(LineRange { start: 1, end: 2 })).is_err());
+    }
+
+    #[test]
+    fn target_limit_counts_bytes_and_preserves_qualified_names() {
+        let mut path = "é".repeat(super::MAX_PATH_BYTES / 2);
+        assert!(split_target(&path, None).is_ok());
+        path.push('x');
+        assert!(split_target(&path, None).is_err());
+        assert!(split_target("é.rs::Type::method", None).is_ok());
     }
 
     #[test]

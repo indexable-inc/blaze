@@ -74,6 +74,7 @@
     "H360 static review (2026-12-17 UTC) covered 1 changed source file. Wildcard error mappings went from 9 to zero. No local compilation.",
     "H360 P2 (src/lib.rs). Preserve environment allocation failures. Forward the environment error or allocator refusal for text, artifact, package and ledger operations.",
     "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
-    "H443 Reviewed the library and all four binary roots. No removable host standard library paths or casts."
+    "H443 Reviewed the library and all four binary roots. No removable host standard library paths or casts.",
+    "H476 Static audit of all four commands. Bound rollback targets to the ledger before opening state. Reject duplicate package targets, oversized manifests and invalid binary leaves before reading artifacts. Bound shell exports and generated PATH prefixes, and reserve additional shell control names. Added boundary tests for IDs, manifests, exports and binary names. No builds or tests run."
   ]
 }

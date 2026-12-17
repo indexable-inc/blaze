@@ -130,7 +130,7 @@ impl OrgCodeDbAuth {
 
 impl fmt::Display for OrgCodeDbAuth {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{} (org {}, token {})", self.display_url(), self.display_org(), self.token())
+        out.write_fmt(format_args!("{} (org {}, token {})", self.display_url(), self.display_org(), self.token()))
     }
 }
 
@@ -191,14 +191,14 @@ impl fmt::Display for AuthError {
             }
             Self::InvalidEndpoint => out.write_str("expected a Code DB URL and matching, valid organization slug"),
             Self::InvalidToken => out.write_str("invalid Code DB bearer token"),
-            Self::TokenCapacity { limit } => write!(out, "Code DB bearer token exceeds {limit} bytes"),
+            Self::TokenCapacity { limit } => out.write_fmt(format_args!("Code DB bearer token exceeds {limit} bytes")),
             Self::InvalidJson => out.write_str("invalid auth.json credentials"),
-            Self::Json { at, category } => write!(out, "invalid auth.json credentials at byte {at}: {category}"),
-            Self::TooLarge { bytes } => write!(out, "auth.json is {bytes} bytes, limit is {MAX_AUTH_JSON_BYTES}"),
-            Self::Path(error) => write!(out, "invalid auth.json path: {error}"),
-            Self::Mode(error) => write!(out, "invalid auth.json mode {:#o}", error.given),
-            Self::Fs(error) => write!(out, "auth.json: {error}"),
-            Self::OpenMode { mode } => write!(out, "auth.json has mode {mode:#05o}; set its mode to 0600"),
+            Self::Json { at, category } => out.write_fmt(format_args!("invalid auth.json credentials at byte {at}: {category}")),
+            Self::TooLarge { bytes } => out.write_fmt(format_args!("auth.json is {bytes} bytes, limit is {MAX_AUTH_JSON_BYTES}")),
+            Self::Path(error) => out.write_fmt(format_args!("invalid auth.json path: {error}")),
+            Self::Mode(error) => out.write_fmt(format_args!("invalid auth.json mode {:#o}", error.given)),
+            Self::Fs(error) => out.write_fmt(format_args!("auth.json: {error}")),
+            Self::OpenMode { mode } => out.write_fmt(format_args!("auth.json has mode {mode:#05o}; set its mode to 0600")),
             Self::NotAFile => out.write_str("auth.json must be a regular file"),
             Self::Read => out.write_str("cannot read auth.json"),
             Self::Write => out.write_str("cannot update auth.json"),
@@ -278,7 +278,8 @@ fn parse_auth_json(bytes: &[u8], frame: &Frame) -> Result<OrgCodeDbAuth, AuthErr
         let key = decoded(key, frame);
         let value = next()?;
         if key == "version" {
-            if version || !matches!(value, Some(Event::Int(n)) if n.as_u64() == Some(1)) {
+            let Some(Event::Int(n)) = value else { return Err(AuthError::InvalidJson) };
+            if version || n.as_u64() != Some(1) {
                 return Err(AuthError::InvalidJson);
             }
             version = true;
@@ -308,7 +309,7 @@ fn auth_path() -> Result<Path, AuthError> {
 
 #[cfg(test)]
 #[test]
-fn auth_fields_decode_escapes_without_disclosing_bad_token_bytes() {
+fn auth_fields_decode_escapes_without_disclosing_bad_token_bytes() -> Result<(), &'static str> {
     let io = bstd::Io::sim(43);
     let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
     let bytes = br#"{"version":1,"code_db_url":"https://example.org","org":"team","tok\u0065n":"a\u0062c"}"#;
@@ -316,11 +317,28 @@ fn auth_fields_decode_escapes_without_disclosing_bad_token_bytes() {
     assert!(auth.token().appears_in("abc"));
     let bad = br#"{"token":"secret\Q"}"#;
     let error = parse_auth_json(bad, cx.frame()).expect_err("invalid escape");
-    assert!(matches!(&error, AuthError::Json { at: 17, category: "invalid escape" }));
+    let AuthError::Json { at, category } = &error else {
+        return Err("expected a redacted JSON diagnostic");
+    };
+    assert!(*at == 17 && *category == "invalid escape");
     let shown = crate::cli_util::format_usage_text(&error);
     assert!(shown.as_str().contains("at byte"));
     assert!(!shown.as_str().contains("secret"));
     assert!(!shown.as_str().contains('Q'));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn cache_override_cannot_claim_an_unscoped_code_db_token() {
+    let mut world = bstd::io::SimWorld::new(44, bstd::io::Limits::USUAL);
+    world.env.push((BLAZE_TOKEN_VAR.into(), "unscoped".into()));
+    let io = bstd::Io::simulated(world);
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+    let fs = io.need_fs().expect("filesystem");
+    let endpoint = Some("https://cache.example.org/orgs/team");
+    let result = resolve_opt_in_code_db_auth(&cx, &fs, io.env().as_ref(), endpoint, cx.frame());
+    assert!(result.is_ok_and(|resolved| resolved.is_some_and(|auth| auth.bearer_token.is_none())));
 }
 
 #[derive(Clone, Copy)]
@@ -473,7 +491,8 @@ pub fn resolve_opt_in_code_db_auth(
             let token_is_for_endpoint = if endpoint_override.is_some() {
                 match env_var(env, BLAZE_CODE_DB_URL_VAR)? {
                     Some(url) => parse_endpoint(url)?.same_namespace_origin(&endpoint),
-                    None => true,
+                    // A remote-cache override alone cannot authorize sending a Code DB token.
+                    None => false,
                 }
             } else {
                 true

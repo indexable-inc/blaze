@@ -1,7 +1,8 @@
 //! Unified query AST (`QueryExpr`), field/kind enums, ranking hints (`QueryHints`), and
 //! SIMD anchor helpers shared across human and LLM query modes.
 
-use crate::GuardedVec;
+use crate::{GuardedVec, MAX_DNF_CLAUSES, MAX_PARSE_DEPTH, ParseError};
+use crate::parser::{MAX_EXPR_NODES, MAX_QUERY_BYTES};
 use blaze_own::{AllocFailure, Box as OwnBox, SharedAlloc, String as OwnString};
 use blaze_search::engine::DEFAULT_RRF_K;
 
@@ -172,7 +173,7 @@ impl FileKind {
 }
 
 /// Expressive boolean, proximity, regex, field, range, and similarity query AST.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub enum QueryExpr<'a> {
     /// Conjunction (`a b`, `a AND b`).
     And(GuardedVec<'a, QueryExpr<'a>>),
@@ -222,7 +223,103 @@ enum Join {
     Or,
 }
 
+/// Count work before allocating any DNF clauses. Each subtree must fit, even
+/// when a sibling would later reduce a Cartesian product to zero clauses.
+#[derive(Default)]
+struct ExprSize {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl ExprSize {
+    fn visit(
+        &mut self,
+        expr: &QueryExpr<'_>,
+        depth: usize,
+        negated: bool,
+        factor: f32,
+    ) -> Result<usize, ParseError> {
+        if depth > MAX_PARSE_DEPTH {
+            return Err(ParseError::TooDeep { offset: 0, max_depth: MAX_PARSE_DEPTH });
+        }
+        let words = if let QueryExpr::Phrase { words, .. } = expr { words.len() } else { 0 };
+        self.nodes = self.nodes.saturating_add(1).saturating_add(words);
+        if self.nodes > MAX_EXPR_NODES {
+            return Err(ParseError::Limit { offset: 0, resource: "expression nodes", max: MAX_EXPR_NODES });
+        }
+        let bytes = match expr {
+            QueryExpr::Not(inner) => return self.visit(inner, depth + 1, !negated, factor),
+            QueryExpr::Field { inner, .. } => return self.visit(inner, depth + 1, negated, factor),
+            QueryExpr::And(items) | QueryExpr::Or(items) => {
+                let conjunction = matches!(expr, QueryExpr::And(_)) != negated;
+                let mut clauses = usize::from(conjunction);
+                for item in items.iter() {
+                    let child = self.visit(item, depth + 1, negated, factor)?;
+                    clauses = if conjunction {
+                        clauses.saturating_mul(child)
+                    } else {
+                        clauses.saturating_add(child)
+                    };
+                    if clauses > MAX_DNF_CLAUSES {
+                        return Err(ParseError::Limit {
+                            offset: 0, resource: "DNF clauses", max: MAX_DNF_CLAUSES,
+                        });
+                    }
+                }
+                return Ok(clauses);
+            }
+            QueryExpr::Term { raw, lower, .. } => raw.len().max(lower.len()),
+            QueryExpr::Phrase { raw, raw_lower, words, .. } => {
+                let word_bytes = words.iter().fold(0usize, |sum, w| sum.saturating_add(w.len()));
+                raw.len().max(raw_lower.len()).max(word_bytes)
+            }
+            QueryExpr::Regex { pattern, .. } => pattern.len(),
+            QueryExpr::SimilarTo { path } => path.len(),
+            QueryExpr::Range(_) => 0,
+        };
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > MAX_QUERY_BYTES {
+            return Err(ParseError::Limit { offset: 0, resource: "query bytes", max: MAX_QUERY_BYTES });
+        }
+        // Public constructors and enum literals can bypass both input decoders.
+        // Scan only after bounding the total bytes, including derived text.
+        let has_nul = match expr {
+            QueryExpr::Term { raw, lower, .. } => raw.as_bytes().contains(&0) || lower.as_bytes().contains(&0),
+            QueryExpr::Phrase { raw, raw_lower, words, .. } => {
+                raw.as_bytes().contains(&0) || raw_lower.as_bytes().contains(&0)
+                    || words.iter().any(|word| word.as_bytes().contains(&0))
+            }
+            QueryExpr::Regex { pattern, .. } => pattern.as_bytes().contains(&0),
+            QueryExpr::SimilarTo { path } => path.as_bytes().contains(&0),
+            QueryExpr::And(_) | QueryExpr::Or(_) | QueryExpr::Not(_)
+            | QueryExpr::Field { .. } | QueryExpr::Range(_) => false,
+        };
+        if has_nul {
+            return Err(ParseError::Nul { offset: 0 });
+        }
+        if let QueryExpr::Term { boost, .. } | QueryExpr::Phrase { boost, .. } = expr {
+            let scaled = *boost * factor;
+            if !scaled.is_finite() || scaled <= 0.0 {
+                return Err(ParseError::InvalidBoost { offset: 0 });
+            }
+        }
+        Ok(1)
+    }
+}
+
 impl<'a> QueryExpr<'a> {
+    /// Validates trees from either decoder and trees built directly by callers.
+    /// A detached AST has no source spans, so errors refer to its start.
+    pub fn validate(&self) -> Result<(), ParseError> {
+        self.validated_size().map(|_| ())
+    }
+
+    pub(crate) fn validated_size(&self) -> Result<(usize, usize), ParseError> {
+        let mut size = ExprSize::default();
+        size.visit(self, 0, false, 1.0)?;
+        Ok((size.nodes, size.bytes))
+    }
+
     /// Constructs a [`QueryExpr::Term`] with precomputed ASCII lowercase text and rarest-byte SIMD anchor.
     pub fn try_term(
         raw_str: &str,
@@ -330,23 +427,28 @@ impl<'a> QueryExpr<'a> {
     }
 
     /// Deep-clones this AST into `alloc`.
-    pub fn try_clone_in(&self, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
+    pub fn try_clone_in(&self, alloc: SharedAlloc<'a>) -> Result<Self, ParseError> {
+        self.validate()?;
+        self.clone_inner(alloc).map_err(|source| ParseError::AllocationFailed { offset: 0, source })
+    }
+
+    fn clone_inner(&self, alloc: SharedAlloc<'a>) -> Result<Self, AllocFailure> {
         Ok(match self {
             Self::And(items) => {
                 let mut out = GuardedVec::try_with_capacity_in(items.len().min(4096), alloc)?;
                 for item in items.iter() {
-                    out.try_push(item.try_clone_in(alloc)?).map_err(|err| err.why)?;
+                    out.try_push(item.clone_inner(alloc)?).map_err(|err| err.why)?;
                 }
                 Self::And(out)
             }
             Self::Or(items) => {
                 let mut out = GuardedVec::try_with_capacity_in(items.len().min(4096), alloc)?;
                 for item in items.iter() {
-                    out.try_push(item.try_clone_in(alloc)?).map_err(|err| err.why)?;
+                    out.try_push(item.clone_inner(alloc)?).map_err(|err| err.why)?;
                 }
                 Self::Or(out)
             }
-            Self::Not(inner) => Self::Not(OwnBox::try_new_in(inner.try_clone_in(alloc)?, alloc).map_err(|err| err.why)?),
+            Self::Not(inner) => Self::Not(OwnBox::try_new_in(inner.clone_inner(alloc)?, alloc).map_err(|err| err.why)?),
             Self::Term { raw, lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost } => {
                 Self::Term {
                     raw: raw.try_clone_in(alloc)?,
@@ -377,7 +479,7 @@ impl<'a> QueryExpr<'a> {
             },
             Self::Field { field, inner } => Self::Field {
                 field: *field,
-                inner: OwnBox::try_new_in(inner.try_clone_in(alloc)?, alloc).map_err(|err| err.why)?,
+                inner: OwnBox::try_new_in(inner.clone_inner(alloc)?, alloc).map_err(|err| err.why)?,
             },
             Self::Range(rf) => Self::Range(*rf),
             Self::SimilarTo { path } => Self::SimilarTo { path: path.try_clone_in(alloc)? },
@@ -385,15 +487,25 @@ impl<'a> QueryExpr<'a> {
     }
 
     /// Multiplies the ranking boost of every [`QueryExpr::Term`] and [`QueryExpr::Phrase`] inside `self`.
-    pub fn scale_boost(&mut self, factor: f32) {
+    pub fn scale_boost(&mut self, factor: f32) -> Result<(), ParseError> {
+        // Validate all products before changing even one leaf.
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(ParseError::InvalidBoost { offset: 0 });
+        }
+        ExprSize::default().visit(self, 0, false, factor)?;
+        self.scale_inner(factor);
+        Ok(())
+    }
+
+    pub(crate) fn scale_inner(&mut self, factor: f32) {
         match self {
             Self::Term { boost, .. } | Self::Phrase { boost, .. } => *boost *= factor,
             Self::And(items) | Self::Or(items) => {
                 for item in items.iter_mut() {
-                    item.scale_boost(factor);
+                    item.scale_inner(factor);
                 }
             }
-            Self::Not(inner) | Self::Field { inner, .. } => inner.scale_boost(factor),
+            Self::Not(inner) | Self::Field { inner, .. } => inner.scale_inner(factor),
             Self::Regex { .. } | Self::Range(_) | Self::SimilarTo { .. } => {}
         }
     }

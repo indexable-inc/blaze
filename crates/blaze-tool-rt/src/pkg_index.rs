@@ -79,7 +79,7 @@ pub fn load_home_pkg_index_bytes<'f>(
     };
     let stamp = match blaze_dir.look(cx, &leaf) {
         Ok(stamp) => stamp,
-        Err(err) if matches!(err.kind, FsKind::NotFound) => return None,
+        Err(err) if err.kind == FsKind::NotFound => return None,
         Err(err) => {
             bstd::error::ignored(err, Ignore::PkgIndexIo);
             return None;
@@ -95,7 +95,7 @@ pub fn load_home_pkg_index_bytes<'f>(
     let mut raw = Bytes::new_in(frame, "pkg-index.bzix read");
     // Read one extra byte to detect growth without allocating for an unbounded replacement.
     match blaze_dir.read_range_confined(cx, &leaf, 0, len.checked_add(1)?, &mut raw) {
-        Ok(read) if read == len => match blaze_dir.look(cx, &leaf) {
+        Ok(read) if read == len && raw.len() == len => match blaze_dir.look(cx, &leaf) {
             Ok(after) => (after == stamp).then_some(raw),
             Err(err) => {
                 bstd::error::ignored(err, Ignore::PkgIndexIo);
@@ -103,7 +103,7 @@ pub fn load_home_pkg_index_bytes<'f>(
             }
         },
         Ok(_) => None,
-        Err(err) if matches!(err.kind, FsKind::NotFound) => None,
+        Err(err) if err.kind == FsKind::NotFound => None,
         Err(err) => {
             bstd::error::ignored(err, Ignore::PkgIndexIo);
             None

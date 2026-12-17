@@ -13,7 +13,7 @@ pub use blaze_search::signals::{
     LedgerError, SignalLedger, query_signature,
 };
 
-use crate::format::{Output, OutputFormat, RenderError, insert_text, insert_u64, render_value};
+use crate::format::{DisplayText, Output, OutputFormat, RenderError, insert_text, insert_u64, render_value};
 
 /// Deterministic 32-bit [`DocId`] derived from BLAKE3(canonical_path) so `BSG1` ledgers
 /// stay 100% portable across restarts without maintaining an auxiliary path-ID table.
@@ -165,10 +165,10 @@ pub fn try_format_signal_ack<'a>(
             write!(
                 out,
                 "bfind {}: recorded {} (actor={}) for {} [doc_id={:#010x}]",
-                meta.action,
+                DisplayText(meta.action),
                 event_kind_label(meta.kind),
                 meta.actor.as_str(),
-                meta.path,
+                DisplayText(meta.path),
                 meta.doc_id.0,
             )?;
             if let Some(q) = meta.query {
@@ -181,7 +181,7 @@ pub fn try_format_signal_ack<'a>(
             writeln!(
                 out,
                 " -> {} ({} total events)",
-                meta.ledger_path, meta.total_events
+                DisplayText(meta.ledger_path), meta.total_events
             )?;
             Ok(out.0)
         }

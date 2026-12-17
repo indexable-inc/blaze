@@ -25,9 +25,19 @@ use std::path::{Path, PathBuf};
 
 use crate::error::SourceError;
 
+// Bound prefix metadata probes for both explicit inputs and walked directories.
+// The number of active .gitignore layers need not track directory depth.
+const MAX_PATH_COMPONENTS: usize = 256;
+
 /// Check every component, including explicit roots and queued directories.
 /// A leaf-only no-follow open still follows symlinks in parent components.
 pub(crate) fn checked_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    if path.components().nth(MAX_PATH_COMPONENTS).is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("input path exceeds {MAX_PATH_COMPONENTS} components"),
+        ));
+    }
     let mut prefix = PathBuf::new();
     let mut last = None;
     for part in path.components() {
@@ -424,6 +434,14 @@ fn class(body: &[u8], byte: u8) -> Option<(bool, usize)> {
 #[cfg(test)]
 mod tests {
     use super::{Pattern, glob};
+
+    #[test]
+    fn path_depth_is_checked_before_probing_prefixes() {
+        let path = "x/".repeat(super::MAX_PATH_COMPONENTS + 1);
+        let error = super::checked_metadata(std::path::Path::new(&path))
+            .expect_err("too many components");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
 
     fn matches(line: &str, path: &str) -> bool {
         let pattern = Pattern::parse(line.as_bytes()).expect("a pattern");

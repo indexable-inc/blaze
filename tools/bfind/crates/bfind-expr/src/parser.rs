@@ -27,9 +27,40 @@ use crate::range::{
 
 /// Maximum expression nesting depth (rule 18: bounded progress).
 pub const MAX_PARSE_DEPTH: usize = 32;
+/// Maximum size of a query before decoding or allocating.
+pub const MAX_QUERY_BYTES: usize = 64 * 1024;
+/// Count operators, delimiters, modifiers and operands before normalization.
+pub const MAX_QUERY_TOKENS: usize = 4096;
+/// Maximum size of a normalized expression, including phrase words.
+pub const MAX_EXPR_NODES: usize = 1024;
+
+/// Common input contract for both query grammars.
+pub fn check_query_input(input: &str) -> Result<(), ParseError> {
+    if input.len() > MAX_QUERY_BYTES {
+        return Err(ParseError::Limit {
+            offset: input.floor_char_boundary(MAX_QUERY_BYTES),
+            resource: "query bytes",
+            max: MAX_QUERY_BYTES,
+        });
+    }
+    if let Some(offset) = input.find('\0') {
+        return Err(ParseError::Nul { offset });
+    }
+    Ok(())
+}
+
+// A quoted token can contain many separately allocated words. Include the
+// phrase node itself before asking try_phrase to allocate any of them.
+pub(crate) fn check_phrase(text: &str, offset: usize) -> Result<(), ParseError> {
+    if text.split_ascii_whitespace().nth(MAX_EXPR_NODES - 1).is_some() {
+        return Err(ParseError::Limit { offset, resource: "expression nodes", max: MAX_EXPR_NODES });
+    }
+    Ok(())
+}
 
 /// Parses a human or power-user query string into a normalized [`QueryExpr`].
 pub fn parse_query_str<'a>(input: &str, alloc: SharedAlloc<'a>) -> Result<QueryExpr<'a>, ParseError> {
+    check_query_input(input)?;
     let mut parser = Parser::new(input, alloc);
     parser.skip_ws();
     if parser.is_eof() {
@@ -44,6 +75,7 @@ pub fn parse_query_str<'a>(input: &str, alloc: SharedAlloc<'a>) -> Result<QueryE
         }
         return Err(ParseError::UnexpectedTrailing { offset });
     }
+    expr.validate()?;
     Ok(expr)
 }
 
@@ -104,13 +136,23 @@ enum ColonPrefix {
 
 struct Parser<'t, 'a> {
     total_len: usize,
+    tokens_left: usize,
     rest: &'t str,
     alloc: SharedAlloc<'a>,
 }
 
 impl<'t, 'a> Parser<'t, 'a> {
     fn new(input: &'t str, alloc: SharedAlloc<'a>) -> Self {
-        Self { total_len: input.len(), rest: input, alloc }
+        Self { total_len: input.len(), tokens_left: MAX_QUERY_TOKENS, rest: input, alloc }
+    }
+
+    fn token(&mut self, offset: usize) -> Result<(), ParseError> {
+        self.tokens_left = self.tokens_left.checked_sub(1).ok_or(ParseError::Limit {
+            offset,
+            resource: "tokens",
+            max: MAX_QUERY_TOKENS,
+        })?;
+        Ok(())
     }
 
     #[inline]
@@ -225,9 +267,11 @@ impl<'t, 'a> Parser<'t, 'a> {
 
         loop {
             self.skip_ws();
+            let operator = self.offset();
             if !self.consume_or() {
                 break;
             }
+            self.token(operator)?;
             self.skip_ws();
             if self.is_eof() || self.peek_char() == Some(')') {
                 return Err(ParseError::ExpectedExpr { offset: self.offset() });
@@ -252,7 +296,9 @@ impl<'t, 'a> Parser<'t, 'a> {
             if self.is_eof() || self.peek_char() == Some(')') || self.peek_is_or() {
                 break;
             }
+            let operator = self.offset();
             if self.consume_and() {
+                self.token(operator)?;
                 self.skip_ws();
                 if self.is_eof() || self.peek_char() == Some(')') || self.peek_is_or() {
                     return Err(ParseError::ExpectedExpr { offset: self.offset() });
@@ -276,6 +322,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             let Some(slop) = self.consume_near()? else {
                 break;
             };
+            self.token(near_offset)?;
             self.skip_ws();
             if self.is_eof() || self.peek_char() == Some(')') || self.peek_is_or() {
                 return Err(ParseError::ExpectedTermAfterNear { offset: self.offset() });
@@ -291,6 +338,7 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn parse_unary(&mut self, depth: usize) -> Result<QueryExpr<'a>, ParseError> {
         self.skip_ws();
         let offset = self.offset();
+        self.token(offset)?;
 
         let symbol = self.rest.starts_with('!') || self.rest.starts_with('-');
         if symbol || self.consume_keyword("NOT") {
@@ -352,11 +400,14 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
         let mut inner = self.parse_or(depth + 1)?;
         self.skip_ws();
+        self.token(self.offset())?;
         self.rest = self.rest.strip_prefix(')').ok_or(ParseError::UnclosedParen { open_offset })?;
 
         // Optional trailing boost on a group: `(insta OR story)^2.5`.
         if let Some(boost) = self.try_parse_boost_suffix()? {
-            inner.scale_boost(boost);
+            // The parser owns this subtree. Validate products and DNF together
+            // at the root, where enclosing negations determine the polarity.
+            inner.scale_inner(boost);
         }
 
         Ok(inner)
@@ -412,6 +463,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         for _ in 0..2 {
             if let Some(after_tilde) = self.rest.strip_prefix('~') {
                 let slop_offset = self.offset() + 1;
+                self.token(self.offset())?;
                 self.rest = after_tilde;
                 let digits = self.take_while(|c| c.is_ascii_digit());
                 if digits.is_empty() {
@@ -427,6 +479,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             }
         }
 
+        check_phrase(text, start_offset)?;
         QueryExpr::try_phrase(text, max_slop, boost, self.alloc)
             .map_err(|source| ParseError::AllocationFailed { offset: start_offset, source })
     }
@@ -480,6 +533,7 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn parse_prefix_fuzzy(&mut self) -> Result<QueryExpr<'a>, ParseError> {
         let start_offset = self.offset();
         self.rest = self.rest.strip_prefix('~').ok_or(ParseError::ExpectedExpr { offset: start_offset })?;
+        self.token(self.offset())?;
         let word = self.take_while(is_term_char);
         if word.is_empty() {
             return Err(ParseError::ExpectedExpr { offset: start_offset });
@@ -496,6 +550,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         if let Some((prefix, after_colon)) = self.peek_single_colon_prefix() {
             if let Some(kind) = classify_colon_prefix(prefix) {
                 self.rest = after_colon;
+                self.token(self.offset())?;
                 return match kind {
                     ColonPrefix::Field(field) => self.parse_field_expr(field, depth),
                     ColonPrefix::Range(range_kind) => self.parse_range_expr(range_kind),
@@ -592,7 +647,9 @@ impl<'t, 'a> Parser<'t, 'a> {
             alts.try_push(term).map_err(|err| allocation_failed(err.why))?;
 
             if let Some(after_comma) = self.rest.strip_prefix(',') {
+                self.token(self.offset())?;
                 self.rest = after_comma;
+                self.token(self.offset())?;
                 if self.is_eof() || self.peek_char().is_some_and(|c| c.is_ascii_whitespace() || c == ')' || c == '|') {
                     return Err(ParseError::ExpectedFieldValue {
                         offset: self.offset(),
@@ -659,6 +716,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         for _ in 0..2 {
             if let Some(after_tilde) = self.rest.strip_prefix('~') {
                 let dist_offset = self.offset() + 1;
+                self.token(self.offset())?;
                 self.rest = after_tilde;
                 let digits = self.take_while(|c| c.is_ascii_digit());
                 let dist = if digits.is_empty() {
@@ -683,6 +741,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             return Ok(None);
         };
         let boost_offset = self.offset() + 1;
+        self.token(self.offset())?;
         self.rest = after_caret;
         let num_str = self.take_while(|c| !c.is_ascii_whitespace() && c != '(' && c != ')' && c != '|' && c != '~' && c != ',');
         if num_str.is_empty() {
@@ -755,6 +814,9 @@ fn merge_near_operands<'a>(
         | QueryExpr::Field { .. } | QueryExpr::Range(_) | QueryExpr::SimilarTo { .. } => {
             return Err(ParseError::ExpectedTermAfterNear { offset });
         }
+    }
+    if !boost.is_finite() || boost <= 0.0 {
+        return Err(ParseError::InvalidBoost { offset });
     }
     Ok(QueryExpr::Phrase { words, raw, raw_lower, max_slop: combined_slop, boost })
 }

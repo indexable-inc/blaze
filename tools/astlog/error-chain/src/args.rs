@@ -94,7 +94,7 @@ impl Args {
     ///
     /// # Errors
     ///
-    /// [`ArgError::MissingValue`] for a last `--relation` or one followed by a flag,
+    /// [`ArgError::MissingValue`] for an empty value, a last `--relation` or one followed by a flag,
     /// [`ArgError::Repeated`] when given twice.
     pub fn value(&mut self, name: &str) -> Result<Option<String>, ArgError> {
         let mut found = None;
@@ -112,6 +112,9 @@ impl Args {
             } else {
                 continue;
             };
+            if value.is_empty() {
+                return Err(ArgError::MissingValue { flag: name.to_owned() });
+            }
             if found.is_some() {
                 return Err(ArgError::Repeated { flag: name.to_owned() });
             }
@@ -219,6 +222,16 @@ mod tests {
         assert_eq!(spaced.value("--relation")?.as_deref(), Some("x"));
         assert_eq!(spaced.finish()?, ["p"]);
         Ok(())
+    }
+
+    #[test]
+    fn rejects_empty_values_in_both_spellings() {
+        for mut line in [args(&["--relation="]), args(&["--relation", ""])] {
+            assert!(matches!(
+                line.value("--relation"),
+                Err(ArgError::MissingValue { flag }) if flag == "--relation"
+            ));
+        }
     }
 
     #[test]

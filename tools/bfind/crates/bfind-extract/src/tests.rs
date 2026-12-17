@@ -248,6 +248,66 @@ fn code_extract_bounds_impl_trait_name_before_allocating() {
 }
 
 #[test]
+fn code_extract_limits_override_unbounded_caller_config() {
+    let alloc = test_alloc();
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut src = fixture(cx);
+        for _ in 0..=crate::DEFAULT_MAX_SYMBOLS {
+            src.extend_from_slice(cx, b"fn item() {}\n");
+        }
+        let syms = crate::extract_code_symbols_with_config(
+            src.as_slice(),
+            CodeLang::Rust,
+            crate::CodeExtractConfig::new(usize::MAX, usize::MAX),
+            alloc,
+        );
+        assert_eq!(syms.len(), crate::DEFAULT_MAX_SYMBOLS);
+    });
+}
+
+#[test]
+fn code_extract_skips_invalid_and_incomplete_import_names() {
+    let src = b"import \"\xff\"\nimport \"a\0b\"\nfunc good() {}\nimport \"incomplete";
+    let syms = extract_code_symbols(src, CodeLang::Go, 8, test_alloc());
+    assert_eq!(syms.len(), 1);
+    assert!(has_symbol(&syms, SymbolKind::Fn, "good", 3));
+    let cut = crate::extract_code_symbols_with_config(
+        "import \"東京\"".as_bytes(),
+        CodeLang::Go,
+        crate::CodeExtractConfig::new(8, b"import \"".len() + 1),
+        test_alloc(),
+    );
+    assert!(cut.is_empty());
+}
+
+#[test]
+fn code_extract_resumes_after_nested_comments_and_unbalanced_receivers() {
+    let alloc = test_alloc();
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut src = fixture(cx);
+        for _ in 0..4096 {
+            src.extend_from_slice(cx, b"/*");
+        }
+        src.extend_from_slice(cx, b" fn hidden() {} ");
+        for _ in 0..4096 {
+            src.extend_from_slice(cx, b"*/");
+        }
+        src.extend_from_slice(cx, b"\nfn visible() {}");
+        let syms = extract_code_symbols(src.as_slice(), CodeLang::Rust, 8, alloc);
+        assert_eq!(syms.len(), 1);
+        assert!(has_symbol(&syms, SymbolKind::Fn, "visible", 2));
+
+        src.clear();
+        src.extend_from_slice(cx, b"func ");
+        src.extend_from_slice(cx, &[b'('; 65]);
+        src.extend_from_slice(cx, b"hidden() {}\nfunc good() {}");
+        let methods = extract_code_symbols(src.as_slice(), CodeLang::Go, 8, alloc);
+        assert_eq!(methods.len(), 1);
+        assert!(has_symbol(&methods, SymbolKind::Fn, "good", 2));
+    });
+}
+
+#[test]
 fn code_extract_respects_max_symbols_cap() {
     let alloc = test_alloc();
     let src = b"fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\n";
@@ -260,6 +320,77 @@ fn code_extract_respects_max_symbols_cap() {
 // ============================================================================
 // 2. PDF extractor tests (uncompressed + real FlateDecode via blaze-deflate)
 // ============================================================================
+
+#[test]
+fn pdf_rejects_oversized_lengths_and_unclosed_text_operands() {
+    let inputs: &[&[u8]] = &[
+        b"%PDF-1.7\n<< /Length 18446744073709551616 >>\nstream\nBT (lost) Tj ET\nendstream\n",
+        b"%PDF-1.7\n<< >>\nstream\nBT (unclosed Tj ET\nendstream\n",
+        b"%PDF-1.7\n<< >>\nstream\nBT <4142 Tj ET\nendstream\n",
+        b"%PDF-1.7\n<< >>\nstream\nBT [(unclosed) TJ ET\nendstream\n",
+    ];
+    for &input in inputs {
+        let doc = extract_pdf(input, PdfLimits::standard(), test_alloc());
+        assert!(doc.warnings.as_slice().contains(&PdfWarning::MalformedStream));
+        assert!(doc.text.as_str().is_empty());
+    }
+}
+
+#[test]
+fn pdf_comments_separate_length_and_array_operands() {
+    let pdf = b"%PDF-1.7\n<< /Length % bytes\n25 >>\nstream\nBT [(one)% [\r(two)] TJ ET\nendstream\n";
+    let doc = extract_pdf(pdf, PdfLimits::standard(), test_alloc());
+    assert!(doc.warnings.is_empty());
+    assert_eq!(doc.text.as_str(), "onetwo\n");
+}
+
+#[test]
+fn pdf_stream_byte_limit_applies_to_plain_and_flate_content() {
+    let alloc = test_alloc();
+    BrandedAlloc::scope(alloc, |cx| {
+        let content = b"BT (visible) Tj ET";
+        let limits = PdfLimits { max_stream_decoded_bytes: 2, ..PdfLimits::standard() };
+        let mut pdf = fixture(cx);
+        pdf.extend_from_slice(cx, b"%PDF-1.7\n<< >>\nstream\n");
+        pdf.extend_from_slice(cx, content);
+        pdf.extend_from_slice(cx, b"\nendstream\n<< /Filter /FlateDecode >>\nstream\n");
+        let mut compressed = OwnVec::<u8, _>::new_in(alloc);
+        zlib(content, Level::Store, alloc, &mut compressed).expect("zlib compress");
+        pdf.extend_from_slice(cx, compressed.as_slice());
+        pdf.extend_from_slice(cx, b"\nendstream\n");
+        let doc = extract_pdf(pdf.as_slice(), limits, alloc);
+        assert!(doc.text.as_str().is_empty());
+        assert!(doc.warnings.as_slice().contains(&PdfWarning::ContentLimitReached));
+        assert!(doc.warnings.as_slice().contains(&PdfWarning::DeflateError));
+    });
+}
+
+#[test]
+fn pdf_bounds_balanced_literal_depth() {
+    let alloc = test_alloc();
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut pdf = fixture(cx);
+        pdf.extend_from_slice(cx, b"%PDF-1.7\n<< >>\nstream\nBT ");
+        pdf.extend_from_slice(cx, &[b'('; 65]);
+        pdf.extend_from_slice(cx, &[b')'; 65]);
+        pdf.extend_from_slice(cx, b" Tj ET\nendstream\n");
+        let doc = extract_pdf(pdf.as_slice(), PdfLimits::standard(), alloc);
+        assert!(doc.warnings.as_slice().contains(&PdfWarning::MalformedStream));
+    });
+}
+
+#[test]
+fn pdf_skipped_streams_consume_budget_and_xrefs_are_not_text() {
+    let input = b"%PDF-1.7\n<< /Type /XRef >>\nstream\nBT (index) Tj ET\nendstream\n\
+        << /Type /ObjStm >>\nstream\nBT (objects) Tj ET\nendstream\n\
+        << >>\nstream\nBT (visible) Tj ET\nendstream\n";
+    let limits = PdfLimits::standard();
+    let capped = extract_pdf(input, PdfLimits { max_streams: 1, ..limits }, test_alloc());
+    assert!(capped.text.as_str().is_empty());
+    assert!(capped.warnings.as_slice().contains(&PdfWarning::StreamLimitReached));
+    let full = extract_pdf(input, limits, test_alloc());
+    assert_eq!(full.text.as_str(), "visible\n");
+}
 
 #[test]
 fn pdf_extract_uncompressed_metadata_pages_and_text_ops() {
@@ -397,6 +528,68 @@ fn pdf_bounds_and_invalid_inputs() {
 // ============================================================================
 // 3. MP4 / WebM / PNG / JPEG / Subtitle / Visual Descriptor tests
 // ============================================================================
+
+#[test]
+fn mp4_checks_extended_size_and_parent_extent() {
+    let alloc = test_alloc();
+    let malformed: &[&[u8]] = &[
+        b"\0\0\0\x07moov",
+        b"\0\0\0\x01moov\0\0\0",
+        b"\0\0\0\x01moov\0\0\0\0\0\0\0\x0f",
+        b"\0\0\0\x01moov\xff\xff\xff\xff\xff\xff\xff\xff",
+        // The child extends into a sibling of its parent.
+        b"\0\0\0\x10moov\0\0\0\x10trak\0\0\0\x08free",
+    ];
+    for &input in malformed {
+        assert!(matches!(extract_mp4_metadata(input, alloc), Err(MediaError::MalformedHeader)));
+    }
+    assert!(extract_mp4_metadata(b"\0\0\0\x01moov\0\0\0\0\0\0\0\x10", alloc).is_ok());
+}
+
+#[test]
+fn media_prefix_checks_declared_length_against_file_extent() {
+    let alloc = test_alloc();
+    let video = b"\0\0\0\x20mdat";
+    assert!(crate::media::extract_video_prefix(video, 32, alloc).is_ok());
+    assert!(matches!(
+        crate::media::extract_video_prefix(video, 31, alloc),
+        Err(MediaError::MalformedHeader)
+    ));
+    // A two-byte size VINT may cross the read boundary, but must fit in the file.
+    let webm = b"\x1a\x45\xdf\xa3\x40";
+    assert!(crate::media::extract_video_prefix(webm, 6, alloc).is_ok());
+    for invalid in [b"\x1a\x45\xdf\xa3\x00", b"\x1a\x45\xdf\xa3\x20"] {
+        assert!(matches!(
+            crate::media::extract_video_prefix(invalid, 6, alloc),
+            Err(MediaError::MalformedHeader)
+        ));
+    }
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut png = fixture(cx);
+        png.extend_from_slice(cx, b"\x89PNG\r\n\x1a\n");
+        push_png_chunk(cx, &mut png, b"IHDR", b"\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0");
+        png.extend_from_slice(cx, b"\0\0\0\x10IDAT");
+        let extent = png.len().widen_to::<u64>() + 16 + 4;
+        assert!(crate::media::extract_image_prefix(png.as_slice(), extent, alloc).is_ok());
+        assert!(matches!(
+            crate::media::extract_image_prefix(png.as_slice(), extent - 1, alloc),
+            Err(MediaError::MalformedHeader)
+        ));
+        png.extend_from_slice(cx, &[0; 20]);
+        png.extend_from_slice(cx, b"\0\0\0\x01IEND");
+        assert!(matches!(
+            crate::media::extract_image_prefix(png.as_slice(), extent + 13, alloc),
+            Err(MediaError::MalformedHeader)
+        ));
+    });
+}
+
+#[test]
+fn webm_rejects_nonfinite_duration() {
+    let webm = b"\x1a\x45\xdf\xa3\x80\x18\x53\x80\x67\xff\
+        \x15\x49\xa9\x66\x87\x44\x89\x84\x7f\x80\0\0";
+    assert!(matches!(extract_webm_metadata(webm, test_alloc()), Err(MediaError::MalformedHeader)));
+}
 
 #[test]
 fn mp4_depth_limit_counts_parents_without_siblings() {
@@ -630,6 +823,33 @@ fn push_png_chunk<'id>(cx: &FixtureAlloc<'id>, dst: &mut BrandedVec<'id, u8>, ki
 }
 
 #[test]
+fn image_rejects_broken_segments_after_valid_dimensions() {
+    let alloc = test_alloc();
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut png = fixture(cx);
+        png.extend_from_slice(cx, b"\x89PNG\r\n\x1a\n");
+        push_png_chunk(cx, &mut png, b"IHDR", b"\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0");
+        png.extend_from_slice(cx, b"\xff\xff\xff\xfftEXt\0\0\0\0");
+        assert!(matches!(
+            extract_image_metadata(png.as_slice(), alloc),
+            Err(MediaError::MalformedHeader)
+        ));
+        let mut jpeg = fixture(cx);
+        jpeg.extend_from_slice(cx, b"\xff\xd8");
+        push_jpeg_seg(cx, &mut jpeg, 0xc0, b"\x08\0\x01\0\x01\x01\x01\x11\0");
+        jpeg.extend_from_slice(cx, b"\xff\xfe\0\0\xff\xd9");
+        assert!(matches!(
+            extract_image_metadata(jpeg.as_slice(), alloc),
+            Err(MediaError::MalformedHeader)
+        ));
+    });
+    for input in [b"GIF89a\xff\xff\xff\xff".as_slice(), b"RIFF\xff\xff\xff\xffWEBP"] {
+        assert!(matches!(extract_image_metadata(input, alloc), Err(MediaError::InvalidSignature)));
+    }
+    assert!(visual_descriptor_rgba(u32::MAX, u32::MAX, &[]).is_none());
+}
+
+#[test]
 fn png_corrupt_ztxt_reports_decompression_failure() {
     let alloc = test_alloc();
     BrandedAlloc::scope(alloc, |cx| {
@@ -747,6 +967,27 @@ fn jpeg_extract_sof0_sof2_com_and_xmp() {
         let p_img = extract_image_metadata(prog.as_slice(), alloc).expect("valid progressive jpeg");
         assert_eq!((p_img.width, p_img.height), (1280, 720));
     });
+}
+
+#[test]
+fn subtitles_discard_invalid_times_and_oversized_lines_then_resume() {
+    let alloc = test_alloc();
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut input = fixture(cx);
+        input.extend_from_slice(cx, b"00:00.000 --> 18446744073709551616:00:00.000\nhuge\n\n\
+            00:00.000 --> 00:60.000\nseconds\n\n00:00.000 --> 01:60:00.000\nminutes\n\n\
+            00:02.000 --> 00:01.000\ninverted\n\n00:01.000 --> 00:01.000\nequal\n\n\
+            00:00.000 --> 00:01.000\nembedded\0nul\n\n00:00.000 --> 00:01.000\n");
+        input.extend_from_slice(cx, &[b'x'; 64 * 1024 + 1]);
+        input.extend_from_slice(cx, b"\n\n00:01.000 --> 00:02.000 align:");
+        input.extend_from_slice(cx, &[b'x'; 64 * 1024]);
+        input.extend_from_slice(cx, b"\ninvalid\n\n00:01.000 --> 00:02.000\nok\n");
+        let cues = parse_subtitles(input.as_slice(), usize::MAX, alloc);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues.get(0).map(|cue| cue.text.as_str()), Some("ok"));
+    });
+    let ass = b"[Events]\nDialogue: 0,99:88:77.12,0:00:00.00,Default,,0,0,0,,Bad\n";
+    assert!(parse_subtitles(ass, 1, alloc).is_empty());
 }
 
 #[test]
