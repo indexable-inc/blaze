@@ -70,6 +70,7 @@ use blaze_remote::trust::Ledger;
 #[cfg(test)]
 use blaze_remote::wire_segment::decode_wire_segment;
 use blaze_remote::wire_segment::{VerifiedWireSegment, WireSegmentError, decode_wire_segment_verified};
+use blaze_run::guarded::GuardedVec;
 use blaze_run::head as test_head;
 use blaze_run::postings as test_postings;
 use blaze_run::result as test_result;
@@ -1366,14 +1367,14 @@ pub(crate) fn take_packs_from<O: Origin + ?Sized>(
             // 3c. Execute batched origin wire + coalesced range reads via ONE `Origin::read_batch`.
             let total_origin = origin_wire_actions.len() + origin_range_actions.len();
             if total_origin > 0 {
-                let mut bufs: Scratch<'_, blaze_own::Vec<u8, blaze_mem::Kept>> = with alloc = alloc { Scratch::with_capacity(total_origin) };
+                let mut bufs: Scratch<'_, GuardedVec<'_, u8>> = with alloc = alloc { Scratch::with_capacity(total_origin) };
                 for &(_, _, len, _) in origin_wire_actions.as_slice() {
-                    let mut b = blaze_own::Vec::with_capacity_in(len, kept_alloc);
+                    let mut b = GuardedVec::with_capacity_in(len, super::STORE_BUFFERS.handle());
                     b.resize(len, 0);
                     with alloc = alloc { bufs.push(b); }
                 }
                 for &(_, _, _, len, _) in origin_range_actions.as_slice() {
-                    let mut b = blaze_own::Vec::with_capacity_in(len, kept_alloc);
+                    let mut b = GuardedVec::with_capacity_in(len, super::STORE_BUFFERS.handle());
                     b.resize(len, 0);
                     with alloc = alloc { bufs.push(b); }
                 }
@@ -1574,12 +1575,11 @@ fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
     clock: &Clock,
     alloc: StoreAlloc,
 ) -> Result<(), TakeError> {
-    let kept_alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
     let batch_cap = pack_digests.len().min(PACK_INDEX_IN_FLIGHT);
-    let mut pack_bufs: Scratch<'_, blaze_own::Vec<u8, blaze_mem::Kept>> =
+    let mut pack_bufs: Scratch<'_, GuardedVec<'_, u8>> =
         with alloc = alloc { Scratch::with_capacity(batch_cap) };
     for _ in 0..batch_cap {
-        with alloc = alloc { pack_bufs.push(blaze_own::Vec::new_in(kept_alloc)); }
+        with alloc = alloc { pack_bufs.push(GuardedVec::new_in(super::STORE_BUFFERS.handle())); }
     }
     let bound = usize::try_from(PACK_INDEX_MOST)
         .unwrap_or(usize::MAX - 1)
@@ -1664,7 +1664,7 @@ fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
                 if !unfinished.get(i).copied().unwrap_or(false) {
                     continue;
                 }
-                let at = pack_bufs.as_slice().get(i).map_or(0, blaze_own::Vec::len);
+                let at = pack_bufs.as_slice().get(i).map_or(0, |buf| buf.len());
                 let want = READ_CHUNK.min(bound.saturating_sub(at));
                 if want == 0 {
                     return Err(TakeError::TooLarge {
@@ -1747,7 +1747,7 @@ fn fetch_and_register_pack_indices<O: Origin + ?Sized>(
         let mut verify_inputs: Scratch<'_, (ContentId, &[u8])> =
             with alloc = alloc { Scratch::with_capacity(batch_len) };
         for (i, &pack_digest) in batch.iter().enumerate() {
-            let bytes = pack_bufs.as_slice().get(i).map_or(&[][..], blaze_own::Vec::as_slice);
+            let bytes = pack_bufs.as_slice().get(i).map_or(&[][..], GuardedVec::as_slice);
             with alloc = alloc { verify_inputs.push((pack_digest, bytes)); }
         }
         let mut verified_slots: Scratch<'_, Option<Result<VerifiedPackIndex<'_>, Refused>>> =
@@ -1811,8 +1811,8 @@ struct VerifiedRecordRange {
 /// `bstd::sync::chan::OwnedChan` safely with zero `unsafe` while releasing compressed wire buffers
 /// immediately on the verifier worker.
 struct OwnedVerifiedSegment {
-    payloads: blaze_own::Vec<u8, blaze_mem::Kept>,
-    records: blaze_own::Vec<VerifiedRecordRange, blaze_mem::Kept>,
+    payloads: std::vec::Vec<u8, blaze_mem::Kept>,
+    records: std::vec::Vec<VerifiedRecordRange, blaze_mem::Kept>,
 }
 
 impl OwnedVerifiedSegment {
@@ -1821,9 +1821,9 @@ impl OwnedVerifiedSegment {
         for (_, _, payload) in verified.iter() {
             total_bytes = total_bytes.saturating_add(payload.len());
         }
-        let mut payloads: blaze_own::Vec<u8, blaze_mem::Kept> = blaze_own::Vec::with_capacity_in(total_bytes, kept_alloc);
-        let mut records: blaze_own::Vec<VerifiedRecordRange, blaze_mem::Kept> =
-            blaze_own::Vec::with_capacity_in(verified.len(), kept_alloc);
+        let mut payloads: std::vec::Vec<u8, blaze_mem::Kept> = std::vec::Vec::with_capacity_in(total_bytes, kept_alloc);
+        let mut records: std::vec::Vec<VerifiedRecordRange, blaze_mem::Kept> =
+            std::vec::Vec::with_capacity_in(verified.len(), kept_alloc);
         for (key, tag, payload) in verified.iter() {
             let start = payloads.len();
             payloads.extend_from_slice(payload);
@@ -1846,7 +1846,7 @@ struct VerifiedWaveMsg {
     wave_idx: usize,
     wave_end: usize,
     verify_ns: u64,
-    outcome: Result<blaze_own::Vec<OwnedVerifiedSegment, blaze_mem::Kept>, (Object, SegmentWhy)>,
+    outcome: Result<std::vec::Vec<OwnedVerifiedSegment, blaze_mem::Kept>, (Object, SegmentWhy)>,
 }
 
 /// Linear handle for one in-flight wave verifier task.
@@ -1924,8 +1924,8 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
     alloc: StoreAlloc,
 ) -> Result<
     (
-        blaze_own::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept>,
-        blaze_own::Vec<(usize, blaze_remote::read::form::Row, blaze_own::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept>,
+        std::vec::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept>,
+        std::vec::Vec<(usize, blaze_remote::read::form::Row, std::vec::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept>,
     ),
     TakeError,
 > {
@@ -1947,8 +1947,8 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
 
     // Optional LAN `blaze peer` P2P `BZS1` acceleration (zero-trust: full canonical BLPS BLAKE3
     // digest + `Namespace::PUBLIC` + row metadata verified BEFORE acceptance).
-    let mut lan_owned: blaze_own::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept> =
-        blaze_own::Vec::with_capacity_in(wave_len, kept_alloc);
+    let mut lan_owned: std::vec::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept> =
+        std::vec::Vec::with_capacity_in(wave_len, kept_alloc);
     for _ in 0..wave_len {
         lan_owned.push(None);
     }
@@ -1996,8 +1996,8 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
     }
 
     // Parallel wave download of remaining `segz-<digest>` wire segments via `Origin::read_batch`.
-    let mut origin_items: blaze_own::Vec<(usize, blaze_remote::read::form::Row, blaze_own::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept> =
-        blaze_own::Vec::with_capacity_in(wave_len, kept_alloc);
+    let mut origin_items: std::vec::Vec<(usize, blaze_remote::read::form::Row, std::vec::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept> =
+        std::vec::Vec::with_capacity_in(wave_len, kept_alloc);
     for (i, row) in wave_rows.iter().enumerate() {
         let lan_hit = u32::try_from(i)
             .ok()
@@ -2006,7 +2006,7 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
             continue;
         }
         let wire_len = wire_lens.as_slice().get(i).copied().unwrap_or(0);
-        let mut buf: blaze_own::Vec<u8, blaze_mem::Kept> = blaze_own::Vec::with_capacity_in(wire_len, kept_alloc);
+        let mut buf: std::vec::Vec<u8, blaze_mem::Kept> = std::vec::Vec::with_capacity_in(wire_len, kept_alloc);
         buf.resize(wire_len, 0);
         origin_items.push((i, *row, buf));
     }
@@ -2062,13 +2062,13 @@ fn fetch_wave_bytes<O: Origin + ?Sized>(
 fn verify_wave_owned(
     cx: &Cx,
     wave_len: usize,
-    mut lan_owned: blaze_own::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept>,
-    origin_items: blaze_own::Vec<(usize, blaze_remote::read::form::Row, blaze_own::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept>,
+    mut lan_owned: std::vec::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept>,
+    origin_items: std::vec::Vec<(usize, blaze_remote::read::form::Row, std::vec::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept>,
     kept_alloc: blaze_mem::Kept,
-) -> Result<blaze_own::Vec<OwnedVerifiedSegment, blaze_mem::Kept>, (Object, SegmentWhy)> {
+) -> Result<std::vec::Vec<OwnedVerifiedSegment, blaze_mem::Kept>, (Object, SegmentWhy)> {
     if !origin_items.is_empty() {
-        let mut origin_results: blaze_own::Vec<Option<Result<OwnedVerifiedSegment, SegmentWhy>>, blaze_mem::Kept> =
-            blaze_own::Vec::with_capacity_in(origin_items.len(), kept_alloc);
+        let erased = blaze_own::Erased::new(kept_alloc);
+        let mut origin_results = GuardedVec::with_capacity_in(origin_items.len(), erased.handle());
         for _ in 0..origin_items.len() {
             origin_results.push(None);
         }
@@ -2117,7 +2117,7 @@ fn verify_wave_owned(
         }
     }
 
-    let mut out: blaze_own::Vec<OwnedVerifiedSegment, blaze_mem::Kept> = blaze_own::Vec::with_capacity_in(wave_len, kept_alloc);
+    let mut out: std::vec::Vec<OwnedVerifiedSegment, blaze_mem::Kept> = std::vec::Vec::with_capacity_in(wave_len, kept_alloc);
     for slot in lan_owned.as_mut_slice().iter_mut() {
         let Some(owned) = slot.take() else {
             return Err((Object::Prefix, SegmentWhy::NotItsRow));
@@ -2130,10 +2130,10 @@ fn verify_wave_owned(
 /// Single-threaded twin of [`verify_wave_owned`] used when `take_counted` has no `Cx`.
 fn verify_wave_owned_serial(
     wave_len: usize,
-    mut lan_owned: blaze_own::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept>,
-    origin_items: blaze_own::Vec<(usize, blaze_remote::read::form::Row, blaze_own::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept>,
+    mut lan_owned: std::vec::Vec<Option<OwnedVerifiedSegment>, blaze_mem::Kept>,
+    origin_items: std::vec::Vec<(usize, blaze_remote::read::form::Row, std::vec::Vec<u8, blaze_mem::Kept>), blaze_mem::Kept>,
     kept_alloc: blaze_mem::Kept,
-) -> Result<blaze_own::Vec<OwnedVerifiedSegment, blaze_mem::Kept>, (Object, SegmentWhy)> {
+) -> Result<std::vec::Vec<OwnedVerifiedSegment, blaze_mem::Kept>, (Object, SegmentWhy)> {
     for (idx, row, wire) in origin_items.as_slice() {
         let object = Object::SegmentWire(row.segment);
         let verified = verify_wave_segment(row, wire.as_slice(), kept_alloc).map_err(|why| (object, why))?;
@@ -2142,7 +2142,7 @@ fn verify_wave_owned_serial(
             *target = Some(owned);
         }
     }
-    let mut out: blaze_own::Vec<OwnedVerifiedSegment, blaze_mem::Kept> = blaze_own::Vec::with_capacity_in(wave_len, kept_alloc);
+    let mut out: std::vec::Vec<OwnedVerifiedSegment, blaze_mem::Kept> = std::vec::Vec::with_capacity_in(wave_len, kept_alloc);
     for slot in lan_owned.as_mut_slice().iter_mut() {
         let Some(owned) = slot.take() else {
             return Err((Object::Prefix, SegmentWhy::NotItsRow));
@@ -2820,7 +2820,7 @@ fn fetch_wave_from_lan_peer<'w>(
         return wave;
     }
 
-    let mut tasks: blaze_own::Vec<bstd::task::Task<'_, LanChunk<'w>>, StoreAlloc> = blaze_own::Vec::with_capacity_in(worker_count, alloc);
+    let mut tasks = with alloc = alloc { blaze_own::cap::Vec::with_capacity(worker_count) };
     let mut rem_rows = wave_rows;
     let mut rem_bufs = lan_bufs;
     let mut offset = 0usize;
@@ -2856,14 +2856,16 @@ fn fetch_wave_from_lan_peer<'w>(
                 kept_alloc,
             ))
         });
-        tasks.push(task);
+        with alloc = alloc { tasks.push(task); }
     }
-    for task in tasks {
+    // drop_with_fn drains in reverse. Join in spawn order to preserve the first failure.
+    tasks.as_mut_slice().reverse();
+    tasks.drop_with_fn(alloc, |task| {
         match task.join(cx) {
             Ok(chunk) => took(chunk, &mut wave),
             Err(_) => wave.add(LanWave::failed(PeerStep::Worker, None, PeerWhy::WorkerFailed)),
         }
-    }
+    });
     if scope.join(cx).is_err() {
         wave.add(LanWave::failed(PeerStep::Worker, None, PeerWhy::WorkerFailed));
     }
@@ -2872,7 +2874,7 @@ fn fetch_wave_from_lan_peer<'w>(
 
 /// One worker's segments from the pinned peer, and its count (at most one failure: it stops there).
 struct LanChunk<'w> {
-    hits: blaze_own::Vec<(usize, VerifiedWireSegment<'w, blaze_mem::Kept>), blaze_mem::Kept>,
+    hits: std::vec::Vec<(usize, VerifiedWireSegment<'w, blaze_mem::Kept>), blaze_mem::Kept>,
     counted: LanWave,
 }
 
@@ -2891,7 +2893,7 @@ fn fetch_lan_chunk<'w>(
     bufs_chunk: &'w mut [blaze_own::Vec<u8, blaze_mem::Kept>],
     kept_alloc: blaze_mem::Kept,
 ) -> LanChunk<'w> {
-    let mut chunk = LanChunk { hits: blaze_own::Vec::with_capacity_in(rows_chunk.len(), kept_alloc), counted: LanWave::NONE };
+    let mut chunk = LanChunk { hits: std::vec::Vec::with_capacity_in(rows_chunk.len(), kept_alloc), counted: LanWave::NONE };
     let wanted = |local_i: usize| {
         u32::try_from(chunk_offset + local_i)
             .ok()
@@ -3062,6 +3064,7 @@ mod http_tests;
 
 #[cfg(test)]
 mod pipeline_tests {
+    use blaze_run::guarded::GuardedVec;
     use blaze_remote::trust::Signer;
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
@@ -3486,7 +3489,7 @@ mod pipeline_tests {
 
         let head_key = CasKey(ContentId::of("take receipt test BZTH", head_bytes.as_slice()));
         let postings_key = CasKey(ContentId::of("take receipt test BZPS", postings_bytes.as_slice()));
-        let mut state_bytes: OwnVec<u8, _> = OwnVec::new_in(alloc);
+        let mut state_bytes = GuardedVec::new_in(alloc);
         state_bytes.extend_from_slice(&crate::test_cache::STATE_MAGIC);
         state_bytes.extend_from_slice(&4u32.to_le_bytes());
         state_bytes.extend_from_slice(&[0x11; 32]);
@@ -3583,7 +3586,7 @@ mod pipeline_tests {
         .encode(alloc)
         .expect("encode fail");
         let fail_key = result_slot_key(addr1, Slot::Failure);
-        let mut forged: OwnVec<Walked<'_>, super::StoreAlloc> = OwnVec::new_in(alloc);
+        let mut forged = GuardedVec::new_in(alloc);
         for w in walked.iter() {
             forged.push(*w);
         }
@@ -3628,7 +3631,7 @@ mod pipeline_tests {
 
     struct BatchRecordingOrigin<'a> {
         inner: FolderOrigin<'a>,
-        pack_batch_sizes: blaze_own::Vec<usize, super::StoreAlloc>,
+        pack_batch_sizes: GuardedVec<'static, usize>,
     }
 
     impl blaze_remote::read::Origin for BatchRecordingOrigin<'_> {
@@ -3771,8 +3774,8 @@ mod pipeline_tests {
 
         // Emit 20 distinct BZPK v1 pack indices over the sealed segments (16 in batch 0 + 4 in batch 1).
         let total_packs = PACK_INDEX_IN_FLIGHT + 4;
-        let mut pack_digests = blaze_own::Vec::with_capacity_in(total_packs, heap.alloc());
-        let mut pack_objects = blaze_own::Vec::with_capacity_in(total_packs, heap.alloc());
+        let mut pack_digests = GuardedVec::with_capacity_in(total_packs, heap.alloc());
+        let mut pack_objects = GuardedVec::with_capacity_in(total_packs, heap.alloc());
         pack_digests.push(pack0);
         let pack0_sealed = plan
             .objects
@@ -3811,7 +3814,7 @@ mod pipeline_tests {
             let (_h_par, mut lent_par) = developer_home(&io, &cx, "/dev-par", 402);
             let mut recorder = BatchRecordingOrigin {
                 inner: FolderOrigin { cx: &cx, folder: &dir },
-                pack_batch_sizes: blaze_own::Vec::new_in(heap.alloc()),
+                pack_batch_sizes: GuardedVec::new_in(heap.alloc()),
             };
             let par_taken = take_packs_expect_ok(
                 Some(&cx),
@@ -3897,7 +3900,7 @@ mod pipeline_tests {
         objects: &'a [(S, B)],
         probe: Option<&'a super::OverlapProbe>,
         clock: &'a bstd::clock::Clock,
-        wave_batch_sizes: blaze_own::Vec<usize, super::StoreAlloc>,
+        wave_batch_sizes: GuardedVec<'static, usize>,
         wave_calls: usize,
     }
 
@@ -3975,7 +3978,7 @@ mod pipeline_tests {
         objects: &[(S, B)],
         target_val: &[u8],
         alloc: super::StoreAlloc,
-    ) -> (blaze_own::Vec<(blaze_own::String<super::StoreAlloc>, blaze_own::Vec<u8, super::StoreAlloc>), super::StoreAlloc>, bool) {
+    ) -> (GuardedVec<'static, (blaze_own::String<super::StoreAlloc>, std::vec::Vec<u8, super::StoreAlloc>)>, bool) {
         let (raw_seg_name, raw_seg_bytes) = objects
             .iter()
             .find(|(n, b)| n.as_ref().starts_with("seg-") && super::super::published_e2e_tests::contains(b.as_ref(), target_val))
@@ -3996,8 +3999,7 @@ mod pipeline_tests {
             .expect("decode entry");
         let p_start = usize::try_from(entry.at).expect("entry at");
         let p_len = usize::try_from(entry.len).expect("entry len");
-        let mut flipped_payload = blaze_own::Vec::new_in(alloc);
-        flipped_payload.extend_from_slice(&raw_seg_bytes.as_ref()[p_start..p_start + p_len]);
+        let mut flipped_payload = GuardedVec::from_slice_in(&raw_seg_bytes.as_ref()[p_start..p_start + p_len], alloc);
         flipped_payload[0] ^= 0x40;
         let mut forged_raw = Vec::new();
         blaze_cas::plain::seal_segment(
@@ -4012,22 +4014,19 @@ mod pipeline_tests {
         forged_wire.as_mut_slice()[32..64].copy_from_slice(&orig_desc.digest.0);
 
         let exact_forged = forged_wire.len() == orig_wire.len();
-        let forged_vec = if exact_forged {
-            forged_wire
-        } else {
-            let mut raw_flip = blaze_own::Vec::new_in(alloc);
-            raw_flip.extend_from_slice(orig_wire);
-            let last = raw_flip.len().saturating_sub(1);
-            raw_flip[last] ^= 0x40;
-            raw_flip
-        };
-        let mut tampered_objects = blaze_own::Vec::with_capacity_in(objects.len(), alloc);
+        if !exact_forged {
+            forged_wire.clear();
+            forged_wire.extend_from_slice(orig_wire);
+            let last = forged_wire.len().saturating_sub(1);
+            forged_wire[last] ^= 0x40;
+        }
+        let mut tampered_objects = GuardedVec::with_capacity_in(objects.len(), alloc);
         for (n, b) in objects {
             let mut name = blaze_own::String::new_in(alloc);
             name.push_str(n.as_ref());
-            let mut bytes = blaze_own::Vec::new_in(alloc);
+            let mut bytes = std::vec::Vec::new_in(alloc);
             if n.as_ref() == wire_seg_name.as_str() {
-                bytes.extend_from_slice(forged_vec.as_slice());
+                bytes.extend_from_slice(forged_wire.as_slice());
             } else {
                 bytes.extend_from_slice(b.as_ref());
             }
@@ -4073,7 +4072,7 @@ mod pipeline_tests {
             objects: &objects,
             probe: None,
             clock: &sim_clock,
-            wave_batch_sizes: blaze_own::Vec::new_in(alloc),
+            wave_batch_sizes: GuardedVec::new_in(alloc),
             wave_calls: 0,
         };
         let seq_taken = match take_from_observed(
@@ -4110,7 +4109,7 @@ mod pipeline_tests {
                 objects: &objects,
                 probe: Some(&probe),
                 clock: &native_clock,
-                wave_batch_sizes: blaze_own::Vec::new_in(alloc),
+                wave_batch_sizes: GuardedVec::new_in(alloc),
                 wave_calls: 0,
             };
             let pipe_taken = match take_from_observed(
@@ -4158,7 +4157,7 @@ mod pipeline_tests {
                 objects: &tampered_objects,
                 probe: None,
                 clock: &native_clock,
-                wave_batch_sizes: blaze_own::Vec::new_in(alloc),
+                wave_batch_sizes: GuardedVec::new_in(alloc),
                 wave_calls: 0,
             };
             let tamp_res = take_from_observed(
@@ -4196,7 +4195,7 @@ mod pipeline_tests {
                     objects: &tampered_objects,
                     probe: None,
                     clock: &native_clock,
-                    wave_batch_sizes: blaze_own::Vec::new_in(alloc),
+                    wave_batch_sizes: GuardedVec::new_in(alloc),
                     wave_calls: 0,
                 };
                 let _ctrl_taken = match take_from_observed(

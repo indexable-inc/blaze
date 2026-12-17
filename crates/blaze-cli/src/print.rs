@@ -1299,12 +1299,16 @@ mod tests {
             (Area::Drive, blaze_drive::task::MODULE_FILE_MISSING_RULE),
             (Area::Drive, blaze_drive::task::PATH_FILE_MISSING_RULE),
             (Area::Cli, crate::names::module_missing::CFG_VER_GATE_RULE),
-            (Area::Ladder, RefusalRule::Unsupported as u16),
-            (Area::Ladder, RefusalRule::Syntax as u16),
-            (Area::Ladder, RefusalRule::Program as u16),
-            (Area::Ladder, RefusalRule::UnknownBlazeAttribute as u16),
         ];
-        for (area, number) in emitted {
+        let refusals = [
+            RefusalRule::Unsupported,
+            RefusalRule::Syntax,
+            RefusalRule::Program,
+            RefusalRule::UnknownBlazeAttribute,
+        ];
+        // The ladder's repr(u16) discriminant is the report rule number.
+        let ladder = refusals.into_iter().map(|rule| (Area::Ladder, rule as u16));
+        for (area, number) in emitted.into_iter().chain(ladder) {
             assert!(wording(area, number).is_some(), "a rule blaze-cli prints has no words in WORDINGS: {area:?} {number}");
         }
     }

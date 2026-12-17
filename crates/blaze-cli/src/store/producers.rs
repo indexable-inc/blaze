@@ -51,7 +51,7 @@ use core::fmt;
 use blaze_drive::Tool;
 use blaze_drive::record::{Stored, open};
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::Vec;
+use blaze_run::guarded::GuardedVec;
 use blaze_own::alloc_ref::SharedAlloc;
 use bstd::cx::Cx;
 use bstd::fs::{File, FsKind, ReadOnly};
@@ -74,7 +74,7 @@ const UNNAMED: [u8; 32] = [0; 32];
 /// One producer: a record's kind tag and the tool that made it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct Producer {
-    /// `blaze_drive::Kind as u8`, or [`NOT_A_DRIVE_RECORD`]; a u16 on the wire.
+    /// The one-byte drive kind, or [`NOT_A_DRIVE_RECORD`]; a u16 on the wire.
     pub(crate) kind: u16,
     tool: [u8; 32],
 }
@@ -217,11 +217,12 @@ impl Pack {
     /// resets it); the table itself on `heap`, the caller's. `None` when another command's merge
     /// removed the pack since the open (its records are in that merge's pack); a table that does
     /// not hold is refused by name.
-    pub(super) fn producers(&self, cx: &Cx, scratch: &Frame, folder: &'static str, pack: u64, heap: SharedAlloc<'static>) -> Result<Option<Vec<Producer, SharedAlloc<'static>>>, CliError> {
+    pub(super) fn producers(&self, cx: &Cx, scratch: &Frame, folder: &'static str, pack: u64, heap: SharedAlloc<'static>) -> Result<Option<GuardedVec<'static, Producer>>, CliError> {
         let oversized = |_| pack_refused(PackError::BadTable { folder, pack, why: "producer table exceeds address space" });
         let entries = usize::try_from(self.producers).map_err(oversized)?;
         let len = usize::try_from(table_len(self.producers)).map_err(oversized)?;
-        let mut table: Vec<Producer, SharedAlloc<'static>> = Vec::try_with_capacity_in(entries, heap).map_err(|_| pack_refused(PackError::NoRoom { folder, what: "a pack's producer table", entries }))?;
+        let mut table = GuardedVec::new_in(heap.local());
+        table.try_reserve(entries).map_err(|_| pack_refused(PackError::NoRoom { folder, what: "a pack's producer table", entries }))?;
         let mut bytes = Bytes::new_in(scratch, "a pack's producer table");
         let read = self.file.read_at(cx, self.table_at, len, &mut bytes);
         if !matches!(read, Ok(_)) || bytes.len() != len {

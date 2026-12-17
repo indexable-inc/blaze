@@ -7,7 +7,8 @@
 use blaze_drive::{Key, Kind, Name, Part};
 use blaze_drive::record::{Listed, write_listed};
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_run::guarded::GuardedVec;
 use bstd::cx::Cx;
 
 use crate::CliError;
@@ -25,7 +26,7 @@ pub(super) fn publish(
     alloc: Alloc<'_>,
     mut filed: impl FnMut(Name, Key),
 ) -> Result<u32, CliError> {
-    let mut entries = Vec::with_capacity_in(rows.len(), alloc);
+    let mut entries = GuardedVec::with_capacity_in(rows.len(), alloc);
     for &(name, payload, part) in rows {
         // A signature held by no unit has no record. Every listed record must
         // have a trailer, even when it has no runs (engine_run_answer::facts_of).
@@ -37,7 +38,7 @@ pub(super) fn publish(
         entries.push((trailer, name, part));
     }
     entries.sort_unstable_by_key(|&(trailer, name, _)| (trailer, name));
-    let mut parts = Vec::new_in(alloc);
+    let mut parts = GuardedVec::new_in(alloc);
     let mut count = 0u32;
     for group in crate::adjacent_runs(entries.as_slice(), |a, b| a.0 == b.0) {
         let trailer = group.first().ok_or(CliError::Text { what: "empty head shard group" })?.0;

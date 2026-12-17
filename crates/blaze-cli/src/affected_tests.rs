@@ -1065,9 +1065,9 @@ mod tests {
 
         // Wire 200 tests -> 100 mid helpers -> 100 leaves (2-hop transitive cone: ~2 tests/leaf).
         for t in 0..NUM_TESTS {
-            let t_item = make_item(t as u128);
-            let mid_item = make_item(MID_BASE + (t / 2) as u128);
-            let leaf_item = make_item(LEAF_BASE + (t / 2) as u128);
+            let t_item = make_item(bstd::int::Cast::<usize, u128>::widen(t));
+            let mid_item = make_item(MID_BASE + bstd::int::Cast::<usize, u128>::widen(t / 2));
+            let leaf_item = make_item(LEAF_BASE + bstd::int::Cast::<usize, u128>::widen(t / 2));
             builder.add_edge(t_item, mid_item);
             edges.push((t_item, mid_item));
             if t % 2 == 0 {
@@ -1077,27 +1077,27 @@ mod tests {
         }
 
         // Wire a deterministic group of mid helpers (first `shared_fanout`) into `SHARED_CORE`.
-        let shared_fanout = tape.int_in(4..=40, "shared_core_mid_fanout") as usize;
+        let shared_fanout = tape.int_in(4usize..=40, "shared_core_mid_fanout");
         let core_item = make_item(SHARED_CORE);
         for m in 0..shared_fanout {
-            let mid_item = make_item(MID_BASE + m as u128);
+            let mid_item = make_item(MID_BASE + bstd::int::Cast::<usize, u128>::widen(m));
             builder.add_edge(mid_item, core_item);
             edges.push((mid_item, core_item));
         }
 
         // Draw prior pass states: mostly Passed, plus 0..=3 previously failed tests.
-        let prev_failed_count = tape.int_in(0..=3, "prev_failed_count") as usize;
+        let prev_failed_count = tape.int_in(0usize..=3, "prev_failed_count");
         let mut failed_indices = std::vec::Vec::new();
         for _ in 0..prev_failed_count {
-            failed_indices.push(tape.below(NUM_TESTS as u64, "failed_test_idx") as usize);
+            failed_indices.push(tape.index(NUM_TESTS, "failed_test_idx"));
         }
 
         for t in 0..NUM_TESTS {
-            let t_item = make_item(t as u128);
+            let t_item = make_item(bstd::int::Cast::<usize, u128>::widen(t));
             let last_state = if failed_indices.contains(&t) {
                 TestPassState::Failed
             } else {
-                let pass = compute_test_pass_digest(t_item, old_cfg, &[(t_item, make_digest(t as u64 + 1))]);
+                let pass = compute_test_pass_digest(t_item, old_cfg, &[(t_item, make_digest(bstd::int::Cast::<usize, u64>::widen(t) + 1))]);
                 TestPassState::Passed { pass_digest: pass }
             };
             let entry = TestConeEntry {
@@ -1117,7 +1117,7 @@ mod tests {
         let (new_cfg, changed): (ConfigDigest, std::vec::Vec<ItemKey>) = match scenario {
             0 => {
                 let leaf_idx = tape.below(100, "edited_leaf_idx");
-                (old_cfg, std::vec![make_item(LEAF_BASE + leaf_idx as u128)])
+                (old_cfg, std::vec![make_item(LEAF_BASE + u128::from(leaf_idx))])
             }
             1 => (old_cfg, std::vec![core_item]),
             2 => (make_config(2), std::vec::Vec::new()),

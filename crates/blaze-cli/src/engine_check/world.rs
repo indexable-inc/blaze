@@ -22,7 +22,7 @@ pub(super) struct Builder<'f> {
     rows: SVec<'static, (Key, Option<Part>)>,
     seen: SMap<'static, Key, Name>,
     buckets: SMap<'static, Key, &'f [u8]>,
-    children: SMap<'static, Key, SVec<'static, Key>>,
+    children: SMap<'static, Key, std::vec::Vec<Key, Shared>>,
     heap: &'static Heap,
 }
 
@@ -79,7 +79,7 @@ impl<'f> Builder<'f> {
         Ok(())
     }
 
-    pub(super) fn scope(&mut self, task: &Task, key: Key, children: SVec<'static, Key>) -> Result<(), CliError> {
+    pub(super) fn scope(&mut self, task: &Task, key: Key, children: std::vec::Vec<Key, Shared>) -> Result<(), CliError> {
         self.children.insert(key, children);
         // Exports already occupy aligned request storage in NamesStage. Reference
         // that record by its full digest rather than duplicating the export tables.
@@ -208,7 +208,7 @@ mod tests {
             let key = Key(ContentId([byte; 32]));
             let item = item_key_from_content_id(key.0);
             assert_eq!(world.rows[ordinal].0, key);
-            assert_eq!(world.view.lookup_item(item).expect("indexed head").0 as usize, ordinal);
+            assert_eq!(usize::try_from(world.view.lookup_item(item).expect("indexed head").0).expect("fixture ordinal"), ordinal);
             assert_eq!(world.head(key), Some([byte].as_slice()));
 
             let mut collision = key;

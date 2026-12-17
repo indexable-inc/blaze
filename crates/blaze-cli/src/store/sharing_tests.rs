@@ -44,7 +44,7 @@ fn a_native_script_record_and_its_reader_stay_local() {
     let script_out = ContentId([4; 32]);
     // The `Script` record (its payload's first byte says how it ran: a fact for `--stats`, which
     // sharing does not read) and the crate's `CrateScope` reading it and a public dependency.
-    let record_of = |ran_as: RanAs| write_plain(script, ContentId([6; 32]), script_out, &[], &[ran_as as u8], alloc);
+    let record_of = |ran_as: RanAs| write_plain(script, ContentId([6; 32]), script_out, &[], &[ran_as.wire_byte()], alloc);
     let reader_record = write_plain(reader, ContentId([7; 32]), ContentId([8; 32]), &[(dep, ContentId([5; 32])), (script, script_out)], &[], alloc);
 
     // A natively placed `Script` record and its reader stay local even for a public crate.

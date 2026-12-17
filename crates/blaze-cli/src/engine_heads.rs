@@ -190,11 +190,11 @@ pub(crate) struct Made {
 struct Worked<'p> {
     out: ContentId,
     defines: SVec<'p, (Cell, ContentId)>,
-    reads: SVec<'p, CellId>,
+    reads: std::vec::Vec<CellId, SharedAlloc<'p>>,
     /// At cell grain: each header's head read where `Owners::place` put it (a head task's cell
     /// paired with its defining `Kind::FileItems` file, or a dependency's record whole), read as
     /// is ([`HeadsStage::run_phase`]).
-    heads: SVec<'p, (CellId, Name)>,
+    heads: std::vec::Vec<(CellId, Name), SharedAlloc<'p>>,
     payload: std::vec::Vec<u8, Global>,
 }
 
@@ -894,7 +894,7 @@ pub(crate) struct HeadsStage {
     task_labels: std::vec::Vec<(Name, &'static str), Global>,
     /// Per-reader `(CellId, Name, ModBloom)` masks collected from entered `Signature` tasks
     /// (wired into `Answer::insert_reader_bloom` by `engine_check.rs`).
-    reader_blooms: blaze_own::Vec<(CellId, Name, blaze_engine::ModBloom), Global>,
+    reader_blooms: std::vec::Vec<(CellId, Name, blaze_engine::ModBloom)>,
     /// Optional incremental delta-rebuild inputs for `ImplBucket` tasks (`ImplTables::delta`).
     prev_impl_deltas: std::vec::Vec<PrevImplDelta, Global>,
     /// Command/stage-scoped expansion cache wired into `HeadsScopeRecords` -> `StoreLoad` so
@@ -903,7 +903,7 @@ pub(crate) struct HeadsStage {
     expansion_cache: Option<blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>>,
     /// Pending `BSD1` semantic dependency-prefix CAS puts for entered `Signature` tasks, flushed
     /// in [`HeadsStage::put_listings`] and pinned by the Signature group's answer pages.
-    semantic_deps_pending: std::vec::Vec<(Key, blaze_own::Vec<u8, Global>), Global>,
+    semantic_deps_pending: std::vec::Vec<(Key, std::vec::Vec<u8>)>,
 }
 
 impl HeadsStage {
@@ -920,10 +920,10 @@ impl HeadsStage {
             jobs: HeadJobs::RULE,
             listings: None,
             task_labels: std::vec::Vec::new_in(Global),
-            reader_blooms: blaze_own::Vec::new_in(Global),
+            reader_blooms: std::vec::Vec::new(),
             prev_impl_deltas: std::vec::Vec::new_in(Global),
             expansion_cache: None,
-            semantic_deps_pending: std::vec::Vec::new_in(Global),
+            semantic_deps_pending: std::vec::Vec::new(),
         }
     }
 
@@ -1627,8 +1627,8 @@ fn is_slow_impl_row(row: &ImplRow<'_>) -> bool {
 
 type StolenImplChunks = (
     Vec<blaze_ladder::front2::buckets::ImplChunk<SharedAlloc<'static>>, SharedAlloc<'static>>,
-    Vec<CellId, SharedAlloc<'static>>,
-    Vec<(CellId, Name), SharedAlloc<'static>>,
+    std::vec::Vec<CellId, SharedAlloc<'static>>,
+    std::vec::Vec<(CellId, Name), SharedAlloc<'static>>,
 );
 
 /// Shared work-stealing loop executed by both the parent worker (reusing its already-opened
@@ -1700,7 +1700,7 @@ fn place_table_reads<'n, A: core::alloc::Allocator>(
     frame: &'n Frame,
     g: Alloc<'static>,
     out_alloc: A,
-) -> Result<(blaze_own::Vec<CellId, A>, blaze_own::Vec<(CellId, Name), A>), TableReadRefused>
+) -> Result<(std::vec::Vec<CellId, A>, std::vec::Vec<(CellId, Name), A>), TableReadRefused>
 where
     A: Copy,
 {
@@ -1708,8 +1708,8 @@ where
     let fa = bump.alloc();
     let unused = Recorder::new(RecorderOpts { alloc: fa });
     let view = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &unused });
-    let mut reads: blaze_own::Vec<CellId, A> = blaze_own::Vec::with_capacity_in(done_reads.len(), out_alloc);
-    let mut heads: blaze_own::Vec<(CellId, Name), A> = blaze_own::Vec::new_in(out_alloc);
+    let mut reads: std::vec::Vec<CellId, A> = std::vec::Vec::with_capacity_in(done_reads.len(), out_alloc);
+    let mut heads: std::vec::Vec<(CellId, Name), A> = std::vec::Vec::new_in(out_alloc);
     let mut owners = at_cells.then(|| Owners::new(subjects, crates, listings, g));
     for read in done_reads.iter() {
         if read.is_source() {
@@ -1882,8 +1882,8 @@ fn tables_of<'p>(
         let cursor_ref = &cursor;
         let helper_count = workers.saturating_sub(1).min(ranges_slice.len().saturating_sub(1));
         let mut chunks: Vec<blaze_ladder::front2::buckets::ImplChunk<SharedAlloc<'static>>, Alloc<'static>> = Vec::with_capacity_in(ranges_slice.len(), g);
-        let mut reads: SVec<'p, CellId> = SVec::new_in(at_phase);
-        let mut heads: SVec<'p, (CellId, Name)> = SVec::new_in(at_phase);
+        let mut reads = std::vec::Vec::new_in(at_phase);
+        let mut heads = std::vec::Vec::new_in(at_phase);
         let mut chunk_err: Option<&'static str> = None;
         {
             let scope = cx.scope();
@@ -7142,7 +7142,7 @@ mod nested {
         assert!(by_path.any_at(path, |idx| outlined[idx].name == second_slot));
         assert_eq!(by_path.canonical_of(first_slot), first_slot);
         assert_eq!(by_path.canonical_of(second_slot), first_slot);
-        let mut siblings = blaze_own::Vec::new_in(alloc);
+        let mut siblings = blaze_run::guarded::GuardedVec::new_in(alloc.local());
         by_path.for_each_sibling(&outlined, second_slot, |slot| siblings.push(slot));
         assert_eq!(siblings.as_slice(), [first_slot, second_slot]);
 
@@ -7228,8 +7228,8 @@ mod nested {
                 assert_eq!(plan.worker_count, workers.min(serial.shards.len()));
                 assert_eq!(plan.shards.as_slice(), serial.shards.as_slice());
                 let actual: std::vec::Vec<_> = plan.shards.iter().enumerate().flat_map(|(index, shard)| {
-                    assert_eq!(shard.merge_index as usize, index);
-                    let range = shard.from as usize..shard.to as usize;
+                    assert_eq!(bstd::int::idx(shard.merge_index), index);
+                    let range = bstd::int::idx(shard.from)..bstd::int::idx(shard.to);
                     assert!((1..=SHARD_TARGET_ITEMS).contains(&range.len()));
                     range.map(move |at| (shard.job, at))
                 }).collect();
@@ -7307,7 +7307,7 @@ mod nested {
             arrived.push((dirty_slot, (Ok(Ok(HeadShardOutput { rows, outcomes: dirty })), 0)));
             arrived.push((1 - dirty_slot, (Ok(Ok(HeadShardOutput { rows: SVec::new_in(alloc), outcomes: clean })), 0)));
             let merged = merge_head_shards(arrived, 2, MergePlant::Rule, alloc, &once, g).expect("no false rule 21 conflict");
-            assert!(matches!(&merged[dirty_slot as usize].0, Ok(Err(HeadAbort::Incomplete(reason))) if *reason == why));
+            assert!(matches!(&merged[bstd::int::idx(dirty_slot)].0, Ok(Err(HeadAbort::Incomplete(reason))) if *reason == why));
             assert_eq!(once.look(parent), Some(frozen));
             assert!(once.look_failed(parent).is_none() && once.look_failed(leaf).is_none());
             assert!(once.look(sibling).is_none());
@@ -7338,7 +7338,8 @@ mod nested {
             for (index, (result, elapsed)) in merge(&slots).expect("complete merge").into_iter().enumerate() {
                 let Ok(Ok(rows)) = result else { panic!("shard failed") };
                 let [Err(row)] = rows.as_slice() else { panic!("missing task result") };
-                assert_eq!((row.ns, elapsed), (index as u64, index as u64));
+                let index = u64::try_from(index).expect("test shard index fits u64");
+                assert_eq!((row.ns, elapsed), (index, index));
             }
         }
         for (slots, expected) in [

@@ -1531,7 +1531,7 @@ impl crate::engine_scripts::ScriptRunner for ToggleFailScriptRunner {
             return crate::scripts::PooledScript {
                 did: Ok(crate::scripts::Ran::Failed {
                     what: "simulated build script failure",
-                    words: blaze_own::Vec::new_in(std::alloc::Global),
+                    words: std::vec::Vec::new(),
                     hole: false,
                 }),
                 used: 0,

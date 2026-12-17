@@ -1149,14 +1149,14 @@ mod runs_dst {
     }
 
     impl RunsFolder for Folder<'_> {
-        fn files<'f>(&self, frame: &'f Frame) -> Seen<blaze_own::Vec<RunsFile<'f>, &'f Frame>> {
+        fn files<'f>(&self, frame: &'f Frame) -> Seen<blaze_run::guarded::GuardedVec<'f, RunsFile<'f>>> {
             self.moves();
             if self.tape.one_in(6, "the listing fails") {
                 self.log.borrow_mut().failed += 1;
                 return Seen::Failed;
             }
             let home = self.home.borrow();
-            let mut files = blaze_own::Vec::new_in(frame);
+            let mut files = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
             files.push(RunsFile { name: bstd::mem::format_in!(frame, "{}", blaze_launch::telemetry::VIEWER_LOCK_LEAF), len: 0 });
             for run in 0..home.runs.len() {
                 for (part, suffix) in Part::ALL {

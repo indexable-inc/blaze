@@ -19,6 +19,7 @@
 //! beneath it, a reset or a future ID trusted. (The fact mount's absolute rows making the root
 //! a unit, planted until 2026-11-20, is no bug now: the root is the unit.)
 
+use bstd::int::Int as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::{String, ToString};
 use std::vec::Vec as StdVec;
@@ -221,7 +222,7 @@ fn case(tape: &Tape, plant: JournalPlant) -> Result<(), Broke> {
         _ => Answer::NoPlace,
     };
     let mut since = Some(SINCE);
-    let mut now = Cursor::FsEvents { event: 1_000 + names.len() as u64, volume: [1; 16] };
+    let mut now = Cursor::FsEvents { event: 1_000 + names.len().widen_to::<u64>(), volume: [1; 16] };
     let mut lost: StdVec<(String, Lost)> = StdVec::new();
     match answer {
         Answer::Exact => {}

@@ -6,6 +6,7 @@
 //! caught: a moved stamp taken as the same file ([`LookPlant::StampOnly`]), which would let a
 //! helper of a replaced build live on.
 
+use bstd::int::Int as _;
 use std::format;
 
 use blaze_core::{FileName, sim::Journal};
@@ -184,7 +185,7 @@ fn held_journal_edits_drain_only_the_changed_files_and_items() {
         assert!(edit.1 >= 3);
         assert_eq!(edit.2, 4);
         let bytes_after = io.with_sim(|sim| sim.bytes_read()).expect("read counter");
-        assert_eq!(bytes_after - bytes_before, (2 * CHANGED.len() + CHANGED_ASSET.len()) as u64);
+        assert_eq!(bytes_after - bytes_before, (2 * CHANGED.len() + CHANGED_ASSET.len()).widen_to::<u64>());
 
         let bytes_before = bytes_after;
         publish(&names[0], BASE);
@@ -199,7 +200,7 @@ fn held_journal_edits_drain_only_the_changed_files_and_items() {
         assert!(revert.1 >= 3);
         assert_eq!(revert.2, 8);
         let bytes_after = io.with_sim(|sim| sim.bytes_read()).expect("read counter");
-        assert_eq!(bytes_after - bytes_before, (3 * BASE.len() + ASSET.len()) as u64);
+        assert_eq!(bytes_after - bytes_before, (3 * BASE.len() + ASSET.len()).widen_to::<u64>());
 
         // A directory event may stand for an entire renamed-in subtree. The helper must
         // refuse it rather than vouch for a source hash that omits unnamed descendants.

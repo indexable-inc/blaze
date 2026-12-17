@@ -43,7 +43,7 @@ fn the_target_sides_map_misses_the_macro_side() {
     let old: std::vec::Vec<(usize, UnitId)> = crate_of_unit
         .iter()
         .enumerate()
-        .filter_map(|(unit, at)| Some(((*at)? as usize, build_script(UnitId(unit as u32))?)))
+        .filter_map(|(unit, at)| Some((bstd::int::idx((*at)?), build_script(UnitId(u32::try_from(unit).expect("fixture unit")))?)))
         .collect();
     assert_eq!(old, [(1, UnitId(1))], "the target side's map has no row for the macro-side copy");
     let new: std::vec::Vec<(usize, UnitId)> = super::script_units(ORIGINS.into_iter(), build_script).collect();

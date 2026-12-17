@@ -663,14 +663,15 @@ pub(crate) fn encode_answer<'n, A: Allocator>(out: &mut Vec<u8, A>, answer: Answ
     })
 }
 
-/// An answer's frame body read: the answer, and its names pushed onto `names` (in place).
-pub(crate) fn decode_answer<'b, A: Allocator>(body: &'b [u8], names: &mut Vec<&'b str, A>) -> Result<AskAnswer, WireError> {
+/// Read an answer and borrow its names directly from the frame body.
+pub(crate) fn decode_answer<'b>(body: &'b [u8], frame: &'b bstd::mem::Frame) -> Result<(AskAnswer, &'b [&'b str]), WireError> {
     let mut reader = cbor::Reader::new(body);
     let items = reader.array(8, "an answer's fields")?;
     let form = reader.uint()?;
     if form != FORM {
         return Err(WireError::Form(form));
     }
+    let mut names: &[&str] = &[];
     let answer = match (reader.uint()?, items) {
         (VOUCHED, 7) => {
             let instance = reader.uint()?;
@@ -678,13 +679,15 @@ pub(crate) fn decode_answer<'b, A: Allocator>(body: &'b [u8], names: &mut Vec<&'
             let place = reader.uint()?;
             let journal = JournalAt::of(reader.bytes(JournalAt::MOST, "a journal's place")?).ok_or(WireError::Field("a journal's place over 32 bytes"))?;
             let count = reader.array(MOST_NAMES, "an answer's names")?;
-            for _ in 0..count {
+            let slots = frame.alloc_slice_fill_with(count, |_| "");
+            for slot in slots.iter_mut() {
                 let name = reader.text(since::MOST_NAME, "a name told")?;
                 if name.is_empty() || name.starts_with('/') || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
                     return Err(WireError::Field("a name told that is not a relative path"));
                 }
-                names.push(name);
+                *slot = name;
             }
+            names = slots;
             AskAnswer::Vouched { since: Place { instance, seq: since }, place: Place { instance, seq: place }, journal }
         }
         (REFUSED, 8) => {
@@ -697,7 +700,7 @@ pub(crate) fn decode_answer<'b, A: Allocator>(body: &'b [u8], names: &mut Vec<&'
         (kind, _) => return Err(WireError::Kind(kind)),
     };
     reader.end()?;
-    Ok(answer)
+    Ok((answer, names))
 }
 
 #[cfg(test)]
@@ -923,7 +926,7 @@ mod tests {
             // after always is (a prefix of the journal after the start is passed, never a change
             // after one heard).
             if !live.started && live.enqueued == 0 && tape.coin("unheard before the watch is in place") {
-                live.heard_to = self.log.len() as u64;
+                live.heard_to = bstd::int::Cast::<usize, u64>::widen(self.log.len());
                 return;
             }
             live.enqueued += 1;
@@ -931,7 +934,7 @@ mod tests {
                 live.delivered += 1;
                 live.overflowed = true;
             } else {
-                live.queue.push((file, self.log.len() as u64));
+                live.queue.push((file, bstd::int::Cast::<usize, u64>::widen(self.log.len())));
             }
         }
 
@@ -951,7 +954,7 @@ mod tests {
                 enqueued: 0,
                 delivered: 0,
                 overflowed: false,
-                heard_to: self.log.len() as u64,
+                heard_to: bstd::int::Cast::<usize, u64>::widen(self.log.len()),
                 barrier: Some(0),
                 started: false,
                 hung: false,
@@ -990,7 +993,7 @@ mod tests {
             let Some(live) = self.live.as_mut() else { return Ok(()) };
             let ready = live.queue.iter().take_while(|(_, made)| *made <= assigned_to).count();
             let batch: StdVec<(usize, u64)> = live.queue.drain(..n.min(ready)).collect();
-            live.delivered += batch.len() as u64;
+            live.delivered += bstd::int::Cast::<usize, u64>::widen(batch.len());
             if let Some((_, made)) = batch.last() {
                 live.heard_to = *made;
             }
@@ -1004,7 +1007,7 @@ mod tests {
             // The flush's barrier by the seam's choice ([`Barrier`]): a cookie written now is
             // after every change made so far; the current id read now is after only those with ids.
             let barrier_at = match self.plants.barrier {
-                Barrier::Cookie => self.log.len() as u64,
+                Barrier::Cookie => bstd::int::Cast::<usize, u64>::widen(self.log.len()),
                 Barrier::EventId => self.assigned_to,
             };
             let Some(live) = self.live.as_mut() else { return Ok(()) };
@@ -1148,7 +1151,7 @@ mod tests {
             if next != AskNext::Connect {
                 return Err(harness("an ask begins with anything but a connect"));
             }
-            let ask_log = self.log.len() as u64;
+            let ask_log = bstd::int::Cast::<usize, u64>::widen(self.log.len());
             let connected = match self.socket {
                 Socket::None => Err(NotAsked::NoSocket),
                 Socket::Stale => Err(NotAsked::Stale),
@@ -1211,7 +1214,7 @@ mod tests {
                     live.delivered = live.enqueued;
                     live.queue.clear();
                     live.overflowed = true;
-                    self.assigned_to = self.log.len() as u64;
+                    self.assigned_to = bstd::int::Cast::<usize, u64>::widen(self.log.len());
                     self.deliver(tape, 0)
                 }
                 3 => self.end_helper(tape, Socket::Stale),
@@ -1222,7 +1225,7 @@ mod tests {
                 5 => {
                     // fseventsd reads the kernel's queue on: the next changes get their ids, in order.
                     let read = 1 + tape.below(3, "ids assigned");
-                    self.assigned_to = (self.assigned_to + read).min(self.log.len() as u64);
+                    self.assigned_to = (self.assigned_to + read).min(bstd::int::Cast::<usize, u64>::widen(self.log.len()));
                     Ok(())
                 }
                 _ => {
@@ -1411,6 +1414,7 @@ mod tests {
     #[test]
     fn the_frames_round_trip_and_another_form_is_refused() {
         let heap = Heap::new();
+        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
         let hello = Hello { version: version(3), instance: 9, checkout: CHECKOUT };
         let mut out = blaze_own::Vec::new_in(&heap);
         hello.encode(&mut out).expect("valid helper frame");
@@ -1422,9 +1426,9 @@ mod tests {
         helper::encode_answer(&mut out, Answer::CannotVouch { why: CannotVouch::NoPlace, place: Some(place) }, at_of(76), &[]).expect("valid helper frame");
         let len = helper::frame_len(&out).expect("a length word").expect("within the cap");
         {
-            let mut names = blaze_own::Vec::new_in(&heap);
             let refused = AskAnswer::CannotVouch { why: CannotVouch::NoPlace, place: Some(place), journal: at_of(76) };
-            assert_eq!(helper::decode_answer(&out[4..4 + len], &mut names), Ok(refused));
+            let (answer, names) = helper::decode_answer(&out[4..4 + len], &frame).expect("refusal");
+            assert_eq!(answer, refused);
             assert!(names.is_empty());
         }
         out.clear();
@@ -1432,14 +1436,13 @@ mod tests {
         let len = helper::frame_len(&out).expect("a length word").expect("within the cap");
         {
             // In a block of its own: the names borrow the frame's bytes, which the control changes.
-            let mut names = blaze_own::Vec::new_in(&heap);
-            assert_eq!(helper::decode_answer(&out[4..4 + len], &mut names), Ok(AskAnswer::Vouched { since, place, journal: at_of(77) }));
+            let (answer, names) = helper::decode_answer(&out[4..4 + len], &frame).expect("vouched");
+            assert_eq!(answer, AskAnswer::Vouched { since, place, journal: at_of(77) });
             assert_eq!(&names[..], &["a", "c/d"]);
         }
         // CONTROL: the form's byte changed (`[.., 1, ..]` to `[.., 2, ..]`) is refused by name.
         let form_at = 4 + 1;
         out[form_at] = 2;
-        let mut refused = blaze_own::Vec::new_in(&heap);
-        assert_eq!(helper::decode_answer(&out[4..4 + len], &mut refused), Err(helper::WireError::Form(2)));
+        assert_eq!(helper::decode_answer(&out[4..4 + len], &frame), Err(helper::WireError::Form(2)));
     }
 }

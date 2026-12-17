@@ -22,17 +22,18 @@
 //! sandbox's `/package`; nothing else (rule 9).
 
 use blaze_manifest::lock::LockId;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_run::guarded::GuardedVec;
 use blaze_world::{Packages, Place, WorldError};
 
 /// The places answered while the names world was made: each `(package, place)`, sorted by
 /// package (a package placed twice answers the same place: `StoreSources` keeps each view).
 pub(crate) struct Placed<'a> {
-    by_package: Vec<(LockId, Place<'static>), Alloc<'a>>,
+    by_package: GuardedVec<'a, (LockId, Place<'static>)>,
 }
 
 impl Placed<'static> {
-    pub(crate) fn into_places(self) -> Vec<(LockId, Place<'static>), Alloc<'static>> {
+    pub(crate) fn into_places(self) -> GuardedVec<'static, (LockId, Place<'static>)> {
         self.by_package
     }
 }
@@ -54,12 +55,12 @@ impl<'a> Placed<'a> {
 /// The world's `Packages` while it is made: every answer of `inner` passed on and kept.
 pub(crate) struct Placing<'p, 'a, P> {
     inner: &'p mut P,
-    seen: Vec<(LockId, Place<'static>), Alloc<'a>>,
+    seen: GuardedVec<'a, (LockId, Place<'static>)>,
 }
 
 impl<'p, 'a, P: Packages<'static>> Placing<'p, 'a, P> {
     pub(crate) fn new(inner: &'p mut P, alloc: Alloc<'a>) -> Placing<'p, 'a, P> {
-        Placing { inner, seen: Vec::new_in(alloc) }
+        Placing { inner, seen: GuardedVec::new_in(alloc) }
     }
 
     /// The places kept, sorted by package (stable: the first answer of a package first).

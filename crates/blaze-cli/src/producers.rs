@@ -97,79 +97,103 @@ enum ManifestError<'a> {
     InvalidDigest(&'static str),
 }
 
-// Bind each field to its compile-time variable once. Missing schema is valid
-// only when every variable is absent, including the three driver identities.
-macro_rules! stage_manifest {
-    ($($field:ident => $name:literal),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(crate) struct StageManifest {
-            schema: u32,
-            $($field: [u8; 32],)+
-        }
-
-        impl StageManifest {
-            fn read<'a>(
-                schema: Option<&'a str>,
-                lookup: impl Fn(&'static str) -> Option<&'a str>,
-            ) -> Result<Option<Self>, ManifestError<'a>> {
-                let schema = match schema {
-                    Some("1") => STAGE_SCHEMA_VERSION,
-                    Some(raw) => return Err(ManifestError::UnsupportedSchema(raw)),
-                    None => {
-                        $(if lookup($name).is_some() {
-                            return Err(ManifestError::MissingSchema($name));
-                        })+
-                        return Ok(None);
-                    }
-                };
-                let digest = |name| {
-                    let text = lookup(name).ok_or(ManifestError::MissingDigest(name))?;
-                    let bytes = blaze_hex::decode_array::<32>(text.as_bytes()).map_err(|_| ManifestError::InvalidDigest(name))?;
-                    if bytes == [0; 32] {
-                        return Err(ManifestError::InvalidDigest(name));
-                    }
-                    Ok(bytes)
-                };
-                Ok(Some(Self { schema, $($field: digest($name)?,)+ }))
-            }
-
-            fn compiled() -> Result<Option<&'static Self>, &'static str> {
-                static STAGES: std::sync::OnceLock<Result<Option<StageManifest>, std::string::String>> = std::sync::OnceLock::new();
-                let compiled = STAGES.get_or_init(|| {
-                    let vars = [$(($name, option_env!($name)),)+];
-                    Self::read(option_env!("BLAZE_STAGE_SCHEMA"), |name| {
-                        vars.iter().find(|entry| entry.0 == name).and_then(|entry| entry.1)
-                    }).map_err(|error| std::format!(
-                        "invalid BLAZE_STAGE_SCHEMA or digests (expected v{STAGE_SCHEMA_VERSION}): {error:?}"
-                    ))
-                });
-                match compiled {
-                    Ok(stages) => Ok(stages.as_ref()),
-                    Err(message) => Err(message.as_str()),
-                }
-            }
-        }
-    };
-}
-
-stage_manifest! {
-    units => "BLAZE_STAGE_UNITS_DIGEST",
-    lowering => "BLAZE_STAGE_LOWERING_DIGEST",
-    expander => "BLAZE_STAGE_EXPANDER_DIGEST",
-    file_items => "BLAZE_STAGE_FILE_ITEMS_DIGEST",
-    lint => "BLAZE_STAGE_LINT_DIGEST",
-    names => "BLAZE_STAGE_NAMES_DIGEST",
-    heads => "BLAZE_STAGE_HEADS_DIGEST",
-    body_checker => "BLAZE_STAGE_BODY_CHECKER_DIGEST",
-    code_builder => "BLAZE_STAGE_CODE_BUILDER_DIGEST",
-    native => "BLAZE_STAGE_NATIVE_DIGEST",
-    scripts => "BLAZE_STAGE_SCRIPTS_DIGEST",
-    pack_file_items => "BLAZE_STAGE_PACK_FILE_ITEMS_DIGEST",
-    lto_driver => "BLAZE_STAGE_LTO_DRIVER_DIGEST",
-    scripts_driver => "BLAZE_STAGE_SCRIPTS_DRIVER_DIGEST",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StageManifest {
+    schema: u32,
+    units: [u8; 32],
+    lowering: [u8; 32],
+    expander: [u8; 32],
+    file_items: [u8; 32],
+    lint: [u8; 32],
+    names: [u8; 32],
+    heads: [u8; 32],
+    body_checker: [u8; 32],
+    code_builder: [u8; 32],
+    native: [u8; 32],
+    scripts: [u8; 32],
+    pack_file_items: [u8; 32],
+    lto_driver: [u8; 32],
+    scripts_driver: [u8; 32],
 }
 
 impl StageManifest {
+    // Keep the lookup injectable so partially specified manifests can be tested
+    // without changing the build environment.
+    fn read<'a>(
+        schema: Option<&'a str>,
+        lookup: impl Fn(&'static str) -> Option<&'a str>,
+    ) -> Result<Option<Self>, ManifestError<'a>> {
+        let schema = match schema {
+            Some("1") => STAGE_SCHEMA_VERSION,
+            Some(raw) => return Err(ManifestError::UnsupportedSchema(raw)),
+            None => {
+                for (name, _) in Self::VARS {
+                    if lookup(name).is_some() {
+                        return Err(ManifestError::MissingSchema(name));
+                    }
+                }
+                return Ok(None);
+            }
+        };
+        let digest = |name| {
+            let text = lookup(name).ok_or(ManifestError::MissingDigest(name))?;
+            let bytes = blaze_hex::decode_array::<32>(text.as_bytes()).map_err(|_| ManifestError::InvalidDigest(name))?;
+            if bytes == [0; 32] {
+                return Err(ManifestError::InvalidDigest(name));
+            }
+            Ok(bytes)
+        };
+        Ok(Some(Self {
+            schema,
+            units: digest("BLAZE_STAGE_UNITS_DIGEST")?,
+            lowering: digest("BLAZE_STAGE_LOWERING_DIGEST")?,
+            expander: digest("BLAZE_STAGE_EXPANDER_DIGEST")?,
+            file_items: digest("BLAZE_STAGE_FILE_ITEMS_DIGEST")?,
+            lint: digest("BLAZE_STAGE_LINT_DIGEST")?,
+            names: digest("BLAZE_STAGE_NAMES_DIGEST")?,
+            heads: digest("BLAZE_STAGE_HEADS_DIGEST")?,
+            body_checker: digest("BLAZE_STAGE_BODY_CHECKER_DIGEST")?,
+            code_builder: digest("BLAZE_STAGE_CODE_BUILDER_DIGEST")?,
+            native: digest("BLAZE_STAGE_NATIVE_DIGEST")?,
+            scripts: digest("BLAZE_STAGE_SCRIPTS_DIGEST")?,
+            pack_file_items: digest("BLAZE_STAGE_PACK_FILE_ITEMS_DIGEST")?,
+            lto_driver: digest("BLAZE_STAGE_LTO_DRIVER_DIGEST")?,
+            scripts_driver: digest("BLAZE_STAGE_SCRIPTS_DRIVER_DIGEST")?,
+        }))
+    }
+
+    const VARS: [(&'static str, Option<&'static str>); 14] = [
+        ("BLAZE_STAGE_UNITS_DIGEST", option_env!("BLAZE_STAGE_UNITS_DIGEST")),
+        ("BLAZE_STAGE_LOWERING_DIGEST", option_env!("BLAZE_STAGE_LOWERING_DIGEST")),
+        ("BLAZE_STAGE_EXPANDER_DIGEST", option_env!("BLAZE_STAGE_EXPANDER_DIGEST")),
+        ("BLAZE_STAGE_FILE_ITEMS_DIGEST", option_env!("BLAZE_STAGE_FILE_ITEMS_DIGEST")),
+        ("BLAZE_STAGE_LINT_DIGEST", option_env!("BLAZE_STAGE_LINT_DIGEST")),
+        ("BLAZE_STAGE_NAMES_DIGEST", option_env!("BLAZE_STAGE_NAMES_DIGEST")),
+        ("BLAZE_STAGE_HEADS_DIGEST", option_env!("BLAZE_STAGE_HEADS_DIGEST")),
+        ("BLAZE_STAGE_BODY_CHECKER_DIGEST", option_env!("BLAZE_STAGE_BODY_CHECKER_DIGEST")),
+        ("BLAZE_STAGE_CODE_BUILDER_DIGEST", option_env!("BLAZE_STAGE_CODE_BUILDER_DIGEST")),
+        ("BLAZE_STAGE_NATIVE_DIGEST", option_env!("BLAZE_STAGE_NATIVE_DIGEST")),
+        ("BLAZE_STAGE_SCRIPTS_DIGEST", option_env!("BLAZE_STAGE_SCRIPTS_DIGEST")),
+        ("BLAZE_STAGE_PACK_FILE_ITEMS_DIGEST", option_env!("BLAZE_STAGE_PACK_FILE_ITEMS_DIGEST")),
+        ("BLAZE_STAGE_LTO_DRIVER_DIGEST", option_env!("BLAZE_STAGE_LTO_DRIVER_DIGEST")),
+        ("BLAZE_STAGE_SCRIPTS_DRIVER_DIGEST", option_env!("BLAZE_STAGE_SCRIPTS_DRIVER_DIGEST")),
+    ];
+
+    fn compiled() -> Result<Option<&'static Self>, &'static str> {
+        static STAGES: std::sync::OnceLock<Result<Option<StageManifest>, std::string::String>> = std::sync::OnceLock::new();
+        let compiled = STAGES.get_or_init(|| {
+            Self::read(option_env!("BLAZE_STAGE_SCHEMA"), |name| {
+                Self::VARS.iter().find(|entry| entry.0 == name).and_then(|entry| entry.1)
+            }).map_err(|error| std::format!(
+                "invalid BLAZE_STAGE_SCHEMA or digests (expected v{STAGE_SCHEMA_VERSION}): {error:?}"
+            ))
+        });
+        match compiled {
+            Ok(stages) => Ok(stages.as_ref()),
+            Err(message) => Err(message.as_str()),
+        }
+    }
+
     fn get(&self, row: Row) -> Result<[u8; 32], MissingSubsystem> {
         Ok(match row {
             Row::Units => self.units,
@@ -315,7 +339,7 @@ fn compiled_subsystem_code_ids_with(inputs: &ProducerInputs) -> Result<Subsystem
                 code_id_of(blaze_unit_graph::Resolution::pass),
                 code_id_of(blaze_fetch::fetch::Machine::poll),
                 code_id_of(blaze_fetch::fetch::Machine::answered),
-                code_id_of(blaze_run::plan::Plan::decide::<blaze_own::Vec<blaze_run::plan::Effect, blaze_own::Alloc<'static>>>),
+                code_id_of(blaze_run::plan::Plan::decide::<blaze_run::guarded::GuardedVec<'static, blaze_run::plan::Effect>>),
             ] }),
             Row::Scripts => roots(row, &const { [
                 code_id_of(blaze_proc_macro::host::Runtime::expand),

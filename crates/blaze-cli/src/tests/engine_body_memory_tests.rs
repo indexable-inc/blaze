@@ -9,6 +9,7 @@
 //! coercions"): a body's tail is coerced to its return type, and no coercion turns `u8` into
 //! `u16`: `fn f(x: u8) -> u16 { x }` is one E0308.
 
+use bstd::int::Int as _;
 use super::engine_check_tests::{engine_from, engine_opts, opts, profile, said};
 use super::*;
 
@@ -91,9 +92,9 @@ fn the_bodies_stage_holds_a_body_its_row_and_findings_alone() {
     }
     let profile = profile(&io);
     let HeldLine { per_body, floor, row, label, findings, words, scratch } = held_line(&profile);
-    assert_eq!(floor, crate::engine_bodies::HELD_FLOOR as u64, "the line's floor is the stage's");
-    assert_eq!(row, core::mem::size_of::<crate::engine_bodies::Ran<'_>>() as u64);
-    assert_eq!(label, 1090 / BODIES as u64, "the labels are f0 through f299");
+    assert_eq!(floor, crate::engine_bodies::HELD_FLOOR.widen_to::<u64>(), "the line's floor is the stage's");
+    assert_eq!(row, core::mem::size_of::<crate::engine_bodies::Ran<'_>>().widen_to::<u64>());
+    assert_eq!(label, 1090 / BODIES.widen_to::<u64>(), "the labels are f0 through f299");
     assert!(findings > 0, "the stage must account for the planted findings");
     assert_eq!(words, 0, "the type mismatches have findings and every body was checked");
     // Only label and findings have a fractional part here. Their two discarded fractions
@@ -102,7 +103,7 @@ fn the_bodies_stage_holds_a_body_its_row_and_findings_alone() {
     assert!((parts..=parts + 1).contains(&per_body), "parts and total disagree:\n{profile}");
     assert!(per_body >= floor, "a body held under its floor ({per_body} < {floor}): the count misses its row");
     assert!(per_body <= HELD_MOST, "the stage holds {per_body} bytes a body, over {HELD_MOST} (a finding's words name its code, rule 19; every holder checks, D191):\n{profile}");
-    println!("BODIES HELD: {per_body} bytes a body (floor {floor}, {:.1}x) over {BODIES} bodies, {errors} findings; scratch at most {scratch} bytes", per_body as f64 / floor as f64);
+    println!("BODIES HELD: {per_body} bytes a body (floor {floor}, {:.1}x) over {BODIES} bodies, {errors} findings; scratch at most {scratch} bytes", crate::metric(per_body) / crate::metric(floor));
 }
 
 /// THE SCRATCH RESET CHANGES NO ANSWER (rule 23): with the per-body reset planted off
@@ -210,7 +211,7 @@ fn worker_scratch_peak_is_bounded_by_one_body_and_the_keep_plant_breaks_the_boun
     assert!(one.peak > 0, "the baseline must use body scratch");
     let source = scratch_source(SCRATCH_BODIES, false, true);
     let many = scratch_check(&source, false);
-    assert_eq!(many.items, SCRATCH_BODIES as u64 + 2);
+    assert_eq!(many.items, SCRATCH_BODIES.widen_to::<u64>() + 2);
     assert_eq!(many.items - many.tasks, 1, "two expanded functions share one task");
     let within_bound = |peak| peak <= 2 * one.peak;
     assert!(
@@ -242,7 +243,7 @@ fn oversized_body_scratch_is_trimmed_even_for_the_only_and_final_body() {
     assert!(final_body.trims > 0, "the final body must trim even though there is no next body");
 
     let mixed = scratch_check(&scratch_source(SCRATCH_BODIES, true, true), false);
-    assert_eq!(mixed.items, SCRATCH_BODIES as u64 + 4);
+    assert_eq!(mixed.items, SCRATCH_BODIES.widen_to::<u64>() + 4);
     assert_eq!(mixed.items - mixed.tasks, 1, "two expanded functions share one task");
     assert!(
         mixed.peak > SPILLOVER_BYTES && mixed.peak <= 2 * final_body.peak,
@@ -267,7 +268,7 @@ fn oversized_body_scratch_is_trimmed_even_for_the_only_and_final_body() {
         let body = frame.reset_guard(keep);
         let layout = core::alloc::Layout::array::<u8>(17 << 20).expect("oversized slab layout");
         let _ = body.alloc_layout(layout);
-        assert!(body.committed() as u64 > SPILLOVER_BYTES);
+        assert!(body.committed().widen_to::<u64>() > SPILLOVER_BYTES);
     }
     assert_eq!(frame.used(), 0);
     assert!(
@@ -989,7 +990,7 @@ fn the_read_grains_are_a_stored_row_and_an_edit_reads_no_crate_facts() {
         assert!(!cold.3 && cold.1 == cold.0, "cold, no record is kept: every crate's facts are read ({cold:?})");
         assert!(edit.3, "the edit takes the grains from the record ({edit:?})");
         assert_eq!((edit.1, edit.2), (0, 0), "the edit entered no names or tables task: no crate's facts are read ({edit:?})");
-        assert!(!control.3 && control.1 == control.0 && control.0 > n as u64, "the planted control reads every crate's facts ({control:?})");
+        assert!(!control.3 && control.1 == control.0 && control.0 > n.widen_to::<u64>(), "the planted control reads every crate's facts ({control:?})");
         assert_eq!((&ids, &lines, status, &rows), (&control_ids, &control_lines, control_status, &control_rows), "a record taken and the list read whole answer alike at {n}");
         distinct.push((kept_d, ctrl_d));
         fact_reads.push((edit.2, control.2));

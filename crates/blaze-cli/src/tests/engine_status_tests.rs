@@ -4,6 +4,7 @@
 //! scheduling point still gets the stopped status from the watcher within its bound, named.
 //! Every line here allocates in a frame or on the stack (no global heap).
 
+use bstd::int::Int as _;
 use super::*;
 
 
@@ -378,7 +379,7 @@ fn dashboard_snapshot_captures_all_workers_seven_phases_and_slowest_items() {
     for (idx, dur_ms) in slow_ms.into_iter().enumerate() {
         let mut label = Label::EMPTY;
         _ = write!(label, "slow_crate::fn_{idx:02}");
-        let start_ns = 2_000_000_000 + (idx as u64) * 10_000_000;
+        let start_ns = 2_000_000_000 + idx.widen_to::<u64>() * 10_000_000;
         let run = board.show(Stage::Bodies, label, 0, start_ns);
         run.end(start_ns + dur_ms * 1_000_000);
     }

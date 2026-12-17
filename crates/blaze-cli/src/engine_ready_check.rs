@@ -836,7 +836,7 @@ mod tests {
         let mut names = SVec::with_capacity_in(400, alloc);
         for i in 0u32..400 {
             let mut bytes = [0u8; 32];
-            bytes[0] = (i % 16) as u8;
+            bytes[0] = u8::try_from(i % 16).expect("a nibble fits u8");
             bytes[1..5].copy_from_slice(&i.to_le_bytes());
             let name = Name::new(Kind::BodyCheck, ContentId(bytes));
             names.push(name);

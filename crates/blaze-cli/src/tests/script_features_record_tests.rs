@@ -17,6 +17,7 @@
 //! miss and a put): the key holds the tool (rule 52).
 //! A child of main.rs's tests: its helpers are theirs.
 
+use bstd::int::Int as _;
 use std::collections::BTreeMap as StdMap;
 use std::string::String as StdString;
 use std::vec::Vec as StdVec;
@@ -57,7 +58,7 @@ impl Shelf for Memory {
         blaze_toolchain::shelf::ShelfAt::Elsewhere
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
-        Ok(self.0.get(name).map(|b| b.len() as u64))
+        Ok(self.0.get(name).map(|b| b.len().widen_to::<u64>()))
     }
     fn read(&mut self, name: &str, _size: u64) -> Result<StdVec<u8>, &'static str> {
         self.0.get(name).cloned().ok_or("gone")

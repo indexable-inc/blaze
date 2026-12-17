@@ -106,7 +106,7 @@ pub(crate) fn open_stage_a(body: Name, key: blaze_cas::Key, bytes: &[u8]) -> Res
 }
 
 #[cfg(test)]
-pub(crate) fn test_air_body(bits: u128, alloc: blaze_own::Alloc<'_>) -> blaze_own::Vec<u8, blaze_own::Alloc<'_>> {
+pub(crate) fn test_air_body(bits: u128, alloc: blaze_own::Alloc<'_>) -> std::vec::Vec<u8, blaze_own::Alloc<'_>> {
     use blaze_typeck::typed_body::{
         AirBody, AirBodyBuilder, BlockDecl, BlockKind, ConstDecl, ConstId, ConstKind, Local, LocalDecl,
         LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Range, Span, Statement, StmtKind, Value,
@@ -129,7 +129,7 @@ pub(crate) fn test_air_body(bits: u128, alloc: blaze_own::Alloc<'_>) -> blaze_ow
         body.blocks.push(BlockDecl { stmts: Range { start: 0, end: 2 }, kind: BlockKind::Normal });
         let body = LinearGuard::new(body.finish(), |body: AirBody| body.drop_with(alloc));
         let proof = body.verify().expect("AIR body");
-        typed_body::encode_air_record(&proof, blaze_format::Own(alloc))
+        typed_body::encode_air_record(&proof, alloc)
     }
 }
 
@@ -260,23 +260,23 @@ impl<'h> TypedFrom<'h> {
 pub(crate) struct PendingTypedPut {
     pub(crate) key: Key,
     pub(crate) class: blaze_ladder::code_records::CodeClass,
-    pub(crate) bytes: blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>,
+    pub(crate) bytes: blaze_own::Box<[u8], blaze_own::SharedAlloc<'static>>,
 }
 
 /// Per-job batch of encoded dependency/toolchain typed-body puts and cache hits drained from a
 /// parallel export worker's [`SnapshotTyped`] into `ExportDone`.
 pub(crate) struct WorkerTypedBatch {
-    pub(crate) puts: blaze_own::Vec<PendingTypedPut, blaze_own::SharedAlloc<'static>>,
-    pub(crate) hit_program: blaze_own::Vec<blaze_cas::Key, blaze_own::SharedAlloc<'static>>,
-    pub(crate) hit_toolchain: blaze_own::Vec<blaze_cas::Key, blaze_own::SharedAlloc<'static>>,
+    pub(crate) puts: std::vec::Vec<PendingTypedPut, blaze_own::SharedAlloc<'static>>,
+    pub(crate) hit_program: std::vec::Vec<blaze_cas::Key, blaze_own::SharedAlloc<'static>>,
+    pub(crate) hit_toolchain: std::vec::Vec<blaze_cas::Key, blaze_own::SharedAlloc<'static>>,
 }
 
 impl WorkerTypedBatch {
     fn new_in(shared: blaze_own::SharedAlloc<'static>) -> Self {
         Self {
-            puts: blaze_own::Vec::new_in(shared),
-            hit_program: blaze_own::Vec::new_in(shared),
-            hit_toolchain: blaze_own::Vec::new_in(shared),
+            puts: std::vec::Vec::new_in(shared),
+            hit_program: std::vec::Vec::new_in(shared),
+            hit_toolchain: std::vec::Vec::new_in(shared),
         }
     }
 
@@ -708,12 +708,8 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for SnapshotTyped<'_
             return;
         };
         let bytes = match encoded {
-            crate::store::record_codec::Encoded::Compressed(buf) => buf,
-            crate::store::record_codec::Encoded::Raw(slice) => {
-                let mut buf = blaze_own::Vec::with_capacity_in(slice.len(), shared);
-                buf.extend_from_slice(slice);
-                buf
-            }
+            crate::store::record_codec::Encoded::Compressed(buf) => buf.into_boxed_slice(),
+            crate::store::record_codec::Encoded::Raw(slice) => blaze_own::Box::from_slice_in(slice, shared),
         };
         batch.borrow_mut().puts.push(PendingTypedPut { key: dep_key, class, bytes });
     }
@@ -722,6 +718,7 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for SnapshotTyped<'_
 #[cfg(test)]
 pub(crate) mod tests {
     use blaze_drive::Name;
+    use blaze_run::guarded::GuardedVec;
 
     /// A body task's name, as an error names it.
     fn a_body() -> Name {
@@ -761,7 +758,7 @@ pub(crate) mod tests {
         assert_eq!(small_key, super::typed_key(small));
 
         // Large compressible record (16 KiB): compressed into BZR1, deterministic, round-trips.
-        let mut large = blaze_own::Vec::with_capacity_in(16384, alloc);
+        let mut large = GuardedVec::with_capacity_in(16384, alloc);
         large.extend_from_slice(b"BZCHKD07");
         for i in 0..4094u32 {
             let entry = ((i % 8) << 16) | ((i / 32) % 16);
@@ -784,11 +781,11 @@ pub(crate) mod tests {
 
     /// Minimal valid `CheckedRecord` raw bytes with 2 type nodes (`Bool`, `Uint(U8)`) and
     /// `expr_count` `ExprTy` rows alternating between `PTy(0)` and `PTy(1)`.
-    pub(crate) fn sample_checked_bytes(expr_count: u32, alloc: blaze_own::Alloc<'static>) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
+    pub(crate) fn sample_checked_bytes(expr_count: u32, alloc: blaze_own::Alloc<'static>) -> GuardedVec<'static, u8> {
         use blaze_typeck::checked_record::{CHECKED_RECORD_MAGIC, COL_ALIGN, COLS, Col, HEADER_LEN};
-        let mut raw = blaze_own::Vec::new_in(alloc);
+        let mut raw = GuardedVec::new_in(alloc);
         raw.extend_from_slice(&CHECKED_RECORD_MAGIC);
-        raw.extend_from_slice(&(COLS.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&u32::try_from(COLS.len()).expect("column count fits u32").to_le_bytes());
         for col in COLS {
             let rows: u32 = match col {
                 Col::TyNodes => 2,

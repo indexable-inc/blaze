@@ -55,7 +55,7 @@ fn thousands_of_findings_are_drawn_in_frames_a_fraction_of_their_work() {
     let out = stdout(&io);
     assert_eq!(checked.failures, 0, "{}", checked.profile);
     let all = DIRS * FILES * BODIES;
-    assert_eq!(checked.errors as usize, all, "{}", checked.profile);
+    assert_eq!(bstd::int::idx(checked.errors), all, "{}", checked.profile);
     assert_eq!(out.matches("error[syntax]").count(), all, "every finding is drawn");
     assert_eq!(checked.ids.len(), all);
     assert_eq!(checked.status, Some(1), "the closing line is printed and the command fails");

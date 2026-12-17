@@ -162,7 +162,7 @@ mod with_sandbox {
     struct LazyCallers {
         slots: HeapOwner<Vec<bstd::sync::PublishOnce<Result<CallerPkg, CallerError>>>>,
         list: CrateList<'static>,
-        placed: blaze_own::Vec<(blaze_manifest::lock::LockId, blaze_world::Place<'static>), blaze_own::SharedAlloc<'static>>,
+        placed: HeapOwner<Vec<(blaze_manifest::lock::LockId, blaze_world::Place<'static>)>>,
         package_of: HeapOwner<Vec<Option<blaze_manifest::lock::LockId>>>,
         checkout: HeapOwner<String>,
         heap: &'static blaze_own::Heap,
@@ -189,7 +189,11 @@ mod with_sandbox {
                 }));
                 let checkout = heap_owner(String::try_from_str(checkout)
                     .map_err(|why| MakeError::Allocation("checkout path", why))?, heap);
-                Ok(LazyCallers { slots, list, placed: names.proc_places(heap.shared()), package_of, checkout, heap })
+                let places = names.proc_places(heap.shared());
+                let mut placed = heap_owner(Vec::try_with_capacity(places.len())
+                    .map_err(|why| MakeError::Allocation("caller package locations", why))?, heap);
+                placed.0.extend_from_iter(places);
+                Ok(LazyCallers { slots, list, placed, package_of, checkout, heap })
             }
         }
 
@@ -224,7 +228,7 @@ mod with_sandbox {
             let checkout = self.checkout.0.as_str();
             let files = if CrateGraph::toolchain(&self.list, krate) {
                 sandbox_files(PackageAt::Toolchain).map_err(|e| fail(format_args!("{e}")))?
-            } else if let Some(place) = self.package_of.0.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(&self.placed, pkg_id)) {
+            } else if let Some(place) = self.package_of.0.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(&self.placed.0, pkg_id)) {
                 crate::proc_callers::shown(place, checkout, self.heap.shared()).map_err(|e| fail(format_args!("{e}")))?
             } else if self.list.member(krate) {
                 let dir = self.list.shown_from(krate).strip_prefix("/0/").unwrap_or("").trim_end_matches('/');
@@ -444,7 +448,7 @@ mod with_sandbox {
             let callers = LazyCallers {
                 slots: heap_owner(Vec::new(), self.heap),
                 list,
-                placed: blaze_own::Vec::new_in(self.heap.shared()),
+                placed: heap_owner(Vec::new(), self.heap),
                 package_of: heap_owner(Vec::new(), self.heap),
                 checkout: heap_owner(String::new(), self.heap),
                 heap: self.heap,

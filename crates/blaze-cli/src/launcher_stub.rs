@@ -1439,7 +1439,7 @@ mod tests {
         let mut image = [0u8; STUB_SLOT_SIZE + 1];
         image[..16].copy_from_slice(STUB_SLOT_MAGIC);
         image[16..32].copy_from_slice(STUB_SLOT_UNPATCHED);
-        let cached = LauncherGeometry { slot_off: 0, size: image.len() as u64, ..geom };
+        let cached = LauncherGeometry { slot_off: 0, size: bstd::int::Cast::<usize, u64>::widen(image.len()), ..geom };
         assert!(cached.matches(&geom.launcher_digest, &image));
         assert!(!cached.matches(&[0x5b; 32], &image));
         assert!(!cached.matches(&geom.launcher_digest, &image[..STUB_SLOT_SIZE]));
@@ -1480,7 +1480,7 @@ mod tests {
         let modified = file.metadata().expect("metadata").modified().expect("mtime");
         let expected = ExpectedLauncher::new(&image);
         let geom = LauncherGeometry {
-            size: image.len() as u64,
+            size: bstd::int::Cast::<usize, u64>::widen(image.len()),
             slot_off: 0,
             codesig_off: 0,
             page_hashes_off: 0,
@@ -1492,7 +1492,7 @@ mod tests {
         let path_str = path.to_str().expect("UTF-8 temp path");
         let mut slot = [0u8; STUB_SLOT_SIZE];
         assert_eq!(expected.probe(path_str, 0, &mut slot), Ok(OutputProbe::Identical));
-        file.write_all_at(&[1], (image.len() - 1) as u64).expect("mutate last byte");
+        file.write_all_at(&[1], bstd::int::Cast::<usize, u64>::widen(image.len() - 1)).expect("mutate last byte");
         file.set_modified(modified).expect("restore mtime");
         assert_eq!(file.metadata().expect("metadata").modified().expect("mtime"), modified);
         let edited = std::fs::read(&path).expect("read mutated launcher");

@@ -340,6 +340,7 @@ const CAS_PAR_FRAME: usize = 64 << 10;
 
 /// Store-tagged allocator for worker scratch vectors.
 const CAS_PAR_ALLOC: blaze_mem::Kept = blaze_mem::Kept(blaze_mem::Tag::Store);
+static STORE_BUFFERS: blaze_own::Erased<blaze_mem::Kept> = blaze_own::Erased::new(CAS_PAR_ALLOC);
 
 #[derive(Clone, Copy)]
 struct StripeResults;
@@ -404,7 +405,8 @@ impl blaze_cas::plain::Par for CxPar<'_> {
             return out;
         }
 
-        let mut slots = blaze_own::Vec::with_capacity_in(chunks, alloc);
+        let erased = blaze_own::Erased::new(alloc);
+        let mut slots = blaze_run::guarded::GuardedVec::with_capacity_in(chunks, erased.handle());
         for _ in 0..chunks {
             slots.push(None);
         }
@@ -448,7 +450,7 @@ impl blaze_cas::plain::Par for CxPar<'_> {
         // Par is infallible. Keep the result with the borrowed stripe, not in
         // the task handle: cancellation can lose a join result but must never
         // cause us to replay mutations or publish unfinished work.
-        let mut stripes = blaze_own::Vec::with_capacity_in(workers, CAS_PAR_ALLOC);
+        let mut stripes = blaze_run::guarded::GuardedVec::with_capacity_in(workers, STORE_BUFFERS.handle());
         let mut rest = items;
         let mut offset = 0;
         for worker in 0..workers {
@@ -462,24 +464,27 @@ impl blaze_cas::plain::Par for CxPar<'_> {
         {
             let scope = self.cx.scope();
             scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
-            let mut handles = blaze_own::Vec::with_capacity_in(workers - 1, CAS_PAR_ALLOC);
+            let mut handles = with alloc = STORE_BUFFERS.handle() { blaze_own::cap::Vec::with_capacity(workers - 1) };
             let mut stripes = stripes.as_mut_slice().iter_mut();
             let first = stripes.next();
             let run_ref = &run;
             for (at, mine, result) in stripes {
-                handles.push(scope.may_overlap("cas: par chunks", CAS_PAR_FRAME, move |_cx: &Cx| -> Result<(), core::convert::Infallible> {
+                let handle = scope.may_overlap("cas: par chunks", CAS_PAR_FRAME, move |_cx: &Cx| -> Result<(), core::convert::Infallible> {
                     *result = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_ref(*at, mine))));
                     Ok(())
-                }));
+                });
+                with alloc = STORE_BUFFERS.handle() { handles.push(handle); }
             }
             if let Some((at, mine, result)) = first {
                 *result = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(*at, mine))));
             }
-            for handle in handles {
+            // Task handles are linear. Drain in spawn order before joining the scope.
+            handles.as_mut_slice().reverse();
+            handles.drop_with_fn(STORE_BUFFERS.handle(), |handle| {
                 if let Err(error) = handle.join(self.cx) {
                     bstd::error::ignored(error, StripeResults);
                 }
-            }
+            });
             if let Err(error) = scope.join(self.cx) {
                 bstd::error::ignored(error, StripeResults);
             }
@@ -2203,6 +2208,24 @@ impl HeadCheck for OneKey {
     }
 }
 
+/// Why [`NamedOrigin::read_verified`] refused a signed fleet record.
+#[derive(Debug)]
+pub(crate) enum ReadVerifiedError {
+    Batch(BatchError),
+    Message(&'static str),
+}
+
+impl fmt::Display for ReadVerifiedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Batch(BatchError::Allocation(cause)) => write!(f, "fleet cache batch allocation failed: {cause}"),
+            Self::Batch(BatchError::Busy) => f.write_str("fleet cache batch begun while another was in flight"),
+            Self::Batch(BatchError::TooManyKeys { .. }) => f.write_str("fleet cache batch exceeds the reader key limit"),
+            Self::Message(message) => f.write_str(message),
+        }
+    }
+}
+
 impl NamedOrigin {
     /// Reads a signed index entry without writing it into the command store.
     /// The caller checks the record's domain format before it can persist the bytes.
@@ -2213,25 +2236,22 @@ impl NamedOrigin {
         key: ContentId,
         alloc: Alloc<'_>,
         accept: impl FnOnce(blaze_keyed::kind::Tag, &[u8]) -> Result<(), &'static str>,
-    ) -> Result<bool, &'static str> {
+    ) -> Result<bool, ReadVerifiedError> {
         let mut reader = Reader::new_in(Namespace::PUBLIC, &self.check, Limits::PUBLISHED, alloc);
         let mut now = || u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(u64::MAX);
         match &self.at {
             OriginAt::Folder(folder) => fetch(&mut reader, &mut FolderOrigin { cx, folder }, &mut now, &[key], alloc),
             OriginAt::Http(at) => fetch(&mut reader, &mut HttpOrigin::new(cx, at, clock), &mut now, &[key], alloc),
         }
-        .map_err(|error| match error {
-            BatchError::Busy => "fleet cache batch begun while another was in flight",
-            BatchError::TooManyKeys { .. } => "fleet cache batch exceeds the reader key limit",
-        })?;
+        .map_err(ReadVerifiedError::Batch)?;
         match reader.answer(0) {
             Answer::Found { tag, .. } => {
-                let bytes = reader.found(0).ok_or("fleet cache response lost its verified bytes")?;
-                accept(tag, bytes)?;
+                let bytes = reader.found(0).ok_or(ReadVerifiedError::Message("fleet cache response lost its verified bytes"))?;
+                accept(tag, bytes).map_err(ReadVerifiedError::Message)?;
                 Ok(true)
             }
             Answer::Absent | Answer::Unfetched(Unfetched::Origin { object: Object::Head | Object::Prefix, error: OriginError::Missing }) => Ok(false),
-            Answer::Pending | Answer::Unfetched(_) => Err("fleet cache refused the signed record"),
+            Answer::Pending | Answer::Unfetched(_) => Err(ReadVerifiedError::Message("fleet cache refused the signed record")),
         }
     }
 
@@ -2439,7 +2459,7 @@ struct HttpOrigin<'o> {
     /// bstd's client, reaching the origin's address alone (used for `http://` and simulated tests).
     http: Http,
     /// The URL's text, reused from ask to ask.
-    url: blaze_own::Vec<u8, blaze_mem::Kept>,
+    url: Scratch<'static, u8>,
 }
 
 impl<'o> HttpOrigin<'o> {
@@ -2449,7 +2469,7 @@ impl<'o> HttpOrigin<'o> {
             Some(origin) => http.only(origin),
             None => http,
         };
-        HttpOrigin { cx, at, clock, http, url: blaze_own::Vec::new_in(blaze_mem::Kept(blaze_mem::Tag::Store)) }
+        HttpOrigin { cx, at, clock, http, url: with alloc = STORE_BUFFERS.handle() { Scratch::new() } }
     }
 }
 
@@ -2491,22 +2511,29 @@ impl HttpOrigin<'_> {
         u64::try_from(self.clock.now().since_start().as_nanos()).unwrap_or(u64::MAX)
     }
 
+    // Object names contain digest hex, never a path from the network.
+    fn object_url<'a>(base: &Url, object: &Object, url: &'a mut Scratch<'static, u8>) -> Result<&'a str, OriginError> {
+        let name = object.name();
+        url.clear();
+        with alloc = STORE_BUFFERS.handle() {
+            for part in [base.as_str().as_bytes(), b"/", name.as_str().as_bytes()] {
+                url.try_extend_from_slice(part).map_err(|_| OriginError::Unreadable)?;
+            }
+        }
+        core::str::from_utf8(url.as_slice()).map_err(|_| OriginError::Unreadable)
+    }
+
     #[cfg(feature = "fetch")]
-    fn build_pooled_request<A: core::alloc::Allocator>(
+    fn build_pooled_request(
         base: &Url,
-        url_buf: &mut blaze_own::Vec<u8, A>,
+        url_buf: &mut Scratch<'static, u8>,
         object: &Object,
         at: u64,
         len: usize,
         https_only: bool,
         alloc: blaze_own::SharedAlloc<'static>,
     ) -> Result<blaze_http::Request<'static>, OriginError> {
-        let name = object.name();
-        url_buf.clear();
-        for part in [base.as_str().as_bytes(), b"/", name.as_str().as_bytes()] {
-            url_buf.try_extend_from_slice(part).map_err(|_| OriginError::Unreadable)?;
-        }
-        let text = core::str::from_utf8(url_buf.as_slice()).map_err(|_| OriginError::Unreadable)?;
+        let text = Self::object_url(base, object, url_buf)?;
         let len_u64 = bstd::int::Cast::<usize, u64>::widen(len);
         let last = at.checked_add(len_u64.saturating_sub(1)).ok_or(OriginError::Unreadable)?;
         Ok(blaze_http::Request {
@@ -2668,14 +2695,7 @@ impl HttpOrigin<'_> {
         if into.is_empty() {
             return Ok(0);
         }
-        // The name is built from a digest's hex only (`Object::name`): nothing fetched is a path.
-        let name = object.name();
-        self.url.clear();
-        let joined = [self.at.base.as_str().as_bytes(), b"/", name.as_str().as_bytes()];
-        for part in joined {
-            self.url.try_extend_from_slice(part).map_err(|_| OriginError::Unreadable)?;
-        }
-        let text = core::str::from_utf8(&self.url).map_err(|_| OriginError::Unreadable)?;
+        let text = Self::object_url(&self.at.base, object, &mut self.url)?;
         let url = Url::parse(text).map_err(|_| OriginError::Unreadable)?;
         let offset = bstd::int::Cast::<usize, u64>::widen(into.len() - 1);
         let last = at.checked_add(offset).ok_or(OriginError::Unreadable)?;
@@ -3052,24 +3072,19 @@ mod after_answer_commit_tests {
         assert!(par_many.map_range(0, 8, alloc, |lo, hi| (lo, hi)).is_empty());
         assert_eq!(par_many.map_range(5, 16, alloc, |lo, hi| (lo, hi)).as_slice(), &[(0, 5)]);
 
-        let mut serial_buf: blaze_own::Vec<usize, _> = blaze_own::Vec::with_capacity_in(137, alloc);
-        let mut one_buf: blaze_own::Vec<usize, _> = blaze_own::Vec::with_capacity_in(137, alloc);
-        let mut many_buf: blaze_own::Vec<usize, _> = blaze_own::Vec::with_capacity_in(137, alloc);
-        for _ in 0..137 {
-            serial_buf.push(0);
-            one_buf.push(0);
-            many_buf.push(0);
-        }
+        let mut serial_buf = [0usize; 137];
+        let mut one_buf = serial_buf;
+        let mut many_buf = serial_buf;
         let fill = |start: usize, chunk: &mut [usize]| {
             for (i, slot) in chunk.iter_mut().enumerate() {
                 *slot = start.saturating_add(i).wrapping_mul(17).wrapping_add(3);
             }
         };
-        Serial.for_each_mut_chunks(serial_buf.as_mut_slice(), 11, fill);
-        par_one.for_each_mut_chunks(one_buf.as_mut_slice(), 11, fill);
-        par_many.for_each_mut_chunks(many_buf.as_mut_slice(), 11, fill);
-        assert_eq!(one_buf.as_slice(), serial_buf.as_slice());
-        assert_eq!(many_buf.as_slice(), serial_buf.as_slice());
+        Serial.for_each_mut_chunks(&mut serial_buf, 11, fill);
+        par_one.for_each_mut_chunks(&mut one_buf, 11, fill);
+        par_many.for_each_mut_chunks(&mut many_buf, 11, fill);
+        assert_eq!(one_buf, serial_buf);
+        assert_eq!(many_buf, serial_buf);
     }
 
     #[test]

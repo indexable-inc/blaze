@@ -820,7 +820,7 @@ struct SemanticDepsPut<'a> {
     check: Name,
     key: Key,
     crc: u32,
-    bytes: SVec<'a, u8>,
+    bytes: std::vec::Vec<u8, SharedAlloc<'a>>,
 }
 
 /// Keep the first record failure in each run. The coordinator visits runs in
@@ -862,7 +862,7 @@ pub(crate) struct RunOut<'a> {
     typed: SVec<'a, TypedPut<'a>>,
     /// Pillar #4 `ModBloom` filters recorded from `Recorder::mod_blooms()` per body read of
     /// `InterfaceCell::ModNames`/`ModExports`.
-    mod_blooms: SVec<'a, (CellId, Name, blaze_engine::ModBloom)>,
+    mod_blooms: std::vec::Vec<(CellId, Name, blaze_engine::ModBloom), SharedAlloc<'a>>,
     /// Checked bodies' `BSD1` semantic dependency-prefix records (whole entries and joined slices).
     semantic_deps: SVec<'a, SemanticDepsPut<'a>>,
     /// Per-slice foreign crate prefixes merged into one `BSD1` record in [`join_slices`].
@@ -902,7 +902,7 @@ impl<'a> RunOut<'a> {
             scratch_most: 0,
             frames: FramesHeld::default(),
             typed: SVec::new_in(alloc),
-            mod_blooms: SVec::new_in(alloc),
+            mod_blooms: std::vec::Vec::new_in(alloc),
             semantic_deps: SVec::new_in(alloc),
             slice_semantic_deps: SVec::new_in(alloc),
             untyped_clean: 0,
@@ -3233,8 +3233,8 @@ struct GroupsStage1Ctx<'a, 'h, 'e, 'n, 'o, 'f, 'snap> {
 /// Mutable accumulators built by Stage 1 and consumed by Stages 2 and 3 of [`BodiesStage::groups`].
 struct GroupsStage1State<'f, 'r, 'h, 'snap> {
     groups: Vec<Group<'f, 'r>, Global>,
-    member_files: Vec<FileClaim<'f>, Global>,
-    units: Vec<crate::engine_body_plan::Unit, Global>,
+    member_files: std::vec::Vec<FileClaim<'f>>,
+    units: std::vec::Vec<crate::engine_body_plan::Unit>,
     members: Vec<Name, Global>,
     member_cells: Vec<CellId, Global>,
     heads: SVec<'f, crate::engine_heads::Subject>,
@@ -3358,7 +3358,7 @@ struct Stage3Done<'f> {
 }
 
 fn push_refused_member_files<'f>(
-    member_files: &mut Vec<FileClaim<'f>, Global>,
+    member_files: &mut std::vec::Vec<FileClaim<'f>>,
     unit: u32,
     kept_below: Option<(&crate::engine_members_record::HeldMember<'_>, &[Name])>,
     files: &[Name],
@@ -5266,7 +5266,7 @@ pub(crate) struct BodiesStage<'f> {
     untyped_clean: u32,
     /// Pillar #4 per-body `ModBloom` filters accumulated from `Recorder::mod_blooms()` on
     /// `InterfaceCell::ModNames`/`ModExports` reads, sorted and unioned via [`BodiesStage::reader_blooms`].
-    reader_blooms: Option<Vec<(CellId, Name, blaze_engine::ModBloom), blaze_own::Alloc<'static>>>,
+    reader_blooms: Option<std::vec::Vec<(CellId, Name, blaze_engine::ModBloom), blaze_own::Alloc<'static>>>,
     /// Bodies matched against D189 `BZHB` v2 `HeldBodiesRecord` across stretches.
     d189_held_bodies: u64,
     /// Every stretch's setup before its first body ([`StretchSetup`]), summed over the phases.
@@ -5311,7 +5311,7 @@ pub(crate) struct BodiesStage<'f> {
     unread: Option<Vec<Name, blaze_own::Alloc<'static>>>,
     /// Full-file `FILE_DOMAIN` digests from the request's initial sweep for unread `/0/` checkout
     /// files, sorted by path: verifies lazy disk reads stay on the request snapshot.
-    unread_digests: Option<blaze_own::Arc<blaze_own::Vec<(blaze_own::String<SharedAlloc<'static>>, ContentId), SharedAlloc<'static>>, SharedAlloc<'static>>>,
+    unread_digests: Option<blaze_own::Arc<std::vec::Vec<(blaze_own::String<SharedAlloc<'static>>, ContentId), SharedAlloc<'static>>, SharedAlloc<'static>>>,
     /// The members record this request put, for the driver to name under the checkout's
     /// members root ([`BodiesStage::members_record`]).
     members_key: Option<Key>,
@@ -6790,7 +6790,7 @@ pub(crate) struct Prepared<'s, 'f, 'r> {
     heap: &'static blaze_own::Heap,
     keep_scratch: bool,
     has_unread_outlines: bool,
-    unread_digests: Option<blaze_own::Arc<blaze_own::Vec<(blaze_own::String<SharedAlloc<'static>>, ContentId), SharedAlloc<'static>>, SharedAlloc<'static>>>,
+    unread_digests: Option<blaze_own::Arc<std::vec::Vec<(blaze_own::String<SharedAlloc<'static>>, ContentId), SharedAlloc<'static>>, SharedAlloc<'static>>>,
     plants: RowPlants,
 }
 
@@ -6800,7 +6800,7 @@ pub(crate) struct LazyScopeRecords<'r> {
     inner: crate::front_load::ScopeRecords<'r>,
     names: Option<crate::engine_names::NamesKeys<'r>>,
     crates: usize,
-    resolved: std::sync::OnceLock<blaze_own::Vec<std::sync::OnceLock<Result<Input, &'static str>>, SharedAlloc<'static>>>,
+    resolved: std::sync::OnceLock<std::vec::Vec<std::sync::OnceLock<Result<Input, &'static str>>, SharedAlloc<'static>>>,
     heap: &'static blaze_own::Heap,
 }
 
@@ -6838,7 +6838,9 @@ impl crate::front_load::OpenByNeed for LazyScopeRecords<'_> {
             return self.inner.open(one);
         }
         let resolved = self.resolved.get_or_init(|| {
-            blaze_own::Vec::from_iter_in((0..self.crates).map(|_| std::sync::OnceLock::new()), self.heap.shared())
+            let mut slots = std::vec::Vec::with_capacity_in(self.crates, self.heap.shared());
+            slots.resize_with(self.crates, std::sync::OnceLock::new);
+            slots
         });
         let Some(slot) = resolved.get(one.world_at) else {
             return Err("its place is past the request's crate list (engine_bodies.rs `LazyScopeRecords`)");
@@ -7064,7 +7066,7 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
             board: self.board,
             keep_scratch: self.keep_scratch,
             has_unread_outlines: self.has_unread_outlines,
-            unread_digests: self.unread_digests.as_deref().map(blaze_own::Vec::as_slice),
+            unread_digests: self.unread_digests.as_deref().map(std::vec::Vec::as_slice),
             plants: self.plants,
             ones: self.ones,
             ones_by_name: self.ones_by_name,
@@ -7148,19 +7150,21 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
         let pre_cx = cx.span("engine: pre-open lang crates");
         let scope = pre_cx.scope();
         scope.narrow_workers(workers, Class::Foreground);
-        let mut handles = blaze_own::Vec::with_capacity_in(count, pre_cx.frame());
+        let mut handles = blaze_run::guarded::GuardedVec::with_capacity_in(count, pre_cx.frame().arena().alloc());
         for unopened in to_open.iter().take(count).flatten().copied() {
-            handles.push(scope.may_overlap("engine: open lang crate", 1 << 20, move |_cx: &Cx| {
+            let task = scope.may_overlap("engine: open lang crate", 1 << 20, move |_cx: &Cx| {
                 if let Err(why) = crate::front_load::OpenByNeed::open(by_need, unopened) {
                     bstd::error::ignored(why, Ignore::LangPreopen);
                 }
                 Ok::<_, Infallible>(())
-            }));
+            });
+            // If work unwinds, join every outstanding opener before the scope drops.
+            handles.push(blaze_own::LinearGuard::new(task, |task| drop(task.join(&pre_cx))));
         }
         let out = work(cx);
         let mut first_err: Option<CliError> = None;
         for handle in handles.into_iter() {
-            if let Err(err) = handle.join(&pre_cx) {
+            if let Err(err) = blaze_own::LinearGuard::dismiss(handle).join(&pre_cx) {
                 if first_err.is_none() {
                     first_err = Some(CliError::Pool(err));
                 }
@@ -7483,7 +7487,7 @@ impl<'f> BodiesStage<'f> {
     pub(crate) fn unread_outlines(
         &mut self,
         unread: Vec<Name, blaze_own::Alloc<'static>>,
-        digests: Option<blaze_own::Arc<blaze_own::Vec<(blaze_own::String<SharedAlloc<'static>>, ContentId), SharedAlloc<'static>>, SharedAlloc<'static>>>,
+        digests: Option<blaze_own::Arc<std::vec::Vec<(blaze_own::String<SharedAlloc<'static>>, ContentId), SharedAlloc<'static>>, SharedAlloc<'static>>>,
     ) {
         self.unread = Some(unread);
         self.unread_digests = digests;
@@ -7883,8 +7887,8 @@ impl<'f> BodiesStage<'f> {
         // Who checks each body (engine_body_plan.rs `Holders::decide`), and what that is a
         // function of; reused a task.
         // In `Global` as `Holders::decide` takes them (engine_body_plan.rs, moved here unchanged).
-        let mut passed: Vec<u32, Global> = Vec::new_in(Global);
-        let mut met: Vec<CellId, Global> = Vec::new_in(Global);
+        let mut passed = std::vec::Vec::new();
+        let mut met = std::vec::Vec::new();
         // Each file's bodies' labels, made once a file the first time a body of it is refused
         // with none ([`planned_label`]); at most one entry an outlined file.
         let mut labels: Labels<'f> = blaze_own::BTreeMap::new_in(frame);
@@ -8499,7 +8503,7 @@ impl<'f> BodiesStage<'f> {
             self.setup.add(run_out.setup);
             self.cost.add(&run_out.cost);
             if !run_out.mod_blooms.is_empty() {
-                let blooms = self.reader_blooms.get_or_insert_with(|| Vec::new_in(heap.alloc()));
+                let blooms = self.reader_blooms.get_or_insert_with(|| std::vec::Vec::new_in(heap.alloc()));
                 blooms.extend_from_slice(&run_out.mod_blooms);
             }
             let preencoded = run_out.facts_index.len() == ran.len();
@@ -8787,13 +8791,13 @@ impl<'f> BodiesStage<'f> {
         let setup_dep_files = DependencyFiles::with_shared(heap, self.pack_outlines.as_ref().map(blaze_own::Share::share));
         let has_unread_outlines = self.unread.as_ref().map_or(false, |u| !u.is_empty());
         let unread_digests_arc = self.unread_digests.as_ref().map(blaze_own::Share::share);
-        let unread_digests = unread_digests_arc.as_deref().map(blaze_own::Vec::as_slice);
+        let unread_digests = unread_digests_arc.as_deref().map(std::vec::Vec::as_slice);
         let silent_absent = planted_silent_absent();
         let stand_ctx = StandContext::new(&list, names, g);
         let mut stage1 = GroupsStage1State {
             groups: Vec::new_in(Global),
-            member_files: Vec::new_in(Global),
-            units: Vec::new_in(Global),
+            member_files: std::vec::Vec::new(),
+            units: std::vec::Vec::new(),
             members: Vec::new_in(Global),
             member_cells,
             heads: SVec::new_in(heap.shared()),
@@ -9312,7 +9316,7 @@ impl<'f> BodiesStage<'f> {
                 }
             }
         }
-        let mut ordered = blaze_own::Vec::with_capacity_in(refused.len(), frame);
+        let mut ordered = blaze_run::guarded::GuardedVec::with_capacity_in(refused.len(), frame.arena().alloc());
         ordered.extend(refused.iter().map(|(cause, stats)| (cause, stats)));
         ordered.sort_unstable_by(|(left, left_stats), (right, right_stats)| right_stats.count.cmp(&left_stats.count).then(left.cmp(right)));
         let mut rest = 0usize;
@@ -11596,7 +11600,7 @@ where
             .shared_any
             .get_or_make(cx, |_| with_scratch_bump(blaze_mem::Tag::Nameres, |scratch| {
                 let n = opened.records.crate_count();
-                let mut linked = blaze_own::Vec::with_capacity_in(n, scratch.alloc());
+                let mut linked = blaze_run::guarded::GuardedVec::with_capacity_in(n, scratch.alloc());
                 for krate in 0..n {
                     if !blaze_ladder::front2::linked::links_unit(
                         krate == 0,
@@ -14947,8 +14951,8 @@ mod worker_frame_caps_tests {
 
         // 5. LPT work order starts heaviest members first, and slot reassembly restores exact
         //    ascending member order `0..N` regardless of worker completion order (rule 25).
-        let owed_counts = [1usize, 12, 3, 12, 0, 7];
-        let order = crate::engine_heads::ready_order(owed_counts.iter().map(|&count| (count as u64, false)), g).expect("member setup order");
+        let owed_counts = [1u64, 12, 3, 12, 0, 7];
+        let order = crate::engine_heads::ready_order(owed_counts.iter().map(|&count| (count, false)), g).expect("member setup order");
         assert_eq!(order.as_slice(), &[1, 3, 5, 2, 0, 4], "LPT descending with ascending index tie-break");
         let mut slots: Vec<Option<usize>, blaze_own::Alloc<'static>> = Vec::with_capacity_in(owed_counts.len(), g);
         slots.resize(owed_counts.len(), None);
@@ -15119,14 +15123,14 @@ mod worker_frame_caps_tests {
         // `union_reader_blooms` is order-independent and preserves `ModBloom::ALL`.
         let r1 = Name::new(Kind::BodyCheck, ContentId([1; 32]));
         let r2 = Name::new(Kind::BodyCheck, ContentId([2; 32]));
-        let mut fwd = Vec::new_in(alloc);
+        let mut fwd = std::vec::Vec::new_in(alloc);
         fwd.push((mod_names_id, r1, bit_a));
         fwd.push((mod_names_id, r2, bit_f));
         fwd.push((mod_names_id, r1, bit_f));
         fwd.push((mod_exports_id, r2, blaze_engine::ModBloom::ALL));
         fwd.push((mod_exports_id, r2, bit_a));
 
-        let mut rev = Vec::new_in(alloc);
+        let mut rev = std::vec::Vec::new_in(alloc);
         rev.extend(fwd.iter().rev().copied());
 
         crate::engine_scope_reads::union_reader_blooms(&mut fwd);
@@ -15715,7 +15719,7 @@ mod worker_frame_caps_tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let keys: [blaze_id::CrateItemKey; CRATES] = core::array::from_fn(|i| {
-            blaze_id::CrateItemKey(ContentId::of("non_frozen_workspace_10k_crate", &(i as u32).to_le_bytes()))
+            blaze_id::CrateItemKey(ContentId::of("non_frozen_workspace_10k_crate", &u32::try_from(i).expect("test index fits u32").to_le_bytes()))
         });
         let names = ["member"; CRATES];
         let load = StubLoad;
@@ -15768,7 +15772,7 @@ mod worker_frame_caps_tests {
         assert!(finished.is_ok(), "recorder within bound");
         let Ok((kept, tally)) = finished else { return };
         assert_eq!(tally.offered, u64::try_from(CRATES).unwrap_or(0) * u64::from(BUCKETS_PER_CRATE));
-        let max_recorder_kept = (CRATES - 1) * (FOREIGN_IMPL_WIDEN_THRESHOLD as usize + 1) + (OWN_IMPL_WIDEN_THRESHOLD as usize + 1);
+        let max_recorder_kept = (CRATES - 1) * (bstd::int::idx(FOREIGN_IMPL_WIDEN_THRESHOLD) + 1) + (bstd::int::idx(OWN_IMPL_WIDEN_THRESHOLD) + 1);
         assert!(
             kept.len() <= max_recorder_kept,
             "recording-time widening must bound Recorder::reads to <= {max_recorder_kept}, got {}",
@@ -15846,7 +15850,7 @@ mod worker_frame_caps_tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let keys: [blaze_id::CrateItemKey; CRATES] = core::array::from_fn(|i| {
-            blaze_id::CrateItemKey(ContentId::of("non_frozen_soundness_crate", &(i as u32).to_le_bytes()))
+            blaze_id::CrateItemKey(ContentId::of("non_frozen_soundness_crate", &u32::try_from(i).expect("test index fits u32").to_le_bytes()))
         });
         let table_names: [Name; CRATES] = core::array::from_fn(|i| blaze_ladder::front2::buckets::impl_tables_name(keys[i]));
         let names = ["member"; CRATES];
@@ -15917,7 +15921,7 @@ mod worker_frame_caps_tests {
             if id.cell == WHOLE {
                 let tag = if edited == Some(c) { b"v2" } else { b"v1" };
                 let mut input = [0u8; 6];
-                input[..4].copy_from_slice(&(c as u32).to_le_bytes());
+                input[..4].copy_from_slice(&u32::try_from(c).expect("test index fits u32").to_le_bytes());
                 input[4..6].copy_from_slice(tag);
                 ContentId::of("test impl tables whole", &input)
             } else if edited == Some(c) && id.cell == Cell(bucket16(BUCKETS_PER_CRATE - 1)) {
@@ -15961,7 +15965,7 @@ mod worker_frame_caps_tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let keys: [blaze_id::CrateItemKey; 4] = core::array::from_fn(|i| {
-            blaze_id::CrateItemKey(ContentId::of("non_frozen_order_crate", &(i as u32).to_le_bytes()))
+            blaze_id::CrateItemKey(ContentId::of("non_frozen_order_crate", &u32::try_from(i).expect("test index fits u32").to_le_bytes()))
         });
         let own_tables = blaze_ladder::front2::buckets::impl_tables_name(keys[0]);
         let names = ["own", "dep_fine", "dep_wide", "dep_whole"];
@@ -16262,7 +16266,7 @@ mod worker_frame_caps_tests {
             let row = HEADER_LEN + i * ROW;
             bytes[row..row + 32].copy_from_slice(&key.0.0);
             let at = HEADER_LEN + keys.len() * ROW + i * 4;
-            bytes[at..at + 4].copy_from_slice(&(i as u32).to_le_bytes());
+            bytes[at..at + 4].copy_from_slice(&u32::try_from(i).expect("test index fits u32").to_le_bytes());
         }
         bytes[HEADER_LEN + ROW + FLAGS_AT] = 4; // MEMBER
         let list = CrateList::open(&bytes).expect("scope-only crate list");

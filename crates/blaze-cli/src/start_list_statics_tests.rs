@@ -115,7 +115,7 @@ fn a_group_past_the_cap_is_refused_whole() {
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
     let mut rows = Rows::new_in(alloc);
-    for n in 0..(MOST_ROWS - 3) as u32 {
+    for n in 0..u32::try_from(MOST_ROWS - 3).expect("row limit") {
         let mut symbol = [0u8; 32];
         symbol[..4].copy_from_slice(&n.to_le_bytes());
         symbol[31] = 0xcc;
@@ -150,8 +150,9 @@ fn a_malformed_group_is_a_typed_error() {
         }
     }
     let mut count = whole.clone();
-    count[12..16].copy_from_slice(&(MOST_ROWS as u32 + 1).to_le_bytes());
-    assert_eq!(read(&count, alloc).map(|_| ()), Err(ReadError::TooMany { rows: MOST_ROWS as u32 + 1 }));
+    let too_many = u32::try_from(MOST_ROWS + 1).expect("oversized row count");
+    count[12..16].copy_from_slice(&too_many.to_le_bytes());
+    assert_eq!(read(&count, alloc).map(|_| ()), Err(ReadError::TooMany { rows: too_many }));
     let mut kind = whole.clone();
     kind[HEAD + ROW] = 7;
     assert_eq!(read(&kind, alloc).map(|_| ()), Err(ReadError::Kind { row: 1, found: 7 }), "a row of no kind was read");

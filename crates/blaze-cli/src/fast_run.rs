@@ -367,7 +367,7 @@ pub(crate) struct StageBEntry<'a, C: CalleeProvider> {
 type Shared = SharedAlloc<'static>;
 type Instance = (blaze_typeck::ItemKey, blaze_own::Vec<u8, Shared>);
 
-/// The function index is the instance symbol's position in the bounded worklist.
+/// The root has index zero. Each discovered callee gets the next function index.
 /// RefId stays local to each caller. Only the external place is relocated.
 pub(crate) struct StageBProgram<'a> {
     functions: Scratch<'a, blaze_lir::Func<Shared>>,
@@ -383,17 +383,21 @@ impl<'a> StageBProgram<'a> {
             -> Result<Option<(BuiltLir<Shared>, blaze_own::Vec<Instance, Shared>)>, crate::CliError>,
     ) -> Result<Option<Self>, crate::CliError> {
         facts.stage_b_air_complete = false;
-        let mut work = with alloc = alloc { Scratch::new() };
-        let mut name = blaze_own::Vec::with_capacity_in(root.name.len(), shared);
-        name.extend_from_slice(root.name);
-        with alloc = alloc { work.push((root.tabled, name)); }
+        // Borrow the root name directly. Only discovered declarations need owned storage.
+        let mut work: Scratch<'_, Instance> = with alloc = alloc { Scratch::new() };
         let mut indices: ByHash<[u8; 32], usize, _> = ByHash::new_in(alloc);
         indices.insert(root.symbol.0, 0);
         let mut program = Self { functions: with alloc = alloc { Scratch::new() } };
-        facts.functions = work.len();
-        while program.functions.len() < work.len() {
-            let (item, name) = &work[program.functions.len()];
-            let Some((mut body, mut declared)) = lower(*item, name.as_slice())? else {
+        facts.functions = 1;
+        while program.functions.len() < facts.functions {
+            let (item, name) = match program.functions.len().checked_sub(1) {
+                None => (root.tabled, root.name),
+                Some(at) => {
+                    let Some((item, name)) = work.get(at) else { return Ok(None) };
+                    (*item, name.as_slice())
+                }
+            };
+            let Some((mut body, mut declared)) = lower(item, name)? else {
                 return Ok(None);
             };
             let view = body.func.view();
@@ -436,6 +440,7 @@ impl<'a> StageBProgram<'a> {
                 let index = match indices.get(&symbol.0).copied() {
                     Some(index) => index,
                     None => {
+                        let index = facts.functions;
                         facts.functions += 1;
                         if facts.functions > MAX_FUNCTIONS {
                             return Ok(None);
@@ -446,7 +451,6 @@ impl<'a> StageBProgram<'a> {
                         // Later references use indices, so only the first takes the name.
                         let Some((key, bytes)) = declared.get_mut(decl) else { return Ok(None) };
                         let name = core::mem::replace(bytes, blaze_own::Vec::new_in(shared));
-                        let index = work.len();
                         with alloc = alloc { work.push((*key, name)); }
                         indices.insert(symbol.0, index);
                         index

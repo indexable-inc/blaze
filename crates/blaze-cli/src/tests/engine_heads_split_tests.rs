@@ -85,7 +85,7 @@ fn head_rows(io: &Io, g: blaze_own::Alloc<'static>) -> (blaze_ids::ContentId, u3
     let host = io.need_host().expect("host");
     let mut rng = io.need_rng().expect("rng");
     let judged = crate::engine_why::with_kept(&cx, &fs, &host, &mut rng, &root, &opts(io, 2, false), &mut phases, &err, |kept| {
-        let mut each: blaze_own::Vec<(blaze_drive::Name, blaze_ids::ContentId), blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(g);
+        let mut each = blaze_run::guarded::GuardedVec::new_in(g);
         for (name, row) in kept.answer.rows.iter().filter(|(name, _)| name.kind == blaze_drive::Kind::Signature) {
             let mut h = blaze_ids::Hasher::new("blaze-cli test: one head row");
             h.part(&row.out.0);
@@ -93,7 +93,7 @@ fn head_rows(io: &Io, g: blaze_own::Alloc<'static>) -> (blaze_ids::ContentId, u3
                 h.part(&cell.0).part(&digest.0);
             }
             for (id, digest) in row.reads.iter() {
-                h.part(&[id.of.kind as u8]).part(&id.of.subject.0).part(&id.cell.0).part(&digest.0);
+                h.part(&[id.of.kind.wire_byte()]).part(&id.of.subject.0).part(&id.cell.0).part(&digest.0);
             }
             h.part(&[u8::from(row.failed)]).part(&row.findings.to_le_bytes());
             each.push((*name, h.finish()));
@@ -101,7 +101,7 @@ fn head_rows(io: &Io, g: blaze_own::Alloc<'static>) -> (blaze_ids::ContentId, u3
         each.sort_unstable_by_key(|(name, _)| *name);
         let mut h = blaze_ids::Hasher::new("blaze-cli test: the head rows");
         for (name, digest) in each.iter() {
-            h.part(&[name.kind as u8]).part(&name.subject.0).part(&digest.0);
+            h.part(&[name.kind.wire_byte()]).part(&name.subject.0).part(&digest.0);
         }
         (h.finish(), u32::try_from(each.len()).unwrap_or(u32::MAX))
     });
@@ -144,7 +144,7 @@ fn split_head_jobs_answer_as_one_job_and_fill_the_workers() {
 fn uneven_head_files_stay_whole_and_answer_as_one_job() {
     let jobs = core::num::NonZeroU32::new(4).expect("four");
     let tasks = UNEVEN.iter().sum::<usize>();
-    let workers = jobs.get() as usize;
+    let workers = bstd::int::idx(jobs.get());
     let target = tasks / workers + usize::from(tasks % workers != 0);
     let largest = *UNEVEN.iter().max().expect("six files");
     let runs: std::vec::Vec<_> = file_splits(&UNEVEN, tasks, workers).collect();
@@ -156,8 +156,8 @@ fn uneven_head_files_stay_whole_and_answer_as_one_job() {
     let whole = request(&uneven_files(), HeadSplit::Jobs(jobs));
     let u = whole.checked.seeds.units;
     assert_eq!(u.split_files, 0, "files in multiple dispatched splits");
-    assert_eq!(u.most_splits as usize, runs.len(), "actual jobs dispatched for the crate");
-    assert_eq!(one.rows.1, tasks as u32, "one stored Signature per function");
+    assert_eq!(bstd::int::idx(u.most_splits), runs.len(), "actual jobs dispatched for the crate");
+    assert_eq!(one.rows.1, u32::try_from(tasks).expect("fixture size fits u32"), "one stored Signature per function");
     assert_eq!(whole.rows, one.rows, "all Signature rows equal the one-job answer");
     println!("uneven head files: sizes {sizes:?}, bound {}, {} files in more than one split, {} equal rows", target + largest, u.split_files, whole.rows.1);
 }

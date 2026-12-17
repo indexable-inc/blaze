@@ -304,7 +304,7 @@ mod tests {
         let secret_a1 = load_or_create(&cx_a, &home_a, &mut rng_a, &frame).expect("create secret a");
         let secret_path_a = base_a.join("home").join(blaze_paths::home::ENV_SECRET);
         let meta = std::fs::metadata(&secret_path_a).expect("secret file exists");
-        assert_eq!(meta.len(), ENV_SECRET_LEN as u64);
+        assert_eq!(meta.len(), bstd::int::Cast::<usize, u64>::widen(ENV_SECRET_LEN));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

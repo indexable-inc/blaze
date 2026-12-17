@@ -293,9 +293,9 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
             }
             Err(why) => return Err(RunIdsError::EngineAnswer { name: scope, why }),
         };
-        let mut rows: blaze_own::Vec<(Name, Cell, ContentId), _> = match self.answer.observations(scope) {
+        let mut rows: blaze_run::guarded::GuardedVec<'_, (Name, Cell, ContentId)> = match self.answer.observations(scope) {
             Ok(Some(seen)) => {
-                let mut v = blaze_own::Vec::with_capacity_in(seen.len(), alloc);
+                let mut v = blaze_run::guarded::GuardedVec::with_capacity_in(seen.len(), alloc);
                 for (id, saw) in seen {
                     v.push((id.of, id.cell, saw));
                 }
@@ -304,7 +304,7 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
             Ok(None) => match self.answer.read_cells(scope) {
                 Ok(Some(reads)) => {
                     let row_serial = blaze_answer::Serial(row.serial.0);
-                    let mut v = blaze_own::Vec::with_capacity_in(reads.len(), alloc);
+                    let mut v = blaze_run::guarded::GuardedVec::with_capacity_in(reads.len(), alloc);
                     for id in reads {
                         let now = self.answer.cell(&id);
                         let saw = if LastAnswer::moved(self.answer, id) <= row_serial {

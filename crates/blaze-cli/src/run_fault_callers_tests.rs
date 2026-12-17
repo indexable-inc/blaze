@@ -98,9 +98,9 @@ fn the_callers_are_named_innermost_first() {
     assert!(text.starts_with("blaze run: the program was killed by SIGTRAP: it struck at +0x3b8"), "{text}");
 
     let mut full = Callers::none(WalkEnd::Cap);
-    full.len = MOST_CALLERS as u8;
+    full.len = u8::try_from(MOST_CALLERS).expect("fixture index");
     for (i, ret) in full.ret.iter_mut().enumerate() {
-        *ret = 0x7000_0000 + 4 * i as u64;
+        *ret = 0x7000_0000 + 4 * bstd::int::Cast::<usize, u64>::widen(i);
     }
     for spot_at in full.at.iter_mut() {
         *spot_at = Some(spot(ARRAY_INNER, 0x10));

@@ -60,7 +60,7 @@ pub(super) fn planted(public: core::ops::Range<u32>, private: u32) -> Planted {
         let key = ContentId::of("published e2e test record", &[u8::from(public)].iter().chain(&n.to_le_bytes()).copied().collect::<std::vec::Vec<u8>>());
         let mut bytes = if public { b"public record ".to_vec() } else { MARKER.to_vec() };
         bytes.extend_from_slice(&n.to_le_bytes());
-        bytes.extend((0..64 + (n as usize * 37) % 512).map(|i| (n as usize * 31 + i) as u8));
+        bytes.extend((0..64 + (bstd::int::idx(n) * 37) % 512).map(|i| (bstd::int::idx(n) * 31 + i).to_le_bytes()[0]));
         (key, bytes)
     };
     Planted { public: public.map(|n| record(true, n)).collect(), private: (0..private).map(|n| record(false, n)).collect() }
@@ -409,7 +409,7 @@ fn interrupted(tape: &Tape, order: Order) -> Result<(), Broke> {
         published::walk_toolchain(&lent, TOOLCHAIN, &mut walked).map_err(|e| harness("the walk", e))?;
         let hex = TOOLCHAIN.hex();
         let plan = folder::plan(&cx, &dir, &set_name(&hex), &walked, &signer, erased.handle()).map_err(|e| harness("the plan", e))?;
-        let most = tape.below(plan.objects.len() as u64 + 1, "objects written before the crash") as usize;
+        let most = usize::try_from(tape.below(bstd::int::Cast::<usize, u64>::widen(plan.objects.len()) + 1, "objects written before the crash")).expect("bounded draw");
         if tape.one_in(3, "the folder's syncs fail") {
             // clone: the directory's name, a refcount.
             let name = dir.name().name().expect("the set's folder is named").clone();

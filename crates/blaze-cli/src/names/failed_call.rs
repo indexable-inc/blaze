@@ -19,8 +19,6 @@
 //! unresolved paths); the crate's names record still carries every one (blaze-scope
 //! names_record.rs, the failed-calls section) for a reader that looks a name up behind it.
 
-use std::alloc::Global;
-
 use blaze_scope::resolve::CrateNames;
 
 use super::{Unresolved, find_word};
@@ -39,11 +37,11 @@ pub(crate) const FAILED_CALL: u16 = 22;
 /// absent, an expansion that does not read as items) said nothing, and what it would have
 /// written was only "no `X` in `m`" further on (tempo: 28 "no `XApiServer`" behind
 /// jsonrpsee's `#[rpc]`, whose `proc-macro-crate` read of `CARGO` was refused).
-pub(super) fn findings<'n, 'b>(c: &CrateNames<'n>, bump: blaze_own::Bump<'b>) -> blaze_own::Vec<Unresolved, Global>
+pub(super) fn findings<'n, 'b>(c: &CrateNames<'n>, bump: blaze_own::Bump<'b>) -> std::vec::Vec<Unresolved>
 where
     'n: 'b,
 {
-    let mut own = blaze_own::Vec::new_in(Global);
+    let mut own = std::vec::Vec::new();
     if !c.files.iter().any(|file| file.path.starts_with("/0/")) {
         return own;
     }
@@ -57,7 +55,7 @@ where
         let Some(row) = blaze_scope::names_record::refused_row(c, *call, bump) else { continue };
         let (path, implicit, failed) = (row.path, row.implicit, row.why);
         let at = c.tables.calls.get(call).map(|src| src.loc);
-        let mut message = blaze_own::Vec::new_in(Global);
+        let mut message = std::vec::Vec::new();
         let mut range = (0u32, 0u32);
         let file = at.and_then(|loc| c.files.get(bstd::int::idx(loc.file)).map(|file| (loc, *file)));
         match file.and_then(|(loc, file)| Some((loc, file, crate::work::item_holding(&file.outline, loc.offset)?))) {

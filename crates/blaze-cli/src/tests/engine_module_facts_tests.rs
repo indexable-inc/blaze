@@ -116,7 +116,8 @@ fn bodies_through_modules_are_checked_and_an_unrelated_item_enters_none() {
     assert!(finding.is_empty(), "bodies refused for a module's head cell (the find): {finding:?}");
     // This fixture's std is nearly empty (no `Copy` lang item), so a body that moves an ADT by value
     // gets a "borrows not checked" note: its TYPES were checked, which is what this test is about.
-    let unborrowed = notes.iter().filter(|note| note.contains("borrows not checked")).count() as u32;
+    let unborrowed = u32::try_from(notes.iter().filter(|note| note.contains("borrows not checked")).count())
+        .expect("fixture note count fits u32");
     let other: std::vec::Vec<_> = notes.iter().filter(|note| !note.contains("borrows not checked")).collect();
     assert!(other.is_empty(), "every body through a module is checked: notes {other:?}");
     assert!(*clean <= APP_BODIES + 2 && *clean + unborrowed >= APP_BODIES + 2, "`app`'s bodies and `dep`'s `f` and `arr` checked ({unborrowed} without borrows): {:?}", first.bodies);

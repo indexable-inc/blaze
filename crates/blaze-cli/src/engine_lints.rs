@@ -189,9 +189,9 @@ pub(crate) fn units_of(parts: &[Part], whole: Name) -> std::vec::Vec<UnitPart, G
 pub(crate) struct Found {
     pub(crate) name: Name,
     pub(crate) chain: Option<u64>,
-    pub(crate) findings: blaze_own::Vec<(u16, u32, u32, usize, usize), Global>,
-    pub(crate) words: blaze_own::Vec<u8, Global>,
-    pub(crate) fixes: blaze_own::Vec<u8, Global>,
+    pub(crate) findings: std::vec::Vec<(u16, u32, u32, usize, usize)>,
+    pub(crate) words: std::vec::Vec<u8>,
+    pub(crate) fixes: std::vec::Vec<u8>,
 }
 
 /// One found-unit slice inside a validated `"BLF1"` payload (`Prior::raw`), zero-copy borrowed.
@@ -209,10 +209,10 @@ struct PriorFound {
 /// the units with findings (zero per-unit `Global` `Vec` clones on unchanged units).
 pub(crate) struct Prior {
     under: Under,
-    raw: blaze_own::Vec<u8, Global>,
+    raw: std::vec::Vec<u8>,
     units_at: usize,
     units_len: usize,
-    found: blaze_own::Vec<PriorFound, Global>,
+    found: std::vec::Vec<PriorFound>,
 }
 
 /// Why a last lint record could not be read back (rule 19): its task is refused with it.
@@ -288,7 +288,8 @@ impl Prior {
         if with > at.bytes.len() / (4 + 1 + 8 + 4 + 4) {
             return Err(UNREAD);
         }
-        let mut found = blaze_own::Vec::try_with_capacity_in(with, Global)
+        let mut found = std::vec::Vec::new();
+        found.try_reserve_exact(with)
             .map_err(|_| "cannot allocate prior lint findings")?;
         for _ in 0..with {
             let unit = usize::try_from(at.read_u32()?).map_err(|_| UNREAD)?;
@@ -324,8 +325,7 @@ impl Prior {
         if !at.bytes.is_empty() {
             return Err(UNREAD);
         }
-        let mut raw = blaze_own::Vec::with_capacity_in(payload.len(), Global);
-        raw.extend_from_slice(payload);
+        let raw = payload.to_vec();
         Ok(Prior { under, raw, units_at, units_len: count, found })
     }
 }
@@ -356,8 +356,7 @@ fn file_record_merged(
 ) -> Result<(Record<Global>, std::vec::Vec<(Option<u64>, usize, usize), Global>), &'static str> {
     let mut made = Record::new_in(name, Global);
     let mut placed = std::vec::Vec::with_capacity_in(found.len(), Global);
-    let word = |into: &mut blaze_own::Vec<u8, Global>, value: u32| into.extend_from_slice(&value.to_le_bytes());
-    let mut payload = blaze_own::Vec::new_in(Global);
+    let payload = &mut *made.payload;
     let units_u32 = u32::try_from(units.len()).map_err(|_| "a file of more lint units than a record counts")?;
     let found_u32 = u32::try_from(found.len()).map_err(|_| "a file of more found lint units than a record counts")?;
     let size = units.len().checked_mul(64).and_then(|n| n.checked_add(77)).ok_or("lint directory size overflow")?;
@@ -366,12 +365,12 @@ fn file_record_merged(
     payload.extend_from_slice(&under.tool.0);
     payload.extend_from_slice(&under.rules);
     payload.push(under.edition);
-    word(&mut payload, units_u32);
+    payload.extend_from_slice(&units_u32.to_le_bytes());
     for unit in units.iter() {
         payload.extend_from_slice(&unit.name.subject.0);
         payload.extend_from_slice(&unit.key.0);
     }
-    word(&mut payload, found_u32);
+    payload.extend_from_slice(&found_u32.to_le_bytes());
     let mut out = Hasher::new(FILE_OUT_DOMAIN);
     for entry in found.iter() {
         let entry_name = entry.name();
@@ -379,7 +378,7 @@ fn file_record_merged(
             .binary_search_by_key(&entry_name, |unit| unit.name)
             .map_err(|_| "a lint unit with findings its file's outline does not list")?;
         let unit_u32 = u32::try_from(unit).map_err(|_| "a file of more lint units than a record counts")?;
-        word(&mut payload, unit_u32);
+        payload.extend_from_slice(&unit_u32.to_le_bytes());
         match entry {
             MergedFound::Kept { name: kept_name, chain, body } => {
                 payload.extend_from_slice(body);
@@ -417,7 +416,7 @@ fn file_record_merged(
                 payload.push(u8::from(one.chain.is_some()));
                 payload.extend_from_slice(&one.chain.unwrap_or(0).to_le_bytes());
                 let findings_u32 = u32::try_from(one.findings.len()).map_err(|_| "a lint unit of more findings than a record counts")?;
-                word(&mut payload, findings_u32);
+                payload.extend_from_slice(&findings_u32.to_le_bytes());
                 out.update(&one.name.subject.0)
                     .update(&[u8::from(one.chain.is_some())])
                     .update(&one.chain.unwrap_or(0).to_le_bytes())
@@ -429,7 +428,7 @@ fn file_record_merged(
                     payload.extend_from_slice(&rule.to_le_bytes());
                     payload.extend_from_slice(&start.to_le_bytes());
                     payload.extend_from_slice(&end.to_le_bytes());
-                    word(&mut payload, words_u32);
+                    payload.extend_from_slice(&words_u32.to_le_bytes());
                     payload.extend_from_slice(words);
                     out.update(&rule.to_le_bytes())
                         .update(&start.to_le_bytes())
@@ -441,14 +440,13 @@ fn file_record_merged(
                     made.findings.push((rule, start, end, msg_at, made.messages.len()));
                 }
                 let fixes_u32 = u32::try_from(one.fixes.len()).map_err(|_| "a lint unit's fixes past 4 GiB")?;
-                word(&mut payload, fixes_u32);
+                payload.extend_from_slice(&fixes_u32.to_le_bytes());
                 payload.extend_from_slice(&one.fixes);
                 out.update(&fixes_u32.to_le_bytes()).update(&one.fixes);
                 placed.push((one.chain, from, made.findings.len()));
             }
         }
     }
-    *made.payload = payload;
     made.out = out.finish();
     Ok((made, placed))
 }
@@ -461,27 +459,26 @@ fn file_record_merged(
 pub(crate) fn file_record(name: Name, under: &Under, units: &[UnitPart], found: &[Found]) -> Result<(Record<Global>, std::vec::Vec<(Option<u64>, usize, usize), Global>), &'static str> {
     let mut made = Record::new_in(name, Global);
     let mut placed = std::vec::Vec::with_capacity_in(found.len(), Global);
-    let word = |into: &mut blaze_own::Vec<u8, Global>, value: u32| into.extend_from_slice(&value.to_le_bytes());
     // Written in place, the record's own payload (rule 11); its findings and messages beside.
-    let mut payload = blaze_own::Vec::new_in(Global);
+    let payload = &mut *made.payload;
     payload.extend_from_slice(FILE_FORM);
     payload.extend_from_slice(&under.tool.0);
     payload.extend_from_slice(&under.rules);
     payload.push(under.edition);
-    word(&mut payload, u32::try_from(units.len()).map_err(|_| "a file of more lint units than a record counts")?);
+    payload.extend_from_slice(&u32::try_from(units.len()).map_err(|_| "a file of more lint units than a record counts")?.to_le_bytes());
     for unit in units.iter() {
         payload.extend_from_slice(&unit.name.subject.0);
         payload.extend_from_slice(&unit.key.0);
     }
-    word(&mut payload, u32::try_from(found.len()).map_err(|_| "a file of more found lint units than a record counts")?);
+    payload.extend_from_slice(&u32::try_from(found.len()).map_err(|_| "a file of more found lint units than a record counts")?.to_le_bytes());
     let mut out = Hasher::new(FILE_OUT_DOMAIN);
     for one in found.iter() {
         let unit = units.binary_search_by_key(&one.name, |unit| unit.name).map_err(|_| "a lint unit with findings its file's outline does not list")?;
-        word(&mut payload, u32::try_from(unit).map_err(|_| "a file of more lint units than a record counts")?);
+        payload.extend_from_slice(&u32::try_from(unit).map_err(|_| "a file of more lint units than a record counts")?.to_le_bytes());
         payload.push(u8::from(one.chain.is_some()));
         payload.extend_from_slice(&one.chain.unwrap_or(0).to_le_bytes());
         let findings = u32::try_from(one.findings.len()).map_err(|_| "a lint unit of more findings than a record counts")?;
-        word(&mut payload, findings);
+        payload.extend_from_slice(&findings.to_le_bytes());
         // What prints and what `--fix` reads: never the unit's key or place.
         out.update(&one.name.subject.0).update(&[u8::from(one.chain.is_some())]).update(&one.chain.unwrap_or(0).to_le_bytes());
         out.update(&findings.to_le_bytes());
@@ -494,7 +491,7 @@ pub(crate) fn file_record(name: Name, under: &Under, units: &[UnitPart], found: 
             payload.extend_from_slice(&start.to_le_bytes());
             payload.extend_from_slice(&end.to_le_bytes());
             let len = u32::try_from(words.len()).map_err(|_| "a lint finding's words past 4 GiB")?;
-            word(&mut payload, len);
+            payload.extend_from_slice(&len.to_le_bytes());
             payload.extend_from_slice(words);
             out.update(&rule.to_le_bytes()).update(&start.to_le_bytes()).update(&end.to_le_bytes()).update(&len.to_le_bytes()).update(words);
             let at = made.messages.len();
@@ -502,12 +499,11 @@ pub(crate) fn file_record(name: Name, under: &Under, units: &[UnitPart], found: 
             made.findings.push((rule, start, end, at, made.messages.len()));
         }
         let fixes = u32::try_from(one.fixes.len()).map_err(|_| "a lint unit's fixes past 4 GiB")?;
-        word(&mut payload, fixes);
+        payload.extend_from_slice(&fixes.to_le_bytes());
         payload.extend_from_slice(&one.fixes);
         out.update(&fixes.to_le_bytes()).update(&one.fixes);
         placed.push((one.chain, from, made.findings.len()));
     }
-    *made.payload = payload;
     made.out = out.finish();
     Ok((made, placed))
 }
@@ -520,7 +516,7 @@ pub(crate) struct Made {
     /// Each found unit's item chain and the run of its findings in the record ([`file_record`]).
     placed: std::vec::Vec<(Option<u64>, usize, usize), Global>,
     /// Each unit this request linted, its item's name as written (`None` for the file's unit).
-    relinted: blaze_own::Vec<Option<blaze_own::String<Global>>, Global>,
+    relinted: std::vec::Vec<Option<blaze_own::String<Global>>>,
     /// The units the record lists.
     units: usize,
     /// What the relinted units' passes cost: their own tokens and each rule's sites.
@@ -533,7 +529,7 @@ pub(crate) struct Made {
 pub(crate) struct FileLinted {
     pub(crate) record: Record<Global>,
     placed: std::vec::Vec<(Option<u64>, usize, usize), Global>,
-    pub(crate) relinted: blaze_own::Vec<Option<blaze_own::String<Global>>, Global>,
+    pub(crate) relinted: std::vec::Vec<Option<blaze_own::String<Global>>>,
     units: usize,
     cost: (u64, Cost),
 }
@@ -872,7 +868,7 @@ impl LintsStage {
                     out: Option<(Ran, u64)>,
                     counts: LintCounts,
                 }
-                let mut slots: blaze_own::Vec<LintSlot, SharedAlloc<'a>> = blaze_own::Vec::with_capacity_in(tasks.len(), alloc);
+                let mut slots: blaze_run::guarded::GuardedVec<'a, LintSlot> = blaze_run::guarded::GuardedVec::with_capacity_in(tasks.len(), alloc.local());
                 for _ in 0..tasks.len() {
                     slots.push(LintSlot { out: None, counts: LintCounts::default() });
                 }
@@ -1250,7 +1246,7 @@ fn lint_text_in(
     // 2. The asked units linted. The same marks the outline's parts were keyed with (work.rs
     // `outline_file`): the file stands as its own crate root, as there (OWED there: a module
     // file's `FileIn::Module`).
-    let mut relinted = blaze_own::Vec::with_capacity_in(asked.len(), Global);
+    let mut relinted = std::vec::Vec::with_capacity(asked.len());
     let mut cost = (0u64, Cost::NONE);
     if !asked.is_empty() {
         let subject = crate::signature::file_subject(path);
@@ -1329,7 +1325,7 @@ mod chunk_tests {
         let mut stage = LintsStage::new(None, name.subject);
         stage.keep(UnitKept::Made(Made {
             name, file: src.name, record, placed: std::vec![(None, 0, 1)],
-            relinted: blaze_own::Vec::new_in(Global), units: 1, cost: (0, Cost::NONE),
+            relinted: std::vec::Vec::new(), units: 1, cost: (0, Cost::NONE),
         }));
         let files = [outline(1, b"data.txt", blaze_drive::record::DATA_FILE), src];
         let mut lines = Lines::new_in(alloc);
@@ -1378,10 +1374,10 @@ mod chunk_tests {
             let cursor_ref = &cursor;
             let scope = cx.scope();
             scope.narrow_workers(NonZeroU32::new(workers).expect("nonzero workers"), Class::Foreground);
-            let mut running = blaze_own::Vec::with_capacity_in(worker_count, cx.frame());
+            let mut running = blaze_run::guarded::GuardedVec::with_capacity_in(worker_count, cx.frame().arena().alloc());
             for _ in 0..worker_count {
-                running.push(scope.may_overlap("lint chunk test worker", 64 << 10, move |_cx: &Cx| {
-                    let mut local = blaze_own::Vec::new_in(alloc);
+                let task = scope.may_overlap("lint chunk test worker", 64 << 10, move |_cx: &Cx| {
+                    let mut local = std::vec::Vec::new_in(alloc);
                     loop {
                         let start = cursor_ref.fetch_add(chunk, Ordering::Relaxed);
                         if start >= task_count {
@@ -1394,15 +1390,16 @@ mod chunk_tests {
                         }
                     }
                     Ok::<_, Infallible>(local)
-                }));
+                });
+                running.push(blaze_own::LinearGuard::new(task, |task| drop(task.join(&cx))));
             }
-            let mut results = blaze_own::Vec::with_capacity_in(task_count, alloc);
+            let mut results = blaze_run::guarded::GuardedVec::with_capacity_in(task_count, alloc.local());
             for h in running.into_iter() {
-                results.extend(h.join(&cx).expect("join lint chunk worker"));
+                results.extend(blaze_own::LinearGuard::dismiss(h).join(&cx).expect("join lint chunk worker"));
             }
             scope.join(&cx).expect("join lint chunk scope");
             results.sort_unstable_by_key(|(idx, _)| *idx);
-            let mut expected = blaze_own::Vec::with_capacity_in(task_count, alloc);
+            let mut expected = blaze_run::guarded::GuardedVec::with_capacity_in(task_count, alloc.local());
             for idx in 0..task_count {
                 expected.push((idx, u64::try_from(idx).expect("idx fits u64").wrapping_mul(0x9e37_79b9_7f4a_7c15)));
             }

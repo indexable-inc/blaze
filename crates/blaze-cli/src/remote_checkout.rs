@@ -1566,22 +1566,22 @@ mod tests {
     #[test]
     fn offline_pack_requires_requested_commit_and_survives_atomic_replacement() {
         use blaze_git::ObjectKind;
-        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
-        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit, encode_tree};
+        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store_planted};
+        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit_into, encode_tree_into};
 
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let mut store = MemStore::new(alloc);
         let blob = store.write_object(ObjectKind::Blob, b"fn main() {}").expect("blob");
-        let mut scratch = blaze_own::Vec::new_in(alloc);
+        let mut scratch = with alloc = alloc { crate::guarded::Scratch::new() };
         let entries = [TreeBuildEntry { mode: 0o100755, name: b"main.rs", oid: blob }];
-        encode_tree(&entries, alloc, &mut scratch).expect("tree");
+        with alloc = alloc { encode_tree_into(&entries, &mut scratch) }.expect("tree");
         let root = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("root");
         let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1, tz: "+0000" };
-        encode_commit(root, &[], author, author, "demo", &mut scratch);
+        with alloc = alloc { encode_commit_into(root, &[], author, author, "demo", &mut scratch); }
         let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
-        let mut pack = blaze_own::Vec::new_in(alloc);
-        write_pack_from_store(&store, &[sha, root, blob], PackWriteOpts::FAST, alloc, &mut pack).expect("pack");
+        let mut pack = with alloc = alloc { crate::guarded::Scratch::new() };
+        write_pack_from_store_planted(&store, &[sha, root, blob], PackWriteOpts::FAST, alloc, &mut pack, blaze_own::planted::NoPlant).expect("pack");
 
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");

@@ -35,6 +35,7 @@ use blaze_engine::LastAnswer;
 use blaze_ids::ContentId;
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_manifest::layout;
+#[cfg(test)]
 use blaze_own::Vec;
 // Layout and decoded members borrow different frames. Their nested vectors
 // must be covariant so collect can borrow either table for the same walk.
@@ -150,10 +151,10 @@ pub(crate) fn semantic_deps_key_from_parts(
 pub(crate) fn encode_semantic_deps<A: core::alloc::Allocator>(
     prefixes: &[[u8; 8]],
     alloc: A,
-) -> Vec<u8, A> {
+) -> std::vec::Vec<u8, A> {
     let count = u32::try_from(prefixes.len()).unwrap_or(u32::MAX);
     let usable = usize::try_from(count).unwrap_or(0);
-    let mut out = Vec::with_capacity_in(8 + usable.saturating_mul(8), alloc);
+    let mut out = std::vec::Vec::with_capacity_in(8 + usable.saturating_mul(8), alloc);
     out.extend_from_slice(SEMANTIC_DEPS_MAGIC);
     out.extend_from_slice(&count.to_le_bytes());
     for prefix in prefixes.iter().take(usable) {
@@ -209,17 +210,17 @@ pub(crate) fn member_deps_key(units_key: Key) -> Key {
     Key(h.finish())
 }
 
-fn push_u32<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, v: u32) {
+fn push_u32(out: &mut GuardedVec<'_, u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn push_str<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, s: &str) {
+fn push_str(out: &mut GuardedVec<'_, u8>, s: &str) {
     let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
     push_u32(out, len);
     out.extend_from_slice(&s.as_bytes()[..usize::try_from(len).unwrap_or(0)]);
 }
 
-fn push_opt_str<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, s: Option<&str>) {
+fn push_opt_str(out: &mut GuardedVec<'_, u8>, s: Option<&str>) {
     match s {
         Some(v) => {
             out.push(1);
@@ -258,11 +259,11 @@ fn read_opt_str<'a, 'f>(bytes: &mut &'a [u8], frame: &'f Frame) -> Option<Option
 }
 
 /// Encodes `members` into a deterministic `BMD1` CAS record.
-pub(crate) fn encode_member_deps<A: core::alloc::Allocator>(
+fn encode_member_deps<'f>(
     members: &[MemberDeps<'_>],
-    alloc: A,
-) -> Vec<u8, A> {
-    let mut out = Vec::new_in(alloc);
+    frame: &'f Frame,
+) -> GuardedVec<'f, u8> {
+    let mut out = GuardedVec::new_in(frame.arena().alloc());
     out.extend_from_slice(MEMBER_DEPS_MAGIC);
     push_u32(&mut out, u32::try_from(members.len()).unwrap_or(u32::MAX));
     for m in members.iter() {
@@ -1993,7 +1994,7 @@ mod tests {
             kind: layout::DepKind::Dev,
             span: (70, 110),
         });
-        let mut members = Vec::new_in(&frame);
+        let mut members = GuardedVec::new_in(frame.arena().alloc());
         members.push(MemberDeps {
             manifest_path: "app/Cargo.toml",
             manifest_name: Name::new(Kind::Units, ContentId([7u8; 32])),
@@ -2034,7 +2035,7 @@ mod tests {
 
         // Truncated or trailing bytes must fail decode.
         assert!(decode_member_deps(&bytes[..bytes.len() - 1], &frame).is_none());
-        let mut extra = Vec::new_in(&frame);
+        let mut extra = GuardedVec::new_in(frame.arena().alloc());
         extra.extend_from_slice(bytes.as_slice());
         extra.push(0);
         assert!(decode_member_deps(extra.as_slice(), &frame).is_none());

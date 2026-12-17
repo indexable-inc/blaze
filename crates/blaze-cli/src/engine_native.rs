@@ -888,7 +888,7 @@ fn held<'w>(text: &str, ask: &NativeAsk<'w>) -> &'w str {
 struct PreparedCrates<'r, 's> {
     platform: Platform,
     sdk: Option<blaze_apple_sdk::Sdk<'r>>,
-    crates: Vec<CrateIn<'s>, &'s Frame>,
+    crates: blaze_run::guarded::GuardedVec<'s, CrateIn<'s>>,
 }
 
 /// Gathers the program's link-closure crates in link order, runs any deferred C tasks on macOS,
@@ -1075,7 +1075,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
     }
     // done was filled in reverse order, skipping crates without scripts.
     let mut scripts = done.iter().rev().copied().peekable();
-    let mut crates: Vec<CrateIn<'s>, &'s Frame> = Vec::with_capacity_in(order.len(), scratch);
+    let mut crates: blaze_run::guarded::GuardedVec<'s, CrateIn<'s>> = blaze_run::guarded::GuardedVec::with_capacity_in(order.len(), scratch.arena().alloc());
     for r in order.iter().copied() {
         let (package, key) = (list.name(r), list.key(r));
         let scope = blaze_drive::key::crate_scope_name(&key);
@@ -1783,7 +1783,7 @@ mod tests {
         let outputs = Outputs::read(printed, "/out", OutputLimits::DEFAULT, alloc).expect("the script's lines read");
         let mut record = blaze_build_script::guarded::GuardedVec::new_in(alloc);
         outputs.encode_into(&mut record);
-        let mut payload = std::vec![crate::scripts::RanAs::Native as u8];
+        let mut payload = std::vec![crate::scripts::RanAs::Native.wire_byte()];
         payload.extend_from_slice(&record);
         payload
     }
@@ -2258,9 +2258,9 @@ mod tests {
     fn macho_exports_pure_symbol_flags_libc_overrides_and_allows_c_libraries() {
         let alloc = blaze_own::testing::heap().alloc();
         let build_macho = |exports: &[&[u8]], include_symtab: bool| {
-            let mut strtab = Vec::new_in(alloc);
+            let mut strtab = blaze_run::guarded::GuardedVec::new_in(alloc);
             strtab.push(0u8);
-            let mut nlists = Vec::new_in(alloc);
+            let mut nlists = blaze_run::guarded::GuardedVec::new_in(alloc);
             for name in exports {
                 let strx = u32::try_from(strtab.len()).expect("strx");
                 strtab.extend_from_slice(name);
@@ -2275,7 +2275,7 @@ mod tests {
             let ncmds: u32 = if include_symtab { 1 } else { 0 };
             let symoff: u32 = 32 + if include_symtab { 24 } else { 0 };
             let stroff: u32 = symoff + u32::try_from(nlists.len()).expect("nlists len");
-            let mut file = Vec::new_in(alloc);
+            let mut file = blaze_run::guarded::GuardedVec::new_in(alloc);
             file.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
             file.extend_from_slice(&0x0100_000cu32.to_le_bytes());
             file.extend_from_slice(&0u32.to_le_bytes());

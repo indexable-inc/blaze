@@ -3458,7 +3458,7 @@ mod slab_tests {
         let prefix = *b"probe001";
         let cell = Want::Fn(make_lib_key(prefix, 7));
         let names = Key(ContentId::of("dependency probe test", b"names"));
-        let mut crates = Vec::new_in(heap.shared());
+        let mut crates = std::vec::Vec::new_in(heap.shared());
         crates.push(crate::engine_seeds::CrateAt {
             prefix, key: make_crate_key(prefix), names_at: Some(names), member: false, closed: true, toolchain: false,
         });
@@ -3510,7 +3510,7 @@ mod slab_tests {
             assert_eq!(records.opens.load(Ordering::Relaxed), 1);
             assert_eq!(records.decodes.load(Ordering::Relaxed), 1);
             assert_eq!(table.counts().deps_found, generation);
-            assert_eq!(table.counts().bytes_held, u64::from(generation) * (records.record.len() - KEY_BYTES) as u64);
+            assert_eq!(table.counts().bytes_held, u64::from(generation) * u64::try_from(records.record.len() - KEY_BYTES).expect("record length fits u64"));
             assert_eq!(table.looked_count.load(Ordering::Relaxed), 1);
             if generation == 1 {
                 table.committed(CountedRecords {
@@ -3580,7 +3580,7 @@ mod slab_tests {
         let dep_p = *b"dep00002";
         let mem_p = *b"member03";
         let shared = heap.shared();
-        let mut crates = Vec::with_capacity_in(3, shared);
+        let mut crates = std::vec::Vec::with_capacity_in(3, shared);
         crates.push(crate::engine_seeds::CrateAt {
             prefix: core_p,
             key: make_crate_key(core_p),

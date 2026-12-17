@@ -147,7 +147,7 @@ pub(crate) fn dirty_rows<'f>(
     followed: &crate::sweep::Followed<'_>,
     marked: Option<&[bool]>,
     frame: &'f bstd::mem::Frame,
-) -> Result<(bool, Option<blaze_own::Vec<usize, &'f bstd::mem::Frame>>), CliError> {
+) -> Result<(bool, Option<blaze_run::guarded::GuardedVec<'f, usize>>), CliError> {
     use crate::sweep::{FACT_MOUNT, LeafKind};
     let rows = &followed.now;
     if followed.was.len() != rows.rows.len() {
@@ -159,7 +159,7 @@ pub(crate) fn dirty_rows<'f>(
     if marks.len() != rows.rows.len() {
         return Err(CliError::Text { what: "the journal mark count differs from the sweep's leaf count" });
     }
-    let mut ids = blaze_own::Vec::new_in(frame);
+    let mut ids = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
     for (kind, prefix) in [(LeafKind::MacroFiles, ""), (LeafKind::ScriptFile, FACT_MOUNT), (LeafKind::DepProbes, "")] {
         let start = rows.rows.partition_point(|leaf| (leaf.kind, rows.path(leaf)) < (kind, prefix));
         for (at, leaf) in rows.rows.iter().enumerate().skip(start) {

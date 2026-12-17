@@ -249,7 +249,7 @@ fn stale_older_format_answer_in_worktree_falls_back_to_current_base_and_control_
             .expect("store").expect("A2 pointer").expect("current answer").key;
         let held = opened.lent.get(&CasKey(current_key.0)).expect("store").expect("sealed pointer");
         let (pointer, leaves) = crate::seal::open(held.bytes, crate::seal::Plant::None).expect("valid seal");
-        let mut stale_ptr = blaze_own::Vec::from_slice_in(pointer, &frame);
+        let mut stale_ptr = blaze_run::guarded::GuardedVec::from_slice_in(pointer, frame.arena().alloc());
         stale_ptr[..4].copy_from_slice(b"BELA");
         let sealed = crate::seal::seal(&stale_ptr, leaves, &frame).expect("seal stale ptr");
         drop(stale_ptr);
@@ -481,9 +481,9 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         for (k, b) in encoded.puts.iter() {
             store.put(&cx, *k, b).expect("put updated tool-base page");
         }
-        let mut page_idx = blaze_own::Vec::new_in(opts.heap.shared());
+        let mut page_idx = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
         for (page, page_rows) in encoded.page_records() {
-            let mut keys = blaze_own::Vec::new_in(opts.heap.shared());
+            let mut keys = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
             keys.push(blaze_cas::Key(page.0));
             for &(_, rec) in page_rows {
                 keys.push(blaze_cas::Key(rec.0));
@@ -514,7 +514,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         let sealed = crate::seal::seal(&pointer, &leaves, &frame).expect("seal");
         let ptr_key = blaze_drive::Key(blaze_ids::ContentId::of("blaze-cli engine-check pointer", &sealed));
         store.put(&cx, ptr_key, &sealed).expect("put ptr");
-        let mut direct = blaze_own::Vec::new_in(opts.heap.shared());
+        let mut direct = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
         direct.push(blaze_cas::Key(encoded.root.0));
         direct.extend(encoded.tree_keys().iter().map(|k| blaze_cas::Key(k.0)));
         direct.push(blaze_cas::Key(empty_lines_key.0));
@@ -571,9 +571,9 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         for (k, b) in encoded.puts.iter() {
             store.put(&cx, *k, b).expect("put legacy page");
         }
-        let mut page_idx = blaze_own::Vec::new_in(opts.heap.shared());
+        let mut page_idx = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
         for (page, page_rows) in encoded.page_records() {
-            let mut keys = blaze_own::Vec::new_in(opts.heap.shared());
+            let mut keys = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
             keys.push(blaze_cas::Key(page.0));
             for &(_, rec) in page_rows {
                 keys.push(blaze_cas::Key(rec.0));
@@ -603,7 +603,7 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         let sealed = crate::seal::seal(&pointer, &leaves, &frame).expect("seal");
         let ptr_key = blaze_drive::Key(blaze_ids::ContentId::of("blaze-cli engine-check pointer", &sealed));
         store.put(&cx, ptr_key, &sealed).expect("put ptr");
-        let mut direct = blaze_own::Vec::new_in(opts.heap.shared());
+        let mut direct = blaze_run::guarded::GuardedVec::new_in(opts.heap.alloc());
         direct.push(blaze_cas::Key(encoded.root.0));
         direct.extend(encoded.tree_keys().iter().map(|k| blaze_cas::Key(k.0)));
         direct.push(blaze_cas::Key(empty_lines_key.0));

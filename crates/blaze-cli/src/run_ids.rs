@@ -2903,6 +2903,21 @@ enum VerdictTag {
     Typed = 7,
 }
 
+impl VerdictTag {
+    fn wire_byte(self) -> u8 {
+        match self {
+            Self::Clean => 0,
+            Self::Errors => 1,
+            Self::Incomplete => 2,
+            Self::NoRecord => 3,
+            Self::NotToday => 4,
+            Self::NoValue => 5,
+            Self::Cells => 6,
+            Self::Typed => 7,
+        }
+    }
+}
+
 impl TryFrom<u8> for VerdictTag {
     type Error = u8;
 
@@ -3061,16 +3076,7 @@ fn put_body_row<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, row: &BodyRow) 
         Checked::Absent(Missing::NoValue) => (VerdictTag::NoValue, None, 0, 0),
         Checked::Absent(Missing::Cells) => (VerdictTag::Cells, None, 0, 0),
     };
-    out.push(match tag {
-        VerdictTag::Clean => 0,
-        VerdictTag::Errors => 1,
-        VerdictTag::Incomplete => 2,
-        VerdictTag::NoRecord => 3,
-        VerdictTag::NotToday => 4,
-        VerdictTag::NoValue => 5,
-        VerdictTag::Cells => 6,
-        VerdictTag::Typed => 7,
-    });
+    out.push(tag.wire_byte());
     out.push(name.map_or(0, |name| name.kind.wire_byte()));
     out.extend_from_slice(&rule.to_le_bytes());
     out.extend_from_slice(&errors.to_le_bytes());

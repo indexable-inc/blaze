@@ -966,10 +966,10 @@ mod tests {
 
         let mut builder = TestConeBuilder::new(alloc);
         for i in 0..NUM_TESTS {
-            let item = ItemKey(i as u128 + 1);
+            let item = ItemKey(bstd::int::Cast::<usize, u128>::widen(i) + 1);
             let mid = ItemKey(MID_BASE + u128::from(u32::try_from(i / 2).unwrap_or(0)));
-            let leaf = ItemKey(LEAF_BASE + (i / 2) as u128);
-            let digest = ItemDigest(Hasher::new("jit dst item").part(&(i as u64).to_le_bytes()).finish().0);
+            let leaf = ItemKey(LEAF_BASE + bstd::int::Cast::<usize, u128>::widen(i / 2));
+            let digest = ItemDigest(Hasher::new("jit dst item").part(&(bstd::int::Cast::<usize, u64>::widen(i)).to_le_bytes()).finish().0);
             builder.add_item(item, digest);
             builder.add_item(mid, digest);
             builder.add_item(leaf, digest);
@@ -988,7 +988,7 @@ mod tests {
 
         // Edit 1 leaf (reaches exactly 2 tests out of 200 via 2 hops) plus draw a fault batch on sibling tests.
         let edited_leaf = tape.below(100, "edited_leaf_idx");
-        let changed = [ItemKey(LEAF_BASE + edited_leaf as u128)];
+        let changed = [ItemKey(LEAF_BASE + u128::from(edited_leaf))];
         let plan = compute_affected_tests(
             &map,
             cfg,
@@ -999,7 +999,7 @@ mod tests {
             alloc,
         );
 
-        let width = tape.int_in(2..=8, "pool_width") as usize;
+        let width = tape.int_in(2usize..=8, "pool_width");
         let mut pool = JitPoolCore::new(width, alloc);
         pool.add_skipped_unaffected(plan.tests_skipped_unaffected);
 
@@ -1039,7 +1039,7 @@ mod tests {
             while !pool.has_capacity() {
                 pool.poll_watchdogs(Nanos(now.0 + budget.0 + 1));
             }
-            let start = Nanos(now.0 + (idx as u64) * 1_000);
+            let start = Nanos(now.0 + (bstd::int::Cast::<usize, u64>::widen(idx)) * 1_000);
             let spec = JitTaskSpec { row, test: test_id(row), route, should_panic, budget };
             if !pool.submit(spec, start) {
                 return Err(Broke::Oracle(std::string::String::from("pool submit failed with free capacity")));

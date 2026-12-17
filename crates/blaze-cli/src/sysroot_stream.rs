@@ -3969,12 +3969,12 @@ mod tests {
         // so that skipping 4 of 5 segments saves >> 50% of wire bytes.
         let mut raw_segments: std::vec::Vec<std::vec::Vec<u8, Alloc<'static>>> = std::vec::Vec::new();
         let mut seg_keys: std::vec::Vec<CasKey> = std::vec::Vec::new();
-        for seg_idx in 0..5usize {
+        for seg_idx in 0..5u32 {
             let mut recs: std::vec::Vec<(RecordRef, std::vec::Vec<u8>)> = std::vec::Vec::new();
-            for rec_i in 0..4usize {
+            for rec_i in 0..4u32 {
                 let mut payload = std::vec::Vec::with_capacity(4096);
                 for b in 0..1024u32 {
-                    payload.extend_from_slice(&((seg_idx as u32) * 100_000 + (rec_i as u32) * 2_000 + b).to_le_bytes());
+                    payload.extend_from_slice(&(seg_idx * 100_000 + rec_i * 2_000 + b).to_le_bytes());
                 }
                 let key = ContentId::of("range sysroot test rec", &payload[..32]);
                 if rec_i == 0 {
@@ -4003,6 +4003,8 @@ mod tests {
         let mut bundle_v2 = OwnVec::new_in(alloc);
         let seg_refs_v2: std::vec::Vec<&[u8]> = raw_segments.iter().map(|s| s.as_slice()).collect();
         let sum_v2 = pack_store_bundle(meta, &seg_refs_v2, &mut bundle_v2, alloc).expect("pack v2");
+        let bundle_len = bstd::int::Cast::<usize, u64>::widen(bundle_v2.len());
+        let offset = |at: u64| usize::try_from(at).expect("bundle offset");
         let header = inspect_store_bundle(bundle_v2.as_slice()).expect("v2 header");
         let dir_len = bundle_prefix_len(&header).expect("v2 prefix");
 
@@ -4071,11 +4073,11 @@ mod tests {
                 } else {
                     end
                 };
-                let slice_end = (cap.min(end) as usize).min(bundle_v2.len());
+                let slice_end = offset(cap.min(end)).min(bundle_v2.len());
                 Ok(RangeResponse::Partial {
-                    bytes: bundle_v2.as_slice()[start as usize..slice_end].to_vec(),
+                    bytes: bundle_v2.as_slice()[offset(start)..slice_end].to_vec(),
                     etag: Some("\"etag-v2\"".to_owned()),
-                    total_len: Some(bundle_v2.len() as u64),
+                    total_len: Some(bundle_len),
                 })
             },
             || {
@@ -4095,7 +4097,7 @@ mod tests {
         assert_eq!(inc.segments_fetched, 1);
         assert!(inc.bytes_saved_via_range > 0, "must report exact bytes saved via HTTP Range");
         assert!(
-            inc.wire_bytes < bundle_v2.len() as u64 / 2,
+            inc.wire_bytes < bundle_len / 2,
             "incremental pull must transfer << full bundle: wire={} full={}",
             inc.wire_bytes,
             bundle_v2.len()
@@ -4118,11 +4120,11 @@ mod tests {
             |_, _| {},
             |start, end| {
                 noop_ranges += 1;
-                let slice_end = (end.min(dir_len) as usize).min(bundle_v2.len());
+                let slice_end = offset(end.min(dir_len)).min(bundle_v2.len());
                 Ok(RangeResponse::Partial {
-                    bytes: bundle_v2.as_slice()[start as usize..slice_end].to_vec(),
+                    bytes: bundle_v2.as_slice()[offset(start)..slice_end].to_vec(),
                     etag: Some("\"etag-v2\"".to_owned()),
-                    total_len: Some(bundle_v2.len() as u64),
+                    total_len: Some(bundle_len),
                 })
             },
             || -> Result<std::vec::Vec<u8>, SysrootError> { unreachable!("up-to-date store must not open full GET") },
@@ -4177,11 +4179,11 @@ mod tests {
             |_, _| {},
             |start, end| {
                 pinned_ranges += 1;
-                let slice_end = (end.min(dir_len) as usize).min(bundle_v2.len());
+                let slice_end = offset(end.min(dir_len)).min(bundle_v2.len());
                 Ok(RangeResponse::Partial {
-                    bytes: bundle_v2.as_slice()[start as usize..slice_end].to_vec(),
+                    bytes: bundle_v2.as_slice()[offset(start)..slice_end].to_vec(),
                     etag: Some("\"etag-v2\"".to_owned()),
-                    total_len: Some(bundle_v2.len() as u64),
+                    total_len: Some(bundle_len),
                 })
             },
             || -> Result<std::vec::Vec<u8>, SysrootError> {
@@ -4238,18 +4240,18 @@ mod tests {
             |start, end| {
                 if start == 0 {
                     Ok(RangeResponse::Partial {
-                        bytes: bundle_v2.as_slice()[..dir_len as usize].to_vec(),
+                        bytes: bundle_v2.as_slice()[..offset(dir_len)].to_vec(),
                         etag: Some("\"etag-v2\"".to_owned()),
-                        total_len: Some(bundle_v2.len() as u64),
+                        total_len: Some(bundle_len),
                     })
                 } else {
-                    let mut slice = bundle_v2.as_slice()[start as usize..end as usize].to_vec();
+                    let mut slice = bundle_v2.as_slice()[offset(start)..offset(end)].to_vec();
                     let last = slice.len() - 1;
                     slice[last] ^= 0x01;
                     Ok(RangeResponse::Partial {
                         bytes: slice,
                         etag: Some("\"etag-v2\"".to_owned()),
-                        total_len: Some(bundle_v2.len() as u64),
+                        total_len: Some(bundle_len),
                     })
                 }
             },

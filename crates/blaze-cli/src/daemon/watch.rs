@@ -506,20 +506,22 @@ impl ChangedSince for Shipped<'_> {
         if now == Cursor::None || batch.root != cwd {
             return Ok(Taken::direct_sweep(clock, frame));
         }
-        let mut names = blaze_own::Vec::new_in(frame);
         let exact = batch.covers(stored);
+        let mut names: &[&str] = &[];
         if exact {
             if let DirtySnapshot::Dirty { paths, .. } = &batch.dirty {
-                for path in paths {
+                let slots = frame.alloc_slice_fill_with(paths.len(), |_| "");
+                for (slot, path) in slots.iter_mut().zip(paths) {
                     let Some(name) = path.to_str() else { return Ok(Taken::direct_sweep(clock, frame)) };
-                    names.push(&*frame.alloc_str(name));
+                    *slot = frame.alloc_str(name);
                 }
+                names = slots;
             }
         }
         // A cold/overflowed stream can issue a fresh cursor, but never
         // vouch for the interval preceding it. NoCursor marks every row.
         let since = if exact { stored } else { Stored::NONE };
-        taken.vouched(since, names.into_bump_slice(), now);
+        taken.vouched(since, names, now);
         Ok(taken)
     }
 }

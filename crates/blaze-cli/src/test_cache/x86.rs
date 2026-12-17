@@ -194,7 +194,7 @@ pub(super) fn proves_call(
 mod tests {
     use super::super::{NotKept, PurityDetail, StdPurityGrant, check_record_purity_with_grant};
     use blaze_sys::posix::thread::{_SC_NPROCESSORS_ONLN, _SC_PAGESIZE};
-    use blaze_tier::record::{Emitted, Reloc, RelocKind, encode, seal};
+    use blaze_tier::record::{Emitted, Reloc, RelocKind, encoded, seal};
 
     fn check(name: &str, before_disp: &[u8], after_disp: &[u8], kind: RelocKind, pure: bool) {
         let alloc = blaze_own::testing::heap().alloc();
@@ -206,10 +206,9 @@ mod tests {
             let target = rec.outside(name);
             let at = u32::try_from(before_disp.len()).expect("short call fixture");
             rec.relocs.push(Reloc { at, kind, in_relro: false, target, addend: -4 });
-            let mut bytes = blaze_own::Vec::new_in(alloc);
-            encode(&seal(rec).expect("valid x86 call record"), &mut bytes);
+            let bytes = encoded(&seal(rec).expect("valid x86 call record"), alloc);
             let expected = if pure { Ok(()) } else { Err((NotKept::Foreign, PurityDetail::Symbol(name))) };
-            assert_eq!(check_record_purity_with_grant(&bytes, StdPurityGrant::None), expected);
+            assert_eq!(check_record_purity_with_grant(bytes.as_slice(), StdPurityGrant::None), expected);
         }
     }
 

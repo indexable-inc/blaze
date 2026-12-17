@@ -304,7 +304,7 @@ fn route(argv: &[String]) -> io::Result<Option<Route>> {
         bstd::error::ignored(error, crate::Ignore::ReturnedAsText);
         failure
     })?;
-    let mut words = blaze_own::Vec::with_capacity_in(command.len(), &frame);
+    let mut words = blaze_run::guarded::GuardedVec::with_capacity_in(command.len(), frame.arena().alloc());
     words.extend(command.iter().map(String::as_str));
     let flags = match crate::parse_command_words(words.as_slice(), &frame, |_| {}) {
         Ok(flags) => flags,

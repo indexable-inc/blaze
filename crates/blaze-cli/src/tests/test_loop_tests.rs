@@ -27,6 +27,7 @@
 //! `test test_loop::tests::control_a_kept_failure_is_caught ... ok`,
 //! `test test_loop::tests::control_a_pass_for_a_test_not_run_is_caught ... ok`.
 
+use bstd::int::Int as _;
 use blaze_own::Alloc;
 
 use crate::guarded::Scratch;
@@ -47,16 +48,16 @@ const DEADLINE: Nanos = Nanos(50_000_000);
 fn id(i: usize) -> TestId {
     let mut bytes = [0u8; 32];
     bytes[0] = 0x40;
-    bytes[1] = i as u8;
+    bytes[1] = u8::try_from(i).expect("fixture id fits u8");
     TestId(bytes)
 }
 
 fn index_of(test: TestId) -> usize {
-    test.0[1] as usize
+    usize::from(test.0[1])
 }
 
 fn function(f: usize) -> FnName {
-    FnName([0x10 + f as u8; 32])
+    FnName([0x10 + u8::try_from(f).expect("fixture id fits u8"); 32])
 }
 
 /// The two functions test `i` enters: every function is entered by some test.
@@ -74,9 +75,9 @@ fn holders(f: usize) -> Scratch<'static, usize> {
 
 fn address(i: usize, versions: &[u64; FNS]) -> Address {
     let mut bytes = [0u8; 32];
-    bytes[0] = i as u8 + 1;
+    bytes[0] = u8::try_from(i).expect("fixture id fits u8") + 1;
     for (k, f) in asks_of(i).iter().enumerate() {
-        bytes[1 + k] = *f as u8;
+        bytes[1 + k] = u8::try_from(*f).expect("fixture id fits u8");
         bytes[8 + 8 * k..16 + 8 * k].copy_from_slice(&versions[*f].to_le_bytes());
     }
     Address(bytes)
@@ -96,19 +97,19 @@ fn tests_record() -> &'static [u8] {
         let mut spans = [(0u32, 0u32); TESTS];
         for (i, span) in spans.iter_mut().enumerate() {
             let path = format!("m::t{i}");
-            *span = (strings.len() as u32, path.len() as u32);
+            *span = (u32::try_from(strings.len()).expect("fixture size fits u32"), u32::try_from(path.len()).expect("fixture size fits u32"));
             strings.extend_from_slice(path.as_bytes());
         }
         let mut out = crate::guarded::Scratch::new();
         out.extend_from_slice(b"BZTS");
         put32(&mut out, 1);
-        put32(&mut out, TESTS as u32);
-        put32(&mut out, (64 + 64 * TESTS) as u32);
-        put32(&mut out, strings.len() as u32);
+        put32(&mut out, u32::try_from(TESTS).expect("fixture size fits u32"));
+        put32(&mut out, u32::try_from(64 + 64 * TESTS).expect("fixture size fits u32"));
+        put32(&mut out, u32::try_from(strings.len()).expect("fixture size fits u32"));
         out.resize(32, 0);
         out.extend_from_slice(&[0x7e; 32]);
         for (i, (start, len)) in spans.iter().enumerate() {
-            out.extend_from_slice(&[0x50 + i as u8; 32]);
+            out.extend_from_slice(&[0x50 + u8::try_from(i).expect("fixture id fits u8"); 32]);
             for word in [*start, *len, 0, 0, 0, 0, 0, 0] {
                 put32(&mut out, word);
             }
@@ -217,7 +218,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
     let tests = tests_record();
     let ids: [TestId; TESTS] = core::array::from_fn(id);
     let skip: [&str; 0] = [];
-    let width = 1 + tape.index(4, "width") as u32;
+    let width = 1 + u32::try_from(tape.index(4, "width")).expect("fixture size fits u32");
     let config = LoopConfig {
         plan: Config { width, deadline: DEADLINE, run_all: false, ignored: Ignored::Skip, benches: false, filter: Filter::All, skip: &skip, fail_fast: blaze_run::plan::FailFast::Off },
         style: Style::text(80, false),
@@ -273,7 +274,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
                         } else if world.hang == Some(i) {
                             with alloc = g { running.push((i, now, None)) };
                         } else {
-                            let micros = 1_000 * (1 + tape.index(5, "duration") as u64);
+                            let micros = 1_000 * (1 + tape.index(5, "duration").widen_to::<u64>());
                             with alloc = g { running.push((i, now, Some(now.after(Nanos(micros * 1_000))))) };
                         }
                     }
@@ -511,7 +512,7 @@ fn scenario(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     asked_exactly(&sixth, &wanted, "the tests asked while nothing builds")?;
     let n = wanted.len();
     let honest = !sixth.status.passed()
-        && sixth.status.not_run as usize == n
+        && bstd::int::idx(sixth.status.not_run) == n
         && !sixth.text().contains("test result: ok")
         && sixth.text().contains(&format!("; {n} could not be run yet"));
     if !honest {

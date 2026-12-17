@@ -2726,7 +2726,7 @@ mod tests {
     fn only_a_matching_snapshot_skips_every_source_probe() {
         use crate::source_tree::{ActiveSourceTreeGuard, SourceTree};
         use blaze_git::ObjectKind;
-        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
+        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store_planted};
         use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit_into, encode_tree_into};
         let io = Io::simulated(SimWorld::new(8, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
@@ -2747,8 +2747,8 @@ mod tests {
         let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1, tz: "+0000" };
         with alloc = alloc { encode_commit_into(oid, &[], author, author, "demo", &mut scratch); }
         let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
-        let mut pack = blaze_own::Vec::new_in(alloc);
-        write_pack_from_store(&store, &[sha, oid, blob], PackWriteOpts::FAST, alloc, &mut pack).expect("pack");
+        let mut pack = with alloc = alloc { crate::guarded::Scratch::new() };
+        write_pack_from_store_planted(&store, &[sha, oid, blob], PackWriteOpts::FAST, alloc, &mut pack, blaze_own::planted::NoPlant).expect("pack");
         let imported = SourceTree::open_or_import_remote_pack(sha, pack.as_slice(), heap).expect("import");
         let record = imported.encode_verified().expect("encode verified tree");
         let tree = std::sync::Arc::new(SourceTree::open_verified(sha, &record, heap).expect("verify"));
@@ -3368,7 +3368,7 @@ mod tests {
 
         // Oversized corrupted record (> MAX_RECORD_BYTES) is rejected as NONE before allocating in
         // BOTH sweep and primary DirStore::get_c_probe readers.
-        let oversized = std::vec![0u8; (blaze_proc_macro::probe_clang::MAX_RECORD_BYTES as usize) + 1];
+        let oversized = std::vec![0u8; usize::try_from(blaze_proc_macro::probe_clang::MAX_RECORD_BYTES).expect("record size") + 1];
         home.publish(&cx, &Path::new(&rel_a).expect("rel_a"), Content::bytes(&oversized), Durable::No).expect("oversized A");
         assert_eq!(
             read_c_probe_reply_with(Some((&cx, &home)), parsed_a, key_a_hex, &active_answerer, &active_pin, &active_sdk, alloc).unwrap(),

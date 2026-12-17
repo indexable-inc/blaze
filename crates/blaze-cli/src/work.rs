@@ -9,6 +9,7 @@ use blaze_drive::{Input, Kind, Locate, Name, Part, TaskFailure, Want, Why};
 use crate::store::Store;
 use blaze_ids::ContentId;
 use blaze_own::Vec;
+use blaze_run::guarded::GuardedVec;
 use core::alloc::Allocator;
 use std::alloc::Global;
 use blaze_surface::{Edition, ItemDetail, ItemKind};
@@ -164,7 +165,7 @@ pub(crate) struct Record<A: Allocator + Copy> {
     /// Content-addressed sidecar records owned by the task and pinned beside it via `index_beside`
     /// (D189 `HeldBodiesRecord`, `TreeRecord`, `MacroEffect`-enriched `ItemsRecord`), kept apart
     /// from [`Record::extras`] so macro-expansion accounting (`ExtraLine`) counts only expansions.
-    pub(crate) sidecars: Vec<(ContentId, Vec<u8, Global>), Global>,
+    pub(crate) sidecars: std::vec::Vec<(ContentId, std::vec::Vec<u8>)>,
 }
 
 /// A task's records beside its own ([`Record::extras`]): each distinct one once, sorted by key,
@@ -271,7 +272,7 @@ impl<A: Allocator + Copy> Record<A> {
             body_facts: Vec::new_in(alloc),
             covered: Vec::new_in(alloc),
             extras: Extras::none(),
-            sidecars: Vec::new_in(Global),
+            sidecars: std::vec::Vec::new(),
         }
     }
 
@@ -309,15 +310,7 @@ impl<A: Allocator + Copy> Record<A> {
             body_facts: copied_in(&self.body_facts, frame)?,
             covered: copied_in(&self.covered, frame)?,
             extras: self.extras.copied(),
-            sidecars: {
-                let mut copied = Vec::with_capacity_in(self.sidecars.len(), Global);
-                for (key, bytes) in self.sidecars.iter() {
-                    let mut copy = Vec::with_capacity_in(bytes.len(), Global);
-                    copy.extend_from_slice(bytes);
-                    copied.push((*key, copy));
-                }
-                copied
-            },
+            sidecars: self.sidecars.clone(),
         })
     }
 
@@ -402,7 +395,7 @@ impl<A: Allocator + Copy> Record<A> {
             return 0;
         }
         let bytes: usize = self.sidecars.iter().map(|(_, b)| b.len()).sum();
-        self.sidecars = Vec::new_in(Global);
+        self.sidecars = std::vec::Vec::new();
         bytes
     }
 
@@ -1166,11 +1159,9 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 }
             }
             for found in includes.iter() {
-                let mut child = Vec::new_in(scratch);
-                child.extend_from_slice(dir.as_bytes());
-                if path_literal(found.literal, scratch).and_then(|rel| join_allow_above(&mut child, &rel)).is_err() {
+                let Ok(child) = join_allow_above(dir.as_bytes(), found.literal, scratch) else {
                     continue;
-                }
+                };
                 let name = Name::file(&child);
                 // One part a file: a second call of it, or a file also included as items.
                 if !part_names.insert(name) {
@@ -1195,7 +1186,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             // Its syntax errors are its record's alone. What it reads of its
             // file and of other files is in its read list (its file's `Surface`, each head's
             // `Signature`), not in its key (D114).
-            let mut bodies = Vec::new_in(scratch);
+            let mut bodies = GuardedVec::new_in(erased.handle());
             for item in outline.items() {
                 if let Some(body) = checked_body(&outline, item) {
                     let name = body_name(job.name, &outline, item, text);
@@ -1281,7 +1272,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 name: job.name, out, parts, findings, messages, payload, handed: Handed::None, paths, path_bytes,
                 outlined_text: std::sync::OnceLock::from(Some(crate::sweep::SourceSnapshot::verified(path, job.expect, text))),
                 reads: Vec::new_in(held), cells: Vec::new_in(held), body_facts: Vec::new_in(held),
-                covered: Vec::new_in(held), extras: Extras::none(), sidecars: Vec::new_in(Global),
+                covered: Vec::new_in(held), extras: Extras::none(), sidecars: std::vec::Vec::new(),
             }))
         }
     }
@@ -1610,13 +1601,14 @@ fn module_file<'f, 't>(
     item: &blaze_surface::Item,
     segment: Segment<'t>,
     frame: &'f Frame,
-) -> Result<Vec<u8, &'f Frame>, &'static str> {
+) -> Result<GuardedVec<'f, u8>, &'static str> {
     let (dir, stem) = match path.rfind('/') {
         Some(at) => (&path[..at], &path[at + 1..]),
         None => ("", path),
     };
     // The enclosing inline modules, innermost first.
-    let mut chain: Vec<Segment<'t>, &Frame> = Vec::new_in(frame);
+    let alloc = frame.arena().alloc();
+    let mut chain = GuardedVec::new_in(alloc);
     let mut parent = item.parent;
     while let Some(at) = parent {
         let entry = outline.item(at);
@@ -1630,8 +1622,7 @@ fn module_file<'f, 't>(
         });
         parent = entry.parent;
     }
-    let mut out = Vec::new_in(frame);
-    out.extend_from_slice(dir.as_bytes());
+    let mut out = GuardedVec::from_slice_in(dir.as_bytes(), alloc);
     let file_relative = chain.is_empty() && matches!(segment, Segment::Attr(_));
     if !owns_dir && !file_relative {
         push_segment(&mut out, edition::strip_source_ext(stem).map_or(stem, |(s, _)| s));
@@ -1683,7 +1674,7 @@ fn is_include(call: &str) -> bool {
 /// `Unlisted`). Debt: the part is opened as a `#[path]` file is, so a `mod x;` line INSIDE an
 /// included file is looked for beside it, where rustc looks from the including module's
 /// directory; the names step's read of the other place is then `Unlisted`, never quiet.
-fn included_file<'f>(path: &str, call: &str, input: &str, frame: &'f Frame) -> Option<Result<Vec<u8, &'f Frame>, &'static str>> {
+fn included_file<'f>(path: &str, call: &str, input: &str, frame: &'f Frame) -> Option<Result<GuardedVec<'f, u8>, &'static str>> {
     if !is_include(call) {
         return None;
     }
@@ -1695,18 +1686,19 @@ fn included_file<'f>(path: &str, call: &str, input: &str, frame: &'f Frame) -> O
         return None;
     }
     let dir = path.rfind('/').map_or("", |at| &path[..at]);
-    let mut out = Vec::new_in(frame);
-    out.extend_from_slice(dir.as_bytes());
     // Issue #1638: relative paths climbing above the workspace root normalize canonically
     // (`../../far/code.rs`) and are outlined as parts; literals we cannot place statically
     // (absolute paths, unsupported escapes, bare `..` chains) return `None` so this file still
     // outlines cleanly and expansion diagnoses the `include!` at its call site.
-    path_literal(literal, frame).and_then(|rel| join_allow_above(&mut out, &rel)).ok().map(|()| Ok(out))
+    match join_allow_above(dir.as_bytes(), literal, frame) {
+        Ok(child) => Some(Ok(child)),
+        Err(_) => None,
+    }
 }
 
 /// A `#[path]` string literal's value: `"..."` with its escapes, or a raw `r#"..."#`.
-fn path_literal<'f>(literal: &str, frame: &'f Frame) -> Result<Vec<u8, &'f Frame>, &'static str> {
-    let mut out = Vec::new_in(frame);
+fn path_literal<'f>(literal: &str, frame: &'f Frame) -> Result<GuardedVec<'f, u8>, &'static str> {
+    let mut out = GuardedVec::new_in(frame.arena().alloc());
     if let Some(raw) = literal.strip_prefix('r') {
         let hashes = raw.len() - raw.trim_start_matches('#').len();
         let body = raw[hashes..].strip_prefix('"').ok_or("a `#[path]` that is no string")?;
@@ -1738,7 +1730,7 @@ fn path_literal<'f>(literal: &str, frame: &'f Frame) -> Result<Vec<u8, &'f Frame
 
 /// `rel` joined onto the checkout-relative directory `out`, `.` and `..` resolved: a path that
 /// is absolute or climbs out of the checkout is refused (it would read outside what is built).
-fn join(out: &mut Vec<u8, &Frame>, rel: &[u8]) -> Result<(), &'static str> {
+fn join(out: &mut GuardedVec<'_, u8>, rel: &[u8]) -> Result<(), &'static str> {
     if rel.first() == Some(&b'/') {
         return Err("an absolute `#[path]`: a module's file is in the checkout");
     }
@@ -1766,18 +1758,18 @@ fn join(out: &mut Vec<u8, &Frame>, rel: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `rel` joined onto `out` (which may itself begin with leading `..` segments when inside an
+/// An include literal joined onto `dir` (which may itself begin with leading `..` segments when inside an
 /// included file above the checkout root), normalizing `.` and `..` lexically and preserving
 /// leading `..` segments that climb above the checkout root (issue #1638). Refuses absolute
 /// paths and paths that leave no filename beneath the reached ancestor.
-fn join_allow_above(out: &mut Vec<u8, &Frame>, rel: &[u8]) -> Result<(), &'static str> {
+fn join_allow_above<'f>(dir: &[u8], literal: &str, frame: &'f Frame) -> Result<GuardedVec<'f, u8>, &'static str> {
+    let rel = path_literal(literal, frame)?;
     if rel.first() == Some(&b'/') {
         return Err("an absolute include path");
     }
-    let frame = *out.allocator();
     let mut up: usize = 0;
-    let mut segs: Vec<Vec<u8, &Frame>, &Frame> = Vec::new_in(frame);
-    for part in out.as_slice().split(|b| *b == b'/').chain(rel.split(|b| *b == b'/')) {
+    let mut segs = GuardedVec::new_in(rel.alloc());
+    for part in dir.split(|b| *b == b'/').chain(rel.split(|b| *b == b'/')) {
         match part {
             b"" | b"." => {}
             b".." => {
@@ -1785,29 +1777,29 @@ fn join_allow_above(out: &mut Vec<u8, &Frame>, rel: &[u8]) -> Result<(), &'stati
                     up = up.checked_add(1).ok_or("include path climbs too far")?;
                 }
             }
-            part => segs.push(Vec::from_slice_in(part, frame)),
+            part => segs.push(part),
         }
     }
     if segs.is_empty() || up > usize::from(u8::MAX) {
         return Err("include path names no file");
     }
-    out.clear();
+    let mut out = GuardedVec::new_in(rel.alloc());
     for _ in 0..up {
         if !out.is_empty() {
             out.push(b'/');
         }
         out.extend_from_slice(b"..");
     }
-    for seg in segs.iter() {
+    for &seg in segs.iter() {
         if !out.is_empty() {
             out.push(b'/');
         }
-        out.extend_from_slice(seg.as_slice());
+        out.extend_from_slice(seg);
     }
-    Ok(())
+    Ok(out)
 }
 
-fn push_segment(out: &mut Vec<u8, &Frame>, segment: &str) {
+fn push_segment(out: &mut GuardedVec<'_, u8>, segment: &str) {
     if !out.is_empty() {
         out.push(b'/');
     }
@@ -1885,7 +1877,7 @@ mod tests {
     /// The `at`th generated id: distinct for each `at`.
     fn id(at: usize, salt: u8) -> ContentId {
         let mut id = [salt; 32];
-        id[..8].copy_from_slice(&(at as u64).to_le_bytes());
+        id[..8].copy_from_slice(&u64::try_from(at).expect("generated id fits u64").to_le_bytes());
         ContentId(id)
     }
 

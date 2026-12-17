@@ -13,7 +13,7 @@
 use blaze_drive::{Locate, Name, Part, Task, WireError, WireWhy};
 use blaze_ids::ContentId;
 use blaze_manifest::layout::{self, Entry, Layout, LayoutError, Need, Pass, Source, Span};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_surface::Edition;
 use blaze_unit_graph::{StdIs, UnitKind, implicit};
 use bstd::cx::Cx;
@@ -58,7 +58,7 @@ const MANIFEST: &str = "Cargo.toml";
 const LOCK: &str = "Cargo.lock";
 
 type ScopeStr = blaze_own::String<blaze_own::SharedAlloc<'static>>;
-type ScopeList = blaze_own::Vec<ScopeStr, blaze_own::SharedAlloc<'static>>;
+type ScopeList = GuardedVec<'static, ScopeStr>;
 
 struct ActiveCliScope {
     manifest_path: Option<ScopeStr>,
@@ -136,7 +136,7 @@ impl ActivePackagesGuard {
         let next = if packages.is_empty() {
             None
         } else {
-            let mut list = blaze_own::Vec::with_capacity_in(packages.len(), shared);
+            let mut list = GuardedVec::with_capacity_in(packages.len(), shared.local());
             for s in packages {
                 list.push(blaze_own::String::from_str_in(s, shared));
             }
@@ -172,13 +172,13 @@ pub(crate) fn active_include_tests() -> bool {
 
 /// Returns the active command's `-p` / `--package` selections copied into `frame`, empty when
 /// the whole workspace is selected.
-pub(crate) fn active_packages<'f>(frame: &'f Frame) -> Vec<&'f str, &'f Frame> {
+pub(crate) fn active_packages<'f>(frame: &'f Frame) -> GuardedVec<'f, &'f str> {
     ACTIVE_CLI_SCOPE.with(|cell| {
         let borrowed = cell.borrow();
         let Some(pkgs) = borrowed.packages.as_ref() else {
-            return Vec::new_in(frame);
+            return GuardedVec::new_in(frame.arena().alloc());
         };
-        let mut out = Vec::with_capacity_in(pkgs.len(), frame);
+        let mut out = GuardedVec::with_capacity_in(pkgs.len(), frame.arena().alloc());
         for pkg in pkgs.iter() {
             out.push(&*frame.alloc_str(pkg.as_str()));
         }
@@ -1265,10 +1265,10 @@ pub(crate) fn script_closure_digests<'f>(
     rows: &mut Rows<'_>,
     frame: &'f Frame,
     heap: Alloc<'static>,
-) -> Result<Result<blaze_own::Vec<(ContentId, ContentId), Alloc<'static>>, crate::names::ScriptClosure>, CliError> {
+) -> Result<Result<blaze_run::guarded::GuardedVec<'static, (ContentId, ContentId)>, crate::names::ScriptClosure>, CliError> {
     let roots = modules.map(|(subject, package, version)| ClosureRoot { subject, package, version, own: OwnDir::Out });
     let walked = closure_digests(cx, root, stamps, roots, lock, checkout_dirs, standing_followed, rows, frame)?;
-    let mut digests = blaze_own::Vec::with_capacity_in(walked.len(), heap);
+    let mut digests = blaze_run::guarded::GuardedVec::with_capacity_in(walked.len(), heap);
     for one in walked.iter() {
         if !one.locked {
             return Ok(Err(crate::names::ScriptClosure::NoLockEntry { package: one.package, version: one.version }));
@@ -2227,7 +2227,7 @@ mod tests {
         let erased = blaze_own::Erased::new(frame);
         let alloc = erased.handle();
         let source = ContentId::of("workspace units test", b"layout");
-        let mut members = Vec::new_in(frame);
+        let mut members = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
         for path in [b"b/Cargo.toml".as_slice(), b"a/Cargo.toml"] {
             let name = Name::manifest(path);
             let mut member = Made::new_in(name, frame);
@@ -2307,9 +2307,9 @@ mod tests {
         // Under the blaze edition the line naming bstd is the toolchain's crate named again: the
         // finding is the whole line with its newline, which its fix deletes.
         let line = "bstd = { package = \"blaze-std\", path = \"/Volumes/Projects/blaze-macbuild-1112/crates/blaze-std\" }\n";
-        assert_eq!((*rule, &HELLO[*start as usize..*end as usize], &member.messages[*at..*to]), (TOOLCHAIN_NAMED, line, &b"bstd"[..]));
-        let mut fixed = std::string::String::from(&HELLO[..*start as usize]);
-        fixed.push_str(&HELLO[*end as usize..]);
+        assert_eq!((*rule, &HELLO[bstd::int::idx(*start)..bstd::int::idx(*end)], &member.messages[*at..*to]), (TOOLCHAIN_NAMED, line, &b"bstd"[..]));
+        let mut fixed = std::string::String::from(&HELLO[..bstd::int::idx(*start)]);
+        fixed.push_str(&HELLO[bstd::int::idx(*end)..]);
         assert_eq!(fixed, "[package]\nname = \"hello-world\"\nversion = \"0.1.0\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\n");
         // What it read: the manifest, and the listing of `src`.
         let read: std::vec::Vec<&str> = rows.rows.iter().map(|leaf| rows.path(leaf)).collect();
@@ -2398,7 +2398,7 @@ mod tests {
                         };
                         let message = script.map_or_else(|| "pkg".to_owned(), |path| format!("pkg\x1f{path}"));
                         assert_eq!(*rule, expected_rule);
-                        assert_eq!(&manifest[*start as usize..*end as usize], line);
+                        assert_eq!(&manifest[bstd::int::idx(*start)..bstd::int::idx(*end)], line);
                         assert_eq!(&made.messages[*at..*to], message.as_bytes());
                     } else {
                         assert!(made.findings.is_empty(), "{:?}", core::str::from_utf8(&made.messages));
@@ -2689,7 +2689,7 @@ mod tests {
                 fs.root().publish(&cx, &path, Content::bytes(&bytes), Durable::No).expect("install fixture");
             }
             let mut shelf = crate::toolchain::HomeShelf::open(&cx, &fs, "/h", frame).expect("shelf");
-            let mut records: Vec<(ContentId, &[u8]), &Frame> = Vec::new_in(frame);
+            let mut records: GuardedVec<'_, (ContentId, &[u8])> = GuardedVec::new_in(frame.arena().alloc());
             let mut registry = |name: &str, version: &str, byte: u8, manifest: &str| {
                 // A prefix-only checksum key must fail the archive substitution control.
                 let mut sha256 = [0; 32];
@@ -2736,7 +2736,7 @@ mod tests {
             let members = WorkspaceUnits::open(&packed).expect("BWU1");
             let member_out = members.out(members.index(Name::manifest(format!("{dir}/app/Cargo.toml").as_bytes())).expect("app")).expect("app digest");
             let lock = laid.lock.as_ref().expect("lock");
-            let target = || TargetDesc::new(TRIPLE, Vec::new_in(heap.alloc()), heap.alloc());
+            let target = || TargetDesc::new(TRIPLE, [], heap.alloc());
             let graph = crate::graph::Graph::new(laid.parts.take().expect("graph parts"), lock, source, target(), target(), false, heap, frame);
             let archives = Archives(&records);
             let unheld = Unheld { failed: &[], refused: &[] };
@@ -2744,7 +2744,7 @@ mod tests {
             let GraphEntry::Made(made) = result else { panic!("all archives supplied") };
             assert!(made.findings.is_empty() && made.left_out.is_empty(), "fixture must resolve every package cleanly");
             let decoded = blaze_unit_graph::record::decode(made.record.as_slice(), alloc).expect("unit graph");
-            let mut paths = Vec::new_in(frame);
+            let mut paths = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
             paths.extend(graph.member_dirs().iter().map(|d| CheckoutPath { id: d.id, dir: d.dir.as_str(), kind: d.kind }));
             let mut store = StoreSources::new(lock.lock, archives, PackView::open_source, alloc).expect("store");
             let mut packages = Fetched { store: &mut store, paths: &paths, lock: lock.lock, alloc: erased.bump() };
@@ -2847,9 +2847,9 @@ version = \"0.1.0\"
             let mut laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), blaze_own::testing::heap(), frame, erased.handle()).expect("laid");
             let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
             let heap = blaze_own::testing::heap();
-            let mut tracked = blaze_own::Vec::new_in(heap.alloc());
+            let mut tracked = blaze_run::guarded::GuardedVec::new_in(heap.alloc());
             tracked.extend(rows.rows.iter().filter(|l| !l.absent()).map(|l| blaze_own::String::from_str_in(rows.path(l), heap.alloc())));
-            let mut path_roots = blaze_own::Vec::new_in(heap.alloc());
+            let mut path_roots = blaze_run::guarded::GuardedVec::new_in(heap.alloc());
             path_roots.extend(laid.path_roots.iter().map(|(p, _)| blaze_own::String::from_str_in(p, heap.alloc())));
             let parts = laid.parts.take().expect("graph parts");
             let lock = laid.lock.as_ref().expect("lock");
@@ -2858,7 +2858,7 @@ version = \"0.1.0\"
                 cfg: blaze_unit_graph::scratch(heap.alloc()),
             };
             let graph = crate::graph::Graph::new(parts, lock, source, desc(), desc(), false, heap, frame);
-            let mut dirs = blaze_own::Vec::new_in(heap.alloc());
+            let mut dirs = blaze_run::guarded::GuardedVec::new_in(heap.alloc());
             dirs.extend(graph.member_dirs().iter().map(|d| (blaze_own::String::from_str_in(d.dir.as_str(), heap.alloc()), d.kind)));
             struct NoRecords;
             impl<'a> blaze_unit_graph::Records<'a> for NoRecords {
@@ -2870,7 +2870,7 @@ version = \"0.1.0\"
             let resolved = match blaze_drive::unit_graph_task::run(graph.inputs(), lock.lock, NoRecords, blaze_fetch::pack::PackView::open_source_put, unheld, heap.alloc()) {
                 Ok(blaze_drive::unit_graph_task::Entry::Made(made)) => {
                     let decoded = blaze_unit_graph::record::decode(made.record.as_slice(), heap.alloc()).expect("decode graph");
-                    let mut names = blaze_own::Vec::new_in(heap.alloc());
+                    let mut names = blaze_run::guarded::GuardedVec::new_in(heap.alloc());
                     names.extend(decoded.graph.units.iter().map(|u| blaze_own::String::from_str_in(u.name.as_str(), heap.alloc())));
                     Ok(names)
                 }
@@ -3303,7 +3303,7 @@ version = \"0.1.0\"
                         let row = wording(Area::Cli, *rule).expect("warn wording");
                         assert_eq!(row.kind, Kind::Warning);
                         assert_eq!(row.kind.severity(policy), Severity::Warning);
-                        assert_eq!(&app_blaze[*start as usize..*end as usize], *line);
+                        assert_eq!(&app_blaze[bstd::int::idx(*start)..bstd::int::idx(*end)], *line);
                         assert_eq!(&app.messages[*at..*to], msg.as_bytes());
                     }
                     if idx == 0 {
@@ -3337,7 +3337,7 @@ version = \"0.1.0\"
                     let row = wording(Area::Cli, *rule).expect("error wording");
                     assert_eq!(row.kind, Kind::Error);
                     assert_eq!(row.kind.severity(policy), Severity::Error);
-                    assert_eq!(&app_blaze[*start as usize..*end as usize], *line);
+                    assert_eq!(&app_blaze[bstd::int::idx(*start)..bstd::int::idx(*end)], *line);
                     assert_eq!(&app.messages[*at..*to], msg.as_bytes());
                 }
             },
@@ -3630,21 +3630,21 @@ version = \"0.29.0\"
         };
         let (u_a, (sd_a, sp_a, sk_a), (rd_a, rp_a, rk_a), macro_dirs) = run_once("pub fn v1() {}", "pub fn rt_v1() {}");
         let macro_dirs = macro_dirs.as_slice();
-        let mut unique = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+        let mut unique = blaze_run::guarded::GuardedVec::new_in(blaze_own::testing::heap().alloc());
         for d in macro_dirs.iter() {
             unique.push(d.as_str());
         }
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), macro_dirs.len(), "no duplicate MacroFiles rows: {macro_dirs:?}");
-        assert!(unique.scan_for(&"vendor/sqlx-postgres").is_some(), "direct patched dep under sqlx-macros must have MacroFiles: {macro_dirs:?}");
-        assert!(unique.scan_for(&"vendor/aws-lc-sys").is_some(), "transitive vendored path dep under sqlx-macros must have MacroFiles: {macro_dirs:?}");
-        assert!(unique.scan_for(&"crates/patched-member").is_some(), "patched workspace member under sqlx-macros must have MacroFiles: {macro_dirs:?}");
-        assert!(unique.scan_for(&"vendor/rasn-derive-impl").is_some(), "patched dep under rasn-derive must have MacroFiles: {macro_dirs:?}");
-        assert!(unique.scan_for(&"vendor/patched-runtime").is_none(), "used runtime [patch.crates-io] dep must NOT get MacroFiles (rule 60): {macro_dirs:?}");
-        assert!(unique.scan_for(&"crates/app").is_none(), "regular app member must not be eagerly swept (rule 60): {macro_dirs:?}");
-        assert!(unique.scan_for(&"crates/unrelated").is_none(), "unrelated workspace member must not be eagerly swept (rule 60): {macro_dirs:?}");
-        assert!(unique.scan_for(&"vendor/unused").is_none(), "unused patch must not be eagerly swept (rule 60): {macro_dirs:?}");
+        assert!(unique.contains(&"vendor/sqlx-postgres"), "direct patched dep under sqlx-macros must have MacroFiles: {macro_dirs:?}");
+        assert!(unique.contains(&"vendor/aws-lc-sys"), "transitive vendored path dep under sqlx-macros must have MacroFiles: {macro_dirs:?}");
+        assert!(unique.contains(&"crates/patched-member"), "patched workspace member under sqlx-macros must have MacroFiles: {macro_dirs:?}");
+        assert!(unique.contains(&"vendor/rasn-derive-impl"), "patched dep under rasn-derive must have MacroFiles: {macro_dirs:?}");
+        assert!(!unique.contains(&"vendor/patched-runtime"), "used runtime [patch.crates-io] dep must NOT get MacroFiles (rule 60): {macro_dirs:?}");
+        assert!(!unique.contains(&"crates/app"), "regular app member must not be eagerly swept (rule 60): {macro_dirs:?}");
+        assert!(!unique.contains(&"crates/unrelated"), "unrelated workspace member must not be eagerly swept (rule 60): {macro_dirs:?}");
+        assert!(!unique.contains(&"vendor/unused"), "unused patch must not be eagerly swept (rule 60): {macro_dirs:?}");
         // Editing the used runtime patch leaves units_source and BOTH proc-macros untouched (rule 60).
         let (u_rt, (sd_rt, sp_rt, sk_rt), (rd_rt, rp_rt, rk_rt), _) = run_once("pub fn v1() {}", "pub fn rt_v2_edited() {}");
         assert_eq!(u_a, u_rt, "editing used runtime patch must NOT invalidate units_source (rule 60)");
@@ -3833,7 +3833,7 @@ unibind-test-support = { path = \"../unibind-test-support\" }
         };
         let (src_a, macro_dirs, key_a) = run_once("pub fn s1() {}");
         let macro_dirs = macro_dirs.as_slice();
-        let mut unique = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+        let mut unique = blaze_run::guarded::GuardedVec::new_in(blaze_own::testing::heap().alloc());
         for d in macro_dirs.iter() {
             unique.push(d.as_str());
         }
@@ -3991,7 +3991,7 @@ dev-dep = { path = \"../dev-dep\" }
             hasher.update(&subject.0);
             for part in [files, deps.as_deref()] {
                 let part = part.unwrap_or("");
-                hasher.update(&(part.len() as u64).to_le_bytes());
+                hasher.update(&u64::try_from(part.len()).expect("part length").to_le_bytes());
                 hasher.update(part.as_bytes());
             }
             let sub = hasher.finish();
@@ -4539,7 +4539,7 @@ build-helper = { path = \"../build-helper\" }
             let mut rows = Rows::new_in(frame);
             let _guard = ActivePackagesGuard::enter(&["macro-user"], heap.shared());
             let mut laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("laid macro-user");
-            let mut dirs = Vec::new_in(frame);
+            let mut dirs = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
             for leaf in rows.of(sweep::LeafKind::MacroFiles) {
                 dirs.push(rows.path(leaf));
             }
@@ -4584,7 +4584,7 @@ build-helper = { path = \"../build-helper\" }
             )
             .expect("io")
             .expect("locked");
-            let mut dirs = Vec::new_in(frame);
+            let mut dirs = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
             for leaf in rows.of(sweep::LeafKind::MacroFiles) {
                 dirs.push(rows.path(leaf));
             }

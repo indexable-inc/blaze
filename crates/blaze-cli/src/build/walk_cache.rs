@@ -177,7 +177,7 @@ pub(super) fn flush_worker_typed_batches<'a, D: blaze_core::Driver>(
                 }
                 continue;
             }
-            let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, put.bytes.as_slice())
+            let wrote = crate::engine_body_record::put_dep_typed_if_absent(lent, put.key, put.class, &put.bytes)
                 .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain typed body", why }, heap))?;
             match put.class {
                 blaze_ladder::code_records::CodeClass::Program => with alloc = heap.alloc() { dep_typed_program.push(cas_key) },

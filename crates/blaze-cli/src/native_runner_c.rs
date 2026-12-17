@@ -1763,7 +1763,7 @@ mod dep_out_tests {
         }
         let mut record = blaze_build_script::guarded::GuardedVec::new_in(alloc);
         outputs.encode_into(&mut record);
-        let mut bytes = std::vec![crate::scripts::RanAs::Native as u8];
+        let mut bytes = std::vec![crate::scripts::RanAs::Native.wire_byte()];
         bytes.extend_from_slice(&record);
         std::boxed::Box::leak(bytes.into_boxed_slice())
     }

@@ -571,10 +571,9 @@ fn converse<'f>(cx: &Cx, conn: &Conn, asking: &mut Asking, clock: &Clock, born: 
                 Ok(body) => {
                     // The names borrow the body: kept in the request's frame.
                     let body: &'f [u8] = frame.alloc_slice_copy(body);
-                    let mut told = Vec::new_in(frame);
-                    match helper::decode_answer(body, &mut told) {
-                        Ok(answer) => {
-                            names = told.into_bump_slice();
+                    match helper::decode_answer(body, frame) {
+                        Ok((answer, told)) => {
+                            names = told;
                             asking.answered(answer)
                         }
                         Err(error) => {

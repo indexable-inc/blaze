@@ -297,7 +297,7 @@ fn for_each_toy_named(entry: &[u8], mut f: impl FnMut(Symbol)) {
             at += 20;
             continue;
         }
-        at += 20 + len as usize;
+        at += 20 + bstd::int::idx(len);
     }
 }
 
@@ -313,7 +313,7 @@ fn for_each_toy_vtable(entry: &[u8], mut f: impl FnMut(u128) -> Result<(), Paren
         }
         at += match len {
             u32::MAX | TLS_ROW | VT_ROW => 20,
-            len => 20 + len as usize,
+            len => 20 + bstd::int::idx(len),
         };
     }
     Ok(())
@@ -463,7 +463,7 @@ impl Make for ToyMaker<'_> {
             for &callee in callees.iter() {
                 let name = name_of(callee);
                 entry.extend_from_slice(&callee.to_le_bytes());
-                entry.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                entry.extend_from_slice(&u32::try_from(name.len()).expect("fixture length").to_le_bytes());
                 entry.extend_from_slice(&name);
             }
             static_rows(tabled.0, |bytes| entry.extend_from_slice(bytes));
@@ -522,7 +522,7 @@ impl Form for ToyForm {
                 at += 20;
                 continue;
             }
-            let len = len as usize;
+            let len = bstd::int::idx(len);
             out.push(ItemKey(u128::from_le_bytes(wide)), &entry[at + 20..at + 20 + len]);
             at += 20 + len;
         }
@@ -2211,7 +2211,7 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
             let mut at = 0;
             while at + 20 <= entry.len() {
                 let item = u128::from_le_bytes(entry[at..at + 16].try_into().expect("item"));
-                let len = u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")) as usize;
+                let len = bstd::int::idx(u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")));
                 let name = &entry[at + 20..at + 20 + len];
                 out.push(ItemKey(item), name);
                 at += 20 + len;
@@ -2276,10 +2276,10 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
             with alloc = entry.get().1 {
                 if tabled.0 == FAN_ROOT {
                     for i in 0..FAN_COUNT {
-                        let callee = FAN_BASE + (i as u128);
+                        let callee = FAN_BASE + bstd::int::Cast::<usize, u128>::widen(i);
                         let n = fan_name(callee);
                         entry.extend_from_slice(&callee.to_le_bytes());
-                        entry.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                        entry.extend_from_slice(&u32::try_from(n.len()).expect("fixture length").to_le_bytes());
                         entry.extend_from_slice(&n);
                     }
                 }
@@ -2355,8 +2355,8 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
         let mut pgo: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
         for i in 0..FAN_COUNT {
             pgo.insert(
-                fan_sym(FAN_BASE + (i as u128)).0,
-                crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD + (i as u64),
+                fan_sym(FAN_BASE + bstd::int::Cast::<usize, u128>::widen(i)).0,
+                crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD + bstd::int::Cast::<usize, u64>::widen(i),
             );
         }
         let mut callees = Covariant::new(CapVec::new(), alloc);
@@ -2405,7 +2405,7 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
         let mut pgo: ByHash<[u8; 32], u64, Alloc<'_>> = ByHash::new_in(alloc);
         pgo.insert(fan_sym(FAN_ROOT).0, 5000);
         for i in 0..FAN_COUNT {
-            pgo.insert(fan_sym(FAN_BASE + (i as u128)).0, (i as u64) + 10);
+            pgo.insert(fan_sym(FAN_BASE + bstd::int::Cast::<usize, u128>::widen(i)).0, bstd::int::Cast::<usize, u64>::widen(i) + 10);
         }
         let mut jobs = Covariant::new(CapVec::new(), alloc);
         let mut cached_ready = Covariant::new(CapVec::new(), alloc);
@@ -2414,8 +2414,8 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
         assert_eq!(cached_ready[0].0, fan_sym(FAN_ROOT).0);
         assert_eq!(enqueued, 20, "spec_limit=20 must enqueue 20 speculative jobs (> 16)");
         assert_eq!(jobs.len(), 20);
-        assert_eq!(jobs[0].1, (FAN_COUNT as u64 - 1) + 10, "highest-weight callee must be scheduled first");
-        assert_eq!(jobs[19].1, (FAN_COUNT as u64 - 20) + 10, "20th callee must match exact top-20 cutoff");
+        assert_eq!(jobs[0].1, (bstd::int::Cast::<usize, u64>::widen(FAN_COUNT) - 1) + 10, "highest-weight callee must be scheduled first");
+        assert_eq!(jobs[19].1, (bstd::int::Cast::<usize, u64>::widen(FAN_COUNT) - 20) + 10, "20th callee must match exact top-20 cutoff");
         for pair in jobs.as_slice().windows(2) {
             assert!(pair[0].1 >= pair[1].1, "enqueued jobs must be in non-increasing weight order");
         }
@@ -2460,7 +2460,7 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
                 let mut at = 0;
                 while at + 20 <= entry.len() {
                     let item = u128::from_le_bytes(entry[at..at + 16].try_into().expect("item"));
-                    let len = u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")) as usize;
+                    let len = bstd::int::idx(u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")));
                     out.push(ItemKey(item), &entry[at + 20..at + 20 + len]);
                     at += 20 + len;
                 }
@@ -2503,7 +2503,7 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
                     let push_callee = |c: u128, buf: &mut CapVec<u8>| {
                         let n = name_of(c);
                         buf.extend_from_slice(&c.to_le_bytes());
-                        buf.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(&u32::try_from(n.len()).expect("fixture length").to_le_bytes());
                         buf.extend_from_slice(&n);
                     };
                     match tabled.0 {
@@ -2705,7 +2705,7 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
             let mut at = 0;
             while at + 20 <= entry.len() {
                 let item = u128::from_le_bytes(entry[at..at + 16].try_into().expect("item"));
-                let len = u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")) as usize;
+                let len = bstd::int::idx(u32::from_le_bytes(entry[at + 16..at + 20].try_into().expect("len")));
                 let name = &entry[at + 20..at + 20 + len];
                 out.push(ItemKey(item), name);
                 at += 20 + len;
@@ -2770,18 +2770,18 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
             with alloc = entry.get().1 {
                 if tabled.0 == ROOT {
                     for i in 0..TOTAL_CALLEES {
-                        let callee = BASE + (i as u128);
+                        let callee = BASE + bstd::int::Cast::<usize, u128>::widen(i);
                         let n = name_of(callee);
                         entry.extend_from_slice(&callee.to_le_bytes());
-                        entry.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                        entry.extend_from_slice(&u32::try_from(n.len()).expect("fixture length").to_le_bytes());
                         entry.extend_from_slice(&n);
                     }
                 } else if tabled.0 == SECOND_ROOT {
                     for i in 0..4usize {
-                        let callee = SECOND_BASE + (i as u128);
+                        let callee = SECOND_BASE + bstd::int::Cast::<usize, u128>::widen(i);
                         let n = name_of(callee);
                         entry.extend_from_slice(&callee.to_le_bytes());
-                        entry.extend_from_slice(&(n.len() as u32).to_le_bytes());
+                        entry.extend_from_slice(&u32::try_from(n.len()).expect("fixture length").to_le_bytes());
                         entry.extend_from_slice(&n);
                     }
                 }
@@ -2944,8 +2944,8 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         pgo.insert(symbol_of(BASE + 1).0, 100);
         for i in 2..TOTAL_CALLEES {
             pgo.insert(
-                symbol_of(BASE + (i as u128)).0,
-                crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD + (i as u64) * 100,
+                symbol_of(BASE + bstd::int::Cast::<usize, u128>::widen(i)).0,
+                crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD + bstd::int::Cast::<usize, u64>::widen(i) * 100,
             );
         }
 
@@ -3108,11 +3108,10 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
         } else if item == D {
             declare_call(&mut code, SHOUT);
         }
-        let mut bytes = blaze_own::Vec::new_in(alloc);
-        record::encode(&record::seal(code).expect("baseline"), &mut bytes);
-        let key = CodeKey(blaze_ids::ContentId::of("startup test baseline", &bytes));
-        store.put(CodeClass::Program, key, &bytes).expect("put baseline");
-        Row { symbol: symbol_of(item), key, record: RecordId(blaze_blake3::hash(&bytes)) }
+        let bytes = record::encoded(&record::seal(code).expect("baseline"), alloc);
+        let key = CodeKey(blaze_ids::ContentId::of("startup test baseline", bytes.as_slice()));
+        store.put(CodeClass::Program, key, bytes.as_slice()).expect("put baseline");
+        Row { symbol: symbol_of(item), key, record: RecordId(blaze_blake3::hash(bytes.as_slice())) }
     };
     let a = baseline(A, 0xd280_0020);
     let b = baseline(B, 0xd280_0040);
@@ -3129,15 +3128,14 @@ fn startup_cycle_checks_inlined_baselines_and_keeps_unavailable_targets_at_basel
         let mut code = Emitted::new_in(alloc);
         with alloc = alloc { code.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); }
         declare_call(&mut code, target);
-        let mut bytes = blaze_own::Vec::new_in(alloc);
-        record::encode(&record::seal(code).expect("optimized function"), &mut bytes);
+        let bytes = record::encoded(&record::seal(code).expect("optimized function"), alloc);
         let deps = [(b.symbol.0, [0x55; 32])];
         assert!(save_opt_cas_with_inlined(
-            &lent, row.symbol.0, row.key.0.0, isa, machine.features, producer, &bytes,
+            &lent, row.symbol.0, row.key.0.0, isa, machine.features, producer, bytes.as_slice(),
             if row == a { &deps } else { &[] },
             |sym| (*sym == b.symbol.0).then_some(b.key.0.0), &mut roots, alloc,
         ).expect("save opt"));
-        optimized.insert(row.key.0.0, RecordId(blaze_blake3::hash(&bytes)));
+        optimized.insert(row.key.0.0, RecordId(blaze_blake3::hash(bytes.as_slice())));
     }
     assert_eq!(roots.len(), 6, "five code pointers and the BZSI manifest");
     // Only A and D executed. A needs B's inline proof and a call slot.
@@ -3281,8 +3279,7 @@ fn cached_opt_records_wait_for_static_data_on_demand_and_replay() {
         opt.relocs.push(Reloc { at: 0, in_relro: true, kind: RelocKind::Abs64, target, addend: 0 });
     }
     record::declare(&mut opt, &BasicDeclares).expect("declare opt static");
-    let mut opt_bytes = blaze_own::Vec::new_in(alloc);
-    record::encode(&record::seal(opt).expect("seal opt static"), &mut opt_bytes);
+    let opt_bytes = record::encoded(&record::seal(opt).expect("seal opt static"), alloc);
     let opt_id = RecordId(blaze_blake3::hash(opt_bytes.as_slice()));
 
     let front = || OptFront {
@@ -3379,8 +3376,7 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
         let mut rec = blaze_tier::record::Emitted::new_in(alloc);
         rec.code.extend_from_slice(&0xd280_0540u32.to_le_bytes()); // mov x0, #42
         rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes()); // ret
-        let mut out = blaze_own::Vec::new_in(alloc);
-        blaze_tier::record::encode(&blaze_tier::record::seal(rec).expect("seal main opt"), &mut out);
+        let out = blaze_tier::record::encoded(&blaze_tier::record::seal(rec).expect("seal main opt"), alloc);
         out.as_slice().to_vec()
     };
     let opt_main_id = RecordId(blaze_blake3::hash(&opt_main_bytes));
@@ -3399,8 +3395,7 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
             site: 1,
             field: blaze_code::record::PositionField::Line,
         });
-        let mut out = blaze_own::Vec::new_in(alloc);
-        blaze_tier::record::encode(&blaze_tier::record::seal(rec).expect("seal positioned b opt"), &mut out);
+        let out = blaze_tier::record::encoded(&blaze_tier::record::seal(rec).expect("seal positioned b opt"), alloc);
         out.as_slice().to_vec()
     };
     let opt_b_id = RecordId(blaze_blake3::hash(&opt_b_bytes));

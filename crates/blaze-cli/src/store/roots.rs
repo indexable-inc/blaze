@@ -982,7 +982,7 @@ mod tests {
             let s = open_shared(&sim, 1, alloc);
             let mut valid_indexes = std::vec::Vec::new();
             for i in 0..TOOLCHAIN_INDEXES_FOLD {
-                let k = key("fold item", i as u32);
+                let k = key("fold item", u32::try_from(i).expect("fixture index"));
                 s.put(&k, Namespace::LOCAL, ReservedTag::Code.tag(), &i.to_le_bytes()).expect("put");
                 valid_indexes.push(s.index(&[k]).expect("index"));
             }

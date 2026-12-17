@@ -532,14 +532,14 @@ pub(crate) fn parts_with<K: UnitKey, A: core::alloc::Allocator + Copy>(
     alloc: Alloc<'_>,
     parts: &mut Vec<Part, A>,
 ) -> Result<(), &'static str> {
-    parts_with_bindings::<K, A>(outline, text, path, file, marks, rules, blaze_lint::ModuleBindings::default(), alloc, parts)
+    parts_with_bindings::<K>(outline, text, path, file, marks, rules, blaze_lint::ModuleBindings::default(), alloc, |part| parts.push(part))
 }
 
 /// [`parts_with`] with an explicit initial `base_bindings` (used by incremental `resplit`
 /// outlines in `engine_check.rs`, which pass the full file's top-level bindings when
 /// re-keying a changed top-level item slice).
 #[expect(clippy::too_many_arguments, reason = "one file's facts, each named")]
-pub(crate) fn parts_with_bindings<K: UnitKey, A: core::alloc::Allocator + Copy>(
+pub(crate) fn parts_with_bindings<K: UnitKey>(
     outline: &blaze_zir::file_items::Outline<'_>,
     text: &str,
     path: &str,
@@ -548,7 +548,7 @@ pub(crate) fn parts_with_bindings<K: UnitKey, A: core::alloc::Allocator + Copy>(
     rules: &RuleSet,
     base_bindings: blaze_lint::ModuleBindings,
     alloc: Alloc<'_>,
-    parts: &mut Vec<Part, A>,
+    mut push: impl FnMut(Part),
 ) -> Result<(), &'static str> {
     let units = Units::plan(outline.items(), text.len(), alloc).map_err(|_| UNPLANNED)?;
     let marked = effective_rules(marks, *rules, path);
@@ -601,7 +601,7 @@ pub(crate) fn parts_with_bindings<K: UnitKey, A: core::alloc::Allocator + Copy>(
             h.update(&source.0).update(&file.0);
             source = h.finish();
         }
-        parts.push(Part { name: unit_name(file, outline, at, text), locate: Locate::Source(source), place: units.list[at].base });
+        push(Part { name: unit_name(file, outline, at, text), locate: Locate::Source(source), place: units.list[at].base });
     }
     Ok(())
 }
@@ -1348,9 +1348,9 @@ impl core::fmt::Display for SparseLintError {
 
 /// Findings, messages, and serialized fixes for a single non-clean lint unit.
 pub(crate) struct SparseFound<A: core::alloc::Allocator> {
-    pub(crate) findings: Vec<(u16, u32, u32, usize, usize), A>,
-    pub(crate) words: Vec<u8, A>,
-    pub(crate) fixes: Vec<u8, A>,
+    pub(crate) findings: std::vec::Vec<(u16, u32, u32, usize, usize), A>,
+    pub(crate) words: std::vec::Vec<u8, A>,
+    pub(crate) fixes: std::vec::Vec<u8, A>,
 }
 
 /// Sparse result of linting one asked unit (used by `engine_lints.rs`): carries the unit's index,
@@ -1476,8 +1476,8 @@ fn lint_batch_sparse<A: core::alloc::Allocator + Copy>(
             out.push(SparseUnit { unit, name: one.name, tokens: linted.tokens, cost: linted.cost, found: None });
             continue;
         }
-        let mut unit_findings = Vec::with_capacity_in(list.len(), out_alloc);
-        let mut words = Vec::new_in(out_alloc);
+        let mut unit_findings = std::vec::Vec::with_capacity_in(list.len(), out_alloc);
+        let mut words = std::vec::Vec::new_in(out_alloc);
         for finding in list {
             msg.clear();
             blaze_lint::show_message(shared.rules, own.text.as_str(), &findings, finding, &mut msg);
@@ -1489,7 +1489,7 @@ fn lint_batch_sparse<A: core::alloc::Allocator + Copy>(
         payload(&findings, list, |bytes| {
             with alloc = alloc { fix_tmp.extend_from_slice(bytes); }
         }).map_err(SparseLintError::Payload)?;
-        let mut fixes = Vec::with_capacity_in(fix_tmp.len(), out_alloc);
+        let mut fixes = std::vec::Vec::with_capacity_in(fix_tmp.len(), out_alloc);
         fixes.extend_from_slice(&fix_tmp);
         out.push(SparseUnit {
             unit,
@@ -1652,7 +1652,7 @@ fn payload(findings: &Findings<'_>, list: &[blaze_lint::Finding], mut append: im
     let count = |len| u32::try_from(len).map(u32::to_le_bytes).map_err(|_| "lint payload length exceeds u32");
     append(&count(list.len())?);
     for finding in list {
-        append(&(finding.template as u16).to_le_bytes());
+        append(&finding.template.id().to_le_bytes());
         append(&finding.range.start.to_le_bytes());
         append(&finding.range.end.to_le_bytes());
         let fixes = findings.fixes_of(finding);

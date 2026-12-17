@@ -270,7 +270,7 @@ fn engine_check_checks_each_body_as_its_own_task() {
             for (one, (_, _, entered)) in checked.times.iter().zip(checked.phases.iter()) {
                 if matches!(one.phase.stage, blaze_engine::Stage::Outlines | blaze_engine::Stage::Bodies) {
                     assert_eq!(one.timed, *entered, "{:?}: every task timed with {workers} worker(s)", one.phase);
-                    assert_eq!(one.slowest.iter().flatten().count(), (*entered as usize).min(crate::engine_times::SLOWEST), "{:?}: its slowest named", one.phase);
+                    assert_eq!(one.slowest.iter().flatten().count(), bstd::int::idx(*entered).min(crate::engine_times::SLOWEST), "{:?}: its slowest named", one.phase);
                 }
             }
             let status = checked.status.0;
@@ -287,7 +287,7 @@ fn engine_check_checks_each_body_as_its_own_task() {
                     assert_eq!(*clean, 2, "`one` and `h` checked clean with {workers} worker(s)");
                     assert!(!types_not_checked(&said), "types checked whole on the plain pair:\n{said}");
                 }
-                Typed::Generic => assert_eq!(notes.len() + *clean as usize, 2, "each body is clean or a note: {notes:?}"),
+                Typed::Generic => assert_eq!(notes.len() + bstd::int::idx(*clean), 2, "each body is clean or a note: {notes:?}"),
                 Typed::Wrong => {
                     // The wrong body's type error is printed as `check` prints it, not a note.
                     assert!(notes.is_empty(), "the wrong body's finding is no note with {workers} worker(s): {notes:?}");
@@ -710,9 +710,10 @@ fn engine_check_plans_a_project_sized_file() {
     println!("engine-check of {BODIES} one-line fns: {:?}, phases {:?}", began.elapsed(), checked.phases);
     entered_once(&checked, 4);
     let bodies: std::vec::Vec<_> = checked.phases.iter().filter(|(phase, ..)| phase.stage == blaze_engine::Stage::Bodies).map(|(_, planned, entered)| (*planned, *entered)).collect();
-    assert_eq!(bodies, [(2 * BODIES as u32, 2 * BODIES as u32)], "a task a body's row, each entered once: the library's and its test build's (D191)");
+    let rows = u32::try_from(2 * BODIES).expect("body rows fit u32");
+    assert_eq!(bodies, [(rows, rows)], "a task a body's row, each entered once: the library's and its test build's (D191)");
     let (notes, clean) = &checked.bodies;
-    assert_eq!(*clean as usize, BODIES, "every body checked clean; notes: {:?}", &notes[..notes.len().min(3)]);
+    assert_eq!(bstd::int::idx(*clean), BODIES, "every body checked clean; notes: {:?}", &notes[..notes.len().min(3)]);
 }
 
 /// A PROJECT-SIZED WORKSPACE (tempo, 1,208 crates, panicked at 95.7 s, g114729: a crate
@@ -747,15 +748,16 @@ fn engine_check_plans_a_project_sized_workspace() {
     println!("engine-check of {CRATES} crates: {:?}, phases {:?}", began.elapsed(), checked.phases);
     entered_once(&checked, 4);
     let names: u32 = checked.phases.iter().filter(|(phase, ..)| phase.stage == blaze_engine::Stage::Names).map(|(_, _, entered)| *entered).sum();
-    assert!(names as usize >= CRATES, "a names task a crate: {names}");
+    assert!(bstd::int::idx(names) >= CRATES, "a names task a crate: {names}");
     let bodies: std::vec::Vec<_> = checked.phases.iter().filter(|(phase, ..)| phase.stage == blaze_engine::Stage::Bodies).map(|(_, planned, entered)| (*planned, *entered)).collect();
-    assert_eq!(bodies, [(4 * CRATES as u32, 4 * CRATES as u32)], "a task a body's row, each entered once: two bodies a crate, each under its library and its test build (D191)");
+    let crates = u32::try_from(CRATES).expect("crate count fits u32");
+    assert_eq!(bodies, [(4 * crates, 4 * crates)], "a task a body's row, each entered once: two bodies a crate, each under its library and its test build (D191)");
     let (notes, clean) = &checked.bodies;
-    assert_eq!(*clean as usize, 2 * CRATES, "every body checked clean; notes: {:?}", &notes[..notes.len().min(3)]);
+    assert_eq!(bstd::int::idx(*clean), 2 * CRATES, "every body checked clean; notes: {:?}", &notes[..notes.len().min(3)]);
     // The Heads stage: one impl tables task a crate of the world, none refused.
     let (head_rows, head_refused, _) = checked.heads;
     println!("heads: {head_rows} rows, {head_refused} refused; reads of no task's record: {:?} ({}), of a head's signature: {}", checked.undefined_reads.0, checked.undefined_reads.1, checked.undefined_reads.2);
-    assert!(head_rows as usize >= CRATES, "an impl tables task a crate: {head_rows}");
+    assert!(bstd::int::idx(head_rows) >= CRATES, "an impl tables task a crate: {head_rows}");
     assert_eq!(head_refused, 0, "no crate's impl tables refused");
     // Rule 21: every cell a task reads is defined by a task or ABSENT by its task's intent.
     assert_eq!(checked.undefined_reads.1, 0, "reads of a record no task has a row for: {:?}", checked.undefined_reads.0);
@@ -765,7 +767,7 @@ fn engine_check_plans_a_project_sized_workspace() {
     let began = std::time::Instant::now();
     let (_, edit) = engine_from(&io, 4, false);
     println!("one statement in {CRATES} crates: {:?}, files {:?}, pages written {}, entered:\n{}\n{}", began.elapsed(), edit.files, edit.pages_written, entries(&edit), profile_lines(&io));
-    assert_eq!(edit.files, engine_check::Files { read_back: CRATES as u32 - 1, outlined: 1, probed: 0 }, "one file outlined and read");
+    assert_eq!(edit.files, engine_check::Files { read_back: crates - 1, outlined: 1, probed: 0 }, "one file outlined and read");
     assert_eq!(edit.stages[blaze_engine::Stage::Outlines.index()].entered, 1, "one outline entered\n{}", entries(&edit));
     assert_eq!(
         edit.stages[blaze_engine::Stage::Bodies.index()].entered,
@@ -3377,7 +3379,7 @@ fn stats_and_daemon_transport_share_the_check_answer() {
         let env = bstd::env::Env::from_vars(bstd::env::Vars::from_pairs_in(
             &[("HOME", "/h"), transport], heap.shared(),
         ));
-        let mut words = blaze_own::Vec::new_in(cx.frame());
+        let mut words = blaze_run::guarded::GuardedVec::new_in(cx.frame().arena().alloc());
         words.extend(["blaze", "check", "ws", "--offline", "--workers", "1"]);
         if stats {
             words.push("--stats");
@@ -3486,7 +3488,7 @@ pub fn unsupported() -> u32 { "not-a-u32" }
 
     let run = |io: &Io, toolchain, targets: &[TargetTriple]| {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-        let mut argv = blaze_own::Vec::new_in(cx.frame());
+        let mut argv = blaze_run::guarded::GuardedVec::new_in(cx.frame().arena().alloc());
         argv.extend(["blaze", "check", "ws", "--offline", "--stats", "--workers", "1"]);
         for target in targets {
             argv.extend(["--target", target.as_str()]);
@@ -3618,7 +3620,7 @@ fn corrupt_answer(
         for (k, b) in encoded.puts.iter() {
             store.put_local(&cx, *k, b).expect("put poisoned page");
         }
-        let mut page_indexes = blaze_own::Vec::new_in(alloc);
+        let mut page_indexes = blaze_run::guarded::GuardedVec::new_in(heap.alloc());
         for (page, _) in encoded.page_records() {
             let cas_page = blaze_cas::Key(page.0);
             let beside = lent.index_beside(cas_page, &[cas_page]).expect("index poisoned page");
@@ -3626,7 +3628,7 @@ fn corrupt_answer(
         }
         page_indexes.sort_unstable();
         page_indexes.dedup();
-        let mut direct = blaze_own::Vec::new_in(alloc);
+        let mut direct = blaze_run::guarded::GuardedVec::new_in(heap.alloc());
         direct.push(blaze_cas::Key(encoded.root.0));
         direct.extend(encoded.tree_keys().iter().map(|k| blaze_cas::Key(k.0)));
         direct.push(blaze_cas::Key(ptr.lines.0));
@@ -3634,7 +3636,7 @@ fn corrupt_answer(
 
         // Re-seal pointer pointing at `encoded.root` with `Headers::Absent` so `last.header()`
         // reads directly from the poisoned page.
-        let mut ptr_bytes: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::new_in(frame);
+        let mut ptr_bytes = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
         ptr_bytes.extend_from_slice(crate::engine_answer::POINTER_MAGIC);
         ptr_bytes.extend_from_slice(&encoded.root.0.0);
         ptr_bytes.extend_from_slice(&ptr.lines.0.0);

@@ -990,7 +990,7 @@ mod tests {
         // Interleave simulated workers across all 64 shards without spawning OS threads (D72).
         for k in 0..keys_per_round {
             for t in 0..workers {
-                let item = ItemKey((k as u128).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA);
+                let item = ItemKey((bstd::int::Cast::<usize, u128>::widen(k)).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA);
                 if pool.try_claim(item) {
                     claims.fetch_add(1, Ordering::Relaxed);
                 }
@@ -998,8 +998,8 @@ mod tests {
                 let sym = CodeSymbol(blaze_blake3::hash(&k.to_le_bytes()));
                 let mut payload = [0u8; 24];
                 payload[..8].copy_from_slice(BUILT_LIR_CACHE_MAGIC);
-                payload[8..16].copy_from_slice(&(k as u64).to_le_bytes());
-                payload[16..24].copy_from_slice(&((t & 1) as u64).to_le_bytes());
+                payload[8..16].copy_from_slice(&(bstd::int::Cast::<usize, u64>::widen(k)).to_le_bytes());
+                payload[16..24].copy_from_slice(&(bstd::int::Cast::<usize, u64>::widen(t & 1)).to_le_bytes());
                 let _ = cache.insert(sym, &payload);
                 if let Some(hit) = cache.get(sym) {
                     assert!(hit.bytes.as_slice().starts_with(BUILT_LIR_CACHE_MAGIC));

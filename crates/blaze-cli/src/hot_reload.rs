@@ -1037,9 +1037,9 @@ mod tests {
         let mut candidates = std::vec::Vec::new();
         for (index, (_, name, signature_changed)) in edit.changed_fns.iter().enumerate() {
             assert!(!*signature_changed);
-            let symbol = [index as u8; 32];
+            let symbol = [u8::try_from(index).expect("test symbol index"); 32];
             let sig_hash = FnSigHash(symbol);
-            session.register_live_slot(symbol, Slot(index as u32), RecordId([0; 32]), sig_hash, name.as_str());
+            session.register_live_slot(symbol, Slot(u32::try_from(index).expect("test slot index")), RecordId([0; 32]), sig_hash, name.as_str());
             candidates.push(CompiledCandidate {
                 symbol,
                 record_id: RecordId(blaze_blake3::hash(&symbol)),
@@ -1061,7 +1061,7 @@ mod tests {
     }
 
     fn acknowledge_batch(session: &mut LiveReloadSession, edit: PendingEdit) {
-        let patched = edit.changed_fns.len() as u32;
+        let patched = u32::try_from(edit.changed_fns.len()).expect("test edit count");
         let (txn, _) = dispatch_batch(session, edit);
         session.on_child_reply(HotPatchUp::HotPatchAck {
             txn, generation: 1, patched, retreated: 0,

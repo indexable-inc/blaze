@@ -1684,11 +1684,11 @@ mod tests {
         bytes.extend_from_slice(&version.to_be_bytes());
         bytes.extend_from_slice(&1u32.to_be_bytes());
         let entry_start = bytes.len();
-        for field in [10u32, 0, 10, 0, 1, 2, 0o100644, 0, 0, SOURCE.len() as u32] {
+        for field in [10u32, 0, 10, 0, 1, 2, 0o100644, 0, 0, u32::try_from(SOURCE.len()).expect("index entry size")] {
             bytes.extend_from_slice(&field.to_be_bytes());
         }
         bytes.extend_from_slice(&blob_oid(SOURCE).0);
-        bytes.extend_from_slice(&(PATH.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&u16::try_from(PATH.len()).expect("index path length").to_be_bytes());
         if version == 4 {
             bytes.push(0); // Drop zero bytes from the preceding (empty) path.
         }
@@ -1706,7 +1706,7 @@ mod tests {
     fn stat(size: usize, mtime_sec: i64, ctime_sec: i64) -> FileStat {
         FileStat {
             kind: FileKind::File,
-            size: size as u64,
+            size: bstd::int::Cast::<usize, u64>::widen(size),
             mtime_sec,
             mtime_nsec: 0,
             ctime_sec,
@@ -1822,7 +1822,7 @@ mod tests {
             {
                 return Err(Broke::oracle("clean worktree failed to replay its verified receipt"));
             }
-            let at = tape.below(SOURCE.len() as u64, "dirty byte offset") as usize;
+            let at = tape.index(SOURCE.len(), "dirty byte offset");
             fs.source[at] ^= 1;
             // Same size and possibly restored mtime. The ctime or racy mtime forces blob hashing.
             if tape.chance(0.5, "index-racy mtime") {

@@ -222,7 +222,7 @@ mod tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
         let frame = cx.frame();
         let fs = io.need_fs().expect("files");
-        let large: std::vec::Vec<u8> = (0..(MAP_FROM as u32) * 4).map(|i| (i % 251) as u8).collect();
+        let large: std::vec::Vec<u8> = (0..MAP_FROM * 4).map(|i| u8::try_from(i % 251).expect("byte pattern")).collect();
         let small = [7u8; 100];
         let (big_name, small_name) = ("a".repeat(64), "b".repeat(64));
         for (name, bytes) in [(&big_name, &large[..]), (&small_name, &small[..])] {
@@ -231,11 +231,11 @@ mod tests {
         }
         let mut home = HomeShelf::open(&cx, &fs, "/u/me", frame).expect("the shelf");
         let before = frame.used();
-        let held = home.read(&big_name, large.len() as u64).expect("the large file");
+        let held = home.read(&big_name, bstd::int::Cast::<usize, u64>::widen(large.len())).expect("the large file");
         assert!(held.mapped(), "a file of {} bytes is held as its mapping", large.len());
         assert_eq!(held.as_ref(), &large[..], "the mapping is the file's bytes");
         assert_eq!(frame.used(), before, "the large file was copied into the frame");
-        let held = home.read(&small_name, small.len() as u64).expect("the small file");
+        let held = home.read(&small_name, bstd::int::Cast::<usize, u64>::widen(small.len())).expect("the small file");
         assert!(!held.mapped(), "a file of 100 bytes is read into the frame");
         assert_eq!(held.as_ref(), &small[..]);
     }

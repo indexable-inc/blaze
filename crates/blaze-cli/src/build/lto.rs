@@ -1139,8 +1139,8 @@ pub(super) struct HomeLtoCache<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze
     row_lir_machine: ExportLtoMachine,
     row_lir_keys: &'r [Option<[u8; 32]>],
     progress: Option<&'g CliLtoProgress<'g>>,
-    touched_program: core::cell::RefCell<blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>>,
-    touched_toolchain: core::cell::RefCell<blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>>,
+    touched_program: core::cell::RefCell<GuardedVec<'static, blaze_cas::Key>>,
+    touched_toolchain: core::cell::RefCell<GuardedVec<'static, blaze_cas::Key>>,
     io_error: core::cell::RefCell<Option<LtoCacheFault>>,
 }
 
@@ -1205,8 +1205,8 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
             row_lir_machine,
             row_lir_keys,
             progress,
-            touched_program: core::cell::RefCell::new(blaze_own::Vec::new_in(*lent.alloc())),
-            touched_toolchain: core::cell::RefCell::new(blaze_own::Vec::new_in(*lent.alloc())),
+            touched_program: core::cell::RefCell::new(GuardedVec::new_in(*lent.alloc())),
+            touched_toolchain: core::cell::RefCell::new(GuardedVec::new_in(*lent.alloc())),
             io_error: core::cell::RefCell::new(init_fault),
         }
     }
@@ -1242,12 +1242,7 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         }
     }
 
-    pub(super) fn into_touched_keys(
-        self,
-    ) -> (
-        blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>,
-        blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>,
-    ) {
+    pub(super) fn into_touched_keys(self) -> (GuardedVec<'static, blaze_cas::Key>, GuardedVec<'static, blaze_cas::Key>) {
         (self.touched_program.into_inner(), self.touched_toolchain.into_inner())
     }
 
@@ -1642,7 +1637,7 @@ pub(super) struct ExportLtoPhaseOut {
     pub(super) lto_inlined: usize,
     pub(super) lto_hot_symbols: blaze_ladder::Covariant<'static, blaze_own::cap::Vec<CodeSymbol>>,
     pub(super) lto_profile_digest: [u8; 32],
-    pub(super) lto_touched_keys: blaze_own::Vec<blaze_cas::Key, crate::store::plain_place::StoreAlloc>,
+    pub(super) lto_touched_keys: GuardedVec<'static, blaze_cas::Key>,
     pub(super) lto_touched_toolchain_any: bool,
     pub(super) extra_walked: bool,
 }
@@ -2632,7 +2627,7 @@ mod tests {
             let state = ParDagState::new_in(5, &deps, 5, 1, shared);
             let mut roots = Vec::with_capacity_in(5, shared);
             for (u, &p) in prios.iter().enumerate() {
-                roots.push((p, u as u32));
+                roots.push((p, u32::try_from(u).expect("priority index fits u32")));
             }
             roots.sort_unstable_by(|&(pa, a), &(pb, b)| pa.cmp(&pb).then_with(|| b.cmp(&a)));
             for (p, u) in roots {

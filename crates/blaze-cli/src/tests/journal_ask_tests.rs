@@ -142,8 +142,8 @@ fn the_helper_place_is_asked_from_only_with_its_pair() {
         }
         StdVec::from(&bytes[..])
     };
-    let checkout = crate::journal_sweep::Where::Checkout as u8;
-    let home = crate::journal_sweep::Where::Home as u8;
+    let checkout = crate::journal_sweep::Where::Checkout.byte();
+    let home = crate::journal_sweep::Where::Home.byte();
     let paired = encoded(&[(checkout, "", cursor), (home, "", cursor)], Some(place));
     assert_eq!(paired_place(Stored::of(&paired).expect("whole")), Some(place), "paired: asked from");
     let unpaired = encoded(&[(checkout, "crates", cursor), (home, "", cursor)], Some(place));
@@ -170,7 +170,7 @@ fn refused_with_helper_place_pairs_cursor_without_replay() {
     let cursor = Cursor::Sim { journal: 7, next: 42 };
     let place = Place { instance: 0xbeef, seq: 5 };
     let mut none_bytes = Vec::new_in(&frame);
-    Stored::encode_units([(crate::journal_sweep::Where::Checkout as u8, "", Cursor::None)].into_iter(), Some(1), &mut none_bytes);
+    Stored::encode_units([(crate::journal_sweep::Where::Checkout.byte(), "", Cursor::None)].into_iter(), Some(1), &mut none_bytes);
     assert!(!Stored::of(&none_bytes).expect("whole").has_checkout_cursor());
 
     let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(11, bstd::io::Limits::USUAL));

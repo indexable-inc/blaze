@@ -18,6 +18,7 @@
 //! stats instead of from its replay, and a checkpoint written by a command whose certificate did
 //! not stand, then cut before its answer was stored.
 
+use bstd::int::Int as _;
 use super::*;
 use blaze_sim::{Broke, Config, Tape, check, control};
 
@@ -51,7 +52,7 @@ struct World {
 
 impl World {
     fn now(&self) -> Cursor {
-        Cursor::Sim { journal: self.journal, next: self.events.len() as u64 }
+        Cursor::Sim { journal: self.journal, next: self.events.len().widen_to::<u64>() }
     }
 
     fn edit(&mut self, file: usize) {
@@ -73,19 +74,19 @@ impl World {
     }
 
     fn truncate(&mut self) {
-        self.first = self.events.len() as u64;
+        self.first = self.events.len().widen_to::<u64>();
     }
 
     /// The files a replay from `since` names; `None` when every row is statted (no place,
     /// another journal, a truncated one), as journal_sweep.rs `take` refuses them.
     fn marks(&self, since: Option<Cursor>) -> Option<[bool; FILES]> {
         let Some(Cursor::Sim { journal, next }) = since else { return None };
-        let len = self.events.len() as u64;
+        let len = self.events.len().widen_to::<u64>();
         if journal != self.journal || next < self.first || next > len {
             return None;
         }
         let mut marked = [false; FILES];
-        for file in self.events[next as usize..].iter().flatten() {
+        for file in self.events[usize::try_from(next).expect("fixture index fits usize")..].iter().flatten() {
             marked[*file] = true;
         }
         Some(marked)

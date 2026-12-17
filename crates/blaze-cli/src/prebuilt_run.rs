@@ -59,6 +59,7 @@ use blaze_remote::store_bundle::{
     BundleDirEntry, BundlePrefix, CoalescedSegmentRange, StoreBundleLimits, parse_bundle_prefix_checked,
     plan_missing_segment_ranges,
 };
+use blaze_run::guarded::GuardedVec;
 use crate::guarded::{Guarded, Scratch, guard};
 use blaze_text::{Put, Show, Writes};
 use bstd::Cx;
@@ -3325,7 +3326,7 @@ pub(crate) struct Bzex01StreamingSession<'a, 'c, D: Driver> {
     source: StoreBundleSource<'a, 'c>,
     lent: &'a Lent<D, StoreAlloc>,
     prefix: BundlePrefix<StoreAlloc>,
-    complete: blaze_own::Vec<bool, StoreAlloc>,
+    complete: GuardedVec<'static, bool>,
     // Sorted by bundle index. Some(empty) also caches an entirely negative lookup.
     cold_profile: Option<BundlePages>,
     report: Bzex01StreamingReport,
@@ -3375,7 +3376,9 @@ impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
                             continue;
                         }
                         if let Some(raw) = profile_cmd::profile_segment(profile, candidate) {
-                            hits.push((candidate.index, blaze_own::Vec::from_slice_in(raw, heap)));
+                            let mut bytes = with alloc = heap { Scratch::with_capacity(raw.len()) };
+                            with alloc = heap { bytes.extend_from_slice(raw); }
+                            hits.push((candidate.index, bytes));
                         }
                     }
                     Ok(hits)
@@ -3428,7 +3431,7 @@ impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
     }
 }
 
-type BundlePages = blaze_own::Vec<(u32, blaze_own::Vec<u8, StoreAlloc>), StoreAlloc>;
+type BundlePages = GuardedVec<'static, (u32, Scratch<'static, u8>)>;
 
 fn decode_bundle_segment<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
@@ -3438,14 +3441,14 @@ fn decode_bundle_segment<D: Driver>(
     pages: Option<&mut BundlePages>,
 ) -> Result<(), ProfileCliError> {
     let raw = entry.decode_raw(wire, heap)?;
-    consume_bundle_segment(lent, entry, raw.as_slice(), pages.map(|pages| (pages, heap)))
+    consume_bundle_segment(lent, entry, raw.as_slice(), pages)
 }
 
 fn consume_bundle_segment<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     entry: BundleDirEntry,
     raw: &[u8],
-    mut executable: Option<(&mut BundlePages, StoreAlloc)>,
+    mut executable: Option<&mut BundlePages>,
 ) -> Result<(), ProfileCliError> {
     for row in profile_cmd::bundle_records(entry, raw)? {
         let (key, tag, payload) = row?;
@@ -3454,10 +3457,10 @@ fn consume_bundle_segment<D: Driver>(
         }
         let index = profile_cmd::executable_page_index(key, tag)
             .ok_or_else(|| ProfileCliError::Transport(StreamDriverError::InvalidStoreBundle))?;
-        let (pages, alloc) = executable.as_mut()
+        let pages = executable.as_deref_mut()
             .ok_or_else(|| ProfileCliError::Transport(StreamDriverError::InvalidStoreBundle))?;
-        let mut bytes = blaze_own::Vec::new_in(*alloc);
-        bytes.try_extend_from_slice(payload)
+        let mut bytes = with alloc = pages.alloc() { Scratch::new() };
+        with alloc = pages.alloc() { bytes.try_extend_from_slice(payload) }
             .map_err(|_| ProfileCliError::Transport(StreamDriverError::AllocFailure))?;
         pages.try_push((index, bytes))
             .map_err(|_| ProfileCliError::Transport(StreamDriverError::AllocFailure))?;
@@ -3508,14 +3511,15 @@ fn run_bzex01_streaming_package<'id, D: Driver, T>(
     };
     let entries = prefix.entries.as_slice().get(..startup).ok_or_else(invalid_store_bundle)?;
     let mut pages = BundlePages::new_in(heap);
-    let mut complete = blaze_own::Vec::try_with_capacity_in(prefix.entries.len(), heap)
+    let mut complete = GuardedVec::new_in(heap);
+    complete.try_reserve(prefix.entries.len())
         .map_err(|_| stream_error_to_cli(&StreamDriverError::AllocFailure))?;
     for entry in entries {
         let hit = profile_cmd::cached_bundle_segment(lent, entry)
             .map_err(|error| error.into_cli(heap))?;
         if let Some(raw) = hit {
             entry.verify_raw(raw).map_err(|error| ProfileCliError::from(error).into_cli(heap))?;
-            consume_bundle_segment(lent, *entry, raw, Some((&mut pages, heap)))
+            consume_bundle_segment(lent, *entry, raw, Some(&mut pages))
                 .map_err(|error| error.into_cli(heap))?;
         }
         complete.push(hit.is_some());
@@ -3529,7 +3533,7 @@ fn run_bzex01_streaming_package<'id, D: Driver, T>(
                 }
                 if let Some(raw) = profile_cmd::profile_segment(profile, entry) {
                     entry.verify_raw(raw)?;
-                    consume_bundle_segment(lent, *entry, raw, Some((&mut pages, heap)))?;
+                    consume_bundle_segment(lent, *entry, raw, Some(&mut pages))?;
                     *done = true;
                 }
             }
@@ -3590,7 +3594,7 @@ fn run_bzex01_streaming_package<'id, D: Driver, T>(
         }
         let (raw, stats) = range_race::race_wire(source.transport, source.name, peers, entry)
             .map_err(|err| stream_error_to_cli(&err))?;
-        consume_bundle_segment(lent, entry, raw.as_slice(), Some((&mut pages, heap)))
+        consume_bundle_segment(lent, entry, raw.as_slice(), Some(&mut pages))
             .map_err(|error| error.into_cli(heap))?;
         record_race_stats(&mut report.race_stats, stats);
         *done = true;
@@ -3642,14 +3646,15 @@ fn assemble_bundle_image(
     mut pages: BundlePages,
     executable_len: u64,
     heap: StoreAlloc,
-) -> Result<blaze_own::Vec<u8, StoreAlloc>, CliError> {
+) -> Result<Scratch<'static, u8>, CliError> {
     pages.sort_unstable_by_key(|(index, _)| *index);
-    let mut binary = blaze_own::Vec::new_in(heap);
+    let mut binary = with alloc = heap { Scratch::new() };
     for (expected, (index, page)) in pages.iter().enumerate() {
         if u32::try_from(expected) != Ok(*index) || page.is_empty() {
             return Err(invalid_store_bundle());
         }
-        binary.try_extend_from_slice(page.as_slice()).map_err(|_| stream_error_to_cli(&StreamDriverError::AllocFailure))?;
+        with alloc = heap { binary.try_extend_from_slice(page.as_slice()) }
+            .map_err(|_| stream_error_to_cli(&StreamDriverError::AllocFailure))?;
     }
     // Consecutive indices alone cannot distinguish a full image from its prefix.
     // The authenticated size covers executable pages in every partition.
@@ -4094,7 +4099,6 @@ fn launch_verified_executable_during(
     while_running: impl FnOnce(),
 ) -> Result<Status, CliError> {
     // Supply only explicit capability variables, never the ambient environment.
-    let mut launch_env: blaze_own::Vec<(&str, &str), &Frame> = blaze_own::Vec::new_in(frame);
     let inherited_cap = crate::env_var(env, crate::cap_sandbox::BLAZE_CAP_MANIFEST_VAR)?;
     let grants_erased = blaze_own::Erased::new(frame);
     let grants_wire = crate::program::encode_grants_wire(flags, true, grants_erased.handle())?;
@@ -4125,6 +4129,7 @@ fn launch_verified_executable_during(
         frame,
     )
     .map_err(|e| crate::cap_sandbox::to_cli_error(&e))?;
+    let mut launch_env = GuardedVec::new_in(frame.arena().alloc());
     crate::cap_sandbox::apply_cap_env(&mut launch_env, cap_paths);
 
     launch_env.push((crate::grant_spec::VAR, frame.alloc_str(wire)));
@@ -4262,7 +4267,9 @@ mod tests {
             .expect("split prefix");
         assert_eq!(split.header.executable_len, 3);
         let mut partial = BundlePages::new_in(heap.alloc());
-        partial.push((0, blaze_own::Vec::from_slice_in(b"a", heap.alloc())));
+        let mut first = with alloc = heap.alloc() { Scratch::new() };
+        with alloc = heap.alloc() { first.push(b'a'); }
+        partial.push((0, first));
         bstd::test::assert_err(assemble_bundle_image(partial, split.header.executable_len, heap.alloc()));
         pack_startup_store_bundle(
             StoreBundleMeta { namespace, toolchain: "stable", target: SAMPLE_TARGET, cfg: "default" },

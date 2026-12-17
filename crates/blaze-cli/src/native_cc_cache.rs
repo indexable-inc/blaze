@@ -718,13 +718,13 @@ mod tests {
 
     fn cache_history(tape: &Tape, plant: CcCachePlant) -> Result<(), Broke> {
         let units = ["sqlite3.c", "crypto/aes.c", "skia/codec.c", "zstd/lib/common/entropy.c"];
-        let unit = units[tape.below(units.len() as u64, "native compilation unit") as usize];
-        let compiler = [tape.below(256, "compiler identity") as u8; 32];
+        let unit = units[tape.index(units.len(), "native compilation unit")];
+        let compiler = [u8::try_from(tape.below(256, "compiler identity")).expect("byte sample"); 32];
         let mut new_compiler = compiler;
-        new_compiler[tape.below(32, "changed compiler byte") as usize] ^= 1;
-        let source = [tape.below(256, "preprocessed byte") as u8; 32];
+        new_compiler[tape.index(32, "changed compiler byte")] ^= 1;
+        let source = [u8::try_from(tape.below(256, "preprocessed byte")).expect("byte sample"); 32];
         let mut changed_source = source;
-        changed_source[tape.below(32, "changed source byte") as usize] ^= 1;
+        changed_source[tape.index(32, "changed source byte")] ^= 1;
         let drive = if cfg!(windows) { "C:" } else { "" };
         const MISSED: &str = "equivalent worktrees missed the native object cache";
         let first = request(&format!("{drive}/worktrees/agent-a"), unit, plant)

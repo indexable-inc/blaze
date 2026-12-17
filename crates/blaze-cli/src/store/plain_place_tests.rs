@@ -52,7 +52,7 @@ fn key(n: u32) -> Key {
 
 /// Record `n`'s one value (rule 21): 1 to 300 bytes, some ending inside a block.
 fn value(n: u32) -> Vec<u8> {
-    (0..1 + (n as usize * 37) % 300).map(|i| (n as usize).wrapping_mul(131).wrapping_add(i) as u8).collect()
+    (0..1 + (bstd::int::idx(n) * 37) % 300).map(|i| bstd::int::idx(n).wrapping_mul(131).wrapping_add(i).to_le_bytes()[0]).collect()
 }
 
 /// Process `n` of the first boot over `sim`, with the store's cap at `cap_bytes`.
@@ -555,13 +555,14 @@ enum FlushEnd {
 }
 
 const PAYLOAD_BYTES: usize = 257;
+const PAYLOAD_BYTES_U64: u64 = bstd::int::Cast::<usize, u64>::widen(PAYLOAD_BYTES);
 const PAYLOAD_START: u32 = 100;
 const BATCH_START: u32 = 132;
 const PAYLOAD_END: u32 = 164;
-const BATCH_LEN: usize = (PAYLOAD_END - BATCH_START) as usize;
+const BATCH_LEN: usize = bstd::int::idx(PAYLOAD_END - BATCH_START);
 
 fn payload(n: u32) -> [u8; PAYLOAD_BYTES] {
-    [n as u8; PAYLOAD_BYTES]
+    [n.to_le_bytes()[0]; PAYLOAD_BYTES]
 }
 
 fn staged_roots_stay_private(place: &PlainPlace<'_, FlushDisk<'_>>) -> Result<(), Broken<FlushBroken>> {
@@ -581,22 +582,22 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
     for n in PAYLOAD_START..BATCH_START {
         let commits = place.commits();
         place.put(key(n), false, &payload(n)).expect("put and auto-flush");
-        require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
+        require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES_U64, FlushBroken::DirtyBytesOverWatermark)?;
         if place.commits() > commits {
             staged_roots_stay_private(&place)?;
             require(lent.leases_len() == 0, FlushBroken::IntermediateDurability)?;
             // The put that triggered this flush is the only one still in an arena.
-            require(lent.uncommitted_bytes() == PAYLOAD_BYTES as u64, FlushBroken::ArenaRetained)?;
-            const ALIGNED_BYTES: u64 = (PAYLOAD_BYTES as u64 + 15) & !15;
+            require(lent.uncommitted_bytes() == PAYLOAD_BYTES_U64, FlushBroken::ArenaRetained)?;
+            const ALIGNED_BYTES: u64 = (PAYLOAD_BYTES_U64 + 15) & !15;
             require(lent.counts().held_bytes == ALIGNED_BYTES, FlushBroken::ArenaRetained)?;
         }
     }
     assert!(place.commits() >= 2, "each history must cross the watermark repeatedly");
     tape.reach(FlushPoint::Incremental);
 
-    let batch: [_; BATCH_LEN] = core::array::from_fn(|i| payload(BATCH_START + i as u32));
+    let batch: [_; BATCH_LEN] = core::array::from_fn(|i| payload(BATCH_START + u32::try_from(i).expect("fixture index")));
     let items: [_; BATCH_LEN] = core::array::from_fn(|i| {
-        let key = CasKey(key(BATCH_START + i as u32).0);
+        let key = CasKey(key(BATCH_START + u32::try_from(i).expect("fixture index")).0);
         let tag = ReservedTag::Drive.tag();
         (key, tag, batch[i].as_slice(), record_crc(&key.0, tag, &batch[i]))
     });
@@ -604,14 +605,14 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
     let written = PlainPlace::put_local_batch_with_watermark(&lent, &items, watermark, &Serial).expect("bounded batch put");
     assert_eq!(written, items.len());
     assert!(lent.counts().commits >= before + 2, "one batch must cross the watermark repeatedly");
-    require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
+    require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES_U64, FlushBroken::DirtyBytesOverWatermark)?;
     staged_roots_stay_private(&place)?;
     require(lent.leases_len() == 0, FlushBroken::IntermediateDurability)?;
     tape.reach(FlushPoint::Batch);
 
     // V2 reaches every payload, including payloads from the first intermediate segment.
-    let mut all_reach: [_; 1 + (PAYLOAD_END - PAYLOAD_START) as usize] =
-        core::array::from_fn(|i| key(if i == 0 { 3 } else { PAYLOAD_START + i as u32 - 1 }));
+    let mut all_reach: [_; 1 + bstd::int::idx(PAYLOAD_END - PAYLOAD_START)] =
+        core::array::from_fn(|i| key(if i == 0 { 3 } else { PAYLOAD_START + u32::try_from(i).expect("fixture index") - 1 }));
     all_reach.sort_unstable_by_key(|key| key.0.0);
     place.pin("engine.ws.reach", &all_reach).expect("finish the V2 reach root");
     place.put(key(4), false, &value(4)).expect("put V2 head target");
@@ -637,7 +638,7 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
             disk.borrow_mut().fill(log.share(), room);
             let error = after_answer(&test_cx(), &lent, 0).expect_err("short manifest write must fail the close");
             assert_no_space(error, Some(head.log));
-            assert_eq!(disk.borrow().contents(&log).len(), before + room as usize, "manifest tail must actually tear");
+            assert_eq!(disk.borrow().contents(&log).len(), before + usize::try_from(room).expect("fixture offset"), "manifest tail must actually tear");
             tape.reach(FlushPoint::TornLogOnNoSpace);
             false
         }
@@ -841,7 +842,7 @@ enum CoalescedEnd {
 }
 
 fn phase_payload(n: u32) -> [u8; 1025] {
-    [n as u8; 1025]
+    [n.to_le_bytes()[0]; 1025]
 }
 
 fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, end: CoalescedEnd) -> Result<(), Broken<FlushBroken>> {
@@ -866,7 +867,7 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
     stage_v2_reach(&mut place);
     let phases = match end { CoalescedEnd::Stage(n) => n.min(PHASES), _ => PHASES };
     for phase in 0..phases {
-        let n = PAYLOAD_START + phase as u32;
+        let n = PAYLOAD_START + u32::try_from(phase).expect("fixture index");
         let bytes = phase_payload(n);
         place.put(key(n), false, &bytes).expect("put a phase payload");
         require(place.flush_puts_if_large_par(&Serial).expect("phase boundary"), FlushBroken::FaultNotReached)?;
@@ -892,20 +893,20 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
 
     let at_phase_cut = matches!(end, CoalescedEnd::Stage(n) if n <= PHASES);
     if !at_phase_cut {
-        let batch: [_; BATCH_LEN] = core::array::from_fn(|i| payload(BATCH_START + i as u32));
+        let batch: [_; BATCH_LEN] = core::array::from_fn(|i| payload(BATCH_START + u32::try_from(i).expect("fixture index")));
         let items: [_; BATCH_LEN] = core::array::from_fn(|i| {
-            let key = CasKey(key(BATCH_START + i as u32).0);
+            let key = CasKey(key(BATCH_START + u32::try_from(i).expect("fixture index")).0);
             let tag = ReservedTag::Drive.tag();
             (key, tag, batch[i].as_slice(), record_crc(&key.0, tag, &batch[i]))
         });
         let written = PlainPlace::put_local_batch_with_watermark(&lent, &items, watermark, &Serial).expect("stage oversized answer batch");
         require(written == BATCH_LEN && lent.staged_segments_len() >= PHASES + 2, FlushBroken::FaultNotReached)?;
         staged_roots_stay_private(&place)?;
-        require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES as u64, FlushBroken::DirtyBytesOverWatermark)?;
+        require(lent.uncommitted_bytes() <= watermark + PAYLOAD_BYTES_U64, FlushBroken::DirtyBytesOverWatermark)?;
         require(trace.borrow().unpublished() && lent.generation() == generation, FlushBroken::IntermediateDurability)?;
     }
 
-    let phase_keys = PAYLOAD_START..PAYLOAD_START + PHASES as u32;
+    let phase_keys = PAYLOAD_START..PAYLOAD_START + u32::try_from(PHASES).expect("fixture index");
     let mut reach: Vec<Key> = core::iter::once(3).chain(phase_keys.clone()).chain(BATCH_START..PAYLOAD_END).map(key).collect();
     reach.sort_unstable_by_key(|key| key.0.0);
     if !matches!(end, CoalescedEnd::Stage(_)) {

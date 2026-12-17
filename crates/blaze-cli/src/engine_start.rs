@@ -22,6 +22,7 @@ use blaze_drive::Key;
 use blaze_drive::key::KINDS;
 use blaze_drive::{Command, Kind, Tool};
 use blaze_ids::ContentId;
+use blaze_run::guarded::GuardedVec;
 use blaze_own::Alloc;
 use blaze_world::crate_list::CrateGraph as _;
 use bstd::entry::Status;
@@ -364,7 +365,7 @@ pub(crate) fn command(
     heap: &'static blaze_own::Heap,
     command: Command,
 ) -> Result<Status, CliError> {
-    let mut packages = blaze_own::Vec::new_in(cx.frame());
+    let mut packages = GuardedVec::new_in(cx.frame().arena().alloc());
     // `-p` picks from the engine's unit graph for `run` and `test` alike (R3).
     let mut flags = crate::parse_flags_in(args, cx.frame(), |name| packages.push(name))?;
     let test_selection = if command == Command::Test {
@@ -2077,19 +2078,17 @@ fn load_native_image_memo<'w, D: blaze_core::Driver>(
             if held_record(lent, &blaze_cas::Key(image_key.0), "reading the memoized native image")?.is_none() {
                 return Ok(None);
             }
-            let mut words: blaze_own::Vec<blaze_launch::wire::run::Symbol, &'w bstd::mem::Frame> =
-                blaze_own::Vec::with_capacity_in(count, words_frame);
-            let mut items: blaze_own::Vec<blaze_id::ItemKey, &'w bstd::mem::Frame> =
-                blaze_own::Vec::with_capacity_in(count, words_frame);
-            for pair in lend.bytes[38..].chunks_exact(64) {
+            let words = words_frame.alloc_slice_fill_with(count, |_| blaze_launch::wire::run::Symbol([0; 32]));
+            let items = words_frame.alloc_slice_fill_with(count, |_| blaze_id::ItemKey(ContentId([0; 32])));
+            for ((word, key), pair) in words.iter_mut().zip(items.iter_mut()).zip(lend.bytes[38..].chunks_exact(64)) {
                 let (sym, item) = pair.split_at(32);
                 let (Ok(sym), Ok(item)) = (sym.try_into(), item.try_into()) else { return Ok(None) };
-                words.push(blaze_launch::wire::run::Symbol(sym));
-                items.push(blaze_id::ItemKey(ContentId(item)));
+                *word = blaze_launch::wire::run::Symbol(sym);
+                *key = blaze_id::ItemKey(ContentId(item));
             }
             Ok(Some(DecodedNativeMemo {
                 key: image_key,
-                send: Some((load_mode, words.into_bump_slice(), items.into_bump_slice())),
+                send: Some((load_mode, words, items)),
             }))
         }
         _ => Ok(None),
@@ -2122,8 +2121,8 @@ fn save_native_image_memo<D: blaze_core::Driver>(
                 return Ok(());
             }
             let Ok(count) = u32::try_from(words.len()) else { return Ok(()) };
-            let mut buf: blaze_own::Vec<u8, &bstd::mem::Frame> =
-                blaze_own::Vec::with_capacity_in(38 + words.len() * 64, frame);
+            let mut buf: GuardedVec<'_, u8> =
+                GuardedVec::with_capacity_in(38 + words.len() * 64, frame.arena().alloc());
             buf.extend_from_slice(&image_key.0.0);
             buf.push(1);
             buf.push(match load_mode {
@@ -2216,12 +2215,12 @@ fn checkout_c_pkg_digest(checkout_root: &str, shown_from: &str, frame: &bstd::me
     }
     let real_pkg_str = real_pkg.to_str()?;
 
-    let mut worklist: blaze_own::Vec<(bstd::mem::String<&bstd::mem::Frame>, usize), &bstd::mem::Frame> =
-        blaze_own::Vec::new_in(frame);
+    let mut worklist: GuardedVec<'_, (bstd::mem::String<&bstd::mem::Frame>, usize)> =
+        GuardedVec::new_in(frame.arena().alloc());
     worklist.push((bstd::mem::String::new_in(frame), 0));
     let mut dirs_queued: usize = 1;
-    let mut files: blaze_own::Vec<bstd::mem::String<&bstd::mem::Frame>, &bstd::mem::Frame> =
-        blaze_own::Vec::new_in(frame);
+    let mut files: GuardedVec<'_, bstd::mem::String<&bstd::mem::Frame>> =
+        GuardedVec::new_in(frame.arena().alloc());
     let mut host_buf = bstd::mem::String::new_in(frame);
 
     while let Some((rel_dir, depth)) = worklist.pop() {
@@ -2626,7 +2625,7 @@ impl StartupPrefetchError {
 /// `--pgo-profile` read, and optional home `.blzpgo` digest decode.
 struct RunStartupPrefetch {
     profile_settings: Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), StartupPrefetchError>,
-    ext_pgo: Result<Option<(blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>, [u8; 32])>, StartupPrefetchError>,
+    ext_pgo: Result<Option<(std::vec::Vec<u8, blaze_own::SharedAlloc<'static>>, [u8; 32])>, StartupPrefetchError>,
     home_blzpgo_digest: Result<Option<[u8; 32]>, crate::pgo_store::PgoStoreError>,
 }
 
@@ -2646,7 +2645,7 @@ fn prefetch_run_startup(
     let ext_pgo = match pgo_profile {
         Some(path) => crate::pgo_store::load_external_blzpgo(cx, fs, path, frame)
             .map(|(bytes, digest)| {
-                let mut copied = blaze_own::Vec::with_capacity_in(bytes.len(), heap.shared());
+                let mut copied = std::vec::Vec::with_capacity_in(bytes.len(), heap.shared());
                 copied.extend_from_slice(bytes.as_slice());
                 Some((copied, digest))
             })
@@ -2809,7 +2808,7 @@ fn run_program_with(
         Ok(v) => v,
         Err(err) => err.into_cli_or(|| match pgo_profile {
             Some(path) => crate::pgo_store::load_external_blzpgo(cx, launch.fs, path, frame).map(|(bytes, digest)| {
-                let mut copied = blaze_own::Vec::with_capacity_in(bytes.len(), heap.shared());
+                let mut copied = std::vec::Vec::with_capacity_in(bytes.len(), heap.shared());
                 copied.extend_from_slice(bytes.as_slice());
                 Some((copied, digest))
             }),
@@ -3564,7 +3563,7 @@ pub(crate) fn run_tests_status(
         let mut curr_root = decoded_curr_root;
         let mut digest_ctx = None;
         let mut expose_bins = false;
-        let mut specs = blaze_own::Vec::with_capacity_in(inventory.suites.len(), frame);
+        let mut specs = GuardedVec::with_capacity_in(inventory.suites.len(), frame.arena().alloc());
         for (_, unit) in inventory.suites.iter() {
             let builder = crate::run_parent::builder_for(unit.edition.name(), overflow, panic, producer, isa).map_err(parent)?;
             if !crate::test_drive::suite_matches_plan(*unit, &config.plan)
@@ -3714,7 +3713,7 @@ pub(crate) fn run_tests_status(
                 // Each dirty suite's native image, as `run` has its program's (engine_native.rs `image_for`):
                 // clean cached suites skip native image linking completely, and pure-Rust dirty Linux suites
                 // hit the CAS memo with zero `CrateScope` reads and zero segment mmaps.
-                let mut images = blaze_own::Vec::with_capacity_in(inventory.suites.len(), frame);
+                let mut images = GuardedVec::with_capacity_in(inventory.suites.len(), frame.arena().alloc());
                 for (at, (_, unit)) in inventory.suites.iter().enumerate() {
                     if !dirty.is_suite_dirty(at) || !crate::native_image::linked(list, unit.at) {
                         images.push(Ok(None));
@@ -3762,7 +3761,7 @@ pub(crate) fn run_tests_status(
                         }
                     }
                 }
-                let mut bin_suites = blaze_own::Vec::new_in(frame);
+                let mut bin_suites = GuardedVec::new_in(frame.arena().alloc());
                 let mut bin_native_errors = blaze_own::BTreeMap::new_in(frame);
                 for (found, bin_unit) in inventory.bins.iter() {
                     if !needed_bins.contains(&(bin_unit.package, bin_unit.bin_name)) {
@@ -3810,7 +3809,7 @@ pub(crate) fn run_tests_status(
                         native,
                     });
                 }
-                let mut runnable = blaze_own::Vec::with_capacity_in(inventory.suites.len(), frame);
+                let mut runnable = GuardedVec::with_capacity_in(inventory.suites.len(), frame.arena().alloc());
                 // Each dirty test unit runs in its package's root, told its package's variables
                 // (test_drive.rs `PackageRun`); clean cached suites skip crates/names loading.
                 let checkout = standing.place.served.root_text();
@@ -4766,10 +4765,10 @@ mod tests {
             let place = match i % 4 {
                 0 => Place::Toolchain,
                 1 => Place::Checkout,
-                2 => fetched((i & 0xff) as u8),
+                2 => fetched(i.to_le_bytes()[0]),
                 _ => Place::CheckoutDep,
             };
-            large_crates.push(TestCrate { key: key_of(1_000 + i as u32), name: "krate", place, deps });
+            large_crates.push(TestCrate { key: key_of(1_000 + u32::try_from(i).expect("fixture crate index")), name: "krate", place, deps });
         }
         let large_graph = TestGraph { crates: large_crates };
         let t_large = std::time::Instant::now();

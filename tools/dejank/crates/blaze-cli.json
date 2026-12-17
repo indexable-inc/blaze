@@ -755,6 +755,31 @@
         "crates/blaze-cli/src/units.rs",
         "crates/blaze-cli/src/unused_deps.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H455",
+      "severity": "P0",
+      "summary": "Handle fleet batch allocation failures, migrate CLI buffers to guarded storage, remove helper macros and replace numeric casts",
+      "mechanism": "P0 at store.rs:2223 — ReadVerifiedError preserves BatchError::Allocation through OwnError::FleetRead for exact and portable fleet reads. Replaced three uses of private FrameVecIdx with frame-backed slices. Guarded linear task handles in language preloading, lint workers, crate scopes, outlining, expansion and the singleflight fixture. A failed worker launch now releases waiting peers before joining them. Corrected stale expansion fixture names in documentation. Guarded vectors manage temporary storage and heap owners retain the shared allocator for worker buffers. Plain Rust replaces eight macro definitions. Numeric conversions use exact or checked operations. Remaining blaze_own::Vec users include external and HC12 interfaces for Task, LIR, HTTP, RunChild, expansion records and CAS buffers.",
+      "files": [
+        "crates/blaze-cli/src/build/lto.rs",
+        "crates/blaze-cli/src/engine_bodies.rs",
+        "crates/blaze-cli/src/engine_body_record.rs",
+        "crates/blaze-cli/src/engine_check.rs",
+        "crates/blaze-cli/src/engine_lints.rs",
+        "crates/blaze-cli/src/engine_names.rs",
+        "crates/blaze-cli/src/front_load.rs",
+        "crates/blaze-cli/src/names.rs",
+        "crates/blaze-cli/src/names/scope.rs",
+        "crates/blaze-cli/src/own_process.rs",
+        "crates/blaze-cli/src/proc_callers.rs",
+        "crates/blaze-cli/src/proc_runner.rs",
+        "crates/blaze-cli/src/producers.rs",
+        "crates/blaze-cli/src/store.rs",
+        "crates/blaze-cli/src/test_bins.rs",
+        "crates/blaze-cli/src/tests/engine_expansion_heads_tests.rs"
+      ]
     }
   ],
   "open": [
@@ -807,6 +832,7 @@
     "H268 audited 356 non-HC12 files through #4132 and aligned section encoding and resolver callbacks with blaze-scope #4122. CompletionProtocol::WRAPPED_ENTRIES = false remains in effect. CompletionV1 activation and the HC12-owned engine_answer.rs migration remain open.",
     "H309 hardened non-HC12 production paths by static review only. CompletionProtocol::WRAPPED_ENTRIES = false remains unchanged. No build or tests ran.",
     "H366 aligned the native proc-macro publisher with the loader limits and retained WRAPPED_ENTRIES = false. The review was static, with validation limited to diff whitespace and JSON syntax. No compilation or tests ran, including the new catalog boundary tests.",
-    "H417 confirmed CrateInput preserves implicit, including StdIs::Bstd for Blaze packages. The native shim uses Rust 2024 and probes already refuse proc macros. HC12 directly consumes Rows.rows, Leaves::bytes_in, active_packages, seal and both journal encoders. In engine_answer.rs tests, five Leaf.path initializers use u32::try_from on the result of rows.names.push, which already returns u32. WRAPPED_ENTRIES remains false. Static review only."
+    "H417 confirmed CrateInput preserves implicit, including StdIs::Bstd for Blaze packages. The native shim uses Rust 2024 and probes already refuse proc macros. HC12 directly consumes Rows.rows, Leaves::bytes_in, active_packages, seal and both journal encoders. In engine_answer.rs tests, five Leaf.path initializers use u32::try_from on the result of rows.names.push, which already returns u32. WRAPPED_ENTRIES remains false. Static review only.",
+    "H455 reviewed 356 tracked non-HC12 Rust files statically. No compilation or tests ran. WRAPPED_ENTRIES = false is unchanged. Use rg --no-ignore to include src/build/. Exact blaze_own::Vec references fell from 665 to 177. Public references fell from 47 in 45 declarations to 5 in 4, counting pub(in) and multiline signatures. The remaining declarations are drive_task, collect, race_wire and drive. Real macro_rules! definitions fell from 8 to 0, preserving 131 fixture mentions and 26 in comments. Numeric-target as expressions fell from 515 to 3 (two test enum tags and a stack pointer), or 528 to 13 including fixtures and comments."
   ]
 }

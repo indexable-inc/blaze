@@ -2422,13 +2422,13 @@ mod tests {
             alloc,
         ).expect("scan home");
 
-        let expected_total = seg_bytes.len() as u64
-            + old_payload.len() as u64
-            + bin_payload.len() as u64
-            + cache_payload.len() as u64
-            + repl_payload.len() as u64;
+        let expected_total = bstd::int::Cast::<usize, u64>::widen(seg_bytes.len())
+            + bstd::int::Cast::<usize, u64>::widen(old_payload.len())
+            + bstd::int::Cast::<usize, u64>::widen(bin_payload.len())
+            + bstd::int::Cast::<usize, u64>::widen(cache_payload.len())
+            + bstd::int::Cast::<usize, u64>::widen(repl_payload.len());
         assert_eq!(tree.root.bytes, expected_total, "exact total bytes must match disk");
-        assert_eq!(tree.root.reclaimable_bytes, old_payload.len() as u64, "old f6s3 store must be reclaimable");
+        assert_eq!(tree.root.reclaimable_bytes, bstd::int::Cast::<usize, u64>::widen(old_payload.len()), "old f6s3 store must be reclaimable");
         assert_eq!(tree.active_segments, 1);
 
         let rows = flatten_rows(&tree, alloc);

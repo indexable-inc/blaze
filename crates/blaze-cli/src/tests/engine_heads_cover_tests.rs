@@ -61,22 +61,19 @@ fn cell() -> Want {
     Want::Head(blaze_id::ItemKey(blaze_ids::ContentId::of("blaze-cli heads cover race", b"the cell")))
 }
 
-/// `names`' `WHOLE` cells lent in `heap` until the test run ends.
-fn cover_of(heap: &'static blaze_own::Heap, names: &[&str]) -> Cover<'static> {
-    let mut cells: blaze_own::Vec<CellId, blaze_own::Alloc<'static>> = blaze_own::Vec::with_capacity_in(names.len(), heap.alloc());
-    cells.extend(names.iter().map(|n| CellId { of: scope(n), cell: WHOLE }));
-    cells.sort_unstable();
-    let members: blaze_own::Vec<Want, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(heap.alloc());
-    Cover { cells: cells.leak_static(), members: members.leak_static() }
-}
-
 /// Two workers, each a look then (on a miss) a put of its cover, interleaved as the tape draws;
 /// the second's cells equal or other. The oracle over the table after both, and over what each
 /// worker was handed.
 fn race(tape: &Tape, plant: OncePlant, heap: &'static blaze_own::Heap) -> Result<(), Broke> {
     let table = HeadsOnce::new(heap, plant, Sources::Job);
     let other = tape.bool("the second cover holds other cells");
-    let made = [cover_of(heap, &["core", "alloc"]), if other { cover_of(heap, &["core"]) } else { cover_of(heap, &["core", "alloc"]) }];
+    let core = [CellId { of: scope("core"), cell: WHOLE }];
+    let mut both = [core[0], CellId { of: scope("alloc"), cell: WHOLE }];
+    both.sort_unstable();
+    let made = [
+        Cover { cells: &both, members: &[] },
+        Cover { cells: if other { &core[..] } else { &both[..] }, members: &[] },
+    ];
     let mut step = [0u8; 2];
     let mut handed: [Option<Cover<'_>>; 2] = [None, None];
     let mut first: Option<usize> = None;
