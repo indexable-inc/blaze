@@ -8,7 +8,12 @@ use blaze_ids::ContentId;
 use blaze_sim::Config;
 use blaze_typeck::ItemKey;
 
-use super::*;
+use super::{
+    AdtRow, AirRow, CalleeRefRow, CheckedBodyRow, CompiledWorldBuf, CompiledWorldBuilder,
+    CompiledWorldView, ConstRow, FRAME_LEN, HeadRow, NameRow, OpaqueRow, OutlineRow, WorldFnId,
+    WorldFormatError, WorldItemId, WorldResult, content_id_from_item_key, item_key_from_content_id,
+    seal_frame,
+};
 
 #[test]
 fn item_keys_are_the_first_sixteen_content_bytes_in_little_endian_order() {

@@ -2,7 +2,12 @@
 //! is a call of `Index::index` whose returned reference is the place; `&raw const place` is the
 //! place's address. Built from a body the checker types, then run natively.
 
-use super::*;
+use super::{
+    BinOp, BindAnn, BodyBuf, Expr, ExprId, FieldInit, IntSuffix, ItemKey, List, Mutbl, Name, PNode, Pat, PatId,
+    ReprAttrs, ScopeId, Stmt, TestWorld, USIZE, UintTy, build,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{Built, Global, MAIN, host_bounds, run_native_with};
 
 const CELL: ItemKey = ItemKey(16);
 

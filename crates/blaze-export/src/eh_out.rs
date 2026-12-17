@@ -1947,7 +1947,15 @@ mod tests;
 
 #[cfg(test)]
 mod par_tests {
-    use super::*;
+    #[cfg(feature = "native")]
+    use super::Outside;
+    use super::{
+        Alloc, CFA_ADVANCE_LOC, CFA_DEF_CFA_OFFSET, CFA_DEF_CFA_REGISTER, CFA_OFFSET, Covered,
+        ExportError, ExportRunner, LinearGuard, Member, Platform, ROOM_SLACK, SequentialExportRunner,
+        SliceWriter, Symbol, TABLES_ALIGN, Vec, collect_unwind_rows, eh_room, eh_room_with,
+        eh_room_with_par, eh_sections_with_par, frame_program_len, measure_tables, member_unwind,
+        native_unwind, tables, unwind, up, write_eh_frame_hdr, write_frame_program,
+    };
     use blaze_code::record::{Space, Target};
     use blaze_code::unwind::{Action, Frame, Row as UnwindRow};
     use blaze_tier::record::{

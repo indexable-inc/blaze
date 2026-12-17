@@ -1679,7 +1679,9 @@ fn hash_ast_region_key<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ItemKey, List, PNode, PTy, PatId, PortableTys, is_concrete, parameter_drops_preserved,
+    };
 
     #[test]
     fn moving_a_parameter_cannot_reverse_two_drops() {

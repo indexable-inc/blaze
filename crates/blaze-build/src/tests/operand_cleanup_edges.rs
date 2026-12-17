@@ -28,7 +28,11 @@
 use blaze_lir::func::{RefId, RefKind};
 use blaze_lir::{Block, BlockKind, Op, Value, View};
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, BuildError, Built, CtorKind, DROP_IN_PLACE, Expr, ExprId, FieldInit, Global, H_DROP, I32,
+    InferCtx, Instance, ItemKey, List, MAIN, Mutbl, Name, Needs, Outcome, PNode, PortableTys, Stmt, String, Subst,
+    TestAdts, TestWorld, UNIT, format, g_lit, g_world,
+};
 
 /// `fn f() -> i32`.
 const F: ItemKey = ItemKey(33);

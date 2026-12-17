@@ -402,7 +402,9 @@ pub fn ender<A: Allocator + Clone>(alloc: A) -> Result<VerifiedFunc<A>, BuildErr
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BAD_ROW_TRAP, BlockKind, Builder, CAP, Conv, Full, Param, Ty, Variadic, check_index, copy_layout,
+    };
     use blaze_lir::eval::{Outcome, Trap, Val, run_in};
     use blaze_own::testing::TestHeap;
 

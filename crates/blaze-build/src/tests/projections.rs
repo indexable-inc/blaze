@@ -7,7 +7,12 @@
 //! associated item of `T`'s implementation of `Trait`. At an instance `T` is concrete, so the
 //! projection is that impl's definition.
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, DEREF, Expr, FieldInit, Global, Instance, IntSuffix, ItemKey, List, MAIN, Mutbl, Name, PClause,
+    PNode, PTys, PortableTys, Stmt, T, TestWorld, U32, U8, UintTy, Val, build_instance, one,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{run_native_with};
 
 const WRAP: ItemKey = ItemKey(10);
 const MID: ItemKey = ItemKey(11);

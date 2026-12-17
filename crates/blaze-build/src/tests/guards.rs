@@ -20,7 +20,16 @@
 //! optionally any remaining potential factors in `c`, is defined as being the same as that of
 //! `c(p, ..rest) | c(q, ..rest)`."
 
-use super::*;
+use super::{
+    Alloc, Arm, BinOp, BindAnn, BodyBuf, CtorKind, Expr, ExprId, FieldInit, Global, ItemKey, List, Lit, MAIN, Name,
+    PNode, Pat, PatId, PortableTys, SU32, Stmt, TestWorld, U32, build, build_instance, g_lit, g_world, one,
+    variant_pat,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{
+    Built, DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, PTy, Subst, TestAdts, host_g_drop,
+    run_native_with,
+};
 
 /// A binding with no annotation, immutable: the default binding mode applies.
 fn plain(b: &mut BodyBuf, name: &str) -> PatId {

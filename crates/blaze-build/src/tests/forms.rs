@@ -1,7 +1,12 @@
 //! Textual and numeric forms (walk/strs.rs): `char`, C string literals, `offset_of!`; each
 //! built from a body the checker types, then run natively and its result compared.
 
-use super::*;
+use super::{
+    BinOp, BodyBuf, Expr, ExprId, I32, IntSuffix, IntTy, Intrinsic, ItemKey, List, Lit, Mutbl, Name, PNode, PTy,
+    ReprAttrs, Segment, Stmt, TestWorld, U32, U8, USIZE, UintTy, build,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{MAIN, run_native};
 
 /// The fixture's `core::ffi::CStr` (lang "CStr").
 pub(super) const CSTR: ItemKey = ItemKey(70);

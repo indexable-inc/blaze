@@ -130,7 +130,7 @@ impl UsingCapQuery {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BuildError, UsingCap, UsingCapList, UsingCapQuery};
     use blaze_typeck::{Mutbl, Name, UsingParam};
 
     #[test]

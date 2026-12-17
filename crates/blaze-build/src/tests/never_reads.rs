@@ -15,7 +15,7 @@
 //! (`Repr::None`), while nothing had ended the block, so the coercion to `Result` asked a
 //! scalar of a live `V::None`.
 
-use super::*;
+use super::{BodyBuf, Expr, I32, IntSuffix, IntTy, Lit, Mutbl, PNode, Pat, Stmt, TestWorld, Val, build, one};
 
 /// `fn fmt(p: &!) -> i32 { *p }`, the shape of core's `impl Debug for !`. The rule, from the
 /// pinned library's own source (library/core/src/primitive_docs.rs, the `!` type): "`!`

@@ -448,7 +448,12 @@ fn append(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Adts, AirBodyBuilder, AirTy, Alloc, BlockDecl, BlockKind, BuildError, Callee, CapVec,
+        DirectAirLowering, DropWith, Instance, LinearGuard, Local, LocalKind, Mutbl, Operand,
+        Place, PlaceId, PolyWitnessBound, PortableTy, Range, Span, Statement, StmtKind, Subst,
+        Vec, add_witness_params, append, prepare, push_place,
+    };
     use crate::layout::LayoutFacts;
     use crate::vtable::{MethodDispatch, ObjectMethod, ObjectTrait};
     use crate::{Abi, OverflowChecks, Panic, UbChecks};

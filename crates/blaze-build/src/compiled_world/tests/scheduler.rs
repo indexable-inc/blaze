@@ -2,7 +2,10 @@ use alloc::alloc::Global;
 
 use blaze_sim::{Broke, Config, Tape};
 
-use crate::compiled_world::*;
+use crate::compiled_world::{
+    ChunkItem, DagBuilder, NodeId, PriorityMode, ScheduleMode, SchedulerError,
+    split_top_level_chunks,
+};
 
 const BAD_DISPATCH: &str = "dispatch disagrees with completed dependencies or priority";
 

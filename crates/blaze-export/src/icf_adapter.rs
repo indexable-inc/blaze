@@ -135,12 +135,23 @@ pub(crate) fn verify_icf_soundness(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        FoldError, Inputs, Jobs, Member, Records, RefinementWork, Space, Symbol, Target,
+        VerifyError, fold_records, verify_icf_soundness,
+    };
     use blaze_own::{DropWith, LinearGuard, cap::Vec as CapVec};
     use crate::par::SequentialExportRunner;
     use blaze_tier::record::{
         Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded, read, seal,
     };
+
+    #[track_caller]
+    fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("ICF test failed: {error:?}"),
+        }
+    }
 
     struct Functions;
 
@@ -152,7 +163,7 @@ mod tests {
 
     fn symbol(p: usize) -> Symbol {
         let mut bytes = [0; 32];
-        bytes[..4].copy_from_slice(&u32::try_from(p + 1).unwrap().to_be_bytes());
+        bytes[..4].copy_from_slice(&must_ok(u32::try_from(p + 1)).to_be_bytes());
         Symbol(bytes)
     }
 
@@ -176,7 +187,7 @@ mod tests {
             for p in 0..count {
                 let mut emitted = Emitted::new_in(alloc);
                 for q in calls(p).into_iter().flatten() {
-                    let at = u32::try_from(emitted.code.len()).unwrap();
+                    let at = must_ok(u32::try_from(emitted.code.len()));
                     emitted.code.extend_from_slice(&0x9400_0000u32.to_le_bytes());
                     let target = emitted.target(Target { space: Space::Func, symbol: symbol(q) });
                     emitted.relocs.push(Reloc {
@@ -184,16 +195,16 @@ mod tests {
                     });
                 }
                 emitted.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-                declare(&mut emitted, &Functions).unwrap();
-                bytes.push(encoded(&seal(emitted).unwrap(), alloc));
+                must_ok(declare(&mut emitted, &Functions));
+                bytes.push(encoded(&must_ok(seal(emitted)), alloc));
             }
             let mut members = LinearGuard::new(CapVec::with_capacity(count), move |v| v.drop_with(alloc));
             let mut by_symbol = LinearGuard::new(CapVec::with_capacity(count), move |v| v.drop_with(alloc));
             for (p, record) in bytes.iter().enumerate() {
                 members.push(Member {
-                    symbol: symbol(p), record: read(record.as_slice()).unwrap(), tier: None,
+                    symbol: symbol(p), record: must_ok(read(record.as_slice())), tier: None,
                 });
-                by_symbol.push(u32::try_from(p).unwrap());
+                by_symbol.push(must_ok(u32::try_from(p)));
             }
             // Big-endian symbols stay sorted by member number for every layout.
             let by_symbol = by_symbol.as_slice();
@@ -203,7 +214,7 @@ mod tests {
             };
             let mut work = RefinementWork::default();
             let plan = LinearGuard::new(
-                fold_records(&records, &[], false, &Jobs(&SequentialExportRunner), true, &mut work).unwrap(),
+                must_ok(fold_records(&records, &[], false, &Jobs(&SequentialExportRunner), true, &mut work)),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(verify_icf_soundness(
@@ -250,8 +261,8 @@ mod tests {
             check_graph_in_order(calls.len(), |p| calls[p], Some(&order), |rep, rounds| {
                 let mut first = [u32::MAX; 12];
                 for (p, &member) in order.iter().enumerate() {
-                    let class = classes[usize::try_from(member).unwrap()];
-                    first[class] = first[class].min(u32::try_from(p).unwrap());
+                    let class = classes[must_ok(usize::try_from(member))];
+                    first[class] = first[class].min(must_ok(u32::try_from(p)));
                     assert_eq!(rep[p], first[class], "member {member} in {order:?}");
                 }
                 // Initial partition, three successive splits, then the final drain.
@@ -267,7 +278,7 @@ mod tests {
             |p| [((p + 1) % n != 0).then_some(p + 1), None],
             |rep| {
                 for i in 0..n {
-                    let expected = u32::try_from(i).unwrap();
+                    let expected = must_ok(u32::try_from(i));
                     assert_eq!(rep[i], expected);
                     assert_eq!(rep[n + i], expected);
                 }

@@ -1,7 +1,11 @@
 //! `super let` (walk/super_let.rs, async plan P11): a binding that outlives its block, as the
 //! library's `pin!` needs.
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, BodyView, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32, InferCtx, ItemKey, MAIN,
+    Mutbl, Needs, Outcome, PatId, PortableTys, Stmt, StmtId, Subst, TestAdts, TestWorld, UNIT, g_lit, g_world,
+    host_address, host_g_drop, run_native_with,
+};
 
 /// `mark(&G) -> i32` on the host: logs `100 + x` at the moment the built code uses the value.
 #[cfg(target_arch = "aarch64")]

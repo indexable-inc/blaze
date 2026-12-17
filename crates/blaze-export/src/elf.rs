@@ -1811,7 +1811,9 @@ fn metadata_preserves_overaligned_tls_after_bss() {
     assert_eq!(tls_file_offset(0x11000, 0x32000, 65536), Some(0x12000));
     assert_eq!(tls_file_offset(0, 0x30000, 65536), Some(0));
     assert_eq!(tls_file_offset(u64::MAX, 0, 16), None);
-    let (file, addr) = meta_bases(0x11000, 0x22000, PAGE_X86_64, 65536).unwrap();
+    let Ok((file, addr)) = meta_bases(0x11000, 0x22000, PAGE_X86_64, 65536) else {
+        panic!("expected valid 64 KiB TLS alignment");
+    };
     assert_eq!((file, addr), (0x20000, 0x30000));
     assert!(meta_bases(0, 0, PAGE_X86_64, 0).is_err());
     assert!(meta_bases(0, 0, PAGE_X86_64, 3).is_err());

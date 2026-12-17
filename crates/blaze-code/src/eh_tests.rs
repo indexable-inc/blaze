@@ -16,6 +16,22 @@ const ENTRY_AT: u64 = 0x7000_0000;
 const CODE_AT: u64 = 0x1_0000_4000;
 const PERSONALITY: u64 = 0x1_0000_0100;
 
+#[track_caller]
+fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, what: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(err) => panic!("{what}: {err:?}"),
+    }
+}
+
+#[track_caller]
+fn must_some<T>(value: Option<T>, what: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{what}: found None"),
+    }
+}
+
 /// Encodes raw 16-byte LE pad rows (the exact section layout of `bzcode10` `ROWS`).
 fn encode_raw_pads(pads: &[Pad], out: &mut CapVec<u8>) using alloc: Alloc<'_> {
     out.clear();
@@ -41,10 +57,11 @@ fn rows_round_trip_and_every_break_is_refused() {
     let pads = rows.map(Row::pad);
     let mut raw_bytes = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     with alloc = alloc { encode_raw_pads(&pads, &mut raw_bytes) }
-    let read = unwind::from_raw_rows(Some(frame), &raw_bytes, 24 * 4, false).unwrap();
+    let read = must_ok(unwind::from_raw_rows(Some(frame), &raw_bytes, 24 * 4, false), "decode raw unwind rows");
     assert_eq!(read.frame(), Some(frame));
     assert!((0..read.rows()).map(|i| read.row(i)).eq(rows));
-    assert_eq!(Frame::of_word(frame.word().unwrap()).unwrap(), Some(frame));
+    let word = must_ok(frame.word(), "encode frame word");
+    assert_eq!(must_ok(Frame::of_word(word), "decode frame word"), Some(frame));
 
     assert_eq!(Frame::of_word(0x2000_0000), Err(UnwindError::FrameForm { word: 0x2000_0000, form: 2 }));
     assert_eq!(Frame::of_word(0x1000_0020), Err(UnwindError::FrameBits { word: 0x1000_0020 }));
@@ -82,17 +99,17 @@ impl Bytes<'_> {
     }
     fn u32(&mut self) -> u32 {
         self.at += 4;
-        u32::from_le_bytes(self.b[self.at - 4..self.at].try_into().unwrap())
+        u32::from_le_bytes(must_ok(self.b[self.at - 4..self.at].try_into(), "four bytes for u32"))
     }
     fn u64(&mut self) -> u64 {
         self.at += 8;
-        u64::from_le_bytes(self.b[self.at - 8..self.at].try_into().unwrap())
+        u64::from_le_bytes(must_ok(self.b[self.at - 8..self.at].try_into(), "eight bytes for u64"))
     }
     fn uleb(&mut self) -> u64 {
-        blaze_leb128::read_u64(self.b, &mut self.at).expect("a ULEB128")
+        must_ok(blaze_leb128::read_u64(self.b, &mut self.at), "a ULEB128")
     }
     fn sleb(&mut self) -> i64 {
-        blaze_leb128::read_i64(self.b, &mut self.at).expect("an SLEB128")
+        must_ok(blaze_leb128::read_i64(self.b, &mut self.at), "an SLEB128")
     }
 }
 
@@ -113,7 +130,7 @@ struct Unwound {
 /// the CIE's and the FDE's instructions up to `pc`.
 fn unwind_at(b: &[u8], pc: u64) -> Unwound {
     let mut r = Bytes { b, at: 0 };
-    let cie_len = usize::try_from(r.u32()).expect("CIE length fits usize");
+    let cie_len = must_ok(usize::try_from(r.u32()), "CIE length fits usize");
     let cie_end = 4 + cie_len;
     assert_eq!(r.u32(), 0, "CIE id");
     assert_eq!(r.u8(), 1, "CIE version");
@@ -125,7 +142,7 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
     let ret_reg = r.uleb();
     assert!(ret_reg == 30 || ret_reg == 16, "unexpected return address register {ret_reg}");
     assert_eq!(aug[0], b'z');
-    let aug_len = usize::try_from(r.uleb()).expect("CIE augmentation length fits usize");
+    let aug_len = must_ok(usize::try_from(r.uleb()), "CIE augmentation length fits usize");
     let aug_end = r.at + aug_len;
     let mut personality = None;
     let mut has_lsda = false;
@@ -147,13 +164,13 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
     let cie_program = (r.at, cie_end);
     r.at = cie_end;
     let fde = r.at;
-    let fde_len = usize::try_from(r.u32()).expect("FDE length fits usize");
+    let fde_len = must_ok(usize::try_from(r.u32()), "FDE length fits usize");
     let fde_end = fde + 4 + fde_len;
-    let back = usize::try_from(r.u32()).expect("CIE pointer offset fits usize");
+    let back = must_ok(usize::try_from(r.u32()), "CIE pointer offset fits usize");
     assert_eq!(fde + 4 - back, 0, "the FDE's CIE pointer reaches its CIE");
     let pc_begin = r.u64();
     let pc_range = r.u64();
-    let aug_len = usize::try_from(r.uleb()).expect("FDE augmentation length fits usize");
+    let aug_len = must_ok(usize::try_from(r.uleb()), "FDE augmentation length fits usize");
     let lsda = match has_lsda {
         true => {
             assert_eq!(aug_len, 8);
@@ -165,7 +182,8 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
         }
     };
     let fde_program = (r.at, fde_end);
-    assert_eq!(u32::from_le_bytes(b[fde_end..fde_end + 4].try_into().unwrap()), 0, "the run ends");
+    let terminator = must_ok(b[fde_end..fde_end + 4].try_into(), "four bytes for the terminator");
+    assert_eq!(u32::from_le_bytes(terminator), 0, "the run ends");
     let mut cfa = (0u64, 0i64);
     let mut saved = FixedVec::<(u64, i64), 20>::new();
     let mut loc = pc_begin;
@@ -183,13 +201,13 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
                 (0x80, _) => {
                     let off = p.uleb().cast_signed() * data_align;
                     saved.retain(|s| s.0 != u64::from(op & 0x3f));
-                    saved.push((u64::from(op & 0x3f), off)).expect("saved register count");
+                    must_ok(saved.push((u64::from(op & 0x3f), off)), "saved register count");
                 }
                 (_, eh::CFA_OFFSET_EXTENDED) => {
                     let reg = p.uleb();
                     let off = p.uleb().cast_signed() * data_align;
                     saved.retain(|s| s.0 != reg);
-                    saved.push((reg, off)).expect("saved register count");
+                    must_ok(saved.push((reg, off)), "saved register count");
                 }
                 (_, eh::CFA_DEF_CFA) => cfa = (p.uleb(), p.uleb().cast_signed()),
                 (_, eh::CFA_DEF_CFA_REGISTER) => cfa.0 = p.uleb(),
@@ -219,7 +237,7 @@ enum Found {
 /// instruction").
 fn find_action(b: &[u8], lsda: u64, func_start: u64, ret: u64) -> Found {
     let ip = ret - 1;
-    let mut r = Bytes { b, at: usize::try_from(lsda - ENTRY_AT).expect("LSDA offset fits usize") };
+    let mut r = Bytes { b, at: must_ok(usize::try_from(lsda - ENTRY_AT), "LSDA offset fits usize") };
     let start_encoding = r.u8();
     assert_eq!(start_encoding, eh::OMIT);
     let lpad_base = func_start;
@@ -229,7 +247,7 @@ fn find_action(b: &[u8], lsda: u64, func_start: u64, ret: u64) -> Found {
     }
     let call_site_encoding = r.u8();
     assert_eq!(call_site_encoding, eh::UDATA4);
-    let call_site_table_length = usize::try_from(r.uleb()).expect("call-site table length fits usize");
+    let call_site_table_length = must_ok(usize::try_from(r.uleb()), "call-site table length fits usize");
     let action_table = r.at + call_site_table_length;
     while r.at < action_table {
         let cs_start = u64::from(r.u32());
@@ -247,7 +265,8 @@ fn find_action(b: &[u8], lsda: u64, func_start: u64, ret: u64) -> Found {
             if cs_action_entry == 0 {
                 return Found::Cleanup(lpad);
             }
-            let mut a = Bytes { b, at: action_table + usize::try_from(cs_action_entry).expect("action entry offset fits usize") - 1 };
+            let offset = must_ok(usize::try_from(cs_action_entry), "action entry offset fits usize");
+            let mut a = Bytes { b, at: action_table + offset - 1 };
             let ttype_index = a.sleb();
             let next_action = a.sleb();
             return match (next_action, ttype_index) {
@@ -277,14 +296,14 @@ fn expected(row: Row) -> Found {
 /// finds `Terminate`. Gives the first mismatch.
 fn check(insts: u32, frame: Frame, rows: &[Row], planted: &[Row], unlisted: &[u32]) -> Result<Unwound, (u32, Found, Found)> {
     let alloc = blaze_own::testing::heap().alloc();
-    let read = unwind::of_rows(Some(frame), planted, insts * 4).unwrap();
+    let read = must_ok(unwind::of_rows(Some(frame), planted, insts * 4), "validate planted unwind rows");
     let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: Some(PERSONALITY) };
-    let made = eh::entry(&read, placed, &mut (&mut *out, alloc)).unwrap();
+    let made = must_ok(eh::entry(&read, placed, &mut (&mut *out, alloc)), "encode unwind entry");
     let b = out;
     let body = unwind_at(&b, CODE_AT + u64::from(frame.prologue()));
     assert_eq!((body.pc_begin, body.pc_range), (CODE_AT, u64::from(insts) * 4));
-    assert_eq!(body.lsda, made.lsda.map(|at| ENTRY_AT + u64::try_from(at).expect("LSDA offset fits u64")));
+    assert_eq!(body.lsda, made.lsda.map(|at| ENTRY_AT + must_ok(u64::try_from(at), "LSDA offset fits u64")));
     for r in rows {
         let found = match body.lsda {
             Some(lsda) => find_action(&b, lsda, body.pc_begin, CODE_AT + u64::from(r.start + r.len)),
@@ -295,7 +314,8 @@ fn check(insts: u32, frame: Frame, rows: &[Row], planted: &[Row], unlisted: &[u3
         }
     }
     for &at in unlisted {
-        let found = find_action(&b, body.lsda.unwrap(), body.pc_begin, CODE_AT + u64::from(at) + 4);
+        let lsda = must_some(body.lsda, "expected LSDA address");
+        let found = find_action(&b, lsda, body.pc_begin, CODE_AT + u64::from(at) + 4);
         if found != Found::Terminate {
             return Err((at, found, Found::Terminate));
         }
@@ -308,10 +328,10 @@ fn check(insts: u32, frame: Frame, rows: &[Row], planted: &[Row], unlisted: &[u3
 fn three_functions_read_back() {
     let alloc = blaze_own::testing::heap().alloc();
     // One: a frame and no pads: `zR`, no personality, no LSDA.
-    let read = unwind::of_rows(Some(Frame::PLAIN), &[], 8 * 4).unwrap();
+    let read = must_ok(unwind::of_rows(Some(Frame::PLAIN), &[], 8 * 4), "validate plain frame");
     let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: None };
-    let made = eh::entry(&read, placed, &mut (&mut *out, alloc)).unwrap();
+    let made = must_ok(eh::entry(&read, placed, &mut (&mut *out, alloc)), "encode plain frame entry");
     assert_eq!(made.lsda, None);
     let at0 = unwind_at(&out, CODE_AT);
     assert_eq!((at0.cfa, at0.saved.len(), at0.personality, at0.lsda), ((31, 0), 0, None, None));
@@ -322,21 +342,21 @@ fn three_functions_read_back() {
 
     // Two: a cleanup and a call that unwinds on; the call at 32 has no row.
     let rows = [row(12, 0, Action::Continue), row(20, 40, Action::Cleanup)];
-    let body = check(16, Frame::PLAIN, &rows, &rows, &[32]).unwrap();
+    let body = must_ok(check(16, Frame::PLAIN, &rows, &rows, &[32]), "check cleanup and continue actions");
     assert_eq!(body.personality, Some(PERSONALITY));
 
     // Three: saved pairs, a catch, a terminate and a cleanup.
     let frame = Frame { x_pairs: 0b101, d_pairs: 0b1 };
     let rows = [row(24, 60, Action::Catch), row(36, 72, Action::Terminate), row(48, 64, Action::Cleanup)];
-    let body = check(20, frame, &rows, &rows, &[52]).unwrap();
+    let body = must_ok(check(20, frame, &rows, &rows, &[52]), "check saved pairs and actions");
     let want = [(19, -24), (20, -32), (23, -40), (24, -48), (29, -16), (30, -8), (72, -56), (73, -64)];
     assert_eq!((body.cfa, &body.saved[..]), ((29, 16), &want[..]));
 
     // No frame, no entry; a landing with no routine, refused.
-    let read = unwind::of_rows(None, &[], 4 * 4).unwrap();
+    let read = must_ok(unwind::of_rows(None, &[], 4 * 4), "validate empty rows without a frame");
     assert_eq!(eh::entry(&read, placed, &mut (&mut *out, alloc)), Err(EhError::NoFrame));
     let one_row = [row(20, 40, Action::Cleanup)];
-    let read = unwind::of_rows(Some(Frame::PLAIN), &one_row, 16 * 4).unwrap();
+    let read = must_ok(unwind::of_rows(Some(Frame::PLAIN), &one_row, 16 * 4), "validate cleanup row");
     assert_eq!(eh::entry(&read, placed, &mut (&mut *out, alloc)), Err(EhError::NoPersonality));
 }
 
@@ -347,18 +367,19 @@ fn x86_64_eh_entry_encodes_sysv_amd64_cfa_and_lsda() {
     let frame = Frame { x_pairs: 0b00011, d_pairs: 0 };
     assert_eq!(frame.x64_prologue(), 7);
     let rows = [Row { start: 7, len: 5, landing: 19, action: Action::Cleanup }];
-    let u = unwind::of_rows_x86_64(Some(frame), &rows, 32).unwrap();
+    let u = must_ok(unwind::of_rows_x86_64(Some(frame), &rows, 32), "validate x86-64 unwind rows");
     let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     let placed = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: Some(PERSONALITY) };
-    let made = eh::entry(&u, placed, &mut (&mut *out, alloc)).unwrap();
+    let made = must_ok(eh::entry(&u, placed, &mut (&mut *out, alloc)), "encode x86-64 entry");
     let entry_state = unwind_at(&out, CODE_AT);
     assert_eq!((entry_state.cfa, &entry_state.saved[..]), ((7, 8), &[(16, -8)][..]));
     let after_push_rbp = unwind_at(&out, CODE_AT + 1);
     assert_eq!((after_push_rbp.cfa, &after_push_rbp.saved[..]), ((7, 16), &[(6, -16), (16, -8)][..]));
     let body = unwind_at(&out, CODE_AT + 7);
     assert_eq!((body.cfa, &body.saved[..]), ((6, 16), &[(3, -24), (6, -16), (12, -32), (16, -8)][..]));
-    assert_eq!(body.lsda, made.lsda.map(|at| ENTRY_AT + u64::try_from(at).expect("LSDA offset fits u64")));
-    assert_eq!(find_action(&out, body.lsda.unwrap(), CODE_AT, CODE_AT + 12), Found::Cleanup(CODE_AT + 19));
+    assert_eq!(body.lsda, made.lsda.map(|at| ENTRY_AT + must_ok(u64::try_from(at), "LSDA offset fits u64")));
+    let lsda = must_some(body.lsda, "expected LSDA address");
+    assert_eq!(find_action(&out, lsda, CODE_AT, CODE_AT + 12), Found::Cleanup(CODE_AT + 19));
 }
 
 /// Prints `eh: a pad one instruction late is caught: the call at 20 finds Terminate, not Cleanup(..)`.
@@ -366,8 +387,11 @@ fn x86_64_eh_entry_encodes_sysv_amd64_cfa_and_lsda() {
 fn a_pad_one_instruction_late_is_caught() {
     let rows = [row(20, 40, Action::Cleanup)];
     let late = [Row { start: 24, ..rows[0] }];
-    check(16, Frame::PLAIN, &rows, &rows, &[]).unwrap();
-    let caught = check(16, Frame::PLAIN, &rows, &late, &[]).unwrap_err();
+    must_ok(check(16, Frame::PLAIN, &rows, &rows, &[]), "check original cleanup row");
+    let caught = match check(16, Frame::PLAIN, &rows, &late, &[]) {
+        Err(mismatch) => mismatch,
+        Ok(body) => panic!("expected a mismatch for the late pad: {body:?}"),
+    };
     assert_eq!(caught, (20, Found::Terminate, Found::Cleanup(CODE_AT + 40)));
 }
 
@@ -375,7 +399,7 @@ fn a_pad_one_instruction_late_is_caught() {
 fn placed_ranges_must_fit_through_the_end_of_the_entry() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
-    let plain = unwind::of_rows(Some(Frame::PLAIN), &[], 32).unwrap();
+    let plain = must_ok(unwind::of_rows(Some(Frame::PLAIN), &[], 32), "validate plain frame");
     let placed = Placed { entry_at: ENTRY_AT, code_at: u64::MAX - 31, personality: None };
     assert_eq!(eh::entry(&plain, placed, &mut (&mut *out, alloc)), Err(EhError::TooLarge { what: "code end" }));
     let placed = Placed { entry_at: u64::MAX - 7, code_at: CODE_AT, personality: None };
@@ -384,14 +408,15 @@ fn placed_ranges_must_fit_through_the_end_of_the_entry() {
     // Ten rows take 130 bytes, crossing the first ULEB length boundary.
     let mut rows = [row(8, 48, Action::Catch); 10];
     for (i, r) in rows.iter_mut().enumerate() {
-        r.start += 4 * u32::try_from(i).unwrap();
+        r.start += 4 * must_ok(u32::try_from(i), "row index fits u32");
     }
-    let u = unwind::of_rows(Some(Frame::PLAIN), &rows, 52).unwrap();
+    let u = must_ok(unwind::of_rows(Some(Frame::PLAIN), &rows, 52), "validate ten catch rows");
     let mut at = Placed { entry_at: ENTRY_AT, code_at: CODE_AT, personality: Some(PERSONALITY) };
-    let made = eh::entry(&u, at, &mut (&mut *out, alloc)).unwrap();
-    let lsda = ENTRY_AT + u64::try_from(made.lsda.unwrap()).unwrap();
+    let made = must_ok(eh::entry(&u, at, &mut (&mut *out, alloc)), "encode ten catch rows");
+    let offset = must_some(made.lsda, "expected LSDA offset");
+    let lsda = ENTRY_AT + must_ok(u64::try_from(offset), "LSDA offset fits u64");
     assert_eq!(find_action(&out, lsda, CODE_AT, CODE_AT + 48), Found::Catch(CODE_AT + 48));
-    at.entry_at = u64::MAX - u64::try_from(out.len()).unwrap();
+    at.entry_at = u64::MAX - must_ok(u64::try_from(out.len()), "entry length fits u64");
     assert_eq!(eh::entry(&u, at, &mut (&mut *out, alloc)), Ok(made));
     at.entry_at += 1;
     assert_eq!(eh::entry(&u, at, &mut (&mut *out, alloc)), Err(EhError::TooLarge { what: "entry end" }));

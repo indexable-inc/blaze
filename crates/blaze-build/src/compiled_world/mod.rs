@@ -22,15 +22,33 @@ pub mod shards;
 pub mod soa;
 
 pub use dense::{CrateIdx, DenseShardId, InsertError, LocalItemIdx, ShardPhase};
-pub use flush::*;
+pub use flush::{
+    AsyncShardFlusher, FlushError, FlushSummary, InRamShardWorld, ShardFlushQueue, ShardPersistSink,
+};
 pub use reloc_image::{
     CodeIndexEntry, CompactImplRow, HEADER_SIZE, ItemIndexRow, PreverifiedRelocBytes, RelocCode,
     RelocCrate, RelocError, RelocItem, RelocSymbol, RelocWorldHeader, RelocWorldWriter,
     SectionRange, VerifiedRelocWorld,
 };
-pub use scheduler::*;
-pub use shards::*;
-pub use soa::*;
+pub use scheduler::{
+    ChunkItem, DagBuilder, ItemChunk, KahnLptScheduler, PriorityMode, ScheduleMode, SchedulerError,
+    WakeReport, split_top_level_chunks,
+};
+pub use shards::{
+    ApiShardBuf, ApiShardView, CONTRACT_API_SHARD, CONTRACT_PRIV_SHARD, CrateApiSummary,
+    CrateShardSplit, DependencyHeadRow, DependencyHeads, DependencyHeadsCandidate,
+    DependencyHeadsError, GlobalShardKey, ItemShardBuf, ItemShardHeader, ItemShardView,
+    LocalShardId, MountId, MountedItemRef, PrivShardBuf, PrivShardView, RawShard, RelocMountError,
+    SHARD_TARGET_ITEMS, SealedShardBuf, SealedShardView, ShardDelta, ShardDeltaPlan, ShardError,
+    ShardImportEntry, ShardImportTable, ShardItem, ShardManifest, ShardMountSet, ShardSet,
+    ShardSetBuilder, ShardVisibility, ToolchainShard, VisibleShardItem, shard_count_for_items,
+    shard_index_for_key, target_triple_hash,
+};
+pub use soa::{
+    AdtRow, AirRow, CalleeRefRow, CheckedBodyRow, CompiledWorldBuf, CompiledWorldBuilder,
+    CompiledWorldView, ConstRow, FnEmitView, HeadRow, NameRow, OpaqueRow, OutlineRow, TableView,
+    wire,
+};
 
 #[cfg(test)]
 mod tests;

@@ -12,7 +12,11 @@
 //! function's invocation". So an untracked `main`'s call of `callee` passes a `Location` of the
 //! call's place, and a tracked `main` passes its own, which it took as its last parameter.
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, Built, DROP_IN_PLACE, Expr, G_DROP, Global, InferCtx, Instance, ItemKey, List, MAIN, Mutbl,
+    Needs, Outcome, PNode, PortableTys, Range, SigId, Stmt, String, Subst, TRACK_SITE, TestAdts, TestWorld, Ty,
+    U32, UNIT, UintTy, build, format, g_world, has_call_sig, own_sig, vec_of,
+};
 
 const DROP_SITE: crate::CallerSite<'static> =
     crate::CallerSite { file: "core/src/ptr/mod.rs", item: DROP_IN_PLACE, offset: 42 };

@@ -4,7 +4,10 @@
 //! `match self.failed { Some(error) => Err(error), None => Ok(()) }`) was refused as "a move
 //! out of a field of other than a temporary or a local with field flags (behind a pointer ..)".
 
-use super::*;
+use super::super::{
+    BinOp, BodyBuf, Expr, FieldInit, Global, List, Name, Pat, Stmt, TestWorld, UNIT, g_lit, g_world,
+};
+use super::{drops_of, match_on, plain_bind, ref_bind};
 
 /// The Reference, "Match expressions": "If the scrutinee expression is a place expression, the
 /// match does not allocate a temporary location; however, a by-value binding may copy or move

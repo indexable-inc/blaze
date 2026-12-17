@@ -159,7 +159,7 @@ unsafe impl Allocator for L1TileArena {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Allocator, L1TileArena, L1_TILE_ALIGN, L1_TILE_BYTES, Layout};
     use blaze_own::Bump;
 
     #[test]

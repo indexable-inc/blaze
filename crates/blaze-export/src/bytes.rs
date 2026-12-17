@@ -111,38 +111,45 @@ pub fn eq_name16(field: &[u8], expected: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[track_caller]
+fn complete_field<T>(field: Option<T>) -> T {
+    let Some(value) = field else { panic!("complete test field") };
+    value
+}
+
+#[cfg(test)]
 pub fn set32(out: &mut [u8], at: usize, value: u32) {
-    put32(out, at, value).expect("complete test field");
+    complete_field(put32(out, at, value));
 }
 
 #[cfg(test)]
 pub fn set64(out: &mut [u8], at: usize, value: u64) {
-    put64(out, at, value).expect("complete test field");
+    complete_field(put64(out, at, value));
 }
 
 #[cfg(test)]
 pub fn get16(bytes: &[u8], at: usize) -> u16 {
-    rd_u16(bytes, at).expect("complete test field")
+    complete_field(rd_u16(bytes, at))
 }
 
 #[cfg(test)]
 pub fn get32(bytes: &[u8], at: usize) -> u32 {
-    rd_u32(bytes, at).expect("complete test field")
+    complete_field(rd_u32(bytes, at))
 }
 
 #[cfg(test)]
 pub fn get64(bytes: &[u8], at: usize) -> u64 {
-    rd_u64(bytes, at).expect("complete test field")
+    complete_field(rd_u64(bytes, at))
 }
 
 #[cfg(test)]
 pub fn get_be32(bytes: &[u8], at: usize) -> u32 {
-    rd_be32(bytes, at).expect("complete test field")
+    complete_field(rd_be32(bytes, at))
 }
 
 #[cfg(test)]
 pub fn get_be64(bytes: &[u8], at: usize) -> u64 {
-    rd_be64(bytes, at).expect("complete test field")
+    complete_field(rd_be64(bytes, at))
 }
 
 #[cfg(test)]

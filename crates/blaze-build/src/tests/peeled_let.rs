@@ -2,7 +2,11 @@
 //! `bind_value_of`, walk/matches/irrefutable.rs `bind_irrefutable_at`): the check records the
 //! pattern at the peeled type, the value is the reference.
 
-use super::*;
+use super::{
+    Alloc, BinOp, BindAnn, BodyBuf, Edition, Expr, ExprId, FieldInit, FieldPat, Global, IntSuffix, ItemKey, List,
+    MAIN, Mutbl, Name, PNode, Pat, PatId, PortableTys, Stmt, TestWorld, U32, UintTy, build, build_instance,
+    run_native,
+};
 
 const READ_METHOD: ItemKey = ItemKey(2);
 

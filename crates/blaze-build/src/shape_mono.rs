@@ -1011,7 +1011,11 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AbiClass, CanonicalShapeId, Dependencies, Eightbyte, Field, ItemKey, Layout, Metadata,
+        Niche, Passing, QuotientKey, Refusal, Scalar, ShapeDeduper, TargetAbi, VerifiedAbiProjection,
+        WorldFnId,
+    };
     use crate::layout::tests::{F, G, World, lay};
     use crate::layout::{LayoutArch, LayoutCx, Layouts, ReprAttrs};
     use blaze_own::HeapArena;

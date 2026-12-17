@@ -3,7 +3,10 @@
 //! holds no `f128` in a register (blaze-emit compose/analysis.rs `class_of`), and LIR's
 //! legalize (INTRINSICS.md P3) is the piece that rewrites `f16`/`f128` operations for it.
 
-use super::*;
+use super::{
+    Alloc, BodyBuf, Built, Expr, ExprId, Global, InferCtx, ItemKey, Lit, MAIN, Needs, Outcome, PNode, PTy,
+    PortableTys, Subst, TestAdts, TestWorld, Ty, own_sig, vec_of,
+};
 
 use crate::cabi::{ArgLoc, Class, Ext, Place, Platform, RetLoc, assign, class_of, ret};
 use crate::layout::tests::{F, G, World};

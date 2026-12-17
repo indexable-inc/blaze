@@ -352,6 +352,26 @@
         "crates/blaze-export/Cargo.toml",
         "crates/blaze-export/tests/x86_64_opt_elf.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H564c",
+      "severity": "P2",
+      "summary": "Removed all 6 use super::*; imports and 47 test .unwrap() and .expect() calls across 43 lines across 8 source files.",
+      "mechanism": "Named imports explicitly. The only numeric as match in crates/blaze-export/src/ is a comment in start.rs:470, leaving zero executable numeric as casts in src/. All remaining .unwrap() and .expect() calls in src/ are inside #[cfg(test)], leaving zero production calls.",
+      "files": [
+        "crates/blaze-export/src/bundle.rs",
+        "crates/blaze-export/src/bytes.rs",
+        "crates/blaze-export/src/commands.rs",
+        "crates/blaze-export/src/eh_out.rs",
+        "crates/blaze-export/src/elf.rs",
+        "crates/blaze-export/src/export.rs",
+        "crates/blaze-export/src/flat_pic.rs",
+        "crates/blaze-export/src/icf_adapter.rs",
+        "crates/blaze-export/src/macho.rs",
+        "crates/blaze-export/src/pe.rs",
+        "crates/blaze-export/src/sign_adapter.rs"
+      ]
     }
   ],
   "open": [],
@@ -381,7 +401,8 @@
     "H403 switched all five native merge library cleanups to drop_with_alloc_elems while keeping Merged::free and MergedElf::free. Checked field widths and explicit search misses replace redundant error conversions. Mach-O string table narrowing retains the conversion cause and length.",
     "H426 retained the sign, dwarf and icf adapters and crate root exports. Signature verification still calls blaze-sha256 directly. Static review found no unchecked production indexing. The UUID command table test now uses cfg(test) and checked bytes::set32 writes. No builds or tests ran.",
     "H454 static audit only. Library and unit tests use no_std. Public entry points retain their signatures and use NoPlant. The large export fixture compares bytes and metadata across worker counts.",
-    "H481 static review only. Added tests for ELF load congruence, malformed ELF and unwind records, duplicate exports, inconsistent initializer counts and extents, fixups in launcher words and patch slots crossing the text boundary. No builds or tests ran."
+    "H481 static review only. Added tests for ELF load congruence, malformed ELF and unwind records, duplicate exports, inconsistent initializer counts and extents, fixups in launcher words and patch slots crossing the text boundary. No builds or tests ran.",
+    "H564c Removed 47 test .unwrap() and .expect() calls across 43 lines. All remaining .unwrap() and .expect() calls in crates/blaze-export/src/ are inside #[cfg(test)], leaving zero production calls. Static review only. No builds or tests ran."
   ],
   "h403_audit": {
     "wildcard_map_err": 19,

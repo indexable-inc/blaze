@@ -4,7 +4,13 @@
 //! parse_single_component`'s `match comp { b"." => .., b".." => .., b"" => .., _ => .. }`).
 //! Built from a body the checker types, run natively, the result compared.
 
-use super::*;
+use super::{
+    Arm, Arms, BinOp, BindAnn, BodyBuf, CtorKind, Expr, ExprId, Global, IntSuffix, ItemKey, List, Lit, Mutbl, Name,
+    PNode, Pat, PatId, PortableTys, Scrut, Stmt, String, TestWorld, U32, U8, UintTy, build, build_instance, format,
+    match_drops, record,
+};
+#[cfg(target_arch = "aarch64")]
+use super::{MAIN, run_native};
 use blaze_typeck::UnOp;
 
 const U64: PNode = PNode::Uint(UintTy::U64);

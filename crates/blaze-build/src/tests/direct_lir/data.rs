@@ -1,4 +1,8 @@
-use super::*;
+use super::super::{
+    Arm, BinOp, BodyBuf, Expr, Global, I32, ItemKey, List, MAIN, Mutbl, Pat, Run, StaticItem, Stmt, TestWorld,
+    U32, U8, Val, e_world, p_and_mk, p_lit, union_case, variant_pat,
+};
+use super::{compare};
 
 fn assert_returns_42(stage: &crate::AirStageB<Global>) {
     let result = match blaze_lir::eval::run_in(stage.lir.view(), &[], 10_000, Global) {

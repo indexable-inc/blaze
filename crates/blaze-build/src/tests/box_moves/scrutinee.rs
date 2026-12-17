@@ -19,7 +19,16 @@
 //! The world is box_moves.rs's with `Box<P>` (`P { a: G, c: G }`, `mk_p(a, c)` on the host)
 //! and one struct more: `struct S { bx: Box<P>, k: G }` [41].
 
-use super::*;
+use super::super::{
+    Alloc, Arm, BinOp, BindAnn, BodyBuf, Built, CtorKind, DROPPED, DROP_IN_PLACE, Expr, ExprId, FieldInit,
+    FieldPat, G_DROP, Global, InferCtx, ItemKey, List, MAIN, Mutbl, Name, Needs, Outcome, PNode, Pat, PatId,
+    PortableTys, Stmt, Subst, T, TestAdts, TestWorld, build_instance, calls_of, fixture_ok, g_lit, host_g_drop,
+    run_native_with,
+};
+use super::{
+    BOX, BOX_DEREF, BOX_DROP, CELLS, FREED, MK_P, P, box_world, glue, host_box_drop, host_mk_p, let_, let_mk,
+    star,
+};
 
 const S: ItemKey = ItemKey(41);
 

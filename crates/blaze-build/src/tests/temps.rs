@@ -1,7 +1,12 @@
 //! Borrowed temporaries (walk/temps.rs) keep their storage until their temporary scope ends.
 //! Those needing drop are destroyed in reverse order, with a drop flag under a branch.
 
-use super::*;
+use super::{
+    Alloc, Arm, BinOp, BodyBuf, DROPPED, DROP_IN_PLACE, Edition, Expr, ExprId, G_DROP, Global, I32, InferCtx,
+    ItemKey, List, MAIN, Mutbl, Needs, Outcome, PNode, Pat, PatId, PortableTys, Scrut, Stmt, Subst, TestAdts,
+    TestWorld, UNIT, Val, build, build_instance, g_drops, g_lit, g_world, host_address, host_g_drop, match_world,
+    one, run_native_with, scrut_value, variant_pat,
+};
 
 /// The shape of `holding_owning`'s buckets in blaze-typeck. Every array includes a parameter
 /// so none can be promoted. The LIR evaluator rejects a read after StorageDead even if the

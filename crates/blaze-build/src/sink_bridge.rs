@@ -716,7 +716,12 @@ fn finish_stage_a_selection(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Arch, Block, BlockKind, ColdAirSink, ColdSelection, DirectIselOpts, DropWith, Flags,
+        FuncSink, LinearGuard, LirSink, LoweringHints, Machine, Names, Op, Sink, SinkBridgeError, Ty,
+        VerifiedStageB, finish_stage_a_selection, fmt, has_cycle, replay_verified_lir,
+        select_lowering_cold_direct_isel, select_stage_b_cold_direct_isel, typed_body,
+    };
     use crate::lower_lir::{
         CoroutinePlan, LayoutKind, NeedsDrop, StageBError, StageBLowerCx, StageBOpts, TypeLayout,
         WitnessPlan, lower_stage_a_to_b,

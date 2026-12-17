@@ -1,6 +1,11 @@
 //! Concrete ABI entry for a function compiled with erased value witnesses.
 
-use super::*;
+use super::{
+    Abi, AdtKind, Adts, Allocator, BlockKind, BuildError, Built, CapVec, Conv, Ext, Flags, FnSig,
+    Instance, IntCond, ItemKey, LayoutId, MemAttrs, Op, PNode, PTy, Pass, RefKind, ShimCx, SlotKind,
+    Subst, Tail, TrapKind, Ty, Value, Variadic, VtableRef, abi, ground, read_discriminant,
+    scratch_vec, shim_scratch,
+};
 use crate::layout::ReprAttrs;
 use blaze_lir::func::{FnAttrs, ParamKind};
 use blaze_typeck::PTys;
