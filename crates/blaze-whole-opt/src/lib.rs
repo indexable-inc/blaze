@@ -45,11 +45,19 @@
 )]
 
 pub mod abi_synth;
+pub mod layout_policy;
 pub mod layout_synth;
 pub mod specialize;
 
 #[cfg(test)]
 mod tests;
+
+/// Round a ratio up without adding the denominator to a possibly maximal sum.
+/// Both consumers establish a positive divisor before calculating the ratio.
+#[blaze::pure]
+fn ceil_ratio(sum: u128, divisor: u128) -> u128 {
+    sum / divisor + u128::from(sum % divisor != 0)
+}
 
 /// Public plan counts can be modified after synthesis. An oversized count yields an
 /// empty view so that inactive slots never become visible by clamping to capacity.
@@ -63,6 +71,7 @@ pub use abi_synth::{
     AbiBoundary, AbiError, AbiSynthesisResult, CallEdge, CustomAbiPlan, FuncAbiSpec, MAX_ABI_REGS,
     MAX_FUNCS, MAX_REG_COUNT, RegMask, TargetAbi, synthesize_custom_abis,
 };
+pub use layout_policy::{TableFieldProfile, TableLayoutChoice, choose_layout_from_pgo};
 pub use layout_synth::{
     AffinityPair, BitPackPlan, BitPackedField, CACHE_LINE_64, CACHE_LINE_128, CacheTrafficReport,
     FieldAccessProfile, FieldDecl, HotColdPlan, LayoutConfig, LayoutError, LayoutPlan, MAX_FIELDS,

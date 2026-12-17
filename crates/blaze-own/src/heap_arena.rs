@@ -146,7 +146,7 @@ impl HeapArena {
         let last = if count == 0 { self.first / 2 } else { self.chunks[count - 1].get().1 };
         let need = layout.size().checked_add(layout.align()).ok_or(AllocError)?;
         let size = last.saturating_mul(2).max(self.first).max(need);
-        let size = size.checked_next_multiple_of(CHUNK_ALIGN).ok_or(AllocError)?;
+        let size = crate::raw::checked_align_up(size, CHUNK_ALIGN).ok_or(AllocError)?;
         let chunk_layout = Layout::from_size_align(size, CHUNK_ALIGN).map_err(|_| AllocError)?;
         let base = Global.allocate(chunk_layout)?.cast::<u8>().as_ptr();
         self.chunks[count].set((base, size));
@@ -193,7 +193,7 @@ unsafe impl Allocator for HeapArena {
             return Ok(NonNull::slice_from_raw_parts(unsafe { NonNull::new_unchecked(ptr) }, 0));
         }
         let fits = |cursor: *mut u8| {
-            let at = cursor.addr().checked_next_multiple_of(layout.align())?;
+            let at = crate::raw::checked_align_up(cursor.addr(), layout.align())?;
             let end = at.checked_add(layout.size())?;
             (end <= self.end.get() && !cursor.is_null()).then_some((at, end))
         };
@@ -239,7 +239,7 @@ impl crate::ExtendTop for HeapArena {
         let newest = old.size() > 0
             && addr >= self.floor.get()
             && addr.checked_add(old.size()) == Some(cursor.addr())
-            && addr.is_multiple_of(new.align());
+            && addr % new.align() == 0;
         let Some(end) = addr.checked_add(new.size()).filter(|&end| newest && end <= self.end.get()) else {
             return Ok(None);
         };

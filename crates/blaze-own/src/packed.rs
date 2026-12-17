@@ -76,7 +76,7 @@ impl<T: Pack, A: Allocator + Clone, const K: usize> Packed<T, A, K> {
         let mut out = Packed::new_in(alloc);
         out.bytes.try_reserve_exact(bytes)?;
         if K > 0 {
-            out.index.try_reserve_exact(values.div_ceil(K))?;
+            out.index.try_reserve_exact(crate::raw::groups_for(values, K))?;
         }
         Ok(out)
     }
@@ -120,7 +120,7 @@ impl<T: Pack, A: Allocator, const K: usize> Packed<T, A, K> {
             what: type_name::<T>(), len: self.len, additional: 1,
         })?;
         let size = value.packed_len();
-        let checkpoint = K > 0 && self.len.is_multiple_of(K);
+        let checkpoint = K > 0 && self.len % K == 0;
         // Both reservations before any change, so a refusal leaves it as it was.
         self.bytes.try_reserve(size)?;
         if checkpoint {

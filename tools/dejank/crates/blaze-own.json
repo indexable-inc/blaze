@@ -134,7 +134,7 @@
       "files": [
         "crates/blaze-own/src/cap.rs"
       ],
-      "blocked_by": "Enforcing allocator identity and lifetime requires compiler support or a coordinated migration of downstream users, including blaze-html, blaze-surface, blaze-zir and blaze-typeck."
+      "blocked_by": "H245 provides branded alternatives. Callers must thread a fresh BrandedAlloc scope through returned owners and nested DropWith implementations, then retire or restrict the unbranded entry points together. Changing those signatures now would break workspace callers."
     }
   ],
   "placement": {
@@ -154,6 +154,10 @@
     "H184 qualified the layout assertions in impl_pod! and impl_transparent! so a caller-local macro cannot suppress them. Raw buffer, SoA and B-tree cleanup tests now inject panics after deallocation returns to respect the Allocator no-unwind contract.",
     "H184 rejects oversized with_soa_cols! bindings with LenMismatch, guards the 32-bit archetype row total before insertion, and returns None for invalid directory IDs in optional PathsView lookups.",
     "H184 keeps OutSlice initialized elements guarded until generator destruction finishes. ScratchBuf::reserve_patch checks the destination and zeroes it in place to avoid an arbitrarily large stack array.",
-    "H184 corrected Miri failure-point arithmetic, reclaimed immortal test allocations, exercised wrapped deque storage, and strengthened unsafe proofs. Compilation, tests and Miri were excluded. Infallible allocation and caller-contract panics remain intentional."
+    "H184 corrected Miri failure-point arithmetic, reclaimed immortal test allocations, exercised wrapped deque storage, and strengthened unsafe proofs. Compilation, tests and Miri were excluded. Infallible allocation and caller-contract panics remain intentional.",
+    "H245 reviewed ARM64 publication, weak CAS retries, uniqueness and reclamation in Arc/Weak, both ThinArc families, cap::Arc, SpinMutex, OnceCell and SharedSegs. No production ordering defect found. Counting now publishes the first misuse before the count, including when another writer wins the cause CAS. Added an interleaving regression case.",
+    "H245 exposes UnmanagedVecIdx as cap::BrandedVecIdx with insertion, iterator extension and unwind-safe LIFO teardown, and adds a one-word cap::BrandedBox. BrandedAlloc::scope binds storage to one live allocator. Added refusal, growth, aligned ZST, nested teardown, panic and compile-fail examples. The original safe unbranded API remains a P0.",
+    "H245 reviewed 72 direct teardown calls across 22 other crates including examples and tests. Migrate blaze-html render rows and blaze-surface builders with their nested owners, and blaze-zir ExpandedFileItemFors and blaze-typeck ResolvedComptimeType with their boxed payloads. A brand on the outer owner alone cannot validate an unbranded child.",
+    "H245 replaced ceiling divisions, alignment rounding, divisibility and signed byte casts, checked splits, chunk APIs and is_none_or. Added address-limit tests. The Stage-0 resolver supports is_some_and. No listed traps, let-chains, precise capture bounds or malformed allows found after edits. Static review only. No builds, tests, Miri or ARM64 execution."
   ]
 }

@@ -30,7 +30,7 @@ use core::{
 };
 
 use crate::{
-    brand::{Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard},
+    brand::{Brand, BrandedAlloc, BrandedBump, DropWith},
     error::{AllocFailure, fail_in},
     raw::{growth_capacity, is_zst},
     spec::CloneSlice,
@@ -1090,10 +1090,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     where
         T: DropWith<&'a BrandedAlloc<'id, A>>,
     {
-        // clear_elements_with takes the entire prefix before calling user code. Its guard
-        // finishes that prefix before this outer guard frees the empty vector on unwind.
-        let mut guard = LinearGuard::new(self, |v| v.free(alloc));
-        guard.clear_elements_with(alloc, |elem, _cx| elem.drop_with(alloc));
+        self.drop_with_each(alloc, alloc);
     }
 }
 

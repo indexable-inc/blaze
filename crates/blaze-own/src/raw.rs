@@ -12,6 +12,23 @@ use core::{
 
 use crate::error::{AllocFailure, fail_in};
 
+/// Number of groups of nonzero width, including any partial group. Adding
+/// the remainder flag cannot overflow because width one leaves no remainder.
+#[inline]
+#[blaze::pure]
+pub(crate) const fn groups_for(len: usize, width: usize) -> usize {
+    len / width + if len % width == 0 { 0 } else { 1 }
+}
+
+/// Round an address or offset up to a power-of-two layout alignment.
+#[inline]
+#[blaze::pure]
+pub(crate) const fn checked_align_up(value: usize, align: usize) -> Option<usize> {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    value.checked_add(value.wrapping_neg() & mask)
+}
+
 /// Room for `capacity` values of `T` in `A`, uninitialized.
 ///
 /// # Invariants
@@ -268,6 +285,19 @@ mod tests {
     use super::RawBuf;
     use crate::alloc_ref::{Describe, Full, Parent, Who};
     use crate::testing::{Counting, TestHeap};
+
+    #[test]
+    fn group_counts_and_alignment_at_address_limit() {
+        let max = usize::MAX;
+        assert_eq!(super::groups_for(0, 64), 0);
+        assert_eq!(super::groups_for(max, 1), max);
+        assert_eq!(super::groups_for(max, 64), max / 64 + 1);
+        assert_eq!(super::groups_for(max, max), 1);
+        assert_eq!(super::checked_align_up(max, 1), Some(max));
+        assert_eq!(super::checked_align_up(max - 7, 8), Some(max - 7));
+        assert_eq!(super::checked_align_up(max - 6, 8), None);
+        assert_eq!(super::checked_align_up(9, 8), Some(16));
+    }
 
     #[test]
     fn shrink_to_zero_detaches_before_deallocation() {

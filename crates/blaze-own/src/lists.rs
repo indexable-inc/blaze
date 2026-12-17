@@ -15,7 +15,7 @@ impl<'a, T> Iter<'a, T> {
     /// The rows of `items` cut at non-decreasing offsets no greater than `items.len()`.
     #[inline]
     pub(crate) fn over(items: &'a [T], ends: &'a [u32]) -> Iter<'a, T> {
-        debug_assert!(ends.last().is_none_or(|&end| end.widen_to::<usize>() <= items.len()));
+        debug_assert!(ends.last().map_or(true, |&end| end.widen_to::<usize>() <= items.len()));
         Iter { items, ends, start: 0 }
     }
 }

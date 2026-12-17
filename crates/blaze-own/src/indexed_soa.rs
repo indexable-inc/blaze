@@ -487,7 +487,7 @@ impl<'id> BrandedLen<'id> {
     ) -> Result<BrandedBitCol<'a, 'id>, LenMismatch> {
         let len = col.bit_col_len();
         let words = col.bit_col_words();
-        let needed = self.0.div_ceil(64);
+        let needed = crate::raw::groups_for(self.0, 64);
         if len == self.0 && words.len() >= needed {
             Ok(BrandedBitCol { words: &words[..needed], len: self.0, _brand: PhantomData })
         } else {
@@ -506,7 +506,7 @@ impl<'id> BrandedLen<'id> {
     ) -> Result<BrandedBitColMut<'a, 'id>, LenMismatch> {
         let len = col.bit_col_len();
         let words = col.bit_col_words_mut();
-        let needed = self.0.div_ceil(64);
+        let needed = crate::raw::groups_for(self.0, 64);
         if len == self.0 && words.len() >= needed {
             Ok(BrandedBitColMut { words: &mut words[..needed], len: self.0, _brand: PhantomData })
         } else {
@@ -1181,7 +1181,7 @@ impl<'a, 'id> BrandedBitCol<'a, 'id> {
         let i = idx.as_usize();
         let word_idx = i >> 6;
         // SAFETY: `'id` is invariant, so `idx` and `self` share fixed length `L == self.len`.
-        // `BrandedIdx<'id>` proves `i < L`, so `word_idx = i >> 6 < L.div_ceil(64) <= self.words.len()`
+        // `BrandedIdx<'id>` proves `i < L`, so `word_idx = i >> 6 < groups_for(L, 64) <= self.words.len()`
         // (verified once in `BrandedLen::bind_bit_col`).
         let word = unsafe { *self.words.get_unchecked(word_idx) };
         ((word >> (i & 63)) & 1) != 0
@@ -1273,7 +1273,7 @@ impl<'a, 'id> BrandedBitColMut<'a, 'id> {
         let word_idx = i >> 6;
         // SAFETY: `'id` is invariant and `BrandedBitColMut` never changes length. `BrandedIdx<'id>`
         // proves `i < self.len`, and `bind_bit_col_mut` verified
-        // `self.words.len() >= self.len.div_ceil(64)`, so `word_idx < self.words.len()`.
+        // `self.words.len() >= groups_for(self.len, 64)`, so `word_idx < self.words.len()`.
         let word = unsafe { *self.words.get_unchecked(word_idx) };
         ((word >> (i & 63)) & 1) != 0
     }
@@ -1285,7 +1285,7 @@ impl<'a, 'id> BrandedBitColMut<'a, 'id> {
         let word_idx = i >> 6;
         let mask = 1u64 << (i & 63);
         // SAFETY: `'id` proves `i < self.len`, and `bind_bit_col_mut` verified
-        // `self.words.len() >= self.len.div_ceil(64)`, so `word_idx < self.words.len()`.
+        // `self.words.len() >= groups_for(self.len, 64)`, so `word_idx < self.words.len()`.
         let word = unsafe { self.words.get_unchecked_mut(word_idx) };
         if val {
             *word |= mask;
@@ -1799,7 +1799,7 @@ mod tests {
                         }
                     }
                     let ro = bits.as_ref_col();
-                    assert_eq!(ro.count_ones(), n.div_ceil(2));
+                    assert_eq!(ro.count_ones(), n - n / 2);
                     assert_eq!(ro.count_zeros(), n / 2);
 
                     let mut visited = 0usize;
@@ -1811,7 +1811,7 @@ mod tests {
                     visited
                 }
             );
-            assert_eq!(set_count, Ok(n.div_ceil(2)));
+            assert_eq!(set_count, Ok(n - n / 2));
 
             // Immutable `&FrameBitCol` binding via `with_soa_cols!`.
             let read_back = with_soa_cols!(

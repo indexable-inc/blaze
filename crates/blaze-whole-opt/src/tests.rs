@@ -783,3 +783,103 @@ fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() {
     assert!(spec_res.clone_for_site(1).is_none());
     assert_eq!(spec_res.clones_for_func(7), 0);
 }
+
+const fn table_field(index: u16, bits: u16, reads: u64, writes: u64) -> crate::TableFieldProfile {
+    crate::TableFieldProfile {
+        field_index: index,
+        byte_size: 1,
+        bit_width: bits,
+        reads_per_tick: reads,
+        writes_per_tick: writes,
+    }
+}
+
+#[test]
+fn table_policy_checks_size_before_packing_and_packing_before_traffic() {
+    use crate::{TableLayoutChoice::*, choose_layout_from_pgo};
+    const FLAGS: [crate::TableFieldProfile; 2] =
+        [table_field(0, 1, 0, 0), table_field(1, 4, 0, 0)];
+    const PACKED: crate::TableLayoutChoice = choose_layout_from_pgo(&FLAGS, 32);
+    assert_eq!(PACKED, BitPacked);
+    assert_eq!(choose_layout_from_pgo(&[], 32), AoS);
+    assert_eq!(choose_layout_from_pgo(&FLAGS[..1], usize::MAX), AoS);
+    assert_eq!(choose_layout_from_pgo(&FLAGS, 31), AoS);
+    for width in [0, 5, 8, u16::MAX] {
+        let fields = [FLAGS[0], table_field(1, width, 0, 0)];
+        assert_eq!(choose_layout_from_pgo(&fields, 32), AoS);
+    }
+}
+
+#[test]
+fn table_policy_and_planner_agree_on_peak_and_total_traffic_boundaries() {
+    use crate::{TableLayoutChoice::*, choose_layout_from_pgo};
+    let field = FieldDecl { name: "byte", byte_size: 1, align: 1, valid_range: None };
+    let fields = [field; 5];
+    let decl = TypeDecl { name: "Row", module_path: "test", fields: &fields, array_len_hint: 32 };
+    for (weights, expected) in [
+        ([0, 0, 0, 0, 0], AoS),
+        ([100, 20, 20, 20, 20], AoS),
+        ([100, 19, 0, 0, 0], Soa),
+        ([100, 20, 0, 0, 0], HybridHotCold),
+        ([100, 20, 6, 6, 6], Soa),
+        ([100, 20, 6, 6, 5], HybridHotCold),
+        // Hot traffic is 120. At 150 total it carries exactly 80%.
+        ([100, 20, 12, 12, 5], HybridHotCold),
+        ([100, 20, 12, 13, 5], HybridHotCold),
+        ([100, 20, 13, 13, 5], Soa),
+        ([u64::MAX, u64::MAX, 0, 0, 0], HybridHotCold),
+    ] {
+        let mut inputs = [table_field(0, 8, 0, 0); 5];
+        let mut samples = [FieldAccessProfile { loop_id: 1, field_idx: 0, weight: 0 }; 5];
+        for (idx, ((input, sample), weight)) in
+            (0u16..).zip(inputs.iter_mut().zip(&mut samples).zip(weights))
+        {
+            *input = table_field(idx, 8, 0, weight);
+            *sample = FieldAccessProfile { loop_id: 1, field_idx: idx, weight };
+        }
+        assert_eq!(choose_layout_from_pgo(&inputs, 32), expected);
+        for config in [LayoutConfig::standard_64b(), LayoutConfig::apple_silicon_128b()] {
+            let plan = synthesize_layout(&decl, &samples, &config).expect("valid telemetry");
+            assert_eq!(plan.table_layout, expected);
+        }
+    }
+}
+
+#[test]
+fn planner_uses_proved_widths_saturating_loop_totals_and_actual_row_count() {
+    use crate::{TableLayoutChoice::*, choose_layout_from_pgo};
+    let first = table_field(0, 8, u64::MAX, 1);
+    assert_eq!(first.traffic(), u64::MAX);
+    let inputs = [first, table_field(1, 8, 0, 0)];
+    assert_eq!(choose_layout_from_pgo(&inputs, 32), Soa);
+    let profile = [
+        FieldAccessProfile { loop_id: 7, field_idx: 0, weight: u64::MAX },
+        FieldAccessProfile { loop_id: 8, field_idx: 0, weight: 1 },
+    ];
+    let flag = FieldDecl { name: "flag", byte_size: 1, align: 1, valid_range: ValidRange::new(0, 1) };
+    let config = LayoutConfig::default();
+    for (range, rows, expected) in [
+        (None, 16, AoS),
+        (None, 31, AoS),
+        (None, 32, Soa),
+        (ValidRange::new(0, 0), 32, Soa),
+        (ValidRange::new(-8, 7), 31, AoS),
+        (ValidRange::new(-8, 7), 32, BitPacked),
+        (ValidRange::new(-8, 8), 32, Soa),
+    ] {
+        let fields = [flag, FieldDecl { name: "tag", valid_range: range, ..flag }];
+        let decl = TypeDecl { name: "Row", module_path: "test", fields: &fields, array_len_hint: rows };
+        let plan = synthesize_layout(&decl, &profile, &config).expect("valid fields");
+        assert_eq!(plan.table_layout, expected);
+        assert_eq!(plan.soa.columns_slice()[0].weight, first.traffic());
+    }
+}
+
+#[test]
+fn ceiling_ratio_keeps_maximal_sums_and_rounds_only_remainders() {
+    assert_eq!(crate::ceil_ratio(0, 2), 0);
+    assert_eq!(crate::ceil_ratio(6, 2), 3);
+    assert_eq!(crate::ceil_ratio(7, 2), 4);
+    assert_eq!(crate::ceil_ratio(u128::MAX, 1), u128::MAX);
+    assert_eq!(crate::ceil_ratio(u128::MAX, 2), 1u128 << 127);
+}

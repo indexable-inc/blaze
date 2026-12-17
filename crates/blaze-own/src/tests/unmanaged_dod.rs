@@ -899,3 +899,112 @@ fn cap_vec_remove_shift_and_unwind_teardown() {
     }
     counting.assert_empty();
 }
+
+#[test]
+fn branded_cap_growth_and_nested_teardown() {
+    let counting = Counting::new(TestHeap);
+    BrandedAlloc::scope(&counting, |cx| {
+        let mut values = cap::BrandedVecIdx::<u32, u16>::new();
+        values.push(cx, 10);
+        values.push(cx, 30);
+        let old_capacity = values.capacity();
+        values.reserve(cx, old_capacity);
+        assert!(values.capacity() > old_capacity);
+        values.insert(cx, 1, 20);
+        let mut boxed = cap::BrandedBox::new(cx, values);
+        boxed.as_mut_slice()[0] += 1;
+        assert_eq!(boxed.as_slice(), &[11, 20, 30]);
+        assert_eq!(counting.live(), 2);
+        boxed.drop_with_alloc_inner(cx);
+        counting.assert_empty();
+
+        let mut rows = cap::BrandedVecIdx::<_, u32>::new();
+        for n in 0..3u32 {
+            rows.push(cx, cap::BrandedVecIdx::<_, u16>::from_slice_in(cx, &[n]));
+        }
+        assert_eq!(counting.live(), 4);
+        rows.drop_with_each(cx, cx);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn branded_cap_refusal_preserves_values_and_prefix() {
+    let counting = Counting::new(TestHeap);
+    let failing = crate::testing::FailAt::at(&counting, 0);
+    BrandedAlloc::scope(&failing, |cx| {
+        let value = match cap::BrandedBox::try_new(cx, 42u32) {
+            Err(refused) => refused.value,
+            Ok(unexpected) => {
+                unexpected.free(cx);
+                panic!("expected box allocation refusal");
+            }
+        };
+        assert_eq!(value, 42);
+        let mut values = cap::BrandedVecIdx::<_, u16>::new();
+        values.push(cx, 1u32);
+        let capacity = values.capacity();
+        while values.len() < capacity {
+            values.push(cx, 1);
+        }
+        failing.fail_at(failing.seen());
+        let refused = values.try_insert(cx, 0, value).expect_err("full vector must grow");
+        assert_eq!(refused.value, 42);
+        assert_eq!(values.len(), capacity);
+        assert!(values.as_slice().iter().all(|&v| v == 1));
+        values.insert(cx, 0, refused.value);
+        assert_eq!(values.as_slice()[0], 42);
+        values.free(cx);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn branded_cap_aligned_zsts_need_no_storage() {
+    #[repr(align(64))]
+    struct Aligned;
+    let counting = Counting::new(TestHeap);
+    BrandedAlloc::scope(&counting, |cx| {
+        let mut values = cap::BrandedVecIdx::<Aligned, u16>::new();
+        values.push(cx, Aligned);
+        values.insert(cx, 0, cap::BrandedBox::new(cx, Aligned).into_inner(cx));
+        assert_eq!(values.len(), 2);
+        assert!(values.try_reserve(cx, usize::from(u16::MAX)).is_err());
+        let mut seen = 0;
+        values.drop_with_fn(cx, |_| seen += 1);
+        assert_eq!(seen, 2);
+        cap::BrandedBox::new(cx, Aligned).free(cx);
+    });
+    assert_eq!(counting.allocations(), 0);
+    counting.assert_empty();
+}
+
+#[test]
+fn branded_cap_unwind_finishes_lifo_and_frees_both_layers() {
+    struct Item(u32);
+    impl<'id, A> DropWith<&BrandedAlloc<'id, A>> for Item {
+        fn drop_with(self, _cx: &BrandedAlloc<'id, A>) {
+            if self.0 == 2 {
+                panic!("mid-drain box teardown");
+            }
+        }
+    }
+
+    let counting = Counting::new(TestHeap);
+    let mut seen = StdVec::new();
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        BrandedAlloc::scope(&counting, |cx| {
+            let mut items = cap::BrandedVecIdx::<_, u32>::new();
+            for n in 1..=3 {
+                items.push(cx, cap::BrandedBox::new(cx, Item(n)));
+            }
+            items.drop_with_fn(cx, |item| {
+                seen.push((*item).0);
+                item.drop_with_alloc_inner(cx);
+            });
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(seen.as_slice(), &[3, 2, 1]);
+    counting.assert_empty();
+}

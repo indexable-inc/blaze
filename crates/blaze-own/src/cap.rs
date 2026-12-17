@@ -11,13 +11,13 @@
 //! | [`SmallVec<T>`] / [`SmallString`] | `u16` | **12 B** (align 4) | **12 B** | packs `(u32, SmallVec<T>)` into **16 B** |
 //! | [`Box<T>`] | — | **8 B** (`1 * usize`) | **8 B** | single owned heap/arena value |
 //!
-//! Every allocating or growing method declares `using alloc: Alloc<'_>` with **zero ambient global
+//! The unbranded containers above use `using alloc: Alloc<'_>` with **zero ambient global
 //! heap** and **zero thread-local storage**. Callers supply the capability via `using alloc: Alloc<'_>`
 //! (or `using (alloc: Alloc<'_>)`), `with alloc = ... { ... }`, or `region tmp = ...;` using any
 //! [`Provide<'_, Alloc<'_>>`](crate::Provide) allocator (`Frame`, `Arena`, `Heap`, `Erased<A>`,
 //! `Bump`, `SharedAlloc`).
 //!
-//! All types are `#[blaze::linear]` and implement:
+//! These unbranded types are `#[blaze::linear]` and implement:
 //! - [`DropWith<Alloc<'_>>`] (drops elements and deallocates the backing block),
 //! - [`DropWith<Bump<'_>>`] and [`DropWith<Arena<'_>>`] (drops elements with **zero `deallocate`
 //!   calls**, eliding to **0 instructions** for `!needs_drop::<T>()` under `#[blaze::bump_alloc]`).
@@ -32,7 +32,12 @@
 //! Prefer `using alloc` / lexical `region` scopes (and avoid rebinding `alloc` across containers).
 //! Rebinding `alloc` does not transfer ownership. These containers store no allocator
 //! identity to check against the active capability. For unmanaged containers that enforce
-//! the pairing by brand, use [`BrandedAlloc::scope`](crate::BrandedAlloc::scope).
+//! the pairing by brand, use [`BrandedVecIdx`] and [`BrandedBox`] inside [`BrandedAlloc::scope`].
+//! Thread the scope's borrowed capability through functions returning branded owners.
+//! Use `free` for ordinary drop glue. For nested linear owners implement
+//! `DropWith<&BrandedAlloc<'id, A>>` and use `drop_with_each(cx, cx)` or
+//! `drop_with_alloc_inner(cx)`. Branding an outer container cannot establish the
+//! provenance of unbranded blocks inside its elements.
 
 use core::alloc::{Allocator, Layout};
 use core::{
@@ -56,12 +61,13 @@ use core::{
 };
 
 use crate::{
-    Alloc, Arena, Bump, DropWith, Heap4Plant, LenIdx, Pack,
+    Alloc, Arena, Brand, BrandedAlloc, Bump, DropWith, Heap4Plant, LenIdx, Pack,
     btree::{self, RawBTree},
     error::{AllocFailure, MOST_COUNT, abort_count_overflow, fail, fail_in},
     indexed_vec::RawParts,
     packed,
     planted::{NoPlant, Planted},
+    raw::{checked_align_up, groups_for},
     raw_soa::RawSoa,
     segs,
     soa::{CloneColumns, ColumnAt, Columns, Iter as SoaIter},
@@ -210,7 +216,7 @@ impl BitCol {
     using alloc: Alloc<'_>
     {
         let len_idx = packed_col_len("BitCol", 0, len)?;
-        let word_count = len.div_ceil(64);
+        let word_count = groups_for(len, 64);
         let fill = if val { u64::MAX } else { 0 };
         let mut words = CompactVec::try_from_elem(fill, word_count)?;
         let tail = len % 64;
@@ -430,7 +436,7 @@ impl<const BITS: u32> SmallTagCol<BITS> {
     using alloc: Alloc<'_>
     {
         packed_col_len(what, 0, tags)?;
-        let words = CompactVec::try_with_capacity(tags.div_ceil(Self::TAGS_PER_WORD))?;
+        let words = CompactVec::try_with_capacity(groups_for(tags, Self::TAGS_PER_WORD))?;
         Ok(Self { words, len: 0 })
     }
 
@@ -537,7 +543,7 @@ impl<const BITS: u32> SmallTagCol<BITS> {
     using alloc: Alloc<'_>
     {
         let len = packed_col_len(what, self.len, additional)? as usize;
-        let words = len.div_ceil(Self::TAGS_PER_WORD);
+        let words = groups_for(len, Self::TAGS_PER_WORD);
         let additional_words = words - self.words.len();
         self.words.try_reserve(additional_words)
     }
@@ -568,7 +574,7 @@ impl<const BITS: u32> SmallTagCol<BITS> {
         if new_len >= self.len() {
             return;
         }
-        let words = new_len.div_ceil(Self::TAGS_PER_WORD);
+        let words = groups_for(new_len, Self::TAGS_PER_WORD);
         self.words.truncate(words);
         let tail_bits = (new_len % Self::TAGS_PER_WORD) as u32 * BITS;
         if tail_bits != 0 {
@@ -1334,6 +1340,70 @@ impl_container_drop!([T, I: LenIdx] VecIdx<T, I>);
 impl_vec_slice_traits!(LenIdx, VecIdx<T, I>, VecIdx<U, J>);
 impl_vec_index!(VecIdx<T, I>);
 
+/// The scoped counterpart of [`VecIdx`]. Its invariant brand binds every allocation,
+/// growth and release to one [`BrandedAlloc::scope`]. No allocator is stored.
+pub use crate::UnmanagedVecIdx as BrandedVecIdx;
+
+impl<'id, T, I: LenIdx> BrandedVecIdx<'id, T, I> {
+    /// Insert before `index`, returning the value unchanged on growth failure.
+    /// Panics if `index > len`.
+    #[track_caller]
+    pub fn try_insert<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        index: usize,
+        #[blaze::consumes] value: T,
+    ) -> Result<(), Refused<T>> {
+        assert!(index <= self.len(), "insertion index exceeds length");
+        self.try_push(alloc, value)?;
+        self.as_mut_slice()[index..].rotate_right(1);
+        Ok(())
+    }
+
+    /// Like [`Self::try_insert`], panicking on allocation failure.
+    #[track_caller]
+    pub fn insert<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        index: usize,
+        #[blaze::consumes] value: T,
+    ) {
+        if let Err(refused) = self.try_insert(alloc, index, value) {
+            fail_in(refused.why, alloc.alloc());
+        }
+    }
+
+    /// Append in iteration order, reserving the iterator's lower bound up front.
+    pub fn extend_from_iter<A: Allocator>(
+        #[blaze::consumes] &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        items: impl IntoIterator<Item = T>,
+    ) {
+        let iter = items.into_iter();
+        self.reserve(alloc, iter.size_hint().0);
+        for item in iter {
+            self.push(alloc, item);
+        }
+    }
+
+    /// Drain in reverse order. The inner guard resumes the drain on unwind
+    /// before the outer guard releases the now-empty buffer.
+    #[blaze::consumes]
+    pub fn drop_with_fn<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>, mut teardown: impl FnMut(T)) {
+        let mut guard = crate::LinearGuard::new(self, |v| v.free(alloc));
+        guard.clear_elements_with(alloc, |elem, _| teardown(elem));
+    }
+
+    /// Pass `alloc` as the element context for nested owners of this brand.
+    #[blaze::consumes]
+    pub fn drop_with_each<A: Allocator, C: Copy>(self, alloc: &BrandedAlloc<'id, A>, elem_cx: C)
+    where
+        T: DropWith<C>,
+    {
+        self.drop_with_fn(alloc, |elem| elem.drop_with(elem_cx));
+    }
+}
+
 /// Zero-stored-allocator capability-threaded UTF-8 string parameterized by index width `I: LenIdx`.
 #[blaze::linear]
 pub struct StringIdx<I: LenIdx> {
@@ -1498,9 +1568,14 @@ impl<T> Box<T> {
     /// Allocates space for `value` from the active `using alloc: Alloc<'_>` capability.
     #[inline]
     pub fn try_new(#[blaze::consumes] value: T) -> Result<Self, Refused<T>> using alloc: Alloc<'_> {
+        Self::try_new_in(&alloc, value)
+    }
+
+    #[inline]
+    fn try_new_in<A: Allocator>(alloc: &A, #[blaze::consumes] value: T) -> Result<Self, Refused<T>> {
         let layout = Layout::new::<T>();
         if layout.size() == 0 {
-            let ptr = NonNull::dangling();
+            let ptr = NonNull::<T>::dangling();
             // SAFETY: writing a ZST to a dangling aligned pointer is a no-op and takes ownership of `value`.
             unsafe { ptr.as_ptr().write(value) };
             return Ok(Self { ptr, _owns: PhantomData });
@@ -1521,26 +1596,21 @@ impl<T> Box<T> {
     #[inline]
     #[track_caller]
     pub fn new(#[blaze::consumes] value: T) -> Self using alloc: Alloc<'_> {
-        let layout = Layout::new::<T>();
-        if layout.size() == 0 {
-            let ptr = NonNull::dangling();
-            // SAFETY: writing a ZST to a dangling aligned pointer is a no-op and takes ownership of `value`.
-            unsafe { ptr.as_ptr().write(value) };
-            return Self { ptr, _owns: PhantomData };
+        match Self::try_new_in(&alloc, value) {
+            Ok(owner) => owner,
+            Err(refused) => fail_in(refused.why, &alloc),
         }
-        let Ok(block) = alloc.allocate(layout) else {
-            fail_in(AllocFailure::Refused { what: type_name::<T>(), layout }, &alloc);
-        };
-        let ptr: NonNull<T> = block.cast();
-        // SAFETY: `block` is freshly allocated for `Layout::new::<T>()`, properly aligned and valid for writes.
-        unsafe { ptr.as_ptr().write(value) };
-        Self { ptr, _owns: PhantomData }
     }
 
     /// Moves the value out of the box and frees the backing block via `using alloc: Alloc<'_>`.
     #[inline]
     #[blaze::consumes]
     pub fn into_inner(self) -> T using alloc: Alloc<'_> {
+        self.into_inner_in(&alloc)
+    }
+
+    #[blaze::consumes]
+    fn into_inner_in<A: Allocator>(self, alloc: &A) -> T {
         let Self { ptr, _owns } = self;
         // SAFETY: `ptr` holds an initialized `T` uniquely owned by `self`.
         let value = unsafe { ptr.as_ptr().read() };
@@ -1556,14 +1626,14 @@ impl<T> Box<T> {
     #[inline]
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
+        self.free_in(&alloc);
+    }
+
+    #[blaze::consumes]
+    fn free_in<A: Allocator>(self, alloc: &A) {
         let Self { ptr, _owns } = self;
         let layout = Layout::new::<T>();
-        let _dealloc = DropGuard::new(layout, |layout| {
-            if layout.size() > 0 {
-                // SAFETY: `ptr` was allocated by `alloc` with `layout`, and `self` is consumed once.
-                unsafe { alloc.deallocate(ptr.cast(), layout) };
-            }
-        });
+        let _dealloc = DeallocGuard { ptr: ptr.cast(), layout: (layout.size() > 0).then_some(layout), alloc };
         if core::mem::needs_drop::<T>() {
             // SAFETY: `ptr` holds an initialized `T` uniquely owned by `self`.
             unsafe { ptr::drop_in_place(ptr.as_ptr()) };
@@ -1619,6 +1689,97 @@ impl<T> Box<T> {
 }
 
 impl_container_drop!([T] Box<T>);
+
+/// One scoped value. The private owner carries drop-check ownership of `T`;
+/// the zero-sized invariant brand prevents escape and allocator substitution.
+///
+/// ```compile_fail
+/// use blaze_own::{BrandedAlloc, Inline, cap::BrandedBox};
+/// let storage = Inline::<256>::new();
+/// let escaped = BrandedAlloc::scope(&storage, |cx| BrandedBox::new(cx, 1u32));
+/// ```
+///
+/// ```compile_fail
+/// use blaze_own::{BrandedAlloc, Inline, cap::BrandedBox};
+/// let a = Inline::<256>::new();
+/// let b = Inline::<256>::new();
+/// BrandedAlloc::scope(&a, |cx| {
+///     let owner = BrandedBox::new(cx, 1u32);
+///     BrandedAlloc::scope(&b, |other| owner.free(other));
+/// });
+/// ```
+#[repr(transparent)]
+#[blaze::linear]
+#[blaze::holds]
+pub struct BrandedBox<'id, T> {
+    inner: Box<T>,
+    _brand: Brand<'id>,
+}
+
+const _: () = assert!(size_of::<Option<BrandedBox<'static, u64>>>() == size_of::<usize>());
+
+impl<'id, T> BrandedBox<'id, T> {
+    /// Allocate in this scope, handing the value back on refusal.
+    pub fn try_new<A: Allocator>(
+        alloc: &BrandedAlloc<'id, A>,
+        #[blaze::consumes] value: T,
+    ) -> Result<Self, Refused<T>> {
+        let inner = Box::try_new_in(alloc.alloc(), value)?;
+        Ok(Self { inner, _brand: alloc.brand() })
+    }
+
+    #[track_caller]
+    pub fn new<A: Allocator>(alloc: &BrandedAlloc<'id, A>, #[blaze::consumes] value: T) -> Self {
+        match Self::try_new(alloc, value) {
+            Ok(owner) => owner,
+            Err(refused) => fail_in(refused.why, alloc.alloc()),
+        }
+    }
+
+    /// Release the block and transfer the payload to the caller.
+    #[blaze::consumes]
+    pub fn into_inner<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) -> T {
+        self.inner.into_inner_in(alloc.alloc())
+    }
+
+    /// Run ordinary drop glue and release the block, including on unwind.
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.inner.free_in(alloc.alloc());
+    }
+
+    /// Use the same capability for nested contextual teardown and release.
+    #[blaze::consumes]
+    pub fn drop_with_alloc_inner<'a, A: Allocator>(self, alloc: &'a BrandedAlloc<'id, A>)
+    where
+        T: DropWith<&'a BrandedAlloc<'id, A>>,
+    {
+        // SAFETY: only try_new can populate inner, and the invariant brand
+        // identifies its live allocator until the deallocation guard finishes.
+        unsafe { self.inner.drop_with_inner(alloc.alloc(), alloc) };
+    }
+}
+
+impl<'a, 'id, T, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for BrandedBox<'id, T> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
+        self.free(alloc);
+    }
+}
+
+impl<T> Deref for BrandedBox<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> DerefMut for BrandedBox<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
 
 impl<T> Deref for Box<T> {
     type Target = T;
@@ -3547,7 +3708,7 @@ static CAP_EMPTY_THIN_STR: CapThinPrefix = CapThinPrefix {
 
 #[inline(always)]
 const fn thin_data_offset<H, T>() -> usize {
-    size_of::<CapThinHeader<H>>().next_multiple_of(align_of::<T>())
+    checked_align_up(size_of::<CapThinHeader<H>>(), align_of::<T>()).expect("valid thin header layout")
 }
 
 #[inline]
@@ -4212,7 +4373,7 @@ impl<T: Ord> Heap4<T> {
         // SAFETY: `at < len`.
         let mut hole = unsafe { CapHeapHole::new(self.data.as_mut_slice(), at) };
         loop {
-            if hole.at >= (len - 1).div_ceil(HEAP4_ARITY) {
+            if hole.at >= groups_for(len - 1, HEAP4_ARITY) {
                 break;
             }
             let first = hole.at * HEAP4_ARITY + 1;
@@ -4882,7 +5043,7 @@ impl<T: Pack, const K: usize> Packed<T, K> {
             unsafe { out.bytes.try_grow_in(&alloc, bytes, true)? };
         }
         if K > 0 {
-            let checkpoints = values.div_ceil(K);
+            let checkpoints = groups_for(values, K);
             if out.index.needs_to_grow(checkpoints) {
                 // SAFETY: `out.index` is empty (no prior block).
                 unsafe { out.index.try_grow_in(&alloc, checkpoints, true)? };
@@ -4926,7 +5087,7 @@ impl<T: Pack, const K: usize> Packed<T, K> {
             what: type_name::<T>(), len: self.len, additional: 1,
         })?;
         let size = value.packed_len();
-        let checkpoint = K > 0 && self.len.is_multiple_of(K);
+        let checkpoint = K > 0 && self.len % K == 0;
         if self.bytes.needs_to_grow(size) {
             // SAFETY: `using alloc` matches `self`'s owning allocator.
             unsafe { self.bytes.try_grow_in(&alloc, size, false)? };
