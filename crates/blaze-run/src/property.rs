@@ -36,7 +36,7 @@ use blaze_sim::shrink::Shrinker;
 use blaze_sim::{Choice, Record, Span};
 
 use crate::guarded::{GuardedString, GuardedVec};
-use crate::TestId;
+use crate::{TestId, TestSignatureFacts, UnifiedDispatch};
 
 /// The label a value from a board carries in the record the shrinker takes: the board keeps a
 /// case's values and spans, not the labels its draws gave them (the shrinker reads none).
@@ -52,7 +52,25 @@ pub struct PropertyConfig {
 impl PropertyConfig {
     /// At most 4,096 candidate children per failure: blaze-sim's own default is 1,000
     /// (search.rs `Config::DEFAULT`), so a check that declares nothing is never cut.
-    pub const DEFAULT: PropertyConfig = PropertyConfig { most_shrink_runs: 4096 };
+    pub const DEFAULT: PropertyConfig = PropertyConfig {
+        most_shrink_runs: UnifiedDispatch::DEFAULT_SHRINK_RUNS,
+    };
+
+    pub fn for_unified(dispatch: UnifiedDispatch) -> Option<Self> {
+        dispatch.kind().uses_shrinker().then_some(Self { most_shrink_runs: dispatch.shrink_runs() })
+    }
+}
+
+/// Only a simulation has a fault injection plan. Its parent still uses [`PropertyConfig`].
+pub const fn sim_check_plan(dispatch: UnifiedDispatch) -> Option<blaze_sim::UnifiedCheckPlan> {
+    if !dispatch.kind().is_sim_dst() {
+        return None;
+    }
+    Some(
+        blaze_sim::UnifiedCheckPlan::for_sim_dst(dispatch.fault_sweep_variants())
+            .with_shrink_runs(dispatch.shrink_runs())
+            .with_require_full_recovery(dispatch.require_full_fault_recovery()),
+    )
 }
 
 /// How a child ended, as its driver saw it after reaping it.
@@ -249,8 +267,7 @@ enum Phase {
 
 /// One tape-search test's run, from its first child's board to its verdict.
 pub struct Property<'a> {
-    test: TestId,
-    config: PropertyConfig,
+    dispatch: UnifiedDispatch,
     phase: Phase,
     first: Option<First>,
     shrinker: Option<Shrinker>,
@@ -268,9 +285,20 @@ pub struct Property<'a> {
 
 impl<'a> Property<'a> {
     pub fn new(test: TestId, config: PropertyConfig) -> Property<'a> using alloc: Alloc<'a> {
+        let dispatch = UnifiedDispatch::from_facts(test, TestSignatureFacts::UNIT.with_typed_inputs())
+            .with_shrink_runs(config.most_shrink_runs);
+        Self::from_dispatch(dispatch)
+    }
+
+    /// Build the parent for a property or simulation, retaining its signature for the driver.
+    pub fn for_unified(dispatch: UnifiedDispatch) -> Option<Property<'a>> using alloc: Alloc<'a> {
+        PropertyConfig::for_unified(dispatch)?;
+        Some(Self::from_dispatch(dispatch))
+    }
+
+    fn from_dispatch(dispatch: UnifiedDispatch) -> Property<'a> using alloc: Alloc<'a> {
         Property {
-            test,
-            config,
+            dispatch,
             phase: Phase::First,
             first: None,
             shrinker: None,
@@ -283,6 +311,15 @@ impl<'a> Property<'a> {
         }
     }
 
+    pub const fn dispatch(&self) -> UnifiedDispatch {
+        self.dispatch
+    }
+
+    /// The fault policy of this simulation, or `None` for a plain property.
+    pub const fn sim_check_plan(&self) -> Option<blaze_sim::UnifiedCheckPlan> {
+        sim_check_plan(self.dispatch)
+    }
+
     /// `new` with a bug planted, for a control.
     #[cfg(test)]
     pub(crate) fn planted(test: TestId, config: PropertyConfig, plant: PropPlant) -> Property<'a> using alloc: Alloc<'a> {
@@ -292,7 +329,7 @@ impl<'a> Property<'a> {
     }
 
     pub const fn test(&self) -> TestId {
-        self.test
+        self.dispatch.test()
     }
 
     /// The tape of the run in flight (`RunCandidate`, `Replay`).
@@ -369,7 +406,7 @@ impl<'a> Property<'a> {
             coverage_bytes: shape.coverage_bytes,
         });
         // Run IDs start at one. Reserve the last ID for the mandatory replay.
-        let runs = counts.declared.shrink_runs.min(self.config.most_shrink_runs).min(u32::MAX - 1);
+        let runs = counts.declared.shrink_runs.min(self.dispatch.shrink_runs()).min(u32::MAX - 1);
         self.shrinker = Some(Shrinker::new(&self.record, runs));
         self.propose(out)
     }

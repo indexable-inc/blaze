@@ -17,6 +17,7 @@ mod slots;
 mod steps;
 mod suite;
 mod toggle;
+mod unified;
 mod zygote;
 
 use std::fmt::Display;

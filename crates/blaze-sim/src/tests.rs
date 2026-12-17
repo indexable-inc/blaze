@@ -13,6 +13,7 @@ mod search;
 mod storage;
 mod tape;
 mod text;
+mod unified;
 
 pub(crate) type ScratchValues = LinearGuard<cap::Vec<u64>, fn(cap::Vec<u64>)>;
 

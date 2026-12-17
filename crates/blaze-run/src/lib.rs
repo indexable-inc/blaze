@@ -58,6 +58,7 @@ pub mod slots;
 pub mod suite;
 pub mod tapes;
 pub mod tier;
+pub mod unified;
 pub mod viewer;
 pub mod child;
 pub mod oscall;
@@ -120,6 +121,7 @@ impl SlotId {
 pub struct ThreadId(pub u64);
 
 pub use blaze_code::{CodeId, InstanceKey};
+pub use unified::{FaultSweepPlan, TestSignatureFacts, UnifiedDispatch, UnifiedTestKind, classify_test_entry};
 
 /// A code record in the store, by its key: what the control thread reads, places and publishes.
 /// Becomes `blaze_keyed::kind::Key<CodeRecord>`.

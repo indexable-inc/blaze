@@ -107,6 +107,7 @@ pub mod shrink;
 pub mod storage;
 pub mod tape;
 pub mod text;
+pub mod unified;
 
 #[cfg(test)]
 mod tests;
@@ -142,3 +143,8 @@ pub use search::{
     Broke, Broken, Config, Ended, Failed, Failure, Given, GivenError, Origin, Passed, Verdict,
 };
 pub use tape::{Choice, Int, Note, Record, RecordIn, Span, Tail, Tape};
+pub use unified::{
+    CaseFaultRecovery, UnifiedCheckPlan, UnifiedCoverageError, UnifiedSimReport, UnrecoveredCase,
+    VariantReplay, run_variant_seed_with_recovery,
+    evaluate_fault_coverage, run_unified_sim, run_unified_sim_with_recovery, run_variant_seed,
+};
