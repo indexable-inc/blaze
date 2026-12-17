@@ -252,7 +252,7 @@ struct Tag(u8);
 impl fmt::Display for Tag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0.is_ascii_graphic() {
-            write!(f, "'{}'", self.0 as char)
+            write!(f, "'{}'", char::from(self.0))
         } else {
             write!(f, "0x{:02x}", self.0)
         }

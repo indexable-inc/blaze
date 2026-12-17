@@ -334,11 +334,11 @@ fn fmt_pat_lean<A: Allocator + Copy>(
     root: usize,
     out: &mut OwnString<A>,
     alloc: A,
-) {
+) -> Option<()> {
     // A shared subterm can have exponentially many paths from the root. Bind each
     // repeated non-leaf once, in postorder. Names are local to this side of the
     // equality and disjoint from pattern variables x0, x1, ...
-    let mut uses = OwnVec::with_capacity_in(pat.len(), alloc);
+    let mut uses = OwnVec::with_capacity_in(pat.len().min(crate::INITIAL_CAPACITY), alloc);
     for _ in pat {
         uses.push(0u8);
     }
@@ -355,7 +355,7 @@ fn fmt_pat_lean<A: Allocator + Copy>(
             stack.push(LeanFmtStep::Bind(idx));
         }
         for child in node.children().into_iter().flatten() {
-            let count = uses.get_mut(child).expect("validated postorder child");
+            let count = uses.get_mut(child)?;
             *count = count.saturating_add(1);
         }
     }
@@ -367,7 +367,7 @@ fn fmt_pat_lean<A: Allocator + Copy>(
         match step {
             LeanFmtStep::Str(s) => out.push_str(s),
             LeanFmtStep::Bind(idx) | LeanFmtStep::Node(idx) => {
-                let node = *pat.get(idx).expect("validated postorder node");
+                let node = *pat.get(idx)?;
                 if matches!(step, LeanFmtStep::Bind(_)) {
                     let _ = write!(out, "let p{idx} : ℝ := ");
                     stack.push(LeanFmtStep::Str("; "));
@@ -493,15 +493,15 @@ fn fmt_pat_lean<A: Allocator + Copy>(
     if shared {
         out.push(')');
     }
+    Some(())
 }
 
 /// Export a self-contained Lean 4 proof-obligation module from `rules` and `derivs` (matching
 /// `lean/analysis/BlazeDiff/Rewrites.lean`'s `AllSound` structure so adding an unproven rule
 /// fails to compile in Lean).
 ///
-/// # Panics
-/// Panics if a pattern references its own node or a later node. Both sides must be in
-/// postorder so formatting terminates without dropping a proof obligation.
+/// An empty pattern or a forward or cyclic reference emits a Lean error instead of a partial module,
+/// so an invalid rule can never silently drop a proof obligation.
 pub fn export_lean_theorems<A: Allocator + Copy>(
     rules: &[AlgebraicRule<'_>],
     derivs: &[DerivRule],
@@ -519,12 +519,16 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
     out.push_str("namespace BlazeAlgebra.Verified\n\n");
 
     for r in rules {
-        assert!(
-            PatNode::is_postorder(r.lhs) && PatNode::is_postorder(r.rhs),
-            "rewrite {} has a forward or cyclic pattern reference", r.name
-        );
-        if r.lhs.is_empty() || r.rhs.is_empty() {
-            continue;
+        let invalid_pattern = || {
+            let mut error = OwnString::from_str_in("import Lean\n", alloc);
+            let _ = writeln!(error, "-- Invalid rewrite {:?}", r.name);
+            error.push_str("run_cmd Lean.throwError \"Empty pattern or forward or cyclic reference\"\n");
+            error
+        };
+        if r.lhs.is_empty() || r.rhs.is_empty()
+            || !PatNode::is_postorder(r.lhs) || !PatNode::is_postorder(r.rhs)
+        {
+            return invalid_pattern();
         }
         out.push_str("/-- `");
         out.push_str(r.name);
@@ -545,9 +549,13 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
         if !r.requires.is_empty() {
             let _ = write!(out, "{} → ", r.requires);
         }
-        fmt_pat_lean(r.lhs, r.lhs.len() - 1, &mut out, alloc);
+        if fmt_pat_lean(r.lhs, r.lhs.len() - 1, &mut out, alloc).is_none() {
+            return invalid_pattern();
+        }
         out.push_str(" = ");
-        fmt_pat_lean(r.rhs, r.rhs.len() - 1, &mut out, alloc);
+        if fmt_pat_lean(r.rhs, r.rhs.len() - 1, &mut out, alloc).is_none() {
+            return invalid_pattern();
+        }
         out.push_str("\n\n");
     }
 
@@ -561,9 +569,7 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
     out.push_str("/-- Proof witness bundle: one field per rewrite and derivative rule. -/\n");
     out.push_str("structure AllSound : Prop where\n");
     for r in rules {
-        if !r.lhs.is_empty() && !r.rhs.is_empty() {
-            let _ = writeln!(out, "  rule_{0} : rule_{0}", r.name);
-        }
+        let _ = writeln!(out, "  rule_{0} : rule_{0}", r.name);
     }
     for d in derivs {
         let _ = writeln!(out, "  deriv_{0} : deriv_{0}", d.op);

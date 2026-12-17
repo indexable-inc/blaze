@@ -755,22 +755,21 @@ impl<'s, V: Copy, A: Allocator> NameIndex<'s, V, A> {
         Self { nodes: Vec::new_in(alloc) }
     }
 
-    fn byte(text: &str, fold: bool, at: usize) -> u8 {
-        let byte = text.as_bytes()[at];
-        if fold { byte.to_ascii_lowercase() } else { byte }
+    fn byte(text: &str, fold: bool, at: usize) -> Option<u8> {
+        let &byte = text.as_bytes().get(at)?;
+        Some(if fold { byte.to_ascii_lowercase() } else { byte })
     }
 
     /// Return the deepest matching node and the byte where the match ends.
     /// A partial match inside a compressed edge splits that edge on insertion.
-    fn locate(&self, text: &str, fold: bool) -> (usize, usize) {
-        let mut parent = 0;
+    fn locate(&self, text: &str, fold: bool) -> Option<(usize, usize)> {
+        let mut parent = 0usize;
         let mut at = 0;
-        while at < text.len() {
-            let first = Self::byte(text, fold, at);
-            let mut child = self.nodes[parent].child;
+        while let Some(first) = Self::byte(text, fold, at) {
+            let mut child = self.nodes.get(parent)?.child;
             while child != 0 {
-                let node = &self.nodes[child];
-                if Self::byte(node.key, node.fold, at) == first {
+                let node = self.nodes.get(child)?;
+                if Self::byte(node.key, node.fold, at)? == first {
                     break;
                 }
                 child = node.sibling;
@@ -779,26 +778,21 @@ impl<'s, V: Copy, A: Allocator> NameIndex<'s, V, A> {
                 break;
             }
             parent = child;
-            let node = &self.nodes[parent];
+            let node = self.nodes.get(parent)?;
             at += 1;
             while at < node.end {
-                if at == text.len()
-                    || Self::byte(text, fold, at) != Self::byte(node.key, node.fold, at)
-                {
-                    return (parent, at);
+                if Self::byte(text, fold, at) != Some(Self::byte(node.key, node.fold, at)?) {
+                    return Some((parent, at));
                 }
                 at += 1;
             }
         }
-        (parent, at)
+        Some((parent, at))
     }
 
     pub(crate) fn get(&self, text: &str, fold: bool) -> Option<V> {
-        if self.nodes.is_empty() {
-            return None;
-        }
-        let (index, at) = self.locate(text, fold);
-        let node = &self.nodes[index];
+        let (index, at) = self.locate(text, fold)?;
+        let node = self.nodes.get(index)?;
         if at == text.len() && at == node.end { node.value } else { None }
     }
 
@@ -808,22 +802,23 @@ impl<'s, V: Copy, A: Allocator> NameIndex<'s, V, A> {
                 key: "", fold: false, end: 0, child: 0, sibling: 0, value: None,
             });
         }
-        let (index, at) = self.locate(key, fold);
-        let node = self.nodes[index];
+        let (index, at) = self.locate(key, fold)?;
+        let node = *self.nodes.get(index)?;
         if at < node.end {
             let suffix = self.nodes.len();
             self.nodes.push(NameNode { sibling: 0, ..node });
-            self.nodes[index] = NameNode { end: at, child: suffix, value: None, ..node };
+            *self.nodes.get_mut(index)? = NameNode { end: at, child: suffix, value: None, ..node };
         }
-        if at == key.len() {
-            return self.nodes[index].value.replace(value);
-        }
-        let sibling = self.nodes[index].child;
         let child = self.nodes.len();
+        let parent = self.nodes.get_mut(index)?;
+        if at == key.len() {
+            return parent.value.replace(value);
+        }
+        let sibling = parent.child;
+        parent.child = child;
         self.nodes.push(NameNode {
             key, fold, end: key.len(), child: 0, sibling, value: Some(value),
         });
-        self.nodes[index].child = child;
         None
     }
 }
@@ -1160,7 +1155,10 @@ impl<'e, 's, X: Allocator, A: Allocator + Copy> Coverage<'e, 's, X, A> {
     fn add(&mut self, cx: &Cx<'s, A>, expr: &'e Expr<'s, X>) -> Result<(), TypeError<'s>> {
         if let ExprKind::Column { table, column } = &expr.kind {
             let resolved = cx.resolve(table.as_ref(), column)?;
-            let _ = self.columns[resolved.entry].1.insert(resolved.column.name, false, ());
+            let Some((_, names)) = self.columns.get_mut(resolved.entry) else {
+                return err(TypeErrorKind::UnknownColumn { column: column.text }, column.span);
+            };
+            let _ = names.insert(resolved.column.name, false, ());
         } else {
             self.expressions.push(expr);
         }
@@ -1173,8 +1171,9 @@ impl<'e, 's, X: Allocator, A: Allocator + Copy> Coverage<'e, 's, X, A> {
     }
 
     fn covers(&self, index: usize, column: &'s Column<'s>) -> bool {
-        let (star, names) = &self.columns[index];
-        *star || names.get(column.name, false).is_some()
+        self.columns.get(index).is_some_and(|(star, names)| {
+            *star || names.get(column.name, false).is_some()
+        })
     }
 
     fn contains(&self, cx: &Cx<'s, A>, expr: &Expr<'s, X>) -> Result<bool, TypeError<'s>> {
@@ -1185,7 +1184,7 @@ impl<'e, 's, X: Allocator, A: Allocator + Copy> Coverage<'e, 's, X, A> {
             // Only a complete comparison establishes equality.
             Ok(self.expressions
                 .binary_search_by(|candidate| compare_expr(*candidate, expr))
-                .is_ok_and(|i| same_expr(self.expressions[i], expr)))
+                .is_ok_and(|i| self.expressions.get(i).is_some_and(|e| same_expr(*e, expr))))
         }
     }
 }
@@ -1262,7 +1261,10 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     #[blaze::nonblocking]
     pub(crate) fn table(&self, name: &Name<'s>) -> Result<&'s Table<'s>, TypeError<'s>> {
         match self.tables.lookup(name) {
-            Some(Some(i)) => Ok(self.schema.tables[i]),
+            Some(Some(i)) => self.schema.tables.get(i).copied().ok_or(TypeError {
+                kind: TypeErrorKind::NoSuchTable { table: name.text },
+                span: name.span,
+            }),
             Some(None) => err(TypeErrorKind::TableTwice { name: name.text }, name.span),
             None => err(TypeErrorKind::NoSuchTable { table: name.text }, name.span),
         }
@@ -1277,11 +1279,14 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         let Some(Some(i)) = self.tables.exact.get(table.name, false) else {
             return err(TypeErrorKind::TableTwice { name: table.name }, name.span);
         };
-        let columns = self.columns[i].0.get_or_init(|| {
+        let Some((cache, _)) = self.columns.get(i) else {
+            return err(TypeErrorKind::NoSuchTable { table: table.name }, name.span);
+        };
+        let columns = cache.get_or_init(|| {
             SchemaNames::new(self.alloc, table.columns.iter().map(|column| column.name))
         });
         match columns.lookup(name) {
-            Some(Some(i)) => Ok(Some(&table.columns[i])),
+            Some(Some(i)) => Ok(table.columns.get(i)),
             Some(None) => err(TypeErrorKind::ColumnTwice { column: name.text }, name.span),
             None => Ok(None),
         }
@@ -1295,8 +1300,11 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         let Some(Some(i)) = self.tables.exact.get(entry.table.name, false) else {
             return err(TypeErrorKind::TableTwice { name: entry.table.name }, entry.name.span);
         };
-        if self.columns[i].1 < 2 {
-            self.columns[i].1 += 1;
+        let Some((_, count)) = self.columns.get_mut(i) else {
+            return err(TypeErrorKind::NoSuchTable { table: entry.table.name }, entry.name.span);
+        };
+        if *count < 2 {
+            *count += 1;
             for column in entry.table.columns {
                 self.exact_columns.expose(self.scope.len(), column, false);
                 self.folded_columns.expose(self.scope.len(), column, true);
@@ -1401,17 +1409,21 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                 } else {
                     self.folded_columns.get(column.text, true)
                 };
+                let entry = |index: usize| self.entry(index).ok_or(TypeError {
+                    kind: TypeErrorKind::UnknownColumn { column: column.text },
+                    span: column.span,
+                });
                 match hit {
                     Some(Visible::One(index, field)) => Ok(Resolved {
                         entry: index,
                         column: field,
-                        ty: column_ty(field, &self.scope[index]),
+                        ty: column_ty(field, entry(index)?),
                     }),
                     Some(Visible::Ambiguous(first, second)) => err(
                         TypeErrorKind::AmbiguousColumn {
                             column: column.text,
-                            first: self.scope[first].name.text,
-                            second: self.scope[second].name.text,
+                            first: entry(first)?.name.text,
+                            second: entry(second)?.name.text,
                         },
                         column.span,
                     ),
@@ -1427,8 +1439,8 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     /// Records that parameter `name` has type `ty` (a list of it, for [`Form::List`]) at this
     /// use.
     fn bind(&mut self, name: Name<'s>, ty: Ty<'s>, form: Form) -> Result<(), TypeError<'s>> {
-        if let Some(index) = self.bindings.get(name.text, false) {
-            let seen = &mut self.params[index];
+        let index = self.bindings.get(name.text, false);
+        if let Some(seen) = index.and_then(|i| self.params.get_mut(i)) {
             if seen.ty != ty || seen.form != form {
                 return err(
                     TypeErrorKind::ParamConflict {
@@ -2343,7 +2355,10 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                         }
                     }
                     ResultColumn::TableStar { table } => {
-                        results.columns[self.find_entry(table)?].0 = true;
+                        let Some((star, _)) = results.columns.get_mut(self.find_entry(table)?) else {
+                            return err(TypeErrorKind::NotInScope { table: table.text }, table.span);
+                        };
+                        *star = true;
                     }
                     ResultColumn::Expr { expr, .. } => results.add(self, expr)?,
                 }

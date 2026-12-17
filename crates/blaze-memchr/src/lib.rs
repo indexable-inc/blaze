@@ -62,9 +62,7 @@ pub mod paths {
 /// Both starts advance monotonically. Equal runs reuse the known period.
 fn maximal_suffix(needle: &[u8], reverse: bool) -> (usize, usize) {
     let (mut best, mut candidate, mut offset, mut period) = (0, 1, 0, 1);
-    while candidate + offset < needle.len() {
-        let a = needle[best + offset];
-        let b = needle[candidate + offset];
+    while let (Some(&a), Some(&b)) = (needle.get(best + offset), needle.get(candidate + offset)) {
         if a == b {
             offset += 1;
             if offset == period {
@@ -97,7 +95,7 @@ fn find_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let forward = maximal_suffix(needle, false);
     let reverse = maximal_suffix(needle, true);
     let (cut, period) = if forward.0 >= reverse.0 { forward } else { reverse };
-    let (shift, overlap) = if needle[..cut] == needle[period..period + cut] {
+    let (shift, overlap) = if needle.get(..cut)? == needle.get(period..period + cut)? {
         (period, needle.len() - period)
     } else {
         (cut.max(needle.len() - cut) + 1, 0)
@@ -106,14 +104,14 @@ fn find_two_way(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let mut start = 0;
     let mut known = 0;
     while start <= last {
-        let window = &haystack[start..start + needle.len()];
+        let window = haystack.get(start..start + needle.len())?;
         let right = cut.max(known);
-        let end = right + simd::common_prefix_len(&window[right..], &needle[right..]);
+        let end = right + simd::common_prefix_len(window.get(right..)?, needle.get(right..)?);
         if end < needle.len() {
             // A right-side mismatch rules out all intervening starts.
             start += end - cut + 1;
             known = 0;
-        } else if known >= cut || window[known..cut] == needle[known..cut] {
+        } else if known >= cut || window.get(known..cut)? == needle.get(known..cut)? {
             return Some(start);
         } else {
             start += shift;

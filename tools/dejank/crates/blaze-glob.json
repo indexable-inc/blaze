@@ -50,6 +50,15 @@
         "crates/blaze-glob/src/lib.rs",
         "crates/blaze-glob/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check pattern parsing, matching and traversal accesses.",
+      "mechanism": "Use checked character and part lookups and iterate the match row by Unicode scalar boundary.",
+      "files": [
+        "crates/blaze-glob/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -64,6 +73,7 @@
     "Wave-3 H188 audit eliminated overlapping globstar blowup and quadratic suffix scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found no Stage-0 or blaze-own/blaze-sim signature issues. Both matchers take valid UTF-8, and traversal follows the sorted Tree listing.",
     "H260 source review found no listed Stage-0 methods, let-chains or precise capture syntax. Reviewed both matchers and sorted traversal. No builds or tests run.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review. Pattern matching uses one row cell per character boundary."
   ]
 }

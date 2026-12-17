@@ -564,7 +564,7 @@ pub fn grad<A: Allocator + Copy>(
     vars: &[VarId],
 ) -> Result<OwnVec<ExprId, A>, AlgebraError> {
     g.node(root)?;
-    let mut out = OwnVec::with_capacity_in(vars.len(), g.alloc());
+    let mut out = OwnVec::with_capacity_in(vars.len().min(crate::INITIAL_CAPACITY), g.alloc());
     for &v in vars {
         out.push(diff(g, root, v)?);
     }
@@ -746,7 +746,7 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     }
 
     // 4. Read off each requested variable's accumulated symbolic adjoint.
-    let mut out = OwnVec::with_capacity_in(vars.len(), g.alloc());
+    let mut out = OwnVec::with_capacity_in(vars.len().min(crate::INITIAL_CAPACITY), g.alloc());
     for &v in vars {
         let var_node = g.intern(Op::Var(v));
         let deriv = adj.get(u32_to_usize(var_node.0)).copied().flatten().map_or(zero, |(d, _)| d);
@@ -816,7 +816,7 @@ pub fn jacobian<A: Allocator + Copy>(
     let cells = outputs.len().checked_mul(vars.len())
         .filter(|&count| count <= limit)
         .ok_or(AlgebraError::SaturationBoundHit { limit })?;
-    let mut out = OwnVec::try_with_capacity_in(cells, g.alloc())
+    let mut out = OwnVec::try_with_capacity_in(cells.min(crate::INITIAL_CAPACITY), g.alloc())
         .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     if cells == 0 {
         return Ok(out);
@@ -824,7 +824,7 @@ pub fn jacobian<A: Allocator + Copy>(
     for &f in outputs {
         let row = grad_reverse(g, f, vars)?;
         for &d in row.iter() {
-            out.push(d);
+            out.try_push(d).map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
         }
     }
     Ok(out)

@@ -250,14 +250,18 @@ fn escape<B: Allocator>(text: &str, multi_line: bool, out: &mut String<B>) {
             0x00..=0x1F | 0x7F => "",
             _ => continue,
         };
-        out.push_str(&text[run..i]);
+        if let Some(prefix) = text.get(run..i) {
+            out.push_str(prefix);
+        }
         match short.is_empty() {
             true => blaze_own::format_into!(out, "\\u{b:04X}"),
             false => out.push_str(short),
         }
         run = i + 1;
     }
-    out.push_str(&text[run..]);
+    if let Some(tail) = text.get(run..) {
+        out.push_str(tail);
+    }
 }
 
 /// `key` as a TOML key, as cargo writes it: bare when it can be, else a basic string when it

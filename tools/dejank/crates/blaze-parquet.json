@@ -77,6 +77,23 @@
         "crates/blaze-parquet/src/tests.rs",
         "crates/blaze-parquet/src/write.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check Parquet buffer access and conversions and bound merge allocation.",
+      "mechanism": "Use checked slices and lookups, validate decimal conversions and cap initial reservations for projections, writes and merges.",
+      "files": [
+        "crates/blaze-parquet/src/compress.rs",
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/delta.rs",
+        "crates/blaze-parquet/src/levels.rs",
+        "crates/blaze-parquet/src/lz4.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/thrift.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -92,6 +109,7 @@
     "Wave-3 H188 audit bounded level/dictionary pre-allocation, indexed column lookups, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found matching workspace signatures, strict UTF-8 decoding, bit-preserving doubles with NaN-excluding and signed-zero-aware bounds, wrapping integer deltas and stable schema and dictionary order.",
     "H260 source review confirmed existing active delta width bounds, checked hybrid run arithmetic and exact LZ4 block consumption. Verbatim chunk copies preserve checksums without parsing pages. No builds or tests were run.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit covered checked access, decimal conversion and merge limits."
   ]
 }

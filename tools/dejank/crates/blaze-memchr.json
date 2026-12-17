@@ -29,6 +29,16 @@
         "crates/blaze-memchr/src/simd/tests.rs",
         "crates/blaze-memchr/src/simd/x86.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Remove unchecked Two-Way and AVX2 indexing.",
+      "mechanism": "Use checked search windows and destructure the four AVX2 result words.",
+      "files": [
+        "crates/blaze-memchr/src/lib.rs",
+        "crates/blaze-memchr/src/simd/x86.rs"
+      ]
     }
   ],
   "open": [],
@@ -48,6 +58,7 @@
       "lane": "H260",
       "summary": "Static review of full-width loads, lane masks, reverse scans and scalar tails found no listed Stage-0 calls or parity defects. Existing scalar, SWAR and native comparisons span lengths 0 through 513 at every alignment modulo 64. Tests not run."
     },
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review. Search bounds are checked and SIMD dispatch is unchanged."
   ]
 }

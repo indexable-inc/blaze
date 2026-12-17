@@ -344,9 +344,9 @@ impl fmt::Display for Text {
 /// ASCII ends on a character boundary. On failure, recheck the whole input so the error
 /// offset includes the skipped prefix.
 fn check(bytes: &[u8]) -> Result<(), Utf8Error> {
-    match core::str::from_utf8(&bytes[ascii_prefix(bytes)..]) {
-        Ok(_) => Ok(()),
-        Err(_) => core::str::from_utf8(bytes).map(drop),
+    match bytes.get(ascii_prefix(bytes)..) {
+        Some(tail) if core::str::from_utf8(tail).is_ok() => Ok(()),
+        Some(_) | None => core::str::from_utf8(bytes).map(drop),
     }
 }
 

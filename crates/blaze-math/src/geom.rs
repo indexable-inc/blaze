@@ -97,7 +97,8 @@ impl Vec3 {
 
     /// From components in order.
     pub const fn from_array(a: [f64; 3]) -> Vec3 {
-        Vec3::new(a[0], a[1], a[2])
+        let [x, y, z] = a;
+        Vec3::new(x, y, z)
     }
 
     /// `x1 x2 + y1 y2 + z1 z2`, summed left to right.
@@ -233,14 +234,26 @@ impl Mat3 {
         Mat3 { rows: [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]] }
     }
 
-    /// Column `j`.
+    /// Column `j`, or all NaNs for an index outside `0..3`.
     pub const fn column(&self, j: usize) -> Vec3 {
-        Vec3::new(self.rows[0][j], self.rows[1][j], self.rows[2][j])
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.rows;
+        match j {
+            0 => Vec3::new(a, d, g),
+            1 => Vec3::new(b, e, h),
+            2 => Vec3::new(c, f, i),
+            _ => Vec3::splat(f64::NAN),
+        }
     }
 
-    /// Row `i`.
+    /// Row `i`, or all NaNs for an index outside `0..3`.
     pub const fn row(&self, i: usize) -> Vec3 {
-        Vec3::from_array(self.rows[i])
+        let [a, b, c] = self.rows;
+        match i {
+            0 => Vec3::from_array(a),
+            1 => Vec3::from_array(b),
+            2 => Vec3::from_array(c),
+            _ => Vec3::splat(f64::NAN),
+        }
     }
 
     /// `M v`.
@@ -266,30 +279,27 @@ impl Mat3 {
 
     /// The determinant, by the first row's cofactors.
     pub fn det(&self) -> f64 {
-        let r = &self.rows;
-        r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
-            + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.rows;
+        a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
     }
 
     /// The inverse by the adjugate, or `None` when the determinant is zero or non-finite,
     /// the inverse overflows, or rounding prevents certification of invertibility.
     pub fn inverse(&self) -> Option<Mat3> {
-        let d = self.det();
-        if d == 0.0 || !d.is_finite() {
+        let det = self.det();
+        if det == 0.0 || !det.is_finite() {
             return None;
         }
-        let r = &self.rows;
-        let c = |a: usize, b: usize, e: usize, f: usize| r[a][b] * r[e][f] - r[a][f] * r[e][b];
-        let adj = [
-            [c(1, 1, 2, 2), -c(0, 1, 2, 2), c(0, 1, 1, 2)],
-            [-c(1, 0, 2, 2), c(0, 0, 2, 2), -c(0, 0, 1, 2)],
-            [c(1, 0, 2, 1), -c(0, 0, 2, 1), c(0, 0, 1, 1)],
+        let [[a, b, c], [d, e, f], [g, h, i]] = self.rows;
+        let mut rows = [
+            [e * i - f * h, -(b * i - c * h), b * f - c * e],
+            [-(d * i - f * g), a * i - c * g, -(a * f - c * d)],
+            [d * h - e * g, -(a * h - b * g), a * e - b * d],
         ];
-        let mut rows = adj;
         for row in &mut rows {
             for v in row.iter_mut() {
                 // The reciprocal alone can overflow even when the quotient is finite.
-                *v /= d;
+                *v /= det;
                 if !v.is_finite() {
                     return None;
                 }
@@ -298,12 +308,12 @@ impl Mat3 {
         let inv = Mat3 { rows };
         // Cancellation can give a singular matrix a nonzero computed determinant.
         // ||I - M inv||_inf < 1 implies M inv, and therefore M, is invertible.
-        for i in 0..3 {
+        for (i, identity_row) in Mat3::IDENTITY.rows.iter().enumerate() {
             let mut error = 0.0;
-            for j in 0..3 {
+            for (j, &target) in identity_row.iter().enumerate() {
                 let v = inv.column(j);
                 let entry = self.row(i).dot_intervals(Interval::point(v.x), Interval::point(v.y), Interval::point(v.z));
-                error = crate::next_up(error + entry.shift(-Mat3::IDENTITY.rows[i][j]).abs().hi());
+                error = crate::next_up(error + entry.shift(-target).abs().hi());
             }
             if error >= 1.0 {
                 return None;

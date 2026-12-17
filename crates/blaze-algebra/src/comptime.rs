@@ -18,7 +18,7 @@
 //! const VAL: f64 = D_CUBIC.0.eval_const(D_CUBIC.1, &[3.0]);
 //! ```
 
-use crate::{AlgebraError, ExprId, Op, VarId, canonical_f64_bits};
+use crate::{AlgebraError, ExprId, Op, VarId, canonical_f64_bits, u32_to_usize as idx_u32, usize_to_u32};
 
 /// Compact handle into a [`ConstGraph`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -32,10 +32,26 @@ pub struct ConstGraph<const N: usize> {
     len: usize,
 }
 
-#[inline]
-const fn idx_u32(v: u32) -> usize {
-    let index = v as usize;
-    if index as u32 == v { index } else { usize::MAX }
+// At 2^52 the spacing is exactly one. Bias by an additional 2^31 so every
+// i32 occupies the low four significand bytes with its sign bit flipped.
+const EXP_BIAS: f64 = 4_503_599_627_370_496.0 + 2_147_483_648.0;
+
+const fn exponent_f64(exp: i32) -> f64 {
+    let [a, b, c, d] = (exp ^ i32::MIN).to_le_bytes();
+    let [_, _, _, _, e, f, g, h] = EXP_BIAS.to_le_bytes();
+    f64::from_le_bytes([a, b, c, d, e, f, g, h]) - EXP_BIAS
+}
+
+const fn integer_exponent(exp: f64) -> Option<i32> {
+    if !(exp >= -2_147_483_648.0 && exp <= 2_147_483_647.0) {
+        return None;
+    }
+    let biased = exp + EXP_BIAS;
+    if biased - EXP_BIAS != exp {
+        return None;
+    }
+    let [a, b, c, d, ..] = biased.to_le_bytes();
+    Some(i32::from_le_bytes([a, b, c, d]) ^ i32::MIN)
 }
 
 #[inline]
@@ -143,16 +159,16 @@ impl<const N: usize> ConstGraph<N> {
         while i < self.len {
             if let Some(existing) = get_slice(&self.nodes, i) {
                 if Self::eq_op(existing, norm) {
-                    return Ok(ConstExpr(i as u32));
+                    return Ok(ConstExpr(usize_to_u32(i)));
                 }
             }
             i += 1;
         }
         // Reserve u32::MAX for failed insertions even when N is larger.
-        if self.len >= N || self.len >= u32::MAX as usize {
+        if self.len >= N || self.len >= idx_u32(u32::MAX) {
             return Err(AlgebraError::ConstCapacityExceeded { capacity: self.len });
         }
-        let id = self.len as u32;
+        let id = usize_to_u32(self.len);
         set_slice(&mut self.nodes, self.len, norm);
         self.len += 1;
         Ok(ConstExpr(id))
@@ -283,7 +299,7 @@ impl<const N: usize> ConstGraph<N> {
     }
 
     pub const fn pow_int(&mut self, a: ConstExpr, exp: i32) -> ConstExpr {
-        let e = self.lit(exp as f64);
+        let e = self.lit(exponent_f64(exp));
         self.pow(a, e)
     }
 
@@ -420,7 +436,7 @@ impl<const N: usize> ConstGraph<N> {
         let mut i = 0;
         while i <= root_idx {
             if matches!(get_slice(&needed, i), Some(true)) {
-                let cur = ConstExpr(i as u32);
+                let cur = ConstExpr(usize_to_u32(i));
                 let op = self.node(cur);
                 let out = match op {
                     Op::Const(_) => self.lit(0.0),
@@ -596,8 +612,10 @@ impl<const N: usize> ConstGraph<N> {
                     Op::Pow(a, b) => {
                         let base = get_f64(&vals, idx_u32(a.0), f64::NAN);
                         let exp = get_f64(&vals, idx_u32(b.0), f64::NAN);
-                        let power = exp as i32;
-                        if power as f64 == exp { const_powi(base, power) } else { f64::NAN }
+                        match integer_exponent(exp) {
+                            Some(power) => const_powi(base, power),
+                            None => f64::NAN,
+                        }
                     }
                     Op::Select(c, t, e) => {
                         if get_f64(&vals, idx_u32(c.0), f64::NAN) > 0.0 {

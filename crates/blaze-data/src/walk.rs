@@ -12,7 +12,7 @@ use core::fmt;
 use blaze_own::{String, Vec};
 
 use crate::{Map, Step, Value, path::write_step};
-use crate::map::{INITIAL_ITEMS, MapBuilder};
+use crate::map::{INITIAL_ITEMS, MapBuildError, MapBuilder};
 
 /// The order a walk visits a map's entries in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -181,6 +181,15 @@ enum Root<A: Allocator> {
     Invalid,
 }
 
+impl<A: Allocator> From<MapBuildError> for Root<A> {
+    fn from(error: MapBuildError) -> Self {
+        match error {
+            MapBuildError::Alloc(_cause) => Self::AllocFailed,
+            MapBuildError::InvalidIndex { index: _index, len: _len } => Self::Invalid,
+        }
+    }
+}
+
 /// A value made from events, its open containers on a stack in `S`. Malformed events or
 /// refused allocations invalidate the build. Its `finish` then returns None.
 pub struct Build<A: Allocator + Clone, S: Allocator> {
@@ -225,8 +234,8 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
             Some(Open::Map(map, key)) => match key.take() {
                 // `key` checked the key is new, or the caller asked the later value to win.
                 Some(key) => {
-                    if map.try_insert(key, value).is_err() {
-                        self.root = Root::AllocFailed;
+                    if let Err(error) = map.try_insert(key, value) {
+                        self.root = Root::from(error);
                     }
                 }
                 None => self.root = Root::Invalid,
@@ -309,8 +318,8 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
             Some(Open::List(list)) => Value::List(list),
             Some(Open::Map(map, None)) => match map.finish() {
                 Ok(map) => Value::Map(map),
-                Err(_) => {
-                    self.root = Root::AllocFailed;
+                Err(error) => {
+                    self.root = Root::from(error);
                     return;
                 }
             },

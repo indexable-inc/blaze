@@ -14,6 +14,16 @@
         "crates/blaze-bytes/src/lib.rs",
         "crates/blaze-bytes/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check little-endian read offsets and UTF-8 suffixes.",
+      "mechanism": "Guard the offset and remaining length before copying each fixed-width word. Use checked suffix access for UTF-8 validation.",
+      "files": [
+        "crates/blaze-bytes/src/le.rs",
+        "crates/blaze-bytes/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -33,6 +43,7 @@
       "lane": "H260",
       "summary": "Static review found no listed Stage-0 calls or bounds defects. Added UTF-8 truncation offset and complete sequence cases at offsets 0, 1, 15, 16, 31, 32, 63 and 64. Tests not run."
     },
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review only. Public const get_u16/get_u32/get_u64/get_u128 retain the Stage-0 loop because checked split and chunk methods are unsupported. The offset guard and i < width <= len - at prove both indices in bounds. Short checked reads return None. The infallible u16/u32/u64/u128 assertion preserves the documented panic and the diagnostic required by a_read_past_the_end_panics."
   ]
 }

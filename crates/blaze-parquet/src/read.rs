@@ -311,8 +311,8 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
     pub fn read_group(&self, group: usize, columns: &[usize]) -> Result<Batch<A>, ParquetError> {
         let group = self.meta.row_groups.get(group).ok_or_else(|| corrupt("", "a row group past the file"))?;
         let rows = group.num_rows.narrow::<usize>().map_err(|_| corrupt("", "a row group of negative rows"))?;
-        let mut fields = Vec::with_capacity_in(columns.len(), self.alloc);
-        let mut out = Vec::with_capacity_in(columns.len(), self.alloc);
+        let mut fields = Vec::with_capacity_in(columns.len().min(INITIAL_CAPACITY), self.alloc);
+        let mut out = Vec::with_capacity_in(columns.len().min(INITIAL_CAPACITY), self.alloc);
         for &column in columns {
             let field = self.fields.get(column).ok_or(ParquetError::Field { column: column_name(""), why: "a column past the file's" })?;
             let meta = group.columns.get(column).ok_or_else(|| corrupt(field.name(), "a missing chunk"))?
@@ -359,12 +359,14 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         }
         for (index, field) in self.fields.iter().enumerate() {
             if let Some(code) = requested.code_of(&field.name()) {
-                first[code.widen_to::<usize>()].get_or_insert(index);
+                first.get_mut(code.widen_to::<usize>())
+                    .ok_or_else(|| corrupt(field.name(), "invalid projection code"))?
+                    .get_or_insert(index);
             }
         }
-        let mut columns = Vec::with_capacity_in(names.len(), self.alloc);
+        let mut columns = Vec::with_capacity_in(names.len().min(INITIAL_CAPACITY), self.alloc);
         for (&name, &code) in names.iter().zip(requested.codes()) {
-            columns.push(first[code.widen_to::<usize>()]
+            columns.push(first.get(code.widen_to::<usize>()).copied().flatten()
                 .ok_or_else(|| ParquetError::Field { column: column_name(name), why: "a column the file does not have" })?);
         }
         self.read(&columns)
@@ -642,9 +644,12 @@ fn ten_to(scale: i32) -> f64 {
     out
 }
 
-#[expect(blaze::as_cast, reason = "a DECIMAL's unscaled integer to its nearest double, the one conversion `as` names")]
 fn decimal(raw: i64, scale: i32) -> f64 {
-    raw as f64 / ten_to(scale)
+    let [a, b, c, d, e, f, g, h] = raw.to_le_bytes();
+    // Both limbs convert exactly. Only their sum rounds before scaling.
+    let high = f64::from(i32::from_le_bytes([e, f, g, h]));
+    let low = f64::from(u32::from_le_bytes([a, b, c, d]));
+    (high * 4_294_967_296.0 + low) / ten_to(scale)
 }
 
 /// An INT32 value read into `sink` as the leaf says.
@@ -717,7 +722,7 @@ fn decode<A: Allocator + Copy>(
             let short = || corrupt(name, "a page ends inside its booleans' length");
             let raw = values.get(..4).ok_or_else(short)?.try_into().map_err(|_| short())?;
             let len = u32::from_le_bytes(raw).widen_to::<usize>();
-            let bytes = &values[4..];
+            let bytes = values.get(4..).ok_or_else(short)?;
             if bytes.len() != len {
                 return Err(corrupt(name, "a boolean length inconsistent with the page"));
             }

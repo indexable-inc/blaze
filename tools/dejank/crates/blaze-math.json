@@ -51,6 +51,19 @@
         "crates/blaze-math/src/precise.rs",
         "crates/blaze-math/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P2",
+      "summary": "Remove unchecked indexing and numeric as casts from deterministic math.",
+      "mechanism": "Destructure coefficients and matrix rows, iterate over lanes and limbs, and make rounding explicit in argument reduction and single-precision conversions.",
+      "files": [
+        "crates/blaze-math/src/fns.rs",
+        "crates/blaze-math/src/geom.rs",
+        "crates/blaze-math/src/real.rs",
+        "crates/blaze-math/src/single.rs",
+        "crates/blaze-math/src/turns.rs"
+      ]
     }
   ],
   "open": [],
@@ -71,6 +84,7 @@
       "lane": "H260",
       "summary": "Static review covered Stage-0 syntax, signed zero, NaNs, subnormals, overflow and rounding. No builds or tests run."
     },
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 Static review covered scalar and SIMD conversions, Payne-Hanek reduction and geometry. Invalid matrix indices return all-NaN vectors."
   ]
 }

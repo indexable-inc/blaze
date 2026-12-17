@@ -364,11 +364,8 @@ pub mod avx2 {
             }
 
             // SAFETY: The chunk was constructed with an AVX2 proof.
-            let words = unsafe { run(self.0) };
-            sum_u64_bytes(words[0])
-                + sum_u64_bytes(words[1])
-                + sum_u64_bytes(words[2])
-                + sum_u64_bytes(words[3])
+            let [a, b, c, d] = unsafe { run(self.0) };
+            sum_u64_bytes(a) + sum_u64_bytes(b) + sum_u64_bytes(c) + sum_u64_bytes(d)
         }
     }
 }

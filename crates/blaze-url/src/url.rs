@@ -272,7 +272,7 @@ impl Url {
             Target::InRaw(start..start + tail.len())
         } else {
             // alloc: only a query immediately after an authority needs an inserted slash.
-            let mut path = String::with_capacity(1 + tail.len());
+            let mut path = String::with_capacity((1 + tail.len()).min(4096));
             path.push('/');
             path.push_str(tail);
             Target::WithSlash(Arc::new(path))
@@ -305,13 +305,14 @@ impl Url {
 
     /// Its path and query, `/` when it has none. Dot segments and percent escapes
     /// retain their original spelling. This is not a normalized path for access checks.
-    #[blaze::nopanic(trusted = "parse stores UTF-8 subrange bounds from the same immutable raw URL")]
+    #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn target(&self) -> &str {
         match &self.target {
             Target::Root => "/",
-            Target::InRaw(range) => &self.raw[range.clone()],
+            // Only parse constructs these ranges, at UTF-8 boundaries in this immutable URL.
+            Target::InRaw(range) => self.raw.get(range.clone()).unwrap_or_default(),
             Target::WithSlash(path) => path.as_str(),
         }
     }

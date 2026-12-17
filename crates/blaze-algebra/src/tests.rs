@@ -958,6 +958,24 @@ fn format_expr_bounds_repeated_expansion_of_shared_sums() {
 }
 
 #[test]
+fn lean_export_rejects_empty_and_cyclic_patterns() {
+    let valid = &[PatNode::Var(0)][..];
+    for (lhs, rhs) in [(&[][..], valid), (valid, &[][..]), (valid, &[PatNode::Add(0, 0)][..])] {
+        let rule = crate::AlgebraicRule {
+            name: "invalid",
+            mode: RewriteMode::FastMath,
+            requires: "",
+            doc: "",
+            lhs,
+            rhs,
+        };
+        let lean = export_lean_theorems(&[rule], &[], heap());
+        assert!(lean.as_str().contains("run_cmd Lean.throwError"));
+        assert!(!lean.as_str().contains("structure AllSound"));
+    }
+}
+
+#[test]
 fn lean_export_binds_each_shared_sum_once_per_side() {
     let mut pat = [PatNode::Var(0); 17];
     for (i, node) in pat.iter_mut().enumerate().skip(1) {

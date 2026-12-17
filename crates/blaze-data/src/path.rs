@@ -560,13 +560,17 @@ fn distance(a: &[u8], b: &[u8]) -> Option<usize> {
     for (j, slot) in prev.iter_mut().enumerate().take(b.len() + 1) {
         *slot = j;
     }
-    for i in 1..=a.len() {
-        cur[0] = i;
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+    for (i, &left) in a.iter().enumerate() {
+        let (first, rest) = cur.split_first_mut()?;
+        *first = i + 1;
+        let mut prior = *first;
+        for ((slot, &right), pair) in rest.iter_mut().zip(b).zip(prev.windows(2)) {
+            let &[diagonal, above] = pair else { return None };
+            let cost = usize::from(left != right);
+            *slot = (above + 1).min(prior + 1).min(diagonal + cost);
+            prior = *slot;
         }
         core::mem::swap(&mut prev, &mut cur);
     }
-    Some(prev[b.len()])
+    prev.get(b.len()).copied()
 }

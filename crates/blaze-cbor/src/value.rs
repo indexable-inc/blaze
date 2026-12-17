@@ -11,8 +11,8 @@ use blaze_own::{
 
 use crate::{CborPlant, Decoder, Error, Event, Limits, wide, why, write};
 
-/// Limit speculative allocation for a single head. The decoder has already charged the
-/// full length against [`Limits::MOST_VALUES`], including elements beyond this reservation.
+/// Bound initial container reservations and the size of each byte-string append.
+/// The decoder charges the full value count and payload length before either.
 const MOST_RESERVED: usize = 4096;
 
 /// `value`'s deterministic CBOR in `alloc`.
@@ -79,8 +79,10 @@ pub fn read_in<A: Allocator + Copy>(bytes: &[u8], limits: Limits, alloc: A) -> R
             Event::Float(x) => build.value(Value::Float(x)),
             Event::Text(text) => build.value(Value::Text(String::try_from_str_in(text, alloc).map_err(allocation)?)),
             Event::Bytes(bytes) => {
-                let mut out = Vec::try_with_capacity_in(bytes.len(), alloc).map_err(allocation)?;
-                out.extend_from_slice(bytes);
+                let mut out = Vec::new_in(alloc);
+                for chunk in bytes.chunks(MOST_RESERVED) {
+                    out.try_extend_from_slice(chunk).map_err(allocation)?;
+                }
                 build.value(Value::Bytes(out));
             }
             Event::StartList { len } => build.start_list(len.min(MOST_RESERVED)),

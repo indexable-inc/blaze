@@ -203,11 +203,14 @@ pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
 ) -> Result<Rendered<B>, RenderError> {
     let params = checked.description.params.as_slice();
     let mut by_name = infer::NameIndex::new(alloc);
-    let mut list_of = Vec::with_capacity_in(params.len(), alloc);
+    let initial = params.len().min(128);
+    let mut list_of = Vec::with_capacity_in(initial, alloc);
+    let mut numbers = Vec::with_capacity_in(initial, alloc);
     let mut lists: usize = 0;
     for (index, param) in params.iter().enumerate() {
         // Inference emits each parameter once, in first-use order.
         let _ = by_name.insert(param.name, false, index);
+        numbers.push(UNNUMBERED);
         if param.list {
             list_of.push(Some(lists));
             lists = lists.saturating_add(1);
@@ -218,8 +221,6 @@ pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
     if lists != list_lens.len() {
         return Err(RenderError::ListLens { expected: lists, found: list_lens.len() });
     }
-    let mut numbers = Vec::with_capacity_in(params.len(), alloc);
-    numbers.resize(params.len(), UNNUMBERED);
     let mut writer = Writer {
         backend,
         by_name,

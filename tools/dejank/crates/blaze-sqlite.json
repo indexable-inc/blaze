@@ -55,6 +55,13 @@
       "files": [
         "crates/blaze-sqlite/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "summary": "Remove panic paths from fixed C strings and cap initial allocations for metadata and copied text.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -69,6 +76,7 @@
     "Wave-3 H188 audit verified all unsafe FFI invariants, bounded allocations/formatting, and eliminated quadratic schema lookup (#4066).",
     "H234 static audit found no listed Stage-0 constructs or workspace signature mismatches. Text reads validate UTF-8, NaN binds fail explicitly, and SQLite receives infinities, signed zero and i64::MIN directly.",
     "H260 static review only. Bound text remains length-delimited. Added regressions for pragma side effects and nested savepoints surviving a failed schema creation. No builds or tests ran.",
-    "H288 static Stage-0 sweep found no remaining listed traps."
+    "H288 static Stage-0 sweep found no remaining listed traps.",
+    "H330 static audit of all six rules. SQLite FFI retains explicit NUL termination and length checks. No builds or tests ran."
   ]
 }

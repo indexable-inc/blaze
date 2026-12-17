@@ -48,6 +48,17 @@
         "crates/blaze-arrow-ipc/src/read.rs",
         "crates/blaze-arrow-ipc/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check Arrow IPC table slots, dictionary probes and footer sorting.",
+      "mechanism": "Propagate table slot errors, bound dictionary probes and initial writer reservations, and check radix sort accesses.",
+      "files": [
+        "crates/blaze-arrow-ipc/src/fb.rs",
+        "crates/blaze-arrow-ipc/src/read.rs",
+        "crates/blaze-arrow-ipc/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -63,6 +74,7 @@
     "Wave-3 H188 audit linearized block overlap checks, bounded schema/dictionary allocations, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found matching workspace signatures, strict UTF-8 and offset checks, bit-preserving f64 and i64 encoding, and deterministic field, dictionary and metadata order.",
     "H260 static review retained legacy length prefixes, optional stream EOF, single-stream trailing-byte rejection and concatenated StreamReader semantics. Added inline framing, bitmap and nullable UTF-8 cases without running builds or tests.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit covered FlatBuffers access, dictionary bounds, writer reservations and footer sorting."
   ]
 }

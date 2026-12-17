@@ -380,7 +380,7 @@ impl<'a> In<'a> {
     }
 
     /// Refused unless `ty` is `want`: a field of a known id and another type.
-    pub(crate) fn expect(&self, ty: u8, want: u8, what: &'static str) -> Result<(), ParquetError> {
+    pub(crate) fn require_type(&self, ty: u8, want: u8, what: &'static str) -> Result<(), ParquetError> {
         if ty == want { Ok(()) } else { Err(self.bad(what)) }
     }
 

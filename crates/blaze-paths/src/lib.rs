@@ -37,13 +37,22 @@ impl ConstPath {
         assert!(!bytes.is_empty(), "ConstPath cannot be empty");
         assert!(bytes.len() <= MAX_LEN, "ConstPath exceeds MAX_LEN");
         validate_relative_bytes(bytes);
+        Self::from_valid(bytes)
+    }
+
+    // Constructors bound the byte length. A parent is a prefix of the same bytes.
+    const fn from_valid(bytes: &[u8]) -> Self {
         let mut buf = [0u8; MAX_LEN];
-        let mut i = 0;
-        while i < bytes.len() {
-            buf[i] = bytes[i];
-            i += 1;
-        }
+        Self::copy_prefix(&mut buf, bytes);
         Self { buf, len: bytes.len() }
+    }
+
+    const fn copy_prefix(mut out: &mut [u8], mut bytes: &[u8]) {
+        while let ([slot, rest @ ..], [byte, tail @ ..]) = (out, bytes) {
+            *slot = *byte;
+            out = rest;
+            bytes = tail;
+        }
     }
 
     /// Joins a validated relative sub-path `seg` onto `self` with `/` at compile time.
@@ -57,29 +66,21 @@ impl ConstPath {
         validate_relative_bytes(rhs);
         let new_len = self.len + 1 + rhs.len();
         let mut buf = self.buf;
-        buf[self.len] = b'/';
-        let mut i = 0;
-        while i < rhs.len() {
-            buf[self.len + 1 + i] = rhs[i];
-            i += 1;
+        if let Some((separator, tail)) = buf.split_at_mut(self.len).1.split_first_mut() {
+            *separator = b'/';
+            Self::copy_prefix(tail, rhs);
         }
         Self { buf, len: new_len }
     }
 
     /// Returns the parent [`ConstPath`], or `None` if `self` has a single segment.
     pub const fn parent(&self) -> Option<Self> {
-        let mut i = self.len;
-        while i > 0 {
-            i -= 1;
-            if self.buf[i] == b'/' {
-                let mut buf = [0u8; MAX_LEN];
-                let mut j = 0;
-                while j < i {
-                    buf[j] = self.buf[j];
-                    j += 1;
-                }
-                return Some(Self { buf, len: i });
+        let mut bytes = self.as_bytes();
+        while let Some((&last, prefix)) = bytes.split_last() {
+            if last == b'/' {
+                return Some(Self::from_valid(prefix));
             }
+            bytes = prefix;
         }
         None
     }
@@ -87,19 +88,14 @@ impl ConstPath {
     /// Returns the final path segment (file or directory name) as `&str`.
     pub const fn file_name(&self) -> &str {
         let bytes = self.as_bytes();
-        let mut start = bytes.len();
-        while start > 0 {
-            start -= 1;
-            if bytes[start] == b'/' {
-                start += 1;
-                break;
+        let mut rest = bytes;
+        while let Some((&last, prefix)) = rest.split_last() {
+            if last == b'/' {
+                return Self::text(bytes.split_at(rest.len()).1);
             }
+            rest = prefix;
         }
-        let (_, tail) = bytes.split_at(start);
-        match core::str::from_utf8(tail) {
-            Ok(s) => s,
-            Err(_) => panic!("ConstPath is always valid UTF-8"),
-        }
+        self.as_str()
     }
 
     /// Returns the path bytes.
@@ -109,9 +105,14 @@ impl ConstPath {
 
     /// Returns the path as `&str`. Works in `const` contexts via `&'static ConstPath`.
     pub const fn as_str(&self) -> &str {
-        match core::str::from_utf8(self.as_bytes()) {
+        Self::text(self.as_bytes())
+    }
+
+    const fn text(bytes: &[u8]) -> &str {
+        match core::str::from_utf8(bytes) {
             Ok(s) => s,
-            Err(_) => panic!("ConstPath is always valid UTF-8"),
+            // Only whole UTF-8 strings and ASCII separators enter the private buffer.
+            Err(_) => "",
         }
     }
 
@@ -127,42 +128,31 @@ impl ConstPath {
 }
 
 const fn validate_relative_bytes(bytes: &[u8]) {
-    assert!(bytes[0] != b'/', "ConstPath must be relative (no leading `/`)");
-    assert!(bytes[bytes.len() - 1] != b'/', "ConstPath must not end with `/`");
-    let mut seg_start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        assert!(b != 0, "ConstPath cannot contain NUL");
-        assert!(b != b'\\', "ConstPath must use POSIX `/` separators");
+    assert!(!matches!(bytes, [b'/', ..]), "ConstPath must be relative (no leading `/`)");
+    assert!(!matches!(bytes, [.., b'/']), "ConstPath must not end with `/`");
+    let mut segment = bytes;
+    let mut rest = bytes;
+    loop {
+        if let Some((&byte, tail)) = rest.split_first() {
+            assert!(byte != 0, "ConstPath cannot contain NUL");
+            assert!(byte != b'\\', "ConstPath must use POSIX `/` separators");
+            if byte != b'/' {
+                rest = tail;
+                continue;
+            }
+        }
+        let part = segment.split_at(segment.len() - rest.len()).0;
+        assert!(!part.is_empty(), "ConstPath cannot contain empty `//` segment");
+        assert!(!matches!(part, [b'.']), "ConstPath cannot contain `.` segment");
+        assert!(!matches!(part, [b'.', b'.']), "ConstPath cannot contain `..` segment");
         assert!(
-            !(b == b':' && i == seg_start + 1 && bytes[seg_start].is_ascii_alphabetic()),
+            !matches!(part, [drive, b':', ..] if drive.is_ascii_alphabetic()),
             "ConstPath cannot contain a drive prefix"
         );
-        if b == b'/' {
-            let seg_len = i - seg_start;
-            assert!(seg_len > 0, "ConstPath cannot contain empty `//` segment");
-            assert!(
-                !(seg_len == 1 && bytes[seg_start] == b'.'),
-                "ConstPath cannot contain `.` segment"
-            );
-            assert!(
-                !(seg_len == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.'),
-                "ConstPath cannot contain `..` segment"
-            );
-            seg_start = i + 1;
-        }
-        i += 1;
+        let Some((_, tail)) = rest.split_first() else { break };
+        segment = tail;
+        rest = tail;
     }
-    let last_len = bytes.len() - seg_start;
-    assert!(
-        !(last_len == 1 && bytes[seg_start] == b'.'),
-        "ConstPath cannot contain `.` segment"
-    );
-    assert!(
-        !(last_len == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.'),
-        "ConstPath cannot contain `..` segment"
-    );
 }
 
 impl Deref for ConstPath {

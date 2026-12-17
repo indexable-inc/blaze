@@ -19,6 +19,7 @@ use blaze_own::{Arc, BTreeMap, BTreeSet, String as OwnString, TextHead, Vec as O
 use crate::layout::{
     AlignmentPolicy, ConverterRegistry, HotReloadRefused, PodOnlyHooks, RawMigrationHooks,
     RawMigrationPlan, RawStructLayout, TypeLayoutId, diff_raw_layout_planted, migrate_raw_batch,
+    usize_to_u64,
 };
 use crate::plant::HotPatchPlant;
 
@@ -44,11 +45,7 @@ impl FnSigHash {
     /// Derive a deterministic [`FnSigHash`] at compile time from canonical [`Part`]s.
     #[inline]
     pub const fn const_from_parts(parts: &[Part<'_>]) -> Self {
-        let b = schema_of(parts).0.0;
-        Self(u128::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
-            b[13], b[14], b[15],
-        ]))
+        Self(TypeLayoutId::from_schema_hash(schema_of(parts)).0)
     }
 
     /// Derive a deterministic [`FnSigHash`] from ABI name, parameter [`TypeLayoutId`]s, return
@@ -67,11 +64,7 @@ impl FnSigHash {
             h.part(&p.0.to_le_bytes());
         }
         h.part(&ret.0.to_le_bytes()).part(&[u8::from(is_variadic)]);
-        let b = h.finish().0;
-        Self(u128::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
-            b[13], b[14], b[15],
-        ]))
+        Self(TypeLayoutId::from_content_id(h.finish()).0)
     }
 }
 
@@ -1255,13 +1248,5 @@ impl<A: Allocator + Copy> HotPatchSession<A> {
         }
         let staged = self.prepare_reload_planted(delta, converters, alloc, plant)?;
         self.commit_staged_planted(staged, alloc, plant)
-    }
-}
-
-#[inline]
-const fn usize_to_u64(v: usize) -> u64 {
-    #[expect(blaze::as_cast, reason = "lossless usize -> u64 on 32/64-bit targets")]
-    {
-        v as u64
     }
 }

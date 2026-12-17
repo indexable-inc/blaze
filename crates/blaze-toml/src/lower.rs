@@ -2,73 +2,121 @@
 //! names their keys, arrays to lists, strings to text, integers and floats as they are, booleans,
 //! and a datetime to its RFC 3339 text (TOML's datetimes have no `Value` variant of their own;
 //! [`Item::as_datetime`] keeps the typed form for a caller that needs it).
-//!
-//! Parent and sibling links drive the walk. Only [`Build`] needs a stack of open containers.
 
 use core::alloc::Allocator;
 
 use blaze_data::{Build, Int, Map, Value};
-use blaze_own::String;
+use blaze_own::{String, Vec};
 
-use crate::doc::{Document, Item, Kind, NONE, low, widen};
+use crate::doc::{Document, Item, Kind};
 
 impl Document<'_, '_> {
     /// The whole document as a map in `alloc`.
     pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        self.root().to_value_in(alloc)
+        Value::Map(self.to_map_in(alloc))
     }
 
     /// The whole document as a map in `alloc`, unwrapped: the root is always a table.
     pub fn to_map_in<B: Allocator + Clone>(&self, alloc: B) -> Map<B> {
-        self.to_value_in(alloc).into_map().expect("TOML document root must be a table")
+        let root = self.root();
+        let mut map = root.table_in(alloc.clone());
+        for child in root.children() {
+            put(&mut map, child.key(), child.to_value_in(alloc.clone()), &alloc);
+        }
+        map
+    }
+}
+
+enum Container<B: Allocator> {
+    Table(Map<B>),
+    Array(Vec<Value<B>, B>),
+}
+
+fn put<B: Allocator + Clone>(map: &mut Map<B>, key: &str, value: Value<B>, alloc: &B) {
+    if let Some(slot) = map.get_mut(key) {
+        *slot = value;
+    } else {
+        drop(map.insert(String::from_str_in(key, alloc.clone()), value));
     }
 }
 
 impl Item<'_, '_, '_> {
+    // Build wide indexes once, avoiding quadratic shifts for descending keys. Only keys
+    // are staged, so if scratch allocation fails ordinary insertion can still fill every
+    // entry in order, with the same infallible allocation policy as the other containers.
+    fn table_in<B: Allocator + Clone>(&self, alloc: B) -> Map<B> {
+        const SMALL: usize = 32;
+        if self.len() <= SMALL {
+            return Map::with_capacity_in(self.len().min(SMALL), alloc);
+        }
+        let mut build = Build::new_in(alloc.clone(), alloc.clone());
+        build.start_map(SMALL);
+        for child in self.children() {
+            if build.alloc_failed() {
+                break;
+            }
+            build.key_last_wins(String::from_str_in(child.key(), alloc.clone()));
+            build.value(Value::Null);
+        }
+        build.end();
+        build.finish().and_then(Value::into_map).unwrap_or_else(|| Map::new_in(alloc))
+    }
+
     /// This node and all under it as a value in `alloc`; the walk's stack is in `alloc` too.
     pub fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
-        let mut build = Build::new_in(alloc.clone(), alloc.clone());
-        let nodes = &self.doc.nodes;
+        let mut stack = Vec::new_in(alloc.clone());
         let mut item = *self;
         loop {
-            if item.id != self.id && item.parent().is_some_and(|parent| parent.is_table()) {
-                // Parsing already proved uniqueness. Build indexes wide maps in batches.
-                build.key_last_wins(String::from_str_in(item.key(), alloc.clone()));
-            }
-            match item.kind() {
-                Kind::Table => build.start_map(item.len()),
-                Kind::Array => build.start_list(item.len()),
-                Kind::String => build.value(Value::Text(String::from_str_in(item.string_payload(), alloc.clone()))),
-                Kind::Integer => build.value(Value::Int(Int::from_i64(item.integer_payload()))),
-                Kind::Float => build.value(Value::Float(f64::from_bits(item.payload()))),
-                Kind::Bool => build.value(Value::Bool(item.payload() != 0)),
+            let mut value = match item.kind() {
+                Kind::Table | Kind::Array => {
+                    let container = if item.is_table() {
+                        Container::Table(item.table_in(alloc.clone()))
+                    } else {
+                        Container::Array(Vec::with_capacity_in(item.len().min(32), alloc.clone()))
+                    };
+                    let mut children = item.children();
+                    if let Some(first) = children.next() {
+                        stack.push((item, children, container));
+                        item = first;
+                        continue;
+                    }
+                    match container {
+                        Container::Table(map) => Value::Map(map),
+                        Container::Array(list) => Value::List(list),
+                    }
+                }
+                Kind::String => Value::Text(String::from_str_in(item.string_payload(), alloc.clone())),
+                Kind::Integer => Value::Int(Int::from_i64(item.integer_payload())),
+                Kind::Float => Value::Float(f64::from_bits(item.payload())),
+                Kind::Bool => Value::Bool(item.payload() != 0),
                 Kind::Datetime => {
-                    // The reader publishes this index only after pushing into the u32-indexed arena.
-                    let dt = &item.doc.datetimes.as_slice()[widen(low(item.payload()))];
                     let mut text = String::new_in(alloc.clone());
-                    blaze_own::format_into!(&mut text, "{dt}");
-                    build.value(Value::Text(text));
+                    if let Some(dt) = item.as_datetime() {
+                        blaze_own::format_into!(&mut text, "{dt}");
+                    } else if let Some(raw) = item.doc.text().get(item.span()) {
+                        text.push_str(raw);
+                    }
+                    Value::Text(text)
                 }
-            }
-            assert!(!build.alloc_failed(), "allocation failed while lowering TOML");
-            if let Some(first) = item.children().next() {
-                item = first;
-                continue;
-            }
+            };
             loop {
-                if matches!(item.kind(), Kind::Table | Kind::Array) {
-                    build.end();
-                    assert!(!build.alloc_failed(), "allocation failed while closing a TOML container");
+                let Some((parent, mut children, mut container)) = stack.pop() else {
+                    return value;
+                };
+                match &mut container {
+                    Container::Table(map) => put(map, item.key(), value, &alloc),
+                    Container::Array(list) => list.push(value),
                 }
-                if item.id == self.id {
-                    return build.finish().expect("TOML subtree must produce one complete value");
-                }
-                let next = nodes.next_siblings()[widen(item.id)];
-                if next != NONE {
-                    item.id = next;
+                if let Some(next) = children.next() {
+                    stack.push((parent, children, container));
+                    item = next;
                     break;
                 }
-                item.id = nodes.parents()[widen(item.id)];
+                item = parent;
+                value = match container {
+                    Container::Table(map) => Value::Map(map),
+                    Container::Array(list) => Value::List(list),
+                };
             }
         }
     }

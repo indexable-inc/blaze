@@ -21,7 +21,8 @@ fn canonical(x: f32) -> f32 {
 }
 
 #[inline]
-fn canonical_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+fn round_to_single<const N: usize>(values: Simd<f64, N>) -> Simd<f32, N> {
+    let x = values.cast::<f32>();
     x.is_nan().select(Simd::splat(QUIET_NAN), x)
 }
 
@@ -30,14 +31,14 @@ macro_rules! unary_f32 {
         #[doc = concat!("`", stringify!($f64), "` on f32 (see the module).")]
         #[inline]
         pub fn $name(x: f32) -> f32 {
-            // The one rounding to f32 is the method.
-            canonical(fns::$f64::<f64>(f64::from(x)) as f32)
+            let [value] = round_to_single(Simd::from_array([fns::$f64::<f64>(f64::from(x))])).to_array();
+            value
         }
 
         #[doc = concat!("`", stringify!($name), "` on each lane, the same bits as the scalar form.")]
         #[inline]
         pub fn $lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
-            canonical_lanes(fns::$f64::<Simd<f64, N>>(x.cast::<f64>()).cast::<f32>())
+            round_to_single(fns::$f64::<Simd<f64, N>>(x.cast::<f64>()))
         }
     )*};
 }
@@ -47,13 +48,15 @@ macro_rules! binary_f32 {
         #[doc = concat!("`", stringify!($f64), "` on f32 (see the module).")]
         #[inline]
         pub fn $name(a: f32, b: f32) -> f32 {
-            canonical(fns::$f64::<f64>(f64::from(a), f64::from(b)) as f32)
+            let result = fns::$f64::<f64>(f64::from(a), f64::from(b));
+            let [value] = round_to_single(Simd::from_array([result])).to_array();
+            value
         }
 
         #[doc = concat!("`", stringify!($name), "` on each lane, the same bits as the scalar form.")]
         #[inline]
         pub fn $lanes<const N: usize>(a: Simd<f32, N>, b: Simd<f32, N>) -> Simd<f32, N> {
-            canonical_lanes(fns::$f64::<Simd<f64, N>>(a.cast::<f64>(), b.cast::<f64>()).cast::<f32>())
+            round_to_single(fns::$f64::<Simd<f64, N>>(a.cast::<f64>(), b.cast::<f64>()))
         }
     )*};
 }
@@ -118,5 +121,6 @@ pub fn mul_addf(x: f32, a: f32, b: f32) -> f32 {
 #[inline]
 pub fn sin_cosf(x: f32) -> (f32, f32) {
     let (s, c) = fns::sin_cos::<f64>(f64::from(x));
-    (canonical(s as f32), canonical(c as f32))
+    let [s, c] = round_to_single(Simd::from_array([s, c])).to_array();
+    (s, c)
 }

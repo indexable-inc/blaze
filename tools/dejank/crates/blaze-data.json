@@ -70,6 +70,18 @@
       "files": [
         "crates/blaze-data/src/frame_types_tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "summary": "Check map indices and distinguish invalid builds from allocation failures, bound pointer and merge-patch reservations, use iterator-based edit distance, guard isolated counts and convert exactly representable integers without casts.",
+      "files": [
+        "crates/blaze-data/src/lossy.rs",
+        "crates/blaze-data/src/map.rs",
+        "crates/blaze-data/src/path.rs",
+        "crates/blaze-data/src/pointer.rs",
+        "crates/blaze-data/src/value.rs",
+        "crates/blaze-data/src/walk.rs"
+      ]
     }
   ],
   "open": [],
@@ -84,6 +96,7 @@
     "Wave-3 H188 audit bounded traversal depth, pre-allocations, and O(N^2) map/pointer loops and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static audit found no Stage-0 or workspace signature mismatches. Text is UTF-8, Int preserves i64::MIN and u64::MAX, f64 values retain their bits, and maps expose deterministic insertion and sorted orders.",
     "H260 static review only. Added a regression for a present version field at the cursor depth limit. No builds or tests ran.",
-    "H288 static Stage-0 sweep found no remaining listed traps."
+    "H288 static Stage-0 sweep found no remaining listed traps.",
+    "H330 Static review covered all six rules. Sorted and insertion order, exact integer conversion and public signatures are preserved."
   ]
 }

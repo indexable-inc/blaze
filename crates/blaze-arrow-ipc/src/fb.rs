@@ -24,11 +24,12 @@ pub(crate) struct TableStart {
 pub(crate) struct Builder<A: Allocator> {
     /// The bytes so far, last byte first.
     rev: Vec<u8, A>,
+    error: Option<IpcError>,
 }
 
 impl<A: Allocator> Builder<A> {
     pub(crate) fn new_in(alloc: A) -> Builder<A> {
-        Builder { rev: Vec::new_in(alloc) }
+        Builder { rev: Vec::new_in(alloc), error: None }
     }
 
     /// Zeros until `extra` more bytes leave the position a multiple of `align`.
@@ -92,14 +93,18 @@ impl<A: Allocator> Builder<A> {
         TableStart { start: self.rev.len(), slots: [0; 8], top: 0 }
     }
 
-    fn slot(table: &mut TableStart, slot: usize, at: usize) {
-        table.slots[slot] = at;
+    fn slot(&mut self, table: &mut TableStart, slot: usize, at: usize) {
+        let Some(field) = table.slots.get_mut(slot) else {
+            self.error = Some(IpcError::Flatbuffer { what: "table slot out of range", at });
+            return;
+        };
+        *field = at;
         table.top = table.top.max(slot + 1);
     }
 
     pub(crate) fn u8(&mut self, table: &mut TableStart, slot: usize, value: u8) {
         let at = self.scalar([value]);
-        Builder::<A>::slot(table, slot, at);
+        self.slot(table, slot, at);
     }
 
     pub(crate) fn bool(&mut self, table: &mut TableStart, slot: usize, value: bool) {
@@ -108,53 +113,58 @@ impl<A: Allocator> Builder<A> {
 
     pub(crate) fn i16(&mut self, table: &mut TableStart, slot: usize, value: i16) {
         let at = self.scalar(value.to_le_bytes());
-        Builder::<A>::slot(table, slot, at);
+        self.slot(table, slot, at);
     }
 
     pub(crate) fn i32(&mut self, table: &mut TableStart, slot: usize, value: i32) {
         let at = self.scalar(value.to_le_bytes());
-        Builder::<A>::slot(table, slot, at);
+        self.slot(table, slot, at);
     }
 
     pub(crate) fn i64(&mut self, table: &mut TableStart, slot: usize, value: i64) {
         let at = self.scalar(value.to_le_bytes());
-        Builder::<A>::slot(table, slot, at);
+        self.slot(table, slot, at);
     }
 
     pub(crate) fn offset(&mut self, table: &mut TableStart, slot: usize, target: usize) {
         let at = self.uoffset(target);
-        Builder::<A>::slot(table, slot, at);
+        self.slot(table, slot, at);
     }
 
     /// The table of the fields added since `table` began, and its vtable before it: its
     /// position.
     pub(crate) fn end(&mut self, table: TableStart) -> usize {
         self.pad(4, 0);
-        self.raw(&[0; 4]);
+        // The vtable immediately precedes the table, so its length is the back offset.
+        let back = u16::try_from(4 + 2 * table.top).unwrap_or(u16::MAX);
+        self.raw(&i32::from(back).to_le_bytes());
         let at = self.rev.len();
-        for slot in (0..table.top).rev() {
-            let field = table.slots[slot];
+        for &field in table.slots.iter().take(table.top).rev() {
             let offset = if field == 0 { 0 } else { at - field };
             self.raw(&u16::try_from(offset).unwrap_or(u16::MAX).to_le_bytes());
         }
         self.raw(&u16::try_from(at - table.start).unwrap_or(u16::MAX).to_le_bytes());
-        self.raw(&u16::try_from(4 + 2 * table.top).unwrap_or(u16::MAX).to_le_bytes());
-        // The table's first field is the distance back to its vtable, which lies before it.
-        let back = i32::try_from(self.rev.len() - at).unwrap_or(i32::MAX).to_le_bytes();
-        for (i, byte) in back.into_iter().enumerate() {
-            self.rev[at - 1 - i] = byte;
-        }
+        self.raw(&back.to_le_bytes());
         at
     }
 
     /// The buffer, `root` its root table, its length a multiple of 8.
-    pub(crate) fn finish(mut self, root: usize, out: &mut Vec<u8, A>) {
+    pub(crate) fn try_finish(mut self, root: usize, out: &mut Vec<u8, A>) -> Result<(), IpcError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
         self.pad(8, 4);
         self.uoffset(root);
         out.reserve(self.rev.len());
         for byte in self.rev.iter().rev() {
             out.push(*byte);
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish(self, root: usize, out: &mut Vec<u8, A>) {
+        self.try_finish(root, out).unwrap();
     }
 }
 

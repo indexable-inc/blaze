@@ -218,9 +218,9 @@ impl core::error::Error for Error {}
 /// The 1-based line and column of byte `at` in `text`: lines end at `\n`, and a column counts
 /// characters (bytes that do not continue a UTF-8 sequence).
 pub fn line_col(text: &[u8], at: usize) -> (usize, usize) {
-    let before = &text[..at.min(text.len())];
+    let before = text.get(..at).unwrap_or(text);
     let line_start = blaze_memchr::simd::rfind_byte(before, b'\n').map_or(0, |i| i + 1);
     let line = 1 + blaze_memchr::simd::count_newlines(before);
-    let col = 1 + before[line_start..].iter().filter(|&&b| b & 0xC0 != 0x80).count();
+    let col = 1 + before.iter().skip(line_start).filter(|&&b| b & 0xC0 != 0x80).count();
     (line, col)
 }

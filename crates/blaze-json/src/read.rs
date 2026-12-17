@@ -22,6 +22,8 @@ pub struct Str<'t> {
 }
 
 impl<'t> Str<'t> {
+    const MAX_RESERVE: usize = 4096;
+
     /// Text to be written: no escapes in it yet (a writer escapes it).
     pub const fn plain(text: &'t str) -> Str<'t> {
         Str { raw: text, decoded_len: text.len() }
@@ -47,7 +49,7 @@ impl<'t> Str<'t> {
             out.push_str(self.raw);
             return;
         }
-        out.reserve(self.decoded_len);
+        out.reserve(self.decoded_len.min(Self::MAX_RESERVE));
         let mut rest = self.raw;
         while let Some(i) = find_byte(rest.as_bytes(), b'\\') {
             // The reader accepted this exact escape. Keep the remaining text intact
@@ -63,7 +65,7 @@ impl<'t> Str<'t> {
 
     /// The decoded text in `alloc`.
     pub fn to_string_in<A: Allocator>(&self, alloc: A) -> String<A> {
-        let mut out = String::with_capacity_in(self.decoded_len, alloc);
+        let mut out = String::with_capacity_in(self.decoded_len.min(Self::MAX_RESERVE), alloc);
         self.decode_into(&mut out);
         out
     }
@@ -311,7 +313,10 @@ impl<'t, S: Allocator> Reader<'t, S> {
         if self.stack.depth() == self.limits.most_depth {
             return Err(self.err(self.at, What::TooDeep { most: self.limits.most_depth }));
         }
-        self.stack.push(map);
+        self.stack.push(map).ok_or(Error {
+            at: self.at,
+            what: What::TooDeep { most: self.limits.most_depth },
+        })?;
         self.at += 1;
         self.state = match map {
             true => State::FirstInMap,

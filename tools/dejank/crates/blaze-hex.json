@@ -24,6 +24,15 @@
         "crates/blaze-hex/src/lib.rs",
         "crates/blaze-hex/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Remove unchecked hex indexing and bound reservations.",
+      "mechanism": "Use ASCII digit arithmetic, fixed-size SIMD chunks and slice patterns for byte pairs.",
+      "files": [
+        "crates/blaze-hex/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -37,6 +46,7 @@
     "Wave-3 H188 audit prevented allocation on invalid hex input and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "H234 static review found no hex round-trip or workspace signature mismatch. Lowercase SIMD and uppercase scalar paths retain their digit order.",
     "H260 static review found no listed Stage-0 incompatibilities. Decoders reject odd lengths and invalid digits, and the default encoder uses lowercase for vector blocks and scalar tails. Added unit cases for non-ASCII bytes at both digit offsets. No tests run.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review. encode_array and encode_array_str enforce their documented OUT == 2 * N contract at compile time. SIMD reads only complete chunks of 16 bytes."
   ]
 }

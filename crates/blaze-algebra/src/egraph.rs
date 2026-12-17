@@ -249,12 +249,16 @@ impl<A: Allocator + Copy> EGraph<A> {
         self.hashcons.get(&canon).copied().map(|cid| self.find(cid))
     }
 
+    /// Returns the invalid class `EClassId(u32::MAX)` if no fresh ID remains.
     pub fn add(&mut self, node: ENode) -> EClassId {
         let canon = self.canonicalize(node);
         if let Some(existing) = self.lookup(canon) {
             return existing;
         }
         let cid = EClassId(usize_to_u32(self.parent.len()));
+        if cid.0 == u32::MAX {
+            return cid;
+        }
         self.parent.push(cid.0);
         let mut list = OwnVec::new_in(self.alloc);
         list.push(canon);
@@ -280,18 +284,21 @@ impl<A: Allocator + Copy> EGraph<A> {
         let (keep, merge) = if ra.0 < rb.0 { (ra, rb) } else { (rb, ra) };
         let keep_idx = u32_to_usize(keep.0);
         let merge_idx = u32_to_usize(merge.0);
-        if let Some(slot) = self.parent.get_mut(merge_idx) {
-            *slot = keep.0;
+        if merge_idx >= self.classes.len() {
+            return false;
         }
+        let (low, high) = self.classes.as_mut_slice().split_at_mut(merge_idx);
+        let (Some(dst), Some(src)) = (low.get_mut(keep_idx), high.first_mut()) else {
+            return false;
+        };
+        let Some(slot) = self.parent.get_mut(merge_idx) else { return false };
+        *slot = keep.0;
         let merge_const = self.const_val.get(merge_idx).copied().flatten();
         if let Some(keep_c) = self.const_val.get_mut(keep_idx).filter(|slot| slot.is_none()) {
             *keep_c = merge_const;
         }
         // Keep the minimum representative but move only the smaller node list.
         // Hashconsing already guarantees unique raw nodes across classes.
-        let (low, high) = self.classes.as_mut_slice().split_at_mut(merge_idx);
-        let dst = low.get_mut(keep_idx).expect("valid retained class");
-        let src = high.first_mut().expect("valid merged class");
         if dst.len() < src.len() {
             core::mem::swap(dst, src);
         }

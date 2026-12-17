@@ -570,7 +570,7 @@ impl<T, A: Allocator> IsolatedList<T, A> {
     }
 
     pub fn ok_count(&self) -> usize {
-        self.items.len() - self.degraded_count
+        self.items.len().saturating_sub(self.degraded_count)
     }
 
     pub fn degraded_count(&self) -> usize {

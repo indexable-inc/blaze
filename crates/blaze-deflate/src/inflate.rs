@@ -28,8 +28,8 @@
 //! **The fast loop** ([`InflateInto`] only) is the shape the fast decoders share: a 64-bit bit
 //! buffer refilled by one unaligned 8-byte load; an 11-bit literal/length table and an 8-bit
 //! distance table with subtables behind them ([`crate::fast`]), each entry packed with the
-//! symbol's byte or base, extra bits and code length; two literals per refill; no bounds
-//! checked inside, because it runs only while 8 bytes of input and a full match of
+//! symbol's byte or base, extra bits and code length; two literals per refill. The loop
+//! runs only while 8 bytes of input and a full match of
 //! output remain and every limit is a match away; matches copied 16 bytes at a time, distance 1
 //! as a fill and shorter distances doubled first. The careful decoder takes the tails, block
 //! headers and every error, and is the twin the tests hold it equal to (equal bytes, equal
@@ -54,6 +54,7 @@ use blaze_own::{
 };
 
 use crate::{
+    byte_count,
     error::{Error, Format, Tree, Why},
     fast::{self, DIST_BITS, LIT_BITS, LITERAL, SUB, VALUE},
     plant::DeflatePlant,
@@ -64,6 +65,7 @@ use crate::{
 };
 
 const WMASK: usize = WINDOW - 1;
+const WINDOW_BYTES: u64 = 1 << WINDOW.trailing_zeros();
 
 /// The bits of the first-level decode table.
 const FAST_BITS: u32 = 10;
@@ -125,6 +127,13 @@ enum Decoded {
     Bad,
 }
 
+/// DEFLATE fields and table indices occupy at most 16 low bits.
+#[inline(always)]
+fn field(bits: u64, width: u32) -> u16 {
+    let [lo, hi, ..] = (bits & ((1u64 << width) - 1)).to_le_bytes();
+    u16::from_le_bytes([lo, hi])
+}
+
 impl Huffman {
     const EMPTY: Huffman = Huffman { max_len: 0, counts: [0; 16], symbols: [0; 288], fast: [0; FAST_SIZE] };
 
@@ -142,45 +151,48 @@ impl Huffman {
             *count += 1;
             self.max_len = self.max_len.max(u32::from(len));
         }
-        self.counts[0] = 0;
+        *self.counts.first_mut().ok_or(Why::BadCode(tree))? = 0;
         let mut left: i32 = 1;
-        for len in 1..16 {
-            left = (left << 1) - i32::from(self.counts[len]);
+        for &count in self.counts.iter().skip(1) {
+            left = (left << 1) - i32::from(count);
             if left < 0 {
                 return Err(Why::Oversubscribed(tree));
             }
         }
         let used: u32 = self.counts.iter().map(|&c| u32::from(c)).sum();
         if left > 0 {
-            let one_short = tree != Tree::Precode && used == 1 && self.counts[1] == 1;
+            let one_short = tree != Tree::Precode && used == 1 && self.max_len == 1;
             let none = tree == Tree::Distances && used == 0;
             if !(one_short || none) {
                 return Err(Why::Incomplete(tree));
             }
         }
         let mut offsets = [0u16; 16];
-        for len in 1..15 {
-            offsets[len + 1] = offsets[len] + self.counts[len];
+        let mut total = 0;
+        for (offset, &count) in offsets.iter_mut().zip(&self.counts) {
+            *offset = total;
+            total += count;
         }
         for (symbol, &len) in lens.iter().enumerate() {
             if len != 0 {
-                let slot = &mut offsets[usize::from(len)];
-                // A symbol index below 288 (`lens` is at most 288 long).
-                self.symbols[usize::from(*slot)] = symbol as u16;
+                let slot = offsets.get_mut(usize::from(len)).ok_or(Why::BadCode(tree))?;
+                *self.symbols.get_mut(usize::from(*slot)).ok_or(Why::Oversubscribed(tree))? =
+                    u16::try_from(symbol).map_err(|_| Why::BadCode(tree))?;
                 *slot += 1;
             }
         }
         self.fast = [0; FAST_SIZE];
-        let (mut code, mut index) = (0u32, 0usize);
-        for len in 1..=FAST_BITS {
-            for _ in 0..self.counts[len as usize] {
-                let entry = u32::from(self.symbols[index]) | (len << 16);
-                let mut slot = reverse(code, len) as usize;
-                while slot < FAST_SIZE {
-                    self.fast[slot] = entry;
+        let mut symbols = self.symbols.iter();
+        let mut code = 0;
+        for (len, &count) in (1..=FAST_BITS).zip(self.counts.iter().skip(1)) {
+            for _ in 0..count {
+                let symbol = *symbols.next().ok_or(Why::BadCode(tree))?;
+                let entry = u32::from(symbol) | (len << 16);
+                let mut slot = usize::try_from(reverse(code, len)).map_err(|_| Why::BadCode(tree))?;
+                while let Some(cell) = self.fast.get_mut(slot) {
+                    *cell = entry;
                     slot += 1 << len;
                 }
-                index += 1;
                 code += 1;
             }
             code <<= 1;
@@ -190,25 +202,30 @@ impl Huffman {
 
     /// The symbol at the bottom of `bits`, of which `have` are real (the rest are zero).
     fn decode(&self, bits: u64, have: u32) -> Decoded {
-        let entry = self.fast[(bits as usize) & (FAST_SIZE - 1)];
+        let Some(&entry) = self.fast.get(usize::from(field(bits, FAST_BITS))) else {
+            return Decoded::Bad;
+        };
         let len = entry >> 16;
         if len != 0 {
             return match len <= have {
-                true => Decoded::Symbol((entry & 0xffff) as u16, len),
+                true => Decoded::Symbol(field(u64::from(entry), 16), len),
                 false => Decoded::More,
             };
         }
-        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        let (mut code, mut first, mut index) = (0usize, 0usize, 0usize);
         // Empty and one-bit trees have holes. Once known invalid, a prefix
         // cannot be repaired by fetching more bytes from the next frame.
-        for len in 1..=self.max_len {
+        for (len, &count) in (1..=self.max_len).zip(self.counts.iter().skip(1)) {
             if len > have {
                 return Decoded::More;
             }
-            code |= ((bits >> (len - 1)) & 1) as i32;
-            let count = i32::from(self.counts[len as usize]);
-            if code - count < first {
-                return Decoded::Symbol(self.symbols[(index + code - first) as usize], len);
+            code |= usize::from(field(bits >> (len - 1), 1));
+            let count = usize::from(count);
+            if code < first + count {
+                return match self.symbols.get(index + code - first) {
+                    Some(&symbol) => Decoded::Symbol(symbol, len),
+                    None => Decoded::Bad,
+                };
             }
             index += count;
             first = (first + count) << 1;
@@ -250,7 +267,7 @@ impl Tables {
 enum State {
     Header,
     StoredHeader,
-    Stored { left: u32 },
+    Stored { left: u16 },
     TableHeader,
     Precode { have: u16 },
     Lengths { have: u16 },
@@ -282,21 +299,29 @@ struct Ring<'a, B: Allocator> {
     out: &'a mut Vec<u8, B>,
 }
 
+fn window_offset(at: u64) -> usize {
+    usize::from(field(at, WINDOW.trailing_zeros()))
+}
+
 impl<B: Allocator> Ring<'_, B> {
     /// The window's bytes not yet in `out`, appended.
     fn flush(&mut self, at: u64) -> Result<(), Why> {
-        let pending = (at - *self.flushed) as usize;
+        let full = Why::OutputOver { most: self.flushed.saturating_add(WINDOW_BYTES) };
+        let pending = at.checked_sub(*self.flushed).ok_or(full)?;
         if pending == 0 {
             return Ok(());
         }
-        let start = (*self.flushed as usize) & WMASK;
-        self.out.try_reserve(pending).map_err(Why::Alloc)?;
-        if start + pending <= WINDOW {
-            self.out.extend_from_slice(&self.window[start..start + pending]);
-        } else {
-            self.out.extend_from_slice(&self.window[start..]);
-            self.out.extend_from_slice(&self.window[..start + pending - WINDOW]);
+        if pending > WINDOW_BYTES {
+            return Err(full);
         }
+        let pending = usize::try_from(pending).map_err(|_| full)?;
+        let start = window_offset(*self.flushed);
+        let first = pending.min(WINDOW - start);
+        let head = self.window.get(start..start + first).ok_or(full)?;
+        let tail = self.window.get(..pending - first).ok_or(full)?;
+        self.out.try_reserve(pending).map_err(Why::Alloc)?;
+        self.out.extend_from_slice(head);
+        self.out.extend_from_slice(tail);
         *self.flushed = at;
         Ok(())
     }
@@ -304,37 +329,44 @@ impl<B: Allocator> Ring<'_, B> {
 
 impl<B: Allocator> Out for Ring<'_, B> {
     fn free(&self, at: u64) -> usize {
-        WINDOW - (at - *self.flushed) as usize
+        match usize::try_from(at.saturating_sub(*self.flushed)) {
+            Ok(pending) => WINDOW.saturating_sub(pending),
+            Err(_) => 0,
+        }
     }
 
     fn make_room(&mut self, at: u64) -> Result<(), Why> {
-        if (at - *self.flushed) as usize > WINDOW - MAX_MATCH {
+        if self.free(at) < MAX_MATCH {
             self.flush(at)?;
         }
         Ok(())
     }
 
     fn put_byte(&mut self, at: u64, byte: u8) -> Result<(), Why> {
-        self.window[(at as usize) & WMASK] = byte;
+        *self.window.get_mut(window_offset(at)).ok_or(Why::OutputOver { most: at })? = byte;
         Ok(())
     }
 
     fn put_bytes(&mut self, at: u64, bytes: &[u8]) -> Result<(), Why> {
-        let dst = (at as usize) & WMASK;
+        let dst = window_offset(at);
         let first = bytes.len().min(WINDOW - dst);
-        self.window[dst..dst + first].copy_from_slice(&bytes[..first]);
-        self.window[..bytes.len() - first].copy_from_slice(&bytes[first..]);
+        let (head, tail) = bytes.split_at(first);
+        let full = Why::OutputOver { most: at };
+        self.window.get_mut(dst..dst + first).ok_or(full)?.copy_from_slice(head);
+        self.window.get_mut(..tail.len()).ok_or(full)?.copy_from_slice(tail);
         Ok(())
     }
 
     fn put_match(&mut self, at: u64, distance: usize, length: usize) -> Result<(), Why> {
-        let dst = (at as usize) & WMASK;
+        let dst = window_offset(at);
         let src = dst.wrapping_sub(distance) & WMASK;
-        if distance >= length && src + length <= WINDOW && dst + length <= WINDOW {
+        let full = Why::OutputOver { most: at };
+        if distance >= length && src + length <= self.window.len() && dst + length <= self.window.len() {
             self.window.copy_within(src..src + length, dst);
         } else {
             for i in 0..length {
-                self.window[(dst + i) & WMASK] = self.window[(src + i) & WMASK];
+                let byte = *self.window.get((src + i) & WMASK).ok_or(full)?;
+                *self.window.get_mut((dst + i) & WMASK).ok_or(full)? = byte;
             }
         }
         Ok(())
@@ -352,13 +384,16 @@ struct Flat<'a> {
 
 impl Flat<'_> {
     fn full(&self) -> Why {
-        Why::OutputOver { most: self.out.len() as u64 }
+        Why::OutputOver { most: byte_count(self.out.len()) }
     }
 }
 
 impl Out for Flat<'_> {
     fn free(&self, at: u64) -> usize {
-        self.out.len().saturating_sub(at as usize)
+        match usize::try_from(at) {
+            Ok(at) => self.out.len().saturating_sub(at),
+            Err(_) => 0,
+        }
     }
 
     fn make_room(&mut self, _at: u64) -> Result<(), Why> {
@@ -367,20 +402,20 @@ impl Out for Flat<'_> {
 
     fn put_byte(&mut self, at: u64, byte: u8) -> Result<(), Why> {
         let full = self.full();
-        *self.out.get_mut(at as usize).ok_or(full)? = byte;
+        *self.out.get_mut(usize::try_from(at).map_err(|_| full)?).ok_or(full)? = byte;
         Ok(())
     }
 
     fn put_bytes(&mut self, at: u64, bytes: &[u8]) -> Result<(), Why> {
         let full = self.full();
-        let at = at as usize;
-        self.out.get_mut(at..at + bytes.len()).ok_or(full)?.copy_from_slice(bytes);
+        let at = usize::try_from(at).map_err(|_| full)?;
+        self.out.get_mut(at..).and_then(|dst| dst.get_mut(..bytes.len())).ok_or(full)?.copy_from_slice(bytes);
         Ok(())
     }
 
     fn put_match(&mut self, at: u64, distance: usize, length: usize) -> Result<(), Why> {
-        let dst = at as usize;
-        if dst + length > self.out.len() {
+        let dst = usize::try_from(at).map_err(|_| self.full())?;
+        if dst > self.out.len() || length > self.out.len() - dst {
             return Err(self.full());
         }
         let src = dst - distance;
@@ -432,7 +467,7 @@ struct Core<P> {
     limits: Limits,
     /// Whole bytes the bit buffer read past the final block.
     tail: [u8; 8],
-    tail_len: u8,
+    tail_len: usize,
     /// Whether the fast loop runs where the output is one slice.
     path: Path,
     /// The plant seam: [`NoPlant`] where it ships.
@@ -478,41 +513,45 @@ impl<P: Planted<DeflatePlant>> Core<P> {
     }
 
     fn tail(&self) -> &[u8] {
-        &self.tail[..usize::from(self.tail_len)]
+        // end_block counts only bytes present in this array.
+        self.tail.split_at(self.tail_len).0
     }
 
     fn refill(&mut self, input: &[u8], at: &mut usize) {
-        while self.nbits <= 56 && *at < input.len() {
-            self.bits |= u64::from(input[*at]) << self.nbits;
+        while self.nbits <= 56 {
+            let Some(&byte) = input.get(*at) else { break };
+            self.bits |= u64::from(byte) << self.nbits;
             self.nbits += 8;
             *at += 1;
             self.taken = self.taken.saturating_add(1);
         }
     }
 
-    /// Consume up to 48 bits of a match. Only fields up to 32 bits use the result.
-    fn take(&mut self, n: u32) -> u32 {
-        let value = (self.bits & ((1u64 << n) - 1)) as u32;
+    fn skip(&mut self, n: u32) {
         self.bits >>= n;
         self.nbits -= n;
+    }
+
+    fn take(&mut self, n: u32) -> u16 {
+        let value = field(self.bits, n);
+        self.skip(n);
         value
     }
 
-    fn end_block(&mut self) {
+    fn end_block(&mut self) -> Result<(), Why> {
         if !self.last_block {
             self.state = State::Header;
-            return;
+            return Ok(());
         }
         self.state = State::Done;
         let partial = self.nbits % 8;
-        self.take(partial);
-        let whole = self.nbits / 8;
-        for i in 0..whole {
-            self.tail[i as usize] = (self.bits >> (8 * i)) as u8;
-        }
-        self.tail_len = whole as u8;
+        self.skip(partial);
+        self.tail = self.bits.to_le_bytes();
+        let whole = usize::try_from(self.nbits / 8).map_err(|_| Why::Truncated)?;
+        self.tail_len = self.tail.get(..whole).ok_or(Why::Truncated)?.len();
         self.bits = 0;
         self.nbits = 0;
+        Ok(())
     }
 
     /// Whether `more` bytes of output are within the limits.
@@ -561,28 +600,28 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                 }
                 State::StoredHeader => {
                     let partial = self.nbits % 8;
-                    self.take(partial);
+                    self.skip(partial);
                     self.refill(input, at);
                     if self.nbits < 32 {
                         return Ok(());
                     }
-                    let len = self.take(16) as u16;
-                    let nlen = self.take(16) as u16;
+                    let len = self.take(16);
+                    let nlen = self.take(16);
                     if len != !nlen {
                         return Err(Why::StoredLength { len, nlen });
                     }
-                    self.state = State::Stored { left: u32::from(len) };
+                    self.state = State::Stored { left: len };
                 }
                 State::Stored { left } => {
                     if left == 0 {
-                        self.end_block();
+                        self.end_block()?;
                         continue;
                     }
                     out.make_room(self.written)?;
                     if self.nbits >= 8 {
                         // The bytes the bit buffer read ahead come first, one by one.
                         self.room(1)?;
-                        let byte = self.take(8) as u8;
+                        let byte = u8::try_from(self.take(8)).map_err(|_| Why::Truncated)?;
                         out.put_byte(self.written, byte)?;
                         self.written += 1;
                         self.state = State::Stored { left: left - 1 };
@@ -594,25 +633,26 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                         self.room(1)?;
                         return Err(Why::OutputOver { most: self.written });
                     }
-                    let n = (left as usize).min(input.len() - *at).min(free);
+                    let n = usize::from(left).min(input.len() - *at).min(free);
                     if n == 0 {
                         return Ok(());
                     }
-                    self.taken = self.taken.saturating_add(n as u64);
-                    self.room(n as u64)?;
-                    out.put_bytes(self.written, &input[*at..*at + n])?;
-                    self.written += n as u64;
+                    let count = u16::try_from(n).map_err(|_| Why::Truncated)?;
+                    self.taken = self.taken.saturating_add(u64::from(count));
+                    self.room(u64::from(count))?;
+                    out.put_bytes(self.written, input.get(*at..*at + n).ok_or(Why::Truncated)?)?;
+                    self.written += u64::from(count);
                     *at += n;
-                    self.state = State::Stored { left: left - n as u32 };
+                    self.state = State::Stored { left: left - count };
                 }
                 State::TableHeader => {
                     self.refill(input, at);
                     if self.nbits < 14 {
                         return Ok(());
                     }
-                    self.hlit = self.take(5) as u16 + 257;
-                    self.hdist = self.take(5) as u16 + 1;
-                    self.hclen = self.take(4) as u16 + 4;
+                    self.hlit = self.take(5) + 257;
+                    self.hdist = self.take(5) + 1;
+                    self.hclen = self.take(4) + 4;
                     // HDIST spans 1..=32. Symbols 30 and 31 are illegal only if used.
                     if self.hlit > 286 {
                         return Err(Why::TooManyCodes { literals: self.hlit, distances: self.hdist });
@@ -627,7 +667,10 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                             self.state = State::Precode { have };
                             return Ok(());
                         }
-                        self.tables.pre_lens[PRECODE_ORDER[usize::from(have)]] = self.take(3) as u8;
+                        let bad = Why::BadCode(Tree::Precode);
+                        let index = *PRECODE_ORDER.get(usize::from(have)).ok_or(bad)?;
+                        let value = u8::try_from(self.take(3)).map_err(|_| bad)?;
+                        *self.tables.pre_lens.get_mut(index).ok_or(bad)? = value;
                         have += 1;
                     }
                     let t = &mut self.tables;
@@ -647,8 +690,9 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                             Decoded::Bad => return Err(Why::BadCode(Tree::Precode)),
                         };
                         if symbol < 16 {
-                            self.take(len);
-                            self.tables.lens[usize::from(have)] = symbol as u8;
+                            self.skip(len);
+                            *self.tables.lens.get_mut(usize::from(have)).ok_or(Why::RepeatPastEnd)? =
+                                u8::try_from(symbol).map_err(|_| Why::BadCode(Tree::Precode))?;
                             have += 1;
                             continue;
                         }
@@ -664,21 +708,21 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                         if symbol == 16 && have == 0 {
                             return Err(Why::RepeatFirst);
                         }
-                        self.take(len);
-                        let count = least + self.take(extra) as u16;
+                        self.skip(len);
+                        let count = least + self.take(extra);
                         if have + count > total {
                             return Err(Why::RepeatPastEnd);
                         }
                         let value = match symbol {
-                            16 => self.tables.lens[usize::from(have) - 1],
+                            16 => *self.tables.lens.get(usize::from(have) - 1).ok_or(Why::RepeatFirst)?,
                             _ => 0,
                         };
                         let from = usize::from(have);
-                        self.tables.lens[from..from + usize::from(count)].fill(value);
+                        self.tables.lens.get_mut(from..from + usize::from(count)).ok_or(Why::RepeatPastEnd)?.fill(value);
                         have += count;
                     }
                     let t = &mut self.tables;
-                    if t.lens[256] == 0 {
+                    if *t.lens.get(256).ok_or(Why::NoEndOfBlock)? == 0 {
                         return Err(Why::NoEndOfBlock);
                     }
                     let lens = t.lens.get(..usize::from(total)).ok_or(Why::RepeatPastEnd)?;
@@ -710,7 +754,7 @@ impl<P: Planted<DeflatePlant>> Core<P> {
         loop {
             if self.path == Path::Fast {
                 if let Some(flat) = out.flat() {
-                    self.fast_codes(input, at, flat);
+                    self.fast_codes(input, at, flat)?;
                 }
             }
             self.refill(input, at);
@@ -722,26 +766,27 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             };
             if symbol < 256 {
                 self.room(1)?;
-                self.take(len);
-                out.put_byte(self.written, symbol as u8)?;
+                self.skip(len);
+                out.put_byte(self.written, u8::try_from(symbol).map_err(|_| Why::BadCode(Tree::Literals))?)?;
                 self.written += 1;
                 continue;
             }
             if symbol == 256 {
-                self.take(len);
-                self.end_block();
+                self.skip(len);
+                self.end_block()?;
                 return Ok(true);
             }
             if symbol > 285 {
                 return Err(Why::BadSymbol { tree: Tree::Literals, symbol });
             }
             let code = usize::from(symbol - 257);
-            let len_extra = u32::from(LEN_EXTRA[code]);
+            let bad = Why::BadSymbol { tree: Tree::Literals, symbol };
+            let len_extra = u32::from(*LEN_EXTRA.get(code).ok_or(bad)?);
             let head = len + len_extra;
             if self.nbits < head {
                 return Ok(false);
             }
-            let length = usize::from(LEN_BASE[code]) + ((self.bits >> len) & ((1 << len_extra) - 1)) as usize;
+            let length = *LEN_BASE.get(code).ok_or(bad)? + field(self.bits >> len, len_extra);
             let rest = self.bits >> head;
             let have = self.nbits - head;
             let (dsym, dlen) = match self.tables.dist.decode(rest, have) {
@@ -752,24 +797,25 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             if dsym >= 30 {
                 return Err(Why::BadSymbol { tree: Tree::Distances, symbol: dsym });
             }
-            let dist_extra = u32::from(DIST_EXTRA[usize::from(dsym)]);
+            let bad = Why::BadSymbol { tree: Tree::Distances, symbol: dsym };
+            let dist_extra = u32::from(*DIST_EXTRA.get(usize::from(dsym)).ok_or(bad)?);
             if have < dlen + dist_extra {
                 return Ok(false);
             }
-            let distance = usize::from(DIST_BASE[usize::from(dsym)]) + ((rest >> dlen) & ((1 << dist_extra) - 1)) as usize;
-            let available = self.written.min(self.window as u64);
-            if distance == 0 || distance as u64 > available {
-                return Err(Why::TooFar { distance: distance as u32, have: available });
+            let distance = *DIST_BASE.get(usize::from(dsym)).ok_or(bad)? + field(rest >> dlen, dist_extra);
+            let available = self.written.min(byte_count(self.window));
+            if distance == 0 || u64::from(distance) > available {
+                return Err(Why::TooFar { distance: u32::from(distance), have: available });
             }
-            self.room(length as u64)?;
-            self.take(head + dlen + dist_extra);
-            out.put_match(self.written, distance, length)?;
-            self.written += length as u64;
+            self.room(u64::from(length))?;
+            self.skip(head + dlen + dist_extra);
+            out.put_match(self.written, usize::from(distance), usize::from(length))?;
+            self.written += u64::from(length);
         }
     }
 
-    /// The fast loop: symbols decoded into the flat output while every bound is far enough
-    /// away that none needs checking (see [`InflateInto`]). It stops, with the state as the
+    /// The fast loop: symbols decoded into the flat output while the limits allow a whole
+    /// match (see [`InflateInto`]). It stops, with the state as the
     /// careful decoder would have it, before anything it does not do itself: a block's end, a
     /// code that is no code, a distance past the output, the last 8 bytes of input or the last
     /// [`MAX_MATCH`] of output, or a bound within one match. The careful decoder takes that
@@ -780,46 +826,40 @@ impl<P: Planted<DeflatePlant>> Core<P> {
     /// report equal errors at equal offsets. The bits above `nbits` hold the input's next
     /// bytes in their places (OR-ing them in again changes nothing); they are cleared on exit.
     #[inline(never)]
-    fn fast_codes(&mut self, input: &[u8], at: &mut usize, out: &mut [u8]) {
+    fn fast_codes(&mut self, input: &[u8], at: &mut usize, out: &mut [u8]) -> Result<(), Why> {
+        let full = Why::OutputOver { most: byte_count(out.len()) };
+        let mut w = usize::try_from(self.written).map_err(|_| full)?;
         let (lit, dist) = (&self.tables.lit_fast, &self.tables.dist_fast);
-        let (mut bits, mut nbits, mut pos, mut w) = (self.bits, self.nbits, *at, self.written as usize);
+        let (mut bits, mut nbits, mut pos) = (self.bits, self.nbits, *at);
         // Bytes taken before this call's input, so `taken` is `base + pos` throughout.
-        let base = self.taken - pos as u64;
+        let base = self.taken - byte_count(pos);
         let (most_out, ratio) = (self.limits.most_out, self.limits.most_ratio);
         while out.len().saturating_sub(w) >= MAX_MATCH {
             let Some(&[a, b, c, d, e, f, g, h, ..]) = input.get(pos..) else {
                 break;
             };
-            let n = (64 - nbits as usize) >> 3;
+            let n = (64 - nbits) >> 3;
             if nbits < 64 {
                 bits |= u64::from_le_bytes([a, b, c, d, e, f, g, h]) << nbits;
             }
-            pos += n;
-            nbits += 8 * n as u32;
-            let most = base.saturating_add(pos as u64).saturating_mul(ratio).saturating_add(RATIO_SLACK).min(most_out);
-            if (w + MAX_MATCH) as u64 > most {
+            pos += usize::try_from(n).map_err(|_| Why::Truncated)?;
+            nbits += 8 * n;
+            let most = base.saturating_add(byte_count(pos)).saturating_mul(ratio).saturating_add(RATIO_SLACK).min(most_out);
+            if byte_count(w + MAX_MATCH) > most {
                 break;
             }
-            let mut e = lit[(bits as usize) & ((1 << LIT_BITS) - 1)];
-            if e & SUB != 0 {
-                let index = (bits >> LIT_BITS) as usize & ((1 << ((e >> 8) & 15)) - 1);
-                e = lit[(e >> 16) as usize + index];
-            }
+            let e = lookup(lit, bits, LIT_BITS, Tree::Literals)?;
             let len = e & 15;
             if e & LITERAL != 0 {
-                out[w] = (e >> 16) as u8;
+                *out.get_mut(w).ok_or(full)? = u8::try_from(e >> 16).map_err(|_| Why::BadCode(Tree::Literals))?;
                 w += 1;
                 bits >>= len;
                 nbits -= len;
                 // At least 41 bits remain, enough for any code: a second literal needs no refill
                 // (the next refill brings the buffer to where the careful decoder's would be).
-                let mut e = lit[(bits as usize) & ((1 << LIT_BITS) - 1)];
-                if e & SUB != 0 {
-                    let index = (bits >> LIT_BITS) as usize & ((1 << ((e >> 8) & 15)) - 1);
-                    e = lit[(e >> 16) as usize + index];
-                }
+                let e = lookup(lit, bits, LIT_BITS, Tree::Literals)?;
                 if e & LITERAL != 0 {
-                    out[w] = (e >> 16) as u8;
+                    *out.get_mut(w).ok_or(full)? = u8::try_from(e >> 16).map_err(|_| Why::BadCode(Tree::Literals))?;
                     w += 1;
                     let len = e & 15;
                     bits >>= len;
@@ -832,27 +872,23 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                 break;
             }
             let extra = (e >> 8) & 15;
-            let length = (e >> 16) as usize + ((bits >> len) as usize & ((1 << extra) - 1));
+            let length = usize::from(packed_base(e)) + usize::from(field(bits >> len, extra));
             let used = len + extra;
             let rest = bits >> used;
-            let mut d = dist[(rest as usize) & ((1 << DIST_BITS) - 1)];
-            if d & SUB != 0 {
-                let index = (rest >> DIST_BITS) as usize & ((1 << ((d >> 8) & 15)) - 1);
-                d = dist[(d >> 16) as usize + index];
-            }
+            let d = lookup(dist, rest, DIST_BITS, Tree::Distances)?;
             if d & VALUE == 0 {
                 break;
             }
             let (dlen, dextra) = (d & 15, (d >> 8) & 15);
-            let distance = (d >> 16) as usize
-                + ((rest >> dlen) as usize & ((1 << dextra) - 1))
+            let distance = usize::from(packed_base(d))
+                + usize::from(field(rest >> dlen, dextra))
                 + usize::from(self.plant.has(DeflatePlant::FastDistanceOffByOne));
             if distance == 0 || distance > w || distance > self.window {
                 break;
             }
             bits = rest >> (dlen + dextra);
             nbits -= used + dlen + dextra;
-            copy_match(out, w, distance, length);
+            copy_match(out, w, distance, length, full)?;
             w += length;
         }
         self.bits = match nbits {
@@ -860,22 +896,42 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             _ => bits & ((1 << nbits) - 1),
         };
         self.nbits = nbits;
-        self.taken = base.saturating_add(pos as u64);
-        self.written = w as u64;
+        self.taken = base.saturating_add(byte_count(pos));
+        self.written = byte_count(w);
         *at = pos;
+        Ok(())
     }
+}
+
+#[inline(always)]
+fn packed_base(entry: u32) -> u16 {
+    let [_, _, lo, hi] = entry.to_le_bytes();
+    u16::from_le_bytes([lo, hi])
+}
+
+#[inline(always)]
+fn lookup(table: &[u32], bits: u64, width: u32, tree: Tree) -> Result<u32, Why> {
+    let entry = *table.get(usize::from(field(bits, width))).ok_or(Why::BadCode(tree))?;
+    if entry & SUB == 0 {
+        return Ok(entry);
+    }
+    let index = field(bits >> width, (entry >> 8) & 15);
+    table.get(usize::from(packed_base(entry)) + usize::from(index)).copied().ok_or(Why::BadCode(tree))
 }
 
 /// Exactly `length` bytes from `distance` back. A distance under 16 first doubles the
 /// pattern until a whole period of 16 or more lies behind the write position.
 #[inline(always)]
-fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize) {
+fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize, full: Why) -> Result<(), Why> {
+    if length > out.len().saturating_sub(at) {
+        return Err(full);
+    }
     let src = at - distance;
     let mut done = 0;
     if distance == 1 {
-        let byte = out[src];
-        out[at..at + length].fill(byte);
-        return;
+        let byte = *out.get(src).ok_or(full)?;
+        out.get_mut(at..at + length).ok_or(full)?.fill(byte);
+        return Ok(());
     }
     while done < length && distance + done < 16 {
         let n = (length - done).min(distance + done);
@@ -893,6 +949,7 @@ fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize) {
     if done < length {
         out.copy_within(at + done - period..at + length - period, at + done);
     }
+    Ok(())
 }
 
 /// A streaming inflater appending to the caller's vector: see the module. `P` is the plant seam
@@ -1017,8 +1074,8 @@ impl<P: Planted<DeflatePlant>> PlantedInflateInto<P> {
         if let State::Failed(why) = self.core.state {
             return Err(Error::new(Format::Deflate, self.core.taken, why));
         }
-        if self.core.written > out.len() as u64 {
-            return Err(self.core.fail(Why::OutputOver { most: out.len() as u64 }));
+        if self.core.written > byte_count(out.len()) {
+            return Err(self.core.fail(Why::OutputOver { most: byte_count(out.len()) }));
         }
         if let Err(why) = self.core.run(input, &mut at, &mut Flat { out }) {
             return Err(self.core.fail(why));

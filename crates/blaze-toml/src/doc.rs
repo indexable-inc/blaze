@@ -78,7 +78,7 @@ impl Text {
     fn resolve<'a>(self, source: &'a str, arena: &'a str) -> &'a str {
         let text = if self.arena { arena } else { source };
         let start = widen(self.at);
-        &text[start..start + widen(self.len)]
+        text.get(start..start.saturating_add(widen(self.len))).unwrap_or_default()
     }
 }
 
@@ -247,33 +247,36 @@ impl<'t, 'id> Document<'t, 'id> {
         text.resolve(self.text, self.arena.as_str())
     }
 
-    fn order<'a>(nodes: &'a Nodes<'id>, source: &'a str, arena: &'a str, id: u32) -> (u32, usize, &'a str) {
-        let key = nodes.keys()[widen(id)].resolve(source, arena);
-        (nodes.parents()[widen(id)], key.len(), key)
+    fn order<'a>(nodes: &'a Nodes<'id>, source: &'a str, arena: &'a str, id: u32) -> Option<(u32, usize, &'a str)> {
+        let node = nodes.get(widen(id))?;
+        let key = node.key.resolve(source, arena);
+        Some((*node.parent, key.len(), key))
     }
 
-    pub(crate) fn sort_new_run(&mut self) {
+    pub(crate) fn sort_new_run(&mut self) -> Option<()> {
         // A binary carry combines only the trailing runs. Each ID participates
         // at most once per size, and document sibling order never changes.
         let end = self.index.len();
-        let start = end & (end - 1);
+        let start = end & end.checked_sub(1)?;
         let nodes = &self.nodes;
         let source = self.text;
         let arena = self.arena.as_str();
-        self.index.as_mut_slice()[start..].sort_unstable_by_key(|&id| Self::order(nodes, source, arena, id));
+        let run = self.index.as_mut_slice().get_mut(start..)?;
+        run.sort_unstable_by_key(|&id| Self::order(nodes, source, arena, id));
+        Some(())
     }
 
     /// Share the parser's duplicate index with readers and batches of edits.
     pub(crate) fn child(&self, parent: u32, key: &str) -> Option<u32> {
-        let wanted = (parent, key.len(), key);
+        let wanted = Some((parent, key.len(), key));
         let ids = self.index.as_slice();
         let mut end = ids.len();
         while end != 0 {
             let start = end & (end - 1);
-            let run = &ids[start..end];
+            let run = ids.get(start..end)?;
             let slot = run.binary_search_by_key(&wanted, |&id| Self::order(&self.nodes, self.text, self.arena.as_str(), id));
             if let Ok(i) = slot {
-                return Some(run[i]);
+                return run.get(i).copied();
             }
             end = start;
         }
@@ -297,33 +300,50 @@ pub struct Item<'d, 't, 'id> {
 }
 
 impl<'d, 't, 'id> Item<'d, 't, 'id> {
-    fn i(&self) -> usize {
-        widen(self.id)
+    // Only the parser creates nodes. A published document always has row zero,
+    // and links only name rows already pushed. Keep the infallible view total
+    // with the representation of an empty document's root.
+    #[inline]
+    fn row(&self) -> NodeRef<'d> {
+        const EMPTY_ROOT: NodeRef<'static> = NodeRef {
+            kind: &Kind::Table,
+            origin: &Origin::Header,
+            parent: &NONE,
+            key: &Text::EMPTY,
+            key_span: &Span { start: 0, end: 0 },
+            span: &Span { start: 0, end: 0 },
+            payload: &0,
+            first_child: &NONE,
+            last_child: &NONE,
+            child_count: &0,
+            next_sibling: &NONE,
+        };
+        self.doc.nodes.get(widen(self.id)).unwrap_or(EMPTY_ROOT)
     }
 
     pub fn kind(&self) -> Kind {
-        self.doc.nodes.kinds()[self.i()]
+        *self.row().kind
     }
 
     pub fn origin(&self) -> Origin {
-        self.doc.nodes.origins()[self.i()]
+        *self.row().origin
     }
 
     /// The key it is under, decoded; empty for the root and an array's element.
     pub fn key(&self) -> &'d str {
-        self.doc.text_of(self.doc.nodes.keys()[self.i()])
+        self.doc.text_of(*self.row().key)
     }
 
     /// The byte range of its key as written (for a header, the header's last key); empty for
     /// the root and an array's element.
     pub fn key_span(&self) -> Range<usize> {
-        self.doc.nodes.key_spans()[self.i()].range()
+        self.row().key_span.range()
     }
 
     /// Its byte range: a value's text; a header table's `[a.b]` or `[[a.b]]`; an inline
     /// table's or an array's brackets and all; for a table named only by keys, its first key.
     pub fn span(&self) -> Range<usize> {
-        self.doc.nodes.spans()[self.i()].range()
+        self.row().span.range()
     }
 
     /// The 1-based line and column of its start.
@@ -332,11 +352,11 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     }
 
     pub(crate) fn payload(&self) -> u64 {
-        self.doc.nodes.payloads()[self.i()]
+        *self.row().payload
     }
 
     pub fn parent(&self) -> Option<Item<'d, 't, 'id>> {
-        let parent = self.doc.nodes.parents()[self.i()];
+        let parent = *self.row().parent;
         (parent != NONE).then_some(Item { doc: self.doc, id: parent })
     }
 
@@ -393,16 +413,16 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
 
     /// A table's entries or an array's elements, in the order the text names them.
     pub fn children(&self) -> Children<'d, 't, 'id> {
-        Children { doc: self.doc, at: self.doc.nodes.first_children()[self.i()] }
+        Children { doc: self.doc, at: *self.row().first_child }
     }
 
     /// How many entries or elements.
     pub fn len(&self) -> usize {
-        widen(self.doc.nodes.child_counts()[self.i()])
+        widen(*self.row().child_count)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.doc.nodes.first_children()[self.i()] == NONE
+        *self.row().first_child == NONE
     }
 
     /// The element `index` of an array.
@@ -410,7 +430,7 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
         match self.kind() {
             Kind::Array if index >= self.len() => None,
             Kind::Array if index + 1 == self.len() => {
-                Some(Item { doc: self.doc, id: self.doc.nodes.last_children()[self.i()] })
+                Some(Item { doc: self.doc, id: *self.row().last_child })
             }
             Kind::Array => self.children().nth(index),
             Kind::Datetime | Kind::Table | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,
@@ -447,7 +467,7 @@ impl<'d, 't, 'id> Iterator for Children<'d, 't, 'id> {
             return None;
         }
         let item = Item { doc: self.doc, id: self.at };
-        self.at = self.doc.nodes.next_siblings()[widen(self.at)];
+        self.at = *self.doc.nodes.next_siblings().get(widen(self.at))?;
         Some(item)
     }
 }

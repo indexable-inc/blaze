@@ -237,9 +237,29 @@ pub(crate) struct Lexer<'s> {
     grammar: Grammar,
 }
 
+/// The parser bounds the text at `TEXT_MOST`. Check the offsets here too so a
+/// lexer used directly cannot wrap a token or diagnostic into earlier text.
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn span<'s>(range: Range<usize>) -> Result<Span, SyntaxError<'s>> {
+    let too_long = |_| SyntaxError {
+        kind: SyntaxErrorKind::TextTooLong { bytes: range.end.max(range.start) },
+        span: Span { start: 0, end: 0 },
+    };
+    Ok(Span {
+        start: u32::try_from(range.start).map_err(too_long)?,
+        end: u32::try_from(range.end).map_err(too_long)?,
+    })
+}
+
 /// A refusal of the bytes `range`.
 fn error(kind: SyntaxErrorKind<'_>, range: Range<usize>) -> SyntaxError<'_> {
-    SyntaxError { kind, span: Span::of(range) }
+    match span(range) {
+        Ok(span) => SyntaxError { kind, span },
+        Err(error) => error,
+    }
 }
 
 fn is_name_start(byte: u8) -> bool {
@@ -350,7 +370,7 @@ impl<'s> Lexer<'s> {
         let query = self.grammar == Grammar::Query;
         let Some(first) = self.byte(start) else {
             self.at = start;
-            return Ok(Token { tok: Tok::End, span: Span::of(start..start) });
+            return Ok(Token { tok: Tok::End, span: span(start..start)? });
         };
         let second = self.byte(start + 1);
         let one = |punct: Punct| -> Result<(Tok<'s>, usize), SyntaxError<'s>> {
@@ -430,7 +450,7 @@ impl<'s> Lexer<'s> {
             }
         }?;
         self.at = end;
-        Ok(Token { tok, span: Span::of(start..end) })
+        Ok(Token { tok, span: span(start..end)? })
     }
 
     /// `$name`; `$1` and a bare `$` are refused.

@@ -53,6 +53,19 @@
         "crates/blaze-toml/src/lower.rs",
         "crates/blaze-toml/src/parse.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "summary": "Check document, parser and edit access and remove lowering assertions.",
+      "mechanism": "Use checked node rows, source ranges and bounded parser buffers. Lower iteratively with capped containers and batched key indexing for wide tables.",
+      "files": [
+        "crates/blaze-toml/src/doc.rs",
+        "crates/blaze-toml/src/edit.rs",
+        "crates/blaze-toml/src/lib.rs",
+        "crates/blaze-toml/src/lower.rs",
+        "crates/blaze-toml/src/parse.rs",
+        "crates/blaze-toml/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -68,6 +81,7 @@
     "Wave-3 H188 audit removed recursive lowering and quadratic edit scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
     "Wave 4 H234 static audit. Scalar validation, signed zero, nonfinite floats, i64::MIN and insertion order are preserved. Workspace signatures match.",
     "H260 source audit found no listed Stage-0 incompatibilities. Extended src/tests.rs coverage for escaped table redefinitions, closed inline tables, key controls, invalid Unicode scalars, leap years, offset bounds and subsecond truncation. Preserved documented TOML 1.1 extensions. No builds or tests run.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static audit. Reviewed node links, UTF-8 boundaries, edit errors and iterative conversion to maps and values."
   ]
 }

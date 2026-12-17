@@ -579,6 +579,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
         self.at = inner_lbracket + 1;
         let mut positions = BTreeMap::new_in(self.alloc);
+        let mut cols = Vec::new_in(self.alloc);
         let mut need_sep = false;
 
         loop {
@@ -597,6 +598,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                         }
                         Entry::Vacant(entry) => {
                             entry.insert(index);
+                            cols.push(String::new_in(self.alloc));
                         }
                     }
                     need_sep = true;
@@ -615,10 +617,9 @@ impl<'t, 'a> Parser<'t, 'a> {
         self.at += 1;
 
         // Move the decoded names into header order without copying their bytes.
-        let mut cols = Vec::with_capacity_in(positions.len(), self.alloc);
-        cols.resize_with(positions.len(), || String::new_in(self.alloc));
         for (name, index) in positions {
-            cols[index] = name;
+            let slot = cols.get_mut(index).ok_or_else(|| self.unexpected(inner_lbracket, Expected::ColumnName))?;
+            *slot = name;
         }
         self.build.start_list(0);
         self.frames.push(Frame::Table { cols, row_index: 0, need_sep: false });
@@ -984,7 +985,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         if is_float {
             let raw = self.text.get(start..i).ok_or_else(|| self.err(start, What::Utf8))?;
             let parsed = if has_underscore {
-                let mut clean = String::with_capacity_in(i - start, self.alloc);
+                let mut clean = String::with_capacity_in(raw.len().min(4096), self.alloc);
                 for ch in raw.chars() {
                     if ch != '_' {
                         clean.push(ch);

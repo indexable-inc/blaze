@@ -38,6 +38,15 @@
         "crates/blaze-semver/src/req.rs",
         "crates/blaze-semver/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Check dotted identifier and component cache accesses.",
+      "mechanism": "Use checked cache slots, prefixes and UTF-8 ranges when comparing long identifiers.",
+      "files": [
+        "crates/blaze-semver/src/ident.rs"
+      ]
     }
   ],
   "open": [],
@@ -52,6 +61,7 @@
     "Wave-3 H188 audit eliminated quadratic identifier scans and wildcards and verified Stage-0/#![forbid(unsafe_code)] hygiene (#4066).",
     "Wave 4 H234 static audit. SemVer parses UTF-8 strings with ASCII identifiers. Stage-0 and workspace signature review found no changes needed.",
     "H260 source review covered version grammar, precedence and requirement matching. No builds or tests ran.",
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review. Numeric comparisons retain the significant digit ranges."
   ]
 }

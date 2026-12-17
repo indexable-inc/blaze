@@ -77,6 +77,22 @@
         "crates/blaze-algebra/src/poly.rs",
         "crates/blaze-algebra/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P2",
+      "summary": "Check graph references, bound initial reservations and remove lossy casts.",
+      "mechanism": "Reserve invalid IDs for failed insertions, reject malformed Lean patterns, cap initial tables and use explicit bit conversions for exponents and rational values.",
+      "files": [
+        "crates/blaze-algebra/src/comptime.rs",
+        "crates/blaze-algebra/src/diff.rs",
+        "crates/blaze-algebra/src/egraph.rs",
+        "crates/blaze-algebra/src/lib.rs",
+        "crates/blaze-algebra/src/poly.rs",
+        "crates/blaze-algebra/src/rules.rs",
+        "crates/blaze-algebra/src/solve.rs",
+        "crates/blaze-algebra/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -96,6 +112,7 @@
       "lane": "H260",
       "summary": "Static review found no listed Stage-0 incompatibilities. Reviewed NaN normalization, signed zeros, subnormal powers and division. Added inline rational cancellation, overflow and zero-divisor cases. No builds or tests run."
     },
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 Static review covered graph IDs, const evaluation, rational rounding, allocation bounds and invalid rewrite handling."
   ]
 }

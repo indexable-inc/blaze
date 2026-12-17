@@ -13,6 +13,15 @@
       "files": [
         "crates/blaze-paths/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H330",
+      "severity": "P1",
+      "summary": "Remove unchecked path indexing and UTF-8 panic branches.",
+      "mechanism": "Use bounded slices to construct and traverse relative paths and their segments.",
+      "files": [
+        "crates/blaze-paths/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -33,6 +42,7 @@
       "lane": "H260",
       "summary": "Source review found no listed Stage-0 incompatibility or defect in drive, UNC, separator or traversal handling. Added inline cases for interior and final parent segments, NUL in a join, and byte-preserving UTF-8 construction and splitting. No builds or tests run."
     },
-    "H288 static Stage-0 sweep found no listed traps."
+    "H288 static Stage-0 sweep found no listed traps.",
+    "H330 static review. ConstPath::new and join still panic on invalid input to enforce path validation."
   ]
 }
