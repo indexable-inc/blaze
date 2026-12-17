@@ -90,7 +90,7 @@ impl AsmForm {
     }
 
     pub(crate) fn decode(n: Node) -> Result<AsmForm, BadRow> {
-        if n.tag != ROW_ASM {
+        if n.tag != ROW_ASM || n.flags & 0x0c00 != 0 {
             return Err(BadRow { column: "asm", tag: n.tag });
         }
         let arch = match n.flags >> 12 {
@@ -157,8 +157,8 @@ impl AsmPiece {
             return Err(bad);
         }
         let range = BodyRange::new(Range::new(n.a, n.b), lens);
-        Ok(match n.flags & 3 {
-            0 => AsmPiece::Text { text: range, cooked: n.flags & 4 != 0 },
+        Ok(match n.flags {
+            0 | 4 => AsmPiece::Text { text: range, cooked: n.flags == 4 },
             1 => {
                 let modifier = match n.d {
                     NONE => None,
@@ -262,7 +262,7 @@ impl AsmOperand {
 
     pub(crate) fn decode(n: Node) -> Result<AsmOperand, BadRow> {
         let bad = BadRow { column: "asm operands", tag: n.tag };
-        if n.tag != ROW_ASM_OPERAND {
+        if n.tag != ROW_ASM_OPERAND || n.flags & !0x1f != 0 || n.c == NONE {
             return Err(bad);
         }
         let kind = *AsmKind::ALL.get(usize::from(n.flags & 15)).ok_or(bad)?;
@@ -272,6 +272,14 @@ impl AsmOperand {
             (None, false) => None,
             (None, true) => return Err(bad),
         };
+        let valid = match kind {
+            AsmKind::In | AsmKind::Out | AsmKind::LateOut => reg.is_some() && n.d == NONE,
+            AsmKind::InOut | AsmKind::InLateOut => reg.is_some(),
+            AsmKind::Sym | AsmKind::Const | AsmKind::Label => reg.is_none() && n.d == NONE,
+        };
+        if !valid {
+            return Err(bad);
+        }
         Ok(AsmOperand {
             name: unopt(n.a).map(NameIdx),
             kind,
@@ -675,6 +683,7 @@ impl Machine<'_, '_, '_, '_> {
         let mut explicit = None;
         let mut exprs: [Option<ExprId>; 2] = [None, None];
         let mut n_exprs = 0usize;
+        let mut split = false;
         let mut path = None;
         let mut rule = None;
         let Some(values) = self.vals.0.get(base..) else {
@@ -683,11 +692,13 @@ impl Machine<'_, '_, '_, '_> {
         };
         for v in values {
             match v.v {
-                V::Name => name = Some(NameIdx(v.id)),
+                V::Name if name.is_none() => name = Some(NameIdx(v.id)),
+                V::Name => rule = rule.or(Some(AsmRule::Malformed)),
                 V::Tok(k) => match OPERAND_KIND.get(k as usize).copied().flatten() {
                     Some(op) if kind.is_none() => kind = Some(op),
                     None if k == STRING && explicit.is_none() => explicit = Some(v.range),
-                    None if matches!(k, EQ | L_PAREN | R_PAREN | FAT_ARROW) => {}
+                    None if k == FAT_ARROW && !split && n_exprs == 1 => split = true,
+                    None if matches!(k, EQ | L_PAREN | R_PAREN) => {}
                     Some(_) | None => rule = rule.or(Some(AsmRule::Malformed)),
                 },
                 V::NameRef(_) if class.is_none() => class = Some(NameIdx(v.id)),
@@ -711,6 +722,11 @@ impl Machine<'_, '_, '_, '_> {
             }
         }
         self.vals.0.truncate(base);
+        // Parser recovery can leave an arrow without an output expression.
+        // Such an operand cannot use the input as its implicit output.
+        if split != (n_exprs == 2) {
+            rule = rule.or(Some(AsmRule::Malformed));
+        }
         let reg = match (class, explicit) {
             (Some(c), None) => Some(AsmReg::Class(c)),
             (None, Some(s)) => match self.string_name(s) {

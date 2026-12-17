@@ -74,8 +74,12 @@ fn lexed_toks<'l, 't, 's>(lexed: &'l LexedStr<'t>, base: u32) -> Toks<'l, 't, 's
 /// `expand` when there is one: the expansion's `$crate` and its other words are read as the
 /// expander wrote them, never lexed again from text.
 pub(crate) fn feed_words<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, ranges: &[Range], expand: Option<&mut dyn Expand>) {
+    let Ok(end) = u32::try_from(m.text().len()) else {
+        m.parse_error();
+        return;
+    };
     m.expanding = expand.is_some();
-    run(m, output, Toks::Supplied { ranges, pos: 0 }, expand);
+    run(m, output, Toks::Supplied { ranges, pos: 0, end }, expand);
     m.expanding = false;
 }
 
@@ -107,10 +111,8 @@ pub(crate) fn feed_expanding(
 enum Toks<'l, 't, 'a> {
     Lexed(Cursor<'l, 't>),
     /// The base parse borrows its caller's words for the duration of the feed.
-    Supplied { ranges: &'l [Range], pos: usize },
-    /// A nested expansion owns its ranges until its level closes.
-    Words { ranges: Guarded<'a, Vec<Range>>, pos: usize },
-    /// A text's input words' ranges ([`feed_input`]), the next word, and the text's length.
+    Supplied { ranges: &'l [Range], pos: usize, end: u32 },
+    /// Owned input or expansion words, with their own EOF even after nested appends.
     Input { ranges: Guarded<'a, Vec<Range>>, pos: usize, end: u32 },
     Zir(ZirTokens<'t>),
 }
@@ -119,8 +121,7 @@ impl Toks<'_, '_, '_> {
     fn take(&mut self, n: u32) -> Option<Range> {
         match self {
             Toks::Lexed(cursor) => cursor.take(n),
-            Toks::Supplied { ranges, pos } => take_words(ranges, pos, n, 0),
-            Toks::Words { ranges, pos } => take_words(ranges, pos, n, 0),
+            Toks::Supplied { ranges, pos, end } => take_words(ranges, pos, n, *end),
             Toks::Input { ranges, pos, end } => take_words(ranges, pos, n, *end),
             Toks::Zir(cursor) => cursor.take(n),
         }
@@ -268,9 +269,13 @@ fn run_events<'s>(
                 let tokens = parser::Tokens::new(&out.words.parser.words, true)
                     .with_verification(m.verification());
                 let output = request.fragment.entry().parse(tokens);
+                let Ok(end) = u32::try_from(m.text().len()) else {
+                    m.parse_error();
+                    return;
+                };
                 with alloc = scratch {
                     levels.reserve(1);
-                    levels.push(Level { caller_end: m.last_end, output, at: 0, toks: Toks::Words { ranges, pos: 0 } });
+                    levels.push(Level { caller_end: m.last_end, output, at: 0, toks: Toks::Input { ranges, pos: 0, end } });
                 }
             }
             Expansion::Unsupported => m.unexpanded(request, Why::NotExpanded),
@@ -339,7 +344,7 @@ fn skip_outer_attrs(words: &[u32]) -> Option<usize> {
 /// - fewer than 2 real words exist (a lone `;` must not become empty EOF, which `top::expr` would
 ///   abandon without `ERROR`),
 /// - the token before the trailing `;` is also `;` (rustc rejects `1;;` as a hard error),
-/// - nothing follows leading outer attributes (e.g. `#[allow(unused)] ;`), or
+/// - nothing follows leading outer attributes (e.g. `#[cfg(unix)] ;`), or
 /// - the first token after leading outer attributes is `let` (`let x = 1;` must stay a syntax
 ///   error rather than parsing as `LET_EXPR`).
 fn strip_trailing_expr_semis(parser: &mut blaze_expand::ParserWords<'_>, ranges: &mut Vec<Range>) {
@@ -477,10 +482,14 @@ fn instruction_kind(data: u64) -> Option<SyntaxKind> {
 impl<'z> ZirFeed<'z, '_> {
     fn tokens(&self, range: RangeU32) -> Option<ZirTokens<'z>> {
         let ranges = self.zir.token_ranges.get(range.as_range())?;
-        let end = ranges.last().map_or_else(
-            || self.zir.token_ranges.get(range.start as usize).map_or(self.zir.source_len, |r| r.start),
-            |r| r.end,
-        );
+        // An empty row at item EOF cannot borrow the next item's position.
+        let end = if let Some(last) = ranges.last() {
+            last.end
+        } else if range.start == self.zir.item_tokens.get(self.item as usize)?.end {
+            self.zir.item_source_range(self.item as usize)?.end
+        } else {
+            self.zir.token_ranges.get(range.start as usize)?.start
+        };
         Some(ZirTokens { ranges, raw: self.zir.raw_tokens.get(range.as_range())?, at: 0, base: self.base, end })
     }
 
@@ -509,6 +518,7 @@ impl<'z> ZirFeed<'z, '_> {
                         OpaqueEvent::Error => m.parse_error(),
                     }
                 } else {
+                    if tokens.at != tokens.ranges.len() { return None; }
                     self.replay = None;
                     m.exit();
                 }
@@ -667,6 +677,9 @@ fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut Vec<
                 token = tokens.end;
                 at = close;
             } else {
+                if ends.len() >= super::machine::MAX_FRAME_DEPTH {
+                    return false;
+                }
                 ends.push(Close { at: close, token_end: tokens.end, kind });
             }
         }
@@ -685,6 +698,10 @@ fn feed_zir_item(
         return;
     };
     let start = sig.start as usize;
+    if zir.inst_tokens.get(start) != zir.item_tokens.get(item as usize) {
+        m.parse_error();
+        return;
+    }
     // The root extent also includes any tokens after a nested body range.
     let size = if zir.tags.get(start) == Some(&(ZirTag::MacroCall as u8)) {
         Some(1)
@@ -785,6 +802,7 @@ impl<'z> ZirView<'z> {
             m.parse_error();
             return m.finish();
         };
+        super::item_end(text, alloc)?;
         let mut m = Machine::new(text, mode, edition, cfg, values, alloc);
         // The item slice has lost the file's leading attributes. Replay the
         // same grammar that produced the slab, including in nested expansions.

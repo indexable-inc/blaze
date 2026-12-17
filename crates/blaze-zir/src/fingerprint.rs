@@ -135,7 +135,10 @@ fn is_inline_attr(view: ZirView<'_>, inst: usize) -> bool {
             let kind = parser::word_kind(word);
             !kind.is_trivia() && !is_doc_comment(kind)
         })
-        .map(|token| view.raw_token_text(token));
+        .map(|token| {
+            let text = view.raw_token_text(token);
+            text.strip_prefix("r#").unwrap_or(text)
+        });
     if text.next() != Some("#") || text.next() != Some("[") {
         return false;
     }
@@ -322,7 +325,8 @@ fn hash_normalized_tokens<const N: usize>(
             // Rendered expansion words carry incidental joins (e.g. `repr(`).
             // Retain semantic punctuation joins and the parser's float mark.
             let Some(mut word) = view.raw_tokens.get(index).copied() else { return };
-            if in_attr && !preserve && !joint && kind != K::FLOAT_NUMBER {
+            // The final word's join can refer to a token outside this item.
+            if kind != K::FLOAT_NUMBER && (tokens.peek().is_none() || (in_attr && !preserve && !joint)) {
                 word &= !parser::JOINT;
             }
             // One parser word can cover multiple inputs (lifetimes and folded `$crate`).
@@ -474,11 +478,6 @@ fn hash_item<P: FingerprintPolicy>(
         hash_normalized_tokens([&mut sig_hash, &mut body_hash], view, body, preserve_adjacency, contexts);
     } else {
         hash_normalized_tokens([&mut body_hash], view, body, preserve_adjacency, contexts);
-    }
-    if P::LEAK_ABSOLUTE_SPAN {
-        let absolute = view.item_file_starts.get(item).copied().unwrap_or_default().to_le_bytes();
-        sig_hash.update(&absolute);
-        body_hash.update(&absolute);
     }
     (ItemSigHash(sig_hash.finalize()), ItemBodyHash(body_hash.finalize()))
 }
@@ -844,7 +843,19 @@ pub fn verify_early_cutoff_with<P: FingerprintPolicy>(
         Vec::<ItemDecision>::with_capacity(before.len().max(after.len())),
         move |rows: Vec<ItemDecision>| rows.drop_with(alloc),
     );
-    join_cutoff(&mut before, &mut after, |decision| {
+    join_cutoff(&mut before, &mut after, |mut decision| {
+        // Plant the position-sensitive verdict only in the oracle. Even callers
+        // selecting the planted policy cannot persist a file offset in a hash.
+        if P::LEAK_ABSOLUTE_SPAN {
+            if let (Some(a), Some(b)) = (decision.old_item, decision.new_item) {
+                if old.item_file_starts.get(a.0 as usize) != new.item_file_starts.get(b.0 as usize) {
+                    decision.verdict = ItemCutoff::SignatureChanged;
+                    decision.head_green = false;
+                    decision.needs_body_recheck = true;
+                    decision.propagates_to_dependents = true;
+                }
+            }
+        }
         stats.record(decision.verdict);
         with alloc = alloc { decisions.push(decision) }
     });
@@ -855,7 +866,7 @@ fn cutoff_rows<'a, P: FingerprintPolicy>(view: ZirView<'_>) -> Guarded<'a, Vec<C
     using alloc: Alloc<'a>
 {
     // Only planted policies rehash. The canonical join needs no exports-body query.
-    let keys = if P::LEAK_ABSOLUTE_SPAN || P::OMIT_EXPORTED_BODY_FROM_SIG {
+    let keys = if P::OMIT_EXPORTED_BODY_FROM_SIG {
         Some(HashKeys::new(view))
     } else {
         None

@@ -284,14 +284,17 @@ impl Machine<'_, '_, '_, '_> {
             self.parse_error();
             return Expr::Missing;
         };
-        let expr = Expr::decode(row);
+        let Ok(expr) = Expr::decode(row) else {
+            self.parse_error();
+            return Expr::Missing;
+        };
         let mut callee = rhs;
         let mut args = List::EMPTY;
         let mut method = None;
-        if let Ok(Expr::Call { callee: target, args: orig }) = expr {
+        if let Expr::Call { callee: target, args: orig } = expr {
             callee = target;
             args = orig;
-        } else if let Ok(Expr::MethodCall { row, scope }) = expr {
+        } else if let Expr::MethodCall { row, scope } = expr {
             let Some(mc) = self.out.buffers.0.rows.get(row.0 as usize)
                 .and_then(|&raw| MethodCall::decode(raw).ok()) else {
                 self.parse_error();
@@ -321,7 +324,7 @@ impl Machine<'_, '_, '_, '_> {
         }
         let args = List { start, len };
         // The consumed inner call slot becomes a hole, as in builtin_format_args.
-        if matches!(expr, Ok(Expr::Call { .. })) || method.is_some() {
+        if matches!(expr, Expr::Call { .. }) || method.is_some() {
             if let Some(slot) = self.out.buffers.0.exprs.get_mut(rhs.ix()) {
                 *slot = Expr::Missing.encode();
             }
@@ -851,11 +854,11 @@ impl Machine<'_, '_, '_, '_> {
         // builder's scans) see no value there; a place is kept, read by its assignment alone.
         for n in nodes.iter() {
             let mut cur = n.outer;
-            for _ in 0..=self.out.buffers.0.exprs.len() {
-                if cur == n.expr {
-                    break;
+            while cur != n.expr {
+                let Ok(Expr::Paren(inner)) = Expr::decode(*self.out.buffers.0.exprs.get(cur.ix())?) else { return None };
+                if inner.0 >= cur.0 {
+                    return None;
                 }
-                let Ok(Expr::Paren(inner)) = Expr::decode(*self.out.buffers.0.exprs.get(cur.ix())?) else { break };
                 *self.out.buffers.0.exprs.get_mut(cur.ix())? = Expr::Missing.encode();
                 cur = inner;
             }
@@ -876,9 +879,14 @@ impl Machine<'_, '_, '_, '_> {
         let mut cur = e;
         let mut shape = Shape::Place;
         let mut src = List { start: 0, len: 0 };
-        for _ in 0..=self.out.buffers.0.exprs.len() {
+        loop {
             match Expr::decode(*self.out.buffers.0.exprs.get(cur.ix())?) {
                 Ok(Expr::Paren(inner)) => {
+                    // Parentheses are emitted after their operand. Reject cycles
+                    // instead of interpreting an exhausted walk as a place.
+                    if inner.0 >= cur.0 {
+                        return None;
+                    }
                     cur = inner;
                     continue;
                 }
@@ -928,7 +936,8 @@ impl Machine<'_, '_, '_, '_> {
                         (shape, src) = (Shape::Struct { path, rest }, fields);
                     }
                 }
-                Err(_) | Ok(
+                Err(_) => return None,
+                Ok(
                     Expr::Missing | Expr::Lit(_) | Expr::Local { .. } | Expr::Path(_) | Expr::Block { .. }
                     | Expr::If { .. } | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. }
                     | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. }

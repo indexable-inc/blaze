@@ -489,6 +489,10 @@ impl<'a> VerifiedCoff<'a> {
 
         // Walk every section header and verify names, raw data bounds, alignment, and relocations.
         let mut remaining_relocs = bytes.len() / COFF_RELOC_LEN;
+        // Keep two proven starts for repeated, alternating and ascending targets.
+        // Slot zero is primary whenever the table is nonempty.
+        let mut last_primary = 0usize;
+        let mut previous_primary = 0usize;
         for sec_idx in 0..usize::from(raw_sec_count) {
             let sh_at = section_table_offset + sec_idx * COFF_SECTION_HEADER_LEN;
             let name_field = checked_range(bytes, sh_at, 8, at32(sh_at))?;
@@ -596,7 +600,19 @@ impl<'a> VerifiedCoff<'a> {
                     let block = r_sym_usize / stride;
                     let skip = primary_offsets.get(block).ok_or(CoffError::Truncated { at: at32(r_at) })?;
                     let first = block * stride + usize::from(*skip);
-                    is_primary_symbol_scan(bytes, sym_table_offset, first, r_sym_usize)
+                    let mut start = first;
+                    if last_primary <= r_sym_usize {
+                        start = start.max(last_primary);
+                    }
+                    if previous_primary <= r_sym_usize {
+                        start = start.max(previous_primary);
+                    }
+                    let valid = is_primary_symbol_scan(bytes, sym_table_offset, start, r_sym_usize);
+                    if valid && last_primary != r_sym_usize {
+                        previous_primary = last_primary;
+                        last_primary = r_sym_usize;
+                    }
+                    valid
                 };
                 if !primary {
                     return Err(CoffError::Malformed {
@@ -652,12 +668,16 @@ impl<'a> VerifiedCoff<'a> {
 
     /// Reads section header `index` (0-based). Returns `None` if `index >= section_count()`.
     pub fn section(&self, index: u16) -> Option<CoffSection<'a>> {
+        self.decode_section_at(index, &mut None)
+    }
+
+    fn decode_section_at(&self, index: u16, names: &mut NameRange) -> Option<CoffSection<'a>> {
         if index >= self.section_count {
             return None;
         }
         let sh_at = self.section_table_offset + usize::from(index) * COFF_SECTION_HEADER_LEN;
         let name_field = self.bytes.get(sh_at..sh_at + 8)?;
-        let name = resolve_section_name_verified(name_field, self.strtab)?;
+        let name = resolve_section_name_verified(name_field, self.strtab, names)?;
         let virtual_size = u32::from_le_bytes(read_bytes(self.bytes, sh_at + 8)?);
         let virtual_address = u32::from_le_bytes(read_bytes(self.bytes, sh_at + 12)?);
         let size_of_raw_data = u32::from_le_bytes(read_bytes(self.bytes, sh_at + 16)?);
@@ -715,7 +735,7 @@ impl<'a> VerifiedCoff<'a> {
 
     /// Iterates all sections in header order.
     pub const fn sections(&self) -> CoffSectionIter<'a> {
-        CoffSectionIter { coff: *self, next: 0 }
+        CoffSectionIter { coff: *self, next: 0, names: None }
     }
 
     /// Iterates relocations of section `index` (0-based), transparently handling
@@ -740,12 +760,12 @@ impl<'a> VerifiedCoff<'a> {
         if !is_primary_symbol_scan(self.bytes, self.sym_table_offset, 0, target) {
             return None;
         }
-        self.decode_symbol_at(index)
+        self.decode_symbol_at(index, &mut None)
     }
 
     /// Iterates all primary symbols (skipping auxiliary record slots).
     pub const fn symbols(&self) -> CoffSymbolIter<'a> {
-        CoffSymbolIter { coff: *self, next: 0 }
+        CoffSymbolIter { coff: *self, next: 0, names: None }
     }
 
     /// Iterates the auxiliary records attached to `sym`.
@@ -759,12 +779,12 @@ impl<'a> VerifiedCoff<'a> {
         }
     }
 
-    fn decode_symbol_at(&self, index: u32) -> Option<CoffSymbol<'a>> {
+    fn decode_symbol_at(&self, index: u32, names: &mut NameRange) -> Option<CoffSymbol<'a>> {
         let idx = u32_to_usize(index)?;
         let at = self.sym_table_offset + idx * COFF_SYMBOL_LEN;
         let name = if u32::from_le_bytes(read_bytes(self.bytes, at)?) == 0 {
             let off = u32::from_le_bytes(read_bytes(self.bytes, at + 4)?);
-            read_strtab_cstr_verified(self.strtab, off)?
+            read_strtab_cstr_verified(self.strtab, off, names)?
         } else {
             trim_nul(self.bytes.get(at..at + 8)?)
         };
@@ -801,13 +821,14 @@ impl<'a> VerifiedCoff<'a> {
 pub struct CoffSectionIter<'a> {
     coff: VerifiedCoff<'a>,
     next: u16,
+    names: NameRange,
 }
 
 impl<'a> Iterator for CoffSectionIter<'a> {
     type Item = CoffSection<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let sec = self.coff.section(self.next)?;
+        let sec = self.coff.decode_section_at(self.next, &mut self.names)?;
         self.next += 1;
         Some(sec)
     }
@@ -859,6 +880,7 @@ impl<'a> Iterator for CoffRelocIter<'a> {
 pub struct CoffSymbolIter<'a> {
     coff: VerifiedCoff<'a>,
     next: u32,
+    names: NameRange,
 }
 
 impl<'a> Iterator for CoffSymbolIter<'a> {
@@ -868,7 +890,7 @@ impl<'a> Iterator for CoffSymbolIter<'a> {
         if self.next >= self.coff.sym_count {
             return None;
         }
-        let sym = self.coff.decode_symbol_at(self.next)?;
+        let sym = self.coff.decode_symbol_at(self.next, &mut self.names)?;
         self.next += 1 + u32::from(sym.aux_count);
         Some(sym)
     }
@@ -1201,6 +1223,7 @@ impl<'a> VerifiedCoffLib<'a> {
             bytes: self.bytes,
             long_names: self.long_names,
             at: AR_GLOBAL_HEADER.len(),
+            last_long: None,
         }
     }
 }
@@ -1211,6 +1234,7 @@ pub struct CoffLibIter<'a> {
     bytes: &'a [u8],
     long_names: Option<&'a [u8]>,
     at: usize,
+    last_long: Option<(&'a [u8], &'a [u8])>,
 }
 
 impl<'a> Iterator for CoffLibIter<'a> {
@@ -1226,7 +1250,16 @@ impl<'a> Iterator for CoffLibIter<'a> {
             if raw_name == b"/" || raw_name == b"/SYM64/" || raw_name == b"/<ECSYMBOLS>/" || raw_name == b"//" {
                 continue;
             }
-            let name = resolve_lib_member_name_verified(raw_name, self.long_names)?;
+            let name = match self.last_long {
+                Some((raw, name)) if raw == raw_name => name,
+                Some(_) | None => {
+                    let name = resolve_lib_member_name_verified(raw_name, self.long_names)?;
+                    if raw_name.starts_with(b"/") {
+                        self.last_long = Some((raw_name, name));
+                    }
+                    name
+                }
+            };
             let member = decode_verified_archive_member(data)?;
             return Some(CoffLibEntry {
                 name,
@@ -1275,7 +1308,7 @@ pub fn apply_relocation(
     match reloc.kind {
         CoffRelocKind::Absolute => Ok(()),
         CoffRelocKind::Addr64 => {
-            let field = patch.first_chunk_mut::<8>().ok_or(out_of_range)?;
+            let field = patch_field::<8>(patch).ok_or(out_of_range)?;
             let addend = i64::from_le_bytes(*field);
             let val = effective_va(addend)?;
             *field = val.to_le_bytes();
@@ -1283,7 +1316,7 @@ pub fn apply_relocation(
         }
         CoffRelocKind::Addr32 | CoffRelocKind::Addr32Nb | CoffRelocKind::SecRel => {
             // The embedded addend is signed even though the result is unsigned.
-            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let field = patch_field::<4>(patch).ok_or(out_of_range)?;
             let addend = i64::from(i32::from_le_bytes(*field));
             let value = if reloc.kind == CoffRelocKind::SecRel {
                 u64::from(target.section_offset).checked_add_signed(addend).ok_or(overflow)?
@@ -1314,7 +1347,7 @@ pub fn apply_relocation(
                 | CoffRelocKind::Arm64PageBaseRel21 | CoffRelocKind::Arm64Rel21 | CoffRelocKind::Arm64PageOffset12A
                 | CoffRelocKind::Arm64PageOffset12L | CoffRelocKind::Arm64Branch19 | CoffRelocKind::Arm64Branch14 => 0,
             };
-            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let field = patch_field::<4>(patch).ok_or(out_of_range)?;
             let existing = i32::from_le_bytes(*field);
             let next_ip = place_va
                 .checked_add(4 + extra)
@@ -1325,7 +1358,7 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Section => {
-            let field = patch.first_chunk_mut::<2>().ok_or(out_of_range)?;
+            let field = patch_field::<2>(patch).ok_or(out_of_range)?;
             let existing = u16::from_le_bytes(*field);
             let val = existing
                 .checked_add(target.section_index)
@@ -1334,7 +1367,7 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Arm64Branch26 => {
-            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let field = patch_field::<4>(patch).ok_or(out_of_range)?;
             if (place_va & 3) != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
@@ -1356,7 +1389,7 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Arm64Branch19 => {
-            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let field = patch_field::<4>(patch).ok_or(out_of_range)?;
             if (place_va & 3) != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
@@ -1379,7 +1412,7 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Arm64Branch14 => {
-            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let field = patch_field::<4>(patch).ok_or(out_of_range)?;
             if (place_va & 3) != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
@@ -1402,7 +1435,7 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Arm64PageBaseRel21 => {
-            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let field = patch_field::<4>(patch).ok_or(out_of_range)?;
             if place_va & 3 != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
@@ -1428,7 +1461,7 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Arm64Rel21 => {
-            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let field = patch_field::<4>(patch).ok_or(out_of_range)?;
             if place_va & 3 != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
@@ -1451,7 +1484,7 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Arm64PageOffset12A => {
-            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let field = patch_field::<4>(patch).ok_or(out_of_range)?;
             if place_va & 3 != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
@@ -1467,7 +1500,7 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Arm64PageOffset12L => {
-            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let field = patch_field::<4>(patch).ok_or(out_of_range)?;
             if place_va & 3 != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
@@ -1520,7 +1553,16 @@ fn checked_range(bytes: &[u8], start: usize, len: usize, field_at: u32) -> Resul
 }
 
 fn read_bytes<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..)?.first_chunk::<N>().copied()
+    let mut field = [0u8; N];
+    field.copy_from_slice(bytes.get(at..)?.get(..N)?);
+    Some(field)
+}
+
+fn patch_field<const N: usize>(patch: &mut [u8]) -> Option<&mut [u8; N]> {
+    match patch.get_mut(..N)?.try_into() {
+        Ok(field) => Some(field),
+        Err(_) => None,
+    }
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Result<u16, CoffError> {
@@ -1580,9 +1622,29 @@ fn verify_strtab_offset(terminated: usize, offset: u32, field_at: u32) -> Result
     Ok(())
 }
 
-fn read_strtab_cstr_verified<'a>(strtab: &'a [u8], offset: u32) -> Option<&'a [u8]> {
+// The last long name's start and NUL position, local to one table walk.
+type NameRange = Option<(usize, usize)>;
+
+fn read_strtab_cstr_verified<'a>(strtab: &'a [u8], offset: u32, names: &mut NameRange) -> Option<&'a [u8]> {
     let off = u32_to_usize(offset)?;
-    Some(trim_nul(strtab.get(off..)?))
+    if let Some((start, end)) = *names {
+        if off <= end {
+            if off >= start {
+                return strtab.get(off..end);
+            }
+            // A longer spelling might share the cached suffix.
+            let prefix = strtab.get(off..start)?;
+            let nul = match prefix.iter().position(|&b| b == 0) {
+                Some(i) => off.checked_add(i)?,
+                None => end,
+            };
+            *names = Some((off, nul));
+            return strtab.get(off..nul);
+        }
+    }
+    let name = trim_nul(strtab.get(off..)?);
+    *names = Some((off, off.checked_add(name.len())?));
+    Some(name)
 }
 
 fn parse_decimal_u32(digits: &[u8]) -> Option<u32> {
@@ -1627,12 +1689,12 @@ fn verify_section_name(name_field: &[u8], terminated: usize, field_at: u32) -> R
     }
 }
 
-fn resolve_section_name_verified<'a>(name_field: &'a [u8], strtab: &'a [u8]) -> Option<&'a [u8]> {
+fn resolve_section_name_verified<'a>(name_field: &'a [u8], strtab: &'a [u8], names: &mut NameRange) -> Option<&'a [u8]> {
     let trimmed = trim_nul(name_field);
     if let Some(rest) = trimmed.strip_prefix(b"/") {
         let digits = trim_end_byte(rest, b' ');
         let offset = parse_decimal_u32(digits)?;
-        read_strtab_cstr_verified(strtab, offset)
+        read_strtab_cstr_verified(strtab, offset, names)
     } else {
         Some(trimmed)
     }

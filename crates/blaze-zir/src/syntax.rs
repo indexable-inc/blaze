@@ -16,18 +16,11 @@ pub fn detect_verification_enabled(text: &str) -> VerificationEnabled {
     syntax_settings(text).1
 }
 
-/// Read both file-level settings together for callers caching crate syntax.
-pub fn syntax_settings(text: &str) -> (Extensions, VerificationEnabled) {
-    use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, LiteralKind, TokenKind as K, tokenize};
+/// The file scanner and syntax detection must agree about where Rust tokens can begin.
+pub(super) fn after_shebang(text: &str) -> &str {
+    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind as K, tokenize};
 
-    let mut verification = VerificationEnabled::Disabled;
-    let mut ext = Extensions::NONE;
-    if u32::try_from(text.len()).is_err() { return (ext, verification); }
-    let mut source = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    // The usual item slice starts directly with a declaration.
-    if !matches!(source.trim_start().as_bytes().first(), Some(b'#' | b'/' | b'-')) {
-        return (ext, verification);
-    }
+    let source = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     // A script's shebang is absent when the first non-trivia token after #! is [.
     if let Some(tail) = source.strip_prefix("#!") {
         if !tail.starts_with('[') {
@@ -36,9 +29,24 @@ pub fn syntax_settings(text: &str) -> (Extensions, VerificationEnabled) {
                     | K::BlockComment { doc_style: None, .. }
             ));
             if !first.is_some_and(|t| t.kind == K::OpenBracket) {
-                source = tail.split_once('\n').map_or("", |(_, rest)| rest);
+                return tail.split_once('\n').map_or("", |(_, rest)| rest);
             }
         }
+    }
+    source
+}
+
+/// Read both file-level settings together for callers caching crate syntax.
+pub fn syntax_settings(text: &str) -> (Extensions, VerificationEnabled) {
+    use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, LiteralKind, TokenKind as K, tokenize};
+
+    let mut verification = VerificationEnabled::Disabled;
+    let mut ext = Extensions::NONE;
+    if u32::try_from(text.len()).is_err() { return (ext, verification); }
+    let source = after_shebang(text);
+    // The usual item slice starts directly with a declaration.
+    if !matches!(source.trim_start().as_bytes().first(), Some(b'#' | b'/' | b'-')) {
+        return (ext, verification);
     }
 
     // Brackets inside strings and commas inside comments do not delimit attributes

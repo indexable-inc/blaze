@@ -1,5 +1,8 @@
 //! The BZZIR01 root in blaze-format's ordinary aligned, schema-checked envelope.
 //! Reading verifies the envelope and the cross-column invariants once.
+//! The file directory indexes the slab's own source buffer from byte zero.
+//! Item instructions store deltas from their first token. Only file-scope
+//! instructions without an owner use the slab origin directly.
 pub(crate) mod opaque;
 
 use core::mem::offset_of;
@@ -618,15 +621,24 @@ impl<'a> ZirView<'a> {
         for i in 0..n {
             let inst = u32::try_from(i).map_err(|_| bad("instruction index"))?;
             let tag = ZirTag::from_byte(at!(tags, i)).ok_or(bad("instruction tag"))?;
-            if !valid_range(at!(inst_tokens, i), self.raw_tokens.len()) { return Err(bad("instruction token range")); }
-            if (tag == ZirTag::Token && (at!(flags, i) != inst_flags::TOKEN || at!(inst_tokens, i).is_empty()))
+            let tokens = at!(inst_tokens, i);
+            if !valid_range(tokens, self.raw_tokens.len()) { return Err(bad("instruction token range")); }
+            if (tag == ZirTag::Token && (at!(flags, i) != inst_flags::TOKEN || tokens.is_empty()))
                 || (tag != ZirTag::Token && at!(flags, i) & inst_flags::TOKEN != 0)
             {
                 return Err(bad("token instruction"));
             }
             let item = at!(inst_item, i);
             if item != NONE && item as usize >= m { return Err(bad("instruction item")); }
-            let base = if item == NONE { 0 } else { at!(item_file_starts, item as usize) };
+            let base = if item == NONE {
+                0
+            } else {
+                let owner = at!(item_tokens, item as usize);
+                if tokens.start < owner.start || tokens.end > owner.end {
+                    return Err(bad("instruction outside owning item"));
+                }
+                at!(item_file_starts, item as usize)
+            };
             let lo = at!(inst_span_delta, i * 2); let len = at!(inst_span_delta, i * 2 + 1);
             let span = if lo == u16::MAX {
                 if len != u16::MAX || self.span_overflow_inst.get(overflow) != Some(&inst) {
@@ -637,12 +649,16 @@ impl<'a> ZirView<'a> {
                 if len == u16::MAX { return Err(bad("invalid compact span")); }
                 ItemSpan { lo: lo as u32, hi: lo as u32 + len as u32 }
             };
-            if span.lo > span.hi || base.checked_add(span.hi).is_none_or(|hi| hi > self.source_len) {
+            // A file offset mistaken for a delta may still fit in the source.
+            // Reconstruct both endpoints from the verified token directory.
+            // Empty parser events point at the next token or EOF.
+            let start = self.token_ranges.get(tokens.start as usize).map_or(self.source_len, |r| r.start);
+            let end = if tokens.is_empty() { start } else { at!(token_ranges, tokens.end as usize - 1).end };
+            if start.checked_sub(base) != Some(span.lo) || end.checked_sub(base) != Some(span.hi) {
                 return Err(bad("item relative span"));
             }
             if tag == ZirTag::MacroCall {
                 let call = self.macro_call(ZirInst(inst)).ok_or(bad("macro payload"))?;
-                let tokens = at!(inst_tokens, i);
                 if tokens.start < opaque_token_end || call.path_inst.0 as usize != i
                     || call.delim > 3 || call.tok_start < tokens.start
                     || call.tok_start.checked_add(call.tok_len).is_none_or(|end| end > tokens.end)
@@ -661,7 +677,6 @@ impl<'a> ZirView<'a> {
                 let size = usize::try_from(at!(data, i) >> 32).map_err(|_| bad("structural subtree size"))?;
                 if size == 0 || size > n - i { return Err(bad("structural subtree size")); }
                 if tag == ZirTag::LazyBody {
-                    let tokens = at!(inst_tokens, i);
                     if tokens.start < opaque_token_end || tokens.len() < 2 || size - 1 != tokens.len() as usize
                         || (at!(data, i) & 0xffff_ffff) != K::BLOCK_EXPR as u64
                         || !is_block(self.raw_tokens.get(tokens.as_range()).ok_or(bad("instruction tokens"))?)
@@ -687,7 +702,6 @@ impl<'a> ZirView<'a> {
                 if (data & 0xffff) >= K::__LAST as u64 { return Err(bad("instruction syntax kind")); }
                 let flags = data & 0xffff_0000;
                 if tag == ZirTag::Token {
-                    let tokens = at!(inst_tokens, i);
                     if data >> 32 != 0
                         || data & opaque::FLOAT_SPLIT == 0 && flags != 0
                         || data & opaque::FLOAT_SPLIT != 0 && (flags & !(opaque::FLOAT_SPLIT | opaque::ENDS_IN_DOT) != 0
@@ -785,11 +799,11 @@ fn is_block(words: &[u32]) -> bool {
 
 // Plan all references before extending the writer. Persist::write is infallible,
 // so an unrepresentable record must fail before copying any of its columns.
-fn plan_column<T>(end: &mut u64, values: &[T], alignment: usize) -> Option<u64> {
+fn plan_column<T>(end: &mut usize, values: &[T], alignment: usize) -> Option<u64> {
     let alignment = alignment.max(core::mem::align_of::<T>());
-    let start = (*end).checked_next_multiple_of(alignment as u64)?;
-    *end = start.checked_add(core::mem::size_of_val(values) as u64)?;
-    Some(start)
+    let start = blaze_format::zero_copy::align_up(*end, alignment).ok()?;
+    *end = start.checked_add(core::mem::size_of_val(values))?;
+    Some(start as u64)
 }
 
 fn column_ref<T>(
@@ -812,15 +826,16 @@ impl ZirFile {
         macro_rules! columns {
             ($($name:ident),+ $(,)?) => {{
                 let plan = || -> Option<ZirRecord> {
-                    let mut end = out.next::<u8>();
+                    let mut end = usize::try_from(out.next::<u8>()).ok()?;
                     $(let $name = plan_column(&mut end, &self.$name, 8)?;)+
                     let surface_bytes = self.surface_bytes();
                     let surface_record = plan_column(&mut end, surface_bytes, blaze_format::ALIGN)?;
                     let surface_names = plan_column(&mut end, &self.surface_names, 8)?;
-                    let at = end.checked_next_multiple_of(8)?;
-                    let padded = at.checked_add(core::mem::size_of::<ZirRecord>() as u64)?
-                        .checked_next_multiple_of(blaze_format::ALIGN as u64)?;
+                    let root = blaze_format::zero_copy::align_up(end, 8).ok()?;
+                    let end = root.checked_add(core::mem::size_of::<ZirRecord>())?;
+                    let padded = blaze_format::zero_copy::align_up(end, blaze_format::ALIGN).ok()?;
                     isize::try_from(padded).ok()?;
+                    let at = root as u64;
                     Some(ZirRecord {
                         magic: MAGIC,
                         settings: self.edition as u32 | ((self.extensions.bits() as u32) << 8)

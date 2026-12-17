@@ -200,7 +200,6 @@ impl CheckedReprArgs {
     fn apply(&mut self, hint: Hint) -> Result<(), ReprArgError> {
         use ReprArgError::*;
         match hint {
-            Hint::EmptyList => return Err(EmptyArg),
             Hint::Flag(flag) => self.flags |= flag,
             Hint::Int(next) => {
                 if let Some(prev) = self.int {
@@ -248,7 +247,6 @@ impl CheckedReprArgs {
 /// argument needs the original tokens to resolve it.
 pub(crate) fn merge_zir_repr_tokens<'a>(repr: &mut ReprMetadata, tokens: impl Iterator<Item = &'a str>) {
     walk(tokens, |hint| match hint {
-        Ok(Hint::EmptyList) => {}
         Ok(Hint::Flag(flag)) => repr.flags |= flag,
         Ok(Hint::Int(int)) => repr.flags |= int.flag(),
         Ok(Hint::Wire(WireRepr::Unversioned)) => repr.flags |= repr_flags::WIRE,
@@ -266,7 +264,6 @@ fn merge_number(slot: &mut u32, flags: &mut u32, n: u32) {
 }
 
 enum Hint {
-    EmptyList,
     Flag(u32),
     Int(ReprInt),
     Wire(WireRepr),
@@ -284,6 +281,9 @@ fn walk<'a>(tokens: impl Iterator<Item = &'a str>, mut visit: impl FnMut(Result<
         argument(arg.get(..len).ok_or(ReprArgError::MalformedList)?)
     };
     let mut len = 0;
+    // Match group kinds as well as depth. A mismatched close must not
+    // expose a nested comma and turn an unknown hint's payload into facts.
+    let mut closes = [0u8; 256];
     let mut depth = 0usize;
     let mut trailing_comma = false;
     while let Some(token) = tokens.next() {
@@ -296,7 +296,7 @@ fn walk<'a>(tokens: impl Iterator<Item = &'a str>, mut visit: impl FnMut(Result<
             }
             if token == ")" && wrapped {
                 if !trailing_comma {
-                    visit(if len == 0 { Ok(Hint::EmptyList) } else { parse(&arg, len) });
+                    visit(parse(&arg, len));
                 }
                 if tokens.next().is_some() {
                     visit(Err(ReprArgError::MalformedList));
@@ -305,18 +305,29 @@ fn walk<'a>(tokens: impl Iterator<Item = &'a str>, mut visit: impl FnMut(Result<
             }
         }
         trailing_comma = false;
-        if matches!(token, "(" | "[" | "{") {
-            let Some(next) = depth.checked_add(1) else {
+        let close = match token {
+            "(" => Some(b')'),
+            "[" => Some(b']'),
+            "{" => Some(b'}'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let Some(slot) = closes.get_mut(depth) else {
                 visit(Err(ReprArgError::MalformedList));
                 return;
             };
-            depth = next;
+            *slot = close;
+            depth += 1;
         } else if matches!(token, ")" | "]" | "}") {
-            if depth == 0 {
+            let Some(parent) = depth.checked_sub(1) else {
                 visit(Err(ReprArgError::MalformedList));
-            } else {
-                depth -= 1;
+                return;
+            };
+            if closes.get(parent) != token.as_bytes().first() {
+                visit(Err(ReprArgError::MalformedList));
+                return;
             }
+            depth = parent;
         }
         if let Some(slot) = arg.get_mut(len) {
             *slot = if len == 0 { strip_raw_ident(token) } else { token };

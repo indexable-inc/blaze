@@ -138,6 +138,9 @@ pub fn outline_token_record<'a>(
         let refused = TokenOutlineRefused::Steps { read: at, tokens: count };
         let exits = match step {
             Step::Enter { kind } => {
+                if open.len() >= super::MAX_OPEN_NODES {
+                    return Err(refused);
+                }
                 let parent = open.last().copied();
                 let entry = match parent.is_some_and(|p| p.list) && !is_error_entry(kind) {
                     true => {

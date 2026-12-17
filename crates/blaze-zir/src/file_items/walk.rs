@@ -14,6 +14,7 @@ use parser::{
     SyntaxKind::{self, *},
 };
 
+use crate::lower::MAX_OPEN_NODES;
 use crate::scratch::vector;
 use self::rows::is_error_entry;
 use super::digest::{self, By, Feed, Keyed, Lexed, digest};
@@ -152,7 +153,7 @@ impl<'a> Working<'a> {
 /// (an `is_item` node) among input tokens `from..from + len`, when the tokens may say so: false
 /// only when none of them can start one. Every item but a macro call starts with its keyword
 /// (`fn`, `struct`, `enum`, `trait`, `impl`, `const`, `static`, `type`, `mod`, `use`,
-/// `extern`, `macro`, or the contextual `union`); `macro_rules!` and every macro call have a
+/// `extern`, `macro`, or contextual `union` or `machine`); `macro_rules!` and every macro call have a
 /// `!` right after a path, whose last token is an identifier, a path keyword or a generic
 /// argument list's `>`. The grammar takes a `!` there as a call's (`path_expr`, `type_path`,
 /// `path_or_macro_pat`) unless it is a joint `!=` in an expression or type; only a pattern
@@ -168,7 +169,7 @@ fn may_hold_items(input: parser::Tokens<'_>, from: usize, len: usize) -> bool {
             FN_KW | STRUCT_KW | ENUM_KW | TRAIT_KW | IMPL_KW | STATIC_KW | TYPE_KW | MOD_KW
                 | USE_KW | EXTERN_KW | MACRO_KW
         ) || (kind == CONST_KW && prev != STAR)
-            || (kind == IDENT && input.contextual_kind(at) == UNION_KW)
+            || (kind == IDENT && matches!(input.contextual_kind(at), UNION_KW | MACHINE_KW))
             || (kind == BANG
                 && matches!(prev, IDENT | SELF_KW | SUPER_KW | CRATE_KW | SELF_TYPE_KW | R_ANGLE)
                 && !(input.is_joint(at) && input.kind(at + 1) == EQ));
@@ -239,6 +240,7 @@ fn is_item(kind: SyntaxKind) -> bool {
             | MACRO_CALL
             | MACRO_RULES
             | MACRO_DEF
+            | MACHINE_DEF
             | MODULE
             | STATIC
             | STRUCT

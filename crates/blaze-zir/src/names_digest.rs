@@ -111,7 +111,10 @@ pub(crate) fn names_digests<C: Compress>(
         if let Some(attrs) = attrs.get(item.attrs.to_usize()) {
             message(&mut sink, text, edition, item, attrs, calls_macros);
         } else {
-            sink.part(b"invalid attribute span").id(&item.hash).part(text.as_bytes());
+            sink.part(b"invalid attribute span").id(&item.hash);
+            if let Some(source) = item.range.get(text) {
+                sink.part(source.as_bytes());
+            }
         }
         count += 1;
         let Some(end) = ends.get_mut(count) else { return };
@@ -196,7 +199,7 @@ fn message(
     calls_macros: bool,
 ) using alloc: Alloc<'_> {
     let Some(source) = item.range.get(text) else {
-        sink.part(b"invalid item range").id(&item.hash).part(text.as_bytes());
+        sink.part(b"invalid item range").id(&item.hash);
         return;
     };
     // A malformed relative span must invalidate on every edit to its owner.
@@ -403,9 +406,10 @@ fn head(written: &str) -> Head<'_> {
     if len == 0 {
         return Head::Unread;
     }
-    let Some((first, after)) = rest.split_at_checked(len) else { return Head::Unread };
-    if after.starts_with('#') {
-        // `r#name`: a raw name.
+    // The prefix contains only ASCII, so its end is a UTF-8 boundary.
+    let (first, after) = rest.split_at(len);
+    if after.starts_with('#') || after.as_bytes().first().is_some_and(|b| !b.is_ascii()) {
+        // A raw name or a Unicode continuation may extend a built-in prefix.
         return Head::Unread;
     }
     if after.trim_start().starts_with("::") { Head::Path(first) } else { Head::Name(first) }

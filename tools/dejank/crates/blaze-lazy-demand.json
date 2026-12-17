@@ -24,6 +24,16 @@
       "files": [
         "crates/blaze-lazy-demand/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H227",
+      "severity": "P1",
+      "summary": "Bound grouped import expansion and make demand decisions deterministic.",
+      "mechanism": "Limit use groups to 128 levels and copied segments to 16 times the token count. Decline pruning on truncated groups, duplicate file names or conflicting glob roots. Preserve raw keyword imports and pub(self) semantics. Break sort ties by slot or unit ID.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -34,6 +44,7 @@
   },
   "conclusions": [
     "Pure #![no_std] #![blaze::sans_io] demand state machine with zero open P0/P1 issues and optimal crate boundary (#3871).",
-    "Wave-3 H178 (#4060) hardened blaze-lazy-demand against hostile Rust source and degenerate/cyclic demand graphs with zero remaining P0/P1s."
+    "Wave-3 H178 (#4060) hardened blaze-lazy-demand against hostile Rust source and degenerate/cyclic demand graphs with zero remaining P0/P1s.",
+    "H227 source review only. File offsets are confined to source slicing. Attribute recursion already has a 64-level budget."
   ]
 }

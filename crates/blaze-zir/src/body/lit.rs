@@ -12,14 +12,18 @@ pub fn lit_of(kind: SyntaxKind, text: &str) -> Option<Lit> {
     if kind == TRUE_KW || kind == FALSE_KW {
         Some(Lit::Bool(kind == TRUE_KW))
     } else if kind == CHAR {
-        Some(Lit::Char)
+        let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
+        parser::unescape::unescape_char(inner).is_ok().then_some(Lit::Char)
     } else if kind == BYTE {
-        Some(Lit::Byte)
+        let inner = text.strip_prefix("b'")?.strip_suffix('\'')?;
+        parser::unescape::unescape_byte(inner).is_ok().then_some(Lit::Byte)
     } else if kind == STRING {
+        str_contents(text)?;
         Some(Lit::Str)
     } else if kind == BYTE_STRING {
         Some(Lit::ByteStr(byte_string_len(text)?))
     } else if kind == C_STRING {
+        str_contents(text.strip_prefix('c')?)?;
         Some(Lit::CStr)
     } else if kind == INT_NUMBER {
         int(text)
@@ -87,9 +91,9 @@ fn float_ty(s: &str) -> Option<FloatTy> {
 /// float, as rustc reads it.
 fn int(text: &str) -> Option<Lit> {
     let (digits, radix) = match text.get(..2) {
-        Some("0x" | "0X") => (text.get(2..)?, 16),
-        Some("0o" | "0O") => (text.get(2..)?, 8),
-        Some("0b" | "0B") => (text.get(2..)?, 2),
+        Some("0x") => (text.get(2..)?, 16),
+        Some("0o") => (text.get(2..)?, 8),
+        Some("0b") => (text.get(2..)?, 2),
         Some(_) | None => (text, 10),
     };
     let digits = digits.trim_start_matches('_');

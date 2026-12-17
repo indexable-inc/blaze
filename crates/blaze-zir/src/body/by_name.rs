@@ -467,7 +467,7 @@ fn token_range(
     let end = usize::try_from(end).ok()?;
     let tokens = stream.tokens().get(start..end)?;
     if strip {
-        if tokens.len() < 2 {
+        if tokens.len() < 2 || stream.close_of(start) != Some(end - 1) {
             return None;
         }
         Some(start + 1..end - 1)
@@ -611,7 +611,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     /// wrote is the word `crate` there, its crate only in the mark).
     fn path_at(&self, call: &BodyCall<'_>) -> PathAt {
         match call.input {
-            CallInput::Text(_) => PathAt { mark: call.path_mark, written: Some(call.range), block: None },
+            CallInput::Text(_) => PathAt { mark: call.path_mark, written: Some(call.written), block: None },
             // A call an expansion wrote: its path's mark from its first word, and the written
             // call it came from (`BodyCall::written`), where a call-site path is read.
             CallInput::Expanded { expansion, start, .. } => {
@@ -639,11 +639,9 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     false => blaze_expand::lex_marked(text, edition, &|at| marks.mark_at(at), self.alloc),
                 }
                 .map_err(|e| Refused::Failed(Failure::Lex(e)))?;
-                let len = lexed.len();
-                if len < 2 {
-                    return Err(Refused::Failed(Failure::NoDelimiters));
-                }
-                let mut stream = lexed.copy_in(1..len - 1, self.alloc).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
+                let end = u32::try_from(lexed.len()).map_err(|_| Refused::Failed(Failure::NoDelimiters))?;
+                let range = token_range(&lexed, 0, end, true).ok_or(Refused::Failed(Failure::NoDelimiters))?;
+                let mut stream = lexed.copy_in(range, self.alloc).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 let site = CallSite::from_text_mark(at.mark, &mut stream, edition).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 Ok((stream, site))
             }
@@ -1076,17 +1074,27 @@ struct EagerCall {
     close: usize,
 }
 
-/// `lo..hi` of `stream` without the invisible groups around all of it.
-fn peeled(stream: &TokenStream<'_>, mut lo: usize, mut hi: usize) -> (usize, usize) {
+/// Peel enclosing invisible groups in linear time. Once the outer pair
+/// validates the whole stream, the shallowest later non-close determines
+/// how many leading openers stay open until the final run of closes.
+fn peeled(stream: &TokenStream<'_>) -> (usize, usize) {
     let tokens = stream.tokens();
-    while hi.saturating_sub(lo) >= 2
-        && tokens.get(lo).is_some_and(|t| t.kind == TokenKind::Open(Delim::Invisible))
-        && stream.close_of(lo) == Some(hi - 1)
-    {
-        lo += 1;
-        hi -= 1;
+    let mut wrappers = tokens.iter().take_while(|t| t.kind == TokenKind::Open(Delim::Invisible)).count();
+    if wrappers == 0 || stream.close_of(0) != tokens.len().checked_sub(1) {
+        return (0, tokens.len());
     }
-    (lo, hi)
+    let mut depth = wrappers;
+    for token in tokens.iter().skip(wrappers) {
+        if matches!(token.kind, TokenKind::Close(_)) {
+            depth -= 1;
+        } else {
+            wrappers = wrappers.min(depth);
+            if matches!(token.kind, TokenKind::Open(_)) {
+                depth += 1;
+            }
+        }
+    }
+    (wrappers, tokens.len() - wrappers)
 }
 
 fn is_punct(stream: &TokenStream<'_>, at: usize, c: char) -> bool {
@@ -1112,7 +1120,7 @@ fn dollar_crate(stream: &TokenStream<'_>, at: usize) -> Option<usize> {
 /// `$crate`, joined by `::`, a leading `::` allowed, `Delim::Invisible` wrappers peeled), or
 /// `None`.
 fn one_call(stream: &TokenStream<'_>) -> Option<EagerCall> {
-    let (lo, hi) = peeled(stream, 0, stream.len());
+    let (lo, hi) = peeled(stream);
     let tokens = stream.tokens();
     let skip_inv = |mut i: usize| -> usize {
         while i < hi

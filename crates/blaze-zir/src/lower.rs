@@ -14,6 +14,10 @@ use crate::{
 
 const INVALID_ROW: ParseError = ParseError::BadExpansion("invalid lowering column index");
 
+// The grammar limits recursive descent separately. Iterative constructs such
+// as token trees and postfix chains can still leave many parser nodes open.
+pub(crate) const MAX_OPEN_NODES: usize = 65_536;
+
 fn offset(n: usize) -> Result<u32, ParseError> {
     u32::try_from(n).map_err(|_| ParseError::TooLarge)
 }
@@ -195,14 +199,15 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     } else {
         token_count.saturating_mul(2).saturating_add(16)
     };
-    file.tags.reserve(est_insts);
-    file.flags.reserve(est_insts);
-    file.data.reserve(est_insts);
-    file.inst_tokens.reserve(est_insts);
-    file.inst_item.reserve(est_insts);
+    file.tags.try_reserve(est_insts).map_err(|_| ParseError::TooLarge)?;
+    file.flags.try_reserve(est_insts).map_err(|_| ParseError::TooLarge)?;
+    file.data.try_reserve(est_insts).map_err(|_| ParseError::TooLarge)?;
+    file.inst_tokens.try_reserve(est_insts).map_err(|_| ParseError::TooLarge)?;
+    file.inst_item.try_reserve(est_insts).map_err(|_| ParseError::TooLarge)?;
     // Scratch can be reused with a different output allocator.
     let scratch_alloc = spans.alloc();
-    with alloc = scratch_alloc { spans.reserve(est_insts) }
+    let reserved = with alloc = scratch_alloc { spans.try_reserve(est_insts) };
+    reserved.map_err(|_| ParseError::TooLarge)?;
     let mut at = 0u32;
     let mut current_item = NONE;
     let mut record_opaque = false;
@@ -235,6 +240,9 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     }
                 }
                 OutlineStep::Step(Step::Enter { kind }) => {
+                    if stack.len() >= MAX_OPEN_NODES {
+                        return Err(ParseError::TooLarge);
+                    }
                     let suppressed = stack.last().is_some_and(|p| p.opaque);
                     let parent = stack.last().map(|p| p.kind);
                     let own_kind = if suppressed { None } else { item_kind(kind, parent) };
@@ -280,12 +288,13 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     if kind == K::MACRO_CALL && !suppressed && current_item != NONE {
                         *file.item_flags.get_mut(current_item as usize).ok_or(INVALID_ROW)? |= item_flags::HAS_MACRO_CALL;
                     }
-                    with alloc = scratch_alloc {
-                        stack.push(Frame {
+                    let pushed = with alloc = scratch_alloc {
+                        stack.try_push(Frame {
                             kind, inst, token: at, item: current_item, previous_item, own_item, opaque,
                             macro_input: None,
-                        });
-                    }
+                        })
+                    };
+                    pushed.map_err(|_| ParseError::TooLarge)?;
                 }
                 OutlineStep::Step(Step::Exit) => {
                     let Some(frame) = stack.pop() else {
@@ -330,13 +339,6 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                                 0
                             };
                             *file.flags.get_mut(frame.inst as usize).ok_or(INVALID_ROW)? |= modifier;
-                            if frame.kind == K::VISIBILITY && kind == K::PUB_KW {
-                                if let [.., item, _] = stack.as_slice() {
-                                    if item.own_item {
-                                        *file.flags.get_mut(item.inst as usize).ok_or(INVALID_ROW)? |= flags::PUBLIC;
-                                    }
-                                }
-                            }
                         }
                         if kind == K::EQ && stack.last().is_some_and(|f| matches!(f.kind, K::CONST | K::STATIC)) {
                             let inst = offset(file.tags.len())?;
@@ -554,6 +556,15 @@ fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
     let span = spans.get_mut(i).ok_or(INVALID_ROW)?;
     span.hi = token_end(file, at).max(span.lo);
     let tag = ZirTag::from_byte(*file.tags.get(i).ok_or(INVALID_ROW)?).ok_or(INVALID_ROW)?;
+    // Only bare pub is public. Wait for the complete visibility node so a
+    // parenthesized tuple field type cannot be mistaken for a restriction.
+    if frame.kind == K::VISIBILITY && frame.token.checked_add(1) == Some(at)
+        && file.raw_tokens.get(frame.token as usize).is_some_and(|&word| parser::word_kind(word) == K::PUB_KW)
+    {
+        if let Some(item) = parents.last().filter(|p| p.own_item) {
+            *file.flags.get_mut(item.inst as usize).ok_or(INVALID_ROW)? |= flags::PUBLIC;
+        }
+    }
     if frame.item != NONE {
         let body = file.item_body_range.get_mut(frame.item as usize).ok_or(INVALID_ROW)?;
         if body.start == frame.inst {
@@ -638,12 +649,13 @@ fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
 
 #[blaze::max_complexity(O(N))]
 fn finish_spans(file: &mut ZirFile, spans: &[ItemSpan]) -> Result<(), ParseError> using alloc: Alloc<'_> {
-    file.inst_span_delta.reserve(spans.len().saturating_mul(2));
+    let words = spans.len().checked_mul(2).ok_or(ParseError::TooLarge)?;
+    file.inst_span_delta.try_reserve(words).map_err(|_| ParseError::TooLarge)?;
     for (i, span) in spans.iter().enumerate() {
         let item = *file.inst_item.get(i).ok_or(INVALID_ROW)?;
         let base = if item == NONE { 0 } else { *file.item_file_starts.get(item as usize).ok_or(INVALID_ROW)? };
-        let lo = span.lo.saturating_sub(base);
-        let len = span.hi.saturating_sub(span.lo);
+        let lo = span.lo.checked_sub(base).ok_or(INVALID_ROW)?;
+        let len = span.hi.checked_sub(span.lo).ok_or(INVALID_ROW)?;
         if lo < u16::MAX as u32 && len < u16::MAX as u32 {
             file.inst_span_delta.extend_from_slice(&[
                 u16::try_from(lo).map_err(|_| ParseError::TooLarge)?,

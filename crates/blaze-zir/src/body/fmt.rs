@@ -251,8 +251,10 @@ impl Machine<'_, '_, '_, '_> {
 
         let slots = lexed.len().checked_add(5).ok_or(Why::TooMany)?;
         let padded = slots.checked_add(parser::Tokens::PAD).ok_or(Why::TooMany)?;
-        let mut words = guard(cap::Vec::with_capacity(padded), alloc);
-        let mut ranges = guard(cap::Vec::with_capacity(slots), alloc);
+        // Trivia contributes to the lexer length but never reaches the parser.
+        // Bound the initial reservation and grow only for actual input tokens.
+        let mut words = guard(cap::Vec::with_capacity(padded.min(1024)), alloc);
+        let mut ranges = guard(cap::Vec::with_capacity(slots.min(1024)), alloc);
         for (kind, contextual) in [(IDENT, BUILTIN_KW), (POUND, EOF), (IDENT, FORMAT_ARGS_KW), (L_PAREN, EOF)] {
             words.push(parser::word(kind, contextual, pe));
             ranges.push(Range::new(r.start, r.start));
@@ -459,6 +461,8 @@ impl Machine<'_, '_, '_, '_> {
         }
         // The source position of value byte `k`.
         let at = |k: usize| base + tv.source_offset(k);
+        // Line continuations between decoded characters belong to neither span.
+        let end = |k: usize| base + tv.source_end(k);
         let text = tv.text();
         let bytes = text.as_bytes();
         // The template's pieces, and the arguments it captures.
@@ -485,7 +489,7 @@ impl Machine<'_, '_, '_, '_> {
                 b'}' if bytes.get(i + 1) == Some(&b'}') => i += 2,
                 b'{' => {
                     if run < i {
-                        let piece = BodyRange::building(Range::new(at(run), at(i)));
+                        let piece = BodyRange::building(Range::new(at(run), end(i)));
                         pieces.push((FmtPiece::Text(piece).encode(), template));
                     }
                     let Some(close) = bytes.get(i + 1..).ok_or(Why::NonStringTemplate)?.iter().position(|b| *b == b'}').map(|p| i + 1 + p) else {
@@ -500,7 +504,8 @@ impl Machine<'_, '_, '_, '_> {
                         Some(c) => (inside.get(..c).ok_or(Why::NonStringTemplate)?, i + 2 + c..close),
                         None => (inside, close..close),
                     };
-                    let spec = Range::new(at(spec_v.start), at(spec_v.end));
+                    let spec_start = at(spec_v.start);
+                    let spec = Range::new(spec_start, end(spec_v.end).max(spec_start));
                     let spec_text = text.get(spec_v.clone()).ok_or(Why::NonStringTemplate)?;
                     // `name$` and `n$` in the spec name arguments; `.*` takes a positional
                     // before the value's own. Parse with `fmt_spec` (one concept, one
@@ -512,7 +517,7 @@ impl Machine<'_, '_, '_, '_> {
                                 Count::Name(word) => {
                                     let start = word.as_ptr().addr() - spec_text.as_ptr().addr();
                                     let (ws, we) = (spec_v.start + start, spec_v.start + start + word.len());
-                                    self.fmt_named(&mut names, &mut args, word, Range::new(at(ws), at(we)));
+                                    self.fmt_named(&mut names, &mut args, word, Range::new(at(ws), end(we)));
                                 }
                                 Count::Star => next = next.checked_add(1).ok_or(Why::TooMany)?,
                                 Count::Index(_) => {}
@@ -535,7 +540,7 @@ impl Machine<'_, '_, '_, '_> {
                             let Some(word) = before.get(start..) else { continue };
                             if word.chars().next().is_some_and(|c| !c.is_ascii_digit()) {
                                 let (ws, we) = (spec_v.start + start, spec_v.start + d);
-                                self.fmt_named(&mut names, &mut args, word, Range::new(at(ws), at(we)));
+                                self.fmt_named(&mut names, &mut args, word, Range::new(at(ws), end(we)));
                             }
                         }
                         if spec_text.contains(".*") {
@@ -548,34 +553,35 @@ impl Machine<'_, '_, '_, '_> {
                         let current = next;
                         next = next.checked_add(1).ok_or(Why::TooMany)?;
                         if !positional(current) {
-                            self.diag(DiagKind::FormatArgMissing, Range::new(at(i), at(close + 1)));
+                            self.diag(DiagKind::FormatArgMissing, Range::new(at(i), end(close + 1)));
                         }
                         current
-                    } else if let Ok(n) = arg_text.parse::<u32>() {
+                    } else if arg_text.bytes().all(|b| b.is_ascii_digit()) {
+                        let n = arg_text.parse::<u32>().map_err(|_| Why::TooMany)?;
                         if !positional(n) {
-                            self.diag(DiagKind::FormatArgMissing, Range::new(at(i), at(close + 1)));
+                            self.diag(DiagKind::FormatArgMissing, Range::new(at(i), end(close + 1)));
                         }
                         n
                     } else {
                         let ws = i + 1 + (arg.len() - arg.trim_start().len());
                         let we = ws + arg_text.len();
-                        self.fmt_named(&mut names, &mut args, arg_text, Range::new(at(ws), at(we)))
+                        self.fmt_named(&mut names, &mut args, arg_text, Range::new(at(ws), end(we)))
                     };
                     let piece = FmtPiece::Arg { arg: index, spec: BodyRange::building(spec) };
-                    pieces.push((piece.encode(), Range::new(at(i), at(close + 1))));
+                    pieces.push((piece.encode(), Range::new(at(i), end(close + 1))));
                     i = close + 1;
                     run = i;
                 }
                 b'}' => {
                     // rustc: "invalid format string: unmatched `}` found".
-                    self.diag(DiagKind::Syntax, Range::new(at(i), at(i + 1)));
+                    self.diag(DiagKind::Syntax, Range::new(at(i), end(i + 1)));
                     i += 1;
                 }
                 _ => i += 1,
             }
         }
         if run < bytes.len() {
-            let piece = BodyRange::building(Range::new(at(run), template.end));
+            let piece = BodyRange::building(Range::new(at(run), end(bytes.len())));
             pieces.push((FmtPiece::Text(piece).encode(), template));
         }
         let pieces = self.put_rows_of(&pieces);
@@ -675,7 +681,7 @@ fn count_at(s: &str, escapes: bool) -> (Option<Count<'_>>, &str) {
         return (None, rest);
     }
     let end = s.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(s.len());
-    let Some((word, rest)) = s.split_at_checked(end) else { return (None, s) };
+    let (Some(word), Some(rest)) = (s.get(..end), s.get(end..)) else { return (None, s) };
     if let Some(('$', after)) = spec_char(rest, escapes) {
         if !word.is_empty() {
             return (Some(Count::Name(word)), after);

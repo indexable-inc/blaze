@@ -7,7 +7,7 @@
 //! `const impl<T> Trait for T` and `impl<T> const Trait for T` are both a const impl.
 
 use blaze_own::{Alloc, cap::Vec};
-use crate::{Guarded, scratch::{guard, vector}};
+use crate::{Guarded, scratch::vector};
 use blaze_surface::{Edition, ImplFlags};
 use parser::SyntaxKind::{
     self, COMMA, CONST_KW, ENUM_KW, FOR_KW, IDENT, IMPL_KW, L_ANGLE, L_BRACK, L_CURLY, L_PAREN,
@@ -35,7 +35,7 @@ pub struct ImplHeader<'t, 'a> {
 /// Why a header did not read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HeaderError {
-    /// The lexer refused the text.
+    /// The lexer refused the text or the header tokens did not fit in scratch.
     Lex,
     /// No `impl` keyword after the modifiers.
     NoImpl,
@@ -48,7 +48,7 @@ pub enum HeaderError {
 impl core::fmt::Display for HeaderError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
-            HeaderError::Lex => "the impl header does not lex",
+            HeaderError::Lex => "the impl header could not be tokenized",
             HeaderError::NoImpl => "no `impl` after the header's modifiers",
             HeaderError::Unclosed => "the impl header leaves a bracket open",
             HeaderError::NoSelfType => "the impl header names no self type",
@@ -224,14 +224,14 @@ pub fn impl_header<'t, 'a>(
     if lexed.errors().next().is_some() {
         return Err(HeaderError::Lex);
     }
-    let mut toks = guard(Vec::<Tok>::with_capacity(lexed.len()), alloc);
+    let mut toks = vector::<Tok>(alloc);
     let mut offset = 0usize;
     for i in 0..lexed.len() {
         let start = offset;
         offset = offset.checked_add(lexed.text_len(i)).ok_or(HeaderError::Lex)?;
         let kind = lexed.kind(i);
-        if !kind.is_trivia() {
-            toks.push(Tok { kind, start, end: offset });
+        if !kind.is_trivia() && toks.try_push(Tok { kind, start, end: offset }).is_err() {
+            return Err(HeaderError::Lex);
         }
     }
     let word = |tok: &Tok| text.get(tok.start..tok.end).unwrap_or("");
@@ -254,7 +254,15 @@ pub fn impl_header<'t, 'a>(
     }
     at += 1;
     let mut params = vector::<&'t str>(alloc);
-    if toks.get(at).map(|it| it.kind) == Some(L_ANGLE) {
+    // Match the parser's not_a_qualified_path lookahead. In particular,
+    // `<T as Tr>::Assoc` is a type, while `<T = U>` declares a parameter.
+    let mut prefix = toks.iter().skip(at).map(|tok| tok.kind);
+    if matches!(
+        (prefix.next(), prefix.next(), prefix.next()),
+        (Some(L_ANGLE), Some(R_ANGLE | POUND | CONST_KW), _)
+            | (Some(L_ANGLE), Some(IDENT | LIFETIME_IDENT),
+                Some(R_ANGLE | COMMA | SyntaxKind::COLON | SyntaxKind::EQ))
+    ) {
         // Params tracks the inner delimiters, so its End is the list's own '>'.
         let mut walk = Params::new();
         at += 1;
@@ -270,7 +278,9 @@ pub fn impl_header<'t, 'a>(
                         (tok.kind == IDENT).then(|| word(&tok))
                     };
                     if let Some(name) = name {
-                        params.push(name);
+                        if params.try_push(name).is_err() {
+                            return Err(HeaderError::Lex);
+                        }
                     }
                 }
                 ParamTok::Unclosed => return Err(HeaderError::Unclosed),

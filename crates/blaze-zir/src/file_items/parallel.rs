@@ -133,8 +133,11 @@ fn batches<'r, 'a>(
             bytes = bytes.checked_add(next)?;
             end += 1;
         }
-        let (batch, rest) = ranges.split_at_checked(end)?;
-        let (slots, tail) = rows.split_at_mut_checked(end)?;
+        if end > ranges.len() || end > rows.len() {
+            return None;
+        }
+        let (batch, rest) = ranges.split_at(end);
+        let (slots, tail) = rows.split_at_mut(end);
         jobs.push(Job { ranges: batch, rows: slots });
         rows = tail;
         ranges = rest;

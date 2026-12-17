@@ -45,6 +45,9 @@ pub const MAX_ITEM_FOR_NESTING: usize = 8;
 /// Maximum total expanded iterations/items permitted from one `comptime for` expansion (Rule 18).
 pub const MAX_ITEM_FOR_EXPANDED: usize = 4096;
 
+// The row count alone cannot bound repeated copies of a type or outer attribute.
+const MAX_ITEM_FOR_BYTES: usize = 64 << 20;
+
 /// Maximum tuple binding arity supported in `comptime for (A, B, ...) in [...]` (Rule 18).
 pub const MAX_ITEM_FOR_TUPLE_ARITY: usize = 8;
 
@@ -553,6 +556,7 @@ pub fn expand_file_item_comptime_fors(
     let mut cursor = 0usize;
     let expanded_block_count = blocks.len();
     let mut expanded_item_count = 0usize;
+    let mut generated_bytes = 0usize;
 
     for &block in blocks.as_slice() {
         let (before, hi) = before_block(source, cursor, block.full_byte_range)?;
@@ -571,6 +575,7 @@ pub fn expand_file_item_comptime_fors(
                 max: MAX_ITEM_FOR_EXPANDED,
             });
         }
+        generated_bytes = expanded_len(generated_bytes, block_expanded.source.len())?;
         out.try_push_str(block_expanded.source.as_str())?;
         cursor = hi;
     }
@@ -602,6 +607,21 @@ fn invalid_block_range() -> ItemComptimeForError {
     ItemComptimeForError::ExpandedLoweringFailed {
         detail: TextHead::of("invalid or overlapping comptime for byte range"),
     }
+}
+
+fn expanded_len(current: usize, additional: usize) -> Result<usize, ItemComptimeForError> {
+    current.checked_add(additional).filter(|&len| len <= MAX_ITEM_FOR_BYTES)
+        .ok_or_else(|| ItemComptimeForError::ExpandedLoweringFailed {
+            detail: TextHead::of("comptime for generated source exceeds 64 MiB"),
+        })
+}
+
+fn append_expansion(out: &mut CapString, text: &str) -> Result<(), ItemComptimeForError>
+using alloc: Alloc<'_>
+{
+    expanded_len(out.len(), text.len())?;
+    out.try_push_str(text)?;
+    Ok(())
 }
 
 fn before_block(source: &str, cursor: usize, range: RangeU32)
@@ -711,7 +731,7 @@ fn expand_block_into(
                 let mut cursor = 0usize;
                 for &inner in nested_blocks.as_slice() {
                     let (before, hi) = before_block(src, cursor, inner.full_byte_range)?;
-                    nested_out.try_push_str(before)?;
+                    append_expansion(&mut nested_out, before)?;
                     expand_block_into(
                         inner,
                         edition,
@@ -722,7 +742,7 @@ fn expand_block_into(
                     )?;
                     cursor = hi;
                 }
-                nested_out.try_push_str(src.get(cursor..).ok_or_else(invalid_block_range)?)?;
+                append_expansion(&mut nested_out, src.get(cursor..).ok_or_else(invalid_block_range)?)?;
                 emit_with_outer_attrs(
                     nested_out.as_str(),
                     block.outer_attrs,
@@ -757,8 +777,8 @@ fn emit_with_outer_attrs(
         return Ok(());
     }
     if outer_attrs.is_empty() {
-        out.try_push_str(trimmed)?;
-        out.try_push('\n')?;
+        append_expansion(out, trimmed)?;
+        append_expansion(out, "\n")?;
         return Ok(());
     }
     let lowered = LinearGuard::new(
@@ -771,18 +791,16 @@ fn emit_with_outer_attrs(
         if parent != NONE {
             continue;
         }
-        let Some(item_src) = view.item_source_text(i) else {
-            continue;
-        };
-        out.try_push_str(outer_attrs)?;
-        out.try_push('\n')?;
-        out.try_push_str(item_src)?;
-        out.try_push('\n')?;
+        let item_src = view.item_source_text(i).ok_or_else(invalid_block_range)?;
+        append_expansion(out, outer_attrs)?;
+        append_expansion(out, "\n")?;
+        append_expansion(out, item_src)?;
+        append_expansion(out, "\n")?;
         emitted = true;
     }
     if !emitted {
-        out.try_push_str(trimmed)?;
-        out.try_push('\n')?;
+        append_expansion(out, trimmed)?;
+        append_expansion(out, "\n")?;
     }
     Ok(())
 }
@@ -1005,8 +1023,7 @@ pub fn substitute_type_bindings(
     out: &mut CapString,
 ) -> Result<(), ItemComptimeForError> using alloc: Alloc<'_> {
     if bindings.is_empty() {
-        out.try_push_str(body)?;
-        return Ok(());
+        return append_expansion(out, body);
     }
     if bindings.len() > MAX_ITEM_FOR_TUPLE_ARITY {
         return Err(ItemComptimeForError::InvalidBinding {
@@ -1039,19 +1056,19 @@ fn render_substitutions(
     };
     let mut copied = 0;
     for site in sites {
-        out.try_push_str(body.get(copied..site.start).ok_or(invalid)?)?;
+        append_expansion(out, body.get(copied..site.start).ok_or(invalid)?)?;
         body.get(site.start..site.end).ok_or(invalid)?;
         let replacement = bindings.get(site.slot).ok_or(invalid)?.1;
         if site.qualifier && needs_angle_brackets_before_colon2(replacement) {
-            out.try_push('<')?;
-            out.try_push_str(replacement)?;
-            out.try_push('>')?;
+            append_expansion(out, "<")?;
+            append_expansion(out, replacement)?;
+            append_expansion(out, ">")?;
         } else {
-            out.try_push_str(replacement)?;
+            append_expansion(out, replacement)?;
         }
         copied = site.end;
     }
-    out.try_push_str(body.get(copied..).ok_or(invalid)?)?;
+    append_expansion(out, body.get(copied..).ok_or(invalid)?)?;
     LinearGuard::dismiss(rollback);
     Ok(())
 }
@@ -1137,17 +1154,11 @@ fn resolve_type_rows<'a>(
             return Err(ItemComptimeForError::EmptyTypeList);
         }
         let raw_elems = LinearGuard::new(
-            split_top_level_commas(inner, edition)?,
+            split_top_level_commas(inner, edition, None)?,
             move |v: CapVec<&'a str>| with alloc = alloc { v.free() },
         );
         if raw_elems.is_empty() {
             return Err(ItemComptimeForError::EmptyTypeList);
-        }
-        if raw_elems.len() > MAX_ITEM_FOR_EXPANDED {
-            return Err(ItemComptimeForError::TooManyExpandedItems {
-                count: raw_elems.len(),
-                max: MAX_ITEM_FOR_EXPANDED,
-            });
         }
 
         for &elem in raw_elems.as_slice() {
@@ -1173,16 +1184,9 @@ fn resolve_type_rows<'a>(
                         });
                     }
                     let parts = LinearGuard::new(
-                        split_top_level_commas(tup_inner, edition)?,
+                        split_top_level_commas(tup_inner, edition, Some((expected_arity, elem)))?,
                         move |v: CapVec<&'a str>| with alloc = alloc { v.free() },
                     );
-                    if parts.len() != expected_arity || parts.len() > MAX_ITEM_FOR_TUPLE_ARITY {
-                        return Err(ItemComptimeForError::TupleArityMismatch {
-                            expected: expected_arity,
-                            found: parts.len(),
-                            element: TextHead::of(elem),
-                        });
-                    }
                     let mut elems = [""; MAX_ITEM_FOR_TUPLE_ARITY];
                     for (slot, &part) in elems.iter_mut().zip(parts.as_slice()) {
                         validate_type_element(part, edition, extensions, verification)?;
@@ -1283,6 +1287,7 @@ impl TypeDepth {
 fn split_top_level_commas<'a>(
     inner: &'a str,
     edition: Edition,
+    tuple: Option<(usize, &str)>,
 ) -> Result<CapVec<&'a str>, ItemComptimeForError> using alloc: Alloc<'_> {
     let lexed = LexedStr::new(edition, inner);
     if lexed.errors().next().is_some() {
@@ -1296,6 +1301,9 @@ fn split_top_level_commas<'a>(
         ItemComptimeForError::NonTypeElement { element: TextHead::of(inner) }
     });
     let mut depth = TypeDepth::default();
+    // Count excess elements for the diagnostic without retaining their spans.
+    let limit = tuple.map_or(MAX_ITEM_FOR_EXPANDED, |(n, _)| n.min(MAX_ITEM_FOR_TUPLE_ARITY));
+    let mut count = 0usize;
     // Keep internal trivia but never splice a trailing line comment into generated syntax.
     let mut elem_start = None;
     let mut elem_end = 0usize;
@@ -1309,8 +1317,11 @@ fn split_top_level_commas<'a>(
             let start = elem_start.take().ok_or(ItemComptimeForError::NonTypeElement {
                 element: TextHead::of(""),
             })?;
-            out.try_push(element(start, elem_end)?)
-                .map_err(|_| ItemComptimeForError::AllocFailed)?;
+            count += 1;
+            if count <= limit {
+                out.try_push(element(start, elem_end)?)
+                    .map_err(|_| ItemComptimeForError::AllocFailed)?;
+            }
             continue;
         }
         let range = lexed.text_range(i);
@@ -1319,8 +1330,22 @@ fn split_top_level_commas<'a>(
     }
 
     if let Some(start) = elem_start {
-        out.try_push(element(start, elem_end)?)
-            .map_err(|_| ItemComptimeForError::AllocFailed)?;
+        count += 1;
+        if count <= limit {
+            out.try_push(element(start, elem_end)?)
+                .map_err(|_| ItemComptimeForError::AllocFailed)?;
+        }
+    }
+    if let Some((expected, elem)) = tuple {
+        if count != expected || count > limit {
+            return Err(ItemComptimeForError::TupleArityMismatch {
+                expected,
+                found: count,
+                element: TextHead::of(elem),
+            });
+        }
+    } else if count > limit {
+        return Err(ItemComptimeForError::TooManyExpandedItems { count, max: limit });
     }
 
     Ok(LinearGuard::dismiss(out))

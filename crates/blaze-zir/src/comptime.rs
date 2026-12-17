@@ -300,7 +300,11 @@ pub fn extract_comptime_type_alias<'a>(
             } else if kind == K::L_ANGLE {
                 angle_depth = angle_depth.checked_add(1)?;
             } else if kind == K::R_ANGLE {
-                angle_depth = angle_depth.saturating_sub(1);
+                // The raw token stream splits `->`. Its second token must not
+                // expose a later generic default as the alias's top-level `=`.
+                if t == start || kind_at(t - 1) != K::MINUS {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
             } else if kind == K::EQ && angle_depth == 0 {
                 eq_at = Some(t);
                 break;
@@ -401,7 +405,8 @@ pub fn extract_comptime_for_blocks<'a>(
     for inst in body.start..body.end {
         let i = inst as usize;
         let Some(&tag) = view.tags.get(i) else { break };
-        if tag != ZirTag::Loop as u8 {
+        // A nested method or local impl owns its own loops.
+        if tag != ZirTag::Loop as u8 || view.inst_item.get(i) != Some(&impl_item.0) {
             continue;
         }
         let Some(&data) = view.data.get(i) else { break };
