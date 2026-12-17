@@ -815,6 +815,25 @@ fn runs<T>(mut rest: &[T], same: impl Fn(&T, &T) -> bool) -> impl Iterator<Item 
     })
 }
 
+// Refinement only splits classes. Skip hashing and sorting singletons, but keep
+// their positions in the full class map for callers that reference them.
+fn refinement_entries<'a>(classes: &[u32], next: &mut [u32], entries: &'a mut [Entry]) -> &'a mut [Entry] {
+    // Reuse the destination as scratch before seeding the unchanged classes.
+    next.fill(0);
+    for &class in classes {
+        next[idx(class)] += 1;
+    }
+    let mut len = 0;
+    for (pos, &class) in classes.iter().enumerate() {
+        if next[idx(class)] > 1 {
+            entries[len].pos = index(pos);
+            len += 1;
+        }
+    }
+    next.copy_from_slice(classes);
+    &mut entries[..len]
+}
+
 fn partition(
     entries: &[Entry],
     classes: &mut [u32],
