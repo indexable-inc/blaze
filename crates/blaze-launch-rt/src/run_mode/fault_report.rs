@@ -102,10 +102,16 @@ pub const REGION_NAMES: [&str; 8] = [
 /// [`Regions::edges`], stored by [`install`] before any guest code runs.
 static EDGES: [AtomicU64; REGION_NAMES.len() + 1] = [const { AtomicU64::new(0) }; REGION_NAMES.len() + 1];
 
-/// Registers placed code into the signal-safe [`crate::symbolize`] table, optional
-/// `/tmp/perf-<pid>.map` writer ([`crate::perf_map`]), and optional JIT telemetry log
-/// ([`crate::jit_telemetry`]). Zero syscalls/locks when perf-map and JIT trace are disabled.
-fn note_jit_code_metadata(row: &Row) {
+/// Records a placement and registers code with symbolization, perf-map and JIT telemetry.
+/// NativeMemory knows its own hot range even if a different run installed later.
+pub(crate) fn note_in_reservation(row: Row, is_hot: bool) {
+    #[cfg(unix)]
+    if !unix_signal::append(row) {
+        return;
+    }
+    if row.kind != Kind::Code {
+        return;
+    }
     let Ok(pc_start) = usize::try_from(row.at) else {
         return;
     };
@@ -115,9 +121,6 @@ fn note_jit_code_metadata(row: &Row) {
     let Ok(pc_end) = usize::try_from(pc_end_u64) else {
         return;
     };
-    let hot_lo = EDGES[7].load(Ordering::Relaxed);
-    let hot_hi = EDGES[8].load(Ordering::Relaxed);
-    let is_hot = (hot_lo..hot_hi).contains(&row.at);
     let code_tier = if is_hot {
         crate::symbolize::JitCodeTier::Tier2
     } else {
@@ -175,26 +178,33 @@ fn note_jit_code_metadata(row: &Row) {
     }
 }
 
+#[cfg(windows)]
+static WRITER: blaze_core::lock::Lock<()> = blaze_core::lock::Lock::unrecorded("launch.fault.edges", ());
+
 /// Records `regions` for Windows in-process JIT symbolization and tier attribution.
 ///
 /// # Safety
 ///
-/// Called once on the control thread before any guest code runs.
+/// Called on the control thread before the reservation's guest code runs.
 #[cfg(windows)]
 // SAFETY: the control thread supplies the initial region boundaries before guest execution.
 pub unsafe fn install(regions: Regions) -> Result<(), RunModeError> {
+    let _writer = WRITER.lock();
     for (i, edge) in regions.edges.iter().enumerate() {
         EDGES[i].store(*edge, Ordering::Relaxed);
     }
     Ok(())
 }
 
-/// Records placed code metadata on Windows for symbolization and optional JIT telemetry.
-#[cfg(windows)]
+/// Records a placement for the most recently installed reservation.
 pub fn note(row: Row) {
-    if row.kind == Kind::Code {
-        note_jit_code_metadata(&row);
-    }
+    #[cfg(unix)]
+    let writer = unix_signal::WRITER.lock();
+    #[cfg(windows)]
+    let writer = WRITER.lock();
+    let hot = EDGES[7].load(Ordering::Relaxed)..EDGES[8].load(Ordering::Relaxed);
+    drop(writer);
+    note_in_reservation(row, hot.contains(&row.at));
 }
 
 #[cfg(unix)]
@@ -204,7 +214,7 @@ pub use unix_signal::*;
 mod unix_signal {
 use core::ffi::{c_int, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 
 use blaze_core::lock::Lock;
 use blaze_launch::wire::RecordId;
@@ -216,7 +226,7 @@ use blaze_sys::posix::{io, signal as os, types::sighandler_t};
 use blaze_sys::posix::net::{MsgFlags, send};
 use blaze_sys::{Errno, Fd, Timespec};
 
-use super::{EDGES, Kind, MOST_ROWS, REGION_NAMES, Regions, Row, RunModeError, note_jit_code_metadata};
+use super::{EDGES, Kind, MOST_ROWS, REGION_NAMES, Regions, Row, RunModeError};
 
 type SignalInfo = os::siginfo_t;
 
@@ -225,7 +235,10 @@ type SignalInfo = os::siginfo_t;
 static ROWS: AtomicPtr<Row> = AtomicPtr::new(ptr::null_mut());
 // Different NativeMemory instances can have different control threads. Serialize only
 // those writers. The handler never takes this lock, even when it interrupts a writer.
-static WRITER: Lock<Option<Result<(), RunModeError>>> = Lock::unrecorded("launch.fault.rows", None);
+pub(super) static WRITER: Lock<Option<Result<(), RunModeError>>> = Lock::unrecorded("launch.fault.rows", None);
+// ROWS is published once, but each subsequent reservation replaces all nine edges.
+// Odd while WRITER updates them. A handler may interrupt that very thread.
+static EDGE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Off-stack scratch for the crash signal handler, placed at [`SCRATCH_OFFSET`] inside the
 /// [`ROWS`] mapping and serialized by [`CHANNEL_OWNER`]. Keeps the 4 KiB frame buffer and the
 /// ~1.5 KiB `Up::Fault` off the alternate signal stack (Linux AArch64's `SIGSTKSZ` is 16 KiB).
@@ -304,9 +317,13 @@ unsafe fn init_scratch(ptr: *mut Scratch) {
 // SAFETY: callers guarantee exclusive initial disposition setup and live chained handlers.
 pub unsafe fn install(regions: Regions) -> Result<(), RunModeError> {
     let mut installed = WRITER.lock();
+    let seq = EDGE_SEQ.load(Ordering::Relaxed);
+    EDGE_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
+    fence(Ordering::Release);
     for (i, edge) in regions.edges.iter().enumerate() {
         EDGES[i].store(*edge, Ordering::Relaxed);
     }
+    EDGE_SEQ.store(seq.wrapping_add(2), Ordering::Release);
     // Never chain on_signal to itself or pair an old COUNT with a fresh mapping. Retain
     // any installation error too, since some actions may already have been installed.
     *installed.get_or_insert_with(install_once)
@@ -349,26 +366,23 @@ fn install_once() -> Result<(), RunModeError> {
 }
 
 /// Appends `row` and publishes only the fully initialized prefix.
-pub fn note(row: Row) {
-    let writer = WRITER.lock();
+pub(super) fn append(row: Row) -> bool {
+    let _writer = WRITER.lock();
     let rows = ROWS.load(Ordering::Acquire);
     if rows.is_null() {
         // No table: a run mode in a test with no reservation; nothing reads one.
-        return;
+        return false;
     }
     let n = COUNT.load(Ordering::Relaxed);
     if n >= MOST_ROWS {
         DROPPED.fetch_add(1, Ordering::Relaxed);
-        return;
+        return false;
     }
     // SAFETY: `rows` maps `MOST_ROWS` rows and `n` is below; row `n` is above the count, so no
     // reader reads it until the store below publishes it, and WRITER excludes other writers.
     unsafe { rows.add(n).write(row) };
     COUNT.store(n + 1, Ordering::Release);
-    drop(writer);
-    if row.kind == Kind::Code {
-        note_jit_code_metadata(&row);
-    }
+    true
 }
 
 /// The handler (the module's doc). Kept lean so its stack frame stays tiny on Linux AArch64's
@@ -429,9 +443,16 @@ fn report_fault(struck: Struck, state: Option<Regs>) {
 /// `Line` (648 bytes) never sits in `on_signal`'s hot stack frame on a 16 KiB signal stack.
 #[inline(never)]
 fn write_fallback(struck: Struck, state: Option<Regs>, placed: &[Row], why: &'static str) {
+    let seq = EDGE_SEQ.load(Ordering::Acquire);
     let mut edges = [0u64; REGION_NAMES.len() + 1];
     for (i, edge) in EDGES.iter().enumerate() {
         edges[i] = edge.load(Ordering::Relaxed);
+    }
+    // Reading any new edge pairs the fences, forcing the recheck to see at
+    // least the odd claim. Never wait for an interrupted writer to resume.
+    fence(Ordering::Acquire);
+    if seq & 1 != 0 || EDGE_SEQ.load(Ordering::Relaxed) != seq {
+        edges.fill(0);
     }
     let mut line = Line::new();
     report_with_regs(&mut line, struck, state, placed, &Regions { edges }, DROPPED.load(Ordering::Relaxed));
@@ -1169,7 +1190,11 @@ pub fn describe(line: &mut Line, at: u64, rows: &[Row], regions: &Regions) {
             return;
         }
     }
-    line.put(b"outside the run's reservation");
+    if regions.edges == [0; REGION_NAMES.len() + 1] {
+        line.put(b"unknown (reservation unavailable)");
+    } else {
+        line.put(b"outside the run's reservation");
+    }
 }
 
 fn signal_name(sig: c_int) -> &'static [u8] {
@@ -1254,6 +1279,7 @@ impl Default for Line {
 
 #[cfg(test)]
 mod tests {
+    use super::super::note;
     use super::*;
 
     const BASE: u64 = 0x70_0000_0000;
@@ -1392,7 +1418,8 @@ mod tests {
     fn tell_parent_fits_a_16kib_signal_stack() {
         use core::sync::atomic::AtomicBool;
         use blaze_launch::wire::split;
-        use blaze_sys::posix::net::{AF_UNIX, SOCK_STREAM, socketpair};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
 
         static TEST_FD: AtomicI32 = AtomicI32::new(-1);
         static TEST_SCRATCH: AtomicPtr<Scratch> = AtomicPtr::new(ptr::null_mut());
@@ -1415,9 +1442,7 @@ mod tests {
             crate::signals::set_errno(saved);
         }
 
-        let pair = socketpair(AF_UNIX, SOCK_STREAM, 0);
-        assert!(pair.is_ok(), "socketpair failed: {pair:?}");
-        let Ok([parent_fd, child_fd]) = pair else { return };
+        let (parent, child) = UnixStream::pair().expect("socketpair");
 
         let scratch_bytes = core::mem::size_of::<Scratch>();
         // SAFETY: fresh private anonymous mapping for the test's off-stack scratch.
@@ -1455,7 +1480,7 @@ mod tests {
         assert!(set_stack_ok, "set_alt_stack failed");
 
         TEST_OK.store(false, Ordering::Release);
-        TEST_FD.store(child_fd.raw(), Ordering::Release);
+        TEST_FD.store(child.as_raw_fd(), Ordering::Release);
         TEST_SCRATCH.store(scratch, Ordering::Release);
 
         let mut act = os::sigaction::DEFAULT;
@@ -1494,11 +1519,19 @@ mod tests {
         assert!(used > 0, "signal handler did not execute on the alternate stack");
         assert!(used < 14 * 1024, "signal handler used {used} bytes of altstack (must fit in Linux AArch64's 16 KiB SIGSTKSZ)");
 
-        // Read and decode the wire frame from the parent end of the socket pair.
+        // A stream read can return only part of the frame. Mark the end of the
+        // handler's writes explicitly, even if a concurrent fork inherited the fd.
+        child.shutdown(std::net::Shutdown::Write).expect("finish fault frame");
         let mut buf = [0u8; FRAME_ROOM];
-        let read_res = io::read(parent_fd, &mut buf);
-        assert!(read_res.is_ok(), "read from parent socket failed: {read_res:?}");
-        let Ok(n) = read_res else { return };
+        let mut n = 0;
+        while n < buf.len() {
+            match io::read(Fd::new(parent.as_raw_fd()), &mut buf[n..]) {
+                Ok(0) => break,
+                Ok(count) => n += count,
+                Err(Errno::Intr) => continue,
+                Err(err) => panic!("read from parent socket failed: {err:?}"),
+            }
+        }
         assert!(n > 0, "parent socket received 0 bytes");
         let split_res = split(&buf[..n]);
         assert!(matches!(split_res, Ok(Some(_))), "received bytes did not form a complete frame: {split_res:?}");
@@ -1510,10 +1543,6 @@ mod tests {
             "unexpected decoded frame: {decoded:?}"
         );
 
-        // SAFETY: both descriptors are owned by this test and no longer referenced.
-        io::close(unsafe { io::OwnedFd::from_raw(parent_fd.raw()) }).expect("close parent socket");
-        // SAFETY: the handler released the other end before publishing TEST_OK.
-        io::close(unsafe { io::OwnedFd::from_raw(child_fd.raw()) }).expect("close child socket");
         // SAFETY: `alt_raw` is no longer installed as an altstack.
         unsafe { io::munmap(alt_raw, alt_size) }.expect("unmap alternate stack");
         // SAFETY: TEST_OK confirms the sole handler relinquished the original mapping.

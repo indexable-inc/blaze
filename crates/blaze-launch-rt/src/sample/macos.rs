@@ -224,15 +224,10 @@ impl<A: Allocator> Threads<A> {
     fn reap(&self, slot: &Slot) -> Result<(), SampleError> {
         let port = slot.port.load(Ordering::Relaxed);
         let index = slot.index.load(Ordering::Relaxed);
-        let task = mach_task_self();
-        // SAFETY: the table owns one user reference in this task. Only the
-        // last owner reaps it, before another registration may reuse the slot.
-        let given = unsafe { mach_port_deallocate(task, port) };
+        // Only the last owner reaps the right, before another registration may reuse the slot.
+        let result = release_port(port, index);
         slot.phase.store(FREE, Ordering::Release);
-        if given != KERN_SUCCESS {
-            return Err(SampleError::Kernel { call: "mach_port_deallocate", code: given, thread: index });
-        }
-        Ok(())
+        result
     }
 }
 
@@ -258,6 +253,25 @@ pub struct Summary {
     pub stop: Stop,
 }
 
+fn release_port(port: Port, thread: u32) -> Result<(), SampleError> {
+    // SAFETY: the last slot owner or the control pass returns its one
+    // mach_thread_self user reference in this task.
+    let given = unsafe { mach_port_deallocate(mach_task_self(), port) };
+    if given != KERN_SUCCESS {
+        return Err(SampleError::Kernel { call: "mach_port_deallocate", code: given, thread });
+    }
+    Ok(())
+}
+
+/// The caller-supplied clock can unwind while the control pass owns its right.
+struct ControlPort(Port);
+
+impl Drop for ControlPort {
+    fn drop(&mut self) {
+        super::register::record_leave(release_port(self.0, u32::MAX));
+    }
+}
+
 /// The control thread's sampling: passes over `threads` at `plan`'s period, pushing into `ring`,
 /// until `plan`'s deadline or maximum. Runs on the calling thread, which must not be registered in
 /// `threads` (it is skipped by port if it is) and is `ring`'s only producer.
@@ -269,16 +283,11 @@ pub fn run<A: Allocator, R: Allocator, C: Clock>(
     clock: &C,
 ) -> Result<Summary, SampleError> {
     let plan = plan.checked()?;
-    let me = current_port(u32::MAX)?;
-    let result = passes(threads, ring, code, plan, clock, me);
-    let task = mach_task_self();
-    // SAFETY: gives back the one user reference acquired by current_port
-    // for this task after passes has stopped comparing its name.
-    let given = unsafe { mach_port_deallocate(task, me) };
-    let summary = result?;
-    if given != KERN_SUCCESS {
-        return Err(SampleError::Kernel { call: "mach_port_deallocate", code: given, thread: u32::MAX });
-    }
+    let me = ControlPort(current_port(u32::MAX)?);
+    let summary = passes(threads, ring, code, plan, clock, me.0)?;
+    let port = me.0;
+    core::mem::forget(me);
+    release_port(port, u32::MAX)?;
     Ok(summary)
 }
 

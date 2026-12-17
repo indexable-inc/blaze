@@ -444,7 +444,8 @@ impl MappedRing {
         use blaze_sys::posix::io;
         let bytes = Telemetry::bytes_for(cap)?;
         // Truncating an existing inode could invalidate another live mapping.
-        let flags = io::OpenFlags::READ_WRITE | io::OpenFlags::CREATE | io::OpenFlags::EXCLUSIVE;
+        let flags = io::OpenFlags::READ_WRITE | io::OpenFlags::CREATE
+            | io::OpenFlags::EXCLUSIVE | io::OpenFlags::CLOSE_ON_EXEC;
         let fd = io::open(blaze_sys::Path::new(path), flags, 0o600)
             .map_err(|err| TelemetryError::Os { call: "open(create)", errno: i32::from(err.raw()) })?;
         io::ftruncate(fd.fd(), bytes as u64)
@@ -466,7 +467,8 @@ impl MappedRing {
     /// Opens an existing telemetry ring file at `path` and attaches to it.
     pub fn attach_file(path: &core::ffi::CStr) -> Result<MappedRing, TelemetryError> {
         use blaze_sys::posix::{io, proc};
-        let fd = io::open(blaze_sys::Path::new(path), io::OpenFlags::READ_WRITE, 0).map_err(|err| {
+        let flags = io::OpenFlags::READ_WRITE | io::OpenFlags::CLOSE_ON_EXEC;
+        let fd = io::open(blaze_sys::Path::new(path), flags, 0).map_err(|err| {
             if err == blaze_sys::Errno::NoEnt {
                 TelemetryError::Absent
             } else {
@@ -1162,7 +1164,8 @@ mod tests {
         let corrupt_c = temp_ring_path(b"blaze-telem-corrupt-", &mut corrupt_buf);
         let junk = [0xa5u8; 4096];
         {
-            let flags = io::OpenFlags::READ_WRITE | io::OpenFlags::CREATE | io::OpenFlags::TRUNCATE;
+            let flags = io::OpenFlags::READ_WRITE | io::OpenFlags::CREATE
+                | io::OpenFlags::TRUNCATE | io::OpenFlags::CLOSE_ON_EXEC;
             let fd = io::open(blaze_sys::Path::new(corrupt_c), flags, 0o600).expect("create corrupt ring");
             let mut written = 0usize;
             while written < junk.len() {
@@ -1173,7 +1176,8 @@ mod tests {
         assert!(matches!(got, Some(TelemetryError::BadMagic { .. })), "{got:?}");
         let mut read_back = [0u8; 4096];
         {
-            let fd = io::open(blaze_sys::Path::new(corrupt_c), io::OpenFlags::READ, 0).expect("open corrupt ring");
+            let flags = io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC;
+            let fd = io::open(blaze_sys::Path::new(corrupt_c), flags, 0).expect("open corrupt ring");
             let mut got_len = 0usize;
             while got_len < read_back.len() {
                 let n = io::read(fd.fd(), &mut read_back[got_len..]).expect("read corrupt ring");

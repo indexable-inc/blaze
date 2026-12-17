@@ -477,10 +477,10 @@ pub trait Memory {
     /// Writes `slot`'s stub and entry thunk, then stores its word (the stub's address) and its
     /// address word (the thunk's): before any placed code names the slot.
     fn stub(&mut self, slot: SlotId) -> Result<(), RunModeError>;
-    /// The address of `slot`'s word: what a call loads.
+    /// The mutable target word, loaded by x86 calls and by AArch64 entry thunks.
     fn word(&self, slot: SlotId) -> u64;
     /// The address of the word holding `slot`'s entry thunk: what a load of the function's
-    /// address reads.
+    /// address reads. Native AArch64 calls also read this word.
     fn address_word(&self, slot: SlotId) -> u64;
     /// The address of `slot`'s entry thunk: the function's address.
     fn thunk(&self, slot: SlotId) -> u64;
@@ -3025,6 +3025,16 @@ enum Bound {
 }
 
 impl<M: Memory> Binder<'_, '_, M> {
+    fn function_word(&self, slot: SlotId, call: bool) -> u64 {
+        // An AArch64 GOT site uses plain LDR. Load the immutable thunk address
+        // so its LDAR acquires every live replacement of the mutable target.
+        if call && self.memory.execution_arch() != Some(blaze_tier::Arch::Arm64) {
+            self.memory.word(slot)
+        } else {
+            self.memory.address_word(slot)
+        }
+    }
+
     fn func(&mut self, symbol: CodeSymbol) -> Result<SlotId, RunModeError> {
         let (slot, new) = self.slots.number(symbol)?;
         if new {
@@ -3063,10 +3073,7 @@ impl<M: Memory> Binder<'_, '_, M> {
     /// a load the word holding its address.
     fn outside_word(&mut self, symbol: CodeSymbol, call: bool, weak: bool) -> Result<u64, RunModeError> {
         match self.outside(symbol, weak)? {
-            Bound::Slot(slot) => Ok(match call {
-                true => self.memory.word(slot),
-                false => self.memory.address_word(slot),
-            }),
+            Bound::Slot(slot) => Ok(self.function_word(slot, call)),
             Bound::Static(at) if !call => Ok(self.memory.static_word(at.index)),
             // A call of data the program defines: no code is there.
             Bound::Static(_) => Err(RunModeError::Target {
@@ -3107,10 +3114,7 @@ impl<M: Memory> Binder<'_, '_, M> {
 impl<M: Memory> Words for Binder<'_, '_, M> {
     fn word(&mut self, target: Target, call: bool) -> Result<u64, ImageError> {
         let found = match target.space {
-            Space::Func => self.func(target.symbol).map(|slot| match call {
-                true => self.memory.word(slot),
-                false => self.memory.address_word(slot),
-            }),
+            Space::Func => self.func(target.symbol).map(|slot| self.function_word(slot, call)),
             Space::Outside | Space::WeakOutside => self.outside_word(target.symbol, call, target.space == Space::WeakOutside),
             // A load of the static's address reads its word; nothing calls a static. A vtable is
             // a datum the parent sent as a static's (code_records.rs `VtableDatum`), bound alike.
@@ -3535,7 +3539,10 @@ impl Layout {
         let statics = outside + MOST_OUTSIDE as usize * 8;
         let stubs = (statics + MOST_STATICS as usize * 8).next_multiple_of(16);
         let thunks = (stubs + crate::arch::STUB_HEAD + slots * crate::arch::STUB).next_multiple_of(16);
-        let area = (thunks + slots * crate::arch::THUNK).checked_next_multiple_of(page)
+        if page == 0 {
+            return Err(RunModeError::NotBuilt { what: "zero slot table page size" });
+        }
+        let area = (thunks + slots * crate::arch::THUNK).div_ceil(page).checked_mul(page)
             .ok_or(RunModeError::NotBuilt { what: "invalid or overflowing slot table alignment" })?;
         let whole = crate::drive::REACH as usize;
         let hot = whole - HOT_BYTES;
@@ -3840,10 +3847,9 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         // Reserve one dedicated data tail page inside the same virtual reservation for
         // `blaze_poll_page` so PC-relative `adrp` (±4 GiB) / `pc32` (±2 GiB) from every placed
         // instruction reaches it by construction regardless of ASLR or huge in-process arenas.
-        #[cfg(unix)]
-        let mut code = crate::sys::Code::map_with_data(layout.whole, page).map_err(RunModeError::Sys)?;
-        #[cfg(not(unix))]
-        let mut code = crate::sys::Code::map(layout.whole).map_err(RunModeError::Sys)?;
+        let mut mapping = crate::drive::DeferredCode::unpublished(layout.whole, if cfg!(unix) { page } else { 0 })
+            .map_err(RunModeError::Sys)?;
+        let code = mapping.code();
         let base = code.base();
         let shared = crate::table::Shared::new(
             MOST_SLOTS,
@@ -3863,8 +3869,7 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         let next = layout.area;
         let mut init_batch = code.begin_patch_batch();
         if image_mode == ImageLoadMode::ParentDriven {
-            // Parent-driven guest code can outlive the control thread's NativeMemory.
-            let context = std::sync::Arc::into_raw(std::sync::Arc::clone(&shared)) as u64;
+            let context = std::sync::Arc::as_ptr(&shared).expose_provenance() as u64;
             let entry = crate::arch::resolver as *const () as usize as u64;
             init_batch.write_exec(layout.stubs, &crate::arch::stub_head(context, entry)).map_err(RunModeError::Sys)?;
         }
@@ -3905,7 +3910,12 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         // keeps the original process-lifetime handler chain across runs.
         unsafe { fault_report::install(regions) }?;
         let data_base = map_data()?;
-        let batched_code = BatchedCode::new(code, alloc);
+        // Guest code can outlive the control thread. Retain its stub context
+        // only after the last fallible step, alongside the published mapping.
+        if image_mode == ImageLoadMode::ParentDriven {
+            core::mem::forget(std::sync::Arc::clone(&shared));
+        }
+        let batched_code = BatchedCode::new(mapping.publish(), alloc);
         Ok(NativeMemory {
             bind,
             code: batched_code,
@@ -3960,7 +3970,8 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
                     left: DATA_BYTES.saturating_sub(self.data_next) as u64,
                 });
             }
-            let commit_end = end.checked_next_multiple_of(self.page_size)
+            // sys::page validated the page size before reserving this mapping.
+            let commit_end = end.div_ceil(self.page_size).checked_mul(self.page_size)
                 .ok_or(RunModeError::DataFull { want: end as u64, left: DATA_BYTES.saturating_sub(self.data_next) as u64 })?
                 .min(DATA_BYTES);
             let delta = commit_end - self.data_committed;
@@ -4042,7 +4053,8 @@ fn reservation(base: u64, next: usize, limit: usize, len: usize, align: usize) -
     if align == 0 {
         return None;
     }
-    let at = base.checked_add(next as u64)?.checked_next_multiple_of(align as u64)?;
+    let align = align as u64;
+    let at = base.checked_add(next as u64)?.div_ceil(align).checked_mul(align)?;
     let end = at.checked_add(len as u64)?.checked_sub(base)?;
     let Ok(end) = usize::try_from(end) else { return None };
     (end <= limit).then_some((at, end))
@@ -4331,7 +4343,8 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn note(&mut self, row: fault_report::Row) {
-        fault_report::note(row);
+        let hot = self.at(self.layout.hot)..self.at(self.layout.whole);
+        fault_report::note_in_reservation(row, hot.contains(&row.at));
     }
 
     fn ensure_observe_stub(&mut self, slot: SlotId, kind: ObserveKind) -> Result<u64, RunModeError> {
@@ -4682,23 +4695,26 @@ fn stop_with(args: fmt::Arguments<'_>) -> ! {
 #[cfg(unix)]
 fn send(fd: i32, mut bytes: &[u8]) -> Result<(), RunModeError> {
     use blaze_sys::posix::io;
+    use blaze_sys::posix::net::{self, MsgFlags};
     use blaze_sys::{Errno, Fd, Timespec};
 
     // The socket held for the whole write, so a crash report's frame never lands inside it.
     let _held = fault_report::hold_channel()?;
     let fd = Fd::new(fd);
-    let timeout = Timespec::from_duration(core::time::Duration::from_nanos(ASK_BOUND.0));
+    let started = std::time::Instant::now();
+    let bound = core::time::Duration::from_nanos(ASK_BOUND.0);
     while !bytes.is_empty() {
         let mut poll = [io::PollFd::new(fd, io::PollEvents::OUT)];
         // The wait "run mode: room on the parent's socket", bounded by the ask's own bound.
-        match io::poll(&mut poll, Some(timeout)) {
-            Ok(0) => {
-                return Err(RunModeError::Socket {
-                    call: "poll (run mode: room on the parent's socket; deadline passed)",
-                    errno: i32::from(Errno::TimedOut.raw()),
-                });
-            }
-            Err(Errno::Intr) => continue,
+        let remaining = bound.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(RunModeError::Socket {
+                call: "poll (run mode: room on the parent's socket; deadline passed)",
+                errno: i32::from(Errno::TimedOut.raw()),
+            });
+        }
+        match io::poll(&mut poll, Some(Timespec::from_duration(remaining))) {
+            Ok(0) | Err(Errno::Intr) => continue,
             Err(err) => {
                 return Err(RunModeError::Socket {
                     call: "poll (run mode: room on the parent's socket)",
@@ -4707,10 +4723,11 @@ fn send(fd: i32, mut bytes: &[u8]) -> Result<(), RunModeError> {
             }
             Ok(_) => {}
         }
-        match io::write(fd, bytes) {
+        // Writable need only mean room for part of the frame. Never block
+        // past the deadline holding the crash reporter's channel.
+        match net::send(fd, bytes, MsgFlags::DONT_WAIT | MsgFlags::NO_SIGNAL) {
             Ok(n) if n > 0 => bytes = &bytes[n..],
-            // The same write, interrupted before a byte moved: not a retry of a failed one.
-            Err(Errno::Intr) => {}
+            Err(Errno::Intr | Errno::Again) => {}
             Err(err) => {
                 return Err(RunModeError::Socket {
                     call: "write (run mode: a frame to the parent)",
@@ -4734,6 +4751,7 @@ fn send(fd: i32, mut bytes: &[u8]) -> Result<(), RunModeError> {
 #[cfg(unix)]
 fn read_socket(fd: i32, shared: std::sync::Arc<crate::table::Shared>) {
     use blaze_sys::posix::io;
+    use blaze_sys::posix::net::{self, MsgFlags};
     use blaze_sys::{Errno, Fd, Timespec};
 
     use crate::table::Event as Queued;
@@ -4767,7 +4785,9 @@ fn read_socket(fd: i32, shared: std::sync::Arc<crate::table::Shared>) {
         if shared.is_stopping() {
             return;
         }
-        match io::read(fd, &mut buffer) {
+        // On Darwin shutdown joins this reader without a shutdown(2) wake.
+        // Stale readiness must return to the bounded poll and stop check.
+        match net::recv(fd, &mut buffer, MsgFlags::DONT_WAIT) {
             Ok(0) => {
                 if !shared.is_stopping() {
                     shared.send(Queued::Closed(format_errno("read (the parent closed the socket)", 0)));
@@ -4782,7 +4802,7 @@ fn read_socket(fd: i32, shared: std::sync::Arc<crate::table::Shared>) {
                 chunk.extend_from_slice(&buffer[..n]);
                 shared.send(Queued::Frame(chunk));
             }
-            Err(Errno::Intr) => {}
+            Err(Errno::Intr | Errno::Again) => {}
             Err(err) => {
                 if !shared.is_stopping() {
                     shared.send(Queued::Closed(format_errno("read", i32::from(err.raw()))));
@@ -4936,6 +4956,15 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
             };
             let adopted = adopted.with_run(entry_registry);
             let _exit_quiesce = shared_ref.arm_exit_quiesce();
+            // A dedicated thread runs guest TLS destructors after this closure
+            // returns, including after initializer failure or guest unwind.
+            // Keep its mutator and registry live until pthread teardown.
+            let adopted = if use_large_entry_thread {
+                adopted.defer_until_thread_exit();
+                None
+            } else {
+                Some(adopted)
+            };
             // The native library's initializers, on this entry thread, after the entry is numbered
             // and before it is called (native_lib.rs step 5): an executable's order. They may call
             // Rust words: each is a slot's thunk, served by the control thread, already in its loop.
@@ -7029,7 +7058,7 @@ mod boot_image_rt {
         let thunks = usize::try_from(h.geometry.thunks).map_err(|_| err("thunks overflow"))?;
 
         let expected_area_start = layout.area.checked_add(OBSERVE_VENEERS_BYTES)
-            .and_then(|end| end.checked_next_multiple_of(4096))
+            .and_then(|end| end.div_ceil(4096).checked_mul(4096))
             .ok_or_else(|| err("image area alignment overflow"))?;
         if img_page != page_size
             || words != layout.words

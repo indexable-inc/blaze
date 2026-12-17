@@ -8,7 +8,8 @@
 //! runs [`Child`]'s steps and the row; [`Effect::Stacks`] is `SIGQUIT` to the child,
 //! [`Effect::Kill`] is `SIGKILL` to its process group. One `poll` waits on every child's two
 //! pipes and a self-pipe its `SIGCHLD` handler writes, with the pool's next deadline as its
-//! timeout; every wake reaps with `waitpid(WNOHANG)` until none is left. Each result goes to
+//! timeout; every wake observes owned exits with `waitid(WNOWAIT | WNOHANG | WEXITED)` and
+//! reaps with `waitpid` after dispatching group kills. Each result goes to
 //! `sink` as it is decided, in the order the runs ended, with its row.
 //!
 //! In a child, the panic path calls [`panicked`] and the launcher's recording wrappers call
@@ -147,20 +148,20 @@ extern "C" fn on_child(_: c_int) {
     let fd = WAKE.load(Ordering::SeqCst);
     if fd >= 0 {
         // Retry EINTR. A full pipe already holds a wake.
-        signal_write(fd, &[1]);
+        preserving_errno(|| write_all(fd, &[1]));
     }
     WAKE_WRITERS.fetch_sub(1, Ordering::SeqCst);
 }
 
-fn signal_write(fd: c_int, bytes: &[u8]) {
-    // Darwin's write goes through libc. Save the entire interrupted C int,
+fn preserving_errno(f: impl FnOnce()) {
+    // Cover the Darwin stack walk as well as write. Save the entire interrupted C int,
     // even when it holds a value outside Errno's range. Linux uses raw syscalls.
     #[cfg(target_os = "macos")]
     let cell = signal::errno_ptr();
     #[cfg(target_os = "macos")]
     // SAFETY: this is the interrupted thread's live, aligned errno cell.
     let saved = unsafe { cell.read() };
-    write_all(fd, bytes);
+    f();
     #[cfg(target_os = "macos")]
     // SAFETY: still the same thread and live cell as above.
     unsafe { cell.write(saved) };
@@ -179,7 +180,7 @@ fn full_wake_pipe_preserves_interrupted_errno() {
     // SAFETY: only this thread accesses its own live errno cell.
     let observed = unsafe {
         let old = cell.replace(-12345);
-        signal_write(write.fd().raw(), &[1]);
+        preserving_errno(|| write_all(write.fd().raw(), &[1]));
         cell.replace(old)
     };
     assert_eq!(observed, -12345);
@@ -252,14 +253,21 @@ fn no_frameworks<'s>() -> Result<(), DriverError<'s>> {
 }
 
 fn pipe<'s>(row: Option<u32>) -> Result<[io::OwnedFd; 2], DriverError<'s>> {
+    #[cfg(target_os = "linux")]
+    let (read, write) = io::pipe2(io::PipeFlags::CLOSE_ON_EXEC).map_err(|err| sys_err("pipe2", err, row))?;
+    #[cfg(target_os = "macos")]
     let (read, write) = io::pipe().map_err(|err| sys_err("pipe", err, row))?;
+    // Darwin has no pipe2. Create and mark both ends inside the one-thread gate.
+    #[cfg(target_os = "macos")]
+    for fd in [read.fd(), write.fd()] {
+        io::set_close_on_exec(fd, true).map_err(|err| sys_err("fcntl(FD_CLOEXEC)", err, row))?;
+    }
     parent_end(read.fd(), row)?;
     Ok([read, write])
 }
 
 fn parent_end<'s>(fd: Fd, row: Option<u32>) -> Result<(), DriverError<'s>> {
-    io::set_close_on_exec(fd, true)
-        .and_then(|()| io::set_nonblocking(fd, true))
+    io::set_nonblocking(fd, true)
         .map_err(|err| sys_err("fcntl(O_NONBLOCK)", err, row))
 }
 
@@ -282,6 +290,85 @@ fn fork<'s>(proof: OneThread, row: u32) -> Result<pid_t, DriverError<'s>> {
         match unsafe { proc::fork() }.map_err(|err| sys_err("fork", err, Some(row)))? {
             blaze_sys::linux::Cloned::Child => Ok(0),
             blaze_sys::linux::Cloned::Parent(pid) => Ok(pid),
+        }
+    }
+}
+
+// A child may outlive both its pipes and its result. Only a terminal
+// consuming wait (or ECHILD) releases the pid.
+struct Unreaped(Option<pid_t>);
+
+impl Unreaped {
+    fn exited(&mut self) -> Result<Option<proc::Waited>, Errno> {
+        let Some(pid) = self.0 else { return Err(Errno::Child) };
+        let flags = proc::WaitFlags::EXITED | proc::WaitFlags::NO_HANG | proc::WaitFlags::NO_WAIT;
+        loop {
+            match proc::wait_id(pid, flags) {
+                Err(Errno::Intr) => continue,
+                Err(Errno::Child) => {
+                    self.0 = None;
+                    return Err(Errno::Child);
+                }
+                Ok(exited) => return Ok(exited),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn reap(&mut self) -> Result<(), Errno> {
+        let Some(pid) = self.0 else { return Err(Errno::Child) };
+        loop {
+            match proc::wait_pid(pid, proc::WaitFlags::NONE) {
+                Err(Errno::Intr) => continue,
+                Err(Errno::Child) => {
+                    self.0 = None;
+                    return Err(Errno::Child);
+                }
+                Ok(Some((_, status))) => {
+                    if status.exit_code().is_some() || status.signal().is_some() {
+                        self.0 = None;
+                        return Ok(());
+                    }
+                }
+                Ok(None) => return Err(Errno::Inval),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+fn kill_group(pid: pid_t) -> Result<(), Errno> {
+    #[cfg(target_os = "linux")]
+    let killed = blaze_sys::linux::kill_group(pid, 9);
+    #[cfg(target_os = "macos")]
+    let killed = blaze_sys::seatbelt::kill_group(pid, 9);
+    match killed {
+        Ok(()) | Err(Errno::Srch) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+impl Drop for Unreaped {
+    fn drop(&mut self) {
+        let Some(pid) = self.0 else { return };
+        // Even setpgid may have failed. Target the child directly as well
+        // while its unreaped pid is still reserved by the kernel.
+        let report = |call: &str, err: Errno| {
+            let mut line = Line { bytes: [0; 256], len: 0 };
+            let _ = writeln!(line, "blaze: cleanup of child {pid}: {call} failed: errno {}", err.raw());
+            write_all(2, &line.bytes[..line.len]);
+        };
+        if let Err(err) = kill_group(pid) {
+            report("kill_group", err);
+        }
+        match signal::kill(pid, signal::SIGKILL) {
+            Ok(()) | Err(Errno::Srch) => {}
+            Err(err) => report("kill", err),
+        }
+        if let Err(err) = self.reap() {
+            if err != Errno::Child {
+                report("waitpid", err);
+            }
         }
     }
 }
@@ -410,6 +497,7 @@ fn grace_decision_retires_a_pipe_even_without_eof() {
 struct Wake {
     ends: [io::OwnedFd; 2],
     previous: signal::sigaction,
+    previous_mask: Option<signal::sigset_t>,
 }
 
 impl Wake {
@@ -424,7 +512,18 @@ impl Wake {
         // SAFETY: on_child is a permanent one-argument C handler. It uses
         // only lock-free atomics and an errno-preserving nonblocking write.
         match unsafe { signal::set_action(signal::SIGCHLD, &action) } {
-            Ok(previous) => Ok(Wake { ends, previous }),
+            Ok(previous) => {
+                // EOF can precede exit. A blocked SIGCHLD would leave poll
+                // asleep until the deadline and turn a pass into a timeout.
+                let mut wake = Wake { ends, previous, previous_mask: None };
+                let mut set = signal::SIGSET_EMPTY;
+                signal::add_to_set(&mut set, signal::SIGCHLD)
+                    .map_err(|err| sys_err("sigaddset(SIGCHLD)", err, None))?;
+                let mask = signal::set_mask(signal::SIG_UNBLOCK, &set)
+                    .map_err(|err| sys_err("unblock SIGCHLD", err, None))?;
+                wake.previous_mask = Some(mask);
+                Ok(wake)
+            }
             Err(err) => {
                 WAKE.store(-1, Ordering::SeqCst);
                 Err(sys_err("sigaction(SIGCHLD)", err, None))
@@ -439,6 +538,13 @@ impl Drop for Wake {
         // In the sequentially consistent order each handler either sees
         // the disabled slot or has already incremented the count.
         WAKE.store(-2, Ordering::SeqCst);
+        if let Some(mask) = self.previous_mask {
+            if let Err(err) = signal::set_mask(signal::SIG_SETMASK, &mask) {
+                let mut line = Line { bytes: [0; 256], len: 0 };
+                let _ = writeln!(line, "blaze: could not restore signal mask: errno {}", err.raw());
+                write_all(2, &line.bytes[..line.len]);
+            }
+        }
         // SAFETY: restore the process's own action returned by installation,
         // including its handler signature, mask and flags.
         let restored = unsafe { signal::set_action(signal::SIGCHLD, &self.previous) };
@@ -481,7 +587,8 @@ pub fn run<'s, S: Suite>(
 
     let mut gate = Gate::new();
     let mut effects = guard(cap::Vec::<Effect>::new(), alloc);
-    let mut pipes = guard(cap::Vec::new(), alloc);
+    let mut pipes = guard(cap::Vec::<Pipes>::new(), alloc);
+    let mut children = guard(cap::Vec::<Unreaped>::new(), alloc);
     let mut polled = guard(cap::Vec::new(), alloc);
     let mut sources = guard(cap::Vec::new(), alloc);
     let mut buf = [0u8; 64 * 1024];
@@ -493,26 +600,28 @@ pub fn run<'s, S: Suite>(
         while at < effects.len() {
             match effects[at] {
                 Effect::Fork { row } => {
-                    let made = fork_one(suite, row, &mut gate, alloc)?;
+                    let (made, child) = fork_one(suite, row, &mut gate, alloc)?;
+                    // The pool routes bytes by pid, even while draining a
+                    // reaped child's remaining pipes during its grace period.
+                    if pipes.iter().any(|old| old.child == made.child) {
+                        return Err(sys_err("fork reused a draining child's pid", Errno::Busy, Some(row)));
+                    }
+                    children.push(child);
                     pool.forked(row, made.child, read_clock(clock)?).map_err(DriverError::Pool)?;
                     pipes.push(made);
                 }
                 Effect::Stacks { child } => {
                     // Signal to a child of ours; ESRCH (already gone) changes nothing.
-                    let _ = signal::kill(child.0 as pid_t, signal::SIGQUIT);
+                    match signal::kill(child.0 as pid_t, signal::SIGQUIT) {
+                        Ok(()) | Err(Errno::Srch) => {}
+                        Err(err) => return Err(sys_err("kill(SIGQUIT)", err, None)),
+                    }
                 }
                 Effect::Kill { child } => {
                     // Our child's process group (its pid, set by both sides before any test code
                     // ran), through blaze-sys's one group kill (D177). A group already gone
                     // (ESRCH) is the end the kill asks for; any other answer is named.
-                    #[cfg(target_os = "linux")]
-                    let killed = blaze_sys::linux::kill_group(child.0 as i32, 9);
-                    #[cfg(target_os = "macos")]
-                    let killed = blaze_sys::seatbelt::kill_group(child.0 as i32, 9);
-                    match killed {
-                        Ok(()) | Err(Errno::Srch) => {}
-                        Err(errno) => return Err(DriverError::Call { call: "kill_group", errno: i32::from(errno.raw()), row: None }),
-                    }
+                    kill_group(child.0 as pid_t).map_err(|err| sys_err("kill_group", err, None))?;
                 }
             }
             at += 1;
@@ -586,23 +695,48 @@ pub fn run<'s, S: Suite>(
             }
         }
         pipes.truncate(kept);
-        loop {
-            let reaped = match proc::wait_pid(-1, proc::WaitFlags::NO_HANG) {
-                Ok(Some(reaped)) => reaped,
-                Ok(None) | Err(Errno::Child) => break,
-                Err(err) => return Err(sys_err("waitpid", err, None)),
+        // bytes and exited can both request group kills. Dispatch those
+        // before waitpid releases the leader's pid for reuse by another
+        // process group, even if the clock or another callback fails.
+        let flush_kills = |pending: &mut cap::Vec<Effect>| {
+            for &effect in pending.iter() {
+                match effect {
+                    Effect::Kill { child } => {
+                        kill_group(child.0 as pid_t).map_err(|err| sys_err("kill_group", err, None))?;
+                    }
+                    Effect::Stacks { .. } | Effect::Fork { .. } => {
+                        return Err(sys_err("unexpected effect while draining pipes", Errno::Inval, None));
+                    }
+                }
+            }
+            pending.clear();
+            Ok(())
+        };
+        flush_kills(&mut effects)?;
+        // A callback's unrelated child belongs to its own waiter.
+        let mut at = 0;
+        while at < children.len() {
+            let exited = match children[at].exited() {
+                Ok(Some(exited)) => exited,
+                Ok(None) => {
+                    at += 1;
+                    continue;
+                }
+                Err(err) => return Err(sys_err("waitid", err, None)),
             };
-            let (pid, raw_status) = reaped;
-            let status = if let Some(code) = raw_status.exit_code() {
-                Status::Exited { code }
-            } else if let Some(number) = raw_status.signal() {
-                Status::Signaled { number }
-            } else {
-                return Err(DriverError::Call { call: "waitpid: a status neither exited nor signaled", errno: raw_status.0, row: None });
+            let status = match exited.ended {
+                proc::Ended::Exited(code) => Status::Exited { code },
+                proc::Ended::Signaled(number) => Status::Signaled { number },
+                proc::Ended::Other(code, _) => {
+                    return Err(DriverError::Call { call: "waitid: unexpected si_code", errno: code, row: None });
+                }
             };
             // A child can exit during the pipe drain, after both the poll
-            // timestamp and its deadline. Give the pool the actual reap time.
-            pool.exited(ChildId(pid as u32), status, read_clock(clock)?, &mut effects).map_err(DriverError::Pool)?;
+            // timestamp and its deadline. Give the pool the observation time.
+            pool.exited(ChildId(exited.pid as u32), status, read_clock(clock)?, &mut effects).map_err(DriverError::Pool)?;
+            flush_kills(&mut effects)?;
+            children[at].reap().map_err(|err| sys_err("waitpid", err, None))?;
+            drop(children.remove_swap(at));
         }
     }
     }
@@ -614,19 +748,20 @@ fn fork_one<'s, S: Suite>(
     row: u32,
     gate: &mut Gate,
     alloc: Alloc<'_>,
-) -> Result<Pipes, DriverError<'s>> {
+) -> Result<(Pipes, Unreaped), DriverError<'s>> {
     let mut child = Child::new(suite.spec(row), alloc).map_err(|error| DriverError::Spec { row, error })?;
-    let [report, report_write] = pipe(Some(row))?;
-    let [output, output_write] = pipe(Some(row))?;
     let proof = gate.check(threads()?).map_err(DriverError::Fork)?;
     // User callbacks, including suite.spec above, may have loaded an image.
     no_frameworks()?;
+    let [report, report_write] = pipe(Some(row))?;
+    let [output, output_write] = pipe(Some(row))?;
     let pid = fork(proof, row)?;
     if pid == 0 {
         // The child. The zygote's descriptors (its self-pipe, the other children's pipes, the
         // read ends here) are closed by the descriptors step: every one above 3.
         child_main(suite, row, &mut child, report_write.fd().raw(), output_write.fd().raw(), alloc);
     }
+    let unreaped = Unreaped(Some(pid));
     // The write ends are the child's now; close the zygote's copies so EOF arrives when the child's do.
     drop((report_write, output_write));
     // The child sets its own group first; this closes the window before it does. ESRCH: it has
@@ -637,7 +772,7 @@ fn fork_one<'s, S: Suite>(
             return Err(sys_err("setpgid", err, Some(row)));
         }
     }
-    Ok(Pipes { row, child: ChildId(pid as u32), report: Some(report), output: Some(output) })
+    Ok((Pipes { row, child: ChildId(pid as u32), report: Some(report), output: Some(output) }, unreaped))
 }
 
 // In a child.
@@ -866,6 +1001,10 @@ fn write_report(running: &mut Running<'_, '_, '_>, ending: Ending<'_>) -> i32 {
 
 /// `SIGQUIT`: this thread's return addresses, as one `Stacks` message on descriptor 3.
 extern "C" fn on_stacks(_: c_int) {
+    preserving_errno(write_stacks);
+}
+
+fn write_stacks() {
     let (low, high) = (STACK_LOW.load(Ordering::Relaxed), STACK_HIGH.load(Ordering::Relaxed));
     let mut frames = [0u64; FRAMES_CAP];
     let mut count = 0;
@@ -892,7 +1031,7 @@ extern "C" fn on_stacks(_: c_int) {
     }
     let mut message = [0u8; STACKS_CAP];
     if let Ok(len) = wire::encode_stacks_into(ROW.load(Ordering::Relaxed), &frames[..count], &mut message) {
-        signal_write(3, &message[..len]);
+        write_all(3, &message[..len]);
     }
 }
 
@@ -921,21 +1060,28 @@ fn descriptors(report: c_int, output: c_int, alloc: Alloc<'_>) -> Option<i32> {
     // Move report/output above 3 first so no target fd (0..=3) is clobbered before it is copied.
     // `into_raw` transfers ownership to `close_above_three` below (so opening `/dev/null` at fd 0
     // is never dropped closed).
-    let report = match io::dup_at_least(Fd::new(report), 4, false) {
+    let report = match io::dup_at_least(Fd::new(report), 4, true) {
         Ok(fd) => fd.into_raw(),
         Err(err) => return Some(i32::from(err.raw())),
     };
-    let output = match io::dup_at_least(Fd::new(output), 4, false) {
+    let output = match io::dup_at_least(Fd::new(output), 4, true) {
         Ok(fd) => fd.into_raw(),
         Err(err) => return Some(i32::from(err.raw())),
     };
-    let null = match io::open(Path::new(c"/dev/null"), io::OpenFlags::READ, 0) {
+    let null = match io::open(Path::new(c"/dev/null"), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0) {
         Ok(fd) => fd.into_raw(),
         Err(err) => return Some(i32::from(err.raw())),
     };
     for (from, to) in [(null, 0), (output, 1), (output, 2), (report, 3)] {
         if let Err(err) = io::dup2(Fd::new(from), Fd::new(to)) {
             return Some(i32::from(err.raw()));
+        }
+        // dup2 clears CLOEXEC except on a self-copy. Only stdin/stdout/stderr
+        // survive exec: a subprocess must not keep the report writer alive.
+        if to == 3 || from == to {
+            if let Err(err) = io::set_close_on_exec(Fd::new(to), to == 3) {
+                return Some(i32::from(err.raw()));
+            }
         }
     }
     // Only now is fd 3 the report pipe. An earlier SIGQUIT must never

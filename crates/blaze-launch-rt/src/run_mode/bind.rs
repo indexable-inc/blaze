@@ -530,6 +530,7 @@ unsafe extern "C" fn traced_getenv(name: *const c_char) -> *mut c_char {
 /// threads report WHO held the lock and WHERE they acquired it (YourKit/Tracy lock attribution).
 #[cfg(unix)]
 struct LockSlot {
+    sequence: core::sync::atomic::AtomicU64,
     mutex: core::sync::atomic::AtomicU64,
     holder_tid: core::sync::atomic::AtomicU32,
     holder_pc: core::sync::atomic::AtomicU64,
@@ -539,10 +540,27 @@ struct LockSlot {
 impl LockSlot {
     const fn empty() -> Self {
         Self {
+            sequence: core::sync::atomic::AtomicU64::new(0),
             mutex: core::sync::atomic::AtomicU64::new(0),
             holder_tid: core::sync::atomic::AtomicU32::new(0),
             holder_pc: core::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    // Colliding mutexes have independent owners. Only one may replace the
+    // tuple at a time. Lose a sample on contention, never wait inside a hook.
+    fn replace(&self, seq: u64, mutex: u64, tid: u32, pc: u64) {
+        use core::sync::atomic::{Ordering, fence};
+        if seq & 1 != 0 || self.sequence.compare_exchange(
+            seq, seq.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed,
+        ).is_err() {
+            return;
+        }
+        fence(Ordering::Release);
+        self.mutex.store(mutex, Ordering::Relaxed);
+        self.holder_tid.store(tid, Ordering::Relaxed);
+        self.holder_pc.store(pc, Ordering::Relaxed);
+        self.sequence.store(seq.wrapping_add(2), Ordering::Release);
     }
 }
 
@@ -560,10 +578,17 @@ fn lock_slot_idx(mutex_addr: u64) -> usize {
 #[cfg(unix)]
 #[inline]
 fn read_lock_holder(mutex_addr: u64) -> (u32, u64) {
-    use core::sync::atomic::Ordering;
+    use core::sync::atomic::{Ordering, fence};
     let slot = &LOCK_HOLDERS[lock_slot_idx(mutex_addr)];
-    if slot.mutex.load(Ordering::Acquire) == mutex_addr {
-        (slot.holder_tid.load(Ordering::Acquire), slot.holder_pc.load(Ordering::Relaxed))
+    let seq = slot.sequence.load(Ordering::Acquire);
+    if seq & 1 != 0 || slot.mutex.load(Ordering::Relaxed) != mutex_addr {
+        return (0, 0);
+    }
+    let holder = (slot.holder_tid.load(Ordering::Relaxed), slot.holder_pc.load(Ordering::Relaxed));
+    // Seeing any replacement field orders its odd claim before the recheck.
+    fence(Ordering::Acquire);
+    if slot.sequence.load(Ordering::Relaxed) == seq {
+        holder
     } else {
         (0, 0)
     }
@@ -572,11 +597,8 @@ fn read_lock_holder(mutex_addr: u64) -> (u32, u64) {
 #[cfg(unix)]
 #[inline]
 fn set_lock_holder(mutex_addr: u64, tid: u32, pc: u64) {
-    use core::sync::atomic::Ordering;
     let slot = &LOCK_HOLDERS[lock_slot_idx(mutex_addr)];
-    slot.holder_pc.store(pc, Ordering::Relaxed);
-    slot.holder_tid.store(tid, Ordering::Release);
-    slot.mutex.store(mutex_addr, Ordering::Release);
+    slot.replace(slot.sequence.load(core::sync::atomic::Ordering::Relaxed), mutex_addr, tid, pc);
 }
 
 #[cfg(unix)]
@@ -584,9 +606,10 @@ fn set_lock_holder(mutex_addr: u64, tid: u32, pc: u64) {
 fn clear_lock_holder(mutex_addr: u64, tid: u32) {
     use core::sync::atomic::Ordering;
     let slot = &LOCK_HOLDERS[lock_slot_idx(mutex_addr)];
-    if slot.mutex.load(Ordering::Acquire) == mutex_addr && slot.holder_tid.load(Ordering::Acquire) == tid {
-        slot.holder_tid.store(0, Ordering::Release);
-        slot.mutex.store(0, Ordering::Release);
+    let seq = slot.sequence.load(Ordering::Acquire);
+    if slot.mutex.load(Ordering::Relaxed) == mutex_addr && slot.holder_tid.load(Ordering::Relaxed) == tid {
+        // Conditional on the exact generation we inspected, even for a reused address.
+        slot.replace(seq, 0, 0, 0);
     }
 }
 

@@ -213,8 +213,8 @@ pub unsafe extern "C" fn iterate(
         return ended;
     }
     let (base, len, fd) = {
-        let mut table = TABLE.lock();
-        let Some(table) = table.as_mut() else { return 0 };
+        let mut guard = TABLE.lock();
+        let Some(table) = guard.as_mut() else { return 0 };
         // Decided once: after the first refusal the process has no symbol file of placed code,
         // says so once, and is not asked again (no retry per backtrace).
         if table.off.is_some() {
@@ -229,6 +229,8 @@ pub unsafe extern "C" fn iterate(
                 }
                 Err(why) => {
                     table.off = Some(why);
+                    // A full stderr pipe must not block code placement in add().
+                    drop(guard);
                     // The process goes on whether or not this line could be written; the
                     // line's `write_str` never fails.
                     let mut line = Line::new();

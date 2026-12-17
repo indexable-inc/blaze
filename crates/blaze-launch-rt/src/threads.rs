@@ -21,10 +21,6 @@
 
 #[cfg(unix)]
 use core::ffi::c_void;
-#[cfg(target_os = "linux")]
-use core::sync::atomic::AtomicBool;
-#[cfg(target_os = "linux")]
-use core::sync::atomic::AtomicPtr;
 #[cfg(unix)]
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -36,60 +32,18 @@ use blaze_sys::posix::thread;
 use crate::table::Birth;
 use crate::table::{Mutator, Shared};
 
-/// The pthread destructor key (encoded as key + 1), and on Linux the process
-/// exit quiesce hook's registration flag and leaked [`Shared`].
+/// The pthread destructor key (encoded as key + 1).
 #[cfg(unix)]
-struct ThreadState {
-    #[cfg(target_os = "linux")]
-    shared: AtomicPtr<Shared>,
-    key: AtomicUsize,
-    #[cfg(target_os = "linux")]
-    exit_quiesce_registered: AtomicBool,
-}
-
-#[cfg(unix)]
-static STATE: ThreadState = ThreadState {
-    #[cfg(target_os = "linux")]
-    shared: AtomicPtr::new(core::ptr::null_mut()),
-    key: AtomicUsize::new(0),
-    #[cfg(target_os = "linux")]
-    exit_quiesce_registered: AtomicBool::new(false),
-};
-
-/// Returns the launcher's adopted [`Shared`] once [`adopt`] has run, or `None` before adoption.
-#[cfg(target_os = "linux")]
-pub(crate) fn adopted_shared() -> Option<&'static Shared> {
-    let ptr = STATE.shared.load(Ordering::Acquire);
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: `adopt` stored a leaked `Arc::into_raw` count that lives for the process.
-    Some(unsafe { &*ptr })
-}
-
-/// Claims the one-time Linux `__cxa_atexit` quiesce registration slot.
-#[cfg(target_os = "linux")]
-pub(crate) fn claim_exit_quiesce_registration() -> bool {
-    STATE
-        .exit_quiesce_registered
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-}
-
-/// Releases the one-time Linux `__cxa_atexit` registration slot if `__cxa_atexit` failed.
-#[cfg(target_os = "linux")]
-pub(crate) fn unclaim_exit_quiesce_registration() {
-    STATE.exit_quiesce_registered.store(false, Ordering::Release);
-}
+static KEY: AtomicUsize = AtomicUsize::new(0);
 
 /// Inherit the parent's run at pthread_create, before a detached child can outlive
-/// its parent. The process-wide Shared pointer may already name a different run.
+/// its parent.
 #[cfg(unix)]
 #[thread_local]
 static RUN: core::cell::RefCell<Option<Arc<crate::unwind_reg::RunRegistry>>> = core::cell::RefCell::new(None);
 
-/// The same mutator's launcher. A concurrent adoption may change the process exit
-/// hook's target, but must never redirect this thread's children to another epoch.
+/// The same mutator's launcher. A concurrent adoption must never redirect
+/// this thread's children to another epoch.
 #[cfg(unix)]
 #[thread_local]
 static LAUNCHER: core::cell::RefCell<Option<Arc<Shared>>> = core::cell::RefCell::new(None);
@@ -151,7 +105,7 @@ impl AdoptedMain {
         self
     }
 
-    /// Transfers this thread's [`Mutator`] and sampler registration onto `STATE.key`'s
+    /// Transfers this thread's [`Mutator`] and sampler registration onto `KEY`'s
     /// `ROUNDS`-round pthread destructor ([`ended`]) so guest TLS destructors (including the
     /// indexed-TLS `ender` stub) execute while this thread is still an active mutator.
     /// A failed binding must stop before the mutator can retire under live destructors.
@@ -228,10 +182,7 @@ fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::r
     if LAUNCHER.borrow().is_some() {
         return Err(i32::from(blaze_sys::Errno::Busy.raw()));
     }
-    ensure_key(&STATE.key, Some(ended))?;
-    // The Linux exit hook can load this pointer even after the entry thread exits.
-    #[cfg(target_os = "linux")]
-    STATE.shared.store(Arc::into_raw(Arc::clone(shared)).cast_mut(), Ordering::Release);
+    ensure_key(&KEY, Some(ended))?;
     let me = shared.birth().begin();
     *LAUNCHER.borrow_mut() = Some(Arc::clone(shared));
     let sampled = crate::sample::register::enter(me.thread().0);
@@ -273,7 +224,7 @@ pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
 #[cfg(unix)]
 // SAFETY: callers hand off a unique Box::into_raw value on its owning thread.
 unsafe fn arm_ending(ending: *mut Ending) {
-    let Some(key) = STATE.key.load(Ordering::Acquire).checked_sub(1) else {
+    let Some(key) = KEY.load(Ordering::Acquire).checked_sub(1) else {
         crate::stub_wait::Line::new().text("blaze: missing guest pthread teardown key\n").stop();
     };
     // SAFETY: adoption published this key with the Ending destructor.

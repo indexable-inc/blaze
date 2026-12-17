@@ -1023,6 +1023,11 @@ impl<'a> JitScheduler<'a> {
             if let Some(w) = waiter {
                 self.on_demand_trap(symbol_key, w, dep_affinity, out);
             }
+            // A re-probe after ResumeBlockedDemand already has waiters and
+            // need not supply a new one. No dependency remains to wake them.
+            if self.blocked.get(&symbol_key).is_some_and(|blk| blk.waiting_on.is_none()) {
+                self.queue_resumed(symbol_key.run, symbol_key.symbol, dep_affinity, out);
+            }
             return;
         }
 
