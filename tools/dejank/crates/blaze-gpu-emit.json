@@ -114,6 +114,16 @@
         "crates/blaze-gpu-emit/src/sim_dst.rs",
         "crates/blaze-gpu-emit/src/verify.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H298",
+      "severity": "P2",
+      "summary": "Remove the Stage-0 slice chunk_by call from GPU hot reload",
+      "mechanism": "Scan contiguous equal keys in the sorted snapshot index. Preserve the first old match for repeated new keys and report every unmatched removal.",
+      "files": [
+        "crates/blaze-gpu-emit/src/hot_gpu.rs"
+      ]
     }
   ],
   "open": [],
@@ -135,6 +145,7 @@
     "H213 added lexical checks for shader identifiers and checked uniform field bounds, alignment and overlap. Metal attention uses coordinate masks and aligned staging. Cooperative lowering checks actual dataflow. Evaluation propagates NaNs and constant gradients no longer depend on multiplying primal values by zero.",
     "H213 uses map_or in placement.rs to preserve hardware ranking on Stage-0. Review was source-only. No builds, tests or device execution ran. Opaque field hashes leave aggregate strides to the producer. Dynamic divisors and indices remain unproven.",
     "H237 source audit — Checked blaze-blake3, blaze-hw-probe, blaze-ids, blaze-lir, blaze-own and dev dependency blaze-sim against workspace sources. SPIR-V interning uses ordered maps. The CPU LIR rational exponential still differs from exp even under STRICT, giving 0.4 at -1 instead of approximately 0.367879. Dynamic indices remain producer obligations. No compilation or tests ran.",
-    "H265 after #4098. Replaced 25 unsigned div_ceil calls across dispatch (16), placement (8) and ANE stride (1). A private macro evaluates operands once and increments the quotient only for a remainder, including in const code. No API drift found in LIR builders and verification, hardware profiles, allocator and teardown traits, IDs, BLAKE3 or simulation. Static source review against origin/main only. No compilation or tests ran."
+    "H265 after #4098. Replaced 25 unsigned div_ceil calls across dispatch (16), placement (8) and ANE stride (1). A private macro evaluates operands once and increments the quotient only for a remainder, including in const code. No API drift found in LIR builders and verification, hardware profiles, allocator and teardown traits, IDs, BLAKE3 or simulation. Static source review against origin/main only. No compilation or tests ran.",
+    "H298 static review. Replaced the remaining chunk_by in snapshot pairing. No hash-order leak found in shader emission, layouts or planning. GPU AIR is local. No mismatch found with LIR or hardware schedules. No compilation or tests ran."
   ]
 }
