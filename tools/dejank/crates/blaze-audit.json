@@ -54,6 +54,20 @@
         "crates/blaze-audit/src/tests.rs",
         "crates/blaze-audit/src/tree.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H226",
+      "severity": "P1",
+      "summary": "Bound tree paths and link resolution, validate registry names and recheck advisory pins at consumption",
+      "mechanism": "Count active link expansions separately from completed links and retain the 40-hop cap. Limit tree paths and link targets to 4096 bytes, resolved depth to 256 components and listing names to 128 MiB total. Bound database inputs, preserve sibling checkout paths, reuse blaze-fetch index name validation before driver callbacks and verify the supplied database digest against the current pins. Added regression cases for cycles, repeated links, path limits and stale database inputs.",
+      "files": [
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-audit/src/audit.rs",
+        "crates/blaze-audit/src/policy.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/tree.rs"
+      ]
     }
   ],
   "open": [],
@@ -66,6 +80,7 @@
     "SemVer 2.0.0 precedence, pre-release Op::Less bounds, symlink-safe tree hashing, fail-closed yanked parsing, exhaustive pin/source enums, and duplicate-advisory detection are hardened by construction (#3912).",
     "Cross-crate digest and Git OID seams verified (#3936, #3975): lib.rs consumes blaze_fetch::Digest with ct_eq_digest, and pins/source/fetch share blaze_manifest::lock::{is_git_commit, is_git_oid, is_git_url} for consistent 40-hex SHA-1 and 64-hex SHA-256 handling.",
     "Preserves #![forbid(unsafe_code)] and #![no_std] outside tests (#3936, #3975).",
-    "Wave-4 panic-free untrusted-input sweep (#4058, H177) closed remaining advisory/date/pin/policy/tree/graph-traversal panic and overflow paths with zero open P0/P1 issues."
+    "Wave-4 panic-free untrusted-input sweep (#4058, H177) closed remaining advisory/date/pin/policy/tree/graph-traversal panic and overflow paths with zero open P0/P1 issues.",
+    "H226 static review only. This sans-IO crate receives bytes and digests. Filesystem traversal, no-follow opens, root containment, cache placement and using the same snapshot across verification and parsing remain driver obligations. No compilation or runtime tests were run."
   ]
 }

@@ -21,6 +21,7 @@ mod rules;
 mod types;
 
 pub use edits::{SpanEdit, apply_span_edits};
+pub(crate) use edits::try_apply_span_edits;
 pub use manifest::rewrite_manifest;
 pub(crate) use manifest::toml_string;
 pub use rules::{insert_no_std_header, map_std_leaf_no_std_core, rewrite_rust_no_std_core};
@@ -206,7 +207,7 @@ pub fn convert_workspace(
     // SOTA 1 (Pass B): whole-workspace cross-crate call-graph fixpoint threading `alloc` / `cx` /
     // `clock` / `env` / `rng`, explicit allocator lifetimes & return types, and intra- + cross-crate
     // call-site argument forwarding.
-    let total_cross_crate_call_rewrites = propagate_and_rewrite_workspace_capabilities(
+    let Some(total_cross_crate_call_rewrites) = propagate_and_rewrite_workspace_capabilities(
         &mut ws_files,
         alloc_strategy,
         &mut |summary_idx, edits| {
@@ -217,7 +218,9 @@ pub fn convert_workspace(
                 summary.ast_edits_applied = summary.ast_edits_applied.saturating_add(edits);
             }
         },
-    );
+    ) else {
+        return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() };
+    };
     for wf in ws_files {
         out_files.insert(wf.path, wf.src);
     }
@@ -688,11 +691,13 @@ pub fn rewrite_rust_source(
     }];
     let mut count_b = 0usize;
     // The count is of calls into another crate of the workspace: a one-file workspace has none.
-    let cross_crate = propagate_and_rewrite_workspace_capabilities(
+    let Some(cross_crate) = propagate_and_rewrite_workspace_capabilities(
         &mut bufs,
         alloc_strategy,
         &mut |_, edits| count_b = count_b.saturating_add(edits),
-    );
+    ) else {
+        return (src.to_owned(), 0, true);
+    };
     if cross_crate != 0 {
         return (src.to_owned(), 0, true);
     }

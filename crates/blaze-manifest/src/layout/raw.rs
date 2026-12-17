@@ -7,7 +7,7 @@ use blaze_own::{Alloc, BTreeMap, String, Vec};
 use blaze_toml::{Document, Item, Kind, Limits, Origin};
 use edition::PackageEdition;
 
-use super::meta::{AUTHORS, META_KEYS, README};
+use super::meta::{AUTHORS, LICENSE_FILE, META_KEYS, README};
 use super::{DepKind, ExtraKind, Feature, LayoutError, ManifestId, Span, Text};
 
 type It<'d, 't, 'id> = Item<'d, 't, 'id>;
@@ -18,6 +18,9 @@ pub(super) struct RawWorkspace<'a> {
     pub members: Option<Vec<(Text<'a>, Span), Alloc<'a>>>,
     /// Normalized literal prefixes for exclusion. Explicit membership takes precedence.
     prefixes: BTreeMap<Text<'a>, bool, Alloc<'a>>,
+    /// Glob suffixes indexed by their literal directory. Each ends with an additional
+    /// `/**` so a match on a directory can cover its subtree without rescanning every parent.
+    globs: BTreeMap<Text<'a>, Vec<(Text<'a>, Span), Alloc<'a>>, Alloc<'a>>,
     /// `workspace.package.edition`, read.
     pub edition: Option<PackageEdition>,
     /// Sorted by key once for every inherited edge.
@@ -32,19 +35,38 @@ pub(super) struct RawWorkspace<'a> {
 }
 
 impl<'a> RawWorkspace<'a> {
-    pub(super) fn excluded(&self, mut dir: &str) -> bool {
-        if self.prefixes.is_empty() {
-            return false;
+    pub(super) fn excluded(&self, dir: &str) -> Result<bool, LayoutError<'a>> {
+        if self.prefixes.is_empty() && self.globs.is_empty() {
+            return Ok(false);
         }
         let mut excluded = false;
+        let mut base = dir;
         loop {
-            match self.prefixes.get(dir) {
-                Some(true) => return false,
+            match self.prefixes.get(base) {
+                Some(true) => return Ok(false),
                 Some(false) => excluded = true,
                 None => {}
             }
-            let Some(up) = super::parent(dir) else { return excluded };
-            dir = up;
+            if !excluded {
+                if let Some(patterns) = self.globs.get(base) {
+                    // `base` is an ancestor of `dir`. A match excludes its entire subtree,
+                    // unless an explicit member wins higher up in the prefix index.
+                    for (subtree, at) in patterns.iter() {
+                        let invalid = || LayoutError::Expected { at: *at, key: "workspace.exclude", kind: "a valid path pattern" };
+                        let tail = dir.strip_prefix(base).ok_or_else(invalid)?.trim_start_matches('/');
+                        let direct = subtree.strip_suffix("/**").ok_or_else(invalid)?;
+                        // A trailing `/**` requires at least one more segment.
+                        if blaze_glob::PathPattern::new(direct).map_err(|_| invalid())?.matches(tail)
+                            || blaze_glob::PathPattern::new(subtree).map_err(|_| invalid())?.matches(tail)
+                        {
+                            excluded = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(up) = super::parent(base) else { return Ok(excluded) };
+            base = up;
         }
     }
 
@@ -320,12 +342,13 @@ pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>)
         starts.push(start);
         let r = Reader { text, starts, id, alloc };
         let root = doc.root();
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
         let workspace = match root.get("workspace") {
-            Some(ws) => Some(r.workspace(ws, path.rsplit_once('/').map_or("", |(dir, _)| dir))?),
+            Some(ws) => Some(r.workspace(ws, dir)?),
             None => None,
         };
         let package = match root.get("package") {
-            Some(package) => Some(r.package(root, package)?),
+            Some(package) => Some(r.package(root, package, dir)?),
             None => None,
         };
         if workspace.is_some() {
@@ -348,6 +371,11 @@ pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>)
         Ok(Raw { workspace, package, patches })
     })
     .map_err(|error| LayoutError::Toml { manifest: String::from_str_in(path, alloc), error })?
+}
+
+/// A file path must end in a filename, even before lexical normalization.
+pub(super) fn file_path(path: &str) -> bool {
+    !matches!(path.rsplit('/').next(), None | Some("" | "." | ".."))
 }
 
 const LINE_BLOCK: usize = 256;
@@ -412,13 +440,18 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
     }
 
+    /// Keep the first occurrence of each feature in declaration order. Authors may repeat.
     fn texts(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<Vec<Text<'a>, Alloc<'a>>, LayoutError<'a>> {
         if item.kind() != Kind::Array {
             return Err(self.expected(item, key, "an array of strings"));
         }
         let mut out = Vec::new_in(self.alloc);
+        let mut seen = BTreeMap::new_in(self.alloc);
         for entry in item.children() {
-            out.push(self.text(entry, key)?);
+            let text = entry.as_str().ok_or_else(|| self.expected(entry, key, "a string"))?;
+            if key == "authors" || seen.insert(text, ()).is_none() {
+                out.push(String::from_str_in(text, self.alloc));
+            }
         }
         Ok(out)
     }
@@ -432,30 +465,57 @@ impl<'s, 'a> Reader<'s, 'a> {
 
     fn workspace(&self, ws: It<'_, '_, '_>, root: &str) -> Result<RawWorkspace<'a>, LayoutError<'a>> {
         self.table(ws, "workspace")?;
-        let members = match ws.get("members") {
-            Some(members) => {
-                if members.kind() != Kind::Array {
-                    return Err(self.expected(members, "workspace.members", "an array of strings"));
+        let entries = |key: &str, field: &'static str| {
+            let mut out = Vec::new_in(self.alloc);
+            let mut seen = BTreeMap::new_in(self.alloc);
+            if let Some(list) = ws.get(key) {
+                if list.kind() != Kind::Array {
+                    return Err(self.expected(list, field, "an array of strings"));
                 }
-                let mut out = Vec::new_in(self.alloc);
-                for entry in members.children() {
-                    out.push((self.text(entry, "workspace.members")?, self.line(entry)));
+                for entry in list.children() {
+                    let path = entry.as_str().ok_or_else(|| self.expected(entry, field, "a string"))?;
+                    if path.is_empty() {
+                        return Err(self.expected(entry, field, "a nonempty path"));
+                    }
+                    if seen.insert(path, ()).is_none() {
+                        out.push((String::from_str_in(path, self.alloc), self.line(entry)));
+                    }
                 }
-                Some(out)
             }
+            Ok(out)
+        };
+        let members = match ws.get("members") {
+            Some(_) => Some(entries("members", "workspace.members")?),
             None => None,
         };
         let mut prefixes = BTreeMap::new_in(self.alloc);
-        if let Some(exclude) = ws.get("exclude") {
-            for entry in self.texts(exclude, "workspace.exclude")? {
-                // An exclusion outside the anchor cannot match a directory here.
-                if let Some(path) = super::join(root, &entry, self.alloc) {
+        let mut globs = BTreeMap::new_in(self.alloc);
+        if ws.get("exclude").is_some() {
+            for (entry, at) in entries("exclude", "workspace.exclude")? {
+                let invalid = || LayoutError::Expected { at, key: "workspace.exclude", kind: "a valid path pattern" };
+                let path = super::join(root, &entry, self.alloc).ok_or(LayoutError::OutsideAnchor { at })?;
+                if let Some(first) = entry.split('/').find(|s| s.contains(['*', '?', '['])) {
+                    // Keep the workspace root literal, even when its name contains glob
+                    // punctuation. A wildcard followed by `..` must not silently collapse
+                    // to a broader exclusion when no directory actually matched.
+                    let (prefix, tail) = entry.split_once(first).ok_or_else(invalid)?;
+                    if tail.split('/').any(|part| part == "..") {
+                        return Err(invalid());
+                    }
+                    let base = super::join(root, prefix, self.alloc).ok_or(LayoutError::OutsideAnchor { at })?;
+                    let pattern = path.strip_prefix(base.as_str()).ok_or_else(invalid)?.trim_start_matches('/');
+                    blaze_glob::PathPattern::new(pattern).map_err(|_| invalid())?;
+                    let mut subtree = String::from_str_in(pattern, self.alloc);
+                    subtree.push_str("/**");
+                    globs.entry(base).or_insert_with(|| Vec::new_in(self.alloc)).push((subtree, at));
+                } else {
                     prefixes.insert(path, false);
                 }
             }
             if let Some(entries) = &members {
-                for (entry, _) in entries.iter() {
-                    if let Some(path) = super::join(root, entry, self.alloc) {
+                for (entry, at) in entries.iter() {
+                    if !entry.contains(['*', '?', '[']) {
+                        let path = super::join(root, entry, self.alloc).ok_or(LayoutError::OutsideAnchor { at: *at })?;
                         prefixes.insert(path, true);
                     }
                 }
@@ -472,7 +532,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             version = self.opt_text(package, "version")?;
             for (at, (slot, key)) in meta.iter_mut().zip(META_KEYS).enumerate() {
                 if let Some(item) = package.get(key) {
-                    *slot = Some(self.meta_value(item, at, key)?);
+                    *slot = Some(self.meta_value(item, at, key, root)?);
                 }
             }
         }
@@ -482,13 +542,13 @@ impl<'s, 'a> Reader<'s, 'a> {
             dependencies.sort_unstable_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
         }
         let resolver = self.resolver(ws, "workspace.resolver")?;
-        Ok(RawWorkspace { members, prefixes, edition, dependencies, version, meta, resolver })
+        Ok(RawWorkspace { members, prefixes, globs, edition, dependencies, version, meta, resolver })
     }
 
     /// The metadata key `META_KEYS[at]`'s value `item` in the form a crate reads it (meta.rs):
     /// `authors` an array of strings joined with `:`; `readme` a path, `true` (`README.md`) or
     /// `false` (`""`); every other key a string.
-    fn meta_value(&self, item: It<'_, '_, '_>, at: usize, key: &'static str) -> Result<Text<'a>, LayoutError<'a>> {
+    fn meta_value(&self, item: It<'_, '_, '_>, at: usize, key: &'static str, dir: &str) -> Result<Text<'a>, LayoutError<'a>> {
         if at == AUTHORS {
             let authors = self.texts(item, key)?;
             let mut joined = String::new_in(self.alloc);
@@ -504,6 +564,17 @@ impl<'s, 'a> Reader<'s, 'a> {
             if let Some(on) = item.as_bool() {
                 return Ok(String::from_str_in(if on { "README.md" } else { "" }, self.alloc));
             }
+        }
+        if at == README || at == LICENSE_FILE {
+            let path = item.as_str().ok_or_else(|| self.expected(item, key, "a string"))?;
+            if !file_path(path) {
+                return Err(self.expected(item, key, "a file path"));
+            }
+            let joined = super::join(dir, path, self.alloc).ok_or(LayoutError::OutsideAnchor { at: self.line(item) })?;
+            if super::within(dir, &joined) {
+                return Err(self.expected(item, key, "a file, not a package directory or its ancestor"));
+            }
+            return Ok(super::meta::relative_to(&joined, dir, self.alloc));
         }
         self.text(item, key)
     }
@@ -535,7 +606,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
     }
 
-    fn package(&self, root: It<'_, '_, '_>, package: It<'_, '_, '_>) -> Result<RawPackage<'a>, LayoutError<'a>> {
+    fn package(&self, root: It<'_, '_, '_>, package: It<'_, '_, '_>, dir: &str) -> Result<RawPackage<'a>, LayoutError<'a>> {
         self.table(package, "package")?;
         let span = self.line(package);
         let name = match package.get("name") {
@@ -553,7 +624,13 @@ impl<'s, 'a> Reader<'s, 'a> {
             },
         };
         let workspace = match package.get("workspace") {
-            Some(item) => Some((self.text(item, "package.workspace")?, self.line(item))),
+            Some(item) => {
+                let path = self.text(item, "package.workspace")?;
+                if path.is_empty() || !super::relative_path(&path) {
+                    return Err(LayoutError::OutsideAnchor { at: self.line(item) });
+                }
+                Some((path, self.line(item)))
+            }
             None => None,
         };
         let autolib = self.opt_bool(package, "autolib")?.unwrap_or(true);
@@ -630,7 +707,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             if let Some(item) = package.get(key) {
                 *slot = match self.inherits(item, key)? {
                     true => RawMeta::Inherited(self.line(item)),
-                    false => RawMeta::Written(self.meta_value(item, at, key)?),
+                    false => RawMeta::Written(self.meta_value(item, at, key, dir)?),
                 };
             }
         }
@@ -788,6 +865,13 @@ impl<'s, 'a> Reader<'s, 'a> {
         raw.package = self.opt_text(dep, "package")?;
         raw.version = self.opt_text(dep, "version")?;
         raw.path = self.opt_text(dep, "path")?;
+        if let Some(path) = &raw.path {
+            // Absolute Unix dependencies are retained as Source::Outside, never joined.
+            let rel = path.strip_prefix('/').unwrap_or(path.as_str());
+            if rel.is_empty() || !super::relative_path(rel) {
+                return Err(self.expected(dep, "path", "a nonempty slash-separated dependency path"));
+            }
+        }
         raw.registry = self.opt_text(dep, "registry")?;
         raw.workspace = match self.opt_bool(dep, "workspace")? {
             None => false,

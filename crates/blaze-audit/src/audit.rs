@@ -39,7 +39,8 @@ pub enum DatabaseInput<'a> {
     Unset(String),
     /// The database's tree is not what `blaze.lock` pins, or is not pinned: it is not read.
     Refused(PinRefusedDatabase),
-    /// Read, after its tree matched its pin.
+    /// Parsed from the same immutable bytes used to compute `tree`. The driver
+    /// must retain those bytes across verification instead of reopening paths.
     Read { path: String, tree: Digest, database: &'a Database },
 }
 
@@ -217,6 +218,14 @@ pub fn audit(input: Input<'_>) -> Report {
 
     // Advisories.
     let mut used: Vec<&str, Global> = Vec::new_in(Global);
+    // A public input can be paired with pins from another snapshot.
+    let database = match database {
+        DatabaseInput::Read { path, tree, database } => match verify_database(pins, &path, &tree) {
+            Ok(()) => DatabaseInput::Read { path, tree, database },
+            Err(why) => DatabaseInput::Refused(why),
+        },
+        other @ (DatabaseInput::Unset(_) | DatabaseInput::Refused(_)) => other,
+    };
     let facts = match database {
         DatabaseInput::Unset(why) => {
             not_checked.push(format!("advisories: {why}"));
@@ -274,15 +283,16 @@ pub fn audit(input: Input<'_>) -> Report {
                     if let Some((fixed, compatible)) = fix(&advisory.patched_reqs, &locked) {
                         finding.compatible = compatible;
                         if compatible {
-                            finding.change = Some(match finding.chain.as_slice() {
-                                [member, _] => format!(
+                            finding.change = Some(if let [member, _] = finding.chain.as_slice() {
+                                format!(
                                     "in the manifest of `{member}`, `{} = \"{fixed}\"`",
                                     package.name
-                                ),
-                                _ => format!(
+                                )
+                            } else {
+                                format!(
                                     "only `Cargo.lock` moves: `{}` {version} → {fixed}, a compatible release; lock again",
                                     package.name
-                                ),
+                                )
                             });
                         }
                         finding.fix = Some(fixed.to_string());
@@ -345,6 +355,11 @@ pub fn audit(input: Input<'_>) -> Report {
                 };
                 // The registry as `Cargo.lock` names it: its `source`, prefix and all.
                 let url = package.source_text.as_str();
+                if let Err(why) = blaze_fetch::index::request::check_name(package.name.as_str()) {
+                    missing += 1;
+                    first_why.get_or_insert_with(|| format!("invalid registry index name: {why:?}"));
+                    continue;
+                }
                 let mut mismatch = false;
                 let said = match index.file(url, &package.name) {
                     None => Yanked::NotChecked("blaze has no index file of it".to_owned()),

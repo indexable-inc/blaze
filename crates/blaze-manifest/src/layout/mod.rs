@@ -499,6 +499,8 @@ pub struct Layout<'a> {
     by_path: BTreeMap<Text<'a>, u32, Alloc<'a>>,
     /// Directory to its entries, sorted by name (`None`: no such directory).
     listings: BTreeMap<Text<'a>, Option<Vec<(Text<'a>, bool), Alloc<'a>>>, Alloc<'a>>,
+    /// Listing answers are infallible. Report malformed entries on the next pass.
+    invalid_listing: bool,
     /// Whether the members' integration tests, examples and benches are read
     /// ([`Layout::with_test_targets`]); off by default.
     test_targets: bool,
@@ -541,6 +543,7 @@ impl<'a> Layout<'a> {
             manifests: Vec::new_in(alloc),
             by_path: BTreeMap::new_in(alloc),
             listings: BTreeMap::new_in(alloc),
+            invalid_listing: false,
             test_targets: false,
             path_packages: false,
         })
@@ -549,7 +552,10 @@ impl<'a> Layout<'a> {
     /// The text of the manifest at `path` (as a [`Need::Manifest`] named it), `None` when there
     /// is none; read now, so a manifest that is no TOML is refused here.
     pub fn manifest(&mut self, path: &str, text: Option<&str>) -> Result<(), LayoutError<'a>> {
-        if self.by_path.contains_key(path) {
+        let Some(path) = join("", path, self.alloc) else {
+            return Err(LayoutError::NoManifest { path: String::from_str_in(path, self.alloc) });
+        };
+        if self.by_path.contains_key(path.as_str()) {
             return Ok(());
         }
         let id = ManifestId(u32::try_from(self.manifests.len()).map_err(|_| LayoutError::Expected {
@@ -558,10 +564,9 @@ impl<'a> Layout<'a> {
             kind: "small enough for every manifest to have a distinct 32-bit ID",
         })?);
         let answer = match text {
-            Some(text) => Answer::Read(raw::read(text, id, path, self.alloc)?),
+            Some(text) => Answer::Read(raw::read(text, id, &path, self.alloc)?),
             None => Answer::Missing,
         };
-        let path = String::from_str_in(path, self.alloc);
         self.by_path.insert(path.clone_in(self.alloc), id.0);
         self.manifests.push((path, answer));
         Ok(())
@@ -570,18 +575,30 @@ impl<'a> Layout<'a> {
     /// The entries of the directory `dir` (as a [`Need::Listing`] named it), `None` when there
     /// is no such directory.
     pub fn listing(&mut self, dir: &str, entries: Option<&[Entry<'_>]>) {
+        let Some(dir) = join("", dir, self.alloc) else {
+            self.invalid_listing = true;
+            return;
+        };
         let entries = entries.map(|entries| {
             let mut out = Vec::with_capacity_in(entries.len(), self.alloc);
             for entry in entries {
+                // Every inferred target and glob appends a name as one component.
+                if matches!(entry.name, "" | "." | "..") || entry.name.contains('/') || !relative_path(entry.name) {
+                    self.invalid_listing = true;
+                    break;
+                }
                 out.push((String::from_str_in(entry.name, self.alloc), entry.is_dir));
             }
             // glob reads a directory's entries in name order; so do members and binaries here.
             out.sort_unstable();
             // Repeated entries must not multiply the frontier at every glob component.
             out.dedup();
+            if out.windows(2).any(|pair| matches!(pair, [a, b] if a.0 == b.0)) {
+                self.invalid_listing = true;
+            }
             out
         });
-        self.listings.insert(String::from_str_in(dir, self.alloc), entries);
+        self.listings.insert(dir, entries);
     }
 
     fn answer(&self, id: ManifestId) -> Option<&Answer<'a>> {
@@ -592,6 +609,13 @@ impl<'a> Layout<'a> {
     /// Everything the answers so far decide: the layout, or every request the reader can see
     /// it needs.
     pub fn pass(&self) -> Result<Pass<'a>, LayoutError<'a>> {
+        if self.invalid_listing {
+            return Err(LayoutError::Expected {
+                at: Span::new(ManifestId(u32::MAX), 0, 0),
+                key: "directory listing",
+                kind: "anchor-relative with one file or directory per single-component name",
+            });
+        }
         let mut p = Passing {
             layout: self,
             needs: Vec::new_in(self.alloc),
@@ -844,9 +868,10 @@ impl<'l, 'a> Passing<'l, 'a> {
                         // cargo's `find_path_deps`: `exclude` leaves out a glob's match as well
                         // as a path dependency; a path dependency outside the root's directory
                         // is not a member.
-                        if (is_path_dep && !within(&dir, &root_dir)) || ws.excluded(&dir) {
+                        if (is_path_dep && !within(&dir, &root_dir)) || ws.excluded(&dir)? {
                             continue;
                         }
+                        seen.insert(dir.clone_in(alloc), ());
                         let manifest = self.manifest_of(&dir);
                         self.prefetch(&dir, MemberRole::Workspace);
                         let (id, raw) = match self.look(&manifest) {
@@ -857,7 +882,6 @@ impl<'l, 'a> Passing<'l, 'a> {
                             Look::Missing => return Err(self.missing(&manifest)),
                             Look::Read(id, raw) => (id, raw),
                         };
-                        seen.insert(dir.clone_in(alloc), ());
                         let Some(package) = &raw.package else {
                             if dir == root_dir {
                                 continue;
@@ -868,7 +892,8 @@ impl<'l, 'a> Passing<'l, 'a> {
                             return Err(LayoutError::Expected { at: package.span, key: "workspace", kind: "absent in a non-root member" });
                         }
                         if let Some((rel, at)) = &package.workspace {
-                            if self.rooted(&dir, rel, *at)? != root_dir {
+                            let declared = join(&dir, rel, alloc).ok_or(LayoutError::OutsideAnchor { at: *at })?;
+                            if declared != root_dir {
                                 return Err(LayoutError::Expected { at: *at, key: "package.workspace", kind: "the root of the containing workspace" });
                             }
                         }
@@ -905,23 +930,20 @@ impl<'l, 'a> Passing<'l, 'a> {
         let mut patch_sources: BTreeMap<Text<'a>, Vec<(&Text<'a>, &RawDep<'a>), Alloc<'a>>, Alloc<'a>> = BTreeMap::new_in(alloc);
         let mut outside_patches: Vec<OutsidePatch<'a>, Alloc<'a>> = Vec::new_in(alloc);
         if self.layout.path_packages {
-            // `seen_paths` maps dir -> `required` (`true` once visited as a required path or
-            // successfully read, `false` if skipped while missing as an optional transitive patch
-            // dependency so a later required edge still reports `NoManifest`).
-            let mut seen_paths: BTreeMap<Text<'a>, bool, Alloc<'a>> = BTreeMap::new_in(alloc);
+            let mut seen_paths = BTreeMap::new_in(alloc);
             for member in members.iter() {
-                seen_paths.insert(member.dir.clone_in(alloc), true);
+                seen_paths.insert(member.dir.clone_in(alloc), ());
             }
-            // `(dir, optional)`: direct member path deps and direct `[patch]` entries are required
-            // (`optional = false`); transitive path deps of `[patch]` entries are `optional = true`
-            // so an unused patch with an absent transitive path dependency does not break layout.
+            // Pop the entire required member closure before visiting patch-only paths.
+            // Otherwise a patch can reach a package first and hide a missing required
+            // descendant. Direct patch manifests themselves are always required.
             let mut visit: Vec<(Text<'a>, bool), Alloc<'a>> = Vec::new_in(alloc);
             for (source_key, patch) in root_raw.patches.iter() {
                 if let Some(path) = &patch.path {
                     if let Some(joined) = join(&root_dir, path, alloc) {
                         let entry = patch_sources.entry(joined.clone_in(alloc)).or_insert_with(|| Vec::new_in(alloc));
                         entry.push((source_key, patch));
-                        visit.push((joined, false));
+                        visit.push((joined, true));
                     } else {
                         let package = patch.package.as_ref().unwrap_or(&patch.key);
                         outside_patches.push(OutsidePatch {
@@ -941,14 +963,12 @@ impl<'l, 'a> Passing<'l, 'a> {
                     }
                 }
             }
-            let mut at = 0usize;
-            while let Some((dir, optional)) = visit.get(at) {
-                let dir = dir.clone_in(alloc);
-                let optional = *optional;
-                at += 1;
-                if seen_paths.get(dir.as_str()).is_some_and(|&was_required| was_required || optional) {
+            while let Some((dir, patch_only)) = visit.pop() {
+                if seen_paths.contains_key(dir.as_str()) {
                     continue;
                 }
+                seen_paths.insert(dir.clone_in(alloc), ());
+                let optional = patch_only && !patch_sources.contains_key(dir.as_str());
                 let manifest = self.manifest_of(&dir);
                 self.prefetch(&dir, MemberRole::PathPackage);
                 let (id, raw) = match self.look(&manifest) {
@@ -958,7 +978,6 @@ impl<'l, 'a> Passing<'l, 'a> {
                     }
                     Look::Missing => {
                         if optional {
-                            seen_paths.insert(dir, false);
                             continue;
                         }
                         return Err(self.missing(&manifest));
@@ -967,7 +986,6 @@ impl<'l, 'a> Passing<'l, 'a> {
                 };
                 let Some(package) = &raw.package else {
                     if optional {
-                        seen_paths.insert(dir, false);
                         continue;
                     }
                     return Err(LayoutError::NotAPackage { manifest });
@@ -976,12 +994,10 @@ impl<'l, 'a> Passing<'l, 'a> {
                     complete = false;
                     continue;
                 };
-                seen_paths.insert(dir.clone_in(alloc), true);
-                let child_optional = optional || patch_sources.contains_key(dir.as_str());
                 for dep in package.dependencies.iter().filter(|dep| dep.kind != DepKind::Dev) {
                     if let Some((dep_dir, _)) = dep_path(dep, pkg_ws, &pkg_root_dir, &dir, alloc)? {
-                        if !seen_paths.get(dep_dir.as_str()).is_some_and(|&was_req| was_req || child_optional) {
-                            visit.push((dep_dir, child_optional));
+                        if !seen_paths.contains_key(dep_dir.as_str()) {
+                            visit.push((dep_dir, patch_only));
                         }
                     }
                 }
@@ -1078,8 +1094,10 @@ impl<'l, 'a> Passing<'l, 'a> {
                 Look::Missing => {}
                 Look::Read(id, raw) => {
                     if found.is_none() && !waiting {
-                        if let Some(ws) = raw.workspace.as_ref().filter(|ws| !ws.excluded(start)) {
-                            found = Some((String::from_str_in(dir, alloc), id, Some(ws)));
+                        if let Some(ws) = raw.workspace.as_ref() {
+                            if !ws.excluded(start)? {
+                                found = Some((String::from_str_in(dir, alloc), id, Some(ws)));
+                            }
                         }
                     }
                 }
@@ -1096,18 +1114,14 @@ impl<'l, 'a> Passing<'l, 'a> {
     /// listing is still to come.
     fn expand(&mut self, root: &str, glob: &str, span: Span, out: &mut Vec<Text<'a>, Alloc<'a>>) -> Result<bool, LayoutError<'a>> {
         let alloc = self.alloc();
-        if glob.starts_with('/') {
-            return Err(LayoutError::OutsideAnchor { at: span });
-        }
+        // Validate the whole path even when an earlier wildcard has no matches.
+        let literal = join(root, glob, alloc).ok_or(LayoutError::OutsideAnchor { at: span })?;
         let pattern = match blaze_glob::Pattern::new_in(glob, alloc) {
             Ok(pattern) => pattern,
             Err(error) => return Err(LayoutError::Pattern { at: span, error }),
         };
         if !pattern.has_metachars() {
-            match join(root, glob, alloc) {
-                Some(dir) => out.push(dir),
-                None => return Err(LayoutError::OutsideAnchor { at: span }),
-            }
+            out.push(literal);
             return Ok(true);
         }
         // Component by component: a literal one is joined, a pattern one matched against the
@@ -1115,18 +1129,9 @@ impl<'l, 'a> Passing<'l, 'a> {
         let mut dirs = Vec::new_in(alloc);
         dirs.push(String::from_str_in(root, alloc));
         let mut complete = true;
-        let parts: Vec<&str, Alloc<'a>> = {
-            let mut parts = Vec::new_in(alloc);
-            for part in glob.split('/') {
-                if !part.is_empty() && part != "." {
-                    parts.push(part);
-                }
-            }
-            parts
-        };
-        for part in parts.iter() {
+        for part in glob.split('/').filter(|part| !part.is_empty() && *part != ".") {
             let mut next = Vec::new_in(alloc);
-            if *part == ".." {
+            if part == ".." {
                 // Siblings collapse to one parent. Re-expanding it once per child
                 // multiplies the frontier at every repeated `*/..`.
                 {
@@ -1141,7 +1146,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                 dirs = next;
                 continue;
             }
-            if *part == "**" {
+            if part == "**" {
                 return Err(LayoutError::RecursiveGlob { at: span });
             }
             let component = match blaze_glob::Pattern::new_in(part, alloc) {
@@ -1162,13 +1167,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                     Some(Some(entries)) => {
                         for (name, is_dir) in entries {
                             if *is_dir && component.matches(name) {
-                                if matches!(name.as_str(), "" | "." | "..") || name.contains('/') {
-                                    return Err(LayoutError::Expected { at: span, key: "workspace.members", kind: "matched by single directory names" });
-                                }
-                                match join(dir, name, alloc) {
-                                    Some(joined) => next.push(joined),
-                                    None => return Err(LayoutError::OutsideAnchor { at: span }),
-                                }
+                                next.push(file(dir, name, alloc));
                             }
                         }
                     }
@@ -1283,6 +1282,9 @@ impl<'l, 'a> Passing<'l, 'a> {
                     // directory (cargo's `resolve_relative_path`).
                     Some(value) if (at == meta::README || at == meta::LICENSE_FILE) && !value.is_empty() => {
                         let from_anchor = self.rooted(root_dir, value, *span)?;
+                        if within(&found.dir, &from_anchor) {
+                            return Err(LayoutError::Expected { at: *span, key, kind: "a file, not a package directory or its ancestor" });
+                        }
                         meta::relative_to(&from_anchor, &found.dir, alloc)
                     }
                     Some(value) => value.clone_in(alloc),
@@ -1578,14 +1580,17 @@ impl<'l, 'a> Passing<'l, 'a> {
             None => None,
         };
         let mut bins: Vec<Target<'a>, Alloc<'a>> = Vec::new_in(alloc);
+        let mut names = BTreeMap::new_in(alloc);
         for bin in package.bins.iter() {
-            bins.push(self.bin(bin, dir, &index)?);
+            let target = self.bin(bin, dir, &index)?;
+            if names.insert(target.name.clone_in(alloc), ()).is_some() {
+                return Err(LayoutError::Expected { at: bin.span, key: "bin.name", kind: "unique within the package" });
+            }
+            bins.push(target);
         }
         if autobins {
-            let mut names = BTreeMap::new_in(alloc);
             let mut roots = BTreeMap::new_in(alloc);
             for bin in bins.iter() {
-                names.insert(bin.name.clone_in(alloc), ());
                 roots.insert(bin.root.clone_in(alloc), ());
             }
             for (name, first, second) in index.ambiguous.iter() {
@@ -1657,7 +1662,11 @@ impl<'l, 'a> Passing<'l, 'a> {
     }
 
     fn rooted(&self, dir: &str, path: &str, span: Span) -> Result<Text<'a>, LayoutError<'a>> {
+        if !raw::file_path(path) {
+            return Err(LayoutError::Expected { at: span, key: "path", kind: "a file path" });
+        }
         match join(dir, path, self.alloc()) {
+            Some(root) if within(dir, &root) => Err(LayoutError::Expected { at: span, key: "path", kind: "a file path" }),
             Some(root) => Ok(root),
             None => Err(LayoutError::OutsideAnchor { at: span }),
         }
@@ -1705,9 +1714,15 @@ impl<'l, 'a> Passing<'l, 'a> {
             },
         };
         let mut features = from.features.clone_in(alloc);
-        if dep.workspace {
+        if dep.workspace && !dep.features.is_empty() {
+            let mut seen = BTreeMap::new_in(alloc);
+            for feature in from.features.iter() {
+                seen.insert(feature.as_str(), ());
+            }
             for feature in dep.features.iter() {
-                features.push(feature.clone_in(alloc));
+                if seen.insert(feature.as_str(), ()).is_none() {
+                    features.push(feature.clone_in(alloc));
+                }
             }
         }
         if dep.workspace && dep.package.as_ref().is_some_and(|name| name != package) {
@@ -1820,8 +1835,8 @@ fn file<'a>(dir: &str, name: &str, alloc: Alloc<'a>) -> Text<'a> {
 /// `rel` joined to `dir` and normalized (`.` dropped, `..` taking a component off), as cargo
 /// normalizes paths without reading the file system; `None` when it leaves the anchor or is
 /// absolute.
-fn join<'a>(dir: &str, rel: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
-    if rel.starts_with('/') {
+pub(crate) fn join<'a>(dir: &str, rel: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
+    if !relative_path(rel) {
         return None;
     }
     let mut out = String::from_str_in(dir, alloc);
@@ -1844,6 +1859,15 @@ fn join<'a>(dir: &str, rel: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
         }
     }
     Some(out)
+}
+
+/// Reject platform-specific roots on every host, including drive prefixes exposed
+/// by normalization or by joining one component at a time.
+pub(crate) fn relative_path(path: &str) -> bool {
+    !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && !path.split('/').any(|part| matches!(part.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()))
 }
 
 /// The directory above `dir`; `None` for the anchor.

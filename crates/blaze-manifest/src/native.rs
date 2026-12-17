@@ -266,12 +266,11 @@ fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>) -> Result<NativeInp
 
 /// A workspace-relative path without a root, drive prefix, NUL or ambiguous component.
 fn relative_path(path: &str) -> Result<(), &'static str> {
-    let drive_prefixed = matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
-    if path.starts_with('/') || drive_prefixed || path.contains('\\') {
+    if !crate::layout::relative_path(path) {
+        if path.contains('\0') {
+            return Err("a path cannot contain a NUL byte");
+        }
         return Err("a rooted or drive-prefixed path or one with `\\` cannot be used here");
-    }
-    if path.contains('\0') {
-        return Err("a path cannot contain a NUL byte");
     }
     match path.split('/').all(|part| !part.is_empty() && part != "." && part != "..") {
         true => Ok(()),

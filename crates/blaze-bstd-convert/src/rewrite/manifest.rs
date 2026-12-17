@@ -64,6 +64,24 @@ pub fn rewrite_manifest(
     blaze_c_section: Option<&str>,
     alloc: Alloc<'_>,
 ) -> String {
+    // Validate the fragment in isolation. A comment or root key would attach
+    // to the previous table and leave no marker for the next conversion.
+    if let Some(section) = blaze_c_section {
+        let valid = Document::with_parsed(section, Limits::CARGO, alloc, |doc| {
+            let mut node = doc.root();
+            for key in ["package", "metadata", "blaze", "c"] {
+                if node.len() != 1 {
+                    return false;
+                }
+                let Some(child) = node.get(key) else { return false };
+                node = child;
+            }
+            node.is_table() && node.origin() == blaze_toml::Origin::Header
+        });
+        if !matches!(valid, Ok(true)) {
+            return src.to_owned();
+        }
+    }
     // Finish removals first. Their spans belong to the original document only.
     let Ok(Some(mut current)) = Document::with_parsed(src, Limits::CARGO, alloc, |doc| {
         let mut edit = Edit::new_in(doc, alloc);
@@ -190,7 +208,11 @@ pub fn rewrite_manifest(
             None => "workspace = true".to_owned(),
         };
         if !bstd_features.is_empty() {
-            let features: Vec<String> = bstd_features.iter().map(|name| toml_string(name)).collect();
+            let mut seen = BTreeSet::new();
+            let features: Vec<String> = bstd_features.iter()
+                .filter(|name| seen.insert(name.as_str()))
+                .map(|name| toml_string(name))
+                .collect();
             let _ = write!(spec, ", features = [{}]", features.join(", "));
         }
         additions.push(format!("bstd = {{ {spec} }}"));

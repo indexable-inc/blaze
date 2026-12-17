@@ -15,7 +15,7 @@ use syntax::{
 };
 
 use super::edits::{SpanEdit, try_apply_span_edits};
-use crate::{catalog::is_std_core_leaf, questions::AllocStrategy};
+use crate::{analyze::compact_path, catalog::is_std_core_leaf, questions::AllocStrategy};
 
 /// Map a single leaf path under `std::` for `#![no_std]` foundation crates (`core` + `alloc`,
 /// without pulling in `bstd` so crates below `bstd` never create circular dependencies).
@@ -66,6 +66,13 @@ fn map_path(path: &str, core_only: bool, rewrites: &[(&str, &str)], budget: &mut
     if let Some(rest) = bare.strip_prefix("std::") {
         let (target, mapped) = if core_only { map_std_leaf_no_std_core(rest) } else { map_std_leaf(rest) };
         return (format!("{absolute}{target}::{mapped}"), target == "std", target == "alloc");
+    }
+    // Treat destinations as terminal, including same-crate moves such as
+    // foo:: -> foo::bar::. Otherwise each pass can add another segment.
+    if rewrites.iter().any(|&(_, new)| {
+        !new.is_empty() && (path_under(bare, new) || (new.ends_with("::") && bare.starts_with(new)))
+    }) {
+        return (path.to_owned(), bare == "std", false);
     }
     for &(old, new) in rewrites {
         let Some(tail) = bare.strip_prefix(old) else { continue };
@@ -199,8 +206,7 @@ fn rewrite_path(
 
 /// Inspect identifier tokens in the final text, including opaque macro
 /// arguments and attributes. A string or comment spelling std is harmless.
-fn has_std_tokens(src: &str) -> bool {
-    let Some(root) = super::parsed_source(src) else { return true };
+fn has_std_tokens(root: &SourceFile) -> bool {
     root.syntax().descendants_with_tokens().filter_map(|e| e.into_token()).any(|t| {
         t.kind() == SyntaxKind::IDENT && matches!(t.text(), "std" | "r#std")
             && !t.parent().is_some_and(|p| p.ancestors().any(|a| is_cfg_test_item(&a)))
@@ -304,7 +310,8 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
         return (src.to_owned(), 0, true, false);
     };
 
-    has_remaining_std |= has_std_tokens(&rewritten);
+    let Some(updated) = super::parsed_source(&rewritten) else { return (src.to_owned(), 0, true, false) };
+    has_remaining_std |= has_std_tokens(&updated);
     // Imports in the file root are not visible inside inline modules.
     if !alloc_prelude_needed.is_empty()
         && root.syntax().descendants().filter_map(ast::Module::cast)
@@ -320,9 +327,8 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
         } else {
             format!("use alloc::{{{}}};\n", items.join(", "))
         };
-        let Some(updated) = super::parsed_source(&rewritten) else { return (src.to_owned(), 0, true, false) };
         let pos = after_header_insert_pos(&updated, &rewritten);
-        let Some((before, after)) = rewritten.split_at_checked(pos) else {
+        let (Some(before), Some(after)) = (rewritten.get(..pos), rewritten.get(pos..)) else {
             return (src.to_owned(), 0, true, false);
         };
         let mut with_use = before.to_owned();
@@ -368,7 +374,7 @@ pub(super) fn is_cfg_test_item(node: &syntax::SyntaxNode) -> bool {
     for attr in node.children().filter_map(ast::Attr::cast) {
         if attr.path().and_then(|path| path.segment()).and_then(|seg| seg.name_ref())
             .is_some_and(|name| name.text() == "test")
-            || attr.syntax().text().to_string().split_whitespace().collect::<String>() == "#[cfg(test)]"
+            || compact_path(attr.syntax()) == "#[cfg(test)]"
         {
             return true;
         }
@@ -381,8 +387,8 @@ pub(super) fn is_cfg_test_item(node: &syntax::SyntaxNode) -> bool {
 pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
     let Some(root) = super::parsed_source(lib_src) else { return lib_src.to_owned() };
     let already_no_std = root.syntax().children().filter_map(ast::Attr::cast).any(|a| {
-        let text: String = a.syntax().text().to_string().split_whitespace().collect();
-        matches!(text.as_str(), "#![no_std]" | "#![cfg_attr(not(test),no_std)]")
+        matches!(compact_path(a.syntax()).as_str(),
+            "#![no_std]" | "#![cfg_attr(not(test),no_std)]" | "#![cfg_attr(not(test),no_std,)]")
     });
     let already_alloc = root.syntax().children().filter_map(ast::ExternCrate::cast).any(|e| {
         e.rename().is_none() && e.name_ref().is_some_and(|name| name.text().to_string() == "alloc")
@@ -391,7 +397,7 @@ pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
         return lib_src.to_owned();
     }
     let pos = after_header_insert_pos(&root, lib_src);
-    let Some((before, after)) = lib_src.split_at_checked(pos) else { return lib_src.to_owned() };
+    let (Some(before), Some(after)) = (lib_src.get(..pos), lib_src.get(pos..)) else { return lib_src.to_owned() };
     let mut out = before.to_owned();
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
@@ -436,14 +442,7 @@ fn map_std_leaf(rest: &str) -> (&'static str, String) {
 pub(super) fn flatten_use_tree(prefix: &str, tree: &ast::UseTree, out: &mut Vec<String>) {
     let mut pending = alloc::vec![(alloc::rc::Rc::new(prefix.to_owned()), tree.clone())];
     while let Some((prefix, tree)) = pending.pop() {
-        let seg = tree.path().map(|p| {
-            p.syntax()
-                .text()
-                .to_string()
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect::<String>()
-        });
+        let seg = tree.path().map(|p| compact_path(p.syntax()));
         let combined = match (prefix.is_empty(), seg.as_deref()) {
             (true, Some(s)) => s.to_owned(),
             (false, Some("self")) => prefix.as_str().to_owned(),
@@ -517,7 +516,7 @@ pub(super) fn rewrite_rust_source_expressions(
     let Some(root) = super::parsed_source(src) else {
         return (src.to_owned(), 0, true);
     };
-    let mut collect_imports = BTreeSet::new();
+    let mut collect_imports = BTreeMap::new();
     let shadowed = shadowed_names(&root);
     if shadowed.contains("std") || shadowed.contains("*") {
         return (src.to_owned(), 0, true);
@@ -648,10 +647,7 @@ pub(super) fn rewrite_rust_source_expressions(
                         let Some(scope) = node.ancestors().find(|ancestor| {
                             matches!(ancestor.kind(), SyntaxKind::ITEM_LIST | SyntaxKind::SOURCE_FILE)
                         }) else { return (src.to_owned(), 0, true) };
-                        let Some(first) = scope.children().find_map(ast::Item::cast) else {
-                            return (src.to_owned(), 0, true);
-                        };
-                        collect_imports.insert(usize::from(first.syntax().text_range().start()));
+                        collect_imports.insert(scope.text_range().start(), scope);
                     }
                 }
             } else if mc.generic_arg_list().is_none() {
@@ -702,14 +698,38 @@ pub(super) fn rewrite_rust_source_expressions(
     if budget.is_none() {
         return (src.to_owned(), 0, true);
     }
-    for pos in collect_imports {
+    for scope in collect_imports.into_values() {
+        // Inspect the entire scope once, including imports below the call.
+        let imported = scope.children().filter_map(ast::Use::cast).any(|item| {
+            // A conditional import may be absent when the rewritten call is compiled.
+            if item.syntax().children().filter_map(ast::Attr::cast).any(|attr| {
+                attr.path().and_then(|path| path.segment()).and_then(|seg| seg.name_ref())
+                    .is_some_and(|name| matches!(name.text(), "cfg" | "cfg_attr"))
+            }) {
+                return false;
+            }
+            let Some(tree) = item.use_tree() else { return false };
+            let mut leaves = Vec::new();
+            flatten_use_tree("", &tree, &mut leaves);
+            leaves.iter().any(|leaf| {
+                let path = leaf.split_once(" as ").map_or(leaf.as_str(), |(path, _)| path);
+                path.trim_start_matches("::") == "bstd::vec::CollectIn"
+            })
+        });
+        if imported {
+            continue;
+        }
+        let Some(first) = scope.children().find_map(ast::Item::cast) else {
+            return (src.to_owned(), 0, true);
+        };
+        let pos = usize::from(first.syntax().text_range().start());
         edits.push(SpanEdit { start: pos, end: pos, replacement: "use bstd::vec::CollectIn as _;\n".to_owned() });
     }
     let count = edits.len();
     let Some(rewritten) = try_apply_span_edits(src, edits) else {
         return (src.to_owned(), 0, true);
     };
-    let remaining = has_remaining_std || has_std_tokens(&rewritten);
+    let remaining = has_remaining_std || super::parsed_source(&rewritten).as_ref().is_none_or(has_std_tokens);
     (rewritten, count, remaining)
 }
 

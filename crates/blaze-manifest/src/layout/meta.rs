@@ -12,12 +12,13 @@
 //!
 //! Each value, as cargo's manifest normalization (`util/toml/mod.rs`) makes it:
 //! - `authors`: the list joined with `:` (`authors.join(":")`);
-//! - `readme`: the path as written; `readme = true` is `README.md`, `readme = false` is `""`;
+//! - `readme`: the normalized relative path; `readme = true` is `README.md`, `readme = false` is `""`;
 //!   unstated, the first of `README.md`, `README.txt`, `README` that is a file in the package's
 //!   directory (`default_readme_from_package_root`), else `""`;
 //! - `readme` and `license-file` inherited with `workspace = true`: the root's path made
 //!   relative to the package's directory (`resolve_relative_path`: `../../README.md` for a
 //!   member at `crates/a` of a root with `readme = "README.md"`);
+//! - `license-file`: the normalized relative path;
 //! - every other key: the string as written (`rust-version` too: `1.70` stays `1.70`).
 
 use blaze_own::{Alloc, String};

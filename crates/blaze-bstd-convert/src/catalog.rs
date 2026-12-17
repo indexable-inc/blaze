@@ -1,7 +1,7 @@
 //! Catalog of `std` and third-party crate mappings onto `bstd`, `blaze-*`, and `core`,
 //! plus classification of IO / effectful operations for the sans-IO state-machine compiler.
 
-use alloc::format;
+use syntax::{Edition, LexedStr, SyntaxKind};
 
 /// How a third-party crate can be handled when moving a workspace onto `bstd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1221,31 +1221,17 @@ pub fn classify_macro_effect(name: &str) -> Option<EffectKind> {
 /// Types whose presence as a struct field indicates the struct holds live IO/runtime handles
 /// and is a candidate for splitting into a pure sans-IO core + thin bstd driver.
 pub fn is_io_handle_type(ty_text: &str) -> bool {
-    let t = ty_text.trim();
-    [
-        "TcpStream",
-        "TcpListener",
-        "UdpSocket",
-        "UnixStream",
-        "UnixListener",
-        "File",
-        "BufReader",
-        "BufWriter",
-        "Instant",
-        "SystemTime",
-        "Poll",
-        "Child",
-        "JoinHandle",
-        "Sender",
-        "Receiver",
-    ]
-    .iter()
-    .any(|needle| {
-        t == *needle
-            || t.ends_with(&format!("::{needle}"))
-            || t.contains(&format!("{needle}<"))
-            || t.contains(&format!("&mut {needle}"))
-            || t.contains(&format!("&{needle}"))
+    if !crate::source_fits(ty_text) {
+        return false;
+    }
+    let lex = LexedStr::new(Edition::CURRENT, ty_text);
+    (0..lex.len()).any(|index| {
+        lex.kind(index) == SyntaxKind::IDENT && matches!(
+            lex.text(index),
+            "TcpStream" | "TcpListener" | "UdpSocket" | "UnixStream" | "UnixListener"
+            | "File" | "BufReader" | "BufWriter" | "Instant" | "SystemTime" | "Poll"
+            | "Child" | "JoinHandle" | "Sender" | "Receiver"
+        )
     })
 }
 

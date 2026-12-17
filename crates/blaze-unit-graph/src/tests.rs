@@ -493,6 +493,60 @@ fn slash_turns_on_the_dependency_and_its_implicit_feature() {
     );
 }
 
+#[test]
+fn batched_root_requests_match_plain_qualified_and_weak_names() {
+    let world = [
+        pkg("app").member().feature("shared", &[]).dep(dep("x").optional()),
+        pkg("other").member().feature("shared", &[]).feature("only", &[]),
+        pkg("x").feature("simd", &[]),
+    ];
+    let options = Opts {
+        features: vec_t!["shared".own(), "other/only".own(), "x?/simd".own(), "x".own(), "shared".own()],
+        ..opts(Resolver::V2)
+    };
+    let got = ok(&world, &options);
+    assert_eq!(features_of(&got, "app "), vec_t!["app 1.0.0 lib target [shared,x] -> x=x".own()]);
+    assert_eq!(features_of(&got, "other "), vec_t!["other 1.0.0 lib target [only,shared] -> ".own()]);
+    assert_eq!(features_of(&got, "x "), vec_t!["x 1.0.0 lib target [simd] -> ".own()]);
+}
+
+#[test]
+fn nested_slashes_do_not_walk_transitive_dependencies() {
+    let world = [
+        pkg("app").member().feature("default", &["x/y/simd"]).dep(dep("x")),
+        pkg("x").dep(dep("y")),
+        pkg("y").feature("simd", &[]),
+    ];
+    match solve(&world, &opts(Resolver::V2)) {
+        Err(UnitError::NoSuchFeature { package, feature, .. }) => {
+            assert_eq!((package.as_str(), feature.as_str()), ("x", "y/simd"));
+        }
+        Err(e) => panic!("{e}"),
+        Ok(g) => panic!("nested request reached y: {:?}", lines(&g)),
+    }
+}
+
+#[test]
+fn cyclic_defaults_unify_duplicate_weak_and_strong_requests_in_either_order() {
+    let world = [
+        pkg("app").member()
+            .feature("default", &["loop", "x?/simd", "x?/simd"])
+            .feature("loop", &["default", "x/simd", "x/simd"])
+            .dep(dep("x").optional()),
+        pkg("x").feature("default", &["simd"]).feature("simd", &["default"]),
+    ];
+    let options = opts(Resolver::V2);
+    let expected = vec_t![
+        "app 1.0.0 lib target [default,loop,x] -> x=x".own(),
+        "x 1.0.0 lib target [default,simd] -> ".own(),
+    ];
+    assert_eq!(ok(&world, &options), expected);
+    match solve_by(&world, &options, &mut |_| 0) {
+        Ok(g) => assert_eq!(lines(&g), expected),
+        Err(e) => panic!("{e}"),
+    }
+}
+
 /// Rule 1 and 2: `dep:x` turns `x` on with no feature `x`; asking for `x` is an error; the
 /// planted bug (an implicit feature made anyway) is caught.
 #[test]

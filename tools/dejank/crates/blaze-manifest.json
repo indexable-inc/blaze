@@ -85,19 +85,39 @@
         "crates/blaze-manifest/src/native.rs",
         "crates/blaze-manifest/src/rustflags.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H226",
+      "severity": "P1",
+      "summary": "Validate relative paths, bound workspace traversal and parse quoted rustflags",
+      "mechanism": "Normalize manifest, target, metadata and config paths. Reject malformed listings, drive-qualified components in native paths and duplicate binary names. Index exclusion globs by literal prefix, deduplicate member and feature requests and visit required path dependencies before patch-only dependencies. Tokenize string rustflags with quote and escape handling, reject malformed strings and NUL, and preserve literal array and encoded arguments.",
+      "files": [
+        "crates/blaze-manifest/src/layout/extra.rs",
+        "crates/blaze-manifest/src/layout/meta.rs",
+        "crates/blaze-manifest/src/layout/meta_tests.rs",
+        "crates/blaze-manifest/src/layout/mod.rs",
+        "crates/blaze-manifest/src/layout/raw.rs",
+        "crates/blaze-manifest/src/layout/tests.rs",
+        "crates/blaze-manifest/src/native.rs",
+        "crates/blaze-manifest/src/native/tests.rs",
+        "crates/blaze-manifest/src/rustflags.rs",
+        "crates/blaze-manifest/src/rustflags_tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), H142 (#4010), and H177 (#4058)."
+    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), H142 (#4010), H177 (#4058), and H226."
   },
   "conclusions": [
     "Unique Cargo.lock selector unification (#3830) and sorted Lock::by_entry prefix index (#3911) keep lock entry disambiguation O(log N) even across large same-name candidate groups.",
     "Workspace inheritance, glob expansion, lockfile validation, and workspace default-features fixture semantics are hardened and regression-tested (#3890, #3911).",
     "Cross-crate tuple audit with blaze-unit-graph and blaze-audit (#3940, #3975) unified crates.io index identity, lock v4 Git query decoding, 40/64-hex Git OID & URL validation/normalization, and loaded path/local-[patch] package-name and version validation.",
     "Crate enforces #![forbid(unsafe_code)] and rustflags::cfg_spec decodes escaped --cfg string literals via cfg::parse_cfg with an exact 16 KiB decoded-value budget (#4010).",
-    "Wave-6 panic-free untrusted-input sweep (#4058, H177) closed remaining unchecked indexing, expect, byte-range, and UTF-8 boundary hazards across layout, lock, native archive, and rustflags parsing."
+    "Wave-6 panic-free untrusted-input sweep (#4058, H177) closed remaining unchecked indexing, expect, byte-range, and UTF-8 boundary hazards across layout, lock, native archive, and rustflags parsing.",
+    "H226 added regression cases for path validation, workspace membership and quoted or encoded rustflags. Stage-0 review was static. Compilation and tests were not run."
   ]
 }

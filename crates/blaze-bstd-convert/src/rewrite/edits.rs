@@ -16,22 +16,26 @@ pub fn apply_span_edits(src: &str, edits: Vec<SpanEdit>) -> String {
     try_apply_span_edits(src, edits).unwrap_or_else(|| src.to_owned())
 }
 
-pub(super) fn try_apply_span_edits(src: &str, mut edits: Vec<SpanEdit>) -> Option<String> {
+pub(crate) fn try_apply_span_edits(src: &str, mut edits: Vec<SpanEdit>) -> Option<String> {
     edits.sort_by_key(|edit| (edit.start, edit.end));
     let mut cursor = 0;
-    let mut out = String::new();
-    if out.try_reserve(src.len()).is_err() { return None; }
-    for edit in edits {
+    let mut len = 0usize;
+    for edit in &edits {
         // Both slices must exist, including for empty edits inside a multibyte character.
         let unchanged = src.get(cursor..edit.start)?;
         src.get(edit.start..edit.end)?;
-        if out.try_reserve(unchanged.len().checked_add(edit.replacement.len())?).is_err() { return None; }
-        out.push_str(unchanged);
+        len = len.checked_add(unchanged.len())?.checked_add(edit.replacement.len())?;
+        cursor = edit.end;
+    }
+    len = len.checked_add(src.get(cursor..)?.len())?;
+    let mut out = String::new();
+    if out.try_reserve_exact(len).is_err() { return None; }
+    cursor = 0;
+    for edit in edits {
+        out.push_str(src.get(cursor..edit.start)?);
         out.push_str(&edit.replacement);
         cursor = edit.end;
     }
-    let tail = src.get(cursor..)?;
-    if out.try_reserve(tail.len()).is_err() { return None; }
-    out.push_str(tail);
+    out.push_str(src.get(cursor..)?);
     Some(out)
 }

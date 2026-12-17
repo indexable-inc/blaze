@@ -81,6 +81,10 @@ impl Settings {
                     if path.is_empty() {
                         return Err(refuse(key, "is empty"));
                     }
+                    // A sibling checkout (e.g. ../advisory-db) is a valid root.
+                    if path.len() > crate::tree::MOST_PATH_BYTES || path.contains('\0') {
+                        return Err(refuse(key, "exceeds 4096 bytes or contains NUL"));
+                    }
                     settings.database = Some(path.to_owned());
                 }
                 "allow-unpinned-paths" => {

@@ -38,8 +38,16 @@ use crate::{Ask, CfgAtom, ExtraUnit, HostFeatureSide, LeftOut, LeftOutKind, Pack
 /// `BUG4`: the targets left out by `required-features` after the metadata.
 /// `BUG5`: bit 1 of each unit's flags byte stores `feature_side == HostFeatureSide::Host`.
 pub const MAGIC: &[u8; 4] = b"BUG5";
-/// The domain of [`Source`]'s digest.
-pub const SOURCE_DOMAIN: &str = "blaze-unit-graph: what a request's unit graph read, v4";
+/// The domain of [`Source`]'s digest. v5 invalidates graphs made before the
+/// layout path and feature resolution checks, without changing the wire format.
+pub const SOURCE_DOMAIN: &str = "blaze-unit-graph: what a request's unit graph read, v5";
+
+/// Layout checks the anchor before rebasing a shared target to its package.
+/// Only that rebase can contribute parents, all at the start. The record
+/// omits the package directory, so it can check spelling but not anchor depth.
+fn valid_root(root: &str) -> bool {
+    blaze_pack::tree::bad_path(root.trim_start_matches("../")).is_none()
+}
 
 fn resolver_tag(resolver: Resolver) -> u8 {
     match resolver {
@@ -124,6 +132,9 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
             }
         }
         w.text(&unit.crate_name)?;
+        if !valid_root(&unit.root) {
+            return Err(refused);
+        }
         w.text(&unit.root)?;
         w.count(unit.features.len())?;
         for feature in unit.features.iter() {
@@ -327,7 +338,7 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
         }
         let edition = r.edition_ref()?;
         let crate_name = r.text()?;
-        let root = r.text()?;
+        let root = String::try_from_str_in(r.root()?, alloc).map_err(|_| RecordRefused { at: r.at, why: "cannot allocate record text" })?;
         let nf = r.count(4)?;
         let mut features: Scratch<'a, Text<'a>> = r.column(nf)?;
         for _ in 0..nf {
@@ -527,7 +538,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
         let for_host = flags & 1 != 0;
         let edition = r.edition_ref()?;
         let crate_name = r.str_ref()?;
-        let root = r.str_ref()?;
+        let root = r.root()?;
         let nf = r.count(4)?;
         let required_features_met = if req_scratch.is_empty() {
             for _ in 0..nf {
@@ -832,6 +843,15 @@ impl<'b, 'a> Reader<'b, 'a> {
         }
     }
 
+    fn root(&mut self) -> Result<&'b str, RecordRefused> {
+        let at = self.at;
+        let path = self.str_ref()?;
+        if !valid_root(path) {
+            return Err(RecordRefused { at, why: "invalid package-relative unit root" });
+        }
+        Ok(path)
+    }
+
     fn text(&mut self) -> Result<Text<'a>, RecordRefused> {
         let s = self.str_ref()?;
         String::try_from_str_in(s, self.alloc).map_err(|_| RecordRefused { at: self.at, why: "cannot allocate record text" })
@@ -1057,6 +1077,18 @@ mod scan_tests {
         let reversed = encode(&graph, &target, &host, alloc).expect("unsorted features");
         let rescanned = scan_units(reversed.as_slice(), alloc).expect("scan unsorted features");
         assert_eq!(rescanned[4].kind, scanned[4].kind);
+
+        graph.units[0].root = s("../../shared/build.rs");
+        let mut shared = encode(&graph, &target, &host, alloc).expect("shared build script");
+        let path = b"../../shared/build.rs";
+        let at = shared.as_slice().windows(path.len()).position(|part| part == path).expect("encoded root");
+        shared[at] = b'/';
+        assert!(decode(shared.as_slice(), alloc).is_err());
+        assert!(scan_units(shared.as_slice(), alloc).is_err());
+        for bad in ["", "../", "src/../build.rs", "src//build.rs", "C:/build.rs", "src\\build.rs", "build\0.rs"] {
+            graph.units[0].root = s(bad);
+            assert!(encode(&graph, &target, &host, alloc).is_err());
+        }
 
         // Corrupt magic and truncated payload must be refused identically.
         let mut bad_magic = crate::scratch(alloc);

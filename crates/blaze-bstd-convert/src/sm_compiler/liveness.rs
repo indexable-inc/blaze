@@ -83,11 +83,7 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
         }
         let mut defined_so_far = NameSet::new();
         for stmt in &bb.stmts {
-            let rhs = match stmt.code.split_once('=') {
-                Some((_, r)) if stmt.defined_var.is_some() => r,
-                Some(_) | None => stmt.code.as_str(),
-            };
-            for ident in scan_identifiers(rhs)? {
+            for ident in scan_identifiers(&stmt.code, stmt.defined_var.is_some())? {
                 if let Some(&loc) = all_locals.get(ident.as_str()) {
                     if !defined_so_far.contains(loc) {
                         block_uses.get_mut(idx)?.insert(loc);
@@ -107,7 +103,7 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
                     resume_bound.insert(resume.0, b.as_str());
                 }
                 for arg in &effect.args {
-                    for ident in scan_identifiers(arg)? {
+                    for ident in scan_identifiers(arg, false)? {
                         if let Some(&loc) = all_locals.get(ident.as_str()) {
                             if !defined_so_far.contains(loc) {
                                 block_uses.get_mut(idx)?.insert(loc);
@@ -119,7 +115,7 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
             Terminator::Branch { cond, then_bb, else_bb } => {
                 preds.get_mut(then_bb.0)?.push(idx);
                 preds.get_mut(else_bb.0)?.push(idx);
-                for ident in scan_identifiers(cond)? {
+                for ident in scan_identifiers(cond, false)? {
                     if let Some(&loc) = all_locals.get(ident.as_str()) {
                         if !defined_so_far.contains(loc) {
                             block_uses.get_mut(idx)?.insert(loc);
@@ -130,7 +126,7 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
             Terminator::Match { scrutinee, arms } => {
                 for (pattern_and_guard, target) in arms {
                     preds.get_mut(target.0)?.push(idx);
-                    for ident in scan_identifiers(pattern_and_guard)? {
+                    for ident in scan_identifiers(pattern_and_guard, false)? {
                         if let Some(&loc) = all_locals.get(ident.as_str()) {
                             if !defined_so_far.contains(loc) {
                                 block_uses.get_mut(idx)?.insert(loc);
@@ -138,7 +134,7 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
                         }
                     }
                 }
-                for ident in scan_identifiers(scrutinee)? {
+                for ident in scan_identifiers(scrutinee, false)? {
                     if let Some(&loc) = all_locals.get(ident.as_str()) {
                         if !defined_so_far.contains(loc) {
                             block_uses.get_mut(idx)?.insert(loc);
@@ -150,7 +146,7 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
                 preds.get_mut(target.0)?.push(idx);
             }
             Terminator::Return(expr) => {
-                for ident in scan_identifiers(expr)? {
+                for ident in scan_identifiers(expr, false)? {
                     if let Some(&loc) = all_locals.get(ident.as_str()) {
                         if !defined_so_far.contains(loc) {
                             block_uses.get_mut(idx)?.insert(loc);
@@ -294,7 +290,7 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
     })
 }
 
-fn scan_identifiers(code: &str) -> Option<Vec<String>> {
+fn scan_identifiers(code: &str, mut before_initializer: bool) -> Option<Vec<String>> {
     if !crate::source_fits(code) {
         return None;
     }
@@ -307,6 +303,11 @@ fn scan_identifiers(code: &str) -> Option<Vec<String>> {
             continue;
         }
         let text = lex.text(i);
+        // A comment or literal can contain '=' before the initializer.
+        if before_initializer {
+            before_initializer = text != "=";
+            continue;
+        }
         if kind == SyntaxKind::IDENT && !dot {
             out.push(text.to_owned());
         } else if kind == SyntaxKind::STRING {

@@ -103,7 +103,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             if let Some(path) = out_path {
                 let defaults = Decisions::from_recommended(&questions);
                 let json = defaults.to_json(alloc).map_err(|e| e.to_string())?;
-                write_new(Path::new(path), &json)?;
+                write_new(Path::new(path), &json, None)?;
                 outputln!("Wrote recommended decisions template ({} questions) to {path}", questions.len());
             } else {
                 output!("{}", render_questions_markdown(&questions));
@@ -119,7 +119,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let questions = build_questions(&analysis);
             let decisions = run_interactive_qa(&questions)?;
             let json = decisions.to_json(alloc).map_err(|e| e.to_string())?;
-            write_new(Path::new(out_path), &json)?;
+            write_new(Path::new(out_path), &json, None)?;
             outputln!("\nSaved {} answers to {out_path}.", decisions.answers.len());
             Ok(())
         }
@@ -228,7 +228,23 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
                 Some(only_crates.into_iter().collect::<BTreeSet<_>>())
             };
 
+            if let Some(selected) = &filter {
+                let names: BTreeSet<_> = analysis.crates.iter().map(|c| c.name.as_str()).collect();
+                for name in selected {
+                    if !names.contains(name.as_str()) {
+                        return Err(format!("unknown crate {name}"));
+                    }
+                }
+            }
             let result = convert_workspace(&snap, &analysis, &decisions, filter.as_ref(), alloc);
+            if result.crate_summaries.is_empty() {
+                return Err("conversion refused, no files written".to_owned());
+            }
+            for (path, text) in &result.files {
+                if path.ends_with(".rs") && snap.files.get(path) != Some(text) {
+                    require_valid_source(path, text)?;
+                }
+            }
             write_output_dir(Path::new(out_dir), &result.files, filter.as_ref(), &analysis)?;
             output!("{}", render_conversion_markdown(&result));
             outputln!("\nConverted Rust sources and Cargo.toml files written to `{out_dir}`. Assets and other files are excluded.");
@@ -345,7 +361,13 @@ const MAX_SOURCE_BYTES: usize = 64 << 20;
 
 // Bound the read itself, even for sparse files or inputs that grow after open.
 fn read_text(path: &Path, limit: usize) -> Result<String, String> {
+    if !fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?.is_file() {
+        return Err(format!("expected a regular file: {}", path.display()));
+    }
     let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    if !file.metadata().map_err(|e| format!("inspect {}: {e}", path.display()))?.is_file() {
+        return Err(format!("opened non-regular file: {}", path.display()));
+    }
     let max_read = u64::try_from(limit).map_err(|e| format!("invalid byte limit: {e}"))?.saturating_add(1);
     let mut text = String::new();
     file.take(max_read).read_to_string(&mut text).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -356,20 +378,26 @@ fn read_text(path: &Path, limit: usize) -> Result<String, String> {
 }
 
 fn load_workspace(root: &Path) -> Result<WorkspaceSnapshot, String> {
-    if !root.is_dir() {
+    if !fs::symlink_metadata(root).map_err(|e| format!("stat {}: {e}", root.display()))?.is_dir() {
         return Err(format!("workspace directory not found: {}", root.display()));
     }
     let mut files = BTreeMap::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut visited = 0usize;
     const MAX_DIRS: usize = 50_000;
+    let mut entries_left = 1_000_000usize;
+    let mut bytes_left = 512usize << 20;
 
     while let Some(dir) = stack.pop() {
         visited = visited.saturating_add(1);
         let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
-        let under_src = dir.strip_prefix(root).map_err(|e| format!("relative path {dir:?}: {e}"))?
-            .iter().any(|part| part == "src");
+        let relative = dir.strip_prefix(root).map_err(|e| format!("relative path {dir:?}: {e}"))?;
+        if relative.components().count() >= 256 {
+            return Err(format!("workspace directory too deeply nested: {dir:?}"));
+        }
+        let under_src = relative.iter().any(|part| part == "src");
         for entry in entries {
+            entries_left = entries_left.checked_sub(1).ok_or("workspace exceeds one million entries")?;
             let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
             let path = entry.path();
             let name = entry.file_name();
@@ -394,7 +422,8 @@ fn load_workspace(root: &Path) -> Result<WorkspaceSnapshot, String> {
                 stack.push(path);
             } else if ftype.is_file() && (name_str == "Cargo.toml" || name_str.ends_with(".rs")) {
                 let limit = if name_str == "Cargo.toml" { blaze_toml::Limits::CARGO.most_bytes } else { MAX_SOURCE_BYTES };
-                let text = read_text(&path, limit)?;
+                let text = read_text(&path, limit.min(bytes_left))?;
+                bytes_left = bytes_left.checked_sub(text.len()).ok_or("workspace exceeds 512 MiB")?;
                 let rel = path.strip_prefix(root).map_err(|e| format!("relative path {path:?}: {e}"))?;
                 let key = rel.to_str().ok_or_else(|| format!("non-UTF-8 path: {path:?}"))?.replace('\\', "/");
                 if files.insert(key, text).is_some() {
@@ -407,7 +436,7 @@ fn load_workspace(root: &Path) -> Result<WorkspaceSnapshot, String> {
     Ok(WorkspaceSnapshot { files })
 }
 
-fn write_new(path: &Path, text: &str) -> Result<(), String> {
+fn write_new(path: &Path, text: &str, permissions: Option<fs::Permissions>) -> Result<(), String> {
     let mut options = fs::OpenOptions::new();
     #[cfg(unix)]
     {
@@ -416,8 +445,19 @@ fn write_new(path: &Path, text: &str) -> Result<(), String> {
     }
     let mut file = options.create_new(true).write(true).open(path)
         .map_err(|e| format!("create {}: {e}", path.display()))?;
-    file.write_all(text.as_bytes()).and_then(|()| file.sync_all())
-        .map_err(|e| format!("write {}: {e}", path.display()))
+    let result = file.write_all(text.as_bytes())
+        .and_then(|()| match permissions {
+            Some(mode) => file.set_permissions(mode),
+            None => Ok(()),
+        })
+        .and_then(|()| file.sync_all());
+    if let Err(error) = result {
+        drop(file);
+        let message = format!("write {}: {error}", path.display());
+        fs::remove_file(path).map_err(|e| format!("{message}; cleanup failed: {e}"))?;
+        return Err(message);
+    }
+    Ok(())
 }
 
 fn write_output_dir(
@@ -437,14 +477,6 @@ fn write_output_dir(
     }
     for krate in &analysis.crates {
         owners.insert(Path::new(&krate.dir), Some(&krate.name));
-    }
-    if let Some(selected) = only_crates {
-        let names: BTreeSet<_> = analysis.crates.iter().map(|c| c.name.as_str()).collect();
-        for name in selected {
-            if !names.contains(name.as_str()) {
-                return Err(format!("unknown crate {name}"));
-            }
-        }
     }
     // Never traverse an existing output subtree, including symlinked directories.
     // create_dir_all may recurse once per missing ancestor.
@@ -473,7 +505,7 @@ fn write_output_dir(
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
         }
-        write_new(&dest, content)?;
+        write_new(&dest, content, None)?;
     }
     Ok(())
 }
@@ -557,21 +589,42 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
             require_valid_source(rel, content)?;
             let dest = crate_dir.join(rel);
             let meta = fs::symlink_metadata(&dest).map_err(|e| format!("stat {}: {e}", dest.display()))?;
-            let current = read_text(&dest, MAX_SOURCE_BYTES)?;
-            if !meta.is_file() || meta.permissions().readonly() || snap.files.get(rel) != Some(&current) {
+            if !meta.is_file() || meta.permissions().readonly() {
                 return Err(format!("source changed or unwritable: {}", dest.display()));
             }
             let tmp = dest.with_extension(format!("rs.{}.tmp", std::process::id()));
-            planned.push((tmp, dest, content, meta));
+            planned.push((tmp, dest, content, meta, rel));
         }
         // Stage every file before publishing any. A failed write must never
         // truncate the original or modify another hard link to that inode.
-        for (tmp, _, content, meta) in &planned {
-            write_new(tmp, content)?;
-            fs::set_permissions(tmp, meta.permissions()).map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
-        }
-        for (tmp, dest, _, _) in planned {
-            fs::rename(&tmp, &dest).map_err(|e| format!("replace {} from {}: {e}", dest.display(), tmp.display()))?;
+        let mut staged = Vec::new();
+        let publish = (|| -> Result<(), String> {
+            for (tmp, _, content, meta, _) in &planned {
+                write_new(tmp, content, Some(meta.permissions()))?;
+                staged.push(tmp);
+            }
+            // Check every target after staging so a stale plan fails before
+            // the first rename. Publication is atomic per file only.
+            for (_, dest, _, meta, rel) in &planned {
+                let current = read_text(dest, MAX_SOURCE_BYTES)?;
+                let now = fs::symlink_metadata(dest).map_err(|e| format!("stat {}: {e}", dest.display()))?;
+                if !now.is_file() || now.permissions() != meta.permissions() || snap.files.get(*rel) != Some(&current) {
+                    return Err(format!("source changed: {}", dest.display()));
+                }
+            }
+            for (tmp, dest, _, _, _) in planned.iter().rev() {
+                fs::rename(tmp, dest).map_err(|e| format!("replace {} from {}: {e}", dest.display(), tmp.display()))?;
+                let _published = staged.pop();
+            }
+            Ok(())
+        })();
+        if let Err(mut message) = publish {
+            for tmp in staged {
+                if let Err(error) = fs::remove_file(tmp) {
+                    message.push_str(&format!("; cleanup {}: {error}", tmp.display()));
+                }
+            }
+            return Err(message);
         }
     }
 

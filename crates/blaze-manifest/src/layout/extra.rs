@@ -382,7 +382,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             // `*.rs` under `tests/`), so `tests/integration/mod.rs` or a package's own
             // `regression_tests.rs` was refused "no file" while there (turso: eight tests).
             Some(path) => match join(dir, path, alloc) {
-                Some(root) if within(&root, dir) && root.as_str() != dir => root,
+                Some(root) if super::raw::file_path(path) && within(&root, dir) && root.as_str() != dir => root,
                 Some(_) | None => return refuse(name, TargetRefused::OutsidePackage { path: path.clone_in(alloc) }),
             },
         };

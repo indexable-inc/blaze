@@ -224,7 +224,7 @@ pub fn derive_component(input: TokenStream) -> TokenStream {
 fn conflicting_or_invalid_spans_leave_the_entire_source_unchanged() {
     let src = "éabcd";
     let valid = SpanEdit { start: 2, end: 5, replacement: "X".to_owned() };
-    for (start, end) in [(0, 1), (1, 2), (3, 6), (3, 4), (4, 4), (6, 5), (5, usize::MAX)] {
+    for (start, end) in [(0, 1), (1, 1), (1, 2), (2, 5), (3, 6), (3, 4), (4, 4), (6, 5), (5, usize::MAX)] {
         let bad = SpanEdit { start, end, replacement: "Y".to_owned() };
         assert_eq!(apply_span_edits(src, vec![valid.clone(), bad]), src, "{start}..{end}");
     }
@@ -233,11 +233,28 @@ fn conflicting_or_invalid_spans_leave_the_entire_source_unchanged() {
 #[test]
 fn colocated_inserts_preserve_input_order() {
     let edits = vec![
+        SpanEdit { start: 2, end: 3, replacement: "end".to_owned() },
         SpanEdit { start: 2, end: 2, replacement: "first".to_owned() },
-        SpanEdit { start: 0, end: 2, replacement: "λ".to_owned() },
+        SpanEdit { start: 0, end: 2, replacement: "λx".to_owned() },
         SpanEdit { start: 2, end: 2, replacement: "second".to_owned() },
     ];
-    assert_eq!(apply_span_edits("é!", edits), "λfirstsecond!");
+    assert_eq!(apply_span_edits("é!", edits), "λxfirstsecondend");
+}
+
+#[test]
+fn manifest_additions_converge_on_the_first_pass() {
+    let src = "[package]\nname = 'sample'\n";
+    let features = ["requests".to_owned(), "requests".to_owned()];
+    let convert = |text: &str| {
+        rewrite_manifest(text, &[], &[], true, None, &features, &[], None, heap())
+    };
+    let out = convert(src);
+    assert!(out.contains("features = [\"requests\"]"), "{out}");
+    assert_eq!(convert(&out), out);
+
+    // A comment parses as TOML but can never establish the requested table.
+    let invalid = rewrite_manifest(src, &[], &[], false, None, &[], &[], Some("# placeholder"), heap());
+    assert_eq!(invalid, src);
 }
 
 #[test]
@@ -1034,6 +1051,7 @@ fn long_effect_chain_and_nested_manifest_boundary() {
 #[test]
 fn return_type_edits_ignore_foreign_paths_and_const_token_trees() {
     use crate::rewrite::rewrite_return_type_with_alloc;
+    assert_eq!(rewrite_return_type_with_alloc("Vec<u8>", "'a, u8"), None);
     assert_eq!(rewrite_return_type_with_alloc("other::Vec<u8>", "'a"), None);
     let input = "(Vec<u8,>, Wrap<{ f(1, 2) }>, items!(String, Vec<u8>))";
     let output = rewrite_return_type_with_alloc(input, "'a").expect("standard Vec");
@@ -1053,11 +1071,65 @@ fn sample() { other::vec![1]; std::mem::drop(0); }
 }
 
 #[test]
+fn path_replacement_does_not_expand_its_own_output() {
+    let src = "fn f() { foo::run(); foobar::run(); }";
+    let rules = [("foo::", "foo::bar::")];
+    let (once, _, _) = rewrite_rust_source(src, &rules, AllocStrategy::ExplicitAllocHandle);
+    assert!(once.contains("foobar::run()"), "{once}");
+    let (twice, _, _) = rewrite_rust_source(&once, &rules, AllocStrategy::ExplicitAllocHandle);
+    assert_eq!(twice, once);
+}
+
+#[test]
+fn grouped_trait_import_is_reused_by_collect() {
+    let src = "use bstd::vec::{CollectIn as _};\nfn f() { let _ = (0..2).collect::<Vec<_>>(); }";
+    let (once, _, _) = rewrite_rust_source(src, &[], AllocStrategy::ExplicitAllocHandle);
+    assert!(once.contains(".collect_in(alloc)"), "{once}");
+    assert_eq!(once.matches("CollectIn").count(), 1, "{once}");
+    let (twice, _, _) = rewrite_rust_source(&once, &[], AllocStrategy::ExplicitAllocHandle);
+    assert_eq!(twice, once);
+}
+
+#[test]
+fn conditional_collect_import_does_not_cover_unconditional_call() {
+    let src = "#[cfg(test)]\nuse bstd::vec::CollectIn as _;\nfn f() { let _ = (0..2).collect::<Vec<_>>(); }";
+    let (once, _, _) = rewrite_rust_source(src, &[], AllocStrategy::ExplicitAllocHandle);
+    assert!(once.starts_with("use bstd::vec::CollectIn as _;\n#[cfg(test)]"), "{once}");
+    assert!(once.contains(".collect_in(alloc)"), "{once}");
+    let (twice, _, _) = rewrite_rust_source(&once, &[], AllocStrategy::ExplicitAllocHandle);
+    assert_eq!(twice, once);
+}
+
+#[test]
+fn alloc_import_is_inserted_once_despite_lexical_lookalikes() {
+    use crate::rewrite::rewrite_rust_no_std_core;
+    let header = "//! use alloc::vec::Vec;\n";
+    let body = r##"const TEXT: &str = r#"use alloc::vec::Vec;"#;
+type VecLike = Vec<u8>;
+"##;
+    let (once, _, _, _) = rewrite_rust_no_std_core(&format!("{header}{body}"));
+    assert_eq!(once, format!("{header}use alloc::vec::Vec;\n{body}"));
+    let (twice, edits, _, _) = rewrite_rust_no_std_core(&once);
+    assert_eq!(twice, once);
+    assert_eq!(edits, 0);
+}
+
+#[test]
 fn comments_and_strings_are_not_crate_attributes() {
+    let attr = "#![cfg_attr(not(test), /*keep*/ no_std)]\n";
+    assert_eq!(crate::rewrite::insert_no_std_header(attr, false), attr);
     let src = "//! #![no_std]\n#![doc = \"extern crate alloc;\"]\n/// attached\npub struct Item;";
     let output = crate::rewrite::insert_no_std_header(src, true);
     assert!(output.contains("#![cfg_attr(not(test), no_std)]\nextern crate alloc;\n/// attached"), "{output}");
     assert_eq!(crate::rewrite::insert_no_std_header(&output, true), output);
+}
+
+#[test]
+fn capability_binding_survives_intervening_trivia() {
+    let src = "fn f(mut /* keep */ rng: &mut Rng) { rng.foo(); }";
+    let (output, edits, _) = rewrite_rust_source(src, &[], AllocStrategy::ExplicitAllocHandle);
+    assert_eq!(output, src);
+    assert_eq!(edits, 0);
 }
 
 #[test]

@@ -680,6 +680,17 @@ pub fn line_of_offset(src: &str, offset: usize) -> usize {
     src.bytes().take(clamped).filter(|&b| b == b'\n').count() + 1
 }
 
+/// Drop trivia without interpreting comment text as path segments.
+pub(crate) fn compact_path(node: &syntax::SyntaxNode) -> String {
+    let mut path = String::new();
+    for token in node.descendants_with_tokens().filter_map(|item| item.into_token()) {
+        if !token.kind().is_trivia() {
+            path.push_str(token.text());
+        }
+    }
+    path
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal single-pass file accumulator keeping all per-crate counters together"
@@ -710,8 +721,7 @@ fn analyze_rs_file(
             if node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH) {
                 continue;
             }
-            let txt = node.text().to_string();
-            let compact: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
+            let compact = compact_path(&node);
             if let Some(rest) = compact.strip_prefix("std::").or_else(|| compact.strip_prefix("::std::")) {
                 let mod_name = rest.split("::").next().unwrap_or("");
                 if !mod_name.is_empty() {
@@ -745,7 +755,7 @@ fn analyze_rs_file(
             }
         } else if node.kind() == SyntaxKind::MACRO_CALL {
             if let Some(mc) = ast::MacroCall::cast(node) {
-                let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
+                let mname = mc.path().map(|p| compact_path(p.syntax())).unwrap_or_default();
                 let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
                 match leaf {
                     "format" | "vec" => {
@@ -807,13 +817,12 @@ fn analyze_rs_file(
                 detail: "extern FFI block (keep isolated in a sys/driver crate)".to_owned(),
             });
         } else if node.kind() == SyntaxKind::STATIC {
-            let txt = node.text().to_string();
-            if txt.contains("Mutex")
-                || txt.contains("RwLock")
-                || txt.contains("OnceLock")
-                || txt.contains("LazyLock")
-                || txt.contains("static mut")
-            {
+            let Some(item) = ast::Static::cast(node.clone()) else { continue };
+            if item.mut_token().is_some() || item.ty().is_some_and(|ty| {
+                ty.syntax().descendants().filter_map(ast::NameRef::cast).any(|name| {
+                    matches!(name.text(), "Mutex" | "RwLock" | "OnceLock" | "LazyLock")
+                })
+            }) {
                 let off: usize = node.text_range().start().into();
                 walls.push(Wall {
                     file: file_path.to_owned(),
@@ -857,17 +866,15 @@ fn inspect_struct_for_sm(file_path: &str, lines: &LineIndex, st: &ast::Struct) -
 
     for field in fields.fields() {
         let fname = field.name().map(|n| n.text().to_string()).unwrap_or_default();
-        let fty = field.ty().map(|t| t.syntax().text().to_string()).unwrap_or_default();
-        let fty_trimmed = fty.trim().to_owned();
+        let ty = field.ty()?;
+        let fty_trimmed = ty.syntax().text().to_string();
 
         if is_io_handle_type(&fty_trimmed) {
             io_fields.push((fname, fty_trimmed));
-        } else if fname.contains("phase")
-            || fname.contains("state")
-            || fname.contains("stage")
-            || fname.contains("mode")
-            || fty_trimmed.contains("Phase")
-            || fty_trimmed.contains("State")
+        } else if fname.split('_').any(|part| matches!(part, "phase" | "state" | "stage" | "mode"))
+            || ty.syntax().descendants().filter_map(ast::NameRef::cast).any(|name| {
+                name.text().ends_with("Phase") || name.text().ends_with("State")
+            })
         {
             phase_fields.push((fname, fty_trimmed));
         } else if fty_trimmed == "bool" {
@@ -988,25 +995,26 @@ fn analyze_fn(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<FnAn
     let mut alloc_sites = 0usize;
     let mut has_control_flow = false;
 
-    for node in body.syntax().descendants() {
+    let mut walk = body.syntax().preorder();
+    while let Some(event) = walk.next() {
+        let syntax::WalkEvent::Enter(node) = event else { continue };
+        // Local functions are analyzed separately. Defining one does not call it.
+        if node.kind() == SyntaxKind::FN {
+            walk.skip_subtree();
+            continue;
+        }
         if matches!(node.kind(), SyntaxKind::IF_EXPR | SyntaxKind::WHILE_EXPR | SyntaxKind::LOOP_EXPR | SyntaxKind::FOR_EXPR | SyntaxKind::MATCH_EXPR) {
             has_control_flow = true;
         } else if node.kind() == SyntaxKind::CALL_EXPR {
             if let Some(call) = ast::CallExpr::cast(node) {
-                if let Some(callee_expr) = call.expr() {
-                    let callee_txt: String = callee_expr
-                        .syntax()
-                        .text()
-                        .to_string()
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect();
+                if let Some(ast::Expr::PathExpr(callee_expr)) = call.expr() {
+                    let callee_txt = compact_path(callee_expr.syntax());
                     if let Some(eff) = classify_call_effect(&callee_txt) {
                         let coff: usize = call.syntax().text_range().start().into();
                         direct_effects.push(EffectSite {
                             kind: eff,
                             line: lines.at(coff),
-                            snippet: truncate_snippet(&call.syntax().text().to_string(), 96),
+                            snippet: truncate_snippet(call.syntax()),
                         });
                     } else {
                         let leaf = callee_txt.rsplit("::").next().unwrap_or(&callee_txt);
@@ -1026,8 +1034,11 @@ fn analyze_fn(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<FnAn
             if let Some(mc) = ast::MethodCallExpr::cast(node) {
                 let mname = mc.name_ref().map(|n| n.text().to_string()).unwrap_or_default();
                 let network_receiver = || mc.receiver().is_some_and(|receiver| {
-                    let text = receiver.syntax().text().to_string();
-                    text.contains("sock") || text.contains("stream") || text.contains("conn")
+                    receiver.syntax().descendants().filter_map(ast::NameRef::cast).any(|name| {
+                        name.text().split('_').any(|part| {
+                            matches!(part, "sock" | "socket" | "stream" | "conn" | "connection")
+                        })
+                    })
                 });
                 if matches!(mname.as_str(), "read_to_end" | "read_exact" | "read_to_string")
                     && network_receiver()
@@ -1036,7 +1047,7 @@ fn analyze_fn(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<FnAn
                     direct_effects.push(EffectSite {
                         kind: EffectKind::NetRead,
                         line: lines.at(coff),
-                        snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
+                        snippet: truncate_snippet(mc.syntax()),
                     });
                 } else if matches!(mname.as_str(), "write" | "write_all")
                     && network_receiver()
@@ -1045,7 +1056,7 @@ fn analyze_fn(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<FnAn
                     direct_effects.push(EffectSite {
                         kind: EffectKind::NetWrite,
                         line: lines.at(coff),
-                        snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
+                        snippet: truncate_snippet(mc.syntax()),
                     });
                 } else if matches!(mname.as_str(), "to_string" | "to_owned" | "to_vec") {
                     alloc_sites = alloc_sites.saturating_add(1);
@@ -1053,14 +1064,14 @@ fn analyze_fn(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<FnAn
             }
         } else if node.kind() == SyntaxKind::MACRO_CALL {
             if let Some(mc) = ast::MacroCall::cast(node) {
-                let mname = mc.path().map(|p| p.syntax().text().to_string()).unwrap_or_default();
+                let mname = mc.path().map(|p| compact_path(p.syntax())).unwrap_or_default();
                 let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
                 if let Some(eff) = classify_macro_effect(leaf) {
                     let coff: usize = mc.syntax().text_range().start().into();
                     direct_effects.push(EffectSite {
                         kind: eff,
                         line: lines.at(coff),
-                        snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
+                        snippet: truncate_snippet(mc.syntax()),
                     });
                 } else if matches!(leaf, "format" | "vec") {
                     alloc_sites = alloc_sites.saturating_add(1);
@@ -1071,7 +1082,7 @@ fn analyze_fn(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<FnAn
             direct_effects.push(EffectSite {
                 kind: EffectKind::AwaitFuture,
                 line: lines.at(coff),
-                snippet: truncate_snippet(&node.text().to_string(), 96),
+                snippet: truncate_snippet(&node),
             });
         }
     }
@@ -1130,15 +1141,32 @@ fn propagate_transitive_effects(functions: &mut [FnAnalysis]) {
     }
 }
 
-fn truncate_snippet(s: &str, max_len: usize) -> String {
-    let mut one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.len() <= max_len {
-        one_line
-    } else {
-        one_line.truncate(one_line.floor_char_boundary(max_len.saturating_sub(3)));
-        one_line.push_str("...");
-        one_line
+fn truncate_snippet(node: &syntax::SyntaxNode) -> String {
+    // Stop at the report limit even for nested calls with very large bodies.
+    const LIMIT: usize = 96;
+    let mut text = String::new();
+    let mut space = false;
+    for token in node.descendants_with_tokens().filter_map(|item| item.into_token()) {
+        for ch in token.text().chars() {
+            if ch.is_whitespace() {
+                space = !text.is_empty();
+                continue;
+            }
+            if space {
+                text.push(' ');
+                space = false;
+            }
+            if text.len() + ch.len_utf8() > LIMIT {
+                while text.len() > LIMIT - 3 {
+                    let _ = text.pop();
+                }
+                text.push_str("...");
+                return text;
+            }
+            text.push(ch);
+        }
     }
+    text
 }
 
 fn unquote_str_literal(raw: &str) -> Option<String> {
@@ -1175,7 +1203,7 @@ fn analyze_build_rs_c_interop(root: &SourceFile, info: &mut CInteropInfo) {
             if node.parent().is_some_and(|p| p.kind() == SyntaxKind::PATH) {
                 continue;
             }
-            let txt: String = node.text().to_string().chars().filter(|c| !c.is_whitespace()).collect();
+            let txt = compact_path(&node);
             for (prefix, tool, is_cpp) in [
                 ("bindgen::", "bindgen", false),
                 ("cc::", "cc", false),
@@ -1196,7 +1224,7 @@ fn analyze_build_rs_c_interop(root: &SourceFile, info: &mut CInteropInfo) {
             let Some(name_ref) = mc.name_ref() else { continue };
             let mname = name_ref.text().to_string();
             let Some(arg_list) = mc.arg_list() else { continue };
-            let args: Vec<String> = arg_list.args().map(|a| a.syntax().text().to_string()).collect();
+            let args: Vec<String> = arg_list.args().take(2).map(|a| a.syntax().text().to_string()).collect();
 
             match mname.as_str() {
                 "header" => {
@@ -1293,7 +1321,7 @@ fn analyze_c_interop_src_markers(file_path: &str, root: &SourceFile, lines: &Lin
             let Some(attribute) = ast::Attr::cast(node) else { continue };
             for attr in attribute.skip_cfg_attrs() {
                 let Some(path) = attr.path() else { continue };
-                let txt: String = path.syntax().text().to_string().chars().filter(|c| !c.is_whitespace()).collect();
+                let txt = compact_path(path.syntax());
                 if txt == "cxx::bridge" || txt == "::cxx::bridge" {
                     info.tools.insert("cxx".to_owned());
                     info.is_cpp = true;
@@ -1303,15 +1331,20 @@ fn analyze_c_interop_src_markers(file_path: &str, root: &SourceFile, lines: &Lin
             let Some(mc) = ast::MacroCall::cast(node) else { continue };
             let mpath = mc
                 .path()
-                .map(|p| p.syntax().text().to_string().chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                .map(|p| compact_path(p.syntax()))
                 .unwrap_or_default();
             if mpath == "include" || mpath.ends_with("::include") {
-                let body = mc.token_tree().map(|t| t.syntax().text().to_string()).unwrap_or_default();
-                if body.contains("OUT_DIR") {
+                let Some(tree) = mc.token_tree() else { continue };
+                let uses_out_dir = tree.syntax().descendants_with_tokens()
+                    .filter_map(|item| item.into_token())
+                    .filter_map(ast::String::cast)
+                    .any(|literal| literal.value().is_ok_and(|value| value.as_ref() == "OUT_DIR"));
+                if uses_out_dir {
                     let line = lines.at(mc.syntax().text_range().start().into());
                     info.out_dir_includes.push(format!("{file_path}:{line}"));
                 } else if info.tools.contains("cxx") {
                     // Inside `#[cxx::bridge]`, `include!("path/to/header.h")` names a C++ header.
+                    let body = tree.syntax().text().to_string();
                     let inner = body.trim().trim_start_matches('(').trim_end_matches(')').trim();
                     if let Some(h) = unquote_str_literal(inner) {
                         info.headers.push(h);

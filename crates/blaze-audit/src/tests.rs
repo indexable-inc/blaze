@@ -499,7 +499,7 @@ fn advisory_scope_agrees_with_the_fetch_plan() {
             lock: &lock,
             members: &[],
             outside: &[],
-            pins: &SourcePins::default(),
+            pins: &pinned_fork(tree_of("fork")),
             settings: &Settings::default(),
             database: DatabaseInput::Read { path: "db".to_owned(), tree: tree_of("db"), database: &db },
             trees: &mut fork_on_disk(Ok(None)),
@@ -727,6 +727,29 @@ fn link_components_expand_before_the_rest_of_the_target() {
 }
 
 #[test]
+fn tree_paths_and_link_expansions_are_bounded() {
+    assert!(escapes("link", "./link"));
+    assert!(escapes("dir//./link", "link"));
+    let cycle = [
+        TreeFile { path: "one", kind: Kind::Link, bytes: b"two" },
+        TreeFile { path: "two", kind: Kind::Link, bytes: b"one" },
+    ];
+    assert!(matches!(digest(&cycle, Algo::Blake3), Err(TreeRefused::Escapes { .. })));
+    let repeat = [
+        TreeFile { path: "here", kind: Kind::Link, bytes: b"." },
+        TreeFile { path: "alias", kind: Kind::Link, bytes: b"here/here/file" },
+    ];
+    assert!(digest(&repeat, Algo::Blake3).is_ok());
+    let deep = format!("{}leaf", "d/".repeat(256));
+    let long = "x".repeat(crate::tree::MOST_PATH_BYTES + 1);
+    for path in [deep.as_str(), long.as_str()] {
+        let file = TreeFile { path, kind: Kind::File, bytes: b"" };
+        assert!(matches!(digest(&[file], Algo::Blake3), Err(TreeRefused::Listing(_))));
+        assert!(escapes("link", path));
+    }
+}
+
+#[test]
 fn symlink_resolution_allows_forty_hops() {
     let paths: Vec<String> = (0..=41).map(|i| format!("link{i}")).collect();
     let links: Vec<TreeFile<'_>> = paths.windows(2)
@@ -841,6 +864,24 @@ fn a_registry_package_without_a_checksum_is_refused() {
     );
     let (refused, _) = check(&lock, &[], &SourcePins::default(), &Settings::default(), &mut fork_on_disk(Ok(None)));
     assert!(matches!(&refused[..], [PinRefused::NoChecksum { .. }]));
+}
+
+#[test]
+fn audit_rechecks_the_database_against_the_current_pins() {
+    let report = audit(Input {
+        lock: &lock_of(&[0, 1, 2, 3, 4]),
+        members: &[],
+        outside: &[],
+        pins: &pinned_fork(tree_of("fork")),
+        settings: &Settings::default(),
+        database: DatabaseInput::Read { path: "db".to_owned(), tree: tree_of("changed"), database: &database() },
+        trees: &mut fork_on_disk(Ok(None)),
+        index: None,
+        today: Date::from_unix_days(0),
+    });
+    assert!(report.database.is_none());
+    assert!(report.findings.iter().any(|it| it.rule == WEAK_SOURCE_PIN && it.package == "advisory database"));
+    assert!(!report.findings.iter().any(|it| it.rule == VULNERABLE));
 }
 
 #[test]

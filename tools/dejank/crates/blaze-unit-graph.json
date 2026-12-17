@@ -86,13 +86,27 @@
         "crates/blaze-unit-graph/src/resolve.rs",
         "crates/blaze-unit-graph/src/sources.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H226",
+      "severity": "P1",
+      "summary": "Bound repeated feature expansion and validate package-relative unit roots",
+      "mechanism": "Deduplicate roots and CLI requests, index batched requests and expand each dependency request once per node, keeping weak and strong activation distinct. Treat the right side of a slash as one child feature. Sort and deduplicate target and dependency feature lists. Check unit roots during encode, decode and scan, and advance the source digest domain to v5 while retaining BUG5.",
+      "files": [
+        "crates/blaze-unit-graph/src/extra.rs",
+        "crates/blaze-unit-graph/src/input.rs",
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean sans-IO Cargo feature/cfg/unit graph resolver over blaze-manifest and blaze-own; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), H142 (#4010), and H177 (#4058)."
+    "notes": "Clean sans-IO Cargo feature/cfg/unit graph resolver over blaze-manifest and blaze-own; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), H142 (#4010), H177 (#4058), and H226."
   },
   "conclusions": [
     "Normal/build dependency cycles are rejected iteratively while preserving valid dev-dep cycles, and Resolver 2/3 isolates dev features from host/proc-macro units (#3890).",
@@ -100,6 +114,7 @@
     "Workspace default-features fixture semantics and singleton version-requirement checks are preserved and covered by regression tests (#3801, #3890, #3911).",
     "Cross-crate tuple audit with blaze-manifest and blaze-audit (#3940, #3975) hardened Git reference/checkout isolation, 40/64-hex Git OID & file: URL canonicalization, panic-free SHA-256 store refusal, skipped-source record isolation, omitted-requirement prerelease exclusion, scriptless build-dep isolation, Resolver-1 host build-script deduplication, and v4 resolution digest domain separation.",
     "cfg_matrix now uses arena-backed blaze_cond::cfg::parse_cfg for escaped string literals with O(N log N) owned-atom sorting and CfgSlice::satisfies parity, crate-wide #![deny(unsafe_code)] guards the sole audited Scratch::into_vec conversion, and Stage-0 finite-enum wildcards in record.rs are eliminated (#4010).",
-    "Wave-6 panic-free untrusted-input sweep (#4058, H177) eliminated remaining internal expect/unchecked-index/narrowing-cast panic paths across lib.rs, resolve.rs, cfg_matrix.rs, record.rs, record/resolution.rs, and sources.rs."
+    "Wave-6 panic-free untrusted-input sweep (#4058, H177) eliminated remaining internal expect/unchecked-index/narrowing-cast panic paths across lib.rs, resolve.rs, cfg_matrix.rs, record.rs, record/resolution.rs, and sources.rs.",
+    "H226 added regression cases for cyclic defaults, duplicate weak and strong requests, nested slashes and malformed record roots. Shared targets may retain leading parent components after layout checks the anchor. Stage-0 review was static. Compilation and tests were not run."
   ]
 }
