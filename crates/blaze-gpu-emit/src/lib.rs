@@ -48,6 +48,26 @@ pub mod verify;
 
 mod numeric;
 
+/// Common ASCII identifier syntax for names inserted verbatim into shader source.
+/// Backend-specific reserved words are outside this lexical check.
+#[blaze::pure]
+pub(crate) fn valid_gpu_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[cfg(test)]
+#[test]
+fn shader_identifiers_are_single_ascii_tokens() {
+    for name in ["a", "_", "_stage2", "Kernel_0"] {
+        assert!(valid_gpu_identifier(name));
+    }
+    for name in ["", "2stage", "entry\0", "a\nb", "a;", "x()", "aé", "a b"] {
+        assert!(!valid_gpu_identifier(name));
+    }
+}
+
 #[cfg(test)]
 mod sim_dst;
 

@@ -834,6 +834,9 @@ fn lower_block(
                 let mut dots = cur;
                 while cur < f.toks.len {
                     if is_jp(f.toks.get(cur), '.') && is_p(f.toks.get(cur + 1), '.') {
+                        if is_p(f.toks.get(cur + 2), '=') {
+                            return Err("GPU IR for loops require an exclusive range");
+                        }
                         dots = cur;
                         cur += 2;
                         break;
@@ -972,6 +975,7 @@ fn lower_block(
                     let val = match op_opt {
                         None => rhs,
                         Some(op_name) => {
+                            check_literal_rhs(op_name, &f.toks, rhs_start, cur, 0)?;
                             let lhs2 = lower_expr_range(&f.toks, p, ap, sp)?;
                             mk_binary(op_name, lhs2, rhs, sp)
                         }
@@ -1111,28 +1115,39 @@ fn is_workgroup_barrier_call<const N: usize>(toks: &TokBuf<N>, start: usize, end
     let Some(TokenTree::Group(cg)) = toks.get(end - 1) else {
         return false;
     };
-    if cg.delimiter() != Delimiter::Parenthesis {
+    if cg.delimiter() != Delimiter::Parenthesis || !cg.stream().is_empty() {
         return false;
     }
     let mut k = start;
     if is_jp(toks.get(k), ':') && is_p(toks.get(k + 1), ':') {
         k += 2;
     }
-    let mut last_is_barrier = false;
     while k < end - 1 {
         let Some(TokenTree::Ident(id)) = toks.get(k) else {
             return false;
         };
-        last_is_barrier = id_eq(id, "workgroup_barrier");
         k += 1;
-        if k < end - 1 {
-            if !(is_jp(toks.get(k), ':') && is_p(toks.get(k + 1), ':')) {
+        if k == end - 1 {
+            return id_eq(id, "workgroup_barrier");
+        }
+        if !(is_jp(toks.get(k), ':') && is_p(toks.get(k + 1), ':')) {
+            return false;
+        }
+        k += 2;
+        // The SPMD API also spells the barrier Uniform::<()>::workgroup_barrier().
+        if id_eq(id, "Uniform") && is_p(toks.get(k), '<') {
+            if !matches!(toks.get(k + 1), Some(TokenTree::Group(g))
+                if g.delimiter() == Delimiter::Parenthesis && g.stream().is_empty())
+                || !is_p(toks.get(k + 2), '>')
+                || !is_jp(toks.get(k + 3), ':')
+                || !is_p(toks.get(k + 4), ':')
+            {
                 return false;
             }
-            k += 2;
+            k += 5;
         }
     }
-    last_is_barrier
+    false
 }
 
 fn parse_array_len_u32_ts<const N: usize>(
@@ -1158,6 +1173,11 @@ fn parse_array_len_u32_ts<const N: usize>(
     p_path(&mut checked, &["core", "assert"], span);
     p_punct(&mut checked, '!', Spacing::Alone, span);
     let mut fits = TokenStream::new();
+    p_ident(&mut fits, "__gpu_len", span);
+    p_punct(&mut fits, '>', Spacing::Alone, span);
+    fits.extend([TokenTree::Literal(Literal::usize_unsuffixed(0))]);
+    p_punct(&mut fits, '&', Spacing::Joint, span);
+    p_punct(&mut fits, '&', Spacing::Alone, span);
     p_ident(&mut fits, "__gpu_len", span);
     p_punct(&mut fits, '<', Spacing::Joint, span);
     p_punct(&mut fits, '=', Spacing::Alone, span);
@@ -1893,7 +1913,19 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                 } else if let Some(TokenTree::Literal(lit)) = f.toks.get(p) {
                     let mut ls = SmallStr::<64>::new();
                     write!(ls, "{lit}").map_err(|_| "GPU IR text limit exceeded")?;
-                    let expr = lower_literal(lit, ls.as_str()?, sp);
+                    let raw = ls.as_str()?;
+                    // Keep the sign inside LitI32 so -2147483648i32 does not
+                    // require a separately representable positive operand.
+                    let negate = f.olen > 0
+                        && matches!(f.ops.get(f.olen - 1), Some(Some(Op::Unary("Neg"))))
+                        && !is_p(f.toks.get(p + 1), '.')
+                        && !matches!(f.toks.get(p + 1), Some(TokenTree::Group(_)))
+                        && !is_float_literal(raw);
+                    if negate {
+                        f.olen -= 1;
+                        let _ = take(&mut f.ops, f.olen)?;
+                    }
+                    let expr = lower_literal(lit, raw, negate, sp);
                     f.push_val(expr)?;
                     f.expect_operand = false;
                     f.pos = p + 1;
@@ -2064,13 +2096,14 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                                 f.push_val(mk_cast("I32", v, sp))?;
                             }
                             "usize" => {}
-                            _ => {}
+                            _ => return Err("unsupported GPU IR cast target"),
                         }
                         f.pos = p + 2;
                         continue;
                     }
-                    f.pos = p + 1;
+                    return Err("missing GPU IR cast target");
                 } else if let Some((op_name, prec, step)) = match_binop(&f.toks, p) {
+                    check_literal_rhs(op_name, &f.toks, p + step, f.end, prec)?;
                     f.push_op(Op::Binary(op_name, prec))?;
                     f.expect_operand = true;
                     f.pos = p + step;
@@ -2085,6 +2118,55 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
             top += 1;
             put(&mut stack, top, nf, "GPU IR nesting limit exceeded")?;
         }
+    }
+}
+
+// Check only complete literal operands. For example, 32 in x << 32 - n
+// is not itself a shift count. Compound assignments pass precedence zero.
+fn check_literal_rhs<const N: usize>(
+    op: &str,
+    toks: &TokBuf<N>,
+    start: usize,
+    end: usize,
+    prec: u8,
+) -> IrResult<()> {
+    if !matches!(op, "Div" | "Rem" | "Shl" | "Shr") {
+        return Ok(());
+    }
+    let negative = is_p(toks.get(start), '-');
+    let index = start + usize::from(negative);
+    let Some(TokenTree::Literal(lit)) = toks.get(index) else { return Ok(()) };
+    let next = index + 1;
+    if next < end && !is_p(toks.get(next), ',')
+        && !matches!(match_binop(toks, next), Some((_, priority, _)) if priority <= prec)
+    {
+        return Ok(());
+    }
+    let mut raw = SmallStr::<64>::new();
+    write!(raw, "{lit}").map_err(|_| "GPU IR text limit exceeded")?;
+    check_integer_operand(op, raw.as_str()?, negative)
+}
+
+fn check_integer_operand(op: &str, raw: &str, negative: bool) -> IrResult<()> {
+    if is_float_literal(raw) {
+        return Ok(());
+    }
+    let digits = raw.strip_suffix("i32").or_else(|| raw.strip_suffix("u32")).unwrap_or(raw);
+    let (radix, digits) = if let Some(hex) = digits.strip_prefix("0x") {
+        (16, hex)
+    } else if let Some(octal) = digits.strip_prefix("0o") {
+        (8, octal)
+    } else if let Some(binary) = digits.strip_prefix("0b") {
+        (2, binary)
+    } else {
+        (10, digits)
+    };
+    let value = u32::from_str_radix(&digits.replace('_', ""), radix)
+        .map_err(|_| "expected a 32-bit integer GPU IR operand")?;
+    match op {
+        "Div" | "Rem" if value == 0 => Err("GPU IR integer division or remainder by zero"),
+        "Shl" | "Shr" if value >= 32 || (negative && value != 0) => Err("GPU IR shift count must be in 0..32"),
+        _ => Ok(()),
     }
 }
 
@@ -2484,16 +2566,20 @@ fn join_args(args: &mut [Option<TokenStream>; 8], argc: usize, span: Span) -> Ir
     Ok(out)
 }
 
-fn lower_literal(lit: &Literal, raw: &str, span: Span) -> TokenStream {
+fn is_float_literal(raw: &str) -> bool {
     let is_radix_int = raw.starts_with("0x")
         || raw.starts_with("0X")
         || raw.starts_with("0b")
         || raw.starts_with("0B")
         || raw.starts_with("0o")
         || raw.starts_with("0O");
-    let variant = if raw.ends_with("i32") {
+    !is_radix_int && (raw.contains('.') || raw.contains('e') || raw.contains('E') || raw.ends_with("f32"))
+}
+
+fn lower_literal(lit: &Literal, raw: &str, negate: bool, span: Span) -> TokenStream {
+    let variant = if negate || raw.ends_with("i32") {
         "LitI32"
-    } else if !is_radix_int && (raw.contains('.') || raw.contains('e') || raw.contains('E') || raw.ends_with("f32")) {
+    } else if is_float_literal(raw) {
         "LitF32"
     } else {
         // Plain integer literal defaults to u32 in shader indexing/bitops.
@@ -2501,7 +2587,11 @@ fn lower_literal(lit: &Literal, raw: &str, span: Span) -> TokenStream {
     };
     let mut out = TokenStream::new();
     p_path(&mut out, &["gpu", "emit", "IrExpr", variant], span);
-    let inner = TokenStream::from(TokenTree::Literal(lit.clone()));
+    let mut inner = TokenStream::new();
+    if negate {
+        p_punct(&mut inner, '-', Spacing::Alone, span);
+    }
+    inner.extend([TokenTree::Literal(lit.clone())]);
     p_group(&mut out, Delimiter::Parenthesis, inner, span);
     out
 }
@@ -2737,7 +2827,18 @@ fn mk_named_expr(variant: &str, name: TokenStream, span: Span) -> TokenStream {
 #[cfg(test)]
 mod tests {
     use core::fmt::Write as _;
-    use super::{SmallStr, assignment_op, put, require_transparent_projection, splat_type, take};
+    use super::{SmallStr, assignment_op, check_integer_operand, put, require_transparent_projection, splat_type, take};
+
+    #[test]
+    fn literal_operand_bounds_respect_radix_and_float_zero() {
+        assert!(check_integer_operand("Shl", "0x1f_u32", false).is_ok());
+        assert!(check_integer_operand("Shr", "0b10_0000", false).is_err());
+        assert!(check_integer_operand("Shl", "1i32", true).is_err());
+        assert!(check_integer_operand("Div", "0i32", true).is_err());
+        assert!(check_integer_operand("Rem", "0o0", false).is_err());
+        assert!(check_integer_operand("Div", "0.0f32", true).is_ok());
+        assert!(check_integer_operand("Div", "0e0", false).is_ok());
+    }
 
     #[test]
     fn identifiers_cannot_alias_after_a_common_prefix() {

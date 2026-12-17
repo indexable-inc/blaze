@@ -102,25 +102,20 @@ impl Swizzle {
     /// Returns `true` when this swizzle performs no permutation.
     #[inline]
     pub const fn is_none(self) -> bool {
-        self.bits == 0 || self.shift == 0
+        self.bits == 0 || self.shift == 0 || self.bits as u32 >= usize::BITS
+            || self.base as u32 + self.shift as u32 >= usize::BITS
     }
 
     /// Applies the XOR swizzle to a linear element `offset`.
     #[inline]
     pub const fn apply(self, offset: usize) -> usize {
-        if self.bits == 0 || self.shift == 0 {
+        if self.is_none() {
             return offset;
         }
         let bits = self.bits as u32;
         let base = self.base as u32;
         let shift = self.shift as u32;
-        if bits >= usize::BITS || base >= usize::BITS {
-            return offset;
-        }
-        let src_shift = base.saturating_add(shift);
-        if src_shift >= usize::BITS {
-            return offset;
-        }
+        let src_shift = base + shift;
         let mask = (1usize << bits) - 1;
         let hi = (offset >> src_shift) & mask;
         offset ^ (hi << base)
@@ -656,7 +651,7 @@ impl CuteLayout {
 
     // Public fields and infallible 2D constructors bypass new(). Saturated size/cosize
     // cannot establish either complete iteration or sufficient backing storage.
-    const fn checked_span_elems(&self) -> Option<usize> {
+    pub(crate) const fn checked_span_elems(&self) -> Option<usize> {
         if self.rank as usize > MAX_MODES || self.group_split > self.rank {
             return None;
         }
@@ -689,11 +684,6 @@ impl CuteLayout {
         if width < usize::BITS {
             let block = 1usize << width;
             base_span.div_ceil(block).checked_mul(block)
-        } else if self.swizzle.bits as u32 >= usize::BITS
-            || self.swizzle.base as u32 + self.swizzle.shift as u32 >= usize::BITS
-        {
-            // apply() leaves offsets unchanged for an unrepresentable mask or source shift.
-            Some(base_span)
         } else {
             // XOR with right-shifted bits cannot raise the highest occupied bit.
             base_span.checked_next_power_of_two()
@@ -1427,6 +1417,12 @@ impl CuteLayout {
         if cfg.warp_lanes == 1 {
             return Ok(ConflictFreeProof { _private: () });
         }
+        // A first-word check covers packed subwords or whole-word lanes (each
+        // subsequent word shifts every bank equally). Straddling lanes can
+        // touch different numbers of banks and require a different proof.
+        if elem_bytes % cfg.word_bytes != 0 && cfg.word_bytes % elem_bytes != 0 {
+            return Err(BankConflict::INVALID);
+        }
 
         if self.split_2d().is_some() {
             if let Err(conflict) = self.check_2d_axis(elem_bytes, AccessAxis::Row, cfg) {
@@ -1731,6 +1727,11 @@ fn validate_node_layout(
         node: node_idx,
         err: LayoutAlgebraError::Overflow,
     })?;
+    // A strict or propagated layout must cover the logical tile. AoSoA can
+    // round the last block up, so its physical mode product may be larger.
+    if !matches!(node.rows.checked_mul(node.cols), Some(count) if count <= layout.size()) {
+        return Err(LayoutInferError::InvalidNodeShape { node: node_idx });
+    }
     let required = (span as u64).checked_mul(u64::from(node.elem_bytes)).ok_or(LayoutInferError::Algebra {
         node: node_idx,
         err: LayoutAlgebraError::Overflow,
@@ -2080,6 +2081,18 @@ mod cute_tests {
         assert_eq!(last.checked_span_elems(), Some(u32::MAX as usize));
         let past = CuteLayout::strided_2d(2, 1, u32::MAX, 1);
         assert_eq!(past.checked_span_elems(), None);
+        let mut undersized = LayoutGraph::new();
+        let node = undersized.add_node(LayoutNode {
+            rows: 32,
+            cols: 32,
+            elem_bytes: 4,
+            space: SpaceKind::Shared,
+            constraint: LayoutConstraintKind::Strict(CuteLayout::row_major(1, 1)),
+        }).expect("strict tile");
+        assert_eq!(
+            infer_tile_layouts(&undersized, &TargetModel::NVIDIA_SM90),
+            Err(LayoutInferError::InvalidNodeShape { node })
+        );
         let mut graph = LayoutGraph::new();
         let node = graph.add_node(LayoutNode {
             rows: 65536,
@@ -2102,6 +2115,7 @@ mod cute_tests {
         let huge = CuteLayout::strided_2d(2, 1, u32::MAX, 1);
         assert!(huge.check_bank_conflicts(4, BankConfig::NVIDIA_32).is_err());
         let tile = CuteLayout::row_major(2, 2);
+        assert!(tile.check_bank_conflicts(3, BankConfig::NVIDIA_32).is_err());
         for cfg in [
             BankConfig { word_bytes: 0, ..BankConfig::NVIDIA_32 },
             BankConfig { warp_lanes: 0, ..BankConfig::NVIDIA_32 },
@@ -2121,6 +2135,7 @@ mod cute_tests {
         let tile = start_async_copy(&[1; 16], &mut dst, layout, 0).expect("copy").wait();
         assert_eq!(tile.get(0, 8), Some(&1));
         for identity in [
+            Swizzle::xor(1, 0, usize::BITS as u8),
             Swizzle::xor(usize::BITS as u8, 0, 1),
             Swizzle::xor(1, (usize::BITS - 1) as u8, 1),
         ] {

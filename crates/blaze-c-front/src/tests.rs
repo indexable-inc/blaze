@@ -164,8 +164,8 @@ fn zero_stored_allocators_layout_and_counting_drop_with() {
         assert_eq!(size_of::<Lexer<'_>>(), 24);
         assert_eq!(size_of::<crate::source::SourceFile>(), 112);
         // Zero stored allocator handles anywhere inside Preprocessor or AroFrontEnd.
-        assert_eq!(size_of::<Preprocessor>(), 568);
-        assert_eq!(size_of::<AroFrontEnd>(), 696);
+        assert_eq!(size_of::<Preprocessor>(), 608);
+        assert_eq!(size_of::<AroFrontEnd>(), 736);
     }
 
     let counting = Counting::new(TestHeap);
@@ -477,6 +477,47 @@ fn nested_macro_prescan_stops_at_depth_limit() {
             RelPath::new("depth.h").expect("path"), src.as_str().as_bytes(),
         ).expect_err("bounded macro argument prescan");
         assert!(matches!(err, PpError::ExpansionLimitExceeded { .. }));
+        pp.drop_with(alloc);
+        src.drop_with(alloc);
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn empty_variadic_arguments_and_nested_elif_are_bounded() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let path = RelPath::new("limits.h").expect("path");
+        let mut src = CompactString::new();
+        src.push_str("#define IGNORE(...) 1\nIGNORE(");
+        for _ in 0..4096 {
+            src.push(',');
+        }
+        src.push_str(")\n");
+        let mut pp = Preprocessor::new();
+        let err = pp.preprocess_buffer(
+            arm64_macos_target(), CDialect::C11, Lang::C, path, src.as_str().as_bytes(),
+        ).expect_err("4097 arguments, even though none will be substituted");
+        assert!(matches!(err, PpError::ExpansionLimitExceeded { .. }));
+        pp.drop_with(alloc);
+        src.drop_with(alloc);
+
+        let mut src = CompactString::new();
+        src.push_str("#if 0\n#elif ");
+        for _ in 0..=crate::pp::MAX_EXPR_DEPTH {
+            src.push('(');
+        }
+        src.push('1');
+        for _ in 0..=crate::pp::MAX_EXPR_DEPTH {
+            src.push(')');
+        }
+        src.push_str("\n#endif\n");
+        let mut pp = Preprocessor::new();
+        let err = pp.preprocess_buffer(
+            arm64_macos_target(), CDialect::C11, Lang::C, path, src.as_str().as_bytes(),
+        ).expect_err("nested elif");
+        assert!(matches!(err, PpError::ExprDepthExceeded { .. }));
         pp.drop_with(alloc);
         src.drop_with(alloc);
     }
@@ -1546,6 +1587,47 @@ fn parser_marks_packed_definitions_after_pack_is_restored() {
 }
 
 #[test]
+fn parser_checks_record_bounds_and_long_bitfield_width() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let path = RelPath::new("fields.c").expect("path");
+        let mut windows = x86_64_linux_target();
+        windows.triple = "x86_64-pc-windows-msvc";
+        windows.abi.long = windows.abi.int;
+        windows.abi.long_double = windows.abi.double;
+        let wide = &b"struct S { unsigned long bits:33; int one:-4294967295u; int :0; char tail[]; };"[..];
+        let mut front = AroFrontEnd::new();
+        front.preprocess_and_parse(x86_64_linux_target(), CDialect::C11, Lang::C, path, wide)
+            .expect("33 bits fit LP64 long");
+        front.drop_with(alloc);
+        for source in [
+            wide,
+            &b"struct S { int bits:0; };"[..],
+            &b"struct S { int bits:+33; };"[..],
+            &b"struct S { int bits:-1u; };"[..],
+            &b"struct S { int count; char tail[]; int next; };"[..],
+            &b"struct S { char tail[]; };"[..],
+            &b"union S { int count; char tail[]; };"[..],
+            &b"struct S {};"[..],
+            &b"int a[0];"[..],
+            &b"int a[+0];"[..],
+            &b"int a[-1];"[..],
+            &b"struct S { int x;\n#pragma pack(1)\nint y; };"[..],
+        ] {
+            let mut front = AroFrontEnd::new();
+            assert!(matches!(
+                front.preprocess_and_parse(windows, CDialect::C11, Lang::C, path, source),
+                Err(FrontParseError::Parse(ParseError::Syntax { .. }))
+            ));
+            assert!(front.ast().is_empty());
+            front.drop_with(alloc);
+        }
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn parser_refusals_restore_ast_and_release_scratch() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
@@ -1592,7 +1674,7 @@ fn parser_refusals_restore_ast_and_release_scratch() {
                 &source,
             ),
             Err(FrontParseError::Parse(ParseError::Ast(AstError::DepthExceeded { max_depth })))
-                if max_depth == MOST_DEPTH
+                if max_depth == crate::parser::MAX_PARSE_DEPTH
         ));
         assert!(front.ast().is_empty());
         assert!(front.ast().roots().is_empty());

@@ -454,7 +454,7 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
                     return Err(c.error(Some(arg), Some(word), GrammarFault::Repeated));
                 }
                 let bare = text.strip_prefix("r#").unwrap_or(text);
-                if bare.as_bytes().first().is_none_or(u8::is_ascii_digit)
+                if bare.as_bytes().first().map_or(true, u8::is_ascii_digit)
                     || !bare.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::Name));

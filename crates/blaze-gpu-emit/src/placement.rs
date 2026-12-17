@@ -345,7 +345,7 @@ pub fn choose_placement_3way_with_caps(
     let mut eff_npu = *npu;
     for &cap in available_caps {
         if let Some(m) = evaluate_single_hw_cap(graph, sparsity, cap, npu_eligibility.is_ok()) {
-            if matched_cap.is_none_or(|current| hw_cap_score(m, goal) < hw_cap_score(current, goal))
+            if matched_cap.map_or(true, |current| hw_cap_score(m, goal) < hw_cap_score(current, goal))
             {
                 matched_cap = Some(m);
             }

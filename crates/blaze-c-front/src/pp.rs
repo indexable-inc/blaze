@@ -43,6 +43,12 @@ pub const FIXED_TIMESTAMP: &str = "\"Thu Jan  1 00:00:00 1970\"";
 
 /// Maximum `#include` nesting depth (Rule 18: bounded progress).
 pub const MAX_INCLUDE_DEPTH: usize = 200;
+// Depth bounds cyclic includes. Independent cumulative caps also bound wide
+// include graphs, empty files and repeated __has_include directive scans.
+const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INPUT_TOKENS: usize = 2 * 1024 * 1024;
+const MAX_DIRECTIVE_TOKENS: usize = 65_536;
+const MAX_READS: usize = 16_384;
 /// Maximum nested macro expansion depth (Rule 18).
 pub const MAX_EXPANSION_DEPTH: usize = 256;
 /// Maximum `#if` / `#ifdef` nesting depth per file (Rule 18).
@@ -51,8 +57,13 @@ pub const MAX_COND_DEPTH: usize = 256;
 pub const MAX_EXPR_DEPTH: usize = 128;
 /// Maximum `#pragma pack(push)` stack depth (Rule 18).
 pub const MAX_PACK_STACK: usize = 128;
-/// Maximum tokens produced by a single top-level macro expansion step (Rule 18).
+/// Translation-unit budget for scans, argument collection and replacement copies.
 pub const MAX_EXPANDED_TOKENS: usize = 1_048_576;
+const MAX_MACRO_ARGS: usize = 4096;
+// Argument prescan retains the caller's substitution buffers on the native stack.
+const MAX_PRESCAN_DEPTH: usize = 32;
+const MAX_EXPANSION_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HIDE_SYMBOLS: usize = 4 * MAX_EXPANDED_TOKENS;
 
 /// Interned symbol handle (`4 B`, `Copy`). [`Sym::NONE`] denotes no symbol.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -136,7 +147,7 @@ impl Interner {
         }
         let mask = cap - 1;
         let mut idx = (fnv1a_64(text) as usize) & mask;
-        loop {
+        for _ in 0..cap {
             let slot = *self.buckets.get(idx)?;
             if slot == 0 {
                 return None;
@@ -147,6 +158,7 @@ impl Interner {
             }
             idx = (idx + 1) & mask;
         }
+        None
     }
 
     /// Interns `text`, returning its stable [`Sym`].
@@ -164,9 +176,9 @@ impl Interner {
             });
         }
         let offset = self.bytes.len();
-        if offset > u32::MAX as usize || text.len() > u32::MAX as usize {
+        if offset > u32::MAX as usize || text.len() > u32::MAX as usize - offset {
             return Err(AllocFailure::CapacityOverflow {
-                what: "Interner bytes (offset or length exceeds u32)",
+                what: "Interner bytes (end offset exceeds u32)",
                 len: offset,
                 additional: text.len(),
             });
@@ -305,7 +317,7 @@ impl HideSetPool {
             return Ok(id);
         }
         let existing_len = self.slice(id).len();
-        if existing_len >= MAX_EXPANSION_DEPTH {
+        if existing_len >= MAX_EXPANSION_DEPTH || self.elems.len() + existing_len >= MAX_HIDE_SYMBOLS {
             return Err(PpError::ExpansionLimitExceeded { span });
         }
         let start = self.elems.len() as u32;
@@ -344,6 +356,9 @@ impl HideSetPool {
         let blen = self.slice(b).len();
         let start = self.elems.len() as u32;
         let bounds = PpError::ExpansionLimitExceeded { span };
+        if self.elems.len() + alen + blen > MAX_HIDE_SYMBOLS {
+            return Err(bounds);
+        }
         self.elems.try_reserve(alen + blen)?;
         let (mut i, mut j) = (0usize, 0usize);
         let mut pushed = 0u32;
@@ -390,7 +405,8 @@ impl HideSetPool {
         &mut self,
         a: HideSetId,
         b: HideSetId,
-    ) -> Result<HideSetId, AllocFailure> using alloc: Alloc<'_> {
+        span: Span,
+    ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
         if a.0 == 0 || b.0 == 0 {
             return Ok(HideSetId::EMPTY);
         }
@@ -402,9 +418,10 @@ impl HideSetPool {
         let start = self.elems.len() as u32;
         let (mut i, mut j) = (0usize, 0usize);
         let mut pushed = 0u32;
-        let bounds = AllocFailure::CapacityOverflow {
-            what: "hide set intersection", len: alen, additional: blen,
-        };
+        let bounds = PpError::ExpansionLimitExceeded { span };
+        if self.elems.len() + alen.min(blen) > MAX_HIDE_SYMBOLS {
+            return Err(bounds);
+        }
         while i < alen && j < blen {
             let va = *self.slice(a).get(i).ok_or(bounds)?;
             let vb = *self.slice(b).get(j).ok_or(bounds)?;
@@ -666,6 +683,7 @@ pub enum PpError {
     UnexpectedFilePlace { file: FileNo },
     IncludeNotFound { span: Span },
     IncludeDepthExceeded { span: Span },
+    InputLimitExceeded { span: Span },
     ExpansionLimitExceeded { span: Span },
     CondDepthExceeded { span: Span },
     ExprDepthExceeded { span: Span },
@@ -730,6 +748,7 @@ impl fmt::Display for PpError {
             }
             PpError::IncludeNotFound { span } => write!(f, "included file not found at {:?}", span),
             PpError::IncludeDepthExceeded { span } => write!(f, "include depth limit exceeded at {:?}", span),
+            PpError::InputLimitExceeded { span } => write!(f, "preprocessor input limit exceeded at {:?}", span),
             PpError::ExpansionLimitExceeded { span } => write!(f, "macro expansion limit exceeded at {:?}", span),
             PpError::CondDepthExceeded { span } => write!(f, "conditional nesting limit exceeded at {:?}", span),
             PpError::ExprDepthExceeded { span } => write!(f, "#if expression depth exceeded at {:?}", span),
@@ -1047,13 +1066,15 @@ impl PpValue {
 #[blaze::linear]
 pub struct Preprocessor {
     state: FrontState,
-    dialect: CDialect,
-    lang: Lang,
+    pub(crate) dialect: CDialect,
+    pub(crate) lang: Lang,
     pub(crate) char_signed: bool,
     pub(crate) long_is_64: bool,
     pub(crate) wchar_kind: IntKind,
     pub(crate) has_int128: bool,
     counter: u32,
+    expansion_left: usize,
+    spelling_left: usize,
     next_root_header: u32,
     current_pack: Option<u32>,
 
@@ -1082,6 +1103,9 @@ pub struct Preprocessor {
     include_dirs: StringList,
 
     frames: CompactVec<IncludeFrame>,
+    input_bytes_left: usize,
+    input_tokens_left: usize,
+    reads_left: usize,
     cond_stack: CompactVec<CondFrame>,
     pack_stack: CompactVec<PackEntry>,
     pack_events: CompactVec<PackEvent>,
@@ -1108,6 +1132,8 @@ impl Preprocessor {
             wchar_kind: IntKind::Int,
             has_int128: false,
             counter: 0,
+            expansion_left: MAX_EXPANDED_TOKENS,
+            spelling_left: MAX_EXPANSION_BYTES,
             next_root_header: 0,
             current_pack: None,
             sym_va_args: Sym::NONE,
@@ -1131,6 +1157,9 @@ impl Preprocessor {
             root_headers: StringList::new(),
             include_dirs: StringList::new(),
             frames: CompactVec::new(),
+            input_bytes_left: MAX_INPUT_BYTES,
+            input_tokens_left: MAX_INPUT_TOKENS,
+            reads_left: MAX_READS,
             cond_stack: CompactVec::new(),
             pack_stack: CompactVec::new(),
             pack_events: CompactVec::new(),
@@ -1260,6 +1289,9 @@ impl Preprocessor {
         // be retried, and a directive error must never be resumable via Tick.
         self.state = FrontState::Failed;
         self.init_common(target, dialect, lang)?;
+        self.input_bytes_left = self.input_bytes_left.checked_sub(source.len())
+            .and_then(|n| n.checked_sub(filename.as_str().len()))
+            .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
         let header = self.sources.add_file(Root::Package, filename, source)?;
         let digest = path_digest(Root::Package, filename);
         self.push_frame(header, digest, Root::Package, filename.parent(), None)?;
@@ -1296,11 +1328,20 @@ impl Preprocessor {
                     return Err(PpError::NoRootHeader);
                 }
                 self.init_common(target, dialect, lang)?;
+                if request.headers.len() > MAX_READS || request.include.len() > MAX_READS
+                    || request.defines.len() > MAX_DIRECTIVE_TOKENS
+                {
+                    return Err(PpError::InputLimitExceeded { span: Span::SYNTHETIC });
+                }
                 // Store root headers and include search dirs in exact request order.
                 for h in request.headers.iter() {
+                    self.input_bytes_left = self.input_bytes_left.checked_sub(h.as_str().len())
+                        .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
                     self.root_headers.push(h.as_str())?;
                 }
                 for d in request.include.iter() {
+                    self.input_bytes_left = self.input_bytes_left.checked_sub(d.as_str().len())
+                        .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
                     self.include_dirs.push(d.as_str())?;
                 }
                 // Apply user `-D` defines from the request.
@@ -1324,6 +1365,9 @@ impl Preprocessor {
                     PendingKind::RootHeader { .. } => {
                         let digest = path_digest(place.root, place.path);
                         if !self.is_skipped_by_once_or_guard(digest) {
+                            self.input_bytes_left = self.input_bytes_left.checked_sub(text.len())
+                                .and_then(|n| n.checked_sub(place.path.as_str().len()))
+                                .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
                             let header = self.sources.add_file(place.root, place.path, text)?;
                             self.push_frame(
                                 header,
@@ -1342,6 +1386,9 @@ impl Preprocessor {
                                 return Err(PpError::IncludeDepthExceeded { span });
                             }
                             let search_slot = self.compute_frame_search_slot(angled, is_next, matched_slot)?;
+                            self.input_bytes_left = self.input_bytes_left.checked_sub(text.len())
+                                .and_then(|n| n.checked_sub(place.path.as_str().len()))
+                                .ok_or(PpError::InputLimitExceeded { span })?;
                             let header = self.sources.add_file(place.root, place.path, text)?;
                             self.push_frame(
                                 header,
@@ -1567,6 +1614,15 @@ impl Preprocessor {
         self.define_simple_text("__LONG_LONG_MAX__", "9223372036854775807LL")?;
 
         let (ptype, stype) = model.pointer_types();
+        let (ptrdiff_max, size_max) = match model {
+            CDataModel::Ilp32 => ("2147483647", "4294967295U"),
+            CDataModel::Lp64 => ("9223372036854775807L", "18446744073709551615UL"),
+            CDataModel::Llp64 => ("9223372036854775807LL", "18446744073709551615ULL"),
+        };
+        self.define_simple_text("__SIZE_MAX__", size_max)?;
+        self.define_simple_text("__PTRDIFF_MAX__", ptrdiff_max)?;
+        self.define_simple_text("__INTPTR_MAX__", ptrdiff_max)?;
+        self.define_simple_text("__UINTPTR_MAX__", size_max)?;
         self.define_simple_text("__SIZE_TYPE__", stype)?;
         self.define_simple_text("__PTRDIFF_TYPE__", ptype)?;
         self.define_simple_text("__INTPTR_TYPE__", ptype)?;
@@ -1628,6 +1684,9 @@ impl Preprocessor {
             move |s: CompactString| s.drop_with(alloc),
         );
         for def in request.defines.iter() {
+            self.input_bytes_left = self.input_bytes_left.checked_sub(def.name.len())
+                .and_then(|n| n.checked_sub(def.value.map_or(1, |v| v.text.len())))
+                .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
             if !is_valid_c_ident(def.name.as_bytes()) || def.name == "defined" {
                 return Err(PpError::MalformedDirective { span: Span::SYNTHETIC });
             }
@@ -1678,6 +1737,11 @@ impl Preprocessor {
             if rt.kind == TokenKind::Newline {
                 return Err(PpError::MalformedDirective { span: Span::SYNTHETIC });
             }
+            if body.len() >= MAX_DIRECTIVE_TOKENS {
+                return Err(PpError::InputLimitExceeded { span: Span::SYNTHETIC });
+            }
+            self.input_tokens_left = self.input_tokens_left.checked_sub(1)
+                .ok_or(PpError::InputLimitExceeded { span: Span::SYNTHETIC })?;
             let sym = self.intern_raw_token(body_text.as_bytes(), rt)?;
             let flags = rt.flags.without(TokenFlags::START_OF_LINE);
             body.try_push(PpToken::new(rt.kind, Span::SYNTHETIC, sym, flags))?;
@@ -1765,6 +1829,7 @@ impl Preprocessor {
     }
 
     fn request_root_header(&mut self, index: u32) -> Result<(), PpError> using alloc: Alloc<'_> {
+        self.reads_left = self.reads_left.checked_sub(1).ok_or(SourceError::TooManyFiles)?;
         self.pending.clear();
         let name = self.root_headers.get(index as usize).ok_or(PlaceError::Empty)?;
         let _ = RelPath::new(name)?;
@@ -1784,7 +1849,7 @@ impl Preprocessor {
     }
 
     fn is_active_branch(&self) -> bool {
-        self.cond_stack.last().is_none_or(|c| c.active)
+        self.cond_stack.last().map_or(true, |c| c.active)
     }
 
     fn current_frame_mut(&mut self) -> Option<&mut IncludeFrame> {
@@ -1872,10 +1937,16 @@ impl Preprocessor {
                 );
                 stream.try_push(ExpToken { tok: pp_tok, hide: HideSetId::EMPTY })?;
                 self.expand_top_level(header, &mut stream)?;
+                if stream.len() > MAX_EXPANDED_TOKENS.saturating_sub(self.output.len()) {
+                    return Err(PpError::ExpansionLimitExceeded { span: pp_tok.span });
+                }
                 for et in stream.as_slice() {
                     self.output.try_push(et.tok)?;
                 }
             } else {
+                if self.output.len() >= MAX_EXPANDED_TOKENS {
+                    return Err(PpError::ExpansionLimitExceeded { span: pp_tok.span });
+                }
                 self.output.try_push(pp_tok)?;
             }
         }
@@ -1906,6 +1977,9 @@ impl Preprocessor {
                 break;
             }
             let tok = self.materialize_raw_token(header, rt)?;
+            if out.len() >= MAX_DIRECTIVE_TOKENS {
+                return Err(PpError::InputLimitExceeded { span: tok.span });
+            }
             out.try_push(tok)?;
         }
         Ok(())
@@ -2336,6 +2410,9 @@ impl Preprocessor {
                 closed = true;
             } else {
                 while let Some(&t) = line.get(idx) {
+                    if params.len() >= MAX_MACRO_ARGS {
+                        return Err(PpError::ExpansionLimitExceeded { span: t.span });
+                    }
                     if t.kind == TokenKind::Ellipsis {
                         variadic = Some(self.sym_va_args);
                         idx += 1;
@@ -2513,60 +2590,37 @@ impl Preprocessor {
         is_next: bool,
         kind: PendingKind,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
+        self.reads_left = self.reads_left.checked_sub(1).ok_or(SourceError::TooManyFiles)?;
         let _ = RelPath::new(name)?;
+        let limit = PpError::InputLimitExceeded { span: Span::SYNTHETIC };
+        self.input_bytes_left = self.input_bytes_left.checked_sub(name.len()).ok_or(limit)?;
         self.pending.clear();
         self.pending.name.try_push_str(name)?;
         self.pending.kind = kind;
 
-        let (cur_root, cur_slot) = self
-            .frames
-            .last()
-            .map_or((Root::Package, None), |f| (f.root, f.search_slot));
-
-        if is_next {
-            // `#include_next`: start strictly after the search slot where the current file lived.
-            let start_inc = match cur_slot {
-                None => 0usize,
+        // Charge only the directory bytes actually copied on this search.
+        let start_inc = if is_next {
+            match self.frames.last().and_then(|f| f.search_slot) {
+                None => 0,
                 Some(u32::MAX) => return Ok(()), // past Shelf
-                Some(i) => (i as usize) + 1,
-            };
-            if start_inc <= self.include_dirs.len() {
-                for i in start_inc..self.include_dirs.len() {
-                    if let Some(d) = self.include_dirs.get(i) {
-                        let rp = RelPath::new(d)?;
-                        self.pending.push_dir(Dir { root: Root::Package, path: Some(rp) })?;
-                    }
-                }
-                self.pending.push_dir(Dir { root: Root::Shelf, path: None })?;
+                Some(i) => (i as usize).checked_add(1).ok_or(limit)?,
             }
         } else {
-            // Quoted `#include "foo.h"` searches the current file's directory FIRST.
             if !angled {
-                let mut cur_dir_copy = LinearGuard::new(
-                    CompactString::new(),
-                    move |s: CompactString| s.drop_with(alloc),
-                );
-                if let Some(f) = self.frames.last() {
-                    cur_dir_copy.try_push_str(f.dir.as_str())?;
-                }
-                let path = if cur_dir_copy.is_empty() {
-                    None
-                } else {
-                    Some(RelPath::new(cur_dir_copy.as_str())?)
-                };
-                self.pending.push_dir(Dir { root: cur_root, path })?;
+                let (root, dir) = self.frames.last()
+                    .map_or((Root::Package, ""), |f| (f.root, f.dir.as_str()));
+                self.input_bytes_left = self.input_bytes_left.checked_sub(dir.len()).ok_or(limit)?;
+                let path = if dir.is_empty() { None } else { Some(RelPath::new(dir)?) };
+                self.pending.push_dir(Dir { root, path })?;
             }
-            // Then `request.include` directories in exact order.
-            for i in 0..self.include_dirs.len() {
-                if let Some(d) = self.include_dirs.get(i) {
-                    let rp = RelPath::new(d)?;
-                    self.pending.push_dir(Dir { root: Root::Package, path: Some(rp) })?;
-                }
-            }
-            // Finally the toolchain shelf (`Root::Shelf`).
-            self.pending.push_dir(Dir { root: Root::Shelf, path: None })?;
+            0
+        };
+        for i in start_inc..self.include_dirs.len() {
+            let dir = self.include_dirs.get(i).ok_or(PpError::OutOfState { state: self.state })?;
+            self.input_bytes_left = self.input_bytes_left.checked_sub(dir.len()).ok_or(limit)?;
+            self.pending.push_dir(Dir { root: Root::Package, path: Some(RelPath::new(dir)?) })?;
         }
-
+        self.pending.push_dir(Dir { root: Root::Shelf, path: None })?;
         Ok(())
     }
 
@@ -2863,8 +2917,7 @@ impl Preprocessor {
         header: HeaderId,
         stream: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        let mut steps = 0;
-        self.expand_loop(header, stream, true, 0, &mut steps)
+        self.expand_loop(header, stream, true, 0)
     }
 
     /// Expands a self-contained token list (e.g., `#if` expression or computed `#include`).
@@ -2873,8 +2926,12 @@ impl Preprocessor {
         header: HeaderId,
         stream: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        let mut steps = 0;
-        self.expand_loop(header, stream, false, 0, &mut steps)
+        self.expand_loop(header, stream, false, 0)
+    }
+
+    fn charge(left: &mut usize, amount: usize, span: Span) -> Result<(), PpError> {
+        *left = left.checked_sub(amount).ok_or(PpError::ExpansionLimitExceeded { span })?;
+        Ok(())
     }
 
     fn expand_loop(
@@ -2883,7 +2940,6 @@ impl Preprocessor {
         stream: &mut CompactVec<ExpToken>,
         can_pull_from_file: bool,
         depth: usize,
-        steps: &mut usize,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         // Only the tokens of the current rescan and its argument scans carry hide IDs.
         if depth == 0 {
@@ -2904,10 +2960,9 @@ impl Preprocessor {
         }
 
         while let Some(mut cur) = pending.pop() {
-            *steps += 1;
-            if *steps > MAX_EXPANDED_TOKENS {
-                return Err(PpError::ExpansionLimitExceeded { span: cur.tok.span });
-            }
+            Self::charge(&mut self.expansion_left, 1, cur.tok.span)?;
+            let bytes = self.token_text(cur.tok).len();
+            Self::charge(&mut self.spelling_left, bytes, cur.tok.span)?;
 
             if cur.tok.kind != TokenKind::Ident || cur.tok.flags.contains(TokenFlags::DISABLE_EXPAND) {
                 out.try_push(cur)?;
@@ -2932,9 +2987,7 @@ impl Preprocessor {
                     out.try_push(ExpToken { tok: expanded, hide: cur.hide })?;
                 }
                 MacroKind::Object => {
-                    if def.body_len as usize > (MAX_EXPANDED_TOKENS - *steps).saturating_sub(pending.len()) {
-                        return Err(PpError::ExpansionLimitExceeded { span: cur.tok.span });
-                    }
+                    Self::charge(&mut self.expansion_left, def.body_len as usize, cur.tok.span)?;
                     let next_hide = self.hides.insert(cur.hide, def.name, cur.tok.span)?;
                     let mut rep = LinearGuard::new(
                         CompactVec::new(),
@@ -2954,7 +3007,7 @@ impl Preprocessor {
                         continue;
                     }
                     // Argument prescan recurses. All scans share the original token budget.
-                    if depth >= MAX_EXPANSION_DEPTH {
+                    if depth >= MAX_PRESCAN_DEPTH {
                         return Err(PpError::ExpansionLimitExceeded { span: cur.tok.span });
                     }
                     // Consume `(`
@@ -3008,7 +3061,7 @@ impl Preprocessor {
 
                     // Prosser's hide set for function-like expansion:
                     // `hide = (cur.hide ∩ rparen_hide) ∪ {def.name}`!
-                    let inter = self.hides.intersect(cur.hide, rparen_hide)?;
+                    let inter = self.hides.intersect(cur.hide, rparen_hide, cur.tok.span)?;
                     let next_hide = self.hides.insert(inter, def.name, cur.tok.span)?;
 
                     let mut rep = LinearGuard::new(
@@ -3027,8 +3080,6 @@ impl Preprocessor {
                         arg_tokens.as_slice(),
                         arg_ranges.as_slice(),
                         depth + 1,
-                        steps,
-                        pending.len(),
                         &mut rep,
                     )?;
 
@@ -3065,6 +3116,8 @@ impl Preprocessor {
             }
             BuiltinMacro::File => {
                 if let Some(sym) = self.frames.last().and_then(|f| f.line_file) {
+                    let bytes = self.interner.get_bytes(sym).len();
+                    Self::charge(&mut self.spelling_left, bytes, span)?;
                     return Ok(PpToken::new(TokenKind::StrLit, span, sym, flags));
                 }
                 let mut quoted = LinearGuard::new(
@@ -3073,6 +3126,8 @@ impl Preprocessor {
                 );
                 quoted.try_push('"')?;
                 if let Some(sf) = self.frames.last().and_then(|f| self.sources.get(f.header)) {
+                    let bytes = sf.path().len().saturating_mul(2);
+                    Self::charge(&mut self.spelling_left, bytes, span)?;
                     for ch in sf.path().chars() {
                         if ch == '\\' || ch == '"' {
                             quoted.try_push('\\')?;
@@ -3213,6 +3268,10 @@ impl Preprocessor {
             else {
                 return Err(PpError::UnterminatedMacroInvocation { span: call_span });
             };
+            Self::charge(&mut self.expansion_left, 1, call_span)?;
+            if arg_ranges.len() >= MAX_MACRO_ARGS {
+                return Err(PpError::ExpansionLimitExceeded { span: call_span });
+            }
             let separator = et.tok.kind == TokenKind::Comma && paren_depth == 0;
             if et.tok.kind == TokenKind::LParen {
                 paren_depth += 1;
@@ -3226,9 +3285,6 @@ impl Preprocessor {
                 arg_ranges.try_push((cur_start, offset(arg_tokens.len())?))?;
             }
             // Keep commas for variadic stringification, outside the positional ranges.
-            if arg_tokens.len() >= MAX_EXPANDED_TOKENS {
-                return Err(PpError::ExpansionLimitExceeded { span: call_span });
-            }
             et.tok.flags = et.tok.flags.without(TokenFlags::START_OF_LINE);
             arg_tokens.try_push(et)?;
             if separator {
@@ -3295,21 +3351,13 @@ impl Preprocessor {
         arg_tokens: &[ExpToken],
         arg_ranges: &[(u32, u32)],
         prescan_depth: usize,
-        steps: &mut usize,
-        pending_len: usize,
         out: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        // Bound intermediate storage before copying arguments, not just at rescan.
-        let budget = MAX_EXPANDED_TOKENS.saturating_sub(pending_len);
-        let require_room = |used: usize, count: usize, scanned: usize| {
-            if count > budget.saturating_sub(scanned).saturating_sub(used) {
-                Err(PpError::ExpansionLimitExceeded { span: call_span })
-            } else {
-                Ok(())
-            }
-        };
-        require_room(0, def.body_len as usize, *steps)?;
+        // Charge discarded tokens and placemakers too. Each identifier can
+        // scan the full parameter list, so count each block of 32 comparisons.
         let formal_count = params_len as usize;
+        let work = (def.body_len as usize).saturating_mul(1 + formal_count / 32);
+        Self::charge(&mut self.expansion_left, work, call_span)?;
         let invalid = || PpError::MalformedDirective { span: call_span };
         let va_raw = match arg_ranges.get(formal_count) {
             Some(&(start, _)) => arg_tokens.get(start as usize..).ok_or_else(invalid)?,
@@ -3374,7 +3422,7 @@ impl Preprocessor {
                 }
                 if !va_ready {
                     va_expanded.try_extend_from_slice(va_raw)?;
-                    self.expand_loop(header, &mut va_expanded, false, prescan_depth, steps)?;
+                    self.expand_loop(header, &mut va_expanded, false, prescan_depth)?;
                     va_ready = true;
                 }
                 if va_expanded.is_empty() || content_start == j - 1 {
@@ -3419,7 +3467,6 @@ impl Preprocessor {
         let flat = |index: usize| body_flat.as_slice().get(index).copied().ok_or_else(invalid);
         let mut i = 0usize;
         while i < flat_len {
-            require_room(items.len(), 1, *steps)?;
             let t = flat(i)?;
             if variadic.is_some() && t.kind == TokenKind::Ident && t.sym == self.sym_va_opt {
                 items.try_push(SubItem::Placemaker)?;
@@ -3448,10 +3495,10 @@ impl Preprocessor {
                     )?;
                     if !va_ready {
                         va_expanded.try_extend_from_slice(va_raw)?;
-                        self.expand_loop(header, &mut va_expanded, false, prescan_depth, steps)?;
+                        self.expand_loop(header, &mut va_expanded, false, prescan_depth)?;
                         va_ready = true;
                     }
-                    require_room(items.len(), va_expanded.len(), *steps)?;
+                    Self::charge(&mut self.expansion_left, va_expanded.len(), call_span)?;
                     for &vt in va_expanded.as_slice() {
                         let mut v = vt;
                         v.hide = self.hides.union(v.hide, hide, call_span)?;
@@ -3472,7 +3519,7 @@ impl Preprocessor {
                         ParamRef::Variadic => va_raw,
                         ParamRef::Positional(idx) => positional(idx)?,
                     };
-                    let str_sym = self.stringify_exp_slice(raw_slice)?;
+                    let str_sym = self.stringify_exp_slice(raw_slice, call_span)?;
                     let mut flags = t.flags.with(TokenFlags::EXPANDED);
                     flags = flags.without(TokenFlags::START_OF_LINE);
                     items.try_push(
@@ -3512,7 +3559,7 @@ impl Preprocessor {
                     if raw_slice.is_empty() {
                         items.try_push(SubItem::Placemaker)?;
                     } else {
-                        require_room(items.len(), raw_slice.len(), *steps)?;
+                        Self::charge(&mut self.expansion_left, raw_slice.len(), call_span)?;
                         for (k, &rt) in raw_slice.iter().enumerate() {
                             let mut et = rt;
                             if k == 0 {
@@ -3531,7 +3578,7 @@ impl Preprocessor {
                         ParamRef::Variadic => {
                             if !va_ready {
                                 va_expanded.try_extend_from_slice(va_raw)?;
-                                self.expand_loop(header, &mut va_expanded, false, prescan_depth, steps)?;
+                                self.expand_loop(header, &mut va_expanded, false, prescan_depth)?;
                                 va_ready = true;
                             }
                             va_expanded.as_slice()
@@ -3546,7 +3593,7 @@ impl Preprocessor {
                                         move |v: CompactVec<ExpToken>| v.drop_with(alloc),
                                     );
                                     expanded_arg.try_extend_from_slice(positional(idx)?)?;
-                                    self.expand_loop(header, &mut expanded_arg, false, prescan_depth, steps)?;
+                                    self.expand_loop(header, &mut expanded_arg, false, prescan_depth)?;
                                     let start = cache.len();
                                     cache.try_extend_from_slice(expanded_arg.as_slice())?;
                                     let range = (start, cache.len());
@@ -3557,7 +3604,7 @@ impl Preprocessor {
                             cache.as_slice().get(start..end).ok_or_else(invalid)?
                         }
                     };
-                    require_room(items.len(), expanded.len(), *steps)?;
+                    Self::charge(&mut self.expansion_left, expanded.len(), call_span)?;
                     for (k, &et_orig) in expanded.iter().enumerate() {
                         let mut et = et_orig;
                         if k == 0 {
@@ -3629,6 +3676,8 @@ impl Preprocessor {
         rhs: ExpToken,
         span: Span,
     ) -> Result<ExpToken, PpError> using alloc: Alloc<'_> {
+        let size = self.token_text(lhs.tok).len().saturating_add(self.token_text(rhs.tok).len());
+        Self::charge(&mut self.spelling_left, size, span)?;
         let mut joined = LinearGuard::new(
             CompactString::new(),
             move |s: CompactString| s.drop_with(alloc),
@@ -3644,7 +3693,7 @@ impl Preprocessor {
             return Err(PpError::MalformedDirective { span });
         }
         let sym = self.intern_raw_token(bytes, rt)?;
-        let hide = self.hides.intersect(lhs.hide, rhs.hide)?;
+        let hide = self.hides.intersect(lhs.hide, rhs.hide, span)?;
         let flags = lhs
             .tok
             .flags
@@ -3657,13 +3706,18 @@ impl Preprocessor {
     fn stringify_exp_slice(
         &mut self,
         slice: &[ExpToken],
-    ) -> Result<Sym, AllocFailure> using alloc: Alloc<'_> {
+        span: Span,
+    ) -> Result<Sym, PpError> using alloc: Alloc<'_> {
+        Self::charge(&mut self.spelling_left, 2, span)?;
         let mut s = LinearGuard::new(
             CompactString::new(),
             move |buf: CompactString| buf.drop_with(alloc),
         );
         s.try_push('"')?;
         for (k, et) in slice.iter().enumerate() {
+            // At most one escape per byte and one separating space per token.
+            let bytes = self.token_text(et.tok).len().saturating_mul(2).saturating_add(1);
+            Self::charge(&mut self.spelling_left, bytes, span)?;
             if k > 0 && et.tok.flags.contains(TokenFlags::LEADING_SPACE) {
                 s.try_push(' ')?;
             }
@@ -3677,7 +3731,7 @@ impl Preprocessor {
             }
         }
         s.try_push('"')?;
-        self.interner.intern(s.as_str().as_bytes())
+        Ok(self.interner.intern(s.as_str().as_bytes())?)
     }
 
     /// Joins raw directive tokens into an unquoted message symbol (for `#error` / `#warning`).
@@ -3743,6 +3797,13 @@ impl Preprocessor {
         raw_tokens: &[PpToken],
         line_start_offset: u32,
     ) -> Result<IfEvalOutcome, PpError> using alloc: Alloc<'_> {
+        // Every uncached __has_include replays the directive from the start.
+        // Bound both the number of replays and the work in each pass.
+        const MAX_IF_PROBES: usize = 128;
+        if raw_tokens.len() > MAX_DIRECTIVE_TOKENS {
+            return Err(PpError::ExpansionLimitExceeded { span: hash_span });
+        }
+        let mut probes = 0usize;
         let counter_before_line = self.counter;
         // Step 1: resolve `defined`, `__has_include`, `__has_include_next`, `__has_builtin`,
         // `__has_attribute`, `__has_feature`, `__has_extension` BEFORE general macro expansion
@@ -3773,6 +3834,10 @@ impl Preprocessor {
             if t.kind == TokenKind::Ident
                 && (t.sym == self.sym_has_include || t.sym == self.sym_has_include_next)
             {
+                probes += 1;
+                if probes > MAX_IF_PROBES {
+                    return Err(PpError::ExpansionLimitExceeded { span: t.span });
+                }
                 let is_next = t.sym == self.sym_has_include_next;
                 let Some((open, args)) = tail.split_first() else {
                     return Err(invalid());
@@ -3785,6 +3850,9 @@ impl Preprocessor {
                 for token in args {
                     if token.kind == TokenKind::LParen {
                         depth += 1;
+                        if depth > MAX_EXPR_DEPTH {
+                            return Err(PpError::ExprDepthExceeded { span: token.span });
+                        }
                     } else if token.kind == TokenKind::RParen {
                         depth -= 1;
                         if depth == 0 {
@@ -3886,6 +3954,9 @@ impl Preprocessor {
 
         // Step 2: macro-expand the remaining tokens in the `#if` expression.
         self.expand_token_list(header, &mut pre)?;
+        if pre.as_slice().len() > MAX_DIRECTIVE_TOKENS {
+            return Err(PpError::ExpansionLimitExceeded { span: hash_span });
+        }
 
         // Step 3: resolve any `defined` produced by macro expansion (GCC/Clang compatibility).
         let mut final_toks = LinearGuard::new(
@@ -3933,6 +4004,8 @@ impl Preprocessor {
         rt: RawToken,
     ) -> Result<PpToken, PpError> using alloc: Alloc<'_> {
         let span = self.sources.map_span(header, rt.start, rt.end());
+        self.input_tokens_left = self.input_tokens_left.checked_sub(1)
+            .ok_or(PpError::InputLimitExceeded { span })?;
         if rt.flags.contains(TokenFlags::INCOMPLETE) {
             return Err(PpError::UnterminatedToken { span });
         }
@@ -4109,7 +4182,7 @@ impl<'a> ExprEval<'a> {
         }
     }
 
-    /// Iterative precedence-climbing binary evaluator (zero recursion across binary chains!).
+    /// Same-precedence chains iterate. Higher precedence recurses under the shared depth limit.
     fn eval_binary(&mut self, min_prec: u8, dead: bool) -> Result<PpValue, PpError> {
         let mut lhs = self.eval_unary(dead)?;
         while let Some(op_tok) = self.peek() {

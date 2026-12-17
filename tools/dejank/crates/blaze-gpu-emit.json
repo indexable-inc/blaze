@@ -107,6 +107,9 @@
     "AIR provides unsigned 32-bit and 64-bit add and min plus 32-bit CAS. Atomic lowering is relaxed where supported. WGSL AIR rejects these operations and Metal rejects shared 64-bit atomics. ANE emits static FP16 tensor operations without AIR atomics or barriers.",
     "Map fusion with a reduction or stencil requires matching numeric policies. Direct MSL, WGSL and PTX compute emitters reject non-f32 Cast targets before writing output.",
     "Barrier convergence checks depend on producer-supplied uniformity annotations. The f32 evaluator approximates Fp8 casts with f32 values.",
-    "SPIR-V and PTX scalar buffer paths do not establish a general aggregate ABI. No unsafe Rust sites in blaze-gpu-emit. No builds, shader execution or tests ran. Device floating-point behavior and relaxed exp error bounds remain unmeasured. Incompatible cooperative tensor layouts exit without writing output."
+    "SPIR-V and PTX scalar buffer paths do not establish a general aggregate ABI. No unsafe Rust sites in blaze-gpu-emit. No builds, shader execution or tests ran. Device floating-point behavior and relaxed exp error bounds remain unmeasured. Incompatible cooperative tensor layouts exit without writing output.",
+    "H213 extended H185 (#4047). SPIR-V validation checks operand widths, alignment literals, UTF-8 padding and branches to entry blocks. SPIR-V and PTX mask shift counts. AIR and PTX charge shared allocation padding. AIR rejects out-of-bounds literal shared indices and constant integer division or remainder by zero or with signed overflow.",
+    "H213 added lexical checks for shader identifiers and checked uniform field bounds, alignment and overlap. Metal attention uses coordinate masks and aligned staging. Cooperative lowering checks actual dataflow. Evaluation propagates NaNs and constant gradients no longer depend on multiplying primal values by zero.",
+    "H213 uses map_or in placement.rs to preserve hardware ranking on Stage-0. Review was source-only. No builds, tests or device execution ran. Opaque field hashes leave aggregate strides to the producer. Dynamic divisors and indices remain unproven."
   ]
 }

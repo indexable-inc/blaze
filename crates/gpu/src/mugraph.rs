@@ -665,7 +665,11 @@ fn evaluate<A: TensorArithmetic>(
         }
         let shape = graph.shapes[i];
         let mismatch = MuGraphError::ShapeMismatch;
-        let (previous, out) = values.as_mut_slice().split_at_mut_checked(offsets[i]).ok_or(mismatch)?;
+        let offset = offsets[i];
+        if offset > values.len() {
+            return Err(mismatch);
+        }
+        let (previous, out) = values.as_mut_slice().split_at_mut(offset);
         let previous: &[A::Value] = previous;
         let out = out.get_mut(..shape.elems() as usize).ok_or(mismatch)?;
         let tensor = |id: NodeId| {

@@ -77,6 +77,7 @@
     "Merge #14 pending verification 5. Compare LP64 Darwin/Linux, LLP64 Windows and big-endian ILP32 predefines, #if versus AST literal typing, pack markers, spans, include search/replay and diagnostics. Require identical canonical bytes, request/read keys, first_difference results and rendered layouts for unchanged core inputs.",
     "Merge #14 pending verification 6. Inspect manifests, lockfile and source imports for stale package references. Run the Stage-0 workspace library pass, dups check, dups vocab-check, dups jank and exact-tree blaze-smoke 2 before landing.",
     "H185 reviewed all production sources after #4018 and found 0 remaining P0/P1 panic paths. Verification was manual. No builds or tests ran. Only P2 Merge #14 remains open.",
-    "H185 checked source offsets, literal widths, macro argument ranges and token pasting, include and pragma positions, parser bindings and AST column access. Regression cases cover the four-byte character constant limit after UTF-8 escape expansion."
+    "H185 checked source offsets, literal widths, macro argument ranges and token pasting, include and pragma positions, parser bindings and AST column access. Regression cases cover the four-byte character constant limit after UTF-8 escape expansion.",
+    "H213 builds on H185 (#4047). Translation-unit budgets bound includes and expansion. Separate limits cover #if probes, argument prescan, parser depth and AST work. The front end diagnoses malformed literals, defines target-specific maxima and checks bitfields and flexible members. Unary minus on unsigned literal bounds wraps at the selected 32-bit or 64-bit width. Layout attributes and general constant-expression layout checks remain unsupported. Static review only. No compilation or tests ran."
   ]
 }

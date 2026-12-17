@@ -25,6 +25,12 @@ use crate::source::Span;
 /// Maximum AST nesting depth enforced by builders and iterative traversals (Rule 18).
 pub const MOST_DEPTH: usize = 256;
 
+// Bound storage before reserving any column. A declaration can share a type
+// with many siblings, so preorder also needs a separate bound on repeated work.
+const MAX_NODES: u32 = 2 * 1024 * 1024;
+const MAX_SIDE_WORDS: u32 = 4 * MAX_NODES;
+const MAX_WALK_WORK: usize = 8 * MAX_NODES as usize;
+
 /// Handle to a node in [`Ast`] (`4 B`, `Copy`). [`NodeId::NONE`] denotes an absent child.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct NodeId(pub u32);
@@ -300,7 +306,7 @@ impl fmt::Display for AstError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AstError::Alloc(e) => write!(f, "AST allocation failed: {e}"),
-            AstError::TooManyNodes => write!(f, "AST node or extra pool exceeded u32 limit"),
+            AstError::TooManyNodes => write!(f, "AST storage or traversal limit exceeded"),
             AstError::DepthExceeded { max_depth } => {
                 write!(f, "AST nesting depth exceeded maximum {max_depth}")
             }
@@ -502,10 +508,10 @@ impl Ast {
         rhs: u32,
         span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
-        let idx = u32::try_from(self.tags.len())
-            .ok()
-            .filter(|&n| n < NONE)
-            .ok_or(AstError::TooManyNodes)?;
+        if self.tags.len() >= MAX_NODES as usize {
+            return Err(AstError::TooManyNodes);
+        }
+        let idx = self.tags.len() as u32;
         // Reserve all 5 parallel columns before pushing so an OOM leaves every column in lockstep.
         self.tags.try_reserve(1)?;
         self.flags.try_reserve(1)?;
@@ -526,6 +532,9 @@ impl Ast {
         if self.get(node).is_none() {
             return Err(AstError::InvalidNode { id: node });
         }
+        if self.roots.len() >= MAX_NODES as usize {
+            return Err(AstError::TooManyNodes);
+        }
         self.roots.try_push(node)?;
         Ok(())
     }
@@ -535,14 +544,11 @@ impl Ast {
         &mut self,
         items: &[NodeId],
     ) -> Result<NodeRange, AstError> using alloc: Alloc<'_> {
-        let start = u32::try_from(self.node_lists.len())
-            .ok()
-            .filter(|&n| n < NONE)
-            .ok_or(AstError::TooManyNodes)?;
-        let len = u32::try_from(items.len())
-            .ok()
-            .filter(|&n| start.checked_add(n).is_some_and(|e| e < NONE))
-            .ok_or(AstError::TooManyNodes)?;
+        let start = u32::try_from(self.node_lists.len()).map_err(|_| AstError::TooManyNodes)?;
+        let len = u32::try_from(items.len()).map_err(|_| AstError::TooManyNodes)?;
+        if start.checked_add(len).ok_or(AstError::TooManyNodes)? > MAX_SIDE_WORDS {
+            return Err(AstError::TooManyNodes);
+        }
         self.node_lists.try_extend_from_slice(items)?;
         Ok(NodeRange { start, len })
     }
@@ -552,15 +558,11 @@ impl Ast {
         &mut self,
         words: &[u32],
     ) -> Result<ExtraIdx, AstError> using alloc: Alloc<'_> {
-        let start = u32::try_from(self.extra.len())
-            .ok()
-            .filter(|&n| n < NONE)
-            .ok_or(AstError::TooManyNodes)?;
-        let _end = u32::try_from(words.len())
-            .ok()
-            .and_then(|n| start.checked_add(n))
-            .filter(|&e| e < NONE)
-            .ok_or(AstError::TooManyNodes)?;
+        let start = u32::try_from(self.extra.len()).map_err(|_| AstError::TooManyNodes)?;
+        let len = u32::try_from(words.len()).map_err(|_| AstError::TooManyNodes)?;
+        if start.checked_add(len).ok_or(AstError::TooManyNodes)? > MAX_SIDE_WORDS {
+            return Err(AstError::TooManyNodes);
+        }
         self.extra.try_extend_from_slice(words)?;
         Ok(ExtraIdx(start))
     }
@@ -1222,6 +1224,7 @@ impl Ast {
         );
         stack.try_push((root, 0u16))?;
         let mut visited: usize = 0;
+        let mut remaining = MAX_WALK_WORK;
 
         while let Some((id, depth)) = stack.pop() {
             if (depth as usize) > MOST_DEPTH {
@@ -1231,7 +1234,10 @@ impl Ast {
                 return Err(AstError::InvalidNode { id });
             };
             let children = self.children(row).ok_or(AstError::InvalidNode { id })?;
-            visited = visited.checked_add(1).ok_or(AstError::TooManyNodes)?;
+            // Charge every list slot, even absent children, before scanning
+            // or pushing it. Fixed operands cost constant work per visit.
+            remaining = remaining.checked_sub(1 + children.list.len()).ok_or(AstError::TooManyNodes)?;
+            visited += 1;
             visit(row, depth as usize);
 
             let next_depth = depth.saturating_add(1);

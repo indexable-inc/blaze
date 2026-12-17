@@ -419,17 +419,18 @@ fn emit_coop_bridge_in_registers(
 pub fn emit_msl41_coop_matmul_chain(
     spec: &MslCoopMatmulSpec<'_>,
 ) -> Result<String, MslCoopError> using alloc: Alloc<'_> {
-    if spec.kernel_name.is_empty() {
-        return Err(MslCoopError::InvalidSpec { what: "empty cooperative matmul kernel name" });
+    if !crate::valid_gpu_identifier(spec.kernel_name) {
+        return Err(MslCoopError::InvalidSpec { what: "invalid cooperative matmul kernel name" });
     }
     if !spec.version.supports_mpp_matmul2d() {
         return Err(MslCoopError::InvalidSpec {
             what: "Metal 4.0+ (MslVersion::V4_0 or V4_1) required for MetalPerformancePrimitives matmul2d",
         });
     }
-    if spec.simdgroups == 0 {
+    // Each SIMD-group occupies 32 threads out of at most 1024 per threadgroup.
+    if spec.simdgroups == 0 || spec.simdgroups > 32 {
         return Err(MslCoopError::InvalidSpec {
-            what: "cooperative matmul requires simdgroups >= 1",
+            what: "cooperative matmul requires 1 to 32 SIMD-groups",
         });
     }
     for stage in core::iter::once(spec.first).chain(spec.chained) {
@@ -729,6 +730,8 @@ mod tests {
                 }
             };
 
+            expect_invalid(&MslCoopMatmulSpec::single("bad\nname", qk));
+            expect_invalid(&MslCoopMatmulSpec::single("oversized", qk).with_simdgroups(33));
             // Chaining on Metal 4.0 must be refused cleanly (Rule 3: zero silent fallbacks).
             let v40_chained = MslCoopMatmulSpec::chained_attention("attn_v40", qk, pv)
                 .with_version(MslVersion::V4_0);

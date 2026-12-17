@@ -1097,19 +1097,30 @@ fn lower_grad_builtin(
         Vec::try_from_elem(None, rev_nodes.len()).map_err(FrontendError::Allocation)?,
         |v: Vec<Option<ComputeNodeId>>| v.drop_with(alloc),
     );
+    // Reverse differentiation produces every input's gradient. Mark the requested
+    // gradient's ancestors in verified topological order so auxiliary constants
+    // used only by other gradients cannot cause a spurious refusal.
+    *remap.as_mut_slice().get_mut(grad_in_rev.index()).ok_or(invalid)? = Some(grad_in_rev);
+    for (idx, node) in rev_nodes.iter().enumerate().rev() {
+        if remap[idx].is_some() {
+            node.op.for_each_input(|input| remap[input.index()] = Some(input));
+        }
+    }
     for (idx, node) in rev_nodes.iter().enumerate() {
-        let rev_id = ComputeNodeId(u32::try_from(idx).map_err(|_| invalid)?);
-        if rev.graph.is_dead(rev_id) {
+        if remap[idx].is_none() {
             continue;
         }
         let mapped = match node.op {
-            ComputeOp::Input { slot, shape, ty } => {
+            ComputeOp::Input { slot, .. } => {
                 let s = usize::from(slot);
                 if let Some(&Some(existing)) = slot_to_existing.get(s) {
                     existing
                 } else {
-                    let new_slot = ctx.take_slot()?;
-                    ctx.graph.input(new_slot, shape, ty, node.policy)
+                    // The frontend returns a bare graph without auxiliary initializers.
+                    return Err(FrontendError::DiffFailed {
+                        line,
+                        error: DiffError::UnsupportedOp("grad requires an auxiliary input"),
+                    });
                 }
             }
             ComputeOp::Map { .. }

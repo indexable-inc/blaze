@@ -318,13 +318,31 @@ pub fn eval_quad_2x2<V>(
     out
 }
 
+#[test]
+fn infinite_clip_w_cannot_collapse_to_a_visible_vertex() {
+    let mut color = [Vec4::default(); 16];
+    rasterize_triangles(
+        4, 4, 1, 1, &mut color, None,
+        |i, _| {
+            let p = match i.0 {
+                0 => vec4(0.0, 0.0, 0.0, f32::INFINITY),
+                1 => vec4(1.0, 1.0, 0.5, 1.0),
+                _ => vec4(1.0, -1.0, 0.5, 1.0),
+            };
+            (Position(p), ())
+        },
+        |_, _, _, _| (),
+        |_, _| panic!("invalid triangle reached fragment shader"),
+    );
+}
+
 /// Software triangle rasterizer targeting caller-owned `color` (and optional `depth`) buffers
 /// with zero heap allocations. Invalid draws (undersized attachments or
 /// unrepresentable vertex indices) are rejected before invoking any shader.
 ///
 /// - Draws `triangle_count` triangles (`vertex_index` `0..3 * triangle_count`) for each of
 ///   `instance_count` instances.
-/// - Clips out triangles with non-positive `w` or degenerate screen area.
+/// - Clips out triangles with non-finite positions, non-positive `w` or degenerate screen area.
 /// - Evaluates fragments in aligned 2×2 pixel quads with perspective-correct barycentric
 ///   interpolation (so helper lanes provide accurate `dpdx`, `dpdy`, `fwidth` at triangle edges!).
 /// - Applies `[0.0, 1.0]` depth range and `<` depth test when `depth` is `Some`.
@@ -358,7 +376,7 @@ pub fn rasterize_triangles<V: Copy>(
             let (p1, v1) = vs(VertexIndex(base + 1), iid);
             let (p2, v2) = vs(VertexIndex(base + 2), iid);
 
-            if p0.0.w <= 0.0 || p1.0.w <= 0.0 || p2.0.w <= 0.0 {
+            if [p0.0.w, p1.0.w, p2.0.w].iter().any(|&w| !w.is_finite() || w <= 0.0) {
                 continue;
             }
             let inv_w0 = 1.0 / p0.0.w;
@@ -370,7 +388,9 @@ pub fn rasterize_triangles<V: Copy>(
             let s2 = vec3((p2.0.x * inv_w2 * 0.5 + 0.5) * fw, (0.5 - p2.0.y * inv_w2 * 0.5) * fh, p2.0.z * inv_w2);
 
             let area = edge_fn(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
-            if abs(area) < 1e-8 {
+            if !area.is_finite() || abs(area) < 1e-8
+                || !s0.z.is_finite() || !s1.z.is_finite() || !s2.z.is_finite()
+            {
                 continue;
             }
             let inv_area = 1.0 / area;
@@ -408,7 +428,7 @@ pub fn rasterize_triangles<V: Copy>(
                         let in_vp = px < i64::from(width) && py < i64::from(height);
                         let z = l0 * s0.z + l1 * s1.z + l2 * s2.z;
                         let inv_w = l0 * inv_w0 + l1 * inv_w1 + l2 * inv_w2;
-                        let p_bary = if abs(inv_w) > 1e-12 {
+                        let p_bary = if inv_w.is_finite() && inv_w != 0.0 {
                             vec3((l0 * inv_w0) / inv_w, (l1 * inv_w1) / inv_w, (l2 * inv_w2) / inv_w)
                         } else {
                             vec3(l0, l1, l2)
@@ -416,7 +436,7 @@ pub fn rasterize_triangles<V: Copy>(
 
                         frag_pos[lane] = vec4(fx, fy, z, inv_w);
                         bary_persp[lane] = p_bary;
-                        if inside && in_vp && (0.0..=1.0).contains(&z) {
+                        if inside && in_vp && inv_w.is_finite() && inv_w > 0.0 && (0.0..=1.0).contains(&z) {
                             covered[lane] = true;
                             any_covered = true;
                         }

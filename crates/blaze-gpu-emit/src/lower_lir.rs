@@ -1279,9 +1279,17 @@ fn lower_simple_node<A: Allocator + Copy>(
                     BinaryOp::And => b.binary(Op::And, Flags::NONE, lv, rv),
                     BinaryOp::Or => b.binary(Op::Or, Flags::NONE, lv, rv),
                     BinaryOp::Xor => b.binary(Op::Xor, Flags::NONE, lv, rv),
-                    BinaryOp::Shl => b.binary(Op::Shl, Flags::NONE, lv, rv),
-                    BinaryOp::Shr => {
-                        b.binary(if signed { Op::Ashr } else { Op::Lshr }, Flags::NONE, lv, rv)
+                    BinaryOp::Shl | BinaryOp::Shr => {
+                        let mask = b.iconst(scalar_to_lir_ty(s)?, u128::from(s.bit_width() - 1));
+                        let count = b.binary(Op::And, Flags::NONE, rv, mask);
+                        let shift = if op == BinaryOp::Shl {
+                            Op::Shl
+                        } else if signed {
+                            Op::Ashr
+                        } else {
+                            Op::Lshr
+                        };
+                        b.binary(shift, Flags::NONE, lv, count)
                     }
                     BinaryOp::Eq => b.icmp(IntCond::Eq, lv, rv),
                     BinaryOp::Ne => b.icmp(IntCond::Ne, lv, rv),

@@ -146,7 +146,7 @@ pub fn to_f32(u: u32) -> f32 {
 /// Clamped zero-cast `f32 -> u32` conversion (lowers to `u32(x)` in WGSL and `uint(x)` in MSL).
 #[inline]
 pub fn to_u32(x: f32) -> u32 {
-    if !x.is_finite() || x < 1.0 {
+    if x.is_nan() || x < 1.0 {
         return 0;
     }
     if x >= 4_294_967_296.0 {
@@ -293,6 +293,16 @@ pub fn pow(x: f32, y: f32) -> f32 {
     if x.is_nan() || y.is_nan() {
         return f32::NAN;
     }
+    if y.is_infinite() {
+        if abs(x) == 1.0 {
+            return 1.0;
+        }
+        return if (abs(x) > 1.0) == (y > 0.0) { f32::INFINITY } else { 0.0 };
+    }
+    if x.is_infinite() {
+        let mag = if y > 0.0 { f32::INFINITY } else { 0.0 };
+        return if x.is_sign_negative() && is_odd_integer(y) { -mag } else { mag };
+    }
     if x == 0.0 {
         return if y > 0.0 {
             if x.is_sign_negative() && is_odd_integer(y) { -0.0 } else { 0.0 }
@@ -309,28 +319,25 @@ pub fn pow(x: f32, y: f32) -> f32 {
         let mag = exp2_f64((y as f64) * log2_f64((-x) as f64)) as f32;
         return if is_odd_integer(y) { -mag } else { mag };
     }
-    if x.is_infinite() {
-        return if y > 0.0 { f32::INFINITY } else { 0.0 };
-    }
     exp2_f64((y as f64) * log2_f64(x as f64)) as f32
 }
 
 /// Deterministic sine `sin(x)` (radians).
 #[inline]
 pub fn sin(x: f32) -> f32 {
-    sin_cos_f64(x as f64).0 as f32
+    sin_cos_f64(x).0 as f32
 }
 
 /// Deterministic cosine `cos(x)` (radians).
 #[inline]
 pub fn cos(x: f32) -> f32 {
-    sin_cos_f64(x as f64).1 as f32
+    sin_cos_f64(x).1 as f32
 }
 
 /// Deterministic tangent `tan(x)` (radians).
 #[inline]
 pub fn tan(x: f32) -> f32 {
-    let (s, c) = sin_cos_f64(x as f64);
+    let (s, c) = sin_cos_f64(x);
     (s / c) as f32
 }
 
@@ -586,16 +593,42 @@ fn log2_f64(x: f64) -> f64 {
 }
 
 #[inline]
-fn sin_cos_f64(x: f64) -> (f64, f64) {
+fn sin_cos_f64(x: f32) -> (f64, f64) {
     if !x.is_finite() {
         return (f64::NAN, f64::NAN);
     }
     // Split PI/2 for accurate Cody-Waite range reduction.
     const PIO2_HI: f64 = 1.57079632679489655800e+00;
     const PIO2_LO: f64 = 6.12323399573676603587e-17;
-    let kf = core::f64::math::round(x * FRAC_2_PI);
-    let k = kf as i64;
-    let r = (x - kf * PIO2_HI) - kf * PIO2_LO;
+    if x == 0.0 {
+        return (f64::from(x), 1.0);
+    }
+    let (k, r) = if abs(x) < 65_536.0 {
+        let x = f64::from(x);
+        let kf = core::f64::math::round(x * FRAC_2_PI);
+        (kf as i64, core::f64::math::mul_add(-kf, PIO2_HI, x) - kf * PIO2_LO)
+    } else {
+        // Payne-Hanek reduction: multiply the 24-bit mantissa by floor(2^192 * 2/pi).
+        // Even at f32::MAX the truncated tail contributes less than 2^-64.
+        let bits = abs(x).to_bits();
+        let m = u128::from((bits & 0x7f_ffff) | 0x80_0000);
+        let lo = m * 0xdb62_9599_3c43_9041;
+        let mid = m * 0xfc27_57d1_f534_ddc0 + (lo >> 64);
+        let hi = m * 0xa2f9_836e_4e44_1529 + (mid >> 64);
+        // Extract two quadrant bits and 62 fractional bits. Shift is 26..=137.
+        let shift = 192 + 23 + 127 - (bits >> 23) - 62;
+        let window = if shift < 64 {
+            ((mid << 64) | u128::from(lo as u64)) >> shift
+        } else if shift < 128 {
+            ((hi << 64) | u128::from(mid as u64)) >> (shift - 64)
+        } else {
+            hi >> (shift - 128)
+        } as u64;
+        let quadrant = ((window >> 62) + ((window >> 61) & 1)) as i64;
+        // Sign extension subtracts one when rounding up to the next quadrant.
+        let residual = ((window << 2) as i64 as f64) * (FRAC_PI_2 / 18_446_744_073_709_551_616.0);
+        if x.is_sign_negative() { (-quadrant, -residual) } else { (quadrant, residual) }
+    };
     let r2 = r * r;
     let s = r
         * (1.0
@@ -618,6 +651,25 @@ fn sin_cos_f64(x: f64) -> (f64, f64) {
         1 => (c, -s),
         2 => (-s, -c),
         _ => (-c, s),
+    }
+}
+
+#[test]
+fn exceptional_inputs_and_large_angles() {
+    assert_eq!(to_u32(f32::INFINITY), u32::MAX);
+    assert_eq!(to_u32(f32::NAN), 0);
+    assert_eq!(pow(-1.0, f32::INFINITY), 1.0);
+    assert_eq!(pow(f32::NEG_INFINITY, 0.5), f32::INFINITY);
+    assert_eq!(pow(f32::NEG_INFINITY, -3.0).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(sin(-0.0).to_bits(), (-0.0f32).to_bits());
+    assert!(sin(f32::INFINITY).is_nan());
+    for (x, s, c) in [
+        (65_536.0_f32, 0.69206545, -0.72183475),
+        (-1.0e20, -0.6565767, 0.7542593),
+        (f32::MAX, -0.5218765, 0.853021),
+    ] {
+        assert!(abs(sin(x) - s) < 1e-6);
+        assert!(abs(cos(x) - c) < 1e-6);
     }
 }
 

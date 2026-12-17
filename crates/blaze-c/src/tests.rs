@@ -459,6 +459,19 @@ fn packed_aligned_and_flexible_records() {
 }
 
 #[test]
+fn packed_record_cannot_contain_an_aligned_type_transitively() {
+    let mut b = builder();
+    let int = Types::new(false).int(&mut b).unwrap();
+    let x = b.name("x").unwrap();
+    let inner = record(&mut b, "inner", body(16, 16, None, &[field(Some(x), int, 0)], &[])).unwrap();
+    let middle = record(&mut b, "middle", body(16, 16, None, &[field(Some(x), inner, 0)], &[])).unwrap();
+    record(&mut b, "outer", body(16, 1, Some(1), &[field(Some(x), middle, 0)], &[])).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub struct outer {\n    __bytes: [::core::primitive::u8; 16],");
+    assert_eq!(named_causes(&b, &findings), [("outer", Unexpressed::LayoutNotReproduced)]);
+}
+
+#[test]
 fn bitfields_render_as_a_unit_and_accessors() {
     let mut b = builder();
     let mut t = Types::new(false);
@@ -1678,8 +1691,9 @@ fn bitfield_width_must_fit_both_storage_and_declared_type() {
         bitfield: Some(Bitfield { width, unit: 0 }),
         ..field(Some(name), ch, offset_bits)
     };
-    for (tag, field) in [("named_zero", bits(0, 0)), ("outside", bits(2, u64::MAX))] {
-        assert!(matches!(record(&mut b, tag, body(4, 4, None, &[field], &[(0, 4)])), Err(ModelError::Bitfield { .. })));
+    for (tag, field) in [("named_zero", bits(0, 0)), ("outside", bits(2, u64::MAX)), ("crossing", bits(2, 31))] {
+        // The field at bit 31 would fit the record but straddles two units.
+        assert!(matches!(record(&mut b, tag, body(8, 4, None, &[field], &[(0, 4), (4, 4)])), Err(ModelError::Bitfield { .. })));
     }
     record(&mut b, "wide", body(4, 4, None, &[bits(9, 0)], &[(0, 4)])).unwrap();
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
@@ -1702,6 +1716,50 @@ fn selecting_an_enum_reaches_its_underlying_typedef() {
     assert_has(&rust, "pub type word = ::core::ffi::c_uint;");
     assert_has(&rust, "pub struct mode(pub word);");
     assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn invalid_record_layouts_are_rejected_before_publication_and_on_read() {
+    let mut b = builder();
+    let int = Types::new(false).int(&mut b).unwrap();
+    let flex = b.ty(CType::Array { elem: int, len: None, quals: Quals::NONE }).unwrap();
+    let count = field(Some(b.name("count").unwrap()), int, 0);
+    let data = field(Some(b.name("data").unwrap()), flex, 0);
+    let o = origin(&mut b, 0).unwrap();
+    let tag = b.name("buffer").unwrap();
+    let id = b.declare_record(RecordKind::Struct, Some(tag), NsId::GLOBAL, o).unwrap();
+    for (size, align, pack) in [(5, 4, None), (6, 3, None), (4, 4, Some(0)), (4, 4, Some(3))] {
+        assert!(matches!(b.define_record(id, body(size, align, pack, &[], &[])), Err(ModelError::BadLayout { .. })));
+    }
+    assert!(matches!(b.define_record(id, body(4, 4, None, &[data, count], &[])), Err(ModelError::BadLayout { .. })));
+    let union = b.declare_record(RecordKind::Union, None, NsId::GLOBAL, o).unwrap();
+    assert!(matches!(b.define_record(union, body(4, 4, None, &[count, data], &[])), Err(ModelError::BadLayout { .. })));
+    b.define_record(id, body(4, 4, None, &[count, Field { offset_bits: 32, ..data }], &[])).unwrap();
+    b.records[0].size = 5;
+    let bytes = encoded(&b);
+    assert!(matches!(DeclsView::open(bytes.as_slice()), Err(crate::ViewError::Invalid { table: Table::Records, .. })));
+}
+
+#[test]
+fn empty_struct_cannot_cross_calls_by_value() {
+    let mut b = builder();
+    let empty = record(&mut b, "empty", body(0, 1, None, &[], &[])).unwrap();
+    let f = func(&mut b, empty, &[]).unwrap();
+    function(&mut b, "get_empty", f, &[], 0).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert!(!rust.contains("fn get_empty("));
+    assert_eq!(named_causes(&b, &findings), [("get_empty", Unexpressed::ByValueNotExact)]);
+}
+
+#[test]
+fn array_stride_overflow_cannot_wrap_to_an_empty_object() {
+    let mut b = builder();
+    let int = Types::new(false).int(&mut b).unwrap();
+    let array = b.ty(CType::Array { elem: int, len: Some(1u64 << 62), quals: Quals::NONE }).unwrap();
+    variable(&mut b, "overflow", array, Linkage::External, VarInit::Absent).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert!(!rust.contains("overflow"));
+    assert_eq!(named_causes(&b, &findings), [("overflow", Unexpressed::LayoutNotReproduced)]);
 }
 
 #[test]

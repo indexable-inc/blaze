@@ -48,6 +48,7 @@
     "CAbi is the key material for scalar dimensions. Platform typedef defaults also use the keyed triple. There is no independent wchar_t override in this API.",
     "Clean describes the reviewed source findings. The H120 edits remain uncompiled and unexecuted.",
     "H185 reviewed all production sources after #4018 and found 0 remaining P0/P1 panic paths. Verification was manual. No builds or tests ran.",
-    "H185 checked declaration IDs, column ranges, relative record offsets, import transitions and bitfield windows. DeclsBuilder::text returns None for invalid names. ReadList::encode returns an error for records that exceed the wire format limits. Regression cases cover foreign name IDs and field ranges."
+    "H185 checked declaration IDs, column ranges, relative record offsets, import transitions and bitfield windows. DeclsBuilder::text returns None for invalid names. ReadList::encode returns an error for records that exceed the wire format limits. Regression cases cover foreign name IDs and field ranges.",
+    "H213 builds on H185 (#4047). Construction and mapped views validate record stride, packing and flexible array placement. Mapped incomplete records cannot carry layouts. Rendering checks transitive alignment in packed records and rejects unsupported by-value calls. Name lookup uses Stage-0 slice operations. Module name and optional int128 ABI checks use map_or for Stage-0 compatibility. Regression cases cover nested alignment and array size overflow. Static review only. No compilation or tests ran."
   ]
 }

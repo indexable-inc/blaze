@@ -1041,6 +1041,22 @@ blaze_format_core::record! {
     }
 }
 
+impl RecordRow {
+    /// Complete records must have a valid array stride. Zero encodes absent packing.
+    pub(crate) fn valid_layout(size: u64, align: u32, pack: u32) -> bool {
+        align.is_power_of_two() && size % u64::from(align) == 0 && (pack == 0 || pack.is_power_of_two())
+    }
+
+    /// Ordinary field starts are byte offsets. A flexible tail can start at the end.
+    pub(crate) fn valid_field(kind: u8, size: u64, offset_bits: u64, ty: TypeRow, index: usize, len: usize) -> bool {
+        let union = kind == RecordKind::Union.byte();
+        let flexible = ty.kind == tag::ARRAY && ty.flags & tag::INCOMPLETE != 0;
+        offset_bits % 8 == 0 && offset_bits / 8 <= size
+            && (!union || offset_bits == 0)
+            && (!flexible || (!union && index != 0 && index.checked_add(1) == Some(len)))
+    }
+}
+
 blaze_format_core::record! {
     /// A field: its offset in BITS from the record's start, as the front end laid it out (for a
     /// bitfield, in the target's bit order: from the least significant bit of byte 0 on a
@@ -1361,6 +1377,8 @@ pub enum ModelError {
     /// Two declarations of one name in one namespace and table (C has one of each; an overload
     /// set's members differ by symbol).
     Duplicate { kind: DeclKind, name: Name },
+    /// Invalid record stride, packing or field placement.
+    BadLayout { record: RecordId },
     /// A named zero-width bitfield, bits outside their unit, or a missing or out-of-bounds unit.
     Bitfield { record: RecordId, field: u32 },
     /// A function declaration whose type is not a function type, or whose parameter names are
@@ -1462,9 +1480,10 @@ fn check_growth(len: usize, extra: usize, what: &'static str) -> Result<(), Mode
 
 /// Builder and mapped names use the same exclusive end offsets.
 pub(crate) fn name_text<'b>(bytes: &'b [u8], ends: &[u32], name: u32) -> Option<&'b str> {
-    let (previous, rest) = ends.split_at_checked(at(name))?;
-    let start = previous.last().copied().map_or(0, at);
-    match core::str::from_utf8(bytes.get(start..at(*rest.first()?))?) {
+    let index = at(name);
+    let end = at(*ends.get(index)?);
+    let start = ends.get(..index)?.last().copied().map_or(0, at);
+    match core::str::from_utf8(bytes.get(start..end)?) {
         Ok(text) => Some(text),
         Err(_) => None,
     }
@@ -1665,8 +1684,12 @@ impl<'a> DeclsBuilder<'a> {
     /// The definition of `record`, once.
     pub fn define_record(&mut self, record: RecordId, body: RecordBody<'_>) -> Result<(), ModelError> {
         let missing = ModelError::Dangling { what: "a record", index: record.0 };
-        if self.records.get(at(record.0)).ok_or(missing)?.complete != 0 {
+        let declaration = self.records.get(at(record.0)).ok_or(missing)?;
+        if declaration.complete != 0 {
             return Err(ModelError::Redefined { what: "a record", index: record.0 });
+        }
+        if body.pack == Some(0) || !RecordRow::valid_layout(body.size, body.align, body.pack.unwrap_or(0)) {
+            return Err(ModelError::BadLayout { record });
         }
         for (k, field) in body.fields.iter().enumerate() {
             self.ty_ok(field.ty)?;
@@ -1679,6 +1702,11 @@ impl<'a> DeclsBuilder<'a> {
                 let unit = UnitRow { offset, size };
                 if !unit.contains(field.offset_bits, bits.width, field.name.is_some()) {
                     return Err(bad);
+                }
+            } else {
+                let ty = TypeRow::resolved(&self.types, &self.typedefs, field.ty)?;
+                if !RecordRow::valid_field(declaration.kind, body.size, field.offset_bits, ty, k, body.fields.len()) {
+                    return Err(ModelError::BadLayout { record });
                 }
             }
         }

@@ -104,6 +104,8 @@ fn multiversion_rejects_mismatched_dispatch_tables_before_resolving_levels() {
         ("i686-unknown-linux-gnu", TargetArch::Wasm, "relaxed-simd"),
         ("thumbv7em-none-eabihf", TargetArch::X86, "avx2"),
         ("riscv64gc-unknown-linux-gnu", TargetArch::X86, "avx2"),
+        ("riscv64gcv-unknown-linux-gnu", TargetArch::Wasm, "simd128"),
+        ("riscv32imac_zicsr-unknown-none-elf", TargetArch::AArch64, "neon"),
         ("powerpc64le-unknown-linux-gnu", TargetArch::X86, "avx2"),
         ("wasm32", TargetArch::X86, "avx2"),
     ] {

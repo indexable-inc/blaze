@@ -34,6 +34,9 @@ impl fmt::Display for PascalIdent<'_> {
                 continue;
             }
             if b.is_ascii_alphanumeric() {
+                if !wrote_any && b.is_ascii_digit() {
+                    f.write_str("Kernel")?;
+                }
                 let ch = if cap_next { b.to_ascii_uppercase() } else { b };
                 f.write_char(char::from(ch))?;
                 cap_next = false;
@@ -316,8 +319,8 @@ impl ResolvedMsl41Mode {
                     }
                 }
                 ScalarTy::I8 | ScalarTy::I32 => Self::Int8ToInt32,
-                ScalarTy::F64 | ScalarTy::U32 | ScalarTy::Bool => Self::Fp32Strict,
-                ScalarTy::I16 | ScalarTy::I64 | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U64 => {
+                ScalarTy::F64 | ScalarTy::U32 | ScalarTy::Bool
+                | ScalarTy::I16 | ScalarTy::I64 | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U64 => {
                     return None;
                 }
             },
@@ -328,6 +331,17 @@ impl ResolvedMsl41Mode {
             Msl41ElemMode::Fp8E4M3 => Self::Fp8E4M3,
             Msl41ElemMode::Int8ToInt32 => Self::Int8ToInt32,
         };
+        // Only the specialized attention kernel has half pointers. Other
+        // packed formats are implemented exclusively by accelerated matmul.
+        if !matches!(node.op, ComputeOp::MatMul { .. }) {
+            match resolved {
+                Self::Fp32Strict | Self::Fp32Relaxed => {}
+                Self::Fp16 if matches!(node.op, ComputeOp::FusedFlashAttention {
+                    seq_len, head_dim, ..
+                } if use_msl41_flash_attention(seq_len, head_dim)) => {}
+                Self::Fp16 | Self::Bf16ToFp32 | Self::Fp8E4M3 | Self::Int8ToInt32 => return None,
+            }
+        }
         if let ComputeOp::MatMul { m, n, k, .. } = node.op {
             // A packed tensor cannot fall back to a float-pointer kernel.
             if !use_msl41_matmul(m, n, k)
@@ -652,6 +666,9 @@ pub fn emit_compute_msl_for_target<W: Write>(
     mode: Msl41ElemMode,
     out: &mut W,
 ) -> fmt::Result {
+    if !crate::valid_gpu_identifier(name) {
+        return Err(fmt::Error);
+    }
     let out_node = verify_direct_output(graph)?;
     // Even one K/V pair must fit in the 32 KiB threadgroup allocation.
     if let ComputeOp::FusedFlashAttention { head_dim, .. } = out_node.op {
@@ -1330,7 +1347,9 @@ fn emit_compute_msl41_flash_attention<W: Write>(
     writeln!(out, "    const int qb = int(tg_id.x) * BQ;")?;
     writeln!(out, "    if (qb >= SEQ_LEN) {{ return; }}")?;
     writeln!(out)?;
-    writeln!(out, "    threadgroup {elem_ty} smem_sp[BQ * BK];")?;
+    // Vector paths reinterpret each row as half4 or float4. BK is a
+    // multiple of 64, so aligning the base also aligns every row.
+    writeln!(out, "    alignas(16) threadgroup {elem_ty} smem_sp[BQ * BK];")?;
     writeln!(out, "    threadgroup float smem_m[BQ];")?;
     writeln!(out, "    threadgroup float smem_l[BQ];")?;
     writeln!(out, "    threadgroup {elem_ty} smem_rescale[BQ];")?;
@@ -1461,6 +1480,11 @@ fn emit_compute_msl41_flash_attention<W: Write>(
         writeln!(out, "        }}")?;
     } else {
         writeln!(out, "        for (uint r = sg_id; r < uint(BQ); r += 4u) {{")?;
+        // Mask by coordinates so finite scores of any magnitude retain their weight.
+        if needs_mask {
+            let limit = if causal { "min(SEQ_LEN, qb + int(r) + 1)" } else { "SEQ_LEN" };
+            writeln!(out, "            int valid_cols = {limit} - kb;")?;
+        }
         if use_vec4 {
             writeln!(
                 out,
@@ -1468,55 +1492,19 @@ fn emit_compute_msl41_flash_attention<W: Write>(
             )?;
             writeln!(out, "            float rmax_local = -3.40282347e+38f;")?;
             writeln!(out, "            float4 sv[{iters}];")?;
+            if needs_mask {
+                writeln!(out, "            bool4 valid[{iters}];")?;
+            }
             writeln!(out, "            #pragma clang loop unroll(full)")?;
             writeln!(out, "            for (int c = 0; c < {iters}; ++c) {{")?;
             writeln!(
                 out,
                 "                float4 v = float4(rp[uint(c) * 32u + lane_id]) * scale_log2e;"
             )?;
-            if causal {
+            if needs_mask {
                 writeln!(out, "                int col0 = (c * 32 + int(lane_id)) * 4;")?;
-                writeln!(
-                    out,
-                    "                if (kb + col0 + 3 > qb + int(r) || kb + col0 + 3 >= SEQ_LEN) {{"
-                )?;
-                writeln!(
-                    out,
-                    "                    if (kb + col0 + 0 > qb + int(r) || kb + col0 + 0 >= SEQ_LEN) {{ v.x = -3.40282347e+38f; }}"
-                )?;
-                writeln!(
-                    out,
-                    "                    if (kb + col0 + 1 > qb + int(r) || kb + col0 + 1 >= SEQ_LEN) {{ v.y = -3.40282347e+38f; }}"
-                )?;
-                writeln!(
-                    out,
-                    "                    if (kb + col0 + 2 > qb + int(r) || kb + col0 + 2 >= SEQ_LEN) {{ v.z = -3.40282347e+38f; }}"
-                )?;
-                writeln!(
-                    out,
-                    "                    if (kb + col0 + 3 > qb + int(r) || kb + col0 + 3 >= SEQ_LEN) {{ v.w = -3.40282347e+38f; }}"
-                )?;
-                writeln!(out, "                }}")?;
-            } else if seq_len % bk != 0 {
-                writeln!(out, "                int col0 = (c * 32 + int(lane_id)) * 4;")?;
-                writeln!(out, "                if (kb + col0 + 3 >= SEQ_LEN) {{")?;
-                writeln!(
-                    out,
-                    "                    if (kb + col0 + 0 >= SEQ_LEN) {{ v.x = -3.40282347e+38f; }}"
-                )?;
-                writeln!(
-                    out,
-                    "                    if (kb + col0 + 1 >= SEQ_LEN) {{ v.y = -3.40282347e+38f; }}"
-                )?;
-                writeln!(
-                    out,
-                    "                    if (kb + col0 + 2 >= SEQ_LEN) {{ v.z = -3.40282347e+38f; }}"
-                )?;
-                writeln!(
-                    out,
-                    "                    if (kb + col0 + 3 >= SEQ_LEN) {{ v.w = -3.40282347e+38f; }}"
-                )?;
-                writeln!(out, "                }}")?;
+                writeln!(out, "                valid[c] = int4(0, 1, 2, 3) + col0 < int4(valid_cols);")?;
+                writeln!(out, "                v = select(float4(-3.40282347e+38f), v, valid[c]);")?;
             }
             writeln!(out, "                sv[c] = v;")?;
             writeln!(
@@ -1537,7 +1525,7 @@ fn emit_compute_msl41_flash_attention<W: Write>(
             if needs_mask {
                 writeln!(
                     out,
-                    "                float4 p4 = select(float4(0.0f), fast::exp2(sv[c] - m_new), sv[c] > float4(-1.0e37f));"
+                    "                float4 p4 = select(float4(0.0f), fast::exp2(sv[c] - m_new), valid[c]);"
                 )?;
             } else {
                 writeln!(out, "                float4 p4 = fast::exp2(sv[c] - m_new);")?;
@@ -1557,18 +1545,9 @@ fn emit_compute_msl41_flash_attention<W: Write>(
                 out,
                 "            float v1 = float(smem_sp[r * uint(BK) + uint(c1)]) * scale_log2e;"
             )?;
-            if causal {
-                writeln!(
-                    out,
-                    "            if (kb + c0 > qb + int(r) || kb + c0 >= SEQ_LEN) {{ v0 = -3.40282347e+38f; }}"
-                )?;
-                writeln!(
-                    out,
-                    "            if (kb + c1 > qb + int(r) || kb + c1 >= SEQ_LEN) {{ v1 = -3.40282347e+38f; }}"
-                )?;
-            } else if seq_len % bk != 0 {
-                writeln!(out, "            if (kb + c0 >= SEQ_LEN) {{ v0 = -3.40282347e+38f; }}")?;
-                writeln!(out, "            if (kb + c1 >= SEQ_LEN) {{ v1 = -3.40282347e+38f; }}")?;
+            if needs_mask {
+                writeln!(out, "            if (c0 >= valid_cols) {{ v0 = -3.40282347e+38f; }}")?;
+                writeln!(out, "            if (c1 >= valid_cols) {{ v1 = -3.40282347e+38f; }}")?;
             }
             writeln!(out, "            float tile_max = simd_max(fmax(v0, v1));")?;
             writeln!(out, "            float m_old = smem_m[r];")?;
@@ -1580,11 +1559,11 @@ fn emit_compute_msl41_flash_attention<W: Write>(
             if needs_mask {
                 writeln!(
                     out,
-                    "            float p0 = (v0 > -1.0e37f) ? fast::exp2(v0 - m_new) : 0.0f;"
+                    "            float p0 = (c0 < valid_cols) ? fast::exp2(v0 - m_new) : 0.0f;"
                 )?;
                 writeln!(
                     out,
-                    "            float p1 = (v1 > -1.0e37f) ? fast::exp2(v1 - m_new) : 0.0f;"
+                    "            float p1 = (c1 < valid_cols) ? fast::exp2(v1 - m_new) : 0.0f;"
                 )?;
             } else {
                 writeln!(out, "            float p0 = fast::exp2(v0 - m_new);")?;
@@ -2805,6 +2784,9 @@ pub fn emit_compute_wgsl<W: Write>(
     name: &str,
     out: &mut W,
 ) -> fmt::Result {
+    if !crate::valid_gpu_identifier(name) {
+        return Err(fmt::Error);
+    }
     let out_node = verify_direct_output(graph)?;
     // Workgroup storage holds two arrays of f32, one for K and one for V.
     const KV_CAPACITY: u32 = 16_384 / (2 * 4);
@@ -3723,6 +3705,9 @@ pub fn emit_looplet_msl<W: Write>(
     name: &str,
     out: &mut W,
 ) -> EmitResult {
+    if !crate::valid_gpu_identifier(name) {
+        return Err(fmt::Error);
+    }
     let Some(root_id) = program.root() else {
         out.write_str("// empty Finch LoopletProgram: ")?;
         out.write_str(name)?;
@@ -4099,6 +4084,9 @@ pub fn emit_looplet_wgsl<W: Write>(
     name: &str,
     out: &mut W,
 ) -> EmitResult {
+    if !crate::valid_gpu_identifier(name) {
+        return Err(fmt::Error);
+    }
     let Some(root_id) = program.root() else {
         out.write_str("// empty Finch LoopletProgram: ")?;
         out.write_str(name)?;
@@ -4678,6 +4666,50 @@ mod tests {
                 let wgsl = emit_compute_wgsl(&graph, None, "fft", &mut Sink(&mut src, alloc));
                 assert_eq!(wgsl.is_ok(), supported);
                 assert_eq!(src.as_str().is_empty(), !supported);
+                src.free();
+                graph.free();
+            }
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn attention_uses_aligned_storage_and_coordinate_masks() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let policy = NumericPolicy::FLASH_F32;
+            let target = MslTarget::Msl41NeuralAccelerator;
+            for seq_len in [65, 129] {
+                let mut graph = ComputeGraph::new();
+                let shape = Shape::d2(seq_len, 32);
+                let input = graph.input(0, shape, ScalarTy::F32, policy);
+                let output = graph.push_node(ComputeNode {
+                    op: ComputeOp::FusedFlashAttention {
+                        q: input, k: input, v: input, seq_len, head_dim: 32, causal: true,
+                        tile_k: 64, scale_bits: 1.0_f32.to_bits(),
+                    },
+                    shape, ty: ScalarTy::F32, policy,
+                });
+                graph.set_output(output);
+                let mut src = String::new();
+                for (name, mode) in [
+                    ("invalid-name", Msl41ElemMode::FromGraph),
+                    ("attention", Msl41ElemMode::Bf16ToFp32),
+                ] {
+                    assert!(emit_compute_msl_for_target(
+                        &graph, None, name, target, mode, &mut Sink(&mut src, alloc),
+                    ).is_err());
+                    assert!(src.as_str().is_empty());
+                }
+                emit_compute_msl_for_target(
+                    &graph, None, "attention", target, Msl41ElemMode::FromGraph,
+                    &mut Sink(&mut src, alloc),
+                ).unwrap();
+                assert!(src.as_str().contains("alignas(16) threadgroup float smem_sp"));
+                assert!(src.as_str().contains("valid_cols = min(SEQ_LEN, qb + int(r) + 1) - kb"));
+                assert!(src.as_str().contains(if seq_len == 65 { "c0 < valid_cols" } else { "valid[c]" }));
                 src.free();
                 graph.free();
             }

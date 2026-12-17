@@ -295,6 +295,13 @@ pub struct IrEntry<'a> {
     pub body: &'a [IrStmt<'a>],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddressLayout {
+    Buffer,
+    WgslUniform,
+    Workgroup,
+}
+
 impl IrTy {
     /// Shared MSL/WGSL (stride, alignment). A repr(C) Pod has no implicit gaps,
     /// so every field must already start at its shader alignment. In particular,
@@ -302,12 +309,27 @@ impl IrTy {
     fn buffer_layout(
         self,
         structs: &[IrStruct],
+        layout: AddressLayout,
+    ) -> Result<(u32, u32), fmt::Error> {
+        // A short chain of named structs can expand to exponentially many fields.
+        let mut remaining = 65_536;
+        self.layout_inner(structs, layout, MAX_IR_DEPTH, &mut remaining)
+    }
+
+    fn layout_inner(
+        self,
+        structs: &[IrStruct],
+        layout: AddressLayout,
         depth: usize,
-        wgsl_uniform: bool,
+        remaining: &mut u32,
     ) -> Result<(u32, u32), fmt::Error> {
         // Bound the stack even for hand-written cyclic array IR.
         let next = depth.checked_sub(1).ok_or(fmt::Error)?;
+        *remaining = (*remaining).checked_sub(1).ok_or(fmt::Error)?;
+        let wgsl_uniform = layout == AddressLayout::WgslUniform;
+        let shared = layout == AddressLayout::Workgroup;
         match self {
+            Self::Bool if shared => Ok((4, 4)),
             Self::Void | Self::Bool => Err(fmt::Error),
             Self::F32 | Self::I32 | Self::U32 => Ok((4, 4)),
             Self::Vec2 | Self::IVec2 | Self::UVec2 => Ok((8, 8)),
@@ -320,7 +342,7 @@ impl IrTy {
                 if n == 0 {
                     return Err(fmt::Error);
                 }
-                let (stride, align) = elem.buffer_layout(structs, next, wgsl_uniform)?;
+                let (stride, align) = elem.layout_inner(structs, layout, next, remaining)?;
                 // The WGSL emitter uses plain var<uniform>, without a relaxed layout extension.
                 if wgsl_uniform && stride % 16 != 0 {
                     return Err(fmt::Error);
@@ -333,14 +355,22 @@ impl IrTy {
                 let mut align = 1u32;
                 let fields = structs.get(index).ok_or(fmt::Error)?.fields;
                 let earlier = structs.get(..index).ok_or(fmt::Error)?;
+                // Shader-only records can include implicit padding. Account for the
+                // larger Metal vec3 footprint when bounding either backend.
+                let aligned = |offset: u32, alignment: u32| {
+                    if !shared && offset % alignment != 0 {
+                        return Err(fmt::Error);
+                    }
+                    offset.div_ceil(alignment).checked_mul(alignment).ok_or(fmt::Error)
+                };
                 for (i, field) in fields.iter().enumerate() {
-                    if matches!(field.ty, Self::Vec3 | Self::IVec3 | Self::UVec3) {
+                    if !shared && matches!(field.ty, Self::Vec3 | Self::IVec3 | Self::UVec3) {
                         // A packed host triple occupies 12 bytes, unlike a Metal member.
                         return Err(fmt::Error);
                     }
                     // MSL requires nested records to be defined before use.
                     let (width, required) =
-                        field.ty.buffer_layout(earlier, next, wgsl_uniform)?;
+                        field.ty.layout_inner(earlier, layout, next, remaining)?;
                     if wgsl_uniform {
                         // Uniform aggregate members start on a 16-byte boundary. A nested
                         // record also needs its size rounded up before the next member.
@@ -354,16 +384,13 @@ impl IrTy {
                             return Err(fmt::Error);
                         }
                     }
-                    if bytes % required != 0 {
-                        return Err(fmt::Error);
-                    }
-                    bytes = bytes.checked_add(width).ok_or(fmt::Error)?;
+                    bytes = aligned(bytes, required)?.checked_add(width).ok_or(fmt::Error)?;
                     align = align.max(required);
                 }
-                if bytes == 0 || bytes % align != 0 {
+                if bytes == 0 {
                     return Err(fmt::Error);
                 }
-                Ok((bytes, align))
+                Ok((aligned(bytes, align)?, align))
             }
         }
     }
@@ -384,8 +411,12 @@ impl IrEntry<'_> {
             | Kind::Texture2d | Kind::Texture2dWrite | Kind::Sampler | Kind::Tlas => return Ok(IrTy::Void),
         };
         let ty = *self.param_types.get(i).ok_or(fmt::Error)?;
-        let wgsl_uniform = matches!(lang, ShaderLang::Wgsl) && matches!(kind, Kind::Uniform { .. });
-        if bytes != ty.buffer_layout(structs, MAX_IR_DEPTH, wgsl_uniform)?.0 {
+        let layout = if matches!(lang, ShaderLang::Wgsl) && matches!(kind, Kind::Uniform { .. }) {
+            AddressLayout::WgslUniform
+        } else {
+            AddressLayout::Buffer
+        };
+        if bytes != ty.buffer_layout(structs, layout)?.0 {
             return Err(fmt::Error);
         }
         Ok(ty)
@@ -475,7 +506,7 @@ pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
     }
 
     for helper in module.helpers {
-        inspect_body(helper.body, MAX_IR_DEPTH)?;
+        inspect_body(helper.body, module.structs, None, MAX_IR_DEPTH, &mut 0)?;
         write_msl_ty(out, helper.ret)?;
         write!(out, " {}(", helper.name)?;
         for (i, p) in helper.params.iter().enumerate() {
@@ -492,8 +523,9 @@ pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
     }
 
     for entry in module.entries {
-        inspect_body(entry.body, MAX_IR_DEPTH)?;
         let d = entry.desc;
+        crate::entry::check(d).map_err(|_| fmt::Error)?;
+        inspect_body(entry.body, module.structs, Some(d.stage), MAX_IR_DEPTH, &mut 0)?;
         match d.stage {
             Stage::Vertex => {
                 write!(out, "vertex {}_out {}(", d.name, d.name)?;
@@ -1063,7 +1095,13 @@ pub fn emit_wgsl_pipeline(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt
 // Validate nesting before the recursive writers and WGSL declaration hoist.
 // The result also tells WGSL whether to bind _gpu_sizes. Never short-circuit
 // after a reference: a later sibling may still be cyclic.
-fn inspect_body(stmts: &[IrStmt<'_>], depth: usize) -> Result<bool, fmt::Error> {
+fn inspect_body(
+    stmts: &[IrStmt<'_>],
+    structs: &[IrStruct],
+    stage: Option<Stage>,
+    depth: usize,
+    shared_bytes: &mut u32,
+) -> Result<bool, fmt::Error> {
     let mut sizes = false;
     for stmt in stmts {
         let next = depth.checked_sub(1).ok_or(fmt::Error)?;
@@ -1072,13 +1110,29 @@ fn inspect_body(stmts: &[IrStmt<'_>], depth: usize) -> Result<bool, fmt::Error> 
             IrStmt::Let { init, .. } | IrStmt::Return(Some(init)) | IrStmt::Expr(init) => uses(init)?,
             IrStmt::Assign { target, value } => uses(target)? | uses(value)?,
             IrStmt::If { cond, then_body, else_body } => {
-                uses(cond)? | inspect_body(then_body, next)? | inspect_body(else_body, next)?
+                uses(cond)?
+                    | inspect_body(then_body, structs, stage, next, shared_bytes)?
+                    | inspect_body(else_body, structs, stage, next, shared_bytes)?
             }
             IrStmt::ForRange { start, end, body, .. } => {
-                uses(start)? | uses(end)? | inspect_body(body, next)?
+                uses(start)? | uses(end)? | inspect_body(body, structs, stage, next, shared_bytes)?
             }
-            IrStmt::While { cond, body } => uses(cond)? | inspect_body(body, next)?,
-            IrStmt::SharedArray { .. } | IrStmt::WorkgroupBarrier | IrStmt::Break | IrStmt::Continue
+            IrStmt::While { cond, body } => uses(cond)? | inspect_body(body, structs, stage, next, shared_bytes)?,
+            IrStmt::SharedArray { elem_ty, len, .. } => {
+                if *len == 0 || matches!(stage, Some(Stage::Vertex | Stage::Fragment)) {
+                    return Err(fmt::Error);
+                }
+                let (stride, align) = elem_ty.buffer_layout(structs, AddressLayout::Workgroup)?;
+                let bytes = stride.checked_mul(*len).ok_or(fmt::Error)?;
+                // Bound each function's static allocations. Device limits depend on the target.
+                *shared_bytes = (*shared_bytes).div_ceil(align).checked_mul(align)
+                    .and_then(|start| start.checked_add(bytes)).ok_or(fmt::Error)?;
+                false
+            }
+            IrStmt::WorkgroupBarrier if matches!(stage, Some(Stage::Vertex | Stage::Fragment)) => {
+                return Err(fmt::Error);
+            }
+            IrStmt::WorkgroupBarrier | IrStmt::Break | IrStmt::Continue
             | IrStmt::Discard | IrStmt::Return(None) => false,
         };
     }
@@ -1228,7 +1282,7 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
 
     let mut helpers_use_sizes = false;
     for helper in module.helpers {
-        helpers_use_sizes |= inspect_body(helper.body, MAX_IR_DEPTH)?;
+        helpers_use_sizes |= inspect_body(helper.body, module.structs, None, MAX_IR_DEPTH, &mut 0)?;
     }
 
     let mut bindings = [None; 64];
@@ -1236,6 +1290,7 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
     let mut sizes_binding = None;
     for (entry_index, entry) in module.entries.iter().enumerate() {
         let d = entry.desc;
+        crate::entry::check(d).map_err(|_| fmt::Error)?;
         if !unified_pipeline {
             next_binding = 0;
         }
@@ -1275,7 +1330,7 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
             }
             next_binding = next_binding.checked_add(1).ok_or(fmt::Error)?;
         }
-        let entry_uses_sizes = inspect_body(entry.body, MAX_IR_DEPTH)?;
+        let entry_uses_sizes = inspect_body(entry.body, module.structs, Some(d.stage), MAX_IR_DEPTH, &mut 0)?;
         if d.sizes.is_some() && (helpers_use_sizes || entry_uses_sizes) {
             if !unified_pipeline && sizes_binding.is_some_and(|prev| prev != next_binding) {
                 return Err(fmt::Error);
@@ -1697,6 +1752,24 @@ mod resource_tests {
         sizes: sizes_slot(&PARAMS),
         out: Out::Nothing,
     };
+
+    #[test]
+    fn emitters_reject_invalid_workgroups_and_shared_footprints() {
+        let invalid = EntryDesc { stage: Stage::Compute { x: 1 << 31, y: 1 << 31, z: 4 }, ..DESC };
+        let empty = IrStmt::SharedArray { name: "empty", elem_ty: IrTy::F32, len: 0 };
+        let huge = IrStmt::SharedArray { name: "huge", elem_ty: IrTy::Vec3, len: 1 << 28 };
+        let large = IrStmt::SharedArray { name: "large", elem_ty: IrTy::U32, len: u32::MAX / 4 };
+        let tail = IrStmt::SharedArray { name: "tail", elem_ty: IrTy::Mat3, len: 1 };
+        let cases: &[(&EntryDesc, &[IrStmt<'_>])] = &[
+            (&invalid, &[]), (&DESC, &[empty]), (&DESC, &[huge]), (&DESC, &[large, tail]),
+        ];
+        for &(desc, body) in cases {
+            let entries = [IrEntry { desc, param_types: &[IrTy::Mat3], body }];
+            let module = ShaderModule { structs: &[], helpers: &[], entries: &entries };
+            assert!(emit_msl(&module, &mut StackWriter::<2048>::new()).is_err());
+            assert!(emit_wgsl(&module, &mut StackWriter::<2048>::new()).is_err());
+        }
+    }
 
     #[test]
     fn emitters_require_buffer_types_matching_the_host_stride() {

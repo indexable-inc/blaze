@@ -73,17 +73,19 @@ fn sample_mip(tex: &Texture2d, smp: &Sampler, uv: Vec2, level: u32) -> Vec4 {
         return Vec4::splat(0.0);
     }
     let stride = w as usize;
+    // Reduce before scaling: even a finite repeated coordinate can overflow
+    // in texel space, losing both the wrap phase and the interpolation weight.
+    let u = wrap_uv(uv.x, smp.address_u);
+    let v = wrap_uv(uv.y, smp.address_v);
     match smp.filter {
         Filter::Nearest => {
-            let u = wrap_uv(uv.x, smp.address_u);
-            let v = wrap_uv(uv.y, smp.address_v);
             let ix = (floor(u * (w as f32)) as u32).min(w - 1) as usize;
             let iy = (floor(v * (h as f32)) as u32).min(h - 1) as usize;
             Texture2d::texel(data, stride, ix, iy)
         }
         Filter::Linear => {
-            let x = uv.x * (w as f32) - 0.5;
-            let y = uv.y * (h as f32) - 0.5;
+            let x = u * (w as f32) - 0.5;
+            let y = v * (h as f32) - 0.5;
             let x0_f = floor(x);
             let y0_f = floor(y);
             let fx = (x - x0_f).clamp(0.0, 1.0);
@@ -117,9 +119,13 @@ impl Texture2d {
     }
 
     /// The texture filtered at `uv` at explicit mip `level`. Supports bilinear and
-    /// trilinear filtering across mip levels on the host.
+    /// trilinear filtering across mip levels on the host. Nonfinite coordinates
+    /// and NaN mip levels return zero. Infinite levels clamp to the mip range.
     #[inline(never)]
     pub fn sample_level(&self, smp: &Sampler, uv: Vec2, level: f32) -> Vec4 {
+        if !uv.x.is_finite() || !uv.y.is_finite() || level.is_nan() {
+            return Vec4::splat(0.0);
+        }
         let max_mip = self.mip_levels().saturating_sub(1);
         let clamped = level.clamp(0.0, max_mip as f32);
         match smp.filter {
@@ -155,4 +161,15 @@ impl Texture2d {
         }
         Texture2d::texel(data, w as usize, at.x as usize, at.y as usize)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn linear_repeat_reduces_huge_coordinates_before_texel_scaling() {
+    let pixels = [Vec4::splat(1.0), Vec4::splat(3.0)];
+    let tex = Texture2d::from_rgba32f(2, 1, &pixels);
+    let smp = Sampler::new(Filter::Linear, AddressMode::Repeat);
+    assert_eq!(tex.sample(&smp, Vec2::splat(f32::MAX)), Vec4::splat(2.0));
+    assert_eq!(tex.sample(&smp, Vec2::splat(f32::INFINITY)), Vec4::splat(0.0));
+    assert_eq!(tex.sample_level(&smp, Vec2::splat(0.0), f32::NAN), Vec4::splat(0.0));
 }

@@ -122,7 +122,7 @@ impl CAbi {
     pub fn is_valid(&self) -> bool {
         self.max_align.is_power_of_two()
             && self.scalars().into_iter().all(Scalar::is_valid)
-            && self.int128.is_none_or(|s| s.is_valid() && s.size == 16)
+            && self.int128.map_or(true, |s| s.is_valid() && s.size == 16)
             && self.short.size >= 2 && self.long.size >= 4 && self.long_long.size >= 8
             && self.short.size <= self.int.size && self.int.size <= self.long.size
             && self.long.size <= self.long_long.size
