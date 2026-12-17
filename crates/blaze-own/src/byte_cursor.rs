@@ -1363,7 +1363,14 @@ impl<'a> ScratchBuf<'a> {
     #[inline]
     pub fn reserve_patch<const N: usize>(&mut self) -> Result<PatchSlot<N>, ScratchFull> {
         let offset = self.pos;
-        self.try_write_array([0u8; N])?;
+        let Some(end) = offset.checked_add(N) else {
+            return Err(self.full(N));
+        };
+        let Some(slot) = self.buf.get_mut(offset..end) else {
+            return Err(self.full(N));
+        };
+        slot.fill(0);
+        self.pos = end;
         Ok(PatchSlot { offset })
     }
 
@@ -1491,6 +1498,15 @@ mod tests {
 
         let mut backing = [0u8; 64];
         let mut sb = ScratchBuf::new(&mut backing);
+
+        // A slot has no inline storage. Even a huge request must fail without a stack array.
+        sb.try_push_u8(1).expect("prefix");
+        assert_eq!(
+            sb.reserve_patch::<{ usize::MAX }>().err(),
+            Some(ScratchFull { written: 1, capacity: 64, wanted: usize::MAX })
+        );
+        assert_eq!(sb.as_slice(), &[1]);
+        sb.reset();
 
         // Single-pass length-prefixed NBT-style compound packet with zero heap allocations.
         let len_slot = sb.reserve_patch::<2>().expect("reserve patch");

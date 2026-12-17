@@ -1218,10 +1218,14 @@ impl<T, I: LenIdx> VecIdx<T, I> {
     ///
     /// Use this for linear handles (`Vec<ReplyOnce>`, `Vec<GpuBuf>`, custom slab/registry handles)
     /// whose [`DropWith`] teardown requires `&mut C`.
-    /// `alloc` must own the outer buffer. Prefer [`Self::free_with_each_mut`] in its allocating scope.
+    /// Prefer [`Self::free_with_each_mut`] in its allocating scope.
+    ///
+    /// # Safety
+    /// If a backing block exists, `alloc` must own it and keep it live through
+    /// element teardown, including unwinding.
     #[inline(never)]
     #[blaze::consumes]
-    pub fn drop_with_each_mut<A: Allocator, C: ?Sized>(self, alloc: A, elem_cx: &mut C)
+    pub unsafe fn drop_with_each_mut<A: Allocator, C: ?Sized>(self, alloc: A, elem_cx: &mut C)
     where
         T: for<'c> DropWith<&'c mut C>,
     {
@@ -1255,14 +1259,20 @@ impl<T, I: LenIdx> VecIdx<T, I> {
 
     /// Consumes the vector, tearing down every element `T: for<'c> DropWith<&'c mut C>` in
     /// reverse order via `elem_cx`, and freeing the outer backing block via `using alloc: Alloc<'_>`.
+    ///
+    /// # Safety
+    /// If a backing block exists, the active `alloc` must own it and keep it
+    /// live through element teardown, including unwinding.
     #[inline]
     #[blaze::consumes]
-    pub fn free_with_each_mut<C: ?Sized>(self, elem_cx: &mut C)
+    pub unsafe fn free_with_each_mut<C: ?Sized>(self, elem_cx: &mut C)
     using alloc: Alloc<'_>
     where
         T: for<'c> DropWith<&'c mut C>,
     {
-        self.drop_with_each_mut(alloc, elem_cx);
+        // SAFETY: the caller guarantees ownership and liveness through unwind
+        // for this same active allocator.
+        unsafe { self.drop_with_each_mut(alloc, elem_cx) };
     }
 
     /// Consumes a bump-arena-backed vector, tearing down every linear element in reverse order
@@ -1817,8 +1827,10 @@ impl<T> RawBuf<T> {
             self.ptr = NonNull::dangling();
             self.cap = 0;
             // SAFETY: `old_ptr` was allocated in `alloc` with `old`, and `self` is detached
-            // before deallocation so an unwinding `deallocate` cannot cause double-free/UAF.
+            // before deallocation so subsequent cleanup cannot free it again.
             unsafe { alloc.deallocate(old_ptr.cast(), old) };
+            #[cfg(test)]
+            crate::plant::after_free();
             return Ok(());
         }
         // SAFETY: `cap < self.cap`, whose array layout already succeeded.
@@ -2245,7 +2257,9 @@ unsafe impl<T: Sync> Sync for VecDeque<T> {}
 /// Drops `len` elements starting at `head` in a power-of-two ring of `cap` slots.
 ///
 /// # Safety
-/// Slots `(head + i) & (cap - 1)` for `i < len` hold initialized `T` values owned by caller.
+/// For nonempty rings, `head < cap`, `len <= cap`, and `ptr` is aligned and valid for
+/// `cap` slots (aligned dangling suffices for ZSTs). Slots `(head + i) & (cap - 1)`
+/// for `i < len` hold initialized, exclusively owned values removed from the ring.
 #[inline]
 unsafe fn drop_ring_elements<T>(ptr: NonNull<T>, head: u32, len: u32, cap: u32) {
     if !mem::needs_drop::<T>() || len == 0 {
@@ -2283,7 +2297,8 @@ unsafe fn free_ring_parts<T>(ptr: NonNull<T>, head: u32, len: u32, cap: u32, all
             unsafe { alloc.deallocate(ptr.cast(), layout) };
         }
     });
-    // SAFETY: caller's contract.
+    // SAFETY: the consumed ring transfers its two initialized segments here. The guard
+    // keeps the backing storage live through both drops, including during unwinding.
     unsafe { drop_ring_elements(ptr, head, len, cap) };
 }
 
@@ -3511,14 +3526,7 @@ impl_shared_value_traits!(Rc);
 // ThinArc<H, T>, ThinArcSlice<T>, ThinStr — zero-stored-allocator 1-word header + inline slice
 // =================================================================================================
 
-const THIN_IMMORTAL_MARK: u32 = 0xC000_0000;
-const THIN_IMMORTAL_COUNT: usize = u32::MAX as usize;
-const THIN_MAX_REFCOUNT: u32 = 0x3FFF_FFFF;
-
-#[inline(always)]
-const fn is_thin_immortal(count: u32) -> bool {
-    (count as i32) < 0
-}
+use crate::thin_arc::{IMMORTAL_COUNT, IMMORTAL_MARK, clone_count, is_immortal_count};
 
 #[repr(C)]
 struct CapThinPrefix {
@@ -3607,7 +3615,8 @@ impl<H, T> ThinArc<H, T> {
             .allocate(layout)
             .map_err(|_| AllocFailure::Refused { what: type_name::<Self>(), layout })?
             .cast::<u8>();
-        // SAFETY: `offset` lies within `layout` and is aligned to `T`.
+        // SAFETY: Layout::extend aligned the tail to `T` and reserved space for
+        // `len` elements. The offset can be one-past only for a zero-byte tail.
         let data_ptr = unsafe { block.as_ptr().add(offset).cast::<T>() };
         let mut written = DropGuard::new(0usize, |n| {
             // SAFETY: `data_ptr[..n]` are initialized; `block` was allocated in `alloc` with `layout`.
@@ -3713,19 +3722,19 @@ impl<H, T> ThinArc<H, T> {
     #[inline]
     pub fn strong_count(&self) -> usize {
         let raw = self.prefix().strong.load(Acquire);
-        if is_thin_immortal(raw) { THIN_IMMORTAL_COUNT } else { raw as usize }
+        if is_immortal_count(raw) { IMMORTAL_COUNT } else { raw as usize }
     }
 
     #[inline]
     pub fn is_immortal(&self) -> bool {
-        is_thin_immortal(self.prefix().strong.load(Relaxed))
+        is_immortal_count(self.prefix().strong.load(Relaxed))
     }
 
     /// Marks this allocation immortal so future `share`/`free` calls skip atomic RMWs.
     #[inline]
     pub fn make_immortal(&self) {
         if !self.is_immortal() {
-            self.prefix().strong.store(THIN_IMMORTAL_MARK, Release);
+            self.prefix().strong.store(IMMORTAL_MARK, Release);
         }
     }
 
@@ -3737,13 +3746,7 @@ impl<H, T> ThinArc<H, T> {
     /// Creates another owned handle to the same allocation (needs no allocator).
     #[inline]
     pub fn share(&self) -> Self {
-        let strong = &self.prefix().strong;
-        if !is_thin_immortal(strong.load(Relaxed)) {
-            let prev = strong.fetch_add(1, Relaxed);
-            if !is_thin_immortal(prev) && prev > THIN_MAX_REFCOUNT {
-                abort_count_overflow("cap::ThinArc");
-            }
-        }
+        clone_count::<Self>(&self.prefix().strong);
         Self { ptr: self.ptr, _owns: PhantomData }
     }
 
@@ -3775,7 +3778,7 @@ impl<H, T> ThinArc<H, T> {
 unsafe fn release_thin_arc<H, T>(ptr: NonNull<u8>, alloc: Option<&Alloc<'_>>) {
     // SAFETY: offset 0 is always a live `CapThinPrefix`.
     let prefix = unsafe { &*ptr.as_ptr().cast::<CapThinPrefix>() };
-    if is_thin_immortal(prefix.strong.load(Relaxed)) {
+    if is_immortal_count(prefix.strong.load(Relaxed)) {
         return;
     }
     let prev = prefix.strong.fetch_sub(1, Release);
@@ -6242,7 +6245,8 @@ mod tests {
         handles.push(CustomLinearHandle::new(20));
         handles.push(CustomLinearHandle::new(30));
         let n = handles.len();
-        handles.drop_with_each_mut(alloc, registry);
+        // SAFETY: the same live capability allocated this buffer above.
+        unsafe { handles.drop_with_each_mut(alloc, registry) };
         n
     }
 
@@ -6251,7 +6255,8 @@ mod tests {
         handles.push(CustomLinearHandle::new(10));
         handles.push(CustomLinearHandle::new(20));
         handles.push(CustomLinearHandle::new(30));
-        handles.free_with_each_mut(registry);
+        // SAFETY: the same allocator remains active from allocation through teardown.
+        unsafe { handles.free_with_each_mut(registry) };
     }
 
     fn run_shared_handles_drop_with_each(log: &SharedLog) using alloc: Alloc<'_> {
@@ -6264,7 +6269,8 @@ mod tests {
 
     fn run_empty_and_zst_linear_handles(empty_reg: &mut HandleRegistry, zst_drops: &mut u32) using alloc: Alloc<'_> {
         let empty: Vec<CustomLinearHandle> = Vec::new();
-        empty.drop_with_each_mut(alloc, empty_reg);
+        // SAFETY: the empty vector has no backing block.
+        unsafe { empty.drop_with_each_mut(alloc, empty_reg) };
 
         let mut zsts: Vec<LinearZst> = Vec::new();
         for _ in 0..3 {
@@ -6272,7 +6278,8 @@ mod tests {
                 r.value.drop_with(zst_drops);
             }
         }
-        zsts.drop_with_each_mut(alloc, zst_drops);
+        // SAFETY: zero-sized handles require no backing block.
+        unsafe { zsts.drop_with_each_mut(alloc, zst_drops) };
     }
 
     fn run_bump_custom_handles(registry: &mut HandleRegistry) using alloc: Alloc<'_> {
@@ -7024,17 +7031,15 @@ mod tests {
 
     #[test]
     fn cap_raw_buf_shrink_to_zero_detaches_before_dealloc() {
-        let alloc = crate::raw::PanicDealloc::new();
+        let alloc = Counting::new(crate::testing::TestHeap);
         let erased = Erased::new(&alloc);
         let handle = erased.handle();
         let mut buf = with alloc = handle { crate::cap::RawBuf::<u32>::with_capacity(8) };
-        alloc.arm();
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::plant::expect_unwind_after_free(|| {
             with alloc = handle {
                 let _ = buf.try_shrink_to(0);
             }
-        }));
-        assert!(unwound.is_err());
+        });
         assert_eq!(buf.capacity(), 0);
         assert_eq!(buf.non_null(), core::ptr::NonNull::dangling());
         buf.drop_with(handle);

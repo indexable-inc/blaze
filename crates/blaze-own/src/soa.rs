@@ -819,6 +819,8 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
             let Some(old) = Soa::<C, A>::layout(old_cap) else { unreachable!("the block was made with it") };
             // SAFETY: the old block is `alloc`'s for that layout (the invariant), freed once.
             unsafe { self.alloc.deallocate(old_base, old) };
+            #[cfg(test)]
+            crate::plant::after_free();
         }
         Ok(())
     }
@@ -2739,15 +2741,12 @@ mod tests {
 
     #[test]
     fn growth_keeps_moved_rows_when_freeing_the_old_block_panics() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-
-        let alloc = crate::raw::PanicDealloc::new();
+        let alloc = Counting::new(crate::testing::TestHeap);
         let mut rows = Soa::new_in(&alloc);
         rows.push((11u64, 3u8));
         rows.push((22, 4));
         let old_cap = rows.capacity();
-        alloc.arm();
-        assert!(catch_unwind(AssertUnwindSafe(|| rows.try_reserve(old_cap))).is_err());
+        crate::plant::expect_unwind_after_free(|| rows.try_reserve(old_cap));
         assert!(rows.capacity() > old_cap);
         assert_eq!(rows.column::<0>(), &[11, 22]);
         assert_eq!(rows.column::<1>(), &[3, 4]);

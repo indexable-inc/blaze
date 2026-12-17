@@ -13,6 +13,8 @@ use core::cell::Cell;
 pub(crate) enum Plant {
     /// Nothing planted: the code as it is.
     Clean,
+    /// Unwind immediately after the next tracked deallocation returns.
+    PanicAfterFree,
     /// `Vec::truncate` shortens the length but drops nothing it cut off.
     TruncateForgetsDrop,
     /// `Vec::retain` frees no element it removes.
@@ -66,6 +68,22 @@ pub(crate) fn take_lost() -> usize {
 /// Whether `plant` is planted on this thread.
 pub(crate) fn on(plant: Plant) -> bool {
     PLANTED.with(Cell::get) == plant
+}
+
+/// Allocator methods may never unwind. Inject in the owner after the call,
+/// disarming first so that cleanup can release any remaining blocks.
+pub(crate) fn after_free() {
+    if on(Plant::PanicAfterFree) {
+        PLANTED.with(|p| p.set(Plant::Clean));
+        panic!("panic after deallocation");
+    }
+}
+
+pub(crate) fn expect_unwind_after_free<R>(body: impl FnOnce() -> R) {
+    with(Plant::PanicAfterFree, || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        assert!(result.is_err() && on(Plant::Clean), "expected the injected panic after deallocation");
+    });
 }
 
 /// Runs `body` with `plant` planted on this thread, and puts the clean code back after, a

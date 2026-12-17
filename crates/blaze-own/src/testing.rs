@@ -868,7 +868,16 @@ pub const MIRI_FAILURE_POINTS: usize = 24;
 /// middle and the last allocation are each still refused once.
 fn failure_points(events: usize) -> impl Iterator<Item = usize> {
     let tried = if cfg!(miri) { events.min(MIRI_FAILURE_POINTS) } else { events };
-    (0..tried).map(move |i| if tried == events { i } else { i * (events - 1) / (tried - 1) })
+    (0..tried).map(move |i| {
+        if tried == events {
+            return i;
+        }
+        // Only the sampled path reaches here. Divide before scaling so even
+        // usize::MAX events fit. The remainder product is bounded by 23².
+        let span = events - 1;
+        let steps = tried - 1;
+        i * (span / steps) + i * (span % steps) / steps
+    })
 }
 
 /// Runs `run` once with nothing refused, counting its allocations and growths, then once per
@@ -909,6 +918,12 @@ mod counting_tests {
     use core::alloc::{Allocator, Layout};
 
     use super::{Counting, TestHeap, Wrong};
+
+    #[cfg(miri)]
+    #[test]
+    fn sampled_failure_points_reach_the_last_event_without_overflow() {
+        assert_eq!(super::failure_points(usize::MAX).last(), Some(usize::MAX - 1));
+    }
 
     #[test]
     fn counting_shrink_to_zero_records_zero_size_and_keeps_block_live() {

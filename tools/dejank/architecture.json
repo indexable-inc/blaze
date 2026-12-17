@@ -1,23 +1,17 @@
 {
   "schema_version": 1,
-  "generated_from_commit": "a4efb5e62f",
+  "generated_from_commit": "55a0a88e6a",
   "convergence_summary": {
     "generated_from_commit": {
-      "short": "a4efb5e62f",
-      "full": "a4efb5e62f6503d8dd7d0fe304816d23e7ba7687"
+      "short": "55a0a88e6a",
+      "full": "55a0a88e6a5155aff23486d34cead8bca82dd6b3"
     },
-    "total_workspace_crates": 194,
-    "total_ledgers": 227,
-    "workspace_crates_with_ledger": 187,
+    "total_workspace_crates": 196,
+    "total_ledgers": 235,
+    "workspace_crates_with_ledger": 195,
     "workspace_crates_missing_ledger": {
-      "count": 7,
+      "count": 1,
       "crates": [
-        "blaze-lock",
-        "blaze-pins",
-        "blaze-roots",
-        "blaze-toolchain",
-        "blaze-units",
-        "blaze-world",
         "scripts-release"
       ]
     },
@@ -66,10 +60,11 @@
         "syntax-tree"
       ]
     },
-    "ledgers_clean": 206,
-    "ledgers_dirty_total": 21,
+    "ledgers_clean": 216,
+    "clean_pct": 91.91,
+    "ledgers_dirty_total": 19,
     "ledgers_dirty_placement_only": {
-      "count": 11,
+      "count": 10,
       "crates": [
         "blaze-build",
         "blaze-c-front",
@@ -78,20 +73,17 @@
         "blaze-frost",
         "blaze-hashcons",
         "blaze-kernel",
-        "blaze-machine",
         "blaze-new",
         "blaze-whole-opt",
         "paths"
       ]
     },
     "ledgers_dirty_with_open_p0_p1": {
-      "count": 10,
+      "count": 8,
       "crates": [
         "blaze-borrow",
         "blaze-cli",
-        "blaze-consteval",
         "blaze-engine",
-        "blaze-ladder",
         "blaze-own",
         "blaze-scope",
         "blaze-silicon",
@@ -102,73 +94,132 @@
         {
           "crate": "blaze-borrow",
           "P0": 0,
-          "P1": 1
+          "P1": 1,
+          "items": [
+            {
+              "severity": "P1",
+              "summary": "Fix linear.rs false positives (in flight in HC12; excluded from H20 and H51)"
+            }
+          ]
         },
         {
           "crate": "blaze-cli",
           "P0": 0,
-          "P1": 4
-        },
-        {
-          "crate": "blaze-consteval",
-          "P0": 1,
-          "P1": 0
+          "P1": 3,
+          "items": [
+            {
+              "severity": "P1",
+              "summary": "Track compile-time include_str!/include_bytes! dependency set across native_module_compile.rs and blaze-proc-macro"
+            },
+            {
+              "severity": "P1",
+              "summary": "Carry structured exit(0) and should_panic payload across blaze-launcher test execution boundary"
+            },
+            {
+              "severity": "P1",
+              "summary": "Switch crates/blaze-cli/src/engine_answer.rs caller of blaze_engine::pages::encode_par to fallible pages::try_encode_par"
+            }
+          ]
         },
         {
           "crate": "blaze-engine",
           "P0": 0,
-          "P1": 2
-        },
-        {
-          "crate": "blaze-ladder",
-          "P0": 0,
-          "P1": 1
+          "P1": 2,
+          "items": [
+            {
+              "severity": "P1",
+              "summary": "Switch crates/blaze-cli/src/engine_answer.rs (and remaining callers) from pages::encode_par to fallible pages::try_encode_par (added in #3929) and retire the panicking wrapper"
+            },
+            {
+              "severity": "P1",
+              "summary": "Migrate remaining external callers off the infallible ReaderIndex/ReaderEdits compatibility wrappers onto the fallible try_* / ReaderIndexOverflow APIs (added in #3958) and retire panicking wrappers"
+            }
+          ]
         },
         {
           "crate": "blaze-own",
           "P0": 1,
-          "P1": 0
+          "P1": 0,
+          "items": [
+            {
+              "severity": "P0",
+              "summary": "H184: Safe cap containers do not prove that their backing blocks remain live or that growth and teardown use the originating allocator. Passing a different allocator to VecIdx::drop_with_fn, VecIdx::drop_with_each or Box::drop_with_alloc_inner can cause undefined behavior."
+            }
+          ]
         },
         {
           "crate": "blaze-scope",
           "P0": 0,
-          "P1": 2
+          "P1": 2,
+          "items": [
+            {
+              "severity": "P1",
+              "summary": "Migrate blaze-bootstrap (front.rs:4262) and remaining blaze-cli callers to caller-aware traits_exported_for and delete temporary traits_exported compatibility wrapper"
+            },
+            {
+              "severity": "P1",
+              "summary": "Wire blaze-ladder SurfaceNames::owner_cut + file_surface_placed/surface_key_placed and retain included-file boundaries in blaze-ladder/blaze-bootstrap body lowering"
+            }
+          ]
         },
         {
           "crate": "blaze-silicon",
-          "P0": 2,
-          "P1": 0
+          "P0": 1,
+          "P1": 0,
+          "items": [
+            {
+              "severity": "P0",
+              "summary": "GpuBackend permits releasing a unified view by buffer ID while the returned reference is still live. Subsequent exclusive acquisition or freeing can alias or invalidate that reference."
+            }
+          ]
         },
         {
           "crate": "blaze-typeck",
           "P0": 0,
-          "P1": 1
+          "P1": 1,
+          "items": [
+            {
+              "severity": "P1",
+              "summary": "Extract blaze-air (2,744 LOC) and blaze-regex-dfa (2,459 LOC) out of blaze-typeck"
+            }
+          ]
         },
         {
           "crate": "blaze-ui",
           "P0": 0,
-          "P1": 1
+          "P1": 1,
+          "items": [
+            {
+              "severity": "P1",
+              "summary": "Pre-existing ECS integration mismatch: blaze-ui exposes World<A> and ReactiveGraph<A> while current blaze-ecs declares lifetime-parameterized types"
+            }
+          ]
         }
-      ]
+      ],
+      "P0": 2,
+      "P1": 10
     },
     "remaining_branded_alloc_new": {
       "file_count": 2,
       "files": [
-        "crates/blaze-own/src/brand.rs",
-        "crates/blaze-own/src/indexed_vec.rs"
+        "crates/blaze-lint/src/rules/branded_alloc_new.rs",
+        "crates/blaze-lint/src/tests.rs"
       ],
       "crate_count": 1,
       "crates": [
-        "blaze-own"
+        "blaze-lint"
       ],
       "by_role": {
-        "definition_or_documentation": [
-          "crates/blaze-own/src/brand.rs",
-          "crates/blaze-own/src/indexed_vec.rs"
+        "definition_or_documentation": [],
+        "test_only": [
+          "crates/blaze-lint/src/rules/branded_alloc_new.rs",
+          "crates/blaze-lint/src/tests.rs"
         ],
-        "test_only": [],
         "production": []
-      }
+      },
+      "status": "retired",
+      "ref": "#4016",
+      "note": "Only lint fixtures mention the constructor. The safe constructor was removed from blaze-own."
     },
     "completed_splits": [
       {
@@ -190,9 +241,29 @@
         "crate": "blaze-exttsp",
         "source_crate": "blaze-export",
         "ref": "#3960"
+      },
+      {
+        "crate": "blaze-unwind",
+        "source_crate": "blaze-native",
+        "ref": "#3984"
+      },
+      {
+        "crate": "blaze-tbd",
+        "source_crate": "blaze-native",
+        "ref": "#4007"
       }
     ],
     "completed_tuples": [
+      {
+        "rank": 2,
+        "ref": "#3961, #4000",
+        "invariant": "Ladder export and LIR use VtableSlotOffset with the target pointer width and distinguish drop glue from method slots."
+      },
+      {
+        "rank": 6,
+        "ref": "#3973, #3980, #4002",
+        "invariant": "Fetch delegates tree listing and parsing to blaze-pack, sharing collision checks and canonical bytes."
+      },
       {
         "rank": 10,
         "ref": "#3929",
@@ -219,28 +290,28 @@
         "rank": 1,
         "ref": "#3929, #3958",
         "scope": "Kind::wire_byte and Kind::from_wire_byte in drive, engine and CLI"
+      },
+      {
+        "rank": 2,
+        "ref": "#3973, #3980, #4002",
+        "scope": "Fetch delegates listing and parsing to blaze-pack. Pack checks paths and ordering. Fetch adapts owned entries, digests and errors."
+      },
+      {
+        "rank": 4,
+        "ref": "#3944, #3984, #4015",
+        "scope": "Export and tier use the shared Space wire conversion. Layout widens the byte to u64 before hashing."
+      },
+      {
+        "rank": 5,
+        "ref": "#3944, #4015",
+        "scope": "Tier encodes and validates TrapKind via blaze-code. This closes the tier conversion. The separate ladder export codec still has two local tables."
       }
     ],
     "deduplications_in_progress": [
       {
-        "rank": 2,
-        "ref": "#3973",
-        "remaining": "Port fetch to blaze-pack tree::parse_in, check_in and listing_in. Map ParseProblem into fetch errors and compare collision refusals and byte order. Preserve fetch digest conversion and audit symlink policy."
-      },
-      {
         "rank": 3,
         "ref": "#3959",
         "remaining": "blaze-format now exposes CheckedCodeFrame and inspect_code_frame. Fetch still mirrors the header and digest. Add the format dependency and replace the mirror while retaining its kind policy and compressed payload handling."
-      },
-      {
-        "rank": 4,
-        "ref": "#3944",
-        "remaining": "Space::wire_byte and from_wire_byte landed in blaze-code. Replace the export and tier tables and widen the layout input before hashing."
-      },
-      {
-        "rank": 5,
-        "ref": "#3944",
-        "remaining": "TrapKind::wire_byte and from_wire_byte landed in blaze-code. Port the ladder and tier encoders and decoders."
       }
     ],
     "other_completed_unifications": [
@@ -263,9 +334,205 @@
       {
         "ref": "#3975",
         "scope": "Manifest, unit graph and audit agree on 40- and 64-digit Git object IDs."
+      },
+      {
+        "ref": "#3985",
+        "scope": "Lint rules cover retired allocator construction and two other recurring defect classes."
+      },
+      {
+        "ref": "#3996",
+        "scope": "LIR owns shared stale-match types in pgo.rs."
+      },
+      {
+        "ref": "#4006",
+        "scope": "Scope isolates feature scanning and records included body placement with BodyAt."
+      },
+      {
+        "ref": "#4010",
+        "scope": "Unit graph cfg_matrix and rustflags use parse_cfg."
+      },
+      {
+        "ref": "#4011",
+        "scope": "Bootstrap wires ConstRecord::init_masks."
+      },
+      {
+        "ref": "#4014",
+        "scope": "World uses indexed package binaries. Build provides VerifiedAbiProjection and checked dependency-head decoding."
+      },
+      {
+        "ref": "#4016",
+        "scope": "blaze-own retires the safe BrandedAlloc constructor and hardens Box cleanup."
       }
     ],
     "related_cross_crate_changes": [
+      {
+        "ref": "#4018",
+        "summary": "fix(c-front,gpu-emit,gpu): enforce forbid(unsafe_code) across 14 gpu modules, eliminate 93 finite-enum wildcards, and harden overflow arithmetic"
+      },
+      {
+        "ref": "#4016",
+        "summary": "fix(own): retire safe BrandedAlloc::new, harden cap::Box::drop_with_inner, mark blaze-own clean"
+      },
+      {
+        "ref": "#4019",
+        "summary": "fix(mem,ids,hash,reclaim,sys): Miri-grade unsafe audit & sync blaze_shim.js URL filter"
+      },
+      {
+        "ref": "#4017",
+        "summary": "fix(frontend,borrow,flow): Miri-grade unsafe audit across 12 crates and raw-address-before-suspend tracking"
+      },
+      {
+        "ref": "#4015",
+        "summary": "fix(tier,launch-rt,run): deduplicate Space/TrapKind wire bytes and complete Miri-grade unsafe audit"
+      },
+      {
+        "ref": "#4014",
+        "summary": "fix(build,world,toolchain,dejank): close u128 discriminants, coroutines_in, PackageBins, ABI/shard tuples, and 7 ledgers"
+      },
+      {
+        "ref": "#4011",
+        "summary": "fix(bootstrap): wire ConstRecord::init_masks (#3939) and Miri-grade JIT/unsafe/Stage-0 audit"
+      },
+      {
+        "ref": "#4013",
+        "summary": "chore(ds,scripts): enforce forbid(unsafe_code) and Miri/Stage-0 audit across 12 targets"
+      },
+      {
+        "ref": "#4012",
+        "summary": "chore(zir,lazy-demand,coff,lexer): forbid unsafe_code in blaze-zir and harden 7 crates"
+      },
+      {
+        "ref": "#4010",
+        "summary": "fix(unit-graph,manifest,alloc-count): switch cfg_matrix/rustflags to parse_cfg, forbid unsafe_code, and audit Miri/Stage-0"
+      },
+      {
+        "ref": "#4007",
+        "summary": "refactor(tbd,native): extract dependency-free blaze-tbd crate and tighten YAML document boundaries"
+      },
+      {
+        "ref": "#4009",
+        "summary": "fix(exec,vt,spawn,launch): Stage-0 let-chain, exhaustive enum, alignment & narrowing hygiene"
+      },
+      {
+        "ref": "#4006",
+        "summary": "fix(scope): add surface::BodyAt placement, fix nested include! resolution, and isolate lib_features cut line"
+      },
+      {
+        "ref": "#4008",
+        "summary": "fix(tools,blaze-tool): enforce forbid(unsafe_code), harden bfind driver unsafe, clear Stage-0 traps"
+      },
+      {
+        "ref": "#4004",
+        "summary": "fix(core,std): close interrupt errno/wake-fd, temp exclusive create, and gpu unified-slice handoff P0/P1s"
+      },
+      {
+        "ref": "#4000",
+        "summary": "fix(ladder): close i128 ABI, ScopedBy::with_owner, VtableSlotOffset, and init_masks follow-ups"
+      },
+      {
+        "ref": "#4005",
+        "summary": "fix(git,fetch,remote): checked alignment rounding and narrowing casts"
+      },
+      {
+        "ref": "#4001",
+        "summary": "fix(consteval): recursively validate safe referents, check unloaded static projection bounds, and require Origin::Fn provenance"
+      },
+      {
+        "ref": "#4002",
+        "summary": "refactor(fetch,cad): route tree::parse onto blaze-pack parse_in and fix CAD Stage-0 enum wildcards"
+      },
+      {
+        "ref": "#4003",
+        "summary": "fix(storage,tools): enforce forbid(unsafe_code), Miri-audit unsafe, and sweep Stage-0 traps across 13 crates"
+      },
+      {
+        "ref": "#3999",
+        "summary": "fix(typeck): harden typed_body (blaze-air) & regex_dfa (blaze-regex-dfa) before extraction"
+      },
+      {
+        "ref": "#3997",
+        "summary": "fix(mblaze): Stage-0 lstat/symlink digesting, runtime C99/C11 hardening, and P2 enum/range/drop polish"
+      },
+      {
+        "ref": "#3996",
+        "summary": "fix(lir): Miri-grade memory/wire hardening, eval/interp/arith parity, and portable_pgo cut-line decoupling"
+      },
+      {
+        "ref": "#3998",
+        "summary": "fix(engine,drive,dejank): Miri-grade atomic/unwind audit and architecture.json convergence"
+      },
+      {
+        "ref": "#3995",
+        "summary": "chore(safety,stage0): enforce forbid(unsafe_code), Miri-audit unsafe, and clear Stage-0 wildcards across 24 support crates"
+      },
+      {
+        "ref": "#3994",
+        "summary": "fix(formal,sim,pqc,check): Miri-grade unsafe/provenance hardening, forbid(unsafe_code) in blaze-tool-prove, and soundness/determinism fixes"
+      },
+      {
+        "ref": "#3993",
+        "summary": "fix(emit): forbid prod unsafe, Miri-harden test harnesses, decouple cfg-layout and ra"
+      },
+      {
+        "ref": "#3991",
+        "summary": "fix(harness,ecs-wasm): Miri-grade unsafe & FFI soundness audit"
+      },
+      {
+        "ref": "#3989",
+        "summary": "fix(repl,shell,mcp,ctx,search,bench): harden cross-crate seams across 14 agent/shell/search/bench crates"
+      },
+      {
+        "ref": "#3990",
+        "summary": "fix(own,ty,comptime,comptime-sys): Miri-grade unsafe soundness, unwind safety, and cross-crate seam hardening"
+      },
+      {
+        "ref": "#3992",
+        "summary": "fix(sql,state,data,paths,bytes,math): enforce forbid(unsafe_code), harden unsafe blocks, and clean Stage-0 traps"
+      },
+      {
+        "ref": "#3988",
+        "summary": "fix(blaze-c,blaze-c-front,gpu): unify C target/ABI & Merge #14 prep, harden GPU cross-backend parity and unsafe proofs"
+      },
+      {
+        "ref": "#3987",
+        "summary": "fix(launcher,launch,spawn): Miri-grade unsafe audit, forbid(unsafe_code) hardening, and FFI/ABI guards"
+      },
+      {
+        "ref": "#3986",
+        "summary": "fix(cli): classify #3942 x86-64 purity markers and complete Miri-grade unsafe audit"
+      },
+      {
+        "ref": "#3985",
+        "summary": "feat(lint): prevent top Horde P0 classes with 3 new blaze-lint rules"
+      },
+      {
+        "ref": "#3984",
+        "summary": "refactor(unwind,export,native): deduplicate Space wire bytes and extract standalone blaze-unwind crate"
+      },
+      {
+        "ref": "#3983",
+        "summary": "fix(zir): wire edition SkipOptions, nested-opaque fmt scanner, and canonical CheckedReprArgs"
+      },
+      {
+        "ref": "#3982",
+        "summary": "fix(http,h1,h2,tls): reject duplicate H3/H2/H1 singleton headers, align trailer/205 parity, and sync ledgers"
+      },
+      {
+        "ref": "#3980",
+        "summary": "refactor(fetch,format,remote): dedup tree.rs via blaze-pack and complete Miri-grade unsafe audit"
+      },
+      {
+        "ref": "#3979",
+        "summary": "fix(silicon): enforce MetalBuffer host/device write-exclusion and harden unsafe seams"
+      },
+      {
+        "ref": "#3981",
+        "summary": "docs: sync extracted crate paths, fix front matter/links, and harden docs.rs validator"
+      },
+      {
+        "ref": "#3978",
+        "summary": "fix(tools,blaze-tool): harden astlog/bfind, align CLI --version, prune stale ratchets"
+      },
       {
         "ref": "#3977",
         "summary": "fix(bootstrap): wire #3888 caller-aware scope APIs, close remaining Wave-2 P1s, and mark ledger clean"
@@ -520,6 +787,7 @@
       "blaze-lint",
       "blaze-lint-defs",
       "blaze-lir",
+      "blaze-lock",
       "blaze-machine",
       "blaze-manifest",
       "blaze-math",
@@ -535,6 +803,7 @@
       "blaze-parquet",
       "blaze-paths",
       "blaze-phf",
+      "blaze-pins",
       "blaze-pqc",
       "blaze-proc-macro",
       "blaze-profile",
@@ -551,6 +820,7 @@
       "blaze-replay",
       "blaze-report",
       "blaze-rng",
+      "blaze-roots",
       "blaze-run",
       "blaze-scope",
       "blaze-screen",
@@ -577,6 +847,7 @@
       "blaze-sys",
       "blaze-tab",
       "blaze-tar",
+      "blaze-tbd",
       "blaze-text",
       "blaze-text-size",
       "blaze-tier",
@@ -597,15 +868,19 @@
       "blaze-tool-shell",
       "blaze-tool-size",
       "blaze-tool-top",
+      "blaze-toolchain",
       "blaze-trace",
       "blaze-tts",
       "blaze-ty",
       "blaze-typeck",
       "blaze-unicode",
       "blaze-unit-graph",
+      "blaze-units",
+      "blaze-unwind",
       "blaze-url",
       "blaze-verify",
       "blaze-whole-opt",
+      "blaze-world",
       "blaze-zir",
       "blaze-zstd",
       "edition",
@@ -615,12 +890,155 @@
       "scripts",
       "target-features",
       "test-utils"
-    ]
+    ],
+    "generated_at": "2026-12-17T00:10:34.353Z",
+    "head_pr": 4018,
+    "highest_merged_pr": 4019,
+    "ledgers_dirty_other": {
+      "count": 1,
+      "crates": [
+        "blaze-machine"
+      ],
+      "reason": "blaze-machine has optimal placement and a P2 race.rs audit pending HC12."
+    },
+    "clean_with_open_p0_p1": [
+      {
+        "crate": "blaze-sys",
+        "P0": 0,
+        "P1": 1,
+        "items": [
+          {
+            "severity": "P1",
+            "summary": "WhpxGuestMemoryVm::ram(&self) and create_vcpu(&self) allow host immutable RAM slice to coexist with guest vCPU execution"
+          }
+        ]
+      }
+    ],
+    "placement_nonoptimal": {
+      "count": 12,
+      "crates": [
+        "blaze-build",
+        "blaze-c-front",
+        "blaze-ecs",
+        "blaze-emit",
+        "blaze-frost",
+        "blaze-hashcons",
+        "blaze-kernel",
+        "blaze-new",
+        "blaze-scope",
+        "blaze-typeck",
+        "blaze-whole-opt",
+        "paths"
+      ],
+      "actions": {
+        "blaze-build": "Extract blaze-air-lower after blaze-air.",
+        "blaze-c-front": "Move AroFrontEnd into blaze-c::front_aro behind the opt-in aro feature (merge 14).",
+        "blaze-ecs": "Extract explorer and ui as blaze-ecs-explorer. Separate query_dsl parsing from execution.",
+        "blaze-emit": "Extract blaze-enc-a64, blaze-enc-x64 and blaze-abi. Resolve shared machine IR and helper visibility for blaze-ra and blaze-cfg-layout.",
+        "blaze-frost": "Integrate with a signing consumer or archive.",
+        "blaze-hashcons": "Move identity operations to blaze-ids and map operations to blaze-std (merge 12).",
+        "blaze-kernel": "Decide integration or archival. Separate trusted verification from solvers if integrated.",
+        "blaze-new": "Wire into the CLI and isolate manifest and VCS operations, or retire (merge 15).",
+        "blaze-scope": "Extract blaze-lib-features behind FeatureSources and FeatureCfg.",
+        "blaze-typeck": "Extract blaze-air and blaze-regex-dfa.",
+        "blaze-whole-opt": "Unify layout policy with blaze-std and wire a compiler consumer or retire (merge 13).",
+        "paths": "Move syntax tests to test_utils::repo_root, retain blaze-paths for validated paths and retire paths (merge 11)."
+      }
+    },
+    "other_statuses": [],
+    "workspace_ledgers_clean": 177,
+    "workspace_ledgers_dirty": 18,
+    "source_audit": {
+      "method": "Raw fixed-string occurrences via rg -o -F with default ignores. Count outer and inner allow attributes separately and macro names followed by an opening parenthesis. Includes comments, strings, tests and fixtures. The src rows include inline tests.",
+      "crates_and_tools": {
+        "outer_allow": 580,
+        "inner_allow": 363,
+        "todo": 38,
+        "unimplemented": 15
+      },
+      "crates_and_tools_rs": {
+        "outer_allow": 574,
+        "inner_allow": 363,
+        "todo": 36,
+        "unimplemented": 13
+      },
+      "crates_star_src": {
+        "outer_allow": 315,
+        "inner_allow": 135,
+        "todo": 33,
+        "unimplemented": 11
+      },
+      "root_member_src": {
+        "outer_allow": 264,
+        "inner_allow": 131,
+        "todo": 44,
+        "unimplemented": 11
+      },
+      "unsafe_scan": "No literal unsafe followed by a space or opening brace anywhere under member src. Check for literal #![forbid(unsafe_code)] in src/lib.rs and src/main.rs. A deny attribute does not qualify. Count binary-only packages separately.",
+      "zero_unsafe_members": 109,
+      "missing_forbid": {
+        "count": 4,
+        "crates": [
+          "blaze-export",
+          "blaze-meter",
+          "blaze-pins",
+          "blaze-toolchain"
+        ],
+        "roots": [
+          "crates/blaze-export/src/lib.rs",
+          "crates/blaze-meter/src/lib.rs",
+          "crates/blaze-pins/src/lib.rs",
+          "crates/blaze-toolchain/src/lib.rs"
+        ]
+      },
+      "bin_only_missing_forbid": {
+        "count": 1,
+        "crates": [
+          "scripts-release"
+        ],
+        "roots": [
+          "scripts-release/src/bin/library_archive.rs",
+          "scripts-release/src/bin/r2_put.rs",
+          "scripts-release/src/bin/toolchain_cut.rs"
+        ]
+      },
+      "total_missing_including_bin_only": 5,
+      "crates": {
+        "outer_allow": 570,
+        "inner_allow": 361,
+        "todo": 36,
+        "unimplemented": 13
+      },
+      "tools": {
+        "outer_allow": 10,
+        "inner_allow": 2,
+        "todo": 2,
+        "unimplemented": 2
+      }
+    },
+    "ledger_reconciliation": [
+      "Counts follow the open arrays. The CLI and engine entries for pages::encode_par describe the same caller at crates/blaze-cli/src/engine_answer.rs:4691. Typeck records its two extractions as one P1.",
+      "Scope still lists the PackageBins P2. World uses indexed list.package_bins at list.rs:472 after #4014. The caller-aware migration landed in #3977 but scope still defines traits_exported wrappers.",
+      "#4004 added scoped GPU access. Silicon still releases unified views by ID at gpu_backend.rs:576,585. The clean blaze-sys ledger retains a WHPX P1 for shared ram and create_vcpu receivers.",
+      "The typeck P1 quotes historical sizes. The current typed_body and regex_dfa.rs sizes appear under tracked_extractions. The build ledger also quotes an older lower_lir.rs size."
+    ],
+    "deduplication_follow_ups": [
+      {
+        "rank": 5,
+        "remaining": "Replace trap_kind_to_byte and trap_kind_from_byte with the shared conversions."
+      }
+    ],
+    "head_committed_at": "2026-12-16T16:05:41-08:00",
+    "open_ledger_items": {
+      "P0": 2,
+      "P1": 11,
+      "scope": "All ledger entries, including the clean blaze-sys P1 and both records for the CLI and engine migration."
+    }
   },
   "workspace_summary": {
-    "total_crate_dirs": 231,
-    "workspace_members_count": 194,
-    "root_members_under_crates": 192,
+    "total_crate_dirs": 233,
+    "workspace_members_count": 196,
+    "root_members_under_crates": 194,
     "non_member_dirs": [
       "crates/bgit",
       "crates/blaze-bstd-convert",
@@ -664,54 +1082,54 @@
     ],
     "orphan_dirs": [],
     "apps_workspace_members": 84,
-    "tracked_in_dejank_count": 227,
-    "unsynced_count": 7,
-    "total_crates_rs_loc": 4398058,
-    "rs_files": 6962,
+    "tracked_in_dejank_count": 235,
+    "unsynced_count": 1,
+    "total_crates_rs_loc": 4423052,
+    "rs_files": 6966,
     "top_15_crates_by_loc": [
       {
         "crate": "blaze-cli",
-        "loc": 487923,
+        "loc": 488026,
         "path": "crates/blaze-cli"
       },
       {
         "crate": "blaze-ladder",
-        "loc": 372196,
+        "loc": 372544,
         "path": "crates/blaze-ladder"
       },
       {
         "crate": "blaze-std",
-        "loc": 241133,
+        "loc": 241674,
         "path": "crates/blaze-std"
       },
       {
         "crate": "blaze-lir",
-        "loc": 198250,
+        "loc": 199370,
         "path": "crates/blaze-lir"
       },
       {
         "crate": "blaze-typeck",
-        "loc": 163936,
+        "loc": 164179,
         "path": "crates/blaze-typeck"
       },
       {
         "crate": "blaze-emit",
-        "loc": 147173,
+        "loc": 147302,
         "path": "crates/blaze-emit"
       },
       {
         "crate": "blaze-core",
-        "loc": 106783,
+        "loc": 107207,
         "path": "crates/blaze-core"
       },
       {
         "crate": "blaze-build",
-        "loc": 101279,
+        "loc": 102585,
         "path": "crates/blaze-build"
       },
       {
         "crate": "blaze-scope",
-        "loc": 98044,
+        "loc": 98853,
         "path": "crates/blaze-scope"
       },
       {
@@ -721,31 +1139,31 @@
       },
       {
         "crate": "blaze-launch-rt",
-        "loc": 62183,
+        "loc": 63936,
         "path": "crates/blaze-launch-rt"
       },
       {
         "crate": "blaze-cas",
-        "loc": 59472,
+        "loc": 59625,
         "path": "crates/blaze-cas"
       },
       {
-        "crate": "blaze-borrow",
-        "loc": 58542,
-        "path": "crates/blaze-borrow"
-      },
-      {
         "crate": "blaze-sys",
-        "loc": 57924,
+        "loc": 59069,
         "path": "crates/blaze-sys"
       },
       {
+        "crate": "blaze-borrow",
+        "loc": 58597,
+        "path": "crates/blaze-borrow"
+      },
+      {
         "crate": "blaze-shell",
-        "loc": 56569,
+        "loc": 57727,
         "path": "crates/blaze-shell"
       }
     ],
-    "root_direct_edges": 1355,
+    "root_direct_edges": 1359,
     "root_to_apps_edges": [
       [
         "blaze-std",
@@ -843,52 +1261,52 @@
     "top_15_directories_by_loc": [
       {
         "crate": "blaze-cli",
-        "loc": 487923,
+        "loc": 488026,
         "path": "crates/blaze-cli"
       },
       {
         "crate": "blaze-ladder",
-        "loc": 372196,
+        "loc": 372544,
         "path": "crates/blaze-ladder"
       },
       {
         "crate": "blaze-std",
-        "loc": 241133,
+        "loc": 241674,
         "path": "crates/blaze-std"
       },
       {
         "crate": "blaze-lir",
-        "loc": 198250,
+        "loc": 199370,
         "path": "crates/blaze-lir"
       },
       {
         "crate": "harness",
-        "loc": 175487,
+        "loc": 177042,
         "path": "crates/harness"
       },
       {
         "crate": "blaze-typeck",
-        "loc": 163936,
+        "loc": 164179,
         "path": "crates/blaze-typeck"
       },
       {
         "crate": "blaze-emit",
-        "loc": 147173,
+        "loc": 147302,
         "path": "crates/blaze-emit"
       },
       {
         "crate": "blaze-core",
-        "loc": 106783,
+        "loc": 107207,
         "path": "crates/blaze-core"
       },
       {
         "crate": "blaze-build",
-        "loc": 101279,
+        "loc": 102585,
         "path": "crates/blaze-build"
       },
       {
         "crate": "blaze-scope",
-        "loc": 98044,
+        "loc": 98853,
         "path": "crates/blaze-scope"
       },
       {
@@ -898,23 +1316,23 @@
       },
       {
         "crate": "blaze-launch-rt",
-        "loc": 62183,
+        "loc": 63936,
         "path": "crates/blaze-launch-rt"
       },
       {
         "crate": "blaze-cas",
-        "loc": 59472,
+        "loc": 59625,
         "path": "crates/blaze-cas"
       },
       {
-        "crate": "blaze-borrow",
-        "loc": 58542,
-        "path": "crates/blaze-borrow"
+        "crate": "blaze-sys",
+        "loc": 59069,
+        "path": "crates/blaze-sys"
       },
       {
-        "crate": "blaze-sys",
-        "loc": 57924,
-        "path": "crates/blaze-sys"
+        "crate": "blaze-borrow",
+        "loc": 58597,
+        "path": "crates/blaze-borrow"
       }
     ],
     "non_member_dirs_count": 39,
@@ -923,27 +1341,21 @@
     "non_member_dirs_without_manifest": [
       "crates/harness"
     ],
-    "total_packages_under_crates": 277,
-    "root_members_missing_ledger": 7,
+    "total_packages_under_crates": 279,
+    "root_members_missing_ledger": 1,
     "nested_fixture_manifests": 281,
     "nested_fixture_packages": 278,
-    "root_members_with_ledger": 187,
+    "root_members_with_ledger": 195,
     "non_workspace_ledgers": 40,
-    "tracked_under_crates_count": 225,
+    "tracked_under_crates_count": 233,
     "workspace_crates_missing_ledger": [
-      "blaze-lock",
-      "blaze-pins",
-      "blaze-roots",
-      "blaze-toolchain",
-      "blaze-units",
-      "blaze-world",
       "scripts-release"
     ]
   },
   "methodology": {
-    "snapshot": "HEAD tracked files only. Static analysis without builds or tests. Related changes summarize merged work separately from ranked tuple closures. Completed split paths and sizes refer to current destinations.",
+    "snapshot": "Tracked files at the recorded commit. Static analysis only. Ranked proposals and ledger obligations are separate. Completed splits use destination paths and sizes. Source scans use the scopes in convergence_summary.source_audit.",
     "membership": "Cargo.toml [workspace] members crates/* plus scripts and scripts-release, minus exact excludes. All 38 excluded direct packages belong to apps/Cargo.toml. The 39th excluded directory, crates/harness, groups 40 app members and seven vendor packages. Apps also lists six tools/astlog packages. The cef-dll-sys registry patch at apps/Cargo.toml:253-254 is outside direct path edges.",
-    "coverage": "Root membership uses expanded manifest paths and package names. Coverage matches ledger filenames. Dirty placement-only means no open P0 or P1 and can include P2. Ledger placement is quoted as recorded, even where later changes supersede a note. Harness is a directory rollup with nested packages. Fixture manifests do not count as ledger targets. Unsynced categories partition missing root members using the existing classification, with scripts-release under tooling. Nested packages list uncovered harness packages separately. Open severity counts follow the ledgers verbatim, including migration tasks whose callers have since changed. The allocator scan counts literal matches, including comments.",
+    "coverage": "Root members use expanded manifest paths and package names matched to ledger filenames. Dirty placement-only requires false placement and no open P0 or P1. Other dirty ledgers with no P0 or P1 have their own group. Placement overlaps the severity queue. Inventory quotes ledger placement verbatim, including historical sizes. Ranked split sizes use current files. Harness has a rollup ledger. Uncovered nested harness packages and fixtures are separate from root coverage. The allocator scan includes literal lint fixtures. Unsynced individual packages outside the root count uncovered apps and vendor packages, including tools/astlog. The harness ledger matches crates/harness/harness. Only mblaze has no inventory row.",
     "loc": "Physical newline bytes as wc -l across every regular *.rs file including comments, generated sources, fixtures and tests. src_loc and tests_loc use literal subtrees. Inline tests stay in src. Directory and fixture rollups overlap package rows and must not be added again.",
     "degree": "A → B means A declares B by path directly or via workspace inheritance. Unique non-self edges union normal, build, dev, optional and target tables. in_degree and out_degree restrict the opposite endpoint to root members. workspace_* uses the row's own group. all_* and callers/dependencies cover both workspaces plus vendor. dev_only lists edges declared only for development. Workspace dependency definitions alone confer no caller.",
     "coupling": "Lexical probes include cfg branches and inline tests and omit full-line // comments. src_files_referencing counts src files with an alias:: token. Module path counters use crate::name, super::name, grouped or glob prefixes and manifest alias:: occurrences. Other files naming a module use name:: or name followed by a semicolon. These are leads, subject to strings, shadowing, macros and grouped imports. Split counts cover whole files even when a LOC estimate uses a narrower range.",
@@ -954,7 +1366,7 @@
   },
   "placement_strategy": [
     "Extract AIR and regex DFA from typeck. The BPG2 profile split landed in #3900. Redirect lowering only after the AIR readers move together. Keep one CompileSession, compiled world and intern pool.",
-    "Next replace duplicate codecs at their existing owners. Require byte-identical valid fixtures and equal malformed-input refusals before removing old writers. Preserve BZEX01 storage and dirty-only commits.",
+    "Move fetch framing to blaze-format and replace the residual ladder TrapKind tables. Preserve byte identity, malformed-input refusals, BZEX01 storage and dirty-only commits.",
     "Keep the front2 tree and simplify tree internally modular. Extract data contracts before moving algorithms that depend on shared mutable state. Preserve optimizer and IR ownership in LIR.",
     "Use existing owners for engine timing and BPT1. For other proposed packages require a distinct consumer or an independently useful verification boundary. Compare downstream invalidation, selected feature closure and isolated test work before adding more packages.",
     "Default for all other inventory rows is to retain their current home pending evidence. Keep standalone command targets, plugins, test hosts and app packages separate from the compiler dependency graph. Audit zero-consumer libraries individually."
@@ -967,7 +1379,7 @@
       "ref": "#3871",
       "notes": "CLI consumes the standalone demand scheduler and keeps driver effects local.",
       "ledger": "tools/dejank/crates/blaze-lazy-demand.json",
-      "loc": 3562
+      "loc": 3652
     },
     {
       "crate": "blaze-bpg2",
@@ -982,19 +1394,19 @@
       "crate": "blaze-air",
       "source_crate": "blaze-typeck",
       "status": "queued",
-      "ref": "#3879, #3900, #3965, #3974",
+      "ref": "#3879, #3900, #3965, #3974, #3999",
       "notes": "Effects groups AIR imports in facts, scan and tests. All three still import blaze_typeck::typed_body. Move the AIR and Stage B readers together.",
       "ledger": "tools/dejank/crates/blaze-typeck.json",
-      "loc": 2744
+      "loc": 3269
     },
     {
       "crate": "blaze-regex-dfa",
       "source_crate": "blaze-typeck",
       "status": "queued",
-      "ref": "#3879, #3900, #3974",
+      "ref": "undefined, #3999",
       "notes": "The typeck ledger queues pattern analysis with AIR. Its only source dependencies here are own and regex.",
       "ledger": "tools/dejank/crates/blaze-typeck.json",
-      "loc": 2459
+      "loc": 2177
     },
     {
       "crate": "blaze-coff",
@@ -1003,7 +1415,7 @@
       "ref": "#3933",
       "notes": "Native reexports the COFF reader and uses blaze_coff::AR_GLOBAL_HEADER for archives. The reader has no normal dependencies.",
       "ledger": "tools/dejank/crates/blaze-coff.json",
-      "loc": 2714
+      "loc": 2716
     },
     {
       "crate": "blaze-exttsp",
@@ -1049,48 +1461,106 @@
         "crates/blaze-emit/src/opt/abi.rs"
       ],
       "loc": 2528
+    },
+    {
+      "crate": "blaze-unwind",
+      "source_crate": "blaze-native",
+      "status": "done",
+      "ref": "#3984",
+      "notes": "Native reexports the Mach-O and ELF unwind indexes. Export imports blaze-unwind directly.",
+      "ledger": "tools/dejank/crates/blaze-unwind.json",
+      "loc": 763
+    },
+    {
+      "crate": "blaze-tbd",
+      "source_crate": "blaze-native",
+      "status": "done",
+      "ref": "#4007",
+      "notes": "Native reexports the dependency-free TAPI parser for arm64 macOS install names.",
+      "ledger": "tools/dejank/crates/blaze-tbd.json",
+      "loc": 299
+    },
+    {
+      "crate": "blaze-air-lower",
+      "source_crate": "blaze-build",
+      "status": "queued",
+      "ref": "#4014",
+      "notes": "After AIR extraction use VerifiedAirBody directly. Move lower_lir and its tests as a unit. Keep compiled_world in build.",
+      "ledger": "tools/dejank/crates/blaze-build.json",
+      "source_paths": [
+        "crates/blaze-build/src/lower_lir.rs"
+      ],
+      "loc": 7345
+    },
+    {
+      "crate": "blaze-lib-features",
+      "source_crate": "blaze-scope",
+      "status": "queued",
+      "ref": "#4006",
+      "notes": "Move the isolated scanner behind FeatureSources and FeatureCfg into blaze-lib-features. Leave scope_adapter and filesystem traversal in scope.",
+      "ledger": "tools/dejank/crates/blaze-scope.json",
+      "source_paths": [
+        "crates/blaze-scope/src/lib_features.rs"
+      ],
+      "loc": 1452
+    },
+    {
+      "crate": "blaze-portable-pgo",
+      "source_crate": "blaze-lir",
+      "status": "proposed",
+      "ref": "#3996",
+      "notes": "Move the portable codec and merge logic above LIR and migrate the CLI. MatchConfidence, StaleMatchPolicy and StaleMatchStats now live in pgo.rs. Tests use blaze-own guards.",
+      "ledger": "tools/dejank/crates/blaze-lir.json",
+      "source_paths": [
+        "crates/blaze-lir/src/portable_pgo.rs"
+      ],
+      "loc": 3054
+    },
+    {
+      "crate": "blaze-ra",
+      "source_crate": "blaze-emit",
+      "status": "proposed",
+      "ref": "#3993",
+      "notes": "Share machine IR and helpers while keeping OptTier::optimizer and selector tests in emit.",
+      "ledger": "tools/dejank/crates/blaze-emit.json",
+      "source_paths": [
+        "crates/blaze-emit/src/opt/mra.rs",
+        "crates/blaze-emit/src/opt/mra_fast.rs",
+        "crates/blaze-emit/src/opt/mra_chordal.rs"
+      ],
+      "loc": 14431
+    },
+    {
+      "crate": "blaze-cfg-layout",
+      "source_crate": "blaze-emit",
+      "status": "proposed",
+      "ref": "#3993",
+      "notes": "Share machine IR and helpers while keeping OptTier::optimizer and selector tests in emit.",
+      "ledger": "tools/dejank/crates/blaze-emit.json",
+      "source_paths": [
+        "crates/blaze-emit/src/opt/layout.rs",
+        "crates/blaze-emit/src/opt/pgo.rs",
+        "crates/blaze-emit/src/opt/facile.rs"
+      ],
+      "loc": 6763
+    },
+    {
+      "crate": "blaze-ecs-explorer",
+      "source_crate": "blaze-ecs",
+      "status": "queued",
+      "ref": "#3954",
+      "notes": "Explorer and UI use public ECS APIs. Move both modules and update imports.",
+      "ledger": "tools/dejank/crates/blaze-ecs.json",
+      "source_paths": [
+        "crates/blaze-ecs/src/explorer.rs",
+        "crates/blaze-ecs/src/ui"
+      ],
+      "loc": 5981
     }
   ],
   "unsynced_crates": {
-    "core_compiler_and_runtime": [
-      {
-        "crate": "blaze-world",
-        "path": "crates/blaze-world",
-        "loc": 13108,
-        "role": "One world for run and check"
-      }
-    ],
+    "core_compiler_and_runtime": [],
     "tooling_and_platform": [
-      {
-        "crate": "blaze-lock",
-        "path": "crates/blaze-lock",
-        "loc": 3817,
-        "role": "blaze's one `#![no_std]` lock home (docs/plan/design/named-locks.md): named `Lock`, `ReadLock`, `Signal`, wait-for graph and stall analysis over `blaze-sys` futex/os_sync/WaitOnAddress waits"
-      },
-      {
-        "crate": "blaze-pins",
-        "path": "crates/blaze-pins",
-        "loc": 1165,
-        "role": "The pinned toolchain's facts as constants (D162)"
-      },
-      {
-        "crate": "blaze-roots",
-        "path": "crates/blaze-roots",
-        "loc": 1807,
-        "role": "What a run may see and what it saw"
-      },
-      {
-        "crate": "blaze-toolchain",
-        "path": "crates/blaze-toolchain",
-        "loc": 3277,
-        "role": "The toolchain as records"
-      },
-      {
-        "crate": "blaze-units",
-        "path": "crates/blaze-units",
-        "loc": 1231,
-        "role": "Typed quantities (D184)"
-      },
       {
         "crate": "scripts-release",
         "path": "scripts-release",
@@ -1100,16 +1570,16 @@
     ],
     "domain_and_examples": [],
     "summary_counts": {
-      "core_compiler_and_runtime": 1,
-      "tooling_and_platform": 6,
+      "core_compiler_and_runtime": 0,
+      "tooling_and_platform": 1,
       "domain_and_examples": 0,
-      "total": 7
+      "total": 1
     },
     "nested_packages": [
       {
         "crate": "harness-browser",
         "path": "crates/harness/harness-browser",
-        "loc": 6745,
+        "loc": 6979,
         "role": "The harness's embedded browser host: CEF's browser process and every helper in one binary; off-screen views drawn by the app over Mach, driven by the kernel over a Unix socket (README.md)",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1133,7 +1603,7 @@
       {
         "crate": "harness-ghostty-config",
         "path": "crates/harness/harness-ghostty-config",
-        "loc": 1455,
+        "loc": 1467,
         "role": "Reads the user's Ghostty config live (includes, dark/light themes, palette, font, padding, cursor blink) so harness-native and harnessd look like the user's Ghostty",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1149,7 +1619,7 @@
       {
         "crate": "harness-mach",
         "path": "crates/harness/harness-mach",
-        "loc": 1052,
+        "loc": 1100,
         "role": "Mach messages between the harness browser host and the app: a bootstrap service, messages of bytes plus port rights, IOSurfaces as ports, a receive port drained on the main dispatch queue",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1157,7 +1627,7 @@
       {
         "crate": "harness-native",
         "path": "crates/harness/harness-native",
-        "loc": 52838,
+        "loc": 53354,
         "role": "Native macOS app for the harness: AppKit + Metal, Blaze GPU Rust shaders, atlas text, a native blaze-ecs world of devices and objects",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1165,7 +1635,7 @@
       {
         "crate": "harness-native-api",
         "path": "crates/harness/harness-native-api",
-        "loc": 227,
+        "loc": 263,
         "role": "What den-native's host and its hot-swappable modules share",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1189,7 +1659,7 @@
       {
         "crate": "harness-native-flecs",
         "path": "crates/harness/harness-native-flecs",
-        "loc": 5764,
+        "loc": 5920,
         "role": "harness-native's relational ECS API backed natively by Blaze's blaze-ecs (World, generational Entity, ChildOf/IsA prefabs, typed queries, phased systems, observers, recipe reflection, and native reactive templates; zero C Flecs)",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1197,7 +1667,7 @@
       {
         "crate": "harness-native-flecs-derive",
         "path": "crates/harness/harness-native-flecs-derive",
-        "loc": 413,
+        "loc": 452,
         "role": "#[derive(Layout)] and #[derive(Component)] for harness-native-flecs: layout recipes from offset_of!, world names for components (copied from den, github.com/andrewgazelka/den)",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1221,7 +1691,7 @@
       {
         "crate": "harness-native-render",
         "path": "crates/harness/harness-native-render",
-        "loc": 20259,
+        "loc": 20386,
         "role": "The native stack's renderer, shared by the harness app and harness-video",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1237,7 +1707,7 @@
       {
         "crate": "harness-native-shaders",
         "path": "crates/harness/harness-native-shaders",
-        "loc": 2791,
+        "loc": 2803,
         "role": "The harness renderer's shaders in Rust compiled natively by Blaze (`gpu::emit`): harness and mascot passes, host-shared buffer types, and compile-time binding tables",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1405,7 +1875,7 @@
       {
         "crate": "harness-video",
         "path": "crates/harness/harness-video",
-        "loc": 2087,
+        "loc": 2225,
         "role": "Renders a video from a native blaze-ecs scene",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1413,7 +1883,7 @@
       {
         "crate": "harness-vt",
         "path": "crates/harness/harness-vt",
-        "loc": 870,
+        "loc": 869,
         "role": "The harness terminal state machine: blaze-vt (bstd::vt, a sans-IO terminal core) behind the small API the daemon and the native app use",
         "category": "domain_and_examples",
         "workspace": "apps"
@@ -1429,7 +1899,7 @@
       {
         "crate": "hyperion-abi",
         "path": "crates/harness/vendor/hyperion-abi",
-        "loc": 144,
+        "loc": 183,
         "role": "The frozen boundary header between a host and its module dylibs (Info, Entry, Step, version constants, BUILD_ID), from hyperion.",
         "category": "domain_and_examples",
         "workspace": "vendor"
@@ -1445,7 +1915,7 @@
       {
         "crate": "hyperion-abi-layout",
         "path": "crates/harness/vendor/hyperion-layout",
-        "loc": 360,
+        "loc": 461,
         "role": "Layout recipes and the layout hash from hyperion, trimmed for stable Rust (no Shape reflection, migrations or persist specs).",
         "category": "domain_and_examples",
         "workspace": "vendor"
@@ -1453,7 +1923,7 @@
       {
         "crate": "hyperion-manifest-types",
         "path": "crates/harness/vendor/hyperion-manifest-types",
-        "loc": 124,
+        "loc": 149,
         "role": "The data-only module manifest (schema 3, HYPEMAN1) the host reads before any module code runs, from hyperion.",
         "category": "domain_and_examples",
         "workspace": "vendor"
@@ -1475,13 +1945,9 @@
         "workspace": "vendor"
       }
     ],
-    "core_compiler_crates_missing_ledger": [
-      "blaze-world"
-    ]
+    "core_compiler_crates_missing_ledger": []
   },
-  "core_compiler_crates_missing_ledger": [
-    "blaze-world"
-  ],
+  "core_compiler_crates_missing_ledger": [],
   "package_inventory": [
     {
       "crate": "blaze-algebra",
@@ -1530,8 +1996,8 @@
       "path": "crates/blaze-alloc-count",
       "workspace": "root",
       "role": "A counting global allocator for allocation-budget tests: how many allocations and bytes a closure made on this thread",
-      "loc": 500,
-      "src_loc": 500,
+      "loc": 571,
+      "src_loc": 571,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -1578,8 +2044,8 @@
       "path": "crates/blaze-answer",
       "workspace": "root",
       "role": "The answer's stored form",
-      "loc": 4379,
-      "src_loc": 4379,
+      "loc": 4381,
+      "src_loc": 4381,
       "tests_loc": 0,
       "dependencies": [
         "blaze-drive",
@@ -1621,8 +2087,8 @@
       "path": "crates/blaze-api",
       "workspace": "root",
       "role": "Canonical LLM/REPL-first typed request/response ADT and strict JSON/TAB codecs for blaze: zero aliases, illegal combinations unrepresentable; `#![no_std]`, zero unsafe, sans-IO",
-      "loc": 3776,
-      "src_loc": 3776,
+      "loc": 3951,
+      "src_loc": 3951,
       "tests_loc": 0,
       "dependencies": [
         "blaze-data",
@@ -1933,8 +2399,8 @@
       "path": "crates/blaze-bench",
       "workspace": "root",
       "role": "Interleaved A/B microbenchmark harness (counterbalanced randomized AB/BA scheduling, adaptive warmup, auto-batching, pluggable sans-IO ClockSource with native Linux/macOS/Windows blaze-sys clocks), zero-noise deterministic silicon cost & code-size model, pure no_std non-parametric paired statistics (Hodges-Lehmann, Wilcoxon signed-rank, seeded paired bootstrap CI), and blaze-tab/Markdown reporters (`#![no_std]`, `#![forbid(unsafe_code)]`, zero third-party deps)",
-      "loc": 3757,
-      "src_loc": 3757,
+      "loc": 3823,
+      "src_loc": 3823,
       "tests_loc": 0,
       "dependencies": [
         "blaze-rng",
@@ -1967,8 +2433,8 @@
       "path": "crates/blaze-bitflags",
       "workspace": "root",
       "role": "blaze's `bitflags!`, in place of the crates.io `bitflags`",
-      "loc": 683,
-      "src_loc": 683,
+      "loc": 684,
+      "src_loc": 684,
       "tests_loc": 0,
       "dependencies": [
         "blaze-sim"
@@ -2084,8 +2550,8 @@
       "path": "crates/blaze-bootstrap",
       "workspace": "root",
       "role": "Minimal Stage-1 offline bootstrap compiler binary over the severed core compiler crates (zero third-party deps, zero CAS/network/JIT/daemon/bstd/blaze-core/blaze-launch-rt)",
-      "loc": 26650,
-      "src_loc": 26083,
+      "loc": 27012,
+      "src_loc": 26445,
       "tests_loc": 567,
       "dependencies": [
         "blaze-build",
@@ -2153,7 +2619,7 @@
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "Clean after Wave-2 H33 (#3903) and H70 (#3977). Stage-0 mblaze compatibility preserved across all edits."
+        "notes": "Clean after Wave-2 H33 (#3903), H70 (#3977), and Wave-3 Miri-grade unsafe/JIT & Stage-0 audit H144 (#4011). lib.rs forbids unsafe_code; main.rs denies unsafe_code except audited jit.rs and workers.rs."
       },
       "ledger_status": "clean",
       "placement_review": {
@@ -2172,8 +2638,8 @@
       "path": "crates/blaze-borrow",
       "workspace": "root",
       "role": "The borrow check's one call rule",
-      "loc": 58542,
-      "src_loc": 58542,
+      "loc": 58597,
+      "src_loc": 58597,
       "tests_loc": 0,
       "dependencies": [
         "blaze-flow",
@@ -2260,8 +2726,8 @@
       "path": "crates/blaze-build",
       "workspace": "root",
       "role": "A type-checked body to LIR",
-      "loc": 101279,
-      "src_loc": 101053,
+      "loc": 102585,
+      "src_loc": 102359,
       "tests_loc": 226,
       "dependencies": [
         "blaze-borrow",
@@ -2311,9 +2777,11 @@
         "blaze-typeck": 132
       },
       "ledger_placement": {
-        "optimal": true,
-        "split_candidates": [],
-        "notes": "Pending dedicated Wave-2 de-jank audit."
+        "optimal": false,
+        "split_candidates": [
+          "crates/blaze-air-lower (7,319 LOC: crates/blaze-build/src/lower_lir.rs)"
+        ],
+        "notes": "Zero open in-crate P0/P1 findings remain after H36 (#3950) and H114 (#4014). Status remains dirty solely because placement.optimal is false pending extraction of crates/blaze-air-lower (7,319 LOC, Split #4 in tools/dejank/architecture.json) once crates/blaze-air lands."
       },
       "ledger_status": "dirty",
       "placement_review": {
@@ -2334,8 +2802,8 @@
       "path": "crates/blaze-build-script",
       "workspace": "root",
       "role": "A build script's run as blaze keys and keeps it, sans-IO",
-      "loc": 29003,
-      "src_loc": 28176,
+      "loc": 29002,
+      "src_loc": 28175,
       "tests_loc": 0,
       "dependencies": [
         "blaze-expand",
@@ -2415,8 +2883,8 @@
       "path": "crates/blaze-bytes",
       "workspace": "root",
       "role": "blaze v2's held bytes and text: a heap Arc, a range of a mapped image or a static, checked UTF-8 once and lent as &str, never copied; and the one copy of little-endian reads at an offset",
-      "loc": 689,
-      "src_loc": 689,
+      "loc": 677,
+      "src_loc": 677,
       "tests_loc": 0,
       "dependencies": [
         "blaze-alloc-count",
@@ -2502,8 +2970,8 @@
       "path": "crates/blaze-c",
       "workspace": "root",
       "role": "C in blaze, step 1 of docs/plan/design/c.md (D174)",
-      "loc": 9294,
-      "src_loc": 9294,
+      "loc": 9936,
+      "src_loc": 9936,
       "tests_loc": 0,
       "dependencies": [
         "blaze-format-core",
@@ -2540,7 +3008,7 @@
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "Keep the import model, ABI checks and rendering together. This is the destination for the optional parser in architecture merge 14."
+        "notes": "Keep the C declaration model, ABI, keys, import machine and renderer together. Merge #14 adds only an opt-in front_aro module. See blaze-c-front.json."
       },
       "placement_review": "retain"
     },
@@ -2549,8 +3017,8 @@
       "path": "crates/blaze-c-front",
       "workspace": "root",
       "role": "Pure-Rust Aro-style C11/C23/GNU (with C++ token support) lexer, sans-IO preprocessor, source map, and compact branded SoA AST",
-      "loc": 10977,
-      "src_loc": 10977,
+      "loc": 11620,
+      "src_loc": 11620,
       "tests_loc": 0,
       "dependencies": [
         "blaze-c",
@@ -2582,7 +3050,7 @@
       "ledger_placement": {
         "optimal": false,
         "split_candidates": [],
-        "notes": "Architecture merge 14 identifies no independent client for this FrontEffect provider. Absorb it into blaze-c behind an opt-in module."
+        "notes": "Move all seven files into blaze-c::front_aro behind the nondefault aro feature. The existing front module remains the provider interface."
       },
       "placement_review": {
         "splits": [],
@@ -2640,8 +3108,8 @@
       "path": "crates/blaze-cas",
       "workspace": "root",
       "role": "blaze's store: the plain store, content-keyed records in a few immutable segment files under a two-slot head, read in place with no lock",
-      "loc": 59472,
-      "src_loc": 59472,
+      "loc": 59625,
+      "src_loc": 59625,
       "tests_loc": 0,
       "dependencies": [
         "blaze-core",
@@ -2711,8 +3179,8 @@
       "path": "crates/blaze-causal",
       "workspace": "root",
       "role": "Causal rebuild provenance (\"why it rebuilt\"), O(E) causal-forest attribution, DuckDB-queryable Parquet persistence via blaze-parquet, and LLM-first blaze-tab queries; `no_std`, zero-unsafe, sans-IO",
-      "loc": 2772,
-      "src_loc": 2772,
+      "loc": 2782,
+      "src_loc": 2782,
       "tests_loc": 0,
       "dependencies": [
         "blaze-columns",
@@ -2858,8 +3326,8 @@
       "path": "crates/blaze-check",
       "workspace": "root",
       "role": "blaze's model checker for lock-free code",
-      "loc": 9345,
-      "src_loc": 9345,
+      "loc": 9421,
+      "src_loc": 9421,
       "tests_loc": 0,
       "dependencies": [
         "blaze-alloc-count",
@@ -2910,8 +3378,8 @@
       "path": "crates/blaze-cli",
       "workspace": "root",
       "role": "The `blaze` binary on the new item layer",
-      "loc": 487923,
-      "src_loc": 429400,
+      "loc": 488026,
+      "src_loc": 429503,
       "tests_loc": 58467,
       "dependencies": [
         "blaze-answer",
@@ -3081,7 +3549,7 @@
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3 in-crate findings and newly-landed #3927/#3926/#3929/#3921 upstream wirings outside HC12/H94 scope are resolved (#3891, #3904, #3931, #3962), leaving 3 cross-crate P1s blocked on companion crates plus the engine_answer.rs try_encode_par migration owned by HC12."
+        "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3/4 in-crate findings, #3927/#3926/#3929/#3921/#3942 upstream wirings, and the Miri-grade unsafe audit outside HC12 scope are resolved (#3891, #3904, #3931, #3962, #3986), leaving 2 cross-crate P1s blocked on companion crates (blaze-proc-macro, blaze-launcher) plus the engine_answer.rs try_encode_par migration owned by HC12."
       },
       "ledger_status": "dirty",
       "placement_review": {
@@ -3104,8 +3572,8 @@
       "path": "crates/blaze-cli-spec",
       "workspace": "root",
       "role": "Pure no_std, zero-unsafe, sans-IO CLI flag & subcommand spec parser (--help, fish completions, man pages, curated manual specs, and cache codec) on blaze-own explicit allocators",
-      "loc": 10887,
-      "src_loc": 10887,
+      "loc": 10891,
+      "src_loc": 10891,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own",
@@ -3148,8 +3616,8 @@
       "path": "crates/blaze-code",
       "workspace": "root",
       "role": "Code records, segments and the program image",
-      "loc": 4289,
-      "src_loc": 4289,
+      "loc": 4290,
+      "src_loc": 4290,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hex",
@@ -3241,8 +3709,8 @@
       "path": "crates/blaze-coff",
       "workspace": "root",
       "role": "Zero-allocation COFF reader and relocator for AMD64 and ARM64 with Windows import library support",
-      "loc": 2714,
-      "src_loc": 2714,
+      "loc": 2716,
+      "src_loc": 2716,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own"
@@ -3383,8 +3851,8 @@
       "path": "crates/blaze-comptime-sys",
       "workspace": "root",
       "role": "The system layer of a compile-time child (D175)",
-      "loc": 9089,
-      "src_loc": 9089,
+      "loc": 9656,
+      "src_loc": 9656,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -3518,8 +3986,8 @@
       "path": "crates/blaze-consteval",
       "workspace": "root",
       "role": "The constant evaluator",
-      "loc": 20750,
-      "src_loc": 19798,
+      "loc": 21989,
+      "src_loc": 21037,
       "tests_loc": 0,
       "dependencies": [
         "blaze-build",
@@ -3571,9 +4039,9 @@
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "4 Wave-2 P0s active in H44."
+        "notes": "Canonical constant evaluation, memory model, and CTFE validity crate; zero open in-crate P0/P1 findings after Wave-1 (H13 #3879), Wave-2 (H44 #3939), and Wave-3 (H103 #4001)."
       },
-      "ledger_status": "dirty",
+      "ledger_status": "clean",
       "placement_review": "retain"
     },
     {
@@ -3581,8 +4049,8 @@
       "path": "crates/blaze-core",
       "workspace": "root",
       "role": "blaze's sans-IO core: effects a state machine asks for, completions it is given, and the drivers that run them (a deterministic simulation, threads, io_uring)",
-      "loc": 106783,
-      "src_loc": 106324,
+      "loc": 107207,
+      "src_loc": 106748,
       "tests_loc": 0,
       "dependencies": [
         "blaze-alloc-count",
@@ -3659,12 +4127,12 @@
         "blaze-rng": 2,
         "blaze-sim": 33,
         "blaze-spin": 4,
-        "blaze-sys": 68
+        "blaze-sys": 69
       },
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "Wave-3 cross-crate tuple audit (H74) closed the Effect::Truncate and Flush TOCTOU hazards via Effect::TruncateExisting/Effect::SyncExisting and cleared all in-scope P1 driver/offset/channel/sim defects. Note for interrupt-owning lane (H71, untouched by H74): verify macOS signal-handler errno preservation and raw wake-FD lifetime in crates/blaze-core/src/interrupt.rs."
+        "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) cleared all in-scope blaze-core P0/P1 findings across interrupt.rs, interrupt/fault.rs, and temp.rs."
       },
       "ledger_status": "clean",
       "placement_review": {
@@ -3858,8 +4326,8 @@
       "path": "crates/blaze-drive",
       "workspace": "root",
       "role": "The drive's names, keys, records and task types on the new item layer",
-      "loc": 4460,
-      "src_loc": 4460,
+      "loc": 4469,
+      "src_loc": 4469,
       "tests_loc": 0,
       "dependencies": [
         "blaze-fetch",
@@ -4077,8 +4545,8 @@
       "path": "crates/blaze-emit",
       "workspace": "root",
       "role": "The baseline tier: one LIR function to AArch64 machine code in one pass, no optimization, every value in a stack slot, the platform's C convention, calls through slot words; the first backend that runs `blaze run` (crates/blaze-cli/tests/ladder/README.md)",
-      "loc": 147173,
-      "src_loc": 147173,
+      "loc": 147302,
+      "src_loc": 147302,
       "tests_loc": 0,
       "dependencies": [
         "blaze-bpg2",
@@ -4119,7 +4587,7 @@
         "blaze-own": 68,
         "blaze-sfi-verify": 4,
         "blaze-sim": 8,
-        "blaze-sys": 2,
+        "blaze-sys": 3,
         "blaze-tier": 43
       },
       "ledger_placement": {
@@ -4131,7 +4599,7 @@
           "blaze-ra",
           "blaze-cfg-layout"
         ],
-        "notes": "H109 separated source dependencies for three proposed crates. blaze-enc-a64 uses core and blaze_own, with the LIR policy emitters, Spectre integration tests and SME2 hardware tests staying in blaze-emit. blaze-enc-x64 uses core, blaze_code::ByteSink and blaze_own. blaze-abi uses core, blaze_lir, blaze_own and blaze_tier. All three still need manifests, visibility changes and import updates. Register allocation and CFG layout remain in blaze-emit."
+        "notes": "H109 separated source dependencies for three proposed crates. blaze-enc-a64 uses core and blaze_own, with the LIR policy emitters, Spectre integration tests and SME2 hardware tests staying in blaze-emit. blaze-enc-x64 uses core, blaze_code::ByteSink and blaze_own. blaze-abi uses core, blaze_lir, blaze_own and blaze_tier. All three still need manifests, visibility changes and import updates. H138 prepared two more source boundaries. For blaze-cfg-layout, layout and pgo use core, blaze_lir, blaze_own, blaze_bpg2 and shared scalar helpers. Facile uses machine IR (mfunc), blaze_tier and blaze_own. For blaze-ra, mra, mra_fast and mra_chordal use core, blaze_own, blaze_tier, mfunc and the shared scratch guard. Both candidates remain in blaze-emit. Extraction needs shared machine IR and helper visibility, manifests, import changes and a design preserving the inherent OptTier::optimizer method in the emitter. Native execution and selector integration tests belong in blaze-emit."
       },
       "ledger_status": "dirty",
       "placement_review": {
@@ -4149,8 +4617,8 @@
       "path": "crates/blaze-engine",
       "workspace": "root",
       "role": "The execution engine",
-      "loc": 48115,
-      "src_loc": 48115,
+      "loc": 48572,
+      "src_loc": 48572,
       "tests_loc": 0,
       "dependencies": [
         "blaze-answer",
@@ -4334,8 +4802,8 @@
       "path": "crates/blaze-export",
       "workspace": "root",
       "role": "plan/design/bottom.md, section 11; run.md, \"Export\")",
-      "loc": 46735,
-      "src_loc": 42760,
+      "loc": 46590,
+      "src_loc": 42615,
       "tests_loc": 3789,
       "dependencies": [
         "blaze-build-script",
@@ -4355,7 +4823,8 @@
         "blaze-sha256",
         "blaze-sim",
         "blaze-text",
-        "blaze-tier"
+        "blaze-tier",
+        "blaze-unwind"
       ],
       "dev_only": [
         "blaze-build-script",
@@ -4377,11 +4846,11 @@
         "scripts"
       ],
       "in_degree": 6,
-      "out_degree": 18,
+      "out_degree": 19,
       "all_in_degree": 6,
-      "all_out_degree": 18,
+      "all_out_degree": 19,
       "workspace_in_degree": 6,
-      "workspace_out_degree": 18,
+      "workspace_out_degree": 19,
       "src_files_referencing": {
         "blaze-code": 21,
         "blaze-exttsp": 1,
@@ -4390,17 +4859,18 @@
         "blaze-ids": 13,
         "blaze-leb128": 7,
         "blaze-mem": 2,
-        "blaze-native": 11,
-        "blaze-own": 31,
+        "blaze-native": 10,
+        "blaze-own": 30,
         "blaze-sha256": 4,
         "blaze-sim": 1,
         "blaze-text": 3,
-        "blaze-tier": 18
+        "blaze-tier": 18,
+        "blaze-unwind": 2
       },
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "H99 moved call-graph scoring and function ordering to blaze-exttsp. The exporter supplies the target page size and applies the resulting order to native code."
+        "notes": "H99 moved call-graph scoring and function ordering to blaze-exttsp. The exporter supplies the target page size and applies the resulting order to native code. H126 shares unwind indexing with blaze-native through blaze-unwind."
       },
       "ledger_status": "clean",
       "placement_review": {
@@ -4496,8 +4966,8 @@
       "path": "crates/blaze-fetch",
       "workspace": "root",
       "role": "The sources of a project's dependencies, from its Cargo.lock",
-      "loc": 38088,
-      "src_loc": 37270,
+      "loc": 38044,
+      "src_loc": 37226,
       "tests_loc": 0,
       "dependencies": [
         "blaze-bzip2",
@@ -4568,7 +5038,7 @@
         "blaze-lex": 2,
         "blaze-machine": 1,
         "blaze-manifest": 8,
-        "blaze-own": 33,
+        "blaze-own": 34,
         "blaze-pack": 4,
         "blaze-pqc": 2,
         "blaze-semver": 3,
@@ -4577,7 +5047,6 @@
         "blaze-sim": 8,
         "blaze-tar": 6,
         "blaze-text": 24,
-        "blaze-unicode": 1,
         "blaze-zstd": 1
       },
       "ledger_status": "clean",
@@ -4603,8 +5072,8 @@
       "path": "crates/blaze-fixed",
       "workspace": "root",
       "role": "Zero-dependency, `#![no_std]` core-only primitives shared across blaze-machine and blaze-own",
-      "loc": 617,
-      "src_loc": 617,
+      "loc": 585,
+      "src_loc": 585,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -4634,8 +5103,8 @@
       "path": "crates/blaze-flow",
       "workspace": "root",
       "role": "Move and borrow checking over Stage A ownership tables: two initialization dataflows and two borrow-checking tiers (location-insensitive, then Polonius)",
-      "loc": 23671,
-      "src_loc": 23671,
+      "loc": 24114,
+      "src_loc": 24114,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own",
@@ -4717,8 +5186,8 @@
       "path": "crates/blaze-format",
       "workspace": "root",
       "role": "blaze v2's zero-copy format: pointer-free, aligned, position-independent records whose bytes in memory are their bytes on disk, each under a versioned schema hash",
-      "loc": 5519,
-      "src_loc": 5519,
+      "loc": 5526,
+      "src_loc": 5526,
       "tests_loc": 0,
       "dependencies": [
         "blaze-alloc-count",
@@ -4785,8 +5254,8 @@
       "path": "crates/blaze-format-core",
       "workspace": "root",
       "role": "the part of blaze v2's zero-copy format that defines and reads records",
-      "loc": 9273,
-      "src_loc": 9027,
+      "loc": 9288,
+      "src_loc": 9042,
       "tests_loc": 0,
       "dependencies": [
         "blaze-ids",
@@ -4870,8 +5339,8 @@
       "path": "crates/blaze-git",
       "workspace": "root",
       "role": "Sans-IO, hardware-floor git prompt and status engine for Starship-class tools",
-      "loc": 26413,
-      "src_loc": 26413,
+      "loc": 26434,
+      "src_loc": 26434,
       "tests_loc": 0,
       "dependencies": [
         "blaze-base64",
@@ -4937,8 +5406,8 @@
       "path": "crates/blaze-git-fetch",
       "workspace": "root",
       "role": "One commit of a git repository over smart HTTP protocol v2 (its requests and answers as bytes), its packfile indexed in place and read one object at a time with offset and reference deltas under bounds and a byte-bounded base cache, object ids by SHA-1 (git's names, never trust), and the commit's files handed out with every name checked",
-      "loc": 4092,
-      "src_loc": 4092,
+      "loc": 4095,
+      "src_loc": 4095,
       "tests_loc": 0,
       "dependencies": [
         "blaze-deflate",
@@ -5032,8 +5501,8 @@
       "path": "crates/blaze-gpu-emit",
       "workspace": "root",
       "role": "Structured AIR GPU emission (MSL, WGSL, SPIR-V 1.6, PTX 8.4/8.7) and shader hot reload",
-      "loc": 43032,
-      "src_loc": 43032,
+      "loc": 43890,
+      "src_loc": 43890,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -5062,7 +5531,7 @@
         "blaze-blake3": 2,
         "blaze-hw-probe": 4,
         "blaze-ids": 3,
-        "blaze-lir": 5,
+        "blaze-lir": 6,
         "blaze-own": 22,
         "blaze-sim": 1
       },
@@ -5079,8 +5548,8 @@
       "path": "crates/blaze-h1",
       "workspace": "root",
       "role": "blaze's own HTTP/1.1 client as a sans-IO machine",
-      "loc": 1937,
-      "src_loc": 1937,
+      "loc": 2000,
+      "src_loc": 2000,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own",
@@ -5119,8 +5588,8 @@
       "path": "crates/blaze-h2",
       "workspace": "root",
       "role": "blaze's own HTTP/2 (RFC 9113) with HPACK (RFC 7541) as a sans-IO machine",
-      "loc": 6391,
-      "src_loc": 6391,
+      "loc": 6531,
+      "src_loc": 6531,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hex",
@@ -5161,8 +5630,8 @@
       "path": "crates/blaze-hash",
       "workspace": "root",
       "role": "blaze v2's in-memory hashing: maps and sets on a port of foldhash with a fixed seed, and the identity hasher for keys that are hashes already",
-      "loc": 14934,
-      "src_loc": 14333,
+      "loc": 14961,
+      "src_loc": 14360,
       "tests_loc": 0,
       "dependencies": [
         "blaze-alloc-count",
@@ -5411,8 +5880,8 @@
       "path": "crates/blaze-http",
       "workspace": "root",
       "role": "blaze's HTTP: an HTTP/1.1 client (over native zero-third-party-deps blaze-tls) and an optional HTTP/3 WebTransport endpoint (over native zero-third-party-deps blaze-quic), each a sans-IO core driven on blaze-core's effects",
-      "loc": 17479,
-      "src_loc": 17479,
+      "loc": 17675,
+      "src_loc": 17675,
       "tests_loc": 0,
       "dependencies": [
         "blaze-base64",
@@ -5470,7 +5939,7 @@
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "Unified #![no_std] #![forbid(unsafe_code)] HTTP/1.1 + optional HTTP/3/WebTransport client/endpoint over blaze-h1, blaze-tls, blaze-quic, and blaze-core; clean after #3913 (H47) and #3957 (H79)."
+        "notes": "Unified #![no_std] #![forbid(unsafe_code)] HTTP/1.1 + optional HTTP/3/WebTransport client/endpoint over blaze-h1, blaze-tls, blaze-quic, and blaze-core; clean after #3913 (H47), #3957 (H79), and #3982 (H123)."
       },
       "placement_review": "retain"
     },
@@ -5515,8 +5984,8 @@
       "path": "crates/blaze-id",
       "workspace": "root",
       "role": "its portable key, the `Portable` bound that keeps snapshot-local ids out of records and long-lived tables, and the two ways between an id and its key",
-      "loc": 560,
-      "src_loc": 393,
+      "loc": 577,
+      "src_loc": 410,
       "tests_loc": 167,
       "dependencies": [
         "blaze-hash",
@@ -5688,8 +6157,8 @@
       "path": "crates/blaze-ifc",
       "workspace": "root",
       "role": "Blaze 2040 Capability & Information-Flow Security Primitives",
-      "loc": 4179,
-      "src_loc": 4179,
+      "loc": 4222,
+      "src_loc": 4222,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -5724,8 +6193,8 @@
       "path": "crates/blaze-impls",
       "workspace": "root",
       "role": "The impl index, lang items and crate graph records of the item layer",
-      "loc": 1871,
-      "src_loc": 851,
+      "loc": 1872,
+      "src_loc": 852,
       "tests_loc": 1020,
       "dependencies": [
         "blaze-format",
@@ -5771,8 +6240,8 @@
       "path": "crates/blaze-int",
       "workspace": "root",
       "role": "Integer conversions that say what they do, in place of `as` (after Zig's `@intCast`, `@truncate` and the separate wrapping and saturating operators)",
-      "loc": 881,
-      "src_loc": 881,
+      "loc": 898,
+      "src_loc": 898,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -6042,8 +6511,8 @@
       "path": "crates/blaze-kit",
       "workspace": "root",
       "role": "blaze's specialized collections, each measured against the plain form it replaces",
-      "loc": 6891,
-      "src_loc": 6353,
+      "loc": 7010,
+      "src_loc": 6472,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hash",
@@ -6088,8 +6557,8 @@
       "path": "crates/blaze-ladder",
       "workspace": "root",
       "role": "The `blaze run` walking skeleton (crates/blaze-cli/tests/ladder/README.md)",
-      "loc": 372196,
-      "src_loc": 249860,
+      "loc": 372544,
+      "src_loc": 250208,
       "tests_loc": 120233,
       "dependencies": [
         "blaze-alloc-count",
@@ -6206,10 +6675,12 @@
       },
       "ledger_placement": {
         "optimal": true,
-        "split_candidates": [],
-        "notes": "Wave-2 front2 (H23 #3886), non-front2 (H24 #3889), H56 (#3917), and H55 (#3928) blaze-scope caller wiring have landed; only ScopedBy::with_owner threading for anon-consts/signatures and cleanup of the deprecated NamesSource::traits_exported stub method remain."
+        "split_candidates": [
+          "crates/blaze-ladder/src/toolchain_image.rs (self-contained #![blaze::sans_io] #![forbid(unsafe_code)] BZTI01 pre-compiled toolchain image codec candidate for a dedicated blaze-toolchain-image sub-crate)"
+        ],
+        "notes": "Wave-4 cross-crate follow-ups (#3967 H82, #4000 H130) are closed with zero P0/P1 items remaining. toolchain_image.rs is a clean standalone BZTI01 sans-IO codec candidate for future sub-crate extraction."
       },
-      "ledger_status": "dirty",
+      "ledger_status": "clean",
       "placement_review": {
         "splits": [
           9
@@ -6232,8 +6703,8 @@
       "path": "crates/blaze-launch",
       "workspace": "root",
       "role": "blaze's launcher under the `edit` goal",
-      "loc": 14883,
-      "src_loc": 14883,
+      "loc": 14892,
+      "src_loc": 14892,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -6282,8 +6753,8 @@
       "path": "crates/blaze-launch-rt",
       "workspace": "root",
       "role": "blaze's JIT launcher runtime",
-      "loc": 62183,
-      "src_loc": 61205,
+      "loc": 63936,
+      "src_loc": 62958,
       "tests_loc": 845,
       "dependencies": [
         "blaze-alloc-count",
@@ -6343,9 +6814,9 @@
         "blaze-hex": 14,
         "blaze-ids": 3,
         "blaze-launch": 34,
-        "blaze-leb128": 3,
+        "blaze-leb128": 4,
         "blaze-native": 3,
-        "blaze-own": 44,
+        "blaze-own": 45,
         "blaze-paths": 2,
         "blaze-queue": 1,
         "blaze-run": 14,
@@ -6374,8 +6845,8 @@
       "path": "crates/blaze-launcher",
       "workspace": "root",
       "role": "blaze's standalone bundle runner (`MmapBundleSlice` + `run_bundle`), `mode=jit-exec` stub, test/comptime launcher, and telemetry viewer",
-      "loc": 6315,
-      "src_loc": 4995,
+      "loc": 6366,
+      "src_loc": 5046,
       "tests_loc": 1320,
       "dependencies": [
         "blaze-blake3",
@@ -6444,8 +6915,8 @@
       "path": "crates/blaze-lazy-demand",
       "workspace": "root",
       "role": "Sans-IO module demand analysis and item-level streaming coordination for Blaze",
-      "loc": 3562,
-      "src_loc": 3562,
+      "loc": 3652,
+      "src_loc": 3652,
       "tests_loc": 0,
       "dependencies": [
         "blaze-drive",
@@ -6522,10 +6993,10 @@
         "blaze-kit",
         "blaze-launch",
         "blaze-launch-rt",
-        "blaze-native",
         "blaze-parquet",
         "blaze-scope",
         "blaze-std",
+        "blaze-unwind",
         "blaze-zir"
       ],
       "in_degree": 16,
@@ -6552,8 +7023,8 @@
       "path": "crates/blaze-lex",
       "workspace": "root",
       "role": "The first stage at the speed of the vector unit",
-      "loc": 4989,
-      "src_loc": 4767,
+      "loc": 5000,
+      "src_loc": 4778,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -6609,8 +7080,8 @@
       "path": "crates/blaze-lint",
       "workspace": "root",
       "role": "blaze's lints at item grain",
-      "loc": 55196,
-      "src_loc": 54557,
+      "loc": 56561,
+      "src_loc": 55922,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -6643,11 +7114,11 @@
       "workspace_out_degree": 12,
       "src_files_referencing": {
         "blaze-blake3": 6,
-        "blaze-hash": 14,
+        "blaze-hash": 15,
         "blaze-lex": 10,
         "blaze-lint-defs": 12,
         "blaze-memchr": 1,
-        "blaze-own": 61,
+        "blaze-own": 63,
         "blaze-sim": 2,
         "blaze-surface": 2,
         "blaze-text": 3,
@@ -6667,8 +7138,8 @@
       "path": "crates/blaze-lint-defs",
       "workspace": "root",
       "role": "Every lint rustc knows, its groups and names, and the lint options of the command line: rustc_lint_defs.",
-      "loc": 6516,
-      "src_loc": 6516,
+      "loc": 6537,
+      "src_loc": 6537,
       "tests_loc": 0,
       "dependencies": [
         "blaze-ids",
@@ -6711,8 +7182,8 @@
       "path": "crates/blaze-lir",
       "workspace": "root",
       "role": "LIR, blaze's low-level IR",
-      "loc": 198250,
-      "src_loc": 198250,
+      "loc": 199370,
+      "src_loc": 199370,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -6762,7 +7233,7 @@
         "split_candidates": [
           "blaze-portable-pgo"
         ],
-        "notes": "Core LIR representation, verifier, evaluator, legalizer, coroutine splitter, LTO, and optimization passes share tight internal invariants and exhaustive Op/Ty classifiers; Wave-2 clean audit and H113 generative BrandedAlloc::scope + VtableMethodOffset unification complete. architecture.json rank-7 notes portable_pgo.rs as a future standalone blaze-portable-pgo split candidate once CLI callers migrate."
+        "notes": "Core LIR passes share internal invariants and exhaustive Op/Ty classifiers. H128 prepared the rank-7 blaze-portable-pgo split. pgo.rs now defines MatchConfidence, StaleMatchPolicy and StaleMatchStats. portable_pgo.rs re-exports them and its tests use blaze-own guards. Extraction and CLI migration remain pending."
       },
       "ledger_status": "clean",
       "placement_review": {
@@ -6815,8 +7286,13 @@
         "blaze-spin": 1,
         "blaze-sys": 2
       },
-      "ledger_status": "missing",
-      "placement_review": "retain"
+      "ledger_status": "clean",
+      "placement_review": "retain",
+      "ledger_placement": {
+        "optimal": true,
+        "split_candidates": [],
+        "notes": "Canonical synchronization and deadlock/stall-graph primitives crate; verified zero cross-crate seam drift in H114 (#4014)."
+      }
     },
     {
       "crate": "blaze-machine",
@@ -6873,8 +7349,8 @@
       "path": "crates/blaze-manifest",
       "workspace": "root",
       "role": "A workspace's Cargo.toml files and its Cargo.lock read sans-IO on blaze-own, as the pinned nightly's cargo reads them: the layout, the lock, the rustflags rule and the package-name rule",
-      "loc": 9063,
-      "src_loc": 8793,
+      "loc": 9115,
+      "src_loc": 8845,
       "tests_loc": 270,
       "dependencies": [
         "blaze-c",
@@ -6920,7 +7396,7 @@
       "workspace_out_degree": 11,
       "src_files_referencing": {
         "blaze-c": 2,
-        "blaze-cond": 1,
+        "blaze-cond": 2,
         "blaze-data": 1,
         "blaze-glob": 1,
         "blaze-json": 1,
@@ -6935,7 +7411,7 @@
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), H80 (#3940), and H107 (#3975)."
+        "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), and H142 (#4010)."
       },
       "placement_review": "retain"
     },
@@ -6997,8 +7473,8 @@
       "path": "crates/blaze-mcp",
       "workspace": "root",
       "role": "Thin zero-dependency `#![no_std]` sans-IO stdio MCP JSON-RPC 2.0 connector exposing exactly two primitives over blaze's typed core",
-      "loc": 1586,
-      "src_loc": 1586,
+      "loc": 1775,
+      "src_loc": 1775,
       "tests_loc": 0,
       "dependencies": [
         "blaze-api",
@@ -7040,8 +7516,8 @@
       "path": "crates/blaze-mem",
       "workspace": "root",
       "role": "blaze v2's memory, the way a game engine manages it",
-      "loc": 29376,
-      "src_loc": 28745,
+      "loc": 29386,
+      "src_loc": 28755,
       "tests_loc": 127,
       "dependencies": [
         "blaze-alloc-count",
@@ -7131,8 +7607,8 @@
       "path": "crates/blaze-memchr",
       "workspace": "root",
       "role": "Allocation-free byte scanning using NEON, AVX2, SSE2, or SWAR, with a memchr-compatible API",
-      "loc": 2350,
-      "src_loc": 2288,
+      "loc": 2360,
+      "src_loc": 2298,
       "tests_loc": 0,
       "dependencies": [
         "blaze-int",
@@ -7178,8 +7654,8 @@
       "path": "crates/blaze-meter",
       "workspace": "root",
       "role": "D169, the one meter",
-      "loc": 2387,
-      "src_loc": 2387,
+      "loc": 2602,
+      "src_loc": 2602,
       "tests_loc": 0,
       "dependencies": [
         "blaze-sys"
@@ -7217,15 +7693,16 @@
       "path": "crates/blaze-native",
       "workspace": "root",
       "role": "The native libraries a program links (C, C++ and assembly from build scripts) read from their own bytes",
-      "loc": 9718,
-      "src_loc": 7446,
+      "loc": 8915,
+      "src_loc": 6643,
       "tests_loc": 2272,
       "dependencies": [
         "blaze-code",
         "blaze-coff",
         "blaze-hash",
-        "blaze-leb128",
-        "blaze-own"
+        "blaze-own",
+        "blaze-tbd",
+        "blaze-unwind"
       ],
       "dev_only": [],
       "binary": false,
@@ -7237,27 +7714,28 @@
         "blaze-launch-rt"
       ],
       "in_degree": 4,
-      "out_degree": 5,
+      "out_degree": 6,
       "all_in_degree": 4,
-      "all_out_degree": 5,
+      "all_out_degree": 6,
       "workspace_in_degree": 4,
-      "workspace_out_degree": 5,
+      "workspace_out_degree": 6,
       "src_files_referencing": {
         "blaze-code": 1,
         "blaze-coff": 1,
         "blaze-hash": 2,
-        "blaze-leb128": 1,
-        "blaze-own": 8
+        "blaze-own": 7
       },
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "blaze-coff owns COFF objects and Windows import libraries (#3933). Wave-2 P0/P1 de-jank audit and fixes completed in H21 (#3897); zero remaining in-scope P0/P1 issues."
+        "notes": "blaze-coff owns COFF objects and Windows import libraries (#3933). blaze-unwind owns Mach-O and ELF unwind indexing (H126). blaze-tbd reads macOS SDK text stubs (H151)."
       },
       "ledger_status": "clean",
       "placement_review": {
         "splits": [
-          8
+          8,
+          20,
+          21
         ],
         "merges": [],
         "invariants": []
@@ -7268,8 +7746,8 @@
       "path": "crates/blaze-new",
       "workspace": "root",
       "role": "cargo new and cargo init, made by blaze: the package's manifest, source, ignore file and repository written as cargo writes them",
-      "loc": 1683,
-      "src_loc": 1683,
+      "loc": 1684,
+      "src_loc": 1684,
       "tests_loc": 0,
       "dependencies": [
         "blaze-data",
@@ -7319,8 +7797,8 @@
       "path": "crates/blaze-own",
       "workspace": "root",
       "role": "blaze's own owning types in place of Rust's `alloc` crate",
-      "loc": 52823,
-      "src_loc": 52329,
+      "loc": 53762,
+      "src_loc": 53268,
       "tests_loc": 0,
       "dependencies": [
         "blaze-check",
@@ -7507,6 +7985,7 @@
         "blaze-ui",
         "blaze-unit-graph",
         "blaze-units",
+        "blaze-unwind",
         "blaze-url",
         "blaze-verify",
         "blaze-vim",
@@ -7544,11 +8023,11 @@
         "syntax",
         "target-features"
       ],
-      "in_degree": 152,
+      "in_degree": 153,
       "out_degree": 4,
-      "all_in_degree": 209,
+      "all_in_degree": 210,
       "all_out_degree": 4,
-      "workspace_in_degree": 152,
+      "workspace_in_degree": 153,
       "workspace_out_degree": 4,
       "src_files_referencing": {
         "blaze-check": 2,
@@ -7560,10 +8039,10 @@
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "blaze-own owns the #![no_std] branded containers and BrandedAlloc::scope. ArenaBase brand reuse was fixed in #3899. Batch 1 migrated 16 files across 6 crates. Batch 2 has 49 external files across 15 crates remaining."
+        "notes": "blaze-own owns the #![no_std] branded containers, BrandedAlloc::scope, and capability-scoped cap::* containers. ArenaBase brand reuse closed in #3899, Miri-grade unsafe/provenance audit closed in #3990, and safe BrandedAlloc::new is permanently retired with cap::Box::drop_with_inner hardened in #4016."
       },
       "placement_review": "retain",
-      "snapshot_note": "The ledger’s batch 2 estimate predates the scope migrations through #3974. Only comments in blaze-own still name the constructor. The ledger remains dirty with an open P0."
+      "snapshot_note": "The ledger’s batch 2 estimate predates the scope migrations through #3974. Only comments in blaze-own still name the constructor. Wave 4 reopened blaze-own for H184 (P0). Safe cap::* containers in crates/blaze-own/src/cap.rs must keep backing blocks live and use the originating allocator for growth and teardown."
     },
     {
       "crate": "blaze-p2p",
@@ -7608,8 +8087,8 @@
       "path": "crates/blaze-pack",
       "workspace": "root",
       "role": "Content-addressed source pack records (`BLZFPK04`), zero-copy `PackView` reader, `Builder`, tree listing rules, BLAKE3 digest, and lock-to-source `SourceId`/`Plan` (extracted from `blaze-fetch` so `blaze-toolchain`, `blaze-unit-graph`, and `blaze-scope` pull zero HTTP/git/tar/bzip2 crates)",
-      "loc": 4081,
-      "src_loc": 4081,
+      "loc": 4082,
+      "src_loc": 4082,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hex",
@@ -7829,16 +8308,21 @@
       "workspace_in_degree": 8,
       "workspace_out_degree": 0,
       "src_files_referencing": {},
-      "ledger_status": "missing",
-      "placement_review": "retain"
+      "ledger_status": "clean",
+      "placement_review": "retain",
+      "ledger_placement": {
+        "optimal": true,
+        "split_candidates": [],
+        "notes": "Canonical compiler and archive pin validation crate; distinct from toolchain manifest identity with zero seam conflicts verified in H114 (#4014)."
+      }
     },
     {
       "crate": "blaze-pqc",
       "path": "crates/blaze-pqc",
       "workspace": "root",
       "role": "Pure no_std, zero-unsafe, sans-IO post-quantum, hybrid, and classical cryptography for blaze",
-      "loc": 16068,
-      "src_loc": 16068,
+      "loc": 16089,
+      "src_loc": 16089,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -8090,8 +8574,8 @@
       "path": "crates/blaze-queue",
       "workspace": "root",
       "role": "blaze's two lock-free queues (AGENTS.md rule 12)",
-      "loc": 1568,
-      "src_loc": 1568,
+      "loc": 1562,
+      "src_loc": 1562,
       "tests_loc": 0,
       "dependencies": [
         "blaze-check",
@@ -8172,8 +8656,8 @@
       "path": "crates/blaze-radix",
       "workspace": "root",
       "role": "blaze v2's one stable LSD radix sort over integer keys, parallel on the plane's workers from 100k elements",
-      "loc": 1960,
-      "src_loc": 1960,
+      "loc": 1956,
+      "src_loc": 1956,
       "tests_loc": 0,
       "dependencies": [
         "blaze-alloc-count",
@@ -8216,8 +8700,8 @@
       "path": "crates/blaze-reclaim",
       "workspace": "root",
       "role": "blaze v2's memory reclamation at task boundaries",
-      "loc": 1284,
-      "src_loc": 1252,
+      "loc": 1320,
+      "src_loc": 1288,
       "tests_loc": 32,
       "dependencies": [
         "blaze-check"
@@ -8333,8 +8817,8 @@
       "path": "crates/blaze-remote",
       "workspace": "root",
       "role": "The shared cache: everything CI builds pushed to an object bucket (Cloudflare R2, S3-compatible) as the plain store's segments, signed and indexed, and pulled by anyone, anonymously for the public namespace; bundles of std and blaze-std per toolchain; the remote-execution action protocol. Sans-IO push and pull machines with a thin HTTP driver",
-      "loc": 25216,
-      "src_loc": 24887,
+      "loc": 25239,
+      "src_loc": 24910,
       "tests_loc": 224,
       "dependencies": [
         "blaze-cas",
@@ -8406,8 +8890,8 @@
       "path": "crates/blaze-repl",
       "workspace": "root",
       "role": "Sans-IO PL-first persistent Rust JIT REPL core",
-      "loc": 15352,
-      "src_loc": 15352,
+      "loc": 15851,
+      "src_loc": 15851,
       "tests_loc": 0,
       "dependencies": [
         "blaze-api",
@@ -8438,7 +8922,7 @@
         "blaze-hex": 4,
         "blaze-json": 3,
         "blaze-own": 9,
-        "blaze-tab": 2
+        "blaze-tab": 4
       },
       "ledger_status": "clean",
       "ledger_placement": {
@@ -8641,8 +9125,13 @@
         "blaze-own": 6,
         "blaze-sim": 1
       },
-      "ledger_status": "missing",
-      "placement_review": "retain"
+      "ledger_status": "clean",
+      "placement_review": "retain",
+      "ledger_placement": {
+        "optimal": true,
+        "split_candidates": [],
+        "notes": "Self-contained root, mount, and path-glob validation crate; verified zero cross-crate seam drift in H114 (#4014)."
+      }
     },
     {
       "crate": "blaze-run",
@@ -8704,8 +9193,8 @@
       "path": "crates/blaze-scope",
       "workspace": "root",
       "role": "Item-layer name resolution with cells for imports, globs and item macro expansion",
-      "loc": 98044,
-      "src_loc": 95849,
+      "loc": 98853,
+      "src_loc": 96658,
       "tests_loc": 76,
       "dependencies": [
         "blaze-build-script",
@@ -8759,7 +9248,7 @@
       "src_files_referencing": {
         "blaze-build-script": 6,
         "blaze-columns": 1,
-        "blaze-expand": 47,
+        "blaze-expand": 49,
         "blaze-format": 9,
         "blaze-hash": 36,
         "blaze-id": 127,
@@ -8769,9 +9258,9 @@
         "blaze-manifest": 10,
         "blaze-mem": 37,
         "blaze-memchr": 1,
-        "blaze-own": 158,
+        "blaze-own": 159,
         "blaze-sim": 14,
-        "blaze-surface": 122,
+        "blaze-surface": 123,
         "blaze-toolchain": 7,
         "blaze-unicode": 1,
         "blaze-unit-graph": 38,
@@ -8780,9 +9269,11 @@
         "edition": 34
       },
       "ledger_placement": {
-        "optimal": true,
-        "split_candidates": [],
-        "notes": "Wave-2 (#3888) and Wave-3 (#3928) internal P0/P1s are closed; only external caller migrations (blaze-bootstrap/blaze-cli traits_exported_for + deleting temporary traits_exported wrapper, surface BodyAt associated-item owner cut, and blaze-world PackageBins migration) remain."
+        "optimal": false,
+        "split_candidates": [
+          "blaze-lib-features (architecture.json Split #5, crates/blaze-scope/src/lib_features.rs: core scanner decoupled behind FeatureSources/FeatureCfg + thin scope_adapter, ready for sub-crate extraction once Cargo.toml is free)"
+        ],
+        "notes": "All internal blaze-scope P0/P1s are closed through #4006 (H96). Only external caller migrations (traits_exported deletion blocked on H70, blaze-ladder placed surface/body-host wiring blocked on H82, blaze-world PackageBins migration) and the queued blaze-lib-features sub-crate extraction (Split #5, cut line isolated and ready) remain."
       },
       "ledger_status": "dirty",
       "placement_review": {
@@ -8898,8 +9389,8 @@
       "path": "crates/blaze-search",
       "workspace": "root",
       "role": "Generic, multi-signal, cross-script search engine (BM25F, multi-branch RRF, sparse PageRank/PPR, behavioral frecency/dwell, Navboost BSG1 ledger, and LLM-first blaze-tab/JSON explain output); pure `no_std`, sans-IO, zero unsafe, zero third-party deps",
-      "loc": 3857,
-      "src_loc": 3857,
+      "loc": 4123,
+      "src_loc": 4123,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -8924,7 +9415,7 @@
       "workspace_in_degree": 1,
       "workspace_out_degree": 8,
       "src_files_referencing": {
-        "blaze-blake3": 1,
+        "blaze-blake3": 2,
         "blaze-data": 1,
         "blaze-hash": 2,
         "blaze-json": 1,
@@ -9172,8 +9663,8 @@
       "path": "crates/blaze-silicon",
       "workspace": "root",
       "role": "Thin macOS Apple Silicon live driver for Metal GPU (single-root-pointer dispatch), Apple Neural Engine (MIL in-memory compile/load/eval over IOSurface), and live hardware microbenchmark probing",
-      "loc": 13940,
-      "src_loc": 13940,
+      "loc": 14457,
+      "src_loc": 14457,
       "tests_loc": 0,
       "dependencies": [
         "blaze-core",
@@ -9194,7 +9685,7 @@
       "workspace_in_degree": 0,
       "workspace_out_degree": 4,
       "src_files_referencing": {
-        "blaze-core": 1,
+        "blaze-core": 2,
         "blaze-hw-probe": 3,
         "blaze-text": 3
       },
@@ -9211,8 +9702,8 @@
       "path": "crates/blaze-sim",
       "workspace": "root",
       "role": "blaze's own test engine and simulation kit",
-      "loc": 25925,
-      "src_loc": 25925,
+      "loc": 25983,
+      "src_loc": 25983,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own",
@@ -9375,8 +9866,8 @@
       "path": "crates/blaze-site-gen",
       "workspace": "root",
       "role": "Pure Blaze static site generator over `blaze-ecs` (Flecs 4.2 Parent/prefab hierarchy) + typed Blaze HTML5/CSS builders (zero TypeScript, zero Bun/Node, zero hand-written CSS/HTML/.flecs)",
-      "loc": 4984,
-      "src_loc": 4984,
+      "loc": 4988,
+      "src_loc": 4988,
       "tests_loc": 0,
       "dependencies": [
         "blaze-ecs",
@@ -9412,8 +9903,8 @@
       "path": "crates/blaze-site-wasm",
       "workspace": "root",
       "role": "Zero-import, `#![no_std]`, `#![blaze::sans_io]` WebAssembly (`wasm32-unknown-unknown`) client runtime over `blaze-ecs` for the Blaze site (install tabs, scoreboard replay, sidebar state, ranked docs search, SPA routing)",
-      "loc": 1057,
-      "src_loc": 1057,
+      "loc": 1239,
+      "src_loc": 1239,
       "tests_loc": 0,
       "dependencies": [
         "blaze-ecs",
@@ -9497,8 +9988,8 @@
       "path": "crates/blaze-sort",
       "workspace": "root",
       "role": "blaze's sorting, searching and comparing, the algorithm chosen by the element type",
-      "loc": 2930,
-      "src_loc": 2651,
+      "loc": 2951,
+      "src_loc": 2672,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hash",
@@ -9543,8 +10034,8 @@
       "path": "crates/blaze-spawn",
       "workspace": "root",
       "role": "The spawn seam as records",
-      "loc": 17393,
-      "src_loc": 17393,
+      "loc": 17399,
+      "src_loc": 17399,
       "tests_loc": 0,
       "dependencies": [
         "blaze-ids",
@@ -9586,8 +10077,8 @@
       "path": "crates/blaze-spin",
       "workspace": "root",
       "role": "blaze's one bounded spin (AGENTS.md rules 12 and 18): a wait for a step another running thread is in the middle of spins, yields, then says to park or panics naming what it waited for",
-      "loc": 253,
-      "src_loc": 253,
+      "loc": 254,
+      "src_loc": 254,
       "tests_loc": 0,
       "dependencies": [
         "blaze-check",
@@ -9626,8 +10117,8 @@
       "path": "crates/blaze-sql",
       "workspace": "root",
       "role": "blaze's typed SQL, the checker",
-      "loc": 11002,
-      "src_loc": 11002,
+      "loc": 11003,
+      "src_loc": 11003,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own",
@@ -9717,8 +10208,8 @@
       "path": "crates/blaze-std",
       "workspace": "root",
       "role": "bstd, blaze's own capability-based standard library",
-      "loc": 241133,
-      "src_loc": 239615,
+      "loc": 241674,
+      "src_loc": 240156,
       "tests_loc": 580,
       "dependencies": [
         "blaze-algebra",
@@ -9918,7 +10409,7 @@
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "Wave-3 cross-crate tuple audit (H74) closed all in-scope P0/P1 findings across blaze-std. Out-of-scope cross-crate note for blaze-own / blaze-typeck lane: crates/blaze-own/src/cap.rs safe explicit teardown (drop_with_fn / Box::drop_with_inner) accepts an arbitrary caller-supplied allocator without provenance binding when bypassing using/region syntax."
+        "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) closed all in-scope P0/P1 findings across blaze-std. Cross-crate handoff note: legacy GpuBackend::release_unified_slice* hooks remain only for MetalGpuBackend source compatibility until H118 migrates crates/blaze-silicon/src/gpu_backend.rs to GpuBackend::with_unified_bytes* and deletes ID-based release; blaze-own/cap.rs allocator provenance remains with H112."
       },
       "ledger_status": "clean",
       "placement_review": {
@@ -9937,8 +10428,8 @@
       "path": "crates/blaze-surface",
       "workspace": "root",
       "role": "The item layer's schema and its two traits",
-      "loc": 15134,
-      "src_loc": 15134,
+      "loc": 15160,
+      "src_loc": 15160,
       "tests_loc": 0,
       "dependencies": [
         "blaze-format",
@@ -10000,8 +10491,8 @@
       "path": "crates/blaze-swiss",
       "workspace": "root",
       "role": "The SwissTable group probe every interner's table shares, `Index`, the lock-free-read table of `u32`s on it, and the bottom of the tree's once-cell and spin lock; `no_std`, its dependencies blaze-own and blaze-int, so the bottom of the tree reaches it (moved from blaze-mem's `swiss`)",
-      "loc": 2012,
-      "src_loc": 1859,
+      "loc": 2027,
+      "src_loc": 1874,
       "tests_loc": 0,
       "dependencies": [
         "blaze-alloc-count",
@@ -10051,8 +10542,8 @@
       "path": "crates/blaze-sys",
       "workspace": "root",
       "role": "blaze's one home for system calls",
-      "loc": 57924,
-      "src_loc": 57772,
+      "loc": 59069,
+      "src_loc": 58917,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -10196,12 +10687,42 @@
       "placement_review": "retain"
     },
     {
+      "crate": "blaze-tbd",
+      "path": "crates/blaze-tbd",
+      "workspace": "root",
+      "role": "Borrow install names from macOS arm64 TAPI v4 text-based stubs",
+      "loc": 299,
+      "src_loc": 299,
+      "tests_loc": 0,
+      "dependencies": [],
+      "dev_only": [],
+      "binary": false,
+      "lib": true,
+      "callers": [
+        "blaze-native"
+      ],
+      "in_degree": 1,
+      "out_degree": 0,
+      "all_in_degree": 1,
+      "all_out_degree": 0,
+      "workspace_in_degree": 1,
+      "workspace_out_degree": 0,
+      "src_files_referencing": {},
+      "ledger_status": "clean",
+      "ledger_placement": {
+        "optimal": true,
+        "split_candidates": [],
+        "notes": "Parsing the first TAPI document and validating the arm64 macOS target require only core."
+      },
+      "placement_review": "retain"
+    },
+    {
       "crate": "blaze-text",
       "path": "crates/blaze-text",
       "workspace": "root",
       "role": "Text out and in without `core::fmt`",
-      "loc": 7162,
-      "src_loc": 6848,
+      "loc": 7185,
+      "src_loc": 6871,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hex",
@@ -10290,8 +10811,8 @@
       "path": "crates/blaze-text-size",
       "workspace": "root",
       "role": "Offsets and ranges in UTF-8 text, as 32-bit byte counts (`TextSize`, `TextRange`), in place of the text-size crate",
-      "loc": 518,
-      "src_loc": 518,
+      "loc": 519,
+      "src_loc": 519,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -10321,8 +10842,8 @@
       "path": "crates/blaze-tier",
       "workspace": "root",
       "role": "Piece 0 of code generation on the item layer",
-      "loc": 7210,
-      "src_loc": 7210,
+      "loc": 7177,
+      "src_loc": 7177,
       "tests_loc": 0,
       "dependencies": [
         "blaze-code",
@@ -10406,7 +10927,7 @@
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912) and H78 (#3936) seam audit."
+        "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912), H78 (#3936), H79 (#3957), and H123 (#3982)."
       },
       "placement_review": "retain"
     },
@@ -10415,8 +10936,8 @@
       "path": "crates/blaze-tokens",
       "workspace": "root",
       "role": "An expansion's token record",
-      "loc": 2072,
-      "src_loc": 2072,
+      "loc": 2073,
+      "src_loc": 2073,
       "tests_loc": 0,
       "dependencies": [
         "blaze-format-core",
@@ -10524,8 +11045,8 @@
       "path": "crates/blaze-tool-codemod",
       "workspace": "root",
       "role": "Sibling tool binary `blaze-codemod` (`blaze codemod`): LLM-first syntax-aware Rust codemod CLI over `blaze-codemod` and `bstd::fs`",
-      "loc": 610,
-      "src_loc": 610,
+      "loc": 616,
+      "src_loc": 616,
       "tests_loc": 0,
       "dependencies": [
         "blaze-cli-spec",
@@ -10565,8 +11086,8 @@
       "path": "crates/blaze-tool-deploy",
       "workspace": "root",
       "role": "Sibling tool binary `blaze-deploy` (`blaze deploy`): content-addressed serverless deployment client over `bstd::requests` / `blaze-http`",
-      "loc": 3976,
-      "src_loc": 3976,
+      "loc": 3983,
+      "src_loc": 3983,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -10614,8 +11135,8 @@
       "path": "crates/blaze-tool-env",
       "workspace": "root",
       "role": "Sibling tools for local Blaze environment, user and system generations, and updates",
-      "loc": 1324,
-      "src_loc": 1324,
+      "loc": 1363,
+      "src_loc": 1363,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -10657,8 +11178,8 @@
       "path": "crates/blaze-tool-inspect",
       "workspace": "root",
       "role": "Standalone sibling command for blaze inspect",
-      "loc": 780,
-      "src_loc": 598,
+      "loc": 783,
+      "src_loc": 601,
       "tests_loc": 182,
       "dependencies": [
         "blaze-hash",
@@ -10700,8 +11221,8 @@
       "path": "crates/blaze-tool-mcp",
       "workspace": "root",
       "role": "Sibling tool binary `blaze-mcp` (`blaze mcp`): thin zero-dep stdio MCP JSON-RPC 2.0 connector driving `blaze_eval` (via `blaze-tool-repl`) and `blaze_rpc` (via sibling core `blaze rpc`)",
-      "loc": 579,
-      "src_loc": 579,
+      "loc": 582,
+      "src_loc": 582,
       "tests_loc": 0,
       "dependencies": [
         "blaze-api",
@@ -10747,8 +11268,8 @@
       "path": "crates/blaze-tool-prof",
       "workspace": "root",
       "role": "Sibling binary for `blaze prof` - process profiling and telemetry",
-      "loc": 731,
-      "src_loc": 731,
+      "loc": 757,
+      "src_loc": 757,
       "tests_loc": 0,
       "dependencies": [
         "blaze-launch-rt",
@@ -10788,8 +11309,8 @@
       "path": "crates/blaze-tool-prove",
       "workspace": "root",
       "role": "Sibling tool binary `blaze-prove` (`blaze prove`, `blaze check --verify`)",
-      "loc": 13462,
-      "src_loc": 13462,
+      "loc": 13484,
+      "src_loc": 13484,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -10847,8 +11368,8 @@
       "path": "crates/blaze-tool-query",
       "workspace": "root",
       "role": "Code DB query client and local login and logout commands",
-      "loc": 1781,
-      "src_loc": 1781,
+      "loc": 1787,
+      "src_loc": 1787,
       "tests_loc": 0,
       "dependencies": [
         "blaze-core",
@@ -10890,8 +11411,8 @@
       "path": "crates/blaze-tool-repl",
       "workspace": "root",
       "role": "Sibling tool binary `blaze-repl` (`blaze repl`, `blaze eval`) and shared REPL driver library for `blaze-mcp`",
-      "loc": 3831,
-      "src_loc": 3831,
+      "loc": 3834,
+      "src_loc": 3834,
       "tests_loc": 0,
       "dependencies": [
         "blaze-api",
@@ -10984,8 +11505,8 @@
       "path": "crates/blaze-tool-rt",
       "workspace": "root",
       "role": "Shared no_std runtime for blaze and sibling commands, including argument normalization, capability handling and binary lookup",
-      "loc": 2959,
-      "src_loc": 2959,
+      "loc": 2978,
+      "src_loc": 2978,
       "tests_loc": 0,
       "dependencies": [
         "blaze-cli-spec",
@@ -11047,8 +11568,8 @@
       "path": "crates/blaze-tool-shell",
       "workspace": "root",
       "role": "Manual pages, shell completion scripts and dynamic completion providers for Blaze",
-      "loc": 2180,
-      "src_loc": 2180,
+      "loc": 2186,
+      "src_loc": 2186,
       "tests_loc": 0,
       "dependencies": [
         "blaze-build-script",
@@ -11182,8 +11703,8 @@
       "path": "crates/blaze-toolchain",
       "workspace": "root",
       "role": "The toolchain as records",
-      "loc": 3277,
-      "src_loc": 3277,
+      "loc": 3281,
+      "src_loc": 3281,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hex",
@@ -11222,16 +11743,21 @@
         "blaze-text": 1,
         "blaze-unit-graph": 2
       },
-      "ledger_status": "missing",
-      "placement_review": "retain"
+      "ledger_status": "clean",
+      "placement_review": "retain",
+      "ledger_placement": {
+        "optimal": true,
+        "split_candidates": [],
+        "notes": "Canonical toolchain manifest, shelf, and implied-cfg crate; zero open P0/P1 findings after H36 (#3950) and H114 (#4014)."
+      }
     },
     {
       "crate": "blaze-trace",
       "path": "crates/blaze-trace",
       "workspace": "root",
       "role": "blaze's spans and events, the one home",
-      "loc": 4850,
-      "src_loc": 4544,
+      "loc": 4829,
+      "src_loc": 4523,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own"
@@ -11306,8 +11832,8 @@
       "path": "crates/blaze-ty",
       "workspace": "root",
       "role": "blaze's type representation and inference tables, written new",
-      "loc": 37287,
-      "src_loc": 37126,
+      "loc": 37328,
+      "src_loc": 37167,
       "tests_loc": 0,
       "dependencies": [
         "blaze-id",
@@ -11358,8 +11884,8 @@
       "path": "crates/blaze-typeck",
       "workspace": "root",
       "role": "blaze's per-body type-check driver, written new",
-      "loc": 163936,
-      "src_loc": 163035,
+      "loc": 164179,
+      "src_loc": 163278,
       "tests_loc": 631,
       "dependencies": [
         "blaze-comptime",
@@ -11503,8 +12029,8 @@
       "path": "crates/blaze-unit-graph",
       "workspace": "root",
       "role": "Which features and cfgs each crate of a workspace's graph is compiled with, by cargo's documented rules, sans-IO",
-      "loc": 10110,
-      "src_loc": 10110,
+      "loc": 10252,
+      "src_loc": 10252,
       "tests_loc": 0,
       "dependencies": [
         "blaze-cond",
@@ -11559,7 +12085,7 @@
       "ledger_placement": {
         "optimal": true,
         "split_candidates": [],
-        "notes": "Clean sans-IO Cargo feature/cfg/unit graph resolver over blaze-manifest and blaze-own; clean after H17 (#3890), H57 (#3911), H80 (#3940), and H107 (#3975)."
+        "notes": "Clean sans-IO Cargo feature/cfg/unit graph resolver over blaze-manifest and blaze-own; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), and H142 (#4010)."
       },
       "placement_review": "retain"
     },
@@ -11604,7 +12130,49 @@
         "blaze-sim": 1,
         "blaze-text": 2
       },
-      "ledger_status": "missing",
+      "ledger_status": "clean",
+      "placement_review": "retain",
+      "ledger_placement": {
+        "optimal": true,
+        "split_candidates": [],
+        "notes": "Self-contained physical quantities and telemetry units crate; verified zero cross-crate seam drift in H114 (#4014)."
+      }
+    },
+    {
+      "crate": "blaze-unwind",
+      "path": "crates/blaze-unwind",
+      "workspace": "root",
+      "role": "Mach-O compact unwind and ELF .eh_frame_hdr index construction",
+      "loc": 763,
+      "src_loc": 763,
+      "tests_loc": 0,
+      "dependencies": [
+        "blaze-leb128",
+        "blaze-own"
+      ],
+      "dev_only": [],
+      "binary": false,
+      "lib": true,
+      "callers": [
+        "blaze-export",
+        "blaze-native"
+      ],
+      "in_degree": 2,
+      "out_degree": 2,
+      "all_in_degree": 2,
+      "all_out_degree": 2,
+      "workspace_in_degree": 2,
+      "workspace_out_degree": 2,
+      "src_files_referencing": {
+        "blaze-leb128": 1,
+        "blaze-own": 1
+      },
+      "ledger_status": "clean",
+      "ledger_placement": {
+        "optimal": true,
+        "split_candidates": [],
+        "notes": "Only blaze-leb128 and blaze-own are needed for frame decoding and explicit allocation."
+      },
       "placement_review": "retain"
     },
     {
@@ -11651,8 +12219,8 @@
       "path": "crates/blaze-verify",
       "workspace": "root",
       "role": "Fast `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` unbounded inductive deductive verifier (WP/Hoare VC generator, difference-logic + interval + congruence solver, and deterministic SMT-LIB2 emitter) for `requires` / `ensures` / `invariant` contracts",
-      "loc": 18697,
-      "src_loc": 18697,
+      "loc": 18862,
+      "src_loc": 18862,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -11725,8 +12293,8 @@
       "path": "crates/blaze-world",
       "workspace": "root",
       "role": "One world for run and check",
-      "loc": 13108,
-      "src_loc": 10860,
+      "loc": 13153,
+      "src_loc": 10905,
       "tests_loc": 0,
       "dependencies": [
         "blaze-build-script",
@@ -11771,7 +12339,7 @@
       "src_files_referencing": {
         "blaze-build-script": 13,
         "blaze-core": 3,
-        "blaze-fetch": 8,
+        "blaze-fetch": 9,
         "blaze-hex": 3,
         "blaze-id": 10,
         "blaze-ids": 1,
@@ -11786,16 +12354,21 @@
         "blaze-unit-graph": 12,
         "edition": 4
       },
-      "ledger_status": "missing",
-      "placement_review": "retain"
+      "ledger_status": "clean",
+      "placement_review": "retain",
+      "ledger_placement": {
+        "optimal": true,
+        "split_candidates": [],
+        "notes": "Canonical single world layer over blaze-scope's UnitCrates, blaze-toolchain, and blaze-fetch; zero open P0/P1 findings after H36 (#3950) and H114 (#4014)."
+      }
     },
     {
       "crate": "blaze-zir",
       "path": "crates/blaze-zir",
       "workspace": "root",
       "role": "Untyped file ZIR and in-memory item bodies streamed from parser events",
-      "loc": 47812,
-      "src_loc": 42721,
+      "loc": 49021,
+      "src_loc": 43930,
       "tests_loc": 5091,
       "dependencies": [
         "blaze-blake3",
@@ -11843,15 +12416,15 @@
         "blaze-expand": 13,
         "blaze-format": 4,
         "blaze-hash": 8,
-        "blaze-ids": 15,
+        "blaze-ids": 16,
         "blaze-leb128": 1,
-        "blaze-lex": 10,
-        "blaze-memchr": 3,
+        "blaze-lex": 14,
+        "blaze-memchr": 4,
         "blaze-own": 47,
         "blaze-sim": 2,
         "blaze-surface": 41,
         "blaze-tokens": 5,
-        "parser": 32
+        "parser": 33
       },
       "ledger_placement": {
         "optimal": true,
@@ -11977,8 +12550,8 @@
       "path": "crates/parser",
       "workspace": "root",
       "role": "The Rust parser for rust-analyzer.",
-      "loc": 31759,
-      "src_loc": 28120,
+      "loc": 31727,
+      "src_loc": 28088,
       "tests_loc": 0,
       "dependencies": [
         "blaze-alloc-count",
@@ -12046,8 +12619,8 @@
       "path": "crates/paths",
       "workspace": "root",
       "role": "UTF-8 views of std's Path and PathBuf, for test-utils alone (test tooling; no binary reaches it).",
-      "loc": 382,
-      "src_loc": 382,
+      "loc": 379,
+      "src_loc": 379,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -12085,8 +12658,8 @@
       "path": "crates/rustc_lexer",
       "workspace": "root",
       "role": "Low-level Rust tokenization",
-      "loc": 1693,
-      "src_loc": 1693,
+      "loc": 1692,
+      "src_loc": 1692,
       "tests_loc": 0,
       "dependencies": [
         "blaze-memchr",
@@ -12129,8 +12702,8 @@
       "path": "crates/target-features",
       "workspace": "root",
       "role": "rustc's target feature tables as a u16 enum and bitsets, with what each feature implies per arch, built in const; below cfg",
-      "loc": 4172,
-      "src_loc": 4172,
+      "loc": 4246,
+      "src_loc": 4246,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hash",
@@ -12174,8 +12747,8 @@
       "path": "crates/test-utils",
       "workspace": "root",
       "role": "Snapshot tests (expect!), text diffs, $0 range markers and benchmark inputs for the crates that came from rust-analyzer; a dev-dependency only",
-      "loc": 1448,
-      "src_loc": 1448,
+      "loc": 1450,
+      "src_loc": 1450,
       "tests_loc": 0,
       "dependencies": [
         "blaze-core",
@@ -12219,8 +12792,8 @@
       "path": "scripts",
       "workspace": "root",
       "role": "The repository's scripts, one binary each (src/bin/<name>.rs), built and run by the pinned released blaze: `blaze run -p scripts --bin <name> -- '<json>'` (docs/plan/design/scripts.md)",
-      "loc": 69234,
-      "src_loc": 69234,
+      "loc": 69328,
+      "src_loc": 69328,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -12340,8 +12913,8 @@
       "path": "crates/bgit",
       "workspace": "apps",
       "role": "Fast, Git-wire-compatible CLI and native macOS driver over blaze-git: infect/disinfect, native .bgit slabs (BGOB/BGIX/BGRF/CGPH), ORT 3-way merge, Smart HTTP & stdio server + client",
-      "loc": 21601,
-      "src_loc": 20705,
+      "loc": 21605,
+      "src_loc": 20709,
       "tests_loc": 896,
       "dependencies": [
         "blaze-base64",
@@ -12437,8 +13010,8 @@
       "path": "crates/blaze-cad",
       "workspace": "apps",
       "role": "The CAD library a program imports (D183)",
-      "loc": 20836,
-      "src_loc": 17897,
+      "loc": 20832,
+      "src_loc": 17893,
       "tests_loc": 0,
       "dependencies": [
         "blaze-cad-field",
@@ -12612,8 +13185,8 @@
       "path": "crates/blaze-cad-mesh",
       "workspace": "apps",
       "role": "Triangle meshes for the CAD library (D183)",
-      "loc": 14555,
-      "src_loc": 14484,
+      "loc": 14568,
+      "src_loc": 14497,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -12669,8 +13242,8 @@
       "path": "crates/blaze-cad-out",
       "workspace": "apps",
       "role": "What the CAD library hands to the world (D183)",
-      "loc": 13783,
-      "src_loc": 13724,
+      "loc": 13777,
+      "src_loc": 13718,
       "tests_loc": 0,
       "dependencies": [
         "blaze-cad-mesh",
@@ -12886,8 +13459,8 @@
       "path": "crates/blaze-ctx",
       "workspace": "apps",
       "role": "Hierarchical 3-level repository context engine and hybrid search core (BM25 + char 3-grams + pluggable dense embeddings + 1-hop concept graph) emitting token-budgeted blaze-tab tables over an incremental BLAKE3/CBOR index; no_std sans-IO core, zero third-party deps",
-      "loc": 6397,
-      "src_loc": 6397,
+      "loc": 6679,
+      "src_loc": 6679,
       "tests_loc": 0,
       "dependencies": [
         "blaze-blake3",
@@ -13012,8 +13585,8 @@
       "path": "crates/blaze-ecs-wasm",
       "workspace": "apps",
       "role": "Zero-import, `#![no_std]`, `#![blaze::sans_io]` WebAssembly (`wasm32-unknown-unknown`) C-ABI host over `blaze-ecs::ui::ExplorerApp` for the Blaze ECS Explorer UI and WebGPU scene buffers",
-      "loc": 1342,
-      "src_loc": 1342,
+      "loc": 1362,
+      "src_loc": 1362,
       "tests_loc": 0,
       "dependencies": [
         "blaze-ecs",
@@ -13049,8 +13622,8 @@
       "path": "crates/blaze-fmt",
       "workspace": "apps",
       "role": "rustfmt owned by blaze: rustfmt's formatting over rust-analyzer's syntax trees, with no rustc crates",
-      "loc": 46957,
-      "src_loc": 46711,
+      "loc": 47198,
+      "src_loc": 46952,
       "tests_loc": 227,
       "dependencies": [
         "blaze-core",
@@ -13095,7 +13668,7 @@
         "blaze-toml": 3,
         "blaze-trace": 18,
         "blaze-unicode": 4,
-        "edition": 11,
+        "edition": 12,
         "intern": 2,
         "parser": 9,
         "rustc_lexer": 2,
@@ -13230,8 +13803,8 @@
       "path": "crates/blaze-pg",
       "workspace": "apps",
       "role": "blaze's Postgres client core",
-      "loc": 6483,
-      "src_loc": 6483,
+      "loc": 6498,
+      "src_loc": 6498,
       "tests_loc": 0,
       "dependencies": [
         "blaze-base64",
@@ -13323,8 +13896,8 @@
       "path": "crates/blaze-sh",
       "workspace": "apps",
       "role": "blaze's own structured shell language core",
-      "loc": 20753,
-      "src_loc": 20753,
+      "loc": 20910,
+      "src_loc": 20910,
       "tests_loc": 0,
       "dependencies": [
         "blaze-data",
@@ -13371,8 +13944,8 @@
       "path": "crates/blaze-shell",
       "workspace": "apps",
       "role": "Native macOS GUI shell rendered by blaze's Metal + blaze-ui SDF/glyph shaders + CoreText, powered by blaze-sh structured values, O(1) CoW session forks, blaze-vt PTY blocks, and live Rust cells via blaze run",
-      "loc": 56569,
-      "src_loc": 56569,
+      "loc": 57727,
+      "src_loc": 57727,
       "tests_loc": 0,
       "dependencies": [
         "bgit",
@@ -13455,8 +14028,8 @@
       "path": "crates/blaze-shell-config",
       "workspace": "apps",
       "role": "Pure no_std, zero-unsafe, sans-IO user configuration parser (~/.config/blaze-shell/config.toml) using blaze-own explicit allocators and blaze-toml",
-      "loc": 808,
-      "src_loc": 808,
+      "loc": 813,
+      "src_loc": 813,
       "tests_loc": 0,
       "dependencies": [
         "blaze-data",
@@ -13575,8 +14148,8 @@
       "path": "crates/blaze-sqlite",
       "workspace": "apps",
       "role": "blaze's C SQLite driver",
-      "loc": 4533,
-      "src_loc": 4533,
+      "loc": 4541,
+      "src_loc": 4541,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hex",
@@ -13656,8 +14229,8 @@
       "path": "crates/blaze-sysmon",
       "workspace": "apps",
       "role": "Pure no_std, zero-unsafe, sans-IO system & process monitor state machine on blaze-own explicit allocators",
-      "loc": 3205,
-      "src_loc": 3205,
+      "loc": 3292,
+      "src_loc": 3292,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own"
@@ -13734,8 +14307,8 @@
       "path": "crates/blaze-tiling",
       "workspace": "apps",
       "role": "Pure no_std, zero-unsafe, sans-IO binary-space-partitioning (BSP) workspace, tab, and pane tiling window manager on blaze-own explicit allocators",
-      "loc": 1151,
-      "src_loc": 1151,
+      "loc": 1232,
+      "src_loc": 1232,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own"
@@ -13849,8 +14422,8 @@
       "path": "crates/blaze-vt",
       "workspace": "apps",
       "role": "a terminal emulator core as a sans-IO machine",
-      "loc": 38556,
-      "src_loc": 38556,
+      "loc": 38569,
+      "src_loc": 38569,
       "tests_loc": 0,
       "dependencies": [
         "blaze-base64",
@@ -13898,8 +14471,8 @@
       "path": "crates/gpu",
       "workspace": "apps",
       "role": "Rust on the GPU, the shader side",
-      "loc": 46863,
-      "src_loc": 26725,
+      "loc": 47333,
+      "src_loc": 27195,
       "tests_loc": 0,
       "dependencies": [
         "blaze-cad-field",
@@ -13952,8 +14525,8 @@
       "path": "crates/gpu-macros",
       "workspace": "apps",
       "role": "#[gpu::vertex], #[gpu::fragment], #[gpu::kernel], #[derive(gpu::Varyings)] and #[derive(gpu::Pod)]",
-      "loc": 4157,
-      "src_loc": 4157,
+      "loc": 4200,
+      "src_loc": 4200,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -13982,8 +14555,8 @@
       "path": "crates/harness/harness",
       "workspace": "apps",
       "role": "macOS harness daemon and CLI",
-      "loc": 11204,
-      "src_loc": 11204,
+      "loc": 11277,
+      "src_loc": 11277,
       "tests_loc": 0,
       "dependencies": [
         "blaze-base64",
@@ -14034,8 +14607,8 @@
       "path": "crates/harness/harness-browser",
       "workspace": "apps",
       "role": "The harness's embedded browser host: CEF's browser process and every helper in one binary; off-screen views drawn by the app over Mach, driven by the kernel over a Unix socket (README.md)",
-      "loc": 6745,
-      "src_loc": 6745,
+      "loc": 6979,
+      "src_loc": 6979,
       "tests_loc": 0,
       "dependencies": [
         "blaze-data",
@@ -14162,8 +14735,8 @@
       "path": "crates/harness/harness-ghostty-config",
       "workspace": "apps",
       "role": "Reads the user's Ghostty config live (includes, dark/light themes, palette, font, padding, cursor blink) so harness-native and harnessd look like the user's Ghostty",
-      "loc": 1455,
-      "src_loc": 1455,
+      "loc": 1467,
+      "src_loc": 1467,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own",
@@ -14234,8 +14807,8 @@
       "path": "crates/harness/harness-mach",
       "workspace": "apps",
       "role": "Mach messages between the harness browser host and the app: a bootstrap service, messages of bytes plus port rights, IOSurfaces as ports, a receive port drained on the main dispatch queue",
-      "loc": 1052,
-      "src_loc": 1052,
+      "loc": 1100,
+      "src_loc": 1100,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own",
@@ -14256,7 +14829,7 @@
       "workspace_in_degree": 3,
       "workspace_out_degree": 0,
       "src_files_referencing": {
-        "blaze-own": 2,
+        "blaze-own": 3,
         "blaze-text": 2
       },
       "ledger_status": "missing",
@@ -14267,8 +14840,8 @@
       "path": "crates/harness/harness-native",
       "workspace": "apps",
       "role": "Native macOS app for the harness: AppKit + Metal, Blaze GPU Rust shaders, atlas text, a native blaze-ecs world of devices and objects",
-      "loc": 52838,
-      "src_loc": 52838,
+      "loc": 53354,
+      "src_loc": 53354,
       "tests_loc": 0,
       "dependencies": [
         "blaze-data",
@@ -14366,8 +14939,8 @@
       "path": "crates/harness/harness-native-api",
       "workspace": "apps",
       "role": "What den-native's host and its hot-swappable modules share",
-      "loc": 227,
-      "src_loc": 227,
+      "loc": 263,
+      "src_loc": 263,
       "tests_loc": 0,
       "dependencies": [
         "blaze-std",
@@ -14471,8 +15044,8 @@
       "path": "crates/harness/harness-native-flecs",
       "workspace": "apps",
       "role": "harness-native's relational ECS API backed natively by Blaze's blaze-ecs (World, generational Entity, ChildOf/IsA prefabs, typed queries, phased systems, observers, recipe reflection, and native reactive templates; zero C Flecs)",
-      "loc": 5764,
-      "src_loc": 5764,
+      "loc": 5920,
+      "src_loc": 5920,
       "tests_loc": 0,
       "dependencies": [
         "blaze-data",
@@ -14527,7 +15100,7 @@
         "blaze-own": 7,
         "blaze-text": 8,
         "harness-native-flecs-derive": 1,
-        "hyperion-api-layouts": 1,
+        "hyperion-api-layouts": 2,
         "hyperion-panic": 1
       },
       "ledger_status": "missing",
@@ -14538,8 +15111,8 @@
       "path": "crates/harness/harness-native-flecs-derive",
       "workspace": "apps",
       "role": "#[derive(Layout)] and #[derive(Component)] for harness-native-flecs: layout recipes from offset_of!, world names for components (copied from den, github.com/andrewgazelka/den)",
-      "loc": 413,
-      "src_loc": 413,
+      "loc": 452,
+      "src_loc": 452,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -14643,8 +15216,8 @@
       "path": "crates/harness/harness-native-render",
       "workspace": "apps",
       "role": "The native stack's renderer, shared by the harness app and harness-video",
-      "loc": 20259,
-      "src_loc": 20259,
+      "loc": 20386,
+      "src_loc": 20386,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hash",
@@ -14691,7 +15264,7 @@
         "blaze-own": 9,
         "blaze-sim": 2,
         "blaze-text": 5,
-        "gpu": 1,
+        "gpu": 7,
         "harness-mach": 2,
         "harness-native-api": 3,
         "harness-native-blaze": 1,
@@ -14747,8 +15320,8 @@
       "path": "crates/harness/harness-native-shaders",
       "workspace": "apps",
       "role": "The harness renderer's shaders in Rust compiled natively by Blaze (`gpu::emit`): harness and mascot passes, host-shared buffer types, and compile-time binding tables",
-      "loc": 2791,
-      "src_loc": 2791,
+      "loc": 2803,
+      "src_loc": 2803,
       "tests_loc": 0,
       "dependencies": [
         "blaze-sim",
@@ -15600,8 +16173,8 @@
       "path": "crates/harness/harness-video",
       "workspace": "apps",
       "role": "Renders a video from a native blaze-ecs scene",
-      "loc": 2087,
-      "src_loc": 2087,
+      "loc": 2225,
+      "src_loc": 2225,
       "tests_loc": 0,
       "dependencies": [
         "blaze-own",
@@ -15669,8 +16242,8 @@
       "path": "crates/harness/harness-vt",
       "workspace": "apps",
       "role": "The harness terminal state machine: blaze-vt (bstd::vt, a sans-IO terminal core) behind the small API the daemon and the native app use",
-      "loc": 870,
-      "src_loc": 732,
+      "loc": 869,
+      "src_loc": 731,
       "tests_loc": 97,
       "dependencies": [
         "blaze-own",
@@ -15707,8 +16280,8 @@
       "path": "crates/intern",
       "workspace": "apps",
       "role": "Global interning in sharded, append-only arenas for blaze's front end.",
-      "loc": 4967,
-      "src_loc": 4967,
+      "loc": 4935,
+      "src_loc": 4935,
       "tests_loc": 0,
       "dependencies": [
         "blaze-alloc-count",
@@ -15758,8 +16331,8 @@
       "path": "crates/syntax",
       "workspace": "apps",
       "role": "Concrete syntax tree definitions for rust-analyzer.",
-      "loc": 22084,
-      "src_loc": 16565,
+      "loc": 22098,
+      "src_loc": 16579,
       "tests_loc": 4946,
       "dependencies": [
         "blaze-alloc-count",
@@ -15819,8 +16392,8 @@
       "path": "crates/syntax-tree",
       "workspace": "apps",
       "role": "Library for generic lossless syntax trees",
-      "loc": 9642,
-      "src_loc": 9642,
+      "loc": 9674,
+      "src_loc": 9674,
       "tests_loc": 0,
       "dependencies": [
         "blaze-alloc-count",
@@ -15870,8 +16443,8 @@
       "path": "tools/astlog/cli",
       "workspace": "apps",
       "role": "Datalog over tree-sitter syntax trees, from the command line: query relations, scan for lint findings, apply rewrites",
-      "loc": 558,
-      "src_loc": 558,
+      "loc": 692,
+      "src_loc": 692,
       "tests_loc": 0,
       "dependencies": [
         "astlog-core",
@@ -15905,8 +16478,8 @@
       "path": "tools/astlog/core",
       "workspace": "apps",
       "role": "Datalog over tree-sitter syntax trees: patterns as relations, joins as rules, rewrites as templates",
-      "loc": 2786,
-      "src_loc": 2427,
+      "loc": 2888,
+      "src_loc": 2529,
       "tests_loc": 359,
       "dependencies": [
         "ast-merge-langs",
@@ -15940,8 +16513,8 @@
       "path": "tools/astlog/edit-applier",
       "workspace": "apps",
       "role": "Apply sorted, non-overlapping byte-range edits to source files and render a unified diff",
-      "loc": 533,
-      "src_loc": 533,
+      "loc": 526,
+      "src_loc": 526,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -15965,8 +16538,8 @@
       "path": "tools/astlog/engine",
       "workspace": "apps",
       "role": "astlog's language and evaluator, generic over a fact source: the reader, the checked program, semi-naive Datalog with stratified negation and count, and rewrite planning",
-      "loc": 3579,
-      "src_loc": 3579,
+      "loc": 3599,
+      "src_loc": 3599,
       "tests_loc": 0,
       "dependencies": [
         "blaze-hash",
@@ -16000,8 +16573,8 @@
       "path": "tools/astlog/error-chain",
       "workspace": "apps",
       "role": "Render a Rust error and its sources as one message for the person running a command",
-      "loc": 286,
-      "src_loc": 286,
+      "loc": 287,
+      "src_loc": 287,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -16025,8 +16598,8 @@
       "path": "tools/astlog/langs",
       "workspace": "apps",
       "role": "The tree-sitter grammars astlog parses (Rust, TOML and Python) and a profile of each",
-      "loc": 308,
-      "src_loc": 308,
+      "loc": 309,
+      "src_loc": 309,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -16073,8 +16646,8 @@
       "path": "crates/harness/vendor/hyperion-abi",
       "workspace": "vendor",
       "role": "The frozen boundary header between a host and its module dylibs (Info, Entry, Step, version constants, BUILD_ID), from hyperion.",
-      "loc": 144,
-      "src_loc": 130,
+      "loc": 183,
+      "src_loc": 169,
       "tests_loc": 0,
       "dependencies": [],
       "dev_only": [],
@@ -16144,8 +16717,8 @@
       "path": "crates/harness/vendor/hyperion-layout",
       "workspace": "vendor",
       "role": "Layout recipes and the layout hash from hyperion, trimmed for stable Rust (no Shape reflection, migrations or persist specs).",
-      "loc": 360,
-      "src_loc": 360,
+      "loc": 461,
+      "src_loc": 461,
       "tests_loc": 0,
       "dependencies": [
         "hyperion-abi",
@@ -16177,8 +16750,8 @@
       "path": "crates/harness/vendor/hyperion-manifest-types",
       "workspace": "vendor",
       "role": "The data-only module manifest (schema 3, HYPEMAN1) the host reads before any module code runs, from hyperion.",
-      "loc": 124,
-      "src_loc": 124,
+      "loc": 149,
+      "src_loc": 149,
       "tests_loc": 0,
       "dependencies": [
         "hyperion-abi-layout",
@@ -16264,12 +16837,13 @@
       "source_paths": [
         "crates/blaze-typeck/src/typed_body"
       ],
-      "loc": 2744,
+      "loc": 3269,
       "files": 2,
-      "source_package_loc": 163936,
+      "source_package_loc": 164179,
       "internal_path_counts": {
         "super::*": 2,
         "super::{": 1,
+        "super::ASM_CONST_PIECE": 1,
         "super::super": 1
       },
       "other_src_files_naming_module": [
@@ -16277,9 +16851,9 @@
       ],
       "external_path_counts": {
         "blaze-flow": 1,
-        "blaze-format": 18,
+        "blaze-format": 23,
         "blaze-ids": 4,
-        "blaze-lir": 4,
+        "blaze-lir": 6,
         "blaze-own": 5,
         "blaze-zir": 2
       },
@@ -16331,7 +16905,7 @@
           "blaze-typeck"
         ]
       },
-      "ref": "#3879, #3900, #3965, #3974"
+      "ref": "#3879, #3900, #3965, #3974, #3999"
     },
     {
       "rank": 2,
@@ -16341,9 +16915,9 @@
       "source_paths": [
         "crates/blaze-typeck/src/regex_dfa.rs"
       ],
-      "loc": 2459,
+      "loc": 2177,
       "files": 1,
-      "source_package_loc": 163936,
+      "source_package_loc": 164179,
       "internal_path_counts": {
         "super::*": 1
       },
@@ -16354,7 +16928,7 @@
       ],
       "external_path_counts": {
         "blaze-own": 2,
-        "blaze-regex": 3
+        "blaze-regex": 4
       },
       "source_package_dependency_count": 20,
       "dependency_edges_severed": [
@@ -16375,7 +16949,8 @@
         ]
       ],
       "action": "Forward the regex feature to the new optional leaf. Keep RegexDfaLimits and RegexMatchReport together.",
-      "benefit": "Exercise pattern coverage and capture diagnostics without inference or solver setup."
+      "benefit": "Exercise pattern coverage and capture diagnostics without inference or solver setup.",
+      "ref": "undefined, #3999"
     },
     {
       "rank": 3,
@@ -16388,7 +16963,7 @@
       ],
       "loc": 1055,
       "files": 1,
-      "source_package_loc": 147173,
+      "source_package_loc": 147302,
       "internal_path_counts": {
         "super::*": 1
       },
@@ -16446,13 +17021,13 @@
       "rank": 4,
       "source_crate": "blaze-build",
       "proposed_crate": "blaze-air-lower",
-      "status": "proposed",
+      "status": "queued",
       "source_paths": [
         "crates/blaze-build/src/lower_lir.rs"
       ],
       "loc": 7345,
       "files": 1,
-      "source_package_loc": 101279,
+      "source_package_loc": 102585,
       "internal_path_counts": {
         "super::*": 1
       },
@@ -16488,29 +17063,33 @@
         ]
       ],
       "action": "After AIR extraction use VerifiedAirBody directly. Move lower_lir and its tests as a unit. Keep compiled_world in build.",
-      "benefit": "Run lowering cases on verified rows without constructing the compiler world. Build still uses typeck elsewhere."
+      "benefit": "Run lowering cases on verified rows without constructing the compiler world. Build still uses typeck elsewhere.",
+      "ref": "#4014"
     },
     {
       "rank": 5,
       "source_crate": "blaze-scope",
       "proposed_crate": "blaze-lib-features",
-      "status": "proposed",
+      "status": "queued",
       "source_paths": [
         "crates/blaze-scope/src/lib_features.rs"
       ],
-      "loc": 1346,
+      "loc": 1452,
       "files": 1,
-      "source_package_loc": 98044,
+      "source_package_loc": 98853,
       "internal_path_counts": {
-        "crate::guarded": 2,
-        "crate::resolve": 2,
-        "crate::task": 2,
-        "super::{": 1
+        "super::{": 2,
+        "crate::{": 1,
+        "crate::resolve": 1,
+        "crate::task": 1,
+        "crate::guarded": 1,
+        "super::scope_adapter": 1
       },
       "other_src_files_naming_module": [
         "crates/blaze-scope/src/lib.rs"
       ],
       "external_path_counts": {
+        "blaze-expand": 1,
         "blaze-memchr": 2,
         "blaze-own": 4,
         "blaze-sim": 2
@@ -16522,7 +17101,7 @@
           "blaze-memchr"
         ]
       ],
-      "module_edge_relocated": "scope::lib_features→scope::{resolve,task,guarded}",
+      "module_edge_relocated": "scope::scope_adapter → blaze-lib-features",
       "proposed_direct_edges": [
         [
           "blaze-lib-features",
@@ -16533,8 +17112,9 @@
           "blaze-lib-features"
         ]
       ],
-      "action": "Abstract SourceTexts and Cfg behind borrowed source and path operations. Keep filesystem traversal with scope. Port guarded strings to own.",
-      "benefit": "Differentially exercise scalar and vector scanners without resolving modules."
+      "action": "Move the isolated scanner behind FeatureSources and FeatureCfg into blaze-lib-features. Leave scope_adapter and filesystem traversal in scope.",
+      "benefit": "Differentially exercise scalar and vector scanners without resolving modules.",
+      "ref": "#4006"
     },
     {
       "rank": 6,
@@ -16546,7 +17126,7 @@
       ],
       "loc": 1208,
       "files": 1,
-      "source_package_loc": 487923,
+      "source_package_loc": 488026,
       "internal_path_counts": {},
       "other_src_files_naming_module": [
         "crates/blaze-cli/src/engine_bodies.rs",
@@ -16584,20 +17164,17 @@
       "source_paths": [
         "crates/blaze-lir/src/portable_pgo.rs"
       ],
-      "loc": 3194,
+      "loc": 3054,
       "files": 1,
-      "source_package_loc": 198250,
+      "source_package_loc": 199370,
       "internal_path_counts": {
+        "crate::pgo": 3,
         "crate::body": 2,
-        "crate::pgo": 2,
-        "crate::GuardedVec": 1,
-        "crate::guard_vec": 1,
-        "crate::inline": 1,
-        "super::{": 1
+        "super::{": 1,
+        "crate::inline": 1
       },
       "other_src_files_naming_module": [
-        "crates/blaze-lir/src/lib.rs",
-        "crates/blaze-lir/src/pgo.rs"
+        "crates/blaze-lir/src/lib.rs"
       ],
       "external_path_counts": {
         "blaze-ids": 2,
@@ -16606,7 +17183,7 @@
       },
       "source_package_dependency_count": 8,
       "dependency_edges_severed": [],
-      "module_edge_relocated": "lir::pgo→lir::portable_pgo",
+      "module_edge_relocated": "portable_pgo → blaze-lir public types",
       "proposed_direct_edges": [
         [
           "blaze-portable-pgo",
@@ -16617,8 +17194,9 @@
           "blaze-portable-pgo"
         ]
       ],
-      "action": "Move VerifiedPortablePgo and BLZPGO01 join/codec above LIR. Drop pgo.rs:1257 re-export. Let the new crate depend on public LIR PgoTier and BodyId, keep private guard helpers local to tests or replace with own.",
-      "benefit": "Test portable merge laws separately while keeping optimizer passes together. Port CLI pgo_store and engine_start."
+      "action": "Move the portable codec and merge logic above LIR and migrate the CLI. MatchConfidence, StaleMatchPolicy and StaleMatchStats now live in pgo.rs. Tests use blaze-own guards.",
+      "benefit": "Test portable merge laws separately while keeping optimizer passes together. Port CLI pgo_store and engine_start.",
+      "ref": "#3996"
     },
     {
       "rank": 8,
@@ -16628,9 +17206,9 @@
       "source_paths": [
         "crates/blaze-coff/src"
       ],
-      "loc": 2714,
+      "loc": 2716,
       "files": 1,
-      "source_package_loc": 9718,
+      "source_package_loc": 8915,
       "internal_path_counts": {
         "super::*": 1
       },
@@ -16640,7 +17218,7 @@
       "external_path_counts": {
         "blaze-own": 3
       },
-      "source_package_dependency_count": 5,
+      "source_package_dependency_count": 6,
       "dependency_edges_severed": [],
       "action": "Native reexports the COFF reader and uses blaze_coff::AR_GLOBAL_HEADER for archives. The reader has no normal dependencies.",
       "benefit": "Exercise Windows relocation bounds on any host without image layout or symbol resolution.",
@@ -16662,7 +17240,7 @@
       ],
       "loc": 888,
       "files": 1,
-      "source_package_loc": 372196,
+      "source_package_loc": 372544,
       "internal_path_counts": {
         "crate::guarded": 1,
         "super::*": 1
@@ -16704,11 +17282,11 @@
       },
       "loc": 8747,
       "files": 5,
-      "source_package_loc": 58542,
+      "source_package_loc": 58597,
       "internal_path_counts": {
+        "crate::inst": 21,
         "crate::types": 3,
         "crate::{": 3,
-        "crate::inst": 21,
         "crate::SlotRange": 1,
         "crate::lower": 1,
         "crate::ImplHead": 1,
@@ -16736,7 +17314,7 @@
         ]
       ],
       "action": "Move instantiated signatures, region slots, call and relation logic with the root error types. Hoist lower::SmallStack at relate.rs:1866 first. Rebind ImplHead and NotSelected from inst. Keep body traversal in borrow.",
-      "benefit": "Test call variance and refused obligations without the 42,887-line lower subtree. Both layers still need typeck."
+      "benefit": "Test call variance and refused obligations independently of lower. Both layers still need typeck."
     },
     {
       "rank": 11,
@@ -16748,7 +17326,7 @@
       ],
       "loc": 2369,
       "files": 1,
-      "source_package_loc": 241133,
+      "source_package_loc": 241674,
       "internal_path_counts": {
         "super::{": 1
       },
@@ -16784,7 +17362,7 @@
       ],
       "loc": 915,
       "files": 1,
-      "source_package_loc": 106783,
+      "source_package_loc": 107207,
       "internal_path_counts": {
         "super::{": 1
       },
@@ -16823,9 +17401,9 @@
         "crates/blaze-launch-rt/src/symbolize.rs",
         "crates/blaze-launch-rt/src/jit_telemetry.rs"
       ],
-      "loc": 3068,
+      "loc": 3063,
       "files": 2,
-      "source_package_loc": 62183,
+      "source_package_loc": 63936,
       "internal_path_counts": {
         "super::*": 2,
         "crate::symbolize": 1
@@ -16838,7 +17416,7 @@
       ],
       "external_path_counts": {
         "blaze-hex": 2,
-        "blaze-sys": 5
+        "blaze-sys": 4
       },
       "source_package_dependency_count": 23,
       "dependency_edges_severed": [],
@@ -16862,11 +17440,11 @@
       ],
       "loc": 1405,
       "files": 1,
-      "source_package_loc": 26650,
+      "source_package_loc": 27012,
       "internal_path_counts": {
         "crate::target": 4,
-        "crate::error": 1,
-        "crate::guarded": 1
+        "crate::guarded": 1,
+        "crate::error": 1
       },
       "other_src_files_naming_module": [
         "crates/blaze-bootstrap/src/front.rs",
@@ -16907,7 +17485,7 @@
       ],
       "loc": 838,
       "files": 1,
-      "source_package_loc": 47812,
+      "source_package_loc": 49021,
       "internal_path_counts": {
         "crate::scratch": 2,
         "crate::Guarded": 1,
@@ -16937,7 +17515,7 @@
       ],
       "loc": 1898,
       "files": 1,
-      "source_package_loc": 241133,
+      "source_package_loc": 241674,
       "internal_path_counts": {
         "super::{": 1
       },
@@ -16971,7 +17549,7 @@
       ],
       "loc": 799,
       "files": 1,
-      "source_package_loc": 487923,
+      "source_package_loc": 488026,
       "internal_path_counts": {
         "super::*": 1
       },
@@ -17051,10 +17629,10 @@
         "crates/blaze-cli/src/engine_check.rs",
         "crates/blaze-cli/src/engine_check/demand.rs"
       ],
-      "source_package_loc": 487923,
+      "source_package_loc": 488026,
       "source_package_dependency_count": 73,
       "files": 1,
-      "loc": 3562,
+      "loc": 3652,
       "internal_path_counts": {
         "super::*": 1
       },
@@ -17093,8 +17671,8 @@
       "other_src_files_naming_module": [
         "crates/blaze-export/src/lib.rs"
       ],
-      "source_package_loc": 46735,
-      "source_package_dependency_count": 18,
+      "source_package_loc": 46590,
+      "source_package_dependency_count": 19,
       "files": 1,
       "loc": 692,
       "internal_path_counts": {
@@ -17103,6 +17681,86 @@
       "external_path_counts": {
         "blaze-own": 10
       }
+    },
+    {
+      "rank": 20,
+      "source_crate": "blaze-native",
+      "proposed_crate": "blaze-unwind",
+      "dependency_edges_severed": [
+        [
+          "blaze-native",
+          "blaze-leb128"
+        ]
+      ],
+      "status": "done",
+      "ref": "#3984",
+      "source_paths": [
+        "crates/blaze-unwind/src"
+      ],
+      "action": "Native reexports the Mach-O and ELF unwind indexes. Export imports blaze-unwind directly.",
+      "direct_edges_added": [
+        [
+          "blaze-native",
+          "blaze-unwind"
+        ],
+        [
+          "blaze-export",
+          "blaze-unwind"
+        ],
+        [
+          "blaze-unwind",
+          "blaze-leb128"
+        ],
+        [
+          "blaze-unwind",
+          "blaze-own"
+        ]
+      ],
+      "other_src_files_naming_module": [
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-export/src/eh_out.rs",
+        "crates/blaze-export/src/error.rs"
+      ],
+      "source_package_loc": 8915,
+      "source_package_dependency_count": 6,
+      "files": 1,
+      "loc": 763,
+      "internal_path_counts": {
+        "super::{": 1
+      },
+      "external_path_counts": {
+        "blaze-leb128": 7,
+        "blaze-own": 2
+      }
+    },
+    {
+      "rank": 21,
+      "source_crate": "blaze-native",
+      "proposed_crate": "blaze-tbd",
+      "dependency_edges_severed": [],
+      "status": "done",
+      "ref": "#4007",
+      "source_paths": [
+        "crates/blaze-tbd/src"
+      ],
+      "action": "Native reexports the dependency-free TAPI parser for arm64 macOS install names.",
+      "direct_edges_added": [
+        [
+          "blaze-native",
+          "blaze-tbd"
+        ]
+      ],
+      "other_src_files_naming_module": [
+        "crates/blaze-native/src/lib.rs"
+      ],
+      "source_package_loc": 8915,
+      "source_package_dependency_count": 6,
+      "files": 1,
+      "loc": 299,
+      "internal_path_counts": {
+        "super::{": 1
+      },
+      "external_path_counts": {}
     }
   ],
   "deletions_and_merges": [
@@ -17125,7 +17783,7 @@
       "source_packages": [
         {
           "crate": "blaze-cli",
-          "loc": 487923,
+          "loc": 488026,
           "root_caller_count": 0,
           "all_caller_count": 0,
           "manifest": "crates/blaze-cli/Cargo.toml",
@@ -17133,7 +17791,7 @@
         },
         {
           "crate": "blaze-engine",
-          "loc": 48115,
+          "loc": 48572,
           "root_caller_count": 3,
           "all_caller_count": 3,
           "manifest": "crates/blaze-engine/Cargo.toml",
@@ -17152,9 +17810,10 @@
       "rank": 2,
       "kind": "duplicate",
       "source_paths": [
-        "crates/blaze-fetch/src/tree.rs"
+        "crates/blaze-pack/src/tree.rs:170-250",
+        "crates/blaze-pack/src/tree.rs:302-350"
       ],
-      "loc": 272,
+      "loc": 130,
       "canonical_home": "blaze-pack",
       "caller_count": 11,
       "callers": [
@@ -17173,7 +17832,7 @@
       "source_packages": [
         {
           "crate": "blaze-fetch",
-          "loc": 38088,
+          "loc": 38044,
           "root_caller_count": 11,
           "all_caller_count": 11,
           "manifest": "crates/blaze-fetch/Cargo.toml",
@@ -17187,16 +17846,16 @@
             "blaze-tool-prove": 1,
             "blaze-tool-rt": 3,
             "blaze-tool-shell": 1,
-            "blaze-world": 8,
+            "blaze-world": 9,
             "scripts-release": 2
           }
         }
       ],
-      "action": "Port fetch to blaze-pack tree::parse_in, check_in and listing_in. Map ParseProblem into fetch errors and compare collision refusals and byte order. Preserve fetch digest conversion and audit symlink policy.",
-      "status": "in_progress",
-      "lexical_use_sites": 21,
-      "use_scope": "tree::listing or tree::parse in source package src trees, excluding fn declarations and full-line comments.",
-      "ref": "#3973"
+      "action": "Fetch delegates listing and parsing to blaze-pack. Pack checks paths and ordering. Fetch adapts owned entries, digests and errors.",
+      "status": "done",
+      "lexical_use_sites": 2,
+      "use_scope": "tree::listing_in or tree::parse_in in fetch tree.rs, excluding full-line comments.",
+      "ref": "#3973, #3980, #4002"
     },
     {
       "rank": 3,
@@ -17223,7 +17882,7 @@
       "source_packages": [
         {
           "crate": "blaze-fetch",
-          "loc": 38088,
+          "loc": 38044,
           "root_caller_count": 11,
           "all_caller_count": 11,
           "manifest": "crates/blaze-fetch/Cargo.toml",
@@ -17237,7 +17896,7 @@
             "blaze-tool-prove": 1,
             "blaze-tool-rt": 3,
             "blaze-tool-shell": 1,
-            "blaze-world": 8,
+            "blaze-world": 9,
             "scripts-release": 2
           }
         }
@@ -17252,11 +17911,9 @@
       "rank": 4,
       "kind": "duplicate",
       "source_paths": [
-        "crates/blaze-export/src/export.rs:1527-1536",
-        "crates/blaze-export/src/layout.rs:2382-2391",
-        "crates/blaze-tier/src/record/form.rs:1001-1010"
+        "crates/blaze-code/src/record.rs:90-112"
       ],
-      "loc": 30,
+      "loc": 23,
       "canonical_home": "blaze-code",
       "caller_count": 9,
       "callers": [
@@ -17273,7 +17930,7 @@
       "source_packages": [
         {
           "crate": "blaze-export",
-          "loc": 46735,
+          "loc": 46590,
           "root_caller_count": 6,
           "all_caller_count": 6,
           "manifest": "crates/blaze-export/Cargo.toml",
@@ -17288,7 +17945,7 @@
         },
         {
           "crate": "blaze-tier",
-          "loc": 7210,
+          "loc": 7177,
           "root_caller_count": 8,
           "all_caller_count": 8,
           "manifest": "crates/blaze-tier/Cargo.toml",
@@ -17304,20 +17961,19 @@
           }
         }
       ],
-      "action": "Space::wire_byte and from_wire_byte landed in blaze-code. Replace the export and tier tables and widen the layout input before hashing.",
-      "status": "in_progress",
-      "ref": "#3944",
-      "lexical_use_sites": 6,
-      "use_scope": "space_tag or space_byte in source package src trees, excluding fn declarations and full-line comments."
+      "action": "Export and tier use the shared Space wire conversion. Layout widens the byte to u64 before hashing.",
+      "status": "done",
+      "ref": "#3944, #3984, #4015",
+      "lexical_use_sites": 9,
+      "use_scope": "space.wire_byte or Space::from_wire_byte in export and tier src, excluding full-line comments."
     },
     {
       "rank": 5,
       "kind": "duplicate",
       "source_paths": [
-        "crates/blaze-ladder/src/run/export_lto.rs:817-845",
-        "crates/blaze-tier/src/record/form.rs:816-850"
+        "crates/blaze-code/src/record.rs:235-265"
       ],
-      "loc": 64,
+      "loc": 31,
       "canonical_home": "blaze-code",
       "caller_count": 9,
       "callers": [
@@ -17334,7 +17990,7 @@
       "source_packages": [
         {
           "crate": "blaze-ladder",
-          "loc": 372196,
+          "loc": 372544,
           "root_caller_count": 2,
           "all_caller_count": 2,
           "manifest": "crates/blaze-ladder/Cargo.toml",
@@ -17345,7 +18001,7 @@
         },
         {
           "crate": "blaze-tier",
-          "loc": 7210,
+          "loc": 7177,
           "root_caller_count": 8,
           "all_caller_count": 8,
           "manifest": "crates/blaze-tier/Cargo.toml",
@@ -17361,11 +18017,22 @@
           }
         }
       ],
-      "action": "TrapKind::wire_byte and from_wire_byte landed in blaze-code. Port the ladder and tier encoders and decoders.",
-      "status": "in_progress",
-      "ref": "#3944",
-      "lexical_use_sites": 5,
-      "use_scope": "trap_kind_to_byte or trap_kind_from_byte or trap_kind_byte or trap_kind_of in source package src trees, excluding fn declarations and full-line comments."
+      "action": "Tier encodes and validates TrapKind via blaze-code. This closes the tier conversion. The separate ladder export codec still has two local tables.",
+      "status": "done",
+      "ref": "#3944, #4015",
+      "lexical_use_sites": 4,
+      "use_scope": "kind.wire_byte or TrapKind::from_wire_byte in tier record/form.rs, including tests.",
+      "follow_up": {
+        "status": "open",
+        "source_paths": [
+          "crates/blaze-ladder/src/run/export_lto.rs:817-845"
+        ],
+        "call_sites": [
+          1080,
+          1234
+        ],
+        "action": "Replace trap_kind_to_byte and trap_kind_from_byte with the shared conversions."
+      }
     },
     {
       "rank": 6,
@@ -17386,7 +18053,7 @@
       "source_packages": [
         {
           "crate": "blaze-emit",
-          "loc": 147173,
+          "loc": 147302,
           "root_caller_count": 5,
           "all_caller_count": 5,
           "manifest": "crates/blaze-emit/Cargo.toml",
@@ -17423,7 +18090,7 @@
       "source_packages": [
         {
           "crate": "blaze-git",
-          "loc": 26413,
+          "loc": 26434,
           "root_caller_count": 2,
           "all_caller_count": 4,
           "manifest": "crates/blaze-git/Cargo.toml",
@@ -17470,7 +18137,7 @@
       "source_packages": [
         {
           "crate": "blaze-format-core",
-          "loc": 9273,
+          "loc": 9288,
           "root_caller_count": 6,
           "all_caller_count": 6,
           "manifest": "crates/blaze-format-core/Cargo.toml",
@@ -17551,7 +18218,7 @@
       "source_packages": [
         {
           "crate": "blaze-build",
-          "loc": 101279,
+          "loc": 102585,
           "root_caller_count": 4,
           "all_caller_count": 4,
           "manifest": "crates/blaze-build/Cargo.toml",
@@ -17564,7 +18231,7 @@
         },
         {
           "crate": "blaze-std",
-          "loc": 241133,
+          "loc": 241674,
           "root_caller_count": 30,
           "all_caller_count": 46,
           "manifest": "crates/blaze-std/Cargo.toml",
@@ -17636,7 +18303,7 @@
       "source_packages": [
         {
           "crate": "blaze-cli",
-          "loc": 487923,
+          "loc": 488026,
           "root_caller_count": 0,
           "all_caller_count": 0,
           "manifest": "crates/blaze-cli/Cargo.toml",
@@ -17654,7 +18321,7 @@
       "source_paths": [
         "crates/paths"
       ],
-      "loc": 382,
+      "loc": 379,
       "canonical_home": "test-utils",
       "caller_count": 1,
       "callers": [
@@ -17663,7 +18330,7 @@
       "source_packages": [
         {
           "crate": "paths",
-          "loc": 382,
+          "loc": 379,
           "root_caller_count": 1,
           "all_caller_count": 1,
           "manifest": "crates/paths/Cargo.toml",
@@ -17672,7 +18339,7 @@
           }
         }
       ],
-      "action": "Port Utf8PathBuf in crates/test-utils/src/lib.rs to PathBuf with explicit UTF-8 validation at text boundaries. The retirement condition is documented in crates/paths/src/lib.rs:1-4.",
+      "action": "Move syntax tests to test_utils::repo_root, retain blaze-paths for validated paths and retire paths (merge 11).",
       "status": "proposed"
     },
     {
@@ -17699,7 +18366,7 @@
           }
         }
       ],
-      "action": "Move Consed, ContentMap and insert_claimed under the batteries gate in crates/blaze-std/src/lib.rs:673. Preserve collision failure and the separate shared interner.",
+      "action": "Move Consed and content_of to blaze-ids. Move ContentMap and Mismatch to blaze-std. Preserve bstd::map exports and collision refusal, then retire blaze-hashcons.",
       "status": "proposed"
     },
     {
@@ -17731,21 +18398,21 @@
       "source_paths": [
         "crates/blaze-c-front"
       ],
-      "loc": 10977,
+      "loc": 11620,
       "canonical_home": "blaze-c",
       "caller_count": 0,
       "callers": [],
       "source_packages": [
         {
           "crate": "blaze-c-front",
-          "loc": 10977,
+          "loc": 11620,
           "root_caller_count": 0,
           "all_caller_count": 0,
           "manifest": "crates/blaze-c-front/Cargo.toml",
           "src_reference_files_by_caller": {}
         }
       ],
-      "action": "AroFrontEnd::step in src/lib.rs implements a provider for blaze-c FrontEffect. Move it behind an opt-in module in blaze-c if there is no independent client. Preserve a lightweight interface for header imports.",
+      "action": "Move AroFrontEnd into blaze-c::front_aro behind the opt-in aro feature (merge 14).",
       "status": "proposed"
     },
     {
@@ -17754,14 +18421,14 @@
       "source_paths": [
         "crates/blaze-new"
       ],
-      "loc": 1683,
+      "loc": 1684,
       "canonical_home": "blaze-cli",
       "caller_count": 0,
       "callers": [],
       "source_packages": [
         {
           "crate": "blaze-new",
-          "loc": 1683,
+          "loc": 1684,
           "root_caller_count": 0,
           "all_caller_count": 0,
           "manifest": "crates/blaze-new/Cargo.toml",
@@ -17806,13 +18473,13 @@
         "blaze-build",
         "blaze-ladder"
       ],
-      "invariant": "Both derive reuse keys from rust_pass. Build excludes niche scalars and checks layout and metadata. Ladder can group narrow None and Zext extensions.",
+      "invariant": "Build verifies ABI projections. Ladder still derives its own pass and layout classes.",
       "evidence": [
         {
           "crate": "blaze-build",
           "path": "crates/blaze-build/src/shape_mono.rs",
-          "lines": "111,182-277",
-          "symbols": "AbiClass::from_ground,aggregate_representative"
+          "lines": "109-277,369-441",
+          "symbols": "VerifiedAbiProjection,aggregate_representative"
         },
         {
           "crate": "blaze-ladder",
@@ -17824,8 +18491,9 @@
       "failure_mode": "Reusing a body with a different extension or metadata contract could corrupt a call.",
       "canonical_home": "blaze-build",
       "proposed_proof_type": "VerifiedAbiProjection",
-      "structural_fix": "Seal exact target, pass, fields, metadata and niche in one projection. Require an explicit use proof for any coarser grouping.",
-      "status": "open"
+      "structural_fix": "Use VerifiedAbiProjection in ladder or prove its coarser equivalence classes preserve the exact calling contract.",
+      "status": "in_progress",
+      "ref": "#4014"
     },
     {
       "rank": 2,
@@ -17833,27 +18501,27 @@
         "blaze-lir",
         "blaze-ladder"
       ],
-      "invariant": "LIR validates method slots against the target pointer width. Ladder still assumes a 24-byte header and 8-byte slots for dynamic dispatch.",
+      "invariant": "Ladder export and LIR use VtableSlotOffset with the target pointer width and distinguish drop glue from method slots.",
       "evidence": [
         {
           "crate": "blaze-lir",
           "path": "crates/blaze-lir/src/simplify/devirt.rs",
-          "lines": "133-260",
-          "symbols": "VtableMethodOffset,VtableSlotOffset,find_vtable_load_base"
+          "lines": "133-306",
+          "symbols": "VtableMethodOffset,VtableSlotOffset,find_vtable_load_slot"
         },
         {
           "crate": "blaze-ladder",
           "path": "crates/blaze-ladder/src/run/export_lto_all.rs",
-          "lines": "2613-2640",
+          "lines": "2503-2525,9313-9329",
           "symbols": "absorb_vtable"
         }
       ],
       "failure_mode": "A changed header or word width can turn a header value into a direct call target.",
       "canonical_home": "blaze-lir",
       "proposed_proof_type": "VtableMethodOffset",
-      "structural_fix": "Use the LIR slot witness in ladder export. Keep the drop slot separate and test both pointer widths.",
-      "status": "in_progress",
-      "ref": "#3961"
+      "structural_fix": "absorb_vtable uses the shared slot witness. Ladder includes both pointer widths in the slot tests.",
+      "status": "fixed",
+      "ref": "#3961, #4000"
     },
     {
       "rank": 3,
@@ -17861,13 +18529,13 @@
         "blaze-zir",
         "blaze-ladder"
       ],
-      "invariant": "ZIR treats multi-token wire(v1) as OTHER and accepts powers of two fitting u32. Ladder parses versions 1..65535 and caps alignment at 2^29.",
+      "invariant": "ZIR exposes CheckedReprArgs for tokens and strings. Ladder still parses repr_parts independently.",
       "evidence": [
         {
           "crate": "blaze-zir",
-          "path": "crates/blaze-zir/src/lower.rs",
-          "lines": "804-826",
-          "symbols": "repr_argument,ReprMetadata"
+          "path": "crates/blaze-zir/src/repr.rs",
+          "lines": "107-177,382",
+          "symbols": "CheckedReprArgs,parse_str,parse_tokens,wire_version"
         },
         {
           "crate": "blaze-ladder",
@@ -17879,9 +18547,9 @@
       "failure_mode": "Recorded representation facts and lowering may disagree about alignment or wire compatibility.",
       "canonical_home": "blaze-zir",
       "proposed_proof_type": "CheckedReprArgs",
-      "structural_fix": "Ladder checks alignment and conflicting versions. Share its checks with ZIR and preserve explicit wire versions in metadata.",
+      "structural_fix": "Port ladder to the shared parser and verify wire versions and alignment limits across both readers.",
       "status": "in_progress",
-      "ref": "#3967"
+      "ref": "#3967, #3983"
     },
     {
       "rank": 4,
@@ -17895,8 +18563,8 @@
         {
           "crate": "blaze-build",
           "path": "crates/blaze-build/src/compiled_world/shards.rs",
-          "lines": "16,933",
-          "symbols": "SealedShardView::from_bytes,SEALED_TAG"
+          "lines": "958-1174",
+          "symbols": "SealedShardView::from_bytes_with,DependencyHeadsCandidate,DependencyHeads"
         },
         {
           "crate": "blaze-ladder",
@@ -17914,8 +18582,9 @@
       "failure_mode": "A changed Want size or payload prefix could hide a valid sysroot head or classify another payload as a head.",
       "canonical_home": "blaze-build",
       "proposed_proof_type": "SealedShardView<DependencyHeads>",
-      "structural_fix": "Build owns a private ShardKind discriminator with checked bounds. Ladder supplies the FrozenHead decoder. CLI consumes only the checked result.",
-      "status": "open"
+      "structural_fix": "Replace the CLI byte probe with the checked DependencyHeads view from build and supply the ladder FrozenHead decoder.",
+      "status": "in_progress",
+      "ref": "#4014"
     },
     {
       "rank": 5,
@@ -17951,7 +18620,7 @@
         "blaze-pack",
         "blaze-fetch"
       ],
-      "invariant": "Kind is shared. Folded ancestor conflicts, 20-byte submodules and sorted blaze tree 3 bytes are checked independently by component ordering and prefix expansion.",
+      "invariant": "Fetch delegates tree listing and parsing to blaze-pack, sharing collision checks and canonical bytes.",
       "evidence": [
         {
           "crate": "blaze-pack",
@@ -17962,16 +18631,16 @@
         {
           "crate": "blaze-fetch",
           "path": "crates/blaze-fetch/src/tree.rs",
-          "lines": "160,208,226",
-          "symbols": "check,listing,parse"
+          "lines": "153-177",
+          "symbols": "listing,parse,tree::listing_in,tree::parse_in"
         }
       ],
       "failure_mode": "Path collisions could be accepted on one side or identical trees pinned under different digests.",
       "canonical_home": "blaze-pack",
       "proposed_proof_type": "CheckedTreeListing",
-      "structural_fix": "Port fetch to blaze-pack tree::parse_in, check_in and listing_in. Map ParseProblem into fetch errors and compare collision refusals and byte order.",
-      "status": "in_progress",
-      "ref": "#3973"
+      "structural_fix": "Fetch delegates listing and parsing to blaze-pack. Pack checks paths and ordering. Fetch adapts owned entries, digests and errors.",
+      "status": "fixed",
+      "ref": "#3973, #3980, #4002"
     },
     {
       "rank": 7,
@@ -18172,7 +18841,7 @@
   "monolith_profiles": [
     {
       "crate": "blaze-cli",
-      "src_loc": 429400,
+      "src_loc": 429503,
       "src_entries_by_loc": {
         "tests": 35041,
         "engine_check.rs": 20980,
@@ -18181,18 +18850,18 @@
         "engine_bodies.rs": 16322,
         "own_process.rs": 10880,
         "code_pool": 10436,
-        "native_module_compile.rs": 10107,
+        "native_module_compile.rs": 10156,
         "test_drive.rs": 8425,
         "engine_answer.rs": 7836,
         "engine_heads.rs": 7481,
         "run_parent.rs": 7071,
         "run_ids.rs": 6792,
         "prebuilt_run.rs": 6331,
-        "test_cache.rs": 6126,
-        "engine_names.rs": 6089,
+        "test_cache.rs": 6157,
+        "engine_names.rs": 6090,
         "units.rs": 5122,
+        "main.rs": 5022,
         "engine_check": 5016,
-        "main.rs": 5016,
         "engine_start.rs": 4947,
         "test_bins.rs": 4839,
         "front_load.rs": 4659,
@@ -18202,9 +18871,9 @@
         "engine_heads_once.rs": 4045,
         "run_parent_tests.rs": 3819,
         "run_package.rs": 3779,
-        "names.rs": 3732,
+        "names.rs": 3738,
         "boot_image.rs": 3701,
-        "daemon": 3651,
+        "daemon": 3661,
         "sweep.rs": 3445,
         "engine_lines.rs": 3396,
         "store.rs": 3380,
@@ -18371,7 +19040,7 @@
         "engine_check": 293,
         "run_ids": 236,
         "graph": 217,
-        "names": 209,
+        "names": 210,
         "front_load": 197,
         "code_pool": 192,
         "engine_ready_edit": 190
@@ -18379,10 +19048,10 @@
     },
     {
       "crate": "blaze-ladder",
-      "src_loc": 249860,
+      "src_loc": 250208,
       "src_entries_by_loc": {
-        "front2": 189654,
-        "run": 32808,
+        "front2": 189902,
+        "run": 32868,
         "run.rs": 4627,
         "body_ids.rs": 4464,
         "code_reads.rs": 2330,
@@ -18390,10 +19059,10 @@
         "clone_shim.rs": 1285,
         "natives.rs": 980,
         "symbols.rs": 972,
-        "trap.rs": 903,
+        "trap.rs": 906,
         "toolchain_image.rs": 888,
+        "place.rs": 795,
         "static_entry.rs": 791,
-        "place.rs": 762,
         "seam.rs": 687,
         "crates.rs": 670,
         "direct_comptime.rs": 609,
@@ -18415,8 +19084,8 @@
         "panic_strategy.rs": 149,
         "tests.rs": 146,
         "declared_names.rs": 134,
+        "tls_index": 134,
         "emit_class.rs": 131,
-        "tls_index": 130,
         "library_set.rs": 109,
         "class_chain.rs": 79,
         "crates": 63,
@@ -18424,10 +19093,10 @@
         "program_texts.rs": 51
       },
       "most_frequent_crate_paths": {
-        "front2": 1051,
-        "guarded": 151,
-        "code_records": 130,
-        "resolve": 128,
+        "front2": 1055,
+        "guarded": 152,
+        "code_records": 131,
+        "resolve": 129,
         "run": 109,
         "seam": 91,
         "symbols": 69,
@@ -18440,7 +19109,7 @@
     },
     {
       "crate": "blaze-typeck",
-      "src_loc": 163035,
+      "src_loc": 163278,
       "src_entries_by_loc": {
         "rules": 68247,
         "suite": 33522,
@@ -18450,11 +19119,11 @@
         "portable.rs": 3688,
         "borrow_air": 3519,
         "world.rs": 3475,
+        "typed_body": 3269,
         "fixture.rs": 3065,
-        "typed_body": 2744,
-        "regex_dfa.rs": 2459,
         "tests.rs": 2344,
         "checked_record.rs": 2201,
+        "regex_dfa.rs": 2177,
         "instance.rs": 1865,
         "capture_places.rs": 1796,
         "stalled.rs": 1100,
@@ -18514,63 +19183,63 @@
     },
     {
       "crate": "blaze-emit",
-      "src_loc": 147173,
+      "src_loc": 147302,
       "src_entries_by_loc": {
-        "opt": 115821,
-        "pass": 6256,
+        "opt": 115781,
+        "pass": 6260,
         "tpde_a64.rs": 4460,
-        "pass.rs": 2507,
+        "pass.rs": 2501,
         "enc.rs": 2232,
-        "tests.rs": 1496,
+        "tests.rs": 1511,
         "tpde_x64.rs": 1318,
         "asm": 1156,
         "verified_isel.rs": 908,
-        "lib.rs": 862,
-        "sme2_exec_tests.rs": 632,
-        "abi_tests.rs": 564,
-        "record_tests.rs": 545,
-        "tier_tests": 544,
-        "num_tests.rs": 472,
+        "lib.rs": 871,
+        "sme2_exec_tests.rs": 620,
+        "abi_tests.rs": 568,
+        "tier_tests": 557,
+        "record_tests.rs": 548,
+        "num_tests.rs": 468,
+        "probe_tests.rs": 431,
         "tier_tests.rs": 425,
         "asm.rs": 413,
         "aarch64_spectre.rs": 398,
-        "reach_tests.rs": 396,
+        "reach_tests.rs": 398,
         "stack_tests.rs": 387,
-        "probe_tests.rs": 368,
         "enc_tests.rs": 362,
-        "atomic_tests.rs": 339,
+        "atomic_tests.rs": 352,
+        "quad_run_tests.rs": 298,
         "asm_run_tests.rs": 296,
-        "quad_run_tests.rs": 296,
-        "atomic_wide_tests.rs": 289,
-        "asm_tests.rs": 268,
+        "atomic_wide_tests.rs": 295,
+        "asm_tests.rs": 269,
+        "quad_tests.rs": 262,
         "record.rs": 255,
-        "quad_tests.rs": 244,
         "asm_table_tests.rs": 239,
-        "variadic_tests.rs": 222,
+        "variadic_tests.rs": 224,
         "probe_place_tests.rs": 202,
         "record_check.rs": 197,
-        "bulk_tests.rs": 196,
+        "bulk_tests.rs": 193,
         "int_tests.rs": 184,
-        "data_align_tests.rs": 177,
-        "tls_index_tests.rs": 165,
-        "instruction_meter_tests.rs": 161,
+        "data_align_tests.rs": 183,
+        "instruction_meter_tests.rs": 168,
+        "tls_index_tests.rs": 151,
+        "memcmp_tests.rs": 145,
         "routines.rs": 142,
-        "memcmp_tests.rs": 141,
         "reloc_tests.rs": 138,
         "scalar.rs": 126,
         "unwind_tests.rs": 117,
         "target_tests.rs": 84,
+        "tls_tests.rs": 80,
         "enc_tls_tests.rs": 46,
-        "tls_tests.rs": 44,
         "enc_probe.rs": 32,
         "trap_codes_tests.rs": 30,
         "enc_tls.rs": 21
       },
       "most_frequent_crate_paths": {
-        "opt": 136,
-        "enc": 75,
-        "tests": 61,
-        "pass": 57,
+        "opt": 138,
+        "enc": 73,
+        "tests": 62,
+        "pass": 56,
         "Os": 30,
         "RoutinePlaces": 27,
         "Arch": 23,
@@ -18583,15 +19252,15 @@
     },
     {
       "crate": "blaze-borrow",
-      "src_loc": 58542,
+      "src_loc": 58597,
       "src_entries_by_loc": {
-        "lower": 42887,
+        "lower": 42941,
         "relate.rs": 6310,
         "tests.rs": 6112,
         "inst.rs": 1579,
         "self_ref.rs": 733,
         "types.rs": 434,
-        "lib.rs": 373,
+        "lib.rs": 374,
         "call.rs": 114
       },
       "most_frequent_crate_paths": {
@@ -18601,72 +19270,72 @@
         "Columns": 49,
         "ClosureSig": 9,
         "Kids": 8,
-        "Side": 7,
         "relate": 7,
+        "Side": 7,
         "head_eq": 6,
         "Unknown": 5,
-        "Clause": 4,
+        "types": 4,
         "Clauses": 4
       }
     },
     {
       "crate": "blaze-bootstrap",
-      "src_loc": 26083,
+      "src_loc": 26445,
       "src_entries_by_loc": {
-        "front.rs": 10804,
+        "front.rs": 10807,
         "lower.rs": 3858,
-        "codegen.rs": 2263,
-        "main.rs": 1736,
-        "jit.rs": 1483,
+        "codegen.rs": 2270,
+        "main.rs": 1738,
+        "jit.rs": 1706,
         "graph.rs": 1405,
         "front": 959,
         "cli.rs": 692,
         "scope.rs": 587,
+        "consteval.rs": 509,
         "buckets.rs": 460,
-        "consteval.rs": 396,
         "cache.rs": 310,
         "guarded.rs": 273,
         "target.rs": 241,
         "workers": 208,
-        "workers.rs": 177,
-        "output.rs": 104,
+        "workers.rs": 192,
+        "output.rs": 103,
         "error.rs": 89,
         "lib.rs": 38
       },
       "most_frequent_crate_paths": {
-        "front": 10,
         "guarded": 10,
+        "front": 10,
         "lower": 10,
         "scope": 9,
-        "error": 6,
         "target": 6,
+        "error": 6,
+        "consteval": 3,
         "codegen": 3,
-        "buckets": 2,
-        "cache": 2,
-        "consteval": 2,
         "function": 2,
+        "cache": 2,
+        "buckets": 2,
         "graph": 2
       }
     },
     {
       "crate": "blaze-scope",
-      "src_loc": 95849,
+      "src_loc": 96658,
       "src_entries_by_loc": {
-        "tests": 28216,
+        "tests": 28512,
         "cells": 15307,
-        "resolve.rs": 9535,
-        "task": 5309,
+        "resolve.rs": 9684,
+        "task": 5356,
         "items_record.rs": 5294,
         "items_record": 2209,
         "crate_scope.rs": 2160,
         "names_cells.rs": 2158,
         "names_record.rs": 1787,
         "scope_record.rs": 1642,
+        "lib_features.rs": 1452,
         "body_scope": 1423,
-        "lib_features.rs": 1346,
         "attr_values.rs": 1292,
         "expansion_records.rs": 1261,
-        "surface.rs": 1095,
+        "surface.rs": 1246,
         "crate_env.rs": 960,
         "asked.rs": 898,
         "names.rs": 803,
@@ -18688,6 +19357,7 @@
         "public_api.rs": 356,
         "waits_on.rs": 354,
         "public_api": 352,
+        "lib_features": 312,
         "blocks.rs": 301,
         "builtin.rs": 294,
         "nested_input.rs": 259,
@@ -18697,59 +19367,58 @@
         "names": 216,
         "prepares.rs": 213,
         "shards.rs": 213,
-        "lib_features": 210,
         "apart.rs": 209,
         "crate_roots.rs": 206,
-        "include_place.rs": 183,
         "left_reads.rs": 156,
+        "include_place.rs": 146,
         "refused.rs": 146,
         "lib.rs": 145,
         "main_call.rs": 124,
         "facts.rs": 123,
         "sync_shim.rs": 86,
         "failed_call.rs": 72,
-        "included.rs": 54,
         "read.rs": 53,
+        "included.rs": 49,
         "scope.rs": 17
       },
       "most_frequent_crate_paths": {
         "task": 299,
-        "resolve": 193,
-        "guarded": 119,
-        "names": 93,
+        "resolve": 191,
+        "guarded": 118,
+        "names": 94,
         "a": 86,
-        "CallShape": 82,
+        "CallShape": 83,
         "graph": 75,
-        "crate_roots": 68,
+        "crate_roots": 71,
         "DefKind": 66,
         "cells": 64,
         "MacroShapes": 62,
-        "items_record": 60
+        "nested_input": 60
       }
     },
     {
       "crate": "blaze-lir",
-      "src_loc": 198250,
+      "src_loc": 199370,
       "src_entries_by_loc": {
         "simplify": 133137,
         "lto.rs": 7181,
+        "eval": 4426,
         "inline.rs": 4422,
-        "eval": 3661,
-        "portable_pgo.rs": 3194,
+        "portable_pgo.rs": 3054,
         "pre.rs": 2889,
         "legalize": 2875,
-        "builder.rs": 2288,
+        "builder.rs": 2294,
         "tenant_cert.rs": 2275,
+        "interp.rs": 2060,
+        "verify.rs": 1977,
         "coroutine.rs": 1950,
-        "verify.rs": 1950,
         "fuel.rs": 1833,
         "polyhedral.rs": 1803,
         "op.rs": 1779,
-        "interp.rs": 1718,
+        "pgo.rs": 1758,
         "random.rs": 1702,
-        "pgo.rs": 1509,
+        "pack_wire.rs": 1530,
         "coroutine_tests.rs": 1508,
-        "pack_wire.rs": 1473,
         "func.rs": 1441,
         "defunc.rs": 1339,
         "cfg.rs": 1281,
@@ -18760,13 +19429,13 @@
         "inline_tests.rs": 894,
         "flags.rs": 763,
         "loop_entry.rs": 742,
-        "arith.rs": 734,
         "verify": 722,
         "summary.rs": 689,
         "coroutine_machine_tests.rs": 662,
         "ty.rs": 644,
+        "eval.rs": 553,
         "coroutine_region_tests.rs": 550,
-        "eval.rs": 530,
+        "arith.rs": 525,
         "numeric.rs": 508,
         "gpu_tests.rs": 486,
         "print.rs": 438,
@@ -18783,104 +19452,104 @@
         "body": 47
       },
       "most_frequent_crate_paths": {
-        "func": 124,
+        "func": 132,
         "Value": 65,
         "simplify": 37,
-        "ty": 30,
-        "Scalar": 26,
-        "op": 24,
-        "guard_vec": 21,
+        "ty": 31,
+        "Scalar": 30,
+        "op": 25,
+        "guard_vec": 20,
         "verify": 17,
-        "arith": 14,
-        "builder": 14,
+        "builder": 17,
+        "eval": 12,
         "cfg": 12,
-        "eval": 12
+        "arith": 11
       }
     },
     {
       "crate": "blaze-zir",
-      "src_loc": 42721,
+      "src_loc": 43930,
       "src_entries_by_loc": {
-        "body": 16977,
+        "body": 17053,
         "nested.rs": 5152,
-        "file_items": 4666,
+        "file_items": 4727,
         "comptime_item_for.rs": 2034,
-        "tests.rs": 1628,
+        "tests.rs": 1656,
         "comptime.rs": 1050,
         "fingerprint.rs": 983,
         "header.rs": 904,
         "body.rs": 872,
         "record.rs": 866,
-        "lower.rs": 843,
-        "file_items.rs": 842,
+        "file_items.rs": 843,
         "bp_tree.rs": 838,
+        "lower.rs": 791,
+        "split.rs": 679,
         "outline.rs": 616,
-        "split.rs": 594,
+        "repr.rs": 589,
         "body_paths.rs": 585,
-        "lib.rs": 568,
+        "lib.rs": 579,
         "expand.rs": 562,
+        "chunk_split.rs": 506,
         "laws.rs": 476,
         "names_digest.rs": 460,
-        "chunk_split.rs": 453,
-        "split": 264,
-        "syntax.rs": 207,
+        "split": 405,
+        "syntax.rs": 217,
+        "opaque.rs": 199,
+        "scratch.rs": 131,
         "record": 107,
-        "scratch.rs": 100,
-        "parallel.rs": 40,
-        "fingerprint": 34
+        "fingerprint": 34,
+        "parallel.rs": 16
       },
       "most_frequent_crate_paths": {
         "body": 130,
-        "scratch": 54,
-        "Guarded": 22,
+        "scratch": 55,
+        "Guarded": 25,
         "parser_edition": 11,
-        "file_items": 9,
+        "opaque": 11,
         "nested": 9,
+        "file_items": 9,
         "lower": 7,
         "names_digest": 7,
         "by": 6,
-        "T": 5,
         "detect_verification_enabled": 5,
-        "fingerprint": 5
+        "T": 5
       }
     },
     {
       "crate": "blaze-native",
-      "src_loc": 7446,
+      "src_loc": 6643,
       "src_entries_by_loc": {
         "layout.rs": 2731,
         "resolve.rs": 698,
         "macho.rs": 684,
         "elf.rs": 575,
-        "unwind.rs": 541,
         "descriptor.rs": 435,
         "object.rs": 384,
         "synthetic.rs": 279,
-        "tbd.rs": 264,
         "descriptor": 230,
         "libraries.rs": 204,
         "ar.rs": 182,
         "image.rs": 176,
-        "lib.rs": 63
+        "lib.rs": 65
       },
       "most_frequent_crate_paths": {
         "synthetic": 14,
         "object": 10,
         "Platform": 9,
         "resolve": 9,
-        "descriptor": 2,
-        "elf": 2,
         "libraries": 2,
-        "macho": 2,
         "unwind": 2,
-        "ar": 1,
+        "descriptor": 2,
+        "macho": 2,
+        "elf": 2,
         "image": 1,
-        "tbd": 1
+        "tbd": 1,
+        "ar": 1
       }
     },
     {
       "crate": "blaze-std",
-      "src_loc": 239615,
+      "src_loc": 240156,
       "src_entries_by_loc": {
         "tests": 15733,
         "procs": 11797,
@@ -18891,7 +19560,7 @@
         "fs": 7040,
         "storage": 5887,
         "sync": 5302,
-        "gpu.rs": 4707,
+        "gpu.rs": 5248,
         "io": 4614,
         "block": 4437,
         "net": 4212,
@@ -19059,7 +19728,7 @@
       },
       "most_frequent_crate_paths": {
         "fs": 101,
-        "rt": 89,
+        "rt": 90,
         "mem": 85,
         "io": 67,
         "grant": 60,
@@ -19074,7 +19743,7 @@
     },
     {
       "crate": "blaze-core",
-      "src_loc": 106324,
+      "src_loc": 106748,
       "src_entries_by_loc": {
         "sim": 8330,
         "request": 6464,
@@ -19093,9 +19762,9 @@
         "fs.rs": 2447,
         "fsevents.rs": 2376,
         "lib.rs": 2302,
+        "interrupt.rs": 1692,
         "threads": 1630,
         "fanotify.rs": 1503,
-        "interrupt.rs": 1417,
         "watch.rs": 1362,
         "request.rs": 1261,
         "sockopt.rs": 1261,
@@ -19106,8 +19775,8 @@
         "handle.rs": 915,
         "cgroup.rs": 887,
         "chan.rs": 838,
+        "interrupt": 837,
         "claim_table.rs": 823,
-        "interrupt": 807,
         "spans.rs": 760,
         "run_signals.rs": 718,
         "process.rs": 673,
@@ -19131,13 +19800,13 @@
         "linked_types.rs": 383,
         "home.rs": 354,
         "descriptors": 320,
+        "temp.rs": 289,
         "footprint.rs": 286,
         "chan": 275,
         "journal": 257,
         "handoff": 241,
         "driver_tests.rs": 223,
         "busy.rs": 190,
-        "temp.rs": 170,
         "handoff.rs": 161,
         "exit.rs": 160,
         "os.rs": 142,
@@ -19160,53 +19829,53 @@
         "wait": 78,
         "fs": 76,
         "request": 70,
-        "raw": 54,
+        "raw": 55,
+        "watch": 50,
         "DirName": 50,
         "chan": 50,
-        "watch": 50,
         "temp": 44,
         "lock": 40,
-        "net": 37,
-        "process": 37
+        "process": 37,
+        "net": 37
       }
     },
     {
       "crate": "blaze-build",
-      "src_loc": 101053,
+      "src_loc": 102359,
       "src_entries_by_loc": {
-        "tests": 24348,
-        "body_lower": 7739,
+        "tests": 24501,
+        "body_lower": 7734,
         "lower_lir.rs": 7345,
+        "compiled_world": 7309,
         "intrinsics": 7297,
-        "compiled_world": 6912,
         "tests.rs": 5514,
         "shims.rs": 3579,
-        "layout.rs": 3164,
+        "layout.rs": 3306,
         "body_layout.rs": 3041,
         "intrinsics.rs": 2648,
-        "layout": 2473,
-        "lib.rs": 2145,
+        "layout": 2592,
+        "lib.rs": 2142,
         "instance.rs": 1845,
         "mono_outline.rs": 1719,
         "body_lower.rs": 1702,
+        "shape_mono.rs": 1637,
         "schema_hash.rs": 1432,
         "drop_lower.rs": 1379,
         "abi_split_result.rs": 1364,
-        "shape_mono.rs": 1228,
         "sink_bridge.rs": 1202,
         "hot_sig.rs": 1066,
         "hot_schema.rs": 1019,
         "tls": 936,
         "vtable.rs": 862,
+        "coroutine.rs": 733,
         "vtable": 678,
-        "coroutine.rs": 669,
         "machine_lower.rs": 662,
         "coroutine_state.rs": 579,
         "shims": 492,
         "data.rs": 476,
         "cabi.rs": 453,
         "type_name.rs": 441,
-        "read_back.rs": 429,
+        "read_back.rs": 440,
         "normalize.rs": 403,
         "parametric_mono.rs": 384,
         "code_hash.rs": 376,
@@ -19215,7 +19884,7 @@
         "cabi": 252,
         "body_layout": 251,
         "imports.rs": 235,
-        "read_back": 204,
+        "read_back": 223,
         "drop_facts.rs": 192,
         "l1_tile.rs": 192,
         "type_name": 183,
@@ -19232,14 +19901,14 @@
         "closure.rs": 18
       },
       "most_frequent_crate_paths": {
-        "layout": 141,
+        "layout": 165,
         "guarded": 112,
         "instance": 77,
         "vtable": 58,
-        "shims": 53,
+        "shims": 54,
+        "BuildError": 53,
         "intrinsics": 50,
         "Panic": 41,
-        "BuildError": 38,
         "build_drop_glue": 36,
         "OverflowChecks": 32,
         "build": 32,
@@ -19320,84 +19989,84 @@
     },
     {
       "crate": "blaze-launch-rt",
-      "src_loc": 61205,
+      "src_loc": 62958,
       "src_entries_by_loc": {
-        "run_mode.rs": 9265,
-        "run_mode": 9123,
-        "observe.rs": 3040,
+        "run_mode.rs": 9420,
+        "run_mode": 9396,
+        "observe.rs": 3127,
         "viewer": 2520,
-        "sample": 2404,
-        "embed.rs": 2317,
-        "bzex.rs": 2110,
-        "sys.rs": 1937,
-        "shm_jit_ring.rs": 1881,
-        "viewer.rs": 1621,
-        "symbolize.rs": 1600,
+        "sample": 2483,
+        "embed.rs": 2382,
+        "bzex.rs": 2112,
+        "sys.rs": 2043,
+        "shm_jit_ring.rs": 1925,
+        "viewer.rs": 1618,
+        "symbolize.rs": 1601,
         "tier0_dispatch.rs": 1477,
-        "jit_telemetry.rs": 1468,
-        "bundle_native.rs": 1237,
-        "telemetry.rs": 1165,
-        "table.rs": 1117,
-        "native_lib.rs": 1029,
-        "zygote.rs": 1024,
-        "poll.rs": 925,
-        "signals.rs": 867,
-        "overlay.rs": 856,
-        "drive.rs": 838,
-        "stub_wait.rs": 826,
-        "records.rs": 739,
-        "unwind_reg.rs": 730,
-        "perf_map.rs": 689,
-        "jit_debug.rs": 591,
-        "bundle_mmap.rs": 511,
+        "jit_telemetry.rs": 1462,
+        "bundle_native.rs": 1247,
+        "telemetry.rs": 1213,
+        "table.rs": 1210,
+        "zygote.rs": 1089,
+        "native_lib.rs": 1079,
+        "poll.rs": 1036,
+        "overlay.rs": 932,
+        "signals.rs": 919,
+        "records.rs": 892,
+        "stub_wait.rs": 861,
+        "drive.rs": 855,
+        "unwind_reg.rs": 742,
+        "perf_map.rs": 671,
+        "jit_debug.rs": 604,
+        "bundle_mmap.rs": 532,
         "signals": 506,
-        "tests.rs": 471,
-        "sample.rs": 468,
-        "waits.rs": 453,
-        "arch.rs": 449,
-        "exec.rs": 448,
-        "threads.rs": 445,
-        "unwind_reg_tests.rs": 400,
+        "tests.rs": 499,
+        "threads.rs": 470,
+        "arch.rs": 466,
+        "sample.rs": 459,
+        "exec.rs": 457,
+        "waits.rs": 451,
+        "unwind_reg_tests.rs": 394,
+        "signals_tests.rs": 338,
+        "symbols.rs": 314,
         "retired.rs": 311,
-        "signals_tests.rs": 305,
-        "symbols.rs": 300,
-        "hot_blob.rs": 288,
+        "sys": 289,
+        "hot_blob.rs": 277,
         "jit_debug_tests.rs": 255,
-        "sys": 237,
-        "libc_interpose.rs": 224,
+        "tls.rs": 249,
+        "libc_interpose.rs": 228,
         "stub_wait_tests.rs": 224,
-        "tls.rs": 215,
-        "unwind_pairs_tests.rs": 194,
-        "waits": 178,
-        "poll_tests.rs": 163,
+        "unwind_pairs_tests.rs": 195,
+        "waits": 180,
+        "poll_tests.rs": 164,
         "lib.rs": 147,
-        "code_unwind.rs": 139,
+        "code_unwind.rs": 141,
         "guarded.rs": 123,
         "stub_wait_model.rs": 123,
         "retired": 116,
-        "unwind.rs": 73,
+        "unwind.rs": 91,
         "fault.rs": 43
       },
       "most_frequent_crate_paths": {
-        "sys": 112,
+        "sys": 114,
         "telemetry": 111,
-        "native_lib": 57,
+        "native_lib": 55,
         "observe": 48,
         "guarded": 40,
-        "arch": 37,
-        "poll": 24,
-        "stub_wait": 24,
+        "arch": 40,
+        "signals": 30,
+        "stub_wait": 26,
+        "poll": 25,
         "table": 23,
         "unwind_reg": 22,
-        "bzex": 21,
-        "libc_interpose": 18
+        "bzex": 21
       }
     },
     {
       "crate": "blaze-cas",
-      "src_loc": 59472,
+      "src_loc": 59625,
       "src_entries_by_loc": {
-        "plain": 54737,
+        "plain": 54890,
         "machine.rs": 1129,
         "re_pgm.rs": 714,
         "elias_fano.rs": 662,
@@ -19418,27 +20087,27 @@
         "index_words": 6,
         "lthash": 4,
         "ribbon": 3,
-        "CorruptWhy": 1,
         "admit_code_extent": 1,
-        "ptrhash": 1,
         "rans": 1,
+        "CorruptWhy": 1,
+        "ptrhash": 1,
         "splitmix64": 1
       }
     }
   ],
   "deep_src_profiles": {
     "crates/blaze-ladder/src/front2": {
-      "tables": 17134,
+      "tables": 17135,
       "program": 14490,
-      "heads.rs": 11675,
+      "heads.rs": 11676,
       "poly_canon.rs": 10620,
       "borrows.rs": 9558,
-      "types.rs": 8016,
+      "types.rs": 8021,
       "head_record.rs": 7273,
       "borrow_fields.rs": 6539,
       "inline_for.rs": 6524,
       "buckets": 4796,
-      "body.rs": 3839,
+      "body.rs": 3951,
       "check.rs": 3793,
       "source.rs": 3719,
       "project.rs": 3629,
@@ -19446,7 +20115,7 @@
       "buckets.rs": 3217,
       "lifetimes.rs": 2788,
       "inspect.rs": 2712,
-      "consts.rs": 2366,
+      "consts.rs": 2416,
       "heads_regions.rs": 2364,
       "inspect_view.rs": 1973,
       "links.rs": 1970,
@@ -19456,7 +20125,7 @@
       "borrow_linear.rs": 1686,
       "code_id.rs": 1451,
       "borrows_nested.rs": 1428,
-      "locals.rs": 1365,
+      "locals.rs": 1404,
       "adt_facts.rs": 1341,
       "opaque_auto.rs": 1331,
       "const_inherent.rs": 1297,
@@ -19473,12 +20142,12 @@
       "borrow_reads.rs": 806,
       "reach.rs": 789,
       "scope_table.rs": 789,
-      "dyn_ty.rs": 782,
+      "dyn_ty.rs": 783,
       "project": 740,
       "type_name.rs": 700,
       "heads": 655,
       "const_at.rs": 646,
-      "scoped.rs": 641,
+      "scoped.rs": 640,
       "const_open.rs": 631,
       "by_origin.rs": 618,
       "coroutines.rs": 606,
@@ -19538,21 +20207,21 @@
       "expansion_origin.rs": 183,
       "linked.rs": 179,
       "type_miss.rs": 179,
+      "type_expand.rs": 169,
       "llvm_intrinsic.rs": 168,
       "test_entry.rs": 168,
       "block_type_uses.rs": 167,
       "const_args_in_bounds.rs": 157,
       "spell.rs": 143,
       "block_crates.rs": 142,
+      "pattern_ty.rs": 142,
       "intrinsic_rule.rs": 141,
-      "pattern_ty.rs": 141,
       "const_enum.rs": 139,
       "foreign_head.rs": 136,
       "links_exports_tests.rs": 135,
       "head_text.rs": 133,
       "texts.rs": 133,
       "gat_bounds.rs": 130,
-      "type_expand.rs": 130,
       "borrows_unmade.rs": 128,
       "path_miss_shown.rs": 128,
       "body_left.rs": 125,
@@ -19578,8 +20247,8 @@
       "witness_spellings.rs": 26
     },
     "crates/blaze-ladder/src/run": {
-      "export_lto_all.rs": 14466,
-      "make_one.rs": 13361,
+      "export_lto_all.rs": 14523,
+      "make_one.rs": 13364,
       "export_lto.rs": 2544,
       "lay_states.rs": 893,
       "closure.rs": 830,
@@ -19587,35 +20256,35 @@
       "special": 138
     },
     "crates/blaze-emit/src/opt": {
-      "misel.rs": 22053,
+      "misel.rs": 22048,
       "x86_64.rs": 12288,
       "mopt.rs": 11872,
-      "mra.rs": 8794,
-      "direct_isel.rs": 7750,
-      "tests.rs": 5967,
-      "mfunc.rs": 5674,
-      "msched.rs": 5428,
-      "layout.rs": 3992,
-      "mra_fast.rs": 3782,
+      "mra.rs": 8722,
+      "direct_isel.rs": 7768,
+      "tests.rs": 5998,
+      "mfunc.rs": 5748,
+      "msched.rs": 4851,
+      "layout.rs": 3995,
       "sme2.rs": 3716,
-      "mod.rs": 3606,
+      "mra_fast.rs": 3653,
+      "mod.rs": 3415,
       "abi.rs": 2528,
-      "x64_run_tests.rs": 2314,
-      "mra_chordal.rs": 2057,
+      "facile.rs": 2409,
+      "x64_run_tests.rs": 2403,
+      "mra_chordal.rs": 2056,
       "enc_x64.rs": 2008,
       "mfmt.rs": 2008,
-      "facile.rs": 1828,
       "x86_64": 1668,
-      "shrink_wrap.rs": 1373,
+      "shrink_wrap.rs": 1378,
       "edge_csel.rs": 1048,
       "fallback_tests.rs": 707,
       "soft_fp_abi.rs": 693,
-      "lir_helpers.rs": 489,
+      "lir_helpers.rs": 485,
       "pair_accesses.rs": 485,
       "release_opts.rs": 442,
       "stack_protect.rs": 420,
+      "pgo.rs": 359,
       "plans.rs": 296,
-      "pgo.rs": 221,
       "sfi_meter.rs": 196,
       "frame.rs": 118
     },
@@ -19761,7 +20430,7 @@
     },
     "crates/blaze-borrow/src/lower": {
       "mod.rs": 13581,
-      "tests": 9653,
+      "tests": 9706,
       "closure.rs": 4816,
       "linear.rs": 3999,
       "one_call.rs": 3773,
@@ -19776,7 +20445,7 @@
       "await_call.rs": 289,
       "const_block.rs": 150,
       "super_let.rs": 141,
-      "state_recipe.rs": 98,
+      "state_recipe.rs": 99,
       "callee_value.rs": 77
     },
     "crates/blaze-cli/src/build": {
@@ -19857,8 +20526,8 @@
       "asm.rs": 1064,
       "view.rs": 1042,
       "desugar.rs": 989,
+      "fmt.rs": 911,
       "feed.rs": 870,
-      "fmt.rs": 835,
       "mark_site.rs": 336,
       "machine": 281,
       "expand.rs": 280,
@@ -19871,30 +20540,30 @@
       "call_reads.rs": 25
     },
     "crates/blaze-cas/src/plain": {
-      "core.rs": 15317,
-      "tests.rs": 5014,
+      "core.rs": 15374,
+      "tests.rs": 5027,
       "format.rs": 3146,
-      "driven.rs": 2743,
+      "driven.rs": 2774,
       "phase_commit_tests.rs": 2673,
-      "segment_cap_recovery_tests.rs": 2533,
-      "lent.rs": 1981,
+      "segment_cap_recovery_tests.rs": 2538,
+      "lent.rs": 2004,
       "segment_resurrect_tests.rs": 1600,
       "budget_tests.rs": 1598,
-      "bottom.rs": 1500,
+      "bottom.rs": 1514,
       "enospc_gc_tests.rs": 1381,
       "sidecar.rs": 1227,
+      "sidecar_tests.rs": 1050,
       "arena_tests.rs": 1039,
-      "sidecar_tests.rs": 1036,
       "core": 901,
       "concurrent_compact_tests.rs": 880,
       "bottom_tests.rs": 849,
       "snapshot.rs": 846,
       "lent_tests.rs": 703,
       "snapshot_tests.rs": 696,
-      "handle.rs": 683,
+      "handle.rs": 677,
       "cleanup_tests.rs": 661,
       "extent_tests.rs": 630,
-      "extent.rs": 407,
+      "extent.rs": 409,
       "arena.rs": 403,
       "extent_tests": 397,
       "verified.rs": 369,
@@ -21330,12 +21999,12 @@
     },
     {
       "crate": "blaze-bench",
-      "loc": 3757,
+      "loc": 3823,
       "review": "Retain as test infrastructure only if a benchmark harness imports the interleaved measurement API."
     },
     {
       "crate": "blaze-c-front",
-      "loc": 10977,
+      "loc": 11620,
       "review": "Review provider ownership with blaze-c. See merge 14."
     },
     {
@@ -21350,7 +22019,7 @@
     },
     {
       "crate": "blaze-ifc",
-      "loc": 4179,
+      "loc": 4222,
       "review": "Compare flow labels with cap policies before adopting. They answer different questions."
     },
     {
@@ -21365,7 +22034,7 @@
     },
     {
       "crate": "blaze-new",
-      "loc": 1683,
+      "loc": 1684,
       "review": "Review command delivery and edition migration. See merge 15."
     },
     {
@@ -21380,7 +22049,7 @@
     },
     {
       "crate": "blaze-site-wasm",
-      "loc": 1057,
+      "loc": 1239,
       "review": "Treat as a potential external WebAssembly entry point. Verify packaging before pruning."
     },
     {
@@ -21405,17 +22074,17 @@
     },
     {
       "crate": "blaze-ecs-wasm",
-      "loc": 1342,
+      "loc": 1362,
       "review": "Review as a WebAssembly export target independently of Rust imports."
     },
     {
       "crate": "blaze-fmt",
-      "loc": 46957,
+      "loc": 47198,
       "review": "Keep formatting in the apps workspace pending CLI integration. Check invocation by tools."
     },
     {
       "crate": "blaze-pg",
-      "loc": 6483,
+      "loc": 6498,
       "review": "Keep the protocol core independent of host drivers until a client is selected."
     },
     {
@@ -21425,7 +22094,7 @@
     },
     {
       "crate": "blaze-sqlite",
-      "loc": 4533,
+      "loc": 4541,
       "review": "Check native SQLite adapter consumers separately from embedded SQL engine users."
     },
     {

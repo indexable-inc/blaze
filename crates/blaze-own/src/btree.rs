@@ -620,7 +620,9 @@ fn new_node<K, V, A: Allocator>(height: usize, alloc: &A) -> Result<Node<K, V>, 
 /// have moved or dropped its contents, and prevent further access to the node.
 unsafe fn free_node<K, V, A: Allocator>(node: Node<K, V>, height: usize, alloc: &A) {
     // SAFETY: `node` was allocated from `alloc` by `new_node` with `height`'s layout.
-    unsafe { alloc.deallocate(node.0.cast(), node_layout::<K, V>(height).expect("allocated B-tree node layout")) }
+    unsafe { alloc.deallocate(node.0.cast(), node_layout::<K, V>(height).expect("allocated B-tree node layout")) };
+    #[cfg(test)]
+    plant::after_free();
 }
 
 /// Finish repairing the path or advancing the cursor before calling the allocator.
@@ -644,7 +646,7 @@ impl<K, V> Detached<K, V> {
     }
 
     fn free(&mut self, alloc: &impl Allocator) {
-        // If a deallocation unwinds, finish the other detached nodes once.
+        // If cleanup unwinds after a free, finish the other detached nodes once.
         let mut guard = DropGuard::new(self, |dead: &mut Self| dead.drain(alloc));
         guard.drain(alloc);
         DropGuard::dismiss(guard);
@@ -1182,10 +1184,8 @@ impl<'a, K, V, A: Allocator> Spares<'a, K, V, A> {
             None => unreachable!("the internal nodes a change needs were counted before it"),
         }
     }
-}
 
-impl<K, V, A: Allocator> Drop for Spares<'_, K, V, A> {
-    fn drop(&mut self) {
+    fn drain(&mut self) {
         if let Some(leaf) = self.leaf.take() {
             // SAFETY: unconsumed leaf spare was allocated from `self.alloc` and holds no entries.
             unsafe { free_node(leaf.ptr, 0, self.alloc) };
@@ -1195,6 +1195,16 @@ impl<K, V, A: Allocator> Drop for Spares<'_, K, V, A> {
             // and holds no entries.
             unsafe { free_node(node.ptr, 1, self.alloc) };
         }
+    }
+}
+
+impl<K, V, A: Allocator> Drop for Spares<'_, K, V, A> {
+    fn drop(&mut self) {
+        // A refused allocation may leave several spares. Each is removed before its
+        // deallocator runs, so an unwind can resume with exactly the remaining nodes.
+        let mut guard = DropGuard::new(self, |spares: &mut Self| spares.drain());
+        guard.drain();
+        DropGuard::dismiss(guard);
     }
 }
 
@@ -3268,15 +3278,26 @@ fn check_tree<'a, K: Ord + fmt::Debug, V>(root: NodeRef<'a, K, V>) -> Result<usi
 
 #[cfg(test)]
 mod dealloc_tests {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use super::{BTreeMap, CAPACITY, Spares};
+    use crate::{
+        plant::expect_unwind_after_free,
+        testing::{Counting, TestHeap},
+    };
 
-    use super::{BTreeMap, CAPACITY};
-    use crate::raw::PanicDealloc;
+    #[test]
+    fn spare_cleanup_resumes_after_the_first_free() {
+        for leaf in [false, true] {
+            let alloc = Counting::new(TestHeap);
+            let spares = Spares::<u32, u32, _>::make(leaf, 2, &alloc).expect("allocate spare nodes");
+            expect_unwind_after_free(|| drop(spares));
+            alloc.assert_empty();
+        }
+    }
 
     #[test]
     fn remove_detaches_empty_root_and_finishes_merges_before_free() {
         for len in [1, CAPACITY] {
-            let alloc = PanicDealloc::new();
+            let alloc = Counting::new(TestHeap);
             let mut map = BTreeMap::new_in(&alloc);
             for key in 0..len {
                 map.insert(key, key);
@@ -3286,8 +3307,7 @@ mod dealloc_tests {
                 map.insert(len, len);
                 assert_eq!(map.remove(&len), Some(len));
             }
-            alloc.arm();
-            assert!(catch_unwind(AssertUnwindSafe(|| map.remove(&0))).is_err());
+            expect_unwind_after_free(|| map.remove(&0));
             assert_eq!(map.invariants(), Ok(()));
             assert!(map.keys().copied().eq(1..len));
             assert_eq!(map.insert(0, 0), None);
@@ -3299,13 +3319,12 @@ mod dealloc_tests {
     #[test]
     fn split_commits_lengths_and_repairs_the_retained_border_before_free() {
         for cut in [1, 9, 255] {
-            let alloc = PanicDealloc::new();
+            let alloc = Counting::new(TestHeap);
             let mut map = BTreeMap::new_in(&alloc);
             for key in 0..256 {
                 map.insert(key, key);
             }
-            alloc.arm();
-            assert!(catch_unwind(AssertUnwindSafe(|| map.split_off(&cut))).is_err());
+            expect_unwind_after_free(|| map.split_off(&cut));
             assert_eq!(map.invariants(), Ok(()));
             assert!(map.keys().copied().eq(0..cut));
             drop(map);
@@ -3316,21 +3335,19 @@ mod dealloc_tests {
     #[test]
     fn consuming_cursor_passes_the_entry_before_free_from_either_end() {
         for back in [false, true] {
-            let alloc = PanicDealloc::new();
+            let alloc = Counting::new(TestHeap);
             let mut map = BTreeMap::new_in(&alloc);
             for key in 0..64 {
                 map.insert(key, key);
             }
             let mut iter = map.into_iter();
             let mut expected = 0..64;
-            alloc.arm();
-            let result = catch_unwind(AssertUnwindSafe(|| {
+            expect_unwind_after_free(|| {
                 while let Some(key) = if back { expected.next_back() } else { expected.next() } {
                     let pair = if back { iter.next_back() } else { iter.next() };
                     assert_eq!(pair, Some((key, key)));
                 }
-            }));
-            assert!(result.is_err());
+            });
             assert_eq!(iter.len(), expected.len());
             assert!(iter.eq(expected.map(|key| (key, key))));
             alloc.assert_empty();

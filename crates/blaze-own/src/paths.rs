@@ -212,8 +212,10 @@ impl<'a> PathsView<'a> {
         self.cols.file_dir.is_empty()
     }
 
+    /// Returns no parent for the root or an id outside this view.
     pub fn dir_parent(&self, d: DirId) -> Option<DirId> {
-        (d != DirId::ROOT).then(|| DirId(self.cols.dir_parent[d.0 as usize]))
+        let parent = *self.cols.dir_parent.get(d.0 as usize)?;
+        (d != DirId::ROOT).then_some(DirId(parent))
     }
 
     pub fn dir_name(&self, d: DirId) -> &'a str {
@@ -262,11 +264,17 @@ impl<'a> PathsView<'a> {
     }
 
     pub fn find_dir(&self, parent: DirId, name: &str) -> Option<DirId> {
+        if parent.0 as usize >= self.dirs() {
+            return None;
+        }
         let range = run(self.cols.dirs_end, parent.0 as usize, 1);
         Self::search(range, name, |c| self.dir_name(DirId(c))).map(DirId)
     }
 
     pub fn find(&self, dir: DirId, name: &str) -> Option<PathId> {
+        if dir.0 as usize >= self.dirs() {
+            return None;
+        }
         let range = run(self.cols.files_end, dir.0 as usize, 0);
         Self::search(range, name, |f| self.name(PathId(f))).map(PathId)
     }
@@ -296,5 +304,25 @@ impl<'a> PathsView<'a> {
             put("/");
         }
         put(self.name(p));
+    }
+}
+
+#[test]
+fn lookups_reject_out_of_range_directory_ids() {
+    let view = PathsView::new(PathColumns {
+        dir_parent: &[0],
+        dirs_end: &[1],
+        files_end: &[0],
+        dir_name_ends: &[0],
+        dir_name_bytes: &[],
+        file_dir: &[],
+        file_name_ends: &[],
+        file_name_bytes: &[],
+    })
+    .expect("valid root");
+    for id in [DirId(1), DirId(u32::MAX)] {
+        assert_eq!(view.dir_parent(id), None);
+        assert_eq!(view.find_dir(id, "sub"), None);
+        assert_eq!(view.find(id, "file"), None);
     }
 }

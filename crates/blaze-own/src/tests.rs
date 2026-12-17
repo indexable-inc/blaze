@@ -177,6 +177,8 @@ unsafe impl Allocator for Counting {
         Ok(NonNull::slice_from_raw_parts(block, layout.size()))
     }
 
+    /// # Safety
+    /// Supply a live block from this allocator with its original layout and relinquish it once.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         let mut ledger = self.lock();
         match ledger.live.remove(&ptr.addr().get()) {
@@ -348,6 +350,8 @@ const MIRI_TALL: u64 = 200;
 /// (`miri_static_root`): one block, named by the test that leaks it.
 #[cfg(miri)]
 fn miri_leaks_on_purpose(block: *const u8) {
+    // SAFETY: Miri provides this exact Rust ABI hook. The leak control passes
+    // the start of its live System allocation before forgetting its owner.
     unsafe extern "Rust" {
         safe fn miri_static_root(ptr: *const u8);
     }
