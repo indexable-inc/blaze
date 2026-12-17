@@ -1142,15 +1142,16 @@ fn vec_push(v: Tokens<'_>, i: usize) -> Option<Span> {
     v.is(end + 1, ";").then(|| v.span(i, end + 1))
 }
 
+use core::f64::consts as math;
+
+const APPROX_CONSTANTS: &[f64] = &[
+    math::PI, math::TAU, math::FRAC_PI_2, math::FRAC_PI_3, math::FRAC_PI_4,
+    math::FRAC_PI_6, math::FRAC_PI_8, math::FRAC_1_PI, math::FRAC_2_PI,
+    math::FRAC_2_SQRT_PI, math::SQRT_2, math::FRAC_1_SQRT_2, math::E,
+    math::LOG2_E, math::LOG10_E, math::LN_2, math::LN_10, math::LOG2_10, math::LOG10_2,
+];
+
 fn approx_constant(s: &str) -> bool {
-    use core::f64::consts::{
-        E, FRAC_1_PI, FRAC_1_SQRT_2, FRAC_2_PI, FRAC_2_SQRT_PI, FRAC_PI_2, FRAC_PI_3,
-        FRAC_PI_4, FRAC_PI_6, FRAC_PI_8, LN_2, LN_10, LOG2_10, LOG2_E, LOG10_2, LOG10_E,
-        PI, SQRT_2, TAU,
-    };
-    const CONSTANTS: &[f64] = &[PI, TAU, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4,
-        FRAC_PI_6, FRAC_PI_8, FRAC_1_PI, FRAC_2_PI, FRAC_2_SQRT_PI, SQRT_2,
-        FRAC_1_SQRT_2, E, LOG2_E, LOG10_E, LN_2, LN_10, LOG2_10, LOG10_2];
     let s = s.strip_suffix("f32").or_else(|| s.strip_suffix("f64")).unwrap_or(s);
     let Some((_, fraction)) = s.split_once('.') else { return false };
     if !(3..=15).contains(&fraction.len()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
@@ -1158,7 +1159,7 @@ fn approx_constant(s: &str) -> bool {
     }
     let Ok(value) = s.parse::<f64>() else { return false };
     let unit = (0..fraction.len()).fold(1.0, |unit, _| unit * 0.1);
-    CONSTANTS.iter().any(|&constant| constant - value >= -0.5 * unit && constant - value < unit)
+    APPROX_CONSTANTS.iter().any(|&constant| constant - value >= -0.5 * unit && constant - value < unit)
 }
 
 fn excessive_precision(v: Tokens<'_>, i: usize) -> bool {

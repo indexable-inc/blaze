@@ -382,8 +382,9 @@ pub struct CrateImpls<'a> {
 
 impl DropWith<Alloc<'_>> for CrateImpls<'_> {
     fn drop_with(self, alloc: Alloc<'_>) {
-        self.buckets.drop_with(alloc);
-        self.refused.drop_with(alloc);
+        let Self { directory: _directory, no_impls_of: _no_impls_of, buckets, refused } = self;
+        buckets.drop_with(alloc);
+        refused.drop_with(alloc);
     }
 }
 
@@ -675,7 +676,7 @@ fn build_impl_records<'a, 'b, C: BucketClaim<'b>>(
             }
         }
     }
-    drop(sorted);
+    sorted.free();
     let rows = &kept[..];
     // Every row with its bucket, by the bucket's hash and then the impl's key.
     let mut keyed: ScratchVec<'a, (BucketHash, BucketKey, ImplRow)> =
@@ -753,8 +754,8 @@ fn build_impl_records<'a, 'b, C: BucketClaim<'b>>(
         }
         kept_reused.push(*rb);
     }
-    drop(claims);
-    drop(dirty_sorted);
+    claims.free();
+    dirty_sorted.free();
 
     let est_buckets = groups.len().checked_add(kept_reused.len())
         .ok_or(ImplIndexError::TooManyRows { krate, count: usize::MAX })?;
@@ -824,11 +825,11 @@ fn build_impl_records<'a, 'b, C: BucketClaim<'b>>(
         *counter = counter.checked_add(count)
             .ok_or(ImplIndexError::TooManyRows { krate, count: total_rows })?;
     }
-    drop(stored);
-    drop(groups);
-    drop(keyed);
-    drop(kept_reused);
-    drop(reused_keys);
+    stored.free();
+    groups.free();
+    keyed.free();
+    kept_reused.free();
+    LinearGuard::dismiss(reused_keys).drop_with(alloc);
 
     traits.sort_unstable();
     traits.dedup();
@@ -1349,8 +1350,10 @@ mod reuse_tests {
             ((BucketKey::Blind.hash(), key, id, 1, bytes.as_slice()), BucketConflict::MetadataMismatch),
             ((hash, key, other, 1, changed.as_slice()), BucketConflict::ConflictingRecords),
         ] {
-            let result = CrateImpls::build_with_reuse(krate, &[], &[valid, claim], &[hash], alloc)
-                .map(|index| index.drop_with(alloc));
+            let result = match CrateImpls::build_with_reuse(krate, &[], &[valid, claim], &[hash], alloc) {
+                Ok(index) => Ok(index.drop_with(alloc)),
+                Err(error) => Err(error),
+            };
             assert_eq!(result, Err(ImplIndexError::BucketHashClash { hash: claim.0, why: expected }));
         }
     }
@@ -1366,9 +1369,10 @@ mod reuse_tests {
             impl_: item_in(krate, 1), trait_: None, shape: key.shape(),
             flags: ImplFlags::NONE, header: ContentId([3; 32]),
         };
-        let build = |rows: &[ImplRow], dirty: &[BucketHash]| {
-            build_impl_index_with_reuse(krate, rows, &[old], dirty, alloc)
-                .map(|index| index.drop_with(alloc))
+        let build = |rows: &[ImplRow], dirty: &[BucketHash]| -> Result<(), ImplIndexError> {
+            let index = build_impl_index_with_reuse(krate, rows, &[old], dirty, alloc)?;
+            index.drop_with(alloc);
+            Ok(())
         };
         assert_eq!(build(&[], &[]), Err(ImplIndexError::BucketHashClash {
             hash, why: BucketConflict::InvalidRecord,
@@ -1390,9 +1394,10 @@ mod reuse_tests {
         let old = ReuseBucket { hash: a.hash(), key: a, id: blaze_format::buffer_id(&first), rows: 1, bytes: &first };
         let other = ReuseBucket { hash: b.hash(), key: b, id: blaze_format::buffer_id(&second), rows: 1, bytes: &second };
         let fresh = ImplRow { impl_, trait_: None, shape: b.shape(), flags: ImplFlags::NONE, header: stored.header };
-        let build = |rows: &[ImplRow], reused: &[ReuseBucket<'_>], dirty: &[BucketHash]| {
-            build_impl_index_with_reuse(krate, rows, reused, dirty, alloc)
-                .map(|index| index.drop_with(alloc))
+        let build = |rows: &[ImplRow], reused: &[ReuseBucket<'_>], dirty: &[BucketHash]| -> Result<(), ImplIndexError> {
+            let index = build_impl_index_with_reuse(krate, rows, reused, dirty, alloc)?;
+            index.drop_with(alloc);
+            Ok(())
         };
         let duplicate = Err(ImplIndexError::DuplicateImpl { impl_ });
         assert_eq!(build(&[], &[old, other], &[]), duplicate);
@@ -1410,9 +1415,10 @@ mod reuse_tests {
         assert_eq!(index.buckets.len(), 1);
         let copied = index.buckets.first().map(|bucket| (bucket.id, bucket.bytes.as_slice()));
         assert_eq!(copied, Some((old.id, old.bytes)));
-        let merge = |owner, rows: &[ImplRow]| {
-            CrateImpls::build_with_verified_reuse(owner, rows, &[verified], &[], alloc)
-                .map(|index| index.drop_with(alloc))
+        let merge = |owner, rows: &[ImplRow]| -> Result<(), ImplIndexError> {
+            let index = CrateImpls::build_with_verified_reuse(owner, rows, &[verified], &[], alloc)?;
+            index.drop_with(alloc);
+            Ok(())
         };
         assert_eq!(merge(krate, &[fresh, fresh]), duplicate);
         let placeholder = ImplRow { shape: SelfShape::PLACEHOLDER, ..fresh };
@@ -1556,7 +1562,10 @@ mod reuse_tests {
             let Ok(slot) = u8::try_from(i + 1) else { panic!("row slot exceeds u8") };
             before.push(draw_row(tape, krate, slot));
         }
-        let base = build_impl_index(krate, &before, alloc).map_err(|e| Broke::Oracle(std::format!("base: {e}")))?;
+        let base = match build_impl_index(krate, &before, alloc) {
+            Ok(index) => index,
+            Err(e) => return Err(Broke::Oracle(std::format!("base: {e}"))),
+        };
         let base = LinearGuard::new(base, |index: CrateImpls<'_>| index.drop_with(alloc));
 
         // Apply a random edit: mutate at least one row (or delete/add) so dirty_buckets is non-empty.
@@ -1586,7 +1595,10 @@ mod reuse_tests {
         dirty.dedup();
 
         // Build full reference and incremental reuse from only dirty rows + previous buckets.
-        let full = build_impl_index(krate, &after, alloc).map_err(|e| Broke::Oracle(std::format!("full: {e}")))?;
+        let full = match build_impl_index(krate, &after, alloc) {
+            Ok(index) => index,
+            Err(e) => return Err(Broke::Oracle(std::format!("full: {e}"))),
+        };
         let full = LinearGuard::new(full, |index: CrateImpls<'_>| index.drop_with(alloc));
         let mut dirty_rows = ScratchVec::new_in(alloc);
         for &row in after.iter() {
@@ -1602,15 +1614,14 @@ mod reuse_tests {
             reused.push(ReuseBucket { hash: b.hash, key: b.key, id: b.id, rows: hit.rows, bytes: &b.bytes });
         }
 
-        let inc = build_impl_index_with_reuse_planted(krate, &dirty_rows, &reused, &dirty, alloc, plant)
-            .map_err(|e| {
-                // Keeping the stale source of a moved impl can fail before serialization.
-                if matches!(e, ImplIndexError::DuplicateImpl { .. }) {
-                    Broke::Oracle(std::format!("impl membership differs from full build: {e}"))
-                } else {
-                    Broke::Oracle(std::format!("inc: {e}"))
-                }
-            })?;
+        let inc = match build_impl_index_with_reuse_planted(krate, &dirty_rows, &reused, &dirty, alloc, plant) {
+            Ok(index) => index,
+            // Keeping the stale source of a moved impl can fail before serialization.
+            Err(e @ ImplIndexError::DuplicateImpl { .. }) => {
+                return Err(Broke::Oracle(std::format!("impl membership differs from full build: {e}")));
+            }
+            Err(e) => return Err(Broke::Oracle(std::format!("inc: {e}"))),
+        };
         let inc = LinearGuard::new(inc, |index: CrateImpls<'_>| index.drop_with(alloc));
 
         if inc.directory != full.directory {

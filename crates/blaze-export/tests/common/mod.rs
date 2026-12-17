@@ -2,6 +2,10 @@
 
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
+extern crate alloc as test_alloc;
+
+pub(crate) type TestResult<T = ()> = Result<T, self::test_alloc::boxed::Box<dyn core::error::Error>>;
+
 pub(crate) type TestGuard<T> = LinearGuard<T, fn(T)>;
 
 pub(crate) type TestBytes = TestGuard<Vec<u8>>;

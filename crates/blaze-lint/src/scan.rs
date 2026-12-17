@@ -797,16 +797,17 @@ pub mod vocab {
         None
     }
 
+    const ARCHS: &[&str] = &[
+        "aarch64", "x86_64", "arm64", "armv7", "i686", "i586", "riscv32", "riscv64", "wasm32",
+        "wasm64", "powerpc64", "powerpc64le", "s390x", "loongarch64", "mips64", "sparc64",
+        "nvptx64",
+    ];
+    const VENDORS_OR_OS: &[&str] = &[
+        "apple", "unknown", "pc", "linux", "darwin", "windows", "freebsd", "none", "wasi",
+        "emscripten", "redox", "fuchsia", "ios", "macos",
+    ];
+
     fn is_target_triple_literal(s: &str) -> bool {
-        const ARCHS: [&str; 17] = [
-            "aarch64", "x86_64", "arm64", "armv7", "i686", "i586", "riscv32", "riscv64", "wasm32",
-            "wasm64", "powerpc64", "powerpc64le", "s390x", "loongarch64", "mips64", "sparc64",
-            "nvptx64",
-        ];
-        const VENDORS_OR_OS: [&str; 14] = [
-            "apple", "unknown", "pc", "linux", "darwin", "windows", "freebsd", "none", "wasi",
-            "emscripten", "redox", "fuchsia", "ios", "macos",
-        ];
         let mut parts = s.split('-');
         let Some(arch) = parts.next() else { return false };
         if !ARCHS.contains(&arch) {

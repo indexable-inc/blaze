@@ -274,7 +274,7 @@ impl P {
             }
         }
         // Unstable (core's sort; std's stable one is not in a no_std test): feature names are unique.
-        features.as_mut_slice().sort_unstable_by(|x, y| x.name.as_str().cmp(y.name.as_str()));
+        features.sort_unstable_by(|x, y| x.name.as_str().cmp(y.name.as_str()));
         let mut deps = scratch(a());
         for d in self.deps.iter() {
             let mut fs = scratch(a());
@@ -1641,10 +1641,10 @@ fn dev_case(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let dev: Vs<Txt> = without[0].deps.iter().filter(|d| d.kind == DepKind::Dev).map(|d| d.key.clone()).collect();
     without[0].deps = without[0].deps.iter().filter(|d| d.kind != DepKind::Dev).cloned().collect();
     for (_, values) in without[0].features.iter_mut() {
-        *values = values.iter().filter(|&v| {
+        values.retain(|v| {
             let named = v.strip_prefix("dep:").unwrap_or(v).split(['/', '?']).next().unwrap_or("");
             !dev.iter().any(|k| k == named)
-        }).cloned().collect();
+        });
     }
     let o = Opts { plant, ..opts(Resolver::V2) };
     let got = solve(world.as_slice(), &o).map_err(|e| harness(format_args!("{e}")))?;
@@ -2046,7 +2046,7 @@ version = \"0.0.0\"
 fn outside_patch_refuses_when_unanswered_and_resolves_when_answered_and_registry_cannot_escape() {
     use crate::input::OutsidePatch;
 
-    const LOCK: &str = r#"version = 4
+    let lock_text = r#"version = 4
 
 [[package]]
 name = "app"
@@ -2074,7 +2074,7 @@ dependencies = [
  "inner",
 ]
 "#;
-    let lock = crate::must_ok(Lock::read(LOCK.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(Lock::read(lock_text.as_bytes(), a()), "lock");
     let app_id = crate::must_some(lock.named("app").next(), "app");
     let cfg_if_id = crate::must_some(lock.named("cfg-if").next(), "cfg-if");
     let inner_id = crate::must_some(lock.named("inner").next(), "inner");
@@ -2192,7 +2192,7 @@ dependencies = [
 
 #[test]
 fn disambiguates_same_name_git_deps_patched_to_different_paths() {
-    const LOCK: &str = r#"version = 4
+    let lock_text = r#"version = 4
 
 [[package]]
 name = "app"
@@ -2210,7 +2210,7 @@ version = "1.0.0"
 name = "foo"
 version = "2.0.0"
 "#;
-    let lock = crate::must_ok(Lock::read(LOCK.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(Lock::read(lock_text.as_bytes(), a()), "lock");
     let app_id = crate::must_some(lock.named("app").next(), "app");
     let foo1_id = crate::must_some(lock.entry("foo 1.0.0"), "foo 1.0.0");
     let foo2_id = crate::must_some(lock.entry("foo 2.0.0"), "foo 2.0.0");
@@ -2505,7 +2505,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         let fs: Vs<_> = u.features.iter().map(|f| f.as_str()).collect();
         shared_bs_feats.push(fs);
     }
-    shared_bs_feats.as_mut_slice().sort_unstable_by(|x, y| x.as_slice().cmp(y.as_slice()));
+    shared_bs_feats.sort_unstable_by(|x, y| x.as_slice().cmp(y.as_slice()));
     assert_eq!(shared_bs_feats.len(), 2);
     assert_eq!(shared_bs_feats[0].as_slice(), ["feat_a"]);
     assert_eq!(shared_bs_feats[1].as_slice(), ["feat_b"]);
@@ -2870,38 +2870,38 @@ fn resolver_one_replays_script_features_only_for_reached_host_libraries() {
 fn artifact_dependency_workspace_loads_and_refuses_narrowly() {
     use blaze_manifest::layout::{ArtifactKind, Entry, Layout, Need, Pass as LayoutPass};
 
-    const ROOT_TOML: &str = "[workspace]\nmembers = [\"app\", \"tool\", \"other\", \"helper\", \"lib-and-bin\", \"app-lib\", \"app-dev\", \"app-opt\", \"app-win\"]\nresolver = \"2\"\n";
-    const TOOL_TOML: &str = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-    const APP_TOML: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[build-dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
-    const OTHER_TOML: &str = "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nhelper = { path = \"../helper\" }\n";
-    const HELPER_TOML: &str = "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-    const LIB_AND_BIN_TOML: &str = "[package]\nname = \"lib-and-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-    const APP_LIB_TOML: &str = "[package]\nname = \"app-lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nlib-and-bin = { path = \"../lib-and-bin\", artifact = [\"bin:cli\", \"cdylib\"], lib = true, target = \"wasm32-unknown-unknown\" }\n";
-    const APP_DEV_TOML: &str = "[package]\nname = \"app-dev\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
-    const APP_OPT_TOML: &str = "[package]\nname = \"app-opt\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ntool = { path = \"../tool\", artifact = \"bin\", optional = true }\n";
-    const APP_WIN_TOML: &str = "[package]\nname = \"app-win\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[target.'cfg(windows)'.dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
+    let root_toml = "[workspace]\nmembers = [\"app\", \"tool\", \"other\", \"helper\", \"lib-and-bin\", \"app-lib\", \"app-dev\", \"app-opt\", \"app-win\"]\nresolver = \"2\"\n";
+    let tool_toml = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let app_toml = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[build-dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
+    let other_toml = "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nhelper = { path = \"../helper\" }\n";
+    let helper_toml = "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let lib_and_bin_toml = "[package]\nname = \"lib-and-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let app_lib_toml = "[package]\nname = \"app-lib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nlib-and-bin = { path = \"../lib-and-bin\", artifact = [\"bin:cli\", \"cdylib\"], lib = true, target = \"wasm32-unknown-unknown\" }\n";
+    let app_dev_toml = "[package]\nname = \"app-dev\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dev-dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
+    let app_opt_toml = "[package]\nname = \"app-opt\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ntool = { path = \"../tool\", artifact = \"bin\", optional = true }\n";
+    let app_win_toml = "[package]\nname = \"app-win\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[target.'cfg(windows)'.dependencies]\ntool = { path = \"../tool\", artifact = \"bin\" }\n";
 
     let files: &[(&str, &str)] = &[
-        ("Cargo.toml", ROOT_TOML),
-        ("app/Cargo.toml", APP_TOML),
+        ("Cargo.toml", root_toml),
+        ("app/Cargo.toml", app_toml),
         ("app/build.rs", "fn main() {}\n"),
         ("app/src/main.rs", "fn main() {}\n"),
-        ("tool/Cargo.toml", TOOL_TOML),
+        ("tool/Cargo.toml", tool_toml),
         ("tool/src/main.rs", "fn main() {}\n"),
-        ("other/Cargo.toml", OTHER_TOML),
+        ("other/Cargo.toml", other_toml),
         ("other/src/lib.rs", "pub fn ok() {}\n"),
-        ("helper/Cargo.toml", HELPER_TOML),
+        ("helper/Cargo.toml", helper_toml),
         ("helper/src/lib.rs", "pub fn help() {}\n"),
-        ("lib-and-bin/Cargo.toml", LIB_AND_BIN_TOML),
+        ("lib-and-bin/Cargo.toml", lib_and_bin_toml),
         ("lib-and-bin/src/lib.rs", "pub fn lib() {}\n"),
         ("lib-and-bin/src/bin/cli.rs", "fn main() {}\n"),
-        ("app-lib/Cargo.toml", APP_LIB_TOML),
+        ("app-lib/Cargo.toml", app_lib_toml),
         ("app-lib/src/lib.rs", "pub fn use_it() {}\n"),
-        ("app-dev/Cargo.toml", APP_DEV_TOML),
+        ("app-dev/Cargo.toml", app_dev_toml),
         ("app-dev/src/lib.rs", "pub fn dev_only() {}\n"),
-        ("app-opt/Cargo.toml", APP_OPT_TOML),
+        ("app-opt/Cargo.toml", app_opt_toml),
         ("app-opt/src/lib.rs", "pub fn opt_only() {}\n"),
-        ("app-win/Cargo.toml", APP_WIN_TOML),
+        ("app-win/Cargo.toml", app_win_toml),
         ("app-win/src/lib.rs", "pub fn win_only() {}\n"),
     ];
 
@@ -2943,7 +2943,7 @@ fn artifact_dependency_workspace_loads_and_refuses_narrowly() {
         }
     };
 
-    const LOCK: &str = r#"version = 4
+    let lock_text = r#"version = 4
 
 [[package]]
 name = "app"
@@ -2987,7 +2987,7 @@ dependencies = ["helper"]
 name = "tool"
 version = "0.1.0"
 "#;
-    let lock = crate::must_ok(Lock::read(LOCK.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(Lock::read(lock_text.as_bytes(), a()), "lock");
     let id_of = |name: &str| crate::must_some(lock.named(name).next(), name);
     let target = mac();
     let resolve_root = |root_name: &str, tests: bool, features: &[&str], target_desc: &TargetDesc<'static>| {

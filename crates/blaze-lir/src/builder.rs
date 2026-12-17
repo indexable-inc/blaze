@@ -1521,7 +1521,9 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         let mut words = Words::new_in(owner.handle());
         write(&mut words);
         if let Some(error) = words.error {
-            drop(words);
+            let Words { extra, fixups, .. } = words;
+            extra.free();
+            fixups.free();
             self.fail(error);
             return value;
         }
@@ -2282,6 +2284,14 @@ const _: () = assert!(core::mem::size_of::<WordBuf<'static, INLINE_EXTRA_CAP>>()
 const _: () = assert!(core::mem::size_of::<WordBuf<'static, INLINE_FIXUP_CAP>>() <= 48);
 
 impl<'a, const N: usize> WordBuf<'a, N> {
+    #[blaze::consumes]
+    fn free(self) {
+        match self {
+            Self::Inline(_) => {}
+            Self::Spill(words) => words.free(),
+        }
+    }
+
     #[inline]
     fn as_slice(&self) -> &[u32] {
         match self {
@@ -2298,7 +2308,7 @@ impl<'a, const N: usize> WordBuf<'a, N> {
                     let mut spill = crate::scratch_vec(N * 2, alloc);
                     spill.extend_from_slice(words.as_slice());
                     spill.push(value);
-                    *self = Self::Spill(spill);
+                    blaze_own::replace_linear(self, Self::Spill(spill)).free();
                 }
             }
             Self::Spill(words) => words.push(word),

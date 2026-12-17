@@ -21,9 +21,12 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+#![feature(register_tool)]
+#![register_tool(blaze)]
+
 mod common;
 
-use common::guard_bytes;
+use common::{TestResult, guard_bytes};
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
@@ -58,13 +61,13 @@ fn push_got(r: &mut Emitted<'_>, at: u32, target: u32) {
     }
 }
 
-fn seal_rec(mut r: Emitted<'static>, declares: &dyn Declares) -> RecordBytes<'static> {
+fn seal_rec(mut r: Emitted<'static>, declares: &dyn Declares) -> TestResult<RecordBytes<'static>> {
     r.relocs.sort_by_key(|rel| (rel.in_relro, rel.at));
-    declare(&mut r, declares).unwrap();
-    encoded(&seal(r).unwrap(), blaze_own::testing::heap().alloc())
+    declare(&mut r, declares)?;
+    Ok(encoded(&seal(r)?, blaze_own::testing::heap().alloc()))
 }
 
-fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> RecordBytes<'static> {
+fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Option<Frame>, rows: &[Row]) -> TestResult<RecordBytes<'static>> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut r = Emitted::new_in(alloc);
     for &inst in code {
@@ -87,7 +90,7 @@ fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], frame: Op
     seal_rec(r, &BasicDeclares)
 }
 
-fn records() -> [RecordBytes<'static>; 3] {
+fn records() -> TestResult<[RecordBytes<'static>; 3]> {
     // main: call thrower (row: cleanup, landing 28); the normal path exits 1, the landing 42.
     let main = rec(
         &[
@@ -102,7 +105,7 @@ fn records() -> [RecordBytes<'static>; 3] {
         &[(32, "exit")],
         Some(Frame::PLAIN),
         &[Row { start: 8, len: 12, landing: 28, action: Action::Cleanup }],
-    );
+    )?;
     // thrower: a zeroed 32-byte _Unwind_Exception on the stack, raised; `brk` if it returns.
     let thrower = rec(
         &[
@@ -118,7 +121,7 @@ fn records() -> [RecordBytes<'static>; 3] {
         &[(24, "_Unwind_RaiseException")],
         Some(Frame::PLAIN),
         &[],
-    );
+    )?;
     let personality = rec(
         &[
             0x1200_0029, // 0: and w9, w1, #1 (_UA_SEARCH_PHASE)
@@ -146,39 +149,42 @@ fn records() -> [RecordBytes<'static>; 3] {
         &[(28, "_Unwind_GetLanguageSpecificData"), (48, "_Unwind_GetRegionStart"), (68, "_Unwind_SetIP")],
         None,
         &[],
-    );
-    [main, thrower, personality]
+    )?;
+    Ok([main, thrower, personality])
 }
 
-fn run_exported(file: &[u8], name: &str) -> Option<i32> {
+fn run_exported(file: &[u8], name: &str) -> TestResult<Option<i32>> {
     let mut filename = FixedString::<128>::new();
-    write!(&mut filename, "blaze-export-{name}-{}", std::process::id()).unwrap();
+    write!(&mut filename, "blaze-export-{name}-{}", std::process::id())?;
     let path = std::env::temp_dir().join(filename.as_str());
-    std::fs::write(&path, file).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut child = std::process::Command::new(&path).spawn().unwrap();
+    std::fs::write(&path, file)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    let mut child = std::process::Command::new(&path).spawn()?;
     let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() > deadline {
-            child.kill().unwrap();
+            child.kill()?;
+            child.wait()?;
             panic!("the exported program at {} did not exit within 20 s: a hang is a bug", path.display());
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    std::fs::remove_file(&path).unwrap();
-    status.code()
+    std::fs::remove_file(&path)?;
+    Ok(status.code())
 }
 
 /// Prints `eh_out: the exported program unwound from thrower into main's landing and exited 42`.
 #[test]
 #[ignore = "runs the exported file; the integrator runs it by name on an arm64 Mac"]
-fn eh_out_exported_program_lands_and_exits_42() {
-    let records = records();
+fn eh_out_exported_program_lands_and_exits_42() -> TestResult<()> {
+    let records = records()?;
     let names = ["main", "thrower", "personality"];
-    let functions: [RecordFunction<'_>; 3] = [0, 1, 2].map(|k| RecordFunction { symbol: sym(names[k]), record: read(records[k].as_slice()).unwrap(), tier: Tier::Fast });
+    let functions = names.iter().zip(&records)
+        .map(|(name, bytes)| Ok(RecordFunction { symbol: sym(name), record: read(bytes.as_slice())?, tier: Tier::Fast }))
+        .collect::<Result<std::vec::Vec<_>, blaze_export::FormError>>()?;
     let program = RecordsProgramIn {
         name: "eh-out-run",
         functions: &functions,
@@ -197,15 +203,16 @@ fn eh_out_exported_program_lands_and_exits_42() {
     };
     let alloc = blaze_own::testing::heap().alloc();
     let mut file = guard_bytes(Vec::new());
-    with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut file) }.unwrap();
-    let code = run_exported(&file[..], "eh-out-run");
+    with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut file) }?;
+    let code = run_exported(&file[..], "eh-out-run")?;
     assert_eq!(code, Some(42), "the exported program ended with {code:?}, not by main's landing");
     println!("eh_out: the exported program unwound from thrower into main's landing and exited 42");
+    Ok(())
 }
 
 /// Builds a `fn() -> *mut u64` using the exact `blaze-emit/src/pass/tls_index.rs` macOS arm64
 /// sequence: inline fast path via `tpidrro_el0 & ~7` + `DESC.root`, slow path calling `getter`.
-fn tls_addr_rec(desc: Symbol, getter: Symbol, tls_var: Target, alloc: Alloc<'static>) -> RecordBytes<'static> {
+fn tls_addr_rec(desc: Symbol, getter: Symbol, tls_var: Target, alloc: Alloc<'static>) -> TestResult<RecordBytes<'static>> {
     let code = [
         STP,          // 0: stp x29, x30, [sp, #-16]!
         MOV_FP,       // 4: mov x29, sp
@@ -251,7 +258,7 @@ fn tls_addr_rec(desc: Symbol, getter: Symbol, tls_var: Target, alloc: Alloc<'sta
 /// Real AArch64 TLS getter (`fn(desc, index, root_at) -> *mut u8`) implementing `blaze_code::tls`
 /// table allocation + `VarRow` copy/zero-fill via libSystem (`pthread_getspecific`,
 /// `pthread_setspecific`, `calloc`, `aligned_alloc`, `memset`, `memcpy`).
-fn tls_getter_rec(alloc: Alloc<'static>) -> RecordBytes<'static> {
+fn tls_getter_rec(alloc: Alloc<'static>) -> TestResult<RecordBytes<'static>> {
     let code = [
         0xA9BC_7BFD, // 0: stp x29, x30, [sp, #-64]!
         MOV_FP,      // 4: mov x29, sp
@@ -332,7 +339,7 @@ fn tls_getter_rec(alloc: Alloc<'static>) -> RecordBytes<'static> {
 }
 
 /// Real AArch64 TLS destructor (`fn(table: *mut u8)`): frees slot 0, slot 1, and `table`.
-fn tls_ender_rec(alloc: Alloc<'static>) -> RecordBytes<'static> {
+fn tls_ender_rec(alloc: Alloc<'static>) -> TestResult<RecordBytes<'static>> {
     let code = [
         0xA9BE_7BFD, // 0: stp x29, x30, [sp, #-32]!
         MOV_FP,      // 4: mov x29, sp
@@ -367,7 +374,7 @@ fn tls_ender_rec(alloc: Alloc<'static>) -> RecordBytes<'static> {
 
 /// Worker pthread: reads fresh `TLS_INIT` (30) and `TLS_ZERO` (0), mutates its own copies to 99
 /// and 77, and returns `old_init + old_zero` (= 30).
-fn tls_worker_rec(addr_init: Symbol, addr_zero: Symbol, alloc: Alloc<'static>) -> RecordBytes<'static> {
+fn tls_worker_rec(addr_init: Symbol, addr_zero: Symbol, alloc: Alloc<'static>) -> TestResult<RecordBytes<'static>> {
     let code = [
         0xA9BE_7BFD, // 0: stp x29, x30, [sp, #-32]!
         MOV_FP,      // 4: mov x29, sp
@@ -404,7 +411,7 @@ fn tls_worker_rec(addr_init: Symbol, addr_zero: Symbol, alloc: Alloc<'static>) -
 /// `TLS_ZERO` (0 -> 5), spawns & joins `worker` (asserting worker saw untouched 30 + 0 = 30 while
 /// mutating its own copies to 99 and 77), re-reads main thread's untouched copies (37 + 5 = 42),
 /// and calls `exit(42)`.
-fn tls_main_rec(addr_init: Symbol, addr_zero: Symbol, worker: Symbol, alloc: Alloc<'static>) -> RecordBytes<'static> {
+fn tls_main_rec(addr_init: Symbol, addr_zero: Symbol, worker: Symbol, alloc: Alloc<'static>) -> TestResult<RecordBytes<'static>> {
     let code = [
         0xA9BC_7BFD, // 0: stp x29, x30, [sp, #-64]!  (sp+16: tid, sp+24: worker_ret, sp+32: x19/x20)
         MOV_FP,      // 4: mov x29, sp
@@ -508,7 +515,7 @@ impl Declares for TlsTestDeclares {
 /// fast-path `tpidrro_el0` hits, `__mod_init_func` startup, and `ender` cleanup), and verifies
 /// exit status 42 for BOTH `export` and `export_optimized`.
 #[test]
-fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
+fn rust_tls_exported_program_runs_multithreaded_and_exits_42() -> TestResult<()> {
     let alloc = blaze_own::testing::heap().alloc();
     let desc_sym = sym("TLS_DESC");
     let getter_sym = sym("tls_getter");
@@ -520,12 +527,12 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
     let tls_init = Target { space: Space::Tls, symbol: sym("TLS_INIT") };
     let tls_zero = Target { space: Space::Tls, symbol: sym("TLS_ZERO") };
 
-    let r_main = tls_main_rec(addr_init_sym, addr_zero_sym, worker_sym, alloc);
-    let r_worker = tls_worker_rec(addr_init_sym, addr_zero_sym, alloc);
-    let r_addr_init = tls_addr_rec(desc_sym, getter_sym, tls_init, alloc);
-    let r_addr_zero = tls_addr_rec(desc_sym, getter_sym, tls_zero, alloc);
-    let r_getter = tls_getter_rec(alloc);
-    let r_ender = tls_ender_rec(alloc);
+    let r_main = tls_main_rec(addr_init_sym, addr_zero_sym, worker_sym, alloc)?;
+    let r_worker = tls_worker_rec(addr_init_sym, addr_zero_sym, alloc)?;
+    let r_addr_init = tls_addr_rec(desc_sym, getter_sym, tls_init, alloc)?;
+    let r_addr_zero = tls_addr_rec(desc_sym, getter_sym, tls_zero, alloc)?;
+    let r_getter = tls_getter_rec(alloc)?;
+    let r_ender = tls_ender_rec(alloc)?;
 
     let init_bytes = 30u64.to_le_bytes();
     let data = [
@@ -542,11 +549,11 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
         (getter_sym, r_getter.as_slice()),
         (ender_sym, r_ender.as_slice()),
     ];
-    let funcs_v2: [RecordFunction<'_>; 6] = pairs.map(|(symbol, bytes)| RecordFunction {
+    let funcs_v2 = pairs.into_iter().map(|(symbol, bytes)| Ok(RecordFunction {
         symbol,
-        record: read(bytes).unwrap(),
+        record: read(bytes)?,
         tier: Tier::Fast,
-    });
+    })).collect::<Result<std::vec::Vec<_>, blaze_export::FormError>>()?;
     let prog_v2 = RecordsProgramIn {
         name: "rust-tls-run",
         functions: &funcs_v2,
@@ -564,7 +571,8 @@ fn rust_tls_exported_program_runs_multithreaded_and_exits_42() {
         producer: None,
     };
     let mut file_v2 = guard_bytes(Vec::new());
-    with alloc = alloc { export_records(&prog_v2, Platform::MacosArm64, &mut file_v2) }.unwrap();
-    let code_v2 = run_exported(&file_v2[..], "rust-tls-v2");
+    with alloc = alloc { export_records(&prog_v2, Platform::MacosArm64, &mut file_v2) }?;
+    let code_v2 = run_exported(&file_v2[..], "rust-tls-v2")?;
     assert_eq!(code_v2, Some(42), "bzcode10 exported TLS program ended with {code_v2:?}");
+    Ok(())
 }

@@ -50,6 +50,11 @@ pub const MAX_EXTERN_NAME: usize = 255;
 /// The most edges a graph holds.
 const MAX_EDGES: usize = 1 << 20;
 
+// The cycle walk shares the rank column with the topological sort.
+const UNPLACED: u32 = u32::MAX;
+const VISITED: u32 = UNPLACED - 1;
+const _: () = assert!(MAX_CRATES <= wide(VISITED));
+
 // The builder checks these limits before packing crate ranks, edge runs and
 // name offsets. The reader's decreasing stack stores crate ranks in u16.
 const _: () = assert!(MAX_CRATES <= blaze_own::blaze_int::Cast::<u16, usize>::widen(u16::MAX));
@@ -430,7 +435,6 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
             ready_words |= 1u128 << (r / 64);
         }
     }
-    const UNPLACED: u32 = u32::MAX;
     let mut index = ScratchVec::from_elem_in(UNPLACED, n, alloc);
     let mut order: ScratchVec<'a, u32> = ScratchVec::with_capacity_in(n, alloc);
     for i in 0..n {
@@ -438,7 +442,6 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
             // Kahn also leaves acyclic dependents of cycles. Find the nontrivial
             // strongly connected components of the remainder with two iterative
             // DFS passes, reusing the builder's stack, cursors and finish list.
-            const VISITED: u32 = UNPLACED - 1;
             let stack = &mut order;
             let cursor = &mut remaining;
             let finish = &mut rev_fill;

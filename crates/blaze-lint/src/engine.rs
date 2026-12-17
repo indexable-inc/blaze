@@ -75,6 +75,27 @@ const SEQUENCE_RULES: [Rule; 11] = [
 /// Precomputed bitmask of [`SEQUENCE_RULES`] for O(1) check in [`Pass::walk`].
 const SEQUENCE_RULES_MASK: crate::RuleMask = RuleSet::only(&SEQUENCE_RULES).enabled_bits();
 
+const EXTRA_WORD_CLASSES: u64 = WC_COLLECTION | WC_RENAME | WC_STATIC | WC_SANS_IO | WC_LOCK_TYPE | WC_MOD_ANY;
+
+const UNTYPED_TEMPLATES: [Template; 4] =
+    [Template::UntypedString, Template::UntypedStr, Template::UntypedBoxed, Template::UntypedAnyhow];
+
+// Preserve the original group order, then order any additional groups by rule ID.
+const DEFERRED_RANK: [usize; Rule::COUNT + 1] = {
+    let mut ranks = [0; Rule::COUNT + 1];
+    let mut i = 0;
+    while i <= Rule::COUNT {
+        ranks[i] = 5 + i;
+        i += 1;
+    }
+    ranks[Rule::MutForUniqBorrow.index()] = 0;
+    ranks[Rule::IoRef.index()] = 1;
+    ranks[Rule::UnusedImport.index()] = 2;
+    ranks[Rule::ParallelVecs.index()] = 3;
+    ranks[Rule::LinearInLoop.index()] = 4;
+    ranks
+};
+
 /// Sentinel in `Scratch::match_pos` for non-delimiter or unmatched delimiter tokens.
 pub(crate) const NO_MATCH_POS: u32 = u32::MAX;
 
@@ -2204,21 +2225,6 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
             }
         }
-        // Preserve the original group order, then order any additional groups by rule ID.
-        const DEFERRED_RANK: [usize; Rule::COUNT + 1] = {
-            let mut ranks = [0; Rule::COUNT + 1];
-            let mut i = 0;
-            while i <= Rule::COUNT {
-                ranks[i] = 5 + i;
-                i += 1;
-            }
-            ranks[Rule::MutForUniqBorrow.index()] = 0;
-            ranks[Rule::IoRef.index()] = 1;
-            ranks[Rule::UnusedImport.index()] = 2;
-            ranks[Rule::ParallelVecs.index()] = 3;
-            ranks[Rule::LinearInLoop.index()] = 4;
-            ranks
-        };
         deferred.sort_unstable_by_key(|cand| {
             let rank = DEFERRED_RANK[cand.template.rule().index()];
             (rank, cand.range.start, cand.range.end, cand.template.id())
@@ -3111,8 +3117,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 _ => {}
             }
         }
-        const EXTRA: u64 = WC_COLLECTION | WC_RENAME | WC_STATIC | WC_SANS_IO | WC_LOCK_TYPE | WC_MOD_ANY;
-        if class & EXTRA != 0 {
+        if class & EXTRA_WORD_CLASSES != 0 {
             if class & WC_COLLECTION != 0 && !self.in_use && !was_defining {
                 if rules.runs(Rule::Ambient) {
                     self.cost.add(Rule::Ambient);
@@ -3553,9 +3558,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             let main_module = self.scope.bin_root && !self.in_module();
             if let Some(close) = close.filter(|_| rules.runs(Rule::Untyped) && !main_module && !self.scope.build_script) {
                 let found = self.untyped_errors(i + 1, close);
-                const KINDS: [Template; 4] =
-                    [Template::UntypedString, Template::UntypedStr, Template::UntypedBoxed, Template::UntypedAnyhow];
-                for (kind, span) in KINDS.iter().zip(found) {
+                for (kind, span) in UNTYPED_TEMPLATES.iter().zip(found) {
                     if let Some(span) = span {
                         self.push(*kind, t.start, name_tok.end, Some(Arg::Span(span)));
                     }
@@ -4212,8 +4215,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// untyped.rs's `untyped_errors` over tokens `from..to`: per kind (string, str, boxed,
     /// anyhow), the range of the first error of it.
-    fn untyped_errors(&self, from: usize, to: usize) -> [Option<Span>; 4] {
-        let mut found = [None; 4];
+    fn untyped_errors(&self, from: usize, to: usize) -> [Option<Span>; UNTYPED_TEMPLATES.len()] {
+        let mut found = [None; UNTYPED_TEMPLATES.len()];
         let mut k = from;
         // Bounded: one turn per token of the signature.
         while k < to {
@@ -7309,6 +7312,9 @@ fn stateful(word: &str) -> bool {
         || matches!(word, "Mutex" | "Condvar" | "Lazy" | "Once" | "Barrier")
 }
 
+const SWAR_HIGH: u64 = 0x8080_8080_8080_8080;
+const SWAR_LOW: u64 = !SWAR_HIGH;
+
 /// SWAR lane-equal test: sets bit 7 (`0x80`) of every lane in `w` equal to `byte`.
 #[inline(always)]
 const fn swar_eq_byte(w: u64, byte: u8) -> u64 {
@@ -7316,8 +7322,7 @@ const fn swar_eq_byte(w: u64, byte: u8) -> u64 {
     // A subtract-one zero-byte test borrows across lanes, classifying
     // a '!' immediately after a space as another space. Mask off each high
     // bit before adding so no lane can carry into its neighbour.
-    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    !(((x & LOW) + LOW) | x | LOW)
+    !(((x & SWAR_LOW) + SWAR_LOW) | x | SWAR_LOW)
 }
 
 /// True when an inter-hole run contains only ASCII whitespace and line comments.
@@ -7326,7 +7331,6 @@ const fn swar_eq_byte(w: u64, byte: u8) -> u64 {
 /// branchlessly before falling back to comment skipping or scalar tail bytes.
 #[inline]
 fn is_ignorable_gap(bytes: &[u8]) -> bool {
-    const ALL_HIGH: u64 = 0x8080_8080_8080_8080;
     let len = bytes.len();
     let mut i = 0usize;
     // Bounded: each turn advances `i` by 1..=8 bytes (or past a full `//` line comment).
@@ -7351,11 +7355,11 @@ fn is_ignorable_gap(bytes: &[u8]) -> bool {
                 | swar_eq_byte(w, b'\n')
                 | swar_eq_byte(w, b'\r')
                 | swar_eq_byte(w, b'\t');
-            if ws == ALL_HIGH {
+            if ws == SWAR_HIGH {
                 i += 8;
                 continue;
             }
-            let non_ws = !ws & ALL_HIGH;
+            let non_ws = !ws & SWAR_HIGH;
             i += crate::index(non_ws.trailing_zeros() >> 3);
             break;
         }
@@ -7467,12 +7471,12 @@ fn expects_implicit_allocator(rest: &str) -> Option<usize> {
         }
     }
     let opened = opened?;
-    const LINT: &str = "blaze::implicit_allocator";
+    let lint = "blaze::implicit_allocator";
     let mut from = opened;
     // Bounded: each turn moves past one match.
-    while let Some(n) = inside[from..].find(LINT) {
+    while let Some(n) = inside[from..].find(lint) {
         let at = from + n;
-        let end = at + LINT.len();
+        let end = at + lint.len();
         if starts_word(at) && bytes.get(end).map_or(true, |b| !is_word_byte(*b)) {
             return Some(1 + skip + 1 + close.min(r.len()) + usize::from(close < r.len()));
         }
@@ -7587,6 +7591,11 @@ fn is_symmetric_param_pair(a: &str, b: &str) -> bool {
     )
 }
 
+const PRIMITIVE_SUFFIXES: &[&str] = &[
+    "_ns", "_us", "_ms", "_sec", "_secs", "_bytes", "_kib", "_mib", "_gib", "_hz", "_deg",
+    "_rad", "_id", "_pid", "_fd", "_port",
+];
+
 /// Whether a numeric parameter's name encodes a physical unit, time unit, or entity identity that
 /// should be a zero-cost newtype (`struct TimeoutNs(u64)`, `struct BlockId(u32)`, ...).
 #[inline]
@@ -7594,19 +7603,7 @@ fn carries_primitive_meaning(name: &str) -> bool {
     if matches!(name, "timeout" | "deadline" | "duration" | "port" | "pid" | "fd") {
         return true;
     }
-    const SUFFIXES: &[&str] = &[
-        "_ns", "_us", "_ms", "_sec", "_secs", "_bytes", "_kib", "_mib", "_gib", "_hz", "_deg",
-        "_rad", "_id", "_pid", "_fd", "_port",
-    ];
-    let mut idx = 0;
-    while idx < SUFFIXES.len() {
-        let suf = SUFFIXES[idx];
-        if name.len() > suf.len() && name.ends_with(suf) {
-            return true;
-        }
-        idx += 1;
-    }
-    false
+    PRIMITIVE_SUFFIXES.iter().any(|&suffix| name.len() > suffix.len() && name.ends_with(suffix))
 }
 
 /// Strips optional `b`/`c`/`r` prefix, raw `#` delimiters, and outer `"` quotes from a

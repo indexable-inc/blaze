@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn must_ok<T, E: fmt::Debug>(result: Result<T, E>, context: &str) -> T {
+    fn must_ok<#[blaze::linear] T, E: fmt::Debug>(result: Result<T, E>, context: &str) -> T {
         match result {
             Ok(value) => value,
             Err(error) => panic!("{context}: {error:?}"),

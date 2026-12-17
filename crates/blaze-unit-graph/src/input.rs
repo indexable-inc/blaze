@@ -220,7 +220,7 @@ impl<'a> Package<'a> {
             }
             features.push(FeatureDef { name: own(&feature.name), values });
         }
-        features.as_mut_slice().sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        features.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         let mut deps = scratch_capacity(member.dependencies.len(), alloc);
         for dep in member.dependencies.iter() {
             let source = match &dep.source {

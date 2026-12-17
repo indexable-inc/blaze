@@ -297,14 +297,16 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
     /// The facts of locked package `id`, from its record.
     pub fn package(&mut self, id: LockId) -> Result<Package<'a>, SourceError<'a>> {
         let StoreSources { lock, plan, place, records, open, views, dirs, commits, alloc, .. } = self;
-        locate_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), dirs.as_mut_slice(), commits.as_mut_slice(), *alloc, id).map(|(_, package, _)| package)
+        let opened = open_view_inner(lock, plan, place.as_slice(), records, open, views.as_mut_slice(), *alloc, id)?;
+        locate_inner(opened, plan, dirs.as_mut_slice(), commits, *alloc, id).map(|(_, package, _)| package)
     }
 
     /// As [`Self::package`], reading any not-yet-opened pack record from `records` instead of the
     /// stored `R` (for stateful multi-wave discovery sessions).
     pub fn package_with<R2: Records<'b>>(&mut self, id: LockId, records: &mut R2) -> Result<Package<'a>, SourceError<'a>> {
         let StoreSources { lock, plan, place, open, views, dirs, commits, alloc, .. } = self;
-        locate_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), dirs.as_mut_slice(), commits.as_mut_slice(), *alloc, id).map(|(_, package, _)| package)
+        let opened = open_view_inner(lock, plan, place.as_slice(), records, open, views.as_mut_slice(), *alloc, id)?;
+        locate_inner(opened, plan, dirs.as_mut_slice(), commits, *alloc, id).map(|(_, package, _)| package)
     }
 
     /// Where locked package `id`'s files are: its record, opened, and the package's directory
@@ -312,7 +314,8 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
     /// found it). What a runner serves as the package's sources.
     pub fn files(&mut self, id: LockId) -> Result<(PackView<'b>, Text<'a>), SourceError<'a>> {
         let StoreSources { lock, plan, place, records, open, views, dirs, commits, alloc, .. } = self;
-        let (at, view, p) = open_view_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), *alloc, id)?;
+        let opened = open_view_inner(lock, plan, place.as_slice(), records, open, views.as_mut_slice(), *alloc, id)?;
+        let (at, view, p) = opened;
         // Fast path: directory already located (by an earlier `package`/`files` call or seeded
         // from the unit-graph discovery session) — skip re-parsing `Cargo.toml` and `Layout`.
         if let Some(Some(dir)) = dirs.get(id.index()) {
@@ -329,7 +332,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
             }
             return Err(SourceError::NoManifest { package: own(p.name.as_str(), *alloc), version: version_text(p, *alloc) });
         }
-        locate_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), dirs.as_mut_slice(), commits.as_mut_slice(), *alloc, id).map(|(view, _, dir)| (view, dir))
+        locate_inner(opened, plan, dirs.as_mut_slice(), commits, *alloc, id).map(|(view, _, dir)| (view, dir))
     }
 }
 
@@ -340,7 +343,7 @@ fn open_view_inner<'l, 'b, 'a, R: Records<'b>>(
     plan: &plan::Plan<'l, 'a>,
     place: &[Where],
     records: &mut R,
-    open: Open<'b>,
+    open: &Open<'b>,
     views: &mut [Option<PackView<'b>>],
     alloc: Alloc<'a>,
     id: LockId,
@@ -386,22 +389,16 @@ fn open_view_inner<'l, 'b, 'a, R: Records<'b>>(
     Ok((at, view, p))
 }
 
-/// Package `id`'s record, its facts and its directory in the record: the one lookup
-/// [`StoreSources::package`], [`StoreSources::package_with`], and [`StoreSources::files`] share.
-#[expect(clippy::too_many_arguments, reason = "internal split-borrow helper shared by package, package_with, and files")]
-fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
-    lock: &'l Lock<'a>,
+/// Resolve the package in the same record that passed the directory fast paths.
+fn locate_inner<'l, 'b, 'a>(
+    opened: (usize, PackView<'b>, &'l LockPackage<'a>),
     plan: &plan::Plan<'l, 'a>,
-    place: &[Where],
-    records: &mut R,
-    open: Open<'b>,
-    views: &mut [Option<PackView<'b>>],
     dirs: &mut [Option<Text<'a>>],
-    commits: &mut [Commit<'a>],
+    commits: &mut Scratch<'a, Commit<'a>>,
     alloc: Alloc<'a>,
     id: LockId,
 ) -> Result<(PackView<'b>, Package<'a>, Text<'a>), SourceError<'a>> {
-    let (at, view, p) = open_view_inner(lock, plan, place, records, open, views, alloc, id)?;
+    let (at, view, p) = opened;
     let name = p.name.as_str();
     let version = version_text(p, alloc);
     match plan.units.get(at) {
@@ -418,13 +415,13 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
             }
         }
         Some(plan::Unit::Git { commit, .. }) => {
-            let at = commits.binary_search_by_key(commit, |c| c.commit).map_err(|position| SourceError::Plan {
+            let at = commits.as_slice().binary_search_by_key(commit, |c| c.commit).map_err(|position| SourceError::Plan {
                 why: blaze_own::text::format(
                     alloc,
                     core::format_args!("{name}: source index omitted Git commit {commit} at position {position}"),
                 ),
             })?;
-            let state = commits.get_mut(at).ok_or_else(|| SourceError::Plan {
+            let state = commits.values.get_mut_at(at).ok_or_else(|| SourceError::Plan {
                 why: blaze_own::text::format(
                     alloc,
                     core::format_args!("{name}: invalid source index for Git commit {commit}"),
@@ -458,8 +455,8 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
         }
     }
     if c.scan.is_none() {
-        let entries = with alloc = alloc { scan(view, name, version) }?;
-        c.scan = Some(entries);
+        let mut entries = Some(with alloc = alloc { scan(view, name, version) }?);
+        blaze_own::swap_linear(&mut c.scan, &mut entries);
     }
     let invalid_scan = || SourceError::Plan {
         why: blaze_own::text::format(

@@ -15,9 +15,16 @@
 //!
 //! Without the piece: "unresolved import `blaze_export::native_dylib`".
 
-mod common;
+#![feature(register_tool)]
+#![register_tool(blaze)]
 
-use common::{guard, guard_bytes};
+mod common;
+#[path = "common/native.rs"]
+pub mod native;
+
+use native::{cstr, offset, u32_at, u64_at};
+
+use common::{TestResult, guard, guard_bytes};
 use blaze_export::native_dylib::{DylibError, FLAT_LOOKUP, write};
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region};
@@ -46,12 +53,12 @@ const SYSTEM_STUB: &str = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-maco
 const Z_STUB: &str = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libz.1.dylib'\n...\n";
 
 fn put32(bytes: &mut [u8], at: u64, value: u32) {
-    let i = (at - START) as usize;
+    let i = offset(at - START);
     bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 fn put64(bytes: &mut [u8], at: u64, value: u64) {
-    let i = (at - START) as usize;
+    let i = offset(at - START);
     bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -79,7 +86,7 @@ fn image<'a>(word_pointer: bool) -> common::TestGuard<Image<'a>> {
             regions.push(Placed { region, at, len, align_log2 });
         }
         let mut bytes = cap::Vec::new();
-        bytes.resize((0xC040 - START) as usize, 0);
+        bytes.resize(offset(0xC040 - START), 0);
         put32(&mut bytes, 0x4000, RET);
         put32(&mut bytes, 0x4004, RET);
         // The descriptor (NATIVE.md 3.4): "BNL1", one word, one init, pad, word_at, init_at.
@@ -128,45 +135,32 @@ fn image<'a>(word_pointer: bool) -> common::TestGuard<Image<'a>> {
     }
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-fn u64_at(b: &[u8], at: usize) -> u64 {
-    u64::from(u32_at(b, at)) | (u64::from(u32_at(b, at + 4)) << 32)
-}
-
-fn cstr(b: &[u8], at: usize) -> &[u8] {
-    let len = b[at..].iter().position(|&c| c == 0).expect("a NUL-terminated string");
-    &b[at..at + len]
-}
-
 /// The address the export trie gives `name`, walked node by node.
-fn trie_lookup(trie: &[u8], name: &[u8]) -> Option<u64> {
+fn trie_lookup(trie: &[u8], name: &[u8]) -> TestResult<Option<u64>> {
     let (mut node, mut rest) = (0usize, name);
     loop {
         let mut p = node;
-        let terminal = blaze_leb128::read_u64(trie, &mut p).expect("a ULEB128");
+        let terminal = blaze_leb128::read_u64(trie, &mut p)?;
         if rest.is_empty() {
             if terminal == 0 {
-                return None;
+                return Ok(None);
             }
-            let _flags = blaze_leb128::read_u64(trie, &mut p).expect("a ULEB128");
-            return Some(blaze_leb128::read_u64(trie, &mut p).expect("a ULEB128"));
+            let _flags = blaze_leb128::read_u64(trie, &mut p)?;
+            return Ok(Some(blaze_leb128::read_u64(trie, &mut p)?));
         }
-        p += terminal as usize;
+        p += offset(terminal);
         let count = trie[p];
         p += 1;
         let mut next = None;
         for _ in 0..count {
             let label = cstr(trie, p);
             p += label.len() + 1;
-            let offset = blaze_leb128::read_u64(trie, &mut p).expect("a ULEB128") as usize;
+            let offset = usize::try_from(blaze_leb128::read_u64(trie, &mut p)?)?;
             if next.is_none() && rest.starts_with(label) {
                 next = Some((offset, label.len()));
             }
         }
-        let (offset, len) = next?;
+        let Some((offset, len)) = next else { return Ok(None) };
         node = offset;
         rest = &rest[len..];
     }
@@ -186,7 +180,7 @@ fn written(image: &Image<'_>) -> common::TestBytes {
 /// addend, each slot chained, and the descriptor and both C functions in the export trie.
 /// Prints: `native_dylib: MH_DYLIB <N> bytes, id <64 hex>, loads libSystem and libz, 3 imports by flat lookup (0xfffe), ___blaze_native_v1 at 0xc000`
 #[test]
-fn writes_loadable_shape() {
+fn writes_loadable_shape() -> TestResult<()> {
     let file = written(&image(false));
     assert_eq!(u32_at(&file, 0), 0xfeed_facf, "mach_header_64 magic");
     assert_eq!(u32_at(&file, 12), 6, "filetype MH_DYLIB");
@@ -196,12 +190,12 @@ fn writes_loadable_shape() {
     let (mut fixups, mut trie) = (None, None);
     let mut at = 32usize;
     for _ in 0..ncmds {
-        let (cmd, size) = (u32_at(&file, at), u32_at(&file, at + 4) as usize);
+        let (cmd, size) = (u32_at(&file, at), offset(u32_at(&file, at + 4)));
         match cmd {
-            0xd => id = Some(cstr(&file, at + u32_at(&file, at + 8) as usize)),
-            0xc => with alloc = alloc { loads.push(cstr(&file, at + u32_at(&file, at + 8) as usize)) },
-            0x8000_0034 => fixups = Some((u32_at(&file, at + 8) as usize, u32_at(&file, at + 12) as usize)),
-            0x8000_0033 => trie = Some((u32_at(&file, at + 8) as usize, u32_at(&file, at + 12) as usize)),
+            0xd => id = Some(cstr(&file, at + offset(u32_at(&file, at + 8)))),
+            0xc => with alloc = alloc { loads.push(cstr(&file, at + offset(u32_at(&file, at + 8)))) },
+            0x8000_0034 => fixups = Some((offset(u32_at(&file, at + 8)), offset(u32_at(&file, at + 12)))),
+            0x8000_0033 => trie = Some((offset(u32_at(&file, at + 8)), offset(u32_at(&file, at + 12)))),
             _ => {}
         }
         at += size;
@@ -211,18 +205,19 @@ fn writes_loadable_shape() {
     assert_eq!(&loads[..], &want[..], "libSystem first, each install name once");
     with alloc = alloc { loads.free() };
 
-    let (f, _) = fixups.expect("LC_DYLD_CHAINED_FIXUPS");
+    let (f, _) = fixups.ok_or("LC_DYLD_CHAINED_FIXUPS")?;
     assert_eq!(u32_at(&file, f + 20), 3, "imports_format DYLD_CHAINED_IMPORT_ADDEND64");
-    let count = u32_at(&file, f + 16) as usize;
+    let count = offset(u32_at(&file, f + 16));
     assert_eq!(count, 3, "two imports, and _weak_hook + 8 in a row of its own");
-    let (rows, symbols) = (f + u32_at(&file, f + 8) as usize, f + u32_at(&file, f + 12) as usize);
+    let (rows, symbols) = (f + offset(u32_at(&file, f + 8)), f + offset(u32_at(&file, f + 12)));
     let want_rows: [(&[u8], u64, u64); 3] = [(b"_puts", 0, 0), (b"_weak_hook", 1, 0), (b"_weak_hook", 1, 8)];
     for (k, (name, weak, addend)) in want_rows.into_iter().enumerate() {
         let row = u64_at(&file, rows + 16 * k);
-        assert_eq!((row & 0xffff) as u16, FLAT_LOOKUP, "row {k}: lib_ordinal is BIND_SPECIAL_DYLIB_FLAT_LOOKUP");
-        assert_eq!((row & 0xffff) as u16 as i16, -2, "row {k}: -2 in the 16-bit field");
+        let ordinal = u16::try_from(row & 0xffff)?;
+        assert_eq!(ordinal, FLAT_LOOKUP, "row {k}: lib_ordinal is BIND_SPECIAL_DYLIB_FLAT_LOOKUP");
+        assert_eq!(i16::from_le_bytes(ordinal.to_le_bytes()), -2, "row {k}: -2 in the 16-bit field");
         assert_eq!((row >> 16) & 1, weak, "row {k}: weak_import");
-        assert_eq!(cstr(&file, symbols + (row >> 32) as usize), name, "row {k}: name");
+        assert_eq!(cstr(&file, symbols + offset(row >> 32)), name, "row {k}: name");
         assert_eq!(u64_at(&file, rows + 16 * k + 8), addend, "row {k}: addend");
     }
     assert_eq!(u64_at(&file, 0x8000), 1 << 63, "the GOT cell binds row 0, last on its page");
@@ -231,17 +226,18 @@ fn writes_loadable_shape() {
     assert_eq!(u64_at(&file, 0xC038), 0x4004, "the initializer: a rebase to 0x4004, last");
     assert_eq!(u32_at(&file, 0xC000), 0x424e_4c31, "the descriptor kept at its address");
 
-    let (t, len) = trie.expect("LC_DYLD_EXPORTS_TRIE");
+    let (t, len) = trie.ok_or("LC_DYLD_EXPORTS_TRIE")?;
     let trie = &file[t..t + len];
-    assert_eq!(trie_lookup(trie, b"___blaze_native_v1"), Some(0xC000));
-    assert_eq!(trie_lookup(trie, b"_c_entry"), Some(0x4000));
-    assert_eq!(trie_lookup(trie, b"_c_entry2"), Some(0x4004));
-    assert_eq!(trie_lookup(trie, b"_rust_six"), None, "a Rust word is not exported");
+    assert_eq!(trie_lookup(trie, b"___blaze_native_v1")?, Some(0xC000));
+    assert_eq!(trie_lookup(trie, b"_c_entry")?, Some(0x4000));
+    assert_eq!(trie_lookup(trie, b"_c_entry2")?, Some(0x4004));
+    assert_eq!(trie_lookup(trie, b"_rust_six")?, None, "a Rust word is not exported");
     println!(
         "native_dylib: MH_DYLIB {} bytes, id {IDENT}, loads libSystem and libz, {count} imports by flat lookup ({FLAT_LOOKUP:#x}), ___blaze_native_v1 at {:#x}",
         file.len(),
-        trie_lookup(trie, b"___blaze_native_v1").unwrap_or(0)
+        trie_lookup(trie, b"___blaze_native_v1")?.ok_or("missing descriptor export")?
     );
+    Ok(())
 }
 
 /// dyld reads `ncmds` load commands and no more: the header's count covers every command up to
@@ -250,15 +246,15 @@ fn writes_loadable_shape() {
 /// short left LC_CODE_SIGNATURE (the last command) unread, and every image was refused at
 /// `dlopen` as "missing code signature". Control: the count one less no longer reaches it.
 #[test]
-fn every_command_is_counted_and_the_signature_is_read() {
+fn every_command_is_counted_and_the_signature_is_read() -> TestResult<()> {
     let file = written(&image(false));
-    let (ncmds, sizeofcmds) = (u32_at(&file, 16), u32_at(&file, 20) as usize);
+    let (ncmds, sizeofcmds) = (u32_at(&file, 16), offset(u32_at(&file, 20)));
     let walk = |count: u32| {
         let (mut at, mut signature) = (32usize, None);
         for _ in 0..count {
-            let (cmd, size) = (u32_at(&file, at), u32_at(&file, at + 4) as usize);
+            let (cmd, size) = (u32_at(&file, at), offset(u32_at(&file, at + 4)));
             if cmd == 0x1d {
-                signature = Some((u32_at(&file, at + 8) as usize, u32_at(&file, at + 12) as usize));
+                signature = Some((offset(u32_at(&file, at + 8)), offset(u32_at(&file, at + 12))));
             }
             at += size;
         }
@@ -266,14 +262,15 @@ fn every_command_is_counted_and_the_signature_is_read() {
     };
     let (end, signature) = walk(ncmds);
     assert_eq!(end, 32 + sizeofcmds, "ncmds commands end exactly at sizeofcmds");
-    let (off, size) = signature.expect("LC_CODE_SIGNATURE among the counted commands");
+    let (off, size) = signature.ok_or("LC_CODE_SIGNATURE among the counted commands")?;
     assert_eq!(off + size, file.len(), "the signature ends the file");
-    let be = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().expect("four bytes"));
+    let be = |at: usize| u32::from_be_bytes(core::array::from_fn(|i| file[at + i]));
     assert_eq!(be(off), 0xFADE_0CC0, "CSMAGIC_EMBEDDED_SIGNATURE at the command's offset");
-    let directory = off + be(off + 16) as usize;
+    let directory = off + offset(be(off + 16));
     assert_eq!(be(directory), 0xFADE_0C02, "the code directory the blob's index names");
-    assert_eq!(be(directory + 32) as usize, off, "codeLimit: every byte before the signature");
+    assert_eq!(offset(be(directory + 32)), off, "codeLimit: every byte before the signature");
     assert_eq!(walk(ncmds - 1).1, None, "control: one command fewer does not reach the signature");
+    Ok(())
 }
 
 /// The load commands are a list built first and counted from it (commands.rs), so a dylib with
@@ -283,19 +280,17 @@ fn every_command_is_counted_and_the_signature_is_read() {
 /// the image keeps before `Text` and are refused by type, in every build, with the need the
 /// list's own size (each added `dylib_command` 24 + 304 bytes).
 #[test]
-fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type() {
-    let names: [FixedString<300>; TOO_MANY] = core::array::from_fn(|k| {
-        let mut name = FixedString::new();
-        write!(&mut name, "/opt/blaze-room/{k:03}/").unwrap();
+fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type() -> TestResult<()> {
+    let mut names = [FixedString::<300>::new(); TOO_MANY];
+    for (k, name) in names.iter_mut().enumerate() {
+        write!(name, "/opt/blaze-room/{k:03}/")?;
         let tail = [b'n'; 280];
-        name.write_str(core::str::from_utf8(&tail).unwrap()).unwrap();
-        name
-    });
-    let stubs: [FixedString<400>; TOO_MANY] = core::array::from_fn(|k| {
-        let mut stub = FixedString::new();
-        write!(&mut stub, "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '{}'\n...\n", names[k].as_str()).unwrap();
-        stub
-    });
+        name.write_str(core::str::from_utf8(&tail)?)?;
+    }
+    let mut stubs = [FixedString::<400>::new(); TOO_MANY];
+    for (k, stub) in stubs.iter_mut().enumerate() {
+        write!(stub, "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '{}'\n...\n", names[k].as_str())?;
+    }
     let with = |count: usize| {
         let mut img = image(false);
         for stub in &stubs[..count] {
@@ -306,17 +301,17 @@ fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type(
     assert_eq!(names[0].as_str().len(), 300, "a 300-byte install name");
     let fits = FITS;
     let file = written(&with(fits));
-    let (ncmds, sizeofcmds) = (u32_at(&file, 16), u32_at(&file, 20) as usize);
+    let (ncmds, sizeofcmds) = (u32_at(&file, 16), offset(u32_at(&file, 20)));
     let alloc = alloc();
     let (mut at, mut loads, mut signature) = (32usize, cap::Vec::new(), None);
     for _ in 0..ncmds {
-        let (cmd, size) = (u32_at(&file, at), u32_at(&file, at + 4) as usize);
+        let (cmd, size) = (u32_at(&file, at), offset(u32_at(&file, at + 4)));
         assert!(size > 0 && size % 8 == 0, "cmdsize {size} at {at:#x}");
         if cmd == 0xc {
-            with alloc = alloc { loads.push(cstr(&file, at + u32_at(&file, at + 8) as usize)) };
+            with alloc = alloc { loads.push(cstr(&file, at + offset(u32_at(&file, at + 8)))) };
         }
         if cmd == 0x1d {
-            signature = Some(u32_at(&file, at + 8) as usize);
+            signature = Some(offset(u32_at(&file, at + 8)));
         }
         at += size;
     }
@@ -336,10 +331,11 @@ fn long_install_names_read_back_by_walking_and_past_the_room_is_refused_by_type(
     match result {
         Err(DylibError::HeaderRoom { need, room }) => {
             assert_eq!(room, 0x4000, "the room is where Text starts");
-            assert_eq!(need as usize, 32 + sizeofcmds + 10 * (24 + 304), "the need is the list's size");
+            assert_eq!(offset(need), 32 + sizeofcmds + 10 * (24 + 304), "the need is the list's size");
         }
         other => panic!("{too_many} long install names were not refused by the header room: {other:?}"),
     }
+    Ok(())
 }
 
 /// `dyld_chained_ptr_64_rebase` keeps a target's top byte in `high8` (bits 36..43; dyld:
@@ -383,14 +379,15 @@ fn same_bytes_twice() {
 /// a cell put into a chain would show. File offset equals address in data (module doc).
 /// Prints: `native_dylib: word pointer at 0xc020 left to the launcher (cell 0; the same cell as a rebase holds 0x...)`
 #[test]
-fn word_pointer_left_to_launcher() {
+fn word_pointer_left_to_launcher() -> TestResult<()> {
     let mut out = guard_bytes(cap::Vec::new());
-    with alloc = alloc() { write(&image(true), IDENT, &mut out) }.expect("a word pointer is left to the launcher, not refused");
-    let cell = u64::from_le_bytes(out[0xC020..0xC028].try_into().expect("8 bytes"));
+    with alloc = alloc() { write(&image(true), IDENT, &mut out) }.map_err(|error| format!("{error:?}"))?;
+    let cell = u64_at(&out, 0xC020);
     assert_eq!(cell, 0, "the launcher's cell is in no chain");
     let mut rebased = guard_bytes(cap::Vec::new());
-    with alloc = alloc() { write(&image(false), IDENT, &mut rebased) }.expect("the same image with a rebase there");
-    let chained = u64::from_le_bytes(rebased[0xC020..0xC028].try_into().expect("8 bytes"));
+    with alloc = alloc() { write(&image(false), IDENT, &mut rebased) }.map_err(|error| format!("{error:?}"))?;
+    let chained = u64_at(&rebased, 0xC020);
     assert_ne!(chained, 0, "control: a rebase slot holds its chain entry");
     println!("native_dylib: word pointer at 0xc020 left to the launcher (cell 0; the same cell as a rebase holds {chained:#x})");
+    Ok(())
 }

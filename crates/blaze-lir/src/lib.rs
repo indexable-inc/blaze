@@ -155,8 +155,16 @@ impl<T> GuardedVec<'_, T> {
         with alloc = self.1 { self.0.resize(len, value) }
     }
 
+    #[blaze::consumes]
     fn into_inner(mut self) -> cap::Vec<T> {
         replace_linear(&mut self.0, cap::Vec::new())
+    }
+
+    /// Release scratch storage before the next phase starts.
+    #[blaze::consumes]
+    fn free(self) {
+        let alloc = self.1;
+        with alloc = alloc { self.into_inner().free() }
     }
 }
 

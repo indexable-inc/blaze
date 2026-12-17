@@ -182,14 +182,13 @@ impl<'w> Walk<'_, '_, 'w> {
     fn swap_empty_nodes(&mut self) {
         self.reached.clear();
         debug_assert!(self.scratch.reached.is_empty());
-        let stored = with alloc = self.scratch.alloc {
-            core::ptr::addr_of_mut!(*self.scratch.reached).cast::<Vec<Reached<'w>>>()
-        };
+        let stored: *mut Vec<Reached<'static>> = &mut *self.scratch.reached;
+        let stored = stored as *mut () as *mut Vec<Reached<'w>>;
         // SAFETY: the cast preserves the exclusive borrow of the disjoint stored
         // vector and changes only a lifetime. Both vectors use scratch.alloc.
         // Storage starts empty and only receives empty vectors here. Even on
         // unwind, clear removes all Reached values (Copy, no destructors) before
-        // the non-panicking mem::swap, so no world borrow becomes 'static.
+        // the non-panicking swap_linear, so no world borrow becomes 'static.
         unsafe { swap_linear(&mut *stored, &mut *self.reached) };
     }
 

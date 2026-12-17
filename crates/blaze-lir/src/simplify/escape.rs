@@ -15,7 +15,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
+use blaze_own::{Alloc, Erased};
 
 use super::{
     SimplifyError,
@@ -520,10 +520,7 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
 
     let inst_block = scratch_owners(&view, wave_alloc);
     let mut stats = EscapeStats::default();
-    let mut cands = LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<Candidate>| with alloc = wave_alloc { v.free() },
-    );
+    let mut cands = super::scratch_vec(0, wave_alloc);
 
     // Step 1: Discover candidate fixed-size `Op::Call` allocations.
     for inst in 0..len {
@@ -566,12 +563,12 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
                 u32_to_u8(al.trailing_zeros())
             }
         };
-        with alloc = wave_alloc { cands.push(Candidate {
+        cands.try_push(Candidate {
             inst,
             block: at_u32(&inst_block, inst),
             size: u128_to_u32(sz),
             align_log2,
-        }) };
+        }).map_err(|failure| SimplifyError::allocation(inst, "escape candidates", failure.why))?;
     }
 
     if cands.is_empty() {
@@ -587,20 +584,19 @@ pub fn promote_heap_to_stack<A: Allocator + Copy>(
         crate::cfg::for_each_succ(&view, to_u32(b), |dst| successors.push(dst));
         offsets.push(to_u32(successors.len()));
     }
-    let components = LinearGuard::new(
-        crate::lto::tarjan_sccs(blocks, &offsets, &successors, wave_alloc),
-        |order| order.drop_with(wave_alloc),
-    );
-    let mut component = super::scratch_filled(blocks, NONE, wave_alloc);
-    for k in 0..components.len() {
-        for &b in components.component(k) {
-            *component.get_mut(to_idx(b)).ok_or(SimplifyError::Refused {
-                inst: 0, what: "invalid escape analysis component block",
-            })? = to_u32(k);
+    let component = {
+        let components = crate::lto::checked_sccs(blocks, &offsets, &successors, wave_alloc)
+            .ok_or(SimplifyError::Refused { inst: 0, what: "invalid escape analysis graph" })?;
+        let mut component = super::scratch_filled(blocks, NONE, wave_alloc);
+        for k in 0..components.len() {
+            for &b in components.component(k) {
+                *component.get_mut(to_idx(b)).ok_or(SimplifyError::Refused {
+                    inst: 0, what: "invalid escape analysis component block",
+                })? = to_u32(k);
+            }
         }
-    }
-
-    drop(components);
+        component
+    };
 
     // Step 2 (Phase A): Monotone fixed-point propagation of candidate pointer origins.
     let mut origin = super::scratch_filled(len, Origin::None, wave_alloc);

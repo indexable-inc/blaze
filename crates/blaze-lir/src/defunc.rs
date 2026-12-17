@@ -25,7 +25,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
+use blaze_own::{Alloc, Erased};
 use crate::{GuardedVec, guard_filled, scratch_vec};
 
 use crate::{
@@ -387,10 +387,8 @@ impl<'s> TraceIndex<'s> {
             let end = to_idx(*offsets.get(n.checked_add(1)?)?);
             edges.get(start..end)
         };
-        let order = LinearGuard::new(
-            crate::lto::tarjan_sccs(values.len(), &offsets, &edges, grant),
-            |order| order.drop_with(grant),
-        );
+        let order = crate::lto::checked_sccs(values.len(), &offsets, &edges, grant)
+            .ok_or_else(invalid)?;
         let mut component = guard_filled(values.len(), NONE, grant);
         let mut seen = guard_filled(view.refs.len(), NONE, grant);
         ranges.resize(values.len(), 0..0);

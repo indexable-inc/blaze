@@ -59,7 +59,7 @@ impl<'w> Globs<'w> {
     }
 
     /// Every edge, by source.
-    pub fn iter(&self) -> GlobIter<'w> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = GlobEdge> + use<'w> {
         match self.0 {
             Of::Edges(edges) => GlobIter::Edges(edges.iter()),
             Of::Rows(rows, vis_keys) => GlobIter::Rows(rows.iter(), vis_keys),
@@ -68,7 +68,7 @@ impl<'w> Globs<'w> {
 }
 
 /// Iterator returned by [`Globs::iter`].
-pub enum GlobIter<'w> {
+enum GlobIter<'w> {
     Edges(core::slice::Iter<'w, GlobEdge>),
     Rows(core::slice::Iter<'w, GlobRow>, &'w [ContentId]),
 }

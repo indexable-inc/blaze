@@ -140,18 +140,11 @@ mod tests {
         VerifyError, fold_records, verify_icf_soundness,
     };
     use blaze_own::{DropWith, LinearGuard, cap::Vec as CapVec};
+    use crate::TestResult;
     use crate::par::SequentialExportRunner;
     use blaze_tier::record::{
         Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded, read, seal,
     };
-
-    #[track_caller]
-    fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
-        match result {
-            Ok(value) => value,
-            Err(error) => panic!("ICF test failed: {error:?}"),
-        }
-    }
 
     struct Functions;
 
@@ -161,17 +154,17 @@ mod tests {
         }
     }
 
-    fn symbol(p: usize) -> Symbol {
+    fn symbol(p: usize) -> TestResult<Symbol> {
         let mut bytes = [0; 32];
-        bytes[..4].copy_from_slice(&must_ok(u32::try_from(p + 1)).to_be_bytes());
-        Symbol(bytes)
+        bytes[..4].copy_from_slice(&u32::try_from(p + 1)?.to_be_bytes());
+        Ok(Symbol(bytes))
     }
 
     fn check_graph(
         count: usize,
         calls: impl Fn(usize) -> [Option<usize>; 2],
-        check: impl FnOnce(&[u32]),
-    ) -> usize {
+        check: impl FnOnce(&[u32]) -> TestResult,
+    ) -> TestResult<usize> {
         check_graph_in_order(count, calls, None, |rep, _| check(rep))
     }
 
@@ -179,32 +172,32 @@ mod tests {
         count: usize,
         calls: impl Fn(usize) -> [Option<usize>; 2],
         order: Option<&[u32]>,
-        check: impl FnOnce(&[u32], u32),
-    ) -> usize {
+        check: impl FnOnce(&[u32], u32) -> TestResult,
+    ) -> TestResult<usize> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut bytes = LinearGuard::new(CapVec::with_capacity(count), move |v| v.drop_with(alloc));
             for p in 0..count {
                 let mut emitted = Emitted::new_in(alloc);
                 for q in calls(p).into_iter().flatten() {
-                    let at = must_ok(u32::try_from(emitted.code.len()));
+                    let at = u32::try_from(emitted.code.len())?;
                     emitted.code.extend_from_slice(&0x9400_0000u32.to_le_bytes());
-                    let target = emitted.target(Target { space: Space::Func, symbol: symbol(q) });
+                    let target = emitted.target(Target { space: Space::Func, symbol: symbol(q)? });
                     emitted.relocs.push(Reloc {
                         at, in_relro: false, kind: RelocKind::Branch26, target, addend: 0,
                     });
                 }
                 emitted.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-                must_ok(declare(&mut emitted, &Functions));
-                bytes.push(encoded(&must_ok(seal(emitted)), alloc));
+                declare(&mut emitted, &Functions)?;
+                bytes.push(encoded(&seal(emitted)?, alloc));
             }
             let mut members = LinearGuard::new(CapVec::with_capacity(count), move |v| v.drop_with(alloc));
             let mut by_symbol = LinearGuard::new(CapVec::with_capacity(count), move |v| v.drop_with(alloc));
             for (p, record) in bytes.iter().enumerate() {
                 members.push(Member {
-                    symbol: symbol(p), record: must_ok(read(record.as_slice())), tier: None,
+                    symbol: symbol(p)?, record: read(record.as_slice())?, tier: None,
                 });
-                by_symbol.push(must_ok(u32::try_from(p)));
+                by_symbol.push(u32::try_from(p)?);
             }
             // Big-endian symbols stay sorted by member number for every layout.
             let by_symbol = by_symbol.as_slice();
@@ -214,14 +207,14 @@ mod tests {
             };
             let mut work = RefinementWork::default();
             let plan = LinearGuard::new(
-                must_ok(fold_records(&records, &[], false, &Jobs(&SequentialExportRunner), true, &mut work)),
+                fold_records(&records, &[], false, &Jobs(&SequentialExportRunner), true, &mut work)?,
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(verify_icf_soundness(
                 records.source.members, records.order, records.by_symbol, &[], &[], None, plan.rep.as_slice(),
             ), Ok(()));
-            check(plan.rep.as_slice(), plan.stats.icf_rounds);
-            work.touches
+            check(plan.rep.as_slice(), plan.stats.icf_rounds)?;
+            Ok(work.touches)
         }
     }
 
@@ -242,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn permutations_preserve_folded_pairs_and_rounds() {
+    fn permutations_preserve_folded_pairs_and_rounds() -> TestResult {
         // Splitters 1 and 2 distinguish 5/6 at the same site. Both 5/6 and
         // 7/8 are queued too, so mutating either mid-wave can skip a round.
         let calls = [
@@ -261,37 +254,41 @@ mod tests {
             check_graph_in_order(calls.len(), |p| calls[p], Some(&order), |rep, rounds| {
                 let mut first = [u32::MAX; 12];
                 for (p, &member) in order.iter().enumerate() {
-                    let class = classes[must_ok(usize::try_from(member))];
-                    first[class] = first[class].min(must_ok(u32::try_from(p)));
+                    let class = classes[usize::try_from(member)?];
+                    first[class] = first[class].min(u32::try_from(p)?);
                     assert_eq!(rep[p], first[class], "member {member} in {order:?}");
                 }
                 // Initial partition, three successive splits, then the final drain.
                 assert_eq!(rounds, 5, "order {order:?}");
-            });
+                Ok(())
+            })?;
         }
+        Ok(())
     }
 
     #[test]
-    fn twin_wrapper_chains_scale_with_affected_calls() {
+    fn twin_wrapper_chains_scale_with_affected_calls() -> TestResult {
         let chain = |n: usize| check_graph(
             2 * n,
             |p| [((p + 1) % n != 0).then_some(p + 1), None],
             |rep| {
                 for i in 0..n {
-                    let expected = must_ok(u32::try_from(i));
+                    let expected = u32::try_from(i)?;
                     assert_eq!(rep[i], expected);
                     assert_eq!(rep[n + i], expected);
                 }
+                Ok(())
             },
         );
-        let small = chain(64);
-        let large = chain(512);
+        let small = chain(64)?;
+        let large = chain(512)?;
         assert!(small > 0 && large > 0);
         assert!(large <= 16 * small, "reverse-edge touches grew from {small} to {large}");
+        Ok(())
     }
 
     #[test]
-    fn swapped_call_sites_distinguish_round_one_children() {
+    fn swapped_call_sites_distinguish_round_one_children() -> TestResult {
         // a calls itself, b calls a. Only round one distinguishes their targets.
         let calls = [
             [Some(2), Some(3)], [Some(3), Some(2)], [Some(2), None], [Some(2), None],
@@ -299,7 +296,9 @@ mod tests {
         let touches = check_graph(calls.len(), |p| calls[p], |rep| {
             assert_ne!(rep[2], rep[3]);
             assert_ne!(rep[0], rep[1]);
-        });
+            Ok(())
+        })?;
         assert_eq!(touches, 2);
+        Ok(())
     }
 }

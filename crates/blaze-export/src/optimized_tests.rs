@@ -13,11 +13,11 @@ use blaze_native::descriptor::{self, Descriptor, MAGIC};
 use blaze_native::image::{Addr56, FixTo as NativeFixTo, Fixup as NativeFixup, Image, Import as NativeImport, Placed, Region, TlsReloc};
 #[cfg(feature = "native")]
 use blaze_native::layout::Layout;
-use blaze_own::{LinearGuard, cap::Vec as CapVec};
+use blaze_own::{LinearGuard, blaze_int::idx, cap::Vec as CapVec};
 use crate::tests::{TestBytes, guard_bytes};
 use blaze_sim::Config;
 use blaze_tier::record::{
-    Declare, DeclaredKind, Declares, Emitted, LoopHeader, Poll, RecordBytes, Reloc, RelocKind, declare, encoded,
+    BasicDeclares, Emitted, FormError, LoopHeader, Poll, RecordBytes, Reloc, RelocKind, declare, encoded,
     read, seal,
 };
 
@@ -70,7 +70,7 @@ fn func(name: &str) -> Target {
 }
 
 /// A sealed, encoded `bzcode10` record with GOT `adrp`+`ldr` pairs (as the fast tier emits).
-fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> RecordBytes<'static> {
+fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> Result<RecordBytes<'static>, FormError> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut e = Emitted::new_in(alloc);
     code_of(&mut e, code);
@@ -89,28 +89,11 @@ fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> Record
     sealed(e)
 }
 
-/// These tests' declarer: each in-program target declared by its space (the export reads no
-/// declared row; the section is blaze-tier declared_tests.rs's subject).
-struct BySpace;
-
-impl Declares for BySpace {
-    fn declared(&self, t: Target) -> Option<Declare<'_>> {
-        let d = |kind, name: &'static [u8]| Some(Declare { kind, item: 1, name });
-        match t.space {
-            Space::Func => d(DeclaredKind::Instance, b"an instance"),
-            Space::Static => d(DeclaredKind::Static, b""),
-            Space::Vtable => d(DeclaredKind::Vtable, b"a vtable"),
-            Space::Tls => d(DeclaredKind::ThreadLocal, b""),
-            Space::Outside | Space::WeakOutside => None,
-        }
-    }
-}
-
 /// A sealed, encoded `bzcode10` record of `e`.
-fn sealed(e: Emitted<'static>) -> RecordBytes<'static> {
+fn sealed(e: Emitted<'static>) -> Result<RecordBytes<'static>, FormError> {
     let mut e = e;
-    declare(&mut e, &BySpace).unwrap();
-    encoded(&seal(e).unwrap(), blaze_own::testing::heap().alloc())
+    declare(&mut e, &BasicDeclares)?;
+    Ok(encoded(&seal(e)?, blaze_own::testing::heap().alloc()))
 }
 
 fn code_of(e: &mut Emitted<'_>, code: &[u32]) {
@@ -149,47 +132,44 @@ fn records_prog<'r>(
 }
 
 /// Exports `bzcode10` records both sequentially and in parallel, checking byte-for-byte determinism.
-fn export_seq_and_par(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Platform) -> (TestBytes, TestBytes) {
+fn export_seq_and_par(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Platform) -> crate::TestResult<(TestBytes, TestBytes)> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut v2s: CapVec<RecordFunction<'_>> = CapVec::new();
+    let mut v2s = LinearGuard::new(CapVec::new(), move |v: CapVec<RecordFunction<'_>>| with alloc = alloc { v.free() });
     with alloc = alloc {
         for &(name, bytes) in named {
-            v2s.push(RecordFunction { symbol: sym(name), record: read(bytes).unwrap(), tier: Tier::Fast });
+            v2s.push(RecordFunction { symbol: sym(name), record: read(bytes)?, tier: Tier::Fast });
         }
     }
     let program = records_prog("tiny", &v2s, data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
     let mut seq = guard_bytes(CapVec::new());
-    with alloc = alloc { export_records(&program, platform, &mut seq) }.unwrap();
+    with alloc = alloc { export_records(&program, platform, &mut seq) }?;
     let mut par = guard_bytes(CapVec::new());
     let runner = ThreadExportRunner::new_forced(4);
-    with alloc = alloc { export_records_par(&program, platform, &mut par, &runner) }.unwrap();
-    with alloc = alloc {
-        v2s.free();
-    }
-    (seq, par)
+    with alloc = alloc { export_records_par(&program, platform, &mut par, &runner) }?;
+    Ok((seq, par))
 }
 
 /// Today's export programs (tiny program on both platforms, static-and-vtable program on macOS)
 /// from `bzcode10` records: sequential and parallel export write identical valid Mach-O / ELF.
 #[test]
-fn optimized_equals_export_for_converted_records() {
+fn optimized_equals_export_for_converted_records() -> crate::TestResult {
     let main = rec(
         &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
         &[(8, func("second"))],
         &[(20, "exit")],
-    );
-    let second = rec(&[MOV_W0_42, RET], &[], &[]);
+    )?;
+    let second = rec(&[MOV_W0_42, RET], &[], &[])?;
     let tiny: [(&str, &[u8]); 2] = [("main", main.as_slice()), ("second", second.as_slice())];
-    let (a, b) = export_seq_and_par(&tiny, &[], Platform::MacosArm64);
+    let (a, b) = export_seq_and_par(&tiny, &[], Platform::MacosArm64)?;
     assert_eq!(&a[..], &b[..], "the Mach-O files differ");
-    check::macho(&b).unwrap();
-    let (c, d) = export_seq_and_par(&tiny, &[], Platform::LinuxArm64);
+    check::macho(&b)?;
+    let (c, d) = export_seq_and_par(&tiny, &[], Platform::LinuxArm64)?;
     assert_eq!(&c[..], &d[..], "the ELF files differ");
-    check::elf(&d).unwrap();
+    check::elf(&d)?;
 
     let st = Target { space: Space::Static, symbol: sym("ANSWER") };
     let vt = Target { space: Space::Vtable, symbol: sym("VTABLE") };
-    let reader = rec(&[ADRP_X0, LDR_X0, LDR_W0_X0, RET], &[(0, st)], &[]);
+    let reader = rec(&[ADRP_X0, LDR_X0, LDR_W0_X0, RET], &[(0, st)], &[])?;
     let answer = 42u64.to_le_bytes();
     let table = [0u8; 8];
     let words = [DataWord { at: 0, target: Some(func("main")), addend: 0 }];
@@ -197,9 +177,10 @@ fn optimized_equals_export_for_converted_records() {
         Data { target: st, bytes: &answer, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
         Data { target: vt, bytes: &table, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
     ];
-    let (e, f) = export_seq_and_par(&[("main", reader.as_slice())], &data, Platform::MacosArm64);
+    let (e, f) = export_seq_and_par(&[("main", reader.as_slice())], &data, Platform::MacosArm64)?;
     assert_eq!(&e[..], &f[..], "the Mach-O files with data differ");
-    check::macho(&f).unwrap();
+    check::macho(&f)?;
+    Ok(())
 }
 
 /// A `bzcode02` record as the optimized tier makes it: `main` calls `second` and the C library's
@@ -207,7 +188,7 @@ fn optimized_equals_export_for_converted_records() {
 /// stub, whose GOT pair reads `exit`'s word; the file passes the Mach-O checker with one bind.
 /// Without the stub the `bl` would have no address to reach.
 #[test]
-fn branch_calls_are_direct_and_c_names_get_one_stub() {
+fn branch_calls_are_direct_and_c_names_get_one_stub() -> crate::TestResult {
     let alloc = blaze_own::testing::heap().alloc();
     let mut m = Emitted::new_in(alloc);
     code_of(&mut m, &[STP, MOV_FP, BL_0, BL_0, LDP, RET]);
@@ -219,20 +200,20 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
         m.text.extend_from_slice(b"exit");
         m.names.push((sym("exit"), 0, 4));
     }
-    let main = sealed(m);
+    let main = sealed(m)?;
     let mut s = Emitted::new_in(alloc);
     code_of(&mut s, &[MOV_W0_42, RET]);
-    let second = sealed(s);
+    let second = sealed(s)?;
     let members = [
-        Member { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("second"), record: read(second.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(main.as_slice())?, tier: Some(Tier::Optimized) },
+        Member { symbol: sym("second"), record: read(second.as_slice())?, tier: Some(Tier::Optimized) },
     ];
-    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
-    let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
-    let (mh, sh) = (home("main"), home("second"));
+    let laid = LinearGuard::new(lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc)?, move |v| with alloc = alloc { v.free() });
+    let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).map(|p| p.at).ok_or("missing placed function");
+    let (mh, sh) = (home("main")?, home("second")?);
     let at = |pc: u64| read32(&laid.text, pc - laid.text_at);
     assert_eq!(bl_target(at(mh + 8), mh + 8), Some(sh));
-    let stub = bl_target(at(mh + 12), mh + 12).unwrap();
+    let stub = bl_target(at(mh + 12), mh + 12).ok_or("missing branch to import stub")?;
     assert_eq!(stub % 16, 0);
     assert_eq!(adrp_ldr_target(at(stub), at(stub + 4), stub), Some(laid.got_at));
     assert_eq!(at(stub + 8), BR_X16);
@@ -240,30 +221,30 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
     assert_eq!(laid.imports[0].name, "exit");
 
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("second"), record: read(second.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(main.as_slice())?, tier: Tier::Optimized },
+        RecordFunction { symbol: sym("second"), record: read(second.as_slice())?, tier: Tier::Optimized },
     ];
     let program = records_prog("tiny", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
     let mut file = guard_bytes(CapVec::new());
-    let summary = with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut file) }.unwrap();
+    let summary = with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut file) }?;
     assert_eq!((summary.optimized, summary.fast), (2, 0));
-    let facts = check::macho(&file).unwrap();
+    let facts = check::macho(&file)?;
     assert_eq!(facts.binds, 1);
 
     // Parallel export matches sequential export byte-for-byte.
     let mut file_par = guard_bytes(CapVec::new());
     let runner = ThreadExportRunner::new_forced(4);
-    with alloc = alloc { export_records_par(&program, Platform::MacosArm64, &mut file_par, &runner) }.unwrap();
+    with alloc = alloc { export_records_par(&program, Platform::MacosArm64, &mut file_par, &runner) }?;
     assert_eq!(file.as_slice(), file_par.as_slice());
 
-    with alloc = alloc { laid.free() };
+    Ok(())
 }
 
 /// A loop's poll (`adrp x16, poll@PAGE; ldr xzr, [x16, poll@PAGEOFF]`, its relocations naming
 /// the runtime's poll page as a C name) becomes two `nop`s and the page is not bound: an exported
 /// file never tiers up. Kept, the poll would name a page no loader can bind.
 #[test]
-fn polls_are_removed_and_their_page_is_not_bound() {
+fn polls_are_removed_and_their_page_is_not_bound() -> crate::TestResult {
     let alloc = blaze_own::testing::heap().alloc();
     let mut m = Emitted::new_in(alloc);
     code_of(&mut m, &[MOV_W0_42, ADRP_X16, LDR_XZR_X16, RET]);
@@ -276,19 +257,19 @@ fn polls_are_removed_and_their_page_is_not_bound() {
         m.text.extend_from_slice(b"blaze_poll_page");
         m.names.push((sym("blaze_poll_page"), 0, 15));
     }
-    let main = sealed(m);
-    let members = [Member { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Some(Tier::Optimized) }];
-    let laid = lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc).unwrap();
+    let main = sealed(m)?;
+    let members = [Member { symbol: sym("main"), record: read(main.as_slice())?, tier: Some(Tier::Optimized) }];
+    let laid = LinearGuard::new(lay_out(&members, &[], sym("main"), None, macho::plan(), 0, alloc)?, move |v| with alloc = alloc { v.free() });
     let at = |pc: u64| read32(&laid.text, pc - laid.text_at);
     assert_eq!((at(laid.entry + 4), at(laid.entry + 8)), (NOP, NOP));
     assert_eq!(laid.imports.len(), 0);
-    with alloc = alloc { laid.free() };
+    Ok(())
 }
 
 /// Rust `Space::Tls` exported from `bzcode10` records via `export_records` and `export_records_par`
 /// matches byte-for-byte on both Mach-O arm64 and ELF arm64 (initialized + zeroed TLS + relro word).
 #[test]
-fn optimized_equals_export_with_rust_tls() {
+fn optimized_equals_export_with_rust_tls() -> crate::TestResult {
     let alloc = blaze_own::testing::heap().alloc();
     let desc_sym = sym("TLS_DESC");
     let ender_sym = sym("tls_ender");
@@ -307,9 +288,9 @@ fn optimized_equals_export_with_rust_tls() {
             e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         }
         e.words.push(blaze_code::record::Word { at: 0, target: i_init, addend: 3 });
-        sealed(e)
+        sealed(e)?
     };
-    let ender_v2 = rec(&[RET], &[], &[]);
+    let ender_v2 = rec(&[RET], &[], &[])?;
     let init_bytes = 40u64.to_le_bytes();
     let data = [
         Data { target: tls_init, bytes: &init_bytes, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
@@ -317,31 +298,32 @@ fn optimized_equals_export_with_rust_tls() {
     ];
     let tls = Some(TlsRuntime { descriptor: desc_sym, ender: ender_sym });
     let v2_funcs = [
-        RecordFunction { symbol: sym("main"), record: read(main_v2.as_slice()).unwrap(), tier: Tier::Fast },
-        RecordFunction { symbol: ender_sym, record: read(ender_v2.as_slice()).unwrap(), tier: Tier::Fast },
+        RecordFunction { symbol: sym("main"), record: read(main_v2.as_slice())?, tier: Tier::Fast },
+        RecordFunction { symbol: ender_sym, record: read(ender_v2.as_slice())?, tier: Tier::Fast },
     ];
     let prog_v2 = records_prog("tls-opt", &v2_funcs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, tls, None);
     let runner = ThreadExportRunner::new_forced(4);
     for platform in [Platform::MacosArm64, Platform::LinuxArm64] {
         let mut a = guard_bytes(CapVec::new());
         let mut b = guard_bytes(CapVec::new());
-        with alloc = alloc { export_records(&prog_v2, platform, &mut a) }.unwrap();
-        with alloc = alloc { export_records_par(&prog_v2, platform, &mut b, &runner) }.unwrap();
+        with alloc = alloc { export_records(&prog_v2, platform, &mut a) }?;
+        with alloc = alloc { export_records_par(&prog_v2, platform, &mut b, &runner) }?;
         assert_eq!(&a[..], &b[..], "export_records and export_records_par must match byte-for-byte with Rust TLS on {platform:?}");
         match platform {
             Platform::MacosArm64 => {
-                let facts = check::macho(&b).unwrap();
+                let facts = check::macho(&b)?;
                 assert!(matches!(facts.mod_init, Some((_, 8))));
             }
             Platform::LinuxArm64 | Platform::LinuxX86_64 => {
-                let facts = check::elf(&b).unwrap();
+                let facts = check::elf(&b)?;
                 assert_eq!(facts.tls, Some((0, 16, 16)));
             }
             Platform::WindowsX86_64 | Platform::WindowsArm64 => {
-                crate::pe::verify_pe32plus(&b).unwrap();
+                crate::pe::verify_pe32plus(&b)?;
             }
         }
     }
+    Ok(())
 }
 
 /// PGO C3 call-chain clustering + hot/cold partitioning + tail-call `b` (`Branch26`) patching:
@@ -350,90 +332,79 @@ fn optimized_equals_export_with_rust_tls() {
 /// (before unrelated `hot_b`), partitions all hot functions before cold `main`/`cold_err`, and
 /// patches the `b` tail-call displacement to `hot_c`'s exact address in valid Mach-O & ELF outputs.
 #[test]
-fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
+fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() -> crate::TestResult {
     let alloc = blaze_own::testing::heap().alloc();
 
     // `main` (cold entry) calls `hot_a` and `cold_err`.
-    let main = icf_branches(&[STP, MOV_FP, BL_0, BL_0, LDP, RET], &[(8, func("hot_a")), (12, func("cold_err"))]);
+    let main = icf_branches(&[STP, MOV_FP, BL_0, BL_0, LDP, RET], &[(8, func("hot_a")), (12, func("cold_err"))])?;
 
     // `hot_a` tail-calls `hot_c` via direct `b` (`Branch26`).
-    let hot_a = icf_branches(&[B_0], &[(0, func("hot_c"))]);
-    let hot_b = rec(&[MOV_W0_1, RET], &[], &[]);
-    let hot_c = rec(&[MOV_W0_2, RET], &[], &[]);
-    let cold_err = rec(&[MOV_W0_3, RET], &[], &[]);
+    let hot_a = icf_branches(&[B_0], &[(0, func("hot_c"))])?;
+    let hot_b = rec(&[MOV_W0_1, RET], &[], &[])?;
+    let hot_c = rec(&[MOV_W0_2, RET], &[], &[])?;
+    let cold_err = rec(&[MOV_W0_3, RET], &[], &[])?;
 
     let members = [
-        Member { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("hot_a"), record: read(hot_a.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("hot_b"), record: read(hot_b.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("hot_c"), record: read(hot_c.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("cold_err"), record: read(cold_err.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(main.as_slice())?, tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_a"), record: read(hot_a.as_slice())?, tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_b"), record: read(hot_b.as_slice())?, tier: Some(Tier::Optimized) },
+        Member { symbol: sym("hot_c"), record: read(hot_c.as_slice())?, tier: Some(Tier::Optimized) },
+        Member { symbol: sym("cold_err"), record: read(cold_err.as_slice())?, tier: Some(Tier::Optimized) },
     ];
     let hot = [sym("hot_a"), sym("hot_b"), sym("hot_c")];
     let profile = Profile { digest: [0x5A; 32], hot: &hot };
-    let laid = lay_out(&members, &[], sym("main"), Some(profile), macho::plan(), 0, alloc).unwrap();
-    let syms: CapVec<Symbol> = with alloc = alloc {
-        let mut v = CapVec::new();
-        for p in laid.placed.iter() {
-            v.push(p.symbol);
-        }
-        v
-    };
-    // C3 clusters `hot_a -> hot_c` tightly before unrelated `hot_b`, and all hot before cold!
-    assert_eq!(syms[0], sym("hot_a"));
-    assert_eq!(syms[1], sym("hot_c"));
-    assert_eq!(syms[2], sym("hot_b"));
-    assert!(syms[3] == sym("main") || syms[3] == sym("cold_err"));
-    assert!(syms[4] == sym("main") || syms[4] == sym("cold_err"));
-    with alloc = alloc {
-        syms.free();
-    }
+    let laid = LinearGuard::new(lay_out(&members, &[], sym("main"), Some(profile), macho::plan(), 0, alloc)?, move |v| with alloc = alloc { v.free() });
+    // C3 clusters hot_a and hot_c before hot_b and both cold functions.
+    let [a, c, b, cold1, cold2] = laid.placed.as_slice() else { return Err("expected five placements".into()) };
+    assert_eq!((a.symbol, c.symbol, b.symbol), (sym("hot_a"), sym("hot_c"), sym("hot_b")));
+    assert!(cold1.symbol == sym("main") || cold1.symbol == sym("cold_err"));
+    assert!(cold2.symbol == sym("main") || cold2.symbol == sym("cold_err"));
 
     // Verify the `b` tail-call instruction in `hot_a` reaches `hot_c` directly!
-    let ha_at = laid.placed[0].at;
-    let hc_at = laid.placed[1].at;
+    let ha_at = a.at;
+    let hc_at = c.at;
     let b_word = read32(&laid.text, ha_at - laid.text_at);
     assert_eq!(b_word >> 26, 0b000101, "tail call must remain an unconditional `b` (not `bl`)");
     assert_eq!(branch_target(b_word, ha_at), Some(hc_at));
-    with alloc = alloc { laid.free() };
 
     // Export both Mach-O and ELF images with this PGO profile and check both!
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read(main.as_slice()).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("hot_a"), record: read(hot_a.as_slice()).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("hot_b"), record: read(hot_b.as_slice()).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("hot_c"), record: read(hot_c.as_slice()).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("cold_err"), record: read(cold_err.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(main.as_slice())?, tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_a"), record: read(hot_a.as_slice())?, tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_b"), record: read(hot_b.as_slice())?, tier: Tier::Optimized },
+        RecordFunction { symbol: sym("hot_c"), record: read(hot_c.as_slice())?, tier: Tier::Optimized },
+        RecordFunction { symbol: sym("cold_err"), record: read(cold_err.as_slice())?, tier: Tier::Optimized },
     ];
     let program = records_prog("pgo_c3", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Abort, None, Some(profile));
     let mut macho_out = guard_bytes(CapVec::new());
-    with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut macho_out) }.unwrap();
-    check::macho(&macho_out).unwrap();
+    with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut macho_out) }?;
+    check::macho(&macho_out)?;
     let mut elf_out = guard_bytes(CapVec::new());
-    with alloc = alloc { export_records(&program, Platform::LinuxArm64, &mut elf_out) }.unwrap();
-    check::elf(&elf_out).unwrap();
+    with alloc = alloc { export_records(&program, Platform::LinuxArm64, &mut elf_out) }?;
+    check::elf(&elf_out)?;
 
     // Verify `export_records_par_with_slots` + `export_records_par_macho_delta` works natively on `Branch26` records!
     let mut base_out = guard_bytes(CapVec::new());
     let runner = ThreadExportRunner::new_forced(2);
-    let (_, _, slots) = with alloc = alloc { export_records_par_with_slots(&program, Platform::MacosArm64, &mut base_out, &runner) }.unwrap();
-    let slots = slots.expect("macOS slot table");
+    let (_, _, slots) = with alloc = alloc { export_records_par_with_slots(&program, Platform::MacosArm64, &mut base_out, &runner) }?;
+    let slots = slots.ok_or("missing macOS slot table")?;
     assert_eq!(base_out.as_slice(), macho_out.as_slice());
-    let hot_c_new_bytes = rec(&[MOV_W0_42, RET], &[], &[]);
+    let hot_c_new_bytes = rec(&[MOV_W0_42, RET], &[], &[])?;
     let delta = with alloc = alloc {
         export_records_par_macho_delta(
             base_out.as_slice(),
             &slots,
-            &[(sym("hot_c"), read(hot_c_new_bytes.as_slice()).unwrap())],
+            &[(sym("hot_c"), read(hot_c_new_bytes.as_slice())?)],
             &runner,
-        ).unwrap()
+        )?
     };
     match delta {
         DeltaResult::Patched { bytes, .. } => {
-            check::macho(&guard_bytes(bytes)).expect("delta-patched bzcode10 Mach-O must validate");
+            check::macho(&guard_bytes(bytes))?;
         }
         DeltaResult::RequiresFullLink(why) => panic!("expected bzcode10 delta patch to succeed, got {why}"),
     }
+    Ok(())
 }
 
 /// System V AMD64 (`Platform::LinuxX86_64`) ELF64 export via `export_optimized`:
@@ -446,7 +417,7 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
 /// - bit-for-bit determinism across repeated exports and reversed function input order
 /// - `Entry::RustMain`, `Entry::LangStart`, and Variant II `PT_TLS` + `tls_init`!
 #[test]
-fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
+fn x86_64_elf_export_is_deterministic_and_structurally_valid() -> crate::TestResult {
     let alloc = blaze_own::testing::heap().alloc();
     let st = Target { space: Space::Static, symbol: sym("ANSWER") };
     let vt = Target { space: Space::Vtable, symbol: sym("VTABLE") };
@@ -476,14 +447,14 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
         m.text.extend_from_slice(b"exit");
         m.names.push((sym("exit"), 0, 4));
     }
-    let main_rec = sealed(m);
+    let main_rec = sealed(m)?;
 
     let mut h = Emitted::new_in(alloc);
     with alloc = alloc {
         h.is_x86_64 = true;
         h.code.extend_from_slice(&[0xB8, 42, 0, 0, 0, 0xC3]); // mov eax, 42; ret
     }
-    let helper_rec = sealed(h);
+    let helper_rec = sealed(h)?;
 
     let mut tf = Emitted::new_in(alloc);
     with alloc = alloc {
@@ -491,7 +462,7 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
         tf.targets.push(func("helper"));
         tf.relocs.push(Reloc { at: 2, in_relro: false, kind: RelocKind::GotPc32, target: 0, addend: -4 });
     }
-    let tail_rec = sealed(tf);
+    let tail_rec = sealed(tf)?;
 
     let answer_bytes = 42u64.to_le_bytes();
     let vtable_bytes = [0u8; 16];
@@ -506,46 +477,45 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     ];
 
     let members = [
-        Member { symbol: sym("main"), record: read(main_rec.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("helper"), record: read(helper_rec.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
-        Member { symbol: sym("tail_fn"), record: read(tail_rec.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+        Member { symbol: sym("main"), record: read(main_rec.as_slice())?, tier: Some(Tier::Optimized) },
+        Member { symbol: sym("helper"), record: read(helper_rec.as_slice())?, tier: Some(Tier::Optimized) },
+        Member { symbol: sym("tail_fn"), record: read(tail_rec.as_slice())?, tier: Some(Tier::Optimized) },
     ];
-    let laid = lay_out(&members, &data, sym("main"), None, elf::plan_x86_64(), 0, alloc).unwrap();
-    let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).unwrap().at;
-    let (mh, hh, th) = (home("main"), home("helper"), home("tail_fn"));
-    let ans_at = laid.data_home(st).unwrap();
-    let read_i32 = |pc: u64| -> i32 {
-        let off = usize::try_from(pc - laid.text_at).unwrap();
-        i32::from_le_bytes([laid.text[off], laid.text[off + 1], laid.text[off + 2], laid.text[off + 3]])
+    let laid = LinearGuard::new(lay_out(&members, &data, sym("main"), None, elf::plan_x86_64(), 0, alloc)?, move |v| with alloc = alloc { v.free() });
+    let home = |name: &str| laid.placed.iter().find(|p| p.symbol == sym(name)).map(|p| p.at).ok_or("missing placed function");
+    let (mh, hh, th) = (home("main")?, home("helper")?, home("tail_fn")?);
+    let ans_at = laid.data_home(st).ok_or("missing static data")?;
+    let rip_target = |disp_pc: u64| -> crate::TestResult<u64> {
+        let off = usize::try_from(disp_pc - laid.text_at)?;
+        let disp = i32::from_le_bytes(laid.text[off..off + 4].try_into()?);
+        Ok((disp_pc + 4).wrapping_add_signed(i64::from(disp)))
     };
-    let rip_target = |disp_pc: u64| -> u64 { (disp_pc + 4).wrapping_add_signed(i64::from(read_i32(disp_pc))) };
 
     // Verify direct call, relaxed call, relaxed mov->lea, relaxed tail jmp, and PLT stub.
-    assert_eq!(rip_target(mh + 5), hh, "direct Pc32 call must reach helper");
-    let call_relax_off = usize::try_from(mh + 9 - laid.text_at).unwrap();
+    assert_eq!(rip_target(mh + 5)?, hh, "direct Pc32 call must reach helper");
+    let call_relax_off = usize::try_from(mh + 9 - laid.text_at)?;
     assert_eq!(&laid.text[call_relax_off..call_relax_off + 2], &[0x90, 0xE8], "GotPc32 call relaxed to nop+call rel32");
-    assert_eq!(rip_target(mh + 11), th, "relaxed GotPc32 call must reach tail_fn");
-    let mov_relax_off = usize::try_from(mh + 15 - laid.text_at).unwrap();
+    assert_eq!(rip_target(mh + 11)?, th, "relaxed GotPc32 call must reach tail_fn");
+    let mov_relax_off = usize::try_from(mh + 15 - laid.text_at)?;
     assert_eq!(&laid.text[mov_relax_off..mov_relax_off + 3], &[0x48, 0x8D, 0x05], "GotPc32 mov relaxed to lea");
-    assert_eq!(rip_target(mh + 18), ans_at, "relaxed GotPc32 lea must reach ANSWER");
-    let tail_relax_off = usize::try_from(th - laid.text_at).unwrap();
+    assert_eq!(rip_target(mh + 18)?, ans_at, "relaxed GotPc32 lea must reach ANSWER");
+    let tail_relax_off = usize::try_from(th - laid.text_at)?;
     assert_eq!(&laid.text[tail_relax_off..tail_relax_off + 2], &[0x90, 0xE9], "GotPc32 jmp relaxed to nop+jmp rel32");
-    assert_eq!(rip_target(th + 2), hh, "relaxed GotPc32 jmp must reach helper");
+    assert_eq!(rip_target(th + 2)?, hh, "relaxed GotPc32 jmp must reach helper");
 
-    let exit_stub = rip_target(mh + 23);
+    let exit_stub = rip_target(mh + 23)?;
     assert_eq!(exit_stub % 16, 0, "x86-64 PLT stub must be 16-byte aligned");
-    let stub_off = usize::try_from(exit_stub - laid.text_at).unwrap();
+    let stub_off = usize::try_from(exit_stub - laid.text_at)?;
     assert_eq!(&laid.text[stub_off..stub_off + 2], &[0xFF, 0x25], "x86-64 PLT stub must be jmp [rip+disp32]");
-    let exit_got = rip_target(exit_stub + 2);
-    let exit_idx = laid.imports.iter().position(|it| it.name == "exit").unwrap();
-    assert_eq!(exit_got, laid.got_at + 8 * u64::try_from(exit_idx).unwrap());
-    with alloc = alloc { laid.free() };
+    let exit_got = rip_target(exit_stub + 2)?;
+    let exit_idx = laid.imports.iter().position(|it| it.name == "exit").ok_or("missing exit import")?;
+    assert_eq!(exit_got, laid.got_at + 8 * u64::try_from(exit_idx)?);
 
     // Full ELF64 export: determinism across repeat + reversed input order + parallel runner.
     let fs = [
-        RecordFunction { symbol: sym("main"), record: read(main_rec.as_slice()).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("helper"), record: read(helper_rec.as_slice()).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("tail_fn"), record: read(tail_rec.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(main_rec.as_slice())?, tier: Tier::Optimized },
+        RecordFunction { symbol: sym("helper"), record: read(helper_rec.as_slice())?, tier: Tier::Optimized },
+        RecordFunction { symbol: sym("tail_fn"), record: read(tail_rec.as_slice())?, tier: Tier::Optimized },
     ];
     let fs_rev = [fs[2], fs[1], fs[0]];
     let prog = records_prog("tiny_x64", &fs, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
@@ -553,15 +523,15 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     let mut out1 = guard_bytes(CapVec::new());
     let mut out2 = guard_bytes(CapVec::new());
     let mut out3 = guard_bytes(CapVec::new());
-    let summary = with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut out1) }.unwrap();
+    let summary = with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut out1) }?;
     let runner = ThreadExportRunner::new_forced(4);
-    with alloc = alloc { export_records_par(&prog, Platform::LinuxX86_64, &mut out2, &runner) }.unwrap();
-    with alloc = alloc { export_records(&prog_rev, Platform::LinuxX86_64, &mut out3) }.unwrap();
+    with alloc = alloc { export_records_par(&prog, Platform::LinuxX86_64, &mut out2, &runner) }?;
+    with alloc = alloc { export_records(&prog_rev, Platform::LinuxX86_64, &mut out3) }?;
     assert_eq!(out1.as_slice(), out2.as_slice(), "x86-64 ELF export must be deterministic across parallel workers");
     assert_eq!(out1.as_slice(), out3.as_slice(), "x86-64 ELF export must be order-independent");
     assert_eq!(summary.platform, Platform::LinuxX86_64);
 
-    let facts = check::elf_x86_64(&out1).expect("valid EM_X86_64 ELF64");
+    let facts = check::elf_x86_64(&out1)?;
     assert_eq!(facts.machine, elf::EM_X86_64);
     assert_eq!(facts.relative, 1, "1 R_X86_64_RELATIVE for vtable->helper");
     assert_eq!(facts.binds, 4, "4 binds: 3 R_X86_64_GLOB_DAT (__libc_start_main, exit, stdout) + 1 R_X86_64_64 (vtable->stdout)");
@@ -572,17 +542,17 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
         ls.is_x86_64 = true;
         ls.code.extend_from_slice(&[0x31, 0xC0, 0xC3]);
     }
-    let ls_rec = sealed(ls);
+    let ls_rec = sealed(ls)?;
     let mut ender = Emitted::new_in(alloc);
     with alloc = alloc {
         ender.is_x86_64 = true;
         ender.code.extend_from_slice(&[0xC3]);
     }
-    let ender_rec = sealed(ender);
+    let ender_rec = sealed(ender)?;
     let tls_fs = [
-        RecordFunction { symbol: sym("main"), record: read(helper_rec.as_slice()).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("lang_start"), record: read(ls_rec.as_slice()).unwrap(), tier: Tier::Optimized },
-        RecordFunction { symbol: sym("tls_ender"), record: read(ender_rec.as_slice()).unwrap(), tier: Tier::Optimized },
+        RecordFunction { symbol: sym("main"), record: read(helper_rec.as_slice())?, tier: Tier::Optimized },
+        RecordFunction { symbol: sym("lang_start"), record: read(ls_rec.as_slice())?, tier: Tier::Optimized },
+        RecordFunction { symbol: sym("tls_ender"), record: read(ender_rec.as_slice())?, tier: Tier::Optimized },
     ];
     let tls_data = [Data {
         target: Target { space: Space::Tls, symbol: sym("MY_TLS") },
@@ -599,10 +569,11 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     ] {
         let mut out = guard_bytes(CapVec::new());
         let p = records_prog("tls_x64", &tls_fs, &tls_data, entry, Panic::Abort, tls_rt, None);
-        with alloc = alloc { export_records(&p, Platform::LinuxX86_64, &mut out) }.unwrap();
-        let f = check::elf_x86_64(&out).expect("valid x86-64 ELF with TLS");
+        with alloc = alloc { export_records(&p, Platform::LinuxX86_64, &mut out) }?;
+        let f = check::elf_x86_64(&out)?;
         assert_eq!(f.tls, Some((0, 16, 16)), "x86-64 PT_TLS must reserve 16-byte own+hosted ROOT slots aligned to 16");
     }
+    Ok(())
 }
 
 /// Planted-bug controls (Rule 53) proving `check::elf_x86_64` and `export_records` catch:
@@ -611,27 +582,27 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
 /// 3. Corrupted `PT_INTERP` dynamic linker path
 /// 4. An AArch64 relocation (`Branch26`) fed into a `Platform::LinuxX86_64` export.
 #[test]
-fn x86_64_planted_bugs_are_caught_by_elf_checker() {
+fn x86_64_planted_bugs_are_caught_by_elf_checker() -> crate::TestResult {
     let alloc = blaze_own::testing::heap().alloc();
     let mut m = Emitted::new_in(alloc);
     with alloc = alloc {
         m.is_x86_64 = true;
         m.code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
     }
-    let main_rec = sealed(m);
-    let fs = [RecordFunction { symbol: sym("main"), record: read(main_rec.as_slice()).unwrap(), tier: Tier::Optimized }];
+    let main_rec = sealed(m)?;
+    let fs = [RecordFunction { symbol: sym("main"), record: read(main_rec.as_slice())?, tier: Tier::Optimized }];
     let prog = records_prog("plant_x64", &fs, &[], Entry::CMain { main: sym("main") }, Panic::Abort, None, None);
 
     // Baseline clean x86-64 ELF passes.
     let mut clean = guard_bytes(CapVec::new());
-    with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut clean) }.unwrap();
-    check::elf_x86_64(&clean).unwrap();
+    with alloc = alloc { export_records(&prog, Platform::LinuxX86_64, &mut clean) }?;
+    check::elf_x86_64(&clean)?;
 
     // Control 1: Wrong `e_machine`.
     let mut wrong_machine = guard_bytes(CapVec::new());
     with alloc = alloc {
         export_with_plant(&prog, Platform::LinuxX86_64, &mut wrong_machine, Plant::WrongElfMachine)
-    }.unwrap();
+    }?;
     assert!(check::elf_x86_64(&wrong_machine).is_err(), "WrongElfMachine must be caught by elf_x86_64");
     assert!(check::elf(&wrong_machine).is_err(), "WrongElfMachine with x86-64 PT_INTERP/relocs must fail check::elf");
 
@@ -639,33 +610,29 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     let mut wrong_reloc = guard_bytes(CapVec::new());
     with alloc = alloc {
         export_with_plant(&prog, Platform::LinuxX86_64, &mut wrong_reloc, Plant::WrongElfRelocArch)
-    }.unwrap();
+    }?;
     assert!(
         matches!(check::elf_x86_64(&wrong_reloc), Err(CheckError::Field { what: "a relocation's type", .. })),
         "WrongElfRelocArch must be caught by elf_x86_64"
     );
 
     // Control 3: Corrupted PT_INTERP path (swap `/lib64/ld-linux-x86-64.so.2` -> `/lib/ld-linux-aarch64.so.1`).
-    let mut bad_interp = with alloc = alloc {
-        CapVec::from_slice(&clean)
-    };
+    let mut bad_interp = guard_bytes(with alloc = alloc { CapVec::from_slice(&clean) });
     let needle = b"/lib64/ld-linux-x86-64.so.2";
-    let at = bad_interp.windows(needle.len()).position(|w| w == needle).expect("interp in clean x86-64 ELF");
+    let at = bad_interp.windows(needle.len()).position(|w| w == needle).ok_or("missing interpreter in clean x86-64 ELF")?;
     bad_interp[at..at + 6].copy_from_slice(b"/lib32");
     assert!(
         matches!(check::elf_x86_64(&bad_interp), Err(CheckError::Field { what: "PT_INTERP's dynamic linker path", .. })),
         "corrupted PT_INTERP must be caught"
     );
-    with alloc = alloc {
-        bad_interp.free();
-    }
 
     // Control 4: AArch64 `Branch26` relocation rejected on `Platform::LinuxX86_64`.
-    let arm_rec = icf_branches(&[BL_0, RET], &[(0, func("main"))]);
-    let bad_fs = [RecordFunction { symbol: sym("main"), record: read(arm_rec.as_slice()).unwrap(), tier: Tier::Optimized }];
+    let arm_rec = icf_branches(&[BL_0, RET], &[(0, func("main"))])?;
+    let bad_fs = [RecordFunction { symbol: sym("main"), record: read(arm_rec.as_slice())?, tier: Tier::Optimized }];
     let bad_prog = RecordsProgramIn { functions: &bad_fs, ..prog };
     let mut out = guard_bytes(CapVec::new());
     assert!(matches!(with alloc = alloc { export_records(&bad_prog, Platform::LinuxX86_64, &mut out) }, Err(ExportError::Place(_))));
+    Ok(())
 }
 
 /// Writes a Linux x86-64 native shared object (`.so`) via `native_so::write`, verifies `EM_X86_64`
@@ -673,7 +640,7 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
 /// and round-trips its BNL2 descriptor via `blaze_native::descriptor::read(..., Platform::LinuxX86_64)`.
 #[test]
 #[cfg(feature = "native")]
-fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
+fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() -> crate::TestResult {
     let alloc = blaze_own::testing::heap().alloc();
     let page = Layout::LINUX_X86_64.page; // 0x1000
     let text_at = page; // 0x1000
@@ -694,10 +661,12 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
         pointer_at: data_at + 0x30,
         name_at: data_at + 48,
     };
+    let address = Addr56::new(text_at).ok_or("text address exceeds 56 bits")?;
+    let bytes_len = usize::try_from(init_end - page)?;
+    let d_off = usize::try_from(data_at - page)?;
     let img = with alloc = alloc {
         let mut bytes = CapVec::new();
-        bytes.resize(usize::try_from(init_end - page).unwrap(), 0u8);
-        let d_off = usize::try_from(data_at - page).unwrap();
+        bytes.resize(bytes_len, 0u8);
         bytes[d_off..d_off + 48].copy_from_slice(&desc.to_bytes());
 
         let mut regions = CapVec::new();
@@ -722,7 +691,7 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
         let mut exports = CapVec::new();
         exports.push((b"__blaze_native_v1".as_slice(), data_at));
         let mut fixups = CapVec::new();
-        fixups.push(NativeFixup { at: got_at, to: NativeFixTo::Rebase { address: Addr56::new(text_at).unwrap(), high8: 0 } });
+        fixups.push(NativeFixup { at: got_at, to: NativeFixTo::Rebase { address, high8: 0 } });
         fixups.push(NativeFixup { at: got_at + 8, to: NativeFixTo::Import { index: 0, addend: 0 } });
         fixups.push(NativeFixup { at: data_at + 0x30, to: NativeFixTo::Import { index: 0, addend: 4 } });
         let mut tls = CapVec::new();
@@ -749,29 +718,33 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
     };
 
     let mut so = guard_bytes(CapVec::new());
-    with alloc = alloc { native_so::write(&img, "libx64test.so", &mut so) }.expect("x86-64 native_so::write");
+    let written = with alloc = alloc { native_so::write(&img, "libx64test.so", &mut so) };
     img.drop_with(alloc);
+    assert_eq!(written, Ok(()));
     assert_eq!(u16::from_le_bytes([so[18], so[19]]), elf::EM_X86_64, "native .so must stamp EM_X86_64");
 
     // Round-trip BNL2 descriptor through `blaze_native::descriptor::read`.
-    let (got_desc, names) = descriptor::read(&so, NativePlatform::LinuxX86_64).expect("x86-64 descriptor::read");
+    let (got_desc, names) = match descriptor::read(&so, NativePlatform::LinuxX86_64) {
+        Ok(pair) => pair,
+        Err(error) => panic!("invalid x86-64 descriptor: {error:?}"),
+    };
     assert_eq!(got_desc, desc);
     assert!(names.is_empty());
 
     // Verify `.rela.dyn` contains x86-64 relocation codes (RELATIVE=8, GLOB_DAT=6, 64=1, TPOFF64=18).
-    let shoff = usize::try_from(u64::from_le_bytes(so[40..48].try_into().unwrap())).unwrap();
+    let shoff = usize::try_from(u64::from_le_bytes(so[40..48].try_into()?))?;
     let shnum = usize::from(u16::from_le_bytes([so[60], so[61]]));
-    let mut rel_types = CapVec::new();
+    let mut rel_types = LinearGuard::new(CapVec::new(), move |v: CapVec<u64>| with alloc = alloc { v.free() });
     for s in 0..shnum {
         let h = shoff + s * 64;
-        let kind = u32::from_le_bytes(so[h + 4..h + 8].try_into().unwrap());
+        let kind = u32::from_le_bytes(so[h + 4..h + 8].try_into()?);
         if kind == 4 {
             // SHT_RELA
-            let off = usize::try_from(u64::from_le_bytes(so[h + 24..h + 32].try_into().unwrap())).unwrap();
-            let sz = usize::try_from(u64::from_le_bytes(so[h + 32..h + 40].try_into().unwrap())).unwrap();
+            let off = usize::try_from(u64::from_le_bytes(so[h + 24..h + 32].try_into()?))?;
+            let sz = usize::try_from(u64::from_le_bytes(so[h + 32..h + 40].try_into()?))?;
             let mut cur = off;
             while cur < off + sz {
-                let info = u64::from_le_bytes(so[cur + 8..cur + 16].try_into().unwrap());
+                let info = u64::from_le_bytes(so[cur + 8..cur + 16].try_into()?);
                 with alloc = alloc {
                     rel_types.push(info & 0xFFFF_FFFF);
                 }
@@ -783,12 +756,10 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
         rel_types.as_slice(),
         &[elf::R_X86_64_RELATIVE, elf::R_X86_64_GLOB_DAT, elf::R_X86_64_TPOFF64, elf::R_X86_64_64]
     );
-    with alloc = alloc {
-        rel_types.free();
-    }
+    Ok(())
 }
 
-fn icf_branches(code: &[u32], sites: &[(u32, Target)]) -> RecordBytes<'static> {
+fn icf_branches(code: &[u32], sites: &[(u32, Target)]) -> Result<RecordBytes<'static>, FormError> {
     let mut emitted = Emitted::new_in(blaze_own::testing::heap().alloc());
     code_of(&mut emitted, code);
     with alloc = emitted.allocator() {
@@ -802,7 +773,7 @@ fn icf_branches(code: &[u32], sites: &[(u32, Target)]) -> RecordBytes<'static> {
     sealed(emitted)
 }
 
-fn icf_thunk(code: &[u32], target: Target) -> RecordBytes<'static> {
+fn icf_thunk(code: &[u32], target: Target) -> Result<RecordBytes<'static>, FormError> {
     let mut emitted = Emitted::new_in(blaze_own::testing::heap().alloc());
     code_of(&mut emitted, code);
     let target = emitted.target(target);
@@ -818,7 +789,7 @@ fn icf_thunk(code: &[u32], target: Target) -> RecordBytes<'static> {
 /// read-only data share an aligned address and a single loader fixup.
 #[test]
 fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
-    blaze_sim::check(Config::cases(32), |tape| {
+    let case = |tape: &blaze_sim::Tape| -> crate::TestResult {
         let alloc = blaze_own::testing::heap().alloc();
         let names = [
             "main", "leaf_a", "leaf_b", "caller_a", "caller_b", "rec_a", "rec_b",
@@ -859,38 +830,41 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             icf_branches(
                 &[STP, MOV_FP, BL_0, BL_0, LDP, RET],
                 &[(8, func(first_caller)), (12, func(second_caller))],
-            ),
-            rec(&leaf, &[], &[]),
-            rec(&leaf, &[], &[]),
-            icf_branches(&caller, &[(0, func(first_leaf))]),
-            icf_branches(&caller, &[(0, func(second_leaf))]),
-            icf_branches(&recursive, &[(4, func("rec_a"))]),
-            icf_branches(&recursive, &[(4, func("rec_b"))]),
-            rec(&load, &[(0, r_a)], &[]),
-            rec(&load, &[(0, r_b)], &[]),
-            icf_thunk(&thunk, r_a),
-            icf_thunk(&thunk, distinct),
-            icf_thunk(&thunk, distinct),
+            )?,
+            rec(&leaf, &[], &[])?,
+            rec(&leaf, &[], &[])?,
+            icf_branches(&caller, &[(0, func(first_leaf))])?,
+            icf_branches(&caller, &[(0, func(second_leaf))])?,
+            icf_branches(&recursive, &[(4, func("rec_a"))])?,
+            icf_branches(&recursive, &[(4, func("rec_b"))])?,
+            rec(&load, &[(0, r_a)], &[])?,
+            rec(&load, &[(0, r_b)], &[])?,
+            icf_thunk(&thunk, r_a)?,
+            icf_thunk(&thunk, distinct)?,
+            icf_thunk(&thunk, distinct)?,
         ];
-        let functions = core::array::from_fn::<_, 12, _>(|i| RecordFunction {
-            symbol: sym(names[i]), record: read(records[i].as_slice()).unwrap(), tier: Tier::Optimized,
-        });
+        let mut functions = [RecordFunction {
+            symbol: sym(names[0]), record: read(records[0].as_slice())?, tier: Tier::Optimized,
+        }; 12];
+        for ((f, name), bytes) in functions.iter_mut().zip(names).zip(&records).skip(1) {
+            *f = RecordFunction { symbol: sym(name), record: read(bytes.as_slice())?, tier: Tier::Optimized };
+        }
         let members = functions.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
         let order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
         let mut by_symbol = order;
-        by_symbol.sort_unstable_by_key(|&i| members[usize::try_from(i).expect("fixture index")].symbol);
+        by_symbol.sort_unstable_by_key(|&i| members[idx(i)].symbol);
         let mut by_target = [0, 1, 2, 3];
-        by_target.sort_unstable_by_key(|&i| data[usize::try_from(i).expect("fixture index")].target);
+        by_target.sort_unstable_by_key(|&i| data[idx(i)].target);
         let runner = ThreadExportRunner::new_forced(2 + tape.index(3, "export worker count"));
         with alloc = alloc {
             let dedup = LinearGuard::new(
-                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[]).unwrap(),
+                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[]).map_err(ExportError::from)?,
                 move |v| with alloc = alloc { v.free() },
             );
             let plan = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
                     &members, &order, &by_symbol, &data, &by_target, Some(&dedup), &[], false, &runner, NoPlant,
-                ).unwrap(),
+                )?,
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(icf::verify_icf_soundness(
@@ -906,7 +880,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             assert_eq!(plan.stats.rodata_deduped_bytes, 16);
 
             let pinned_dedup = LinearGuard::new(
-                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[r_b.symbol]).unwrap(),
+                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[r_b.symbol]).map_err(ExportError::from)?,
                 move |v| with alloc = alloc { v.free() },
             );
             assert_ne!(pinned_dedup.rep[0], pinned_dedup.rep[1]);
@@ -914,7 +888,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
                 icf::fold_records_fixed_point_par(
                     &members, &order, &by_symbol, &data, &by_target, Some(&pinned_dedup),
                     &[sym("leaf_b")], false, &runner, NoPlant,
-                ).unwrap(),
+                )?,
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(pinned_plan.rep[2], 2);
@@ -924,20 +898,20 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             let recursive_only = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
                     &members, &[5, 6], &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner, NoPlant,
-                ).unwrap(),
+                )?,
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(recursive_only.rep.as_slice(), &[0, 0]);
             assert_eq!(recursive_only.stats.icf_rounds, 1);
 
             let laid = LinearGuard::new(
-                lay_out(&members, &data, sym("main"), None, macho::plan(), 0, alloc).unwrap(),
+                lay_out(&members, &data, sym("main"), None, macho::plan(), 0, alloc)?,
                 move |v| with alloc = alloc { v.free() },
             );
-            let data_at = |target| laid.placed_data.iter().find(|p| p.target == target).unwrap().at;
-            let folded_data = data_at(r_a);
-            assert_eq!(folded_data, data_at(r_b));
-            assert_ne!(data_at(distinct), data_at(identical_static));
+            let data_at = |target| laid.placed_data.iter().find(|p| p.target == target).map(|p| p.at).ok_or("missing placed data");
+            let folded_data = data_at(r_a)?;
+            assert_eq!(folded_data, data_at(r_b)?);
+            assert_ne!(data_at(distinct)?, data_at(identical_static)?);
             assert_eq!(folded_data % 32, 0);
             assert_eq!(laid.fixups.iter().filter(|fixup| fixup.at == folded_data + 8).count(), 1);
         }
@@ -947,9 +921,9 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
         );
         let mut seq = guard_bytes(CapVec::new());
         let mut par = guard_bytes(CapVec::new());
-        let exported = with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut seq) }.unwrap();
+        let exported = with alloc = alloc { export_records(&program, Platform::MacosArm64, &mut seq) }?;
         let (parallel, _) =
-            with alloc = alloc { export_records_par(&program, Platform::MacosArm64, &mut par, &runner) }.unwrap();
+            with alloc = alloc { export_records_par(&program, Platform::MacosArm64, &mut par, &runner) }?;
         assert!(exported.icf_merged_fns >= 3);
         assert!(exported.rodata_deduped_bytes > 0);
         assert!(exported.icf_param_merged_fns > 0);
@@ -966,39 +940,40 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
         );
         let mut permuted = guard_bytes(CapVec::new());
         let (permuted_export, _) =
-            with alloc = alloc { export_records_par(&permuted_program, Platform::MacosArm64, &mut permuted, &runner) }
-                .unwrap();
+            with alloc = alloc { export_records_par(&permuted_program, Platform::MacosArm64, &mut permuted, &runner) }?;
         assert_eq!(exported, permuted_export);
         assert_eq!(seq.as_slice(), permuted.as_slice());
-    });
+        Ok(())
+    };
+    blaze_sim::check(Config::cases(32), |tape| case(tape).map_err(blaze_sim::Broken::Oracle));
 }
 
 #[test]
 fn the_oracle_catches_merge_non_identical_icf() {
-    blaze_sim::check(Config::cases(32), |tape| {
+    let case = |tape: &blaze_sim::Tape| -> crate::TestResult {
         let alloc = blaze_own::testing::heap().alloc();
         let mut code = [NOP; 8];
         let at = tape.index(code.len(), "branch position");
         code[at] = B_0;
-        let at = u32::try_from(at * 4).unwrap();
-        let a = icf_branches(&code, &[(at, func("g1"))]);
-        let b = icf_branches(&code, &[(at, func("g2"))]);
-        let g1 = rec(&[MOV_W0_1, RET], &[], &[]);
-        let g2 = rec(&[MOV_W0_2, RET], &[], &[]);
+        let at = u32::try_from(at * 4)?;
+        let a = icf_branches(&code, &[(at, func("g1"))])?;
+        let b = icf_branches(&code, &[(at, func("g2"))])?;
+        let g1 = rec(&[MOV_W0_1, RET], &[], &[])?;
+        let g2 = rec(&[MOV_W0_2, RET], &[], &[])?;
         let members = [
-            Member { symbol: sym("a"), record: read(a.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
-            Member { symbol: sym("b"), record: read(b.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
-            Member { symbol: sym("g1"), record: read(g1.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
-            Member { symbol: sym("g2"), record: read(g2.as_slice()).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("a"), record: read(a.as_slice())?, tier: Some(Tier::Optimized) },
+            Member { symbol: sym("b"), record: read(b.as_slice())?, tier: Some(Tier::Optimized) },
+            Member { symbol: sym("g1"), record: read(g1.as_slice())?, tier: Some(Tier::Optimized) },
+            Member { symbol: sym("g2"), record: read(g2.as_slice())?, tier: Some(Tier::Optimized) },
         ];
         let order = [0, 1, 2, 3];
         let mut by_symbol = order;
-        by_symbol.sort_unstable_by_key(|&i| members[usize::try_from(i).expect("fixture index")].symbol);
+        by_symbol.sort_unstable_by_key(|&i| members[idx(i)].symbol);
         with alloc = alloc {
             let clean = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
                     &members, &order, &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner, NoPlant,
-                ).unwrap(),
+                )?,
                 move |v| with alloc = alloc { v.free() },
             );
             let verify = |plan: &icf::IcfPlan| {
@@ -1013,11 +988,13 @@ fn the_oracle_catches_merge_non_identical_icf() {
                 icf::fold_records_fixed_point_par(
                     &members, &order, &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
                     Plant::MergeNonIdenticalIcf,
-                ).unwrap(),
+                )?,
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(planted.rep.as_slice(), &[0, 0, 2, 3]);
             assert_eq!(verify(&planted), Err(icf::VerifyError::InvalidFold { canonical: 0, member: 1 }));
         }
-    });
+        Ok(())
+    };
+    blaze_sim::check(Config::cases(32), |tape| case(tape).map_err(blaze_sim::Broken::Oracle));
 }

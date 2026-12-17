@@ -1168,7 +1168,8 @@ impl<'a> FileItemsView<'a> {
 
 impl DropWith<Alloc<'_>> for OwnedFileItems {
     fn drop_with(self, alloc: Alloc<'_>) {
-        self.0.drop_with(alloc);
+        let Self(blocks) = self;
+        blocks.drop_with(alloc);
     }
 }
 

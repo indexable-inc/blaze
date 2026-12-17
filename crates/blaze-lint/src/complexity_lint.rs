@@ -23,7 +23,7 @@
 
 use blaze_hash::cap::Map;
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-use blaze_own::{Alloc, cap::{BTreeMap, BTreeSet, Vec}};
+use blaze_own::{Alloc, cap::{BTreeMap, BTreeSet, Vec}, replace_linear, swap_linear};
 use bstd::int::Int as _;
 
 use crate::engine::{Cand, K, NO_MATCH_POS, Plan, Tok as EngineTok};
@@ -2544,11 +2544,10 @@ fn handle_method_call(
     });
 }
 
-// Each allocator maps to all reachable receiver declarations. Keep their
-// reverse order too: crossing a loop boundary retires only declarations
-// inside the parent. A receiver pair is retired or reported at most once.
+// Index the same pair in both directions. Reporting drains one allocator,
+// retirement drains a suffix of declarations. Both trees own only scalars.
 struct PushPaths {
-    groups: BTreeMap<u32, BTreeSet<usize>>,
+    groups: BTreeMap<(u32, usize), ()>,
     declarations: BTreeSet<(usize, u32)>,
     interleaved: BTreeSet<u32>,
 }
@@ -2564,16 +2563,14 @@ impl PushPaths {
         Self { groups: BTreeMap::new(), declarations: BTreeSet::new(), interleaved: BTreeSet::new() }
     }
 
+    fn receivers(&self, group: u32) -> impl Iterator<Item = usize> + '_ {
+        self.groups.range((group, 0)..=(group, usize::MAX)).map(|(&(_, var), _)| var)
+    }
+
     fn record(&mut self, group: u32, var: usize) using alloc: Alloc<'_> {
-        if let Some(vars) = self.groups.get_mut(&group) {
-            let _was_new = vars.insert(var);
-            if vars.len() > 1 {
-                let _was_new = self.interleaved.insert(group);
-            }
-        } else {
-            let mut vars = BTreeSet::new();
-            let _was_new = vars.insert(var);
-            let _previous = self.groups.insert(group, vars);
+        let _previous = self.groups.insert((group, var), ());
+        if self.receivers(group).nth(1).is_some() {
+            let _was_new = self.interleaved.insert(group);
         }
         let _was_new = self.declarations.insert((var, group));
     }
@@ -2582,28 +2579,23 @@ impl PushPaths {
     // pairs into the larger to bound total moves by O(pushes log pushes).
     fn merge(&mut self, mut other: Self, join: Join) using alloc: Alloc<'_> {
         if self.declarations.len() < other.declarations.len() {
-            core::mem::swap(self, &mut other);
+            swap_linear(self, &mut other);
         }
-        for &pair in other.declarations.iter() {
-            let _was_new = self.declarations.insert(pair);
+        // Compare before merging. Distinct receivers from alternatives on
+        // just one side do not prove interleaving. Two distinct keys suffice.
+        if matches!(join, Join::Sequence) {
+            for &(var, group) in other.declarations.iter() {
+                if self.receivers(group).take(2).any(|seen| seen != var) {
+                    let _was_new = self.interleaved.insert(group);
+                }
+            }
+        }
+        for &(var, group) in other.declarations.iter() {
+            let _was_new = self.declarations.insert((var, group));
+            let _previous = self.groups.insert((group, var), ());
         }
         for &group in other.interleaved.iter() {
             let _was_new = self.interleaved.insert(group);
-        }
-        while let Some((group, incoming)) = other.groups.pop_last() {
-            if let Some(vars) = self.groups.get_mut(&group) {
-                for &var in incoming.iter() {
-                    let _was_new = vars.insert(var);
-                }
-                incoming.free();
-                // Both sides contain this group. In sequence, two possible
-                // receivers suffice to choose different ones across the join.
-                if matches!(join, Join::Sequence) && vars.len() > 1 {
-                    let _was_new = self.interleaved.insert(group);
-                }
-            } else {
-                let _previous = self.groups.insert(group, incoming);
-            }
         }
         other.free();
     }
@@ -2614,21 +2606,11 @@ impl PushPaths {
                 break;
             }
             let _ = self.declarations.pop_last();
-            if let Some(vars) = self.groups.get_mut(&group) {
-                let _removed = vars.remove(&var);
-                if vars.is_empty() {
-                    if let Some(empty) = self.groups.remove(&group) {
-                        empty.free();
-                    }
-                }
-            }
+            let _removed = self.groups.remove(&(group, var));
         }
     }
 
-    fn free(mut self) using alloc: Alloc<'_> {
-        while let Some((_, vars)) = self.groups.pop_last() {
-            vars.free();
-        }
+    fn free(self) using alloc: Alloc<'_> {
         self.groups.free();
         self.declarations.free();
         self.interleaved.free();
@@ -2691,7 +2673,7 @@ impl PushWalk {
     }
 
     fn enter(&mut self) using alloc: Alloc<'_> {
-        let before = core::mem::replace(&mut self.seen, PushPaths::new());
+        let before = replace_linear(&mut self.seen, PushPaths::new());
         self.outer.push((before, self.forks.len()));
     }
 
@@ -2720,19 +2702,20 @@ impl PushWalk {
                 None
             };
             if let Some((split, end)) = split {
-                let before = core::mem::replace(&mut self.seen, PushPaths::new());
+                let before = replace_linear(&mut self.seen, PushPaths::new());
                 self.forks.push(Fork { before, arms: PushPaths::new(), split, end });
             }
         }
         let floor = self.outer.last().map_or(0, |entry| entry.1);
-        if self.forks.len() <= floor {
+        let top = self.forks.len();
+        if top <= floor {
             return;
         }
-        if let Some(fork) = self.forks.last_mut() {
+        if let Some(fork) = self.forks.get_mut_at(top - 1) {
             let arrow = toks[i].kind == TokenKind::Eq
                 && toks.get(i + 1).is_some_and(|t| t.kind == TokenKind::Gt);
             if fork.split == Some(i) || (fork.split.is_none() && arrow) {
-                let arm = core::mem::replace(&mut self.seen, PushPaths::new());
+                let arm = replace_linear(&mut self.seen, PushPaths::new());
                 fork.arms.merge(arm, Join::Alternatives);
             }
         }
@@ -2759,20 +2742,24 @@ impl PushWalk {
                 self.seen.merge(fork.before, Join::Sequence);
             }
         }
-        let mut child = core::mem::replace(&mut self.seen, before);
+        let mut child = replace_linear(&mut self.seen, before);
         while let Some(group) = child.interleaved.pop_first() {
-            if let Some(vars) = child.groups.remove(&group) {
+            let mut observed = 0u32;
+            loop {
+                let first = child.receivers(group).next();
+                let Some(var) = first else { break };
+                let _removed = child.groups.remove(&(group, var));
+                let _removed = child.declarations.remove(&(var, group));
+                observed = observed.saturating_add(1);
+            }
+            if observed > 0 {
                 out.push(ComplexityFinding {
                     kind: ComplexityLintKind::InterleavedBumpVecPush,
                     range: frame.header_span,
                     fn_name: item.name_span,
-                    observed: u32::try_from(vars.len()).unwrap_or(u32::MAX),
+                    observed,
                     limit: 1,
                 });
-                for &var in vars.iter() {
-                    let _removed = child.declarations.remove(&(var, group));
-                }
-                vars.free();
             }
         }
         if let Some(open) = parent {

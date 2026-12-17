@@ -4915,6 +4915,17 @@ fn match_narrow_div_params(magic64: u64, sh64: u32) -> Option<(u64, u32, u32)> {
     Some((d, m32, 32 + s32))
 }
 
+// Four independent accumulators cover 16 i32 or 8 i64 elements per iteration.
+const DIV_UNROLL: usize = 4;
+
+fn emit_div_params<A: Allocator>(func: &mut Func<A>, ty: Ty, rows: &mut [[u32; DIV_UNROLL]]) {
+    for row in rows {
+        for lane in row {
+            *lane = push_inst(func, Op::Param, Flags::NONE, ty, 0, 0);
+        }
+    }
+}
+
 /// Dynamic-range 8-wide (4x `<2 x i64>`) NEON widening-multiply vectorization for unit-step `u64`
 /// reduction loops containing strength-reduced constant division (`i / D`, `i % D`).
 ///
@@ -5408,8 +5419,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
         return Ok(VectorizeOutput { func: view.to_func_in(alloc), stats: VectorizeStats::default() });
     };
 
-    const UNROLL: usize = 4; // 4 x <4 x i32> = 16 iters/iter (fast) or 4 x <2 x i64> = 8 iters/iter!
-    let div_arg_count = vector_arg_count(view.terminator(Block(plan.preheader)), 2, plan.reductions.len(), UNROLL)?;
+    let div_arg_count = vector_arg_count(view.terminator(Block(plan.preheader)), 2, plan.reductions.len(), DIV_UNROLL)?;
     let (Some(vec_ty), Some(vec32_ty)) = (
         Ty::vector(crate::ty::Scalar::I64, 2),
         Ty::vector(crate::ty::Scalar::I32, 4),
@@ -5547,7 +5557,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 vinit_args.push(EmitVal::New(vi0_init));
                 let id_c = push_iconst(&mut func, Ty::I64, 0);
                 for _ in plan.reductions.iter() {
-                    for _ in 0..UNROLL {
+                    for _ in 0..DIV_UNROLL {
                         let vacc = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, id_c, 0);
                         vinit_args.push(EmitVal::New(vacc));
                     }
@@ -5559,14 +5569,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_v = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let vi0 = push_inst(&mut func, Op::Param, Flags::NONE, vec32_ty, 0, 0);
-                let mut vacc_params: GuardedVec<'_, [u32; UNROLL]> = scratch_vec(plan.reductions.len(), scratch);
-                for _ in 0..plan.reductions.len() {
-                    let a0 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                    let a1 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                    let a2 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                    let a3 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                    vacc_params.push([a0, a1, a2, a3]);
-                }
+                let mut accs = scratch_filled(plan.reductions.len(), [NONE; DIV_UNROLL], scratch);
+                emit_div_params(&mut func, vec_ty, accs.as_mut_slice());
 
                 let mut body_const_splats: GuardedVec<'_, (usize, u32)> = scratch_vec(0, scratch);
                 for &(bi, _) in plan.body_insts.iter() {
@@ -5578,13 +5582,9 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     }
                 }
 
-                let mut next_accs: GuardedVec<'_, [u32; UNROLL]> = scratch_vec(plan.reductions.len(), scratch);
-                for _ in 0..plan.reductions.len() {
-                    next_accs.push([NONE; UNROLL]);
-                }
                 let mut vmap = scratch_filled(len, NONE, scratch);
                 let mut cur_vi = vi0;
-                for u in 0..UNROLL {
+                for u in 0..DIV_UNROLL {
                     let vi_u = if u == 0 {
                         cur_vi
                     } else {
@@ -5618,7 +5618,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                             }
                         }
                     }
-                    for (ridx, red) in plan.reductions.iter().enumerate() {
+                    for (red, row) in plan.reductions.iter().zip(accs.iter_mut()) {
                         // Canonical `uadalp.2d` pattern: zero-extend & pairwise add `<4 x i32>` into `<2 x i64>`!
                         let elem_val = match red.input {
                             ReductionInput::Elem(ev) => ev,
@@ -5632,12 +5632,12 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                         let bc = push_inst(&mut func, Op::Bitcast, Flags::NONE, vec_ty, e_vec, 0);
                         let lo = push_bin(&mut func, Op::And, Flags::NONE, vec_ty, bc, v_mask32);
                         let hi = push_bin(&mut func, Op::Lshr, Flags::NONE, vec_ty, bc, v_sh32);
-                        let acc_u = vacc_params.get(ridx).and_then(|row| row.get(u)).copied().unwrap_or(NONE);
-                        let tmp = push_bin(&mut func, Op::Add, Flags::NONE, vec_ty, acc_u, lo);
+                        let lane = row.get_mut(u).ok_or(SimplifyError::Refused {
+                            inst: to_idx(red.update_inst), what: "invalid division unroll lane",
+                        })?;
+                        let tmp = push_bin(&mut func, Op::Add, Flags::NONE, vec_ty, *lane, lo);
                         let nv = push_bin(&mut func, Op::Add, Flags::NONE, vec_ty, tmp, hi);
-                        if let Some(row) = next_accs.get_mut(ridx) {
-                            set_at(row, u, nv);
-                        }
+                        *lane = nv;
                     }
                 }
 
@@ -5646,7 +5646,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 let mut vback_args: GuardedVec<'_, u32> = scratch_vec(div_arg_count, scratch);
                 vback_args.push(iv_next);
                 vback_args.push(vi0_next);
-                for row in next_accs.iter() {
+                for row in accs.iter() {
                     for &v in row {
                         vback_args.push(v);
                     }
@@ -5661,12 +5661,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 let _vi_done = push_inst(&mut func, Op::Param, Flags::NONE, vec32_ty, 0, 0);
                 let mut red_scalars: GuardedVec<'_, u32> = scratch_vec(plan.reductions.len(), scratch);
                 // All block parameters must precede the first reduction.
-                for row in next_accs.iter_mut() {
-                    for lane in row {
-                        *lane = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                    }
-                }
-                for (red, &[d0, d1, d2, d3]) in plan.reductions.iter().zip(next_accs.iter()) {
+                emit_div_params(&mut func, vec_ty, accs.as_mut_slice());
+                for (red, &[d0, d1, d2, d3]) in plan.reductions.iter().zip(accs.iter()) {
                     let c01 = push_bin(&mut func, Op::Add, Flags::NONE, vec_ty, d0, d1);
                     let c23 = push_bin(&mut func, Op::Add, Flags::NONE, vec_ty, d2, d3);
                     let comb = push_bin(&mut func, Op::Add, Flags::NONE, vec_ty, c01, c23);
@@ -5741,7 +5737,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 vinit_args.push(EmitVal::New(vi0_init));
                 for red in plan.reductions.iter() {
                     let id_c = push_iconst(&mut func, Ty::I64, if red.op == Op::And { u64::MAX } else { 0 });
-                    for _ in 0..UNROLL {
+                    for _ in 0..DIV_UNROLL {
                         let vacc = push_inst(&mut func, Op::Splat, Flags::NONE, vec_ty, id_c, 0);
                         vinit_args.push(EmitVal::New(vacc));
                     }
@@ -5753,14 +5749,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_v = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let vi0 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                let mut vacc_params: GuardedVec<'_, [u32; UNROLL]> = scratch_vec(plan.reductions.len(), scratch);
-                for _ in 0..plan.reductions.len() {
-                    let a0 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                    let a1 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                    let a2 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                    let a3 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                    vacc_params.push([a0, a1, a2, a3]);
-                }
+                let mut accs = scratch_filled(plan.reductions.len(), [NONE; DIV_UNROLL], scratch);
+                emit_div_params(&mut func, vec_ty, accs.as_mut_slice());
 
                 // Hoist any loop-body constants once at the top of `vloop` (constant splat).
                 let mut body_const_splats: GuardedVec<'_, (usize, u32)> = scratch_vec(0, scratch);
@@ -5775,13 +5765,9 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
 
                 // Interleave lane-by-lane (`u = 0..4`) chaining `vi_{u+1} = vi_u + v_off2` so peak
                 // live vector register count stays at ~10 (ZERO stack spills on AArch64!).
-                let mut next_accs: GuardedVec<'_, [u32; UNROLL]> = scratch_vec(plan.reductions.len(), scratch);
-                for _ in 0..plan.reductions.len() {
-                    next_accs.push([NONE; UNROLL]);
-                }
                 let mut vmap = scratch_filled(len, NONE, scratch);
                 let mut cur_vi = vi0;
-                for u in 0..UNROLL {
+                for u in 0..DIV_UNROLL {
                     let vi_u = if u == 0 {
                         cur_vi
                     } else {
@@ -5812,7 +5798,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                             }
                         }
                     }
-                    for (ridx, red) in plan.reductions.iter().enumerate() {
+                    for (red, row) in plan.reductions.iter().zip(accs.iter_mut()) {
                         let elem_val = match red.input {
                             ReductionInput::Elem(ev) => ev,
                             ReductionInput::Fma { .. }
@@ -5821,18 +5807,18 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                             | ReductionInput::Popcnt { .. }
                             | ReductionInput::OrderedFadd { .. } => NONE,
                         };
-                        let acc_u = vacc_params.get(ridx).and_then(|row| row.get(u)).copied().unwrap_or(NONE);
+                        let lane = row.get_mut(u).ok_or(SimplifyError::Refused {
+                            inst: to_idx(red.update_inst), what: "invalid division unroll lane",
+                        })?;
                         let nv = push_bin(
                             &mut func,
                             red.op,
                             Flags::NONE,
                             vec_ty,
-                            acc_u,
+                            *lane,
                             at(&vmap, to_idx(elem_val)),
                         );
-                        if let Some(row) = next_accs.get_mut(ridx) {
-                            set_at(row, u, nv);
-                        }
+                        *lane = nv;
                     }
                 }
 
@@ -5841,7 +5827,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 let mut vback_args: GuardedVec<'_, u32> = scratch_vec(div_arg_count, scratch);
                 vback_args.push(iv_next);
                 vback_args.push(vi0_next);
-                for row in next_accs.iter() {
+                for row in accs.iter() {
                     for &v in row {
                         vback_args.push(v);
                     }
@@ -5856,12 +5842,8 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                 let _vi_done = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
                 let mut red_scalars: GuardedVec<'_, u32> = scratch_vec(plan.reductions.len(), scratch);
                 // All block parameters must precede the first reduction.
-                for row in next_accs.iter_mut() {
-                    for lane in row {
-                        *lane = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
-                    }
-                }
-                for (red, &[d0, d1, d2, d3]) in plan.reductions.iter().zip(next_accs.iter()) {
+                emit_div_params(&mut func, vec_ty, accs.as_mut_slice());
+                for (red, &[d0, d1, d2, d3]) in plan.reductions.iter().zip(accs.iter()) {
                     let c01 = push_bin(&mut func, red.op, Flags::NONE, vec_ty, d0, d1);
                     let c23 = push_bin(&mut func, red.op, Flags::NONE, vec_ty, d2, d3);
                     let comb = push_bin(&mut func, red.op, Flags::NONE, vec_ty, c01, c23);

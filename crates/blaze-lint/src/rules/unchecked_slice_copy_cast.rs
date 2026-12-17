@@ -33,6 +33,7 @@ struct Bounds {
 }
 
 type Params<'u> = Map<&'u str, Bounds>;
+const PARAM_NAMES: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 fn after_group(v: &View<'_, '_>, i: usize) -> Option<usize> {
     let last = if v.punct(i, b'<') { matching_angle_close(v, i)? } else { v.closing(i).unwrap_or(i) };
@@ -136,10 +137,9 @@ pub(super) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     }
     with alloc = sink.alloc {
         let mut params = Params::new();
-        const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         while inherited != 0 {
             let bit = crate::index(inherited.trailing_zeros());
-            let Some(name) = LETTERS.get(bit..bit + 1) else { break };
+            let Some(name) = PARAM_NAMES.get(bit..bit + 1) else { break };
             params.insert(name, Bounds { copy: true, proven: false });
             inherited &= inherited - 1;
         }
@@ -635,10 +635,10 @@ mod tests {
     fn nested_malformed_impl_headers_leave_the_next_impl_visible() {
         use core::fmt::Write;
 
-        const DEPTH: usize = 4096;
-        for closes in [DEPTH, 0] {
+        let depth = 4096usize;
+        for closes in [depth, 0] {
             let mut src = blaze_own::FixedString::<32768>::new();
-            for _ in 0..DEPTH {
+            for _ in 0..depth {
                 assert!(src.write_str("impl<").is_ok());
             }
             for _ in 0..closes {

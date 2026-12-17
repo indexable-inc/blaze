@@ -89,8 +89,9 @@ fn ring(chain: u32, repeat: u32) -> ScratchVec<'static, Spec> {
     }
 }
 
+const NODES: u32 = 9;
+
 fn ring_graph(chain: u32, repeat: u32) -> ScratchVec<'static, Spec> using alloc: Alloc<'static> {
-    const NODES: u32 = 9;
     let mut graph: ScratchVec<'static, Spec> = ScratchVec::new_in(alloc);
     for i in 0..NODES {
         let mut edges: ScratchVec<'static, GlobEdge> = ScratchVec::new_in(alloc);

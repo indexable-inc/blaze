@@ -644,7 +644,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     bytes::u32(&mut header, 0); // e_flags
     let field_size = |len: u64| u16::try_from(len).map_err(|cause| SoError::Integer {
         what: "ELF header entry size", len, at: None, cause,
-    })?;
+    });
     bytes::u16(&mut header, field_size(EHDR)?);
     bytes::u16(&mut header, field_size(PHDR)?);
     bytes::u16(&mut header, phnum);

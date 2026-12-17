@@ -7,6 +7,7 @@
 use core::fmt;
 
 use crate::bytes::{rd_be32, rd_be64, rd_u16, rd_u32, rd_u64};
+use crate::elf::{DT_FLAGS_1, DT_RELAENT, DT_SYMENT, DT_SYMTAB};
 use crate::input::ElfLinkMode;
 use crate::sign;
 
@@ -239,7 +240,6 @@ pub struct MachoFacts {
 
 /// Checks a Mach-O arm64 executable.
 pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
-    const PAGE: u64 = MACHO_PAGE;
     field(r32(file, 0, "mach_header_64.magic")? == 0xFEED_FACF, "mach_header_64.magic", 0)?;
     let cpu = r32(file, 4, "cputype")?;
     field(cpu == 0x0100_000C, "mach_header_64.cputype", u64::from(cpu))?;
@@ -306,10 +306,10 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                 if seg.vm == 0 && seg.vm_size == 0x1_0000_0000 {
                     field(seg.file_size == 0, "__PAGEZERO's file size", seg.file_size)?;
                 } else {
-                    if seg.vm % PAGE != 0 || seg.vm_size % PAGE != 0 {
+                    if seg.vm % MACHO_PAGE != 0 || seg.vm_size % MACHO_PAGE != 0 {
                         return Err(CheckError::Align { what: "a segment's address or size", at });
                     }
-                    if seg.file_size > 0 && seg.file % PAGE != 0 {
+                    if seg.file_size > 0 && seg.file % MACHO_PAGE != 0 {
                         return Err(CheckError::Align { what: "a segment's file offset", at });
                     }
                     field(seg.file_size <= seg.vm_size, "a segment's file size past its size", seg.file_size)?;
@@ -492,14 +492,14 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
         starts_end = at + size;
         let page_size = u64::from(r16(blob, at + 4, "page_size")?);
         let pointer_format = u64::from(r16(blob, at + 6, "pointer_format")?);
-        field(page_size == PAGE, "page_size", page_size)?;
+        field(page_size == MACHO_PAGE, "page_size", page_size)?;
         field(pointer_format == 6, "pointer_format", pointer_format)?;
         let segment_offset = r64(blob, at + 8, "segment_offset")?;
         field(seg.vm.checked_sub(text.vm) == Some(segment_offset), "segment_offset", segment_offset)?;
         field(seg.prot & 2 != 0, "the protection of a segment with fixups", u64::from(seg.prot))?;
         let pages = u64::from(r16(blob, at + 20, "page_count")?);
         field(size == 22 + 2 * pages, "chained segment page table size", size)?;
-        field(pages * PAGE <= seg.vm_size, "page_count", pages)?;
+        field(pages * MACHO_PAGE <= seg.vm_size, "page_count", pages)?;
         for p in 0..pages {
             let start = r16(blob, at + 22 + 2 * p, "page_start")?;
             if start == 0xFFFF {
@@ -507,8 +507,8 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
             }
             let mut in_page = u64::from(start);
             loop {
-                let relative = p * PAGE + in_page;
-                if in_page % 4 != 0 || in_page + 8 > PAGE || relative + 8 > seg.file_size {
+                let relative = p * MACHO_PAGE + in_page;
+                if in_page % 4 != 0 || in_page + 8 > MACHO_PAGE || relative + 8 > seg.file_size {
                     return Err(CheckError::Bounds { what: "a chained fixup's slot", at: relative });
                 }
                 let off = seg.file + relative;
@@ -612,6 +612,8 @@ struct Load {
 }
 
 const MAX_LOADS: usize = 8;
+const DT_GNU_HASH: u64 = 0x6FFF_FEF5;
+const DF_1_PIE: u64 = 0x0800_0000;
 
 /// Checks an x86-64 (`EM_X86_64`) dynamic glibc ELF executable, refusing any other machine.
 pub fn elf_x86_64(file: &[u8]) -> Result<ElfFacts, CheckError> {
@@ -642,12 +644,6 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
 /// Checks an AArch64 (`EM_AARCH64`) or x86-64 (`EM_X86_64`) ELF executable against `mode`
 /// ([`ElfLinkMode::DynamicGlibc`] or [`ElfLinkMode::StaticPie`]).
 pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckError> {
-    const DT_SYMTAB: u64 = 6;
-    const DT_RELAENT: u64 = 9;
-    const DT_SYMENT: u64 = 11;
-    const DT_GNU_HASH: u64 = 0x6FFF_FEF5;
-    const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
-    const DF_1_PIE: u64 = 0x0800_0000;
 
     elf_debug_line(file)?;
     let elf_type = r16(file, 16, "Elf64_Ehdr")?;

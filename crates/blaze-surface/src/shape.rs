@@ -316,9 +316,15 @@ impl SelfShape {
 
 impl fmt::Debug for SelfShape {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.shape() {
+        let shape = self.shape();
+        match shape {
             Shape::Def(key) => write!(f, "Def({key})"),
-            shape => fmt::Debug::fmt(&shape, f),
+            Shape::Bool | Shape::Char | Shape::Int(_) | Shape::Uint(_) | Shape::Float(_)
+            | Shape::Str | Shape::Array | Shape::Slice | Shape::Ref(_) | Shape::Ptr(_)
+            | Shape::Never | Shape::Tuple(_) | Shape::FnPtr(_) | Shape::DynMarker
+            | Shape::Closure | Shape::Coroutine | Shape::CoroutineWitness | Shape::UnsafeBinder
+            | Shape::Placeholder | Shape::Blanket | Shape::Pat | Shape::IntBits(_)
+            | Shape::UintBits(_) => fmt::Debug::fmt(&shape, f),
         }
     }
 }

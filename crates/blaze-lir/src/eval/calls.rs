@@ -230,7 +230,7 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         let caller = Frame {
             body: self.body,
             view: self.view,
-            values: core::mem::replace(&mut self.values, values),
+            values: blaze_own::replace_linear(&mut self.values, values),
             base: core::mem::replace(&mut self.base, base),
             call: inst,
         };
@@ -268,7 +268,7 @@ impl<'a, A: Allocator + Clone> Run<'a, '_, A> {
         self.memory.close(self.base);
         self.body = body;
         self.view = view;
-        self.values = values;
+        blaze_own::replace_linear(&mut self.values, values).free();
         self.base = base;
         let op = self.view.op(call);
         let mut o = self.view.operands(call);

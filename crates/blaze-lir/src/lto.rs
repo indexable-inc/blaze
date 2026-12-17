@@ -215,19 +215,25 @@ pub fn tarjan_sccs(
     adj: &[u32],
     alloc: Alloc<'_>,
 ) -> SccOrder {
-    checked_sccs(node_count, adj_offsets, adj, alloc).unwrap_or_else(|| SccOrder {
-        nodes: cap::Vec::new(),
-        offsets: cap::Vec::new(),
-    })
+    match checked_sccs(node_count, adj_offsets, adj, alloc) {
+        Some(order) => LinearGuard::dismiss(order),
+        None => SccOrder { nodes: cap::Vec::new(), offsets: cap::Vec::new() },
+    }
 }
 
-fn checked_sccs(
+struct TarjanFrame {
+    v: u32,
+    edge_pos: u32,
+}
+
+/// Only a complete traversal yields an order. Keep both columns guarded by
+/// their original allocator throughout each optimization pass.
+pub(crate) fn checked_sccs<'s>(
     node_count: usize,
     adj_offsets: &[u32],
     adj: &[u32],
-    scratch: Alloc<'_>,
-) -> Option<SccOrder> {
-    const UNVISITED: u32 = u32::MAX;
+    scratch: Alloc<'s>,
+) -> Option<LinearGuard<SccOrder, impl FnOnce(SccOrder) + 's>> {
     u32::try_from(node_count).ok()?;
     if adj_offsets.len() != node_count.checked_add(1)?
         || adj_offsets.first() != Some(&0)
@@ -235,20 +241,16 @@ fn checked_sccs(
     {
         return None;
     }
-    core::alloc::Layout::array::<Frame>(node_count).ok()?;
+    core::alloc::Layout::array::<TarjanFrame>(node_count).ok()?;
     let mut index = scratch_vec(node_count, scratch);
-    index.resize(node_count, UNVISITED);
+    index.resize(node_count, crate::func::NONE);
     let mut lowlink = scratch_vec(node_count, scratch);
     lowlink.resize(node_count, 0u32);
     let mut on_stack = scratch_vec(node_count, scratch);
     on_stack.resize(node_count, false);
 
     let mut tarjan_stack: GuardedVec<'_, u32> = scratch_vec(node_count, scratch);
-    struct Frame {
-        v: u32,
-        edge_pos: u32,
-    }
-    let mut dfs: GuardedVec<'_, Frame> = scratch_vec(node_count, scratch);
+    let mut dfs: GuardedVec<'_, TarjanFrame> = scratch_vec(node_count, scratch);
 
     let mut out_nodes = scratch_vec(node_count, scratch);
     let mut out_offsets = scratch_vec(adj_offsets.len(), scratch);
@@ -257,7 +259,7 @@ fn checked_sccs(
     let mut next_index = 0u32;
 
     for root in 0..node_count {
-        if *index.get(root)? != UNVISITED {
+        if *index.get(root)? != crate::func::NONE {
             continue;
         }
         let r = u32::try_from(root).ok()?;
@@ -266,7 +268,7 @@ fn checked_sccs(
         next_index += 1;
         tarjan_stack.push(r);
         *on_stack.get_mut(root)? = true;
-        dfs.push(Frame { v: r, edge_pos: *adj_offsets.get(root)? });
+        dfs.push(TarjanFrame { v: r, edge_pos: *adj_offsets.get(root)? });
 
         while let Some(top) = dfs.last_mut() {
             let v = to_idx(top.v);
@@ -279,13 +281,13 @@ fn checked_sccs(
                 let w = to_idx(target);
                 top.edge_pos += 1;
                 let discovered = *index.get(w)?;
-                if discovered == UNVISITED {
+                if discovered == crate::func::NONE {
                     *index.get_mut(w)? = next_index;
                     *lowlink.get_mut(w)? = next_index;
                     next_index += 1;
                     tarjan_stack.push(target);
                     *on_stack.get_mut(w)? = true;
-                    dfs.push(Frame { v: target, edge_pos: *adj_offsets.get(w)? });
+                    dfs.push(TarjanFrame { v: target, edge_pos: *adj_offsets.get(w)? });
                 } else if *on_stack.get(w)? {
                     let low = lowlink.get_mut(v)?;
                     *low = (*low).min(discovered);
@@ -315,7 +317,8 @@ fn checked_sccs(
         }
     }
 
-    Some(SccOrder { nodes: out_nodes.into_inner(), offsets: out_offsets.into_inner() })
+    let order = SccOrder { nodes: out_nodes.into_inner(), offsets: out_offsets.into_inner() };
+    Some(LinearGuard::new(order, move |order: SccOrder| order.drop_with(scratch)))
 }
 
 /// Internal `Bodies` overlay that serves the module's latest optimized `Func`s for intra-module
@@ -1035,7 +1038,6 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
     // Condense call graph into reverse-topological SCCs (callees before callers).
     let sccs = checked_sccs(n, &adj_offsets, &adj, scratch)
         .ok_or(SimplifyError::Refused { inst: 0, what: "invalid LTO call graph" })?;
-    let sccs = LinearGuard::new(sccs, move |order| order.drop_with(scratch));
     let mut node_scc: GuardedVec<'_, u32> = guard_filled(n, 0u32, scratch);
     for scc_idx in 0..sccs.len() {
         let scc_u32 = u32_of(scc_idx);
@@ -2030,7 +2032,6 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
     // Condense call graph into reverse-topological SCCs (callees before callers).
     let sccs = checked_sccs(n, &adj_offsets, &adj, scratch)
         .ok_or(SimplifyError::Refused { inst: 0, what: "invalid LTO call graph" })?;
-    let sccs = LinearGuard::new(sccs, move |order| order.drop_with(scratch));
     let scc_count = sccs.len();
 
     // Phase 0 + Phase 1 (100% intra-procedural): compute initial summary, run pre-inline
@@ -2185,9 +2186,9 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
             }
         }
     }
-    drop(dag_edges);
-    drop(out_deg);
-    drop(cursor);
+    dag_edges.free();
+    out_deg.free();
+    cursor.free();
 
     // Compute critical-path LPT priority (`own_insts + max(dependent priority)`) in reverse
     // topological order so critical chains and giant functions dispatch first with zero barriers.

@@ -257,8 +257,13 @@ impl<'a, T> Scratch<'a, T> {
         self.values.as_slice()
     }
 
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
+    pub fn as_mut_slice(#[blaze::consumes] &mut self) -> &mut [T] {
         self.values_mut().as_mut_slice()
+    }
+
+    // Permute the guarded elements in place without transferring any ownership.
+    fn sort_unstable_by(#[blaze::consumes] &mut self, compare: impl FnMut(&T, &T) -> core::cmp::Ordering) {
+        self.as_mut_slice().sort_unstable_by(compare);
     }
 
     pub fn len(&self) -> usize {
@@ -273,7 +278,7 @@ impl<'a, T> Scratch<'a, T> {
         self.as_slice().iter()
     }
 
-    pub fn iter_mut(&mut self) -> core::slice::IterMut<'_, T> {
+    pub fn iter_mut(#[blaze::consumes] &mut self) -> core::slice::IterMut<'_, T> {
         self.as_mut_slice().iter_mut()
     }
 

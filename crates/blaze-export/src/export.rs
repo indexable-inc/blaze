@@ -145,10 +145,13 @@ pub enum MaterializedRecord<'a> {
 }
 
 fn patch_position_rows<'a, E>(
-    mut record: Emitted<'a>,
+    record: Emitted<'a>,
     x86: bool,
     mut source: impl FnMut(u128, u32) -> Result<(u32, u32), E>,
 ) -> Result<Sealed<'a>, MaterializeRecordError<E>> {
+    // Emitted releases its buffers with its own allocator, including on source errors.
+    let mut owner = LinearGuard::new(record, core::mem::drop);
+    let record = &mut *owner;
     let mut previous: Option<((u128, u32), (u32, u32))> = None;
     for &row in record.position_slots.iter() {
         let site = (row.item, row.site);
@@ -176,6 +179,7 @@ fn patch_position_rows<'a, E>(
             .ok_or(MaterializeRecordError::PositionOutOfBounds { at: row.at })?;
     }
     record.position_slots.clear();
+    let record = LinearGuard::dismiss(owner);
     let sealed = if x86 { seal_x86_64(record) } else { seal(record) };
     sealed.map_err(MaterializeRecordError::Seal)
 }
@@ -247,7 +251,10 @@ pub fn materialize_record_bytes<'a, E>(
     if view.position_slots() == 0 {
         return Ok(MaterializedRecord::Borrowed(view));
     }
-    let sealed = patch_position_rows(view.to_emitted(alloc), view.is_x86_64(), source)?;
+    let sealed = LinearGuard::new(
+        patch_position_rows(view.to_emitted(alloc), view.is_x86_64(), source)?,
+        core::mem::drop,
+    );
     blaze_own::replace_linear(out, encoded(&sealed, alloc).into_vec()).drop_with(alloc);
     Ok(MaterializedRecord::Encoded)
 }
@@ -815,16 +822,19 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     )?;
     let laid = LinearGuard::new(laid, move |laid| with alloc = alloc { laid.free() });
     let text_plan = LinearGuard::new(text_plan, move |p| with alloc = alloc { p.free() });
-    let debug_bytes = debug_lines.map(|info| {
+    let debug_bytes = if let Some(info) = debug_lines {
         let image_base = match platform {
             Platform::MacosArm64 => macho::BASE,
             Platform::LinuxArm64 | Platform::LinuxX86_64 => 0,
             Platform::WindowsX86_64 | Platform::WindowsArm64 => pe::DEFAULT_EXE_IMAGE_BASE,
         };
         encode_debug_line_for_layout(info, &laid.placed, platform, image_base)
-    }).transpose().map_err(ExportError::DebugLine)?;
+            .map_err(ExportError::DebugLine)?
+    } else {
+        Vec::new()
+    };
     let debug_bytes = LinearGuard::new(debug_bytes, move |bytes| bytes.drop_with(alloc));
-    let debug_line_bytes = debug_bytes.as_deref().unwrap_or(&[]);
+    let debug_line_bytes = debug_bytes.as_slice();
     let seed = program.profile.map_or([0u8; 32], |p| p.digest);
     let inputs_digest = if capture_slots { records_delta_inputs_digest_using(program) } else { [0; 32] };
     let mut tls_symbols = LinearGuard::new(Vec::<Symbol>::new(), move |v| v.drop_with(alloc));

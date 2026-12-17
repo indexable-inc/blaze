@@ -538,7 +538,10 @@ impl<'id> PathTable<'id> {
         cx: &'cx BrandedAlloc<'id, Alloc<'a>>,
     ) -> LinearGuard<Self, impl FnOnce(Self) + 'cx> {
         let paths = Self { rows: BrandedVecIdx::new(), segments: BrandedVecIdx::new() };
-        LinearGuard::new(paths, move |table| (table.rows, table.segments).drop_with(cx))
+        LinearGuard::new(paths, move |table| {
+            let PathTable { rows, segments } = table;
+            (rows, segments).drop_with(cx);
+        })
     }
 
     /// Pushes `path`, its segments' text into `strings`; its row's index.

@@ -17,14 +17,26 @@
 //!
 //! Without the piece: "unresolved import `blaze_export::native_so`".
 
-mod common;
+#![feature(register_tool)]
+#![register_tool(blaze)]
 
-use common::{guard, guard_bytes};
+mod common;
+#[path = "common/native.rs"]
+pub mod native;
+
+use native::{cstr, offset, u32_at, u64_at};
+
+use common::{TestResult, guard, guard_bytes};
 use blaze_export::native_so::{SoError, write};
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region, TlsReloc};
 use blaze_native::libraries::{Library, LibraryKind, Source, source};
 use blaze_own::{Alloc, cap};
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const RTLD_NOW: core::ffi::c_int = 0x2;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const RTLD_LOCAL: core::ffi::c_int = 0x0;
 
 const SONAME: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const START: u64 = 0x1_0000;
@@ -49,12 +61,12 @@ fn alloc() -> Alloc<'static> {
 }
 
 fn put32(bytes: &mut [u8], at: u64, value: u32) {
-    let i = (at - START) as usize;
+    let i = offset(at - START);
     bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 fn put64(bytes: &mut [u8], at: u64, value: u64) {
-    let i = (at - START) as usize;
+    let i = offset(at - START);
     bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -87,7 +99,7 @@ fn image(tp_rel: bool) -> common::TestGuard<Image<'static>> {
             regions.push(Placed { region, at, len, align_log2 });
         }
         let mut bytes = cap::Vec::new();
-        bytes.resize((0x3_0088 - START) as usize, 0);
+        bytes.resize(offset(0x3_0088 - START), 0);
         put32(&mut bytes, 0x1_0000, RET);
         put32(&mut bytes, 0x1_0004, RET);
         // The descriptor (BNL2, blaze-native descriptor.rs): tag, words, inits, pointers, word_at,
@@ -102,7 +114,7 @@ fn image(tp_rel: bool) -> common::TestGuard<Image<'static>> {
         put64(&mut bytes, 0x3_0028, 0x3_0030);
         put32(&mut bytes, 0x3_0030, 8);
         put32(&mut bytes, 0x3_0034, 8);
-        let i = (0x3_0038 - START) as usize;
+        let i = offset(0x3_0038 - START);
         bytes[i..i + 8].copy_from_slice(b"rust_six");
         put64(&mut bytes, 0x3_0040, 0x3_0060);
         put64(&mut bytes, 0x3_0080, 7);
@@ -163,25 +175,12 @@ fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
-}
-
-fn u64_at(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
-}
-
-fn cstr(b: &[u8], at: usize) -> &[u8] {
-    let len = b[at..].iter().position(|&c| c == 0).expect("a NUL-terminated string");
-    &b[at..at + len]
-}
-
 /// One program header: (type, flags, offset, vaddr, filesz, memsz).
 type Phdr = (u32, u32, u64, u64, u64, u64);
 
 fn phdrs(file: &[u8]) -> cap::Vec<Phdr> using alloc: Alloc<'_> {
-    let phoff = u64_at(file, 32) as usize;
-    let phnum = u16_at(file, 56) as usize;
+    let phoff = offset(u64_at(file, 32));
+    let phnum = usize::from(u16_at(file, 56));
     let mut out = cap::Vec::with_capacity(phnum);
     for k in 0..phnum {
         let p = phoff + 56 * k;
@@ -192,14 +191,16 @@ fn phdrs(file: &[u8]) -> cap::Vec<Phdr> using alloc: Alloc<'_> {
 
 /// The file offset of address `v`, through the `PT_LOAD`s as a loader maps them.
 fn offset_of(ph: &[Phdr], v: u64) -> usize {
-    let p = ph.iter().find(|p| p.0 == PT_LOAD && v >= p.3 && v < p.3 + p.4).expect("an address in a load's file bytes");
-    (p.2 + (v - p.3)) as usize
+    let Some(p) = ph.iter().find(|p| p.0 == PT_LOAD && v >= p.3 && v < p.3 + p.4) else {
+        panic!("address {v:#x} is outside PT_LOAD file data");
+    };
+    offset(p.2 + (v - p.3))
 }
 
 /// The dynamic section's entries.
 fn dynamic(file: &[u8], ph: &[Phdr]) -> cap::Vec<(u64, u64)> using alloc: Alloc<'_> {
-    let d = ph.iter().find(|p| p.0 == PT_DYNAMIC).expect("PT_DYNAMIC");
-    let mut at = d.2 as usize;
+    let Some(d) = ph.iter().find(|p| p.0 == PT_DYNAMIC) else { panic!("missing PT_DYNAMIC") };
+    let mut at = offset(d.2);
     let mut out = cap::Vec::new();
     loop {
         let (tag, val) = (u64_at(file, at), u64_at(file, at + 8));
@@ -212,12 +213,13 @@ fn dynamic(file: &[u8], ph: &[Phdr]) -> cap::Vec<(u64, u64)> using alloc: Alloc<
 }
 
 fn tag(dynamic: &[(u64, u64)], t: u64) -> u64 {
-    dynamic.iter().find(|d| d.0 == t).map(|d| d.1).expect("a dynamic tag")
+    let Some(entry) = dynamic.iter().find(|d| d.0 == t) else { panic!("missing dynamic tag {t:#x}") };
+    entry.1
 }
 
 fn written(image: &Image<'static>) -> common::TestBytes {
     let mut out = guard_bytes(cap::Vec::new());
-    with alloc = alloc() { write(image, SONAME, &mut out) }.expect("the image is written as a shared object");
+    assert_eq!(with alloc = alloc() { write(image, SONAME, &mut out) }, Ok(()));
     out
 }
 
@@ -233,20 +235,20 @@ fn gnu_lookup(file: &[u8], ph: &[Phdr], dynamic: &[(u64, u64)], name: &[u8]) -> 
         hash = hash.wrapping_mul(33).wrapping_add(u32::from(c));
     }
     let bloom = h0 + 16;
-    let word = u64_at(file, bloom + 8 * ((hash / 64) % bloom_size) as usize);
+    let word = u64_at(file, bloom + 8 * offset((hash / 64) % bloom_size));
     if (word >> (hash % 64)) & (word >> ((hash >> shift) % 64)) & 1 == 0 {
         return None;
     }
-    let buckets = bloom + 8 * bloom_size as usize;
-    let chains = buckets + 4 * nbuckets as usize;
-    let mut index = u32_at(file, buckets + 4 * (hash % nbuckets) as usize);
+    let buckets = bloom + 8 * offset(bloom_size);
+    let chains = buckets + 4 * offset(nbuckets);
+    let mut index = u32_at(file, buckets + 4 * offset(hash % nbuckets));
     if index == 0 {
         return None;
     }
     loop {
-        let chain = u32_at(file, chains + 4 * (index - symoffset) as usize);
-        let s = symtab + 24 * index as usize;
-        if (chain | 1) == (hash | 1) && cstr(file, strtab + u32_at(file, s) as usize) == name {
+        let chain = u32_at(file, chains + 4 * offset(index - symoffset));
+        let s = symtab + 24 * offset(index);
+        if (chain | 1) == (hash | 1) && cstr(file, strtab + offset(u32_at(file, s))) == name {
             return Some(u64_at(file, s + 8));
         }
         if chain & 1 == 1 {
@@ -274,19 +276,19 @@ fn so_shape() {
         let ph = phdrs(&file);
         let d = dynamic(&file, &ph);
         let strtab = offset_of(&ph, tag(&d, DT_STRTAB));
-        let needed = d.iter().filter(|e| e.0 == DT_NEEDED).map(|e| cstr(&file, strtab + e.1 as usize));
+        let needed = d.iter().filter(|e| e.0 == DT_NEEDED).map(|e| cstr(&file, strtab + offset(e.1)));
         assert!(needed.eq([&b"libc.so.6"[..], &b"libm.so.6"[..]]));
-        assert_eq!(cstr(&file, strtab + tag(&d, DT_SONAME) as usize), SONAME.as_bytes());
-        let tls = ph.iter().find(|p| p.0 == PT_TLS).expect("PT_TLS when ThreadData is non-empty");
+        assert_eq!(cstr(&file, strtab + offset(tag(&d, DT_SONAME))), SONAME.as_bytes());
+        let Some(tls) = ph.iter().find(|p| p.0 == PT_TLS) else { panic!("missing PT_TLS for nonempty ThreadData") };
         assert_eq!((tls.3, tls.4, tls.5), (0x3_0080, 8, 16), "the template: .tdata then .tbss");
-        assert_eq!(u64_at(&file, tls.2 as usize), 7, "the template's file bytes hold .tdata's value");
+        assert_eq!(u64_at(&file, offset(tls.2)), 7, "the template's file bytes hold .tdata's value");
 
         let rela = offset_of(&ph, tag(&d, DT_RELA));
-        let n = (tag(&d, DT_RELASZ) / 24) as usize;
+        let n = offset(tag(&d, DT_RELASZ) / 24);
         let rows = (0..n).map(|k| {
             let r = rela + 24 * k;
             let info = u64_at(&file, r + 8);
-            (u64_at(&file, r), info >> 32, info & 0xFFFF_FFFF, u64_at(&file, r + 16) as i64)
+            (u64_at(&file, r), info >> 32, info & 0xFFFF_FFFF, i64::from_le_bytes(u64_at(&file, r + 16).to_le_bytes()))
         });
         let want: [(u64, u64, u64, i64); 6] = [
             (0x3_0050, 0, 1027, 0x1_0000),
@@ -303,7 +305,7 @@ fn so_shape() {
         }
         let symtab = offset_of(&ph, tag(&d, DT_SYMTAB));
         let weak = symtab + 24 * 2;
-        assert_eq!(cstr(&file, strtab + u32_at(&file, weak) as usize), b"weak_hook");
+        assert_eq!(cstr(&file, strtab + offset(u32_at(&file, weak))), b"weak_hook");
         assert_eq!((file[weak + 4] >> 4, u16_at(&file, weak + 6)), (2, 0), "weak_hook: STB_WEAK, undefined");
 
         assert_eq!(gnu_lookup(&file, &ph, &d, b"__blaze_native_v1"), Some(0x3_0000));
@@ -372,7 +374,7 @@ fn mac_image_and_empty_soname_refused() {
 /// `dlsym(handle, ...)` resolves IEEE-754 math symbols (`log2`, `sin`, `cos`, `pow`, `exp`,
 /// `fmod`, `cbrt`, `fma`, `hypot`, `atan2`, `log2f`) for Rust code in programs that link C.
 #[test]
-fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
+fn bare_linux_so_links_libm_for_rtld_local_dlsym() -> TestResult<()> {
     let mut img = image(false);
     img.libraries.clear();
     let file = written(&img);
@@ -380,7 +382,7 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
         let ph = phdrs(&file);
         let entries = dynamic(&file, &ph);
         let strtab = offset_of(&ph, tag(&entries, DT_STRTAB));
-        let needed = entries.iter().filter(|e| e.0 == DT_NEEDED).map(|e| cstr(&file, strtab + usize::try_from(e.1).expect("DT_NEEDED offset")));
+        let needed = entries.iter().filter(|e| e.0 == DT_NEEDED).map(|e| cstr(&file, strtab + offset(e.1)));
         assert!(needed.eq([&b"libc.so.6"[..], &b"libm.so.6"[..]]));
         entries.free();
         ph.free();
@@ -391,8 +393,6 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
         use core::ffi::{CStr, c_char, c_int, c_void};
         use core::fmt::Write as _;
 
-        const RTLD_NOW: c_int = 0x2;
-        const RTLD_LOCAL: c_int = 0x0;
         // SAFETY: These declarations use the Linux dlfcn.h C ABI and pointer types.
         unsafe extern "C" {
             fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -402,10 +402,10 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
         }
 
         let mut filename = blaze_own::FixedString::<64>::new();
-        write!(&mut filename, "blaze-native-so-libm-{}.so", std::process::id()).unwrap();
+        write!(&mut filename, "blaze-native-so-libm-{}.so", std::process::id())?;
         let path = std::env::temp_dir().join(filename.as_str());
-        std::fs::write(&path, &file[..]).expect("write temp native .so");
-        let cpath = std::ffi::CString::new(path.to_str().expect("utf8 path")).expect("cstr path");
+        std::fs::write(&path, &file[..])?;
+        let cpath = std::ffi::CString::new(path.to_str().ok_or("non-UTF-8 library path")?)?;
         // SAFETY: `cpath` is a live NUL-terminated path to a valid ELF64 AArch64 shared object.
         let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
         let _ = std::fs::remove_file(&path);
@@ -459,4 +459,5 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
             assert_eq!(dlclose(handle), 0);
         }
     }
+    Ok(())
 }

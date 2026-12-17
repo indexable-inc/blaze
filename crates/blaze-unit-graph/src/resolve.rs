@@ -548,12 +548,18 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// The answer to [`crate::Need`] `id`: its facts, or `None` when its manifest is not
     /// available.
     pub fn package(&mut self, id: LockId, package: Option<Package<'a>>) -> Result<(), UnitError<'a>> {
-        let answer = self.answers.as_mut_slice().get_mut(id.index()).ok_or(UnitError::RootUnanswered { root: id })?;
         let Some(package) = package else {
-            *answer = Answer::Unavailable;
-            return Ok(());
+            return self.set_answer(id, Answer::Unavailable);
         };
         with alloc = self.alloc { self.record_package(id, package) }
+    }
+
+    fn set_answer(&mut self, id: LockId, #[blaze::consumes] mut answer: Answer<'a>) -> Result<(), UnitError<'a>> {
+        let slot = self.answers.values.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?;
+        // The displaced package leaves in the owned local. Its Scratch columns
+        // each carry their own teardown grant, including after a pass transfer.
+        swap_linear(slot, &mut answer);
+        Ok(())
     }
 
     fn record_package(&mut self, id: LockId, mut package: Package<'a>) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
@@ -573,7 +579,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
         // Public Package values can also come directly from a driver. Binary
         // search and feature bit positions must agree before caching an answer.
-        package.features.as_mut_slice().sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        package.features.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         for (left, right) in package.features.iter().zip(package.features.iter().skip(1)) {
             if left.name == right.name {
                 return Err(UnitError::DuplicateFeature { package: package.name.clone(), feature: left.name.clone() });
@@ -581,8 +587,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
         // Unit keys use target indices. Give explicit [[bin]] tables and
         // directly supplied targets the same order as discovered targets.
-        package.bins.as_mut_slice().sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        package.extras.as_mut_slice().sort_unstable_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+        package.bins.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        package.extras.sort_unstable_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
         let capacity = package.deps.len().min(crate::MAX_INITIAL_CAPACITY);
         let mut staged = PackageRows {
             alloc,
@@ -652,8 +658,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         swap_linear(self.patch_paths.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, paths);
         swap_linear(self.cached_locked.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, cached);
         swap_linear(self.holds.0.get_mut_at(id.index()).ok_or(UnitError::RootUnanswered { root: id })?, holds);
-        *self.answers.as_mut_slice().get_mut(id.index()).ok_or(UnitError::RootUnanswered { root: id })? = Answer::Read(package);
-        Ok(())
+        self.set_answer(id, Answer::Read(package))
     }
 
     fn entries(&self, id: LockId, package: &Package<'a>, alias: &str) -> Result<&[usize], UnitError<'a>> {
@@ -1465,8 +1470,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 (true, Some(script)) => Some(add(id, Target::BuildScript(script), Side::Host, key.fside, &mut keys, &mut tmp)?),
                 (false, Some(_) | None) | (true, None) => None,
             };
-            let unit = tmp.as_mut_slice().get_mut(at).ok_or(UnitError::RootUnanswered { root: id })?;
-            unit.deps = deps;
+            let unit = tmp.values.get_mut_at(at).ok_or(UnitError::RootUnanswered { root: id })?;
+            swap_linear(&mut unit.deps, &mut deps);
             unit.build_script = build_script;
         }
         if !needs.is_empty() {
@@ -1850,7 +1855,7 @@ fn published_sibling_path_uses_the_locked_registry_source() {
         };
         Package::from_member(&units.members[0], alloc)
     };
-    const SERIAL: &str = r#"[package]
+    let serial = r#"[package]
 name = "serial"
 version = "0.4.0"
 [dependencies]
@@ -1883,10 +1888,10 @@ version = "0.4.0"
         let ask = Ask { roots, features: scratch(alloc), all_features: false, no_default_features: false, tests: false };
         let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, alloc);
         if local {
-            crate::must_ok(res.member(parent, package(SERIAL)), "local serial");
+            crate::must_ok(res.member(parent, package(serial)), "local serial");
             assert!(matches!(res.pass(), Err(UnitError::PathOutsideAnchor { path, .. }) if path.as_str() == "../serial-unix"));
         } else {
-            crate::must_ok(res.package(parent, Some(package(SERIAL))), "published serial");
+            crate::must_ok(res.package(parent, Some(package(serial))), "published serial");
             assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[child]));
             let unix = package("[package]\nname = \"serial-unix\"\nversion = \"0.4.0\"\n");
             crate::must_ok(res.package(child, Some(unix)), "published serial-unix");

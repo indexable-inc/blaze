@@ -11,6 +11,8 @@ use crate::error::ExportError;
 use crate::layout::PatchSpan;
 use crate::par::{BulkSliceWriter, EmitError, ExportRunner, SequentialExportRunner, for_each_job, usize_to_u64};
 
+const PAGES_PER_JOB: usize = 16;
+
 /// Appends the signature of `file` (every byte of it: `file.len()` is the code limit) to it.
 /// `text_len` is `__TEXT`'s file size (it starts at offset 0); `main` marks an executable.
 /// Returns false without changing the file if the identifier or either 32-bit
@@ -83,7 +85,6 @@ fn signature_error(limit: usize) -> ExportError {
 pub(crate) fn write_signature_via_writer<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
     writer: &W, limit: usize, identifier: &str, text_len: u64, main: bool, runner: &R,
 ) -> Result<(), EmitError<W::Error>> using alloc: Alloc<'_> {
-    const PAGES_PER_JOB: usize = 16;
     if identifier.as_bytes().contains(&0) {
         return Err(ExportError::InvalidExportName { what: "code signature identifier" }.into());
     }
@@ -171,9 +172,10 @@ mod tests {
         }
     }
 
+    const LIMIT: usize = PAGE + 16;
+
     #[test]
     fn signature_covers_short_last_page_and_rejects_header_and_padding_changes() -> Result<(), core::num::TryFromIntError> {
-        const LIMIT: usize = PAGE + 16;
         let text_len = u64::try_from(PAGE)?;
         let mut image = [0xa5; LIMIT + 176];
         // Three chunks split both 32-byte hashes across workers.

@@ -86,14 +86,19 @@ impl<N: PartialEq> PartialEq for MacroUsePrelude<'_, N> {
 
 impl<N> Drop for MacroUsePrelude<'_, N> {
     fn drop(&mut self) {
+        self.clear_and_free();
+    }
+}
+
+impl<'a, N> MacroUsePrelude<'a, N> {
+    // A replacement prelude can own a different grant from its builder.
+    fn clear_and_free(#[blaze::consumes] &mut self) {
         with alloc = self.alloc {
             self.entries.clear_and_free();
             self.names.clear_and_free();
         }
     }
-}
 
-impl<'a, N> MacroUsePrelude<'a, N> {
     pub fn new(alloc: Alloc<'a>) -> Self {
         Self { entries: Vec::new(), names: Vec::new(), alloc }
     }
@@ -178,13 +183,14 @@ pub struct CrateRootBuilder<'alloc, N> {
 
 impl<N> DropWith<Alloc<'_>> for CrateRootBuilder<'_, N> {
     fn drop_with(self, alloc: Alloc<'_>) {
-        self.extern_prelude.drop_with(alloc);
-        self.deps.drop_with(alloc);
-        drop(self.macro_use);
-        self.macro_exports.drop_with(alloc);
-        self.tools.drop_with(alloc);
-        self.builtin_attrs.drop_with(alloc);
-        self.features.drop_with(alloc);
+        let Self { head: _head, extern_prelude, deps, mut macro_use, macro_exports, tools, builtin_attrs, features } = self;
+        extern_prelude.drop_with(alloc);
+        deps.drop_with(alloc);
+        macro_use.clear_and_free();
+        macro_exports.drop_with(alloc);
+        tools.drop_with(alloc);
+        builtin_attrs.drop_with(alloc);
+        features.drop_with(alloc);
     }
 }
 

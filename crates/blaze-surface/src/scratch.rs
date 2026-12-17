@@ -75,6 +75,11 @@ impl<'a, T> ScratchVec<'a, T> {
         out
     }
 
+    pub(crate) fn free(#[blaze::consumes] self) {
+        let (values, alloc) = LinearGuard::dismiss(self.0);
+        values.drop_with(alloc);
+    }
+
     pub(crate) fn alloc(&self) -> Alloc<'a> {
         self.0.1
     }

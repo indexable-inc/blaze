@@ -146,12 +146,13 @@ pub struct DeclsBuilder<'alloc, N> {
 
 impl<N> DropWith<Alloc<'_>> for DeclsBuilder<'_, N> {
     fn drop_with(self, alloc: Alloc<'_>) {
-        self.items.drop_with(alloc);
-        self.mods.drop_with(alloc);
-        self.uses.drop_with(alloc);
-        self.extern_crates.drop_with(alloc);
-        self.macro_rules.drop_with(alloc);
-        self.calls.drop_with(alloc);
+        let Self { items, mods, uses, extern_crates, macro_rules, calls } = self;
+        items.drop_with(alloc);
+        mods.drop_with(alloc);
+        uses.drop_with(alloc);
+        extern_crates.drop_with(alloc);
+        macro_rules.drop_with(alloc);
+        calls.drop_with(alloc);
     }
 }
 
@@ -595,37 +596,78 @@ impl<N: AsRef<str>> DeclsBuilder<'_, N> {
     }
 }
 
+impl<'a> WrittenVis<PathView<'a>> {
+    fn into_owned_path<'alloc>(self) -> WrittenVis<Path<'alloc, &'a str>> using alloc: Alloc<'alloc> {
+        match self {
+            WrittenVis::Private => WrittenVis::Private,
+            WrittenVis::Pub => WrittenVis::Pub,
+            WrittenVis::Crate => WrittenVis::Crate,
+            WrittenVis::Super => WrittenVis::Super,
+            WrittenVis::SelfOnly => WrittenVis::SelfOnly,
+            WrittenVis::In(path) => WrittenVis::In(path.to_path()),
+            WrittenVis::WithoutIn(path) => WrittenVis::WithoutIn(path.to_path()),
+        }
+    }
+}
+
 impl<'alloc, 'a> DeclsBuilder<'alloc, &'a str> {
     /// The working form of a [`ModuleDecls`] record, its names borrowed from the record, in
     /// `alloc`: equal to the builder that wrote it.
     pub fn from(view: &ModuleDeclsView<'a>) -> Self using alloc: Alloc<'alloc> {
-        let path = |p: PathView<'a>| with alloc = alloc { p.to_path() };
         let mut out = LinearGuard::new(DeclsBuilder::new(), |builder| builder.drop_with(alloc));
-        out.items.extend_from_iter(view.items().map(|it| DeclaredItem { name: it.name, ns: it.ns, def: it.def, vis: it.vis.map(path) }));
-        out.mods.extend_from_iter(view.mods().map(|m| ChildModDecl {
-            name: m.name,
-            module: m.module,
-            vis: m.vis.map(path),
-            macro_use: m.macro_use,
-            pos: m.pos,
-        }));
-        out.uses.extend_from_iter(view.uses().map(|u| UseDecl { path: path(u.path), leaf: u.leaf, vis: u.vis.map(path), pos: u.pos }));
-        out.extern_crates.extend_from_iter(view.extern_crates().map(|ec| ExternCrateDecl {
-            target: ec.target,
-            rename: ec.rename,
-            vis: ec.vis.map(path),
-            macro_use: ec.macro_use.map(|list| NameList::from_iter_in(list.iter(), alloc)),
-            pos: ec.pos,
-        }));
+        let items = view.items();
+        out.items.reserve(items.len());
+        for it in items {
+            out.items.push(DeclaredItem {
+                name: it.name, ns: it.ns, def: it.def, vis: it.vis.into_owned_path(),
+            });
+        }
+        let mods = view.mods();
+        out.mods.reserve(mods.len());
+        for m in mods {
+            out.mods.push(ChildModDecl {
+                name: m.name,
+                module: m.module,
+                vis: m.vis.into_owned_path(),
+                macro_use: m.macro_use,
+                pos: m.pos,
+            });
+        }
+        let uses = view.uses();
+        out.uses.reserve(uses.len());
+        for u in uses {
+            out.uses.push(UseDecl {
+                path: u.path.to_path(), leaf: u.leaf, vis: u.vis.into_owned_path(), pos: u.pos,
+            });
+        }
+        let externs = view.extern_crates();
+        out.extern_crates.reserve(externs.len());
+        for ec in externs {
+            out.extern_crates.push(ExternCrateDecl {
+                target: ec.target,
+                rename: ec.rename,
+                vis: ec.vis.into_owned_path(),
+                macro_use: match ec.macro_use {
+                    MacroUse::None => MacroUse::None,
+                    MacroUse::All => MacroUse::All,
+                    MacroUse::Only(list) => MacroUse::Only(NameList::from_iter_in(list.iter(), alloc)),
+                },
+                pos: ec.pos,
+            });
+        }
         out.macro_rules.extend_from_iter(view.macro_rules());
-        out.calls.extend_from_iter(view.calls().map(|c| MacroCallDecl {
-            call: c.call,
-            path: path(c.path),
-            kind: c.kind,
-            pos: c.pos,
-            item: c.item,
-            role: c.role,
-        }));
+        let calls = view.calls();
+        out.calls.reserve(calls.len());
+        for c in calls {
+            out.calls.push(MacroCallDecl {
+                call: c.call,
+                path: c.path.to_path(),
+                kind: c.kind,
+                pos: c.pos,
+                item: c.item,
+                role: c.role,
+            });
+        }
         LinearGuard::dismiss(out)
     }
 }

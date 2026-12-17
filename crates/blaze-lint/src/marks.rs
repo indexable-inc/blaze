@@ -216,6 +216,21 @@ pub struct RootMarks {
 }
 
 impl RootMarks {
+    // Inherited allows have no tokens in the child file. Remove them before
+    // choosing between overlapping diagnostics or emitting automatic fixes.
+    const SUPPRESSIBLE: RuleMask = RuleSet::only(&[
+        Rule::LegacyVecInBlazeEdition,
+        Rule::GlobImport,
+        Rule::LegacyEffectAttr,
+        Rule::ReversedSyntaxSugar,
+        Rule::AmbiguousPositionalArgs,
+        Rule::UncheckedIntArith,
+        Rule::LegacyContainerWrapper,
+        Rule::AsyncAwaitInEdition,
+        Rule::LegacyProofSyntax,
+        Rule::AdHocConstOrSafePrefix,
+    ]).enabled;
+
     /// No mark: a file whose top says none of these.
     pub const NONE: RootMarks = RootMarks {
         no_std: false,
@@ -316,11 +331,11 @@ impl RootMarks {
             | flag(self.declared_test) << 5
             | flag(self.constant_time) << 6
             | flag(self.blaze_edition) << 7;
-        let file_marks = self.file_marks.0.to_le_bytes();
-        out[LintLevels::KEY_BYTES + 1] = file_marks[0];
-        out[LintLevels::KEY_BYTES + 2] = file_marks[1];
-        out[LintLevels::KEY_BYTES + 3] = file_marks[2];
-        out[LintLevels::KEY_BYTES + 4] = file_marks[3];
+        let [m0, m1, m2, m3] = self.file_marks.0.to_le_bytes();
+        out[LintLevels::KEY_BYTES + 1] = m0;
+        out[LintLevels::KEY_BYTES + 2] = m1;
+        out[LintLevels::KEY_BYTES + 3] = m2;
+        out[LintLevels::KEY_BYTES + 4] = m3;
         MarksKey(out)
     }
 
@@ -372,21 +387,7 @@ impl RootMarks {
         {
             rules.enabled = rules.enabled.without(Rule::NoMacrosInBlazeEdition.bit());
         }
-        // Inherited allows have no tokens in the child file. Remove them before
-        // choosing between overlapping diagnostics or emitting automatic fixes.
-        const SUPPRESSIBLE: RuleMask = RuleSet::only(&[
-            Rule::LegacyVecInBlazeEdition,
-            Rule::GlobImport,
-            Rule::LegacyEffectAttr,
-            Rule::ReversedSyntaxSugar,
-            Rule::AmbiguousPositionalArgs,
-            Rule::UncheckedIntArith,
-            Rule::LegacyContainerWrapper,
-            Rule::AsyncAwaitInEdition,
-            Rule::LegacyProofSyntax,
-            Rule::AdHocConstOrSafePrefix,
-        ]).enabled;
-        rules.enabled = rules.enabled.without(self.levels.allow.intersect(SUPPRESSIBLE));
+        rules.enabled = rules.enabled.without(self.levels.allow.intersect(Self::SUPPRESSIBLE));
         rules
     }
 

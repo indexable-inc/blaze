@@ -6,6 +6,9 @@
 //! -> `blaze_export::export_records_par(..., Platform::LinuxX86_64, ...)`
 //! -> `blaze_export::check::elf_x86_64` structural verification + determinism.
 
+#![feature(register_tool)]
+#![register_tool(blaze)]
+
 mod common;
 
 use common::guard_bytes;
@@ -49,7 +52,7 @@ impl Names for TestNames {
 }
 
 #[test]
-fn x86_64_lir_optimizer_to_elf64_export_end_to_end() -> Result<(), Box<dyn core::error::Error>> {
+fn x86_64_lir_optimizer_to_elf64_export_end_to_end() -> common::TestResult<()> {
     let alloc: Alloc<'static> = blaze_own::testing::heap().alloc();
     let main_sym = Symbol::of_name("main");
     let add_sym = Symbol::of_name("add_one");

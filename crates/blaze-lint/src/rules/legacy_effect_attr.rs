@@ -63,12 +63,13 @@ enum EffectList {
     NeedsMigration,
 }
 
+const DEVICE: u8 = 1;
+const BLOCK: u8 = 2;
+const SUSPEND: u8 = 4;
+
 /// Unknown bang inputs may be type macros. Recognize legacy words for
 /// diagnostics, but only copy a complete, compatible intrinsic row verbatim.
 fn effect_list(view: &View<'_, '_>, mut at: usize, end: usize) -> Option<EffectList> {
-    const DEVICE: u8 = 1;
-    const BLOCK: u8 = 2;
-    const SUSPEND: u8 = 4;
     let mut seen = 0u8;
     let mut migration = false;
     while at < end {
