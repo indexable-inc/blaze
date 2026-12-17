@@ -2294,12 +2294,12 @@ pub(crate) const ROW_MACHINE_ITEM: u16 = 31;
 pub(crate) const ROW_MACHINE_STATE: u16 = 32;
 pub(crate) const ROW_MACHINE_TRANSITION: u16 = 33;
 
-macro_rules! check_tag {
-    ($n:expr, $tag:expr, $column:expr) => {
-        if $n.tag != $tag {
-            return Err(bad($column, $n.tag));
-        }
-    };
+#[inline]
+fn check_tag(n: Node, tag: u16, column: &'static str) -> Result<(), BadRow> {
+    if n.tag != tag {
+        return Err(bad(column, n.tag));
+    }
+    Ok(())
 }
 
 /// A match arm.
@@ -2316,7 +2316,7 @@ impl Arm {
     }
 
     pub fn decode(n: Node) -> Result<Arm, BadRow> {
-        check_tag!(n, ROW_ARM, "arms");
+        check_tag(n, ROW_ARM, "arms")?;
         Ok(Arm { pat: PatId(n.a), guard: opt_expr(n.b), body: ExprId(n.c) })
     }
 }
@@ -2339,7 +2339,7 @@ impl FieldInit {
     }
 
     pub fn decode(n: Node) -> Result<FieldInit, BadRow> {
-        check_tag!(n, ROW_FIELD_INIT, "field inits");
+        check_tag(n, ROW_FIELD_INIT, "field inits")?;
         Ok(FieldInit { name: NameIdx(n.a), expr: ExprId(n.b), shorthand: n.flags & 1 != 0 })
     }
 }
@@ -2362,7 +2362,7 @@ impl FieldPat {
     }
 
     pub fn decode(n: Node) -> Result<FieldPat, BadRow> {
-        check_tag!(n, ROW_FIELD_PAT, "field pats");
+        check_tag(n, ROW_FIELD_PAT, "field pats")?;
         Ok(FieldPat { name: NameIdx(n.a), pat: PatId(n.b), shorthand: n.flags & 1 != 0 })
     }
 }
@@ -2392,7 +2392,7 @@ impl MethodCall {
     }
 
     pub fn decode(n: Node) -> Result<MethodCall, BadRow> {
-        check_tag!(n, ROW_METHOD, "method calls");
+        check_tag(n, ROW_METHOD, "method calls")?;
         Ok(MethodCall {
             receiver: ExprId(n.a),
             name: NameIdx(n.b),
@@ -2465,7 +2465,7 @@ impl Closure {
     }
 
     pub fn decode(n: Node) -> Result<Closure, BadRow> {
-        check_tag!(n, ROW_CLOSURE, "closures");
+        check_tag(n, ROW_CLOSURE, "closures")?;
         Ok(Closure {
             params: list(n.a, n.b),
             ret: unopt(n.c).map(TypeId),
@@ -2580,7 +2580,7 @@ impl Param {
     }
 
     pub fn decode(n: Node) -> Result<Param, BadRow> {
-        check_tag!(n, ROW_PARAM, "params");
+        check_tag(n, ROW_PARAM, "params")?;
         let is_using = n.flags & (1 << 5) != 0;
         let Ok(flags) = u8::try_from(n.flags >> 7) else { return Err(bad("params", n.tag)) };
         Ok(Param {
@@ -2635,7 +2635,7 @@ impl ViewField {
     }
 
     pub fn decode(n: Node) -> Result<ViewField, BadRow> {
-        check_tag!(n, ROW_VIEW_FIELD, "view fields");
+        check_tag(n, ROW_VIEW_FIELD, "view fields")?;
         let kind = match n.flags & 0x3 {
             0 => ViewFieldKind::Default,
             1 => ViewFieldKind::Mut,
@@ -2665,7 +2665,7 @@ impl ViewClause {
     }
 
     pub fn decode(n: Node) -> Result<ViewClause, BadRow> {
-        check_tag!(n, ROW_VIEW, "view clauses");
+        check_tag(n, ROW_VIEW, "view clauses")?;
         Ok(ViewClause { fields: list(n.a, n.b), exclude: n.flags & 1 != 0 })
     }
 }
@@ -2696,7 +2696,7 @@ impl EffectEntry {
     }
 
     pub fn decode(n: Node) -> Result<EffectEntry, BadRow> {
-        check_tag!(n, ROW_EFFECT_ENTRY, "effect entries");
+        check_tag(n, ROW_EFFECT_ENTRY, "effect entries")?;
         let kind = match n.flags & 0x3 {
             0 => EffectEntryKind::Concrete,
             1 => EffectEntryKind::RowVar,
@@ -2725,7 +2725,7 @@ impl EffectRowRef {
     }
 
     pub fn decode(n: Node) -> Result<EffectRowRef, BadRow> {
-        check_tag!(n, ROW_EFFECT_ROW, "effect rows");
+        check_tag(n, ROW_EFFECT_ROW, "effect rows")?;
         Ok(EffectRowRef { entries: list(n.a, n.b), is_var: n.flags & 1 != 0 })
     }
 }
@@ -2744,7 +2744,7 @@ impl RefinementPred {
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<RefinementPred, BadRow> {
-        check_tag!(n, ROW_REFINEMENT_PRED, "refinement predicates");
+        check_tag(n, ROW_REFINEMENT_PRED, "refinement predicates")?;
         Ok(RefinementPred { pred: BodyRange::new(Range::new(n.a, n.b), lens) })
     }
 }
@@ -2777,7 +2777,7 @@ impl MachineTransition {
     }
 
     pub fn decode(n: Node) -> Result<MachineTransition, BadRow> {
-        check_tag!(n, ROW_MACHINE_TRANSITION, "machine transitions");
+        check_tag(n, ROW_MACHINE_TRANSITION, "machine transitions")?;
         if n.flags & !3 != 0 || n.a == NONE || n.b == NONE {
             return Err(bad("machine transitions", n.tag));
         }
@@ -2817,7 +2817,7 @@ impl MachineState {
     }
 
     pub fn decode(n: Node) -> Result<MachineState, BadRow> {
-        check_tag!(n, ROW_MACHINE_STATE, "machine states");
+        check_tag(n, ROW_MACHINE_STATE, "machine states")?;
         if n.flags & !1 != 0 || n.a == NONE {
             return Err(bad("machine states", n.tag));
         }
@@ -2855,7 +2855,7 @@ impl MachineItem {
     }
 
     pub fn decode(n: Node) -> Result<MachineItem, BadRow> {
-        check_tag!(n, ROW_MACHINE_ITEM, "machine items");
+        check_tag(n, ROW_MACHINE_ITEM, "machine items")?;
         if n.flags != 0 {
             return Err(bad("machine items", n.tag));
         }
@@ -2893,7 +2893,7 @@ impl FormatArgs {
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<FormatArgs, BadRow> {
-        check_tag!(n, ROW_FORMAT, "format args");
+        check_tag(n, ROW_FORMAT, "format args")?;
         Ok(FormatArgs {
             template: BodyRange::new(Range::new(n.a, n.b), lens),
             pieces: list(n.c, n.d),
@@ -2929,7 +2929,7 @@ impl FmtPiece {
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<FmtPiece, BadRow> {
-        check_tag!(n, ROW_FMT_PIECE, "format pieces");
+        check_tag(n, ROW_FMT_PIECE, "format pieces")?;
         let r = BodyRange::new(Range::new(n.a, n.b), lens);
         Ok(match n.flags {
             0 => FmtPiece::Text(r),
@@ -2958,7 +2958,7 @@ impl FmtArg {
     }
 
     pub fn decode(n: Node) -> Result<FmtArg, BadRow> {
-        check_tag!(n, ROW_FMT_ARG, "format arguments");
+        check_tag(n, ROW_FMT_ARG, "format arguments")?;
         Ok(FmtArg { name: unopt(n.a).map(NameIdx), expr: ExprId(n.b), captured: n.flags & 1 != 0 })
     }
 }
@@ -2995,7 +2995,7 @@ impl MacroCall {
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<MacroCall, BadRow> {
-        check_tag!(n, ROW_MACRO, "macro calls");
+        check_tag(n, ROW_MACRO, "macro calls")?;
         Ok(MacroCall {
             path: PathIdx(n.a),
             input: BodyRange::new(Range::new(n.b, n.c), lens),
@@ -3093,7 +3093,7 @@ impl Attr {
     }
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<Attr, BadRow> {
-        check_tag!(n, ROW_ATTR, "attrs");
+        check_tag(n, ROW_ATTR, "attrs")?;
         if n.flags & !7 != 0 {
             return Err(bad("attrs", n.tag));
         }
@@ -3182,7 +3182,7 @@ impl Field {
     }
 
     pub fn decode(n: Node) -> Result<Field, BadRow> {
-        check_tag!(n, ROW_FIELD, "fields");
+        check_tag(n, ROW_FIELD, "fields")?;
         let code = n.flags & 7;
         // Only pub(in path) carries a path in the persisted field row.
         if n.flags & !15 != 0 || code > 5 || (code == 5) != (n.e != NONE) {
@@ -3253,7 +3253,7 @@ impl Variant {
     }
 
     pub fn decode(n: Node) -> Result<Variant, BadRow> {
-        check_tag!(n, ROW_VARIANT, "variants");
+        check_tag(n, ROW_VARIANT, "variants")?;
         if n.flags > shape_code(Shape::Unit) {
             return Err(bad("variants", n.tag));
         }

@@ -3570,10 +3570,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
             ExprNode::MatchExpr => {
-                let s = self.first(f, V::Expr);
-                let arms = self.list_of(f, L::Arms).map_or(List { start: 0, len: 0 }, |l| l.0);
+                // Prefix, dot and pipe matches have the same two semantic children.
+                // A missing arm list after parser recovery is distinct from written `{}`.
+                let scrutinee = self.first(f, V::Expr);
+                let arms = self.list_of(f, L::Arms);
                 self.done(f);
-                s.map_or(Expr::Missing, |s| Expr::Match { scrutinee: ExprId(s.id), arms, source: MatchSource::Normal })
+                match (scrutinee, arms) {
+                    (Some(s), Some((arms, _))) => Expr::Match { scrutinee: ExprId(s.id), arms, source: MatchSource::Normal },
+                    (None, _) | (Some(_), None) => Expr::Missing,
+                }
             }
             ExprNode::MatchArmList => {
                 let l = self.put_rows(f, ROW_ARM);

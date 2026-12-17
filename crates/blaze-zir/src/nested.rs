@@ -33,41 +33,66 @@ use blaze_surface::Range;
 
 use crate::scratch::{Guarded, vector};
 
-// Disjoint sets for the token scanners below. Keep every lexer variant explicit so a
-// new token forces a decision about the scans in which it is significant.
-macro_rules! passive_tokens {
-    () => { (
+// Scanners can treat all leaves or all delimiters alike. Keep tokens used by
+// guarded arms (including Eq, Gt and Literal) distinct from passive leaves.
+enum TokenClass {
+    Leaf(LeafKind),
+    Group(Delimiter),
+}
+
+enum LeafKind {
+    Passive, Eq, Gt, Literal, Ident, RawIdent, Unknown, InvalidIdent, Semi, Comma,
+    Pound, Bang, Dollar, Colon, Or, Lt, Plus, Star, Question,
+}
+
+enum Delimiter {
+    OpenParen, OpenBracket, OpenBrace, CloseParen, CloseBracket, CloseBrace,
+}
+
+use self::{Delimiter as D, LeafKind as L, TokenClass::{Group, Leaf}};
+
+#[inline]
+const fn classify_token(kind: TokenKind) -> TokenClass {
+    match kind {
         TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
         | TokenKind::Frontmatter { .. } | TokenKind::ForcedKeywordIdent | TokenKind::UnknownPrefix
         | TokenKind::UnknownPrefixLifetime | TokenKind::RawLifetime | TokenKind::GuardedStrPrefix
-        | TokenKind::Literal { .. } | TokenKind::Lifetime { .. } | TokenKind::Dot | TokenKind::At
-        | TokenKind::Tilde | TokenKind::Eq | TokenKind::Gt | TokenKind::Minus | TokenKind::And
-        | TokenKind::Slash | TokenKind::Caret | TokenKind::Percent | TokenKind::Eof
-    ) };
-}
-
-macro_rules! leaf_tokens {
-    () => { (
-        passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent | TokenKind::Unknown
-        | TokenKind::InvalidIdent | TokenKind::Semi | TokenKind::Comma | TokenKind::Pound
-        | TokenKind::Bang | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or
-        | TokenKind::Lt | TokenKind::Plus | TokenKind::Star | TokenKind::Question
-    ) };
-}
-
-macro_rules! group_tokens {
-    () => { (
-        TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace
-        | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace
-    ) };
+        | TokenKind::Lifetime { .. } | TokenKind::Dot | TokenKind::At | TokenKind::Tilde
+        | TokenKind::Minus | TokenKind::And | TokenKind::Slash | TokenKind::Caret
+        | TokenKind::Percent | TokenKind::Eof => Leaf(L::Passive),
+        TokenKind::Eq => Leaf(L::Eq),
+        TokenKind::Gt => Leaf(L::Gt),
+        TokenKind::Literal { .. } => Leaf(L::Literal),
+        TokenKind::Ident => Leaf(L::Ident),
+        TokenKind::RawIdent => Leaf(L::RawIdent),
+        TokenKind::Unknown => Leaf(L::Unknown),
+        TokenKind::InvalidIdent => Leaf(L::InvalidIdent),
+        TokenKind::Semi => Leaf(L::Semi),
+        TokenKind::Comma => Leaf(L::Comma),
+        TokenKind::Pound => Leaf(L::Pound),
+        TokenKind::Bang => Leaf(L::Bang),
+        TokenKind::Dollar => Leaf(L::Dollar),
+        TokenKind::Colon => Leaf(L::Colon),
+        TokenKind::Or => Leaf(L::Or),
+        TokenKind::Lt => Leaf(L::Lt),
+        TokenKind::Plus => Leaf(L::Plus),
+        TokenKind::Star => Leaf(L::Star),
+        TokenKind::Question => Leaf(L::Question),
+        TokenKind::OpenParen => Group(D::OpenParen),
+        TokenKind::OpenBracket => Group(D::OpenBracket),
+        TokenKind::OpenBrace => Group(D::OpenBrace),
+        TokenKind::CloseParen => Group(D::CloseParen),
+        TokenKind::CloseBracket => Group(D::CloseBracket),
+        TokenKind::CloseBrace => Group(D::CloseBrace),
+    }
 }
 
 fn opening_delimiter(kind: TokenKind) -> Option<(u8, TokenKind)> {
-    match kind {
-        TokenKind::OpenParen => Some((b'(', TokenKind::CloseParen)),
-        TokenKind::OpenBracket => Some((b'[', TokenKind::CloseBracket)),
-        TokenKind::OpenBrace => Some((b'{', TokenKind::CloseBrace)),
-        leaf_tokens!() | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => None,
+    match classify_token(kind) {
+        Group(D::OpenParen) => Some((b'(', TokenKind::CloseParen)),
+        Group(D::OpenBracket) => Some((b'[', TokenKind::CloseBracket)),
+        Group(D::OpenBrace) => Some((b'{', TokenKind::CloseBrace)),
+        Leaf(_) | Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => None,
     }
 }
 
@@ -713,49 +738,49 @@ pub fn has_macro_call(text: &str) -> bool {
             continue;
         }
         if attr_depth > 0 {
-            match kind {
-                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
+            match classify_token(kind) {
+                Group(D::OpenParen | D::OpenBracket | D::OpenBrace) => {
                     let Some(next) = attr_depth.checked_add(1) else {
                         return true;
                     };
                     attr_depth = next;
                 }
-                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => {
                     attr_depth -= 1;
                 }
-                leaf_tokens!() => {}
+                Leaf(_) => {}
             }
             continue;
         }
         let was_pound = core::mem::take(&mut after_pound);
         let was_ident = core::mem::take(&mut after_ident);
         let was_bang = core::mem::take(&mut after_bang);
-        match kind {
-            TokenKind::Pound => {
+        match classify_token(kind) {
+            Leaf(L::Pound) => {
                 after_pound = true;
             }
-            TokenKind::Bang if was_pound => {
+            Leaf(L::Bang) if was_pound => {
                 after_pound = true;
             }
-            TokenKind::OpenBracket if was_pound => {
+            Group(D::OpenBracket) if was_pound => {
                 attr_depth = 1;
             }
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace if was_bang => {
+            Group(D::OpenParen | D::OpenBracket | D::OpenBrace) if was_bang => {
                 return true;
             }
-            TokenKind::Bang if was_ident => {
+            Leaf(L::Bang) if was_ident => {
                 after_bang = true;
             }
-            TokenKind::Ident => {
+            Leaf(L::Ident) => {
                 after_ident = text.get(start..at).is_some_and(|w| !not_a_macro(w));
             }
-            TokenKind::RawIdent => {
+            Leaf(L::RawIdent) => {
                 after_ident = true;
             }
-            passive_tokens!() | TokenKind::Unknown | TokenKind::InvalidIdent
-                | TokenKind::Semi | TokenKind::Comma | TokenKind::Bang | TokenKind::Dollar
-                | TokenKind::Colon | TokenKind::Or | TokenKind::Lt | TokenKind::Plus
-                | TokenKind::Star | TokenKind::Question | group_tokens!() => {}
+            Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Unknown | L::InvalidIdent)
+                | Leaf(L::Semi | L::Comma | L::Bang | L::Dollar)
+                | Leaf(L::Colon | L::Or | L::Lt | L::Plus)
+                | Leaf(L::Star | L::Question) | Group(_) => {}
         }
     }
     false
@@ -784,21 +809,21 @@ pub fn has_writing_block(text: &str) -> bool {
         let Ok(len) = usize::try_from(tok.len) else {
             return false;
         };
-        match tok.kind {
-            TokenKind::OpenBrace => {
+        match classify_token(tok.kind) {
+            Group(D::OpenBrace) => {
                 if depth == 0 {
                     start = at + len;
                 }
                 depth = depth.saturating_add(1);
             }
-            TokenKind::CloseBrace if depth > 0 => {
+            Group(D::CloseBrace) if depth > 0 => {
                 depth -= 1;
                 if depth == 0 && text.get(start..at).is_some_and(may_write_block) {
                     return true;
                 }
             }
-            leaf_tokens!() | TokenKind::OpenParen | TokenKind::OpenBracket
-            | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {}
+            Leaf(_) | Group(D::OpenParen | D::OpenBracket)
+            | Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => {}
         }
         at += len;
     }
@@ -829,24 +854,24 @@ fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
         };
         let kind = tok.kind;
         if let Some(open_pos) = open {
-            match kind {
-                TokenKind::OpenBrace => brace = brace.saturating_add(1),
-                TokenKind::CloseBrace => {
+            match classify_token(kind) {
+                Group(D::OpenBrace) => brace = brace.saturating_add(1),
+                Group(D::CloseBrace) => {
                     brace = brace.saturating_sub(1);
                     if brace == 0 {
                         return Some((open_pos, at));
                     }
                 }
-                leaf_tokens!() | TokenKind::OpenParen | TokenKind::OpenBracket
-                | TokenKind::CloseParen | TokenKind::CloseBracket => {}
+                Leaf(_) | Group(D::OpenParen | D::OpenBracket)
+                | Group(D::CloseParen | D::CloseBracket) => {}
             }
             at += len;
             continue;
         }
-        match kind {
-            TokenKind::OpenParen | TokenKind::OpenBracket => group = group.saturating_add(1),
-            TokenKind::CloseParen | TokenKind::CloseBracket => group = group.saturating_sub(1),
-            TokenKind::OpenBrace => {
+        match classify_token(kind) {
+            Group(D::OpenParen | D::OpenBracket) => group = group.saturating_add(1),
+            Group(D::CloseParen | D::CloseBracket) => group = group.saturating_sub(1),
+            Group(D::OpenBrace) => {
                 if brace == 0 && group == 0 && angle == 0 && !prev_const
                     && tail != HeaderTail::MacroBang
                 {
@@ -856,12 +881,12 @@ fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
                     brace = brace.saturating_add(1);
                 }
             }
-            TokenKind::CloseBrace => brace = brace.saturating_sub(1),
-            TokenKind::Lt if brace == 0 && group == 0 => angle = angle.saturating_add(1),
-            TokenKind::Gt if brace == 0 && group == 0 && !prev_arrow => {
+            Group(D::CloseBrace) => brace = brace.saturating_sub(1),
+            Leaf(L::Lt) if brace == 0 && group == 0 => angle = angle.saturating_add(1),
+            Leaf(L::Gt) if brace == 0 && group == 0 && !prev_arrow => {
                 angle = angle.saturating_sub(1)
             }
-            leaf_tokens!() => {}
+            Leaf(_) => {}
         }
         if !matches!(
             kind,
@@ -1107,17 +1132,17 @@ fn std_expr_call_shape(
             Some(ArgFrame::Call { .. }) | Some(ArgFrame::Other { .. }) | None => None,
         };
         if let Some(rec) = active {
-            match kind {
-                TokenKind::Comma => rec.in_arg = false,
-                TokenKind::Semi => {
+            match classify_token(kind) {
+                Leaf(L::Comma) => rec.in_arg = false,
+                Leaf(L::Semi) => {
                     rec.has_semi = true;
                     rec.in_arg = false;
                 }
-                passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent
-                    | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Pound
-                    | TokenKind::Bang | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or
-                    | TokenKind::Lt | TokenKind::Plus | TokenKind::Star | TokenKind::Question
-                    | group_tokens!() => {
+                Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Ident | L::RawIdent)
+                    | Leaf(L::Unknown | L::InvalidIdent | L::Pound)
+                    | Leaf(L::Bang | L::Dollar | L::Colon | L::Or)
+                    | Leaf(L::Lt | L::Plus | L::Star | L::Question)
+                    | Group(_) => {
                     if !rec.in_arg {
                         rec.arg_count = rec.arg_count.checked_add(1)?;
                         rec.in_arg = true;
@@ -1205,24 +1230,24 @@ fn std_expr_call_shape(
             continue;
         }
 
-        prev = match kind {
-            TokenKind::Colon => match prev {
+        prev = match classify_token(kind) {
+            Leaf(L::Colon) => match prev {
                 ArgPrev::Colon => ArgPrev::DoubleColon,
                 ArgPrev::Other | ArgPrev::DoubleColon | ArgPrev::Dollar | ArgPrev::Ident { .. }
                 | ArgPrev::RawOrGroup | ArgPrev::Bang { .. } => ArgPrev::Colon,
             },
-            TokenKind::Bang => match prev {
+            Leaf(L::Bang) => match prev {
                 ArgPrev::Ident { std_idx, not_macro: false } => ArgPrev::Bang { std_idx },
                 ArgPrev::RawOrGroup | ArgPrev::Dollar => ArgPrev::Bang { std_idx: None },
                 ArgPrev::Other | ArgPrev::Colon | ArgPrev::DoubleColon | ArgPrev::Bang { .. }
                 | ArgPrev::Ident { not_macro: true, .. } => ArgPrev::Other,
             },
-            TokenKind::Dollar => ArgPrev::Dollar,
-            TokenKind::RawIdent => ArgPrev::RawOrGroup,
-            passive_tokens!() | TokenKind::Ident | TokenKind::Unknown
-                | TokenKind::InvalidIdent | TokenKind::Semi | TokenKind::Comma
-                | TokenKind::Pound | TokenKind::Or | TokenKind::Lt | TokenKind::Plus
-                | TokenKind::Star | TokenKind::Question | group_tokens!() => ArgPrev::Other,
+            Leaf(L::Dollar) => ArgPrev::Dollar,
+            Leaf(L::RawIdent) => ArgPrev::RawOrGroup,
+            Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Ident | L::Unknown)
+                | Leaf(L::InvalidIdent | L::Semi | L::Comma)
+                | Leaf(L::Pound | L::Or | L::Lt | L::Plus)
+                | Leaf(L::Star | L::Question) | Group(_) => ArgPrev::Other,
         };
     }
 
@@ -1523,17 +1548,17 @@ pub fn after_first_top_level_comma(text: &str) -> Option<&str> {
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let len = usize::try_from(token.len).unwrap_or(0);
         at = at.saturating_add(len);
-        match token.kind {
-            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
+        match classify_token(token.kind) {
+            Group(D::OpenParen | D::OpenBracket | D::OpenBrace) => {
                 depth = depth.saturating_add(1);
             }
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+            Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => {
                 depth = depth.saturating_sub(1);
             }
-            TokenKind::Comma if depth == 0 => {
+            Leaf(L::Comma) if depth == 0 => {
                 return text.get(at..);
             }
-            leaf_tokens!() => {}
+            Leaf(_) => {}
         }
     }
     if depth != 0 { Some(text) } else { None }
@@ -2096,9 +2121,29 @@ struct CallHead {
     path: Range,
 }
 
+/// Resolve `|> match {` in the existing scan. A nonempty group without a
+/// top-level arrow is a prefix match's block scrutinee, not its arms.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PipeGroup {
+    #[default]
+    Ordinary,
+    Empty,
+    PossibleScrutinee,
+    /// After `|> match {}`, the next brace may hold a condition body or
+    /// the arms of a prefix match whose scrutinee is an empty block.
+    PossibleArms,
+    /// A third brace group would own the enclosing prefix match's arms.
+    PossibleOuterArms,
+    /// An empty second group can also precede a third, the condition body.
+    EmptyBody,
+    /// Only consume the enclosing condition if this group closes without an arrow.
+    PossibleBody,
+}
+
 /// Per-block scanner state indexed by [`Block`] id.
 #[derive(Clone, Copy, Default)]
 struct BlockState {
+    pipe_group: PipeGroup,
     /// Outer attributes of the statement/arm/field currently under way in this block.
     attrs: Option<Range>,
     /// A standalone block or control statement can end without a semicolon.
@@ -2156,7 +2201,10 @@ struct GroupHead {
     inherited_block: Option<u32>,
     /// Ancestors cannot change while this group is open. A brace cuts off inheritance.
     inherited_attrs: Option<Range>,
-    match_head: bool,
+    /// Prefix matches may nest without delimiters, e.g. `match x |> match y { ... } { ... }`.
+    match_heads: u32,
+    /// A prefix match inside a condition consumes its arms before the condition body.
+    matches_before_ctrl: u32,
     ctrl_head: bool,
     in_if_let_pat: bool,
     with_head: WithHead,
@@ -2275,6 +2323,11 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
     // After a `$`: the word after it is no path's first (`$crate`'s `crate`, `$crater`'s).
     let mut after_dollar = false;
     let mut after_dot = false;
+    let mut after_pipe = false;
+    let mut after_dot_match = false;
+    let mut after_pipe_match = false;
+    let mut after_empty_pipe_group = false;
+    let mut pending_group = PipeGroup::Ordinary;
     let mut after_eq = false;
     let mut after_minus = false;
     let mut after_match_kw = false;
@@ -2439,7 +2492,40 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
         let bang_of = after_bang_of.take();
         let was_sep = core::mem::take(&mut sep);
         let was_dollar = core::mem::take(&mut after_dollar);
-        let was_dot = core::mem::take(&mut after_dot);
+        // Trivia may separate a postfix dot from `match`, but the second dot
+        // of a joint range operator never introduces a suffix.
+        let was_dot = core::mem::replace(
+            &mut after_dot,
+            kind == TokenKind::Dot && !text.get(..at).is_some_and(|prefix| prefix.ends_with("..")),
+        );
+        let was_pipe = core::mem::replace(
+            &mut after_pipe,
+            kind == TokenKind::Gt && text.get(..at).is_some_and(|prefix| prefix.ends_with("|>")),
+        );
+        let is_match = kind == TokenKind::Ident && spelling == "match";
+        let was_dot_match = core::mem::replace(&mut after_dot_match, was_dot && is_match);
+        let was_pipe_match = core::mem::replace(&mut after_pipe_match, was_pipe && is_match);
+        let was_empty_pipe_group = core::mem::take(&mut after_empty_pipe_group);
+        // As in the parser, a third brace after `if x |> match {} {}`
+        // or `match x |> match {} { ... }` belongs to the enclosing head.
+        if kind == TokenKind::OpenBrace && pending_group != PipeGroup::Ordinary {
+            fresh = false;
+            if let Some(top) = heads.last_mut() {
+                if pending_group == PipeGroup::PossibleOuterArms {
+                    top.match_heads += 1;
+                } else {
+                    top.matches_before_ctrl = top.match_heads;
+                    top.ctrl_head = true;
+                }
+            }
+        }
+        pending_group = PipeGroup::Ordinary;
+        let pipe_group = was_pipe_match && kind == TokenKind::OpenBrace;
+        if was_pipe_match && !pipe_group {
+            if let Some(top) = heads.last_mut() {
+                top.match_heads += 1;
+            }
+        }
         let was_eq = core::mem::take(&mut after_eq);
         let was_minus = core::mem::take(&mut after_minus);
         let was_match_kw = core::mem::take(&mut after_match_kw);
@@ -2449,6 +2535,22 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             Some(Open::Brace(b)) => Some(*b),
             Some(Open::Other { .. } | Open::Call) | None => None,
         };
+        if let Some(st) = block.and_then(|b| block_state_mut(blocks_state, b)) {
+            if !matches!(st.pipe_group, PipeGroup::Ordinary | PipeGroup::PossibleOuterArms) {
+                if was_eq && kind == TokenKind::Gt {
+                    st.pipe_group = PipeGroup::Ordinary;
+                    st.comma_entries = true;
+                } else if matches!(st.pipe_group, PipeGroup::Empty | PipeGroup::EmptyBody)
+                    && !is_close && kind != TokenKind::Pound && !was_pound && !inner_attr
+                {
+                    st.pipe_group = if st.pipe_group == PipeGroup::Empty {
+                        PipeGroup::PossibleScrutinee
+                    } else {
+                        PipeGroup::PossibleBody
+                    };
+                }
+            }
+        }
         if is_open {
             let enclosing = block.or_else(|| heads.last().and_then(|h| h.inherited_block));
             let head_attrs = match heads.last() {
@@ -2566,16 +2668,23 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         && block.is_some()
                         && !fresh
                         && was_struct_head;
-                    let comma_entries = if is_adt_body || is_struct_variant_body {
+                    // None of these immediate match braces consumes an enclosing
+                    // condition or prefix match head. Pipe arms resolve at `=>`.
+                    let possible_body = was_empty_pipe_group && heads.last().is_some_and(|h| {
+                        h.ctrl_head && h.match_heads == h.matches_before_ctrl
+                    });
+                    let comma_entries = if was_dot_match || is_adt_body || is_struct_variant_body {
                         true
-                    } else if parent.is_none() || (block.is_some() && fresh) {
+                    } else if pipe_group || possible_body || was_match_kw
+                        || parent.is_none() || (block.is_some() && fresh)
+                    {
                         false
                     } else if let Some(top) = heads.last_mut() {
                         if top.in_if_let_pat {
                             // Struct pattern inside `if let S { .. } = e { .. }`: does not
                             // consume `ctrl_head` (the `if` body still comes after `= e`).
                             false
-                        } else if top.ctrl_head {
+                        } else if top.ctrl_head && top.match_heads == top.matches_before_ctrl {
                             top.ctrl_head = false;
                             top.with_head = WithHead::None;
                             false
@@ -2583,8 +2692,8 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                             top.arrow_head = false;
                             top.with_head = WithHead::None;
                             false
-                        } else if top.match_head && !was_match_kw {
-                            top.match_head = false;
+                        } else if top.match_heads > 0 {
+                            top.match_heads -= 1;
                             top.with_head = WithHead::None;
                             true
                         } else {
@@ -2595,6 +2704,17 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         false
                     };
                     blocks_state.push(BlockState {
+                        pipe_group: if pipe_group {
+                            PipeGroup::Empty
+                        } else if possible_body {
+                            PipeGroup::EmptyBody
+                        } else if was_empty_pipe_group && comma_entries {
+                            PipeGroup::PossibleOuterArms
+                        } else if was_empty_pipe_group {
+                            PipeGroup::PossibleArms
+                        } else {
+                            PipeGroup::Ordinary
+                        },
                         attrs: None,
                         brace_ends_stmt: false,
                         comma_entries,
@@ -2678,18 +2798,43 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         return out;
                     };
                     closed_block.close = offset(at);
+                    let Some(closed_state) = block_state(blocks_state, b) else {
+                        out.end = NestedEnd::Unbalanced;
+                        return out;
+                    };
+                    match closed_state.pipe_group {
+                        PipeGroup::Empty => after_empty_pipe_group = true,
+                        PipeGroup::PossibleScrutinee => {
+                            if let Some(top) = heads.last_mut() {
+                                top.match_heads += 1;
+                            }
+                        }
+                        PipeGroup::PossibleOuterArms => pending_group = closed_state.pipe_group,
+                        PipeGroup::PossibleBody | PipeGroup::EmptyBody => {
+                            if closed_state.pipe_group == PipeGroup::EmptyBody {
+                                pending_group = PipeGroup::EmptyBody;
+                            }
+                            if let Some(top) = heads.last_mut() {
+                                top.ctrl_head = false;
+                                top.with_head = WithHead::None;
+                            }
+                        }
+                        PipeGroup::Ordinary | PipeGroup::PossibleArms => {}
+                    }
                     fresh = match stack.last() {
                         Some(Open::Brace(parent)) => {
                             let Some(st) = block_state(blocks_state, *parent) else {
                                 out.end = NestedEnd::Unbalanced;
                                 return out;
                             };
-                            if st.comma_entries {
+                            let ends = if st.comma_entries {
                                 !st.is_adt_body && st.seen_fat_arrow
                             } else {
                                 st.brace_ends_stmt
-                                    && !heads.last().is_some_and(|h| h.in_if_let_pat || h.match_head)
-                            }
+                            };
+                            ends && !heads.last().is_some_and(|h| {
+                                h.in_if_let_pat || h.match_heads > 0 || h.ctrl_head
+                            })
                         }
                         Some(Open::Other { .. } | Open::Call) | None => false,
                     };
@@ -2748,55 +2893,57 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 continue;
             }
             if let Some(top) = heads.last_mut() {
-                match (kind, word) {
-                    (TokenKind::Ident, Some("mut")) if top.with_head == WithHead::Kw => {}
-                    (TokenKind::Ident | TokenKind::RawIdent, Some(_) | None)
+                match (classify_token(kind), word) {
+                    (Leaf(L::Ident), Some("mut")) if top.with_head == WithHead::Kw => {}
+                    (Leaf(L::Ident | L::RawIdent), Some(_) | None)
                         if top.with_head == WithHead::Kw =>
                     {
                         top.with_head = WithHead::Name;
                     }
-                    (TokenKind::Eq, Some(_) | None) if top.with_head == WithHead::Name => {
+                    (Leaf(L::Eq), Some(_) | None) if top.with_head == WithHead::Name => {
                         top.with_head = WithHead::None;
+                        top.matches_before_ctrl = top.match_heads;
                         top.ctrl_head = true;
                     }
-                    (leaf_tokens!() | group_tokens!(), Some(_) | None) => {
+                    (Leaf(_) | Group(_), Some(_) | None) => {
                         top.with_head = WithHead::None;
                     }
                 }
-                match (kind, word) {
-                    (TokenKind::Ident, Some("match")) if !was_dot && was_sep != 2 => {
-                        top.match_head = true;
+                match (classify_token(kind), word) {
+                    (Leaf(L::Ident), Some("match")) if !was_dot && !was_pipe && was_sep != 2 => {
+                        top.match_heads += 1;
                         after_match_kw = true;
                     }
-                    (TokenKind::Ident, Some("if" | "while" | "for" | "else"))
+                    (Leaf(L::Ident), Some("if" | "while" | "for" | "else"))
                         if !was_dot && was_sep != 2 =>
                     {
+                        top.matches_before_ctrl = top.match_heads;
                         top.ctrl_head = true;
                     }
-                    (TokenKind::Ident, Some("with")) if !was_dot && was_sep != 2 => {
+                    (Leaf(L::Ident), Some("with")) if !was_dot && was_sep != 2 => {
                         top.with_head = WithHead::Kw;
                     }
-                    (TokenKind::Ident, Some("let")) if top.ctrl_head => {
+                    (Leaf(L::Ident), Some("let")) if top.ctrl_head => {
                         top.in_if_let_pat = true;
                     }
-                    (TokenKind::Eq, Some(_) | None) if top.in_if_let_pat => {
+                    (Leaf(L::Eq), Some(_) | None) if top.in_if_let_pat => {
                         top.in_if_let_pat = false;
                     }
-                    (TokenKind::Lt, Some(_) | None) => {
+                    (Leaf(L::Lt), Some(_) | None) => {
                         top.angle_depth = top.angle_depth.saturating_add(1);
                     }
-                    (TokenKind::Gt, Some(_) | None) if was_minus => {
+                    (Leaf(L::Gt), Some(_) | None) if was_minus => {
                         top.arrow_head = true;
                     }
-                    (TokenKind::Gt, Some(_) | None) if was_eq => {
+                    (Leaf(L::Gt), Some(_) | None) if was_eq => {
                         top.ctrl_head = false;
                         top.in_if_let_pat = false;
                     }
-                    (TokenKind::Gt, Some(_) | None) if top.angle_depth > 0 => {
+                    (Leaf(L::Gt), Some(_) | None) if top.angle_depth > 0 => {
                         top.angle_depth -= 1;
                     }
-                    (TokenKind::Comma, Some(_) | None) => {
-                        top.match_head = false;
+                    (Leaf(L::Comma), Some(_) | None) => {
+                        top.match_heads = 0;
                         top.ctrl_head = false;
                         top.in_if_let_pat = false;
                         top.arrow_head = false;
@@ -2807,11 +2954,11 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                             top.elem_fresh = true;
                         }
                     }
-                    (passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent
-                        | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Semi
-                        | TokenKind::Pound | TokenKind::Bang | TokenKind::Dollar
-                        | TokenKind::Colon | TokenKind::Or | TokenKind::Plus
-                        | TokenKind::Star | TokenKind::Question | group_tokens!(), Some(_) | None) => {}
+                    (Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Ident | L::RawIdent)
+                        | Leaf(L::Unknown | L::InvalidIdent | L::Semi)
+                        | Leaf(L::Pound | L::Bang | L::Dollar)
+                        | Leaf(L::Colon | L::Or | L::Plus)
+                        | Leaf(L::Star | L::Question) | Group(_), Some(_) | None) => {}
                 }
                 if !matches!(kind, TokenKind::Pound | TokenKind::Comma)
                     && !(kind == TokenKind::Bang && was_pound)
@@ -2821,19 +2968,18 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 after_struct_head = word.is_some_and(|w| !not_struct_head(w))
                     || kind == TokenKind::RawIdent
                     || (kind == TokenKind::Gt && !was_eq && !was_minus);
-                after_dot = kind == TokenKind::Dot;
                 after_eq = kind == TokenKind::Eq;
                 after_minus = kind == TokenKind::Minus;
             } else {
                 // Directly at top level (`stack.is_empty()`): track ADT keyword, `const` before
                 // `{`, and generic parameter `<#[cfg(..)] const N: usize = ...>` attributes.
-                match (kind, word) {
-                    (TokenKind::Ident, Some("struct" | "enum" | "union"))
+                match (classify_token(kind), word) {
+                    (Leaf(L::Ident), Some("struct" | "enum" | "union"))
                         if top_angle_depth == 0 && !top_seen_adt_body =>
                     {
                         top_item_is_adt = true;
                     }
-                    (TokenKind::Lt, Some(_) | None) => {
+                    (Leaf(L::Lt), Some(_) | None) => {
                         top_angle_depth = top_angle_depth.saturating_add(1);
                         if top_angle_depth == 1 {
                             top_elem_attrs = None;
@@ -2841,7 +2987,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                             top_elem_fresh = true;
                         }
                     }
-                    (TokenKind::Gt, Some(_) | None) if !was_minus && !was_eq && top_angle_depth > 0 => {
+                    (Leaf(L::Gt), Some(_) | None) if !was_minus && !was_eq && top_angle_depth > 0 => {
                         top_angle_depth -= 1;
                         if top_angle_depth == 0 {
                             top_elem_attrs = None;
@@ -2849,17 +2995,17 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                             top_elem_fresh = false;
                         }
                     }
-                    (TokenKind::Comma, Some(_) | None) if top_angle_depth == 1 => {
+                    (Leaf(L::Comma), Some(_) | None) if top_angle_depth == 1 => {
                         top_elem_attrs = None;
                         top_attr_start = None;
                         top_elem_fresh = true;
                     }
-                    (passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent
-                        | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Semi
-                        | TokenKind::Comma | TokenKind::Pound | TokenKind::Bang
-                        | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or
-                        | TokenKind::Plus | TokenKind::Star | TokenKind::Question
-                        | group_tokens!(), Some(_) | None) => {}
+                    (Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Ident | L::RawIdent)
+                        | Leaf(L::Unknown | L::InvalidIdent | L::Semi)
+                        | Leaf(L::Comma | L::Pound | L::Bang)
+                        | Leaf(L::Dollar | L::Colon | L::Or)
+                        | Leaf(L::Plus | L::Star | L::Question)
+                        | Group(_), Some(_) | None) => {}
                 }
                 if top_angle_depth == 1
                     && !matches!(kind, TokenKind::Pound | TokenKind::Comma | TokenKind::Lt)
@@ -2873,8 +3019,8 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             }
             after_ident = matches!(kind, TokenKind::Ident | TokenKind::RawIdent)
                 && !not_a_macro(spelling);
-            match kind {
-                TokenKind::Pound => {
+            match classify_token(kind) {
+                Leaf(L::Pound) => {
                     after_pound = true;
                     inner_attr = false;
                     if let Some(top) = heads.last_mut() {
@@ -2887,13 +3033,13 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     path_start = None;
                     call_start = None;
                 }
-                TokenKind::Bang if was_pound => {
+                Leaf(L::Bang) if was_pound => {
                     after_pound = true;
                     inner_attr = true;
                     path_start = None;
                     call_start = None;
                 }
-                TokenKind::Bang if was_ident => {
+                Leaf(L::Bang) if was_ident => {
                     call_start = None;
                     after_bang_of = Some(path_start.take().map(|p| CallHead {
                         start: p,
@@ -2901,13 +3047,13 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     }));
                     bang_stmt = false;
                 }
-                TokenKind::Ident | TokenKind::RawIdent if was_sep == 2 || was_dollar => {}
-                TokenKind::Ident | TokenKind::RawIdent => {
+                Leaf(L::Ident | L::RawIdent) if was_sep == 2 || was_dollar => {}
+                Leaf(L::Ident | L::RawIdent) => {
                     path_start = after_ident.then_some(offset(start));
                     call_start = path_start;
                 }
-                TokenKind::Colon if was_sep == 1 => sep = 2,
-                TokenKind::Colon
+                Leaf(L::Colon) if was_sep == 1 => sep = 2,
+                Leaf(L::Colon)
                     if text.get(start..).is_some_and(|rest| rest.starts_with("::"))
                         && (path_start.is_some() || !was_ident) =>
                 {
@@ -2915,16 +3061,16 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     path_start.get_or_insert(offset(start));
                     call_start = path_start;
                 }
-                TokenKind::Dollar if text.get(at..).is_some_and(dollar_crate) => {
+                Leaf(L::Dollar) if text.get(at..).is_some_and(dollar_crate) => {
                     after_dollar = true;
                     path_start = Some(offset(start));
                     call_start = path_start;
                 }
-                passive_tokens!() | TokenKind::Unknown | TokenKind::InvalidIdent
-                    | TokenKind::Semi | TokenKind::Comma | TokenKind::Bang
-                    | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or | TokenKind::Lt
-                    | TokenKind::Plus | TokenKind::Star | TokenKind::Question
-                    | group_tokens!() => {
+                Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Unknown | L::InvalidIdent)
+                    | Leaf(L::Semi | L::Comma | L::Bang)
+                    | Leaf(L::Dollar | L::Colon | L::Or | L::Lt)
+                    | Leaf(L::Plus | L::Star | L::Question)
+                    | Group(_) => {
                     after_dollar = kind == TokenKind::Dollar;
                     path_start = None;
                     call_start = None;
@@ -2933,7 +3079,6 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             continue;
         };
         let word = matches!(kind, TokenKind::Ident).then_some(spelling);
-        after_dot = kind == TokenKind::Dot;
         after_eq = kind == TokenKind::Eq;
         after_minus = kind == TokenKind::Minus;
         after_struct_head = word.is_some_and(|w| !not_struct_head(w))
@@ -2943,46 +3088,48 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             || (kind == TokenKind::Gt && was_eq)
             || matches!(word, Some("move" | "async" | "return" | "yield" | "break"));
         if let Some(top) = heads.last_mut() {
-            match (kind, word) {
-                (TokenKind::Ident, Some("mut")) if top.with_head == WithHead::Kw => {}
-                (TokenKind::Ident | TokenKind::RawIdent, Some(_) | None) if top.with_head == WithHead::Kw => {
+            match (classify_token(kind), word) {
+                (Leaf(L::Ident), Some("mut")) if top.with_head == WithHead::Kw => {}
+                (Leaf(L::Ident | L::RawIdent), Some(_) | None) if top.with_head == WithHead::Kw => {
                     top.with_head = WithHead::Name;
                 }
-                (TokenKind::Eq, Some(_) | None) if top.with_head == WithHead::Name => {
+                (Leaf(L::Eq), Some(_) | None) if top.with_head == WithHead::Name => {
                     top.with_head = WithHead::None;
+                    top.matches_before_ctrl = top.match_heads;
                     top.ctrl_head = true;
                 }
-                (leaf_tokens!() | group_tokens!(), Some(_) | None) => {
+                (Leaf(_) | Group(_), Some(_) | None) => {
                     top.with_head = WithHead::None;
                 }
             }
-            match (kind, word) {
-                (TokenKind::Ident, Some("match")) if !was_dot && was_sep != 2 => {
-                    top.match_head = true;
+            match (classify_token(kind), word) {
+                (Leaf(L::Ident), Some("match")) if !was_dot && !was_pipe && was_sep != 2 => {
+                    top.match_heads += 1;
                     after_match_kw = true;
                 }
-                (TokenKind::Ident, Some("if" | "while" | "for" | "else"))
+                (Leaf(L::Ident), Some("if" | "while" | "for" | "else"))
                     if !was_dot && was_sep != 2 =>
                 {
+                    top.matches_before_ctrl = top.match_heads;
                     top.ctrl_head = true;
                 }
-                (TokenKind::Ident, Some("with")) if !was_dot && was_sep != 2 => {
+                (Leaf(L::Ident), Some("with")) if !was_dot && was_sep != 2 => {
                     top.with_head = WithHead::Kw;
                 }
-                (TokenKind::Ident, Some("let")) if top.ctrl_head => {
+                (Leaf(L::Ident), Some("let")) if top.ctrl_head => {
                     top.in_if_let_pat = true;
                 }
-                (TokenKind::Eq, Some(_) | None) if top.in_if_let_pat => {
+                (Leaf(L::Eq), Some(_) | None) if top.in_if_let_pat => {
                     top.in_if_let_pat = false;
                 }
-                (TokenKind::Gt, Some(_) | None) if was_minus => {
+                (Leaf(L::Gt), Some(_) | None) if was_minus => {
                     top.arrow_head = true;
                 }
-                (TokenKind::Gt, Some(_) | None) if was_eq => {
+                (Leaf(L::Gt), Some(_) | None) if was_eq => {
                     top.ctrl_head = false;
                     top.in_if_let_pat = false;
                 }
-                (leaf_tokens!() | group_tokens!(), Some(_) | None) => {}
+                (Leaf(_) | Group(_), Some(_) | None) => {}
             }
         }
         // `async` and `gen` keep the statement fresh for a possible `fn`. A following
@@ -2998,42 +3145,42 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             ) || matches!(kind, TokenKind::Lifetime { .. } | TokenKind::RawLifetime);
         }
         if st.comma_entries {
-            match kind {
-                TokenKind::Or => {
+            match classify_token(kind) {
+                Leaf(L::Or) => {
                     if st.in_closure_params {
                         st.in_closure_params = false;
                     } else if was_can_start_closure {
                         st.in_closure_params = true;
                     }
                 }
-                TokenKind::Colon if st.is_adt_body && st.angle_depth == 0 && !was_sep.eq(&1) => {
+                Leaf(L::Colon) if st.is_adt_body && st.angle_depth == 0 && !was_sep.eq(&1) => {
                     st.in_field_type = true;
                 }
-                TokenKind::Eq if st.is_adt_body && st.angle_depth == 0 => {
+                Leaf(L::Eq) if st.is_adt_body && st.angle_depth == 0 => {
                     st.in_field_type = false;
                 }
-                TokenKind::Lt
+                Leaf(L::Lt)
                     if was_sep == 2
                         || st.angle_depth > 0
                         || (st.is_adt_body && st.in_field_type) =>
                 {
                     st.angle_depth += 1;
                 }
-                TokenKind::Gt if was_eq && !st.is_adt_body => {
+                Leaf(L::Gt) if was_eq && !st.is_adt_body => {
                     st.seen_fat_arrow = true;
                 }
-                TokenKind::Gt if !was_eq && !was_minus && st.angle_depth > 0 => {
+                Leaf(L::Gt) if !was_eq && !was_minus && st.angle_depth > 0 => {
                     st.angle_depth -= 1;
                 }
-                passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent
-                    | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Semi
-                    | TokenKind::Comma | TokenKind::Pound | TokenKind::Bang
-                    | TokenKind::Dollar | TokenKind::Colon | TokenKind::Lt | TokenKind::Plus
-                    | TokenKind::Star | TokenKind::Question | group_tokens!() => {}
+                Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Ident | L::RawIdent)
+                    | Leaf(L::Unknown | L::InvalidIdent | L::Semi)
+                    | Leaf(L::Comma | L::Pound | L::Bang)
+                    | Leaf(L::Dollar | L::Colon | L::Lt | L::Plus)
+                    | Leaf(L::Star | L::Question) | Group(_) => {}
             }
         }
-        match kind {
-            TokenKind::Semi => {
+        match classify_token(kind) {
+            Leaf(L::Semi) => {
                 st.attrs = None;
                 st.in_closure_params = false;
                 st.angle_depth = 0;
@@ -3050,7 +3197,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             // In a `match` body or struct literal, a top-level `,` outside closure params and
             // turbofish ends the current arm/field so its outer attributes (`#[cfg(..)]`) do not
             // leak onto the next arm/field and the next arm/field's own `#[cfg(..)]` is read.
-            TokenKind::Comma
+            Leaf(L::Comma)
                 if st.comma_entries && !st.in_closure_params && st.angle_depth == 0 =>
             {
                 st.attrs = None;
@@ -3065,18 +3212,18 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 path_start = None;
                 call_start = None;
             }
-            TokenKind::Pound if fresh && lead == Lead::None => {
+            Leaf(L::Pound) if fresh && lead == Lead::None => {
                 st.seen_fat_arrow = false;
                 stmt_start.get_or_insert(offset(start));
                 after_pound = true;
                 inner_attr = false;
             }
             // `#!` of an inner attribute.
-            TokenKind::Bang if fresh && was_pound => {
+            Leaf(L::Bang) if fresh && was_pound => {
                 after_pound = true;
                 inner_attr = true;
             }
-            TokenKind::Bang if fresh && lead == Lead::MacroRules => {
+            Leaf(L::Bang) if fresh && lead == Lead::MacroRules => {
                 skip = Some(Skip {
                     kind: NestedKind::MacroRules,
                     start: stmt_start.unwrap_or(offset(start)),
@@ -3092,7 +3239,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 path_start = None;
                 call_start = None;
             }
-            TokenKind::Bang if was_ident => {
+            Leaf(L::Bang) if was_ident => {
                 let start_at = call_start.take();
                 after_bang_of = Some(path_start.take().map(|p| CallHead {
                     start: start_at.unwrap_or(p),
@@ -3104,8 +3251,8 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 stmt_start = None;
             }
             // An ABI string after `extern`.
-            TokenKind::Literal { .. } if fresh && lead == Lead::Extern => {}
-            TokenKind::Ident | TokenKind::RawIdent if fresh => {
+            Leaf(L::Literal) if fresh && lead == Lead::Extern => {}
+            Leaf(L::Ident | L::RawIdent) if fresh => {
                 // Both kinds are names. Only a plain identifier has a keyword spelling.
                 let begin = stmt_start.unwrap_or(offset(start));
                 // Inside a `struct`/`enum`/`union` body `{ fields/variants }`, entries are fields
@@ -3198,7 +3345,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 path_stmt = true;
                 lead = next;
             }
-            TokenKind::Ident | TokenKind::RawIdent => {
+            Leaf(L::Ident | L::RawIdent) => {
                 after_ident = !not_a_macro(spelling);
                 // A word after `::` or `$` goes on the path; any other starts one: a call in an
                 // expression (`let read = tokio::select! { .. }`) is listed too.
@@ -3212,7 +3359,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 stmt_start = None;
             }
             // The second `:` of a `::`: the path goes on.
-            TokenKind::Colon if was_sep == 1 => {
+            Leaf(L::Colon) if was_sep == 1 => {
                 sep = 2;
                 fresh = false;
                 lead = Lead::None;
@@ -3220,7 +3367,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             // `::a::b!(..)`: a call's path may START with `::` (lane TG2: a derive's
             // `::dep::declare!(COUNT)` lost its declaration, and its methods the name), and a
             // `::` after a word goes on its path. A single `:` (`let x: T`) ends a path.
-            TokenKind::Colon
+            Leaf(L::Colon)
                 if text.get(start..).is_some_and(|rest| rest.starts_with("::"))
                     && (path_start.is_some()
                         || (fresh && lead == Lead::None)
@@ -3250,7 +3397,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             // that writes `{ mod __tokio_select_util { .. } .. }`. A `$` before any other
             // word starts no path: only `$crate` survives into an expansion's text. In an
             // expression too (`let x = $crate::m!()`), as the library's `crate::m!()` is.
-            TokenKind::Dollar
+            Leaf(L::Dollar)
                 if (!fresh || lead == Lead::None) && text.get(at..).is_some_and(dollar_crate) =>
             {
                 if fresh {
@@ -3264,10 +3411,10 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 fresh = false;
                 lead = Lead::None;
             }
-            passive_tokens!() | TokenKind::Unknown | TokenKind::InvalidIdent
-                | TokenKind::Comma | TokenKind::Pound | TokenKind::Bang | TokenKind::Dollar
-                | TokenKind::Colon | TokenKind::Or | TokenKind::Lt | TokenKind::Plus
-                | TokenKind::Star | TokenKind::Question | group_tokens!() => {
+            Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Unknown | L::InvalidIdent)
+                | Leaf(L::Comma | L::Pound | L::Bang | L::Dollar)
+                | Leaf(L::Colon | L::Or | L::Lt | L::Plus)
+                | Leaf(L::Star | L::Question) | Group(_) => {
                 // A statement starting with an operator or a literal (`#[cfg(x)] *p = m!();`):
                 // under way, under the outer attributes before it.
                 if fresh {
@@ -3502,20 +3649,20 @@ fn skip_balanced_delim(
         if tok_end == tok_start || !text.is_char_boundary(tok_end) {
             return None;
         }
-        match tok.kind {
-            TokenKind::OpenParen => {
+        match classify_token(tok.kind) {
+            Group(D::OpenParen) => {
                 *stack.get_mut(sp)? = TokenKind::CloseParen;
                 sp += 1;
             }
-            TokenKind::OpenBracket => {
+            Group(D::OpenBracket) => {
                 *stack.get_mut(sp)? = TokenKind::CloseBracket;
                 sp += 1;
             }
-            TokenKind::OpenBrace => {
+            Group(D::OpenBrace) => {
                 *stack.get_mut(sp)? = TokenKind::CloseBrace;
                 sp += 1;
             }
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+            Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => {
                 let top = sp.checked_sub(1)?;
                 if stack.get(top).copied()? != tok.kind {
                     return None;
@@ -3526,7 +3673,7 @@ fn skip_balanced_delim(
                     return Some((inner_start, tok_start));
                 }
             }
-            leaf_tokens!() => {}
+            Leaf(_) => {}
         }
     }
     None
@@ -3568,9 +3715,9 @@ fn is_global_builtin_derive_list(args: &str) -> bool {
             let Some((k, _, e)) = next_non_trivia(args, &mut cursor) else {
                 break;
             };
-            match k {
-                TokenKind::Comma => break,
-                TokenKind::Colon => {
+            match classify_token(k) {
+                Leaf(L::Comma) => break,
+                Leaf(L::Colon) => {
                     let Some((k2, s2, _)) = next_non_trivia(args, &mut cursor) else {
                         return false;
                     };
@@ -3586,11 +3733,11 @@ fn is_global_builtin_derive_list(args: &str) -> bool {
                     last_seg = unraw_ident(args.get(ns..ne).unwrap_or(""));
                     segs = segs.saturating_add(1);
                 }
-                passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent
-                    | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Semi
-                    | TokenKind::Pound | TokenKind::Bang | TokenKind::Dollar | TokenKind::Or
-                    | TokenKind::Lt | TokenKind::Plus | TokenKind::Star | TokenKind::Question
-                    | group_tokens!() => return false,
+                Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Ident | L::RawIdent)
+                    | Leaf(L::Unknown | L::InvalidIdent | L::Semi)
+                    | Leaf(L::Pound | L::Bang | L::Dollar | L::Or)
+                    | Leaf(L::Lt | L::Plus | L::Star | L::Question)
+                    | Group(_) => return false,
             }
         }
         if segs < 2 || BUILTIN_DERIVES.binary_search(&last_seg).is_err() {
@@ -3705,17 +3852,17 @@ fn is_textual_inert_attr_body(body: &str) -> bool {
                         return false;
                     }
                     off = end;
-                    match tok.kind {
-                        TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
+                    match classify_token(tok.kind) {
+                        Group(D::OpenParen | D::OpenBracket | D::OpenBrace) => {
                             depth = depth.saturating_add(1);
                         }
-                        TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                        Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => {
                             if depth == 0 {
                                 return false;
                             }
                             depth -= 1;
                         }
-                        TokenKind::Comma if depth == 0 => {
+                        Leaf(L::Comma) if depth == 0 => {
                             let part = inner.get(arg_start..t_start).unwrap_or("").trim();
                             if saw_predicate && !part.is_empty() {
                                 let Some(slot) = work.get_mut(wp) else {
@@ -3727,7 +3874,7 @@ fn is_textual_inert_attr_body(body: &str) -> bool {
                             saw_predicate = true;
                             arg_start = off;
                         }
-                        leaf_tokens!() => {}
+                        Leaf(_) => {}
                     }
                 }
                 if depth != 0 {
@@ -3907,27 +4054,27 @@ fn parse_lhs_metas<'a>(lhs: &'a str) -> Option<MetaTable<'a>> {
     let mut prev2 = TokenKind::Whitespace;
     let mut prev1 = TokenKind::Whitespace;
     while let Some((kind, s, e)) = next_non_trivia(lhs, &mut cursor) {
-        match kind {
-            TokenKind::OpenParen => {
+        match classify_token(kind) {
+            Group(D::OpenParen) => {
                 *stack.get_mut(sp)? = TokenKind::CloseParen;
                 sp += 1;
             }
-            TokenKind::OpenBracket => {
+            Group(D::OpenBracket) => {
                 *stack.get_mut(sp)? = TokenKind::CloseBracket;
                 sp += 1;
             }
-            TokenKind::OpenBrace => {
+            Group(D::OpenBrace) => {
                 *stack.get_mut(sp)? = TokenKind::CloseBrace;
                 sp += 1;
             }
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+            Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => {
                 let top = sp.checked_sub(1)?;
                 if stack.get(top).copied()? != kind {
                     return None;
                 }
                 sp = top;
             }
-            TokenKind::Dollar => {
+            Leaf(L::Dollar) => {
                 let matched_attr_prefix =
                     prev2 == TokenKind::Pound && prev1 == TokenKind::OpenBracket;
                 let peek_cur = cursor;
@@ -3992,11 +4139,11 @@ fn parse_lhs_metas<'a>(lhs: &'a str) -> Option<MetaTable<'a>> {
                     cursor = peek_cur;
                 }
             }
-            TokenKind::Unknown | TokenKind::InvalidIdent => return None,
-            passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent | TokenKind::Semi
-                | TokenKind::Comma | TokenKind::Pound | TokenKind::Bang | TokenKind::Colon
-                | TokenKind::Or | TokenKind::Lt | TokenKind::Plus | TokenKind::Star
-                | TokenKind::Question => {}
+            Leaf(L::Unknown | L::InvalidIdent) => return None,
+            Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Ident | L::RawIdent | L::Semi)
+                | Leaf(L::Comma | L::Pound | L::Bang | L::Colon)
+                | Leaf(L::Or | L::Lt | L::Plus | L::Star)
+                | Leaf(L::Question) => {}
         }
         prev2 = prev1;
         prev1 = kind;
@@ -4049,15 +4196,15 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
     let mut prev_dollar = false;
     let mut cursor = 0usize;
     while let Some((kind, s, e)) = next_non_trivia(slice, &mut cursor) {
-        match kind {
-            TokenKind::Ident | TokenKind::RawIdent => {
+        match classify_token(kind) {
+            Leaf(L::Ident | L::RawIdent) => {
                 if is_textual_forbidden_ident(slice.get(s..e).unwrap_or("")) {
                     return true;
                 }
                 prev_dollar = false;
             }
-            TokenKind::OpenBrace if prev_dollar => return true,
-            TokenKind::OpenParen => {
+            Group(D::OpenBrace) if prev_dollar => return true,
+            Group(D::OpenParen) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return true;
                 };
@@ -4065,7 +4212,7 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
                 sp += 1;
                 prev_dollar = false;
             }
-            TokenKind::OpenBracket => {
+            Group(D::OpenBracket) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return true;
                 };
@@ -4073,7 +4220,7 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
                 sp += 1;
                 prev_dollar = false;
             }
-            TokenKind::OpenBrace => {
+            Group(D::OpenBrace) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return true;
                 };
@@ -4081,7 +4228,7 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
                 sp += 1;
                 prev_dollar = false;
             }
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+            Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => {
                 let Some(top) = sp.checked_sub(1) else {
                     return true;
                 };
@@ -4094,11 +4241,11 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
                 sp = top;
                 prev_dollar = false;
             }
-            TokenKind::Dollar => prev_dollar = true,
-            TokenKind::Unknown | TokenKind::InvalidIdent => return true,
-            passive_tokens!() | TokenKind::Semi | TokenKind::Comma | TokenKind::Pound
-                | TokenKind::Bang | TokenKind::Colon | TokenKind::Or | TokenKind::Lt
-                | TokenKind::Plus | TokenKind::Star | TokenKind::Question => prev_dollar = false,
+            Leaf(L::Dollar) => prev_dollar = true,
+            Leaf(L::Unknown | L::InvalidIdent) => return true,
+            Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Semi | L::Comma | L::Pound)
+                | Leaf(L::Bang | L::Colon | L::Or | L::Lt)
+                | Leaf(L::Plus | L::Star | L::Question) => prev_dollar = false,
         }
     }
     sp != 0
@@ -4165,8 +4312,8 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
     let mut prev_dollar = false;
     let mut prev_ident_or_group = false;
     while let Some((kind, s, e)) = next_non_trivia(args, &mut cursor) {
-        match kind {
-            TokenKind::Ident | TokenKind::RawIdent => {
+        match classify_token(kind) {
+            Leaf(L::Ident | L::RawIdent) => {
                 let w = args.get(s..e).unwrap_or("");
                 if is_textual_forbidden_ident(w) {
                     return TextualEffect::Always;
@@ -4191,15 +4338,15 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 }
                 prev_dollar = false;
             }
-            TokenKind::Dollar => {
+            Leaf(L::Dollar) => {
                 if substitution_may_join_call(args, cursor, metas, prev_ident_or_group) {
                     return TextualEffect::Always;
                 }
                 prev_dollar = true;
                 prev_ident_or_group = false;
             }
-            TokenKind::OpenBrace if prev_dollar => return TextualEffect::Always,
-            TokenKind::Pound => {
+            Group(D::OpenBrace) if prev_dollar => return TextualEffect::Always,
+            Leaf(L::Pound) => {
                 prev_dollar = false;
                 prev_ident_or_group = false;
                 let Some((nk, _, _)) = next_non_trivia(args, &mut cursor) else {
@@ -4238,7 +4385,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                     return TextualEffect::Always;
                 }
             }
-            TokenKind::Bang if prev_ident_or_group => {
+            Leaf(L::Bang) if prev_ident_or_group => {
                 // Any macro-call `!` inside self-call args breaks the inductive input invariant.
                 let peek = cursor;
                 if matches!(
@@ -4251,7 +4398,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 prev_dollar = false;
                 prev_ident_or_group = false;
             }
-            TokenKind::OpenParen => {
+            Group(D::OpenParen) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return TextualEffect::Always;
                 };
@@ -4260,7 +4407,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 prev_dollar = false;
                 prev_ident_or_group = false;
             }
-            TokenKind::OpenBracket => {
+            Group(D::OpenBracket) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return TextualEffect::Always;
                 };
@@ -4269,7 +4416,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 prev_dollar = false;
                 prev_ident_or_group = false;
             }
-            TokenKind::OpenBrace => {
+            Group(D::OpenBrace) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return TextualEffect::Always;
                 };
@@ -4278,7 +4425,7 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 prev_dollar = false;
                 prev_ident_or_group = false;
             }
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+            Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => {
                 let Some(top) = sp.checked_sub(1) else {
                     return TextualEffect::Always;
                 };
@@ -4292,13 +4439,13 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 prev_dollar = false;
                 prev_ident_or_group = kind == TokenKind::CloseParen;
             }
-            TokenKind::Star | TokenKind::Plus | TokenKind::Question => {
+            Leaf(L::Star | L::Plus | L::Question) => {
                 prev_dollar = false;
                 // Keep `prev_ident_or_group` for `$($m)+!`.
             }
-            TokenKind::Unknown | TokenKind::InvalidIdent => return TextualEffect::Always,
-            passive_tokens!() | TokenKind::Semi | TokenKind::Comma | TokenKind::Bang
-                | TokenKind::Colon | TokenKind::Or | TokenKind::Lt => {
+            Leaf(L::Unknown | L::InvalidIdent) => return TextualEffect::Always,
+            Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Semi | L::Comma | L::Bang)
+                | Leaf(L::Colon | L::Or | L::Lt) => {
                 prev_dollar = false;
                 prev_ident_or_group = false;
             }
@@ -4331,24 +4478,24 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
         prev_arrow = matches!(kind, TokenKind::Minus | TokenKind::Eq);
 
         // Global checks at EVERY depth: `macro_rules`, `macro_use`, `${...}`, unknown tokens.
-        match kind {
-            TokenKind::Unknown | TokenKind::InvalidIdent => return (TextualEffect::Always, false),
-            TokenKind::OpenBrace if was_dollar => return (TextualEffect::Always, false),
-            TokenKind::Ident | TokenKind::RawIdent => {
+        match classify_token(kind) {
+            Leaf(L::Unknown | L::InvalidIdent) => return (TextualEffect::Always, false),
+            Group(D::OpenBrace) if was_dollar => return (TextualEffect::Always, false),
+            Leaf(L::Ident | L::RawIdent) => {
                 let w = rhs.get(s..e).unwrap_or("");
                 if is_textual_forbidden_ident(w) {
                     return (TextualEffect::Always, false);
                 }
             }
-            passive_tokens!() | TokenKind::Semi | TokenKind::Comma | TokenKind::Pound
-                | TokenKind::Bang | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or
-                | TokenKind::Lt | TokenKind::Plus | TokenKind::Star | TokenKind::Question
-                | group_tokens!() => {}
+            Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Semi | L::Comma | L::Pound)
+                | Leaf(L::Bang | L::Dollar | L::Colon | L::Or)
+                | Leaf(L::Lt | L::Plus | L::Star | L::Question)
+                | Group(_) => {}
         }
 
         // Delimiter tracking (at all depths).
-        match kind {
-            TokenKind::OpenParen => {
+        match classify_token(kind) {
+            Group(D::OpenParen) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return (TextualEffect::Always, false);
                 };
@@ -4361,7 +4508,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 path = RhsPath::None;
                 continue;
             }
-            TokenKind::OpenBracket => {
+            Group(D::OpenBracket) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return (TextualEffect::Always, false);
                 };
@@ -4371,7 +4518,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 path = RhsPath::None;
                 continue;
             }
-            TokenKind::OpenBrace => {
+            Group(D::OpenBrace) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return (TextualEffect::Always, false);
                 };
@@ -4393,7 +4540,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 path = RhsPath::None;
                 continue;
             }
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+            Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => {
                 let Some(top) = sp.checked_sub(1) else {
                     return (TextualEffect::Always, false);
                 };
@@ -4435,7 +4582,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 }
                 continue;
             }
-            leaf_tokens!() => {}
+            Leaf(_) => {}
         }
 
         if !in_item_pos {
@@ -4444,21 +4591,21 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
         }
 
         // Item-position checks (`non_item_depth == 0`).
-        match kind {
-            TokenKind::Semi => {
+        match classify_token(kind) {
+            Leaf(L::Semi) => {
                 pending_kw = PendingKw::None;
                 angle_depth = 0;
                 path = RhsPath::None;
             }
-            TokenKind::Lt => {
+            Leaf(L::Lt) => {
                 angle_depth = angle_depth.saturating_add(1);
                 path = RhsPath::None;
             }
-            TokenKind::Gt if !was_arrow && angle_depth > 0 => {
+            Leaf(L::Gt) if !was_arrow && angle_depth > 0 => {
                 angle_depth -= 1;
                 path = RhsPath::None;
             }
-            TokenKind::Pound => {
+            Leaf(L::Pound) => {
                 path = RhsPath::None;
                 let peek = cursor;
                 let Some((nk, _, _)) = next_non_trivia(rhs, &mut cursor) else {
@@ -4497,7 +4644,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                     return (TextualEffect::Always, false);
                 }
             }
-            TokenKind::Dollar => {
+            Leaf(L::Dollar) => {
                 let after_path = !matches!(path, RhsPath::None);
                 // A repetition disappears during transcription. Its first token
                 // can supply the bang just as a direct substitution can.
@@ -4509,7 +4656,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 }
                 path = RhsPath::Dollar;
             }
-            TokenKind::Colon => {
+            Leaf(L::Colon) => {
                 path = match path {
                     RhsPath::DollarCrate => RhsPath::DollarCrateColon1(e),
                     RhsPath::DollarCrateColon1(prev_e) if s == prev_e => RhsPath::DollarCrateSep,
@@ -4527,7 +4674,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                     | RhsPath::Bare(_) | RhsPath::Other => RhsPath::Other,
                 };
             }
-            TokenKind::Ident | TokenKind::RawIdent => {
+            Leaf(L::Ident | L::RawIdent) => {
                 let raw_word = rhs.get(s..e).unwrap_or("");
                 let w = unraw_ident(raw_word);
                 if was_dollar {
@@ -4596,7 +4743,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                     };
                 }
             }
-            TokenKind::Bang => {
+            Leaf(L::Bang) => {
                 let peek = cursor;
                 let next_tok = next_non_trivia(rhs, &mut cursor);
                 let is_call_open = next_tok.and_then(|(nk, _, _)| opening_delimiter(nk));
@@ -4647,7 +4794,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 }
                 path = RhsPath::None;
             }
-            TokenKind::Star | TokenKind::Plus | TokenKind::Question
+            Leaf(L::Star | L::Plus | L::Question)
                 if matches!(path, RhsPath::Other) =>
             {
                 // Keep `RhsPath::Other` across repetition operators so `$($m)+!()` is caught.
@@ -4660,9 +4807,9 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                     return (TextualEffect::Always, false);
                 }
             }
-            passive_tokens!() | TokenKind::Unknown | TokenKind::InvalidIdent
-                | TokenKind::Comma | TokenKind::Or | TokenKind::Plus | TokenKind::Star
-                | TokenKind::Question | group_tokens!() => {
+            Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Unknown | L::InvalidIdent)
+                | Leaf(L::Comma | L::Or | L::Plus | L::Star)
+                | Leaf(L::Question) | Group(_) => {
                 path = RhsPath::None;
             }
         }
@@ -4784,15 +4931,15 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
     let mut cursor = 0usize;
     let mut prev_ident_or_group = false;
     while let Some((kind, s, e)) = next_non_trivia(input, &mut cursor) {
-        match kind {
-            TokenKind::Ident | TokenKind::RawIdent => {
+        match classify_token(kind) {
+            Leaf(L::Ident | L::RawIdent) => {
                 let w = input.get(s..e).unwrap_or("");
                 if is_textual_forbidden_ident(w) {
                     return true;
                 }
                 prev_ident_or_group = !not_a_macro(unraw_ident(w));
             }
-            TokenKind::Pound => {
+            Leaf(L::Pound) => {
                 prev_ident_or_group = false;
                 let peek = cursor;
                 let Some((nk, _, _)) = next_non_trivia(input, &mut cursor) else {
@@ -4822,7 +4969,7 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
                     return true;
                 }
             }
-            TokenKind::Bang if prev_ident_or_group => {
+            Leaf(L::Bang) if prev_ident_or_group => {
                 let peek = cursor;
                 if matches!(
                     next_non_trivia(input, &mut cursor),
@@ -4833,7 +4980,7 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
                 cursor = peek;
                 prev_ident_or_group = false;
             }
-            TokenKind::OpenParen => {
+            Group(D::OpenParen) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return true;
                 };
@@ -4841,7 +4988,7 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
                 sp += 1;
                 prev_ident_or_group = false;
             }
-            TokenKind::OpenBracket => {
+            Group(D::OpenBracket) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return true;
                 };
@@ -4849,7 +4996,7 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
                 sp += 1;
                 prev_ident_or_group = false;
             }
-            TokenKind::OpenBrace => {
+            Group(D::OpenBrace) => {
                 let Some(slot) = stack.get_mut(sp) else {
                     return true;
                 };
@@ -4857,7 +5004,7 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
                 sp += 1;
                 prev_ident_or_group = false;
             }
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+            Group(D::CloseParen | D::CloseBracket | D::CloseBrace) => {
                 let Some(top) = sp.checked_sub(1) else {
                     return true;
                 };
@@ -4867,10 +5014,10 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
                 sp = top;
                 prev_ident_or_group = kind == TokenKind::CloseParen;
             }
-            TokenKind::Unknown | TokenKind::InvalidIdent => return true,
-            passive_tokens!() | TokenKind::Semi | TokenKind::Comma | TokenKind::Bang
-                | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or | TokenKind::Lt
-                | TokenKind::Plus | TokenKind::Star | TokenKind::Question => prev_ident_or_group = false,
+            Leaf(L::Unknown | L::InvalidIdent) => return true,
+            Leaf(L::Passive | L::Eq | L::Gt | L::Literal | L::Semi | L::Comma | L::Bang)
+                | Leaf(L::Dollar | L::Colon | L::Or | L::Lt)
+                | Leaf(L::Plus | L::Star | L::Question) => prev_ident_or_group = false,
         }
     }
     sp != 0
@@ -5112,6 +5259,50 @@ mod tests {
         assert!(super::NON_TEXTUAL_BUILTINS.windows(2).all(|w| w[0] < w[1]));
         assert!(super::TEXTUAL_INERT_ATTRS.windows(2).all(|w| w[0] < w[1]));
         assert!(super::BUILTIN_DERIVES.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn match_forms_keep_arm_attributes_local_in_the_nested_scan() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for text in [
+            "fn f() { match { x } { A => a!(), #[cfg(b)] B => b!(), C => c!() } }",
+            "fn f() { x..match { y } { A => a!(), #[cfg(b)] B => b!(), C => c!() }; }",
+            "fn f() { x . /* gap */ match { A => a!(), #[cfg(b)] B => b!(), C => c!() }; }",
+            "const C: u8 = x.match { A => a!(), #[cfg(b)] B => b!(), C => c!() };",
+            "fn f() { if x |> match y { A => a!(), #[cfg(b)] B => b!(), C => c!() } {} }",
+            "fn f() { match x |> match y { _ => f } { A => a!(), #[cfg(b)] B => b!(), C => c!() } }",
+            "fn f() { match x |> match {} { _ => f } { A => a!(), #[cfg(b)] B => b!(), C => c!() } }",
+            "fn f() { if x.match { A => a!(), #[cfg(b)] B => b!(), C => c!() } {} }",
+            "fn f() { if x |> match { A => a!(), #[cfg(b)] B => b!(), C => c!() } {} }",
+            "fn f() { x |> match y { A => a!(), #[cfg(b)] B => b!(), C => c!() }; }",
+            "fn f() { x |> match { y } { A => a!(), #[cfg(b)] B => b!(), C => c!() }; }",
+            "fn f() { x |> match {} { A => a!(), #[cfg(b)] B => b!(), C => c!() }; }",
+            "fn f() { if x |> match {} { a!(); #[cfg(b)] let _ = b!(); c!(); } }",
+        ] {
+            let nested = with alloc = alloc { super::scan(text) };
+            assert_eq!(nested.end, super::NestedEnd::Whole, "{text}");
+            let mut calls = nested.calls.iter().map(|call| (call.path.get(text), call.attrs.get(text)));
+            assert_eq!(calls.next(), Some((Some("a"), Some(""))), "{text}");
+            assert_eq!(calls.next(), Some((Some("b"), Some("#[cfg(b)]"))), "{text}");
+            assert_eq!(calls.next(), Some((Some("c"), Some(""))), "{text}");
+            assert!(calls.next().is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn pipe_match_does_not_end_a_gated_condition_before_its_body() {
+        let heap = blaze_own::testing::heap();
+        for text in [
+            "fn f() { #[cfg(no)] if x |> match {} {} { work!(); } }",
+            "fn f() { #[cfg(no)] if x |> match {} { _ => f } { work!(); } }",
+            "fn f() { #[cfg(no)] if x |> match { _ => true } { work!(); } }",
+            "fn f() { #[cfg(no)] if x.match { _ => true } { work!(); } }",
+        ] {
+            let nested = with alloc = heap.alloc() { super::scan(text) };
+            assert_eq!(nested.end, super::NestedEnd::Whole, "{text}");
+            assert_eq!(nested.blocks.last().map(|b| b.attrs.of(text)), Some("#[cfg(no)]"), "{text}");
+        }
     }
 
     /// hyper@1.13.1 `src/body/incoming.rs:167-190`: `#[cfg(..)] Kind::Chan { len, rx } => { ready!(...) }`

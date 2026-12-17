@@ -971,3 +971,110 @@ pub(super) mod macro_tests {
         assert_eq!(view.text_at(view.expr_range(len).unwrap()).unwrap(), "1 + n!()");
     }
 }
+
+#[cfg(test)]
+mod match_tests {
+    use crate::body::{
+        Arm, DiagKind, Edition, Expr, ExprId, List, MatchSource, MethodCall, NoModule, RowIdx, Stmt, StmtId,
+        TestCfg, ZirBody, ZirBodyView, lower_body,
+    };
+
+    fn lower(src: &str) -> ZirBody<'static, '_> {
+        let alloc = blaze_own::testing::heap().alloc();
+        lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).unwrap()
+    }
+
+    fn tail(view: &ZirBodyView<'_>) -> ExprId {
+        assert!(view.diags.is_empty(), "{:?}", view.diags);
+        let (root, _) = view.body().unwrap();
+        let Expr::Block { tail: Some(tail), .. } = view.expr(root).unwrap() else { panic!("expected tail") };
+        tail
+    }
+
+    fn normal(view: &ZirBodyView<'_>, id: ExprId, full: &str, input: &str) -> (ExprId, List) {
+        let Expr::Match { scrutinee, arms, source: MatchSource::Normal } = view.expr(id).unwrap() else {
+            panic!("expected match for {full}");
+        };
+        assert_eq!(view.text_at(view.expr_range(id).unwrap()).unwrap(), full);
+        assert_eq!(view.text_at(view.expr_range(scrutinee).unwrap()).unwrap(), input);
+        (scrutinee, arms)
+    }
+
+    #[test]
+    fn match_forms_keep_expression_scrutinee_arm_and_body_ranges() {
+        for full in [
+            "match x { 0 => 1, _ => 2 }",
+            "x.match { 0 => 1, _ => 2 }",
+            "x |> match { 0 => 1, _ => 2 }",
+            "#[outer] x.match { #![inner] 0 => 1, _ => 2 }",
+        ] {
+            let src = std::format!("fn f() {{ {full} }}");
+            let body = lower(&src);
+            let view = body.view();
+            let (_, arms) = normal(&view, tail(&view), full, "x");
+            assert_eq!(arms.len, 2);
+            for (offset, arm_text, body_text) in [(0, "0 => 1,", "1"), (1, "_ => 2", "2")] {
+                let row = arms.start.checked_add(offset).unwrap();
+                assert_eq!(view.text_at(view.row_range(row).unwrap()).unwrap(), arm_text);
+                let arm = Arm::decode(view.row(RowIdx(row)).unwrap()).unwrap();
+                assert_eq!(view.text_at(view.expr_range(arm.body).unwrap()).unwrap(), body_text);
+            }
+        }
+    }
+
+    #[test]
+    fn match_suffixes_chain_and_nest_in_arm_bodies() {
+        let body = lower("fn f() { x.foo().match { Some(v) => v, None => 0 }.bar() }");
+        let view = body.view();
+        let Expr::MethodCall { row, .. } = view.expr(tail(&view)).unwrap() else { panic!("expected .bar()") };
+        let call = MethodCall::decode(view.row(row).unwrap()).unwrap();
+        assert_eq!(view.name_text(call.name).unwrap(), "bar");
+        let (input, arms) = normal(&view, call.receiver, "x.foo().match { Some(v) => v, None => 0 }", "x.foo()");
+        assert!(matches!(view.expr(input), Ok(Expr::MethodCall { .. })));
+        assert_eq!(arms.len, 2);
+
+        let body = lower("fn f() { x.match { a => a.match { _ => 1 } }.match {} }");
+        let view = body.view();
+        let outer = "x.match { a => a.match { _ => 1 } }";
+        let (id, arms) = normal(&view, tail(&view), "x.match { a => a.match { _ => 1 } }.match {}", outer);
+        assert_eq!(arms.len, 0);
+        let (_, arms) = normal(&view, id, outer, "x");
+        let [row] = view.rows(arms).unwrap() else { panic!("expected one arm") };
+        let arm = Arm::decode(*row).unwrap();
+        let (input, _) = normal(&view, arm.body, "a.match { _ => 1 }", "a");
+        assert!(matches!(view.expr(input), Ok(Expr::Local { pat, .. }) if pat == arm.pat));
+    }
+
+    #[test]
+    fn match_condition_leaves_the_if_body_intact() {
+        for cond_text in ["x.match { true => true, false => false }", "x |> match { true => true, false => false }"] {
+            let src = std::format!("fn f() {{ if {cond_text} {{}} }}");
+            let body = lower(&src);
+            let view = body.view();
+            let Expr::If { cond, then, else_: None } = view.expr(tail(&view)).unwrap() else { panic!("expected if") };
+            let (_, arms) = normal(&view, cond, cond_text, "x");
+            assert_eq!(arms.len, 2);
+            assert_eq!(view.text_at(view.expr_range(then).unwrap()).unwrap(), "{}");
+        }
+    }
+
+    #[test]
+    fn missing_match_arms_recover_at_semicolon() {
+        let body = lower("fn f() { x.match; y.match { _ => 1 } }");
+        let view = body.view();
+        let mut diags = view.diags();
+        let diag = diags.next().unwrap().unwrap();
+        assert_eq!(diag.kind, DiagKind::Syntax);
+        assert!(diags.next().is_none());
+        let (root, _) = view.body().unwrap();
+        let Expr::Block { stmts, tail: Some(last), .. } = view.expr(root).unwrap() else { panic!("expected block") };
+        let [stmt] = view.ids(stmts).unwrap() else { panic!("expected one statement") };
+        let Stmt::Expr { expr, semi: true } = view.stmt(StmtId(*stmt)).unwrap() else { panic!("expected statement") };
+        assert_eq!(view.expr(expr).unwrap(), Expr::Missing);
+        let missing = view.expr_range(expr).unwrap();
+        assert_eq!(view.text_at(missing).unwrap(), "x.match");
+        let end = missing.raw().end;
+        assert_eq!(diag.range.raw(), crate::body::Range::new(end, end));
+        normal(&view, last, "y.match { _ => 1 }", "y");
+    }
+}

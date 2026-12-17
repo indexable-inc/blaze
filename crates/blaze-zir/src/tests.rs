@@ -1478,6 +1478,210 @@ fn record_type_omission_and_multi_spread_lower_to_zir() {
     drop(body);
 }
 
+mod pipe {
+    use super::TestCfg;
+    use crate::body::{
+        DiagKind, Edition, Expr, ExprId, MatchSource, MethodCall, NoModule, Stmt, StmtId,
+        ZirBodyView, lower_body,
+    };
+
+    fn tail(view: ZirBodyView<'_>) -> ExprId {
+        let (root, _) = view.body().expect("function body");
+        let Expr::Block { tail: Some(id), .. } = view.expr(root).expect("root") else {
+            panic!("expected tail in {}", view.item());
+        };
+        id
+    }
+
+    fn text<'a>(view: ZirBodyView<'a>, id: ExprId) -> &'a str {
+        view.text_at(view.expr_range(id).expect("expression span")).expect("expression text")
+    }
+
+    fn clean_tail(view: ZirBodyView<'_>) -> ExprId {
+        assert!(view.diags.is_empty(), "{}: {:?}", view.item(), view.diags);
+        assert!(view.unhandled.is_empty(), "{}", view.item());
+        tail(view)
+    }
+
+    // Check the callee (or method receiver) and the post-order edges of the actual result.
+    fn call_args<'a>(view: ZirBodyView<'a>, id: ExprId, target: &str, method: bool) -> &'a [u32] {
+        let expr = view.expr(id).expect("pipe result");
+        let (callee, args) = if method {
+            let Expr::MethodCall { row, .. } = expr else { panic!("expected method in {}", view.item()) };
+            let call = MethodCall::decode(view.row(row).expect("method row")).expect("method");
+            assert_eq!(view.name_text(call.name).expect("name"), "m");
+            (call.receiver, call.args)
+        } else {
+            let Expr::Call { callee, args } = expr else { panic!("expected call in {}", view.item()) };
+            (callee, args)
+        };
+        assert_eq!(text(view, callee), target);
+        let ids = view.ids(args).expect("arguments");
+        assert!(callee.0 < id.0 && ids.iter().all(|&arg| arg < id.0));
+        ids
+    }
+
+    #[test]
+    fn chained_calls_feed_postfix_and_piped_match() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in [
+            "fn p() { (a |> f(1) |> g(2, _)).match { Some(v) => v, None => 0 } }",
+            "fn p() { a |> f(1) |> g(2, _) |> match { Some(v) => v, None => 0 } }",
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).expect(src);
+            let view = body.view();
+            let Expr::Match { scrutinee, source: MatchSource::Normal, .. } =
+                view.expr(clean_tail(view)).expect(src) else { panic!("{src}") };
+            let g = if src.contains(".match") {
+                let Expr::Paren(inner) = view.expr(scrutinee).expect(src) else { panic!("{src}") };
+                inner
+            } else {
+                scrutinee
+            };
+            let &[two, f] = call_args(view, g, "g", false) else { panic!("{src}") };
+            assert_eq!(text(view, ExprId(two)), "2");
+            let &[a, one] = call_args(view, ExprId(f), "f", false) else { panic!("{src}") };
+            assert_eq!((text(view, ExprId(a)), text(view, ExprId(one))), ("a", "1"));
+        }
+    }
+
+    #[test]
+    fn pure_targets_insert_or_substitute_without_a_block() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (src, target, expected) in [
+            ("fn p() { x |> obj.m(a) }", "obj", ("x", "a")),
+            ("fn p() { x |> obj.m(a, _) }", "obj", ("a", "x")),
+            ("fn p() { x |> f(_, a) }", "f", ("x", "a")),
+            ("fn p() { x |> f(a, _) }", "f", ("a", "x")),
+            ("fn p() { x |> f(_, side()) }", "f", ("x", "side()")),
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).expect(src);
+            let view = body.view();
+            let &[a, b] = call_args(view, clean_tail(view), target, target == "obj") else { panic!("{src}") };
+            assert_eq!((text(view, ExprId(a)), text(view, ExprId(b))), expected);
+            assert!(view.exprs.iter().all(|&n| Expr::decode(n).expect(src) != Expr::Underscore));
+        }
+    }
+
+    #[test]
+    fn a_middle_placeholder_preserves_both_neighbors() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (src, target) in [
+            ("fn p() { x |> f(a, _, b) }", "f"),
+            ("fn p() { x |> obj.m(a, _, b) }", "obj"),
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).expect(src);
+            let view = body.view();
+            let &[a, x, b] = call_args(view, clean_tail(view), target, target == "obj")
+                else { panic!("{src}") };
+            assert_eq!([a, x, b].map(|id| text(view, ExprId(id))), ["a", "x", "b"]);
+        }
+    }
+
+    #[test]
+    fn effectful_predecessors_force_a_single_lhs_binding() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (src, target, other) in [
+            ("fn p() { side1() |> f(side2(), _) }", "f", "side2()"),
+            ("fn p(a: i32) { side1() |> f(a, _) }", "f", "a"),
+            ("fn p() { side1() |> make_obj().m(a) }", "make_obj()", "a"),
+            ("fn p() { side1() |> get_fn()(a) }", "get_fn()", "a"),
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).expect(src);
+            let view = body.view();
+            let block = clean_tail(view);
+            let Expr::Block { stmts, tail: Some(call), .. } = view.expr(block).expect(src) else { panic!("{src}") };
+            let &[stmt] = view.ids(stmts).expect(src) else { panic!("{src}") };
+            let Stmt::Let { pat, init: Some(lhs), else_: None, .. } = view.stmt(StmtId(stmt)).expect(src)
+                else { panic!("{src}") };
+            assert!(call_args(view, lhs, "side1", false).is_empty());
+            let &[a, b] = call_args(view, call, target, target == "make_obj()") else { panic!("{src}") };
+            let (local, arg) = if target == "f" { (ExprId(b), ExprId(a)) } else { (ExprId(a), ExprId(b)) };
+            assert_eq!(text(view, arg), other);
+            assert!(matches!(view.expr(local), Ok(Expr::Local { pat: binding, .. }) if binding == pat));
+            assert_eq!(view.expr_range(local).expect(src), view.expr_range(lhs).expect(src));
+            assert_eq!(text(view, local), "side1()");
+            assert!(lhs.0 < local.0 && call.0 < block.0);
+        }
+    }
+
+    #[test]
+    fn misplaced_placeholders_report_only_the_offending_bytes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in [
+            "fn p() { x |> f(_, _) }",
+            "fn p() { x |> obj.m(_, a, _) }",
+            "fn p() { x |> _ }",
+            "fn p() { x |> f(g(_)) }",
+            "fn p() { x |> f(a, _ + 1) }",
+            "fn p() { x |> obj.m(Some(_)) }",
+            "fn p() { x |> (f(_)) }",
+            "fn p() { x |> (_)(a) }",
+            "fn p() { x |> _.m(a) }",
+            "fn p() { x |> f({ let a = g(_); a }) }",
+            "fn p() { x |> f({ g(_); 2 }) }",
+            "fn p() { x |> f({ _ = g(_); 2 }) }",
+            "fn p() { x |> f({ a[g(_)] = 1; 2 }) }",
+            r#"fn p() { x |> f({ builtin # asm("{0}", in(reg) g(_)); 2 }) }"#,
+            "fn p() { x |> f(|_| g(_)) }",
+            "fn p() { x |> f(match y { v if g(_) => v, 0 => 1 }) }",
+            "fn p() { x |> f(match y { _ => g(_) }) }",
+            "fn p() { x |> f(S { value: g(_) }) }",
+            "fn p() { a |> f(1) |> g(2, _).match { Some(v) => v, None => 0 } }",
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).expect(src);
+            let view = body.view();
+            let mut diags = view.diags();
+            let diag = diags.next().expect(src).expect(src);
+            assert_eq!(diag.kind, DiagKind::Syntax, "{src}");
+            assert_eq!(crate::wide(diag.range.raw().start), src.rfind('_').expect(src), "{src}");
+            assert_eq!(view.text_at(diag.range).expect(src), "_");
+            assert!(diags.next().is_none(), "{src}");
+            assert_eq!(view.expr(tail(view)).expect(src), Expr::Missing);
+        }
+    }
+
+    #[test]
+    fn all_extra_and_nested_holes_are_diagnosed_and_cleared() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn p() { x |> f(_, _, _, g(_), h(_)) }";
+        let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).expect(src);
+        let view = body.view();
+        assert_eq!(view.expr(tail(view)).expect(src), Expr::Missing);
+        assert_eq!(view.diags().count(), 4);
+        for (offset, _) in src.match_indices('_').skip(1) {
+            assert!(view.diags().any(|d| {
+                let d = d.expect(src);
+                d.kind == DiagKind::Syntax && crate::wide(d.range.raw().start) == offset
+                    && view.text_at(d.range).expect(src) == "_"
+            }));
+        }
+        assert!(view.exprs.iter().all(|&n| Expr::decode(n).expect(src) != Expr::Underscore));
+    }
+
+    #[test]
+    fn assignment_places_patterns_and_inner_pipes_own_their_underscores() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in [
+            "fn p() { x |> f({ _ = 1; 2 }) }",
+            "fn p() { x |> f({ (_) = 1; 2 }) }",
+            r#"fn p() { x |> f({ builtin # asm("{0}", out(reg) _); 2 }) }"#,
+            "fn p() { x |> f(|_| 2) }",
+            "fn p() { x |> f(match y { _ => 2 }) }",
+            "fn p() { x |> f(y |> g(_)) }",
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).expect(src);
+            let view = body.view();
+            let &[x, arg] = call_args(view, clean_tail(view), "f", false) else { panic!("{src}") };
+            assert_eq!(text(view, ExprId(x)), "x");
+            if src.contains("g(_)") {
+                let &[y] = call_args(view, ExprId(arg), "g", false) else { panic!("{src}") };
+                assert_eq!(text(view, ExprId(y)), "y");
+            }
+        }
+    }
+}
+
 #[test]
 fn elvis_pipe_errdefer_fstring_and_delegation_lower_cleanly_in_zir() {
     let alloc = blaze_own::testing::heap().alloc();

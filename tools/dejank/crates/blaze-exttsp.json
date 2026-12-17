@@ -40,6 +40,7 @@
     "H251 static audit matched blaze-own allocation, cap::Vec and test heap calls against origin/main. No listed Stage-0 constructs or new issues found in edge coalescing, density products, chain bounds or deterministic join ordering.",
     "H299 static review passed all six safe-by-default rules. Fallible reservations use checked function counts and valid edge counts. Graph walks are iterative, chain length is capped at 128 and integer density ties resolve by original index. Verified no_std and forbid(unsafe_code). No source changes, compilation or tests.",
     "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. The only code match is the Vec as CapVec import alias. Two more occurrences are in comments. No source changes, compilation or tests.",
-    "H344 static audit. Existing cap::Vec buffers already have explicit teardown or transfer ownership to the caller. Found no wildcard error mappings, ignored fallible results, removable allowances or production casts. No source changes. No compilation or tests."
+    "H344 static audit. Existing cap::Vec buffers already have explicit teardown or transfer ownership to the caller. Found no wildcard error mappings, ignored fallible results, removable allowances or production casts. No source changes. No compilation or tests.",
+    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests."
   ]
 }
