@@ -27,7 +27,7 @@ use blaze_manifest::lock::{Checksum, Lock, LockId};
 use blaze_own::Alloc;
 use blaze_proc_macro::comptime_patch::{COMPTIME_PATCH_VERSION, ElisionVerdict, check_sources_elision, is_patched_crate, normalize_crate_name};
 use blaze_proc_macro::hook::ComptimePatch;
-use blaze_proc_macro::module::{LockedPackages, ModuleError, find_module};
+use blaze_proc_macro::module::{LockedPackages, ModuleError};
 use blaze_unit_graph::{Unit, UnitKind};
 use blaze_world::procs::{MacroIdentity, Unidentified, git_folders, identify};
 use bstd::cx::Cx;
@@ -46,6 +46,43 @@ const OUT_DOMAIN: &str = "blaze-cli macro module out 1";
 const ELIDED_OUT_DOMAIN: &str = "blaze-cli macro module elided 1";
 /// The rule a refusal of this task names.
 const RULE: &str = "macros.rs";
+
+/// Registration retains a Missing key for the hook to reload after self-compilation.
+/// Only stale inputs take that route. Damaged records remain store failures.
+pub(crate) fn module_lookup_error(store: &std::path::Path, identity: &MacroIdentity, failure: ModuleError) -> ModuleError {
+    // read_module_by_key checks for a digest before verifying includes.
+    // A damaged sidecar still matters when all digests are absent.
+    if let ModuleError::Missing { key, .. } = &failure {
+        let dir = store.join("proc-macro/modules").join(key);
+        match blaze_proc_macro::include_reads::verify_sidecar(&dir) {
+            Ok(()) => return failure,
+            Err(error) if crate::native_module_compile::stale_include(&error) => return failure,
+            Err(error) => return ModuleError::Io { path: dir.join(blaze_proc_macro::include_reads::SIDECAR), error },
+        }
+    }
+    let ModuleError::Io { path, error } = &failure else { return failure };
+    if path.ends_with(blaze_proc_macro::include_reads::SIDECAR) && crate::native_module_compile::stale_include(error) {
+        return ModuleError::Missing {
+            name: identity.package.clone(),
+            version: identity.version.clone(),
+            key: identity.with_id(blaze_proc_macro::module::module_key),
+        };
+    }
+    failure
+}
+
+pub(crate) fn find_module(
+    modules: &std::path::Path,
+    identity: &MacroIdentity,
+) -> Result<(std::string::String, std::string::String), ModuleError> {
+    identity.with_id(|id| blaze_proc_macro::module::find_module(modules, id))
+        // find_module already verified the sidecar before returning Missing.
+        .map_err(|error| match error {
+            ModuleError::Missing { .. } => error,
+            ModuleError::Io { .. } | ModuleError::Digest { .. } | ModuleError::Macros { .. } => module_lookup_error(modules, identity, error),
+        })
+}
+
 /// The module store's folder under blaze's folder in the home (`<home>/.blaze`): its listing
 /// (one folder a module, named by the module's key, renamed into place whole by the bootstrap
 /// tool) is a `HomeListing` row of the leaf table, read with the layout (main.rs). It is in the
@@ -716,7 +753,7 @@ pub(crate) fn run<'b>(
         }
     };
     let identity = &listed.identity;
-    let found = identity.with_id(|id| find_module(&modules, id));
+    let found = find_module(&modules, identity);
     match found {
         Ok((_key, module_sha256)) => {
             let mut made = Made::new_in(name, held);
@@ -732,7 +769,7 @@ pub(crate) fn run<'b>(
                 match crate::native_module_compile::single_flight_proc_macro(
                     &modules,
                     &key,
-                    || match identity.with_id(|id| find_module(&modules, id)) {
+                    || match find_module(&modules, identity) {
                         Ok((_, digest)) => Ok(Some(digest)),
                         Err(ModuleError::Missing { .. }) => Ok(None),
                         Err(error) => Err(crate::native_module_compile::SelfCompileError::StoreError(error.to_string())),

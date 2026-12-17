@@ -77,7 +77,7 @@ impl LinkPlatform {
     }
 
     /// `blaze-export::pe::PeArch` for Windows PE32+ targets, or `None` for Unix targets.
-    #[allow(dead_code, reason = "wired when standalone PE32+ export lands in build/")]
+    #[cfg(test)]
     pub(crate) const fn pe_arch(self) -> Option<blaze_export::pe::PeArch> {
         match self {
             LinkPlatform::Pe32PlusArm64 => Some(blaze_export::pe::PeArch::Aarch64),

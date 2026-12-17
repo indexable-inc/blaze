@@ -2939,7 +2939,7 @@ impl<'f> ScriptsStage<'f> {
             let at = crates.partition_point(|(subject, _)| *subject < name.subject);
             if let Some((_, Ok(listed))) = crates.get(at).filter(|(subject, _)| *subject == name.subject) {
                 let modules = home_root.store_dir();
-                match listed.identity.with_id(|id| blaze_proc_macro::module::find_module(&modules, id)) {
+                match crate::macros::find_module(&modules, &listed.identity) {
                     Ok((_key, module_sha256)) => {
                         let mut made = work::Made::new_in(name, frame);
                         made.out = crate::macros::module_out(&module_sha256);

@@ -25,6 +25,9 @@ use core::fmt;
 #[cfg(test)]
 use core::panic::AssertUnwindSafe;
 
+#[cfg(test)]
+use blaze_launch::wire::run::PanicPayload;
+use blaze_launch::wire::run::TestCompletion;
 use blaze_launch_rt::exec::{InProcessExecOutcome, execute_verified_sfi_unit};
 use blaze_ladder::{Covariant, format_covariant};
 use blaze_own::Alloc;
@@ -322,26 +325,62 @@ pub(crate) fn verify_sfi_test_record<'a>(
 pub(crate) enum TestExecOutcome<'a> {
     /// Test returned normally.
     Returned,
-    /// Test unwound via panic; payload text is preserved cleanly for `#[should_panic(expected = ...)]`.
-    Panicked { payload: Covariant<'a, String> },
+    /// Only a string payload can satisfy an expected message, even an empty one.
+    Panicked { payload: Option<Covariant<'a, String>>, truncated: bool },
+    /// The process exited without reporting the entry's return or panic.
+    PrematureExit { code: i32 },
     /// Test exceeded its per-test bounded watchdog deadline (or SFI fuel budget).
     TimedOut { elapsed: Nanos, budget: Nanos },
     /// Test triggered an SFI verifier or sandbox trap; isolated to this test only.
     SfiTrap { kind: SfiTrapKind, detail: Covariant<'a, String> },
 }
 
-/// Evaluates Rust's `#[should_panic]` / `#[should_panic(expected = "...")]` rules against a test
-/// execution outcome. Timeouts and SFI traps ALWAYS fail even on `#[should_panic]` tests.
-pub(crate) fn judge_should_panic(should_panic: ShouldPanic<'_>, outcome: &TestExecOutcome<'_>) -> bool {
-    match (should_panic, outcome) {
-        (ShouldPanic::No, TestExecOutcome::Returned) => true,
-        (ShouldPanic::No, _) => false,
-        (ShouldPanic::Yes, TestExecOutcome::Panicked { .. }) => true,
-        (ShouldPanic::Yes, _) => false,
-        (ShouldPanic::WithMessage(expected), TestExecOutcome::Panicked { payload }) => {
-            payload.as_str().contains(expected)
+impl<'a> TestExecOutcome<'a> {
+    pub(crate) fn from_completion(completion: TestCompletion<'_>, alloc: Alloc<'a>) -> Self {
+        match completion {
+            TestCompletion::NormalReturn => Self::Returned,
+            TestCompletion::Panicked(None) => Self::Panicked { payload: None, truncated: false },
+            TestCompletion::Panicked(Some(payload)) => Self::Panicked {
+                payload: Some(with alloc = alloc {
+                    Covariant::new(String::from_str(payload.message()), alloc)
+                }),
+                truncated: payload.truncated(),
+            },
         }
-        (ShouldPanic::WithMessage(_), _) => false,
+    }
+
+    /// Both execution routes feed the same report and payload into the test loop.
+    pub(crate) fn into_report(self, alloc: Alloc<'a>) -> (How, Covariant<'a, String>) {
+        let empty = || Covariant::new(String::new(), alloc);
+        match self {
+            Self::Returned => (How::Reported(Said::Returned), empty()),
+            Self::Panicked { payload, .. } => {
+                (How::Reported(Said::Panicked { at: None }), payload.unwrap_or_else(empty))
+            }
+            Self::PrematureExit { code } => (How::NoReport { code, torn: 0 }, empty()),
+            Self::TimedOut { elapsed, .. } => (How::TimedOut { after: elapsed }, empty()),
+            Self::SfiTrap { detail, .. } => {
+                (How::Reported(Said::Refused { refusal: Refusal::Call }), detail)
+            }
+        }
+    }
+}
+
+/// Evaluates Rust's `#[should_panic]` / `#[should_panic(expected = "...")]` rules against a test
+/// execution outcome. A truncated message can prove a match only within its retained prefix.
+pub(crate) fn judge_should_panic(should_panic: ShouldPanic<'_>, outcome: &TestExecOutcome<'_>) -> bool {
+    match outcome {
+        TestExecOutcome::Returned => matches!(should_panic, ShouldPanic::No),
+        TestExecOutcome::Panicked { payload, .. } => match should_panic {
+            ShouldPanic::No => false,
+            ShouldPanic::Yes => true,
+            ShouldPanic::WithMessage(expected) => {
+                payload.as_ref().is_some_and(|text| text.as_str().contains(expected))
+            }
+        },
+        TestExecOutcome::PrematureExit { .. }
+        | TestExecOutcome::TimedOut { .. }
+        | TestExecOutcome::SfiTrap { .. } => false,
     }
 }
 
@@ -360,21 +399,12 @@ pub(crate) fn run_in_process_caught<'a, F>(f: F, alloc: Alloc<'a>) -> TestExecOu
 where
     F: FnOnce(),
 {
-    match std::panic::catch_unwind(AssertUnwindSafe(f)) {
-        Ok(()) => TestExecOutcome::Returned,
-        Err(payload) => {
-            let text = if let Some(s) = payload.downcast_ref::<&str>() {
-                *s
-            } else if let Some(s) = payload.downcast_ref::<std::string::String>() {
-                s.as_str()
-            } else {
-                "panicked with non-string payload"
-            };
-            TestExecOutcome::Panicked {
-                payload: with alloc = alloc { Covariant::new(String::from_str(text), alloc) },
-            }
-        }
-    }
+    let result = std::panic::catch_unwind(AssertUnwindSafe(f));
+    let completion = match &result {
+        Ok(()) => TestCompletion::NormalReturn,
+        Err(payload) => TestCompletion::Panicked(PanicPayload::from_any(payload.as_ref())),
+    };
+    TestExecOutcome::from_completion(completion, alloc)
 }
 
 /// Executes a compiled JIT `CodeRecord` zero-fork in-process through Lean-4 `blaze-sfi-verify`
@@ -398,13 +428,11 @@ pub(crate) fn execute_sfi_code_record<'a>(
     };
     let fuel = fuel_budget_for_deadline(budget);
     match execute_verified_sfi_unit(proof, fuel) {
-        InProcessExecOutcome::Returned { .. } => TestExecOutcome::Returned,
+        InProcessExecOutcome::Returned { .. } => {
+            TestExecOutcome::from_completion(TestCompletion::NormalReturn, alloc)
+        }
         InProcessExecOutcome::Unwound => {
-            TestExecOutcome::Panicked {
-                payload: with alloc = alloc {
-                    Covariant::new(String::from_str("in-process SFI test panicked"), alloc)
-                },
-            }
+            TestExecOutcome::from_completion(TestCompletion::Panicked(None), alloc)
         }
         InProcessExecOutcome::FuelExhausted | InProcessExecOutcome::WorkLimitExceeded => {
             TestExecOutcome::TimedOut { elapsed: budget, budget }
@@ -663,18 +691,7 @@ impl<'a, 'p, Z: Zygotes, P: RowSfiProbe> HybridJitZygotes<'a, 'p, Z, P> {
     fn flush_completed_into_batch(&mut self) {
         for done in self.pool.drain_completed().into_items() {
             let micros = done.elapsed.0 / 1_000;
-            let (how, text) = match done.outcome {
-                TestExecOutcome::Returned => (How::Reported(Said::Returned), Covariant::new(String::new(), self.alloc)),
-                TestExecOutcome::Panicked { payload } => {
-                    (How::Reported(Said::Panicked { at: None }), payload)
-                }
-                TestExecOutcome::TimedOut { elapsed, .. } => {
-                    (How::TimedOut { after: elapsed }, Covariant::new(String::new(), self.alloc))
-                }
-                TestExecOutcome::SfiTrap { detail, .. } => {
-                    (How::Reported(Said::Refused { refusal: Refusal::Call }), detail)
-                }
-            };
+            let (how, text) = done.outcome.into_report(self.alloc);
             with alloc = self.alloc {
                 self.local_batch.push(LocalEnded { row: done.row, test: done.test, micros, how, text });
             }
@@ -866,6 +883,46 @@ mod tests {
             classify_test_isolation(&forced, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitProcessMode)
         );
+    }
+
+    #[test]
+    fn exit_zero_without_return_never_satisfies_a_test() {
+        let outcome = TestExecOutcome::PrematureExit { code: 0 };
+        for expectation in [ShouldPanic::No, ShouldPanic::Yes, ShouldPanic::WithMessage("")] {
+            assert!(!judge_should_panic(expectation, &outcome));
+        }
+        let (how, text) = outcome.into_report(blaze_own::testing::heap().alloc());
+        assert_eq!(how, How::NoReport { code: 0, torn: 0 });
+        assert!(text.as_str().is_empty());
+    }
+
+    #[test]
+    fn non_string_panic_has_no_matchable_message() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let outcome = run_in_process_caught(|| std::panic::panic_any(42u32), alloc);
+        assert_eq!(outcome, TestExecOutcome::from_completion(TestCompletion::Panicked(None), alloc));
+        assert!(judge_should_panic(ShouldPanic::Yes, &outcome));
+        assert!(!judge_should_panic(ShouldPanic::WithMessage(""), &outcome));
+        let (how, text) = outcome.into_report(alloc);
+        assert_eq!(how, How::Reported(Said::Panicked { at: None }));
+        assert!(text.as_str().is_empty());
+    }
+
+    #[test]
+    fn completion_preserves_only_the_proven_panic_prefix() {
+        let alloc = blaze_own::testing::heap().alloc();
+        assert_eq!(
+            TestExecOutcome::from_completion(TestCompletion::NormalReturn, alloc),
+            TestExecOutcome::Returned,
+        );
+        let mut text = "a".repeat(blaze_launch::wire::run::PANIC_PAYLOAD_MAX);
+        text.push_str("omitted");
+        let completion = TestCompletion::Panicked(Some(PanicPayload::new(&text)));
+        let outcome = TestExecOutcome::from_completion(completion, alloc);
+        assert!(matches!(&outcome, TestExecOutcome::Panicked { truncated: true, .. }));
+        assert!(judge_should_panic(ShouldPanic::WithMessage("aaa"), &outcome));
+        assert!(!judge_should_panic(ShouldPanic::WithMessage("omitted"), &outcome));
+        assert_eq!(outcome, run_in_process_caught(|| std::panic::panic_any(text), alloc));
     }
 
     #[test]
