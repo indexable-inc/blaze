@@ -73,11 +73,13 @@ bool mb_core_parse_path(const char *path, MbCorePathParts *out) {
     const char *last_sep = NULL;
     const char *seg_start;
 
-    if (path == NULL || out == NULL) {
+    if (out == NULL) {
         return false;
     }
-
-    memset(out, 0, sizeof(*out));
+    *out = (MbCorePathParts){0};
+    if (path == NULL) {
+        return false;
+    }
 
     start = path;
     while (*start != '\0' && mb_is_space(*start)) {
@@ -134,7 +136,6 @@ bool mb_core_parse_path(const char *path, MbCorePathParts *out) {
         if (!closed || depth != 0u) {
             return false;
         }
-        out->has_generics = true;
         end = gen_open;
         while (end > start && mb_is_space(*(end - 1))) {
             --end;
@@ -169,6 +170,7 @@ bool mb_core_parse_path(const char *path, MbCorePathParts *out) {
         return false;
     }
 
+    out->has_generics = gen_open != NULL;
     /* Identify optional leading crate prefix: core::, alloc::, std:: */
     if (mb_slice_starts_with(start, len, "core::")) {
         out->crate_kind = MB_CRATE_CORE;
@@ -436,12 +438,12 @@ static const MbCoreTypeInfo k_core_types[MB_CORE_TY_COUNT] = {
     {
         MB_CORE_TY_FORMATTER, "Formatter", "core::fmt::Formatter", "fmt", NULL,
         CORE_STD, false, 0u, 0u, 1u, MB_ABI_STRUCT, "MbFmtFormatter",
-        24u, 8u, false, false, false, false, MB_RECV_NONE
+        32u, 8u, false, false, false, false, MB_RECV_NONE
     },
     {
         MB_CORE_TY_ARGUMENTS, "Arguments", "core::fmt::Arguments", "fmt", NULL,
         CORE_STD, false, 0u, 0u, 1u, MB_ABI_STRUCT, "MbFmtArguments",
-        32u, 8u, false, false, false, true, MB_RECV_NONE
+        40u, 8u, false, false, false, true, MB_RECV_NONE
     },
     {
         MB_CORE_TY_FMT_ERROR, "Error", "core::fmt::Error", "fmt", NULL,
@@ -466,7 +468,7 @@ static const MbCoreTypeInfo k_core_types[MB_CORE_TY_COUNT] = {
     {
         MB_CORE_TY_VEC, "Vec", "alloc::vec::Vec", "vec", NULL,
         ALLOC_STD, true, 1u, 0u, 0u, MB_ABI_STRUCT, "MbVec",
-        24u, 8u, false, false, false, false, MB_RECV_MUT_SLICE
+        40u, 8u, false, false, false, false, MB_RECV_MUT_SLICE
     },
     {
         MB_CORE_TY_STRING, "String", "alloc::string::String", "string", NULL,
@@ -1277,6 +1279,9 @@ const char *mb_core_float_const_literal(const char *name, size_t len) {
         { "TAU", "6.28318530717958647692528676655900577" },
     };
     size_t i;
+    if (name == NULL || len == 0u) {
+        return NULL;
+    }
     for (i = 0u; i < sizeof(constants) / sizeof(constants[0]); i += 1u) {
         if (strlen(constants[i].name) == len && memcmp(constants[i].name, name, len) == 0) {
             return constants[i].literal;
@@ -1606,7 +1611,8 @@ const MbCoreTraitInfo *mb_core_trait_at(size_t index) {
 bool mb_core_trait_has_assoc_type(const MbCoreTraitInfo *trait_info,
                                   const char *assoc_name) {
     size_t i;
-    if (trait_info == NULL || assoc_name == NULL || assoc_name[0] == '\0') {
+    if (trait_info == NULL || trait_info->assoc_type_count > MB_CORE_MAX_ASSOC_TYPES ||
+        assoc_name == NULL || assoc_name[0] == '\0') {
         return false;
     }
     for (i = 0u; i < (size_t)trait_info->assoc_type_count; ++i) {
@@ -1621,7 +1627,8 @@ bool mb_core_trait_has_assoc_type(const MbCoreTraitInfo *trait_info,
 bool mb_core_trait_has_primary_method(const MbCoreTraitInfo *trait_info,
                                       const char *method_name) {
     size_t i;
-    if (trait_info == NULL || method_name == NULL || method_name[0] == '\0') {
+    if (trait_info == NULL || trait_info->primary_method_count > MB_CORE_MAX_TRAIT_METHODS ||
+        method_name == NULL || method_name[0] == '\0') {
         return false;
     }
     for (i = 0u; i < (size_t)trait_info->primary_method_count; ++i) {

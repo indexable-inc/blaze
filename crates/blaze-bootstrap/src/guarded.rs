@@ -60,13 +60,15 @@ impl<'a, T> Buffer<'a, T> {
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let mut write = 0;
-        for read in 0..self.len() {
-            if keep(&self[read]) {
+        let mut read = 0;
+        while let Some(item) = self.get(read) {
+            if keep(item) {
                 if write != read {
                     self.swap(write, read);
                 }
                 write += 1;
             }
+            read += 1;
         }
         self.truncate(write);
     }

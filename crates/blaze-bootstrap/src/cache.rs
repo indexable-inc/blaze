@@ -27,7 +27,8 @@ pub struct FnCacheKey(pub [u8; 32]);
 
 impl FnCacheKey {
     pub fn shard_byte(&self) -> u8 {
-        self.0[0]
+        let [first, ..] = self.0;
+        first
     }
 
     pub fn to_hex(&self) -> [u8; 64] {
@@ -201,7 +202,7 @@ pub fn encode_cache_entry<'a>(
     frame.extend_from_slice(&ENTRY_MAGIC);
     frame.extend_from_slice(&key.0);
     frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(&ContentId::of(ENTRY_DOMAIN, record_bytes).0[..16]);
+    frame.extend_from_slice(&ContentId::of(ENTRY_DOMAIN, record_bytes).fingerprint().0.to_le_bytes());
     frame.extend_from_slice(record_bytes);
     Ok(frame)
 }
@@ -213,11 +214,13 @@ pub fn decode_cache_entry<'a>(
     alloc: Alloc<'a>,
 ) -> Option<Buffer<'a, u8>> {
     let payload = frame.get(HEADER..)?;
-    if frame[..8] != ENTRY_MAGIC || frame[8..40] != expected_key.0 {
+    if frame.get(..8)? != &ENTRY_MAGIC || frame.get(8..40)? != &expected_key.0 {
         return None;
     }
-    let len = u32::from_le_bytes(frame[40..44].try_into().ok()?);
-    if payload.len() != len as usize || frame[44..HEADER] != ContentId::of(ENTRY_DOMAIN, payload).0[..16] {
+    let len = u32::from_le_bytes(frame.get(40..44)?.try_into().ok()?);
+    if payload.len() != len as usize
+        || frame.get(44..HEADER)? != &ContentId::of(ENTRY_DOMAIN, payload).fingerprint().0.to_le_bytes()
+    {
         return None;
     }
     read(payload).ok()?;

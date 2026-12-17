@@ -129,7 +129,7 @@ impl<'a> BodyLocations<'a> {
     /// Count an item-relative byte through each copied declaration. Only a
     /// real expansion fixes the site at the outermost invocation.
     pub(crate) fn locate(&self, krate: usize, mut owner: ItemKey, mut text: &'a str) -> Option<(Loc, bool)> {
-        let c = self.names.krate(krate);
+        let c = *self.names.crates().get(krate)?;
         let mut offset = 0u32;
         for _ in 0..=self.blocks.len() {
             let mut place = self.names.place(owner)?;
@@ -141,7 +141,7 @@ impl<'a> BodyLocations<'a> {
                 let members = self.names.members(owner)?;
                 let member = match members {
                     [only] if core::ptr::eq(only.text, text) => only,
-                    _ => members.get(*self.member_indices.get(&member_site(members, text))?)?,
+                    [..] => members.get(*self.member_indices.get(&member_site(members, text))?)?,
                 };
                 key = member.key;
                 place.item = member.item;
@@ -265,7 +265,7 @@ pub(crate) fn held_scope<'d, 'p: 'd>(
     if !head.origin.is_block() {
         return Err(missing);
     }
-    if head.chain.get(1) != Some(&scope.module) {
+    if head.info.parent != Some(scope.module) {
         return Ok(None);
     }
     Ok(Some(OwnerScope::Head(Scoped { names: scope.names, module, prepared: scope.prepared })))
@@ -508,12 +508,12 @@ pub fn verify_workspace_scopes<'a>(
     const MAX_REPORTED: usize = 32;
 
     let overflow = || BootstrapError::Scope(fmt_msg(format_args!("scope summary count overflow"), alloc));
-    for (k, c) in names.crates().iter().enumerate() {
+    for (k, (c, input)) in names.crates().iter().zip(crates.crates.iter()).enumerate() {
         modules = modules.checked_add(names.modules(k).count()).ok_or_else(overflow)?;
         items = items.checked_add(names.items(k).count()).ok_or_else(overflow)?;
 
         // The leading toolchain count excludes the proc-macro target's own sysroot.
-        if matches!(crates.crates[k].origin, Origin::Toolchain { .. }) {
+        if matches!(input.origin, Origin::Toolchain { .. }) {
             toolchain_crates += 1;
             continue;
         }
@@ -554,7 +554,7 @@ fn format_scope_error(
     out: &mut Text<'_>,
     c: &CrateNames<'_>,
     module: ItemKey,
-    error: &ScopeError<&str, blaze_surface::Path<'_, &str>>,
+    error: &ScopeError<&str, blaze_surface::Path<&str>>,
 ) -> core::fmt::Result {
     let site = match error {
         ScopeError::Import { site, .. } | ScopeError::WiderReexport { site, .. } => Some(Site::Import(*site)),
@@ -597,11 +597,15 @@ fn format_scope_error(
         ScopeError::Ambiguous { ns, name, kind, .. } => writeln!(out, ": ambiguous {ns:?} `{name}` ({kind:?})"),
         ScopeError::Inconsistent { ns, name, .. } => writeln!(out, ": inconsistent {ns:?} resolution for `{name}`"),
         ScopeError::RecursionLimit { .. } => writeln!(out, ": macro recursion limit exceeded"),
-        ScopeError::Refused { why: blaze_surface::RefusedWhy::BuildScriptOutputs, .. } => {
-            writeln!(out, ": item macro expansion cannot read OUT_DIR in bootstrap. Captured build-script variables are available only during body expansion.")
-        }
         ScopeError::Refused { call, name, why } => {
             use blaze_scope::resolve::{ExpandNote, NamesNote};
+            use blaze_surface::RefusedWhy;
+            match why {
+                RefusedWhy::BuildScriptOutputs => {
+                    return writeln!(out, ": item macro expansion cannot read OUT_DIR in bootstrap. Captured build-script variables are available only during body expansion.");
+                }
+                RefusedWhy::UnknownEnv | RefusedWhy::Expansion => {}
+            }
             let failure = c.notes.iter().find_map(|note: &NamesNote<'_>| match note {
                 NamesNote::Expand { call: key, note, .. } => match note {
                     ExpandNote::Failed { failed, .. } => (key == call).then_some(failed),

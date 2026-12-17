@@ -83,11 +83,11 @@ static const char *read_entire_file(const char *path, char **out_buf, size_t *ou
         return "cannot rewind input file";
     }
 
-    len = (size_t)sz;
-    if (len == SIZE_MAX) {
+    if ((uintmax_t)sz >= SIZE_MAX) {
         (void)fclose(f);
         return "input file too large";
     }
+    len = (size_t)sz;
     buf = (char *)malloc(len + 1u);
     if (buf == NULL) {
         (void)fclose(f);
@@ -169,7 +169,8 @@ static int lex_worker(void *ctx, size_t index, FILE *out) {
     char *source = NULL;
     const char *error = read_entire_file(path, &source, &h.source_len);
     if (error != NULL) {
-        (void)snprintf(h.read_error, sizeof(h.read_error), "%s", error);
+        int n = snprintf(h.read_error, sizeof(h.read_error), "%s", error);
+        if (n < 0 || (size_t)n >= sizeof(h.read_error)) { return 1; }
         return fwrite(&h, sizeof(h), 1u, out) == 1u ? 0 : 1;
     }
     if (!mb_diag_init(&sink, MB_DIAG_MAX_RECORDS, true, true)) {
@@ -184,16 +185,23 @@ static int lex_worker(void *ctx, size_t index, FILE *out) {
     h.diag_count = sink.count;
     h.total_seen = sink.total_seen;
     bool written = fwrite(&h, sizeof(h), 1u, out) == 1u &&
-                   fwrite(sink.records, sizeof(*sink.records), sink.count, out) == sink.count;
+                   (!sink.count || (sink.records &&
+                    fwrite(sink.records, sizeof(*sink.records), sink.count, out) == sink.count));
     if (h.ok && written) {
         written = fwrite(source, 1u, h.source_len, out) == h.source_len;
         for (size_t i = 0u; written && i < tokens.len; ++i) {
             const MbToken *t = &tokens.items[i];
+            if ((t->int_suffix.len && !t->int_suffix.ptr) || t->str_val.len == SIZE_MAX ||
+                (t->str_val.len && !t->str_val.ptr)) {
+                written = false;
+                break;
+            }
             PackedToken p = {t->kind, t->span, t->int_val, t->int_val_hi,
                              t->int_suffix.len, t->str_val.ptr ? t->str_val.len + 1u : 0u};
             written = fwrite(&p, sizeof(p), 1u, out) == 1u &&
                       (!p.suffix_len || fwrite(t->int_suffix.ptr, 1u, p.suffix_len, out) == p.suffix_len) &&
-                      (!p.string_bytes || fwrite(t->str_val.ptr, 1u, p.string_bytes, out) == p.string_bytes);
+                      (!p.string_bytes || (fwrite(t->str_val.ptr, 1u, t->str_val.len, out) == t->str_val.len &&
+                                           fputc(0, out) != EOF));
         }
     }
     mb_diag_free(&sink);
@@ -207,7 +215,9 @@ static int collect_lex(void *ctx, size_t index, int status, FILE *in) {
     MbArena *arena = batch->arena;
     LexResult *r = &batch->results[index];
     LexHeader *h = &r->header;
-    if (status != 0 || fread(h, sizeof(*h), 1u, in) != 1u ||
+    if (status != 0 || !in || fread(h, sizeof(*h), 1u, in) != 1u ||
+        !memchr(h->read_error, '\0', sizeof(h->read_error)) ||
+        (h->ok && !h->token_count) || h->token_count > SIZE_MAX / sizeof(MbToken) ||
         h->source_len == SIZE_MAX || h->token_count > h->source_len + 1u ||
         h->diag_count > MB_DIAG_MAX_RECORDS || h->total_seen < h->diag_count) {
         goto failed;
@@ -215,10 +225,14 @@ static int collect_lex(void *ctx, size_t index, int status, FILE *in) {
     if (h->diag_count != 0u) {
         r->records = mb_arena_alloc_array(arena, h->diag_count, sizeof(*r->records), 8u);
         if (fread(r->records, sizeof(*r->records), h->diag_count, in) != h->diag_count) { goto failed; }
+        for (size_t i = 0u; i < h->diag_count; ++i) {
+            if (!memchr(r->records[i].raw_msg, '\0', sizeof(r->records[i].raw_msg))) { goto failed; }
+        }
     }
     if (!h->ok) { return 0; }
     char *src = mb_arena_alloc(arena, h->source_len + 1u, 1u);
     if (fread(src, 1u, h->source_len, in) != h->source_len) { goto failed; }
+    src[h->source_len] = '\0';
     r->tokens.len = h->token_count;
     r->tokens.items = mb_arena_alloc_array(arena, h->token_count, sizeof(MbToken), 8u);
     for (size_t i = 0u; i < h->token_count; ++i) {
@@ -237,12 +251,14 @@ static int collect_lex(void *ctx, size_t index, int status, FILE *in) {
         if (p.suffix_len) {
             char *suffix = mb_arena_alloc(arena, p.suffix_len + 1u, 1u);
             if (fread(suffix, 1u, p.suffix_len, in) != p.suffix_len) { goto failed; }
+            suffix[p.suffix_len] = '\0';
             t->int_suffix.ptr = suffix;
             t->int_suffix.len = p.suffix_len;
         }
         if (p.string_bytes) {
             char *value = mb_arena_alloc(arena, p.string_bytes, 1u);
-            if (fread(value, 1u, p.string_bytes, in) != p.string_bytes) { goto failed; }
+            if (fread(value, 1u, p.string_bytes, in) != p.string_bytes ||
+                value[p.string_bytes - 1u] != '\0') { goto failed; }
             t->str_val.ptr = value;
             t->str_val.len = p.string_bytes - 1u;
         }
@@ -409,7 +425,11 @@ static bool emit_shards(MbArena *arena, const MbResolvedProgram *prog,
     mb_strbuf_push_cstr(&manifest, "shard_main.c\n");
     for (unsigned i = 0u; i < opts->shard_count; ++i) {
         char name[32];
-        (void)snprintf(name, sizeof(name), "shard_%02u.c", i);
+        int n = snprintf(name, sizeof(name), "shard_%02u.c", i);
+        if (n < 0 || (size_t)n >= sizeof(name)) {
+            (void)fprintf(stderr, "mblaze error: cannot format shard filename\n");
+            goto cleanup;
+        }
         if (!write_shard_file(dir, name, &shards[i])) { goto cleanup; }
         mb_strbuf_push_cstr(&manifest, name);
         mb_strbuf_push_char(&manifest, '\n');
@@ -440,7 +460,8 @@ static int write_graph(const MbWorkspaceGraph *graph, const size_t *order,
             (void)fprintf(stderr, "mblaze workspace error: cannot allocate graph indices\n");
             return 1;
         }
-        for (size_t i = 0u; i < count; ++i) { positions[order[i]] = i; }
+        /* One-based so a missing dependency cannot alias the first row. */
+        for (size_t i = 0u; i < count; ++i) { positions[order[i]] = i + 1u; }
     }
     for (size_t i = 0u; i < count; ++i) {
         const MbGraphNode *node = &graph->nodes[order[i]];
@@ -454,11 +475,17 @@ static int write_graph(const MbWorkspaceGraph *graph, const size_t *order,
                 if (strpbrk(node->active_features[j], ",\r\n\t")) { goto invalid; }
             }
         }
-        (void)printf("%lu: %s (%s)", (unsigned long)i, name, path);
+        (void)printf("%zu: %s (%s)", i, name, path);
         if (deps) {
             (void)putchar('\t');
             for (size_t j = 0u; j < node->dep_count; ++j) {
-                (void)printf("%s%lu", j ? "," : "", (unsigned long)positions[node->dep_indices[j]]);
+                size_t pos = positions[node->dep_indices[j]];
+                if (!pos || pos > i) {
+                    free(positions);
+                    (void)fprintf(stderr, "mblaze workspace error: invalid dependency order for '%s'\n", name);
+                    return 1;
+                }
+                (void)printf("%s%zu", j ? "," : "", pos - 1u);
             }
             (void)printf("\t%s\t", m->crate_dir);
             for (size_t j = 0u; j < node->active_feature_count; ++j) {
@@ -755,8 +782,36 @@ int main(int argc, char **argv) {
         }
         order_ptr = ws_graph.topo_order;
         order_count = ws_graph.topo_count;
+        /* All three driver modes index the same resolved graph. */
+        if (!order_ptr || !ws_graph.nodes || !order_count || order_count != ws_graph.node_count ||
+            order_count > SIZE_MAX / sizeof(*order_ptr)) {
+            (void)fprintf(stderr, "mblaze workspace error: invalid graph for '%s'\n", ws_dir);
+            mb_ws_graph_free(&ws_graph);
+            return 1;
+        }
+        for (size_t k = 0u; k < order_count; ++k) {
+            const MbGraphNode *node = &ws_graph.nodes[k];
+            const MbCrateManifest *m = &node->manifest;
+            if (order_ptr[k] >= order_count || !m->name || !m->crate_dir ||
+                (m->bin_count && !m->bins) || (node->dep_count && !node->dep_indices) ||
+                (node->active_feature_count && !node->active_features) ||
+                node->active_feature_count > SIZE_MAX / sizeof(char *) - opts.cli_feature_count) {
+                goto invalid_node;
+            }
+            for (size_t j = 0u; j < node->dep_count; ++j) {
+                if (node->dep_indices[j] >= order_count) { goto invalid_node; }
+            }
+            for (size_t j = 0u; j < node->active_feature_count; ++j) {
+                if (!node->active_features[j]) { goto invalid_node; }
+            }
+            continue;
+invalid_node:
+            (void)fprintf(stderr, "mblaze workspace error: invalid node %zu in '%s'\n", k, ws_dir);
+            mb_ws_graph_free(&ws_graph);
+            return 1;
+        }
         if (ws_pkg != NULL) {
-            sub_order = calloc(order_count > 0u ? order_count : 1u, sizeof(*sub_order));
+            sub_order = calloc(order_count, sizeof(*sub_order));
             if (sub_order == NULL) {
                 (void)fprintf(stderr, "mblaze workspace error: out of memory selecting '%s' (%s)\n", ws_pkg, ws_dir);
                 mb_ws_graph_free(&ws_graph);
@@ -790,7 +845,7 @@ int main(int argc, char **argv) {
 static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *graph,
                          size_t selected_root_idx, const size_t *order_ptr, size_t order_count) {
     CompileOptions opts = *options;
-    char pal_path_buf[2048];
+    char pal_path_buf[4096];
     const char *root_crate_name = NULL;
     const char *const *root_features = NULL;
     size_t root_feature_count = 0u;
@@ -853,20 +908,25 @@ static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *
                 /* For C99 Stage-0/Stage-1 bootstrap, back `blaze_sys` with the portable
                  * `mblaze_sys_pal.h` C99 PAL (`tools/mblaze/runtime/blaze_sys_c99.rs`) when present. */
                 if (strcmp(gn->manifest.lib_name, "blaze_sys") == 0) {
-                    const char *marker = strstr(epath, "/crates/blaze-sys/");
+                    static const char relative[] = "crates/blaze-sys/";
+                    const char *marker = strncmp(epath, relative, sizeof(relative) - 1u) == 0
+                                       ? epath : strstr(epath, "/crates/blaze-sys/");
                     if (marker != NULL) {
-                        size_t prefix_len = (size_t)(marker - epath);
-                        const char *suffix = "/tools/mblaze/runtime/blaze_sys_c99.rs";
-                        size_t suffix_len = strlen(suffix);
-                        if (prefix_len + suffix_len + 1u < sizeof(pal_path_buf)) {
-                            FILE *pf;
-                            memcpy(pal_path_buf, epath, prefix_len);
-                            memcpy(pal_path_buf + prefix_len, suffix, suffix_len + 1u);
-                            pf = fopen(pal_path_buf, "rb");
-                            if (pf != NULL) {
-                                (void)fclose(pf);
-                                opts.externs[slot].path = pal_path_buf;
-                            }
+                        size_t prefix_len = (size_t)(marker - epath) + (*marker == '/');
+                        static const char suffix[] = "tools/mblaze/runtime/blaze_sys_c99.rs";
+                        if (prefix_len > sizeof(pal_path_buf) - sizeof(suffix)) {
+                            (void)fprintf(stderr, "mblaze error: PAL path too long for '%s'\n", epath);
+                            return 1;
+                        }
+                        memcpy(pal_path_buf, epath, prefix_len);
+                        memcpy(pal_path_buf + prefix_len, suffix, sizeof(suffix));
+                        FILE *pf = fopen(pal_path_buf, "rb");
+                        if (pf != NULL) {
+                            (void)fclose(pf);
+                            opts.externs[slot].path = pal_path_buf;
+                        } else if (errno != ENOENT) {
+                            (void)fprintf(stderr, "mblaze error: cannot open '%s': %s\n", pal_path_buf, strerror(errno));
+                            return 1;
                         }
                     }
                 }
@@ -989,11 +1049,16 @@ static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *
                 mb_strbuf_free(&buf);
                 MbTokenList tokens = {0};
                 if (!mb_lex_all(&arena, "<std>", source, strlen(source), &tokens, stderr) ||
-                    !mb_parse_module(&arena, "<std>", &tokens, NULL, &host, stderr) || host.item_count != 1u) {
+                    !mb_parse_module(&arena, "<std>", &tokens, NULL, &host, stderr) ||
+                    host.item_count != 1u || !host.items || !host.items[0]) {
                     goto cleanup;
                 }
                 host.items[0]->mod_filename = host.filename;
                 extern_mod_items[opts.extern_count++] = host.items[0];
+            }
+            if ((mod.item_count && !mod.items) || mod.item_count > SIZE_MAX / sizeof(MbItem *) - opts.extern_count) {
+                (void)fprintf(stderr, "mblaze error: invalid module item list for '%s'\n", opts.input_path);
+                goto cleanup;
             }
             size_t total = opts.extern_count + mod.item_count;
             MbItem **merged = (MbItem **)mb_arena_alloc_array(&arena, total, sizeof(MbItem *), 8u);
@@ -1052,6 +1117,7 @@ cleanup:
         mb_diag_set_active(NULL);
         mb_diag_free(&diag);
     }
+    mb_set_active_features(NULL, 0u);
     mb_macro_env_free(&macro_env);
     mb_strbuf_free(&out_c);
     mb_arena_free_all(&arena);

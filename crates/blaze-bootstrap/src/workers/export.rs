@@ -15,7 +15,8 @@ struct Chunk<'a, T> {
 
 struct Parts<'a, T, R> {
     first: usize,
-    end: usize,
+    start: usize,
+    ends: &'a [usize],
     items: &'a mut [T],
     results: &'a mut [Option<R>],
 }
@@ -56,13 +57,34 @@ impl ExportRunner for BootstrapExportRunner {
     ) where
         F: Fn(usize, &mut [T]) -> R + Sync,
     {
-        if let Err(err) = self.try_map_splits_mut(buf, splits, results, f) {
+        if let Err(err) = self.map_parts(buf, splits, results, f) {
             // This trait entry has no error channel. Leave output untouched.
             drop(super::super::write_err(&format!("blaze-bootstrap: invalid export splits ({err:?})\n")));
         }
     }
 
     fn try_map_splits_mut<T: Send, R: Send, F>(
+        &self,
+        buf: &mut [T],
+        splits: &[usize],
+        results: &mut [Option<R>],
+        f: F,
+    ) -> Result<(), RunnerError>
+    where
+        F: Fn(usize, &mut [T]) -> R + Sync,
+    {
+        // The fallible API requires an output slot for every part.
+        if results.len() < splits.len().saturating_sub(1) {
+            return Err(RunnerError {
+                scope: "blaze-bootstrap", task: "export result slots", kind: RunnerErrorKind::Failed,
+            });
+        }
+        self.map_parts(buf, splits, results, f)
+    }
+}
+
+impl BootstrapExportRunner {
+    fn map_parts<T: Send, R: Send, F>(
         &self,
         buf: &mut [T],
         splits: &[usize],
@@ -96,27 +118,33 @@ impl ExportRunner for BootstrapExportRunner {
         let mut rest = buf;
         let mut slots = results;
         let mut first = 0usize;
+        let mut start = 0usize;
         for lane in 0..count {
             let end = first + (parts - first) / (count - lane);
-            let (items, tail) = rest.split_at_mut(splits[end] - splits[first]);
+            let ends = splits.get(first + 1..end + 1).ok_or(invalid)?;
+            let limit = *ends.last().ok_or(invalid)?;
+            let (items, tail) = rest.split_at_mut(limit - start);
             let (results, next) = slots.split_at_mut(slots.len().min(end - first));
-            groups.push(Parts { first, end, items, results });
+            groups.push(Parts { first, start, ends, items, results });
             rest = tail;
             slots = next;
             first = end;
+            start = limit;
         }
         super::dispatch(groups.as_mut_slice(), |group| {
             // Drive iteration by part, including adjacent identical offsets.
             let mut remaining = &mut *group.items;
-            for part in group.first..group.end {
-                let (slice, tail) = remaining.split_at_mut(splits[part + 1] - splits[part]);
+            let mut previous = group.start;
+            for (offset, &end) in group.ends.iter().enumerate() {
+                let (slice, tail) = remaining.split_at_mut(end - previous);
                 // As in SequentialExportRunner, a short result buffer still
                 // visits every part, including parts with no output slot.
-                let value = f(part, slice);
-                if let Some(result) = group.results.get_mut(part - group.first) {
+                let value = f(group.first + offset, slice);
+                if let Some(result) = group.results.get_mut(offset) {
                     *result = Some(value);
                 }
                 remaining = tail;
+                previous = end;
             }
         });
         Ok(())

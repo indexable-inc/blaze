@@ -72,7 +72,8 @@ impl<'a> IndexedSource<'a> {
                 // Source sites address only the first u32::MAX bytes.
                 let Ok(byte) = u32::try_from(start + next) else { break };
                 // chars <= next <= byte, whose conversion succeeded above.
-                let Ok(count) = u32::try_from(line[from..next].chars().count()) else { break };
+                let Some(prefix) = line.get(from..next) else { break };
+                let Ok(count) = u32::try_from(prefix.chars().count()) else { break };
                 chars += count;
                 col_checkpoints.push((byte, chars));
                 from = next;
@@ -85,12 +86,12 @@ impl<'a> IndexedSource<'a> {
     pub(crate) fn position(&self, at: usize) -> Option<(u32, u32)> {
         let offset = u32::try_from(at).ok()?;
         let line = self.starts.partition_point(|start: &usize| *start <= at);
-        let mut from = self.starts[line - 1];
+        let mut from = *self.starts.get(line.checked_sub(1)?)?;
         let mut chars = 0usize;
         if !self.col_checkpoints.is_empty() {
             let end = self.col_checkpoints.partition_point(|cp: &(u32, u32)| cp.0 <= offset);
             if end > 0 {
-                let (byte, count) = self.col_checkpoints[end - 1];
+                let &(byte, count) = self.col_checkpoints.get(end - 1)?;
                 if byte as usize >= from {
                     from = byte as usize;
                     chars = count as usize;
@@ -181,7 +182,7 @@ fn resolve_place<'a>(
     place: u32,
 ) -> Option<Binding<'a>> {
     match foreign.binary_search_by_key(&place, |entry| entry.0) {
-        Ok(i) => Some(Binding::Foreign(foreign[i].1)),
+        Ok(i) => Some(Binding::Foreign(foreign.get(i)?.1)),
         Err(i) => Some(Binding::Local(deps.get(place.checked_sub(u32::try_from(i).ok()?)?)?)),
     }
 }
@@ -304,7 +305,7 @@ impl BootstrapDeclares<'_, '_> {
         }
         let functions = &self.program.functions;
         for (i, &escaped) in taken.iter().enumerate() {
-            let f = &functions[i];
+            let f = functions.get(i)?;
             if escaped {
                 self.shapes.push(Err(Refusal::AddressTaken));
             } else if f.export_c_name.is_some() || f.symbol == self.program.entry_symbol {
@@ -476,7 +477,7 @@ impl<'s, 'a> TrapSources<'s, 'a> {
         // Sparse and unsorted inputs are legal. Match apply_trap_sources'
         // first-row rule for duplicate ordinals.
         for source in traps {
-            let slot = self.sources[base..].get_mut(source.ordinal as usize)
+            let slot = base.checked_add(source.ordinal as usize).and_then(|i| self.sources.get_mut(i))
                 .ok_or(InlineError::Refused { inst: 0, what: "trap ordinal outside original inline body" })?;
             if slot.is_none() {
                 *slot = Some(source);
@@ -495,14 +496,20 @@ impl<'s, 'a> TrapSources<'s, 'a> {
             }
             // Walk the actual splice, never the sorted, deduplicated read list.
             // Unsourced and synthetic sinks still consume a layout ordinal.
-            restore_traps(&mut func.ops, &mut func.data, &self.origins, |_, ordinal, index| {
+            let mut missing = None;
+            restore_traps(&mut func.ops, &mut func.data, &self.origins, |inst, ordinal, index| {
                 if let Some(index) = index {
                     // Every Unreachable origin stores the slot pushed by bind.
-                    if let Some(source) = self.sources[index as usize] {
-                        traps.push(TrapSource { ordinal, ..*source });
+                    match self.sources.get(index as usize).copied() {
+                        Some(Some(source)) => traps.push(TrapSource { ordinal, ..*source }),
+                        Some(None) => {}
+                        None => missing = Some(inst),
                     }
                 }
             }).ok_or(InlineError::Refused { inst: 0, what: "unknown inline trap identity or ordinal overflow" })?;
+            if let Some(inst) = missing {
+                return Err(InlineError::Refused { inst, what: "missing inline trap source slot" });
+            }
         }
         Ok(traps)
     }
@@ -590,7 +597,7 @@ impl Names for BootstrapNames<'_, '_> {
             &(kind as u32, place), |r| (r.rec.kind, r.rec.place),
         ) {
             Ok(i) => {
-                let import = &self.imports[i];
+                let import = self.imports.get(i)?;
                 let id = self.runtime.function(import.source_body)?;
                 let body = program.functions.get(id.0 as usize)?;
                 if import.source_ref == ImportedRef::DIRECT_BODY_REF {
@@ -1827,11 +1834,14 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                 continue;
             }
             let offset = i - base;
-            let lane = &mut workers[offset % stride];
-            let result = lane.records.get_mut(offset / stride).and_then(|slot| slot.take())
+            let result = workers.get_mut(offset % stride)
+                .and_then(|lane| lane.records.get_mut(offset / stride))
+                .and_then(|slot| slot.take())
                 .ok_or_else(|| BootstrapError::Emit(fmt_msg(format_args!("missing emitted record {i}"), alloc)))?;
             encoded_records.push(result?);
-            let compiled = &program.functions[i];
+            let compiled = program.functions.get(i).ok_or_else(|| BootstrapError::Emit(fmt_msg(
+                format_args!("missing LIR function {i}"), alloc,
+            )))?;
             symbol_names.push((compiled.symbol, compiled.display_name));
             if let Some(cname) = compiled.export_c_name {
                 exports.push(CExport { name: cname.as_bytes(), symbol: compiled.symbol });
@@ -1882,15 +1892,20 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         let end = (first + EMIT_PROGRESS_INTERVAL).min(fn_count);
         let mut checks: Buffer<'_, (&[u8], Option<Result<RecordView<'_>, FormError>>)> =
             Buffer::with_capacity_in(end - first, heap.alloc());
-        for idx in first..end {
-            checks.push((encoded_records[idx].0.as_slice(), None));
+        let batch = encoded_records.get(first..end).ok_or_else(|| BootstrapError::Record(fmt_msg(
+            format_args!("missing encoded records {first}..{end}"), alloc,
+        )))?;
+        for (bytes, _) in batch {
+            checks.push((bytes.as_slice(), None));
         }
-        runner.for_each_chunk_mut(checks.as_mut_slice(), 1, |_, chunk| {
+        runner.try_for_each_chunk_mut(checks.as_mut_slice(), 1, |_, chunk| {
             for slot in chunk.iter_mut() {
                 slot.1 = Some(read(slot.0));
             }
-        });
-        for (offset, slot) in checks.iter_mut().enumerate() {
+        }).map_err(|err| BootstrapError::Record(fmt_msg(
+            format_args!("validating records {first}..{end}: {err}"), alloc,
+        )))?;
+        for (offset, (slot, (_, tier))) in checks.iter_mut().zip(batch.iter()).enumerate() {
             let idx = first + offset;
             let record = slot.1.take().ok_or_else(|| BootstrapError::Record(fmt_msg(
                 format_args!("missing validation for record {idx}"), alloc,
@@ -1900,9 +1915,10 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                     alloc,
                 ))
             })?;
-            record_fns.push(RecordFunction {
-                symbol: symbol_names[idx].0, record, tier: encoded_records[idx].1,
-            });
+            let symbol = symbol_names.get(idx).ok_or_else(|| BootstrapError::Record(fmt_msg(
+                format_args!("missing symbol for record {idx}"), alloc,
+            )))?.0;
+            record_fns.push(RecordFunction { symbol, record, tier: *tier });
         }
         first = end;
     }
@@ -1995,20 +2011,28 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                     rows.push(DataSymbol { name, home, size, writable: st.mutable });
                 }
             }
-            exported.identity.copy_from_slice(&identity.finish().0[..16]);
+            exported.identity = identity.finish().fingerprint().0.to_le_bytes();
             // Mach-O's external definitions are ordered by symbol name.
             rows.sort_unstable_by(|a, b| a.name.cmp(b.name));
-            let result = with alloc = alloc {
+            let layout_error = |why: &'static str| BootstrapError::Export(fmt_msg(format_args!("{why}"), alloc));
+            with alloc = alloc {
                 match target {
-                    TargetSpec::MacosArm64 => macho_data_symbols(
-                        &mut out_bytes, &rows, &exported.identity, bin_name, runner,
-                    ),
+                    TargetSpec::MacosArm64 => {
+                        let text = macho_data_symbols(&mut out_bytes, &rows, &exported.identity, bin_name)
+                            .map_err(layout_error)?;
+                        match blaze_export::sign::sign_par(&mut out_bytes, bin_name, text, true, runner) {
+                            Ok(true) => {}
+                            Ok(false) => return Err(layout_error("Mach-O signing identifier or image size is unrepresentable")),
+                            Err(err) => return Err(BootstrapError::Export(fmt_msg(
+                                format_args!("signing Mach-O after adding data symbols: {err}"), alloc,
+                            ))),
+                        }
+                    }
                     TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 => {
-                        elf_data_symbols(&mut out_bytes, &rows, &exported.identity)
+                        elf_data_symbols(&mut out_bytes, &rows, &exported.identity).map_err(layout_error)?;
                     }
                 }
-            };
-            result.map_err(|why| BootstrapError::Export(fmt_msg(format_args!("{why}"), alloc)))?;
+            }
             exported.len = out_bytes.len() as u64;
         }
     }
@@ -2035,6 +2059,19 @@ struct DataSymbol<'a> {
     writable: bool,
 }
 
+fn aligned_offset(offset: usize, alignment: usize) -> Option<usize> {
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    let mask = alignment - 1;
+    offset.checked_add(mask).map(|value| value & !mask)
+}
+
+fn image_u16(bytes: &[u8], at: usize) -> Result<u16, &'static str> {
+    let field = bytes.get(at..).and_then(|tail| tail.get(..2)).ok_or("missing 16-bit image field")?;
+    Ok(u16::from_le_bytes(field.try_into().map_err(|_| "invalid 16-bit image field")?))
+}
+
 fn image_u32(bytes: &[u8], at: usize) -> Result<u32, &'static str> {
     let field = bytes.get(at..).and_then(|tail| tail.get(..4)).ok_or("missing 32-bit image field")?;
     Ok(u32::from_le_bytes(field.try_into().map_err(|_| "invalid 32-bit image field")?))
@@ -2045,11 +2082,16 @@ fn image_u64(bytes: &[u8], at: usize) -> Result<u64, &'static str> {
     Ok(u64::from_le_bytes(field.try_into().map_err(|_| "invalid 64-bit image field")?))
 }
 
+fn write_field(bytes: &mut [u8], at: usize, value: &[u8]) -> Result<(), &'static str> {
+    let field = bytes.get_mut(at..).and_then(|tail| tail.get_mut(..value.len()))
+        .ok_or("truncated native symbol table field")?;
+    field.copy_from_slice(value);
+    Ok(())
+}
+
 fn image_offset(bytes: &mut [u8], at: usize, value: usize) -> Result<(), &'static str> {
     let value = u32::try_from(value).map_err(|_| "native symbol table exceeds 32-bit offset range")?;
-    bytes.get_mut(at..).and_then(|tail| tail.get_mut(..4))
-        .ok_or("missing 32-bit image offset")?.copy_from_slice(&value.to_le_bytes());
-    Ok(())
+    write_field(bytes, at, &value.to_le_bytes())
 }
 
 /// Append a zeroed Elf64_Shdr and point sh_name into the growing .shstrtab.
@@ -2066,7 +2108,7 @@ fn elf_section(
     }
     headers.resize_with(at + 64, || 0);
     image_offset(headers, at, image.len() - names_at)?;
-    headers[at + 4..at + 8].copy_from_slice(&kind.to_le_bytes());
+    write_field(headers, at + 4, &kind.to_le_bytes())?;
     image.extend_from_slice(name);
     image.push(0);
     u16::try_from(at / 64).map_err(|_| "ELF section index overflow")
@@ -2084,7 +2126,7 @@ fn elf_data_symbols(
         return Err("truncated ELF header");
     }
     let phoff = usize::try_from(image_u64(image, 32)?).map_err(|_| "ELF program offset overflow")?;
-    let phnum = usize::from(u16::from_le_bytes([image[56], image[57]]));
+    let phnum = usize::from(image_u16(image, 56)?);
     let programs = image.get(phoff..).and_then(|tail| tail.get(..phnum * 56))
         .ok_or("truncated ELF program directory")?;
     let note = programs.chunks_exact(56).find(|entry| entry.starts_with(&4u32.to_le_bytes()))
@@ -2095,7 +2137,7 @@ fn elf_data_symbols(
     }
     let header = image.get(note_at..).ok_or("missing ELF build-id note")?;
     if image_u32(header, 0)? != 4 || image_u32(header, 4)? != 16 || image_u32(header, 8)? != 3
-        || !header[12..].starts_with(b"GNU\0")
+        || header.get(12..16) != Some(b"GNU\0".as_slice())
     {
         return Err("invalid ELF GNU build-id note");
     }
@@ -2103,31 +2145,32 @@ fn elf_data_symbols(
         .ok_or("truncated ELF build-id")?.copy_from_slice(identity);
 
     let shoff = usize::try_from(image_u64(image, 40)?).map_err(|_| "ELF section offset overflow")?;
-    let count = u16::from_le_bytes([image[60], image[61]]);
-    let names_index = u16::from_le_bytes([image[62], image[63]]);
+    let count = image_u16(image, 60)?;
+    let names_index = image_u16(image, 62)?;
     let names = usize::from(names_index) * 64;
     if names_index >= count || count >= 0xff00 - 4 || shoff.checked_add(usize::from(count) * 64) != Some(image.len()) {
         return Err("unexpected ELF section directory");
     }
-    let mut headers: Buffer<'_, u8> = Buffer::from_slice_in(&image[shoff..], alloc);
+    let mut headers: Buffer<'_, u8> = Buffer::from_slice_in(image.get(shoff..).ok_or("truncated ELF sections")?, alloc);
     let names_at = usize::try_from(image_u64(&headers, names + 24)?).map_err(|_| "ELF name offset overflow")?;
     let size = usize::try_from(image_u64(&headers, names + 32)?).map_err(|_| "ELF name size overflow")?;
     let names_end = names_at.checked_add(size).ok_or("ELF name range overflow")?;
-    if names_at < 64 || names_end.checked_next_multiple_of(8) != Some(shoff) {
+    if names_at < 64 || aligned_offset(names_end, 8) != Some(shoff) {
         return Err("expected ELF .shstrtab immediately before section headers");
     }
     image.truncate(names_end);
     let mut sections = [0u16; 2];
-    for writable in [false, true] {
+    for (index, slot) in sections.iter_mut().enumerate() {
+        let writable = index != 0;
         if rows.iter().any(|row| row.writable == writable) {
             let name: &[u8] = if writable { b".data" } else { b".rodata" };
-            sections[usize::from(writable)] = elf_section(&mut headers, image, names_at, name, 1)?;
+            *slot = elf_section(&mut headers, image, names_at, name, 1)?;
         }
     }
     let strings = elf_section(&mut headers, image, names_at, b".strtab", 3)?;
     let symbols = elf_section(&mut headers, image, names_at, b".symtab", 2)?;
     let names_len = (image.len() - names_at) as u64;
-    headers[names + 32..names + 40].copy_from_slice(&names_len.to_le_bytes());
+    write_field(&mut headers, names + 32, &names_len.to_le_bytes())?;
 
     for (index, &section) in sections.iter().enumerate() {
         if section != 0 {
@@ -2141,17 +2184,17 @@ fn elf_data_symbols(
                 return Err("exported static outside ELF file-backed data");
             }
             let at = usize::from(section) * 64;
-            headers[at + 8] = if index == 0 { 2 } else { 3 }; // SHF_ALLOC, optional SHF_WRITE
-            headers[at + 16..at + 24].copy_from_slice(&start.to_le_bytes());
-            headers[at + 24..at + 32].copy_from_slice(&start.to_le_bytes());
-            headers[at + 32..at + 40].copy_from_slice(&(end - start).to_le_bytes());
-            headers[at + 48] = 1;
+            write_field(&mut headers, at + 8, &[if index == 0 { 2 } else { 3 }])?; // SHF_ALLOC, optional SHF_WRITE
+            write_field(&mut headers, at + 16, &start.to_le_bytes())?;
+            write_field(&mut headers, at + 24, &start.to_le_bytes())?;
+            write_field(&mut headers, at + 32, &(end - start).to_le_bytes())?;
+            write_field(&mut headers, at + 48, &[1])?;
         }
     }
 
     // Elf64_Sym[0] is the local, undefined symbol. All subsequent
     // STB_GLOBAL | STT_OBJECT entries refer to the physical data sections.
-    let sym_at = image.len().checked_next_multiple_of(8).ok_or("ELF symbol alignment overflow")?;
+    let sym_at = aligned_offset(image.len(), 8).ok_or("ELF symbol alignment overflow")?;
     let sym_size = (rows.len() + 1).checked_mul(24).ok_or("ELF symbol table size overflow")?;
     let str_at = sym_at.checked_add(sym_size).ok_or("ELF string offset overflow")?;
     if str_at >= isize::MAX as usize { return Err("ELF symbol table too large"); }
@@ -2160,11 +2203,11 @@ fn elf_data_symbols(
         let at = sym_at + (i + 1) * 24;
         let name_offset = image.len() - str_at;
         image_offset(image, at, name_offset)?;
-        image[at + 4] = 0x11;
-        let section = sections[usize::from(row.writable)];
-        image[at + 6..at + 8].copy_from_slice(&section.to_le_bytes());
-        image[at + 8..at + 16].copy_from_slice(&row.home.to_le_bytes());
-        image[at + 16..at + 24].copy_from_slice(&row.size.to_le_bytes());
+        write_field(image, at + 4, &[0x11])?;
+        let section = sections.get(usize::from(row.writable)).ok_or("missing ELF data section")?;
+        write_field(image, at + 6, &section.to_le_bytes())?;
+        write_field(image, at + 8, &row.home.to_le_bytes())?;
+        write_field(image, at + 16, &row.size.to_le_bytes())?;
         if row.name.len() >= isize::MAX as usize - image.len() {
             return Err("native symbol name exceeds image capacity");
         }
@@ -2172,37 +2215,36 @@ fn elf_data_symbols(
         image.push(0);
     }
     let sym = usize::from(symbols) * 64;
-    headers[sym + 40..sym + 44].copy_from_slice(&u32::from(strings).to_le_bytes());
-    headers[sym + 44] = 1; // sh_info: first non-local symbol
-    headers[sym + 56] = 24;
+    write_field(&mut headers, sym + 40, &u32::from(strings).to_le_bytes())?;
+    write_field(&mut headers, sym + 44, &[1])?; // sh_info: first non-local symbol
+    write_field(&mut headers, sym + 56, &[24])?;
     for (section, offset, size, align) in [
         (strings, str_at, image.len() - str_at, 1u8),
         (symbols, sym_at, sym_size, 8u8),
     ] {
         let at = usize::from(section) * 64;
-        headers[at + 24..at + 32].copy_from_slice(&(offset as u64).to_le_bytes());
-        headers[at + 32..at + 40].copy_from_slice(&(size as u64).to_le_bytes());
-        headers[at + 48] = align;
+        write_field(&mut headers, at + 24, &(offset as u64).to_le_bytes())?;
+        write_field(&mut headers, at + 32, &(size as u64).to_le_bytes())?;
+        write_field(&mut headers, at + 48, &[align])?;
     }
-    let new_shoff = image.len().checked_next_multiple_of(8).ok_or("ELF section alignment overflow")?;
+    let new_shoff = aligned_offset(image.len(), 8).ok_or("ELF section alignment overflow")?;
     if new_shoff > isize::MAX as usize - headers.len() { return Err("ELF section directory too large"); }
     image.resize(new_shoff, 0);
-    image[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
-    image[60..62].copy_from_slice(&(symbols + 1).to_le_bytes());
+    write_field(image, 40, &(new_shoff as u64).to_le_bytes())?;
+    write_field(image, 60, &(symbols + 1).to_le_bytes())?;
     image.extend_from_slice(&headers);
     Ok(())
 }
 
 /// Insert external definitions between the local and undefined nlist rows.
 /// Only __LINKEDIT grows. Move its indirect symbol and string tables together
-/// with the undefined rows, then seal the final load commands and tables.
-fn macho_data_symbols<R: ExportRunner>(
+/// with the undefined rows, then return the __TEXT file size for signing.
+fn macho_data_symbols(
     image: &mut cap::Vec<u8>,
     rows: &[DataSymbol<'_>],
     identity: &[u8; 16],
     identifier: &str,
-    runner: &R,
-) -> Result<(), &'static str> using alloc: Alloc<'_> {
+) -> Result<u64, &'static str> using alloc: Alloc<'_> {
     use blaze_export::{macho, sign};
 
     let mut symtab = None;
@@ -2211,7 +2253,8 @@ fn macho_data_symbols<R: ExportRunner>(
     let mut linkedit = None;
     let mut text_len = None;
     let mut uuid = None;
-    let mut sections: [Option<(u8, u64, u64)>; 2] = [None, None];
+    let mut read_only = None;
+    let mut writable = None;
     let mut ordinal = 0u8;
     let mut cmd = 32usize;
     let commands_end = cmd.checked_add(image_u32(image, 20)? as usize)
@@ -2236,7 +2279,7 @@ fn macho_data_symbols<R: ExportRunner>(
             return Err("invalid Mach-O load command length");
         }
         if kind == 0x19 { // LC_SEGMENT_64
-            let segment = &image[cmd + 8..cmd + 24];
+            let segment = image.get(cmd + 8..cmd + 24).ok_or("truncated Mach-O segment name")?;
             if segment.starts_with(b"__LINKEDIT\0") {
                 linkedit = Some(cmd);
             } else if segment.starts_with(b"__TEXT\0") {
@@ -2249,14 +2292,14 @@ fn macho_data_symbols<R: ExportRunner>(
             for i in 0..count {
                 ordinal = ordinal.checked_add(1).ok_or("too many Mach-O sections")?;
                 let at = cmd + 72 + i * 80;
-                let name = &image[at..at + 16];
+                let name = image.get(at..at + 16).ok_or("truncated Mach-O section name")?;
                 let start = image_u64(image, at + 32)?;
                 let end = start.checked_add(image_u64(image, at + 40)?).ok_or("Mach-O section overflow")?;
                 let section = Some((ordinal, start, end));
                 if segment.starts_with(b"__DATA_CONST\0") && name.starts_with(b"__const\0") {
-                    sections[0] = section;
+                    read_only = section;
                 } else if segment.starts_with(b"__DATA\0") && name.starts_with(b"__data\0") {
-                    sections[1] = section;
+                    writable = section;
                 }
             }
         } else if kind == 0x02 {
@@ -2291,7 +2334,7 @@ fn macho_data_symbols<R: ExportRunner>(
         || start < cmd || strings_end > image.len()
         || count.checked_mul(16).and_then(|n| start.checked_add(n)) != Some(indirect)
         || indirect_count.checked_mul(4).and_then(|n| indirect.checked_add(n)) != Some(strings)
-        || strings_end.checked_next_multiple_of(16) != Some(image_u32(image, sig + 8)? as usize)
+        || aligned_offset(strings_end, 16) != Some(image_u32(image, sig + 8)? as usize)
     {
         return Err("unexpected Mach-O executable symbol table layout");
     }
@@ -2321,8 +2364,8 @@ fn macho_data_symbols<R: ExportRunner>(
         }
     }
     for (i, row) in rows.iter().enumerate() {
-        let (section, lo, hi) = sections[usize::from(row.writable)]
-            .ok_or("missing Mach-O static data section")?;
+        let section = if row.writable { writable } else { read_only };
+        let (section, lo, hi) = section.ok_or("missing Mach-O static data section")?;
         let value = macho::BASE.checked_add(row.home).ok_or("Mach-O static address overflow")?;
         let end = value.checked_add(row.size.max(1)).ok_or("Mach-O static end overflow")?;
         if value < lo || end > hi {
@@ -2331,16 +2374,16 @@ fn macho_data_symbols<R: ExportRunner>(
         let at = insert + i * 16;
         let name_offset = image.len() - new_strings;
         image_offset(image, at, name_offset)?;
-        image[at + 4..at + 8].copy_from_slice(&[0x0f, section, 0, 0]); // N_SECT | N_EXT
-        image[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        write_field(image, at + 4, &[0x0f, section, 0, 0])?; // N_SECT | N_EXT
+        write_field(image, at + 8, &value.to_le_bytes())?;
         if row.name.len() >= isize::MAX as usize - image.len() {
             return Err("native symbol name exceeds image capacity");
         }
         image.extend_from_slice(row.name.as_bytes());
         image.push(0);
     }
-    let end = image.len().checked_next_multiple_of(8).ok_or("Mach-O string alignment overflow")?;
-    let limit = end.checked_next_multiple_of(16).ok_or("Mach-O signature alignment overflow")?;
+    let end = aligned_offset(image.len(), 8).ok_or("Mach-O string alignment overflow")?;
+    let limit = aligned_offset(end, 16).ok_or("Mach-O signature alignment overflow")?;
     image_offset(image, sym + 20, end - new_strings)?;
     image_offset(image, sig + 8, limit)?;
     if limit > isize::MAX as usize { return Err("Mach-O image too large"); }
@@ -2350,12 +2393,9 @@ fn macho_data_symbols<R: ExportRunner>(
     image_offset(image, sig + 12, size)?;
     let signed = (limit as u64).checked_add(signature_len).ok_or("Mach-O signed size overflow")?;
     let link_size = signed.checked_sub(image_u64(image, link + 40)?).ok_or("invalid __LINKEDIT offset")?;
-    let mapped = link_size.checked_next_multiple_of(macho::PAGE).ok_or("Mach-O segment alignment overflow")?;
-    image[link + 32..link + 40].copy_from_slice(&mapped.to_le_bytes());
-    image[link + 48..link + 56].copy_from_slice(&link_size.to_le_bytes());
-    image[id..id + 16].copy_from_slice(identity);
-    if !sign::sign_par(image, identifier, text, true, runner).map_err(|_| "Mach-O signing worker failed")? {
-        return Err("cannot sign Mach-O after adding data symbols");
-    }
-    Ok(())
+    let mapped = link_size.checked_add(macho::PAGE - 1).map(|n| n & !(macho::PAGE - 1)).ok_or("Mach-O segment alignment overflow")?;
+    write_field(image, link + 32, &mapped.to_le_bytes())?;
+    write_field(image, link + 48, &link_size.to_le_bytes())?;
+    write_field(image, id, identity)?;
+    Ok(text)
 }

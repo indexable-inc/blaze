@@ -337,7 +337,8 @@ pub(crate) fn decode_static_addend<A: core::alloc::Allocator>(
     let mask = rec.init_masks.get(index)?.as_slice();
     let end = at.checked_add(8)?;
     let word = bytes.get(at..end)?;
-    if mask.len() != bytes.len().div_ceil(64) {
+    let words = bytes.len() / 64 + if bytes.len() % 64 == 0 { 0 } else { 1 };
+    if mask.len() != words {
         return None;
     }
     for i in at..end {
@@ -374,7 +375,7 @@ fn initialized_scalar_bytes<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> 
 pub fn decode_scalar_u128<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<u128> {
     let bytes = initialized_scalar_bytes(rec)?;
     let mut bits = [0; 16];
-    bits[..bytes.len()].copy_from_slice(bytes);
+    bits.get_mut(..bytes.len())?.copy_from_slice(bytes);
     Some(u128::from_le_bytes(bits))
 }
 

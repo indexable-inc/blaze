@@ -13,7 +13,7 @@ use blaze_own::Alloc;
 use blaze_typeck::dyn_compat::{MemberFacts, MemberShape, MemberVerdict, Receiver, member_verdict};
 use blaze_typeck::{
     ArgsAfterSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ImplHeader,
-    ImplPolarity, ItemKey, LangItem, Name, PClause, PNode, PTy, PTys, PortableTys, Shape,
+    Fetch, ImplPolarity, ItemKey, LangItem, Missing, Name, PClause, PNode, PTy, PTys, PortableTys, Shape,
     TraitDef, TraitDefaults, TraitFlags, TraitMembers,
 };
 
@@ -105,15 +105,18 @@ fn numeric_group(shape: Shape) -> Option<Shape> {
 
 /// Exact and blanket headers are disjoint and both in checker key order.
 fn merge_impls(exact: &[ItemKey], blanket: &[ItemKey], keys: &mut Buffer<'_, ItemKey>) {
-    let mut b = 0;
+    let mut remaining = blanket;
     for &key in exact {
-        while b < blanket.len() && blanket[b] < key {
-            keys.push(blanket[b]);
-            b += 1;
+        while let Some((&first, rest)) = remaining.split_first() {
+            if first >= key {
+                break;
+            }
+            keys.push(first);
+            remaining = rest;
         }
         keys.push(key);
     }
-    keys.extend_from_slice(&blanket[b..]);
+    keys.extend_from_slice(remaining);
 }
 
 impl<'a> ImplBuckets<'a> {
@@ -342,12 +345,12 @@ impl<'a> ImplBuckets<'a> {
     }
 
     /// O(1) lookup for `World::impls_of(trait_, shape)`.
-    pub fn impls_of(&self, trait_: ItemKey, shape: Shape) -> &[ItemKey] {
+    pub fn impls_of(&self, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
         let range = self.trait_buckets.get(&(trait_, shape))
             .or_else(|| self.trait_buckets.get(&(trait_, Shape::Param)));
         match range {
-            Some(&(start, end)) => &self.trait_keys[start..end],
-            None => &[],
+            Some(&(start, end)) => self.trait_keys.get(start..end).ok_or(Missing),
+            None => Ok(&[]),
         }
     }
 
@@ -478,7 +481,7 @@ fn dynamic_buckets_keep_principals_separate_and_merge_blankets_in_order() {
         }).unwrap();
     }
     buckets.finalize();
-    assert_eq!(buckets.impls_of(tr, a), &[ItemKey(1), ItemKey(3), ItemKey(5)]);
-    assert_eq!(buckets.impls_of(tr, b), &[ItemKey(2), ItemKey(3), ItemKey(4)]);
-    assert_eq!(buckets.impls_of(tr, Shape::Dynamic(None)), &[ItemKey(3)]);
+    assert_eq!(buckets.impls_of(tr, a).unwrap(), &[ItemKey(1), ItemKey(3), ItemKey(5)]);
+    assert_eq!(buckets.impls_of(tr, b).unwrap(), &[ItemKey(2), ItemKey(3), ItemKey(4)]);
+    assert_eq!(buckets.impls_of(tr, Shape::Dynamic(None)).unwrap(), &[ItemKey(3)]);
 }

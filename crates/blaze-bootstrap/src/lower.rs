@@ -329,7 +329,7 @@ impl<'a> ParamScope<'a> {
     pub(crate) fn identity_param(&self, index: u32) -> PNode {
         // Anonymous impl Trait parameters can leave gaps in declaration order.
         if self.entries.binary_search_by_key(&index, |entry| entry.index)
-            .is_ok_and(|i| self.entries[i].is_const)
+            .is_ok_and(|i| self.entries.get(i).is_some_and(|entry| entry.is_const))
         {
             PNode::ConstParam(index)
         } else {
@@ -386,14 +386,18 @@ impl<'a> ParamScope<'a> {
 
     pub(crate) fn push_trait_bound(&mut self, index: u32, trait_: ItemKey, args: List) {
         let pos = index as usize;
-        if pos >= self.bounds.len() {
-            let alloc = *self.bounds.allocator();
-            self.bounds.resize_with(pos + 1, || ParamBounds {
-                traits: Buffer::new_in(alloc),
-                preliminary: 0,
-            });
+        if let Some(group) = self.bounds.get_mut(pos) {
+            group.traits.push((trait_, args));
+            return;
         }
-        self.bounds[pos].traits.push((trait_, args));
+        let alloc = *self.bounds.allocator();
+        self.bounds.resize_with(pos, || ParamBounds {
+            traits: Buffer::new_in(alloc),
+            preliminary: 0,
+        });
+        let mut traits = Buffer::new_in(alloc);
+        traits.push((trait_, args));
+        self.bounds.push(ParamBounds { traits, preliminary: 0 });
     }
 
     pub(crate) fn retain_preliminary_bounds(&mut self) {
@@ -423,7 +427,7 @@ impl<'a> ParamScope<'a> {
         if self.by_name.is_empty() {
             self.entries.iter().rev().find(|e| e.name == name).copied()
         } else {
-            self.by_name.get(&name).map(|&i| self.entries[i])
+            self.by_name.get(&name).and_then(|&i| self.entries.get(i)).copied()
         }
     }
 
@@ -624,8 +628,8 @@ pub fn lower_predicates<'n>(
                 if let TypeRef::Path(pid) = view.ty(ty)? {
                     let path = view.path(pid)?;
                     let segments = view.segments(path)?;
-                    if segments.len() > 1 {
-                        let head = Segment::decode(segments[0])?;
+                    if let [first, _, ..] = segments {
+                        let head = Segment::decode(*first)?;
                         if matches!(head.kind, SegKind::SelfTy | SegKind::Anchor)
                             || scope.head_param(view, path, head, ctx)?.is_some()
                         {
@@ -639,10 +643,12 @@ pub fn lower_predicates<'n>(
                     continue;
                 }
                 let slot = (index - scope.parent_count) as usize;
-                if slot >= param_sizes.len() {
-                    param_sizes.resize(slot + 1, Sizing::Default);
+                if let Some(size) = param_sizes.get_mut(slot) {
+                    *size = size.merge(sizing);
+                } else {
+                    param_sizes.resize(slot, Sizing::Default);
+                    param_sizes.push(sizing);
                 }
-                param_sizes[slot] = param_sizes[slot].merge(sizing);
             }
         }
     }
@@ -797,7 +803,10 @@ pub(crate) fn lower_fn_output<'n>(
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
 ) -> Result<PTy, Refused> {
-    let future = if view.head[head::FLAGS] & sig::ASYNC != 0 {
+    let flags = *view.head.get(head::FLAGS).ok_or(Refused::Form {
+        what: "missing function signature flags", range: Default::default(),
+    })?;
+    let future = if flags & sig::ASYNC != 0 {
         Some(reserve_return_opaque(owner, scope, tys, alloc)?)
     } else {
         None
@@ -817,7 +826,9 @@ pub(crate) fn lower_fn_output<'n>(
         what: "async fn without the Sized lang item", range: Default::default(),
     })?;
     let args = tys.intern_list(&[opaque])?;
-    let clauses = &mut scope.return_bounds[slot].1;
+    let (_, clauses) = scope.return_bounds.get_mut(slot).ok_or(Refused::Form {
+        what: "missing async return bounds", range: Default::default(),
+    })?;
     clauses.push(PClause::Trait { trait_, args });
     clauses.push(PClause::Projection { trait_, args, name: Name::of("Output"), term: written });
     clauses.push(PClause::Trait { trait_: sized, args });
@@ -1225,7 +1236,7 @@ fn expand_bound<'n, 's>(
     if let Some(&(start, end)) = memo.as_ref().and_then(|m| m.get(&key)) {
         // Replay all duplicates in source order, including the scope side effect.
         for i in start..end {
-            let clause = out[i];
+            let clause = *out.get(i).ok_or(Refused::Form { what: "invalid cached trait bound", range })?;
             if let PClause::Trait { trait_, args } = clause {
                 emit_trait_bound(scope, tys, out, trait_, args)?;
             } else {
@@ -1703,13 +1714,15 @@ pub(crate) fn const_path<'n>(
                 })?;
             }
         }
-        let Some((site, kind)) = path_site(ctx.names(), module, mark, segs[0], prefix) else {
+        let first = *segs.first().ok_or(Refused::Form { what: "empty const path", range: at })?;
+        let Some((site, kind)) = path_site(ctx.names(), module, mark, first, prefix) else {
             return Err(Refused::Form {
                 what: "const path without a valid expansion site",
                 range: at,
             });
         };
-        let written = Written { kind, segments: &segs[prefix..] };
+        let segments = segs.get(prefix..).ok_or(Refused::Form { what: "invalid const path prefix", range: at })?;
+        let written = Written { kind, segments };
         if let Ok(resolved) = ctx.path(None, site, Namespace::Values, written, alloc) {
             if resolved.consumed == written.segments.len() {
                 return Ok(Some(to_tc_key(resolved.def.key)));
@@ -1910,7 +1923,7 @@ fn signature_usize<'n>(
     if let Some(value) = ctx.eval_const_u64(key) {
         return Some(value);
     }
-    let [value, semi] = &stream.tokens()[start + 5..] else {
+    let [value, semi] = stream.tokens().get(start + 5..)? else {
         if let Some(slot) = pending { *slot = Some(key); }
         return None;
     };
@@ -2047,7 +2060,13 @@ pub fn lower_type_ref<'n>(
                 let args = tys.intern_list(&[opaque])?;
                 clauses.push(PClause::Trait { trait_: sized, args });
             }
-            scope.return_bounds[slot].1 = clauses;
+            let Some((_, bounds)) = scope.return_bounds.get_mut(slot) else {
+                return Err(Refused::Form {
+                    what: "missing impl Trait return bounds",
+                    range: view.site(view.type_range(tid)?)?,
+                });
+            };
+            *bounds = clauses;
             return Ok(opaque);
         }
         TypeRef::InRegion { ty, .. } => {
@@ -2088,9 +2107,10 @@ pub fn lower_type_ref<'n>(
                 }
                 let prefix = path_prefix(&segments);
                 let refusal = || Refused::Form { what: "unresolved pattern bound", range };
-                let (site, kind) = path_site(names, module, None, segments[0], prefix)
+                let first = segments.first().copied().ok_or_else(refusal)?;
+                let (site, kind) = path_site(names, module, None, first, prefix)
                     .ok_or_else(refusal)?;
-                let written = Written { kind, segments: &segments[prefix..] };
+                let written = Written { kind, segments: segments.get(prefix..).ok_or_else(refusal)? };
                 let resolved = names.path(site, Namespace::Values, written, alloc)
                     .map_err(|_| refusal())?;
                 let key = to_tc_key(resolved.whole(written.segments.len()).ok_or_else(refusal)?.key);
@@ -2436,11 +2456,10 @@ fn lower_path_type<'n>(
     // A local type alias or use can occur inside a nested generic argument.
     let module = pr.scope.and_then(|s| scope.body_modules.get(s.0 as usize)).copied().unwrap_or(module);
     let seg_nodes = view.segments(pr)?;
-    if seg_nodes.is_empty() {
+    let Some(&head) = seg_nodes.first() else {
         return Ok(tys.intern(PNode::Error)?);
-    }
-
-    let first_seg = Segment::decode(seg_nodes[0])?;
+    };
+    let first_seg = Segment::decode(head)?;
 
     // A qualified path or leading Self supplies the projection's subject.
     if first_seg.kind == SegKind::Anchor || first_seg.kind == SegKind::SelfTy {
@@ -2479,9 +2498,13 @@ fn lower_path_type<'n>(
     }
 
     // A bare argument like Array<N> parses as a type path even in a declared const slot.
-    let single = !pr.absolute && decoded_segs.len() == 1 && first_seg.kind == SegKind::Ident && seg_texts.len() == 1;
-    if single && expected_const.is_some() {
-        if let Some(param) = scope.lookup(Name::of(seg_texts[0])).filter(|p: &ParamEntry| p.is_const) {
+    let single = if !pr.absolute && decoded_segs.len() == 1 && first_seg.kind == SegKind::Ident {
+        seg_texts.first().copied()
+    } else {
+        None
+    };
+    if let (Some(name), Some(_)) = (single, expected_const) {
+        if let Some(param) = scope.lookup(Name::of(name)).filter(|p: &ParamEntry| p.is_const) {
             return Ok(tys.intern(PNode::ConstParam(param.index))?);
         }
     }
@@ -2492,7 +2515,7 @@ fn lower_path_type<'n>(
             let subject = tys.intern(PNode::Param(param.index))?;
             return lower_projections(view, pid, first_seg, subject, module, ctx, scope, impl_trait_clauses, tys, alloc);
         }
-        if single {
+        if single.is_some() {
             return Ok(tys.intern(PNode::Param(param.index))?);
         }
     }
@@ -2509,8 +2532,8 @@ fn lower_path_type<'n>(
     };
     let written = Written { kind, segments: &seg_texts };
     let resolution = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Types, written, alloc);
-    if single {
-        if let Some(prim) = resolved_primitive(seg_texts[0], resolution) {
+    if let Some(name) = single {
+        if let Some(prim) = resolved_primitive(name, resolution) {
             return Ok(tys.intern(pnode_of_prim(prim))?);
         }
     }
@@ -2524,7 +2547,7 @@ fn lower_path_type<'n>(
         // names only a value, recover its const kind before checking arguments.
         // Body turbofish arguments arrive individually, without the outer
         // declaration. signature_usize checks the resolved constant's type.
-        if single {
+        if single.is_some() {
             let def = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Values, written, alloc)
                 .ok().and_then(|value| value.whole(1));
             if let Some(def) = def {
@@ -2584,10 +2607,10 @@ fn lower_path_type<'n>(
         .filter(|info| info.detail == ItemDetail::TypeAlias)
         .and_then(|_| ctx.type_alias_body(tc_key))
     {
-        let subst_slice = if lowered_args.len() == alias_generics as usize {
+        let subst_slice: Option<&[PTy]> = if lowered_args.len() == alias_generics as usize {
             Some(lowered_args.as_slice())
         } else if alias_generics == 0 {
-            Some(&[][..])
+            Some(&[])
         } else {
             None
         };
@@ -3509,7 +3532,7 @@ fn integer_literal(raw: &str) -> Option<(u128, Option<Prim>)> {
             b'a'..=b'f' if radix == 16 => u32::from(b - b'a') + 10,
             b'A'..=b'F' if radix == 16 => u32::from(b - b'A') + 10,
             b'i' | b'u' => {
-                suffix = parse_prim(&body[offset..]);
+                suffix = parse_prim(body.get(offset..)?);
                 if !matches!(suffix, Some(Prim::Int(_) | Prim::Uint(_))) {
                     return None;
                 }
@@ -3589,8 +3612,7 @@ fn decimal_bits(text: &[u8], single: bool) -> Option<u64> using alloc: Alloc<'_>
     let mut saw_digit = false;
     let mut sticky = false;
     let mut i = 0usize;
-    while i < text.len() {
-        let b = text[i];
+    while let Some(&b) = text.get(i) {
         i += 1;
         match b {
             b'.' if !dot => dot = true,
@@ -3610,19 +3632,16 @@ fn decimal_bits(text: &[u8], single: bool) -> Option<u64> using alloc: Alloc<'_>
                 }
             }
             b'e' | b'E' => {
-                if i == text.len() {
-                    return None;
-                }
-                let negative = text[i] == b'-';
-                if negative || text[i] == b'+' {
+                let sign = *text.get(i)?;
+                let negative = sign == b'-';
+                if negative || sign == b'+' {
                     i += 1;
                 }
                 if i == text.len() {
                     return None;
                 }
                 let mut exponent = 0i64;
-                while i < text.len() {
-                    let b = text[i];
+                while let Some(&b) = text.get(i) {
                     if !b.is_ascii_digit() {
                         return None;
                     }
@@ -3648,7 +3667,7 @@ fn decimal_bits(text: &[u8], single: bool) -> Option<u64> using alloc: Alloc<'_>
     }
     digits.reverse();
     let mut exp = 0i32;
-    while point > 1 || (point == 1 && digits[digits.len() - 1] >= 2) {
+    while point > 1 || (point == 1 && *digits.last()? >= 2) {
         if exp == max_exp {
             return Some(infinity);
         }
@@ -3672,7 +3691,7 @@ fn decimal_bits(text: &[u8], single: bool) -> Option<u64> using alloc: Alloc<'_>
             bits |= 1;
             let _ = digits.pop();
             point -= 1;
-            while !digits.is_empty() && digits[digits.len() - 1] == 0 {
+            while digits.last().copied() == Some(0) {
                 let _ = digits.pop();
                 point -= 1;
             }

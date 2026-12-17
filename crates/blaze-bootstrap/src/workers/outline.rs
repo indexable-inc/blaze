@@ -42,8 +42,9 @@ impl Par for BootstrapPar<'_> {
         }
         let runner = BootstrapExportRunner { jobs: self.jobs };
         runner.for_each_chunk_mut(slots.as_mut_slice(), 1, |start, chunk| {
-            for (offset, slot) in chunk.iter_mut().enumerate() {
-                let (path, text) = files[start + offset];
+            // A missing input leaves the corresponding slot empty, diagnosed below.
+            let Some(inputs) = files.get(start..) else { return };
+            for (slot, &(path, text)) in chunk.iter_mut().zip(inputs.iter()) {
                 let file_defaults = edition::default_extensions_for_path(path, defaults);
                 *slot = Some(SharedOutline::parse_with_defaults(text, edition, file_defaults, heap));
             }

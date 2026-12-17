@@ -23,7 +23,7 @@ bool mb_diag_init(MbDiagSink *sink, size_t cap, bool all_errors,
     if (sink == NULL) {
         return false;
     }
-    memset(sink, 0, sizeof(*sink));
+    *sink = (MbDiagSink){0};
     sink->records = calloc(MB_DIAG_MAX_RECORDS, sizeof(*sink->records));
     if (sink->records == NULL) {
         return false;
@@ -46,7 +46,7 @@ void mb_diag_free(MbDiagSink *sink) {
         active_sink = NULL;
     }
     free(sink->records);
-    memset(sink, 0, sizeof(*sink));
+    *sink = (MbDiagSink){0};
 }
 
 void mb_diag_set_active(MbDiagSink *sink) {

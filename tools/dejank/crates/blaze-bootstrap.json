@@ -1,7 +1,7 @@
 {
   "crate": "blaze-bootstrap",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4039,
   "fixed": [
     {
@@ -97,19 +97,62 @@
         "crates/blaze-bootstrap/src/workers/export.rs",
         "crates/blaze-bootstrap/src/workers/outline.rs"
       ]
+    },
+    {
+      "lane": "H206",
+      "severity": "P0",
+      "summary": "Fix sign_par Result handling, complete cross-crate signature-parity & Stage-0 audit across blaze-bootstrap, and complete C99 bounds/UB/ABI audit of remaining 18 tools/mblaze/src/*.c files",
+      "mechanism": "Explicitly matched blaze_export::sign_par Result<bool, ExportError> in codegen.rs to preserve signing error causes and handle Ok(false) distinctly; fixed removed MadeModule.chain and obsolete Path lifetime in scope.rs; replaced Stage-0 unsupported checked_next_multiple_of, div_ceil, and raw PathBuf equality across codegen.rs, jit.rs, consteval.rs, and main.rs; hardened worker/export dispatch, impl lookup range errors, and remaining unchecked accesses across 16 bootstrap source files while verifying all 14 mb_std_* FFI declarations; completed a C99 portability, allocation/shift overflow, null-pointer, realloc-safety, dynamic command-sizing, and 64-bit runtime ABI size audit across all 18 remaining tools/mblaze/src/*.c files not touched by #4037.",
+      "files": [
+        "crates/blaze-bootstrap/src/buckets.rs",
+        "crates/blaze-bootstrap/src/cache.rs",
+        "crates/blaze-bootstrap/src/cli.rs",
+        "crates/blaze-bootstrap/src/codegen.rs",
+        "crates/blaze-bootstrap/src/consteval.rs",
+        "crates/blaze-bootstrap/src/front.rs",
+        "crates/blaze-bootstrap/src/front/parallel.rs",
+        "crates/blaze-bootstrap/src/graph.rs",
+        "crates/blaze-bootstrap/src/guarded.rs",
+        "crates/blaze-bootstrap/src/jit.rs",
+        "crates/blaze-bootstrap/src/lower.rs",
+        "crates/blaze-bootstrap/src/main.rs",
+        "crates/blaze-bootstrap/src/scope.rs",
+        "crates/blaze-bootstrap/src/workers.rs",
+        "crates/blaze-bootstrap/src/workers/export.rs",
+        "crates/blaze-bootstrap/src/workers/outline.rs",
+        "tools/mblaze/src/abi_layout.c",
+        "tools/mblaze/src/arena.c",
+        "tools/mblaze/src/clone.c",
+        "tools/mblaze/src/closure_iter.c",
+        "tools/mblaze/src/const_eval.c",
+        "tools/mblaze/src/core_prelude.c",
+        "tools/mblaze/src/diag.c",
+        "tools/mblaze/src/drop_match.c",
+        "tools/mblaze/src/error_census.c",
+        "tools/mblaze/src/export_graph.c",
+        "tools/mblaze/src/hop_chain.c",
+        "tools/mblaze/src/main.c",
+        "tools/mblaze/src/process_pool.c",
+        "tools/mblaze/src/proof_kernel.c",
+        "tools/mblaze/src/resolve.c",
+        "tools/mblaze/src/trait_solver.c",
+        "tools/mblaze/src/verify_chain.c",
+        "tools/mblaze/src/workspace.c"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean after Wave-2 H33 (#3903), H70 (#3977), Wave-3 H144 (#4011), and Wave-4 panic-free + #4006 placed-surface/included-file alignment H179 (#4039). lib.rs forbids unsafe_code; main.rs denies unsafe_code except audited jit.rs and workers.rs."
+    "notes": "Clean after Wave-2 H33 (#3903), H70 (#3977), Wave-3 H144 (#4011), Wave-4 H179 (#4039), and Wave-5 cross-crate signature-parity + remaining mblaze C99 audit H206. lib.rs forbids unsafe_code; main.rs denies unsafe_code except audited jit.rs and workers.rs."
   },
   "conclusions": [
     "Bootstrap graph preserves full PackageEdition and version-aware LockSource::Path (#3871).",
     "Wave-2 audit closed 8 P0 and 18 P1 bugs in H33 (#3903) plus all 7 remaining caller-aware scope and bootstrap P1s in H70 (#3977).",
     "With H55 (#3928) and H70 (#3977) both merged, blaze-scope::traits_exported(target) has ZERO external callers left in the workspace and can now be deleted.",
     "Wave-3 H144 (#4011) wired ConstRecord::init_masks across scalar/bool/static-addend decoding (#3939) and completed a full Miri-grade unsafe and Stage-0 mblaze audit across all 22 source files, including Linux memfd_create dual-mapped JIT slab safety, transactional batch rollback, macOS AArch64 CMODX NOP->B stub patching, and workers.rs Send/Sync proofs.",
-    "Wave-4 H179 (#4039) wired #4006 placed-surface/owner_cut/included-file boundary preservation in scope.rs and front.rs and completed a production panic-free and Stage-0 strictness sweep across all 22 source files (18 modified)."
+    "Wave-4 H179 (#4039) wired #4006 placed-surface/owner_cut/included-file boundary preservation in scope.rs and front.rs and completed a production panic-free and Stage-0 strictness sweep across all 22 source files (18 modified).",
+    "Wave-5 H206 fixed sign_par Result handling and removed MadeModule.chain/Path lifetime drift across all 25 external crate dependencies, eliminated remaining Stage-0 unsupported std methods (checked_next_multiple_of, div_ceil, raw PathBuf equality), verified all 14 mb_std_* FFI signatures, and audited all 18 remaining tools/mblaze/src/*.c files for C99 bounds/UB/realloc/ABI correctness (including 64-bit runtime ABI sizes for MbFmtFormatter, MbFmtArguments, and MbVec in core_prelude.c)."
   ]
 }

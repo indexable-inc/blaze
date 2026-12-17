@@ -16,7 +16,7 @@ typedef struct PkReader { const uint8_t *buf; size_t len; size_t pos; } PkReader
 static bool pk_rd_le(PkReader *r, size_t n, uint32_t *out) {
     uint32_t v = 0u;
     size_t i;
-    if (r->len - r->pos < n) { return false; }
+    if (n > sizeof(v) || r->pos > r->len || r->len - r->pos < n) { return false; }
     for (i = 0u; i < n; i += 1u) { v |= ((uint32_t)r->buf[r->pos + i] << (8u * (uint32_t)i)); }
     r->pos += n;
     *out = v;
@@ -35,7 +35,8 @@ static MbPkStatus pk_push_term(MbPkArena *a, MbPkTermKind kind, uint32_t id,
     a->terms[a->term_count].id = id;
     a->terms[a->term_count].arg_offset = off;
     a->terms[a->term_count].arg_count = cnt;
-    *out_id = a->term_count++;
+    *out_id = a->term_count;
+    a->term_count += 1u;
     return MB_PK_OK;
 }
 
@@ -54,12 +55,12 @@ MbPkStatus mb_pk_mk_app(MbPkArena *a, MbPkSymId sym, const MbPkTermId *args,
     if (cnt == 0u) { return mb_pk_mk_const(a, sym, out); }
     if (args == NULL) { return MB_PK_ERR_NULL_ARG; }
     if (cnt > MB_PK_MAX_ARITY) { return MB_PK_ERR_ARITY_LIMIT; }
-    if (a->term_count >= MB_PK_MAX_TERMS || cnt > MB_PK_MAX_ARGS - a->arg_count) {
+    if (a->term_count >= MB_PK_MAX_TERMS || a->arg_count > MB_PK_MAX_ARGS - cnt) {
         return MB_PK_ERR_ARENA_FULL;
     }
     for (i = 0u; i < cnt; i += 1u) { if (args[i] >= a->term_count) return MB_PK_ERR_INVALID_TERM; }
     off = a->arg_count;
-    memcpy(&a->args[off], args, (size_t)cnt * sizeof(MbPkTermId));
+    memmove(&a->args[off], args, (size_t)cnt * sizeof(MbPkTermId));
     a->arg_count += cnt;
     return pk_push_term(a, MB_PK_TERM_APP, sym, off, cnt, out);
 }
@@ -69,10 +70,10 @@ MbPkStatus mb_pk_add_subst(MbPkArena *a, const MbPkSubstEntry *entries,
     if (a == NULL || out_off == NULL) { return MB_PK_ERR_NULL_ARG; }
     if (cnt > MB_PK_MAX_SUBST_PER_STEP) { return MB_PK_ERR_TOO_MANY_SUBST; }
     if (cnt > 0u && entries == NULL) { return MB_PK_ERR_NULL_ARG; }
-    if (cnt > MB_PK_MAX_SUBST - a->subst_count) { return MB_PK_ERR_ARENA_FULL; }
+    if (a->subst_count > MB_PK_MAX_SUBST - cnt) { return MB_PK_ERR_ARENA_FULL; }
     *out_off = a->subst_count;
     if (cnt > 0u) {
-        memcpy(&a->substs[a->subst_count], entries, (size_t)cnt * sizeof(MbPkSubstEntry));
+        memmove(&a->substs[a->subst_count], entries, (size_t)cnt * sizeof(MbPkSubstEntry));
         a->subst_count += cnt;
     }
     return MB_PK_OK;
@@ -83,10 +84,10 @@ MbPkStatus mb_pk_add_step_args(MbPkArena *a, const uint32_t *idxs,
     if (a == NULL || out_off == NULL) { return MB_PK_ERR_NULL_ARG; }
     if (cnt > MB_PK_MAX_ARITY) { return MB_PK_ERR_ARITY_LIMIT; }
     if (cnt > 0u && idxs == NULL) { return MB_PK_ERR_NULL_ARG; }
-    if (cnt > MB_PK_MAX_STEP_ARGS - a->step_arg_count) { return MB_PK_ERR_ARENA_FULL; }
+    if (a->step_arg_count > MB_PK_MAX_STEP_ARGS - cnt) { return MB_PK_ERR_ARENA_FULL; }
     *out_off = a->step_arg_count;
     if (cnt > 0u) {
-        memcpy(&a->step_args[a->step_arg_count], idxs, (size_t)cnt * sizeof(uint32_t));
+        memmove(&a->step_args[a->step_arg_count], idxs, (size_t)cnt * sizeof(uint32_t));
         a->step_arg_count += cnt;
     }
     return MB_PK_OK;
@@ -153,7 +154,8 @@ static MbPkStatus pk_term_eq_fuel(const MbPkArena *a, MbPkTermId x, MbPkTermId y
 bool mb_pk_term_eq(const MbPkArena *a, MbPkTermId x, MbPkTermId y) {
     uint32_t fuel = MB_PK_MAX_TRAVERSAL_STEPS;
     bool eq = false;
-    if (a == NULL || pk_term_valid(a, x, 0u, &fuel) != MB_PK_OK ||
+    if (a == NULL || a->term_count > MB_PK_MAX_TERMS || a->arg_count > MB_PK_MAX_ARGS ||
+        pk_term_valid(a, x, 0u, &fuel) != MB_PK_OK ||
         pk_term_valid(a, y, 0u, &fuel) != MB_PK_OK) { return false; }
     fuel = MB_PK_MAX_TRAVERSAL_STEPS;
     return pk_term_eq_fuel(a, x, y, 0u, &fuel, &eq) == MB_PK_OK && eq;
@@ -263,6 +265,10 @@ MbPkStatus mb_pk_check_cert(MbPkArena *a, const MbPkEqGoal *axioms, size_t ax_cn
         return MB_PK_ERR_NULL_ARG;
     }
     if (ax_cnt > MB_PK_MAX_AXIOMS) { return MB_PK_ERR_TOO_MANY_AXIOMS; }
+    if (a->term_count > MB_PK_MAX_TERMS || a->arg_count > MB_PK_MAX_ARGS ||
+        a->subst_count > MB_PK_MAX_SUBST || a->step_arg_count > MB_PK_MAX_STEP_ARGS) {
+        return MB_PK_ERR_ARENA_FULL;
+    }
     if (cert->step_count == 0u) { return MB_PK_ERR_EMPTY_CERT; }
     if (cert->step_count > MB_PK_MAX_STEPS) { return MB_PK_ERR_TOO_MANY_STEPS; }
     for (i = 0u; i < cert->step_count; i += 1u) {
@@ -363,6 +369,7 @@ MbPkStatus mb_pk_decode_cert(const uint8_t *wire, size_t wire_len, MbPkArena *a,
 
 MbPkStatus mb_pk_verify_wire(const uint8_t *wire, size_t wire_len, MbPkArena *a,
                              MbPkBundle *out, uint32_t *failed_step) {
+    if (failed_step != NULL) { *failed_step = 0u; }
     PK_TRY(mb_pk_decode_cert(wire, wire_len, a, out));
     return mb_pk_check_cert(a, out->axioms, (size_t)out->axiom_count,
                             &out->goal, &out->cert, failed_step);

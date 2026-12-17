@@ -32,6 +32,13 @@ static void mb_ce_oom(const char *where) {
     exit(1);
 }
 
+static size_t mb_ce_next_cap(size_t cap, size_t initial) {
+    if (cap > SIZE_MAX / 2u) {
+        mb_ce_oom("table capacity");
+    }
+    return cap == 0u ? initial : cap * 2u;
+}
+
 static void *mb_ce_realloc(void *ptr, size_t count, size_t elem_size, const char *where) {
     void *next;
     if (elem_size != 0u && count > SIZE_MAX / elem_size) {
@@ -1481,10 +1488,7 @@ static void index_set(MbConstIndex *table, MbStr owner, MbStr name, size_t index
     if (table->count == table->cap / 2u) {
         MbConstIndex old = *table;
         size_t i;
-        if (old.cap > SIZE_MAX / 2u) {
-            mb_ce_oom("const index capacity");
-        }
-        table->cap = old.cap == 0u ? 32u : old.cap * 2u;
+        table->cap = mb_ce_next_cap(old.cap, 32u);
         table->slots = mb_ce_realloc(NULL, table->cap, sizeof(*table->slots), "const index");
         memset(table->slots, 0, table->cap * sizeof(*table->slots));
         for (i = 0u; i < old.cap; i += 1u) {
@@ -1806,7 +1810,7 @@ static MbConstLocal *lookup_local(MbConstEnv *env, MbStr name) {
 
 static void push_local(MbConstEnv *env, MbStr name, MbConstVal val, bool is_mut, bool is_init) {
     if (env->local_count == env->local_cap) {
-        size_t next_cap = (env->local_cap == 0u) ? 32u : (env->local_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->local_cap, 32u);
         env->locals = (MbConstLocal *)mb_ce_realloc(
             env->locals, next_cap, sizeof(MbConstLocal), "locals"
         );
@@ -1834,7 +1838,7 @@ bool mb_const_env_register_const(
     const MbExpr *expr
 ) {
     MbConstItemRec *existing;
-    if (env == NULL || name.len == 0u) {
+    if (env == NULL || env->arena == NULL || name.len == 0u || name.ptr == NULL) {
         return false;
     }
     existing = find_const_rec(env, name);
@@ -1846,7 +1850,7 @@ bool mb_const_env_register_const(
         return true;
     }
     if (env->const_count == env->const_cap) {
-        size_t next_cap = (env->const_cap == 0u) ? 32u : (env->const_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->const_cap, 32u);
         env->consts = (MbConstItemRec *)mb_ce_realloc(
             env->consts, next_cap, sizeof(MbConstItemRec), "consts"
         );
@@ -1882,7 +1886,8 @@ bool mb_const_env_register_method(
 ) {
     uint32_t head;
     uint32_t i;
-    if (env == NULL || method_name.len == 0u || fn_item == NULL) {
+    if (env == NULL || env->arena == NULL || method_name.len == 0u || method_name.ptr == NULL ||
+        (owner_type.len != 0u && owner_type.ptr == NULL) || fn_item == NULL) {
         return false;
     }
     head = index_find(&env->fn_idx, owner_type, method_name);
@@ -1892,7 +1897,7 @@ bool mb_const_env_register_method(
         }
     }
     if (env->fn_count == env->fn_cap) {
-        size_t next_cap = (env->fn_cap == 0u) ? 32u : (env->fn_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->fn_cap, 32u);
         size_t j;
         env->fns = (MbConstFnRec *)mb_ce_realloc(
             env->fns, next_cap, sizeof(MbConstFnRec), "fns"
@@ -1929,7 +1934,7 @@ static void register_type_def(MbConstEnv *env, MbStr name, const MbItem *item) {
         return;
     }
     if (env->type_def_count == env->type_def_cap) {
-        size_t next_cap = (env->type_def_cap == 0u) ? 32u : (env->type_def_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->type_def_cap, 32u);
         env->type_defs = (MbConstTypeDefRec *)mb_ce_realloc(
             env->type_defs, next_cap, sizeof(MbConstTypeDefRec), "type_defs"
         );
@@ -1946,7 +1951,8 @@ bool mb_const_env_register_layout(MbConstEnv *env, const MbTypeLayout *layout) {
     MbTypeLayout copy;
     uint32_t index;
     size_t i;
-    if (env == NULL || layout == NULL || layout->type_name.len == 0u) {
+    if (env == NULL || env->arena == NULL || layout == NULL || layout->type_name.len == 0u ||
+        layout->type_name.ptr == NULL || (layout->field_count != 0u && layout->fields == NULL)) {
         return false;
     }
     copy.type_name = mb_arena_copy_str(env->arena, layout->type_name);
@@ -1969,7 +1975,7 @@ bool mb_const_env_register_layout(MbConstEnv *env, const MbTypeLayout *layout) {
         return true;
     }
     if (env->layout_count == env->layout_cap) {
-        size_t next_cap = (env->layout_cap == 0u) ? 32u : (env->layout_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->layout_cap, 32u);
         env->layouts = (MbTypeLayout *)mb_ce_realloc(
             env->layouts, next_cap, sizeof(MbTypeLayout), "layouts"
         );
@@ -1993,7 +1999,11 @@ static void register_assoc_const(MbConstEnv *env, MbStr name, MbStr owner, const
 
 bool mb_const_env_register_item(MbConstEnv *env, const MbItem *item) {
     size_t i;
-    if (env == NULL || item == NULL) {
+    if (env == NULL || env->arena == NULL || item == NULL ||
+        (item->method_count != 0u && item->methods == NULL) ||
+        (item->assoc_const_count != 0u && item->assoc_consts == NULL) ||
+        (item->mod_item_count != 0u && item->mod_items == NULL) ||
+        (item->variant_count != 0u && item->variants == NULL)) {
         return false;
     }
     switch (item->kind) {
@@ -2054,7 +2064,7 @@ bool mb_const_env_register_item(MbConstEnv *env, const MbItem *item) {
 
 bool mb_const_env_register_module(MbConstEnv *env, const MbModule *mod) {
     size_t i;
-    if (env == NULL || mod == NULL) {
+    if (env == NULL || mod == NULL || (mod->item_count != 0u && mod->items == NULL)) {
         return false;
     }
     for (i = 0u; i < mod->item_count; i += 1u) {
@@ -2094,7 +2104,9 @@ bool mb_const_env_push_generic_scope(
 ) {
     MbConstGenericFrame fr;
     size_t i;
-    if (env == NULL) {
+    if (env == NULL || (ty_count != 0u && ty_binds == NULL) ||
+        (const_count != 0u && const_binds == NULL) ||
+        ((ty_count != 0u || const_count != 0u) && env->arena == NULL)) {
         return false;
     }
     memset(&fr, 0, sizeof(fr));
@@ -2119,7 +2131,7 @@ bool mb_const_env_push_generic_scope(
         fr.const_count = const_count;
     }
     if (env->generic_frame_count == env->generic_frame_cap) {
-        size_t next_cap = (env->generic_frame_cap == 0u) ? 16u : (env->generic_frame_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->generic_frame_cap, 16u);
         env->generic_frames = (MbConstGenericFrame *)mb_ce_realloc(
             env->generic_frames, next_cap, sizeof(MbConstGenericFrame), "generic_frames"
         );
@@ -2199,6 +2211,10 @@ static bool compute_struct_layout(
     MbLayoutField *fields = NULL;
     size_t i;
 
+    if (env->arena == NULL || (st->field_count != 0u && st->fields == NULL)) {
+        ce_set_err(env, MB_CERR_UNKNOWN_LAYOUT, st->span, "missing arena or struct fields");
+        return false;
+    }
     if (st->field_count > 0u) {
         fields = (MbLayoutField *)mb_arena_alloc_array(
             env->arena, st->field_count, sizeof(MbLayoutField), 8u
@@ -2273,6 +2289,10 @@ static bool compute_enum_layout(
         uint64_t off = prefixed ? tag.size : 0u;
         uint64_t align = prefixed ? tag.align : 1u;
         size_t j;
+        if (count != 0u && (vd->kind == MB_VAR_TUPLE ? vd->tuple_tys == NULL : vd->fields == NULL)) {
+            ce_set_err(env, MB_CERR_UNKNOWN_LAYOUT, vd->span, "missing enum payload fields");
+            return false;
+        }
         for (j = 0u; j < count; j += 1u) {
             const MbType *ty = vd->kind == MB_VAR_TUPLE ? vd->tuple_tys[j] : vd->fields[j].ty;
             MbTypeLayout fl;
@@ -2480,6 +2500,10 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
         }
         case MB_TY_TUPLE: {
             uint64_t offset = stored && ty->type_arg_count == 0u ? 1u : 0u;
+            if (ty->type_arg_count != 0u && (ty->type_args == NULL || env->arena == NULL)) {
+                ce_set_err(env, MB_CERR_UNKNOWN_LAYOUT, ty->span, "missing arena or tuple elements");
+                return false;
+            }
             uint64_t max_align = 1u;
             uint64_t total_size = 0u;
             MbLayoutField *fields = NULL;
@@ -3230,7 +3254,7 @@ static bool eval_int_binop(
                     ce_set_err(env, MB_CERR_DIV_BY_ZERO, span, "division by zero in const expression");
                     return false;
                 }
-                if (a == i64_min_for_bits(bits) && b == -1) {
+                if (b == -1 && (a == INT64_MIN || a == i64_min_for_bits(bits))) {
                     if (!wrapping) {
                         ce_set_err(env, MB_CERR_OVERFLOW, span, "signed division overflow (MIN / -1)");
                         return false;
@@ -3245,7 +3269,7 @@ static bool eval_int_binop(
                     ce_set_err(env, MB_CERR_DIV_BY_ZERO, span, "remainder by zero in const expression");
                     return false;
                 }
-                if (a == i64_min_for_bits(bits) && b == -1) {
+                if (b == -1 && (a == INT64_MIN || a == i64_min_for_bits(bits))) {
                     if (!wrapping) {
                         ce_set_err(env, MB_CERR_OVERFLOW, span, "signed remainder overflow (MIN % -1)");
                         return false;
@@ -4664,6 +4688,10 @@ static bool eval_builtin_method(
     MbConstVal *out
 ) {
     bool integer_handled = false;
+    if (cval_is_int(recv) && !int_storage_matches_prim(recv)) {
+        ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "integer storage does not match primitive width");
+        return false;
+    }
     if (!eval_integer_builtin_method(env, recv, method, args, arg_count, span, out, &integer_handled)) {
         return false;
     }
@@ -4850,6 +4878,10 @@ static bool eval_const_fn_item(
 
     if (fn_item == NULL || fn_item->body == NULL) {
         ce_set_err(env, MB_CERR_UNKNOWN_FN, call_span, "const fn has no body");
+        return false;
+    }
+    if ((arg_count != 0u && args == NULL) || (fn_item->param_count != 0u && fn_item->params == NULL)) {
+        ce_set_err(env, MB_CERR_ARITY_MISMATCH, call_span, "missing const fn arguments or parameters");
         return false;
     }
     /* This evaluator's call frame contains only explicit arguments. Even an
@@ -5891,6 +5923,14 @@ static bool eval_expr_flow(
     if (!ce_tick(env, expr->span)) {
         return false;
     }
+    if ((expr->arg_count != 0u && expr->args == NULL) ||
+        (expr->path_seg_count != 0u && expr->path_segs == NULL) ||
+        (expr->type_arg_count != 0u && expr->type_args == NULL) ||
+        (expr->elem_count != 0u && expr->elems == NULL) ||
+        (expr->field_count != 0u && expr->fields == NULL)) {
+        ce_set_err(env, MB_CERR_NON_CONST_EXPR, expr->span, "missing expression data");
+        return false;
+    }
     if (expr->resolved_using_arg_count != 0u || expr->container_init != NULL ||
         expr->resolved_drop_with != NULL) {
         ce_set_err(env, MB_CERR_NON_CONST_EXPR, expr->span,
@@ -6051,7 +6091,11 @@ static bool eval_expr_flow(
                     }
                     if (v.kind == MB_CVAL_I64) {
                         unsigned bits = prim_bit_width(v.int_prim, env->ptr_size);
-                        if (v.v.i64 == i64_min_for_bits(bits)) {
+                        if (!int_storage_matches_prim(&v)) {
+                            ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "invalid signed integer width");
+                            return false;
+                        }
+                        if (v.v.i64 == INT64_MIN || v.v.i64 == i64_min_for_bits(bits)) {
                             if (env->arith_mode == MB_CONST_ARITH_WRAPPING) {
                                 *out = v;
                                 return true;
@@ -6098,6 +6142,10 @@ static bool eval_expr_flow(
                 }
                 if (v.kind == MB_CVAL_I64) {
                     unsigned bits = prim_bit_width(v.int_prim, env->ptr_size);
+                    if (!int_storage_matches_prim(&v)) {
+                        ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "invalid signed integer width");
+                        return false;
+                    }
                     uint64_t raw = (~(uint64_t)v.v.i64) & u64_mask_bits(bits);
                     *out = mb_cval_i64(i64_sign_extend_bits(raw, bits), v.int_prim);
                     return true;
@@ -6326,6 +6374,12 @@ static bool eval_expr_flow(
             MbConstVal *eval_args = NULL;
             MbConstFnRec resolved_fn;
             const MbItem *en;
+            if (expr->callee != NULL &&
+                ((expr->callee->type_arg_count != 0u && expr->callee->type_args == NULL) ||
+                 (expr->callee->path_seg_count != 0u && expr->callee->path_segs == NULL))) {
+                ce_set_err(env, MB_CERR_UNKNOWN_FN, expr->span, "missing callee type arguments or path");
+                return false;
+            }
             if (expr->rt_method == MB_RT_REFLECT_ID) {
                 *out = reflect_const_id(env->arena, expr->resolved_array_len);
                 return true;
@@ -6354,6 +6408,10 @@ static bool eval_expr_flow(
                 }
             }
             if (expr->rt_method == MB_RT_INT_FROM_STR_RADIX) {
+                if (expr->arg_count != 2u || expr->rt_extra_ty == NULL) {
+                    ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "from_str_radix requires two arguments and a type");
+                    return false;
+                }
                 return eval_integer_from_str_radix(env, expr, &eval_args[0], &eval_args[1], out);
             }
             if (expr->rt_method == MB_RT_INTRINSIC_DISCRIMINANT && expr->arg_count == 1u) {
@@ -7968,7 +8026,7 @@ MbStr mb_const_mangle_inst_key(
     MbStrBuf sb;
     MbStr out;
     size_t i;
-    if (env == NULL) {
+    if (env == NULL || env->arena == NULL || (arg_count != 0u && args == NULL)) {
         return mb_str_empty();
     }
     mb_strbuf_init(&sb);
@@ -8017,7 +8075,8 @@ bool mb_const_instantiate_struct(
     MbConstMonoEntry entry;
     size_t i;
 
-    if (env == NULL || struct_tmpl == NULL || struct_tmpl->kind != MB_ITEM_STRUCT) {
+    if (env == NULL || env->arena == NULL || struct_tmpl == NULL || struct_tmpl->kind != MB_ITEM_STRUCT ||
+        (arg_count != 0u && (args == NULL || struct_tmpl->generics == NULL))) {
         return false;
     }
     if (arg_count != struct_tmpl->generic_count) {
@@ -8087,7 +8146,7 @@ bool mb_const_instantiate_struct(
     entry.has_layout = true;
 
     if (env->mono_count == env->mono_cap) {
-        size_t next_cap = (env->mono_cap == 0u) ? 16u : (env->mono_cap * 2u);
+        size_t next_cap = mb_ce_next_cap(env->mono_cap, 16u);
         env->monos = (MbConstMonoEntry *)mb_ce_realloc(
             env->monos, next_cap, sizeof(MbConstMonoEntry), "monos"
         );

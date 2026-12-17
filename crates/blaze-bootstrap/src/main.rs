@@ -51,7 +51,7 @@ use blaze_scope::resolve::{Found, SourceTexts, Unread};
 use blaze_scope::units::{Member, Origin};
 use blaze_toolchain::shelf::{HOME_SHELF, ShelfAt, open_manifest, open_pack};
 use blaze_toolchain::{PINNED, Shelf, ToolchainView};
-use blaze_unit_graph::{Package, Pass, Records, Resolution, Resolver, StoreSources};
+use blaze_unit_graph::{Package, Pass, Records, Resolution, Resolver, SourceError, StoreSources, UnitId};
 
 fn main() -> ExitCode {
     let heap = Heap::process();
@@ -98,7 +98,10 @@ fn execute(args: &BuildArgs<'_>, guest: Option<&RunArgs<'_>>, heap: &Heap) -> Ex
     let arena = HeapArena::new();
     match drive(args, guest, &arena, heap) {
         // A guest main returns i32. Unix exposes the low byte as its process status.
-        Ok(code) => ExitCode::from(code.to_le_bytes()[0]),
+        Ok(code) => {
+            let [status, ..] = code.to_le_bytes();
+            ExitCode::from(status)
+        }
         Err(err) => {
             drop(write_err(&format!("blaze-bootstrap: {err}\n")));
             ExitCode::from(1)
@@ -160,11 +163,40 @@ fn drive<'a>(
     let ws = read_workspace_layout(&workspace_root, alloc)?;
     // Compare native paths directly. A member's directory is already normalized
     // by Layout, and the workspace's own path need not be UTF-8.
-    let member = if workspace_root.join("Cargo.toml") == manifest_path {
+    let selected_manifest = |path: PathBuf| {
+        // Stage 0 exposes UTF-8 text only. Keep the root and literal ".." components.
+        #[cfg(mblaze)]
+        {
+            let candidate = path.as_os_str();
+            let requested = manifest_path.as_os_str();
+            if candidate.starts_with("/") != requested.starts_with("/") {
+                return false;
+            }
+            let mut parts: Vec<&str> = Vec::new();
+            for part in requested.split('/') {
+                if !part.is_empty() && part != "." {
+                    parts.push(part);
+                }
+            }
+            let mut index = 0;
+            for part in candidate.split('/') {
+                if !part.is_empty() && part != "." {
+                    if parts.get(index) != Some(&part) {
+                        return false;
+                    }
+                    index += 1;
+                }
+            }
+            index == parts.len()
+        }
+        #[cfg(not(mblaze))]
+        { path == manifest_path }
+    };
+    let member = if selected_manifest(workspace_root.join("Cargo.toml")) {
         None
     } else {
         let selected = ws.members.iter().find(|m| {
-            workspace_root.join(m.dir.as_str()).join("Cargo.toml") == manifest_path
+            selected_manifest(workspace_root.join(m.dir.as_str()).join("Cargo.toml"))
         }).ok_or_else(|| BootstrapError::Layout(fmt_msg(
             format_args!("{} is not a member of {}", manifest_path.display(), workspace_root.display()),
             alloc,
@@ -224,11 +256,14 @@ fn drive<'a>(
         let id = find_path_lock_id(
             lock, m.name.as_str(), m.version.as_ref().map(|v| v.as_str()), alloc,
         )?;
-        if member_dirs[id.index()].is_some() {
+        let member_dir = member_dirs.get_mut(id.index()).ok_or_else(|| BootstrapError::UnitGraph(fmt_msg(
+            format_args!("{}: unknown lock package {}", m.name.as_str(), id.index()), alloc,
+        )))?;
+        if member_dir.is_some() {
             continue;
         }
         let dir_str: &'a str = bump.alloc_str(m.dir.as_str());
-        member_dirs[id.index()] = Some(dir_str);
+        *member_dir = Some(dir_str);
         let member = Member::new(id, dir_str).map_err(|err| {
             BootstrapError::Units(fmt_msg(format_args!("{err}"), alloc))
         })?;
@@ -245,7 +280,7 @@ fn drive<'a>(
     }
 
     let out_dir = args.out_dir.as_deref();
-    let folder = OfflineRecords { dirs: offline_records_dirs(out_dir), bump };
+    let folder = OfflineRecords { dirs: offline_records_dirs(out_dir), bump, unread: None };
     let mut sources = StoreSources::new(lock, folder, PackView::open_source_put, alloc)
         .map_err(|err| BootstrapError::UnitGraph(fmt_msg(format_args!("{err}"), alloc)))?;
 
@@ -326,9 +361,11 @@ fn drive<'a>(
     let inputs = script_inputs(
         graph, &topo, lock, &member_dirs, &workspace, build_root, &out_path, cache_dir, &mut sources,
     )?;
-    for index in 0..unit_crates_val.crates.len() {
+    for (index, vars_slot) in vars.iter_mut().enumerate() {
         let macro_side = unit_crates_val.macro_side(index);
-        let c = &mut unit_crates_val.crates[index];
+        let c = unit_crates_val.crates.get_mut(index).ok_or_else(|| BootstrapError::Units(fmt_msg(
+            format_args!("no crate for environment {index}"), alloc,
+        )))?;
         if let blaze_expand::seen::SeenRoot::Member { dir } = c.seen {
             let relative = c.root.as_str().strip_prefix(c.shown_from.as_str()).ok_or_else(|| {
                 BootstrapError::Units(fmt_msg(format_args!("invalid root for {}", c.name), alloc))
@@ -345,12 +382,12 @@ fn drive<'a>(
             c.root = root;
         }
         let Origin::Unit(u) = c.origin else { continue };
-        let unit = &graph.units[u.index()];
+        let unit = graph_unit(graph, u, alloc)?;
         let Some(script) = unit.build_script else { continue };
         if unit.name.as_str() == "blaze-cli"
             && matches!(c.seen, blaze_expand::seen::SeenRoot::Member { dir: "crates/blaze-cli" })
         {
-            vars[index] = if let Some(table) = cli.as_ref() {
+            *vars_slot = if let Some(table) = cli.as_ref() {
                 table.vars
             } else {
                 let table = compute_cli_stage_envs(&workspace, bump)?;
@@ -364,10 +401,10 @@ fn drive<'a>(
                 Some(spec) => spec.triple(),
                 None => blaze_scope::units::MACRO_TARGET,
             };
-            let script_key = inputs[script.index()].ok_or_else(|| BootstrapError::Units(fmt_msg(
+            let script_key = inputs.get(script.index()).copied().flatten().ok_or_else(|| BootstrapError::Units(fmt_msg(
                 format_args!("{}: missing script dependency digest", c.name), alloc,
             )))?;
-            let dir = script_directory(unit, &graph.units[script.index()], lock, triple, alloc)?;
+            let dir = script_directory(unit, graph_unit(graph, script, alloc)?, lock, triple, alloc)?;
             let locator = (dir.as_str().to_owned(), script_key.digest);
             let capture = if let Some(&stored) = captures.get(&locator) {
                 stored
@@ -376,9 +413,12 @@ fn drive<'a>(
                 captures.insert(locator, stored);
                 stored
             };
-            vars[index] = join_script(c, capture.output, capture.digest, native, bump)?;
+            *vars_slot = join_script(c, capture.output, capture.digest, native, bump)?;
             let mount = format!("{}{}/", c.shown_from.as_str(), blaze_bootstrap::graph::OUT_MOUNT);
-            generated[index] = Some((mount, capture.files));
+            let slot = generated.get_mut(index).ok_or_else(|| BootstrapError::Units(fmt_msg(
+                format_args!("{}: missing generated source slot", c.name), alloc,
+            )))?;
+            *slot = Some((mount, capture.files));
         }
         unit_crates_val.build_scripts = unit_crates_val.build_scripts.checked_sub(1).ok_or_else(|| {
             BootstrapError::Units(fmt_msg(format_args!("{}: uncounted build script", c.name), alloc))
@@ -398,6 +438,11 @@ fn drive<'a>(
         // supplies the package identity used by both file! and CARGO_PKG_*.
         let place = match c.origin {
             Origin::Toolchain { krate, .. } => {
+                if krate >= tc_view.crate_count() {
+                    return Err(BootstrapError::Toolchain(fmt_msg(
+                        format_args!("{}: invalid toolchain crate {krate}", c.name), alloc,
+                    )));
+                }
                 let row = tc_view.krate(krate);
                 let base: &'a CrateEnv<'a> = bump.alloc_val(env);
                 let mut facts = base.facts();
@@ -428,7 +473,9 @@ fn drive<'a>(
                 // are computed separately for producers.rs's body macros.
                 // Without CrateEnv::joined, item expansion must either see
                 // the final value or refuse the read (as it does for OUT_DIR).
-                if generated[index].is_some() {
+                if generated.get(index).ok_or_else(|| BootstrapError::Units(fmt_msg(
+                    format_args!("{}: missing generated source slot", c.name), alloc,
+                )))?.is_some() {
                     let script_vars = extra_envs.vars_of(index).ok_or_else(|| BootstrapError::Units(fmt_msg(
                         format_args!("{}: missing script environment", c.name), alloc,
                     )))?;
@@ -447,7 +494,7 @@ fn drive<'a>(
                     }
                 }
                 envs.push(env);
-                let pkg = graph.units[u.index()].package;
+                let pkg = graph_unit(graph, u, alloc)?.package;
                 match c.seen {
                     blaze_expand::seen::SeenRoot::Member { .. } => {
                         SourcePlace::Disk(workspace_root.clone())
@@ -588,11 +635,9 @@ fn path_parts_start_with(path: &[&str], prefix: &[&str]) -> bool {
     if prefix.len() > path.len() {
         return false;
     }
-    let mut i = 0usize;
-    while i < prefix.len() {
-        if path[i] == prefix[i] {
-            i += 1;
-        } else {
+    for (i, &part) in prefix.iter().enumerate() {
+        let Some(&actual) = path.get(i) else { return false };
+        if actual != part {
             return false;
         }
     }
@@ -628,7 +673,7 @@ fn capture_exclusion<'a>(
             return Ok(None);
         }
         let mut rel = String::new();
-        for part in output[base.len()..].iter() {
+        for part in output.iter().skip(base.len()) {
             if !rel.is_empty() { rel.push('/'); }
             rel.push_str(part);
         }
@@ -724,10 +769,18 @@ fn capture_tree<'a>(
     Ok((ScriptInputs { digest: key.finish(), excluded }, bump.alloc_slice_copy(&files)))
 }
 
+fn graph_unit<'g, 'a>(
+    graph: &'g blaze_unit_graph::UnitGraph<'a>, id: UnitId, alloc: Alloc<'a>,
+) -> Result<&'g blaze_unit_graph::Unit<'a>, BootstrapError<'a>> {
+    graph.units.get(id.index()).ok_or_else(|| BootstrapError::UnitGraph(fmt_msg(
+        format_args!("unknown graph unit u{}", id.0), alloc,
+    )))
+}
+
 // Only visit build-dependency closures. Hash each package once, and fold
 // dependency edges in graph order, including the scripts of build dependencies.
 fn script_inputs<'a, R: Records<'a>>(
-    graph: &blaze_unit_graph::UnitGraph<'a>, topo: &[blaze_unit_graph::UnitId],
+    graph: &blaze_unit_graph::UnitGraph<'a>, topo: &[UnitId],
     lock: &Lock<'a>, members: &[Option<&str>], workspace: &StageWorkspace<'_, 'a>,
     build_root: &Path, out_path: &Path, cache_dir: Option<&str>,
     sources: &mut StoreSources<'_, 'a, 'a, R>,
@@ -735,16 +788,24 @@ fn script_inputs<'a, R: Records<'a>>(
     let bump = workspace.bump;
     let alloc = bump.alloc();
     let mut needed = vec![false; graph.units.len()];
+    let invalid_unit = |id: UnitId| BootstrapError::UnitGraph(fmt_msg(
+        format_args!("invalid script input unit u{}", id.0), alloc,
+    ));
+    let invalid_package = |pkg: usize| BootstrapError::UnitGraph(fmt_msg(
+        format_args!("invalid script input package {pkg}"), alloc,
+    ));
     for &id in topo.iter().rev() {
-        let unit = &graph.units[id.index()];
+        let unit = graph_unit(graph, id, alloc)?;
         if let Some(script) = unit.build_script {
-            if unit.name.as_str() != "blaze-cli" || members[unit.package.index()] != Some("crates/blaze-cli") {
-                needed[script.index()] = true;
+            let pkg = unit.package.index();
+            let member = *members.get(pkg).ok_or_else(|| invalid_package(pkg))?;
+            if unit.name.as_str() != "blaze-cli" || member != Some("crates/blaze-cli") {
+                *needed.get_mut(script.index()).ok_or_else(|| invalid_unit(script))? = true;
             }
         }
-        if needed[id.index()] {
+        if *needed.get(id.index()).ok_or_else(|| invalid_unit(id))? {
             for dep in unit.deps.iter() {
-                needed[dep.unit.index()] = true;
+                *needed.get_mut(dep.unit.index()).ok_or_else(|| invalid_unit(dep.unit))? = true;
             }
         }
     }
@@ -762,15 +823,18 @@ fn script_inputs<'a, R: Records<'a>>(
     let manifest = ContentId::of("blaze-bootstrap workspace manifest 1", &workspace.read_file("Cargo.toml")?);
     let mut trees: Vec<Option<ScriptInputs<'a>>> = vec![None; members.len()];
     for &id in topo {
-        if !needed[id.index()] {
+        if !*needed.get(id.index()).ok_or_else(|| invalid_unit(id))? {
             continue;
         }
-        let unit = &graph.units[id.index()];
+        let unit = graph_unit(graph, id, alloc)?;
         let pkg = unit.package.index();
-        let source = if let Some(source) = trees[pkg] {
+        let member = *members.get(pkg).ok_or_else(|| invalid_package(pkg))?;
+        let package = lock.packages.get(pkg).ok_or_else(|| invalid_package(pkg))?;
+        let tree = trees.get_mut(pkg).ok_or_else(|| invalid_package(pkg))?;
+        let source = if let Some(source) = *tree {
             source
         } else {
-            let source = if let Some(dir) = members[pkg] {
+            let source = if let Some(dir) = member {
                 let root = if dir.is_empty() { workspace.root.to_path_buf() } else { workspace.root.join(dir) };
                 capture_tree(&StageWorkspace { root: &root, bump }, Some(outputs.as_slice()))?.0
             } else {
@@ -780,12 +844,12 @@ fn script_inputs<'a, R: Records<'a>>(
                 let digest = Hasher::new("blaze-bootstrap packed inputs 1").id(&pack.tree().id()).part(dir.as_bytes()).finish();
                 ScriptInputs { digest, excluded: &[] }
             };
-            trees[pkg] = Some(source);
+            *tree = Some(source);
             source
         };
         let mut key = Hasher::new("blaze-bootstrap script unit 1");
         key.id(&source.digest).id(&manifest).part(&PINNED.0).part(unit.name.as_bytes()).part(unit.version.as_bytes())
-            .part(lock.package(unit.package).source_text.as_bytes()).part(unit.crate_name.as_bytes())
+            .part(package.source_text.as_bytes()).part(unit.crate_name.as_bytes())
             .part(unit.root.as_bytes()).part(&[u8::from(unit.for_host)]);
         for feature in unit.features.iter() {
             key.part(b"feature").part(feature.as_bytes());
@@ -797,7 +861,7 @@ fn script_inputs<'a, R: Records<'a>>(
                     format_args!("invalid build script path {path} for {}", unit.name.as_str()), alloc,
                 )));
             }
-            if let Some(dir) = members[pkg] {
+            if let Some(dir) = member {
                 if source.excluded.iter().any(|&output| overlaps_output(path, output)) {
                     return Err(BootstrapError::Units(fmt_msg(
                         format_args!("build script {path} for {} overlaps an excluded path", unit.name.as_str()), alloc,
@@ -821,21 +885,22 @@ fn script_inputs<'a, R: Records<'a>>(
             key.part(b"cfg").part(atom.name.as_bytes()).opt_part(atom.value.as_ref().map(|s| s.as_bytes()));
         }
         for dep in unit.deps.iter() {
-            let input = units[dep.unit.index()].ok_or_else(|| BootstrapError::Units(fmt_msg(
+            let input = units.get(dep.unit.index()).copied().flatten().ok_or_else(|| BootstrapError::Units(fmt_msg(
                 format_args!("missing script input for {}", dep.name.as_str()), alloc,
             )))?;
             key.part(b"dep").part(dep.name.as_bytes()).id(&input.digest);
         }
         if let Some(script) = unit.build_script {
-            let script_key = units[script.index()].ok_or_else(|| BootstrapError::Units(fmt_msg(
+            let script_key = units.get(script.index()).copied().flatten().ok_or_else(|| BootstrapError::Units(fmt_msg(
                 format_args!("missing nested script input for {}", unit.name.as_str()), alloc,
             )))?;
             let host = TargetSpec::host_default().triple();
-            let dir = script_directory(unit, &graph.units[script.index()], lock, host, alloc)?;
+            let dir = script_directory(unit, graph_unit(graph, script, alloc)?, lock, host, alloc)?;
             let capture = read_capture(build_root, dir.as_str(), script_key, bump)?;
             key.part(b"script").id(&capture.digest);
         }
-        units[id.index()] = Some(ScriptInputs { digest: key.finish(), excluded: source.excluded });
+        let slot = units.get_mut(id.index()).ok_or_else(|| invalid_unit(id))?;
+        *slot = Some(ScriptInputs { digest: key.finish(), excluded: source.excluded });
     }
     Ok(units)
 }
@@ -1160,8 +1225,14 @@ fn read_workspace_layout<'a>(
                         ))),
                     };
                     let mut rows: Vec<(String, bool)> = Vec::new();
-                    // mblaze exposes only flatten() on ReadDir, losing per-entry errors.
-                    for entry in listing.flatten() {
+                    // Stage 0 returns the host's directory entries directly.
+                    #[cfg(mblaze)]
+                    let listing = listing.flatten();
+                    for entry in listing {
+                        #[cfg(not(mblaze))]
+                        let entry = entry.map_err(|err| BootstrapError::Io(fmt_msg(
+                            format_args!("directory entry in {}: {err}", path.display()), alloc,
+                        )))?;
                         let name = entry.file_name().to_string_lossy().into_owned();
                         let kind = entry.file_type().map_err(|err| BootstrapError::Io(fmt_msg(
                             format_args!("{}: {err}", path.join(name.as_str()).display()), alloc,
@@ -1182,9 +1253,9 @@ fn read_workspace_layout<'a>(
     )))
 }
 
-fn resolve_unit_graph<'l, 'b, 'a, R: Records<'b>>(
+fn resolve_unit_graph<'l, 'a>(
     res: &mut Resolution<'l, 'a>,
-    sources: &mut StoreSources<'l, 'b, 'a, R>,
+    sources: &mut StoreSources<'l, 'a, 'a, OfflineRecords<'a>>,
     lock: &Lock<'a>,
     alloc: Alloc<'a>,
 ) -> Result<blaze_unit_graph::UnitGraph<'a>, BootstrapError<'a>> {
@@ -1200,7 +1271,16 @@ fn resolve_unit_graph<'l, 'b, 'a, R: Records<'b>>(
             }
             Pass::Need(needs) => {
                 for &id in needs.iter() {
-                    let pkg_opt = sources.package(id).ok();
+                    let pkg_opt = match sources.package(id) {
+                        Ok(pkg) => Some(pkg),
+                        Err(SourceError::NotFetched { .. }) => {
+                            if let Some(why) = sources.records().unread {
+                                return Err(BootstrapError::Io(fmt_msg(format_args!("{why}"), alloc)));
+                            }
+                            None
+                        }
+                        Err(err) => return Err(BootstrapError::UnitGraph(fmt_msg(format_args!("{err}"), alloc))),
+                    };
                     res.package(id, pkg_opt).map_err(|err| {
                         BootstrapError::UnitGraph(fmt_msg(format_args!("{}", err), alloc))
                     })?;
@@ -1360,6 +1440,8 @@ impl FnCodeCache for DiskFnCache {
 struct OfflineRecords<'a> {
     dirs: Vec<PathBuf>,
     bump: Bump<'a>,
+    // Records::record can report absence only. Preserve other failures for resolution.
+    unread: Option<&'a str>,
 }
 
 impl<'a> Records<'a> for OfflineRecords<'a> {
@@ -1367,8 +1449,13 @@ impl<'a> Records<'a> for OfflineRecords<'a> {
         let hex_name = format!("{}", blaze_hex::Hex(&source.key().0));
         for dir in &self.dirs {
             let path = dir.join(&hex_name);
-            if let Ok(bytes) = fs::read(path) {
-                return Some(self.bump.alloc_slice_copy(&bytes));
+            match fs::read(&path) {
+                Ok(bytes) => return Some(self.bump.alloc_slice_copy(&bytes)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    self.unread = Some(self.bump.alloc_str(&format!("read offline record {}: {err}", path.display())));
+                    return None;
+                }
             }
         }
         None
@@ -1496,7 +1583,10 @@ impl<'a> SourceTexts<'a> for OfflineTexts<'a> {
                     return Found::Unknown(self.unread(path, String::from("invalid generated source path")));
                 }
                 return match files.binary_search_by(|row| row.0.cmp(name)) {
-                    Ok(i) => Found::Known(files[i].1),
+                    Ok(i) => match files.get(i) {
+                        Some(row) => Found::Known(row.1),
+                        None => Found::Unknown(self.unread(path, String::from("invalid generated source index"))),
+                    },
                     Err(_) => Found::Absent,
                 };
             }
