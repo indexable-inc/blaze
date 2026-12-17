@@ -6,7 +6,8 @@ use core::alloc::Allocator;
 
 use blaze_ecs::guarded::{dismiss_in, guard_in};
 use blaze_ecs::{ChildOf, Entity, IsA, Memo, ReactiveGraph, ReadCx, Signal, World};
-use blaze_own::{Alloc, BTreeSet, Box as OwnBox, DropWith, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, BTreeSet, Box as OwnBox, DropWith, Erased, String as OwnString, Vec as OwnVec};
 
 use crate::components::{
     ActionTag, BadgeTone, CanvasBatch, ChildOrder, ComputedRect, Focusable, FrameStats,
@@ -62,7 +63,7 @@ pub struct UiContext<'a, A: Allocator + Copy + 'static> {
     pub input: InputState<A>,
     pub draw: DrawList<A>,
     scratch_draw: OwnBox<DrawList<A>, A>,
-    bindings: OwnVec<ReactiveBinding<A>, A>,
+    bindings: Vec<ReactiveBinding<A>>,
     // A single style change can dirty every widget. Deduplicate without scanning all prior marks.
     dirty_layout_roots: BTreeSet<Entity, A>,
     dirty_paint: BTreeSet<Entity, A>,
@@ -79,7 +80,8 @@ pub struct UiContext<'a, A: Allocator + Copy + 'static> {
 impl<'a, A: Allocator + Copy + 'static> DropWith<Alloc<'a>> for UiContext<'a, A> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { reactive, world, .. } = self;
+        let Self { reactive, world, bindings, alloc: storage, .. } = self;
+        bindings.drop_with(Erased::new(storage).handle());
         reactive.drop_with(alloc);
         world.drop_with(alloc);
     }
@@ -115,7 +117,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
             input: InputState::new_in(storage),
             draw: DrawList::new_in(storage),
             scratch_draw,
-            bindings: OwnVec::new_in(storage),
+            bindings: Vec::new(),
             dirty_layout_roots: BTreeSet::new_in(storage),
             dirty_paint: BTreeSet::new_in(storage),
             full_layout_dirty: true,
@@ -384,14 +386,19 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     fn attach_binding(&mut self, entity: Entity, memo: BindingMemo<A>) -> Result<(), UiError>
     using alloc: Alloc<'a> {
         let mut scratch = OwnString::new_in(self.alloc);
-        let result = self.bindings.try_reserve(1).map_err(UiError::Alloc)
+        let storage = Erased::new(self.alloc);
+        let reserved = with alloc = storage.handle() { self.bindings.try_reserve(1) };
+        let result = reserved.map_err(UiError::Alloc)
             .and_then(|()| self.apply_binding(entity, memo, &mut scratch));
         if let Err(err) = result {
             self.reactive.dispose(memo.node_id());
             self.mark_full_dirty();
             return Err(err);
         }
-        self.bindings.push(ReactiveBinding { entity, memo, last_epoch: self.reactive.epoch() });
+        let binding = ReactiveBinding { entity, memo, last_epoch: self.reactive.epoch() };
+        with alloc = storage.handle() {
+            self.bindings.push(binding);
+        }
         Ok(())
     }
 
@@ -444,7 +451,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
         let mut scratch = OwnString::new_in(self.alloc);
         let world = &self.world;
         let reactive = &mut self.reactive;
-        self.bindings.retain(|binding| {
+        self.bindings.retain_mut(|binding| {
             if world.is_alive(binding.entity) {
                 return true;
             }

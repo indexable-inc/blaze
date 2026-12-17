@@ -3,7 +3,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_own::cap::{BrandedVec, Vec};
+use blaze_own::{BrandedAlloc, Erased, LinearGuard, String as OwnString, Vec as OwnVec};
 use blaze_ui::slug::SlugFontTable;
 use blaze_ui::types::Rect;
 
@@ -226,24 +227,28 @@ fn measure_boxes<A: Allocator + Copy>(
     ctx: LayoutCtx<'_, A>,
     words: &[Word<A>],
     alloc: A,
-) -> Result<OwnVec<WordBox, A>, SiteError> {
-    let mut out = OwnVec::try_with_capacity_in(words.len().min(crate::MAX_INITIAL_CAPACITY), alloc)?;
-    for (i, w) in words.iter().enumerate() {
-        let size = ctx.size(w.role);
-        let prev = if i > 0 { words.get(i - 1) } else { None };
-        let next = words.get(i + 1);
-        let in_chip = |other: Option<&Word<A>>| -> bool {
-            match (w.chip, other.and_then(|o| o.chip)) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) | (None, Some(_)) | (Some(_), None) => false,
-            }
-        };
-        let gap = w.space * size;
-        let lead = if w.chip.is_some() && !in_chip(prev) { CHIP_X * size } else { 0.0 };
-        let trail = if w.chip.is_some() && !in_chip(next) { CHIP_X * size } else { 0.0 };
-        let brk = gap > 0.0 && next.is_some() && !in_chip(next) && w.image.is_none();
-        out.try_push(WordBox { word_idx: i, size, lead, body: w.adv * size, trail, gap, brk, x: 0.0 })
-            .map_err(|r| SiteError::Alloc(r.why))?;
+) -> Result<LinearGuard<Vec<WordBox>, impl FnOnce(Vec<WordBox>)>, SiteError> {
+    let erased = Erased::new(alloc);
+    let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with_fn(alloc, core::mem::drop));
+    with alloc = erased.handle() {
+        out.try_reserve_exact(words.len().min(crate::MAX_INITIAL_CAPACITY))?;
+        for (i, w) in words.iter().enumerate() {
+            let size = ctx.size(w.role);
+            let prev = if i > 0 { words.get(i - 1) } else { None };
+            let next = words.get(i + 1);
+            let in_chip = |other: Option<&Word<A>>| -> bool {
+                match (w.chip, other.and_then(|o| o.chip)) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) | (None, Some(_)) | (Some(_), None) => false,
+                }
+            };
+            let gap = w.space * size;
+            let lead = if w.chip.is_some() && !in_chip(prev) { CHIP_X * size } else { 0.0 };
+            let trail = if w.chip.is_some() && !in_chip(next) { CHIP_X * size } else { 0.0 };
+            let brk = gap > 0.0 && next.is_some() && !in_chip(next) && w.image.is_none();
+            out.try_push(WordBox { word_idx: i, size, lead, body: w.adv * size, trail, gap, brk, x: 0.0 })
+                .map_err(|r| SiteError::Alloc(r.why))?;
+        }
     }
     Ok(out)
 }
@@ -261,54 +266,43 @@ fn place_line(line: &mut [WordBox]) -> f32 {
 }
 
 /// Greedy line breaking matching `layout.ts::breakLines` (never breaks inside a chip or after an inline icon).
-fn break_lines<A: Allocator + Copy>(
-    bs: &[WordBox],
-    max_w: f32,
-    alloc: A,
-) -> Result<OwnVec<OwnVec<WordBox, A>, A>, SiteError> {
-    let mut lines: OwnVec<OwnVec<WordBox, A>, A> = OwnVec::new_in(alloc);
-    let mut line: OwnVec<WordBox, A> = OwnVec::new_in(alloc);
-    let mut unit: OwnVec<WordBox, A> = OwnVec::new_in(alloc);
-    let mut x = 0.0f32;
-    let mut gap = 0.0f32;
-
-    for (i, &b) in bs.iter().enumerate() {
-        unit.try_push(b).map_err(|r| SiteError::Alloc(r.why))?;
-        if b.brk || i + 1 == bs.len() {
+fn break_lines(mut bs: &mut [WordBox], max_w: f32) -> impl Iterator<Item = &[WordBox]> {
+    // Split the measured buffer at permitted breaks, without copying each line.
+    core::iter::from_fn(move || {
+        if bs.is_empty() {
+            return None;
+        }
+        let mut len = 0;
+        let mut x = 0.0f32;
+        let mut gap = 0.0f32;
+        for unit in bs.split_inclusive(|b| b.brk) {
             let mut uw = 0.0f32;
-            for (ui, ub) in unit.as_slice().iter().enumerate() {
-                uw += ub.span() + if ui + 1 < unit.len() { ub.gap } else { 0.0 };
+            for (i, b) in unit.iter().enumerate() {
+                uw += b.span() + if i + 1 < unit.len() { b.gap } else { 0.0 };
             }
-            if !line.is_empty() && x + gap + uw > max_w + 0.01 {
-                let mut finished = OwnVec::new_in(alloc);
-                core::mem::swap(&mut finished, &mut line);
-                place_line(finished.as_mut_slice());
-                lines.try_push(finished).map_err(|r| SiteError::Alloc(r.why))?;
-                x = 0.0;
-            }
-            if !line.is_empty() {
+            if len != 0 {
+                if x + gap + uw > max_w + 0.01 {
+                    break;
+                }
                 x += gap;
             }
-            for &ub in unit.as_slice() {
-                line.try_push(ub).map_err(|r| SiteError::Alloc(r.why))?;
-            }
+            len += unit.len();
             x += uw;
             gap = unit.last().map_or(0.0, |u| u.gap);
-            unit.clear();
         }
-    }
-    if !line.is_empty() {
-        place_line(line.as_mut_slice());
-        lines.try_push(line).map_err(|r| SiteError::Alloc(r.why))?;
-    }
-    Ok(lines)
+        // len sums a nonempty prefix of disjoint subslices of bs.
+        let (line, rest) = core::mem::take(&mut bs).split_at_mut(len);
+        bs = rest;
+        place_line(line);
+        Some(&*line)
+    })
 }
 
 /// `text-wrap: balance` bisection to quarter-pixel precision.
-fn balance_width<A: Allocator + Copy>(bs: &[WordBox], max_w: f32, alloc: A) -> Result<f32, SiteError> {
-    let count = break_lines(bs, max_w, alloc)?.len();
+fn balance_width(bs: &mut [WordBox], max_w: f32) -> f32 {
+    let count = break_lines(bs, max_w).count();
     if count <= 1 {
-        return Ok(max_w);
+        return max_w;
     }
     let mut lo = 0.0f32;
     let mut hi = max_w;
@@ -318,13 +312,13 @@ fn balance_width<A: Allocator + Copy>(bs: &[WordBox], max_w: f32, alloc: A) -> R
         if !(lo < mid && mid < hi) {
             break;
         }
-        if break_lines(bs, mid, alloc)?.len() <= count {
+        if break_lines(bs, mid).count() <= count {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    Ok(hi)
+    hi
 }
 
 fn vertical_metrics<A: Allocator + Copy>(
@@ -702,21 +696,20 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
         top: f32,
         balanced: bool,
     ) -> Result<f32, SiteError> {
-        let bs = measure_boxes(self.ctx, words, self.alloc)?;
-        let max_w = if balanced { balance_width(bs.as_slice(), width, self.alloc)? } else { width };
-        let lines = break_lines(bs.as_slice(), max_w, self.alloc)?;
+        let mut bs = measure_boxes(self.ctx, words, self.alloc)?;
+        let max_w = if balanced { balance_width(bs.as_mut_slice(), width) } else { width };
+        let mut lines = break_lines(bs.as_mut_slice(), max_w).peekable();
         let mut y = top;
-        let n = lines.len();
-        for (i, line) in lines.as_slice().iter().enumerate() {
-            let (above, below) = vertical_metrics(self.ctx, words, line.as_slice(), base, None);
+        while let Some(line) = lines.next() {
+            let (above, below) = vertical_metrics(self.ctx, words, line, base, None);
             self.emit_line(
                 words,
-                line.as_slice(),
+                line,
                 left,
                 y,
                 above,
                 below,
-                EmitOpts { final_line: i + 1 == n, base_size: self.ctx.size(base), button: None, tail_to: None },
+                EmitOpts { final_line: lines.peek().is_none(), base_size: self.ctx.size(base), button: None, tail_to: None },
             )?;
             y += above + below;
         }
@@ -737,106 +730,108 @@ fn layout_flex<A: Allocator + Copy>(
     base: RoleName,
 ) -> Result<f32, SiteError> {
     let alloc = out.alloc;
-    // Group consecutive words sharing a link
-    let mut groups: OwnVec<(usize, usize), A> = OwnVec::new_in(alloc);
-    let mut i = 0usize;
-    while i < words.len() {
-        let mut j = i + 1;
-        if let Some(lid) = words.get(i).and_then(|w| w.link) {
-            while j < words.len() && words.get(j).and_then(|w| w.link) == Some(lid) {
-                j += 1;
-            }
-        }
-        groups.try_push((i, j)).map_err(|r| SiteError::Alloc(r.why))?;
-        i = j;
-    }
-
-    struct FlexItem<A: Allocator + Copy> {
-        w_start: usize,
-        w_end: usize,
-        bs: OwnVec<WordBox, A>,
-        w: f32,
-        above: f32,
-        below: f32,
-    }
-
-    let mut items: OwnVec<FlexItem<A>, A> = OwnVec::new_in(alloc);
-    for &(gs, ge) in groups.as_slice() {
-        let slice = words.get(gs..ge).unwrap_or(&[]);
-        let mut bs = measure_boxes(out.ctx, slice, alloc)?;
-        let w = place_line(bs.as_mut_slice());
-        let (above, below) = vertical_metrics(out.ctx, slice, bs.as_slice(), base, None);
-        items
-            .try_push(FlexItem { w_start: gs, w_end: ge, bs, w, above, below })
-            .map_err(|r| SiteError::Alloc(r.why))?;
-    }
-
-    // Partition into rows
-    let mut row_ranges: OwnVec<(usize, usize), A> = OwnVec::new_in(alloc);
-    let mut rs = 0usize;
-    let mut rx = 0.0f32;
-    for (idx, it) in items.as_slice().iter().enumerate() {
-        if idx > rs && wrap && rx + gap + it.w > width + 0.01 {
-            row_ranges.try_push((rs, idx)).map_err(|r| SiteError::Alloc(r.why))?;
-            rs = idx;
-            rx = it.w;
-        } else {
-            if idx > rs {
-                rx += gap;
-            }
-            rx += it.w;
-        }
-    }
-    if rs < items.len() {
-        row_ranges.try_push((rs, items.len())).map_err(|r| SiteError::Alloc(r.why))?;
-    }
-
-    let mut y = top;
-    let nr = row_ranges.len();
-    for (r_idx, &(a, b)) in row_ranges.as_slice().iter().enumerate() {
-        let mut max_h = 0.0f32;
-        let mut total_w = 0.0f32;
-        for idx in a..b {
-            if let Some(it) = items.get(idx) {
-                max_h = max_h.max(it.above + it.below);
-                if idx > a {
-                    total_w += gap;
+    BrandedAlloc::scope(alloc, |cx| {
+        // Group consecutive words sharing a link
+        let mut groups = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        let mut i = 0usize;
+        while i < words.len() {
+            let mut j = i + 1;
+            if let Some(lid) = words.get(i).and_then(|w| w.link) {
+                while j < words.len() && words.get(j).and_then(|w| w.link) == Some(lid) {
+                    j += 1;
                 }
-                total_w += it.w;
+            }
+            groups.try_push(cx, (i, j)).map_err(|r| SiteError::Alloc(r.why))?;
+            i = j;
+        }
+
+        struct FlexItem<B> {
+            w_start: usize,
+            w_end: usize,
+            bs: B,
+            w: f32,
+            above: f32,
+            below: f32,
+        }
+
+        let mut items = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        for &(gs, ge) in groups.as_slice() {
+            let slice = words.get(gs..ge).unwrap_or(&[]);
+            let mut bs = measure_boxes(out.ctx, slice, alloc)?;
+            let w = place_line(bs.as_mut_slice());
+            let (above, below) = vertical_metrics(out.ctx, slice, bs.as_slice(), base, None);
+            items
+                .try_push(cx, FlexItem { w_start: gs, w_end: ge, bs, w, above, below })
+                .map_err(|r| SiteError::Alloc(r.why))?;
+        }
+
+        // Partition into rows
+        let mut row_ranges = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        let mut rs = 0usize;
+        let mut rx = 0.0f32;
+        for (idx, it) in items.as_slice().iter().enumerate() {
+            if idx > rs && wrap && rx + gap + it.w > width + 0.01 {
+                row_ranges.try_push(cx, (rs, idx)).map_err(|r| SiteError::Alloc(r.why))?;
+                rs = idx;
+                rx = it.w;
+            } else {
+                if idx > rs {
+                    rx += gap;
+                }
+                rx += it.w;
             }
         }
-        let rh = row_h.unwrap_or(max_h);
-        let mut at_x = match right {
-            Some(r) => r - total_w,
-            None => left,
-        };
-        for idx in a..b {
-            let Some(it) = items.get(idx) else { continue };
-            let lh = it.above + it.below;
-            let next_x = at_x + it.w + gap;
-            let final_line = r_idx + 1 == nr && idx + 1 == b;
-            let tail_to = if final_line {
-                None
-            } else if idx + 1 < b {
-                Some(next_x)
-            } else {
-                Some(at_x + it.w + it.bs.last().map_or(0.0, |wb| wb.gap))
-            };
-            let slice = words.get(it.w_start..it.w_end).unwrap_or(&[]);
-            out.emit_line(
-                slice,
-                it.bs.as_slice(),
-                at_x,
-                y + (rh - lh) * 0.5,
-                it.above,
-                it.below,
-                EmitOpts { final_line, base_size: out.ctx.size(base), button: None, tail_to },
-            )?;
-            at_x = next_x;
+        if rs < items.len() {
+            row_ranges.try_push(cx, (rs, items.len())).map_err(|r| SiteError::Alloc(r.why))?;
         }
-        y += rh + if r_idx + 1 < nr { gap } else { 0.0 };
-    }
-    Ok(y)
+
+        let mut y = top;
+        let nr = row_ranges.len();
+        for (r_idx, &(a, b)) in row_ranges.as_slice().iter().enumerate() {
+            let mut max_h = 0.0f32;
+            let mut total_w = 0.0f32;
+            for idx in a..b {
+                if let Some(it) = items.get(idx) {
+                    max_h = max_h.max(it.above + it.below);
+                    if idx > a {
+                        total_w += gap;
+                    }
+                    total_w += it.w;
+                }
+            }
+            let rh = row_h.unwrap_or(max_h);
+            let mut at_x = match right {
+                Some(r) => r - total_w,
+                None => left,
+            };
+            for idx in a..b {
+                let Some(it) = items.get(idx) else { continue };
+                let lh = it.above + it.below;
+                let next_x = at_x + it.w + gap;
+                let final_line = r_idx + 1 == nr && idx + 1 == b;
+                let tail_to = if final_line {
+                    None
+                } else if idx + 1 < b {
+                    Some(next_x)
+                } else {
+                    Some(at_x + it.w + it.bs.last().map_or(0.0, |wb| wb.gap))
+                };
+                let slice = words.get(it.w_start..it.w_end).unwrap_or(&[]);
+                out.emit_line(
+                    slice,
+                    it.bs.as_slice(),
+                    at_x,
+                    y + (rh - lh) * 0.5,
+                    it.above,
+                    it.below,
+                    EmitOpts { final_line, base_size: out.ctx.size(base), button: None, tail_to },
+                )?;
+                at_x = next_x;
+            }
+            y += rh + if r_idx + 1 < nr { gap } else { 0.0 };
+        }
+        Ok(y)
+    })
 }
 
 /// Lay out the entire front page at column `width` for viewport `win`.
@@ -1141,117 +1136,119 @@ fn layout_item_list<A: Allocator + Copy>(
         Enter { idx: usize, level: u8, x: f32, ring: bool },
         Exit { level: u8 },
     }
-    let mut stack: OwnVec<Step, A> = OwnVec::new_in(alloc);
-    let mut ri = roots.len();
-    while ri > 0 {
-        ri -= 1;
-        if let Some(&idx) = roots.get(ri) {
-            stack
-                .try_push(Step::Enter { idx, level: 0, x: start_x, ring: ring_top })
-                .map_err(|r| SiteError::Alloc(r.why))?;
-        }
-    }
-
-    let mut item_counter: u32 = 0;
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Exit { level } => {
-                *pend = (*pend).max(if level == 0 { 14.0 } else { 4.0 });
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut stack = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        let mut ri = roots.len();
+        while ri > 0 {
+            ri -= 1;
+            if let Some(&idx) = roots.get(ri) {
+                stack
+                    .try_push(cx, Step::Enter { idx, level: 0, x: start_x, ring: ring_top })
+                    .map_err(|r| SiteError::Alloc(r.why))?;
             }
-            Step::Enter { idx, level, x, ring } => {
-                let Some(it) = model.items_arena.get(idx) else { continue };
-                let base = if level == 0 {
-                    RoleName::Item
-                } else if !it.children.is_empty() {
-                    RoleName::SubHead
-                } else {
-                    RoleName::Sub
-                };
-                let s = out.ctx.size(base);
-                let tx = x + 1.15 * s + 4.0;
-                *y += *pend;
-                *pend = 0.0;
-                out.item = Some(item_counter);
-                item_counter = item_counter.saturating_add(1);
-                out.row('\n');
-                let line_top = *y;
+        }
 
-                let dot = if level == 0 && ring {
-                    Shape {
-                        rect: Rect::new(tx - 0.95 * s - 0.5, line_top + 0.66 * s - 0.5, 6.0, 6.0),
-                        r: 3.0,
-                        fill: Token::Ink4,
-                        alpha: 1.0,
-                        ring: None,
-                        hollow: true,
-                        kind: ShapeKind::Dot,
-                        link: None,
-                        part: None,
-                    }
-                } else if level == 0 {
-                    Shape {
-                        rect: Rect::new(tx - 0.95 * s, line_top + 0.66 * s, 5.0, 5.0),
-                        r: 2.5,
-                        fill: Token::Ink4,
-                        alpha: 1.0,
-                        ring: None,
-                        hollow: false,
-                        kind: ShapeKind::Dot,
-                        link: None,
-                        part: None,
-                    }
-                } else if level == 1 {
-                    Shape {
-                        rect: Rect::new(tx - 1.05 * s, line_top + 0.6 * s, 4.0, 4.0),
-                        r: 2.0,
-                        fill: Token::Ink4,
-                        alpha: 1.0,
-                        ring: None,
-                        hollow: true,
-                        kind: ShapeKind::Dot,
-                        link: None,
-                        part: None,
-                    }
-                } else {
-                    Shape {
-                        rect: Rect::new(tx - 1.0 * s, line_top + 0.62 * s, 4.0, 4.0),
-                        r: 0.5,
-                        fill: Token::Ink4,
-                        alpha: 1.0,
-                        ring: None,
-                        hollow: false,
-                        kind: ShapeKind::Dot,
-                        link: None,
-                        part: None,
-                    }
-                };
-                out.shapes.try_push(dot).map_err(|r| SiteError::Alloc(r.why))?;
+        let mut item_counter: u32 = 0;
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Exit { level } => {
+                    *pend = (*pend).max(if level == 0 { 14.0 } else { 4.0 });
+                }
+                Step::Enter { idx, level, x, ring } => {
+                    let Some(it) = model.items_arena.get(idx) else { continue };
+                    let base = if level == 0 {
+                        RoleName::Item
+                    } else if !it.children.is_empty() {
+                        RoleName::SubHead
+                    } else {
+                        RoleName::Sub
+                    };
+                    let s = out.ctx.size(base);
+                    let tx = x + 1.15 * s + 4.0;
+                    *y += *pend;
+                    *pend = 0.0;
+                    out.item = Some(item_counter);
+                    item_counter = item_counter.saturating_add(1);
+                    out.row('\n');
+                    let line_top = *y;
 
-                *y = out.para(it.words.as_slice(), base, tx, (right - tx).max(40.0), *y, false)?;
+                    let dot = if level == 0 && ring {
+                        Shape {
+                            rect: Rect::new(tx - 0.95 * s - 0.5, line_top + 0.66 * s - 0.5, 6.0, 6.0),
+                            r: 3.0,
+                            fill: Token::Ink4,
+                            alpha: 1.0,
+                            ring: None,
+                            hollow: true,
+                            kind: ShapeKind::Dot,
+                            link: None,
+                            part: None,
+                        }
+                    } else if level == 0 {
+                        Shape {
+                            rect: Rect::new(tx - 0.95 * s, line_top + 0.66 * s, 5.0, 5.0),
+                            r: 2.5,
+                            fill: Token::Ink4,
+                            alpha: 1.0,
+                            ring: None,
+                            hollow: false,
+                            kind: ShapeKind::Dot,
+                            link: None,
+                            part: None,
+                        }
+                    } else if level == 1 {
+                        Shape {
+                            rect: Rect::new(tx - 1.05 * s, line_top + 0.6 * s, 4.0, 4.0),
+                            r: 2.0,
+                            fill: Token::Ink4,
+                            alpha: 1.0,
+                            ring: None,
+                            hollow: true,
+                            kind: ShapeKind::Dot,
+                            link: None,
+                            part: None,
+                        }
+                    } else {
+                        Shape {
+                            rect: Rect::new(tx - 1.0 * s, line_top + 0.62 * s, 4.0, 4.0),
+                            r: 0.5,
+                            fill: Token::Ink4,
+                            alpha: 1.0,
+                            ring: None,
+                            hollow: false,
+                            kind: ShapeKind::Dot,
+                            link: None,
+                            part: None,
+                        }
+                    };
+                    out.shapes.try_push(dot).map_err(|r| SiteError::Alloc(r.why))?;
 
-                // Push Exit, then children in reverse so first child pops first!
-                stack.try_push(Step::Exit { level }).map_err(|r| SiteError::Alloc(r.why))?;
-                if !it.children.is_empty() {
-                    *pend = (*pend).max(4.0);
-                    let mut ci = it.children.len();
-                    while ci > 0 {
-                        ci -= 1;
-                        if let Some(&ch_idx) = it.children.get(ci) {
-                            stack
-                                .try_push(Step::Enter {
-                                    idx: ch_idx,
-                                    level: level.saturating_add(1),
-                                    x: tx,
-                                    ring: false,
-                                })
-                                .map_err(|r| SiteError::Alloc(r.why))?;
+                    *y = out.para(it.words.as_slice(), base, tx, (right - tx).max(40.0), *y, false)?;
+
+                    // Push Exit, then children in reverse so first child pops first!
+                    stack.try_push(cx, Step::Exit { level }).map_err(|r| SiteError::Alloc(r.why))?;
+                    if !it.children.is_empty() {
+                        *pend = (*pend).max(4.0);
+                        let mut ci = it.children.len();
+                        while ci > 0 {
+                            ci -= 1;
+                            if let Some(&ch_idx) = it.children.get(ci) {
+                                stack
+                                    .try_push(cx, Step::Enter {
+                                        idx: ch_idx,
+                                        level: level.saturating_add(1),
+                                        x: tx,
+                                        ring: false,
+                                    })
+                                    .map_err(|r| SiteError::Alloc(r.why))?;
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Lay out a floating hover card (`TipLayout`) matching `site/client/lib/page/layout.ts::layoutTip`.
@@ -1320,49 +1317,49 @@ pub fn layout_tip<A: Allocator + Copy + 'static>(
                 if ri > 0 {
                     y += 5.0;
                 }
-                let sb = measure_boxes(ctx, r.says.as_slice(), alloc)?;
-                let db = measure_boxes(ctx, r.does.as_slice(), alloc)?;
-                let sl = break_lines(sb.as_slice(), max_says.max(1.0), alloc)?;
-                let d_bal = balance_width(db.as_slice(), dw, alloc)?;
-                let dl = break_lines(db.as_slice(), d_bal, alloc)?;
+                let mut sb = measure_boxes(ctx, r.says.as_slice(), alloc)?;
+                let mut db = measure_boxes(ctx, r.does.as_slice(), alloc)?;
+                let mut sl = break_lines(sb.as_mut_slice(), max_says.max(1.0)).peekable();
+                let d_bal = balance_width(db.as_mut_slice(), dw);
+                let mut dl = break_lines(db.as_mut_slice(), d_bal).peekable();
 
                 let first_s_above = sl
-                    .first()
-                    .map_or(0.0, |l| vertical_metrics(ctx, r.says.as_slice(), l.as_slice(), RoleName::Tip, None).0);
+                    .peek()
+                    .map_or(0.0, |l| vertical_metrics(ctx, r.says.as_slice(), l, RoleName::Tip, None).0);
                 let first_d_above = dl
-                    .first()
-                    .map_or(0.0, |l| vertical_metrics(ctx, r.does.as_slice(), l.as_slice(), RoleName::Tip, None).0);
+                    .peek()
+                    .map_or(0.0, |l| vertical_metrics(ctx, r.does.as_slice(), l, RoleName::Tip, None).0);
                 let first_above = first_s_above.max(first_d_above);
 
                 let mut bottom = y;
                 // Left column (`says`)
                 let mut ly = y + first_above - first_s_above;
-                for (k, l) in sl.as_slice().iter().enumerate() {
-                    let (a, b) = vertical_metrics(ctx, r.says.as_slice(), l.as_slice(), RoleName::Tip, None);
+                while let Some(l) = sl.next() {
+                    let (a, b) = vertical_metrics(ctx, r.says.as_slice(), l, RoleName::Tip, None);
                     out.emit_line(
                         r.says.as_slice(),
-                        l.as_slice(),
+                        l,
                         13.0,
                         ly,
                         a,
                         b,
-                        EmitOpts { final_line: k + 1 == sl.len(), base_size: ctx.size(RoleName::Tip), button: None, tail_to: None },
+                        EmitOpts { final_line: sl.peek().is_none(), base_size: ctx.size(RoleName::Tip), button: None, tail_to: None },
                     )?;
                     ly += a + b;
                 }
                 bottom = bottom.max(ly);
                 // Right column (`does`)
                 let mut ry = y + first_above - first_d_above;
-                for (k, l) in dl.as_slice().iter().enumerate() {
-                    let (a, b) = vertical_metrics(ctx, r.does.as_slice(), l.as_slice(), RoleName::Tip, None);
+                while let Some(l) = dl.next() {
+                    let (a, b) = vertical_metrics(ctx, r.does.as_slice(), l, RoleName::Tip, None);
                     out.emit_line(
                         r.does.as_slice(),
-                        l.as_slice(),
+                        l,
                         13.0 + max_says + gap,
                         ry,
                         a,
                         b,
-                        EmitOpts { final_line: k + 1 == dl.len(), base_size: ctx.size(RoleName::Tip), button: None, tail_to: None },
+                        EmitOpts { final_line: dl.peek().is_none(), base_size: ctx.size(RoleName::Tip), button: None, tail_to: None },
                     )?;
                     ry += a + b;
                 }
@@ -1398,57 +1395,71 @@ pub fn find_matches<A: Allocator + Copy>(
     query: &str,
     alloc: A,
 ) -> Result<OwnVec<CharRange, A>, SiteError> {
-    let mut q_low = OwnString::new_in(alloc);
-    for ch in query.chars() {
-        for lc in ch.to_lowercase() {
-            q_low.try_push(lc)?;
-        }
-    }
     let mut out = OwnVec::new_in(alloc);
-    if q_low.is_empty() {
-        return Ok(out);
-    }
-
-    let mut flat_chars: OwnVec<char, A> = OwnVec::new_in(alloc);
-    let mut owner: OwnVec<usize, A> = OwnVec::new_in(alloc);
-    for (i, c) in layout.chars.as_slice().iter().enumerate() {
-        if i > 0 && c.before.is_some() {
-            flat_chars.try_push(' ').map_err(|r| SiteError::Alloc(r.why))?;
-            owner.try_push(i).map_err(|r| SiteError::Alloc(r.why))?;
-        }
-        let mut pushed = false;
-        for lc in c.ch.to_lowercase() {
-            flat_chars.try_push(lc).map_err(|r| SiteError::Alloc(r.why))?;
-            owner.try_push(i).map_err(|r| SiteError::Alloc(r.why))?;
-            pushed = true;
-        }
-        if !pushed {
-            flat_chars.try_push(c.ch).map_err(|r| SiteError::Alloc(r.why))?;
-            owner.try_push(i).map_err(|r| SiteError::Alloc(r.why))?;
-        }
-    }
-
-    let mut needle: OwnVec<char, A> = OwnVec::new_in(alloc);
-    for ch in q_low.as_str().chars() {
-        needle.try_push(ch).map_err(|r| SiteError::Alloc(r.why))?;
-    }
-    let nlen = needle.len();
-    let flen = flat_chars.len();
-    if nlen == 0 || flen < nlen {
-        return Ok(out);
-    }
-
-    let mut next_start = 0usize;
-    let windows = flat_chars.as_slice().windows(nlen).zip(owner.as_slice().windows(nlen));
-    for (pos, (chars, indices)) in windows.enumerate() {
-        if pos >= next_start && chars == needle.as_slice() {
-            let (Some(&from), Some(&last)) = (indices.first(), indices.last()) else { break };
-            let to = last.saturating_add(1);
-            out.try_push(CharRange { from, to }).map_err(|r| SiteError::Alloc(r.why))?;
-            next_start = pos.saturating_add(nlen);
-        }
-    }
+    visit_matches(layout, query, alloc, |range| {
+        out.try_push(range).map_err(|r| SiteError::Alloc(r.why))
+    })?;
     Ok(out)
+}
+
+pub(crate) fn visit_matches<A: Allocator + Copy>(
+    layout: &PageLayout<A>,
+    query: &str,
+    alloc: A,
+    mut emit: impl FnMut(CharRange) -> Result<(), SiteError>,
+) -> Result<(), SiteError> {
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut q_low = OwnString::new_in(alloc);
+        for ch in query.chars() {
+            for lc in ch.to_lowercase() {
+                q_low.try_push(lc)?;
+            }
+        }
+        if q_low.is_empty() {
+            return Ok(());
+        }
+
+        let mut flat_chars = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        let mut owner = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        for (i, c) in layout.chars.as_slice().iter().enumerate() {
+            if i > 0 && c.before.is_some() {
+                flat_chars.try_push(cx, ' ').map_err(|r| SiteError::Alloc(r.why))?;
+                owner.try_push(cx, i).map_err(|r| SiteError::Alloc(r.why))?;
+            }
+            let mut pushed = false;
+            for lc in c.ch.to_lowercase() {
+                flat_chars.try_push(cx, lc).map_err(|r| SiteError::Alloc(r.why))?;
+                owner.try_push(cx, i).map_err(|r| SiteError::Alloc(r.why))?;
+                pushed = true;
+            }
+            if !pushed {
+                flat_chars.try_push(cx, c.ch).map_err(|r| SiteError::Alloc(r.why))?;
+                owner.try_push(cx, i).map_err(|r| SiteError::Alloc(r.why))?;
+            }
+        }
+
+        let mut needle = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+        for ch in q_low.as_str().chars() {
+            needle.try_push(cx, ch).map_err(|r| SiteError::Alloc(r.why))?;
+        }
+        let nlen = needle.len();
+        let flen = flat_chars.len();
+        if nlen == 0 || flen < nlen {
+            return Ok(());
+        }
+
+        let mut next_start = 0usize;
+        let windows = flat_chars.as_slice().windows(nlen).zip(owner.as_slice().windows(nlen));
+        for (pos, (chars, indices)) in windows.enumerate() {
+            if pos >= next_start && chars == needle.as_slice() {
+                let (Some(&from), Some(&last)) = (indices.first(), indices.last()) else { break };
+                let to = last.saturating_add(1);
+                emit(CharRange { from, to })?;
+                next_start = pos.saturating_add(nlen);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Copy plain text for `chars[from..to]`, inserting block newlines / wrap spaces cleanly.

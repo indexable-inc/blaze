@@ -7,7 +7,9 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_ecs::{Entity, World};
-use blaze_own::{AllocFailure, String as OwnString, Vec as OwnVec};
+use blaze_ecs::guarded::guard_in;
+use blaze_own::cap::Vec;
+use blaze_own::{AllocFailure, Erased, String as OwnString};
 
 use crate::error::SiteError;
 use crate::model::{
@@ -294,13 +296,18 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
         CloseSubUl,
         CloseLi,
     }
-    let mut stack: OwnVec<Step, A> = OwnVec::new_in(alloc);
+    let storage = Erased::new(alloc);
+    let scratch = storage.handle();
+    let mut stack = guard_in(Vec::<Step>::new(), scratch);
     let top_children = world.children_slice(parent_block);
     let mut ri = top_children.len();
     while ri > 0 {
         ri -= 1;
         if let Some(&ch) = top_children.get(ri) {
-            stack.try_push(Step::Enter { ent: ch, level: 0 }).map_err(|r| SiteError::Alloc(r.why))?;
+            with alloc = scratch {
+                stack.0.try_push(Step::Enter { ent: ch, level: 0 })
+            }
+            .map_err(|r| SiteError::Alloc(r.why))?;
         }
     }
 
@@ -308,7 +315,7 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
     // ChildOf has one parent per entity. Even a separately supplied world
     // cannot legitimately visit more list items than there are live entities.
     let mut remaining = world.live_count();
-    while let Some(step) = stack.pop() {
+    while let Some(step) = stack.0.pop() {
         match step {
             Step::CloseLi => out.try_push_str("</li>")?,
             Step::CloseSubUl => out.try_push_str("</ul>")?,
@@ -341,17 +348,18 @@ fn emit_ecs_item_tree<A: Allocator + Copy + 'static>(
                 emit_words_html(world, handles, model, node.words.as_slice(), out)?;
                 out.try_push_str("</div>")?;
 
-                stack.try_push(Step::CloseLi).map_err(|r| SiteError::Alloc(r.why))?;
+                with alloc = scratch { stack.0.try_push(Step::CloseLi) }.map_err(|r| SiteError::Alloc(r.why))?;
                 if has_children {
                     out.try_push_str("<ul class=\"sub-list\">")?;
-                    stack.try_push(Step::CloseSubUl).map_err(|r| SiteError::Alloc(r.why))?;
+                    with alloc = scratch { stack.0.try_push(Step::CloseSubUl) }.map_err(|r| SiteError::Alloc(r.why))?;
                     let mut ci = ecs_children.len();
                     while ci > 0 {
                         ci -= 1;
                         if let Some(&ch) = ecs_children.get(ci) {
-                            stack
-                                .try_push(Step::Enter { ent: ch, level: level.saturating_add(1) })
-                                .map_err(|r| SiteError::Alloc(r.why))?;
+                            with alloc = scratch {
+                                stack.0.try_push(Step::Enter { ent: ch, level: level.saturating_add(1) })
+                            }
+                            .map_err(|r| SiteError::Alloc(r.why))?;
                         }
                     }
                 }

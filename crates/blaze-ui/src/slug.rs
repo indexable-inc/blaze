@@ -14,7 +14,8 @@
 use core::alloc::Allocator;
 
 use blaze_int::idx;
-use blaze_own::Vec as OwnVec;
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec as OwnVec};
 
 use crate::error::UiError;
 use crate::types::{MAX_GPU_VALUE, f64_to_f32};
@@ -351,9 +352,24 @@ pub fn pack_outline_into<A: Allocator + Copy>(
     let n = outline.curves.as_slice().chunks(4).len().min(MAX_BANDS);
     let meta = glyph_meta(outline.bbox, n, n, band_base)?;
     let [x0, y0, x1, y1] = outline.bbox;
-    let horizontal = assign_bands(outline.curves.as_slice(), 1, n, y0, y1, alloc)?;
-    let vertical = assign_bands(outline.curves.as_slice(), 0, n, x0, x1, alloc)?;
-    let lists = horizontal.as_slice().iter().chain(vertical.as_slice().iter());
+    // Both axes share one directory. Release each list before its directory on every exit.
+    let storage = Erased::new(alloc);
+    let cx = storage.handle();
+    let mut bands = LinearGuard::new(Vec::<Vec<u32>>::new(), |v| v.drop_with_alloc_elems(cx));
+    with alloc = cx {
+        bands.try_reserve(n * 2)?;
+        for _ in 0..n * 2 {
+            if let Err(r) = bands.try_push(Vec::new()) {
+                r.value.drop_with(cx);
+                return Err(UiError::Alloc(r.why));
+            }
+        }
+        let horizontal = bands.get_mut(..n).ok_or(UiError::InvalidGlyphTable)?;
+        assign_bands(outline.curves.as_slice(), 1, horizontal, y0, y1)?;
+        let vertical = bands.get_mut(n..).ok_or(UiError::InvalidGlyphTable)?;
+        assign_bands(outline.curves.as_slice(), 0, vertical, x0, x1)?;
+    }
+    let lists = bands.as_slice().iter();
     let header = u32::try_from(n * 2).map_err(|_| UiError::CapacityExceeded)? * BAND_HEADER;
     let mut words = header;
     for list in lists.clone() {
@@ -417,33 +433,26 @@ fn glyph_meta(bbox: [f32; 4], nh: usize, nv: usize, base: u32) -> Result<SlugGly
     })
 }
 
-fn assign_bands<A: Allocator + Copy>(
+fn assign_bands(
     curves: &[Quad],
     axis: usize,
-    n: usize,
+    bands: &mut [Vec<u32>],
     lo: f32,
     hi: f32,
-    alloc: A,
-) -> Result<OwnVec<OwnVec<u32, A>, A>, UiError> {
-    let thick = (hi - lo).max(1e-6) / usize_to_f32(n);
+) -> Result<(), UiError> using alloc: Alloc<'_> {
+    let thick = (hi - lo).max(1e-6) / usize_to_f32(bands.len());
     let other = 1 - axis;
-    let mut bands = OwnVec::try_with_capacity_in(n, alloc)?;
-    for _ in 0..n {
-        bands.try_push(OwnVec::new_in(alloc)).map_err(|r| UiError::Alloc(r.why))?;
-    }
     for (idx, q) in curves.iter().enumerate() {
         if q.flat(axis) {
             continue;
         }
         let (q_lo, q_hi) = q.span(axis);
         let ci = u32::try_from(idx).map_err(|_| UiError::CapacityExceeded)?;
-        for b in 0..n {
+        for (b, list) in bands.iter_mut().enumerate() {
             let b_lo = lo + usize_to_f32(b) * thick - BAND_EPS;
             let b_hi = lo + usize_to_f32(b + 1) * thick + BAND_EPS;
             if q_hi >= b_lo && q_lo <= b_hi {
-                if let Some(list) = bands.get_mut(b) {
-                    list.try_push(ci).map_err(|r| UiError::Alloc(r.why))?;
-                }
+                list.try_push(ci).map_err(|r| UiError::Alloc(r.why))?;
             }
         }
     }
@@ -452,14 +461,14 @@ fn assign_bands<A: Allocator + Copy>(
     let extent = |index: u32| {
         curves.get(idx(index)).map_or(f32::MIN, |q| q.span(other).1)
     };
-    for list in bands.as_mut_slice() {
+    for list in bands {
         list.as_mut_slice().sort_unstable_by(|&a, &b| {
             let x = extent(a);
             let y = extent(b);
             if x == y { a.cmp(&b) } else { y.total_cmp(&x).then(a.cmp(&b)) }
         });
     }
-    Ok(bands)
+    Ok(())
 }
 
 // =============================================================================
@@ -601,7 +610,9 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         let mut cmap: OwnVec<(u32, u32), A> = OwnVec::try_with_capacity_in(max_map_end, alloc)?;
         // Instances can share a map. Index ordering breaks once so overlapping
         // ranges cannot force repeated scans of the same entries.
-        let mut breaks = OwnVec::new_in(alloc);
+        let storage = Erased::new(alloc);
+        let cx = storage.handle();
+        let mut breaks = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cx));
         for m in 0..max_map_end {
             let base = map_at.saturating_add(m.saturating_mul(2));
             let cp = read_u32(bytes, base)?;
@@ -610,7 +621,7 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
                 return Err(UiError::InvalidGlyphTable);
             }
             if cmap.last().is_some_and(|&(prev, _)| cp <= prev) {
-                breaks.try_push(m).map_err(|r| UiError::Alloc(r.why))?;
+                with alloc = cx { breaks.try_push(m) }.map_err(|r| UiError::Alloc(r.why))?;
             }
             cmap.try_push((cp, g)).map_err(|r| UiError::Alloc(r.why))?;
         }
@@ -628,7 +639,7 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
         let mut bands = OwnVec::new_in(alloc);
         // Index directly by the u16 relative texel. A glyph stamp avoids
         // rescanning previous references or clearing the table per glyph.
-        let mut rel_to_slot: OwnVec<(usize, u32), A> = OwnVec::new_in(alloc);
+        let mut rel_to_slot = LinearGuard::new(Vec::<(usize, u32)>::new(), |v| v.drop_with(cx));
 
         for g in 0..glyph_count {
             let d_base = dir_at.saturating_add(g.saturating_mul(BZG1_DIR_WORDS));
@@ -682,7 +693,8 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
                 for k in 0..cnt {
                     let rel_t = usize::from(read_band_u16(bytes, bands_at, band_start + list_off + k)?);
                     while rel_to_slot.len() <= rel_t {
-                        rel_to_slot.try_push((usize::MAX, 0)).map_err(|r| UiError::Alloc(r.why))?;
+                        with alloc = cx { rel_to_slot.try_push((usize::MAX, 0)) }
+                            .map_err(|r| UiError::Alloc(r.why))?;
                     }
                     let entry = rel_to_slot.get_mut(rel_t).ok_or(UiError::InvalidGlyphTable)?;
                     if entry.0 != g {

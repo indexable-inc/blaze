@@ -8,7 +8,20 @@ use crate::{
     ServerMeta, SymbolRecord, SymbolSource, format_u64_pair, formatted, is_valid_symbol_name, protocol,
 };
 
-const PUA_SPAN: usize = (PUA_END - PUA_START + 1) as usize;
+// Keep the bitmap length derived from the public u32 bounds in const context.
+#[cfg(target_pointer_width = "16")]
+const PUA_SPAN: usize = {
+    let [a, b, c, d] = (PUA_END - PUA_START + 1).to_le_bytes();
+    assert!(c == 0 && d == 0, "PUA span exceeds 16-bit usize");
+    usize::from_le_bytes([a, b])
+};
+#[cfg(target_pointer_width = "32")]
+const PUA_SPAN: usize = usize::from_le_bytes((PUA_END - PUA_START + 1).to_le_bytes());
+#[cfg(target_pointer_width = "64")]
+const PUA_SPAN: usize = {
+    let [a, b, c, d] = (PUA_END - PUA_START + 1).to_le_bytes();
+    usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+};
 const PUA_BITMAP_WORDS: usize = PUA_SPAN / 64 + if PUA_SPAN % 64 == 0 { 0 } else { 1 };
 
 /// Pure sans-IO registry of custom PUA symbols and entity metadata bindings.

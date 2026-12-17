@@ -54,6 +54,7 @@
     "All 4 source files audited and cleared of P0/P1 framing, protocol-ambiguity, persistence, and quadratic-cliff defects (#3914).",
     "H202 static audit simplified the final base64 quartet split in crates/blaze-term-api/src/registry.rs for Stage-0 using the existing nonempty and alignment checks. JSON input retains the 4 MiB message limit and 128-level depth limit.",
     "H249 (#4127) removed Stage-0-incompatible div_ceil/is_none_or and aligned test input signatures (source-only audit; compilation and tests deferred per Horde directive).",
-    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no remaining production `as` casts. Guarded the JSON map stack with LinearGuard over cap::Vec and derived the PUA bitmap span by const byte conversion for 16-, 32- and 64-bit targets, checking 16-bit fit at compile time. Only blaze_data::Value::List payloads retain JsonList."
   ]
 }

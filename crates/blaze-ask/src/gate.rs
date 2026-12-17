@@ -13,13 +13,23 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Erased, cap::Vec};
 
 use crate::need::Need;
 
 /// A body's gate set: sorted, each need once.
 pub struct GateSet<A: Allocator> {
-    needs: Vec<Need, A>,
+    needs: Vec<Need>,
+    alloc: A,
+}
+
+impl<A: Allocator> Drop for GateSet<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() {
+            self.needs.clear_and_free();
+        }
+    }
 }
 
 /// The proof a body's gate holds: every need of its set was published (made or failed: a
@@ -49,13 +59,16 @@ pub enum After {
 impl<A: Allocator> GateSet<A> {
     /// The set of `needs`, sorted and each once.
     pub fn of(needs: impl IntoIterator<Item = Need>, alloc: A) -> GateSet<A> {
-        let mut v = Vec::new_in(alloc);
-        for n in needs {
-            v.push(n);
+        let mut set = GateSet { needs: Vec::new(), alloc };
+        let erased = Erased::new(&set.alloc);
+        with alloc = erased.handle() {
+            for n in needs {
+                set.needs.push(n);
+            }
         }
-        v.sort_unstable();
-        v.dedup();
-        GateSet { needs: v }
+        set.needs.sort_unstable();
+        set.needs.dedup();
+        set
     }
 
     pub fn needs(&self) -> &[Need] {

@@ -15,7 +15,8 @@ use core::fmt::Write as _;
 
 use blaze_ecs::{Entity, ReactiveGraph, Signal, World};
 use blaze_ecs::guarded::{dismiss_in, guard_in};
-use blaze_own::{Alloc, DropWith, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, Erased, replace_linear, String as OwnString, Vec as OwnVec};
 use blaze_ui::slug::SlugFontTable;
 use blaze_ui::slug_shader::{SiteInst, SiteUniform, site_kind};
 use blaze_ui::types::{Rect, Rgba};
@@ -27,7 +28,7 @@ const ZERO_U4: UVec4 = UVec4::splat(0);
 use crate::error::SiteError;
 use crate::layout::{
     CharRange, MAX_COL_WIDTH, PageLayout, Pic, PlacedGlyph, Shape, ShapeKind, TipLayout, Viewport,
-    block_item_range, char_at_point, char_index_at_point, copy_text, find_matches, layout_page,
+    block_item_range, char_at_point, char_index_at_point, copy_text, visit_matches, layout_page,
     layout_tip, word_range,
 };
 use crate::model::{
@@ -225,7 +226,7 @@ pub struct BlazeSite<'a, A: Allocator + Copy + 'static> {
 
     // Native WebGPU Cmd+F Find Bar state
     find_query: OwnString<A>,
-    find_matches: OwnVec<CharRange, A>,
+    find_matches: Vec<CharRange>,
     find_current: usize,
     find_hover_btn: u8, // 0 none, 1 prev, 2 next, 3 close
     zoom_pill_hover: bool,
@@ -242,7 +243,8 @@ pub struct BlazeSite<'a, A: Allocator + Copy + 'static> {
 impl<'a, A: Allocator + Copy + 'static> DropWith<Alloc<'a>> for BlazeSite<'a, A> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { reactive, world, .. } = self;
+        let Self { reactive, world, find_matches, alloc: storage, .. } = self;
+        find_matches.drop_with(Erased::new(storage).handle());
         reactive.drop_with(alloc);
         world.drop_with(alloc);
     }
@@ -323,7 +325,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
             last_click_y: 0.0,
             click_count: 0,
             find_query: OwnString::new_in(storage),
-            find_matches: OwnVec::new_in(storage),
+            find_matches: Vec::new(),
             find_current: 0,
             find_hover_btn: 0,
             zoom_pill_hover: false,
@@ -1637,8 +1639,14 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                     return Ok(true);
                 }
                 key::BACKSPACE => {
-                    let _ = self.find_query.pop();
-                    self.recompute_find(true)?;
+                    let removed = self.find_query.pop();
+                    if let Err(error) = self.recompute_find(true) {
+                        // pop retains capacity for the same UTF-8 bytes.
+                        if let Some(ch) = removed {
+                            self.find_query.try_push(ch)?;
+                        }
+                        return Err(error);
+                    }
                     return Ok(true);
                 }
                 _ => {}
@@ -1664,13 +1672,28 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
         }
         if self.find_query.len() < 64 {
             self.find_query.try_push(ch)?;
-            self.recompute_find(true)?;
+            if let Err(error) = self.recompute_find(true) {
+                let _ = self.find_query.pop();
+                return Err(error);
+            }
         }
         Ok(true)
     }
 
+    fn refresh_matches(&mut self) -> Result<(), SiteError> {
+        let storage = Erased::new(self.alloc);
+        let scratch = storage.handle();
+        let mut matches = guard_in(Vec::new(), scratch);
+        visit_matches(&self.layout, self.find_query.as_str(), self.alloc, |range| {
+            with alloc = scratch { matches.0.try_push(range) }.map_err(|r| SiteError::Alloc(r.why))
+        })?;
+        // Keep the old matches intact on failure.
+        replace_linear(&mut self.find_matches, dismiss_in(matches)).drop_with(scratch);
+        Ok(())
+    }
+
     fn recompute_find(&mut self, reveal: bool) -> Result<(), SiteError> {
-        self.find_matches = find_matches(&self.layout, self.find_query.as_str(), self.alloc)?;
+        self.refresh_matches()?;
         self.find_current = 0;
         if reveal && !self.find_matches.is_empty() {
             self.reveal_current_match();
@@ -1727,14 +1750,14 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
         self.col_x0 = (self.vp_w - self.col_w) * 0.5;
         let win = Viewport { width: self.vp_w, height: self.vp_h };
         self.layout = layout_page(&self.model, self.col_w, &self.table, win, self.alloc)?;
-        self.layout_dirty = false;
         self.clamp_camera();
         if self.find_open() && !self.find_query.is_empty() {
-            self.find_matches = find_matches(&self.layout, self.find_query.as_str(), self.alloc)?;
+            self.refresh_matches()?;
             if self.find_current >= self.find_matches.len() {
                 self.find_current = 0;
             }
         }
+        self.layout_dirty = false;
         Ok(())
     }
 
@@ -1809,11 +1832,13 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
         }
 
         // 2a. Find matches highlights (warm orange `--fire`, 0.55 current / 0.22 other)
+        let storage = Erased::new(self.alloc);
+        let scratch = storage.handle();
+        let mut rows = guard_in(Vec::<Row>::new(), scratch);
         if self.find_open() && !self.find_matches.is_empty() {
-            let mut row_buf: OwnVec<Row, A> = OwnVec::new_in(self.alloc);
             for mi in 0..self.find_matches.len() {
                 let Some(&m) = self.find_matches.get(mi) else { continue };
-                row_buf.clear();
+                rows.0.clear();
                 let hi = m.to.min(self.layout.chars.len());
                 for ci in m.from..hi {
                     let Some(c) = self.layout.chars.get(ci) else { continue };
@@ -1822,7 +1847,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                     let ty = gpu::math::round(p2d_y(c.top));
                     let by = gpu::math::round(p2d_y(c.bottom));
                     let mut merged = false;
-                    for r in row_buf.as_mut_slice() {
+                    for r in rows.0.as_mut_slice() {
                         if (r.top - ty).abs() < 2.0 {
                             r.left = r.left.min(lx);
                             r.right = r.right.max(rx);
@@ -1831,15 +1856,16 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
                         }
                     }
                     if !merged {
-                        row_buf
-                            .try_push(Row { left: lx, top: ty, right: rx, bottom: by })
-                            .map_err(|e| SiteError::Alloc(e.why))?;
+                        with alloc = scratch {
+                            rows.0.try_push(Row { left: lx, top: ty, right: rx, bottom: by })
+                        }
+                        .map_err(|e| SiteError::Alloc(e.why))?;
                     }
                 }
                 let alpha = if mi == self.find_current { 0.55 } else { 0.22 };
                 let fill = color_vec(theme.fire, alpha);
                 let rad = 3.0 * page_scale;
-                for &r in row_buf.as_slice() {
+                for &r in rows.0.as_slice() {
                     self.push_inst(SiteInst {
                         rect: vec4(r.left - page_scale, r.top, r.right - r.left + 2.0 * page_scale, r.bottom - r.top),
                         a: vec4(rad, rad, rad, rad),
@@ -1853,23 +1879,24 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
         }
 
         // 2b. Liquid selection rows + copy-pulse light sweep + concave fillets
-        let mut frags: OwnVec<Row, A> = OwnVec::new_in(self.alloc);
+        rows.0.clear();
         if let Some(sel) = self.selection {
             let lo = sel.anchor.min(sel.focus);
             let hi = sel.anchor.max(sel.focus).min(self.layout.chars.len());
             for ci in lo..hi {
                 let Some(c) = self.layout.chars.get(ci) else { continue };
-                frags
-                    .try_push(Row {
+                with alloc = scratch {
+                    rows.0.try_push(Row {
                         left: p2d_x(c.x0),
                         top: gpu::math::round(p2d_y(c.top)),
                         right: p2d_x(c.x1),
                         bottom: gpu::math::round(p2d_y(c.bottom)),
                     })
-                    .map_err(|e| SiteError::Alloc(e.why))?;
+                }
+                .map_err(|e| SiteError::Alloc(e.why))?;
             }
         }
-        let mut sel_rows = join_rows(frags.as_slice(), 10.0 * page_scale, 1.0, self.alloc)?;
+        let mut sel_rows = join_rows(rows.0.as_slice(), 10.0 * page_scale, 1.0, self.alloc)?;
         let room = gpu::math::round(2.0 * page_scale);
         for r in sel_rows.as_mut_slice() {
             r.left -= room;

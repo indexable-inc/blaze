@@ -78,6 +78,7 @@
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, zero as casts, and Stage-0 compatibility (#3894).",
     "H202 static review only. Syntax tree and emission depth remain capped at 128. Added a regression assertion for a lower limit of 2. The initial reservation cap does not bound total temporary output storage.",
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
-    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production as casts or stored-allocator vectors. CST, analysis and emission already use cap::Vec with scoped guards and DropWith. Function records, environment bindings and argument strings receive element-wise cleanup."
   ]
 }

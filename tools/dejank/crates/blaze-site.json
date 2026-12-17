@@ -80,6 +80,20 @@
         "crates/blaze-site/src/selshape.rs",
         "crates/blaze-site/src/site.rs"
       ]
+    },
+    {
+      "lane": "H349",
+      "severity": "P2",
+      "summary": "Remove stored allocators from site search state and scratch vectors.",
+      "mechanism": "Guard branded vectors during model validation and traversal. Use guarded capability vectors for HTML traversal, word measurement, line breaking, flex and list layout, search, selection sorting and Open Graph curves. Replace search results only after successful collection and release them through the site storage allocator. Roll back typed characters and backspaces on match allocation failure and keep layout dirty until match refresh succeeds.",
+      "files": [
+        "crates/blaze-site/src/html.rs",
+        "crates/blaze-site/src/layout.rs",
+        "crates/blaze-site/src/model.rs",
+        "crates/blaze-site/src/og.rs",
+        "crates/blaze-site/src/selshape.rs",
+        "crates/blaze-site/src/site.rs"
+      ]
     }
   ],
   "open": [
@@ -107,6 +121,7 @@
     "H221. href.rs rejects encoded controls, encoded backslashes, entity references and malformed HTTP(S) authorities for navigation and HTML. html.rs uses the external .ico sizing rule and SVG presentation attributes for compiled artwork. Text and attributes remain escaped. This projection emits no scripts or JSON and resolves no filesystem paths.",
     "H221. Ordered vectors and ECS children drive output with no unordered map or set iteration. Signals have no computed dependency edges. Item validation precedes mount and layout. HTML now bounds list traversal by the live entity count. Production wildcard arms cover strings and integers only. No listed Stage-0 traps found. Static review only, including new link and projection tests. No compilation or test execution.",
     "H249 (#4127) aligned blaze-ecs/blaze-json/blaze-own signature parity, added FallibleWriter preserving SiteError::Alloc, and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive).",
-    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production as casts. Stored vectors remain for public model and layout values, public results and output buffers, and direct transfers to ViewScope::shaped_text and build_og_scene. No compilation or tests ran."
   ]
 }

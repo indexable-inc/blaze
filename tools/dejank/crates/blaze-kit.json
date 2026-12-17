@@ -91,6 +91,8 @@
     "UnionFind snapshot ownership uses a private relaxed atomic counter; timer handles remain wheel-local.",
     "H221 static audit. Dict lookup and rehash now visit at most one full turn of the table and check slot growth. Added a full-table collision regression. Reviewed dense table bounds, union-find parent and rank invariants, timer retirement and wrap, interval and search arithmetic, codec decoding, sparse compaction, and inline and chunked storage ownership.",
     "H249 (#4127) removed all Stage-0-incompatible std methods across production and test modules and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
-    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review retained cap::Vec for concrete buffers. TableSet and SparseSet isolate Drop in private storage generic only over the allocator, preserving borrowed ID types. ChunkedBitSet already implemented Drop. Public write_uleb128 and delta_encode retain blaze_own::Vec parameters for compatibility. No production `as` casts remain.",
+    "H349 dropck review retained blaze_own::Vec<T, A> in Table, TableMap, Dict, StaticSearch, TimerWheel and UnionFind, which stores Node<V> and Undo<V>. A new Drop would require borrowed generic elements to outlive the owner. These modules use #![forbid(unsafe_code)], precluding the unsafe impl required for #[may_dangle]. blaze_own provides no safe cap::Vec owner with equivalent #[may_dangle] behavior. Parquet and Columns use borrowed Dict keys."
   ]
 }

@@ -58,9 +58,44 @@ pub const fn buckets(keys: usize) -> usize {
     keys / 4 + 1
 }
 
+// Const evaluation cannot call From. Zero-extend from the low bytes on every target.
+#[inline(always)]
+const fn wide_word(word: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    let wide = u64::from_le_bytes(word.to_le_bytes());
+    #[cfg(target_pointer_width = "32")]
+    let wide = {
+        let [a, b, c, d] = word.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    };
+    #[cfg(target_pointer_width = "16")]
+    let wide = {
+        let [a, b] = word.to_le_bytes();
+        u64::from_le_bytes([a, b, 0, 0, 0, 0, 0, 0])
+    };
+    wide
+}
+
+#[inline(always)]
+const fn wide_u16(value: u16) -> u64 {
+    let [a, b] = value.to_le_bytes();
+    u64::from_le_bytes([a, b, 0, 0, 0, 0, 0, 0])
+}
+
+#[inline(always)]
+const fn position(value: u16) -> usize {
+    low_word(wide_u16(value))
+}
+
+#[inline(always)]
+const fn wide_factor(value: u64) -> u128 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    u128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
 #[inline(always)]
 const fn fold(a: u64, b: u64) -> u64 {
-    let wide = (a as u128) * (b as u128);
+    let wide = wide_factor(a) * wide_factor(b);
     let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = wide.to_le_bytes();
     u64::from_le_bytes([a, b, c, d, e, f, g, h]) ^ u64::from_le_bytes([i, j, k, l, m, n, o, p])
 }
@@ -71,7 +106,7 @@ pub const NAME_K: u64 = 0xf135_7aea_2e62_a9c5;
 /// [`name_hash`]'s state before the first word: the length.
 #[inline(always)]
 pub const fn name_hash_start(len: usize) -> u64 {
-    (len as u64).wrapping_mul(NAME_K)
+    wide_word(len).wrapping_mul(NAME_K)
 }
 
 /// [`name_hash`]'s state after one more 8-byte word, little-endian (the last zero above the
@@ -97,7 +132,7 @@ pub const fn name_hash_finish(mut h: u64) -> u64 {
 const fn tail_word(mut rest: &[u8]) -> u64 {
     let mut word = 0u64;
     while let Some((&byte, prefix)) = rest.split_last() {
-        word = (word << 8) | byte as u64;
+        word = (word << 8) | u64::from_le_bytes([byte, 0, 0, 0, 0, 0, 0, 0]);
         rest = prefix;
     }
     word
@@ -135,7 +170,7 @@ pub const fn hash(bytes: &[u8], seed: u64) -> u64 {
         h = fold(h ^ u64::from_le_bytes([a, b, c, d, e, f, g, last]), K1);
         rest = tail;
     }
-    fold(fold(h ^ tail_word(rest), K1) ^ bytes.len() as u64, K2)
+    fold(fold(h ^ tail_word(rest), K1) ^ wide_word(bytes.len()), K2)
 }
 
 #[inline(always)]
@@ -157,12 +192,12 @@ const fn low_word(hash: u64) -> usize {
 
 #[inline(always)]
 const fn bucket(h: u64, buckets: usize) -> usize {
-    low_word(((h >> 32) * buckets as u64) >> 32)
+    low_word(((h >> 32) * wide_word(buckets)) >> 32)
 }
 
 #[inline(always)]
 const fn slot(h: u64, pilot: u16, slots: usize) -> usize {
-    low_word(fold(h ^ pilot as u64, K2)) & (slots - 1)
+    low_word(fold(h ^ wide_u16(pilot), K2)) & (slots - 1)
 }
 
 /// Checked element lookup for const contexts where slice::get is unavailable.
@@ -238,8 +273,8 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
     pub const fn new(keys: &'static [&'static str]) -> Self {
         assert!(SLOTS.is_power_of_two(), "a power of two of slots");
         assert!(keys.len() <= SLOTS / 2 || keys.is_empty(), "at most half the slots taken");
-        assert!(keys.len() < EMPTY as usize, "fewer than 65535 keys");
-        assert!(BUCKETS > 0 && BUCKETS <= u16::MAX as usize, "between 1 and 65535 buckets");
+        assert!(keys.len() < position(EMPTY), "fewer than 65535 keys");
+        assert!(BUCKETS > 0 && BUCKETS <= position(u16::MAX), "between 1 and 65535 buckets");
         let mut seed = 0;
         loop {
             assert!(seed < SEEDS, "no perfect hash of these keys in 64 seeds");
@@ -282,22 +317,23 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
             *start = at;
             let size = read!(&sizes, b);
             at += size;
-            if size as usize > largest {
-                largest = size as usize;
+            if size > largest {
+                largest = size;
             }
             b += 1;
         }
+        let largest = position(largest);
         if largest > LARGEST {
             return None;
         }
         let mut members = [0u16; SLOTS];
         let mut filled = [0u16; BUCKETS];
         let mut index = 0u16;
-        while (index as usize) < n {
-            let b = bucket(read!(&hashes, index as usize), BUCKETS);
+        while index < at {
+            let b = bucket(read!(&hashes, position(index)), BUCKETS);
             let Some(count) = element_mut(&mut filled, b) else { return None };
             let offset = read!(&starts, b) + *count;
-            let Some(member) = element_mut(&mut members, offset as usize) else { return None };
+            let Some(member) = element_mut(&mut members, position(offset)) else { return None };
             *member = index;
             *count += 1;
             index += 1;
@@ -305,14 +341,14 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
         // Two keys of one hash are in one bucket, and no pilot parts them.
         b = 0;
         while b < BUCKETS {
-            let start = read!(&starts, b) as usize;
-            let size = read!(&sizes, b) as usize;
+            let start = position(read!(&starts, b));
+            let size = position(read!(&sizes, b));
             let mut x = 0;
             while x < size {
-                let p = read!(&members, start + x) as usize;
+                let p = position(read!(&members, start + x));
                 let mut y = x + 1;
                 while y < size {
-                    let q = read!(&members, start + y) as usize;
+                    let q = position(read!(&members, start + y));
                     if read!(&hashes, p) == read!(&hashes, q) {
                         let left = read!(keys, p).as_bytes();
                         let right = read!(keys, q).as_bytes();
@@ -335,8 +371,8 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
         while size > 0 {
             b = 0;
             while b < BUCKETS {
-                if read!(&sizes, b) as usize == size {
-                    let start = read!(&starts, b) as usize;
+                if position(read!(&sizes, b)) == size {
+                    let start = position(read!(&starts, b));
                     let mut pilot = 0u16;
                     let mut placed = false;
                     while !placed {
@@ -347,7 +383,7 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
                         let mut free = true;
                         let mut x = 0;
                         while free && x < size {
-                            let member = read!(&members, start + x) as usize;
+                            let member = position(read!(&members, start + x));
                             let s = slot(read!(&hashes, member), pilot, SLOTS);
                             free = read!(&slots, s) == EMPTY;
                             let mut y = 0;
@@ -393,7 +429,7 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
             return None;
         };
         match element(&self.slots, slot(h, pilot, SLOTS)) {
-            Some(&at) => Some(at as usize),
+            Some(&at) => Some(position(at)),
             None => None,
         }
     }

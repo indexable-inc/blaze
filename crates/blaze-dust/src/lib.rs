@@ -338,7 +338,17 @@ fn unit_fraction(value: f64) -> f32 {
     } else if value >= 1.0 {
         1.0
     } else {
-        value as f32
+        let bits = if value < f64::from(f32::MIN_POSITIVE) {
+            // At 2^-97 a binary64 ulp is 2^-149, exactly one binary32 subnormal step.
+            let bias = f64::from_bits((1023_u64 - 97) << 52);
+            (value + bias).to_bits() - bias.to_bits()
+        } else {
+            // Rebase the exponent and round the 29 excess fraction bits to nearest, ties to even.
+            let rebased = value.to_bits() - ((1023_u64 - 127) << 52);
+            (rebased + ((1 << 28) - 1) + ((rebased >> 29) & 1)) >> 29
+        };
+        let [a, b, c, d, ..] = bits.to_le_bytes();
+        f32::from_bits(u32::from_le_bytes([a, b, c, d]))
     }
 }
 

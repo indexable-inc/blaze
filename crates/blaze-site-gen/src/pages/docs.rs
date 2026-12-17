@@ -6,7 +6,8 @@
 use core::fmt::Write as _;
 
 use blaze_ecs::Entity;
-use blaze_own::{Alloc, DropWith as _, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith as _, LinearGuard, String as OwnString};
 
 use crate::highlight::highlight_into;
 use crate::html::{Citations, HtmlDoc, render_inline, write_escaped, write_href};
@@ -136,11 +137,15 @@ fn render_sidebar<'a>(
         out.push_str("</span></summary><div>\n");
 
         // Collect pages in this group (`InGroup` relation) sorted by `NavItem.order`
-        let mut items: OwnVec<(u32, Entity, &'static str), Alloc<'a>> = OwnVec::new_in(alloc);
+        let mut items = LinearGuard::new(Vec::new(), move |v: Vec<(u32, Entity, &'static str)>| {
+            v.drop_with(alloc)
+        });
         for page_ent in sw.all_pages() {
             if sw.world.has_relation::<crate::schema::InGroup>(page_ent, group_ent)? {
                 if let Some(nav) = sw.world.get::<NavItem>(page_ent)? {
-                    items.push((nav.order, page_ent, nav.label));
+                    with alloc = alloc {
+                        items.try_push((nav.order, page_ent, nav.label)).map_err(|r| r.why)?;
+                    }
                 }
             }
         }
@@ -205,18 +210,22 @@ fn render_sidebar<'a>(
     Ok(())
 }
 
+type RfcRow = (u32, Entity, &'static str, &'static str);
+
 fn collect_sorted_rfcs<'a>(
     sw: &SiteWorld<'a>,
     alloc: Alloc<'a>,
-) -> Result<OwnVec<(u32, Entity, &'static str, &'static str), Alloc<'a>>, SiteGenError> {
-    let mut out = OwnVec::new_in(alloc);
+) -> Result<LinearGuard<Vec<RfcRow>, impl FnOnce(Vec<RfcRow>) + 'a>, SiteGenError> {
+    let mut out = LinearGuard::new(Vec::new(), move |v: Vec<RfcRow>| v.drop_with(alloc));
     for &rfc_ent in sw.world.parent_children_slice(sw.page_rfcs) {
         if let (Some(num), Some(title), Some(route)) = (
             sw.world.get::<RfcNumber>(rfc_ent)?,
             sw.world.get::<Title>(rfc_ent)?,
             sw.world.get::<PageRoute>(rfc_ent)?,
         ) {
-            out.push((num.value, rfc_ent, title.text, route.url));
+            with alloc = alloc {
+                out.try_push((num.value, rfc_ent, title.text, route.url)).map_err(|r| r.why)?;
+            }
         }
     }
     out.as_mut_slice().sort_unstable_by_key(|r| r.0);
@@ -236,38 +245,24 @@ fn render_page_meta<'a>(
     let mut status_kind: Option<StatusKind> = None;
     if let Some(rel) = status_rel {
         with alloc = alloc {
-            let targets = sw.world.targets_of(page_ent, rel)?;
-            let res = if let Some(&t) = targets.as_slice().first() {
-                sw.world.get::<StatusKind>(t).map(|opt| opt.copied())
-            } else {
-                Ok(None)
-            };
-            targets.drop_with(alloc);
-            status_kind = res?;
+            let targets = LinearGuard::new(sw.world.targets_of(page_ent, rel)?, |v| v.drop_with(alloc));
+            if let Some(&t) = targets.as_slice().first() {
+                status_kind = sw.world.get::<StatusKind>(t)?.copied();
+            }
         }
     }
 
-    let mut deps: OwnVec<(&'static str, &'static str), Alloc<'a>> = OwnVec::new_in(alloc);
+    let mut deps = LinearGuard::new(Vec::new(), move |v: Vec<(&'static str, &'static str)>| {
+        v.drop_with(alloc)
+    });
     if let Some(rel) = dep_rel {
         with alloc = alloc {
-            let targets = sw.world.targets_of(page_ent, rel)?;
-            let mut res: Result<(), SiteGenError> = Ok(());
+            let targets = LinearGuard::new(sw.world.targets_of(page_ent, rel)?, |v| v.drop_with(alloc));
             for &t in targets.as_slice() {
-                match (sw.world.get::<PageRoute>(t), sw.world.get::<Title>(t)) {
-                    (Ok(Some(r)), Ok(Some(ti))) => deps.push((r.url, ti.text)),
-                    (Ok(None), Ok(Some(_)))
-                    | (Ok(Some(_)), Ok(None))
-                    | (Ok(None), Ok(None)) => {}
-                    (Err(e), Ok(Some(_) | None))
-                    | (Err(e), Err(_))
-                    | (Ok(Some(_) | None), Err(e)) => {
-                        res = Err(SiteGenError::from(e));
-                        break;
-                    }
+                if let (Some(r), Some(ti)) = (sw.world.get::<PageRoute>(t)?, sw.world.get::<Title>(t)?) {
+                    deps.try_push((r.url, ti.text)).map_err(|r| r.why)?;
                 }
             }
-            targets.drop_with(alloc);
-            res?;
         }
     }
 

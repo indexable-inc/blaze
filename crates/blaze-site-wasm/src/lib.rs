@@ -48,7 +48,8 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use blaze_ecs::EcsError;
-use blaze_own::{Alloc, Box as OwnBox, Erased, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Box as OwnBox, Erased, String as OwnString};
 
 use crate::state::{EventKind, SearchError, SiteClient};
 
@@ -359,7 +360,7 @@ struct Handle {
     wasm_alloc: WasmAlloc,
     client: SiteClient<'static>,
     output: OwnString<Alloc<'static>>,
-    inputs: OwnVec<HostBuffer, WasmAlloc>,
+    inputs: Vec<HostBuffer>,
     // Keep the allocator at a stable address and drop it last.
     erased: OwnBox<Erased<WasmAlloc>, WasmAlloc>,
 }
@@ -374,7 +375,9 @@ impl Handle {
         let Self { client, output, inputs, erased, .. } = self;
         client.free();
         drop(output);
-        drop(inputs);
+        with alloc = erased.handle() {
+            inputs.free();
+        }
         drop(erased);
     }
 }
@@ -450,7 +453,7 @@ fn build_handle(wasm_alloc: WasmAlloc, token: u32) -> Option<OwnBox<Handle, Wasm
         wasm_alloc,
         client,
         output,
-        inputs: OwnVec::new_in(wasm_alloc),
+        inputs: Vec::new(),
         erased,
     };
     match OwnBox::try_new_in(value, wasm_alloc) {
@@ -522,8 +525,10 @@ pub unsafe extern "C" fn site_wasm_alloc(handle: u32, len: u32) -> u32 {
     let Ok(block) = h.wasm_alloc.allocate_zeroed(layout) else { return 0 };
     let input = HostBuffer { data: block.cast::<u8>(), layout, alloc: h.wasm_alloc };
     let Ok(addr) = u32::try_from(input.data.as_ptr().expose_provenance()) else { return 0 };
-    if h.inputs.try_push(input).is_err() {
-        return 0;
+    with alloc = h.erased.handle() {
+        if h.inputs.try_push(input).is_err() {
+            return 0;
+        }
     }
     addr
 }

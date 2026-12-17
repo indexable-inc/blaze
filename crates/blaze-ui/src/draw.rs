@@ -7,7 +7,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec as OwnVec;
+use blaze_own::cap::Vec;
+use blaze_own::{Erased, Vec as OwnVec};
 
 use crate::components::GpuSlot;
 use crate::error::UiError;
@@ -134,6 +135,28 @@ fn patch_instances<T: Copy + PartialEq>(
     }
 }
 
+// The public clips vector can be replaced with one from another allocator.
+struct ClipStack<A: Allocator + Copy> {
+    ids: Vec<u32>,
+    alloc: A,
+}
+
+impl<A: Allocator + Copy> ClipStack<A> {
+    fn push(&mut self, id: u32) -> Result<(), UiError> {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() { self.ids.try_push(id) }.map_err(|r| UiError::Alloc(r.why))
+    }
+}
+
+impl<A: Allocator + Copy> Drop for ClipStack<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            self.ids.clear_and_free();
+        }
+    }
+}
+
 /// Draw list frame buffers for base UI (`layer 0`) and floating overlays (`layer 1`), supporting
 /// both full-frame rebuilds and $O(\Delta)$ retained in-place GPU buffer patching.
 pub struct DrawList<A: Allocator + Copy> {
@@ -151,7 +174,7 @@ pub struct DrawList<A: Allocator + Copy> {
     pub glyph_patches: OwnVec<GpuPatch, A>,
     pub ov_rect_patches: OwnVec<GpuPatch, A>,
     pub ov_glyph_patches: OwnVec<GpuPatch, A>,
-    clip_stack: OwnVec<u32, A>,
+    clip_stack: ClipStack<A>,
     overlay_mode: bool,
 }
 
@@ -171,7 +194,7 @@ impl<A: Allocator + Copy> DrawList<A> {
             glyph_patches: OwnVec::new_in(alloc),
             ov_rect_patches: OwnVec::new_in(alloc),
             ov_glyph_patches: OwnVec::new_in(alloc),
-            clip_stack: OwnVec::new_in(alloc),
+            clip_stack: ClipStack { ids: Vec::new(), alloc },
             overlay_mode: false,
         }
     }
@@ -190,12 +213,12 @@ impl<A: Allocator + Copy> DrawList<A> {
         self.ov_rect_patches.clear();
         self.ov_glyph_patches.clear();
         self.full_upload = true;
-        self.clip_stack.clear();
+        self.clip_stack.ids.clear();
         self.overlay_mode = false;
         self.clips
             .try_push(ClipRectGpu { rect: [0.0, 0.0, w, h], params: [0.0, 0.0, 0.0, 0.0] })
             .map_err(|r| UiError::Alloc(r.why))?;
-        self.clip_stack.try_push(0).map_err(|r| UiError::Alloc(r.why))?;
+        self.clip_stack.push(0)?;
         Ok(())
     }
 
@@ -325,7 +348,7 @@ impl<A: Allocator + Copy> DrawList<A> {
 
     #[inline]
     pub fn current_clip_id(&self) -> u32 {
-        self.clip_stack.last().copied().unwrap_or(0)
+        self.clip_stack.ids.last().copied().unwrap_or(0)
     }
 
     #[inline]
@@ -375,7 +398,7 @@ impl<A: Allocator + Copy> DrawList<A> {
     pub fn push_clip(&mut self, rect: Rect, radius: f32) -> Result<u32, UiError> {
         let parent_id = self.current_clip_id();
         let id = self.add_clip(parent_id, rect, radius)?;
-        self.clip_stack.try_push(id).map_err(|r| UiError::Alloc(r.why))?;
+        self.clip_stack.push(id)?;
         Ok(id)
     }
 
@@ -390,14 +413,14 @@ impl<A: Allocator + Copy> DrawList<A> {
     /// Push an already-registered `clip_id` onto the active clip stack.
     pub fn push_clip_id(&mut self, clip_id: u32) -> Result<(), UiError> {
         self.check_clip(clip_id)?;
-        self.clip_stack.try_push(clip_id).map_err(|r| UiError::Alloc(r.why))?;
+        self.clip_stack.push(clip_id)?;
         Ok(())
     }
 
     /// Pop the innermost clip region (never pops root clip `0`).
     pub fn pop_clip(&mut self) {
-        if self.clip_stack.len() > 1 {
-            let _ = self.clip_stack.pop();
+        if self.clip_stack.ids.len() > 1 {
+            let _ = self.clip_stack.ids.pop();
         }
     }
 
