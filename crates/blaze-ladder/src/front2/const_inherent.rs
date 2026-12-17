@@ -46,7 +46,8 @@
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
 use blaze_scope::body_macros::Prepares;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, String};
+use crate::guarded::OwnedVec;
 use blaze_typeck as tc;
 use blaze_typeck::{ItemKey, Name, PNode, PTys, Shape};
 
@@ -107,16 +108,16 @@ pub struct Entry {
 /// the heads `Store` some 70 KB by value, and its default, built on the stack in a debug build,
 /// overflowed a test thread's stack (wave 1119, `engine_body_reads_memory_tests`).
 pub struct Table {
-    entries: Vec<Entry, Alloc<'static>>,
+    entries: OwnedVec<'static, Entry>,
     /// Each refused leaf's typed refusal, by need key: made at the first refusal, in the
     /// allocator of the store's type table (`PortableTys::alloc`), which the driver hands in.
-    refusals: Option<Vec<(LibKey, InherentFail), Alloc<'static>>>,
+    refusals: Option<OwnedVec<'static, (LibKey, InherentFail)>>,
 }
 
 impl Table {
     /// No leaf asked yet; the entries in `alloc` (the store's, `Maps::new_in`).
     pub fn new_in(alloc: Alloc<'static>) -> Table {
-        Table { entries: Vec::new_in(alloc), refusals: None }
+        Table { entries: OwnedVec::new_in(alloc), refusals: None }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -176,13 +177,13 @@ impl Table {
         if self.entries.len() == MOST_LEAVES {
             return false;
         }
-        self.entries.push(entry);
+        self.entries.push_in(entry);
         true
     }
 
     /// The `i`th entry still [`State::Asked`] at or after slot `from`, with its slot.
     fn next_asked(&self, from: usize) -> Option<(usize, Entry)> {
-        self.entries.get(from..)?.iter().enumerate().find(|(_, e)| e.state == State::Asked).map(|(j, e)| (from + j, *e))
+        self.entries.as_slice().get(from..)?.iter().enumerate().find(|(_, e)| e.state == State::Asked).map(|(j, e)| (from + j, *e))
     }
 }
 
@@ -365,7 +366,7 @@ fn leaf_type<H: Heads + ?Sized>(heads: &H, resolve: &dyn Fn(bool, &[&str]) -> Re
         return None;
     }
     let found = resolve(false, prefix).ok()?;
-    if found.consumed as usize != prefix.len() || !matches!(found.kind, Kind::Struct | Kind::Enum | Kind::Union) {
+    if usize::try_from(found.consumed).ok()? != prefix.len() || !matches!(found.kind, Kind::Struct | Kind::Enum | Kind::Union) {
         return None;
     }
     match heads.adt_generics(found.key) {
@@ -569,7 +570,8 @@ fn find<'n, S: NamesSource<'n>>(
             && matches!(r.store.fn_gaps.get(&constant), Some(super::types::Why::NeedConst(c, _)) if *c != e.need)
         {
             let mut deferred_err = None;
-            remake_waiting_inner(r, e.need, Some((constant, &mut deferred_err)), eval_const);
+            remake_waiting(r, e.need, Some((constant, &mut deferred_err)), eval_const)
+                .map_err(|error| InherentFail::Eval { constant, error })?;
             if let Some(error) = deferred_err {
                 return Err(InherentFail::Eval { constant, error });
             }
@@ -632,7 +634,7 @@ fn find<'n, S: NamesSource<'n>>(
                 continue;
             }
         }
-        let Ok(tr_ck) = r.keys.item(tr_lib) else { continue };
+        let tr_ck = r.keys.item(tr_lib).map_err(|clash| InherentFail::Key { adt: tr_lib, clash })?;
         let Some(th) = r.store.maps.traits.get(&tr_lib) else { continue };
         if th.generics != 1 {
             continue;
@@ -710,20 +712,16 @@ fn ensure_for_remake<'n, S: NamesSource<'n>>(
 fn remake_waiting<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     need: LibKey,
-    eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
-) {
-    remake_waiting_inner(r, need, None, eval_const);
-}
-
-fn remake_waiting_inner<'n, S: NamesSource<'n>>(
-    r: &mut Records<'_, 'n, S>,
-    need: LibKey,
     mut propagate_target: Option<(ItemKey, &mut Option<ConstFail>)>,
     eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
-) {
+) -> Result<(), ConstFail> {
     use super::types::Why;
     let due = r.store.take_const_waits(need);
     for (mk, w) in due {
+        let failed = |source| {
+            let error = super::heads::HeadError::rows(super::heads::Want::Impl(w.impl_), source);
+            ConstFail::Body { item: mk, error: super::body::BodyError::Head { item: w.impl_, error } }
+        };
         let mut steps = 0u32;
         loop {
             match r.store.remake_const(r.names, r.keys, w, mk) {
@@ -736,7 +734,7 @@ fn remake_waiting_inner<'n, S: NamesSource<'n>>(
                     match ensure_for_remake(r, super::heads::Want::Head(dep), &mut steps, eval_const) {
                         Ok(()) => continue,
                         Err(why) => {
-                            r.store.record_remake_refusal(mk, w, why);
+                            r.store.record_remake_refusal(mk, w, why).map_err(failed)?;
                             break;
                         }
                     }
@@ -748,24 +746,25 @@ fn remake_waiting_inner<'n, S: NamesSource<'n>>(
                         Err(err) => {
                             if let Some((target, out_err)) = propagate_target.as_mut() {
                                 if *target == mk && (err.infra_head_error().is_some() || super::const_open::needed_first(&err).is_some()) {
-                                    r.store.record_remake_refusal(mk, w, Why::NeedConst(c, range));
+                                    r.store.record_remake_refusal(mk, w, Why::NeedConst(c, range)).map_err(failed)?;
                                     **out_err = Some(err);
                                     break;
                                 }
                             }
                             let why = Why::ConstPath(std::format!("{err}").into_boxed_str(), range);
-                            r.store.record_remake_refusal(mk, w, why);
+                            r.store.record_remake_refusal(mk, w, why).map_err(failed)?;
                             break;
                         }
                     }
                 }
                 Err(why) => {
-                    r.store.record_remake_refusal(mk, w, why);
+                    r.store.record_remake_refusal(mk, w, why).map_err(failed)?;
                     break;
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Files the outcome of one leaf: its value and type, or its refusal by name.
@@ -774,7 +773,7 @@ fn file<'n, S: NamesSource<'n>>(
     need: LibKey,
     out: Result<Option<(u128, PNode)>, InherentFail>,
     eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
-) {
+) -> Result<(), ConstFail> {
     let state = match out {
         Ok(Some((bits, ty))) => {
             r.store.maps.file_bits(need, bits);
@@ -785,7 +784,7 @@ fn file<'n, S: NamesSource<'n>>(
             // Kept typed, in the allocator of the store's type table (the store's own).
             let alloc = r.store.work_alloc();
             let mut t = r.store.maps.inherents.borrow_mut();
-            t.refusals.get_or_insert_with(|| Vec::new_in(alloc)).push((need, e));
+            t.refusals.get_or_insert_with(|| OwnedVec::new_in(alloc)).push_in((need, e));
             State::Refused
         }
     };
@@ -794,7 +793,7 @@ fn file<'n, S: NamesSource<'n>>(
     // constant's type named it while it was evaluated) are made now, with its value or its
     // refusal in the text, evaluating any anonymous constant expressions (such as
     // `Row::COUNT - 1`) that substituting the leaf produces.
-    remake_waiting(r, need, eval_const);
+    remake_waiting(r, need, None, eval_const)
 }
 
 /// Answers the leaf under need key `c` and every other asked leaf with no answer yet (one round
@@ -849,6 +848,10 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
             }
         }
         match out {
+            Err(InherentFail::Key { clash, .. }) if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => {
+                r.store.maps.inherents.borrow_mut().set(e.need, State::Asked);
+                return Some(Err(ConstFail::QPathKey { need: checker_of(e.need), clash }));
+            }
             Err(InherentFail::Eval { error, .. }) if error.infra_head_error().is_some() => {
                 r.store.maps.inherents.borrow_mut().set(e.need, State::Asked);
                 return Some(Err(error));
@@ -857,7 +860,11 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
                 r.store.maps.inherents.borrow_mut().set(e.need, State::Asked);
                 return Some(Err(ConstFail::Check { item: checker_of(e.need), error }));
             }
-            out => file(r, e.need, out, &mut |r, need_c| super::check::eval_len(r, need_c)),
+            out => {
+                if let Err(error) = file(r, e.need, out, &mut |r, need_c| super::check::eval_len(r, need_c)) {
+                    return Some(Err(error));
+                }
+            }
         }
     }
     Some(Ok(()))
@@ -893,6 +900,10 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
             Err(error) => Err(InherentFail::Eval { constant: declared, error }),
         },
         Ok(None) => Ok(None),
+        Err(InherentFail::Key { clash, .. }) if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => {
+            r.store.maps.inherents.borrow_mut().set(c, State::Asked);
+            return Some(Err(ConstFail::QPathKey { need: checker_of(c), clash }));
+        }
         Err(InherentFail::Eval { error, .. }) if super::const_open::needed_first(&error).is_some() || error.infra_head_error().is_some() => {
             r.store.maps.inherents.borrow_mut().set(c, State::Asked);
             return Some(Err(error));
@@ -903,8 +914,7 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
         }
         Err(e) => Err(e),
     };
-    file(r, c, out, &mut |r, need_c| consts.eval_const_need(r, prepared, need_c));
-    Some(Ok(()))
+    Some(file(r, c, out, &mut |r, need_c| consts.eval_const_need(r, prepared, need_c)))
 }
 
 #[cfg(test)]

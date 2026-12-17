@@ -1899,58 +1899,88 @@ mod tests {
         let p = PTy(0);
         let l = List::EMPTY;
         let k = ItemKey(0);
-        // Keep each fixture beside its pattern. A new variant makes the match incomplete.
-        macro_rules! check_tags {
-            ($($pattern:pat => $example:expr),+ $(,)?) => {{
-                let mut seen = [false; 256];
-                assert_ne!(TERM_DAG_V1, TERM_END);
-                seen[usize::from(TERM_DAG_V1)] = true;
-                seen[usize::from(TERM_END)] = true;
-                for node in [$($example),+] {
-                    match node {
-                        $($pattern => assert_eq!(node, $example),)+
-                    }
-                    let tag = term_tag(node);
-                    assert!(!seen[usize::from(tag)], "duplicate tag {tag} for {node:?}");
-                    seen[usize::from(tag)] = true;
-                }
-            }};
-        }
-        check_tags! {
-            PNode::Bool => PNode::Bool,
-            PNode::Char => PNode::Char,
-            PNode::Int(..) => PNode::Int(IntTy::I8),
-            PNode::Uint(..) => PNode::Uint(UintTy::U8),
-            PNode::Float(..) => PNode::Float(FloatTy::F32),
-            PNode::Str => PNode::Str,
-            PNode::Never => PNode::Never,
-            PNode::Tuple(..) => PNode::Tuple(l),
-            PNode::Record(..) => PNode::Record(RecordSchema::EMPTY, l),
-            PNode::Union(..) => PNode::Union(l),
-            PNode::Ref(..) => PNode::Ref(Mutbl::Not, p),
-            PNode::OutRef(..) => PNode::OutRef(p),
-            PNode::Ptr(..) => PNode::Ptr(Mutbl::Not, p),
-            PNode::Array(..) => PNode::Array(p, p),
-            PNode::Slice(..) => PNode::Slice(p),
-            PNode::Pat(..) => PNode::Pat(p, l),
-            PNode::Adt(..) => PNode::Adt(k, l),
-            PNode::FnDef(..) => PNode::FnDef(k, l),
-            PNode::FnPtr(..) => PNode::FnPtr(l, FnPtrHeader::RUST),
-            PNode::Closure { .. } => PNode::Closure { owner: k, ordinal: 0, args: l },
-            PNode::Future(..) => PNode::Future(ExprId(0), p, p),
-            PNode::Coroutine { .. } => PNode::Coroutine { owner: k, ordinal: 0, args: l },
-            PNode::Param(..) => PNode::Param(0),
-            PNode::Alias { .. } => PNode::Alias { trait_: k, name: Name(0), args: l },
-            PNode::Opaque(..) => PNode::Opaque(k, l),
-            PNode::Infer => PNode::Infer,
-            PNode::Error => PNode::Error,
-            PNode::ConstValue { .. } => PNode::ConstValue { ty: p, bits: 0 },
-            PNode::ConstParam(..) => PNode::ConstParam(0),
-            PNode::Dynamic(..) => PNode::Dynamic(l),
-            PNode::ExTrait(..) => PNode::ExTrait(k, l),
-            PNode::ExProj { .. } => PNode::ExProj { trait_: k, name: Name(0), args: l, term: p },
-            PNode::ExAuto(..) => PNode::ExAuto(k),
-            PNode::Foreign(..) => PNode::Foreign(k),
+        let fixtures = [
+            PNode::Bool,
+            PNode::Char,
+            PNode::Int(IntTy::I8),
+            PNode::Uint(UintTy::U8),
+            PNode::Float(FloatTy::F32),
+            PNode::Str,
+            PNode::Never,
+            PNode::Tuple(l),
+            PNode::Record(RecordSchema::EMPTY, l),
+            PNode::Union(l),
+            PNode::Ref(Mutbl::Not, p),
+            PNode::OutRef(p),
+            PNode::Ptr(Mutbl::Not, p),
+            PNode::Array(p, p),
+            PNode::Slice(p),
+            PNode::Pat(p, l),
+            PNode::Adt(k, l),
+            PNode::FnDef(k, l),
+            PNode::FnPtr(l, FnPtrHeader::RUST),
+            PNode::Closure { owner: k, ordinal: 0, args: l },
+            PNode::Future(ExprId(0), p, p),
+            PNode::Coroutine { owner: k, ordinal: 0, args: l },
+            PNode::Param(0),
+            PNode::Alias { trait_: k, name: Name(0), args: l },
+            PNode::Opaque(k, l),
+            PNode::Infer,
+            PNode::Error,
+            PNode::ConstValue { ty: p, bits: 0 },
+            PNode::ConstParam(0),
+            PNode::Dynamic(l),
+            PNode::ExTrait(k, l),
+            PNode::ExProj { trait_: k, name: Name(0), args: l, term: p },
+            PNode::ExAuto(k),
+            PNode::Foreign(k),
+        ];
+        let mut seen = [false; 256];
+        assert_ne!(TERM_DAG_V1, TERM_END);
+        seen[usize::from(TERM_DAG_V1)] = true;
+        seen[usize::from(TERM_END)] = true;
+        for (index, &node) in fixtures.iter().enumerate() {
+            // Keep the fixture list exhaustive independently of the wire tag assignment.
+            let fixture = match node {
+                PNode::Bool => 0,
+                PNode::Char => 1,
+                PNode::Int(..) => 2,
+                PNode::Uint(..) => 3,
+                PNode::Float(..) => 4,
+                PNode::Str => 5,
+                PNode::Never => 6,
+                PNode::Tuple(..) => 7,
+                PNode::Record(..) => 8,
+                PNode::Union(..) => 9,
+                PNode::Ref(..) => 10,
+                PNode::OutRef(..) => 11,
+                PNode::Ptr(..) => 12,
+                PNode::Array(..) => 13,
+                PNode::Slice(..) => 14,
+                PNode::Pat(..) => 15,
+                PNode::Adt(..) => 16,
+                PNode::FnDef(..) => 17,
+                PNode::FnPtr(..) => 18,
+                PNode::Closure { .. } => 19,
+                PNode::Future(..) => 20,
+                PNode::Coroutine { .. } => 21,
+                PNode::Param(..) => 22,
+                PNode::Alias { .. } => 23,
+                PNode::Opaque(..) => 24,
+                PNode::Infer => 25,
+                PNode::Error => 26,
+                PNode::ConstValue { .. } => 27,
+                PNode::ConstParam(..) => 28,
+                PNode::Dynamic(..) => 29,
+                PNode::ExTrait(..) => 30,
+                PNode::ExProj { .. } => 31,
+                PNode::ExAuto(..) => 32,
+                PNode::Foreign(..) => 33,
+            };
+            assert_eq!(index, fixture);
+            let tag = term_tag(node);
+            assert!(!seen[usize::from(tag)], "duplicate tag {tag} for {node:?}");
+            seen[usize::from(tag)] = true;
         }
     }
 

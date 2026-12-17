@@ -7,7 +7,8 @@ use std::sync::{Arc, OnceLock};
 
 use blaze_hash::HashMap;
 use blaze_id::ItemKey as LibKey;
-use blaze_own::{Alloc, SharedAlloc, Vec};
+use blaze_own::{Alloc, SharedAlloc};
+use crate::guarded::SharedVec;
 use blaze_typeck::ItemKey;
 
 use super::{LazyProgram, LazyRefusal, PositionSource};
@@ -22,15 +23,20 @@ pub(super) enum Owner {
     Twin(ItemKey),
 }
 
-struct Reverse<A: Allocator> {
-    rows: Vec<Owner, A>,
+struct Reverse<A: Allocator + Copy> {
+    rows: SharedVec<Owner, A>,
     // The high 64 bits selected this crate. Both opaque_key and default_key
     // preserve that prefix, so all remaining identity bits fit in one word.
     by_key: HashMap<u64, usize, A>,
 }
 
+fn low_word(key: ItemKey) -> u64 {
+    let [a, b, c, d, e, f, g, h, ..] = key.0.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
 impl<A: Allocator + Copy> Reverse<A> {
-    fn new_in(rows: Vec<Owner, A>, alloc: A) -> Self {
+    fn new_in(rows: SharedVec<Owner, A>, alloc: A) -> Self {
         // Four ordinals per owner, including a separate row for each twin. The
         // allocated rows already occupy at least four bytes per Owner (ItemKey
         // alone is 128 bits), so this count fits in the slice's byte length.
@@ -44,9 +50,9 @@ impl<A: Allocator + Copy> Reverse<A> {
             };
             for ordinal in 0..4 {
                 let source = opaque_key(key, ordinal);
-                index.by_key.entry((source.0 & u128::from(u64::MAX)) as u64).or_insert(at);
+                index.by_key.entry(low_word(source)).or_insert(at);
                 if let Owner::Member(_) = owner {
-                    index.by_key.entry((default_key(source).0 & u128::from(u64::MAX)) as u64).or_insert(at + 1);
+                    index.by_key.entry(low_word(default_key(source))).or_insert(at + 1);
                 }
             }
         }
@@ -54,25 +60,25 @@ impl<A: Allocator + Copy> Reverse<A> {
     }
 
     fn members(alloc: A, list: impl FnOnce(&mut dyn FnMut(ItemKey))) -> Self {
-        let mut keys = Vec::new_in(alloc);
-        list(&mut |key| keys.push(key));
+        let mut keys = SharedVec::new_in(alloc);
+        list(&mut |key| keys.push_in(key));
         // Collisions use the first owner, independently of the member map's order.
         keys.sort_unstable();
-        let mut rows = Vec::new_in(alloc);
-        for key in keys {
-            rows.push(Owner::Member(key));
-            rows.push(Owner::Twin(key));
+        let mut rows = SharedVec::new_in(alloc);
+        for key in keys.into_items() {
+            rows.push_in(Owner::Member(key));
+            rows.push_in(Owner::Twin(key));
         }
         Self::new_in(rows, alloc)
     }
 
     fn get(&self, opaque: ItemKey) -> Option<Owner> {
-        let at = *self.by_key.get(&((opaque.0 & u128::from(u64::MAX)) as u64))?;
+        let at = *self.by_key.get(&(low_word(opaque)))?;
         self.rows.get(at).copied()
     }
 }
 
-pub(super) struct Catalog<A: Allocator> {
+pub(super) struct Catalog<A: Allocator + Copy> {
     free: OnceLock<Reverse<A>>,
     members: OnceLock<Reverse<A>>,
 }
@@ -90,12 +96,12 @@ impl<A: Allocator + Copy> Catalog<A> {
         let free = if let Some(free) = self.free.get() {
             free
         } else {
-            let mut rows = Vec::new_in(alloc);
+            let mut rows = SharedVec::new_in(alloc);
             let complete = program.front.names.each_item_kind(krate, &mut |lib, kind, _ctor| {
                 if kind == blaze_surface::ItemKind::Function {
-                    rows.push(Owner::Free(lib));
+                    rows.push_in(Owner::Free(lib));
                 } else if kind == blaze_surface::ItemKind::TypeAlias {
-                    rows.push(Owner::Alias(lib));
+                    rows.push_in(Owner::Alias(lib));
                 }
             });
             if !complete || program.names_failed() {
@@ -207,9 +213,9 @@ fn same_crate_opaque_queries_share_one_reverse_index() {
     let function = LibKey(ContentId([0x42; 32]));
     let mut alias = function;
     alias.0.0[15] = 3;
-    let mut rows = Vec::new_in(alloc);
-    rows.push(Owner::Free(function));
-    rows.push(Owner::Alias(alias));
+    let mut rows = SharedVec::new_in(alloc);
+    rows.push_in(Owner::Free(function));
+    rows.push_in(Owner::Alias(alias));
     let free = first.free.get_or_init(|| Reverse::new_in(rows, alloc));
     let reused = second.free.get_or_init(|| panic!("rebuilt the free item index"));
     assert!(core::ptr::eq(free, reused));

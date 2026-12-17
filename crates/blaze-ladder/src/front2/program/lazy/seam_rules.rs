@@ -27,6 +27,10 @@ use crate::front2::source::NamesSource;
 use crate::seam::PositionGap;
 use blaze_build::SiteGap;
 
+fn text_span(text: &str, start: u32, end: u32) -> Option<&str> {
+    text.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+}
+
 mod local_position;
 mod position_source;
 pub use position_source::PositionSource;
@@ -569,7 +573,7 @@ fn past_outer_attributes(
 ) -> Option<u32> {
     use blaze_expand::origin_column::{InputShape, input_places};
     use blaze_expand::{Delim, TokenKind};
-    let rest = text.get(from as usize..)?;
+    let rest = text.get(usize::try_from(from).ok()?..)?;
     let tokens = blaze_expand::lex(rest, edition, alloc).ok()?;
     let places = input_places(rest, InputShape::Whole, edition, alloc).ok()?;
     let list = tokens.tokens();
@@ -677,7 +681,7 @@ impl<'n> Anchor<'n> {
             }
             let fn_like = shape == InputShape::Inside;
             let entry =
-                origin.text.get(start as usize..end as usize).ok_or(PositionGap::PastText)?;
+                text_span(origin.text, start, end).ok_or(PositionGap::PastText)?;
             let tokens =
                 blaze_expand::lex(entry, origin.edition, alloc).map_err(|_| PositionGap::NoItem)?;
             let places = input_places(entry, InputShape::Whole, origin.edition, alloc)
@@ -869,8 +873,7 @@ impl<'n> Anchor<'n> {
                         while let Some(chain) = copied.pop() {
                             let range = local_position::written_range(body, chain, edition, alloc)?;
                             first = first.checked_add(range.start).ok_or(PositionGap::PastText)?;
-                            body = body
-                                .get(range.start as usize..range.end as usize)
+                            body = text_span(body, range.start, range.end)
                                 .ok_or(PositionGap::PastText)?;
                         }
                         Start::Copied(first, body)
@@ -1250,7 +1253,7 @@ impl<'n> crate::front2::source::Records<'n> {
         }
         let text = self.whole_text(krate, view.text).ok_or(Unmapped::NoText { call })?;
         let outline = blaze_zir::file_items::outline(text, edition, alloc);
-        let entry = outline.items().get(view.item.0 as usize).ok_or(Unmapped::NoText { call })?.range;
+        let entry = outline.items().get(usize::try_from(view.item.0).map_err(|_| Unmapped::NoText { call })?).ok_or(Unmapped::NoText { call })?.range;
         Ok(CallOrigin { view, text, shown, entry: (entry.start, entry.end), edition })
     }
 
@@ -1388,7 +1391,7 @@ fn position_at<'n, S: NamesSource<'n>>(
 /// Byte `start + site` of `text` as a line and a column, each from 1, the column in chars.
 /// [`PositionGap::PastText`]: past the end, or not on a char's first byte.
 fn line_and_column(text: &str, start: u32, site: u32) -> Result<(u32, u32), PositionGap> {
-    let byte = start.checked_add(site).ok_or(PositionGap::PastText)? as usize;
+    let byte = start.checked_add(site).and_then(|at| usize::try_from(at).ok()).ok_or(PositionGap::PastText)?;
     let before = text.get(..byte).ok_or(PositionGap::PastText)?;
     let line_start = before.rfind('\n').map_or(0, |n| n + 1);
     let lines = before.bytes().filter(|&b| b == b'\n').count();
@@ -1460,14 +1463,14 @@ fn main() {}
         ] {
             let item = key(name);
             let row = lazy.head_row(item).expect("C declaration").expect("C row");
-            let facts = lazy.function(row);
+            let facts = lazy.function(row).expect("filed declaration");
             assert_eq!(facts.kind, FnKind::Foreign, "{name}");
             assert_eq!(facts.symbol, symbol, "{name}");
             assert!(lazy.intrinsic(item).is_none(), "{name}");
         }
         let llvm = key("llvm_roundeven");
         let row = lazy.head_row(llvm).expect("LLVM declaration").expect("LLVM row");
-        assert_eq!(lazy.function(row).kind, FnKind::Free);
+        assert_eq!(lazy.function(row).expect("filed declaration").kind, FnKind::Free);
         assert!(matches!(
             lazy.intrinsic(llvm),
             Some(Intrinsic::Target(Target::Float(FloatCall { func: FloatFn::Roundeven, shape: Shape::F64 })))

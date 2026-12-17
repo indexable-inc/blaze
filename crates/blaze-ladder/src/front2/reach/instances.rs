@@ -56,8 +56,8 @@ use crate::front2::back_needs::BackNeeds;
 use crate::front2::buckets::shape_of;
 use crate::front2::check::{Records, answer_impls};
 use crate::front2::fill::want_of_key;
-use crate::front2::keys::{MemberKind, Origin, checker_of};
-use crate::guarded::{Covariant, dedup_sorted, guard};
+use crate::front2::keys::{KeyClash, MemberKind, Origin, checker_of};
+use crate::guarded::{Covariant, OwnedVec, dedup_sorted, guard};
 
 /// The most type nodes one coercion's source and target are walked through together (rule 18):
 /// a type the checker wrote is far smaller; past it the coercion is read as from a type the
@@ -143,7 +143,7 @@ impl Coerced {
             }
             let source = match prior {
                 Some((last, source)) if last == expr => Some(source),
-                Some(_) | None => c.expr_ty.get(expr.0 as usize).copied(),
+                Some(_) | None => usize::try_from(expr.0).ok().and_then(|i| c.expr_ty.get(i)).copied(),
             };
             let Some(source) = source else {
                 self.open_all = true;
@@ -217,8 +217,10 @@ pub(super) struct Instances {
     /// Each shape a reached body's types hold (and `Param`).
     shapes: Covariant<'static, Set<Shape>>,
     /// The trait fns decided at the site ([`Reached::AtInstance`], [`Reached::AtObject`]) and
-    /// not walked as a body yet.
-    pub(super) declared: HashMap<ItemKey, (), Global>,
+    /// not walked as a body yet. Remember the source already followed for auto hooks.
+    pub(super) declared: HashMap<ItemKey, Option<ItemKey>, Global>,
+    /// A failed filing can have the same key as an already walked function.
+    key_failures: OwnedVec<'static, KeyClash>,
     /// Every trait fn a call site decided at an instance or on `dyn` (bits of [`Met::how`]),
     /// kept for the whole walk whatever became of the fn's census row. A PROVIDED trait fn is
     /// also a body (a concrete call whose impl leaves it out runs it, the Reference, Traits,
@@ -251,6 +253,7 @@ impl Default for Instances {
             asked: Covariant::new(Set::new(), alloc),
             shapes: Covariant::new(Set::new(), alloc),
             declared: HashMap::new_in(Global),
+            key_failures: OwnedVec::new_in(alloc),
             decided: Covariant::new(Map::new(), alloc),
             bodies_read: 0,
             first_read: false,
@@ -282,12 +285,35 @@ impl Instances {
         }
     }
 
-    /// The pairs asked, sorted: [`Census::instance_pairs`].
-    pub(super) fn into_pairs(self) -> Vec<(ItemKey, Shape), Global> {
+    pub(super) fn key_failure(&mut self, clash: KeyClash) {
+        if !self.key_failures.iter().any(|old| old.key == clash.key) {
+            self.key_failures.push_in(clash);
+        }
+    }
+
+    /// Publish failures after the walk so neither visit deduplication nor a
+    /// provided method replacing a declaration can discard a filing error.
+    pub(super) fn finish(self, census: &mut Census<'_>) {
+        for clash in self.key_failures.into_items() {
+            let failed = Reached::Failed {
+                class: Box::from(clash.reason()), detail: format!("{clash}").into_boxed_str(), refusal: None,
+            };
+            if let Some((_, outcome)) = census.fns.iter_mut().find(|(k, _)| *k == clash.key) {
+                *outcome = failed;
+            } else if census.fns.len() >= census.cap {
+                census.capped = true;
+                census.queued += 1;
+                if census.waiting.len() < super::MOST_WAITING {
+                    census.waiting.push(clash.key);
+                }
+            } else {
+                census.fns.push((clash.key, failed));
+            }
+        }
         let mut out: Vec<(ItemKey, Shape), Global> = Vec::with_capacity_in(self.asked.len(), Global);
         out.extend(self.asked.iter().copied());
         out.sort_unstable();
-        out
+        census.instance_pairs = out;
     }
 
     /// Queues the impl fns of the pairs met and not asked yet; whether it queued any. Each impl
@@ -393,7 +419,7 @@ impl Instances {
             // `blaze_auto_hash`, `blaze_auto_debug_fmt`) have no written impl item on Blaze-edition
             // all-`pub` structs: walk them into the reachability census when the trait method is
             // declared so both eager and lazy pipelines table and specialize them.
-            if self.declared.contains_key(&m.f) {
+            if let Some(last_hook_source) = self.declared.get_mut(&m.f) {
                 let paths = crate::resolve::Paths { names: r.names };
                 let is_lang_trait = |li: tc::LangItem| {
                     crate::front2::langs::find(r.index, paths, li)
@@ -422,10 +448,21 @@ impl Instances {
                 } else {
                     None
                 };
-                if let Some(lang) = hook_lang {
+                // Required methods have no body to remove their declaration. Requeuing
+                // their hook every round would keep an otherwise exhausted walk alive.
+                if let Some(lang) = hook_lang.filter(|_| last_hook_source.replace(source) != Some(source)) {
                     if let Some(hook_lib) = r.index.lang(lang) {
-                        let hook_key = r.keys.file_asked_key(r.names, hook_lib);
-                        queue.push((hook_key, None));
+                        let hook_key = match r.keys.file_asked_key(r.names, hook_lib) {
+                            Ok(key) => {
+                                queue.push((key, None));
+                                key
+                            }
+                            Err(clash) => {
+                                let key = clash.key;
+                                self.key_failure(clash);
+                                key
+                            }
+                        };
                         note_edges(&mut census.edges, source, &[(hook_key, None)], &[]);
                     }
                 }
@@ -500,17 +537,16 @@ impl Instances {
             (needs.awaits, "future_trait", "poll"),
         ];
         for (_, lang, name) in builder.into_iter().filter(|(needed, _, _)| *needed) {
-            let Some(Ok(tr)) = r.index.lang(lang).map(|lib| r.keys.item(lib)) else { continue };
-            match r.keys.member(tr, MemberKind::Fn, name) {
-                Ok(f) => with alloc = alloc {
+            let Some(lib) = r.index.lang(lang) else { continue };
+            match r.keys.item(lib).and_then(|tr| r.keys.member(tr, MemberKind::Fn, name).map(|f| (tr, f))) {
+                Ok((tr, f)) => with alloc = alloc {
                     let name = Covariant::new(String::from_str(name), alloc);
                     fns.push(Met { trait_: tr, f, name, how: BY_BUILDER });
                 },
                 // Two origins under the fn's key: refused by name, as the walk's own entries are.
                 Err(clash) => {
-                    if !census.fns.iter().any(|(k, _)| *k == clash.key) {
-                        census.fns.push((clash.key, Reached::Failed { class: Box::from("key clash"), detail: format!("{clash}").into_boxed_str(), refusal: None }));
-                    }
+                    note_edges(&mut census.edges, AMBIENT, &[(clash.key, None)], &[]);
+                    self.key_failure(clash);
                 }
             }
         }
@@ -545,7 +581,7 @@ impl Instances {
                     with alloc = alloc {
                         let mut ks = guard(CapVec::new(), alloc);
                         if let Some(b) = r.buckets.as_ref() {
-                            ks.0.extend_from_iter(b.shapeless_unread());
+                            ks.0.extend_from_iter(b.shapeless_unread().into_items());
                             // Narrowed as the `(trait_, Param)` question just answered was.
                             ks.0.extend_from_slice(&b.negative_of(trait_, Shape::Param, b.home_of(trait_, Shape::Param)));
                         }

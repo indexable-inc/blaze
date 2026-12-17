@@ -734,7 +734,7 @@ impl<'n> Locals<'n> {
     /// Where the names written in block `scope` of the body `owner` are read
     /// (super::scope_table); `None` when the body kept no local items.
     pub fn scope_at(&self, owner: ItemKey, scope: u32) -> Option<super::scope_table::ScopeAt> {
-        self.bodies.get().0.get(&owner)?.scopes.get(scope as usize).copied()
+        self.bodies.get().0.get(&owner)?.scopes.get(usize::try_from(scope).ok()?).copied()
     }
 
     /// The local item whose checker key is `key`, when an `extern` block in a body declares
@@ -860,7 +860,12 @@ impl<'n> Locals<'n> {
                 // reaches from the copy back to a marked text.
                 let copied = view.item_relative(it.range).is_none();
                 let (text, marks): (&'n str, Option<TextMarks<'n>>) = match view.item_relative(it.range) {
-                    Some(r) => (at.text.get(r.start as usize..r.end as usize).ok_or_else(|| bad(Why::from(blaze_zir::body::TextAt::Malformed(it.range))))?, at.marks),
+                    Some(r) => {
+                        let invalid = || bad(Why::from(blaze_zir::body::TextAt::Malformed(it.range)));
+                        let start = usize::try_from(r.start).map_err(|_| invalid())?;
+                        let end = usize::try_from(r.end).map_err(|_| invalid())?;
+                        (at.text.get(start..end).ok_or_else(invalid)?, at.marks)
+                    }
                     None => {
                         let copy: &'n str = self.copy_str(view.text_at(it.range).map_err(|t| bad(Why::from(t)))?);
                         let marked = with alloc = alloc { view.marks_in(it.range) }.map_err(|t| bad(Why::from(t)))?;
@@ -1000,7 +1005,7 @@ impl<'n> Locals<'n> {
                     let mut b = None;
                     for _ in 0..=scopes {
                         let Some(here) = sc else { break };
-                        if let Some(hb) = table.hand_blocks.as_slice().get(here as usize).copied().flatten() {
+                        if let Some(hb) = usize::try_from(here).ok().and_then(|i| table.hand_blocks.as_slice().get(i)).copied().flatten() {
                             b = Some(hb);
                             break;
                         }
@@ -1344,7 +1349,7 @@ impl<'n> Locals<'n> {
                     if let Some(r) = b.rows.iter().find(wanted) {
                         return Some(*r);
                     }
-                    s = b.parents.get(here as usize).copied().flatten();
+                    s = usize::try_from(here).ok().and_then(|i| b.parents.get(i)).copied().flatten();
                 }
             }
             let (enclosing, scope) = self.enclosing_scope(body)?;

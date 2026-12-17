@@ -118,7 +118,7 @@ impl BackNeeds {
                 // (`callee_target`); the builder builds it (blaze-build ctor_fn.rs). A
                 // written call `W(..)` names it here too: the walk tables each key once.
                 tc::Def::Ctor { adt, variant, kind: tc::CtorKind::Tuple } => {
-                    let key = r.store.adts.get(&adt).and_then(|a| a.variants.get(variant as usize)).map(|v| v.key);
+                    let key = r.store.adts.get(&adt).and_then(|a| usize::try_from(variant).ok().and_then(|i| a.variants.as_slice().get(i))).map(|v| v.key);
                     if let Some(k) = key {
                         if r.store.ctors.contains_key(&k) {
                             queue.push((k, Some(Reached::Ctor)));
@@ -166,14 +166,12 @@ impl BackNeeds {
         // The lowering's expressions and `format_args!` uses only; types are the check's
         // (`c.types`). A type read through this view is refused as past an empty table.
         let view = body.typeck.view(tc::PTys::EMPTY);
-        let mut wanted = placeholder_traits(body);
-        wanted.retain(|t| self.fmt_done.get_mut(fmt_slot(*t)).map_or(true, |done| !core::mem::replace(done, true)));
         for x in view.exprs.iter() {
             match *x {
                 tc::Expr::Index { base, .. } if !self.overloaded_index => {
                     // A base the check gave no type is counted as overloaded: more is asked,
                     // never less.
-                    self.overloaded_index = match c.expr_ty.get(base.0 as usize) {
+                    self.overloaded_index = match usize::try_from(base.0).ok().and_then(|i| c.expr_ty.get(i)) {
                         Some(&t) => !builtin_indexed(c.types.view(), t),
                         None => true,
                     };
@@ -190,7 +188,10 @@ impl BackNeeds {
                 | tc::Expr::Asm { .. } => {}
             }
         }
-        for t in wanted {
+        for t in placeholder_traits(body) {
+            if self.fmt_done.get_mut(fmt_slot(t)).is_some_and(|done| core::mem::replace(done, true)) {
+                continue;
+            }
             match argument_new(r, owner, t) {
                 Ok(k) => queue.push((k, None)),
                 // Filed under the `Argument` type's key when the program declares one.

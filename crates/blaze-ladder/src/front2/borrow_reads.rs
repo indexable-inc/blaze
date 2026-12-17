@@ -209,7 +209,7 @@ pub fn adt_read(adt: u128, answer: AdtAnswer<'_>) -> Read {
             // Each field's regions, resolved (the row says what was taken, not where it lives).
             h.u32(u32::try_from(field_regions.len()).unwrap_or(u32::MAX));
             for &(start, len) in field_regions {
-                match region_list.get(start as usize..).and_then(|tail| tail.get(..len as usize)) {
+                match region_list.get(blaze_own::blaze_int::idx(start)..).and_then(|tail| tail.get(..blaze_own::blaze_int::idx(len))) {
                     Some(rs) if start != u32::MAX => {
                         h.tag(1);
                         h.u32(len);

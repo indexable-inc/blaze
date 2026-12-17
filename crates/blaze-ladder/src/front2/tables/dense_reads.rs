@@ -10,7 +10,7 @@ use crate::guarded::Covariant;
 use super::recorder::{MOST_READS, ReadKey, TableRead};
 
 fn bytes<T>(v: &Vec<T>) -> u64 {
-    (v.capacity() * size_of::<T>()) as u64
+    u64::try_from(v.capacity().saturating_mul(size_of::<T>())).unwrap_or(u64::MAX)
 }
 
 const INLINE_WORDS: usize = 4;
@@ -31,7 +31,7 @@ impl<'a> CoarseBitset<'a> {
     /// Returns true for a repeat.
     #[inline]
     pub(super) fn test_and_set(&mut self, slot: u32) -> bool {
-        let index = (slot / 64) as usize;
+        let Ok(index) = usize::try_from(slot / 64) else { return false };
         let bit = 1u64 << (slot % 64);
         let word = if let Some(word) = self.inline.get_mut(index) {
             word
@@ -55,7 +55,7 @@ impl<'a> CoarseBitset<'a> {
     fn clear(&mut self) {
         self.inline.fill(0);
         for &index in self.touched.iter() {
-            if let Some(word) = self.spill.as_mut_slice().get_mut(index as usize) {
+            if let Some(word) = usize::try_from(index).ok().and_then(|i| self.spill.as_mut_slice().get_mut(i)) {
                 *word = 0;
             }
         }
@@ -129,13 +129,14 @@ impl<'a, K: Copy + Eq + Hash> DenseReadIndex<'a, K> {
     #[inline]
     fn probe(&self, key: &K) -> Result<usize, usize> {
         let mask = self.slots.len().saturating_sub(1);
-        let mut at = blaze_hash::FixedState.hash_one(key) as usize & mask;
+        let hash = blaze_hash::FixedState.hash_one(key);
+        let mut at = usize::try_from(hash & u64::try_from(mask).unwrap_or(u64::MAX)).unwrap_or(0);
         loop {
             let Some(&slot) = self.slots.as_slice().get(at) else { return Err(at) };
             if slot & !INDEX_MASK != self.epoch {
                 return Err(at);
             }
-            if self.keys.as_slice().get((slot & INDEX_MASK) as usize) == Some(key) {
+            if usize::try_from(slot & INDEX_MASK).ok().and_then(|i| self.keys.as_slice().get(i)) == Some(key) {
                 return Ok(at);
             }
             at = (at + 1) & mask;

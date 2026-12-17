@@ -3,7 +3,8 @@
 //! module. The library's kind of the item it found picks the checker's [`Def`]; a struct or
 //! variant named as a value needs its ADT's record (its constructor kind).
 
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::Alloc;
+use crate::guarded::OwnedVec;
 use blaze_typeck::{Def, Fetch, MissWhy, Name, PNode, PTy, PathAnswer, PathIdx, PathMiss, PathRes, Prim, ScopeId};
 
 use super::locals::{LocalGap, LocalKind, LocalNs};
@@ -18,7 +19,7 @@ use crate::resolve::{Kind, Ns, ResolveError};
 /// paths spill into the scratch `Alloc`).
 pub(super) enum SmallPathBuf<'a, 'b> {
     Inline { buf: [&'a str; 8], len: usize },
-    Spill(OwnVec<&'a str, Alloc<'b>>),
+    Spill(OwnedVec<'b, &'a str>),
 }
 
 impl<'a, 'b> SmallPathBuf<'a, 'b> {
@@ -27,7 +28,7 @@ impl<'a, 'b> SmallPathBuf<'a, 'b> {
         if cap <= 8 {
             Self::Inline { buf: [""; 8], len: 0 }
         } else {
-            Self::Spill(OwnVec::with_capacity_in(cap, alloc))
+            Self::Spill(OwnedVec::with_capacity_in(cap, alloc))
         }
     }
 
@@ -39,13 +40,13 @@ impl<'a, 'b> SmallPathBuf<'a, 'b> {
                     *slot = value;
                     *len += 1;
                 } else {
-                    let mut v = OwnVec::with_capacity_in(16, alloc);
-                    v.extend_from_slice(buf.get(..*len).unwrap_or(&[]));
-                    v.push(value);
+                    let mut v = OwnedVec::with_capacity_in(16, alloc);
+                    v.extend_from_slice_in(buf.get(..*len).unwrap_or(&[]));
+                    v.push_in(value);
                     *self = Self::Spill(v);
                 }
             }
-            Self::Spill(v) => v.push(value),
+            Self::Spill(v) => v.push_in(value),
         }
     }
 }
@@ -113,12 +114,13 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         // token keeps its mark"; the one rule, blaze-zir `mark_site::site_of`): a `macro`
         // item's name at its definition's module, `$crate` as its mark's crate, every other
         // path (a `macro_rules!` item name too) at the call, the body's module.
-        let Some(&mark) = self.path_marks.get(p.0 as usize) else { return self.gap(Gap::Site { path: p.0, why: None }) };
+        let Ok(path) = usize::try_from(p.0) else { return self.gap(Gap::Site { path: p.0, why: None }) };
+        let Some(&mark) = self.path_marks.get(path) else { return self.gap(Gap::Site { path: p.0, why: None }) };
         // The namespace the path's site resolves it in, parallel to its mark (blaze-zir
         // `TypeckBody::path_ns`): a struct expression's or pattern's path is a type's
         // (rustc `PathSource::Struct`), so `libc::flock { .. }` is `struct flock` beside
         // `fn flock`.
-        let Some(&ns) = self.path_ns.get(p.0 as usize) else { return self.gap(Gap::Site { path: p.0, why: None }) };
+        let Some(&ns) = self.path_ns.get(path) else { return self.gap(Gap::Site { path: p.0, why: None }) };
         let ns = match ns {
             blaze_typeck::zir::PathNs::Type => Ns::Type,
             blaze_typeck::zir::PathNs::Value => Ns::Value,
@@ -316,13 +318,16 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         let Some(consumed) = read.checked_sub(shift) else {
             return Ok(Err(PathMiss::At { segment: 0, after: None, why: MissWhy::ThroughUse }));
         };
-        let Some(written) = written.get(shift as usize..) else { return Ok(Err(PathMiss::Whole)) };
-        let all = consumed as usize == written.len();
-        let _ = self.keys.item(target.key);
+        let Some(written) = usize::try_from(shift).ok().and_then(|n| written.get(n..)) else { return Ok(Err(PathMiss::Whole)) };
+        let Ok(count) = usize::try_from(consumed) else { return Ok(Err(PathMiss::Whole)) };
+        let all = count == written.len();
+        let k = match self.keys.item(target.key) {
+            Ok(key) => key,
+            Err(error) => return self.gap(Gap::Key(Box::new(error))),
+        };
         if let Kind::Variant { adt, .. } = target.kind {
-            let _ = self.keys.item(adt);
+            if let Err(error) = self.keys.item(adt) { return self.gap(Gap::Key(Box::new(error))) }
         }
-        let k = checker_of(target.key);
         let def = match target.kind {
             Kind::Fn => Def::Fn(k),
             Kind::Const => Def::Const(k),
@@ -335,7 +340,7 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
             Kind::Variant { adt, index } => self.ctor(adt, index)?,
             Kind::Trait => {
                 // `Trait::f`: the trait's fn.
-                if let Some(&next) = segments.get(consumed as usize) {
+                if let Some(&next) = segments.get(count) {
                     let Some(t) = self.store.maps.traits.get(&target.key) else {
                         return self.store_want(Want::Head(target.key));
                     };
@@ -400,8 +405,8 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         let node = *view.get(ty)?;
         if let PNode::Adt(k, args) = node {
             let args = view.list(args).ok()?;
-            let own = |(i, a): (usize, &PTy)| matches!(view.get(*a), Some(PNode::Param(p) | PNode::ConstParam(p)) if *p as usize == i);
-            (args.len() == generics as usize && args.iter().enumerate().all(own)).then_some(Def::Adt(k))
+            let own = |(i, a): (usize, &PTy)| matches!(view.get(*a), Some(PNode::Param(p) | PNode::ConstParam(p)) if usize::try_from(*p).ok() == Some(i));
+            (args.len() == usize::try_from(generics).ok()? && args.iter().enumerate().all(own)).then_some(Def::Adt(k))
         } else if generics == 0 {
             prim_of(node).map(Def::Prim)
         } else {
@@ -425,19 +430,19 @@ const MOST_ALIAS_NODES: u32 = 4096;
 /// `lower_holes`, so several holes in one argument stay apart). An alias of an alias is already its aliased type here: the head
 /// of an alias is made with every alias in it substituted (types.rs `path_ty`). `None`: any
 /// other aliased type (a tuple, a reference, a projection), or one past [`MOST_ALIAS_NODES`].
-pub(super) fn fixed_alias<'a>(view: blaze_typeck::PTys<'_>, generics: u32, ty: PTy, alloc: Alloc<'a>) -> Option<(blaze_typeck::ItemKey, OwnVec<PTy, Alloc<'a>>)> {
+pub(super) fn fixed_alias<'a>(view: blaze_typeck::PTys<'_>, generics: u32, ty: PTy, alloc: Alloc<'a>) -> Option<(blaze_typeck::ItemKey, OwnedVec<'a, PTy>)> {
     let PNode::Adt(adt, args) = *view.get(ty)? else { return None };
     let args = view.list(args).ok()?;
     // Unused const parameters contribute no nodes. Keep large indices sparse.
-    let dense = generics.min(MOST_ALIAS_NODES) as usize;
-    let mut used = OwnVec::with_capacity_in(dense, alloc);
-    used.resize(dense, false);
-    let mut sparse = OwnVec::new_in(alloc);
-    let mut work: OwnVec<PTy, Alloc<'a>> = OwnVec::new_in(alloc);
+    let dense = usize::try_from(generics.min(MOST_ALIAS_NODES)).ok()?;
+    let mut used = OwnedVec::with_capacity_in(dense, alloc);
+    used.resize_in(dense, false);
+    let mut sparse = OwnedVec::new_in(alloc);
+    let mut work: OwnedVec<'a, PTy> = OwnedVec::new_in(alloc);
     let mut steps = 0u32;
     for &arg in args {
         work.clear();
-        work.push(arg);
+        work.push_in(arg);
         while let Some(t) = work.pop() {
             steps += 1;
             if steps > MOST_ALIAS_NODES {
@@ -456,11 +461,11 @@ pub(super) fn fixed_alias<'a>(view: blaze_typeck::PTys<'_>, generics: u32, ty: P
                 }
                 Some(i)
             } else if let PNode::Array(elem, len) = node {
-                work.push(elem);
+                work.push_in(elem);
                 if let PNode::ConstParam(i) = *view.get(len)? {
                     Some(i)
                 } else {
-                    work.push(len);
+                    work.push_in(len);
                     None
                 }
             } else {
@@ -468,7 +473,7 @@ pub(super) fn fixed_alias<'a>(view: blaze_typeck::PTys<'_>, generics: u32, ty: P
                 None
             };
             if let Some(i) = param {
-                if let Some(slot) = used.get_mut(i as usize) {
+                if let Some(slot) = used.as_mut_slice().get_mut(usize::try_from(i).ok()?) {
                     if *slot {
                         return None;
                     }
@@ -476,13 +481,12 @@ pub(super) fn fixed_alias<'a>(view: blaze_typeck::PTys<'_>, generics: u32, ty: P
                 } else if i >= generics || sparse.contains(&i) {
                     return None;
                 } else {
-                    sparse.push(i);
+                    sparse.push_in(i);
                 }
             }
         }
     }
-    let mut out = OwnVec::with_capacity_in(args.len(), alloc);
-    out.extend_from_slice(args);
+    let out = OwnedVec::from_slice_in(args, alloc);
     Some((adt, out))
 }
 
@@ -522,7 +526,7 @@ pub(super) fn expand_local_use<'n, 'a, 'b, 'l: 'a, S: super::source::NamesSource
     let mut module = default_module;
     let mut local_type = None;
     let first_id = (row.key, row.scope, row.range, row.name);
-    let mut visited: OwnVec<(blaze_id::ItemKey, u32, blaze_surface::Range, &'l str), Alloc<'b>> = OwnVec::new_in(alloc);
+    let mut visited: OwnedVec<'b, (blaze_id::ItemKey, u32, blaze_surface::Range, &'l str)> = OwnedVec::new_in(alloc);
     loop {
         let Some(&head) = prefix.first() else { break };
         if !super::scope_table::invocation_name(abs, head, first_mark) {
@@ -549,9 +553,9 @@ pub(super) fn expand_local_use<'n, 'a, 'b, 'l: 'a, S: super::source::NamesSource
                 break;
             }
             if visited.is_empty() {
-                visited.push(first_id);
+                visited.push_in(first_id);
             }
-            visited.push(next_id);
+            visited.push_in(next_id);
             let mut next = SmallPathBuf::with_capacity(item.path.len() + prefix.len(), alloc);
             for &seg in item.path.iter() {
                 next.push(seg, alloc);
@@ -858,11 +862,11 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
             return Ok(None);
         }
         let consts = super::types::Heads::const_params(self.builder.heads, target.key).ok_or(Why::Need(target.key))?;
-        let mut stamped = OwnVec::new_in(alloc);
+        let mut stamped = OwnedVec::new_in(alloc);
         let own_in: &[PTy] = if own.is_empty() || consts.is_empty() {
             own
         } else {
-            stamped.reserve(own.len());
+            stamped.reserve_in(own.len());
             for (idx, &a) in own.iter().enumerate() {
                 let mut a = a;
                 if let Some(&(_, want_ty)) = consts.iter().find(|&&(ci, _)| usize::try_from(ci).ok() == Some(idx)) {
@@ -872,14 +876,14 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
                         }
                     }
                 }
-                stamped.push(a);
+                stamped.push_in(a);
             }
             &stamped
         };
         let mut args = if own_in.is_empty() {
             let hole = super::types::intern(tys, PNode::Infer)?;
-            let mut holes = OwnVec::with_capacity_in(generics_len, alloc);
-            holes.resize(generics_len, hole);
+            let mut holes = OwnedVec::with_capacity_in(generics_len, alloc);
+            holes.resize_in(generics_len, hole);
             holes
         } else {
             super::types::with_defaults(tys, own_in, generics, super::types::Heads::alias_defaults(self.builder.heads, target.key), shown, r)?
@@ -887,7 +891,7 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
         if !consts.is_empty() {
             for &(ci, want_ty) in consts {
                 if let Ok(idx) = usize::try_from(ci) {
-                    if let Some(slot) = args.get_mut(idx) {
+                    if let Some(slot) = args.as_mut_slice().get_mut(idx) {
                         if let Some(&PNode::ConstValue { ty, bits }) = tys.view().get(*slot) {
                             if matches!(tys.view().get(ty), Some(PNode::Infer)) {
                                 *slot = super::types::intern(tys, PNode::ConstValue { ty: want_ty, bits })?;

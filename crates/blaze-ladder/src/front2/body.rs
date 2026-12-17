@@ -22,6 +22,7 @@ use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, M
 use blaze_hash::cap::Set;
 use blaze_id::ItemKey as LibKey;
 use blaze_own::{Alloc, cap::Vec as CapVec};
+use crate::guarded::OwnedVec;
 use blaze_scope::body_macros::Prepares;
 use blaze_surface::Range;
 use blaze_typeck::zir::{ArgAt, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refused, TypeckBody, Types, to_typeck};
@@ -307,7 +308,7 @@ impl<'n, S: NamesSource<'n>> ModuleValues<'n, '_, S> {
         if !self.store.adts.contains_key(&k) {
             self.store.ensure(self.names, self.keys, Want::Adt(adt)).map_err(ValuesFail::Head)?;
         }
-        let ctor = self.store.adts.get(&k).and_then(|a| a.variants.get(index as usize)).map(|v| v.ctor);
+        let ctor = self.store.adts.get(&k).and_then(|a| a.variants.as_slice().get(usize::try_from(index).ok()?)).map(|v| v.ctor);
         Ok(match ctor {
             Some(CtorKind::Unit) => unit,
             Some(CtorKind::Tuple) => V::TupleCtor,
@@ -441,7 +442,7 @@ impl<'n, S: NamesSource<'n>> blaze_zir::body::ValueNames for ModuleValues<'n, '_
                                 &expanded.segments,
                                 Ns::Value,
                             ) {
-                                Ok(t) if t.consumed as usize == expanded.segments.len() => Ok(Some(t)),
+                                Ok(t) if usize::try_from(t.consumed) == Ok(expanded.segments.len()) => Ok(Some(t)),
                                 Ok(_) | Err(ResolveError::Path(_)) => Ok(None),
                                 Err(e @ ResolveError::NoText { .. }) => Err(ValuesFail::Resolve(e)),
                             },
@@ -487,21 +488,21 @@ pub struct Body<'n> {
     /// lowered: read with it, `tys.view(&store.tys)`. A record is answered from `Store::tys`
     /// alone, which never holds a body's type, whatever bodies were checked before.
     pub tys: OwnTys<'static>,
-    pub params: blaze_own::Vec<(Name, u32), Alloc<'static>>,
+    pub params: OwnedVec<'static, (Name, u32)>,
     pub self_: SelfTy,
     /// The traits in scope at `module`, checker keys, sorted.
-    pub traits: blaze_own::Vec<ItemKey, Alloc<'static>>,
+    pub traits: OwnedVec<'static, ItemKey>,
     /// The traits in scope at each block whose list is not `traits`: the blocks' `use`s
     /// ([`super::block_traits`]).
     pub blocks: super::block_traits::BlockTraits,
     /// Each written type that names nothing (E0412, [`TypeMiss`]): converted as the error type,
     /// reported by the check beside its own findings (front2 check.rs `check_rounds_as`).
-    pub type_misses: blaze_own::Vec<TypeMiss, Alloc<'static>>,
+    pub type_misses: OwnedVec<'static, TypeMiss>,
     /// Rewritten item text produced by comptime `inline for` unrolling (`None` for ordinary bodies).
     pub expanded_text: Option<&'n str>,
     /// Original generic owner and concrete ground arguments for a monomorphized `inline for`
     /// specialization (`None` for ordinary bodies).
-    pub param_subst: Option<(ItemKey, blaze_own::Vec<PTy, Alloc<'static>>)>,
+    pub param_subst: Option<(ItemKey, OwnedVec<'static, PTy>)>,
 }
 
 impl<'n> Body<'n> {
@@ -606,7 +607,7 @@ struct BodyTypes<'b, S> {
     text: &'b str,
     /// Each written type that names nothing (E0412), converted as the error type so the rest of
     /// the body is checked.
-    misses: &'b mut blaze_own::Vec<TypeMiss, Alloc<'static>>,
+    misses: &'b mut OwnedVec<'static, TypeMiss>,
     /// The items declared in bodies, and whose body this is: a path through a type alias is
     /// expanded only where no item of the body takes its first segment
     /// ([`super::world_paths::AliasPaths`]).
@@ -711,7 +712,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
                         TypeMiss::of(names, self.text, *e, *r, tys.alloc())
                     };
                     if let Some(miss) = miss {
-                        self.misses.push(miss);
+                        self.misses.push_in(miss);
                         return tys.intern(blaze_typeck::PNode::Error).map_err(Refused::from);
                     }
                 }
@@ -826,7 +827,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         };
         let Some(j) = positions.iter().position(|&p| p == position) else { return Ok(None) };
         let want = match super::types::Heads::const_params(self.builder.heads, callee) {
-            Some(consts) => consts.iter().find(|(i, _)| *i as usize == j).map(|&(_, t)| t),
+            Some(consts) => consts.iter().find(|(i, _)| usize::try_from(*i) == Ok(j)).map(|&(_, t)| t),
             None => {
                 self.failed = Some(Why::Need(callee));
                 return Err(Refused::Form { what: "the callee of a call with a legacy const generic argument", range });
@@ -1713,7 +1714,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let segments = through.as_ref().map_or(segments.as_slice(), |path| path.as_slice());
         let found = self.builder.resolver.path_with(module, dollar, absolute, segments, crate::resolve::Ns::Value);
         Ok(match found {
-            Ok(crate::resolve::Target { consumed, kind: crate::resolve::Kind::Variant { adt, index }, .. }) if consumed as usize == segments.len() => Some((adt, index)),
+            Ok(crate::resolve::Target { consumed, kind: crate::resolve::Kind::Variant { adt, index }, .. }) if usize::try_from(consumed) == Ok(segments.len()) => Some((adt, index)),
             Ok(_) | Err(_) => None,
         })
     }
@@ -1820,7 +1821,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         }
         let site = super::item_site::written_site(&self.builder.resolver, self.builder.marks, self.env.module, view, path, abs, first, range)?;
         let Ok(found) = self.builder.resolver.path_with(site.module, site.dollar_crate, abs, texts.as_slice(), Ns::Value) else { return Ok(None) };
-        if found.consumed as usize != texts.len() || !matches!(found.kind, Kind::Fn) {
+        if usize::try_from(found.consumed) != Ok(texts.len()) || !matches!(found.kind, Kind::Fn) {
             return Ok(None);
         }
         Ok(Some(found.key))
@@ -1983,12 +1984,6 @@ pub(super) fn trim_marks(
     tail.get(..keep).unwrap_or_default()
 }
 
-fn copy_slice<T: Copy>(src: &[T], alloc: Alloc<'static>) -> blaze_own::Vec<T, Alloc<'static>> {
-    let mut out = blaze_own::Vec::with_capacity_in(src.len(), alloc);
-    out.extend_from_slice(src);
-    out
-}
-
 fn copy_scratch<'a, T: Copy>(src: &[T]) -> Covariant<'a, CapVec<T>> using alloc: Alloc<'a> {
     Covariant::new(CapVec::from_slice(src), alloc)
 }
@@ -2018,8 +2013,7 @@ pub(crate) fn lower_body_with_text<'n, S: NamesSource<'n>>(
     body.expanded_text = Some(text);
     if let Some((orig, args)) = param_subst {
         let store_alloc = store.work_alloc();
-        let mut kept_args = blaze_own::Vec::with_capacity_in(args.len(), store_alloc);
-        kept_args.extend_from_slice(args);
+        let kept_args = OwnedVec::from_slice_in(args, store_alloc);
         body.param_subst = Some((orig, kept_args));
         body.params.clear();
         if let Some(spec_head) = store.fns.get(&owner) {
@@ -2153,7 +2147,7 @@ fn complete_member<'n, S: NamesSource<'n>>(names: S, keys: &mut Keys, store: &mu
     }
     if let Some(own) = super::own_trait::of_member(names, keys, store, container).map_err(|e| BodyError::NoHead(e.0))? {
         if let Err(at) = body.traits.binary_search(&own) {
-            body.traits.insert_shift(at, own);
+            body.traits.insert_shift_in(at, own);
             body.blocks.add(own, store.work_alloc());
         }
     }
@@ -2183,7 +2177,7 @@ struct Site<'n> {
     regions_owner: ItemKey,
     /// Enclosing trait or impl container (`FnHead::container`), for `Self` / impl-trait / container bounds.
     container: Option<ItemKey>,
-    params: blaze_own::Vec<(Name, u32), Alloc<'static>>,
+    params: OwnedVec<'static, (Name, u32)>,
     /// The const generic parameters among `params` ([`Env::consts`]).
     consts: Covariant<'static, CapVec<(u32, PTy)>>,
     bounds: Covariant<'static, CapVec<ParamBound>>,
@@ -2197,7 +2191,7 @@ impl<'n> Site<'n> {
             at,
             regions_owner,
             container: head.container,
-            params: copy_slice(&head.params, alloc),
+            params: OwnedVec::from_slice_in(&head.params, alloc),
             consts: with alloc = alloc { copy_scratch(&head.consts) },
             bounds: with alloc = alloc { copy_scratch(&head.bounds) },
             self_: head.self_,
@@ -2513,14 +2507,14 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // `NonNull` there while its body read it at `alloc::io::error`: E0412 (ladder rungs f3-dyn,
     // x0-ref-11, x0-ref-12). Any other body: its own module.
     let types_at = store.locals.head(owner).map_or(module, |h| h.names_at);
-    note_body_record_field_names(&view, &store.maps);
+    note_body_record_field_names(&view, &store.maps).map_err(|why| BodyError::Record { item, owner, why })?;
     let mut last = item;
     let mut typeck = None;
-    let mut given_param_bounds: blaze_own::Vec<ContainerParamBound, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let mut given_param_bounds: OwnedVec<'static, ContainerParamBound> = OwnedVec::new_in(alloc);
     let mut seen_needs = BodyNeeds::new(alloc);
     let mut head_needs = BodyNeeds::new(alloc);
     let mut region_needs = BodyNeeds::new(alloc);
-    let mut type_misses = blaze_own::Vec::new_in(alloc);
+    let mut type_misses = OwnedVec::new_in(alloc);
     for round in 0..MOST_PROGRESS_ROUNDS {
         head_needs.clear();
         region_needs.clear();
@@ -2531,10 +2525,10 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         if let Some(c) = container {
             if let Some(cr) = store.container_regions.get(&c) {
                 if matches!(self_, SelfTy::Ty(..)) {
-                    if let Some(sr) = cr.self_regions.as_deref() {
+                    if let Some(sr) = cr.self_regions.as_deref().map(CapVec::as_slice) {
                         given_self = Some(with alloc = alloc { copy_scratch(sr) });
                     }
-                    if let Some(tr) = cr.trait_regions.as_deref() {
+                    if let Some(tr) = cr.trait_regions.as_deref().map(CapVec::as_slice) {
                         given_impl_trait = Some(with alloc = alloc { copy_scratch(tr) });
                     }
                 }
@@ -2550,9 +2544,8 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
                     );
                 } else {
                     for pb in &cr.param_bounds {
-                        let mut regs = blaze_own::Vec::with_capacity_in(pb.regions.len(), alloc);
-                        regs.extend_from_slice(&pb.regions);
-                        given_param_bounds.push(ContainerParamBound { param: pb.param, trait_: pb.trait_, regions: regs });
+                        let regs = OwnedVec::from_slice_in(&pb.regions, alloc);
+                        given_param_bounds.push_in(ContainerParamBound { param: pb.param, trait_: pb.trait_, regions: regs });
                     }
                 }
             } else if let Some(filed) = store.regions.made(c) {
@@ -2753,10 +2746,10 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     let Some((typeck, tys)) = typeck else { return Err(BodyError::Rounds { item, last }) };
     defaults_gate(names, krate, &typeck).map_err(|why| BodyError::Record { item, owner, why })?;
     let in_scope = names.traits_in_scope(module, alloc).map_err(|error| BodyError::Traits { item, error })?;
-    let mut traits = blaze_own::Vec::with_capacity_in(in_scope.len(), alloc);
+    let mut traits = OwnedVec::with_capacity_in(in_scope.len(), alloc);
     for &k in in_scope.iter() {
         let _ = keys.item(k);
-        traits.push(checker_of(k));
+        traits.push_in(checker_of(k));
     }
     traits.sort_unstable();
     traits.dedup();
@@ -2781,7 +2774,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
 /// Records the field name spellings of every structural record literal and record pattern in
 /// `view` into `maps.record_field_names` so `inline for` unrolling can spell anonymous record
 /// fields even across function boundaries.
-fn note_body_record_field_names(view: &ZirBodyView<'_>, maps: &super::heads::Maps) {
+fn note_body_record_field_names(view: &ZirBodyView<'_>, maps: &super::heads::Maps) -> Result<(), Why> {
     use super::types::Heads as _;
     // ZIR form::Expr::decode and Pat::decode keep their tag numbers private. Only
     // prefilter here: the decoder still validates the flags of each candidate.
@@ -2801,7 +2794,7 @@ fn note_body_record_field_names(view: &ZirBodyView<'_>, maps: &super::heads::Map
             let Ok(raw) = view.text_at(r) else { continue };
             let text = raw.strip_prefix("r#").unwrap_or(raw);
             if !text.is_empty() {
-                maps.note_record_field_name(Name(hash), text);
+                maps.note_record_field_name(Name(hash), text)?;
             }
         }
     }
@@ -2819,10 +2812,11 @@ fn note_body_record_field_names(view: &ZirBodyView<'_>, maps: &super::heads::Map
             let Ok(raw) = view.text_at(r) else { continue };
             let text = raw.strip_prefix("r#").unwrap_or(raw);
             if !text.is_empty() {
-                maps.note_record_field_name(Name(hash), text);
+                maps.note_record_field_name(Name(hash), text)?;
             }
         }
     }
+    Ok(())
 }
 
 /// Whether `text` (a free fn item's source) may carry `#[rustc_legacy_const_generics(..)]` in
@@ -3067,7 +3061,7 @@ mod legacy_const_read_tests {
             let body = Ask::in_body(module, ty, edition, "n!()", keys.item(item).expect("fn"), 0, None).expect("length");
             for ask in [head, body] {
                 let key = checker_of(ask.need);
-                store.maps.anon_asked.borrow_mut().push(ask);
+                store.maps.anon_asked.borrow_mut().push_in(ask);
                 file_asked(&mut store, &mut keys).expect("file constant");
                 let result = super::lower_member(names, &prepared, &mut keys, &mut store, key);
                 if name == "late" {

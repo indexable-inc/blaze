@@ -266,16 +266,16 @@ impl<'n> Index<'n> {
         for &i in self.scope() {
             h.update(&u64::try_from(i).ok()?.to_le_bytes());
         }
-        let mut langs = blaze_own::Vec::with_capacity_in(self.lang_count(), alloc);
+        let mut langs = crate::guarded::OwnedVec::with_capacity_in(self.lang_count(), alloc.local());
         match &self.data {
             IndexData::Owned(index) => {
                 for (&name, &key) in index.langs.iter() {
-                    langs.push((name, key));
+                    langs.push_in((name, key));
                 }
             }
             IndexData::Borrowed(index) => {
                 for (name, &key) in index.langs.iter() {
-                    langs.push((name.0.as_str(), key));
+                    langs.push_in((name.0.as_str(), key));
                 }
             }
         }
@@ -328,10 +328,10 @@ impl<'n> Index<'n> {
                 for file in c.files.iter() {
                     h.part(file.package.as_str().as_bytes()).id(&file.id);
                 }
-                let mut expansions = blaze_own::Vec::with_capacity_in(c.expansions.len(), alloc);
+                let mut expansions = crate::guarded::OwnedVec::with_capacity_in(c.expansions.len(), alloc.local());
                 for (&call, expansion) in c.expansions.iter() {
                     if let Some(made) = expansion.made {
-                        expansions.push((call, made.id, made.origins.ok()?));
+                        expansions.push_in((call, made.id, made.origins.ok()?));
                     }
                 }
                 expansions.sort_unstable_by_key(|row| row.0);

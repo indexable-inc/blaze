@@ -82,7 +82,7 @@ use super::super::session::codec::{self, put_len, put_u32, put_u64};
 use crate::body_ids::Walk;
 use crate::code_records::{Callee, CodeRecordError, DirectIselAttempt, InstanceNames};
 use crate::front2::builtins_shim::BoundRef;
-use crate::guarded::{Covariant, Guarded, dedup_sorted, guard};
+use crate::guarded::{Covariant, Guarded, SharedVec, dedup_sorted, guard};
 use crate::run::make_one::quotient_arguments;
 use crate::run::make_one::session::{self, CompileSession, MachineDeclarations};
 use crate::symbols::{static_symbol, tls_symbol};
@@ -606,14 +606,14 @@ impl IndexedForeignStatics {
 /// transitive chains across dropped batches.
 struct InlineBody {
     func: blaze_lir::Func<SharedAlloc<'static>>,
-    funcs: Vec<BuiltCallee, SharedAlloc<'static>>,
-    statics: Vec<ItemKey, SharedAlloc<'static>>,
+    funcs: SharedVec<BuiltCallee>,
+    statics: SharedVec<ItemKey>,
     c_statics: IndexedForeignStatics,
-    vtables: Vec<Symbol, SharedAlloc<'static>>,
+    vtables: SharedVec<Symbol>,
     vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
-    tls: Vec<ItemKey, SharedAlloc<'static>>,
-    c_text: Vec<u8, SharedAlloc<'static>>,
-    declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+    tls: SharedVec<ItemKey>,
+    c_text: SharedVec<u8>,
+    declared: SharedVec<(ItemKey, SharedVec<u8>)>,
     approx_bytes: usize,
 }
 
@@ -621,14 +621,14 @@ impl InlineBody {
     #[expect(clippy::too_many_arguments, reason = "takes ownership of the flattened LIR tables without cloning them")]
     fn new(
         func: blaze_lir::Func<SharedAlloc<'static>>,
-        funcs: Vec<BuiltCallee, SharedAlloc<'static>>,
-        statics: Vec<ItemKey, SharedAlloc<'static>>,
+        funcs: SharedVec<BuiltCallee>,
+        statics: SharedVec<ItemKey>,
         c_statics: Vec<BuiltForeignStatic, SharedAlloc<'static>>,
-        vtables: Vec<Symbol, SharedAlloc<'static>>,
+        vtables: SharedVec<Symbol>,
         vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
-        tls: Vec<ItemKey, SharedAlloc<'static>>,
-        c_text: Vec<u8, SharedAlloc<'static>>,
-        declared: Vec<DeclaredRow, SharedAlloc<'static>>,
+        tls: SharedVec<ItemKey>,
+        c_text: SharedVec<u8>,
+        declared: SharedVec<(ItemKey, SharedVec<u8>)>,
     ) -> Self {
         let mut body = Self {
             func, funcs, statics, c_statics: IndexedForeignStatics::new(c_statics),
@@ -658,7 +658,7 @@ impl InlineBody {
     }
 }
 
-fn encode_inline_body(body: &InlineBody, alloc: SharedAlloc<'static>) -> Option<Vec<u8, SharedAlloc<'static>>> {
+fn encode_inline_body(body: &InlineBody, alloc: SharedAlloc<'static>) -> Option<SharedVec<u8>> {
     let func_bytes = blaze_lir::persist::to_bytes_in(&body.func.view(), alloc);
     let est = 64usize
         .saturating_add(func_bytes.len())
@@ -669,9 +669,9 @@ fn encode_inline_body(body: &InlineBody, alloc: SharedAlloc<'static>) -> Option<
         .saturating_add(body.tls.len().saturating_mul(16))
         .saturating_add(body.c_text.len())
         .saturating_add(body.declared.len().saturating_mul(48));
-    let mut out: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(est, alloc);
+    let mut out: SharedVec<u8> = SharedVec::with_capacity_in(est, alloc);
     put_len(&mut out, func_bytes.len())?;
-    out.extend_from_slice(func_bytes.as_slice());
+    out.extend_from_slice_in(func_bytes.as_slice());
 
     codec::put_funcs(&mut out, body.funcs.as_slice())?;
     codec::put_items(&mut out, body.statics.as_slice())?;
@@ -680,7 +680,7 @@ fn encode_inline_body(body: &InlineBody, alloc: SharedAlloc<'static>) -> Option<
     codec::put_vtable_data(&mut out, body.vtable_data.as_slice())?;
     codec::put_items(&mut out, body.tls.as_slice())?;
     put_len(&mut out, body.c_text.len())?;
-    out.extend_from_slice(body.c_text.as_slice());
+    out.extend_from_slice_in(body.c_text.as_slice());
     codec::put_declared_rows(&mut out, body.declared.as_slice())?;
     Some(out)
 }
@@ -690,15 +690,29 @@ fn decode_inline_body(bytes: &[u8], alloc: SharedAlloc<'static>) -> Option<Inlin
     let func_len = r.len()?;
     let func = blaze_lir::persist::read_to_func_in(r.take(func_len)?, alloc).ok()?;
 
-    let funcs = r.table(alloc, ByteReader::callee)?;
-    let statics = r.items(alloc)?;
+    fn table<'a, T>(
+        reader: &mut ByteReader<'a>,
+        shared: SharedAlloc<'static>,
+        row: impl FnMut(&mut ByteReader<'a>) -> Option<T>,
+    ) -> Option<SharedVec<T>> {
+        let mut rows = SharedVec::new_in(shared);
+        reader.read_table(row, |value| rows.push_in(value))?;
+        Some(rows)
+    }
+
+    let funcs = table(&mut r, alloc, ByteReader::callee)?;
+    let statics = table(&mut r, alloc, |r| Some(ItemKey(r.u128()?)))?;
     let c_statics = r.c_statics(alloc)?;
-    let vtables = r.table(alloc, ByteReader::sym)?;
+    let vtables = table(&mut r, alloc, ByteReader::sym)?;
     let vtable_data = r.vtable_data(alloc)?;
-    let tls = r.items(alloc)?;
+    let tls = table(&mut r, alloc, |r| Some(ItemKey(r.u128()?)))?;
     let c_text_len = r.len()?;
-    let c_text = Vec::from_slice_in(r.take(c_text_len)?, alloc);
-    let declared = r.declared(alloc, true)?;
+    let c_text = SharedVec::from_slice_in(r.take(c_text_len)?, alloc);
+    let declared = table(&mut r, alloc, |r| {
+        let item = ItemKey(r.u128()?);
+        let len = r.len()?;
+        Some((item, SharedVec::from_slice_in(r.take(len)?, alloc)))
+    })?;
     if !r.at_end() {
         return None;
     }
@@ -706,13 +720,13 @@ fn decode_inline_body(bytes: &[u8], alloc: SharedAlloc<'static>) -> Option<Inlin
     Some(InlineBody::new(func, funcs, statics, c_statics, vtables, vtable_data, tls, c_text, declared))
 }
 
-fn encode_lto_scc_skipped(alloc: SharedAlloc<'static>) -> Vec<u8, SharedAlloc<'static>> {
-    let mut out: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(46, alloc);
-    out.extend_from_slice(LTO_SCC_CACHE_MAGIC);
-    out.push(0); // Skipped
+fn encode_lto_scc_skipped(alloc: SharedAlloc<'static>) -> SharedVec<u8> {
+    let mut out: SharedVec<u8> = SharedVec::with_capacity_in(46, alloc);
+    out.extend_from_slice_in(LTO_SCC_CACHE_MAGIC);
+    out.push_in(0); // Skipped
     put_u64(&mut out, CallClobbers::C_ABI_ARM64.clobbered.0);
     put_u32(&mut out, 0); // inlined_bodies
-    out.push(0); // heat_flags
+    out.push_in(0); // heat_flags
     put_u64(&mut out, 0); // own_score
     put_u64(&mut out, 0); // pgo_body_weight
     put_u64(&mut out, u64::MAX); // escape_mask (conservative)
@@ -725,7 +739,7 @@ enum CachedBodyKind {
 }
 
 fn put_lto_body_header(
-    out: &mut Vec<u8, SharedAlloc<'static>>,
+    out: &mut SharedVec<u8>,
     clobbers: CallClobbers,
     inlined_bodies: u32,
     heat: BodyHeat,
@@ -754,16 +768,16 @@ fn put_lto_body_header(
         heat_flags |= HEAT_FLAG_HAS_INLINE_BODY;
     }
 
-    out.extend_from_slice(LTO_SCC_CACHE_MAGIC);
-    out.push(status);
+    out.extend_from_slice_in(LTO_SCC_CACHE_MAGIC);
+    out.push_in(status);
     put_u64(out, clobbers.clobbered.0);
     put_u32(out, inlined_bodies);
-    out.push(heat_flags);
+    out.push_in(heat_flags);
     put_u64(out, heat.own_score);
     put_u64(out, pgo_body_weight);
     put_u64(out, escape_mask);
     if let Some(profile) = deferred_profile {
-        out.push(match profile {
+        out.push_in(match profile {
             EmitProfile::Fast => 0,
             EmitProfile::MidOpt => 1,
             EmitProfile::Opt => 2,
@@ -780,16 +794,16 @@ fn encode_lto_scc_inline_only(
     emit_profile: EmitProfile,
     inline_body: &InlineBody,
     alloc: SharedAlloc<'static>,
-) -> Option<Vec<u8, SharedAlloc<'static>>> {
+) -> Option<SharedVec<u8>> {
     let inline_bytes = encode_inline_body(inline_body, alloc)?;
-    let mut out: Vec<u8, SharedAlloc<'static>> =
-        Vec::with_capacity_in(53usize.saturating_add(inline_bytes.len()), alloc);
+    let mut out: SharedVec<u8> =
+        SharedVec::with_capacity_in(53usize.saturating_add(inline_bytes.len()), alloc);
     put_lto_body_header(
         &mut out, clobbers, inlined_bodies, heat, pgo_body_weight, escape_mask,
         CachedBodyKind::InlineOnly(emit_profile),
     );
     put_len(&mut out, inline_bytes.len())?;
-    out.extend_from_slice(inline_bytes.as_slice());
+    out.extend_from_slice_in(inline_bytes.as_slice());
     Some(out)
 }
 
@@ -852,13 +866,13 @@ fn encode_lto_scc_optimized(
     record: &[u8],
     vtable_data: &[(Symbol, Vec<u8, SharedAlloc<'static>>)],
     extra_declared: &[(ItemKey, Vec<u8, SharedAlloc<'static>>)],
-    target_func_decls: &[DeclaredRow],
+    target_func_decls: &[(ItemKey, SharedVec<u8>)],
     target_statics: &[ItemKey],
     target_tls: &[ItemKey],
     hot_callees: &[Symbol],
     inline_body: Option<&InlineBody>,
     alloc: SharedAlloc<'static>,
-) -> Option<Vec<u8, SharedAlloc<'static>>> {
+) -> Option<SharedVec<u8>> {
     let inline_bytes = match inline_body {
         Some(ib) => Some(encode_inline_body(ib, alloc)?),
         None => None,
@@ -871,14 +885,14 @@ fn encode_lto_scc_optimized(
         .saturating_add(target_statics.len().saturating_mul(16))
         .saturating_add(target_tls.len().saturating_mul(16))
         .saturating_add(hot_callees.len().saturating_mul(32))
-        .saturating_add(inline_bytes.as_ref().map_or(0, Vec::len));
-    let mut out: Vec<u8, SharedAlloc<'static>> = Vec::with_capacity_in(est, alloc);
+        .saturating_add(inline_bytes.as_ref().map_or(0, |bytes| bytes.len()));
+    let mut out: SharedVec<u8> = SharedVec::with_capacity_in(est, alloc);
     put_lto_body_header(
         &mut out, clobbers, inlined_bodies, heat, pgo_body_weight, escape_mask,
         CachedBodyKind::Optimized { has_inline_body: inline_bytes.is_some() },
     );
     put_len(&mut out, record.len())?;
-    out.extend_from_slice(record);
+    out.extend_from_slice_in(record);
 
     codec::put_vtable_data(&mut out, vtable_data)?;
     codec::put_declared_rows(&mut out, extra_declared)?;
@@ -890,7 +904,7 @@ fn encode_lto_scc_optimized(
     match inline_bytes {
         Some(ref ib) => {
             put_len(&mut out, ib.len())?;
-            out.extend_from_slice(ib.as_slice());
+            out.extend_from_slice_in(ib.as_slice());
         }
         None => {
             put_u32(&mut out, 0);
@@ -1392,7 +1406,7 @@ struct BatchOrigin {
     force_emitted: bool,
     lto_key: Option<[u8; 32]>,
     orig_unreachables: usize,
-    orig_refs: Vec<RefRec, SharedAlloc<'static>>,
+    orig_refs: SharedVec<RefRec>,
     funcs: Vec<BuiltCallee, SharedAlloc<'static>>,
     statics: Vec<ItemKey, SharedAlloc<'static>>,
     c_statics: IndexedForeignStatics,
@@ -1583,7 +1597,7 @@ enum BatchLtoBody {
     Hot(OptimizedBody<SharedAlloc<'static>>),
     ColdFast {
         func: blaze_lir::Func<SharedAlloc<'static>>,
-        imported_refs: Vec<ImportedRef, SharedAlloc<'static>>,
+        imported_refs: SharedVec<ImportedRef>,
         inlined_bodies: usize,
     },
 }
@@ -1760,11 +1774,11 @@ impl<F: FrontierView + ?Sized> Bodies for LtoFrontierBodies<'_, F> {
             if let Some(idx) = find_body_idx(self.batch_by_sym, from.0) {
                 let b = self.batch_origins.get(idx)?;
                 let rec = b.orig_refs.get(reference.index())?;
-                (rec, &b.funcs, &b.statics, &b.c_statics, &b.vtables, &b.tls)
+                (rec, b.funcs.as_slice(), b.statics.as_slice(), &b.c_statics, b.vtables.as_slice(), b.tls.as_slice())
             } else {
                 let b = self.frontier.get_inline_body(&from.0)?;
                 let rec = b.func.view().refs.get(reference.index())?;
-                (rec, &b.funcs, &b.statics, &b.c_statics, &b.vtables, &b.tls)
+                (rec, b.funcs.as_slice(), b.statics.as_slice(), &b.c_statics, b.vtables.as_slice(), b.tls.as_slice())
             };
         let place = usize::try_from(rec.place).ok()?;
         match RefKind::from_word(rec.kind)? {
@@ -1837,9 +1851,9 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner, F: FrontierView + ?Sized>(
     progress: Option<&dyn super::LtoProgressSink>,
     shared: SharedAlloc<'static>,
     runner: &R,
-) -> Result<Vec<Option<BatchLtoBody>, SharedAlloc<'static>>, ExportLtoError> {
+) -> Result<SharedVec<Option<BatchLtoBody>>, ExportLtoError> {
     if cold_indices.is_empty() {
-        return Ok(Vec::new_in(shared));
+        return Ok(SharedVec::new_in(shared));
     }
     let bodies_overlay = LtoFrontierBodies {
         batch_origins,
@@ -1904,13 +1918,11 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner, F: FrontierView + ?Sized>(
                     let simplified = simplify_linear(view, scratch)?;
                     return Ok(Some(BatchLtoBody::ColdFast {
                         func: simplified.view().to_func_in(shared),
-                        imported_refs: Vec::new_in(shared),
+                        imported_refs: SharedVec::new_in(shared),
                         inlined_bodies: 0,
                     }));
                 }
-                let mut imp_shared: Vec<ImportedRef, SharedAlloc<'static>> =
-                    Vec::with_capacity_in(inlined.imported_refs.len(), shared);
-                imp_shared.extend_from_slice(inlined.imported_refs.as_slice());
+                let imp_shared = SharedVec::from_slice_in(inlined.imported_refs.as_slice(), shared);
                 let simplified = simplify_linear(inlined.func.view(), scratch)?;
                 Ok(Some(BatchLtoBody::ColdFast {
                     func: simplified.view().to_func_in(shared),
@@ -1926,15 +1938,15 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner, F: FrontierView + ?Sized>(
                 let simplified = simplify_linear(view, scratch)?;
                 Ok(Some(BatchLtoBody::ColdFast {
                     func: simplified.view().to_func_in(shared),
-                    imported_refs: Vec::new_in(shared),
+                    imported_refs: SharedVec::new_in(shared),
                     inlined_bodies: 0,
                 }))
             }
         })
         .map_err(ExportLtoError::Optimize)?;
-    let mut out = Vec::with_capacity_in(per_cold.len(), shared);
+    let mut out = SharedVec::with_capacity_in(per_cold.len(), shared);
     for item in per_cold {
-        out.push(item.map_err(ExportLtoError::Optimize)?);
+        out.push_in(item.map_err(ExportLtoError::Optimize)?);
     }
     Ok(out)
 }
@@ -1947,8 +1959,8 @@ enum RefOriginSource<'b> {
 impl<'b> RefOriginSource<'b> {
     fn static_at(self, place: usize) -> Option<(ItemKey, Option<(&'b str, bool)>)> {
         let (statics, foreign, text) = match self {
-            Self::Batch(src, _) => (&src.statics, &src.c_statics, &src.c_text),
-            Self::Frontier(src, _) => (&src.statics, &src.c_statics, &src.c_text),
+            Self::Batch(src, _) => (src.statics.as_slice(), &src.c_statics, src.c_text.as_slice()),
+            Self::Frontier(src, _) => (src.statics.as_slice(), &src.c_statics, src.c_text.as_slice()),
         };
         let &item = statics.get(place)?;
         // A malformed name is an invalid origin, never a local static.
@@ -2191,21 +2203,21 @@ fn ensure_frontier_inline_bodies<C: ExportLtoCache, R: LtoRunner>(
             }
 
             if !coord_fallback.0.is_empty() {
-                let mut to_decode: Vec<(Symbol, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-                    Vec::with_capacity_in(coord_fallback.0.len(), shared);
+                let mut to_decode: SharedVec<(Symbol, [u8; 32], SharedVec<u8>)> =
+                    SharedVec::with_capacity_in(coord_fallback.0.len(), shared);
                 for &(sym, is_tc, lto_key) in coord_fallback.0.iter() {
-                    let mut raw_res: Option<Result<Vec<u8, SharedAlloc<'static>>, ExportLtoError>> = None;
+                    let mut raw_res: Option<Result<SharedVec<u8>, ExportLtoError>> = None;
                     let hit = cache_get_slice_or_copy(cache, lto_key, shared, |bytes| {
                         let res = decode_lto_scc_header(bytes)
                             .and_then(|hdr| hdr.inline_body_bytes)
-                            .map(|ib| Vec::from_slice_in(ib, shared))
+                            .map(|ib| SharedVec::from_slice_in(ib, shared))
                             .ok_or(ExportLtoError::CorruptCache { what: "BLZOLT01 InlineBody", key: lto_key });
                         raw_res = Some(res);
                     });
                     if hit {
                         cache.touch_with_class(is_tc, lto_key);
                         if let Some(res) = raw_res {
-                            to_decode.push((sym, lto_key, res?));
+                            to_decode.push_in((sym, lto_key, res?));
                         }
                     }
                 }
@@ -2286,11 +2298,11 @@ fn collect_post_lto_func_deps(
     node_by_sym: &SymIndexMap,
     mut declare: Option<&mut dyn FnMut(Symbol)>,
     shared: SharedAlloc<'static>,
-) -> Result<Vec<usize, SharedAlloc<'static>>, CodeRecordError> {
-    let mut deps: Vec<usize, SharedAlloc<'static>> = Vec::new_in(shared);
+) -> Result<SharedVec<usize>, CodeRecordError> {
+    let mut deps: SharedVec<usize> = SharedVec::new_in(shared);
     let mut push_sym = |sym: Symbol| {
         if let Some(target_u) = find_body_idx(node_by_sym, sym.0).filter(|&u| u != self_node) {
-            deps.push(target_u);
+            deps.push_in(target_u);
         }
     };
     let mut push_ref = |ref_id: RefId| {
@@ -2359,16 +2371,16 @@ fn build_batch_pgo_par<R: LtoRunner>(
     let Some(persisted) = persisted_pgo else {
         return Ok(static_pgo);
     };
-    let mut sub_sites: Vec<SiteEntry, SharedAlloc<'static>> = Vec::new_in(shared);
-    let mut sub_bodies: Vec<BodyWeight, SharedAlloc<'static>> = Vec::new_in(shared);
-    let mut sub_indirect: Vec<blaze_lir::pgo::IndirectSiteEntry, SharedAlloc<'static>> =
-        Vec::new_in(shared);
+    let mut sub_sites: SharedVec<SiteEntry> = SharedVec::new_in(shared);
+    let mut sub_bodies: SharedVec<BodyWeight> = SharedVec::new_in(shared);
+    let mut sub_indirect: SharedVec<blaze_lir::pgo::IndirectSiteEntry> =
+        SharedVec::new_in(shared);
     let all_sites = persisted.site_entries();
     let all_bodies = persisted.body_entries();
     for mb in mod_bodies.iter() {
         if let Ok(bi) = all_bodies.binary_search_by_key(&mb.id, |b| b.body) {
             if let Some(&entry) = all_bodies.get(bi) {
-                sub_bodies.push(entry);
+                sub_bodies.push_in(entry);
             }
         }
         // Body weights survive devirtualization. Instruction offsets do not. For these
@@ -2379,10 +2391,10 @@ fn build_batch_pgo_par<R: LtoRunner>(
         let start = all_sites.partition_point(|s| s.caller < mb.id);
         let mut i = start;
         while let Some(&entry) = all_sites.get(i).filter(|s| s.caller == mb.id) {
-            sub_sites.push(entry);
+            sub_sites.push_in(entry);
             i += 1;
         }
-        sub_indirect.extend_from_slice(persisted.indirect_sites_for(mb.id));
+        sub_indirect.extend_in(persisted.indirect_sites_for(mb.id).iter().cloned());
     }
     if sub_sites.is_empty() && sub_bodies.is_empty() && sub_indirect.is_empty() {
         return Ok(static_pgo);
@@ -2428,7 +2440,7 @@ fn ensure_batch_callee_ref(
     }
     let rec = RefRec { place, kind: REF_KIND_FUNC_WORD };
     orig.funcs.push(BuiltCallee::Symbol(callee_sym));
-    orig.orig_refs.push(rec);
+    orig.orig_refs.push_in(rec);
     mb.func.refs.push(rec);
     let has_decl = orig
         .declared
@@ -2733,9 +2745,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
         // Snapshot names before each phase mutates the current body's declarations.
         let copy_decl = |origins: &[BatchOrigin], sym: Symbol| {
             let (item, name) = find_callee_decl(sym, origins, scc_members, adj_callee_syms.0.as_slice(), frontier)?;
-            let mut copy = Vec::with_capacity_in(name.len(), shared);
-            copy.extend_from_slice(name);
-            Some((sym, item, copy))
+            Some((sym, item, Covariant::from_slice_in(name, alloc)))
         };
         let mut resolved_direct = guard(CapVec::new(), alloc);
         for &(inst_u32, sig_id, callee_sym) in direct_syms.0.iter() {
@@ -3799,15 +3809,15 @@ struct ParProbedMember {
     is_tc: bool,
     chosen_key: [u8; 32],
     member: CachedMember,
-    hot_callees: Vec<Symbol, SharedAlloc<'static>>,
-    declared: Vec<DeclaredRow, SharedAlloc<'static>>,
-    target_statics: Vec<ItemKey, SharedAlloc<'static>>,
-    target_tls: Vec<ItemKey, SharedAlloc<'static>>,
-    live_targets: Vec<usize, SharedAlloc<'static>>,
+    hot_callees: SharedVec<Symbol>,
+    declared: SharedVec<(ItemKey, SharedVec<u8>)>,
+    target_statics: SharedVec<ItemKey>,
+    target_tls: SharedVec<ItemKey>,
+    live_targets: SharedVec<usize>,
 }
 
 enum ParProbeScc {
-    Hit(Vec<ParProbedMember, SharedAlloc<'static>>),
+    Hit(SharedVec<ParProbedMember>),
     Miss,
     Corrupt([u8; 32]),
 }
@@ -3829,7 +3839,7 @@ fn par_probe_ready_wave<R: LtoRunner>(
     runner
         .par_map(scc_offsets.len().saturating_sub(1), shared, |idx, _scratch| {
             let comp = csr_row(scc_offsets, scc_nodes, idx);
-            let mut members = Vec::new_in(shared);
+            let mut members = SharedVec::new_in(shared);
             for &node in comp {
                 let u = u32_idx(node);
                 let (Some(&Some(key)), Some(&row), Some(&sym)) =
@@ -3850,25 +3860,23 @@ fn par_probe_ready_wave<R: LtoRunner>(
                             is_tc: flags.has(NodeFlags::TOOLCHAIN),
                             chosen_key,
                             member: hdr.member(sym, flags.has(NodeFlags::WORKSPACE)),
-                            hot_callees: Vec::new_in(shared),
-                            declared: Vec::new_in(shared),
-                            target_statics: Vec::new_in(shared),
-                            target_tls: Vec::new_in(shared),
-                            live_targets: Vec::new_in(shared),
+                            hot_callees: SharedVec::new_in(shared),
+                            declared: SharedVec::new_in(shared),
+                            target_statics: SharedVec::new_in(shared),
+                            target_tls: SharedVec::new_in(shared),
+                            live_targets: SharedVec::new_in(shared),
                         };
                         if hdr.status == CachedLtoStatus::Optimized {
-                            hdr.each_hot_callee(|csym| m.hot_callees.push(csym));
+                            hdr.each_hot_callee(|csym| m.hot_callees.push_in(csym));
                             hdr.each_func_decl(|t, n| {
                                 let fsym = crate::symbols::fn_symbol_of_name(n);
                                 if let Some(tu) = find_body_idx(node_by_sym, fsym.0) {
-                                    m.live_targets.push(tu);
+                                    m.live_targets.push_in(tu);
                                 }
-                                let mut name = Vec::with_capacity_in(n.len(), shared);
-                                name.extend_from_slice(n);
-                                m.declared.push((t, name));
+                                m.declared.push_in((t, SharedVec::from_slice_in(n, shared)));
                             });
-                            hdr.each_target_static(|it| m.target_statics.push(it));
-                            hdr.each_target_tls(|it| m.target_tls.push(it));
+                            hdr.each_target_static(|it| m.target_statics.push_in(it));
+                            hdr.each_target_tls(|it| m.target_tls.push_in(it));
                         }
                         m
                     },
@@ -3876,9 +3884,9 @@ fn par_probe_ready_wave<R: LtoRunner>(
                 match hit {
                     Ok(Some(member)) => {
                         if members.is_empty() {
-                            members.reserve_exact(comp.len());
+                            members.reserve_in(comp.len());
                         }
-                        members.push(member);
+                        members.push_in(member);
                     }
                     Ok(None) => return ParProbeScc::Miss,
                     Err(key) => return ParProbeScc::Corrupt(key),
@@ -3912,8 +3920,8 @@ struct SurvivingDeferredInput {
 struct DeferredEmitItem {
     input: SurvivingDeferredInput,
     clobbers: CallClobbers,
-    post_lto_deps: Vec<usize, SharedAlloc<'static>>,
-    pre_encoded: Option<Vec<u8, SharedAlloc<'static>>>,
+    post_lto_deps: SharedVec<usize>,
+    pre_encoded: Option<SharedVec<u8>>,
 }
 
 struct EmittedBatchItem {
@@ -3933,23 +3941,23 @@ struct EmittedBatchItem {
     record: Vec<u8, SharedAlloc<'static>>,
     vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
     extra_declared: Vec<(ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
-    extra_walk_funcs: Vec<(Symbol, ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
-    extra_walk_statics: Vec<(Symbol, ItemKey), SharedAlloc<'static>>,
-    extra_walk_tls: Vec<(Symbol, ItemKey), SharedAlloc<'static>>,
-    unresolved_targets: Vec<CodeTarget, SharedAlloc<'static>>,
-    live_target_nodes: Vec<usize, SharedAlloc<'static>>,
-    hot_callees: Vec<Symbol, SharedAlloc<'static>>,
+    extra_walk_funcs: SharedVec<(Symbol, ItemKey, SharedVec<u8>)>,
+    extra_walk_statics: SharedVec<(Symbol, ItemKey)>,
+    extra_walk_tls: SharedVec<(Symbol, ItemKey)>,
+    unresolved_targets: SharedVec<CodeTarget>,
+    live_target_nodes: SharedVec<usize>,
+    hot_callees: SharedVec<Symbol>,
     inline_body: Option<InlineBody>,
-    pre_encoded: Option<Vec<u8, SharedAlloc<'static>>>,
+    pre_encoded: Option<SharedVec<u8>>,
     decode_err: Option<&'static str>,
 }
 
 /// Keep the exact set seen in the machine record through inline-body assembly.
 /// A direct target without a declaration must not be reintroduced as an unused ref.
 struct EmitTargets<'a> {
-    funcs: Vec<DeclaredRow, SharedAlloc<'static>>,
-    statics: Vec<ItemKey, SharedAlloc<'static>>,
-    tls: Vec<ItemKey, SharedAlloc<'static>>,
+    funcs: SharedVec<(ItemKey, SharedVec<u8>)>,
+    statics: SharedVec<ItemKey>,
+    tls: SharedVec<ItemKey>,
     seen_tf: Guarded<'a, CapSet<Symbol>>,
 }
 
@@ -4152,14 +4160,15 @@ struct EmitWalk<'w> {
     live_index: Option<&'w SymIndexMap>,
 }
 
-fn add_declarations<'d>(
+fn add_declarations<'d, B: AsRef<[u8]>>(
     map: &mut CapMap<Symbol, (ItemKey, &'d [u8])>,
-    rows: &'d [DeclaredRow],
+    rows: &'d [(ItemKey, B)],
     scratch: Alloc<'_>,
 ) {
     with alloc = scratch {
         for (item, name) in rows {
-            map.entry(crate::symbols::fn_symbol_of_name(name)).or_insert((*item, name.as_slice()));
+            let bytes = name.as_ref();
+            map.entry(crate::symbols::fn_symbol_of_name(bytes)).or_insert((*item, bytes));
         }
     }
 }
@@ -4182,7 +4191,7 @@ impl CompileSession {
     fn emit_lto<'a, 'd>(
         plan: EmitPlan,
         heat: BodyHeat,
-        hot_callees: Vec<Symbol, SharedAlloc<'static>>,
+        hot_callees: SharedVec<Symbol>,
         vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
         verified: blaze_lir::Verified<'_>,
         resolved: LtoNames<'a, '_>,
@@ -4223,33 +4232,33 @@ impl CompileSession {
         ).map_err(|error| ParLtoErr::Record { symbol: symbol.0, error })?;
         drop(resolved);
         let record = Vec::from_slice_in(record_tmp.as_slice(), shared);
-        let mut live_target_nodes = Vec::new_in(shared);
+        let mut live_target_nodes = SharedVec::new_in(shared);
         let mut record_live = |symbol: Symbol| {
             if let Some(node) = live_index.and_then(|index| find_body_idx(index, symbol.0)) {
-                live_target_nodes.push(node);
+                live_target_nodes.push_in(node);
             }
         };
         let (extra_declared, soft_float_set) = Self::extra_declarations(
             called_declared.as_slice(), shared, fn_alloc,
             if live_index.is_some() { Some(&mut record_live) } else { None },
         );
-        let mut target_func_decls: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::new_in(shared);
+        let mut target_func_decls: SharedVec<(ItemKey, SharedVec<u8>)> = SharedVec::new_in(shared);
         let mut seen_tf = with alloc = fn_alloc {
             guard(CapSet::with_capacity(16), alloc)
         };
-        let mut target_statics: Vec<ItemKey, SharedAlloc<'static>> = Vec::new_in(shared);
+        let mut target_statics: SharedVec<ItemKey> = SharedVec::new_in(shared);
         let mut seen_ts = with alloc = fn_alloc {
             guard(CapSet::with_capacity(8), alloc)
         };
-        let mut target_tls: Vec<ItemKey, SharedAlloc<'static>> = Vec::new_in(shared);
+        let mut target_tls: SharedVec<ItemKey> = SharedVec::new_in(shared);
         let mut seen_tt = with alloc = fn_alloc {
             guard(CapSet::with_capacity(4), alloc)
         };
-        let mut extra_walk_funcs: Vec<(Symbol, ItemKey, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-            Vec::new_in(shared);
-        let mut extra_walk_statics: Vec<(Symbol, ItemKey), SharedAlloc<'static>> = Vec::new_in(shared);
-        let mut extra_walk_tls: Vec<(Symbol, ItemKey), SharedAlloc<'static>> = Vec::new_in(shared);
-        let mut unresolved_targets: Vec<CodeTarget, SharedAlloc<'static>> = Vec::new_in(shared);
+        let mut extra_walk_funcs: SharedVec<(Symbol, ItemKey, SharedVec<u8>)> =
+            SharedVec::new_in(shared);
+        let mut extra_walk_statics: SharedVec<(Symbol, ItemKey)> = SharedVec::new_in(shared);
+        let mut extra_walk_tls: SharedVec<(Symbol, ItemKey)> = SharedVec::new_in(shared);
+        let mut unresolved_targets: SharedVec<CodeTarget> = SharedVec::new_in(shared);
 
         let mut check_target = |t: CodeTarget| match t.space {
             Space::Func => {
@@ -4261,12 +4270,12 @@ impl CompileSession {
                 if let Some(&(item, name)) = decl_map.get(&t.symbol)
                     .or_else(|| walk_row.and_then(|&row| walk_func_decls_slice.get(row)))
                 {
-                    target_func_decls.push((item, Vec::from_slice_in(name, shared)));
+                    target_func_decls.push_in((item, SharedVec::from_slice_in(name, shared)));
                     if walk_row.is_none() {
-                        extra_walk_funcs.push((t.symbol, item, Vec::from_slice_in(name, shared)));
+                        extra_walk_funcs.push_in((t.symbol, item, SharedVec::from_slice_in(name, shared)));
                     }
                 } else if walk_row.is_none() {
-                    unresolved_targets.push(t);
+                    unresolved_targets.push_in(t);
                 }
             }
             Space::Static | Space::Tls => {
@@ -4283,12 +4292,12 @@ impl CompileSession {
                 }
                 let in_walk = walk_sym_index_ref.contains_key(&t.symbol.0);
                 if let Some(&item) = index.get(&t.symbol) {
-                    targets.push(item);
+                    targets.push_in(item);
                     if !in_walk {
-                        extra.push((t.symbol, item));
+                        extra.push_in((t.symbol, item));
                     }
                 } else if !in_walk {
-                    unresolved_targets.push(t);
+                    unresolved_targets.push_in(t);
                 }
             }
             Space::Vtable | Space::Outside | Space::WeakOutside => {}
@@ -4358,7 +4367,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
             let mut decl_map = with alloc = fn_alloc {
                 guard(CapMap::<Symbol, (ItemKey, &[u8])>::with_capacity(ib.declared.len().max(8)), alloc)
             };
-            add_declarations(&mut decl_map.0, &ib.declared, fn_alloc);
+            add_declarations(&mut decl_map.0, ib.declared.as_slice(), fn_alloc);
             let abi_opts = OptRecordAbiOpts {
                 is_hot: plan.emit_profile != EmitProfile::Fast,
                 ..OptRecordAbiOpts::for_machine(machine)
@@ -4366,7 +4375,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
             let loop_heat = with alloc = fn_alloc { compute_loop_heat(view) };
             let heat = plan.heat(view, Some(loop_heat));
             let (mut item, targets) = CompileSession::emit_lto(
-                plan, heat, Vec::new_in(shared), VtableData::copy(&ib.vtable_data, shared, fn_alloc).rows,
+                plan, heat, SharedVec::new_in(shared), VtableData::copy(&ib.vtable_data, shared, fn_alloc).rows,
                 verified, resolved, routines, &[], abi_opts, &mut decl_map.0,
                 EmitWalk {
                     tls_getter, tls_desc, symbols: walk_sym_index_ref, declarations: walk_func_decls_slice,
@@ -4434,22 +4443,22 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
     };
     let my_scc = node_scc_slice.get(orig.node_idx).copied().unwrap_or(u32::MAX);
 
-    let mut funcs_owned: Vec<BuiltCallee, SharedAlloc<'static>> =
-        Vec::with_capacity_in(orig.funcs.len() + opt.imported_refs().len(), shared);
-    funcs_owned.extend_from_slice(orig.funcs.as_slice());
-    let mut c_text = Vec::from_slice_in(&orig.c_text, shared);
-    let mut statics = Vec::from_slice_in(&orig.statics, shared);
+    let mut funcs_owned: SharedVec<BuiltCallee> =
+        SharedVec::with_capacity_in(orig.funcs.len() + opt.imported_refs().len(), shared);
+    funcs_owned.extend_from_slice_in(orig.funcs.as_slice());
+    let mut c_text = SharedVec::from_slice_in(&orig.c_text, shared);
+    let mut statics = SharedVec::from_slice_in(&orig.statics, shared);
     let mut foreign_data = ForeignStaticData::copy(
         orig.symbol, &orig.c_text, &orig.c_statics.rows, shared, fn_alloc,
     )?;
-    let mut vtables = Vec::from_slice_in(&orig.vtables, shared);
+    let mut vtables = SharedVec::from_slice_in(&orig.vtables, shared);
     let mut data = VtableData::copy(&orig.vtable_data, shared, fn_alloc);
-    let mut tls = Vec::from_slice_in(&orig.tls, shared);
+    let mut tls = SharedVec::from_slice_in(&orig.tls, shared);
 
     let mut decl_map = with alloc = fn_alloc {
         guard(CapMap::<Symbol, (ItemKey, &[u8])>::with_capacity(orig.declared.len().saturating_mul(2).max(8)), alloc)
     };
-    add_declarations(&mut decl_map.0, &orig.declared, fn_alloc);
+    add_declarations(&mut decl_map.0, orig.declared.as_slice(), fn_alloc);
     let mut declaration_sources = guard(CapSet::new(), fn_alloc);
 
     let mut append_c_str = |s: &str, ref_id: u32| -> Result<(u32, u32), ParLtoErr> {
@@ -4463,7 +4472,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             what: "imported C symbol len",
             ref_id,
         })?;
-        c_text.extend_from_slice(s.as_bytes());
+        c_text.extend_from_slice_in(s.as_bytes());
         Ok((start, len))
     };
 
@@ -4483,9 +4492,8 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             batch_by_sym_ref,
             frontier_ref,
         )?;
-        let (src_rec, src_decls): (RefRec, &[DeclaredRow]) = match resolved {
-            RefOriginSource::Batch(src, rec) => (rec, src.declared.as_slice()),
-            RefOriginSource::Frontier(src, rec) => (rec, src.declared.as_slice()),
+        let src_rec = match resolved {
+            RefOriginSource::Batch(_, rec) | RefOriginSource::Frontier(_, rec) => rec,
         };
         if RefKind::from_word(src_rec.kind) != Some(kind) {
             return Err(ParLtoErr::RefKindMismatch {
@@ -4493,8 +4501,17 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 ref_id: imp.caller_ref.0,
             });
         }
-        if first_source(&mut declaration_sources, src_decls) {
-            add_declarations(&mut decl_map.0, src_decls, fn_alloc);
+        match resolved {
+            RefOriginSource::Batch(src, _) => {
+                if first_source(&mut declaration_sources, src.declared.as_slice()) {
+                    add_declarations(&mut decl_map.0, src.declared.as_slice(), fn_alloc);
+                }
+            }
+            RefOriginSource::Frontier(src, _) => {
+                if first_source(&mut declaration_sources, src.declared.as_slice()) {
+                    add_declarations(&mut decl_map.0, src.declared.as_slice(), fn_alloc);
+                }
+            }
         }
         let src_place = usize::try_from(src_rec.place).map_err(|_| bad_ref("origin ref place"))?;
         match kind {
@@ -4521,8 +4538,8 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             }
             RefKind::Vtable => {
                 let (symbols, src_vt_data) = match resolved {
-                    RefOriginSource::Batch(src, _) => (&src.vtables, &src.vtable_data),
-                    RefOriginSource::Frontier(src, _) => (&src.vtables, &src.vtable_data),
+                    RefOriginSource::Batch(src, _) => (src.vtables.as_slice(), &src.vtable_data),
+                    RefOriginSource::Frontier(src, _) => (src.vtables.as_slice(), &src.vtable_data),
                 };
                 let &vsym = symbols.get(src_place).ok_or_else(|| bad_ref("origin vtable symbol"))?;
                 put_at(&mut vtables, place, vsym, orig.symbol.0, "imported vtable place", imp.caller_ref.0)?;
@@ -4715,7 +4732,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         let mut seen_ib = with alloc = fn_alloc {
             guard(CapSet::with_capacity(16), alloc)
         };
-        let mut ib_decls: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::new_in(shared);
+        let mut ib_decls: SharedVec<(ItemKey, SharedVec<u8>)> = SharedVec::new_in(shared);
         let mut push_ib_decl = |fsym: Symbol| {
             if fsym == tls_getter || !(with alloc = fn_alloc { seen_ib.0.insert(fsym) }) {
                 return;
@@ -4724,7 +4741,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 let &row = walk_sym_index_ref.get(&fsym.0)?;
                 walk_func_decls_slice.get(row)
             }) {
-                ib_decls.push((t, Vec::from_slice_in(ns, shared)));
+                ib_decls.push_in((t, SharedVec::from_slice_in(ns, shared)));
             }
         };
         for f in funcs_owned.iter() {
@@ -4765,7 +4782,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         }));
     }
 
-    let mut hot_callees: Vec<Symbol, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut hot_callees: SharedVec<Symbol> = SharedVec::new_in(shared);
     if heat.can_receive_caller_bonus {
         for b in 0..view.blocks() {
             let Ok(b_u32) = u32::try_from(b) else { break };
@@ -4799,7 +4816,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                                     max_adj_hops,
                                 )
                             {
-                                hot_callees.push(csym);
+                                hot_callees.push_in(csym);
                             }
                         }
                     }
@@ -4860,16 +4877,16 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
     )?;
 
     let inline_body = if inlineable {
-        let mut ib_decls = Vec::with_capacity_in(targets.funcs.len(), shared);
+        let mut ib_decls = SharedVec::with_capacity_in(targets.funcs.len(), shared);
         for (t, n) in targets.funcs.iter() {
-            ib_decls.push((*t, Vec::from_slice_in(n, shared)));
+            ib_decls.push_in((*t, SharedVec::from_slice_in(n, shared)));
         }
         for f in funcs_owned.iter() {
             if let BuiltCallee::Symbol(fsym) = *f {
                 let inserted = with alloc = fn_alloc { targets.seen_tf.0.insert(fsym) };
                 if inserted {
                     if let Some(&(t, ns)) = decl_map.0.get(&fsym) {
-                        ib_decls.push((t, Vec::from_slice_in(ns, shared)));
+                        ib_decls.push_in((t, SharedVec::from_slice_in(ns, shared)));
                     }
                 }
             }
@@ -4903,7 +4920,7 @@ struct DeferredMeta {
     emit_profile: EmitProfile,
     inlined_bodies: usize,
     pgo_body_weight: u64,
-    post_lto_deps: Vec<usize, SharedAlloc<'static>>,
+    post_lto_deps: SharedVec<usize>,
     unkeyed_ib: Option<InlineBody>,
 }
 
@@ -4914,7 +4931,7 @@ struct RepEmitRecord {
     heat: BodyHeat,
     pgo_body_weight: u64,
     inlined_bodies: usize,
-    hot_callees: Vec<Symbol, SharedAlloc<'static>>,
+    hot_callees: SharedVec<Symbol>,
     force_emitted: bool,
 }
 
@@ -4928,7 +4945,7 @@ struct CachedHitSink<'w, 'wa, 'a, 'm> {
     pgo: &'m mut PgoLog<'a>,
     extra: &'m mut ExtraWalkSink<'w, 'wa, 'a>,
     out_rows: &'m mut Vec<LtoRowResult, SharedAlloc<'static>>,
-    deferred_cached_nodes: &'m mut Vec<usize, SharedAlloc<'static>>,
+    deferred_cached_nodes: &'m mut SharedVec<usize>,
 }
 
 fn mark_adj_live(nodes: &mut NodeTable, adj_offsets: &[u32], adj: &[u32], u: usize) {
@@ -4961,7 +4978,7 @@ impl CachedHitSink<'_, '_, '_, '_> {
                 if let Some(slot) = self.nodes.flags_mut().get_mut(u) {
                     slot.set(NodeFlags::DEFERRED_CACHED);
                 }
-                self.deferred_cached_nodes.push(u);
+                self.deferred_cached_nodes.push_in(u);
                 return;
             }
             CachedLtoStatus::Optimized => {}
@@ -4985,21 +5002,21 @@ impl CachedHitSink<'_, '_, '_, '_> {
     fn absorb_parallel(&mut self, m: ParProbedMember) {
         let sym = m.member.heat.symbol;
         self.record_member(m.u, m.row, m.chosen_key, m.member);
-        for target in m.live_targets {
+        for target in m.live_targets.into_items() {
             if let Some(slot) = self.nodes.flags_mut().get_mut(target) {
                 slot.set(NodeFlags::LIVE_AFTER_INLINE);
             }
         }
-        for csym in m.hot_callees {
+        for csym in m.hot_callees.into_items() {
             self.pgo.record_hot_edge(sym, csym);
         }
-        for (t, n) in m.declared {
+        for (t, n) in m.declared.into_items() {
             self.extra.record_func(m.row, t, n.as_slice());
         }
-        for item in m.target_statics {
+        for item in m.target_statics.into_items() {
             self.extra.record_static(item);
         }
-        for item in m.target_tls {
+        for item in m.target_tls.into_items() {
             self.extra.record_tls(item);
         }
     }
@@ -5232,8 +5249,8 @@ where
 
     if !fallback_nodes.0.is_empty() {
         fallback_slab = InMemoryLirSlab::with_rows_in(walk_len, shared);
-        let mut raw_to_decode: Vec<(usize, usize, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-            Vec::new_in(shared);
+        let mut raw_to_decode: SharedVec<(usize, usize, [u8; 32], SharedVec<u8>)> =
+            SharedVec::new_in(shared);
         let mut missing_nodes = guard(CapVec::new(), alloc);
         let mut missing_rows = guard(CapVec::new(), alloc);
         let mut install = |u: usize, row: usize, im: InMemoryBuiltLir| {
@@ -5270,10 +5287,10 @@ where
                 install(u, row, im);
                 continue;
             }
-            let mut copied_raw: Option<([u8; 32], Vec<u8, SharedAlloc<'static>>)> = None;
+            let mut copied_raw: Option<([u8; 32], SharedVec<u8>)> = None;
             if let Some(key) = lir_key {
                 let hit = cache_get_slice_or_copy(cache, key, shared, |bytes| {
-                    copied_raw = Some((key, Vec::from_slice_in(bytes, shared)));
+                    copied_raw = Some((key, SharedVec::from_slice_in(bytes, shared)));
                 });
                 if hit {
                     if copied_raw.is_none() {
@@ -5287,10 +5304,10 @@ where
             } else if let Some(bytes) = cache.unkeyed_lir(row) {
                 let sym_key = nodes.symbols().get(u).map_or([0u8; 32], |s| s.0);
                 times.lir_hits = times.lir_hits.saturating_add(1);
-                copied_raw = Some((sym_key, Vec::from_slice_in(bytes, shared)));
+                copied_raw = Some((sym_key, SharedVec::from_slice_in(bytes, shared)));
             }
             if let Some((key, buf)) = copied_raw {
-                raw_to_decode.push((u, row, key, buf));
+                raw_to_decode.push_in((u, row, key, buf));
             } else {
                 with alloc = alloc {
                     missing_nodes.0.push(u);
@@ -5341,8 +5358,8 @@ where
                     ref_id: built_batch.len().saturate::<u32>(),
                 });
             }
-            let mut lir_puts_owned: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-                Vec::with_capacity_in(missing_nodes.0.len(), shared);
+            let mut lir_puts_owned: SharedVec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>)> =
+                SharedVec::with_capacity_in(missing_nodes.0.len(), shared);
             for ((&u, &row), (built, declared)) in
                 missing_nodes.0.iter().zip(missing_rows.0.iter()).zip(built_batch.into_iter())
             {
@@ -5355,7 +5372,7 @@ where
                             }),
                         })?;
                     let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
-                    lir_puts_owned.push((is_tc, key, encoded));
+                    lir_puts_owned.push_in((is_tc, key, encoded));
                 }
                 install(u, row, InMemoryBuiltLir { built, declared });
             }
@@ -5407,7 +5424,7 @@ fn finish_deferred_emit_phase<'w, 'wa, 'a, B, R, C>(
     adj: &[u32],
     frontier: &mut CapMap<[u8; 32], InlineBody>,
     deferred_meta: &mut CapMap<usize, DeferredMeta>,
-    deferred_cached_nodes: &mut Vec<usize, SharedAlloc<'static>>,
+    deferred_cached_nodes: &mut SharedVec<usize>,
     machine: Machine,
     tls_getter: Symbol,
     tls_desc: Symbol,
@@ -5563,7 +5580,7 @@ where
         }
     }
 
-    let mut surviving: Vec<SurvivingDeferredInput, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut surviving: SharedVec<SurvivingDeferredInput> = SharedVec::new_in(shared);
     for u in 0..num_nodes {
         let flags = nodes.flags().get(u).copied().unwrap_or(NodeFlags::EMPTY);
         if !flags.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
@@ -5611,7 +5628,7 @@ where
             metadata.ok_or(ExportLtoError::CorruptCache { what: "BLZOLT01 InlineOnly", key })?
         };
         let escape_mask = nodes.escape_masks().get(u).copied().unwrap_or(u64::MAX);
-        surviving.push(SurvivingDeferredInput {
+        surviving.push_in(SurvivingDeferredInput {
             plan: EmitPlan {
                 node_idx: u,
                 row,
@@ -5646,8 +5663,8 @@ where
             shared,
         )?;
 
-        let mut surv_puts: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-            Vec::with_capacity_in(surv_results.len(), shared);
+        let mut surv_puts: SharedVec<(bool, [u8; 32], SharedVec<u8>)> =
+            SharedVec::with_capacity_in(surv_results.len(), shared);
         for res in surv_results {
             let item = res.map_err(ExportLtoError::from)?;
             absorb_emitted(
@@ -5672,7 +5689,7 @@ fn probe_all_sccs_cache_hits<'w, 'wa, 'a, R, C>(
     node_by_sym: &SymIndexMap,
     adj_offsets: &[u32],
     adj: &[u32],
-    deferred_cached_nodes: &mut Vec<usize, SharedAlloc<'static>>,
+    deferred_cached_nodes: &mut SharedVec<usize>,
     optimized_bodies: &mut usize,
     total_inlined: &mut usize,
     cached_sccs: &mut usize,
@@ -5749,7 +5766,7 @@ where
                 ParProbeScc::Corrupt(key) => return Err(corrupt(key)),
                 ParProbeScc::Miss => return miss(),
                 ParProbeScc::Hit(members) => {
-                    for m in members {
+                    for m in members.into_items() {
                         touch(m.is_tc, m.chosen_key);
                         hit_sink.absorb_parallel(m);
                     }
@@ -5845,7 +5862,7 @@ enum SccMemberOutcome {
         node_idx: usize,
         is_toolchain: bool,
         lto_key: Option<[u8; 32]>,
-        encoded_skipped: Option<Vec<u8, SharedAlloc<'static>>>,
+        encoded_skipped: Option<SharedVec<u8>>,
     },
     ForceDeadStripped {
         node_idx: usize,
@@ -5859,11 +5876,11 @@ enum SccMemberOutcome {
 /// Completed output of one missed SCC published lock-free into [`DagOutputs`] for immediate
 /// consumption by caller SCCs without any batch barrier.
 struct SccCompleted {
-    members: Vec<SccMemberOutcome, SharedAlloc<'static>>,
+    members: SharedVec<SccMemberOutcome>,
     lir_hits: usize,
     inline_ns: u64,
     emit_ns: u64,
-    touched_lir_keys: Vec<(bool, [u8; 32]), SharedAlloc<'static>>,
+    touched_lir_keys: SharedVec<(bool, [u8; 32])>,
 }
 
 impl SccCompleted {
@@ -6315,7 +6332,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                         scratch,
                     )?;
                     let Some(args) = arguments else { return Some(hash) };
-                    let mut declared = Vec::new_in(scratch);
+                    let mut declared = crate::guarded::OwnedVec::new_in(scratch);
                     codec::put_declared_rows(&mut declared, im.declared.as_slice())?;
                     quotient_lir_hash(
                         args, flags, hash, im.built.func.view(),
@@ -6461,13 +6478,13 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
     if dedup_plan.folded_count == 0 {
         return Ok(());
     }
-    let mut dedup_puts: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-        Vec::new_in(shared);
+    let mut dedup_puts: SharedVec<(bool, [u8; 32], SharedVec<u8>)> =
+        SharedVec::new_in(shared);
 
     let copy_cached = |key| {
         let mut bytes = None;
         let hit = cache_get_slice_or_copy(cache, key, shared, |slice| {
-            bytes = Some(Vec::from_slice_in(slice, shared));
+            bytes = Some(SharedVec::from_slice_in(slice, shared));
         });
         (hit, bytes)
     };
@@ -6501,7 +6518,7 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
                     node_lto_keys.get(u).copied().flatten(),
                 ) {
                     if let (_, Some(buf)) = copy_cached(inline_only_lto_key(rep_k)) {
-                        dedup_puts.push((dup_is_tc, inline_only_lto_key(dup_k), buf));
+                        dedup_puts.push_in((dup_is_tc, inline_only_lto_key(dup_k), buf));
                     }
                 }
             }
@@ -6545,7 +6562,7 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
                                 let (true, Some(buf)) = copy_cached(rep_key) else {
                                     return Err(ExportLtoError::CacheRecordGone { key: rep_key });
                                 };
-                                dedup_puts.push((dup_is_tc, dup_persist_key, buf));
+                                dedup_puts.push_in((dup_is_tc, dup_persist_key, buf));
                                 chosen_key = dup_persist_key;
                             }
                         }
@@ -6576,7 +6593,7 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
         // `rep` was Skipped (baseline `HomeCodeStore` record kept): mirror tombstone if safe.
         if !diff_sym {
             if let Some(dk) = node_lto_keys.get(u).copied().flatten() {
-                dedup_puts.push((dup_is_tc, dk, encode_lto_scc_skipped(shared)));
+                dedup_puts.push_in((dup_is_tc, dk, encode_lto_scc_skipped(shared)));
             }
         }
     }
@@ -6777,12 +6794,12 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
     let hot_max_adj_hops = if is_thin { 1 } else { opts.policy.max_depth.saturating_add(1) };
     let comp_len = comp.len();
     let is_single_scc = comp_len == 1;
-    let mut members_out: Vec<SccMemberOutcome, SharedAlloc<'static>> =
-        Vec::with_capacity_in(comp_len, shared);
-    let mut touched_lir_keys: Vec<(bool, [u8; 32]), SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut members_out: SharedVec<SccMemberOutcome> =
+        SharedVec::with_capacity_in(comp_len, shared);
+    let mut touched_lir_keys: SharedVec<(bool, [u8; 32])> = SharedVec::new_in(shared);
     let mut worker_lir_hits = 0usize;
 
-    let mut scc_origins: Vec<BatchOrigin, SharedAlloc<'static>> = Vec::with_capacity_in(comp_len, shared);
+    let mut scc_origins: SharedVec<BatchOrigin> = SharedVec::with_capacity_in(comp_len, shared);
     let mut mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> =
         Vec::with_capacity_in(comp_len, shared);
     let mut scc_by_sym: SymIndexMap =
@@ -6805,7 +6822,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
         if src != MissedLirSource::FallbackSlab {
             worker_lir_hits = worker_lir_hits.saturating_add(1);
             if let Some(key) = lir_key {
-                touched_lir_keys.push((is_tc, key));
+                touched_lir_keys.push_in((is_tc, key));
             }
         }
 
@@ -6818,7 +6835,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
         };
         if !normal_keep && !lir_only {
             let encoded_skipped = lto_key.map(|_| encode_lto_scc_skipped(shared));
-            members_out.push(SccMemberOutcome::Skipped {
+            members_out.push_in(SccMemberOutcome::Skipped {
                 node_idx: u,
                 is_toolchain: is_tc,
                 lto_key,
@@ -6837,7 +6854,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             && !dedup_has_live_dup.get(u).copied().unwrap_or(false)
             && node_remaining_callers.get(u).copied().unwrap_or(0) == 0
         {
-            members_out.push(SccMemberOutcome::ForceDeadStripped {
+            members_out.push_in(SccMemberOutcome::ForceDeadStripped {
                 node_idx: u,
                 row,
                 symbol: sym,
@@ -6853,14 +6870,12 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             .iter()
             .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
             .count();
-        let mut orig_refs: Vec<RefRec, SharedAlloc<'static>> =
-            Vec::with_capacity_in(built.func.refs.len(), shared);
-        orig_refs.extend_from_slice(built.func.refs.as_slice());
+        let orig_refs = SharedVec::from_slice_in(built.func.refs.as_slice(), shared);
 
         let b_idx = scc_origins.len();
         scc_by_sym.insert(sym.0, b_idx);
         mod_bodies.push(ModuleBody { id: BodyId(sym.0), func: built.func });
-        scc_origins.push(BatchOrigin {
+        scc_origins.push_in(BatchOrigin {
             node_idx: u,
             row,
             symbol: sym,
@@ -6933,18 +6948,18 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
         Ok(optimized)
     };
     // A present None slot keeps the original function without cloning it.
-    let push_cold = |out: &mut Vec<BatchLtoBody, SharedAlloc<'static>>, func, optimized| {
+    let push_cold = |out: &mut SharedVec<BatchLtoBody>, func, optimized| {
         if let Some(body) = optimized {
-            out.push(body);
+            out.push_in(body);
         } else {
-            out.push(BatchLtoBody::ColdFast {
+            out.push_in(BatchLtoBody::ColdFast {
                 func,
-                imported_refs: Vec::new_in(shared),
+                imported_refs: SharedVec::new_in(shared),
                 inlined_bodies: 0,
             });
         }
     };
-    let lto_bodies: Vec<BatchLtoBody, SharedAlloc<'static>> = if hot_count == 0 {
+    let lto_bodies: SharedVec<BatchLtoBody> = if hot_count == 0 {
         let mut cold_indices = with alloc = scratch {
             guard(CapVec::<usize>::with_capacity(bn), alloc)
         };
@@ -6957,8 +6972,8 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             cold_indices.0.as_slice(), ColdFuncSource::All(mod_bodies.as_slice()),
             scc_origins.as_slice(), &mut inline_ns,
         )?;
-        let mut out = Vec::with_capacity_in(bn, shared);
-        for (mb, opt_cold) in mod_bodies.into_iter().zip(optimized_cold.into_iter()) {
+        let mut out = SharedVec::with_capacity_in(bn, shared);
+        for (mb, opt_cold) in mod_bodies.into_iter().zip(optimized_cold.into_items()) {
             push_cold(&mut out, mb.func, opt_cold);
         }
         out
@@ -7032,9 +7047,9 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 }
             }
             let lto = optimize_hot(mod_bodies, hot_rows.0.as_slice(), &[], &mut inline_ns)?;
-            let mut out = Vec::with_capacity_in(lto.bodies.len(), shared);
+            let mut out = SharedVec::with_capacity_in(lto.bodies.len(), shared);
             for opt in lto.bodies {
-                out.push(BatchLtoBody::Hot(opt));
+                out.push_in(BatchLtoBody::Hot(opt));
             }
             out
         } else {
@@ -7043,10 +7058,8 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             let mut hot_rows = with alloc = scratch {
                 guard(CapVec::<usize>::with_capacity(hot_count), alloc)
             };
-            let mut cold_batch_funcs: Vec<
-                Option<blaze_lir::Func<SharedAlloc<'static>>>,
-                SharedAlloc<'static>,
-            > = Vec::with_capacity_in(bn, shared);
+            let mut cold_batch_funcs: SharedVec<Option<blaze_lir::Func<SharedAlloc<'static>>>> =
+                SharedVec::with_capacity_in(bn, shared);
             let mut cold_indices = with alloc = scratch {
                 guard(CapVec::<usize>::with_capacity(bn.saturating_sub(hot_count)), alloc)
             };
@@ -7058,12 +7071,12 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                     with alloc = scratch {
                         hot_rows.0.push(origin.row);
                     }
-                    cold_batch_funcs.push(None);
+                    cold_batch_funcs.push_in(None);
                 } else {
                     with alloc = scratch {
                         cold_indices.0.push(b_idx);
                     }
-                    cold_batch_funcs.push(Some(mb.func));
+                    cold_batch_funcs.push_in(Some(mb.func));
                 }
             }
             let lto = optimize_hot(
@@ -7073,10 +7086,10 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 cold_indices.0.as_slice(), ColdFuncSource::Filtered(cold_batch_funcs.as_slice()),
                 scc_origins.as_slice(), &mut inline_ns,
             )?;
-            let mut cold_opt_iter = optimized_cold.into_iter();
+            let mut cold_opt_iter = optimized_cold.into_items();
             let mut hot_iter = lto.bodies.into_iter();
-            let mut out = Vec::with_capacity_in(bn, shared);
-            for (b_idx, cold_opt) in cold_batch_funcs.into_iter().enumerate() {
+            let mut out = SharedVec::with_capacity_in(bn, shared);
+            for (b_idx, cold_opt) in cold_batch_funcs.into_items().enumerate() {
                 let missing = |what| DagSccErr::Par(ParLtoErr::BadRef {
                     symbol: scc_origins.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
                     what,
@@ -7089,7 +7102,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 } else {
                     let hot = hot_iter.next()
                         .ok_or_else(|| missing("missing hot LTO body after mixed-SCC merge"))?;
-                    out.push(BatchLtoBody::Hot(hot));
+                    out.push_in(BatchLtoBody::Hot(hot));
                 }
             }
             out
@@ -7125,10 +7138,10 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
     };
     let max_adj_hops = hot_max_adj_hops;
     let emit_order = lpt_emit_order(lto_bodies.as_slice(), scc_origins.as_slice(), scratch);
-    let mut emitted_by_bidx: Vec<Option<Result<SccMemberOutcome, ParLtoErr>>, SharedAlloc<'static>> =
-        Vec::with_capacity_in(bn, shared);
+    let mut emitted_by_bidx: SharedVec<Option<Result<SccMemberOutcome, ParLtoErr>>> =
+        SharedVec::with_capacity_in(bn, shared);
     for _ in 0..bn {
-        emitted_by_bidx.push(None);
+        emitted_by_bidx.push_in(None);
     }
     let t_emit = now_ns();
     for &b_idx in emit_order.0.iter() {
@@ -7170,7 +7183,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
     }
     let emit_ns = now_ns().saturating_sub(t_emit);
 
-    for (b_idx, slot) in emitted_by_bidx.into_iter().enumerate() {
+    for (b_idx, slot) in emitted_by_bidx.into_items().enumerate() {
         let Some(res) = slot else {
             return Err(DagSccErr::Par(ParLtoErr::BadRef {
                 symbol: scc_origins.get(b_idx).map_or([0u8; 32], |o| o.symbol.0),
@@ -7178,7 +7191,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
                 ref_id: b_idx.saturate::<u32>(),
             }));
         };
-        members_out.push(res.map_err(DagSccErr::Par)?);
+        members_out.push_in(res.map_err(DagSccErr::Par)?);
     }
 
     // Multi-node recursive SCC: compute conservative SCC-union `CallClobbers` and patch
@@ -7231,7 +7244,7 @@ fn absorb_emitted<'w, 'wa, 'a>(
     rep_emit_records: &mut CapMap<usize, RepEmitRecord>,
     rep_needs_record: &[bool],
     times: &mut ExportLtoTimes,
-    batch_puts_owned: &mut Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
+    batch_puts_owned: &mut SharedVec<(bool, [u8; 32], SharedVec<u8>)>,
     shared: SharedAlloc<'static>,
 ) -> Result<(), ExportLtoError> {
     if let Some(what) = item.decode_err {
@@ -7302,7 +7315,7 @@ fn absorb_emitted<'w, 'wa, 'a>(
         if let Some(slot) = flags.get_mut(u) {
             slot.set_to(NodeFlags::HAS_INLINE_BODY, item.inline_body.is_some());
         }
-        for target in item.live_target_nodes {
+        for target in item.live_target_nodes.into_items() {
             if let Some(slot) = flags.get_mut(target) {
                 slot.set(NodeFlags::LIVE_AFTER_INLINE);
             }
@@ -7332,7 +7345,7 @@ fn absorb_emitted<'w, 'wa, 'a>(
 
     let persist_key = item.lto_key.map(|k| emitted_lto_key(k, item.force_emitted));
     if let (Some(key), Some(encoded)) = (persist_key, item.pre_encoded) {
-        batch_puts_owned.push((item.is_toolchain, key, encoded));
+        batch_puts_owned.push_in((item.is_toolchain, key, encoded));
         out_rows.push(LtoRowResult::Cached {
             row: item.row,
             symbol: item.symbol,
@@ -7374,8 +7387,8 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, C: ExportLtoCache>(
     shared: SharedAlloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<(u64, u64), ExportLtoError> {
-    let mut batch_puts_owned: Vec<(bool, [u8; 32], Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> =
-        Vec::new_in(shared);
+    let mut batch_puts_owned: SharedVec<(bool, [u8; 32], SharedVec<u8>)> =
+        SharedVec::new_in(shared);
 
     let mut inline_ns = 0u64;
     let mut emit_ns = 0u64;
@@ -7388,10 +7401,10 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, C: ExportLtoCache>(
         times.lir_hits = times.lir_hits.saturating_add(done.lir_hits);
         inline_ns = inline_ns.saturating_add(done.inline_ns);
         emit_ns = emit_ns.saturating_add(done.emit_ns);
-        for (is_tc, key) in done.touched_lir_keys {
+        for (is_tc, key) in done.touched_lir_keys.into_items() {
             cache.touch_with_class(is_tc, key);
         }
-        for member in done.members {
+        for member in done.members.into_items() {
             match member {
                 SccMemberOutcome::Skipped {
                     node_idx: u,
@@ -7411,7 +7424,7 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, C: ExportLtoCache>(
                     mark_adj_live(nodes, adj_offsets, adj, u);
                     times.emit_misses = times.emit_misses.saturating_add(1);
                     if let (Some(key), Some(encoded)) = (lto_key, encoded_skipped) {
-                        batch_puts_owned.push((is_toolchain, key, encoded));
+                        batch_puts_owned.push_in((is_toolchain, key, encoded));
                     }
                 }
                 SccMemberOutcome::ForceDeadStripped { node_idx: u, row, symbol } => {
@@ -7435,7 +7448,7 @@ fn absorb_dag_scc_outputs<'w, 'wa, 'a, C: ExportLtoCache>(
                         slot.set(NodeFlags::DEFERRED | NodeFlags::HAS_INLINE_BODY);
                     }
                     if let (Some(k), Some(encoded)) = (plan.lto_key, d.pre_encoded) {
-                        batch_puts_owned.push((plan.is_toolchain, inline_only_lto_key(k), encoded));
+                        batch_puts_owned.push_in((plan.is_toolchain, inline_only_lto_key(k), encoded));
                     }
                     let unkeyed_ib = if plan.lto_key.is_none() {
                         Some(ib)
@@ -7669,25 +7682,25 @@ fn build_pre_inline_body(
     let mut seen = with alloc = scratch {
         guard(CapSet::<Symbol>::with_capacity(im.declared.len().max(8)), alloc)
     };
-    let mut declared: Vec<DeclaredRow, SharedAlloc<'static>> =
-        Vec::with_capacity_in(im.declared.len(), shared);
+    let mut declared: SharedVec<(ItemKey, SharedVec<u8>)> =
+        SharedVec::with_capacity_in(im.declared.len(), shared);
     for (t, n) in im.declared.iter() {
         let fsym = crate::symbols::fn_symbol_of_name(n.as_slice());
         if fsym != tls_getter && (with alloc = scratch { seen.0.insert(fsym) }) {
-            declared.push((*t, Vec::from_slice_in(n.as_slice(), shared)));
+            declared.push_in((*t, SharedVec::from_slice_in(n.as_slice(), shared)));
         }
     }
     declared.sort_unstable_by(|a, b| (a.0, a.1.as_slice()).cmp(&(b.0, b.1.as_slice())));
 
     InlineBody::new(
         built.func.view().to_func_in(shared),
-        Vec::from_slice_in(built.funcs.as_slice(), shared),
-        Vec::from_slice_in(built.statics.as_slice(), shared),
+        SharedVec::from_slice_in(built.funcs.as_slice(), shared),
+        SharedVec::from_slice_in(built.statics.as_slice(), shared),
         Vec::from_slice_in(built.c_statics.as_slice(), shared),
-        Vec::from_slice_in(built.vtables.as_slice(), shared),
+        SharedVec::from_slice_in(built.vtables.as_slice(), shared),
         VtableData::copy(built.vtable_data.as_slice(), shared, scratch).rows,
-        Vec::from_slice_in(built.tls.as_slice(), shared),
-        Vec::from_slice_in(built.c_text.as_slice(), shared),
+        SharedVec::from_slice_in(built.tls.as_slice(), shared),
+        SharedVec::from_slice_in(built.c_text.as_slice(), shared),
         declared,
     )
 }
@@ -8082,8 +8095,8 @@ fn prepare_thin_schedule<'a, B: ExportLirBuilder, R: LtoRunner, C: ExportLtoCach
                 })
             })
             .map_err(ExportLtoError::Optimize)?;
-        let mut encoded_summaries: Vec<(bool, [u8; 32], [u8; 41]), SharedAlloc<'static>> =
-            Vec::new_in(shared);
+        let mut encoded_summaries: SharedVec<(bool, [u8; 32], [u8; 41])> =
+            SharedVec::new_in(shared);
         for (&u, sum_opt) in missed_slice.iter().zip(computed.into_iter()) {
             if let Some(sum) = sum_opt {
                 if let Some(slot) = summaries.0.get_mut(u) {
@@ -8091,7 +8104,7 @@ fn prepare_thin_schedule<'a, B: ExportLirBuilder, R: LtoRunner, C: ExportLtoCach
                 }
                 if let Some(Some(sk)) = summary_keys.0.get(u).copied() {
                     let is_tc = nodes.flags().get(u).is_some_and(|f| f.has(NodeFlags::TOOLCHAIN));
-                    encoded_summaries.push((is_tc, sk, encode_thin_summary(sum)));
+                    encoded_summaries.push_in((is_tc, sk, encode_thin_summary(sum)));
                 }
             }
         }
@@ -8214,7 +8227,7 @@ where
 
     let node_by_sym_ref = &node_by_sym;
     let direct_calls_ref = &direct_calls_of;
-    let per_node_edges: Vec<Vec<u32, SharedAlloc<'static>>, SharedAlloc<'static>> = runner
+    let per_node_edges: Vec<SharedVec<u32>, SharedAlloc<'static>> = runner
         .par_map(num_nodes, shared, |u, scratch| {
             let mut local = guard(CapVec::new(), scratch);
             if let Some(&row) = eligible_rows.get(u) {
@@ -8222,13 +8235,11 @@ where
                 local.0.sort_unstable();
                 dedup_sorted(&mut local.0);
             }
-            let mut out = Vec::with_capacity_in(local.0.len(), shared);
-            out.extend_from_slice(local.0.as_slice());
-            out
+            SharedVec::from_slice_in(local.0.as_slice(), shared)
         })
         .map_err(ExportLtoError::Optimize)?;
 
-    let total_edges: usize = per_node_edges.iter().map(Vec::len).sum();
+    let total_edges: usize = per_node_edges.iter().map(|edges| edges.len()).sum();
     let mut adj_offsets = with alloc = alloc {
         guard(CapVec::<u32>::with_capacity(num_nodes.saturating_add(1)), alloc)
     };
@@ -8333,13 +8344,13 @@ where
     let mut walk_sym_index = with alloc = Alloc::from(shared) {
         guard(CapMap::<[u8; 32], usize>::with_capacity(walk.len()), alloc)
     };
-    let mut walk_func_decls: Vec<(ItemKey, &[u8]), SharedAlloc<'static>> =
-        Vec::with_capacity_in(walk.len(), shared);
+    let mut walk_func_decls: SharedVec<(ItemKey, &[u8])> =
+        SharedVec::with_capacity_in(walk.len(), shared);
     for r in 0..walk.len() {
         with alloc = Alloc::from(shared) {
             walk_sym_index.0.insert(walk.symbol(r).0, r);
         }
-        walk_func_decls.push((walk.tabled(r), walk.name(r)));
+        walk_func_decls.push_in((walk.tabled(r), walk.name(r)));
     }
     let walk_sym_index_ref = &walk_sym_index.0;
     let walk_func_decls_slice = walk_func_decls.as_slice();
@@ -8352,7 +8363,7 @@ where
     let mut deferred_meta = with alloc = Alloc::from(shared) {
         guard(CapMap::<usize, DeferredMeta>::with_capacity(if is_thin { 0 } else { 256 }), alloc)
     };
-    let mut deferred_cached_nodes: Vec<usize, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut deferred_cached_nodes: SharedVec<usize> = SharedVec::new_in(shared);
 
     let mut out_rows: Vec<LtoRowResult, SharedAlloc<'static>> = Vec::with_capacity_in(num_nodes, shared);
     let mut pgo_log = PgoLog::with_capacity_in(num_nodes, alloc);
@@ -8596,10 +8607,10 @@ where
                 drop(thin_lir_slab);
                 dedup_plan = Some(plan);
 
-                let mut ordered_slots: Vec<Option<SccDagOutput>, SharedAlloc<'static>> =
-                    Vec::with_capacity_in(missed_nodes.0.len(), shared);
+                let mut ordered_slots: SharedVec<Option<SccDagOutput>> =
+                    SharedVec::with_capacity_in(missed_nodes.0.len(), shared);
                 for _ in 0..missed_nodes.0.len() {
-                    ordered_slots.push(None);
+                    ordered_slots.push_in(None);
                 }
                 for (orig_pos, out) in par_results {
                     if let Some(slot) = ordered_slots.get_mut(orig_pos) {
@@ -8608,7 +8619,7 @@ where
                 }
                 let mut ordered_results: Vec<SccDagOutput, SharedAlloc<'static>> =
                     Vec::with_capacity_in(missed_nodes.0.len(), shared);
-                for slot in ordered_slots {
+                for slot in ordered_slots.into_items() {
                     if let Some(out) = slot {
                         ordered_results.push(out);
                     }
@@ -9252,14 +9263,14 @@ mod tests {
         let shared = blaze_own::testing::heap().shared();
         let row = |id, start, weak| BuiltForeignStatic { item: ItemKey(id), start, len: 1, weak };
         let caller = [row(9, 0, true), row(1, 1, false), row(9, 2, false)];
-        let mut text = Vec::from_slice_in(b"abc", shared);
+        let mut text = SharedVec::from_slice_in(b"abc", shared);
         let Ok(mut data) = ForeignStaticData::copy(Symbol([0; 32]), &text, &caller, shared, scratch) else {
             panic!("valid caller names rejected");
         };
         for (id, name, weak) in [(4, b'd', false), (9, b'e', false), (2, b'f', true), (4, b'g', true)] {
             assert!(data.import(ItemKey(id), weak, || {
                 let start = u32::try_from(text.len()).unwrap();
-                text.push(name);
+                text.push_in(name);
                 Ok((start, 1))
             }).is_ok());
         }
@@ -9496,22 +9507,19 @@ mod tests {
             b.ret(&[y]);
             b.finish_checked().expect("valid leaf func")
         };
-        let mut funcs_v: Vec<BuiltCallee, SharedAlloc<'static>> = Vec::new_in(shared);
-        funcs_v.push(BuiltCallee::Symbol(Symbol::of_name("callee_x")));
-        let mut decl_name: Vec<u8, SharedAlloc<'static>> = Vec::new_in(shared);
-        decl_name.extend_from_slice(b"callee_x_name");
-        let mut decls: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::new_in(shared);
-        decls.push((ItemKey(0x1234), decl_name));
+        let mut funcs_v: SharedVec<BuiltCallee> = SharedVec::new_in(shared);
+        funcs_v.push_in(BuiltCallee::Symbol(Symbol::of_name("callee_x")));
+        let decls = [(ItemKey(0x1234), SharedVec::from_slice_in(b"callee_x_name", shared))];
         let ib = InlineBody {
             func: func.view().to_func_in(shared),
             funcs: funcs_v,
-            statics: Vec::new_in(shared),
+            statics: SharedVec::new_in(shared),
             c_statics: IndexedForeignStatics::new(Vec::new_in(shared)),
-            vtables: Vec::new_in(shared),
+            vtables: SharedVec::new_in(shared),
             vtable_data: Vec::new_in(shared),
-            tls: Vec::new_in(shared),
-            c_text: Vec::new_in(shared),
-            declared: Vec::new_in(shared),
+            tls: SharedVec::new_in(shared),
+            c_text: SharedVec::new_in(shared),
+            declared: SharedVec::new_in(shared),
             approx_bytes: 128,
         };
         let heat = BodyHeat {
@@ -9542,7 +9550,7 @@ mod tests {
             b"sealed-code-rec",
             vts.as_slice(),
             &[],
-            decls.as_slice(),
+            &decls,
             &statics,
             &tls,
             &hot_callees,
@@ -9870,7 +9878,7 @@ mod tests {
 
     struct MemCache {
         lir_keys: core::cell::RefCell<[Option<[u8; 32]>; 4]>,
-        store: core::cell::RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+        store: core::cell::RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
         gets: core::cell::Cell<usize>,
         shared: SharedAlloc<'static>,
     }
@@ -9897,8 +9905,7 @@ mod tests {
             Some(out)
         }
         fn put(&self, key: [u8; 32], bytes: &[u8]) {
-            let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
-            v.extend_from_slice(bytes);
+            let v = SharedVec::from_slice_in(bytes, self.shared);
             self.store.borrow_mut().insert(key, v);
         }
         fn now_ns(&self) -> u64 { 0 }
@@ -9924,7 +9931,7 @@ mod tests {
         let sym_outer = walk.symbol(r_outer);
         let sym_leaf = walk.symbol(r_leaf);
 
-        let make_code_rec = |callee: Option<Symbol>| -> Vec<u8, SharedAlloc<'static>> {
+        let make_code_rec = |callee: Option<Symbol>| -> SharedVec<u8> {
             let mut rec = Emitted::new_in(alloc);
             if let Some(c) = callee {
                 let t = rec.target(CodeTarget { space: Space::Func, symbol: c });
@@ -9939,9 +9946,7 @@ mod tests {
             let sealed = seal(rec).expect("seal");
             let mut tmp = crate::code_records::EncodedRecord::new_in(alloc);
             encode(&sealed, &mut tmp);
-            let mut bytes = Vec::with_capacity_in(tmp.len(), shared);
-            bytes.extend_from_slice(tmp.as_slice());
-            bytes
+            SharedVec::from_slice_in(tmp.as_slice(), shared)
         };
         let code_recs = [
             make_code_rec(Some(sym_outer)),
@@ -10169,7 +10174,7 @@ mod tests {
 
         struct StrictCache {
             lir_keys: [Option<[u8; 32]>; 2],
-            store: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            store: RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for StrictCache {
@@ -10188,8 +10193,7 @@ mod tests {
                     assert_eq!(prev.as_slice(), bytes, "Rule 21: TwoValues collision under key {key:?}");
                     return;
                 }
-                let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
-                v.extend_from_slice(bytes);
+                let v = SharedVec::from_slice_in(bytes, self.shared);
                 map.insert(key, v);
             }
             fn now_ns(&self) -> u64 { 0 }
@@ -10293,16 +10297,16 @@ mod tests {
         where
             F: Fn(usize, Alloc<'_>) -> T + Sync,
         {
-            let mut slots: Vec<Option<T>, SharedAlloc<'static>> = Vec::with_capacity_in(count, out_alloc);
+            let mut slots: SharedVec<Option<T>> = SharedVec::with_capacity_in(count, out_alloc);
             for _ in 0..count {
-                slots.push(None);
+                slots.push_in(None);
             }
             let scratch = blaze_own::testing::heap().alloc();
             for idx in (0..count).rev() {
                 slots[idx] = Some(f(idx, scratch));
             }
             let mut out = Vec::with_capacity_in(count, out_alloc);
-            for s in slots {
+            for s in slots.into_items() {
                 out.push(s.expect("slot filled"));
             }
             Ok(out)
@@ -10522,11 +10526,11 @@ mod tests {
         let node_indices = [10usize, 30, 5, 20];
         let add_counts = [1usize, 6, 32, 6];
         let mut mod_bodies: Vec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>> = Vec::with_capacity_in(4, shared);
-        let mut origins: Vec<BatchOrigin, SharedAlloc<'static>> = Vec::with_capacity_in(4, shared);
+        let mut origins: SharedVec<BatchOrigin> = SharedVec::with_capacity_in(4, shared);
         for i in 0..4 {
             let func = build_chain_func(add_counts[i]);
             mod_bodies.push(ModuleBody { id: BodyId(syms[i].0), func });
-            origins.push(BatchOrigin {
+            origins.push_in(BatchOrigin {
                 node_idx: node_indices[i],
                 row: i,
                 symbol: syms[i],
@@ -10535,7 +10539,7 @@ mod tests {
                 force_emitted: false,
                 lto_key: None,
                 orig_unreachables: 0,
-                orig_refs: Vec::new_in(shared),
+                orig_refs: SharedVec::new_in(shared),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
                 c_statics: IndexedForeignStatics::new(Vec::new_in(shared)),
@@ -11462,7 +11466,7 @@ mod tests {
         x64_e.relocs.push(Reloc { at: at_jmp, in_relro: false, kind: RelocKind::Pc32, target: 1, addend: -4 });
 
         declare_bzcode10(&mut x64_e, &AllInstanceDeclares).expect("declare x64");
-        let mut x64_bytes = Vec::new_in(alloc);
+        let mut x64_bytes = crate::code_records::EncodedRecord::new_in(alloc);
         encode_bzcode10(&seal_x86_64(x64_e).expect("seal x64"), &mut x64_bytes);
 
         let mut out = guard(CapVec::new(), alloc);
@@ -11495,7 +11499,7 @@ mod tests {
         a64_e.relocs.push(Reloc { at: tail_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: 1, addend: 0 });
 
         declare_bzcode10(&mut a64_e, &AllInstanceDeclares).expect("declare a64");
-        let mut a64_bytes = Vec::new_in(alloc);
+        let mut a64_bytes = crate::code_records::EncodedRecord::new_in(alloc);
         encode_bzcode10(&seal(a64_e).expect("seal a64"), &mut a64_bytes);
 
         with alloc = alloc { extract_direct_calls(a64_bytes.as_slice(), Arch::Arm64, &node_by_sym, &mut out.0); }
@@ -11686,13 +11690,13 @@ mod tests {
         // Strict shared cache emulating `HomeLtoCache` Rule-21 `TwoValues` rejection.
         struct StrictTwoTreeCache {
             producer: LtoProducerId,
-            row_lir_keys: Vec<[u8; 32], SharedAlloc<'static>>,
-            row_lir_bytes: Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
+            row_lir_keys: SharedVec<[u8; 32]>,
+            row_lir_bytes: SharedVec<Vec<u8, SharedAlloc<'static>>>,
             /// When `true`, `get` returns `None` for `hide_key` so the second worktree must
             /// re-emit `caller` and write it back to `records`, proving byte-for-byte identity
             /// (simulating an interleaved/cold-put race or cross-tree re-emission).
             hide_key: RefCell<Option<[u8; 32]>>,
-            records: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            records: RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
             two_values: RefCell<Option<([u8; 32], usize, usize, usize)>>,
             shared: SharedAlloc<'static>,
         }
@@ -11738,8 +11742,7 @@ mod tests {
                     }
                     return;
                 }
-                let mut copy = Vec::with_capacity_in(bytes.len(), self.shared);
-                copy.extend_from_slice(bytes);
+                let copy = SharedVec::from_slice_in(bytes, self.shared);
                 map.insert(key, copy);
             }
         }
@@ -11755,14 +11758,14 @@ mod tests {
         let leaf_v2_lir = encode_built_lir(&build_leaf(99), &[], shared).expect("encode leaf v2");
         let extra_lir = encode_built_lir(&build_direct_caller(sym_leaf), &[], shared).expect("encode extra");
 
-        let mut row_lir_keys1 = Vec::new_in(shared);
-        row_lir_keys1.push([0x10; 32]); // caller (identical across both worktrees!)
-        row_lir_keys1.push([0x21; 32]); // leaf v1
-        let mut row_lir_bytes1 = Vec::new_in(shared);
+        let mut row_lir_keys1 = SharedVec::new_in(shared);
+        row_lir_keys1.push_in([0x10; 32]); // caller (identical across both worktrees!)
+        row_lir_keys1.push_in([0x21; 32]); // leaf v1
+        let mut row_lir_bytes1 = SharedVec::new_in(shared);
         let mut caller_lir_copy = Vec::with_capacity_in(caller_lir.len(), shared);
         caller_lir_copy.extend_from_slice(caller_lir.as_slice());
-        row_lir_bytes1.push(caller_lir_copy);
-        row_lir_bytes1.push(leaf_v1_lir);
+        row_lir_bytes1.push_in(caller_lir_copy);
+        row_lir_bytes1.push_in(leaf_v1_lir);
 
         let cache = StrictTwoTreeCache {
             producer: LtoProducerId::for_tests(b"strict-two-tree-3076"),
@@ -11821,14 +11824,14 @@ mod tests {
         let r_extra2 = walk2.root::<()>((ItemKey(9003), b"extra_3076"), 16).unwrap();
         assert_eq!(walk2.symbol(r_leaf2), sym_leaf);
 
-        let mut row_lir_keys2 = Vec::new_in(shared);
-        row_lir_keys2.push([0x10; 32]); // SAME caller LIR key
-        row_lir_keys2.push([0x22; 32]); // CHANGED leaf_v2 LIR key
-        row_lir_keys2.push([0x33; 32]); // extra_caller
-        let mut row_lir_bytes2 = Vec::new_in(shared);
-        row_lir_bytes2.push(caller_lir);
-        row_lir_bytes2.push(leaf_v2_lir);
-        row_lir_bytes2.push(extra_lir);
+        let mut row_lir_keys2 = SharedVec::new_in(shared);
+        row_lir_keys2.push_in([0x10; 32]); // SAME caller LIR key
+        row_lir_keys2.push_in([0x22; 32]); // CHANGED leaf_v2 LIR key
+        row_lir_keys2.push_in([0x33; 32]); // extra_caller
+        let mut row_lir_bytes2 = SharedVec::new_in(shared);
+        row_lir_bytes2.push_in(caller_lir);
+        row_lir_bytes2.push_in(leaf_v2_lir);
+        row_lir_bytes2.push_in(extra_lir);
 
         let cache2 = StrictTwoTreeCache {
             producer: LtoProducerId::for_tests(b"strict-two-tree-3076"),
@@ -12400,7 +12403,7 @@ mod tests {
 
         struct EscCache {
             lir_keys: [[u8; 32]; 5],
-            records: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            records: RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for EscCache {
@@ -12414,15 +12417,14 @@ mod tests {
                 Some(false)
             }
             fn put(&self, key: [u8; 32], bytes: &[u8]) {
-                let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
-                v.extend_from_slice(bytes);
+                let v = SharedVec::from_slice_in(bytes, self.shared);
                 self.records.borrow_mut().insert(key, v);
             }
         }
 
         let mut map = Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(32) });
         for (k, p) in lir_keys.iter().zip(lir_payloads.into_iter()) {
-            map.insert(*k, p);
+            map.insert(*k, SharedVec::from_slice_in(p.as_slice(), shared));
         }
         let cache = EscCache { lir_keys, records: RefCell::new(map), shared };
 
@@ -12628,9 +12630,9 @@ mod tests {
                         ready.push(priorities[u], u32::try_from(u).unwrap());
                     }
                 }
-                let mut slots: Vec<Option<T>, SharedAlloc<'static>> = Vec::with_capacity_in(node_count, out_alloc);
+                let mut slots: SharedVec<Option<T>> = SharedVec::with_capacity_in(node_count, out_alloc);
                 for _ in 0..node_count {
-                    slots.push(None);
+                    slots.push_in(None);
                 }
                 let scratch = out_alloc.local();
                 while let Some((_, u_u32)) = ready.pop() {
@@ -12652,7 +12654,7 @@ mod tests {
                     }
                 }
                 let mut out = Vec::with_capacity_in(node_count, out_alloc);
-                for s in slots {
+                for s in slots.into_items() {
                     out.push(s.expect("slot filled"));
                 }
                 Ok(out)
@@ -12753,10 +12755,10 @@ mod tests {
                     ready_heap.push(priorities[u], u32::try_from(u).unwrap());
                 }
             }
-            let mut slots: Vec<bstd::sync::PublishOnce<T>, SharedAlloc<'static>> =
-                Vec::with_capacity_in(node_count, out_alloc);
+            let mut slots: SharedVec<bstd::sync::PublishOnce<T>> =
+                SharedVec::with_capacity_in(node_count, out_alloc);
             for _ in 0..node_count {
-                slots.push(bstd::sync::PublishOnce::new());
+                slots.push_in(bstd::sync::PublishOnce::new());
             }
 
             let label = if self.0.is_some() { "test: kahn ready" } else { "test: par kahn ready" };
@@ -12826,7 +12828,7 @@ mod tests {
             });
 
             let mut out = Vec::with_capacity_in(node_count, out_alloc);
-            for slot in slots {
+            for slot in slots.into_items() {
                 out.push(slot.into_inner().expect("slot published"));
             }
             Ok(out)
@@ -13110,9 +13112,9 @@ mod tests {
 
         struct DetCache {
             lir_keys: [[u8; 32]; 6],
-            lir_bytes: Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>,
+            lir_bytes: SharedVec<Vec<u8, SharedAlloc<'static>>>,
             lir_reads: AtomicUsize,
-            puts: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            puts: RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for DetCache {
@@ -13133,17 +13135,16 @@ mod tests {
                 Some(false)
             }
             fn put(&self, key: [u8; 32], bytes: &[u8]) {
-                let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
-                v.extend_from_slice(bytes);
+                let v = SharedVec::from_slice_in(bytes, self.shared);
                 self.puts.borrow_mut().insert(key, v);
             }
         }
 
-        let encode_all = || -> Vec<Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>> {
+        let encode_all = || -> SharedVec<Vec<u8, SharedAlloc<'static>>> {
             let built = make_all_built();
-            let mut v = Vec::with_capacity_in(6, shared);
+            let mut v = SharedVec::with_capacity_in(6, shared);
             for b in built.iter() {
-                v.push(encode_built_lir(b, &[], shared).expect("encode BLZLIR03"));
+                v.push_in(encode_built_lir(b, &[], shared).expect("encode BLZLIR03"));
             }
             v
         };
@@ -13228,7 +13229,7 @@ mod tests {
         }
         let cache_mem = DetCache {
             lir_keys,
-            lir_bytes: Vec::new_in(shared),
+            lir_bytes: SharedVec::new_in(shared),
             lir_reads: AtomicUsize::new(0),
             puts: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: Some(16) })),
             shared,
@@ -14273,7 +14274,7 @@ mod tests {
 
         struct ThinMemCache {
             lir_keys: RefCell<[Option<[u8; 32]>; 4]>,
-            store: RefCell<Map<[u8; 32], Vec<u8, SharedAlloc<'static>>, FixedState, SharedAlloc<'static>>>,
+            store: RefCell<Map<[u8; 32], SharedVec<u8>, FixedState, SharedAlloc<'static>>>,
             shared: SharedAlloc<'static>,
         }
         impl ExportLtoCache for ThinMemCache {
@@ -14291,8 +14292,7 @@ mod tests {
                 Some(out)
             }
             fn put(&self, key: [u8; 32], bytes: &[u8]) {
-                let mut v = Vec::with_capacity_in(bytes.len(), self.shared);
-                v.extend_from_slice(bytes);
+                let v = SharedVec::from_slice_in(bytes, self.shared);
                 self.store.borrow_mut().insert(key, v);
             }
         }

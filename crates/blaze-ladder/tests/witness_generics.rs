@@ -353,11 +353,11 @@ mod native_harness {
         let unwind = reg.writer().expect("unwind writer");
         let mut mem = NativeMemory::new(EmptyBind, a, shared, unwind).expect("NativeMemory::new");
         let mut mode = RunMode::new(a);
-        // RunMode writes actions into its allocator-parameterized output buffer.
-        let mut acts = blaze_own::Vec::new_in(a);
+        // RunMode writes actions through its capability sink.
+        let mut acts = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);
 
         let entry_sym = walk.symbol(0);
-        let _entry_slot = mode.start(entry_sym, &mut acts).expect("mode.start");
+        let _entry_slot = mode.start(entry_sym, &mut (&mut *acts, a)).expect("mode.start");
         for act in acts.iter() {
             if let Act::Stub { slot } = *act {
                 mem.stub(slot).expect("stub");
@@ -374,18 +374,17 @@ mod native_harness {
             sym_to_slot.insert(sym.0, SlotId(row as u32));
         }
 
-        // TierUpDown::encode requires blaze_own::Vec<u8, A>.
-        let mut wire = blaze_own::Vec::new_in(a);
+        let mut wire = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);
         let mut seq = 1u64;
         if enable_tier_up {
             TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: 4 }
-                .encode(seq, &mut wire)
+                .encode_into(seq, &mut (&mut *wire, a))
                 .expect("encode enable");
             seq += 1;
         }
-        Down::Declare { pairs: List::of(&decls) }.encode(seq, &mut wire).expect("declare");
+        Down::Declare { pairs: List::of(&decls) }.encode(seq, &mut (&mut *wire, a)).expect("declare");
         seq += 1;
-        Down::Personality { slot: Slot(0) }.encode(seq, &mut wire).expect("personality");
+        Down::Personality { slot: Slot(0) }.encode(seq, &mut (&mut *wire, a)).expect("personality");
         seq += 1;
 
         // Collect all unique VtableDatums carried by every entry and place them via `Down::Data`
@@ -419,25 +418,25 @@ mod native_harness {
 
         if !vtable_items.is_empty() {
             Down::Data { data: List::of(&vtable_items) }
-                .encode(seq, &mut wire)
+                .encode(seq, &mut (&mut *wire, a))
                 .expect("encode vtable data");
             seq += 1;
         }
         for &(slot, rec_id) in fn_records.iter() {
             Down::Publish { slot, tier: Tier::Zero, record: rec_id }
-                .encode(seq, &mut wire)
+                .encode(seq, &mut (&mut *wire, a))
                 .expect("encode publish");
             seq += 1;
         }
 
-        mode.on(Event::Frame(wire.as_slice()), &mut acts).expect("mode.on init");
+        mode.on(Event::Frame(wire.as_slice()), &mut (&mut *acts, a)).expect("mode.on init");
         let mut idx = 0;
         while idx < acts.len() {
             match acts[idx] {
                 Act::Stub { slot } => mem.stub(slot).expect("stub"),
                 Act::Statics => mode.place_statics(&records, &mut mem).expect("place_statics"),
                 Act::Place { slot, record } => {
-                    mode.place(slot, record, &records, &mut mem, Plant::None, &mut acts).expect("place");
+                    mode.place(slot, record, &records, &mut mem, Plant::None, &mut (&mut *acts, a)).expect("place");
                 }
                 other => panic!("unexpected init act {other:?}"),
             }
@@ -476,8 +475,7 @@ mod native_harness {
     ) {
         let a = alloc();
         let opt_id = RecordId(blaze_ids::b3::hash(&opt_code_bytes));
-        // TierUpDown::encode requires blaze_own::Vec<u8, A>.
-        let mut ready_wire = blaze_own::Vec::new_in(a);
+        let mut ready_wire = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);
         TierUpDown::Ready(TierUpReady {
             slot,
             symbol: WireSymbol(symbol),
@@ -486,11 +484,11 @@ mod native_harness {
             inlined: List::of(&[]),
             values: &[],
         })
-        .encode(seq, &mut ready_wire)
+        .encode_into(seq, &mut (&mut *ready_wire, a))
         .expect("encode TierUpDown::Ready");
-        // RunMode writes actions into its allocator-parameterized output buffer.
-        let mut acts = blaze_own::Vec::new_in(a);
-        placed.mode.on(Event::Frame(ready_wire.as_slice()), &mut acts).expect("mode.on Ready");
+        // RunMode writes actions through its capability sink.
+        let mut acts = blaze_ladder::Covariant::new(blaze_own::cap::Vec::new(), a);
+        placed.mode.on(Event::Frame(ready_wire.as_slice()), &mut (&mut *acts, a)).expect("mode.on Ready");
         assert_eq!(
             acts.as_slice(),
             &[Act::Promote { slot: SlotId(slot.0), record: opt_id }],

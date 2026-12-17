@@ -67,6 +67,7 @@ pub enum Fill {
 /// A question this front end cannot answer yet, by the item it is about.
 #[derive(Clone, Debug)]
 pub enum Gap {
+    Key(Box<super::keys::KeyClash>),
     /// The item has a `where const` condition: conditions are collected, not yet clauses.
     WhereConst(ItemKey),
     /// A constructor fn's key that no variant of its type's made head carries (or a variant in
@@ -165,6 +166,7 @@ impl core::fmt::Display for Gap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Gap::WhereConst(k) => write!(f, "item {k:?} has a `where const` condition, not yet a checker clause"),
+            Gap::Key(error) => write!(f, "{error}"),
             Gap::CtorFn(k) => write!(f, "the constructor fn {k:?} is in no variant of its type's head"),
             Gap::Lang(item, why) => write!(f, "the path of lang item {item:?}: {why}"),
             Gap::BuiltinTypePath(p) => write!(f, "the body path `{p}` starts at a built-in type; the checker's `Def` has no primitive type to resolve it on"),
@@ -251,7 +253,7 @@ pub fn item_place(names: &Names<'_>, key: LibKey) -> Box<str> {
         match p.at {
             At::File(f) => {
                 let line = base.as_bytes().iter().take(off).filter(|c| **c == b'\n').count() + 1;
-                let path = cn.files.get(f as usize).map_or("?", |s| s.path);
+                let path = usize::try_from(f).ok().and_then(|i| cn.files.get(i)).map_or("?", |s| s.path);
                 return format!("{path}:{line}").into_boxed_str();
             }
             At::Expansion(call) => {
@@ -1041,7 +1043,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 self.store.note_provisional_read(container);
             }
             let Some(at) = i.fns.iter().position(|(n, _)| *n == name) else { return Ok(true) };
-            let Some(&vis) = i.fn_vis.get(at) else {
+            let Some(&vis) = i.fn_vis.as_slice().get(at) else {
                 return gap("its impl's head holds no visibility for it");
             };
             if vis == MemberVis::Public {
@@ -1055,7 +1057,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             let gap = |why: &'static str| self.gap(Gap::FieldVisibility { adt: container, name, why });
             let Some(&at) = adt.field_index.0.get(&name) else { return Ok(true) };
             // One visibility per field (head_record.rs refuses a row whose counts differ).
-            let Some(&vis) = adt.field_vis.get(at) else {
+            let Some(&vis) = adt.field_vis.as_slice().get(at) else {
                 return gap("its head row holds no visibility for it");
             };
             if vis == MemberVis::Public {
@@ -1248,7 +1250,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             // The fn's `self` from its text (`ImplHead::fn_self`): naming a member makes no
             // signature; `fn_sig` asks for it (`Want::MemberFn`) when the fn is used.
             if let Some((at, &(_, f))) = i.fns.iter().enumerate().find(|(_, entry)| entry.0 == name) {
-                let Some(&self_param) = i.fn_self.get(at) else {
+                let Some(&self_param) = i.fn_self.as_slice().get(at) else {
                     return self.gap(Gap::FnHead(f, "its impl's head holds no `self` flag for it".into()));
                 };
                 return Ok(Some(AssocItem { container, item: f, kind: AssocKind::Fn { self_param } }));
@@ -1301,7 +1303,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         match super::langs::find(self.index, self.resolver(), item) {
             Ok(found) => {
                 if let Some(lib) = found {
-                    let _ = self.keys.item(lib);
+                    if let Err(error) = self.keys.item(lib) { return self.gap(Gap::Key(Box::new(error))) }
                 }
                 Ok(found.map(checker_of))
             }
@@ -1312,7 +1314,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     fn lang_path_once(&self, item: LangItem) -> Fetch<Option<Def>> {
         let Some(name) = lang_name(item) else { return self.gap(Gap::Lang(item, "no `#[lang]` name is known for it")) };
         let Some(lib) = self.index.lang(name) else { return self.gap(Gap::Lang(item, "no item of the program's crates is `#[lang]` under its name")) };
-        let _ = self.keys.item(lib);
+        if let Err(error) = self.keys.item(lib) { return self.gap(Gap::Key(Box::new(error))) }
         match self.resolver().detail(lib) {
             Some(ItemDetail::Fn { .. }) => Ok(Some(Def::Fn(checker_of(lib)))),
             Some(ItemDetail::Struct) => Ok(Some(Def::Adt(checker_of(lib)))),
@@ -1710,12 +1712,11 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
         let Ok(slice) = req_tys.view().list(list) else {
             return self.gap(Gap::BodyRecord(tc::Question::ConstHolds(cond, digest)));
         };
-        let mut copied = blaze_own::Vec::with_capacity_in(slice.len(), alloc);
-        copied.extend_from_slice(slice);
+        let copied = crate::guarded::OwnedVec::from_slice_in(slice, alloc);
         {
             let mut pending = self.store.where_const_pending.borrow_mut();
             if !pending.iter().any(|p| p.cond == cond && p.digest == digest) {
-                pending.push(super::heads::PendingConstHolds { cond, digest, tys: req_tys, args: copied });
+                pending.push_in(super::heads::PendingConstHolds { cond, digest, tys: req_tys, args: copied });
             }
         }
         self.fill(Fill::ConstHolds(cond, digest))

@@ -317,8 +317,8 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
                 },
                 None => {
                     names.clear();
-                    let (start, len) = (bp.segments.start as usize, bp.segments.len as usize);
-                    let Some(segs) = view.segments.get(start..start + len) else { continue };
+                    let (Ok(start), Ok(len)) = (usize::try_from(bp.segments.start), usize::try_from(bp.segments.len)) else { continue };
+                    let Some(segs) = view.segments.get(start..).and_then(|tail| tail.get(..len)) else { continue };
                     with alloc = alloc {
                         names.extend_from_iter(segs.iter().map(|s| s.name));
                     }
@@ -327,7 +327,7 @@ fn queue_by_name(r: &mut Records<'_, '_>, body: &Body<'_>, scope: &BodyScope<'_>
                         continue;
                     };
                     match world.path(bp.scope, tc::PathIdx(path), names.as_slice()) {
-                        Ok(Ok(p)) if p.consumed as usize == names.len() => Some(p.def),
+                        Ok(Ok(p)) if usize::try_from(p.consumed) == Ok(names.len()) => Some(p.def),
                         // `Type::f`: the fn is found on the type's impls, by its type.
                         Ok(Ok(_)) => {
                             by_type += 1;
@@ -462,7 +462,7 @@ fn check_failed(r: &Records<'_, '_>, e: &CheckFail) -> Reached {
                 HeadError::Item(lib, why) => {
                     let chain = class_chain(&format!("{why:?}"), 3);
                     let path = match why.as_ref() {
-                        Why::Resolve(_, at) => r.names.item_text(*lib).and_then(|t| t.text.get(at.start as usize..at.end as usize)),
+                        Why::Resolve(_, at) => r.names.item_text(*lib).and_then(|t| t.text.get(usize::try_from(at.start).ok()?..usize::try_from(at.end).ok()?)),
                         Why::Need(_) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..)
                         | Why::NoCheckerType(..) | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..)
                         | Why::TypeMacro(..) | Why::PatternType(..) | Why::ConstPath(..) | Why::NeedConst(..) | Why::Regions(_) => None,
@@ -532,7 +532,7 @@ fn diags_failed(r: &Records<'_, '_>, k: ItemKey, e: &CheckFail) -> Reached {
     let first = text.and_then(|t| t.lines().next()).unwrap_or("?");
     let mut d = format!("{name} (`{first}`): {detail}");
     for (_, at, _) in diags {
-        let covered = text.and_then(|t| t.get(at.start as usize..at.end as usize)).unwrap_or("?");
+        let covered = text.and_then(|t| t.get(usize::try_from(at.start).ok()?..usize::try_from(at.end).ok()?)).unwrap_or("?");
         let cut = covered.char_indices().nth(240).and_then(|(i, _)| covered.get(..i)).unwrap_or(covered);
         d.push_str(&format!("\n    text {}..{}: {cut}", at.start, at.end));
     }
@@ -600,14 +600,18 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
         }
     }
     let mut queue: Vec<(ItemKey, Option<Reached>), Global> = Vec::new_in(Global);
+    let mut instances = Instances::default();
+    let mut census = Census { fns: Vec::new_in(Global), bodies: Vec::new_in(Global), recipes: Vec::new_in(Global), capped: false, queued: 0, cap, items, forced: within.most_fns.is_some(), waiting: Vec::new_in(Global), not_followed: 0, edges: Vec::new_in(Global), instance_pairs: Vec::new_in(Global) };
     for l in FnLang::ALL {
         let Some(lib) = r.index.fn_lang(l) else { continue };
-        queue.push(match r.keys.item(lib) {
-            Ok(k) => (k, None),
-            Err(clash) => (clash.key, Some(Reached::Failed { class: Box::from("key clash"), detail: format!("{clash}").into_boxed_str(), refusal: None })),
-        });
+        match r.keys.item(lib) {
+            Ok(k) => queue.push((k, None)),
+            Err(clash) => {
+                note_edges(&mut census.edges, AMBIENT, &[(clash.key, None)], &[]);
+                instances.key_failure(clash);
+            }
+        }
     }
-    let mut census = Census { fns: Vec::new_in(Global), bodies: Vec::new_in(Global), recipes: Vec::new_in(Global), capped: false, queued: 0, cap, items, forced: within.most_fns.is_some(), waiting: Vec::new_in(Global), not_followed: 0, edges: Vec::new_in(Global), instance_pairs: Vec::new_in(Global) };
     note_edges(&mut census.edges, AMBIENT, &queue, &[]);
     queue.extend(also.iter().map(|&k| (k, None)));
     // What the builder calls on its own for what the reached bodies write, queued as read.
@@ -634,7 +638,6 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
         }
         note_edges(&mut census.edges, s.owner, queue.get(queue_mark..).unwrap_or_default(), census.fns.get(fns_mark..).unwrap_or_default());
     }
-    let mut instances = Instances::default();
     // The fn read last, with the queue's and the census's lengths when its reading began: what
     // was queued or filed since is its edges, noted before the next pop.
     let mut reading: Option<(ItemKey, usize, usize)> = None;
@@ -665,7 +668,7 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
         // From here every fn queued and outcome filed until the next pop is `k`'s reading.
         reading = Some((k, queue.len(), census.fns.len()));
         if matches!(decided, Some(Reached::AtInstance | Reached::AtObject)) {
-            instances.declared.insert(k, ());
+            instances.declared.insert(k, None);
         }
         if census.fns.len() >= census.cap {
             census.capped = true;
@@ -807,6 +810,6 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
         break;
     }
     }
-    census.instance_pairs = instances.into_pairs();
+    instances.finish(&mut census);
     census
 }

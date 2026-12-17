@@ -4,7 +4,7 @@
 //! the checker's ordinal by contributing more declarations, but cannot change
 //! the ordinal of the declarations actually written in the enclosing text.
 
-use super::{Anchor, LibKey, NamesSource, PositionGap, PositionSource, Start, checker_of, position_at};
+use super::{Anchor, LibKey, NamesSource, PositionGap, PositionSource, Start, checker_of, position_at, text_span};
 use blaze_zir::file_items::OutlineScratch;
 use blaze_zir::nested::{NestedEnd, NestedKind};
 use blaze_id::{ContentId, CrateItemKey};
@@ -54,7 +54,7 @@ fn find(
             if matches!(seek, Find::Declaration(byte) if byte < at) {
                 break;
             }
-            let part = body.get(entry.range.start as usize..entry.range.end as usize).ok_or(PositionGap::PastText)?;
+            let part = text_span(body, entry.range.start, entry.range.end).ok_or(PositionGap::PastText)?;
             let declaration = scratch.outline_item(part, edition, alloc);
             let item = declaration.items().first().ok_or(PositionGap::NoItem)?;
             let name = item.name.map(|r| item.text(part, r)).unwrap_or("_");
@@ -108,7 +108,7 @@ pub(super) fn key_at<'n, S: NamesSource<'n>>(names: S, krate: usize, top: Anchor
 /// "Whitespace"); a block comment nests ("Comments"). `None`: `byte` is past the text or inside
 /// a char, a block comment is not closed, or no token follows.
 pub(super) fn first_token(text: &str, byte: u32) -> Option<u32> {
-    let mut at = byte as usize;
+    let mut at = usize::try_from(byte).ok()?;
     // Each turn moves past at least one char; the text bounds the turns.
     for _ in 0..=text.len() {
         let rest = text.get(at..)?;
@@ -343,7 +343,7 @@ pub(super) fn copied_declaration<'n, S: PositionSource<'n>>(
         Anchor::Item(lib) => names.place_of(lib).ok_or(PositionGap::NoItem)?.item,
         Anchor::Member { row, .. } => row.item,
     };
-    let entry = outline.items().get(index.0 as usize).ok_or(PositionGap::NoItem)?;
+    let entry = outline.items().get(usize::try_from(index.0).map_err(|_| PositionGap::NoItem)?).ok_or(PositionGap::NoItem)?;
     Ok((parent, blaze_zir::item_chain(&outline, entry, original)))
 }
 
@@ -382,10 +382,10 @@ pub(super) fn written_range(body: &str, chain: ContentId, edition: Edition, allo
         // Rust places a function-like call at the call's own path (past outer attributes), so
         // return the call copy's written range in `body`.
         if let Some(next) = copies.as_slice().get(idx + 1).copied()
-            .filter(|next| rendered.get(end as usize..next.to as usize) == Some("\n"))
+            .filter(|next| text_span(&rendered, end, next.to) == Some("\n"))
         {
             let next_end = next.to.checked_add(next.len).ok_or(PositionGap::PastText)?;
-            let tail_ok = range.end <= next_end || rendered.get(next_end as usize..range.end as usize) == Some(";");
+            let tail_ok = range.end <= next_end || text_span(&rendered, next_end, range.end) == Some(";");
             if range.end > next.to && tail_ok {
                 let last = next_end.min(range.end);
                 let start = next.from;
@@ -401,7 +401,7 @@ pub(super) fn written_range(body: &str, chain: ContentId, edition: Edition, allo
         // expression call in a block had no place (`NoItem`).
         let last = if range.end <= end {
             range.end
-        } else if rendered.get(end as usize..range.end as usize) == Some(";") {
+        } else if text_span(&rendered, end, range.end) == Some(";") {
             end
         } else {
             return Err(PositionGap::NoItem);

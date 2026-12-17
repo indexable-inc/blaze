@@ -121,7 +121,7 @@ pub(super) fn term(tys: &mut PortableTys<'_>, resolve: &dyn Fn(bool, &[&str]) ->
     }
     let found = resolve(abs, segs.get(..n).ok_or(Why::Unsupported(TOO_LONG, r))?).map_err(|e| Why::Resolve(e, r))?;
     match found.kind {
-        Kind::Variant { adt, index } if found.consumed as usize == n => {
+        Kind::Variant { adt, index } if usize::try_from(found.consumed).ok() == Some(n) => {
             let of = checker_of(adt);
             if of != enum_ {
                 return Ok(Term::OtherEnum(of));

@@ -88,7 +88,7 @@ impl<'a, P: FrontEnd> Asked<'a, P> {
     }
 
     fn key_of(&self, i: usize) -> ItemKey {
-        self.inner.function(i).key
+        self.inner.function(i).expect("indexed function row").key
     }
 }
 
@@ -104,10 +104,10 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         self.inner.fn_count()
     }
 
-    fn function(&self, i: usize) -> FnFacts<'_> {
-        let f = self.inner.function(i);
+    fn function(&self, i: usize) -> Option<FnFacts<'_>> {
+        let f = self.inner.function(i)?;
         self.note(format_args!("function {:?}", f.key), |o| shown::facts(o, &f));
-        f
+        Some(f)
     }
 
     fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> {
@@ -195,10 +195,10 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         self.inner.make_asked(i)
     }
 
-    fn sig(&self, i: usize) -> FnSig<'_> {
-        let s = self.inner.sig(i);
+    fn sig(&self, i: usize) -> Option<FnSig<'_>> {
+        let s = self.inner.sig(i)?;
         self.note(format_args!("sig {:?}", self.key_of(i)), |o| shown::sig(o, &s));
-        s
+        Some(s)
     }
 
     fn fn_index(&self, key: ItemKey) -> Option<usize> {
@@ -306,7 +306,7 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         drop_with_trait: ItemKey,
         shape: blaze_typeck::Shape,
         alloc: Alloc<'b>,
-    ) -> Result<blaze_own::Vec<blaze_ladder::front2::drop_with::ImplPattern, Alloc<'b>>, ResolveError> {
+    ) -> Result<Covariant<'b, Vec<blaze_ladder::front2::drop_with::ImplPattern>>, ResolveError> {
         self.inner.drop_with_impls(i, drop_with_trait, shape, alloc)
     }
 
@@ -662,9 +662,9 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         gate
     }
 
-    fn code_of(&self, i: usize) -> ContentId {
-        let r = self.inner.code_of(i);
+    fn code_of(&self, i: usize) -> Option<ContentId> {
+        let r = self.inner.code_of(i)?;
         self.note(format_args!("code_of {:?}", self.key_of(i)), |o| write!(o, "{r:?}"));
-        r
+        Some(r)
     }
 }

@@ -160,7 +160,8 @@ impl<'n> DefinitionSearch<'n, '_> {
                     let view = lowered.view();
                     let missing = || DefinitionLost::Missing { item: lib, what: "the variant's name range" };
                     let rows = view.rows(view.list(blaze_zir::body::head::FIELDS)).map_err(|_| missing())?;
-                    let variant = blaze_zir::body::form::Variant::decode(*rows.get(index as usize).ok_or_else(missing)?).map_err(|_| missing())?;
+                    let index = usize::try_from(index).map_err(|_| missing())?;
+                    let variant = blaze_zir::body::form::Variant::decode(*rows.get(index).ok_or_else(missing)?).map_err(|_| missing())?;
                     let name = view.name_range(variant.name).map_err(|_| missing())?;
                     return self.show(decl, "variant", None, view.site(name).map_err(|_| missing())?, view.text_at(name).map_err(|_| missing())?);
                 }
@@ -299,7 +300,8 @@ impl<'n> DefinitionSearch<'n, '_> {
         let first = u32::from(!alias && *view.head.get(head::FLAGS).ok_or_else(|| missing("signature flags"))? & sig::ASYNC != 0);
         if first == 1 && has_key(0) {
             let end = match view.head_opt(head::FN_TEXT_PREFIX) {
-                Some(n) => text.get(..n as usize).ok_or_else(|| missing("the async signature's prefix"))?,
+                Some(n) => usize::try_from(n).ok().and_then(|n| text.get(..n))
+                    .ok_or_else(|| missing("the async signature's prefix"))?,
                 None => text,
             };
             let len = u32::try_from(end.len()).map_err(|_| missing("a representable async signature length"))?;
@@ -379,7 +381,8 @@ impl<'n> DefinitionSearch<'n, '_> {
                 let file_name = self.names.file_shown(krate, file).ok_or_else(|| missing("the file path"))?;
                 let file_text = self.names.file_text(krate, file).ok_or_else(|| missing("the current file text"))?;
                 let position = start.checked_add(range.start).ok_or_else(|| missing("the absolute source position"))?;
-                let before = file_text.get(..position as usize).ok_or_else(|| missing("a UTF-8 source position"))?;
+                let position = usize::try_from(position).map_err(|_| missing("the absolute source position"))?;
+                let before = file_text.get(..position).ok_or_else(|| missing("a UTF-8 source position"))?;
                 let line = 1 + before.bytes().filter(|&b| b == b'\n').count();
                 let col = 1 + before.rsplit('\n').next().map_or(0, |s| s.chars().count());
                 write!(words, " at {file_name}:{line}:{col}").map_err(|_| missing("the formatted definition"))?;
@@ -551,7 +554,7 @@ fn written<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Option<Box<str>> {
                 let shown = names.file_shown(place.krate, file);
                 let line = names.item_start(k).and_then(|(_, start)| {
                     let text = names.file_text(place.krate, file)?;
-                    let before = text.as_bytes().get(..start as usize)?;
+                    let before = text.as_bytes().get(..usize::try_from(start).ok()?)?;
                     Some(before.iter().filter(|c| **c == b'\n').count() + 1)
                 });
                 at = match (shown, line) {
@@ -593,7 +596,7 @@ fn lib_path<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Option<String> {
         Some((owner, name)) => (owner, Some(name)),
         None => match names.variant_of(lib) {
             // A variant has no item row (no `name_of`): its name is its enum's list's.
-            Some((enum_, index)) => (enum_, Some(names.variants(enum_)?.get(index as usize)?.name)),
+            Some((enum_, index)) => (enum_, Some(names.variants(enum_)?.get(usize::try_from(index).ok()?)?.name)),
             None => (lib, None),
         },
     };
@@ -855,6 +858,7 @@ pub fn check_fail_class<'n, S: NamesSource<'n>>(names: S, keys: &Keys, e: &super
         CheckFail::Buckets { error, .. } => match error {
             super::buckets::Unfilled::Impl(k) => format!("the candidate impl {} has no header in the store when its question is answered", lib(*k)),
             super::buckets::Unfilled::Fn(k) => format!("the inherent impl fn {} has no `self` flag in its impl's head", path(*k)),
+            super::buckets::Unfilled::Rows(why) => format!("filing an impl answer: {why}"),
             super::buckets::Unfilled::Sight(why) => format!("{why}"),
         },
         CheckFail::Tables { error, .. } => format!("the impl tables could not file a question's impls: {error}"),

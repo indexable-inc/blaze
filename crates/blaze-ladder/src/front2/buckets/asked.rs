@@ -433,15 +433,15 @@ impl BucketIndex {
 
     /// What the answered trait question read, sorted: each (crate, bucket) with its digest
     /// (module docs). Empty before the question is asked, and where no bucket index is read.
-    pub fn trait_reads(&self, trait_: ItemKey, shape: Shape) -> blaze_own::Vec<BucketRead, blaze_own::Alloc<'static>> {
-        let mut out: blaze_own::Vec<BucketRead, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(self.indexed.alloc);
+    pub fn trait_reads(&self, trait_: ItemKey, shape: Shape) -> OwnedVec<'static, BucketRead> {
+        let mut out: OwnedVec<'static, BucketRead> = OwnedVec::new_in(self.indexed.alloc);
         self.with_trait_reads(trait_, shape, |own, shared| {
             let extra = shared.map_or(0, |(u, t)| u.len() + t.len());
-            out.reserve(own.len() + extra);
-            out.extend_from_slice(own);
+            out.reserve_in(own.len() + extra);
+            out.extend_from_slice_in(own);
             if let Some((unread, trait_filter)) = shared {
-                out.extend_from_slice(unread);
-                out.extend_from_slice(trait_filter);
+                out.extend_from_slice_in(unread);
+                out.extend_from_slice_in(trait_filter);
                 out.sort_unstable();
                 out.dedup();
             }
@@ -488,8 +488,8 @@ impl BucketIndex {
     }
 
     /// The crates asked by bucket, by index, sorted (what [`Self::crates_asked`] counts).
-    pub fn crates_asked_sorted(&self) -> blaze_own::Vec<usize, blaze_own::Alloc<'static>> {
-        let mut out = blaze_own::Vec::new_in(self.indexed.alloc);
+    pub fn crates_asked_sorted(&self) -> OwnedVec<'static, usize> {
+        let mut out = OwnedVec::new_in(self.indexed.alloc);
         out.extend(self.indexed.unfiled.keys().copied());
         out.sort_unstable();
         out

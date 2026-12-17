@@ -122,7 +122,9 @@ impl core::fmt::Display for Refused {
 const C_ABI: &str = "\"C\"";
 
 fn slice(text: &str, r: Range) -> Result<&str, Refused> {
-    text.get(r.start as usize..r.end as usize).ok_or(Refused::Range)
+    let start = usize::try_from(r.start).map_err(|_| Refused::Range)?;
+    let end = usize::try_from(r.end).map_err(|_| Refused::Range)?;
+    text.get(start..end).ok_or(Refused::Range)
 }
 
 /// The ABI (as written, quotes included) and the declared fns and statics, in the order
@@ -278,7 +280,8 @@ fn attr_keeps(
         AttrKind::Doc | AttrKind::Path { .. } | AttrKind::MacroExport | AttrKind::Other => return Err(Refused::CfgForm),
     };
     for m in metas.iter() {
-        let (start, end) = (m.start as usize, m.end as usize);
+        let start = usize::try_from(m.start).map_err(|_| Refused::CfgForm)?;
+        let end = usize::try_from(m.end).map_err(|_| Refused::CfgForm)?;
         let span = list.get(start..end).ok_or(Refused::CfgForm)?;
         let named = span.first().is_some_and(|t| matches!(t.kind, TokenKind::Ident { .. }));
         if !named || tokens.text_at(start) != "cfg" {

@@ -21,6 +21,7 @@ use blaze_flow::{BorrowFinding, BorrowKind, Flow, Loan, MoveFindingKind, MoveOut
 use blaze_hash::cap::{Map, Set};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Arc};
+use crate::guarded::SharedVec;
 use blaze_typeck as tc;
 use blaze_typeck::borrow_air::{
     AdtFacts, CalleeFacts, Facts, FieldLead, FieldRegion, NoRegions, RegionFacts, ShapeRefusal, SigLife,
@@ -111,7 +112,7 @@ impl FieldRegions {
         if (start, len) == NO_ROW {
             return None;
         }
-        self.list.as_slice().get(start as usize..)?.get(..len as usize)
+        self.list.as_slice().get(usize::try_from(start).ok()?..)?.get(..usize::try_from(len).ok()?)
     }
 }
 
@@ -908,7 +909,7 @@ impl Facts for ReadBy<'_, '_> {
     }
     fn field(&self, adt: tc::ItemKey, variant: u32, name: tc::Name) -> Option<u32> {
         let (first, count) = self.facts.variant(adt, variant)?;
-        let names = self.facts.fields.as_slice().get(first as usize..)?.get(..count as usize)?;
+        let names = self.facts.fields.as_slice().get(usize::try_from(first).ok()?..)?.get(..usize::try_from(count).ok()?)?;
         u32::try_from(names.iter().position(|n| *n == name)?).ok()
     }
     fn field_count(&self, adt: tc::ItemKey, variant: u32) -> Option<u32> {
@@ -919,29 +920,30 @@ impl Facts for ReadBy<'_, '_> {
         if field >= count {
             return None;
         }
-        self.facts.field_params.as_slice().get(first.checked_add(field)? as usize).copied().flatten()
+        self.facts.field_params.as_slice().get(usize::try_from(first.checked_add(field)?).ok()?).copied().flatten()
     }
     fn field_lead(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Option<FieldLead> {
         let (first, count) = self.facts.variant(adt, variant)?;
         if field >= count {
             return None;
         }
-        self.facts.field_leads.as_slice().get(first.checked_add(field)? as usize).copied()
+        self.facts.field_leads.as_slice().get(usize::try_from(first.checked_add(field)?).ok()?).copied()
     }
     fn field_regions(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Option<&[FieldRegion]> {
         let row = self.facts.field_regions.get().0.get(&adt)?;
-        if variant as usize >= row.variant_count {
+        let variant = usize::try_from(variant).ok()?;
+        if variant >= row.variant_count {
             return None;
         }
-        let &(_, _, first, count) = self.facts.variants.as_slice().get(row.first_variant.checked_add(variant as usize)?)?;
+        let &(_, _, first, count) = self.facts.variants.as_slice().get(row.first_variant.checked_add(variant)?)?;
         if field >= count {
             return None;
         }
-        let field_idx = (first as usize).checked_sub(row.first_field)?.checked_add(field as usize)?;
+        let field_idx = usize::try_from(first).ok()?.checked_sub(row.first_field)?.checked_add(usize::try_from(field).ok()?)?;
         if let Some((start, len)) = row.suppressed {
             if let Ok(fi) = u32::try_from(field_idx) {
                 if self.facts.suppressed_field_regions.as_slice()
-                    .get(start as usize..)?.get(..len as usize)
+                    .get(usize::try_from(start).ok()?..)?.get(..usize::try_from(len).ok()?)
                     .is_some_and(|sl| sl.iter().any(|&x| x == fi))
                 {
                     return None;
@@ -1050,7 +1052,7 @@ impl Facts for ReadBy<'_, '_> {
     fn adt_variances(&self, adt: tc::ItemKey) -> Option<&[blaze_typeck::borrow_air::Variance]> {
         let at = self.facts.variance_at.binary_search_by_key(&adt.0, |&(k, _, _)| k).ok()?;
         let &(_, lo, hi) = self.facts.variance_at.as_slice().get(at)?;
-        self.facts.variance_list.as_slice().get(lo as usize..hi as usize)
+        self.facts.variance_list.as_slice().get(usize::try_from(lo).ok()?..usize::try_from(hi).ok()?)
     }
     // A refused answer is no answer: nothing implied beyond what `signature` reads itself, so
     // the lowering's own unsure marks stand (stricter, never a guess).
@@ -1364,7 +1366,7 @@ fn auto_copy_of<'n, 'a, S: NamesSource<'n>>(
     let bound = FactUnread::Bound { item: root, what: "a body's copy-argument masks", most: u32::MAX };
     let offset = u32::try_from(start).map_err(|_| bound)?;
     let end = offset.checked_add(generics).ok_or(bound)?;
-    need.resize(end as usize, false);
+    need.resize(usize::try_from(end).map_err(|_| bound)?, false);
     let walked = auto_copy_walk(r, langs, root, start, need);
     if matches!(walked, Ok(true)) && generics > 0 {
         return Ok((true, Some((offset, generics))));
@@ -1419,7 +1421,7 @@ fn auto_copy_walk<'n, 'a, S: NamesSource<'n>>(
             N::Param(p) => match env {
                 None => {
                     let slot = need
-                        .as_mut_slice().get_mut(start..).and_then(|mask| mask.get_mut(p as usize))
+                        .as_mut_slice().get_mut(start..).and_then(|mask| mask.get_mut(blaze_own::blaze_int::idx(p)))
                         .ok_or(FactUnread::Malformed { item: root, what: "an auto-`Copy` struct's field names a type parameter past its generics" })?;
                     *slot = true;
                 }
@@ -1428,7 +1430,7 @@ fn auto_copy_walk<'n, 'a, S: NamesSource<'n>>(
                         envs.as_slice().get(e).ok_or(FactUnread::Malformed { item: root, what: "an auto-`Copy` walk's environment was not pushed" })?;
                     let items = r.store.tys.view().list(args_list).map_err(table)?;
                     let &arg = items
-                        .get(p as usize)
+                        .get(blaze_own::blaze_int::idx(p))
                         .ok_or(FactUnread::Malformed { item: root, what: "a nested ADT's field names a type parameter past its arguments" })?;
                     stack.push((arg, parent));
                 }
@@ -1553,7 +1555,7 @@ impl Words {
 
     pub fn as_str(&self) -> &str {
         // Only whole characters are ever written ([`Words::write_str`]): always UTF-8.
-        core::str::from_utf8(self.bytes.get(..self.len as usize).unwrap_or_default()).unwrap_or("")
+        core::str::from_utf8(self.bytes.get(..usize::from(self.len)).unwrap_or_default()).unwrap_or("")
     }
 }
 
@@ -1564,7 +1566,7 @@ impl core::fmt::Write for Words {
         if self.cut {
             return Ok(());
         }
-        let at = self.len as usize;
+        let at = usize::from(self.len);
         let room = (Words::MOST - 3).saturating_sub(at);
         let mut end = s.len().min(room);
         while !s.is_char_boundary(end) {
@@ -2238,8 +2240,8 @@ struct ViewUse {
 
 struct MethodSummary {
     direct: tc::FieldView,
-    uses: blaze_own::Vec<ViewUse, ViewAlloc>,
-    reads: blaze_own::Vec<ViewRead, ViewAlloc>,
+    uses: SharedVec<ViewUse, ViewAlloc>,
+    reads: SharedVec<ViewRead, ViewAlloc>,
 }
 
 fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method, alloc: ViewAlloc, scratch: Alloc<'_>) -> Result<MethodSummary, FactUnread> {
@@ -2247,7 +2249,7 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
     use super::check::CheckFail;
     use super::lower_made::{LowerTarget, lower_made};
     let item = method.key;
-    let mut summary = MethodSummary { direct: method.whole, uses: blaze_own::Vec::new_in(alloc), reads: blaze_own::Vec::new_in(alloc) };
+    let mut summary = MethodSummary { direct: method.whole, uses: SharedVec::new_in(alloc), reads: SharedVec::new_in(alloc) };
     let failed = |what| FactUnread::Malformed { item, what };
     let prepared = r.prepared().ok_or_else(|| failed("private receiver inference needs prepared macros"))?;
     // A fresh probe may lack a head or named array length already made by
@@ -2312,7 +2314,7 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
             f.param_views.iter().find(|v| v.0 == param).map(|v| v.1)
         });
         let next = if param == 0 { private_receiver(r.store, key).filter(|m| m.adt == method.adt) } else { None };
-        summary.uses.push(ViewUse { key, param, declared, method: next });
+        summary.uses.push_in(ViewUse { key, param, declared, method: next });
     }
     Ok(summary)
 }
@@ -2472,7 +2474,7 @@ fn shared_view<'n, S: NamesSource<'n>>(
         return local_view(r, method, scratch).map(|summary| (summary, false));
     };
     let reusable = !seed_failed && records.errors().is_empty() && !host.is_some_and(|h| h.observed.get());
-    if reusable { summary.reads.extend_from_slice(&inputs); }
+    if reusable { summary.reads.extend_in(inputs.iter().copied()); }
     Ok((Arc::new_in(summary, alloc), reusable))
 }
 
@@ -2515,7 +2517,7 @@ fn method_summary<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Me
                             return result.map(|(summary, _)| summary);
                         }
                         if let Some(summary) = cached {
-                            for &read in &summary.reads {
+                            for &read in summary.reads.iter() {
                                 r.names.impls_read(read);
                             }
                             return Ok(summary.clone());
@@ -2603,7 +2605,7 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     let mut views = Covariant::new(Vec::new(), alloc);
     while let Some(&method) = queue.as_slice().get(summaries.len()) {
         let summary = method_summary(r, method, alloc)?;
-        for edge in &summary.uses {
+        for edge in summary.uses.iter() {
             if queue.len() < MAX_METHODS {
                 if let Some(next) = edge.method {
                     if eligible(next) && !slots.contains_key(&next.key) && !r.store.method_views.active.contains(&next.key) {
@@ -2625,7 +2627,7 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
             let current = *views.as_slice().get(i).ok_or(missing)?;
             if current.is_whole() { continue; }
             let mut next = current;
-            for edge in &summary.uses {
+            for edge in summary.uses.iter() {
                 let inferred = if edge.param == 0 {
                     slots.get(&edge.key).map(|&j| views.as_slice().get(j).copied().ok_or(missing)).transpose()?
                 } else { None };
@@ -2875,7 +2877,12 @@ fn gather_transitive_trait_heads<'n, 'a, S: NamesSource<'n>>(
         if let Some(lib) = r.keys.library_in(r.names, tk) {
             if matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait)) {
                 noted(&mut g.unread, container_head(r, tk, lib, true));
-                r.store.ensure_assoc_regions(r.names, r.keys, lib);
+                if let Err(error) = r.store.ensure_assoc_regions(r.names, r.keys, lib) {
+                    note_unread(&mut g.unread, FactUnread::Unmade {
+                        item: tk, why: AdtUnmade::Head(HeadClass::of(&super::heads::HeadError::rows(Want::Members(lib), error))),
+                        what: "a trait's associated regions",
+                    });
+                }
             }
         }
         let stys = r.store.tys.view();
@@ -3379,7 +3386,7 @@ fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
     let lifetimes = row.lifetimes;
     let (variants_from, fields_from) = (g.variants.len(), g.fields.len());
     for (vi, v) in row.variants.iter().enumerate() {
-        let Some(fields) = row.fields.get(v.fields.range()) else {
+        let Some(fields) = row.fields.as_slice().get(v.fields.range()) else {
             note_unread(&mut g.unread, FactUnread::Malformed { item: key, what: "ADT variant field range" });
             return;
         };
@@ -3421,8 +3428,8 @@ fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
     }
     let copy_taken = copy.unwrap_or(false);
     let adt_uncond_copy = copy_need.is_some_and(|(start, len)| {
-        let s = start as usize;
-        let e = s.saturating_add(len as usize);
+        let s = blaze_own::blaze_int::idx(start);
+        let e = s.saturating_add(blaze_own::blaze_int::idx(len));
         g.copy_need.as_slice().get(s..e).is_some_and(|need| need.iter().all(|&b| !b))
     });
     let drop_summary = fields::drop_facts_of(
@@ -3489,9 +3496,9 @@ fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
         absent.as_slice()
     } else if let Some((s, len)) = suppressed {
         absent.extend_from_slice(regions.at.as_slice());
-        if let Some(sl) = g.suppressed_field_regions.as_slice().get(s as usize..).and_then(|tail| tail.get(..len as usize)) {
+        if let Some(sl) = g.suppressed_field_regions.as_slice().get(blaze_own::blaze_int::idx(s)..).and_then(|tail| tail.get(..blaze_own::blaze_int::idx(len))) {
             for &fi in sl {
-                if let Some(slot) = absent.as_mut_slice().get_mut(fi as usize) {
+                if let Some(slot) = absent.as_mut_slice().get_mut(blaze_own::blaze_int::idx(fi)) {
                     *slot = NO_ROW;
                 }
             }
@@ -4020,9 +4027,8 @@ impl tc::regions::Arity for TwinArity<'_> {
 /// Files `FiledRegions` for a provided trait fn's RPITIT `Twin` opaque (`rpitit::default_key`)
 /// by cloning its source opaque's regions and rewriting `Opaque(source, args)` to
 /// `Opaque(twin, args)` in each clause column root. The source's owner fn not made is the
-/// body's refusal, kept in `unread` (before, a dropped `bool`). A clause column that does not
-/// swap or lay is still skipped, and a twin whose regions do not file is left unfiled: those
-/// are not yet refusals here.
+/// body's refusal, kept in `unread`. Publish captures and regions together only after
+/// every clause has been rewritten and laid.
 fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, twin_k: tc::ItemKey, unread: &mut Option<FactUnread>) {
     let Some((source, owner)) = r.store.rpitit_defaults.get(&twin_k).map(|t| (t.source, t.owner)) else {
         return;
@@ -4042,12 +4048,17 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
     let src = src_filed.regions();
     let mut lifetimes = tc::regions::LifetimeParams::new_in(src.params.count(), alloc);
     for i in 0..src.params.count() {
-        if src.params.is_late(i) == Ok(true) {
-            let _ = lifetimes.set_late(i);
+        let copied = src.params.is_late(i).and_then(|late| if late { lifetimes.set_late(i) } else { Ok(()) });
+        if copied.is_err() {
+            note_unread(unread, FactUnread::Malformed { item: twin_k, what: "a provided opaque's late lifetime parameter" });
+            return;
         }
     }
     for &(longer, shorter) in src.params.outlives() {
-        let _ = lifetimes.add_outlives(longer, shorter);
+        if lifetimes.add_outlives(longer, shorter).is_err() {
+            note_unread(unread, FactUnread::Malformed { item: twin_k, what: "a provided opaque's lifetime bound" });
+            return;
+        }
     }
     let mut hr = tc::region_facts::HeadRegions::new_in(lifetimes, alloc);
     hr.opaque_captures = src.opaque_captures;
@@ -4081,7 +4092,10 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
     let arity = TwinArity { inner: src_filed.arity(), twin: twin_k, source, captures: src.opaque_captures };
     for cl in src.clauses.iter() {
         let root_ty = cl.col.ty();
-        let Ok(node) = r.store.tys.view().node(root_ty) else { continue };
+        let Ok(node) = r.store.tys.view().node(root_ty) else {
+            note_unread(unread, FactUnread::Malformed { item: twin_k, what: "a provided opaque's clause root" });
+            return;
+        };
         let new_ty = if let tc::PNode::ExTrait(tr, args) = node {
             swap_list(args).and_then(|a| tys.intern_shared(tc::PNode::ExTrait(tr, a)).ok())
         } else if let tc::PNode::ExProj { trait_, name, args, term } = node {
@@ -4092,16 +4106,40 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
         } else {
             swap_one(root_ty)
         };
-        let Some(new_ty) = new_ty else { continue };
-        if let Ok(col) = tc::regions::RegionCol::lay(&r.store.tys.view(), new_ty, &arity, cl.col.as_slice(), alloc) {
-            hr.clauses.push(tc::region_facts::ClauseRegions { nth: cl.nth, binders: cl.binders, col });
-        }
+        let Some(new_ty) = new_ty else {
+            note_unread(unread, FactUnread::Malformed { item: twin_k, what: "a provided opaque's rewritten clause" });
+            return;
+        };
+        let Ok(col) = tc::regions::RegionCol::lay(&r.store.tys.view(), new_ty, &arity, cl.col.as_slice(), alloc) else {
+            note_unread(unread, FactUnread::Malformed { item: twin_k, what: "a provided opaque's clause regions" });
+            return;
+        };
+        hr.clauses.push(tc::region_facts::ClauseRegions { nth: cl.nth, binders: cl.binders, col });
     }
     if let Ok(filed) = super::head_record::FiledRegions::new(hr, &arity, r.store.tys.view(), alloc) {
-        r.store.regions.file(twin_k, filed);
-        if let Some(n) = src.opaque_captures {
-            r.store.maps.opaque_lifetimes.insert_absent(twin_k, n);
+        let publish = || {
+            let captures = &r.store.maps.opaque_lifetimes;
+            let previous = match src.opaque_captures {
+                Some(n) if !captures.contains_key(&twin_k) => Some(captures.push_override(twin_k, n)?),
+                Some(_) | None => None,
+            };
+            if let Err(error) = r.store.regions.file(twin_k, filed) {
+                if let Some(index) = previous {
+                    captures.restore_override(twin_k, index);
+                }
+                return Err(error);
+            }
+            Ok(())
+        };
+        if let Err(error) = publish() {
+            let what = match error {
+                super::rows::RowsError::Full { .. } => "provided opaque region table full",
+                super::rows::RowsError::ReentrantInsert => "reentrant provided opaque region insertion",
+            };
+            note_unread(unread, FactUnread::Malformed { item: twin_k, what });
         }
+    } else {
+        note_unread(unread, FactUnread::Malformed { item: twin_k, what: "a provided opaque's filed regions" });
     }
 }
 

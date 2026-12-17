@@ -163,8 +163,8 @@ pub(super) fn included_body<'n, S: NamesSource<'n>>(names: S, krate: usize, item
     let index = solved.bodies.binary_search_by_key(&item, |body| body.src.key).ok()?;
     let src = solved.bodies.get(index)?.src;
     src.included_dir?;
-    let file = solved.files.get(src.loc.file as usize)?;
-    let start = src.loc.offset as usize;
+    let file = solved.files.get(blaze_own::blaze_int::idx(src.loc.file))?;
+    let start = blaze_own::blaze_int::idx(src.loc.offset);
     let end = start.checked_add(src.text.len())?;
     (file.path == src.written && file.text.get(start..end) == Some(src.text)).then_some(src.loc)
 }
@@ -362,7 +362,7 @@ impl<E: Expand> Expand for Tracking<'_, '_, E> {
                     let mut spaces = 0u32;
                     for word in out.words.words.iter() {
                         spaces += u32::from(word.space_before);
-                        if let Some(&(byte, _)) = places.get(word.token as usize) {
+                        if let Some(&(byte, _)) = places.get(blaze_own::blaze_int::idx(word.token)) {
                             if let Some(offset) = word.text.0.checked_add(spaces) {
                                 words.push((offset, byte));
                             }
@@ -599,7 +599,7 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
             PlaceOf::Line | PlaceOf::Column => {
                 if let Some(site) = self.includes.and_then(|files| files.current.get()) {
                     let byte = site.byte.ok_or(refused(HostAsk::Place))?;
-                    return what.counted(site.text, byte as usize).map(Place::Number).ok_or(refused(HostAsk::Place));
+                    return what.counted(site.text, blaze_own::blaze_int::idx(byte)).map(Place::Number).ok_or(refused(HostAsk::Place));
                 }
                 let Placed { text, start, sub, fixed, edits } = self.placed.get().ok_or(refused(HostAsk::Place))?;
                 let unreadable = HostError { ask: HostAsk::Place, why: HostWhy::Unreadable };
@@ -610,7 +610,7 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
                     let rel = super::anon::orig_offset(edits, rel).ok_or(unreadable)?;
                     start.checked_add(rel).ok_or(unreadable)?
                 };
-                what.counted(text, at as usize).map(Place::Number).ok_or(unreadable)
+                what.counted(text, blaze_own::blaze_int::idx(at)).map(Place::Number).ok_or(unreadable)
             }
             PlaceOf::File | PlaceOf::ModulePath => self.place(what),
         }

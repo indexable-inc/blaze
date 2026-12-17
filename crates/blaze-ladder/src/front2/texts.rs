@@ -9,7 +9,8 @@
 //! The table is made once and never grows: its rows and its index are slices in the command's
 //! frame (the `Front2`'s), so it names no allocator of its own.
 
-use std::vec::Vec;
+use blaze_own::{Alloc, Erased};
+use crate::guarded::OwnedVec;
 
 use blaze_id::ItemKey as LibKey;
 use blaze_mem::Frame;
@@ -84,33 +85,36 @@ impl<'n> Texts<'n> {
     /// file and expansion of every crate in crate order. Its rows, its index and the scratch
     /// that makes them are in `frame` (the command's).
     pub fn new(names: &'n Names<'n>, user: &[SourceFile<'_>], frame: &'n Frame) -> Result<Texts<'n>, TextsError> {
-        let mut rows: Vec<Option<Row<'n>>, &'n Frame> = Vec::new_in(frame);
-        rows.resize(user.len(), None);
-        let mut rest = Vec::new_in(frame);
+        let erased = Erased::new(frame);
+        let alloc = erased.handle();
+        let mut rows = OwnedVec::new_in(alloc);
+        rows.resize_in(user.len(), None);
+        let mut rest = OwnedVec::new_in(alloc);
         for (krate, c) in names.crates().iter().enumerate() {
             for (i, f) in c.files.iter().enumerate() {
                 let row = Row { krate, at: At::File(u32::try_from(i).map_err(|_| TextsError::TooManyRows)?), shown: f.shown, text: f.text, outline: &f.outline };
                 let slot = if krate == 0 { user.iter().zip(rows.iter_mut()).find(|(u, _)| plain(u.path) == plain(f.shown)) } else { None };
                 match slot {
                     Some((_, s)) => *s = Some(row),
-                    None => rest.push(row),
+                    None => rest.push_in(row),
                 }
             }
             // Expansions in key order: the table is a function of the names, not of map order.
             // The keys are a map's, so unique: the unstable sort gives the one order.
-            let mut calls: Vec<_, &'n Frame> = Vec::new_in(frame);
-            calls.extend(c.expansions.iter().filter_map(|(k, e)| e.made.map(|m| (*k, m))));
+            let mut calls = OwnedVec::new_in(alloc);
+            calls.extend_in(c.expansions.iter().filter_map(|(k, e)| e.made.map(|m| (*k, m))));
             calls.sort_unstable_by_key(|(k, _)| *k);
-            for (call, made) in calls {
-                rest.push(Row { krate, at: At::Expansion(call), shown: c.name, text: made.text, outline: &made.outline });
+            for &(call, made) in calls.iter() {
+                rest.push_in(Row { krate, at: At::Expansion(call), shown: c.name, text: made.text, outline: &made.outline });
             }
         }
-        let count = u32::try_from(rows.len() + rest.len()).map_err(|_| TextsError::TooManyRows)?;
-        let mut out = Vec::with_capacity_in(count as usize, frame);
-        for (file, r) in user.iter().zip(rows) {
-            out.push(r.ok_or_else(|| TextsError::NotRead { path: file.path.into() })?);
+        let len = rows.len().checked_add(rest.len()).ok_or(TextsError::TooManyRows)?;
+        let count = u32::try_from(len).map_err(|_| TextsError::TooManyRows)?;
+        let mut out = OwnedVec::with_capacity_in(len, alloc);
+        for (file, r) in user.iter().zip(rows.iter().copied()) {
+            out.push_in(r.ok_or_else(|| TextsError::NotRead { path: file.path.into() })?);
         }
-        out.extend(rest);
+        out.extend_from_slice_in(&rest);
         let rows: &'n [Row<'n>] = frame.alloc_slice_copy(&out);
         // Each `(crate, At)` is one text of the library, so the keys are unique.
         let by_at = frame.alloc_slice_from_iter((0..count).zip(rows).map(|(i, r)| (at_key(r.krate, r.at), i)));
@@ -124,14 +128,27 @@ impl<'n> Texts<'n> {
         self.by_at.binary_search_by_key(&key, |(k, _)| *k).ok().and_then(|i| self.by_at.get(i)).map(|row| row.1)
     }
 
-    pub fn row(&self, i: u32) -> &Row<'n> {
-        &self.rows[i as usize]
+    pub fn row(&self, i: u32) -> Option<&Row<'n>> {
+        usize::try_from(i).ok().and_then(|idx| self.rows.get(idx))
     }
 
     /// The rows as the refusal printer's files, in `alloc`.
-    pub fn files<A: core::alloc::Allocator>(&self, alloc: A) -> Vec<SourceFile<'n>, A> {
-        let mut out = Vec::with_capacity_in(self.rows.len(), alloc);
-        out.extend(self.rows.iter().map(|r| SourceFile { path: r.shown, text: r.text }));
+    pub fn files<'a>(&self, alloc: Alloc<'a>) -> OwnedVec<'a, SourceFile<'n>> {
+        let mut out = OwnedVec::with_capacity_in(self.rows.len(), alloc);
+        out.extend_in(self.rows.iter().map(|r| SourceFile { path: r.shown, text: r.text }));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Texts;
+
+    #[test]
+    fn absent_text_is_not_a_file() {
+        let texts = Texts::empty();
+        assert!(texts.row(0).is_none());
+        assert!(texts.row(u32::MAX).is_none());
+        assert!(texts.files(blaze_own::testing::heap().alloc()).is_empty());
     }
 }

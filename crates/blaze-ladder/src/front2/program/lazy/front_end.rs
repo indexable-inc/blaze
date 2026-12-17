@@ -423,14 +423,15 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// Ensures every `DataTarget::Static(s)` target in a cached pure constant `DataRecord` is
     /// located in `self.front.keys` on this worker before returning the record to the caller.
-    pub(super) fn locate_record_statics<A: core::alloc::Allocator>(&mut self, record: &DataRecord<A>) {
+    pub(super) fn locate_record_statics<A: core::alloc::Allocator>(&mut self, record: &DataRecord<A>) -> Result<(), LazyRefusal> {
         for a in record.allocs.iter() {
             for r in a.relocs.iter() {
                 if let blaze_build::data::DataTarget::Static(s) = r.target {
-                    let _ = self.locate(s);
+                    self.locate(s)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// `check_one` over either typer: the body made by `check_one_key_by`, then each fn it
@@ -472,8 +473,8 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     }
 
     /// `body` is `Some` while `check_one` made it and `done` has not dropped it.
-    fn function(&self, i: usize) -> FnFacts<'_> {
-        let facts = self.rows.cols.get(i).and_then(|row| {
+    fn function(&self, i: usize) -> Option<FnFacts<'_>> {
+        self.rows.cols.get(i).and_then(|row| {
             Some(FnFacts {
                 key: *row.key,
                 path: self.rows.str(*row.path)?,
@@ -490,17 +491,6 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                 const_fn: false,
                 condition: false,
             })
-        });
-        facts.unwrap_or_else(|| {
-            // This infallible seam reports a missing row at the next make_asked.
-            self.internal_bindings.borrow_mut().refused.get_or_insert_with(|| Front2Refusal::NoHead {
-                function: format!("lazy function row {i}").into_boxed_str(),
-            });
-            FnFacts {
-                key: ItemKey(u128::MAX), path: "<missing function row>", at: At { file: u32::MAX, place: u32::MAX },
-                text: "", kind: FnKind::Free, abi: Abi::Rust, symbol: "", export: None,
-                body: None, const_fn: false, condition: false,
-            }
         })
     }
 
@@ -510,7 +500,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
 
     /// The entry's row once `check_one` made it.
     fn entry(&self) -> Option<usize> {
-        self.entry_key.and_then(|k| self.rows.by_key.get().0.get(&k)).map(|&i| i as usize)
+        self.rows.index_of(self.entry_key?)
     }
 
     fn types(&self) -> PTys<'_> {
@@ -649,7 +639,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         // so `member_head_want` finds its container instead of failing with `BodyError::NoHead`.
         for fill in fills.iter() {
             if let crate::front2::world_items::Fill::OwnerBody(body_owner) = *fill {
-                let _ = self.locate(body_owner);
+                self.locate(body_owner).map_err(|e| crate::run::RunError::Front2(Front2Refusal::Lazy(e)))?;
             }
         }
         let mut records = Records {
@@ -667,27 +657,14 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     }
 
     /// Every row has its head in the store or is a ctor: `row` makes no row otherwise.
-    fn sig(&self, i: usize) -> FnSig<'_> {
+    fn sig(&self, i: usize) -> Option<FnSig<'_>> {
         let types = self.types();
-        if let Some(&key) = self.rows.cols.keys().get(i) {
-            if let Some(c) = self.store.ctors.get(&key) {
-                return c.fn_sig(types);
-            }
-            if let Some(f) = self.store.fns.get(&key) {
-                return f.fn_sig(self.store.fn_output(key).unwrap_or(f.output), types);
-            }
+        let key = *self.rows.cols.keys().get(i)?;
+        if let Some(c) = self.store.ctors.get(&key) {
+            return Some(c.fn_sig(types));
         }
-        self.internal_bindings.borrow_mut().refused.get_or_insert_with(|| Front2Refusal::NoHead {
-            function: format!("lazy function row {i}").into_boxed_str(),
-        });
-        // No output can resolve in this view, even before make_asked surfaces the refusal.
-        FnSig {
-            fn_mode: tc::FnMode::Exec, parent_count: 0, own_count: 0, declared_count: 0,
-            self_param: false, header: tc::FnPtrHeader::RUST, c_variadic: false,
-            legacy_const_generics: &[], using_params: &[], explicit_empty_using: false,
-            return_region: None, return_regions: &[], param_regions: &[], param_views: &[],
-            inputs: &[], output: PTy(u32::MAX), types: PTys::EMPTY,
-        }
+        let f = self.store.fns.get(&key)?;
+        Some(f.fn_sig(self.store.fn_output(key).unwrap_or(f.output), types))
     }
 
     /// From the fn's row (fill.rs `row`): its written ABI's unwind category (program/head_abi.rs
@@ -695,7 +672,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// `#[rustc_nounwind]`, as `Front2Program`'s, falling back to the signature when no row is
     /// made yet.
     fn nounwind(&self, key: ItemKey) -> Option<bool> {
-        let tabled = self.rows.by_key.get().0.get(&key).and_then(|&i| self.rows.nounwind_at(i as usize));
+        let tabled = self.rows.index_of(key).and_then(|i| self.rows.nounwind_at(i));
         super::seam_rules::nounwind_from(tabled, self.front.names, &self.front.keys, &self.store, key)
     }
 
@@ -707,12 +684,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// end state: `Adts::fn_attrs -> Option<FnAttrs>`, `None` refused by blaze-build by name
     /// for a `Kind::Body` owner that needs attributes such as naked or nounwind.
     fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs {
-        self.rows
-            .by_key
-            .get()
-            .0
-            .get(&key)
-            .and_then(|&i| usize::try_from(i).ok())
+        self.rows.index_of(key)
             .and_then(|idx| self.rows.cols.fn_attrs().get(idx).copied())
             .unwrap_or_default()
     }
@@ -726,14 +698,14 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         let key = crate::front2::alloc_shim::bound(self.front.names, &self.front.index, &self.store, key, self.store.tys.alloc())
             .or_else(|| self.bind_export(None, key).ok().flatten())
             .unwrap_or(key);
-        let tabled = self.rows.by_key.get().0.get(&key).and_then(|&i| self.rows.cols.abis().get(i as usize).copied());
+        let tabled = self.rows.index_of(key).and_then(|i| self.rows.cols.abis().get(i).copied());
         super::seam_rules::fn_abi(tabled, self.front.names, &self.store, key)
     }
 
     /// Read a filed row's attribute, or ask the shared rule for the function's signature.
     fn track_caller(&self, key: ItemKey) -> Option<bool> {
         super::seam_rules::track_caller_from(self.front.names, &self.front.keys, &self.store, key, |k| {
-            self.rows.track_caller_at(*self.rows.by_key.get().0.get(&k)? as usize)
+            self.rows.track_caller_at(self.rows.index_of(k)?)
         })
     }
 
@@ -800,7 +772,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
 
     /// Only rows already made: a row is added by `check_one` alone (module docs).
     fn fn_index(&self, key: ItemKey) -> Option<usize> {
-        self.rows.by_key.get().0.get(&key).map(|&i| i as usize)
+        self.rows.index_of(key)
     }
 
     fn specialized_row(&self, i: usize, args: &[PTy], ground: PTys<'_>) -> Option<usize> {
@@ -857,22 +829,16 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     }
 
     fn intrinsic(&self, key: ItemKey) -> Option<Intrinsic> {
-        *self.rows.cols.intrinsics().get(*self.rows.by_key.get().0.get(&key)? as usize)?
+        *self.rows.cols.intrinsics().get(self.rows.index_of(key)?)?
     }
 
     fn verification_enabled(&self, key: ItemKey) -> Option<parser::VerificationEnabled> {
         crate::front2::consts::item_verification(self.front.names, key)
     }
 
-    fn code_of(&self, i: usize) -> ContentId {
-        let Some(&owner) = self.rows.cols.keys().get(i) else {
-            self.internal_bindings.borrow_mut().refused.get_or_insert_with(|| Front2Refusal::NoHead {
-                function: format!("lazy function row {i}").into_boxed_str(),
-            });
-            return ContentId::of("missing lazy function row", &i.to_le_bytes());
-        };
-        let text = self.item_text(i);
-        crate::front2::consts::item_code_id(self.front.names, owner, text)
+    fn code_of(&self, i: usize) -> Option<ContentId> {
+        let owner = *self.rows.cols.keys().get(i)?;
+        Some(crate::front2::consts::item_code_id(self.front.names, owner, self.item_text(i)))
     }
 
     fn item_text(&self, i: usize) -> Option<&str> {
@@ -908,7 +874,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// run/make_one.rs `verify_instance`), the first row's world (world_items.rs `ctor_world`:
     /// a fn row's module), for the same reason.
     fn normalize(&self, trait_: ItemKey, name: tc::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<Option<PTy>, ResolveError> {
-        let i = match self.live.iter().flatten().map(|l| l.row as usize).min() {
+        let i = match self.live.iter().flatten().map(|l| l.row).min().and_then(|row| usize::try_from(row).ok()) {
             Some(i) => i,
             None if !self.rows.is_empty() => 0,
             None => {
@@ -976,10 +942,10 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         drop_with_trait: ItemKey,
         shape: tc::Shape,
         alloc: Alloc<'a>,
-    ) -> Result<blaze_own::Vec<crate::front2::drop_with::ImplPattern, Alloc<'a>>, ResolveError> {
+    ) -> Result<crate::guarded::OwnedVec<'a, crate::front2::drop_with::ImplPattern>, ResolveError> {
         let keys = self.in_world(i, |w| tc::drop_with_impls(w, drop_with_trait, shape, alloc))??;
         let tys = self.head_types();
-        let mut out = blaze_own::Vec::with_capacity_in(keys.len(), alloc);
+        let mut out = crate::guarded::OwnedVec::with_capacity_in(keys.len(), alloc);
         for &imp in keys.iter() {
             if let Some(h) = self.store.impls.get(&imp) {
                 let clauses = self.store.preds.get(&imp).map_or([].as_slice(), |p| p.clauses.as_slice());
@@ -991,7 +957,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                     h.trait_args,
                     clauses,
                 ) {
-                    out.push(pat);
+                    out.push_in(pat);
                 }
             }
         }
@@ -1004,14 +970,16 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         // an unfiled trait method key.
         let names = self.front.names;
         match crate::front2::langs::find(&self.front.index, self.front.resolver, item) {
-            Ok(found) => Ok(found.map(|lib| self.front.keys.file_asked_key(names, lib))),
+            Ok(found) => found.map(|lib| self.front.keys.file_asked_key(names, lib))
+                .transpose()
+                .map_err(|clash| crate::seam::LangRefusal { item, why: clash.reason() }),
             Err(why) => Err(crate::seam::LangRefusal { item, why }),
         }
     }
 
     fn lang_named(&self, name: &str) -> Option<ItemKey> {
         let names = self.front.names;
-        self.front.index.lang(name).map(|lib| self.front.keys.file_asked_key(names, lib))
+        self.front.keys.file_asked_key(names, self.front.index.lang(name)?).ok()
     }
 
     /// The method `name` of lang trait `trait_` by the key its trait's head files it under
@@ -1123,7 +1091,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// [`Self::repr`] (never `None`, which numbers the variants by index).
     fn discriminant(&self, adt: ItemKey, variant: u32) -> Result<Option<i128>, blaze_build::layout::Missing> {
         match self.store.adts.get(&adt) {
-            Some(a) => Ok(a.discrs.get(variant as usize).copied()),
+            Some(a) => Ok(usize::try_from(variant).ok().and_then(|i| a.discrs.as_slice().get(i).copied())),
             None => Err(self.head_unmade(adt)),
         }
     }
@@ -1164,7 +1132,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
 
     fn trait_of_method(&self, method: ItemKey) -> Option<ItemKey> {
         let row = self.fn_index(method)?;
-        if !matches!(self.function(row).kind, FnKind::Trait(_)) {
+        if !matches!(self.function(row)?.kind, FnKind::Trait(_)) {
             return None;
         }
         use crate::front2::keys::Origin;
@@ -1259,6 +1227,11 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// any impl row the value needs.
     fn const_at(&mut self, need: crate::front2::const_at::ConstNeed, from: tc::PTys<'_>, args: &[tc::PTy], build: crate::front2::const_at::BuildFacts<'_>) -> Result<DataRecord<Global>, crate::front2::const_at::ConstAtWhy> {
         let shared = self.shared();
+        let refuse = |error: LazyRefusal| {
+            crate::front2::const_at::ConstAtWhy::Eval(crate::front2::consts::ConstFail::Eval(
+                error.to_string().into_boxed_str(),
+            ))
+        };
         let can_share = args.is_empty() && self.store.maps.const_proofs.is_none();
         let mut probed_shared = false;
         if let Some(shared) = shared.as_ref().filter(|_| can_share) {
@@ -1266,7 +1239,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                 crate::front2::const_at::ConstNeed::Item(item) => {
                     probed_shared = true;
                     if let Some(cached) = shared.get_pure_const(item) {
-                        self.locate_record_statics(&cached);
+                        self.locate_record_statics(&cached).map_err(refuse)?;
                         return Ok(cached);
                     }
                 }
@@ -1277,7 +1250,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                     if let Some((_, _, key)) = self.store.fns.get(&owner).and_then(|h| need.in_body(h.text)) {
                         probed_shared = true;
                         if let Some(cached) = shared.get_pure_const(shared_in_body_const_key(key)) {
-                            self.locate_record_statics(&cached);
+                            self.locate_record_statics(&cached).map_err(refuse)?;
                             return Ok(cached);
                         }
                     }
@@ -1289,16 +1262,25 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         // Locate cold constants or cold const-block/promoted owners before evaluating so
         // `self.front.keys` holds their `Origin` even when the caller was read from a cached
         // typed record.
-        let _ = self.locate(need.item());
+        if self.spec_orig(need.item()).is_none() {
+            self.locate(need.item()).map_err(refuse)?;
+        }
         if let crate::front2::const_at::ConstNeed::Block { .. } | crate::front2::const_at::ConstNeed::Promoted { .. } = need {
             let owner = need.item();
             if !self.store.fns.contains_key(&owner) && !self.store.fn_gaps.contains_key(&owner) {
-                if let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, owner) {
-                    let _ = self.store.ensure(self.front.names, &mut self.front.keys, want);
-                } else if self.front.keys.library_in(self.front.names, owner).is_some() {
-                    if let Ok(want) = crate::front2::fill::want_of_key(self.front.names, &self.front.keys, owner) {
-                        let _ = self.store.ensure(self.front.names, &mut self.front.keys, want);
+                let want = match crate::front2::heads::member_head_want(self.front.names, &self.front.keys, owner) {
+                    Some(want) => Some(want),
+                    None if self.front.keys.library_in(self.front.names, owner).is_some() => {
+                        Some(crate::front2::fill::want_of_key(self.front.names, &self.front.keys, owner)
+                            .map_err(|why| refuse(LazyRefusal::Head {
+                                item: self.refused_shown(owner),
+                                why: why.to_string().into_boxed_str(),
+                            }))?)
                     }
+                    None => None,
+                };
+                if let Some(want) = want {
+                    self.make_want(want, owner, "const_at (body owner)").map_err(refuse)?;
                 }
             }
         }
@@ -1326,7 +1308,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         };
         if let Some(cached) = share_key.filter(|_| !probed_shared)
             .and_then(|key| shared.as_ref()?.get_pure_const(key)) {
-            self.locate_record_statics(&cached);
+            self.locate_record_statics(&cached).map_err(refuse)?;
             return Ok(cached);
         }
         // When reusing a cached `PrecheckedBody` without re-running `check_body`, locate any
@@ -1336,8 +1318,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         // worker's `front.keys` / `store.statics`.
         let checked_row = body_need.and_then(|(owner, _, _)| {
             let checked_rows = build.checked?;
-            let &row_u32 = self.rows.by_key.get().0.get(&owner)?;
-            let Ok(row) = usize::try_from(row_u32) else { return None };
+            let row = self.rows.index_of(owner)?;
             Some((owner, row, checked_rows.get(row)?.as_ref()?))
         });
         if let Some((owner, _, checked)) = checked_row {
@@ -1466,7 +1447,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         }
         let is_program_bound = |key: ItemKey| -> bool {
             if let Some(c) = self.fn_index(key) {
-                let f = self.function(c);
+                let Some(f) = self.function(c) else { return true };
                 if f.kind == FnKind::Foreign || f.export.is_some() || !f.symbol.is_empty() {
                     return true;
                 }

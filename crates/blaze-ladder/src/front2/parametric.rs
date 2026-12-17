@@ -94,10 +94,18 @@ impl<'a> ParametricAttr<'a> {
         self, store: &Store<'n>, names: impl NamesSource<'n>, key: ItemKey, head: FnHead<'n>,
     ) -> Result<(), Why> {
         let summary = self.lower(names, key, &head)?;
-        store.fns.insert(key, head);
+        let previous = store.fns.push_override(key, head)?;
         if let Some(summary) = summary {
-            let filed = store.fns.get(&key).ok_or(Why::Unsupported("missing fn head after filing parametric summary", Range::new(0, 0)))?;
-            store.parametric.insert(filed.parametric_row(), summary);
+            // A summary is keyed by the published row's stable address. Restore the
+            // old lookup if the second table cannot accept the corresponding proof.
+            let Some(filed) = store.fns.get(&key) else {
+                store.fns.restore_override(key, previous);
+                return Err(Why::Unsupported("missing fn head after filing parametric summary", Range::new(0, 0)));
+            };
+            if let Err(error) = store.parametric.insert(filed.parametric_row(), summary) {
+                store.fns.restore_override(key, previous);
+                return Err(error.into());
+            }
         }
         Ok(())
     }
@@ -107,7 +115,7 @@ impl<'a> ParametricAttr<'a> {
     ) -> Result<Option<ParametricHead>, Why> {
         let consts = head.consts.as_slice();
         let arity = head.parent.checked_add(head.own)
-            .and_then(|n| (n as usize).checked_sub(consts.len()))
+            .and_then(|n| usize::try_from(n).ok()?.checked_sub(consts.len()))
             .ok_or(Why::Unsupported("inconsistent fn generic parameter counts", Range::new(0, 0)))?;
         if arity == 0 && self == Self::Unmarked {
             return Ok(None);
@@ -265,7 +273,7 @@ impl<'n> Store<'n> {
             let args = tys.list(*calls.column::<2>().get(row).ok_or(missing)?).map_err(ParametricViolation::InvalidArgument)?;
             let target = self.fns.get(&item);
             let consts = if let Some(f) = target {
-                if args.len() != f.parent.checked_add(f.own).ok_or(missing)? as usize {
+                if args.len() != usize::try_from(f.parent.checked_add(f.own).ok_or(missing)?).map_err(|_| missing)? {
                     return Err(missing);
                 }
                 f.consts.as_slice()
@@ -443,7 +451,7 @@ mod tests {
         assert_eq!(head.declaration().required.to_raw(), 1);
         let digest = ContentId::default();
         assert_eq!(head.checked_record(digest), None);
-        assert_eq!(store.fns[&key].parametric_flags(&store).to_raw(), 0);
+        assert_eq!(store.fns.get(&key).expect("filed swap head").parametric_flags(&store).to_raw(), 0);
         // U is a compound type containing T. A missing proof must block sharing.
         let check_swap = || store.check_parametric_calls(&swap_view, &swap_checked, &NoFacts, &front, Complete(&[]));
         assert!(matches!(check_swap(), Err(ParametricViolation::NonParametricCallee {
@@ -453,7 +461,7 @@ mod tests {
         let flip_proof = store.check_parametric_calls(&flip_view, &flip_checked, &NoFacts, &front, Complete(&[])).unwrap();
         assert_eq!(flip_proof.parametric.to_raw(), 1);
         let proof = check_swap().unwrap();
-        assert_eq!(store.fns[&key].parametric_flags(&store), proof.parametric);
+        assert_eq!(store.fns.get(&key).expect("filed swap head").parametric_flags(&store), proof.parametric);
         let (checked, bytes) = head.checked_record(digest).unwrap();
         assert_ne!(checked, digest);
         assert_eq!(ParametricHeadFlags::from_le_bytes(bytes), proof.parametric);

@@ -33,7 +33,7 @@ use super::{BuiltCallee, BuiltForeignStatic, BuiltLir};
 use super::session::codec::{self, ByteReader};
 pub use crate::code_records::export_machine;
 use crate::code_records::CodeRecordError;
-use crate::guarded::{dedup_sorted, guard};
+use crate::guarded::{OwnedVec, SharedVec, dedup_sorted, guard};
 use crate::run::RunError;
 
 #[path = "export_lto_all.rs"]
@@ -488,8 +488,8 @@ impl Yield for SlabNoYield {
 /// their assigned rows via non-blocking `try_lock().take()` with zero contention and zero `unsafe`,
 /// while `size_hints` exposes O(1) lock-free pre-LTO body size estimates for LPT priority ordering.
 pub struct InMemoryLirSlab {
-    slots: Vec<SpinMutex<Option<InMemoryBuiltLir>, SlabNoYield>, SharedAlloc<'static>>,
-    size_hints: Vec<u32, SharedAlloc<'static>>,
+    slots: SharedVec<SpinMutex<Option<InMemoryBuiltLir>, SlabNoYield>>,
+    size_hints: SharedVec<u32>,
     hits: core::sync::atomic::AtomicUsize,
 }
 
@@ -506,8 +506,8 @@ impl InMemoryLirSlab {
     /// Allocates an empty slab sized for `row_count` walk rows.
     pub fn with_rows_in(row_count: usize, shared: SharedAlloc<'static>) -> Self {
         let mut slab = Self {
-            slots: Vec::with_capacity_in(row_count, shared),
-            size_hints: Vec::with_capacity_in(row_count, shared),
+            slots: SharedVec::with_capacity_in(row_count, shared),
+            size_hints: SharedVec::with_capacity_in(row_count, shared),
             hits: core::sync::atomic::AtomicUsize::new(0),
         };
         slab.ensure_rows(row_count);
@@ -516,13 +516,13 @@ impl InMemoryLirSlab {
 
     fn ensure_rows(&mut self, count: usize) {
         while self.slots.len() < count {
-            self.slots.push(SpinMutex::new(SpinMutexOpts {
+            self.slots.push_in(SpinMutex::new(SpinMutexOpts {
                 name: "export: in-memory BuiltLir slot",
                 value: None,
                 yielder: SlabNoYield,
                 rounds: blaze_own::spin::SPIN_ROUNDS,
             }));
-            self.size_hints.push(0);
+            self.size_hints.push_in(0);
         }
     }
 
@@ -902,9 +902,9 @@ pub fn prepare_built_lir_in_place<A: Allocator>(
     let Some(first) = (0..view.len()).find(|&i| scalar_float_op(verified, i, machine).is_some()) else {
         return Ok(false);
     };
-    let mut ops = Vec::from_slice_in(view.ops, scratch);
-    let mut data = Vec::from_slice_in(view.data, scratch);
-    let mut extra = Vec::with_capacity_in(view.extra.len(), scratch);
+    let mut ops = OwnedVec::from_slice_in(view.ops, scratch);
+    let mut data = OwnedVec::from_slice_in(view.data, scratch);
+    let mut extra = OwnedVec::with_capacity_in(view.extra.len(), scratch);
     let mut copied = 0;
     let mut removed = 0u32;
     let invalid_extra = VerifyError {
@@ -922,7 +922,7 @@ pub fn prepare_built_lir_in_place<A: Allocator>(
             // Verified extra is contiguous. Remove [intrinsic, argc], leaving
             // binary and ternary operands in place. Unary ops store their value in data.
             let start = usize::try_from(original).map_err(|_| invalid_extra)?;
-            extra.extend_from_slice(view.extra.get(copied..start).ok_or(invalid_extra)?);
+            extra.extend_from_slice_in(view.extra.get(copied..start).ok_or(invalid_extra)?);
             copied = start.checked_add(2).ok_or(invalid_extra)?;
             removed = removed.checked_add(2).ok_or(invalid_extra)?;
             if matches!(op.info().layout, Layout::Data(_)) {
@@ -933,7 +933,7 @@ pub fn prepare_built_lir_in_place<A: Allocator>(
             *ops.get_mut(at).ok_or(invalid_extra)? = op.to_byte();
         }
     }
-    extra.extend_from_slice(view.extra.get(copied..).ok_or(invalid_extra)?);
+    extra.extend_from_slice_in(view.extra.get(copied..).ok_or(invalid_extra)?);
     verify_in(blaze_lir::View { ops: &ops, data: &data, extra: &extra, ..view }, scratch)?;
     built.func.ops.as_mut_slice().copy_from_slice(&ops);
     built.func.data.as_mut_slice().copy_from_slice(&data);
@@ -1525,8 +1525,8 @@ fn find_body_idx(by_sym: &SymIndexMap, sym: [u8; 32]) -> Option<usize> {
 }
 
 /// Writes `val` at `place` in `table` (overwriting an unused slot `< len` or appending at `len`).
-fn put_at<T, A: core::alloc::Allocator>(
-    table: &mut Vec<T, A>,
+fn put_at<T>(
+    table: &mut SharedVec<T>,
     place: usize,
     val: T,
     symbol: [u8; 32],
@@ -1538,7 +1538,7 @@ fn put_at<T, A: core::alloc::Allocator>(
         return Ok(());
     }
     if place == table.len() {
-        table.push(val);
+        table.push_in(val);
         return Ok(());
     }
     Err(ParLtoErr::BadRef { symbol, what, ref_id })

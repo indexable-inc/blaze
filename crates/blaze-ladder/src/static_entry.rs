@@ -240,7 +240,8 @@ where
             .ok_or_else(|| too_large("value"))?;
         let start = u32::try_from(at).map_err(|_| too_large("value"))?;
         with alloc = alloc { starts.0.push(start) };
-        end = at.checked_add(a.bytes.len() as u64).ok_or_else(|| too_large("value"))?;
+        let size = u64::try_from(a.bytes.len()).map_err(|_| too_large("value"))?;
+        end = at.checked_add(size).ok_or_else(|| too_large("value"))?;
         align = align.max(a.align);
     }
     let len = u32::try_from(end).map_err(|_| too_large("value"))?;
@@ -248,7 +249,7 @@ where
     let mut d = Datum::new_in(place, align, alloc);
     with alloc = alloc { d.bytes.resize(len, 0); }
     for (a, &start) in value.allocs.iter().zip(starts.0.iter()) {
-        let at = start as usize;
+        let at = usize::try_from(start).map_err(|_| too_large("value"))?;
         let end = at.checked_add(a.bytes.len()).ok_or_else(|| too_large("value"))?;
         d.bytes.as_mut_slice().get_mut(at..end).ok_or_else(|| too_large("value"))?.copy_from_slice(&a.bytes);
     }
@@ -263,13 +264,15 @@ where
         for (r, reloc) in a.relocs.iter().enumerate() {
             let reloc_idx = u32::try_from(r).map_err(|_| too_large("relocation index"))?;
             let refused = StaticRecordError::Reloc { alloc: alloc_idx, reloc: reloc_idx };
-            let off = reloc.offset as usize;
+            let off = usize::try_from(reloc.offset).map_err(|_| refused)?;
             if off.checked_add(8).map_or(true, |e| e > a.bytes.len()) {
                 return Err(refused);
             }
             let at = start.checked_add(reloc.offset).ok_or(refused)?;
             let end = at.checked_add(8).ok_or(refused)?;
-            let bytes = d.bytes.as_mut_slice().get_mut(at as usize..end as usize).ok_or(refused)?;
+            let begin = usize::try_from(at).map_err(|_| refused)?;
+            let end = usize::try_from(end).map_err(|_| refused)?;
+            let bytes = d.bytes.as_mut_slice().get_mut(begin..end).ok_or(refused)?;
             let mut word = [0u8; 8];
             word.copy_from_slice(bytes);
             let addend = i64::from_le_bytes(word);
@@ -279,7 +282,7 @@ where
                     return Err(StaticRecordError::SelfPointer { alloc: alloc_idx, at: reloc.offset });
                 }
                 DataTarget::Local(m) => {
-                    let start = *starts.0.get(m as usize).ok_or(refused)?;
+                    let start = *starts.0.get(usize::try_from(m).map_err(|_| refused)?).ok_or(refused)?;
                     (OWN_DATUM, addend.checked_add(i64::from(start)).ok_or(refused)?)
                 }
                 DataTarget::Static(k) => {
@@ -371,7 +374,7 @@ impl<'b> StaticEntryView<'b> {
         if form != ENTRY_FORM {
             return Err(EntryError::Form { found: form });
         }
-        let len = c.u32("datum's length")? as usize;
+        let len = c.size("datum's length")?;
         let datum = DatumView::read(c.take(len, "datum")?).map_err(EntryError::Datum)?;
         let (declared, count) = c.declared_block()?;
         let statics = c.statics_block()?;
@@ -663,8 +666,8 @@ mod tests {
         let mut vd = blaze_code::datum::Datum::new_in(Place::ReadOnly, 3, alloc);
         with alloc = alloc { vd.bytes.extend_from_slice(&[0; 24]); }
         let sealed = vd.seal().expect("vtable datum seals");
-        let mut vbytes = blaze_own::Vec::new_in(alloc);
-        sealed.encode(&mut vbytes);
+        let mut vbytes = crate::guarded::OwnedVec::new_in(alloc);
+        sealed.encode(&mut (&mut *vbytes, alloc));
         let carried = [super::VtableDatum { symbol: vsym, datum: vbytes.as_slice() }];
         let item = ItemKey(22);
         let mut fn_name = [0u8; 20];

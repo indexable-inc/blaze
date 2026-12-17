@@ -35,7 +35,8 @@ use core::cell::RefCell;
 
 use blaze_build::layout::{LayoutFacts, Missing};
 use blaze_build::{Adts, AsyncItems, BuildError, CoroutineFacts, CoroutineOf, Instance, StateShape};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use crate::guarded::OwnedVec;
 use blaze_typeck::{Checked, ItemKey, LangItem, List, Name, PNode, PTy, PTys, PortableTys};
 
 use crate::front_words::FnLang;
@@ -46,7 +47,7 @@ use crate::seam::FrontEnd;
 /// refusal: the builder then refuses the block by name.
 pub(crate) struct CoroutineTable {
     tys: PortableTys<'static>,
-    rows: Vec<(ItemKey, u32, Result<(PTy, PTy), BuildError>), Alloc<'static>>,
+    rows: OwnedVec<'static, (ItemKey, u32, Result<(PTy, PTy), BuildError>)>,
 }
 
 impl CoroutineTable {
@@ -62,7 +63,7 @@ impl CoroutineTable {
 
     /// An empty table, its columns in `alloc` (rule 75).
     pub(crate) fn new_in(alloc: Alloc<'static>) -> CoroutineTable {
-        CoroutineTable { tys: PortableTys::new_in(alloc), rows: Vec::new_in(alloc) }
+        CoroutineTable { tys: PortableTys::new_in(alloc), rows: OwnedVec::new_in(alloc) }
     }
 
     /// Adds the async blocks of fn `i`'s checked body `done`: the ONE home of a row's making
@@ -70,21 +71,21 @@ impl CoroutineTable {
     /// rebuilding the table). Each row is placed by (owner, ordinal) with `partition_point` and
     /// an insert, so the table stays sorted for `get`. Returns the rows added.
     pub(crate) fn add<P: FrontEnd>(&mut self, program: &P, i: usize, done: &Checked<'static>, alloc: Alloc<'static>) -> usize {
-        let function = program.function(i);
+        let Some(function) = program.function(i) else { return 0 };
         let Some((body, _)) = function.body else { return 0 };
         let view = body.view(program.body_types(i));
         let Some(exec) = blaze_typeck::CheckedExecBody::from_published(&view, done) else {
             // Only a projected executable body can supply coroutine facts.
             return 0;
         };
-        let sig = program.sig(i);
+        let Some(sig) = program.sig(i) else { return 0 };
         let generics = sig.parent_count + sig.own_count;
         let mut added = 0;
         for (ordinal, _) in blaze_build::coroutines_in(&exec) {
             let facts = blaze_build::coroutine_facts(&exec, ordinal, generics, &mut self.tys, alloc);
             let key = (function.key, ordinal);
             let at = self.rows.partition_point(|r| (r.0, r.1) < key);
-            self.rows.insert_shift(at, (function.key, ordinal, facts));
+            self.rows.insert_shift_in(at, (function.key, ordinal, facts));
             added += 1;
         }
         added
@@ -94,7 +95,7 @@ impl CoroutineTable {
     /// its facts were refused.
     pub(crate) fn get(&self, owner: ItemKey, ordinal: u32) -> Option<CoroutineFacts<'_>> {
         let at = self.rows.binary_search_by_key(&(owner, ordinal), |r| (r.0, r.1)).ok()?;
-        let (env, output) = *self.rows.get(at)?.2.as_ref().ok()?;
+        let (env, output) = *self.rows.as_slice().get(at)?.2.as_ref().ok()?;
         Some(CoroutineFacts { types: self.tys.view(), env, output })
     }
 
@@ -106,15 +107,15 @@ impl CoroutineTable {
 
 struct StatesInner {
     /// Each state made: its instance, argument range (start, end), and shape.
-    made: Vec<(ItemKey, u32, usize, usize, StateShape), Alloc<'static>>,
-    args: Vec<PTy, Alloc<'static>>,
+    made: OwnedVec<'static, (ItemKey, u32, usize, usize, StateShape)>,
+    args: OwnedVec<'static, PTy>,
 }
 
 impl StatesInner {
     fn find(&self, owner: ItemKey, ordinal: u32, args: &[PTy]) -> Option<StateShape> {
         self.made
             .iter()
-            .find(|m| m.0 == owner && m.1 == ordinal && self.args.get(m.2..m.3) == Some(args))
+            .find(|m| m.0 == owner && m.1 == ordinal && self.args.as_slice().get(m.2..m.3) == Some(args))
             .map(|m| m.4)
     }
 
@@ -124,7 +125,7 @@ impl StatesInner {
             .find(|m| {
                 m.0 == owner
                     && m.1 == ordinal
-                    && self.args.get(m.2..m.3)
+                    && self.args.as_slice().get(m.2..m.3)
                         .is_some_and(|stored| {
                             stored.len() == args.len() && args.iter().zip(stored.iter()).all(|(&a, &b)| pty_eq_across(arg_tys, a, own_tys, b))
                         })
@@ -281,7 +282,7 @@ pub(crate) struct States {
 
 impl States {
     pub(crate) fn new(alloc: Alloc<'static>) -> States {
-        let inner = StatesInner { made: Vec::new_in(alloc), args: Vec::new_in(alloc) };
+        let inner = StatesInner { made: OwnedVec::new_in(alloc), args: OwnedVec::new_in(alloc) };
         States { inner: RefCell::new(inner) }
     }
 
@@ -311,9 +312,9 @@ impl States {
             return;
         }
         let start = s.args.len();
-        s.args.extend_from_slice(args);
+        s.args.extend_from_slice_in(args);
         let end = s.args.len();
-        s.made.push((owner, ordinal, start, end, shape));
+        s.made.push_in((owner, ordinal, start, end, shape));
     }
 
     /// Forgets the state recorded for that instance: the lay that recorded it stopped before
@@ -322,7 +323,7 @@ impl States {
     pub(crate) fn forget(&self, owner: ItemKey, ordinal: u32, args: &[PTy]) {
         let mut s = self.inner.borrow_mut();
         let StatesInner { made, args: all } = &mut *s;
-        made.retain(|m| !(m.0 == owner && m.1 == ordinal && all.get(m.2..m.3) == Some(args)));
+        made.retain_mut(|m| !(m.0 == owner && m.1 == ordinal && all.as_slice().get(m.2..m.3) == Some(args)));
     }
 }
 
@@ -434,7 +435,7 @@ pub(crate) fn opaque_hidden<P: FrontEnd>(
     // world has no answer to FnSig(..)"). Every argument is ground, so the selection is the
     // same in any body's world (each sees every opaque: `Reveal::All`); the first such row is
     // the deterministic one.
-    let bodied = |n: &usize| program.function(*n).body.is_some();
+    let bodied = |n: &usize| program.function(*n).is_some_and(|f| f.body.is_some());
     let Some(world) = program.fn_index(owner).filter(bodied).or_else(|| (0..program.fn_count()).find(bodied)) else {
         return Err(refused("an `impl Trait` type whose defining fn is not in the program, in a program with no body to select its impl in"));
     };
@@ -468,7 +469,7 @@ fn defined_hidden<P: FrontEnd>(
     let Some(i) = program.fn_index(owner) else {
         return Err(BuildError::OpaqueOwnerUnchecked { opaque, owner });
     };
-    let function = program.function(i);
+    let function = program.function(i).ok_or(BuildError::OpaqueOwnerUnchecked { opaque, owner })?;
     let Some(done) = checked.get(i).and_then(Option::as_ref) else {
         // A lazy program may have tabled a head-only row for `owner` (via `callee_row` or
         // `head_row`) before its body was checked: ask the driver to check `owner` and retry.
@@ -523,13 +524,14 @@ fn opaque_at_impl<P: FrontEnd>(
     };
     // The impl fn's own opaque is revealed from its record: one not checked yet is asked by
     // name, to be checked and the build asked again (never read as the trait's default).
-    if program.function(j).body.is_some() && checked.get(j).and_then(Option::as_ref).is_none() {
+    if program.function(j).ok_or(BuildError::OpaqueOwnerUnchecked { opaque, owner: callee })?.body.is_some() && checked.get(j).and_then(Option::as_ref).is_none() {
         return Err(BuildError::MissingRecord { item: callee });
     }
-    let (ts, is) = (program.sig(t), program.sig(j));
+    let ts = program.sig(t).ok_or(BuildError::OpaqueOwnerUnchecked { opaque, owner })?;
+    let is = program.sig(j).ok_or(BuildError::OpaqueOwnerUnchecked { opaque, owner: callee })?;
     let value = blaze_build::instance::rpitit_place(ts.types, ts.output, is.types, is.output, opaque, scratch).map_err(refused)?;
-    let mut at: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    at.extend_from_slice(ground.view().list(callee_args).map_err(|_| BuildError::Malformed { what: "a selected impl fn's arguments past the ground table" })?);
+    let mut at: OwnedVec<'_, PTy> = OwnedVec::new_in(scratch);
+    at.extend_from_slice_in(ground.view().list(callee_args).map_err(|_| BuildError::Malformed { what: "a selected impl fn's arguments past the ground table" })?);
     blaze_build::ground(is.types, value, &at, ground, scratch, facts)
 }
 
@@ -597,15 +599,15 @@ pub(crate) fn self_is_coroutine(instance: Instance, ground: &PortableTys<'_>) ->
 pub(crate) fn key_args(instance: Instance, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<List, BuildError> {
     let malformed = |_| BuildError::Malformed { what: "a coroutine instance's arguments past the ground table" };
     let full = |_| BuildError::Malformed { what: "the ground table is full" };
-    let mut own: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    own.extend_from_slice(ground.view().list(instance.args).map_err(malformed)?);
+    let mut own: OwnedVec<'_, PTy> = OwnedVec::new_in(scratch);
+    own.extend_from_slice_in(ground.view().list(instance.args).map_err(malformed)?);
     let of = own
         .first()
         .and_then(|&t| blaze_build::coroutine_of(ground.view(), t))
         .ok_or(BuildError::Malformed { what: "a coroutine function's instance whose argument is not a coroutine" })?;
-    let mut all: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    all.extend_from_slice(ground.view().list(of.owner_args).map_err(malformed)?);
-    all.push(ground.intern(PNode::FnDef(instance.item, List::EMPTY)).map_err(full)?);
-    all.extend_from_slice(&own);
+    let mut all: OwnedVec<'_, PTy> = OwnedVec::new_in(scratch);
+    all.extend_from_slice_in(ground.view().list(of.owner_args).map_err(malformed)?);
+    all.push_in(ground.intern(PNode::FnDef(instance.item, List::EMPTY)).map_err(full)?);
+    all.extend_from_slice_in(&own);
     ground.intern_list(&all).map_err(full)
 }

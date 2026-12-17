@@ -149,6 +149,7 @@ fn gap_at(g: &Gap) -> Option<LeftAt> {
         Gap::FnHead(k, _) => Some(LeftAt::Item(*k)),
         Gap::BodyConst { owner, gap } => Some(LeftAt::In { item: *owner, range: tc::Range { start: gap.range.start, end: gap.range.end } }),
         Gap::WhereConst(..)
+        | Gap::Key(..)
         | Gap::CtorFn(..)
         | Gap::BuiltinTypePath(..)
         | Gap::Lang(..)

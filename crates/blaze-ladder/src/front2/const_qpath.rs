@@ -44,7 +44,8 @@
 
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, String};
+use crate::guarded::OwnedVec;
 use blaze_typeck as tc;
 use blaze_typeck::{PNode, Shape};
 
@@ -416,16 +417,16 @@ pub fn need_key(trait_: LibKey, self_: QSelf, name: &str, scratch: Alloc<'_>) ->
 /// The asked leaves and what was learned of them, kept with the heads (`Maps::qpaths`).
 pub struct Table {
     /// Every leaf asked, in asking order; one is asked once.
-    asked: Vec<QAsk, Alloc<'static>>,
+    asked: OwnedVec<'static, QAsk>,
     /// The type of each answered leaf's value (its bits are in `Maps::const_bits`).
-    tys: Vec<(LibKey, PNode), Alloc<'static>>,
+    tys: OwnedVec<'static, (LibKey, PNode)>,
     /// The leaves being answered now, outermost first.
     running: [Option<LibKey>; MOST_NESTED],
 }
 
 impl Table {
     pub fn new_in(alloc: Alloc<'static>) -> Table {
-        Table { asked: Vec::new_in(alloc), tys: Vec::new_in(alloc), running: [None; MOST_NESTED] }
+        Table { asked: OwnedVec::new_in(alloc), tys: OwnedVec::new_in(alloc), running: [None; MOST_NESTED] }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -441,7 +442,7 @@ impl Table {
     /// Keeps `ask` for [`eval_asked`]; one asked twice is kept once.
     pub fn ask(&mut self, ask: QAsk) {
         if !self.asked.as_slice().iter().any(|a| a.need == ask.need) {
-            self.asked.push(ask);
+            self.asked.push_in(ask);
         }
     }
 
@@ -506,7 +507,8 @@ fn push_dec(out: &mut String<Alloc<'_>>, mut v: u128) {
     let mut digits = [0u8; 39];
     let mut n = 0;
     for slot in &mut digits {
-        *slot = b'0' + (v % 10) as u8;
+        let [digit, ..] = (v % 10).to_le_bytes();
+        *slot = b'0' + digit;
         n += 1;
         v /= 10;
         if v == 0 {
@@ -532,7 +534,8 @@ pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -
             let mut started = false;
             while shift > 0 {
                 shift -= 4;
-                let nibble = ((bits >> shift) & 15) as u8;
+                let [low, ..] = (bits >> shift).to_le_bytes();
+                let nibble = low & 15;
                 if nibble != 0 || started || shift == 0 {
                     started = true;
                     out.push(char::from(blaze_hex::digit(nibble)));
@@ -554,7 +557,8 @@ pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -
                 tc::IntTy::I128 => 128,
                 tc::IntTy::Bits(b) => u32::from(b.get()),
             };
-            let value = if width == 128 { bits as i128 } else { ((bits << (128 - width)) as i128) >> (128 - width) };
+            let shift = 128 - width;
+            let value = i128::from_le_bytes((bits << shift).to_le_bytes()) >> shift;
             if value < 0 {
                 // -(|v| - 1) - 1: `|v| - 1` is at most the type's maximum.
                 out.push_str("(-");
@@ -564,7 +568,7 @@ pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -
                 out.push_str(prim);
                 out.push(')');
             } else {
-                push_dec(out, value as u128);
+                push_dec(out, value.unsigned_abs());
                 out.push_str(prim);
             }
         }
@@ -580,7 +584,7 @@ pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -
 
 /// The ground `Self` a resolved type path names, if it is one a leaf is answered for.
 fn self_of<H: Heads + ?Sized>(heads: &H, found: Target, segs: usize) -> Option<QSelf> {
-    if found.consumed as usize != segs {
+    if usize::try_from(found.consumed).ok()? != segs {
         return None;
     }
     match found.kind {
@@ -633,7 +637,7 @@ pub fn substitute_mapped<'a, 'h, H: Heads + ?Sized>(
         let Some((tabs, tn)) = segments(leaf.trait_, &mut tsegs) else { return Ok(None) };
         let Some(trait_path) = tsegs.get(..tn) else { return Ok(None) };
         let Ok(tr) = resolve(tabs, trait_path) else { return Ok(None) };
-        if tr.kind != Kind::Trait || tr.consumed as usize != tn {
+        if tr.kind != Kind::Trait || usize::try_from(tr.consumed).ok() != Some(tn) {
             return Ok(None);
         }
         let self_ = if leaf.self_ty == "Self" {
@@ -746,7 +750,7 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         match out {
             Ok((bits, ty)) => {
                 r.store.maps.file_bits(need, bits);
-                r.store.maps.qpaths.borrow_mut().tys.push((need, ty));
+                r.store.maps.qpaths.borrow_mut().tys.push_in((need, ty));
             }
             Err(e) if e.infra_head_error().is_some() => {
                 return Some(Err(e));
@@ -842,12 +846,10 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
             Err(e) => Err(e),
         };
         r.store.maps.qpaths.borrow_mut().leave(c);
-        if let Err(e) = &eval_res {
-            if super::const_open::needed_first(e).is_some() || e.infra_head_error().is_some() {
-                return Some(Err(eval_res.unwrap_err()));
-            }
+        match eval_res {
+            Err(e) if super::const_open::needed_first(&e).is_some() || e.infra_head_error().is_some() => return Some(Err(e)),
+            other => other,
         }
-        eval_res
     };
     if r.store.maps.anon_failed.contains_key(&c) {
         return Some(Ok(()));
@@ -855,7 +857,7 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
     match out {
         Ok((bits, ty)) => {
             r.store.maps.file_bits(c, bits);
-            r.store.maps.qpaths.borrow_mut().tys.push((c, ty));
+            r.store.maps.qpaths.borrow_mut().tys.push_in((c, ty));
         }
         Err(e) => {
             use core::fmt::Write as _;

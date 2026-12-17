@@ -7,6 +7,7 @@
 //! bind is a primitive type when it is one's name (`u8`, `str`), as Rust's primitive types are
 //! read after every scope.
 
+use crate::guarded::OwnedVec;
 use std::alloc::Global;
 use std::boxed::Box;
 use std::format;
@@ -121,7 +122,13 @@ pub enum AliasSlot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AliasRegions {
     pub lifetimes: u32,
-    pub slots: blaze_own::Vec<AliasSlot, Alloc<'static>>,
+    pub slots: OwnedVec<'static, AliasSlot>,
+}
+
+impl From<super::rows::RowsError> for Why {
+    fn from(error: super::rows::RowsError) -> Self {
+        program(format!("{error}"), Range::new(0, 0))
+    }
 }
 
 impl From<lf::BadRow> for Why {
@@ -148,18 +155,19 @@ fn program(message: std::string::String, r: Range) -> Why {
 /// arguments before it put in (the Reference, "Generic parameters": `Vec<u8>` is
 /// `Vec<u8, Global>`; "Type aliases": a type alias's parameters are generic parameters too).
 /// The one home of default filling for a type path.
-pub(super) fn with_defaults<'a>(tys: &mut PortableTys<'a>, kids: &[PTy], g: u32, defaults: &[Option<PTy>], shown: &str, r: Range) -> Result<blaze_own::Vec<PTy, Alloc<'a>>, Why> {
-    if kids.len() > g as usize {
+pub(super) fn with_defaults<'a>(tys: &mut PortableTys<'a>, kids: &[PTy], g: u32, defaults: &[Option<PTy>], shown: &str, r: Range) -> Result<OwnedVec<'a, PTy>, Why> {
+    let arity = usize::try_from(g).map_err(|_| Why::Unsupported("type parameter count beyond address space", r))?;
+    if kids.len() > arity {
         return Err(program(format!("`{shown}` is written with {} type arguments; it takes {g}", kids.len()), r));
     }
-    let mut args = blaze_own::Vec::with_capacity_in((g as usize).min(kids.len().max(defaults.len())), tys.alloc());
-    args.extend_from_slice(kids);
-    for i in kids.len()..g as usize {
+    let mut args = OwnedVec::with_capacity_in(arity.min(kids.len().max(defaults.len())), tys.alloc());
+    args.extend_from_slice_in(kids);
+    for i in kids.len()..arity {
         let Some(d) = defaults.get(i).copied().flatten() else {
             return Err(program(format!("`{shown}` is written with {} type arguments; it takes {g}, and parameter {i} has no default", kids.len()), r));
         };
         let d = subst(tys, d, &args)?;
-        args.push(d);
+        args.push_in(d);
     }
     Ok(args)
 }
@@ -255,9 +263,9 @@ pub enum SuperLifetime {
 /// (`trait LtAlias<'a> = 'a; trait Sub<'x>: LtAlias<'x> {}`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuperLifetimes {
-    pub edges: blaze_own::Vec<(LibKey, u32, u32), Alloc<'static>>,
-    pub args: blaze_own::Vec<SuperLifetime, Alloc<'static>>,
-    pub alias_outlives: blaze_own::Vec<SuperLifetime, Alloc<'static>>,
+    pub edges: OwnedVec<'static, (LibKey, u32, u32)>,
+    pub args: OwnedVec<'static, SuperLifetime>,
+    pub alias_outlives: OwnedVec<'static, SuperLifetime>,
 }
 
 /// The heads the type builder reads: an item's generics, a trait's defaults and associated
@@ -402,7 +410,7 @@ pub trait Heads {
     fn opaque_lifetimes(&self, opaque: ItemKey) -> Option<u32>;
     /// Records the source spelling `text` of structural record field `name` so record type spread
     /// (`{ ..Base, extra: T }`) sorts merged fields alphabetically by source spelling.
-    fn note_record_field_name(&self, _name: Name, _text: &str) {}
+    fn note_record_field_name(&self, _name: Name, _text: &str) -> Result<(), super::rows::RowsError> { Ok(()) }
     /// The recorded source spelling of structural record field `name`, if known.
     fn record_field_name(&self, _name: Name) -> Option<&str> {
         None
@@ -448,7 +456,7 @@ impl<'n, H: Heads + ?Sized, S: NamesSource<'n>> super::heads_regions::SuperSlots
         sub: ItemKey,
         sup: ItemKey,
         sub_slots: &[tc::regions::Region],
-        out: &mut blaze_own::Vec<tc::regions::Region, Alloc<'static>>,
+        out: &mut OwnedVec<'static, tc::regions::Region>,
     ) -> bool {
         const MAX_LTS: usize = 16;
         const MAX_STATES: usize = 64;
@@ -474,7 +482,7 @@ impl<'n, H: Heads + ?Sized, S: NamesSource<'n>> super::heads_regions::SuperSlots
                 let (Ok(es), Ok(ee)) = (usize::try_from(e_start), usize::try_from(e_end)) else {
                     return false;
                 };
-                let Some(edge_args) = sl.args.get(es..ee) else { return false };
+                let Some(edge_args) = sl.args.as_slice().get(es..ee) else { return false };
                 if edge_args.len() > MAX_LTS {
                     return false;
                 }
@@ -516,7 +524,7 @@ impl<'n, H: Heads + ?Sized, S: NamesSource<'n>> super::heads_regions::SuperSlots
         }
         let Some((regs, len)) = found else { return false };
         let Some(slice) = regs.get(..len) else { return false };
-        out.extend_from_slice(slice);
+        out.extend_from_slice_in(slice);
         true
     }
 }
@@ -566,10 +574,10 @@ pub struct TraitAliasHead {
     pub generics: u32,
     /// Its bounds on `Self` and its where clauses, as clauses (trait clauses and the
     /// projections of `Name = T`); no implied `Sized` on its own parameters.
-    pub clauses: blaze_own::Vec<PClause, Alloc<'static>>,
+    pub clauses: OwnedVec<'static, PClause>,
     /// Its trait clauses on `Self` by library key (what `T::X` is looked up through, as a
     /// [`ParamBound`]), with their arguments over the same parameters.
-    pub traits: blaze_own::Vec<(LibKey, List), Alloc<'static>>,
+    pub traits: OwnedVec<'static, (LibKey, List)>,
     /// Expanded `Self: Tr<'a, ..>` lifetime edges (and direct `Self: 'a` bounds) over the
     /// alias's own declared lifetimes, with nested trait aliases already substituted.
     pub super_lifetimes: SuperLifetimes,
@@ -1360,7 +1368,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             };
             let site = super::item_site::marked_site(self.resolver.names, mark, first, abs, env.module, r)?;
             let found = self.resolver.path_with(site.module, site.dollar_crate, abs, &segs, Ns::Value).map_err(|e| Why::Resolve(e, r))?;
-            if found.kind == Kind::Const && found.consumed as usize == segs.len() {
+            if found.kind == Kind::Const && usize::try_from(found.consumed).ok() == Some(segs.len()) {
                 // Tried and refused by the evaluator (front2/tables/head.rs `freeze_seeded`
                 // files it, as for an anonymous constant below): this head's refusal by name.
                 if let (None, Some(why)) = (self.heads.const_bits(found.key), self.heads.anon_failed(found.key)) {
@@ -1946,7 +1954,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         Some(nm) => {
                             let text = v.name_text(nm)?;
                             let name = Name::of(text);
-                            self.heads.note_record_field_name(name, text);
+                            self.heads.note_record_field_name(name, text)?;
                             if let Some(slot) = merged.iter_mut().find(|(_, existing, _)| *existing == name) {
                                 *slot = (text, name, kid_ty);
                             } else {
@@ -2361,7 +2369,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         // A built-in type is the names library's answer (`Kind::Builtin`): front2 has no lookup
         // rule of its own for one. Where the path resolves is its first token's mark.
         let found = self.resolve_at(env, v, p, abs, texts, Ns::Type, r)?;
-        if found.consumed as usize != texts.len() {
+        if usize::try_from(found.consumed).ok() != Some(texts.len()) {
             return Err(Why::Unsupported("an associated type of a type (`T::X`)", r));
         }
         if matches!(found.kind, Kind::Trait | Kind::TraitAlias) {
@@ -2560,7 +2568,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let Some(declared) = self.heads.assoc_generics(trait_, name) else {
             return Err(Why::Unsupported("type arguments on an associated type whose own parameters are not on record", r));
         };
-        if declared as usize != own.len() {
+        if usize::try_from(declared).ok() != Some(own.len()) {
             return Err(program(format!("the associated type of `{shown}` is written with {} type arguments; it takes {declared}", own.len()), r));
         }
         let of_trait = tys.view().list(args).map_err(|_| program(format!("`{shown}`: the trait's arguments are past the type table"), r))?;
@@ -2614,7 +2622,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// says (front2 item_site.rs): a trait or a trait alias.
     pub(super) fn bound_target(&self, env: &Env<'_>, v: &ZirBodyView<'_>, p: PathIdx, abs: bool, texts: &[&str], r: Range) -> Result<Bounded, Why> {
         let found = self.resolve_at(env, v, p, abs, texts, Ns::Type, r)?;
-        if found.consumed as usize != texts.len() {
+        if usize::try_from(found.consumed).ok() != Some(texts.len()) {
             return Err(program(format!("this path is not a trait"), r));
         }
         match found.kind {
@@ -2633,7 +2641,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         given: &[PTy],
         self_ty: PTy,
         r: Range,
-    ) -> Result<blaze_own::Vec<PTy, Alloc<'a>>, Why> {
+    ) -> Result<OwnedVec<'a, PTy>, Why> {
         let head = self.heads.trait_alias(alias).ok_or(Why::Need(alias))?;
         let want = usize::try_from(head.generics).unwrap_or(0).saturating_sub(1);
         let alloc = tys.alloc();
@@ -2642,8 +2650,8 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             Why::Program(msg.as_str().into(), r)
         };
         if given.len() == want {
-            let mut out = blaze_own::Vec::with_capacity_in(want, alloc);
-            out.extend_from_slice(given);
+            let mut out = OwnedVec::with_capacity_in(want, alloc);
+            out.extend_from_slice_in(given);
             return Ok(out);
         }
         if given.len() > want {
@@ -2654,7 +2662,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         };
         let marks = super::item_site::item_marks(self.resolver.names, alias, alias_text.text)
             .map_err(|_| Why::Unsupported("trait alias token marks unavailable", r))?;
-        let lowered = super::heads::with_lowered(self.resolver.names, alias, alias_text.text, |av| -> Result<blaze_own::Vec<PTy, Alloc<'a>>, Why> {
+        let lowered = super::heads::with_lowered(self.resolver.names, alias, alias_text.text, |av| -> Result<OwnedVec<'a, PTy>, Why> {
             let mut ps = Covariant::new(CapVec::<(Name, u32)>::new(), alloc);
             let mut defaults = Covariant::new(CapVec::<Option<AliasDefault>>::new(), alloc);
             let mut param_i = 1u32;
@@ -2723,8 +2731,8 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 let filled = subst(tys, raw, &full)?;
                 with alloc = alloc { full.push(filled); }
             }
-            let mut out = blaze_own::Vec::with_capacity_in(want, alloc);
-            out.extend_from_slice(full.as_slice().get(1..).unwrap_or(&[]));
+            let mut out = OwnedVec::with_capacity_in(want, alloc);
+            out.extend_from_slice_in(full.as_slice().get(1..).unwrap_or(&[]));
             Ok(out)
         });
         match lowered {
@@ -2755,7 +2763,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// defaults of those not written put in.
     pub(super) fn trait_args(&self, tys: &mut PortableTys<'_>, key: LibKey, r: Range, self_ty: PTy, given: &[PTy]) -> Result<(LibKey, List), Why> {
         let (g, defaults) = self.heads.trait_head(key).ok_or(Why::Need(key))?;
-        let want = (g as usize).checked_sub(1).ok_or(Why::Unsupported("a trait without Self", r))?;
+        let want = usize::try_from(g).ok().and_then(|n| n.checked_sub(1)).ok_or(Why::Unsupported("a trait without Self", r))?;
         if given.len() > want {
             return Err(program(format!("a trait written with {} type arguments; it takes {want}", given.len()), r));
         }
@@ -2810,7 +2818,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
 fn param_list(tys: &mut PortableTys<'_>, count: u32) -> Result<List, Why> {
     let alloc = tys.alloc();
     with alloc = alloc {
-        let mut args = guard(CapVec::with_capacity((count as usize).min(1024)), alloc);
+        let mut args = guard(CapVec::with_capacity(usize::try_from(count.min(1024)).map_err(|_| table_full())?), alloc);
         for i in 0..count {
             args.0.push(intern(tys, PNode::Param(i))?);
         }
@@ -3003,7 +3011,7 @@ fn body_const_len<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
         }
         let dollar = if row.abs { None } else { super::glob_uses::dollar_of(row.path.first().copied(), row.first_mark) };
         let target = resolver.path_with(module, dollar, row.abs, row.path, Ns::Value).map_err(|e| Why::Resolve(e, r))?;
-        if target.kind != Kind::Const || target.consumed as usize != row.path.len() {
+        if target.kind != Kind::Const || usize::try_from(target.consumed).ok() != Some(row.path.len()) {
             return Err(missing());
         }
         target.key
@@ -3672,15 +3680,6 @@ enum Through<'t> {
     SelfImpl(LibKey),
 }
 
-/// Takes the soft answer of a step, or returns it.
-macro_rules! soft {
-    ($e:expr) => {
-        match $e {
-            Ok(x) => x,
-            Err(why) => return Ok(Err(RegionRefusal::from(why))),
-        }
-    };
-}
 
 /// The shadow arguments a trait object is made again with, to see where each of its written
 /// arguments lands in it: `Param(SHADOW_BASE + i)` for argument `i`. Below `u32::MAX`, the
@@ -3729,7 +3728,7 @@ impl<'c> Captures<'c> {
     pub fn of(&self, opaque: ItemKey) -> Option<&'c [Region]> {
         let mut lo = 0usize;
         for &(k, n) in self.counts {
-            let hi = lo.checked_add(n as usize)?;
+            let hi = lo.checked_add(usize::try_from(n).ok()?)?;
             if k == opaque {
                 return self.regions.get(lo..hi);
             }
@@ -3747,7 +3746,7 @@ impl<'c> Captures<'c> {
 pub struct ContainerParamBound {
     pub param: u32,
     pub trait_: ItemKey,
-    pub regions: blaze_own::Vec<Region, Alloc<'static>>,
+    pub regions: OwnedVec<'static, Region>,
 }
 
 /// What a container's member's region walk is given for `Self` and for bounds on the container's
@@ -4017,7 +4016,16 @@ impl<'s> RegionSink<'s> {
     /// Replaces the top `n` fragments with the scratch's slots, of `binders` binder nodes.
     fn replace(&mut self, n: usize, binders: u32) {
         let keep = self.frags.len().saturating_sub(n);
-        let base = self.frags.as_slice().get(keep).map_or(self.slots.len(), |f| f.start as usize);
+        let base = match self.frags.as_slice().get(keep) {
+            Some(f) => {
+                let Ok(start) = usize::try_from(f.start) else {
+                    self.refuse(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, Range::new(0, 0)));
+                    return;
+                };
+                start
+            }
+            None => self.slots.len(),
+        };
         self.frags.truncate(keep);
         self.slots.truncate(base);
         let (Ok(start), Ok(len)) = (u32::try_from(self.slots.len()), u32::try_from(self.scratch.len())) else {
@@ -4062,15 +4070,27 @@ impl<'s> RegionSink<'s> {
         let mut binders = 1u32;
         let mut input_end = 0usize;
         for k in 0..n {
-            let f = soft!(self.kid(n, k).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
-            for &slot in soft!(slot_slice(&self.slots, f.start, f.len, r)) {
+            let f = match self.kid(n, k).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
+            for &slot in match slot_slice(&self.slots, f.start, f.len, r) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            } {
                 let slot = match slot.kind {
                     SlotKind::ObjectDefault(_) => Slot::quiet(SlotKind::Static),
                     SlotKind::Elided(id) if k < inputs => {
                         let var = match vars.iter().position(|&v| v == id) {
-                            Some(p) => soft!(region_index(p, r)),
+                            Some(p) => match region_index(p, r) {
+                                Ok(value) => value,
+                                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                            },
                             None => {
-                                let next = soft!(region_index(vars.len(), r));
+                                let next = match region_index(vars.len(), r) {
+                                    Ok(value) => value,
+                                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                };
                                 vars.push(id);
                                 next
                             }
@@ -4087,7 +4107,10 @@ impl<'s> RegionSink<'s> {
             }
         }
         if ret_written {
-            let inputs = soft!(self.scratch.as_slice().get(..input_end).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
+            let inputs = match self.scratch.as_slice().get(..input_end).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let one = used_lifetimes(inputs, fn_ptr_local);
             for slot in self.scratch.as_mut_slice().iter_mut().skip(input_end) {
                 if let SlotKind::Elided(_) = slot.kind {
@@ -4117,14 +4140,29 @@ impl<'s> RegionSink<'s> {
                 names.push(Name(v.name(name)?));
             }
         }
-        let nb = soft!(region_index(names.len(), r));
-        let f = soft!(self.kid(1, 0).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
+        let nb = match region_index(names.len(), r) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        };
+        let f = match self.kid(1, 0).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        };
         self.scratch.clear();
-        for &slot in soft!(slot_slice(&self.slots, f.start, f.len, r)) {
+        for &slot in match slot_slice(&self.slots, f.start, f.len, r) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        } {
             let kind = match slot.kind {
-                SlotKind::Late { binder: 0, var } => SlotKind::Late { binder: 0, var: soft!(var.checked_add(nb).ok_or(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r))) },
+                SlotKind::Late { binder: 0, var } => SlotKind::Late { binder: 0, var: match var.checked_add(nb).ok_or(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                } },
                 SlotKind::Named(n, at) => match names.iter().position(|&x| x == n) {
-                    Some(p) => SlotKind::Late { binder: 0, var: soft!(region_index(p, r)) },
+                    Some(p) => SlotKind::Late { binder: 0, var: match region_index(p, r) {
+                        Ok(value) => value,
+                        Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                    } },
                     None => SlotKind::Named(n, at),
                 },
                 k => k,
@@ -4263,7 +4301,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 }
                 continue;
             }
-            let frag = soft!(s.kid(n, kid_idx).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
+            let frag = match s.kid(n, kid_idx).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let cur_kid = kid_idx;
             kid_idx += 1;
             match f.name {
@@ -4291,7 +4332,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     };
                     let mut cursor = frag.start;
                     for (&bnm, &bty) in base_names.iter().zip(base_tys.iter()) {
-                        let sub = soft!(subtree(tv, bty, &arity, alloc));
+                        let sub = match subtree(tv, bty, &arity, alloc) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
                         let Some(btext) = self.heads.record_field_name(bnm) else {
                             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OtherForm, r)));
                         };
@@ -4311,7 +4355,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         merged.sort_by(|a, b| a.0.cmp(b.0));
         s.scratch.clear();
         for &(_, _, start, len) in merged.iter() {
-            for &slot in soft!(slot_slice(&s.slots, start, len, r)) {
+            for &slot in match slot_slice(&s.slots, start, len, r) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            } {
                 let slot = slot.with_object_default(SlotKind::Static);
                 with alloc = s.alloc { s.scratch.push(slot); }
             }
@@ -4369,8 +4416,14 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             Ok(())
         };
         if anchored {
-            let f = soft!(s.kid(n, next_kid).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
-            soft!(take_kid(&s.slots, f, &mut pool, &mut index));
+            let f = match s.kid(n, next_kid).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
+            match take_kid(&s.slots, f, &mut pool, &mut index) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             next_kid += 1;
             at += 1;
         }
@@ -4381,8 +4434,14 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             for &row in v.rows(seg.args)? {
                 match lf::GenericArg::decode(row)? {
                     lf::GenericArg::Type(ta) if seg.parenthesized || bare_name(v, ta)?.is_none() => {
-                        let f = soft!(s.kid(n, next_kid).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
-                        soft!(take_kid(&s.slots, f, &mut pool, &mut index));
+                        let f = match s.kid(n, next_kid).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
+                        match take_kid(&s.slots, f, &mut pool, &mut index) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
                         next_kid += 1;
                         at += 1;
                     }
@@ -4390,8 +4449,14 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         // Made in `path_args`: a type parameter, a primitive, a constant (no
                         // slot), or a path to an ADT with no arguments, whose lifetimes are
                         // elided.
-                        let a = soft!(args.get(at).copied().ok_or(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
-                        let sub = soft!(subtree(tys.view(), a, &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names }, alloc));
+                        let a = match args.get(at).copied().ok_or(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
+                        let sub = match subtree(tys.view(), a, &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names }, alloc) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
                         // A one-name type alias (`Result<B256, ErrorObjectOwned>`, jsonrpsee's
                         // `type ErrorObjectOwned = ErrorObject<'static>`): its made type is its
                         // expansion's, so the ADT rule below would read `ErrorObject` written
@@ -4421,9 +4486,15 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                                     Ok(b) => b,
                                                     Err(why) => return Ok(Err(why)),
                                                 };
-                                                let start = soft!(region_index(pool.len(), r));
+                                                let start = match region_index(pool.len(), r) {
+                                                    Ok(value) => value,
+                                                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                                };
                                                 pool.extend_from_slice(&s.scratch);
-                                                index.push((start, soft!(region_index(s.scratch.len(), r)), b));
+                                                index.push((start, match region_index(s.scratch.len(), r) {
+                                                    Ok(value) => value,
+                                                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                                }, b));
                                                 s.scratch.clear();
                                                 at += 1;
                                                 continue;
@@ -4434,12 +4505,18 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                             }
                         }
                         let own = if let Ok(PNode::Adt(k, _)) = tys.view().node(a) {
-                            soft!(declared_lifetimes(self.heads, self.resolver.names, k, Declared::Adt).ok_or(RegionRefusal::not_laid(NotLaidWhy::DeclaredCount, r)))
+                            match declared_lifetimes(self.heads, self.resolver.names, k, Declared::Adt).ok_or(RegionRefusal::not_laid(NotLaidWhy::DeclaredCount, r)) {
+                                Ok(value) => value,
+                                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                            }
                         } else { 0 };
                         if sub.slots != own {
                             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OneNameArgs, r)));
                         }
-                        let start = soft!(region_index(pool.len(), r));
+                        let start = match region_index(pool.len(), r) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
                         for _ in 0..own {
                             pool.push(Slot::written(s.new_elided(r)));
                         }
@@ -4447,8 +4524,14 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         at += 1;
                     }
                     lf::GenericArg::AssocType { args, .. } if !seg.parenthesized && args.len == 0 => {
-                        let f = soft!(s.kid(n, next_kid).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
-                        soft!(take_kid(&s.slots, f, &mut pool, &mut index));
+                        let f = match s.kid(n, next_kid).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
+                        match take_kid(&s.slots, f, &mut pool, &mut index) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
                         next_kid += 1;
                         at += 1;
                     }
@@ -4470,8 +4553,14 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 }
             }
             if seg.parenthesized && seg.ty.is_some() {
-                let f = soft!(s.kid(n, next_kid).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
-                soft!(take_kid(&s.slots, f, &mut pool, &mut index));
+                let f = match s.kid(n, next_kid).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                };
+                match take_kid(&s.slots, f, &mut pool, &mut index) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                };
                 next_kid += 1;
                 at += 1;
             }
@@ -4487,7 +4576,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         }
         let param = |name: &str| env.params.iter().any(|(nm, _)| *nm == Name::of(name));
         let self_path = !abs && texts.first() == Some(&"Self");
-        let whole = soft!(subtree(tys.view(), made, &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names }, alloc));
+        let whole = match subtree(tys.view(), made, &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names }, alloc) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        };
         s.scratch.clear();
         // `T::Name` and, in a trait, `Self::Name` whose trait holds a lifetime: read through
         // the bound that names the trait ([`Builder::projection_slots`]).
@@ -4538,7 +4630,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 let Some(given) = s.self_slots.as_ref() else {
                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::SelfUnknown, r)));
                 };
-                if soft!(region_index(given.len(), r)) != whole.slots {
+                if match region_index(given.len(), r) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                } != whole.slots {
                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                 }
                 for &g in given.iter() {
@@ -4576,22 +4671,35 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 let Ok(PNode::Adt(k, l)) = tys.view().node(made) else {
                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                 };
-                let want = soft!(declared_lifetimes(self.heads, self.resolver.names, k, Declared::Adt).ok_or(RegionRefusal::not_laid(NotLaidWhy::DeclaredCount, r)));
+                let want = match declared_lifetimes(self.heads, self.resolver.names, k, Declared::Adt).ok_or(RegionRefusal::not_laid(NotLaidWhy::DeclaredCount, r)) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                };
                 if lifetimes.is_empty() {
                     for _ in 0..want {
                         let kind = s.new_elided(r);
                         with alloc = s.alloc { s.scratch.push(Slot::written(kind)); }
                     }
-                } else if soft!(region_index(lifetimes.len(), r)) == want {
+                } else if match region_index(lifetimes.len(), r) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                } == want {
                     with alloc = alloc { s.scratch.extend_from_iter(lifetimes.iter().map(|&k| Slot::written(k))); }
                 } else {
-                    return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want, got: soft!(region_index(lifetimes.len(), r)) }));
+                    return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want, got: match region_index(lifetimes.len(), r) {
+                        Ok(value) => value,
+                        Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                    } }));
                 }
                 let mut adt_lts: Vec<SlotKind, Alloc<'s>> = Vec::with_capacity_in(s.scratch.len(), alloc);
-                for slot in s.scratch.iter().take(want as usize) {
+                let Ok(written) = usize::try_from(want) else { return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::TooMany, r))) };
+                for slot in s.scratch.iter().take(written) {
                     adt_lts.push(slot.kind);
                 }
-                let list_slice = soft!(tys.view().region_list(l));
+                let list_slice = match tys.view().region_list(l) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                };
                 let mut list: Vec<PTy, Alloc<'s>> = Vec::with_capacity_in(list_slice.len(), alloc);
                 list.extend_from_slice(list_slice);
                 let mut def_pool: Vec<Slot, Alloc<'s>> = Vec::new_in(alloc);
@@ -4602,7 +4710,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 for (i, &a) in list.iter().enumerate() {
                     match index.get(i) {
                         Some(&(start, len, b)) => {
-                            for &slot in soft!(slot_slice(pool, start, len, r)) {
+                            for &slot in match slot_slice(pool, start, len, r) {
+                                Ok(value) => value,
+                                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                            } {
                                 let slot = match slot.kind {
                                     // A trait object argument of a type with no lifetime
                                     // parameter: `'static` (`Box<dyn Tr>`).
@@ -4615,12 +4726,15 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                             binders += b;
                         }
                         None => {
-                            let sub = soft!(subtree(
+                            let sub = match subtree(
                                 tys.view(),
                                 a,
                                 &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names },
                                 alloc,
-                            ));
+                            ) {
+                                Ok(value) => value,
+                                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                            };
                             if sub.slots != 0 {
                                 let raw_default = self.heads.adt_generics(found.key).and_then(|(_, ds)| ds.get(i).copied().flatten());
                                 added.clear();
@@ -4667,7 +4781,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 let shown = v.text_at(v.path_range(p)?)?;
                 let full = with_defaults(tys, args, g, self.heads.alias_defaults(found.key), shown, r)?;
                 let mut visits: Vec<(PTy, PNode, u32), Alloc<'s>> = Vec::new_in(alloc);
-                soft!(each_slot_node(
+                match each_slot_node(
                     tys.view(),
                     body,
                     &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names },
@@ -4676,7 +4790,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         visits.push((t, node, own));
                         Ok(())
                     },
-                ));
+                ) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                };
                 // The alias's own lifetimes as this use gives them: written (`R<'q>`), or, none
                 // written, each an elided lifetime of this position (`fn f(x: R)`, the
                 // position's elision rule decides it, as for an ADT's), made where first used.
@@ -4684,27 +4801,39 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 let alias_want = laid.map(|l| l.lifetimes).or_else(|| self.resolver.names.declared_lifetimes(found.key));
                 let mut given: Vec<Option<SlotKind>, Alloc<'s>> = Vec::new_in(alloc);
                 match laid {
-                    Some(l) if lifetimes.is_empty() => given.resize(l.lifetimes as usize, None),
-                    Some(l) if soft!(region_index(lifetimes.len(), r)) == l.lifetimes => given.extend(lifetimes.iter().map(|&k| Some(k))),
-                    Some(l) => return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: l.lifetimes, got: soft!(region_index(lifetimes.len(), r)) })),
+                    Some(l) if lifetimes.is_empty() => {
+                        let Ok(n) = usize::try_from(l.lifetimes) else { return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::TooMany, r))) };
+                        given.resize(n, None);
+                    }
+                    Some(l) if match region_index(lifetimes.len(), r) {
+                        Ok(value) => value,
+                        Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                    } == l.lifetimes => given.extend(lifetimes.iter().map(|&k| Some(k))),
+                    Some(l) => return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: l.lifetimes, got: match region_index(lifetimes.len(), r) {
+                        Ok(value) => value,
+                        Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                    } })),
                     None => {}
                 }
                 let mut def_pool: Vec<Slot, Alloc<'s>> = Vec::new_in(alloc);
                 let mut def_index: Vec<(u32, u32, u32), Alloc<'s>> = Vec::new_in(alloc);
                 let uses_default = full.len() > index.len()
                     && visits.iter().any(|&(_, node, _)| {
-                        matches!(node, PNode::Param(pi) if (pi as usize) >= index.len() && (pi as usize) < full.len())
+                        matches!(node, PNode::Param(pi) if usize::try_from(pi).is_ok_and(|i| (index.len()..full.len()).contains(&i)))
                     });
                 if uses_default {
                     let mut added = Covariant::new(CapVec::<Slot>::new(), alloc);
                     let mut item_lts = DefaultLifetimes::Lazy(&mut given);
                     for (i, &a) in full.iter().enumerate().skip(index.len()) {
-                        let sub = soft!(subtree(
+                        let sub = match subtree(
                             tys.view(),
                             a,
                             &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names },
                             alloc,
-                        ));
+                        ) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
                         if sub.slots != 0 {
                             let raw_default = self.heads.alias_defaults(found.key).get(i).copied().flatten();
                             added.clear();
@@ -4745,10 +4874,14 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 let mut binders = 0u32;
                 for &(_, node, own) in &visits {
                     if let PNode::Param(i) = node {
-                        if (i as usize) < full.len() {
-                            match index.get(i as usize) {
+                        let Ok(i) = usize::try_from(i) else { return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r))) };
+                        if i < full.len() {
+                            match index.get(i) {
                                 Some(&(start, len, b)) => {
-                                    for &slot in soft!(slot_slice(pool, start, len, r)) {
+                                    for &slot in match slot_slice(pool, start, len, r) {
+                                        Ok(value) => value,
+                                        Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                    } {
                                         let slot = match slot.kind {
                                             // A trait object argument of a type alias with no lifetime
                                             // parameter (`type Arc<T> = alloc::sync::Arc<T>; Arc<dyn Tr>`):
@@ -4761,12 +4894,15 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                     }
                                     binders += b;
                                 }
-                                None => match (i as usize)
+                                None => match i
                                     .checked_sub(index.len())
                                     .and_then(|di| def_index.get(di))
                                 {
                                     Some(&(start, len, b)) => {
-                                        for &slot in soft!(slot_slice(&def_pool, start, len, r)) {
+                                        for &slot in match slot_slice(&def_pool, start, len, r) {
+                                            Ok(value) => value,
+                                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                        } {
                                             let slot = match slot.kind {
                                                 SlotKind::ObjectDefault(_) if alias_want == Some(0) => Slot::quiet(SlotKind::Static),
                                                 SlotKind::ObjectDefault(oat) => return Ok(Err(RegionRefusal::ObjectDefault { at: oat })),
@@ -4786,21 +4922,24 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         let Some(l) = laid else {
                             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::AliasRegions, r)));
                         };
-                        let Some(col) = l.slots.get(next..next + own as usize) else {
+                        let Some(end) = usize::try_from(own).ok().and_then(|n| next.checked_add(n)) else {
                             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                         };
-                        next += own as usize;
+                        let Some(col) = l.slots.as_slice().get(next..end) else {
+                            return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
+                        };
+                        next = end;
                         for &a in col {
                             let slot = match a {
                                 // A `'static` inside the alias's own definition is not written at
                                 // this use: elision counts only what the signature itself writes.
                                 AliasSlot::Static => Slot::quiet(SlotKind::Static),
                                 AliasSlot::ObjectDefault => Slot::quiet(SlotKind::ObjectDefault(r)),
-                                AliasSlot::Late { binder, var } => match binder_at.get(binder as usize) {
+                                AliasSlot::Late { binder, var } => match usize::try_from(binder).ok().and_then(|i| binder_at.get(i)) {
                                     Some(&b) => Slot::written(SlotKind::Late { binder: b, var }),
                                     None => return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::AliasRegions, r))),
                                 },
-                                AliasSlot::Lifetime(i) => match given.get_mut(i as usize) {
+                                AliasSlot::Lifetime(i) => match usize::try_from(i).ok().and_then(|i| given.get_mut(i)) {
                                     Some(Some(k)) => Slot::written(*k),
                                     Some(g @ None) => {
                                         let kind = s.new_elided(r);
@@ -4821,7 +4960,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 if laid.is_some_and(|l| l.slots.len() != next) {
                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                 }
-                if soft!(region_index(s.scratch.len(), r)) != whole.slots || binders != whole.binders {
+                if match region_index(s.scratch.len(), r) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                } != whole.slots || binders != whole.binders {
                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                 }
                 Ok(Ok(binders))
@@ -4882,7 +5024,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         // Fast path: default holds no lifetimes of its own, only earlier type parameters.
         if let Some(raw) = raw_default {
             let mut visits: Vec<(PTy, PNode, u32), Alloc<'s>> = Vec::new_in(alloc);
-            soft!(each_slot_node(
+            match each_slot_node(
                 tys.view(),
                 raw,
                 &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names },
@@ -4891,7 +5033,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     visits.push((t, node, own));
                     Ok(())
                 },
-            ));
+            ) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             if visits.iter().all(|&(_, _, own)| own == 0) {
                 let mut db = 0u32;
                 for &(_, node, _) in &visits {
@@ -5006,7 +5151,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             };
             let def_slots = def_sink.slots_of(*frag);
             let mut visits: Vec<(PTy, PNode, u32), Alloc<'s>> = Vec::new_in(alloc);
-            soft!(each_slot_node(
+            match each_slot_node(
                 tys.view(),
                 raw_ty,
                 &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names },
@@ -5015,7 +5160,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     visits.push((t, node, own));
                     Ok(())
                 },
-            ));
+            ) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let mut binder_at: Vec<u32, Alloc<'s>> = Vec::new_in(alloc);
             let mut next = 0usize;
             let mut db = 0u32;
@@ -5044,10 +5192,13 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     continue;
                 }
                 if own > 0 {
-                    let Some(col) = def_slots.get(next..next + own as usize) else {
+                    let Some(end) = usize::try_from(own).ok().and_then(|n| next.checked_add(n)) else {
+                        return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
+                    };
+                    let Some(col) = def_slots.get(next..end) else {
                         return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::DefaultArg, r)));
                     };
-                    next += own as usize;
+                    next = end;
                     for &dslot in col {
                         let mapped = match dslot.kind {
                             SlotKind::Static => Slot::quiet(SlotKind::Static),
@@ -5060,7 +5211,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                 };
                                 Slot::quiet(use_kind)
                             }
-                            SlotKind::Late { binder, var } => match binder_at.get(binder as usize) {
+                            SlotKind::Late { binder, var } => match usize::try_from(binder).ok().and_then(|i| binder_at.get(i)) {
                                 Some(&b) => Slot::quiet(SlotKind::Late { binder: b, var }),
                                 None => return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::DefaultArg, r))),
                             },
@@ -5125,11 +5276,18 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let Some(trait_count) = declared_lifetimes(self.heads, self.resolver.names, trait_, Declared::Trait) else {
             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::DeclaredCount, r)));
         };
+        let Ok(trait_len) = usize::try_from(trait_count) else { return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::TooMany, r))) };
         let Some(own_count) = declared_lifetimes(self.heads, self.resolver.names, trait_, Declared::Assoc(name)) else {
             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::DeclaredCount, r)));
         };
-        if soft!(region_index(own_written.len(), r)) != own_count {
-            return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: own_count, got: soft!(region_index(own_written.len(), r)) }));
+        if match region_index(own_written.len(), r) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        } != own_count {
+            return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: own_count, got: match region_index(own_written.len(), r) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            } }));
         }
         let mut slots: Vec<Slot, Alloc<'_>> = Vec::new_in(alloc);
         // A trait that declares no lifetime gives the alias no slot of its own trait's: which
@@ -5166,7 +5324,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     let Some(col) = s.impl_trait.as_ref() else {
                         return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::ImplTraitLifetimes, r)));
                     };
-                    let Some(lead) = col.as_slice().get(..trait_count as usize) else {
+                    let Some(lead) = col.as_slice().get(..trait_len) else {
                         return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                     };
                     slots.extend(lead.iter().map(|&g| Slot::quiet(SlotKind::Given(g))));
@@ -5184,8 +5342,8 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                             if bp != pidx || btr != trait_ {
                                 continue;
                             }
-                            let bs = bstart as usize;
-                            let be = bs.saturating_add(blen as usize);
+                            let (Ok(bs), Ok(len)) = (usize::try_from(bstart), usize::try_from(blen)) else { return (None, true) };
+                            let Some(be) = bs.checked_add(len) else { return (None, true) };
                             if let Some((ms, me)) = matched {
                                 if s.param_bound_regions.as_slice().get(ms..me) != s.param_bound_regions.as_slice().get(bs..be) {
                                     conflict = true;
@@ -5231,7 +5389,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                 let Some(col) = s.param_bound_regions.as_slice().get(bs..be) else {
                                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                                 };
-                                let Some(lead) = col.get(..trait_count as usize) else {
+                                let Some(lead) = col.get(..trait_len) else {
                                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                                 };
                                 if lead.iter().any(|g| matches!(g, Region::Late { .. })) {
@@ -5243,8 +5401,14 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                             Some((None, false)) | None => return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::ProjectionBoundElsewhere, r))),
                         }
                     }
-                    if soft!(region_index(slots.len(), r)) != trait_count {
-                        return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: trait_count, got: soft!(region_index(slots.len(), r)) }));
+                    if match region_index(slots.len(), r) {
+                        Ok(value) => value,
+                        Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                    } != trait_count {
+                        return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: trait_count, got: match region_index(slots.len(), r) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        } }));
                     }
                 }
             }
@@ -5253,42 +5417,54 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         // The alias's arguments: `Self` and the trait's (from the impl's trait column or
         // container's clause column when available; otherwise they must hold no lifetime), then
         // those written on `Name` (`index`, from the stack).
-        let list = soft!(tys.view().region_list(args));
+        let list = match tys.view().region_list(args) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        };
         let Some(lead) = list.len().checked_sub(index.len()) else {
             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
         };
         let arity = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
         let mut binders = 0u32;
         let impl_trait_own = matches!(through, Through::SelfImpl(tr) if self.heads.checker(tr) == trait_);
-        let mut col_off = trait_count as usize;
+        let mut col_off = trait_len;
         for (i, &a) in list.iter().take(lead).enumerate() {
-            let sub = soft!(subtree(tys.view(), a, &arity, alloc));
+            let sub = match subtree(tys.view(), a, &arity, alloc) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
+            let Some(end) = usize::try_from(sub.slots).ok().and_then(|len| col_off.checked_add(len)) else {
+                return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
+            };
             // In an impl the first is `Self`, the impl's self type: its slots are the regions
             // the container hands its members (as a bare `Self` is laid in `path_regions`).
             if i == 0 && matches!(through, Through::SelfImpl(_)) {
                 let Some(given) = s.self_slots.as_ref() else {
                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::SelfUnknown, r)));
                 };
-                if soft!(region_index(given.len(), r)) != sub.slots {
+                if match region_index(given.len(), r) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                } != sub.slots {
                     return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                 }
                 slots.extend(given.iter().map(|&g| Slot::quiet(SlotKind::from_given(g)).shifted(binders)));
-                col_off += sub.slots as usize;
+                col_off = end;
                 binders += sub.binders;
                 continue;
             }
             if sub.slots != 0 {
                 let from_col = if impl_trait_own {
-                    s.impl_trait.as_deref().and_then(|col| col.get(col_off..col_off + sub.slots as usize))
+                    s.impl_trait.as_deref().and_then(|col| col.get(col_off..end))
                 } else if let Some((bs, be)) = param_bound_col {
-                    s.param_bound_regions.as_slice().get(bs..be).and_then(|col| col.get(col_off..col_off + sub.slots as usize))
+                    s.param_bound_regions.as_slice().get(bs..be).and_then(|col| col.get(col_off..end))
                 } else {
                     None
                 };
                 if let Some(given) = from_col {
                     if !given.iter().any(|g| matches!(g, Region::Late { .. })) {
                         slots.extend(given.iter().map(|&g| Slot::quiet(SlotKind::Given(g))));
-                        col_off += sub.slots as usize;
+                        col_off = end;
                         binders += sub.binders;
                         continue;
                     }
@@ -5298,7 +5474,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             binders += sub.binders;
         }
         for &(start, len, b) in index {
-            for &slot in soft!(slot_slice(pool, start, len, r)) {
+            for &slot in match slot_slice(pool, start, len, r) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            } {
                 if let SlotKind::ObjectDefault(oat) = slot.kind {
                     return Ok(Err(RegionRefusal::ObjectDefault { at: oat }));
                 }
@@ -5306,8 +5485,14 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
             binders += b;
         }
-        let whole = soft!(subtree(tys.view(), made, &arity, alloc));
-        if soft!(region_index(slots.len(), r)) != whole.slots || binders != whole.binders {
+        let whole = match subtree(tys.view(), made, &arity, alloc) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        };
+        if match region_index(slots.len(), r) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        } != whole.slots || binders != whole.binders {
             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
         }
         s.scratch.clear();
@@ -5343,31 +5528,47 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let Some(trait_count) = declared_lifetimes(self.heads, self.resolver.names, trait_, Declared::Trait) else {
             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::DeclaredCount, r)));
         };
+        let Ok(trait_len) = usize::try_from(trait_count) else { return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::TooMany, r))) };
         let Some(own_count) = declared_lifetimes(self.heads, self.resolver.names, trait_, Declared::Assoc(name)) else {
             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::DeclaredCount, r)));
         };
-        if soft!(region_index(own_written.len(), r)) != own_count {
-            return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: own_count, got: soft!(region_index(own_written.len(), r)) }));
+        if match region_index(own_written.len(), r) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        } != own_count {
+            return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: own_count, got: match region_index(own_written.len(), r) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            } }));
         }
         let alloc = s.alloc;
         let mut slots: Vec<Slot, Alloc<'s>> = Vec::new_in(alloc);
-        let mut trait_lt_kinds: Vec<SlotKind, Alloc<'s>> = Vec::with_capacity_in((trait_count as usize).min(1024), alloc);
+        let mut trait_lt_kinds: Vec<SlotKind, Alloc<'s>> = Vec::with_capacity_in(trait_len.min(1024), alloc);
         if trait_written.is_empty() {
             for _ in 0..trait_count {
                 let k = s.new_elided(r);
                 trait_lt_kinds.push(k);
                 slots.push(Slot::written(k));
             }
-        } else if soft!(region_index(trait_written.len(), r)) == trait_count {
+        } else if match region_index(trait_written.len(), r) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        } == trait_count {
             for &k in trait_written {
                 trait_lt_kinds.push(k);
                 slots.push(Slot::written(k));
             }
         } else {
-            return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: trait_count, got: soft!(region_index(trait_written.len(), r)) }));
+            return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: trait_count, got: match region_index(trait_written.len(), r) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            } }));
         }
         slots.extend(own_written.iter().map(|&k| Slot::written(k)));
-        let all_args = soft!(tys.view().region_list(args));
+        let all_args = match tys.view().region_list(args) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        };
         let mut binders = 0u32;
         if all_args.len() > index.len()
             && trait_args_end >= 1
@@ -5392,7 +5593,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                     all_args_copy.extend_from_slice(all_args);
                                     let (trait_index, own_index) = index.split_at(trait_args_end);
                                     for &(start, len, b) in trait_index {
-                                        for &slot in soft!(slot_slice(pool, start, len, r)) {
+                                        for &slot in match slot_slice(pool, start, len, r) {
+                                            Ok(value) => value,
+                                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                        } {
                                             if let SlotKind::ObjectDefault(oat) = slot.kind {
                                                 return Ok(Err(RegionRefusal::ObjectDefault { at: oat }));
                                             }
@@ -5408,12 +5612,15 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                         let Some(&a) = all_args_copy.get(1 + i) else {
                                             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                                         };
-                                        let sub = soft!(subtree(
+                                        let sub = match subtree(
                                             tys.view(),
                                             a,
                                             &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names },
                                             alloc,
-                                        ));
+                                        ) {
+                                            Ok(value) => value,
+                                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                        };
                                         if sub.slots != 0 {
                                             let raw_default = self.heads.trait_head(trait_lib).and_then(|(_, ds)| ds.get(i).copied().flatten());
                                             added.clear();
@@ -5453,7 +5660,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                         binders += sub.binders;
                                     }
                                     for &(start, len, b) in own_index {
-                                        for &slot in soft!(slot_slice(pool, start, len, r)) {
+                                        for &slot in match slot_slice(pool, start, len, r) {
+                                            Ok(value) => value,
+                                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                        } {
                                             if let SlotKind::ObjectDefault(oat) = slot.kind {
                                                 return Ok(Err(RegionRefusal::ObjectDefault { at: oat }));
                                             }
@@ -5461,7 +5671,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                         }
                                         binders += b;
                                     }
-                                    if soft!(region_index(slots.len(), r)) != whole.slots || binders != whole.binders {
+                                    if match region_index(slots.len(), r) {
+                                        Ok(value) => value,
+                                        Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                    } != whole.slots || binders != whole.binders {
                                         return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                                     }
                                     s.scratch.clear();
@@ -5475,7 +5688,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
         }
         for &(start, len, b) in index {
-            for &slot in soft!(slot_slice(pool, start, len, r)) {
+            for &slot in match slot_slice(pool, start, len, r) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            } {
                 if let SlotKind::ObjectDefault(oat) = slot.kind {
                     return Ok(Err(RegionRefusal::ObjectDefault { at: oat }));
                 }
@@ -5483,7 +5699,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
             binders += b;
         }
-        if soft!(region_index(slots.len(), r)) != whole.slots || binders != whole.binders {
+        if match region_index(slots.len(), r) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        } != whole.slots || binders != whole.binders {
             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
         }
         s.scratch.clear();
@@ -5581,7 +5800,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             // `dyn for<'a> Tr<'a>`), or elided fresh lifetimes when the trait declares lifetimes
             // and none are written.
             let out_of_step = RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r);
-            let lt_start = soft!(region_index(lt_pool.len(), r));
+            let lt_start = match region_index(lt_pool.len(), r) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let mut written_lts = 0u32;
             if !seg.parenthesized {
                 for &row in v.rows(seg.args)? {
@@ -5589,7 +5811,13 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         let mut kind = lifetime_kind(v, Some(nm), r, s)?;
                         if let SlotKind::Named(name_hash, _) = kind {
                             if let Some(pos) = names.iter().position(|&x| x == name_hash) {
-                                kind = SlotKind::Bound(soft!(first.checked_add(soft!(region_index(pos, r))).ok_or(out_of_step)));
+                                kind = SlotKind::Bound(match first.checked_add(match region_index(pos, r) {
+                                    Ok(value) => value,
+                                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                }).ok_or(out_of_step) {
+                                    Ok(value) => value,
+                                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                });
                             }
                         }
                         with alloc = alloc { lt_pool.push(Slot::written(kind)); }
@@ -5674,7 +5902,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                             let mut all_laid = true;
                             let mut laid_count = 0u32;
                             if let (Ok(es), Ok(ee)) = (usize::try_from(e_start), usize::try_from(e_end)) {
-                                if let Some(edge_args) = ah.super_lifetimes.args.get(es..ee) {
+                                if let Some(edge_args) = ah.super_lifetimes.args.as_slice().get(es..ee) {
                                     for &ea in edge_args {
                                         let mapped = match ea {
                                             SuperLifetime::Static => Some(Slot::quiet(SlotKind::Static)),
@@ -5704,7 +5932,8 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 }
                 Err(why @ (Why::Need(_) | Why::NeedConst(..))) => return Err(why),
                 Err(_) => {
-                    lt_pool.truncate(lt_start as usize);
+                    let Ok(start) = usize::try_from(lt_start) else { return Ok(Err(out_of_step)) };
+                    lt_pool.truncate(start);
                 }
             }
             // How many children this bound gave the walk (`dyn_arg_types`' count).
@@ -5718,19 +5947,40 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
             let output = seg.parenthesized && seg.ty.is_some();
             let count = inputs + usize::from(output);
-            let elided_base = soft!(vars.checked_add(soft!(region_index(names.len(), r))).ok_or(out_of_step));
+            let elided_base = match vars.checked_add(match region_index(names.len(), r) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            }).ok_or(out_of_step) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let mut next = elided_base;
             let mut ids: Vec<u32, Alloc<'_>> = Vec::new_in(alloc);
             let mut input_slots: Vec<Slot, Alloc<'_>> = Vec::new_in(alloc);
             for k in at..at + count {
-                let f = soft!(s.kid(n, k).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
+                let f = match s.kid(n, k).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                };
                 let is_input = k < at + inputs;
-                let range = soft!(slot_range(f.start, f.len).ok_or(out_of_step));
-                let slots = soft!(s.slots.as_mut_slice().get_mut(range).ok_or(out_of_step));
+                let range = match slot_range(f.start, f.len).ok_or(out_of_step) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                };
+                let slots = match s.slots.as_mut_slice().get_mut(range).ok_or(out_of_step) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                };
                 for slot in slots.iter_mut() {
                     if let SlotKind::Named(nm, _) = slot.kind {
                         if let Some(p) = names.iter().position(|&x| x == nm) {
-                            slot.kind = SlotKind::Bound(soft!(first.checked_add(soft!(region_index(p, r))).ok_or(out_of_step)));
+                            slot.kind = SlotKind::Bound(match first.checked_add(match region_index(p, r) {
+                                Ok(value) => value,
+                                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                            }).ok_or(out_of_step) {
+                                Ok(value) => value,
+                                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                            });
                         }
                     }
                     if seg.parenthesized
@@ -5738,10 +5988,19 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     {
                         if let SlotKind::Elided(id) = slot.kind {
                             let var = match ids.iter().position(|&x| x == id) {
-                                Some(p) => soft!(elided_base.checked_add(soft!(region_index(p, r))).ok_or(out_of_step)),
+                                Some(p) => match elided_base.checked_add(match region_index(p, r) {
+                                    Ok(value) => value,
+                                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                }).ok_or(out_of_step) {
+                                    Ok(value) => value,
+                                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                },
                                 None => {
                                     ids.push(id);
-                                    next = soft!(next.checked_add(1).ok_or(out_of_step));
+                                    next = match next.checked_add(1).ok_or(out_of_step) {
+                                        Ok(value) => value,
+                                        Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                    };
                                     next - 1
                                 }
                             };
@@ -5787,7 +6046,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
         };
         let arity = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
-        let whole = soft!(subtree(tys.view(), made, &arity, alloc));
+        let whole = match subtree(tys.view(), made, &arity, alloc) {
+            Ok(value) => value,
+            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+        };
         s.scratch.clear();
         let mut kid_slots = 0u32;
         for k in 0..n {
@@ -5827,10 +6089,13 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             whole.binders
         } else if kid_slots == 0 {
             let mut real: Vec<(PTy, PNode, u32), Alloc<'_>> = Vec::new_in(alloc);
-            soft!(each_slot_node(tys.view(), made, &arity, alloc, &mut |t, node, own| {
+            match each_slot_node(tys.view(), made, &arity, alloc, &mut |t, node, own| {
                 real.push((t, node, own));
                 Ok(())
-            }));
+            }) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let mut binders = 0u32;
             let mut active_sp: Option<(&[Region], usize, u32, u32, usize)> = None;
             for (ri, &(rt, rn, rown)) in real.iter().enumerate() {
@@ -5841,7 +6106,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     if let PNode::ExProj { trait_: sup_tr, name, .. } = rn {
                         if !trait_lts.iter().any(|&(k, _, _)| k == sup_tr) {
                             if let Some((regs, lt_start, lt_len)) = find_super_proj(sup_tr, name) {
-                                let sub_nodes = usize::try_from(soft!(subtree(tys.view(), rt, &arity, alloc)).nodes).unwrap_or(usize::MAX);
+                                let sub_nodes = usize::try_from(match subtree(tys.view(), rt, &arity, alloc) {
+                                    Ok(value) => value,
+                                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                }.nodes).unwrap_or(usize::MAX);
                                 active_sp = Some((regs, 0, lt_start, lt_len, ri.saturating_add(sub_nodes)));
                             }
                         }
@@ -5860,7 +6128,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 }
                 binders += u32::from(is_binder(rn));
             }
-            if soft!(region_index(s.scratch.len(), r)) != whole.slots || binders != whole.binders {
+            if match region_index(s.scratch.len(), r) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            } != whole.slots || binders != whole.binders {
                 return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
             }
             binders
@@ -5870,9 +6141,15 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             // slot of its own but the root's and each bound trait's own lifetimes.
             let mut shadow_kids: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
             for k in 0..n {
-                let index = soft!(region_index(k, r));
-                let shadow = soft!(SHADOW_BASE.checked_add(index).filter(|&p| p != u32::MAX)
-                    .ok_or(RegionRefusal::not_laid(NotLaidWhy::DynRegion, r)));
+                let index = match region_index(k, r) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                };
+                let shadow = match SHADOW_BASE.checked_add(index).filter(|&p| p != u32::MAX)
+                    .ok_or(RegionRefusal::not_laid(NotLaidWhy::DynRegion, r)) {
+                    Ok(value) => value,
+                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                };
                 shadow_kids.push(intern(tys, PNode::Param(shadow))?);
             }
             let Ok(shadow) = self.dyn_ty_shadow(tys, env, v, bounds, &shadow_kids, kids, r) else {
@@ -5880,15 +6157,21 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             };
             let arity = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
             let mut real: Vec<(PTy, PNode, u32), Alloc<'_>> = Vec::new_in(alloc);
-            soft!(each_slot_node(tys.view(), made, &arity, alloc, &mut |t, node, own| {
+            match each_slot_node(tys.view(), made, &arity, alloc, &mut |t, node, own| {
                 real.push((t, node, own));
                 Ok(())
-            }));
+            }) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let mut seen: Vec<(PTy, PNode, u32), Alloc<'_>> = Vec::new_in(alloc);
-            soft!(each_slot_node(tys.view(), shadow, &arity, alloc, &mut |t, node, own| {
+            match each_slot_node(tys.view(), shadow, &arity, alloc, &mut |t, node, own| {
                 seen.push((t, node, own));
                 Ok(())
-            }));
+            }) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let out_of_step = RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r);
             let mut ri = 0usize;
             let mut binders = 0u32;
@@ -5901,30 +6184,42 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     if let PNode::ExProj { trait_: sup_tr, name, .. } = sn {
                         if !trait_lts.iter().any(|&(k, _, _)| k == sup_tr) {
                             if let Some((regs, lt_start, lt_len)) = find_super_proj(sup_tr, name) {
-                                let sub_nodes = usize::try_from(soft!(subtree(tys.view(), st, &arity, alloc)).nodes).unwrap_or(usize::MAX);
+                                let sub_nodes = usize::try_from(match subtree(tys.view(), st, &arity, alloc) {
+                                    Ok(value) => value,
+                                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                }.nodes).unwrap_or(usize::MAX);
                                 active_sp = Some((regs, 0, lt_start, lt_len, si.saturating_add(sub_nodes)));
                             }
                         }
                     }
                 }
                 if let PNode::Param(p) = sn {
-                    if p >= SHADOW_BASE
-                        && ((p - SHADOW_BASE) as usize) < n
-                    {
-                        let k = (p - SHADOW_BASE) as usize;
+                    if let Some(k) = p.checked_sub(SHADOW_BASE).and_then(|i| usize::try_from(i).ok()).filter(|&k| k < n) {
                         let Some(&(rt, _, _)) = real.get(ri) else { return Ok(Err(out_of_step)) };
                         let Some(&kid) = kids.get(k) else { return Ok(Err(out_of_step)) };
                         if rt != kid {
                             return Ok(Err(out_of_step));
                         }
-                        let f = soft!(s.kid(n, k).ok_or(out_of_step));
-                        for &slot in soft!(slot_slice(&s.slots, f.start, f.len, r)) {
+                        let f = match s.kid(n, k).ok_or(out_of_step) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
+                        for &slot in match slot_slice(&s.slots, f.start, f.len, r) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        } {
                             with alloc = s.alloc {
                                 s.scratch.push(slot.shifted(binders).with_object_default(SlotKind::Static));
                             }
                         }
                         binders += f.binders;
-                        ri += soft!(subtree(tys.view(), kid, &arity, alloc)).nodes as usize;
+                        let nodes = match subtree(tys.view(), kid, &arity, alloc) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        }.nodes;
+                        let Ok(count) = usize::try_from(nodes) else { return Ok(Err(out_of_step)) };
+                        let Some(end) = ri.checked_add(count) else { return Ok(Err(out_of_step)) };
+                        ri = end;
                         continue;
                     }
                 }
@@ -6014,7 +6309,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         trait_work.0.push(key);
                     }
                 }
-                if let Some(slice) = r_start.checked_add(r_len).and_then(|e0| resolved_args.as_slice().get(r_start..e0)) {
+                if let Some(slice) = r_start.checked_add(r_len).and_then(|e0| resolved_args.get(r_start..e0)) {
                     for (i, &opt_kind) in slice.iter().enumerate() {
                         if let (Some(kind), Ok(idx)) = (opt_kind, u32::try_from(i)) {
                             enqueue_param(key, idx, kind, &mut visited_params.0, &mut param_work.0);
@@ -6031,7 +6326,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 break;
             }
             if let Some(sl) = self.heads.trait_super_lifetimes(k) {
-                if sl.alias_outlives.scan_for(&SuperLifetime::Static).is_some() && acc.push(SlotKind::Static) {
+                if sl.alias_outlives.contains(&SuperLifetime::Static) && acc.push(SlotKind::Static) {
                     break;
                 }
                 for &(sk, e_start, e_end) in sl.edges.iter() {
@@ -6041,7 +6336,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         }
                     }
                     if let (Ok(es), Ok(ee)) = (usize::try_from(e_start), usize::try_from(e_end)) {
-                        if let Some(edge_args) = sl.args.get(es..ee) {
+                        if let Some(edge_args) = sl.args.as_slice().get(es..ee) {
                             for (j, &ea) in edge_args.iter().enumerate() {
                                 if ea == SuperLifetime::Static {
                                     if let Ok(j32) = u32::try_from(j) {
@@ -6067,12 +6362,12 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     }
                 }
                 if let Some(sl) = self.heads.trait_super_lifetimes(k) {
-                    if sl.alias_outlives.scan_for(&SuperLifetime::Param(param_idx)).is_some() && acc.push(kind) {
+                    if sl.alias_outlives.contains(&SuperLifetime::Param(param_idx)) && acc.push(kind) {
                         break;
                     }
                     for &(sk, e_start, e_end) in sl.edges.iter() {
                         if let (Ok(es), Ok(ee)) = (usize::try_from(e_start), usize::try_from(e_end)) {
-                            if let Some(edge_args) = sl.args.get(es..ee) {
+                            if let Some(edge_args) = sl.args.as_slice().get(es..ee) {
                                 for (j, &ea) in edge_args.iter().enumerate() {
                                     if ea == SuperLifetime::Param(param_idx) {
                                         if let Ok(j32) = u32::try_from(j) {
@@ -6121,7 +6416,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             for &(k, e_start, e_end) in ah.super_lifetimes.edges.iter() {
                 let r_start = resolved_args.len();
                 if let (Ok(es), Ok(ee)) = (usize::try_from(e_start), usize::try_from(e_end)) {
-                    if let Some(edge_args) = ah.super_lifetimes.args.get(es..ee) {
+                    if let Some(edge_args) = ah.super_lifetimes.args.as_slice().get(es..ee) {
                         for &ea in edge_args {
                             let mapped = match ea {
                                 SuperLifetime::Static => Some(SlotKind::Static),
@@ -6465,10 +6760,13 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     };
                     let mut dvisits = Covariant::new(CapVec::<(PTy, PNode, u32)>::new(), alloc);
                     let def_arity = HeadsArity { heads: self.heads, opaques: &def_sink.opaques, names: self.resolver.names };
-                    soft!(each_slot_node(tys.view(), raw_def, &def_arity, alloc, &mut |t, node, own| {
+                    match each_slot_node(tys.view(), raw_def, &def_arity, alloc, &mut |t, node, own| {
                         with alloc = alloc { dvisits.push((t, node, own)); }
                         Ok(())
-                    }));
+                    }) {
+                        Ok(value) => value,
+                        Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                    };
                     let mut dbinder_at = Covariant::new(CapVec::<u32>::new(), alloc);
                     let mut dnext = 0usize;
                     let mut ddb = 0u32;
@@ -6834,10 +7132,13 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     let start = u32::try_from(sub_pool.len()).map_err(|_| Why::Program("region pool overflow".into(), r))?;
                     let mut visits = Covariant::new(CapVec::<(PTy, PNode, u32)>::new(), alloc);
                     let tmp_arity = HeadsArity { heads: self.heads, opaques: &tmp_sink.opaques, names: self.resolver.names };
-                    soft!(each_slot_node(tys.view(), raw_a, &tmp_arity, alloc, &mut |t, node, own| {
+                    match each_slot_node(tys.view(), raw_a, &tmp_arity, alloc, &mut |t, node, own| {
                         with alloc = alloc { visits.push((t, node, own)); }
                         Ok(())
-                    }));
+                    }) {
+                        Ok(value) => value,
+                        Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                    };
                     let mut binder_at = Covariant::new(CapVec::<u32>::new(), alloc);
                     let mut next = 0usize;
                     let mut db = 0u32;
@@ -7004,10 +7305,13 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             let def_slots = &sub_sink.scratch;
             let mut visits = Covariant::new(CapVec::<(PTy, PNode, u32)>::new(), alloc);
             let sub_arity = HeadsArity { heads: self.heads, opaques: &sub_sink.opaques, names: self.resolver.names };
-            soft!(each_slot_node(tys.view(), raw_dyn, &sub_arity, alloc, &mut |t, node, own| {
+            match each_slot_node(tys.view(), raw_dyn, &sub_arity, alloc, &mut |t, node, own| {
                 with alloc = alloc { visits.push((t, node, own)); }
                 Ok(())
-            }));
+            }) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             s.scratch.clear();
             let mut binder_at = Covariant::new(CapVec::<u32>::new(), alloc);
             let mut elided_map = Covariant::new(CapVec::<(u32, SlotKind)>::new(), alloc);
@@ -7112,7 +7416,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     let arity_now = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
                     for &rp in raw_preds.iter() {
                         let sp = subst(tys, rp, &subst_all)?;
-                        let psub = soft!(subtree(tys.view(), sp, &arity_now, alloc));
+                        let psub = match subtree(tys.view(), sp, &arity_now, alloc) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
                         let Ok(plen) = usize::try_from(psub.slots) else {
                             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                         };
@@ -7132,7 +7439,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         let mut laid_n = 0u32;
                         let mut ok_edge = true;
                         if let (Ok(es), Ok(ee)) = (usize::try_from(e_start), usize::try_from(e_end)) {
-                            if let Some(edge_args) = ah.super_lifetimes.args.get(es..ee) {
+                            if let Some(edge_args) = ah.super_lifetimes.args.as_slice().get(es..ee) {
                                 for &ea in edge_args {
                                     match ea {
                                         SuperLifetime::Static => {
@@ -7216,7 +7523,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         db += bb;
                     } else {
                         let arity_now = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
-                        let psub = soft!(subtree(tys.view(), mp, &arity_now, alloc));
+                        let psub = match subtree(tys.view(), mp, &arity_now, alloc) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
                         if psub.slots != 0 {
                             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::DynRegion, r)));
                         }
@@ -7452,12 +7762,15 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         let Some(&a) = ex_args_buf.as_slice().get(i) else {
                             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                         };
-                        let sub = soft!(subtree(
+                        let sub = match subtree(
                             tys.view(),
                             a,
                             &HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names },
                             alloc,
-                        ));
+                        ) {
+                            Ok(value) => value,
+                            Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                        };
                         if sub.slots != 0 {
                             let raw_default = self.heads.trait_head(found_key).and_then(|(_, ds)| ds.get(i).copied().flatten());
                             added.clear();
@@ -7504,10 +7817,13 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             whole.binders
         } else if kid_slots == 0 && !has_def_slots {
             let mut real = Covariant::new(CapVec::<(PTy, PNode, u32)>::new(), alloc);
-            soft!(each_slot_node(tys.view(), made, &arity, alloc, &mut |t, node, own_n| {
+            match each_slot_node(tys.view(), made, &arity, alloc, &mut |t, node, own_n| {
                 with alloc = alloc { real.push((t, node, own_n)); }
                 Ok(())
-            }));
+            }) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let mut binders = 0u32;
             for (ri, &(_, rn, rown)) in real.iter().enumerate() {
                 if rown > 0 {
@@ -7599,15 +7915,21 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             };
             let arity = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
             let mut real = Covariant::new(CapVec::<(PTy, PNode, u32)>::new(), alloc);
-            soft!(each_slot_node(tys.view(), made, &arity, alloc, &mut |t, node, own_n| {
+            match each_slot_node(tys.view(), made, &arity, alloc, &mut |t, node, own_n| {
                 with alloc = alloc { real.push((t, node, own_n)); }
                 Ok(())
-            }));
+            }) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let mut seen = Covariant::new(CapVec::<(PTy, PNode, u32)>::new(), alloc);
-            soft!(each_slot_node(tys.view(), shadow, &arity, alloc, &mut |t, node, own_n| {
+            match each_slot_node(tys.view(), shadow, &arity, alloc, &mut |t, node, own_n| {
                 with alloc = alloc { seen.push((t, node, own_n)); }
                 Ok(())
-            }));
+            }) {
+                Ok(value) => value,
+                Err(why) => return Ok(Err(RegionRefusal::from(why))),
+            };
             let mut ri = 0usize;
             let mut binders = 0u32;
             for (si, &(_, sn, sown)) in seen.iter().enumerate() {
@@ -7629,7 +7951,10 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                                     }
                                 }
                                 binders += kb;
-                                let Ok(sub_nodes) = usize::try_from(soft!(subtree(tys.view(), ak, &arity, alloc)).nodes) else {
+                                let Ok(sub_nodes) = usize::try_from(match subtree(tys.view(), ak, &arity, alloc) {
+                                    Ok(value) => value,
+                                    Err(why) => return Ok(Err(RegionRefusal::from(why))),
+                                }.nodes) else {
                                     return Ok(Err(out_of_step));
                                 };
                                 ri += sub_nodes;

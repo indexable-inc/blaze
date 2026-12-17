@@ -334,7 +334,7 @@ fn compare_one(w: &World, program: &str, files: &[SourceFile<'_>], edition: &str
             return out;
         }
     };
-    let Some(entry) = whole.entry().map(|i| whole.function(i).key) else {
+    let Some(entry) = whole.entry().map(|i| whole.function(i).expect("indexed function row").key) else {
         println!("{program}: GAP: the whole program has no entry");
         out.gap = true;
         return out;
@@ -620,7 +620,7 @@ fn check_record_status(files: &[SourceFile<'_>], expected: i32) {
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap();
     let whole = Front2Program::new(&names, w.frame, files, w.a).unwrap();
-    let entry = whole.function(whole.entry().expect("exported main")).key;
+    let entry = whole.function(whole.entry().expect("exported main")).expect("indexed function row").key;
     let mut lazy = LazyProgram::new(&names, w.frame, files, Some(entry), w.a).unwrap();
     lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).unwrap();
 

@@ -364,7 +364,7 @@ pub(super) struct SeenFilter<'a, K: Copy + Eq + core::hash::Hash, const N: usize
 impl<'a, K: Copy + Eq + core::hash::Hash, const N: usize> SeenFilter<'a, K, N> {
     pub(super) fn new(zero: K) -> Self {
         const {
-            assert!(N > 0 && N.is_power_of_two() && N < u8::MAX as usize);
+            assert!(N > 0 && N.is_power_of_two() && N < 255);
         }
         Self {
             inline: core::array::from_fn(|_| Cell::new(zero)),
@@ -452,6 +452,14 @@ struct BindingSeenEntry {
     next: u32,
 }
 
+impl BindingSeenEntry {
+    fn name<'a>(&self, names: &'a [u8]) -> Option<&'a [u8]> {
+        let start = usize::try_from(self.at).ok()?;
+        let end = usize::try_from(self.at.checked_add(self.len)?).ok()?;
+        names.get(start..end)
+    }
+}
+
 struct BindingSeenState<'a> {
     entries: Covariant<'a, Vec<BindingSeenEntry>>,
     names: Covariant<'a, Vec<u8>>,
@@ -471,7 +479,7 @@ fn binding_seen_hash(module: ItemKey, ns: Namespace, name: &str) -> u64 {
     use core::hash::Hasher as _;
     let mut h = blaze_hash::FixedHasher::default();
     h.write(&module.0.0);
-    h.write_u8(ns as u8);
+    h.write_u8(ns.byte());
     h.write(name.as_bytes());
     h.finish()
 }
@@ -491,19 +499,19 @@ impl<'a> BindingSeenFilter<'a> {
     #[inline]
     fn contains(&self, module: ItemKey, ns: Namespace, name: &str) -> bool {
         let hash = binding_seen_hash(module, ns, name);
-        let Some(l0) = self.l0.get((hash as usize) & (BINDING_FILTER_L0 - 1)) else { return false };
+        let [low, ..] = hash.to_le_bytes();
+        let Some(l0) = self.l0.get(usize::from(low) & (BINDING_FILTER_L0 - 1)) else { return false };
         let state = self.state.borrow();
         if state.entries.is_empty() {
             return false;
         }
         let name_bytes = name.as_bytes();
         if let Some(idx) = l0.get().checked_sub(1) {
-            if state.entries.as_slice().get(idx as usize).is_some_and(|entry| {
+            if usize::try_from(idx).ok().and_then(|i| state.entries.as_slice().get(i)).is_some_and(|entry| {
                 entry.hash == hash
                     && entry.module == module
                     && entry.ns == ns
-                    && state.names.as_slice().get(entry.at as usize..entry.at as usize + entry.len as usize)
-                        == Some(name_bytes)
+                    && entry.name(&state.names) == Some(name_bytes)
             }) {
                 return true;
             }
@@ -513,16 +521,12 @@ impl<'a> BindingSeenFilter<'a> {
         };
         let mut cur = head;
         while cur != u32::MAX {
-            let Some(entry) = state.entries.as_slice().get(cur as usize) else {
+            let Some(entry) = usize::try_from(cur).ok().and_then(|i| state.entries.as_slice().get(i)) else {
                 break;
             };
             if entry.module == module
                 && entry.ns == ns
-                && state
-                    .names
-                    .as_slice()
-                        .get(entry.at as usize..entry.at as usize + entry.len as usize)
-                    == Some(name_bytes)
+                && entry.name(&state.names) == Some(name_bytes)
             {
                 l0.set(cur.saturating_add(1));
                 return true;
@@ -548,21 +552,18 @@ impl<'a> BindingSeenFilter<'a> {
             return;
         }
         let hash = binding_seen_hash(module, ns, name);
-        let Some(l0) = self.l0.get((hash as usize) & (BINDING_FILTER_L0 - 1)) else { return };
+        let [low, ..] = hash.to_le_bytes();
+        let Some(l0) = self.l0.get(usize::from(low) & (BINDING_FILTER_L0 - 1)) else { return };
         let name_bytes = name.as_bytes();
         if let Some(&head) = state.buckets.get().0.get(&hash) {
             let mut cur = head;
             while cur != u32::MAX {
-                let Some(entry) = state.entries.as_slice().get(cur as usize) else {
+                let Some(entry) = usize::try_from(cur).ok().and_then(|i| state.entries.as_slice().get(i)) else {
                     break;
                 };
                 if entry.module == module
                     && entry.ns == ns
-                    && state
-                        .names
-                        .as_slice()
-                        .get(entry.at as usize..entry.at as usize + entry.len as usize)
-                        == Some(name_bytes)
+                    && entry.name(&state.names) == Some(name_bytes)
                 {
                     l0.set(cur.saturating_add(1));
                     return;
@@ -737,7 +738,7 @@ impl Scratch<'_> {
 
     fn bytes(&self) -> u64 {
         match self {
-            Self::Owned(s) => s.bytes() + core::mem::size_of_val(&***s) as u64,
+            Self::Owned(s) => s.bytes() + u64::try_from(core::mem::size_of_val(&***s)).unwrap_or(u64::MAX),
             Self::Worker(s) => s.bytes(),
         }
     }
@@ -982,7 +983,7 @@ impl<'a> Recorder<'a> {
     pub fn tally(&self) -> ReadTally {
         ReadTally {
             offered: self.offered.get(),
-            kept: self.reads.borrow().len() as u64,
+            kept: u64::try_from(self.reads.borrow().len()).unwrap_or(u64::MAX),
             sort_compares: 0,
             memo: self.memo.get(),
             filtered: self.filtered.get(),
@@ -1007,7 +1008,7 @@ impl<'a> Recorder<'a> {
         let prefixes = filter_bytes::<[u8; 8]>(self.wholes.borrow().capacity())
             + filter_bytes::<[u8; 8]>(self.semantic_deps.borrow().capacity());
         let filters = self.filters.get().map_or(0, |filters| filters.bytes());
-        self.scratch.borrow().bytes() + (list + blooms + prefixes + filters) as u64
+        self.scratch.borrow().bytes() + u64::try_from(list + blooms + prefixes + filters).unwrap_or(u64::MAX)
     }
 
     pub fn allocating(&self) -> Option<&'static str> {
@@ -1171,7 +1172,7 @@ impl<'a> Recorder<'a> {
             return;
         }
         if self.is_muted() {
-            self.memo.set(self.memo.get().saturating_add(items.len() as u64));
+            self.memo.set(self.memo.get().saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX)));
             return;
         }
         let mut reads = self.reads.borrow_mut();
@@ -1195,7 +1196,7 @@ impl<'a> Recorder<'a> {
                 }
             }
         });
-        let added = (reads.len() - start) as u64;
+        let added = u64::try_from(reads.len() - start).unwrap_or(u64::MAX);
         self.offered.set(self.offered.get().saturating_add(added));
         let slot = self.asking.get().map_or(OUTSIDE_ASKS, |a| a.kind.min(OUTSIDE_ASKS));
         if let Some(count) = self.by_kind.get(slot) {

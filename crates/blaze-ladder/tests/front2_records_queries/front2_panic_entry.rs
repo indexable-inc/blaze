@@ -155,7 +155,7 @@ fn a_call_of_panic_impl_reaches_and_binds_the_handler() {
     assert!(left.is_empty(), "front2 tables every fn the walk reaches; left out: {left:?}");
     let rows: Vec<(String, bool, FnKind, String)> = (0..program.fn_count())
         .map(|i| {
-            let f = program.function(i);
+            let f = program.function(i).expect("indexed function row");
             (f.path.to_string(), f.body.is_some(), f.kind, f.symbol.to_string())
         })
         .collect();

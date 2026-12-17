@@ -128,7 +128,7 @@ pub(crate) fn freeze_field_regions<'n, 'a, S: NamesSource<'n>>(
         };
         match row {
             Ok(()) => {
-                if list.len() >= u32::MAX as usize {
+                if list.len() >= blaze_own::blaze_int::idx(u32::MAX) {
                     return Err(Why::Unsupported("the ADT has too many field region positions for its frozen head", v.site(v.type_range(written_ty)?)?));
                 }
                 with alloc = alloc { at.push((key(start)?, key(list.len() - start)?)) };
@@ -402,7 +402,7 @@ fn read_copy_impl(
     // equates two lifetimes (e.g. `Copy for SamePair<'a, 'a, T>`), or constrains lifetimes nested
     // inside type arguments (e.g. `Copy for NestedRef<'a, &'a u8>`), return `Ok(None)` so
     // region-aware `inst_is_copy` enforces the exact lifetime obligations.
-    let adt_lts = store.adts.get(&adt).ok_or(unmade(adt, "an ADT with a `Copy` impl"))?.lifetimes as usize;
+    let adt_lts = blaze_own::blaze_int::idx(store.adts.get(&adt).ok_or(unmade(adt, "an ADT with a `Copy` impl"))?.lifetimes);
     let mut lt_map = Covariant::new(Vec::new(), alloc);
     {
         let reader = store.regions.reader(store.work_alloc());
@@ -416,7 +416,7 @@ fn read_copy_impl(
                     let Region::Param(imp_p) = r else {
                         return Ok(None);
                     };
-                    let pi = imp_p as usize;
+                    let pi = blaze_own::blaze_int::idx(imp_p);
                     if lt_map.len() <= pi {
                         lt_map.resize(pi + 1, None);
                     }
@@ -439,7 +439,7 @@ fn read_copy_impl(
             let map_reg = |r: Region| -> Option<Region> {
                 match r {
                     Region::Static => Some(Region::Static),
-                    Region::Param(p) => lt_map.as_slice().get(p as usize).copied().flatten().map(Region::Param),
+                    Region::Param(p) => lt_map.as_slice().get(blaze_own::blaze_int::idx(p)).copied().flatten().map(Region::Param),
                     Region::Late { .. } => None,
                 }
             };
@@ -468,7 +468,7 @@ fn read_copy_impl(
                     matches!(
                         *ac,
                         tc::PClause::TypeOutlives { ty: aty, region: ar }
-                            if ar == region && matches!(tys.node(aty), Ok(tc::PNode::Param(q)) if q as usize == j)
+                            if ar == region && matches!(tys.node(aty), Ok(tc::PNode::Param(q)) if blaze_own::blaze_int::idx(q) == j)
                     )
                 })
             });
@@ -1062,7 +1062,12 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
             let reader = r.store.regions.reader(r.store.work_alloc());
             fhash.u32(u32::try_from(row.fields.len()).unwrap_or(u32::MAX));
             for (vi, v) in row.variants.iter().enumerate() {
-                for (fi, f) in row.fields.get(v.fields.range()).unwrap_or(&[]).iter().enumerate() {
+                let Some(fields) = row.fields.as_slice().get(v.fields.range()) else {
+                    super::note_unread(unread, FactUnread::Malformed { item: key, what: "ADT variant field range" });
+                    fhash.tag(0xff);
+                    break;
+                };
+                for (fi, f) in fields.iter().enumerate() {
                     let v_idx = u32::try_from(vi).unwrap_or(u32::MAX);
                     let f_idx = u32::try_from(fi).unwrap_or(u32::MAX);
                     with alloc = alloc { field_tys.push((f.ty, v_idx, f_idx)) };
@@ -1968,7 +1973,13 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                         self.owner_clauses_incomplete = true;
                     }
                 }
-                r.store.ensure_assoc_regions(r.names, r.keys, lib);
+                if let Err(error) = r.store.ensure_assoc_regions(r.names, r.keys, lib) {
+                    self.owner_clauses_incomplete = true;
+                    let error = crate::front2::heads::HeadError::rows(Want::Members(lib), error);
+                    super::note_unread(&mut self.unread, FactUnread::Unmade {
+                        item: tr, why: AdtUnmade::Head(super::HeadClass::of(&error)), what: "a conditional Copy supertrait's associated regions",
+                    });
+                }
             }
             let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop super v2");
             if let Some(def) = r.store.trait_defs.probe(tr).loaded() {
@@ -2639,7 +2650,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 if self.owner_loaded != Some(owner) {
                     return None;
                 }
-                let captures = (*body.closures.column::<3>().get(ordinal as usize)?)?;
+                let captures = (*body.closures.column::<3>().get(blaze_own::blaze_int::idx(ordinal))?)?;
                 let subst = self.copy_own_list(args)?;
                 let env = self.copy_from_table(body.types.view(), captures, Some(&subst), 0, budget)?;
                 self.eval_inst_ty(r, langs, body, env, depth + 1, budget)
@@ -3170,7 +3181,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             let bound = subst.iter().filter(|slot| slot.is_some()).count();
             'clauses: for nth in 0..count {
                 *budget = budget.checked_sub(1)?;
-                let tc::PClause::Projection { trait_, args, name, term } = *r.store.preds.get(&imp)?.clauses.get(nth)? else {
+                let tc::PClause::Projection { trait_, args, name, term } = *r.store.preds.get(&imp)?.clauses.as_slice().get(nth)? else {
                     continue;
                 };
                 let stys = r.store.tys.view();
@@ -3180,7 +3191,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                     let tc::PNode::Param(p) = tabled(&mut self.unread, "a projection input", stys.node(arg))? else {
                         continue 'clauses;
                     };
-                    let Some(t) = *subst.get(p as usize)? else { continue 'clauses };
+                    let Some(t) = *subst.get(blaze_own::blaze_int::idx(p))? else { continue 'clauses };
                     with alloc = self.alloc { actual.push(t) }
                 }
                 let args = tabled(&mut self.unread, "a projection's known arguments", self.tys.intern_list(&actual))?;
@@ -3295,7 +3306,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 if head.polarity != tc::ImplPolarity::Positive {
                     continue;
                 }
-                let Some(slots) = subst_buf.get_mut(..head.generics as usize) else {
+                let Some(slots) = subst_buf.get_mut(..blaze_own::blaze_int::idx(head.generics)) else {
                     saw_unknown = true;
                     continue;
                 };
@@ -6301,7 +6312,7 @@ fn hash_shape(h: &mut tc::StableHasher, shape: tc::Shape) {
         }
         tc::Shape::Float(f) => {
             h.tag(4);
-            h.tag(f as u8);
+            h.tag(crate::front2::head_record::float_tag(f));
         }
         tc::Shape::Str => h.tag(5),
         tc::Shape::Never => h.tag(6),
@@ -6390,7 +6401,7 @@ fn hash_pty_structural(tys: tc::PTys<'_>, root: tc::PTy, h: &mut tc::StableHashe
             }
             Ok(tc::PNode::Float(f)) => {
                 h.tag(5);
-                h.tag(f as u8);
+                h.tag(crate::front2::head_record::float_tag(f));
             }
             Ok(tc::PNode::Never) => h.tag(6),
             Ok(tc::PNode::Str) => h.tag(7),

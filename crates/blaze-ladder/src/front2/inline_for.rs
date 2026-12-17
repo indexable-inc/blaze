@@ -15,7 +15,8 @@ use blaze_ids::Hasher;
 use blaze_scope::body_macros::Prepares;
 use blaze_typeck::zir::{InlineForKind, InlineForSite};
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, Rc, Vec as OwnVec};
+use blaze_own::{Alloc, Rc};
+use crate::guarded::OwnedVec;
 use blaze_typeck::{
     self as tc, Checked, ItemKey, List, Mutbl, PNode, PTy, PTys, PortableTys,
 };
@@ -45,14 +46,14 @@ pub(super) const MAX_TY_WALK: usize = 4096;
 /// One tabled specialization of a generic `inline for` function on `Front2Program`.
 pub struct SpecRow {
     pub orig: ItemKey,
-    pub args: OwnVec<PTy, Alloc<'static>>,
+    pub args: OwnedVec<'static, PTy>,
     pub row: usize,
 }
 
 /// One specialized generic `inline for` body before it is tabled on `Front2Program`.
 pub struct SpecializedBody<'n> {
     pub orig: ItemKey,
-    pub args: OwnVec<PTy, Alloc<'static>>,
+    pub args: OwnedVec<'static, PTy>,
     pub spec_key: ItemKey,
     pub body: Body<'n>,
     pub checked: Checked<'static>,
@@ -958,7 +959,7 @@ fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
             let name = Covariant::new(String::from_str(v_text), alloc);
             let tag = head_spell.tags.as_slice().get(vi).and_then(Option::as_ref)
                 .map(|s| Covariant::new(String::from_str(s.as_str()), alloc));
-            let Some(adt_fields) = adt.fields.get(v.fields.range()) else {
+            let Some(adt_fields) = adt.fields.as_slice().get(v.fields.range()) else {
                 return Err(EnumRenderError::FieldRangeOutOfBounds);
             };
             let mut fields: Covariant<'a, Vec<Covariant<'a, String>>> = Covariant::new(Vec::with_capacity(adt_fields.len()), alloc);
@@ -1028,7 +1029,7 @@ fn spell_enum_prefix<'n, 'a, S: NamesSource<'n>>(
                     let store_view = r.store.tys.view();
                     for &(param_name, param_idx) in orig_head.params.iter() {
                         if let Ok(ix) = usize::try_from(param_idx) {
-                            if let Some(&sub_ty) = subst_args.get(ix) {
+                            if let Some(&sub_ty) = subst_args.as_slice().get(ix) {
                                 if args_equal(store_view, &[sub_ty], probe_tys, &[inner_ty], alloc) {
                                     matched_param = Some(param_name);
                                     orig_lib_text = Some((orig_head.lib, orig_head.text));
@@ -1426,7 +1427,7 @@ impl LayoutFacts for ReflectionFacts<'_, '_> {
 
     fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, Missing> {
         self.0.adts.get(&key)
-            .and_then(|row| row.discrs.get(blaze_own::blaze_int::idx(variant)))
+            .and_then(|row| row.discrs.as_slice().get(blaze_own::blaze_int::idx(variant)))
             .copied().map(Some).ok_or(Missing { item: key })
     }
 
@@ -1439,7 +1440,7 @@ impl LayoutFacts for ReflectionFacts<'_, '_> {
 /// only their sizes would lose array lengths and nested enum payload types.
 struct FieldLayouts<'a> {
     ground: PortableTys<'a>,
-    args: OwnVec<PTy, Alloc<'a>>,
+    args: OwnedVec<'a, PTy>,
     layouts: Layouts<Alloc<'a>>,
     checked_nodes: usize,
 }
@@ -1448,7 +1449,7 @@ impl<'a> FieldLayouts<'a> {
     fn new(alloc: Alloc<'a>) -> Self {
         Self {
             ground: PortableTys::new_in(alloc),
-            args: OwnVec::new_in(alloc),
+            args: OwnedVec::new_in(alloc),
             layouts: Layouts::new_in(alloc),
             checked_nodes: 0,
         }
@@ -1646,7 +1647,7 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
                             let Ok(arg) = layouts.ground.copy_from(tys, arg_ty, None) else {
                                 return FieldStep::Done(IterKind::NotIterable("invalid field layout argument"));
                             };
-                            layouts.args.push(arg);
+                            layouts.args.push_in(arg);
                         }
                         if need.type_tag {
                             adt_arg_tags.push(pty_type_tag(r, tys, arg_ty, &[]));
@@ -1721,7 +1722,7 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
                 fields: Covariant::new(Vec::new(), alloc),
             };
         };
-        let Some(adt_fields) = adt.fields.get(variant.fields.range()) else {
+        let Some(adt_fields) = adt.fields.as_slice().get(variant.fields.range()) else {
             return IterKind::NotIterable("struct field range is out of bounds");
         };
         let store_tys = r.store.tys.view();
@@ -3619,6 +3620,19 @@ struct SynthField<'a> {
     sized: Option<ItemKey>,
 }
 
+/// A missing marker is optional. Failure to file a present marker must stop the check.
+fn marker_trait_key<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    owner: ItemKey,
+    item: tc::LangItem,
+) -> Result<Option<ItemKey>, CheckFail> {
+    super::langs::find(r.index, crate::resolve::Paths { names: r.names }, item)
+        .map_err(|why| CheckFail::InlineFor { owner, at: tc::Range::default(), why })?
+        .map(|lib| r.keys.item(lib))
+        .transpose()
+        .map_err(|clash| CheckFail::Head { owner, error: super::heads::HeadError::key(clash) })
+}
+
 /// Checks generic `inline for` bodies strictly at definition time whenever their container type
 /// has one or more `where for<F in fields(T)> F: Bound` clauses in the enclosing `ParamEnv`.
 /// Unbounded generic `inline for` loops are skipped so existing monomorphization-time checking
@@ -3635,10 +3649,7 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
         let owner = body.owner;
         let mut ff_clauses: Covariant<'_, Vec<(PTy, ItemKey, List)>> = Covariant::new(Vec::new(), alloc);
         let mut sized_for_container: Covariant<'_, Vec<(PTy, ItemKey)>> = Covariant::new(Vec::new(), alloc);
-        let sized_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::Sized)
-            .ok()
-            .flatten()
-            .and_then(|lib| r.keys.item(lib).ok());
+        let sized_trait = marker_trait_key(r, owner, tc::LangItem::Sized)?;
         if let Some(preds) = r.store.preds.get(&owner) {
             let store_tys = r.store.tys.view();
             for &c in preds.clauses.iter() {
@@ -3793,44 +3804,44 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                 c_variadic: orig_head.c_variadic,
                 qualifiers: orig_head.qualifiers,
                 const_unstable: orig_head.const_unstable.as_ref().map(super::heads::Unstable::copy_owned),
-                allow_const_fn_unstable: OwnVec::with_capacity_in(orig_head.allow_const_fn_unstable.len(), head_alloc),
+                allow_const_fn_unstable: OwnedVec::with_capacity_in(orig_head.allow_const_fn_unstable.len(), head_alloc),
                 cost: orig_head.cost,
                 effects: orig_head.effects,
                 linear_type_params: orig_head.linear_type_params,
                 consumes_params: orig_head.consumes_params,
-                param_views: blaze_own::Vec::new_in(alloc),
-                effect_type_params: OwnVec::with_capacity_in(orig_head.effect_type_params.len(), head_alloc),
-                legacy_const_generics: OwnVec::with_capacity_in(orig_head.legacy_const_generics.len(), head_alloc),
-                inputs: OwnVec::with_capacity_in(orig_head.inputs.len(), head_alloc),
+                param_views: OwnedVec::new_in(alloc),
+                effect_type_params: OwnedVec::with_capacity_in(orig_head.effect_type_params.len(), head_alloc),
+                legacy_const_generics: OwnedVec::with_capacity_in(orig_head.legacy_const_generics.len(), head_alloc),
+                inputs: OwnedVec::with_capacity_in(orig_head.inputs.len(), head_alloc),
                 output: orig_head.output,
-                using_params: OwnVec::with_capacity_in(orig_head.using_params.len(), head_alloc),
+                using_params: OwnedVec::with_capacity_in(orig_head.using_params.len(), head_alloc),
                 explicit_empty_using: orig_head.explicit_empty_using,
-                return_regions: OwnVec::with_capacity_in(orig_head.return_regions.len(), head_alloc),
-                param_regions: OwnVec::with_capacity_in(orig_head.param_regions.len(), head_alloc),
+                return_regions: OwnedVec::with_capacity_in(orig_head.return_regions.len(), head_alloc),
+                param_regions: OwnedVec::with_capacity_in(orig_head.param_regions.len(), head_alloc),
                 has_body: true,
                 module: orig_head.module,
-                params: OwnVec::with_capacity_in(orig_head.params.len() + synth_fields.len(), head_alloc),
-                consts: OwnVec::with_capacity_in(orig_head.consts.len(), head_alloc),
-                bounds: OwnVec::with_capacity_in(orig_head.bounds.len(), head_alloc),
+                params: OwnedVec::with_capacity_in(orig_head.params.len() + synth_fields.len(), head_alloc),
+                consts: OwnedVec::with_capacity_in(orig_head.consts.len(), head_alloc),
+                bounds: OwnedVec::with_capacity_in(orig_head.bounds.len(), head_alloc),
                 self_: orig_head.self_,
-                self_assoc: OwnVec::with_capacity_in(orig_head.self_assoc.len(), head_alloc),
+                self_assoc: OwnedVec::with_capacity_in(orig_head.self_assoc.len(), head_alloc),
             };
-            head.allow_const_fn_unstable.extend_from_slice(&orig_head.allow_const_fn_unstable);
-            head.effect_type_params.extend_from_slice(&orig_head.effect_type_params);
-            head.legacy_const_generics.extend_from_slice(&orig_head.legacy_const_generics);
-            head.inputs.extend_from_slice(&orig_head.inputs);
-            head.using_params.extend_from_slice(&orig_head.using_params);
-            head.return_regions.extend_from_slice(&orig_head.return_regions);
-            head.param_regions.extend_from_slice(&orig_head.param_regions);
-            head.params.extend_from_slice(&orig_head.params);
-            head.consts.extend_from_slice(&orig_head.consts);
-            head.bounds.extend_from_slice(&orig_head.bounds);
-            head.self_assoc.extend_from_slice(&orig_head.self_assoc);
+            head.allow_const_fn_unstable.extend_from_slice_in(&orig_head.allow_const_fn_unstable);
+            head.effect_type_params.extend_from_slice_in(&orig_head.effect_type_params);
+            head.legacy_const_generics.extend_from_slice_in(&orig_head.legacy_const_generics);
+            head.inputs.extend_from_slice_in(&orig_head.inputs);
+            head.using_params.extend_from_slice_in(&orig_head.using_params);
+            head.return_regions.extend_from_slice_in(&orig_head.return_regions);
+            head.param_regions.extend_from_slice_in(&orig_head.param_regions);
+            head.params.extend_from_slice_in(&orig_head.params);
+            head.consts.extend_from_slice_in(&orig_head.consts);
+            head.bounds.extend_from_slice_in(&orig_head.bounds);
+            head.self_assoc.extend_from_slice_in(&orig_head.self_assoc);
             let mut name_buf = Covariant::new(String::new(), alloc);
             for (idx, sf) in synth_fields.iter().enumerate() {
                 name_buf.clear();
                 format_into(&mut name_buf, format_args!("__BlazeForField{idx}"));
-                head.params.push((tc::Name::of(name_buf.as_str()), sf.param_idx));
+                head.params.push_in((tc::Name::of(name_buf.as_str()), sf.param_idx));
             }
             (lib, head)
         };
@@ -3873,8 +3884,15 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             *byte = part;
         }
         let shadow = ItemKey(u128::from_le_bytes(bytes));
-        let prev_fn = r.store.fns.push_override(shadow, head);
-        let prev_preds = r.store.preds.push_override(shadow, shadow_preds);
+        let failed = |error| CheckFail::Head { owner, error: super::heads::HeadError::rows(Want::Fn(lib), error) };
+        let prev_fn = r.store.fns.push_override(shadow, head).map_err(failed)?;
+        let prev_preds = match r.store.preds.push_override(shadow, shadow_preds) {
+            Ok(prev) => prev,
+            Err(error) => {
+                r.store.fns.restore_override(shadow, prev_fn);
+                return Err(failed(error));
+            }
+        };
 
         let shadow_lower = lower_body_with_text(
             r.names,
@@ -3998,14 +4016,8 @@ fn check_enum_generic_bodies<'n, S: NamesSource<'n>>(
     let alloc = r.store.work_alloc();
     with alloc = alloc {
         let owner = body.owner;
-        let enum_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::Enum)
-            .ok()
-            .flatten()
-            .and_then(|lib| r.keys.item(lib).ok());
-        let unit_enum_trait = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, tc::LangItem::UnitEnum)
-            .ok()
-            .flatten()
-            .and_then(|lib| r.keys.item(lib).ok());
+        let enum_trait = marker_trait_key(r, owner, tc::LangItem::Enum)?;
+        let unit_enum_trait = marker_trait_key(r, owner, tc::LangItem::UnitEnum)?;
         if enum_trait.is_none() && unit_enum_trait.is_none() {
             return Ok(());
         }
@@ -4218,7 +4230,7 @@ fn synth_spec_key(orig: ItemKey, args: &[PTy], tys: PTys<'_>, alloc: Alloc<'_>) 
     with alloc = alloc {
         let mut h = Hasher::new("blaze-ladder inline-for specialization 2");
         h.update(&orig.0.to_le_bytes());
-        h.update(&(args.len() as u64).to_le_bytes());
+        h.update(&u64::try_from(args.len()).map_err(|_| fail("inline for specialization type arguments exceeded traversal bound"))?.to_le_bytes());
         let mut stack = Covariant::new(Vec::with_capacity(args.len()), alloc);
         let mut kids = Covariant::new(Vec::new(), alloc);
         for &a in args.iter().rev() {
@@ -4448,34 +4460,34 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         c_variadic,
         qualifiers,
         const_unstable: None,
-        allow_const_fn_unstable: OwnVec::new_in(alloc),
+        allow_const_fn_unstable: OwnedVec::new_in(alloc),
         cost,
         effects,
         linear_type_params: 0,
         consumes_params: 0,
-        param_views: OwnVec::new_in(alloc),
-        effect_type_params: OwnVec::new_in(alloc),
-        legacy_const_generics: OwnVec::new_in(alloc),
-        inputs: OwnVec::with_capacity_in(raw_inputs.len(), alloc),
+        param_views: OwnedVec::new_in(alloc),
+        effect_type_params: OwnedVec::new_in(alloc),
+        legacy_const_generics: OwnedVec::new_in(alloc),
+        inputs: OwnedVec::with_capacity_in(raw_inputs.len(), alloc),
         output: raw_output,
-        using_params: OwnVec::new_in(alloc),
+        using_params: OwnedVec::new_in(alloc),
         explicit_empty_using: false,
-        return_regions: OwnVec::new_in(alloc),
-        param_regions: OwnVec::new_in(alloc),
+        return_regions: OwnedVec::new_in(alloc),
+        param_regions: OwnedVec::new_in(alloc),
         has_body: true,
         module,
-        params: OwnVec::new_in(alloc),
-        consts: OwnVec::new_in(alloc),
-        bounds: OwnVec::new_in(alloc),
+        params: OwnedVec::new_in(alloc),
+        consts: OwnedVec::new_in(alloc),
+        bounds: OwnedVec::new_in(alloc),
         self_: SelfTy::None,
-        self_assoc: OwnVec::new_in(alloc),
+        self_assoc: OwnedVec::new_in(alloc),
     };
     for &inp in raw_inputs.iter() {
         let sub = r.store.tys.subst(inp, concrete_args).map_err(|error| CheckFail::Check {
             owner: orig_key,
             error,
         })?;
-        head.inputs.push(sub);
+        head.inputs.push_in(sub);
     }
     head.output = r
         .store
@@ -4525,8 +4537,12 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
             SelfTy::Ty(sub_t, sub_tr)
         }
     };
-    r.store.fns.insert(spec_key, head);
-    r.store.preds.insert(spec_key, Preds::new_in(RegionScope::new_in(alloc)));
+    let failed = |error| CheckFail::Head { owner: orig_key, error: super::heads::HeadError::rows(Want::Fn(lib), error) };
+    let prev = r.store.fns.push_override(spec_key, head).map_err(failed)?;
+    if let Err(error) = r.store.preds.insert(spec_key, Preds::new_in(RegionScope::new_in(alloc))) {
+        r.store.fns.restore_override(spec_key, prev);
+        return Err(failed(error));
+    }
     Ok(lib)
 }
 
@@ -4582,7 +4598,7 @@ fn specialize_one_imported<'n, S: NamesSource<'n>>(
     }
     Ok(SpecializedBody {
         orig: orig_key,
-        args: OwnVec::from_slice_in(args, alloc),
+        args: OwnedVec::from_slice_in(args, alloc),
         spec_key,
         body: spec_body,
         checked: spec_checked,
@@ -4632,14 +4648,14 @@ fn auto_struct_inline_hook<'n>(
     args: &[PTy],
     generic_inline: &Set<ItemKey>,
     alloc: Alloc<'static>,
-) -> Option<(ItemKey, Covariant<'static, Vec<PTy>>)> {
-    let &me = args.first()?;
-    let PNode::Adt(adt_k, _) = r.store.tys.view().node(me).ok()? else {
-        return None;
+) -> Result<Option<(ItemKey, Covariant<'static, Vec<PTy>>)>, CheckFail> {
+    let Some(&me) = args.first() else { return Ok(None) };
+    let Ok(PNode::Adt(adt_k, _)) = r.store.tys.view().node(me) else {
+        return Ok(None);
     };
     let flags = r.store.auto_pub_flags(r.names, r.keys, adt_k);
     if !flags.has(super::heads::AutoPubFlags::STRUCTURAL) {
-        return None;
+        return Ok(None);
     }
     let paths = crate::resolve::Paths { names: r.names };
     let trait_fn = |li: tc::LangItem, name: &str| -> Option<ItemKey> {
@@ -4649,31 +4665,32 @@ fn auto_struct_inline_hook<'n>(
     };
     let (hook_lang, hook_slice): (&str, &[PTy]) =
         if trait_fn(tc::LangItem::PartialEq, "eq") == Some(callee) {
-            let [lhs, rhs] = args else { return None };
+            let [lhs, rhs] = args else { return Ok(None) };
             if lhs != rhs || flags.has(super::heads::AutoPubFlags::NO_PARTIAL_EQ) {
-                return None;
+                return Ok(None);
             }
             ("blaze_auto_partial_eq", core::slice::from_ref(lhs))
         } else if trait_fn(tc::LangItem::Hash, "hash") == Some(callee) {
             if args.len() != 2 || flags.has(super::heads::AutoPubFlags::NO_HASH) {
-                return None;
+                return Ok(None);
             }
             ("blaze_auto_hash", args)
         } else if trait_fn(tc::LangItem::FmtDebug, "fmt") == Some(callee) {
             if args.len() != 1 || flags.has(super::heads::AutoPubFlags::NO_DEBUG) {
-                return None;
+                return Ok(None);
             }
             ("blaze_auto_debug_fmt", args)
         } else {
-            return None;
+            return Ok(None);
         };
-    let hook_lib = r.index.lang(hook_lang)?;
-    let hook_item = r.keys.file_asked_key(r.names, hook_lib);
+    let Some(hook_lib) = r.index.lang(hook_lang) else { return Ok(None) };
+    let hook_item = r.keys.file_asked_key(r.names, hook_lib)
+        .map_err(|clash| CheckFail::Head { owner: callee, error: super::heads::HeadError::key(clash) })?;
     if !generic_inline.contains(&hook_item) {
-        return None;
+        return Ok(None);
     }
     let hook_args = with alloc = alloc { Covariant::new(Vec::from_slice(hook_slice), alloc) };
-    Some((hook_item, hook_args))
+    Ok(Some((hook_item, hook_args)))
 }
 
 /// Discovers every concrete call `(callee, concrete_args)` targeting any reached generic
@@ -4685,7 +4702,7 @@ pub fn specialize_generic_inline_fors<'n>(
     mains: &[Body<'n>],
     main_checked: &[Option<Checked<'static>>],
     census: &mut Census<'n>,
-) -> Result<OwnVec<SpecializedBody<'n>, Alloc<'static>>, CheckFail> {
+) -> Result<OwnedVec<'static, SpecializedBody<'n>>, CheckFail> {
     let alloc = r.store.work_alloc();
     with alloc = alloc {
         let mut generic_inline = Covariant::new(Set::new(), alloc);
@@ -4699,7 +4716,7 @@ pub fn specialize_generic_inline_fors<'n>(
                 generic_inline.insert(b.owner);
             }
         }
-        let mut out: OwnVec<SpecializedBody<'n>, Alloc<'static>> = OwnVec::new_in(alloc);
+        let mut out: OwnedVec<'static, SpecializedBody<'n>> = OwnedVec::new_in(alloc);
         if generic_inline.is_empty() {
             return Ok(out);
         }
@@ -4850,7 +4867,7 @@ pub fn specialize_generic_inline_fors<'n>(
                     }
                     census.recipes.extend(sub_census.recipes);
                     census.edges.extend(sub_census.edges);
-                    out.push(SpecializedBody {
+                    out.push_in(SpecializedBody {
                         orig: callee,
                         args: args_copy,
                         spec_key,
@@ -4867,7 +4884,7 @@ pub fn specialize_generic_inline_fors<'n>(
                             add_call(&mut concrete_calls, r.store.tys.view(), impl_item, imported);
                         }
                     } else if let Some((hook_item, hook_args)) =
-                        auto_struct_inline_hook(r, callee, &args, &generic_inline, alloc)
+                        auto_struct_inline_hook(r, callee, &args, &generic_inline, alloc)?
                     {
                         add_call(&mut concrete_calls, r.store.tys.view(), hook_item, hook_args);
                     }
@@ -6351,7 +6368,7 @@ pub extern \"C\" fn main() -> i32 {
 
         let usize_ty = fields.ground.intern(PNode::Uint(tc::UintTy::Usize)).expect("usize");
         let zero = fields.ground.intern(PNode::ConstValue { ty: usize_ty, bits: 0 }).expect("0");
-        fields.args.push(zero);
+        fields.args.push_in(zero);
         assert_eq!(fields.size_align(&facts, tys.view(), array), Ok((0, 1)));
         let bad = tys.intern(PNode::ConstValue { ty: byte, bits: 3 }).expect("3u8");
         let wrong = tys.intern(PNode::Array(byte, bad)).expect("[u8; 3u8]");

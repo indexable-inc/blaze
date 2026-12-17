@@ -170,7 +170,7 @@ pub struct CheckTimings {
 /// `0..fn_count()`; `entry()` is the one the program starts at.
 pub trait FrontEnd {
     fn fn_count(&self) -> usize;
-    fn function(&self, i: usize) -> FnFacts<'_>;
+    fn function(&self, i: usize) -> Option<FnFacts<'_>>;
     /// All declaration flags, including the mode used to select executable owners.
     fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_>;
     /// For a C-variadic foreign fn `key` (`...` last), its declared parameter count; `None`
@@ -236,7 +236,7 @@ pub trait FrontEnd {
     /// impls at `IsWhitespace`, the blanket among them). `Ok(false)` when nothing was asked:
     /// the question's `Missing` is then its refusal. Fn `i` names a refusal.
     fn make_asked(&mut self, i: usize) -> Result<bool, crate::run::RunError>;
-    fn sig(&self, i: usize) -> FnSig<'_>;
+    fn sig(&self, i: usize) -> Option<FnSig<'_>>;
     fn fn_index(&self, key: ItemKey) -> Option<usize>;
     /// For a generic `inline for` function at row `i` instantiated at concrete ground `args`
     /// (in `ground`), returns the tabled monomorphized specialization row if one was built.
@@ -350,9 +350,9 @@ pub trait FrontEnd {
         _drop_with_trait: ItemKey,
         _shape: blaze_typeck::Shape,
         alloc: Alloc<'a>,
-    ) -> Result<blaze_own::Vec<crate::front2::drop_with::ImplPattern, Alloc<'a>>, ResolveError>
+    ) -> Result<crate::guarded::OwnedVec<'a, crate::front2::drop_with::ImplPattern>, ResolveError>
     {
-        Ok(blaze_own::Vec::new_in(alloc))
+        Ok(crate::guarded::OwnedVec::new_in(alloc))
     }
     /// The item core marks as `item`: `Ok(None)` where the program's crates mark none; a
     /// marked item the front end cannot read is a refusal naming it, never a panic.
@@ -628,11 +628,11 @@ pub trait FrontEnd {
     /// Syntax gate inherited by a source item's body. Synthetic owners may have no source crate.
     fn verification_enabled(&self, key: ItemKey) -> Option<parser::VerificationEnabled>;
     /// The fn's code identity: what its instances' keys are made from.
-    fn code_of(&self, i: usize) -> ContentId;
+    fn code_of(&self, i: usize) -> Option<ContentId>;
     /// Source item text of fn row `i`, available even when the row was opened via `head_row` or
     /// `check_one_typed` without re-lowering from source. Returns `None` for synthetic/textless rows.
     fn item_text(&self, i: usize) -> Option<&str> {
-        let t = self.function(i).text;
+        let t = self.function(i)?.text;
         (!t.is_empty()).then_some(t)
     }
     /// Enclosing `impl<...> ...` header text (before `{`) for an impl method row `i`, available

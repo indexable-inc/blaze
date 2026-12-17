@@ -265,6 +265,10 @@ impl<'n> Rows<'n> {
         self.cols.flags().get(i).map(|&f| (f & ROW_TRACK_CALLER) != 0)
     }
 
+    fn index_of(&self, key: ItemKey) -> Option<usize> {
+        usize::try_from(*self.by_key.get().0.get(&key)?).ok()
+    }
+
     fn next_index(&self, function: &str) -> Result<u32, LazyRefusal> {
         // Both the row index and the count after insertion must fit.
         match u32::try_from(self.len()) {
@@ -274,7 +278,7 @@ impl<'n> Rows<'n> {
     }
 
     fn str(&self, s: Span) -> Option<&str> {
-        self.text.as_str().get(s.at as usize..s.end as usize)
+        self.text.as_str().get(usize::try_from(s.at).ok()?..usize::try_from(s.end).ok()?)
     }
 }
 
@@ -1153,7 +1157,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// parallel export workers to bound per-worker heap RSS via clean epoch resets while
     /// [`shared::SharedLazyFront`] retains shared heads, constants, member indexes, and typed data.
     pub fn worker_epoch_load(&self) -> (usize, usize) {
-        (self.counts.live as usize, self.store.tys.view().len())
+        (usize::try_from(self.counts.live).unwrap_or(usize::MAX), self.store.tys.view().len())
     }
 
     /// How many statics and object tables (supertraits included) the bodies checked so far
@@ -1190,7 +1194,9 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             return None;
         }
         if self.store.locals.head(key).is_none() && !self.store.fns.contains_key(&key) {
-            let _ = self.locate(key);
+            if self.locate(key).is_err() {
+                return None;
+            }
         }
         let (lib, text) = if let Some(local) = self.store.locals.head(key) {
             (local.lib, local.text)
@@ -1226,12 +1232,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// Row `i`'s live body, `None` when none is made or it was done.
     fn live_of(&self, i: usize) -> Option<&Live<'n>> {
         let slot = (*self.rows.cols.lives().get(i)?)?;
-        self.live.as_slice().get(slot as usize)?.as_ref()
+        self.live.as_slice().get(usize::try_from(slot).ok()?)?.as_ref()
     }
 
     /// The live body of the fn `owner`, by key.
     fn live_by_key(&self, owner: ItemKey) -> Option<&Live<'n>> {
-        self.live_of(*self.rows.by_key.get().0.get(&owner)? as usize)
+        self.live_of(self.rows.index_of(owner)?)
     }
 
     /// A lang item of [`SEAM_LANGS`], as looked up when the program was made.

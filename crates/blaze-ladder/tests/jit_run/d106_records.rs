@@ -436,7 +436,7 @@ fn tracked_call(f: &Fixture, want: (u32, u32)) -> Tracked {
     let mut program = RecordsProgram::from_records(names.records, names.frame, names.lang_crates, Some(main), alloc()).unwrap_or_else(|e| panic!("the lazy program over records: {e}"));
     program.check_one(main).unwrap_or_else(|e| panic!("`main`'s check: {e}")).expect("`main` is a fn of the program");
     let i = program.fn_index(main).expect("`main` has a row once checked");
-    let exprs = program.function(i).body.expect("`main`'s body is live until `done`").0.exprs.len() as u32;
+    let exprs = program.function(i).expect("indexed function row").body.expect("`main`'s body is live until `done`").0.exprs.len() as u32;
     let mut placed = Vec::new();
     for e in 0..exprs {
         if let Ok(site) = program.caller_site(main, ExprId(e)) {

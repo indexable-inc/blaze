@@ -226,7 +226,7 @@ fn unwind_binds_panic_unwind_abort_binds_panic_abort() {
         };
         let rows: Vec<(String, bool, FnKind, String, Option<String>)> = (0..program.fn_count())
             .map(|i| {
-                let f = program.function(i);
+                let f = program.function(i).expect("indexed function row");
                 (f.path.to_string(), f.body.is_some(), f.kind, f.symbol.to_string(), crate_of_row(f.key))
             })
             .collect();

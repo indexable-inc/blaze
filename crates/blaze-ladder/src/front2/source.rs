@@ -837,12 +837,12 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn file_paths(self, krate: usize, file: u32) -> Option<FilePaths<'n>> {
-        let row = self.crates().get(krate)?.files.get(file as usize)?;
+        let row = self.crates().get(krate)?.files.get(usize::try_from(file).ok()?)?;
         Some(FilePaths { package: row.package, shown: row.shown })
     }
 
     fn file_text(self, krate: usize, file: u32) -> Option<&'n str> {
-        self.crates().get(krate)?.files.get(file as usize).map(|f| f.text)
+        self.crates().get(krate)?.files.get(usize::try_from(file).ok()?).map(|f| f.text)
     }
 
     fn member_beginning(self, krate: usize, item: blaze_typeck::ItemKey) -> Result<Option<ItemKey>, crate::seam::PositionGap> {
@@ -893,7 +893,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         let view = blaze_scope::expansion_origins::OriginsView::open(bytes).map_err(|error| Unmapped::Origins { call, error })?;
         let (text, outline) = self.outline_at(krate, view.text).ok_or(Unmapped::NoText { call })?;
         let shown = match view.text {
-            blaze_scope::resolve::At::File(i) => c.files.get(i as usize).map(|f| f.shown).ok_or(Unmapped::NoText { call })?,
+            blaze_scope::resolve::At::File(i) => usize::try_from(i).ok().and_then(|index| c.files.get(index)).map(|f| f.shown).ok_or(Unmapped::NoText { call })?,
             // An expansion's text has no file: it prints as its crate, as texts.rs `Row::shown`.
             blaze_scope::resolve::At::Expansion(_) => c.name,
         };
@@ -1688,19 +1688,19 @@ type FrozenStarts = HashMap<blaze_typeck::ItemKey, Option<(ItemKey, u32)>, blaze
 
 /// Store only line starts and the extra bytes of multi-byte characters.
 /// Even a single generated line with many positions needs just one scan.
-struct PositionLines<A: core::alloc::Allocator> {
+struct PositionLines<A: core::alloc::Allocator + Copy> {
     lines: super::inspect::LineIndex<A>,
-    continuation: blaze_own::Vec<usize, A>,
+    continuation: crate::guarded::SharedVec<usize, A>,
 }
 
 impl<A: core::alloc::Allocator + Copy> PositionLines<A> {
     fn new(text: &str, alloc: A) -> Self {
         let lines = super::inspect::LineIndex::new(text, alloc);
-        let mut continuation = blaze_own::Vec::new_in(alloc);
+        let mut continuation = crate::guarded::SharedVec::new_in(alloc);
         if !text.is_ascii() {
             for (i, byte) in text.bytes().enumerate() {
                 if byte & 0xc0 == 0x80 {
-                    continuation.push(i);
+                    continuation.push_in(i);
                 }
             }
         }
@@ -1937,14 +1937,13 @@ impl<'n> Records<'n> {
     pub fn new(keys: &'n [CrateItemKey], load: &'n dyn Load<'n>, log: &'n Log<'n>, frame: &'n blaze_mem::Frame, alloc: Alloc<'n>) -> Records<'n> {
         let origin_parts: ARc<'n, OriginParts<'n>> = ARc::new_in(RefCell::new(Covariant::new(Map::new(), alloc)), alloc);
         let bump = frame.alloc(Erased::new(frame)).bump();
-        let mut slots = blaze_own::Vec::with_capacity_in(keys.len(), bump);
-        slots.resize_with(keys.len(), CrateSlot::default);
+        let slots = frame.alloc_slice_from_iter(keys.iter().map(|_| CrateSlot::default()));
         Records {
             trait_headers: RefCell::new(HashMap::new_in(bump.alloc())),
             method_views: Cell::new(None),
             method_views_active: Cell::new(false),
             view_langs: Cell::new(None),
-            slots: slots.into_bump_slice(),
+            slots,
             scopes: RefCell::new(HashMap::new_in(bump.alloc())),
             enums: RefCell::new(HashMap::new_in(bump.alloc())),
             names_decoded: Cell::new(Decoded::default()),
@@ -2072,7 +2071,7 @@ impl<'n> Records<'n> {
             (index, errors.as_slice().get(index)?.stale_file())
         };
         let path = stale.map(|(krate, file)| {
-            let missing = || ItemsRecordError::Short { what: "a file row", at: file as usize };
+            let missing = || ItemsRecordError::Short { what: "a file row", at: usize::try_from(file).unwrap_or(usize::MAX) };
             let row = self.items_of(krate).ok_or_else(missing)?.file_surface(file)?.ok_or_else(missing)?;
             Ok(row.shown)
         }).transpose();
@@ -2767,7 +2766,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         match self.read(krate, record.file_surface(file))? {
             Some(row) => Some(FilePaths { package: row.path, shown: row.shown }),
             None => {
-                self.log.put(SourceError::Items { krate, name: self.log.name(krate), error: ItemsRecordError::Short { what: "a file row", at: file as usize } });
+                self.log.put(SourceError::Items { krate, name: self.log.name(krate), error: ItemsRecordError::Short { what: "a file row", at: usize::try_from(file).unwrap_or(usize::MAX) } });
                 None
             }
         }
