@@ -260,12 +260,7 @@ pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl 
     let cpu = Cpu::BASELINE;
     let bytes = text.as_bytes();
     let (mut pos, mut frontmatter) = match from {
-        // A shebang line is the parser's to read: the scan starts past it.
-        0 if bytes.starts_with(b"#!") && !bytes.starts_with(b"#![") => (
-            blaze_memchr::memchr(b'\n', bytes).map_or(bytes.len(), |at| at + 1),
-            FrontmatterAllowed::Yes,
-        ),
-        0 => (0, FrontmatterAllowed::Yes),
+        0 => (bytes.len() - crate::syntax::after_shebang(text).len(), FrontmatterAllowed::Yes),
         from => (from, FrontmatterAllowed::No),
     };
     let mut depth = 0u32;
@@ -385,6 +380,7 @@ fn is_trivia(kind: TokenKind) -> bool {
     matches!(
         kind,
         TokenKind::Whitespace
+            | TokenKind::Frontmatter { .. }
             | TokenKind::LineComment { doc_style: None }
             | TokenKind::BlockComment { doc_style: None, .. }
     )
@@ -455,7 +451,7 @@ fn resplit_in<'a>(
 ) -> Resplit<'a> using alloc: Alloc<'a> {
     let mut parts = vector::<Part>(alloc);
     let mut cursor = 0;
-    let valid = !prev.is_empty() && prev.iter().all(|part| {
+    let valid = !prev.is_empty() && (!prev_text.is_empty() || prev.len() == 1) && prev.iter().all(|part| {
         let range = part.range;
         if range.start != cursor || (range.start == range.end && !prev_text.is_empty())
             || prev_text.get(range.to_usize()).is_none() { return false; }
@@ -475,11 +471,13 @@ fn resplit_in<'a>(
     let suffix = common_suffix(old.get(prefix..).unwrap_or_default(), new.get(prefix..).unwrap_or_default());
     let (old_end, new_end) = (offset(old.len().saturating_sub(suffix)), offset(new.len().saturating_sub(suffix)));
     let prefix = offset(prefix);
-    parts.reserve(prev.len().saturating_add(4));
     // An edit can extend a part's only token and invalidate the cut before it.
     // Rescan its predecessor too, even when the edit is an append.
     let before = prev.partition_point(|part| part.range.end < prefix);
     let from = prev.get(before.saturating_sub(1)).map_or(0, |part| part.range.start);
+    // A deletion can leave very few parts. Reserve for the retained prefix
+    // and a small edit, then for the suffix only once we know it's reusable.
+    parts.reserve(before.saturating_add(4));
     parts.extend_from_slice(prev.get(..before.saturating_sub(1)).unwrap_or_default());
     let retained = parts.len();
     let mut start = from;
@@ -487,9 +485,13 @@ fn resplit_in<'a>(
     scan(text, wide(from), options, |cut| {
         if cut >= new_end {
             let old_cut = old_end.saturating_add(cut.saturating_sub(new_end));
-            if let Ok(at) = prev.binary_search_by_key(&old_cut, |part| part.range.start) {
-                synced = Some(at);
-                return false;
+            // Offset zero is a file start, not a resumable cut. A prepended
+            // item can turn the old frontmatter into ordinary Rust tokens.
+            if old_cut != 0 {
+                if let Ok(at) = prev.binary_search_by_key(&old_cut, |part| part.range.start) {
+                    synced = Some(at);
+                    return false;
+                }
             }
         }
         with alloc = alloc {
@@ -518,7 +520,9 @@ fn resplit_in<'a>(
         }
     }
     if let Some(at) = kept {
-        for part in prev.get(at..).unwrap_or_default() {
+        let suffix = prev.get(at..).unwrap_or_default();
+        parts.reserve_exact(suffix.len());
+        for part in suffix {
             let range = Range::new(shift(part.range.start), shift(part.range.end));
             parts.push(Part { range, digest: part.digest });
         }
@@ -529,10 +533,11 @@ fn resplit_in<'a>(
 /// Where each of `chunks` speculative scans of `text` starts ([`speculate`]): 0, then for each
 /// even share of the text, the first line after it that starts with a byte that is no
 /// whitespace and no closing bracket (where a top-level item starts in formatted code). A wrong
-/// guess costs time, never the answer: [`join`] checks each.
+/// guess costs time, never the answer: [`join`] checks each. Limit speculation
+/// to 256 scans since a guess inside a single long item may scan to EOF.
 pub fn chunk_starts<'a>(text: &str, chunks: usize) -> crate::Guarded<'a, Vec<u32>> using alloc: Alloc<'a> {
     let bytes = text.as_bytes();
-    let chunks = chunks.clamp(1, bytes.len().max(1));
+    let chunks = chunks.clamp(1, bytes.len().clamp(1, 256));
     let mut starts = vector::<u32>(alloc);
     if u32::try_from(text.len()).is_err() { return starts.freeze(); }
     starts.push(0);

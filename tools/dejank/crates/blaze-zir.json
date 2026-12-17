@@ -202,6 +202,7 @@
     "H68 closed the final two in-crate polish items (O(N) descendant by_bytes propagation in file_items/digest.rs + outline oracle/regression tests, and exhaustive closed-enum/SyntaxKind classifiers) and marked blaze-zir clean (#3937).",
     "H104 closed both H32 (#3927) (blaze-zir, blaze-lex) call-site items (edition-derived SkipOptions/skip_body_with in split/chunk_split/parallel outlining and nested-opaque interpolation scanning in body/fmt.rs synced with H93 #3952) and added canonical CheckedReprArgs in repr.rs synced with H82 #3967 (#3983).",
     "Remaining follow-ups are strictly cross-crate P2 feature enhancements: type-directed ForIndices resolution in blaze-typeck, typed wildcards, loop contracts, guarded machine transitions, {1:.*} format specifiers, inline-asm ABI extensions, and migrating blaze-ladder/blaze-cli callers onto CheckedReprArgs and edition-aware split_top_level_with.",
-    "Wave-3 H178 (#4060) completed a full production panic-free untrusted-input sweep across all 49 modified blaze-zir files with #![forbid(unsafe_code)], zero Stage-0 mblaze traps, and zero finite-enum wildcards."
+    "Wave-3 H178 (#4060) completed a full production panic-free untrusted-input sweep across all 49 modified blaze-zir files with #![forbid(unsafe_code)], zero Stage-0 mblaze traps, and zero finite-enum wildcards.",
+    "H227 hardened body token and row validation, expansion origins, scope lookup, literals, formatting, asm and nesting limits. Core fixes cover file_items assembly and relative keys, fingerprints, record spans, nested scanning, comptime expansion limits, repr delimiters, splitting, lowering, impl headers and outline visibility."
   ]
 }

@@ -133,10 +133,10 @@ impl Segment {
         let field = |index: usize| -> Option<i32> {
             if self.blocks == 1 {
                 let at = at + index * 2;
-                Some(i32::from(i16::from_le_bytes(*bytes.get(at..)?.first_chunk::<2>()?)))
+                Some(i32::from(i16::from_le_bytes(bytes.get(at..)?.get(..2)?.try_into().ok()?)))
             } else {
                 let at = at + index * 4;
-                Some(i32::from_le_bytes(*bytes.get(at..)?.first_chunk::<4>()?))
+                Some(i32::from_le_bytes(bytes.get(at..)?.get(..4)?.try_into().ok()?))
             }
         };
         Some(Summary { sum: field(0)?, min: field(1)?, max: field(2)? })
@@ -149,7 +149,8 @@ impl Segment {
             let summary = summarize(bytes, start, end);
             for (index, field) in [summary.sum, summary.min, summary.max].into_iter().enumerate() {
                 let at = at + index * 2;
-                *bytes.get_mut(at..)?.first_chunk_mut::<2>()? = i16::try_from(field).ok()?.to_le_bytes();
+                let encoded = i16::try_from(field).ok()?.to_le_bytes();
+                bytes.get_mut(at..)?.get_mut(..2)?.copy_from_slice(&encoded);
             }
             Some(summary)
         } else {
@@ -157,7 +158,7 @@ impl Segment {
             let summary = left.write(layout, bytes)?.followed_by(right.write(layout, bytes)?);
             for (index, field) in [summary.sum, summary.min, summary.max].into_iter().enumerate() {
                 let at = at + index * 4;
-                *bytes.get_mut(at..)?.first_chunk_mut::<4>()? = field.to_le_bytes();
+                bytes.get_mut(at..)?.get_mut(..4)?.copy_from_slice(&field.to_le_bytes());
             }
             Some(summary)
         }
@@ -251,9 +252,9 @@ impl<'a> BpTreeBuilder<'a> {
             return Err(BpTreeError::Unbalanced);
         }
         let layout = Layout::new(self.nodes)?;
-        let header = self.bytes.get_mut(..HEADER).ok_or(BpTreeError::InvalidEncoding)?;
-        *header.first_chunk_mut::<4>().ok_or(BpTreeError::InvalidEncoding)? = MAGIC;
-        *header.last_chunk_mut::<4>().ok_or(BpTreeError::InvalidEncoding)? = self.nodes.to_le_bytes();
+        // Both constructors seed the magic from EMPTY_FOREST.
+        self.bytes.get_mut(4..HEADER).ok_or(BpTreeError::InvalidEncoding)?
+            .copy_from_slice(&self.nodes.to_le_bytes());
         let resized = with alloc = self.bytes.alloc() { self.bytes.try_resize(layout.len, 0) };
         resized.map_err(|_| BpTreeError::TooManyNodes)?;
         if self.nodes != 0 {
@@ -370,8 +371,8 @@ impl<'a> BpTreeView<'a> {
         if !bytes.starts_with(&MAGIC) {
             return Err(BpTreeError::InvalidEncoding);
         }
-        let header = bytes.get(..HEADER).ok_or(BpTreeError::InvalidEncoding)?;
-        let nodes = u32::from_le_bytes(*header.last_chunk::<4>().ok_or(BpTreeError::InvalidEncoding)?);
+        let count = bytes.get(4..HEADER).ok_or(BpTreeError::InvalidEncoding)?;
+        let nodes = u32::from_le_bytes(count.try_into().map_err(|_| BpTreeError::InvalidEncoding)?);
         let layout = Layout::new(nodes)?;
         if bytes.len() != layout.len {
             return Err(BpTreeError::InvalidEncoding);
@@ -662,7 +663,7 @@ impl<'a> BpTreeView<'a> {
 
 fn word(bytes: &[u8], index: usize) -> Option<u64> {
     let at = HEADER.checked_add(index.checked_mul(8)?)?;
-    Some(u64::from_le_bytes(*bytes.get(at..)?.first_chunk::<8>()?))
+    Some(u64::from_le_bytes(bytes.get(at..)?.get(..8)?.try_into().ok()?))
 }
 
 #[cfg(test)]

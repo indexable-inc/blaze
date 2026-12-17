@@ -110,9 +110,9 @@ const SHORT: u32 = 1024;
 pub(crate) enum By {
     /// Its position alone (a tuple field): nothing more.
     Position,
-    /// Its name's file range, `r#` left out, or none for an entry that has none.
+    /// Its item-relative name range, `r#` left out, or none for an entry that has none.
     Name(Option<Range>),
-    /// Its head's file range, its tokens hashed in [`HEAD`]'s domain.
+    /// Its item-relative head range, its tokens hashed in [`HEAD`]'s domain.
     Head(Range),
 }
 
@@ -288,8 +288,11 @@ fn key_batch<C: Compress>(
         scratch.clear();
         let mut cuts = [0usize; BATCH + 1];
         let mut count = 0;
-        for keyed in keyed {
+        for (keyed, item) in keyed.iter().zip(rows) {
             if let By::Head(head) = keyed.by {
+                let head = item.checked_in_file(head)
+                    .filter(|r| r.start <= r.end && r.end <= item.range.end)
+                    .unwrap_or(item.range);
                 tokens(scratch, own, head.start, head.end, head.end);
                 count += 1;
                 let Some(end) = cuts.get_mut(count) else { return };
@@ -310,7 +313,8 @@ fn key_batch<C: Compress>(
             By::Name(None) => scratch.push(0),
             By::Name(Some(name)) => {
                 scratch.push(1);
-                let name = bytes.get(name.to_usize()).unwrap_or(bytes);
+                let source = bytes.get(item.range.to_usize()).unwrap_or_default();
+                let name = source.get(name.to_usize()).unwrap_or(source);
                 scratch.extend_from_slice(&(name.len() as u64).to_le_bytes());
                 scratch.extend_from_slice(name);
             }
@@ -512,7 +516,7 @@ impl Sink for Buffered<'_> {
     fn put(&mut self, bytes: &[u8]) {
         let Some(tail) = self.held.get_mut(self.len..) else { return };
         let take = bytes.len().min(tail.len());
-        let Some((first, rest)) = bytes.split_at_checked(take) else { return };
+        let (first, rest) = bytes.split_at(take);
         let Some(slot) = tail.get_mut(..take) else { return };
         slot.copy_from_slice(first);
         self.len += take;
@@ -599,7 +603,12 @@ fn feed_rest(
 fn run(sink: &mut impl Sink, own: Own<'_>, by_bytes: bool, from: u32, to: u32, limit: u32) {
     if by_bytes {
         sink.put(&[BYTES]);
-        let bytes = own.bytes.get(Range::new(from, to).to_usize()).unwrap_or(own.bytes);
+        let Some(bytes) = own.bytes.get(Range::new(from, to).to_usize()).filter(|_| to <= limit) else {
+            // No valid run can have this length. Never pull unrelated file
+            // bytes into an item's digest during parser recovery.
+            sink.put(&u64::MAX.to_le_bytes());
+            return;
+        };
         sink.put(&(bytes.len() as u64).to_le_bytes());
         sink.put(bytes);
     } else {
@@ -618,7 +627,7 @@ fn run(sink: &mut impl Sink, own: Own<'_>, by_bytes: bool, from: u32, to: u32, l
 fn tokens(sink: &mut impl Sink, own: Own<'_>, from: u32, to: u32, limit: u32) {
     let Lexed { words, ranges } = own.lexed;
     let first = ranges.partition_point(|range| range.start < from);
-    let Some((before, tail)) = ranges.split_at_checked(first) else { return };
+    let (before, tail) = ranges.split_at(first);
     let count = tail.partition_point(|range| range.start < to);
     if before.last().is_some_and(|range| range.end > from) {
         return run(sink, own, true, from, to, limit);

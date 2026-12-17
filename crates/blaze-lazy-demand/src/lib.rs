@@ -273,16 +273,17 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         for (idx, m) in modules.iter().enumerate() {
             crate_mods.push((m.crate_id, idx));
         }
-        crate_mods.sort_unstable_by_key(|&(id, _)| id);
+        crate_mods.sort_unstable();
 
         let mut item_id_map = Vec::with_capacity_in(item_count, alloc);
         for (idx, item) in items.iter().enumerate() {
             item_id_map.push((item.item_id, idx));
         }
-        item_id_map.sort_unstable_by_key(|&(id, _)| id);
+        item_id_map.sort_unstable();
         let lookup_item = |id: ItemId| -> Option<usize> {
-            let pos = item_id_map.binary_search_by_key(&id, |&(k, _)| k).ok()?;
-            Some(item_id_map.get(pos)?.1)
+            let pos = item_id_map.partition_point(|&(key, _)| key < id);
+            let &(key, slot) = item_id_map.get(pos)?;
+            (key == id).then_some(slot)
         };
         let dependencies = item_edges_in.iter().filter_map(|edge| {
             Some((lookup_item(edge.from)?, lookup_item(edge.to)?))
@@ -711,7 +712,12 @@ where
             mod_by_stem.push((stem, idx));
         }
     }
-    by_file_name.sort_unstable_by_key(|&(name, _)| name);
+    by_file_name.sort_unstable();
+    // Pruning is keyed by file name. Two slots for one name could put it in
+    // both the pulled and skipped sets, so decline pruning on ambiguity.
+    if by_file_name.iter().zip(by_file_name.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
+        return None;
+    }
     crate_roots_by_name.sort_unstable();
     crate_roots_by_name.dedup();
     crate_root_by_id.sort_unstable();
@@ -1027,7 +1033,10 @@ where
                 let item = entry.item;
                 if matches!(item.detail, ItemDetail::Use { .. }) {
                     let use_slice = item.range.get(text)?;
-                    let is_reexport = !matches!(item.visibility, WrittenVis::Private);
+                    let is_reexport = !matches!(
+                        item.visibility,
+                        WrittenVis::Private | WrittenVis::SelfOnly
+                    );
                     let mut use_paths: Vec<UsePathRef<'a, 'f>, &'f Frame> = Vec::new_in(frame);
                     parse_use_paths(use_slice, &mut use_paths, frame)?;
                     for path_ref in use_paths {
@@ -1335,17 +1344,15 @@ fn pull_glob_targets<'a, 'f>(
     // 2. Check crate roots & local `extern crate` aliases along the path.
     let mut target_crate: Option<CrateId> = None;
     for &seg in path_ref.segments.as_slice().iter() {
-        for &(_, root_idx) in range_in_sorted_by_key(ctx.local_crate_aliases, seg) {
-            target_crate = Some(ctx.files.get(root_idx)?.crate_id);
-            enqueue_module(root_idx, pulled, queue)?;
-            if seg == leaf {
-                hit = true;
-                push_module_edge(ctx.origin_idx, root_idx, EdgeKind::GlobImport, mod_edges)?;
-                enqueue_module(root_idx, glob_expanded, glob_queue)?;
+        let aliases = range_in_sorted_by_key(ctx.local_crate_aliases, seg);
+        let roots = range_in_sorted_by_key(ctx.crate_roots_by_name, seg);
+        for &(_, root_idx) in aliases.iter().chain(roots.iter()) {
+            let candidate = ctx.files.get(root_idx)?.crate_id;
+            // A conflicting root must not select a crate by input order.
+            if target_crate.is_some_and(|previous| previous != candidate) {
+                return None;
             }
-        }
-        for &(_, root_idx) in range_in_sorted_by_key(ctx.crate_roots_by_name, seg) {
-            target_crate = Some(ctx.files.get(root_idx)?.crate_id);
+            target_crate = Some(candidate);
             enqueue_module(root_idx, pulled, queue)?;
             if seg == leaf {
                 hit = true;
@@ -1822,8 +1829,10 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
                 StreamStage::Outline | StreamStage::Names => {}
             }
         }
-        name_to_unit.sort_unstable_by_key(|&(name, _)| name);
-        file_heads.sort_unstable_by_key(|&(file, _)| file);
+        name_to_unit.sort_unstable();
+        // The first head of a file must be its earliest planned unit even
+        // when the sort implementation reorders equal keys.
+        file_heads.sort_unstable();
 
         // Wire per-file `Heads -> Bodies` item edges (no global crate/phase barrier).
         let mut edges: Vec<WorkEdge, A> = Vec::new_in(alloc);
@@ -1872,13 +1881,8 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
             | Stage::Lints => {}
         }
         for task in entered.iter() {
-            if let Ok(pos) = self
-                .name_to_unit
-                .binary_search_by_key(&task.planned.name, |&(n, _)| n)
-            {
-                if let Some(&(_, uid)) = self.name_to_unit.get(pos) {
-                    self.coord.mark_in_flight(uid, now_ns);
-                }
+            if let Some(uid) = self.planned_unit(task.planned.name) {
+                self.coord.mark_in_flight(uid, now_ns);
             }
         }
     }
@@ -1890,15 +1894,18 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
         let per_task_cpu = cpu_ns / count;
         self.woken_scratch.clear();
         for task in entered.iter() {
-            if let Ok(pos) = self
-                .name_to_unit
-                .binary_search_by_key(&task.planned.name, |&(n, _)| n)
-            {
-                if let Some(&(_, uid)) = self.name_to_unit.get(pos) {
-                    self.coord.complete(uid, per_task_cpu, now_ns, &mut self.woken_scratch);
-                }
+            if let Some(uid) = self.planned_unit(task.planned.name) {
+                self.coord.complete(uid, per_task_cpu, now_ns, &mut self.woken_scratch);
             }
         }
+    }
+
+    // Binary search may select any equal key. Use the first planned unit
+    // consistently for both transitions, including duplicate task names.
+    fn planned_unit(&self, name: Name) -> Option<WorkUnitId> {
+        let pos = self.name_to_unit.partition_point(|&(key, _)| key < name);
+        let &(key, unit) = self.name_to_unit.get(pos)?;
+        (key == name).then_some(unit)
     }
 
     /// Total overlapped waves (`Heads` while `Names` pending + `Bodies` while `Names`/`Heads`
@@ -2492,9 +2499,7 @@ fn parse_use_paths<'a, 'f>(
     use TokenKind::*;
     let tokens = tokenize_non_ws(use_slice, frame)?;
     let slice = tokens.as_slice();
-    let Some(use_pos) = slice.iter().position(|&(k, w)| k == TokenKind::Ident && w == "use") else {
-        return Some(());
-    };
+    let use_pos = slice.iter().position(|&(k, w)| k == TokenKind::Ident && w == "use")?;
     let mut prefix: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
     let mut group_stack: Vec<usize, &'f Frame> = Vec::new_in(frame);
     let mut alias: Option<&'a str> = None;
@@ -2502,24 +2507,27 @@ fn parse_use_paths<'a, 'f>(
     let mut saw_star = false;
     let mut seg_pushed_since_split = false;
 
-    let flush_path = |prefix: &[&'a str],
-                      alias: Option<&'a str>,
-                      is_glob: bool,
-                      out: &mut Vec<UsePathRef<'a, 'f>, &'f Frame>,
-                      frame: &'f Frame| -> Option<()> {
+    // A long shared prefix followed by a wide group can otherwise allocate
+    // quadratic scratch. Charge every materialized segment before reserving.
+    let mut segments_left = slice.len().checked_mul(16)?;
+    let mut flush_path = |prefix: &[&'a str],
+                          alias: Option<&'a str>,
+                          is_glob: bool,
+                          out: &mut Vec<UsePathRef<'a, 'f>, &'f Frame>,
+                          frame: &'f Frame| -> Option<()> {
         if prefix.is_empty() && !is_glob {
             return Some(());
         }
+        segments_left = segments_left.checked_sub(prefix.len())?;
         let has_crate_or_super_root =
             prefix.first().is_some_and(|&s| matches!(s, "crate" | "super"));
         let Ok(mut segs) = Vec::try_with_capacity_in(prefix.len(), frame) else { return None };
         let mut first_non_kw_mod = None;
         let mut leaf = "";
         for &seg in prefix.iter() {
-            if matches!(seg, "crate" | "self" | "super") {
-                continue;
-            }
+            // Check the spelling first so r#type and r#as stay ordinary names.
             if !is_rust_keyword(seg) {
+                let seg = strip_raw_prefix(seg);
                 if first_non_kw_mod.is_none() {
                     first_non_kw_mod = Some(seg);
                 }
@@ -2546,16 +2554,15 @@ fn parse_use_paths<'a, 'f>(
     for &(kind, word) in slice.iter().skip(use_pos.saturating_add(1)) {
         match kind {
             TokenKind::Ident | TokenKind::RawIdent => {
-                let ident = strip_raw_prefix(word);
                 if saw_as {
-                    if ident != "_" && !is_rust_keyword(ident) {
-                        alias = Some(ident);
+                    if word != "_" && !is_rust_keyword(word) {
+                        alias = Some(strip_raw_prefix(word));
                     }
                     saw_as = false;
-                } else if ident == "as" {
+                } else if word == "as" {
                     saw_as = true;
                 } else {
-                    if prefix.try_push(ident).is_err() {
+                    if prefix.try_push(word).is_err() {
                         return None;
                     }
                     seg_pushed_since_split = true;
@@ -2566,7 +2573,7 @@ fn parse_use_paths<'a, 'f>(
                 seg_pushed_since_split = true;
             }
             TokenKind::OpenBrace => {
-                if group_stack.try_push(prefix.len()).is_err() {
+                if group_stack.len() >= 128 || group_stack.try_push(prefix.len()).is_err() {
                     return None;
                 }
                 seg_pushed_since_split = false;
@@ -2591,7 +2598,7 @@ fn parse_use_paths<'a, 'f>(
                 if seg_pushed_since_split || saw_star {
                     flush_path(prefix.as_slice(), alias, saw_star, out, frame)?;
                 }
-                let base = group_stack.pop().unwrap_or(0);
+                let base = group_stack.pop()?;
                 while prefix.len() > base {
                     let _ = prefix.pop();
                 }
@@ -2601,10 +2608,13 @@ fn parse_use_paths<'a, 'f>(
                 alias = None;
             }
             TokenKind::Semi => {
+                if !group_stack.is_empty() {
+                    return None;
+                }
                 if seg_pushed_since_split || saw_star {
                     flush_path(prefix.as_slice(), alias, saw_star, out, frame)?;
                 }
-                break;
+                return Some(());
             }
             LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | InvalidIdent
                 | ForcedKeywordIdent | UnknownPrefix | UnknownPrefixLifetime | RawLifetime
@@ -2613,7 +2623,8 @@ fn parse_use_paths<'a, 'f>(
                 | Bang | Lt | Gt | Minus | And | Or | Plus | Slash | Caret | Percent | Unknown | Eof => {}
         }
     }
-    Some(())
+    // A truncated import cannot establish that its dependencies are unused.
+    None
 }
 
 fn scan_idents_and_macros_in_slice<'a, 'f>(

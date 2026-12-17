@@ -162,12 +162,13 @@ impl<'a> TokenColumns<'a> {
         TokenColumns { words: vector(alloc), ranges: vector(alloc) }
     }
 
-    /// Empty, reserving room for `cap` tokens when the allocator can honor the hint.
+    /// Bound the initial hint to 768 KiB across both columns. Grow beyond it
+    /// only as tokens arrive, even if a producer supplied an inflated count.
     pub fn with_capacity_in(cap: usize, alloc: Alloc<'a>) -> TokenColumns<'a> {
         with alloc = alloc {
             let mut columns = Self::new();
-            if u32::try_from(cap).is_err()
-                || columns.ranges.try_reserve_exact(cap).is_err()
+            let cap = cap.min(65_536);
+            if columns.ranges.try_reserve_exact(cap).is_err()
                 || columns.words.try_reserve_exact(cap).is_err()
             {
                 // Release any partial reservation and grow on actual token demand.
@@ -215,7 +216,7 @@ impl<'a> TokenColumns<'a> {
             Err(why) => return Err(TokensRefused::Word { token, word, why }),
         };
         let kind = parser::word_kind(word);
-        if kind <= EOF || kind > WHITESPACE || kind.is_trivia() {
+        if !crate::body::valid_word(word) {
             return Err(TokensRefused::NotAToken { token, syntax: u16::from(kind) });
         }
         with alloc = self.words.alloc() {
@@ -623,7 +624,7 @@ pub(crate) fn project<'s, 'a, C: Compress, F: Feed>(
     let source = file.strings.get(..file.source_len as usize).map(core::str::from_utf8);
     let text = match source {
         Some(Ok(text)) if input.words.iter().take(input.ranges.len()).all(|&word| {
-            crate::body::valid_word(word) && !parser::word_kind(word).is_trivia()
+            crate::body::valid_word(word)
         }) && input.ranges.iter().all(|range| text.get(range.as_range()).is_some()) => text,
         Some(Ok(_) | Err(_)) | None => {
             let out = &mut scratch.out;
@@ -673,9 +674,14 @@ fn sink_rows<'a, R>(
         rows.out.items.clear();
         rows.out.attrs.clear();
         rows.out.file_attrs = AttrSpan::default();
+        let reason = if rows.s.frames.len() >= MAX_OPEN_NODES {
+            "outline nesting limit exceeded"
+        } else {
+            "inconsistent outline tokens or parser events"
+        };
         with alloc = rows.out.errors.alloc() {
             push_error(&mut rows.out.errors, &mut rows.out.messages, Range::new(0, 0),
-                ErrorOrigin::Parser, "inconsistent outline tokens or parser events");
+                ErrorOrigin::Parser, reason);
         }
         return result;
     }
@@ -1112,10 +1118,12 @@ impl Rows<'_, '_, '_> {
             | R::TypeAlias | R::Mod | R::ExternCrate | R::MacroRules | R::MacroDef
             | R::Variant | R::RecordField => By::Name(o.name.map(|name| {
                 let raw = self.text.get(name.start as usize..name.end as usize).is_some_and(|s| s.starts_with("r#"));
-                Range::new(if raw { name.start.saturating_add(2) } else { name.start }, name.end)
+                rel(Range::new(if raw { name.start.saturating_add(2) } else { name.start }, name.end))
             })),
             R::Impl | R::Use | R::ExternBlock | R::MacroCall | R::For | R::Machine
-            | R::Error | R::Unhandled => By::Head(Range::new(o.head_start.unwrap_or(signature_end).min(signature_end), signature_end)),
+            | R::Error | R::Unhandled => By::Head(rel(Range::new(
+                o.head_start.unwrap_or(signature_end).min(signature_end), signature_end,
+            ))),
         };
         self.scan_to(end);
         let flags = self.take_flags(start, end);
@@ -1189,7 +1197,7 @@ impl Rows<'_, '_, '_> {
 
 impl Sink for Rows<'_, '_, '_> {
     fn start(&mut self, at: u32) -> u32 {
-        if self.failed || at as usize > self.ranges.len() || narrow(self.s.frames.len()) == NONE {
+        if self.failed || at as usize > self.ranges.len() || self.s.frames.len() >= MAX_OPEN_NODES {
             self.failed = true;
             return NONE;
         }
@@ -1343,6 +1351,10 @@ impl Sink for Rows<'_, '_, '_> {
     }
 
     fn precede(&mut self, done: u32, _at: u32) -> u32 {
+        if self.failed || self.s.frames.len() >= MAX_OPEN_NODES {
+            self.failed = true;
+            return NONE;
+        }
         let Some(&node) = self.s.nodes.get(done as usize) else { self.failed = true; return NONE };
         let Some(base) = done.checked_sub(node.kept) else { self.failed = true; return NONE };
         if let Some(above) = self.s.frames.last() {

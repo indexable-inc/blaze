@@ -185,6 +185,7 @@ impl<'s> Expansions<'s> {
     /// The expansion holding the body offset `at`, and `at`'s offset in that expansion's
     /// text. `None` for an offset in the item's own text.
     pub fn holding(&self, at: u32) -> Option<(u32, u32)> {
+        self.text.as_bytes().get(usize::try_from(at).ok()?)?;
         let offset = at.checked_sub(self.item_len)?;
         let j = self.starts.partition_point(|s| *s <= offset).checked_sub(1)?;
         Some((u32::try_from(j).ok()?, offset.checked_sub(*self.starts.get(j)?)?))
@@ -194,14 +195,34 @@ impl<'s> Expansions<'s> {
     /// an earlier expansion. `None` when there is no expansion `j`, or its call's writer is not
     /// an earlier one (a call is read before the expansion it makes).
     pub fn call_at(&self, j: u32) -> Option<crate::body::scope_origin::CallAt> {
-        use crate::body::scope_origin::CallAt;
-        let call = *self.calls.get(usize::try_from(j).ok()?)?;
-        if call.end <= self.item_len {
-            return Some(CallAt::Item { start: call.start });
-        }
-        let (writer, start) = self.holding(call.start)?;
-        (writer < j).then_some(CallAt::Expansion { expansion: writer, start })
+        call_origin(self.item_len, self.starts, self.calls, j)
     }
+}
+
+/// Live and persisted calls must lie wholly in one earlier text. Equal starts
+/// are possible when earlier expansions emitted no words.
+pub(super) fn call_origin(
+    item_len: u32, starts: &[u32], calls: &[Range], j: u32,
+) -> Option<crate::body::scope_origin::CallAt> {
+    use crate::body::scope_origin::CallAt;
+    let index = usize::try_from(j).ok()?;
+    let call = *calls.get(index)?;
+    if call.start >= call.end || call.end > item_len.checked_add(*starts.get(index)?)? {
+        return None;
+    }
+    if call.end <= item_len {
+        return Some(CallAt::Item { start: call.start });
+    }
+    let offset = call.start.checked_sub(item_len)?;
+    let after = starts.partition_point(|s| *s <= offset);
+    let writer = after.checked_sub(1)?;
+    if writer >= index || call.end.checked_sub(item_len)? > *starts.get(after)? {
+        return None;
+    }
+    Some(CallAt::Expansion {
+        expansion: u32::try_from(writer).ok()?,
+        start: offset.checked_sub(*starts.get(writer)?)?,
+    })
 }
 
 /// A `macro_rules!` or `macro` written in a body: its name and its definition's text.

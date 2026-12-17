@@ -522,6 +522,9 @@ pub(crate) fn idx(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(NONE)
 }
 
+/// Bound the explicit lowering stack, including left-nested paths and binary expressions.
+pub(super) const MAX_FRAME_DEPTH: usize = 4096;
+
 // Scope hooks share the same distinction between binding and control-flow nodes.
 #[derive(Clone, Copy)]
 enum ScopeNode {
@@ -1298,13 +1301,20 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let word_count = out.words.words.len();
         let mut marks = 0usize;
         let mut bytes = Some(grown.len());
+        let mut text_end = 0u32;
         let mut sites = 0usize;
         let mut last = 0u64;
         for w in out.words.words.iter() {
+            // BodyWords spells each word once in order. Overlapping spans
+            // could otherwise multiply a small text buffer into a huge reserve.
             bytes = bytes.and_then(|len| {
+                if w.text.0 < text_end {
+                    return None;
+                }
                 let word = out.words.text.get(w.text.0 as usize..w.text.1 as usize)?;
                 len.checked_add(word.len())?.checked_add(usize::from(w.space_before))
             });
+            text_end = w.text.1;
             if w.mark.is_some() {
                 marks += 1;
             }
@@ -1545,7 +1555,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         if self.buffers.0.frames.is_empty() && self.root_depth == usize::MAX && self.mode != Mode::AnonConst {
             self.root_depth = if matches!(kind, SOURCE_FILE | MACRO_ITEMS) { 1 } else { 0 };
         }
-        let skip = self.should_skip(kind);
+        // Keep one dead frame to consume the matching exit. Descendants use only
+        // the skip counter, and no scope or binding is opened for the rejected node.
+        let too_deep = self.buffers.0.frames.len() >= MAX_FRAME_DEPTH;
+        let skip = too_deep || self.should_skip(kind);
         // An item of a block is skipped wholesale (its own lowering reads it), but its outer
         // attributes first, as a statement's: the Reference, "Conditional compilation"
         // [cfg.attr.behavior]: "If the predicate is false, the thing the attribute is attached to
@@ -1571,6 +1584,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             },
         };
         with alloc = self.scratch { self.buffers.0.frames.push(frame) };
+        if too_deep {
+            self.parse_error();
+            self.set_frame_flags(F_DEAD);
+            self.skip = 1;
+            return;
+        }
         if attrs_first {
             return;
         }
@@ -1625,6 +1644,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             if top.flags & F_DEAD == 0 {
                 self.buffers.0.frames.pop();
                 let range = self.range_of(&top);
+                // The parser can recover from a missing default by closing an
+                // empty CONST_ARG. Its parse error was suppressed while skipping.
+                if top.kind == CONST_ARG && range.start == range.end {
+                    self.diag(DiagKind::Syntax, range);
+                    return;
+                }
                 let mut node = Node::of(0);
                 node.a = self.skip_name.start;
                 node.b = self.skip_name.end;
@@ -2931,6 +2956,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // any path.
                 let path = self.first(f, V::Path).map_or(NONE, |p| p.id);
                 let code = match (self.has_tok(f, IN_KW), unopt(path)) {
+                    (_, None) if self.has_tok(f, L_PAREN) => 0,
                     (_, None) => 1,
                     (true, Some(_)) => 5,
                     (false, Some(p)) => match self.single_segment(PathIdx(p)).map(|s| s.kind) {
@@ -3013,7 +3039,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let event = self.first(f, V::Name);
                 let target = self.kid(f, 0, |v| matches!(v, V::NameRef(_)));
                 let has_guard = self.has_tok(f, IF_KW);
-                let has_body = self.first(f, V::Skipped(BLOCK_EXPR)).is_some();
+                // A guard can itself be a block. Only a block after the target
+                // is the transition's action.
+                let has_body = self.vals.0.get(f.base as usize..).unwrap_or_default().iter()
+                    .skip_while(|v| !matches!(v.v, V::NameRef(_)))
+                    .any(|v| v.v == V::Skipped(BLOCK_EXPR));
                 self.done(f);
                 if let (Some(event), Some(target)) = (event, target) {
                     let tr = MachineTransition {
@@ -5336,7 +5366,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         for i in attrs.start..attrs.start.saturating_add(attrs.len) {
             let Some(&row) = self.out.buffers.0.rows.get(i as usize) else { self.parse_error(); return };
             let Ok(a) = Attr::decode(row, Lens::BUILDING) else { self.parse_error(); return };
-            if a.path.raw().get(self.text()).unwrap_or("") == "repr" {
+            let Some(path) = a.path.raw().get(self.text()) else { self.parse_error(); return };
+            // Match the outline's raw-identifier normalization. A malformed
+            // attribute must not replace a preceding repr row in the head.
+            if matches!(path, "repr" | "r#repr") {
+                if a.meta != AttrMeta::Tokens
+                    || !a.args.raw().get(self.text()).is_some_and(|s| s.starts_with('(') && s.ends_with(')'))
+                {
+                    self.diag(DiagKind::Syntax, a.path.raw());
+                    continue;
+                }
                 self.out.head[head::REPR] = i;
             }
         }

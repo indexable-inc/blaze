@@ -472,7 +472,7 @@ impl<'b> ZirBodyView<'b> {
     /// `r` as a range of the item's text; `None` inside an expansion, which has no position
     /// of its own in the item (rule 71: see [`ZirBodyView::site`]).
     pub fn item_relative(&self, r: BodyRange) -> Option<Range> {
-        (r.lens == self.lens && !r.in_expansion()).then(|| r.raw())
+        (r.lens == self.lens && r.start <= r.end && !r.in_expansion()).then(|| r.raw())
     }
 
     /// Where `r` is in the item, for a diagnostic: `r` itself, or the range of the outermost
@@ -503,19 +503,23 @@ impl<'b> ZirBodyView<'b> {
     /// `at`, or the range of the outermost macro call whose expansion holds it.
     fn outermost(&self, mut at: Range, r: BodyRange) -> Result<Range, TextAt> {
         let item = self.lens.item_len;
-        // Each step goes to a call of an earlier expansion (a call is in the text before the
-        // expansion it makes), so this ends within one step per expansion.
-        for _ in 0..=self.expansion_calls.len() {
+        // Each call precedes the text it generated. Never follow malformed
+        // parent links beyond the nesting depth accepted by the feed.
+        let mut before = self.expansion_calls.len();
+        for _ in 0..=super::EXPANSION_DEPTH {
+            if at.start > at.end || at.end.saturating_sub(item) > self.lens.expanded_len {
+                return Err(TextAt::Malformed(r));
+            }
             if at.end <= item {
                 return Ok(at);
             }
             let offset = at.start.checked_sub(item).ok_or(TextAt::Malformed(r))?;
             let held = self.expansion_starts.partition_point(|s| *s <= offset);
-            let call = held
+            before = held
                 .checked_sub(1)
-                .and_then(|j| self.expansion_calls.get(j))
+                .filter(|&j| j < before)
                 .ok_or(TextAt::Malformed(r))?;
-            at = *call;
+            at = *self.expansion_calls.get(before).ok_or(TextAt::Malformed(r))?;
         }
         Err(TextAt::Malformed(r))
     }
@@ -636,9 +640,12 @@ impl<'b> ZirBodyView<'b> {
         let raw = r.raw();
         let first = self.mark_starts.partition_point(|&s| s < raw.start);
         let past = self.mark_starts.partition_point(|&s| s < raw.end);
-        let mut out = guard(cap::Vec::with_capacity(past.saturating_sub(first)), alloc);
+        let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
+        if past > self.mark_bytes.len() / MARK {
+            return Err(bad);
+        }
+        let mut out = guard(cap::Vec::with_capacity(past.checked_sub(first).ok_or(bad)?), alloc);
         for i in first..past {
-            let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
             let bytes = self.mark_bytes.chunks_exact(MARK).nth(i).ok_or(bad)?;
             let mark = crate::body::mark_site::TextMark::from_bytes(bytes).ok_or(bad)?;
             let start = self.mark_starts.get(i).ok_or(bad)?.checked_sub(raw.start).ok_or(bad)?;
@@ -660,9 +667,13 @@ impl<'b> ZirBodyView<'b> {
         let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
         let exp_str = core::str::from_utf8(self.expanded).map_err(|_| bad)?;
         let item_len = self.lens.item_len;
-        let mut out = guard(cap::Vec::<(u32, TextMark)>::with_capacity(self.mark_starts.len()), alloc);
-        for (i, &start) in self.mark_starts.iter().enumerate() {
-            let Some(rel) = start.checked_sub(item_len) else { continue };
+        let first = self.mark_starts.partition_point(|&s| s < item_len);
+        if first == self.mark_starts.len() { return Ok(None); }
+        if self.mark_starts.len() > self.mark_bytes.len() / MARK { return Err(bad); }
+        let mut out = guard(cap::Vec::<(u32, TextMark)>::with_capacity(self.mark_starts.len() - first), alloc);
+        for (i, &start) in self.mark_starts.iter().enumerate().skip(first) {
+            let rel = start.checked_sub(item_len).ok_or(bad)?;
+            if rel >= self.lens.expanded_len { return Err(bad); }
             let bytes = self.mark_bytes.chunks_exact(MARK).nth(i).ok_or(bad)?;
             let mark = TextMark::from_bytes(bytes).ok_or(bad)?;
             out.push((rel, mark));
@@ -886,7 +897,12 @@ impl<'b> ZirBodyView<'b> {
     }
 
     pub fn scope(&self, s: ScopeId) -> Result<Scope, BadRow> {
-        Scope::decode(at("scopes", self.scopes, s.0)?)
+        let scope = Scope::decode(at("scopes", self.scopes, s.0)?)?;
+        // Scopes are appended on entry, before any of their children.
+        if scope.parent.is_some_and(|parent| parent.0 >= s.0) {
+            return Err(BadRow { column: "scopes", tag: u16::MAX });
+        }
+        Ok(scope)
     }
 
     /// Which text wrote the block scope `s`, and where its `{` is in it
@@ -916,20 +932,8 @@ impl<'b> ZirBodyView<'b> {
     /// that is which appended text the call's bytes ARE, not a guess among calls. A call is
     /// read before the expansion it makes, so its writer's index is below `j`.
     pub fn expansion_call_at(&self, j: u32) -> Result<crate::body::scope_origin::CallAt, TextAt> {
-        use crate::body::scope_origin::CallAt;
         let bad = TextAt::Row(BadRow { column: "expansion_calls", tag: u16::MAX });
-        let call = *self.expansion_calls.get(j as usize).ok_or(bad)?;
-        let item = self.lens.item_len;
-        if call.end <= item {
-            return Ok(CallAt::Item { start: call.start });
-        }
-        let offset = call.start.checked_sub(item).ok_or(bad)?;
-        let held = self.expansion_starts.partition_point(|s| *s <= offset);
-        let writer = held.checked_sub(1).filter(|w| *w < j as usize).ok_or(bad)?;
-        Ok(CallAt::Expansion {
-            expansion: u32::try_from(writer).map_err(|_| bad)?,
-            start: offset.checked_sub(*self.expansion_starts.get(writer).ok_or(bad)?).ok_or(bad)?,
-        })
+        super::expand::call_origin(self.lens.item_len, self.expansion_starts, self.expansion_calls, j).ok_or(bad)
     }
 
     pub fn unhandled(&self) -> impl Iterator<Item = Unhandled> + 'b {
@@ -981,7 +985,7 @@ impl<'b> ZirBodyView<'b> {
     /// A body's root expression and its parameters' patterns.
     pub fn body(&self) -> Option<(ExprId, &'b [u32])> {
         let root = self.head_opt(head::ROOT)?;
-        let params = self.ids(self.list(head::PARAMS)).unwrap_or(&[]);
+        let Ok(params) = self.ids(self.list(head::PARAMS)) else { return None };
         Some((ExprId(root), params))
     }
 

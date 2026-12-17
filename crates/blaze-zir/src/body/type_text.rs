@@ -108,7 +108,7 @@ fn lower_type<'a, 't>(
     marks: Option<crate::body::mark_site::ItemMarks<'t>>,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, TypeTextRefused<'a, 't>> {
-    if u32::try_from(text.len()).is_err() {
+    if text.len() >= super::NONE as usize {
         return Err(TypeTextRefused::Syntax { offset: u32::MAX, token: "" });
     }
     let malformed = || TypeTextRefused::Syntax { offset: offset(text.len()), token: "" };
@@ -134,6 +134,10 @@ fn lower_type<'a, 't>(
                     wrapped = true;
                 }
                 depth = depth.checked_add(1).ok_or_else(malformed)?;
+                if depth > super::machine::MAX_FRAME_DEPTH {
+                    let (offset, token) = input_token_at(text, &lexed, consumed);
+                    return Err(TypeTextRefused::Syntax { offset, token });
+                }
             }
             Step::Exit => depth = depth.checked_sub(1).ok_or_else(malformed)?,
             Step::Token { n_input_tokens, .. } => {

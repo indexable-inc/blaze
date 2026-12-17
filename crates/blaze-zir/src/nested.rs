@@ -157,6 +157,10 @@ impl NestedItem {
 /// (blaze-scope resolve.rs `MAX_BLOCK_DEPTH`, `MadeNote::TooMany`), never drops a module.
 const MAX_BODY_DEPTH: u16 = 64;
 
+// Bound scanner scratch even for a run of unclosed delimiters. Leave room for
+// several groups per parser recursion level, including opaque macro arguments.
+const MAX_SCAN_GROUPS: usize = 1024;
+
 /// A macro call in a block: its innermost block, the range of its path (`a::b` of
 /// `a::b!(..)`, after any outer attributes written before it) and the range of the whole call
 /// (from its outer attributes at a statement's start, or its path, through the bracket closing
@@ -189,8 +193,8 @@ pub struct NestedCall {
 pub enum NestedEnd {
     /// Every bracket closed.
     Whole,
-    /// The text ended inside a bracket, or closed one it did not open: the parser's error to
-    /// report; nothing of this scan is to be used.
+    /// A bracket was unmatched, or the delimiter stack exceeded its budget.
+    /// Nothing of this scan is to be used.
     Unbalanced,
 }
 
@@ -1378,8 +1382,9 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
             DigestEvent::Call(i) => {
                 let Ok(index) = usize::try_from(i) else { return true };
                 if let Some(&call) = nested.calls.get(index) {
+                    // Only a statement call may declare an item in this block.
                     if let Some((recs, count)) = std_expr_call_shape(text, call) {
-                        feed(&[4]);
+                        feed(&[4, u8::from(call.expr)]);
                         feed_cfg_slot(text, call.attrs, feed);
                         feed_cfg_slot(text, call.elem_attrs, feed);
                         feed_cfg_slot(
@@ -1399,7 +1404,7 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
                             feed(&rec.arg_brace_depth.to_le_bytes());
                         }
                     } else {
-                        feed(&[5]);
+                        feed(&[5, u8::from(call.expr)]);
                         feed_cfg_slot(text, call.attrs, feed);
                         feed_cfg_slot(text, call.elem_attrs, feed);
                         let Some(own) = call.range.get(text) else { return true };
@@ -1904,7 +1909,7 @@ fn scan_at<'a>(text: &str, depth: u16) -> Nested<'a> using alloc: Alloc<'a> {
                     let inner = scan_one(own, &mut scratch);
                     if inner.end == NestedEnd::Unbalanced || inner.items.is_empty() {
                         if writes_kind {
-                            item.body_writes = inner.writes();
+                            item.body_writes = inner.end == NestedEnd::Unbalanced || inner.writes();
                         }
                         item.surface = own_surface
                             || (surface_kind && inner.end == NestedEnd::Unbalanced);
@@ -2288,6 +2293,8 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
     let mut top_elem_fresh = false;
     // The listed call whose arguments are open: `(is_head_call, index)`.
     let mut open_call: Option<(bool, usize)> = None;
+    let mut delimiters = [0u8; MAX_SCAN_GROUPS];
+    let mut groups = 0usize;
     let mut at = 0usize;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = at;
@@ -2307,10 +2314,35 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
         ) {
             continue;
         }
-        let is_open =
-            matches!(kind, TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket);
+        let opener = opening_delimiter(kind);
+        let is_open = opener.is_some();
         let is_close =
             matches!(kind, TokenKind::CloseBrace | TokenKind::CloseParen | TokenKind::CloseBracket);
+        // Check all groups, even inside skipped items and macro arguments.
+        // Counting alone would accept e.g. `m!([)]` as a complete surface.
+        if let Some((byte, _)) = opener {
+            let Some(slot) = delimiters.get_mut(groups) else {
+                out.end = NestedEnd::Unbalanced;
+                return out;
+            };
+            *slot = byte;
+            groups += 1;
+        } else if is_close {
+            let Some(top) = groups.checked_sub(1) else {
+                out.end = NestedEnd::Unbalanced;
+                return out;
+            };
+            if !matches!(
+                (delimiters.get(top).copied(), kind),
+                (Some(b'('), TokenKind::CloseParen)
+                    | (Some(b'['), TokenKind::CloseBracket)
+                    | (Some(b'{'), TokenKind::CloseBrace)
+            ) {
+                out.end = NestedEnd::Unbalanced;
+                return out;
+            }
+            groups = top;
+        }
         // Inside an item: only its end is looked for.
         if let Some(s) = skip.as_mut() {
             if let Some(end) = s.closed {
@@ -3251,7 +3283,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             }
         }
     }
-    if !stack.is_empty() || skip.is_some() {
+    if groups != 0 || !stack.is_empty() || skip.is_some() {
         out.end = NestedEnd::Unbalanced;
     }
     out

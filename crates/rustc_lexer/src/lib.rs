@@ -254,8 +254,8 @@ pub enum RawStrError {
     /// Non `#` characters exist between `r` and `"`, e.g. `r##~"abcde"##`
     InvalidStarter { bad_char: char },
     /// The string was not terminated, e.g. `r###"abcde"##`.
-    /// `possible_terminator_offset` is the number of characters after `r` or
-    /// `br` where they may have intended to terminate it.
+    /// `possible_terminator_offset` is the byte offset from the literal's
+    /// start to just after a candidate closing quote.
     NoTerminator { expected: u32, found: u32, possible_terminator_offset: Option<u32> },
     /// More than 255 `#`s exist.
     TooManyDelimiters { found: u32 },
@@ -301,15 +301,22 @@ pub fn strip_shebang(input: &str) -> Option<usize> {
 }
 
 /// Validates a raw string literal. Used for getting more information about a
-/// problem with a `RawStr`/`RawByteStr` with a `None` field.
+/// problem with a `RawStr`/`RawByteStr`/`RawCStr` with a `None` field.
+/// `prefix_len` counts the bytes of `r`, `br` or `cr`.
 #[inline]
 pub fn validate_raw_str(input: &str, prefix_len: u32) -> Result<(), RawStrError> {
     let mut cursor = Cursor::new(input, FrontmatterAllowed::No);
-    // blaze: a truncated prefix is a malformed starter, even in debug builds.
-    let mut last = EOF_CHAR;
-    for _ in 0..prefix_len {
-        last = cursor.bump().ok_or(RawStrError::InvalidStarter { bad_char: EOF_CHAR })?;
+    // blaze: consuming an arbitrary count of scalars here could accept a
+    // multibyte prefix and shift the diagnostic off a UTF-8 boundary.
+    if prefix_len == 2 {
+        let first = cursor.bump().unwrap_or(EOF_CHAR);
+        if !matches!(first, 'b' | 'c') {
+            return Err(RawStrError::InvalidStarter { bad_char: first });
+        }
+    } else if prefix_len != 1 {
+        return Err(RawStrError::InvalidStarter { bad_char: EOF_CHAR });
     }
+    let last = cursor.bump().unwrap_or(EOF_CHAR);
     if last != 'r' {
         return Err(RawStrError::InvalidStarter { bad_char: last });
     }

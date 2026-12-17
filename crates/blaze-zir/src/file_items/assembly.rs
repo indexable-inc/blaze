@@ -76,7 +76,14 @@ impl<'o, 'a> Assembled<'o, 'a> {
         ), alloc);
         let (mut items, mut attrs, mut flags) = (0u32, 0u32, ItemFlags::NONE);
         let mut messages = 0u32;
+        let mut occupied_end = 0u32;
         for (base, outline) in parts {
+            // Never assemble overlapping parts or charge the same source
+            // bytes repeatedly to the output column reservations.
+            if base < occupied_end {
+                return None;
+            }
+            occupied_end = base;
             if let Some(first) = placed.first() {
                 if outline.file_attrs.start != outline.file_attrs.end
                     || !outline.own_flags.is_empty()
@@ -93,12 +100,12 @@ impl<'o, 'a> Assembled<'o, 'a> {
             let next_attrs = attrs.checked_add(attr_count)?;
             messages = messages.checked_add(message_bytes)?;
             for error in outline.errors.iter() {
-                error.range.checked_shifted(base)?;
+                occupied_end = occupied_end.max(error.range.checked_shifted(base)?.end);
             }
             for &(at, key) in outline.keys.iter() {
                 let seen = siblings.entry(key).or_insert(0);
                 let item = outline.items.get(at.at())?;
-                item.range.checked_shifted(base)?;
+                occupied_end = occupied_end.max(item.range.checked_shifted(base)?.end);
                 let own = item.disambiguator;
                 if *seen != own {
                     disambiguators.push((ItemIndex(at.0.checked_add(items)?), *seen));

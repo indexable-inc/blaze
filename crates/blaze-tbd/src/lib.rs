@@ -180,20 +180,37 @@ fn scalar(value: &str) -> Option<&str> {
 /// Whether the flow list that opens `value` (on line `at`) and runs on over `lines` names arm64
 /// macOS; the lines it runs over are consumed.
 fn flow_list_has_macos_arm64<'t>(value: &'t str, at: u32, lines: &mut impl Iterator<Item = (&'t str, u32)>) -> Result<bool, TbdError> {
-    let mut text = value.strip_prefix('[').ok_or(TbdError::Targets { line: at })?;
+    let invalid = TbdError::Targets { line: at };
+    let mut text = value.strip_prefix('[').ok_or(invalid)?;
     let mut found = false;
+    let mut need_comma = false;
     loop {
-        let (inside, closed) = match text.split_once(']') {
-            Some((inside, _)) => (inside, true),
-            None => (text, false),
-        };
-        found |= inside.split(',').any(|target| macos_arm64(target.trim()));
-        if closed {
+        // Consume one line, delimiter or scalar. A comment cannot close the
+        // list or supply a target, and nested YAML is never expanded.
+        text = text.trim_start();
+        if text.is_empty() || text.starts_with('#') {
+            match lines.next() {
+                Some((next, _)) if !document_boundary(next) => text = next,
+                Some(_) | None => return Err(invalid),
+            }
+        } else if let Some(rest) = text.strip_prefix(']') {
+            let rest = rest.trim_start();
+            if !rest.is_empty() && !rest.starts_with('#') {
+                return Err(invalid);
+            }
             return Ok(found);
-        }
-        match lines.next() {
-            Some((next, _)) if !document_boundary(next) => text = next,
-            Some(_) | None => return Err(TbdError::Targets { line: at }),
+        } else if need_comma {
+            text = text.strip_prefix(',').ok_or(invalid)?;
+            need_comma = false;
+        } else {
+            let end = text.find([',', ']', ' ', '\t']).unwrap_or(text.len());
+            let target = scalar(text.get(..end).ok_or(invalid)?).ok_or(invalid)?;
+            if target.contains(['[', '{', '}', '&', '*', ':']) {
+                return Err(invalid);
+            }
+            found |= macos_arm64(target);
+            text = text.get(end..).ok_or(invalid)?;
+            need_comma = true;
         }
     }
 }

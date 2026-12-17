@@ -96,7 +96,7 @@ impl<'a> Items<'a> {
             } else {
                 let mut found = false;
                 for &row in v.rows(block.items)? {
-                    let item = v.local_item(row)?;
+                    let item = super::block_uses::scoped_item(v, row, s)?;
                     if item.syntax == u16::from(USE) {
                         found = true;
                     } else if let Some(n) = item.name {

@@ -25,7 +25,7 @@ use blaze_hash::cap::Map;
 use blaze_own::{Alloc, cap::Vec};
 use parser::SyntaxKind::USE;
 
-use crate::body::form::{BadRow, NameIdx, Node, ScopeId};
+use crate::body::form::{BadRow, LocalItem, NameIdx, Node, ScopeId};
 use crate::body::resolve_local;
 use crate::body::view::{TextAt, ZirBodyView};
 use crate::body::{ValueName, ValueNames};
@@ -80,6 +80,16 @@ pub struct InScope<'a, 'b> {
     pub locals: Guarded<'a, Vec<&'b str>>,
 }
 
+/// Each block owns its item rows. A malformed record reusing one block's
+/// list at every ancestor would otherwise multiply work and storage by depth.
+pub(super) fn scoped_item(v: &ZirBodyView<'_>, row: Node, scope: ScopeId) -> Result<LocalItem, TextAt> {
+    let item = v.local_item(row)?;
+    if item.scope != Some(scope) {
+        return Err(TextAt::Row(BadRow { column: "local items", tag: row.tag }));
+    }
+    Ok(item)
+}
+
 /// The `use`s and item names of the blocks around `scope`. With `own_item`, only those inside
 /// the nearest block that declares `name` in the value namespace.
 pub fn in_scope<'a, 'b>(
@@ -101,7 +111,7 @@ pub fn in_scope<'a, 'b>(
         let uses_before = found.uses.len();
         let mut declares = false;
         for &row in v.rows(block.items)? {
-            let item = v.local_item(row)?;
+            let item = scoped_item(v, row, s)?;
             if item.syntax == u16::from(USE) {
                 found.uses.value_mut().push(BlockUse {
                     depth,

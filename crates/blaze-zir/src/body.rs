@@ -203,7 +203,10 @@ fn refused_input<'a>(alloc: Alloc<'a>) -> Need<'a> {
 }
 
 fn item_end<'a>(text: &str, alloc: Alloc<'a>) -> Result<u32, Need<'a>> {
-    u32::try_from(text.len()).map_err(|_| refused_input(alloc))
+    // NONE marks an absent offset in the head and an unopened machine frame.
+    let end = u32::try_from(text.len()).map_err(|_| refused_input(alloc))?;
+    if end == NONE { return Err(refused_input(alloc)); }
+    Ok(end)
 }
 
 /// Lowers one item's signature from its text (from its first attribute to its last token).
@@ -267,8 +270,11 @@ pub fn lower_signature_in_context_with_scratch<'a, 's, 't>(
 fn input_columns<'a>(
     lexed: &parser::LexedStr<'_>, pe: parser::Edition,
 ) -> (Guarded<'a, Vec<u32>>, Guarded<'a, Vec<Range>>) using alloc: Alloc<'a> {
-    let mut words = guard(Vec::<u32>::with_capacity(lexed.len().saturating_add(parser::Tokens::PAD)), alloc);
-    let mut ranges = guard(Vec::<Range>::with_capacity(lexed.len()), alloc);
+    // Trivia has no input row. Grow beyond the initial reservation only for
+    // tokens the lexer actually sends to the parser.
+    let initial = lexed.len().min(1024);
+    let mut words = guard(Vec::<u32>::with_capacity(initial + parser::Tokens::PAD), alloc);
+    let mut ranges = guard(Vec::<Range>::with_capacity(initial), alloc);
     lexed.each_input_token(pe, &mut parser::Joiner::new(), |word, bytes, joins| {
         if joins {
             if let Some(last) = words.last_mut() {
@@ -622,9 +628,13 @@ pub(crate) fn valid_word(word: u32) -> bool {
             }
         }
     }
-    // WHITESPACE is the last token before the syntax tree nodes.
+    // The grammar assembles composite punctuation from joint raw tokens.
+    // Passing a composite directly can make bump(kind) fail its eat(kind)
+    // assertion even when current() returned that kind.
     let kind = parser::word_kind(word);
     kind > parser::SyntaxKind::EOF && kind <= parser::SyntaxKind::WHITESPACE
+        && !kind.is_trivia()
+        && (!kind.is_punct() || kind.fixed_text().is_some_and(|s| s.len() == 1))
 }
 
 impl ItemWords<'_> {
@@ -793,6 +803,8 @@ pub fn lower_anon_const<'a, 't>(
     let lexed = parser::LexedStr::new(pe, sub);
     let input = lexed.to_input(pe);
     let mut m = machine::Machine::new(text, Mode::AnonConst, edition, cfg, Some(values), alloc);
+    // A syntax error before the first token still belongs to the constant.
+    m.last_end = range.start;
     let output = parser::TopEntryPoint::Expr.parse(input.tokens().with_verification(m.verification()));
     feed::feed(&mut m, &lexed, &output, range.start);
     m.finish()
@@ -830,6 +842,7 @@ pub fn lower_anon_const_expanding_with_marks<'a, 't>(
     let lexed = parser::LexedStr::new(pe, sub);
     let input = lexed.to_input(pe);
     let mut m = machine::Machine::new(text, Mode::AnonConst, edition, cfg, Some(values), alloc);
+    m.last_end = range.start;
     let output = parser::TopEntryPoint::Expr.parse(input.tokens().with_verification(m.verification()));
     if let Some(marks) = marks {
         m.mark_item(marks);

@@ -1089,7 +1089,7 @@ impl GenericParam {
     }
 
     pub fn decode(n: Node) -> Result<GenericParam, BadRow> {
-        if n.tag != ROW_GENERIC_PARAM {
+        if n.tag != ROW_GENERIC_PARAM || n.a == NONE {
             return Err(bad("generic params", n.tag));
         }
         Ok(match n.flags {
@@ -1100,7 +1100,7 @@ impl GenericParam {
                 default: unopt(n.d).map(TypeId),
                 attrs: list(n.e, n.f),
             },
-            2 => GenericParam::Const {
+            2 if n.b != NONE => GenericParam::Const {
                 name: NameIdx(n.a),
                 ty: TypeId(n.b),
                 default: unopt(n.d).map(ConstIdx),
@@ -2554,7 +2554,7 @@ impl Param {
             using_name: if is_using { unopt(n.f).map(NameIdx) } else { None },
             using_mut: n.flags & (1 << 6) != 0,
             view: if is_using { None } else { unopt(n.f).map(RowIdx) },
-            flags: ParamFlags(u8::try_from((n.flags >> 7) & 0xff).unwrap_or(0)),
+            flags: ParamFlags(u8::try_from(n.flags >> 7).map_err(|_| bad("params", n.tag))?),
         })
     }
 }
@@ -2731,6 +2731,9 @@ impl MachineTransition {
 
     pub fn decode(n: Node) -> Result<MachineTransition, BadRow> {
         check_tag!(n, ROW_MACHINE_TRANSITION, "machine transitions");
+        if n.flags & !3 != 0 || n.a == NONE || n.b == NONE {
+            return Err(bad("machine transitions", n.tag));
+        }
         Ok(MachineTransition {
             event: NameIdx(n.a),
             target: NameIdx(n.b),
@@ -2768,6 +2771,9 @@ impl MachineState {
 
     pub fn decode(n: Node) -> Result<MachineState, BadRow> {
         check_tag!(n, ROW_MACHINE_STATE, "machine states");
+        if n.flags & !1 != 0 || n.a == NONE {
+            return Err(bad("machine states", n.tag));
+        }
         Ok(MachineState {
             name: NameIdx(n.a),
             transitions: list(n.b, n.c),
@@ -2803,6 +2809,9 @@ impl MachineItem {
 
     pub fn decode(n: Node) -> Result<MachineItem, BadRow> {
         check_tag!(n, ROW_MACHINE_ITEM, "machine items");
+        if n.flags != 0 {
+            return Err(bad("machine items", n.tag));
+        }
         Ok(MachineItem {
             name: unopt(n.a).map(NameIdx),
             states: list(n.b, n.c),
@@ -3037,6 +3046,9 @@ impl Attr {
 
     pub(crate) fn decode(n: Node, lens: Lens) -> Result<Attr, BadRow> {
         check_tag!(n, ROW_ATTR, "attrs");
+        if n.flags & !7 != 0 {
+            return Err(bad("attrs", n.tag));
+        }
         Ok(Attr {
             path: BodyRange::new(Range::new(n.a, n.b), lens),
             args: BodyRange::new(Range::new(n.c, n.d), lens),
@@ -3084,7 +3096,7 @@ impl Vis {
             2 => Vis::Crate,
             3 => Vis::SelfMod,
             4 => Vis::Super,
-            5 => Vis::In(PathIdx(path)),
+            5 if path != NONE => Vis::In(PathIdx(path)),
             _ => Vis::Private,
         }
     }
@@ -3123,9 +3135,14 @@ impl Field {
 
     pub fn decode(n: Node) -> Result<Field, BadRow> {
         check_tag!(n, ROW_FIELD, "fields");
+        let code = n.flags & 7;
+        // Only pub(in path) carries a path in the persisted field row.
+        if n.flags & !15 != 0 || code > 5 || (code == 5) != (n.e != NONE) {
+            return Err(bad("fields", n.tag));
+        }
         Ok(Field {
             name: unopt(n.a).map(NameIdx),
-            vis: Vis::decode(n.flags & 7, n.e),
+            vis: Vis::decode(code, n.e),
             ty: TypeId(n.b),
             attrs: list(n.c, n.d),
             default: unopt(n.f).map(ConstIdx),
@@ -3189,6 +3206,9 @@ impl Variant {
 
     pub fn decode(n: Node) -> Result<Variant, BadRow> {
         check_tag!(n, ROW_VARIANT, "variants");
+        if n.flags > shape_code(Shape::Unit) {
+            return Err(bad("variants", n.tag));
+        }
         Ok(Variant {
             name: NameIdx(n.a),
             shape: shape_of(n.flags),

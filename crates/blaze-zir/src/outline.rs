@@ -414,12 +414,22 @@ impl<'a> OutlineItem<'a> {
 pub fn written_visibility(
     len: usize, token: impl Fn(usize) -> (K, Range),
 ) -> WrittenVis<Range> {
-    if len < 2 {
+    if len == 0 {
+        return WrittenVis::Private;
+    }
+    let first = token(0).0;
+    if len == 1 && first == K::CRATE_KW {
+        return WrittenVis::Crate;
+    }
+    if first != K::PUB_KW {
+        return WrittenVis::Private;
+    }
+    if len == 1 {
         return WrittenVis::Pub;
     }
     let (paren_kind, paren) = token(1);
     if paren_kind != K::L_PAREN {
-        return WrittenVis::Pub;
+        return WrittenVis::Private;
     }
     let end = if token(len - 1).0 == K::R_PAREN { len - 1 } else { len };
     let span = |from: usize| {

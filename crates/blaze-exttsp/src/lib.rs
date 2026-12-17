@@ -77,11 +77,18 @@ fn counting_pass(src: &[CallEdge], dst: &mut [CallEdge], counts: &mut [usize], b
 }
 
 fn canonical(n: usize, edges: &[CallEdge], sorted: &mut CapVec<CallEdge>) -> bool using alloc: Alloc<'_> {
-    if sorted.try_reserve_exact(edges.len()).is_err() {
+    let valid = |e: &CallEdge| {
+        e.weight > 0 && e.caller != e.callee && index(e.caller) < n && index(e.callee) < n
+    };
+    let count = edges.iter().filter(|&e| valid(e)).count();
+    if count == 0 {
+        return true;
+    }
+    if sorted.try_reserve_exact(count).is_err() {
         return false;
     }
     for &e in edges {
-        if e.weight > 0 && e.caller != e.callee && index(e.caller) < n && index(e.callee) < n {
+        if valid(&e) {
             sorted.push(e);
         }
     }
@@ -524,13 +531,13 @@ pub fn order_functions_with_cap(
     let mut heads = CapVec::new();
     let mut touched = CapVec::new();
     // Reserve all scratch before clustering. Each representative appears
-    // at most once in hot and at most once per neighbors walk in touched.
+    // at most once in hot. Each distinct neighbor needs a crossing edge.
     let complete = if nodes.try_reserve_exact(n).is_err()
         || chains.try_reserve_exact(n).is_err()
         || links.try_resize(calls.len(), Links { outgoing: END, incoming: END, cross: END }).is_err()
         || hot.try_reserve_exact(n).is_err()
         || heads.try_resize(n, END).is_err()
-        || touched.try_reserve_exact(n).is_err()
+        || touched.try_reserve_exact(n.min(calls.len())).is_err()
     {
         false
     } else {
