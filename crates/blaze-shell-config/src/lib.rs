@@ -362,10 +362,10 @@ impl<'a> UserConfig<'a> {
                 }
                 "abbreviations" | "abbr" if v.is_table() => {
                     for entry in v.children() {
-                        if let Some(text) = entry.as_str() {
+                        if let Some(text) = entry.as_str().filter(|s| single_line(s)) {
                             let key = entry.key().trim();
                             let value = text.trim();
-                            if !key.is_empty() && !value.is_empty() {
+                            if single_line(entry.key()) && !key.is_empty() && !value.is_empty() {
                                 cfg.abbreviations.reserve(1);
                                 cfg.abbreviations.push(NamedDesc::new(key, value));
                             }
@@ -453,13 +453,13 @@ impl<'a> UserConfig<'a> {
     /// Resolve the best matching project rule for `cwd` (longest path prefix wins; falls back to
     /// exact directory basename match when the config key has no `/`).
     pub fn resolve_project(&self, cwd: &str, home: &str) -> Option<&SymbolRule> {
-        let norm_cwd = trim_trailing_slash(cwd.trim());
+        let norm_cwd = trim_trailing_slash(cwd);
         let cwd_leaf = path_basename(norm_cwd);
-        let home_trim = home.trim_end_matches('/');
+        let home_trim = trim_trailing_slash(home);
         let mut best: Option<(usize, &SymbolRule)> = None;
 
         for (raw_key, rule) in self.projects.iter() {
-            let key = raw_key.as_str().trim();
+            let key = raw_key.as_str();
             if key.is_empty() {
                 continue;
             }
@@ -490,13 +490,18 @@ impl<'a> UserConfig<'a> {
     }
 }
 
+/// Whether decoded prompt or editor text is free of controls and line separators.
+pub fn single_line(text: &str) -> bool {
+    !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 fn parse_symbol_rule(v: Item<'_, '_, '_>) -> Option<SymbolRule> using alloc: Alloc<'_> {
     // Resolve aliases before allocating so the last matching value wins.
-    let mut symbol = v.as_str().map(str::trim).filter(|s| !s.is_empty());
+    let mut symbol = v.as_str().filter(|s| single_line(s)).map(str::trim).filter(|s| !s.is_empty());
     let mut label = None;
     if v.is_table() {
         for entry in v.children() {
-            if let Some(text) = entry.as_str() {
+            if let Some(text) = entry.as_str().filter(|s| single_line(s)) {
                 if matches!(entry.key(), "symbol" | "icon") && !text.trim().is_empty() {
                     symbol = Some(text.trim());
                 } else if matches!(entry.key(), "label" | "name") {
@@ -519,7 +524,7 @@ fn parse_symbol_rule(v: Item<'_, '_, '_>) -> Option<SymbolRule> using alloc: All
 }
 
 fn parse_completion_override(v: Item<'_, '_, '_>) -> Option<CompletionSpecOverride> using alloc: Alloc<'_> {
-    if !v.is_table() {
+    if !v.is_table() || !single_line(v.key()) || v.key().trim().is_empty() {
         return None;
     }
     let mut spec = LinearGuard::new(
@@ -542,9 +547,16 @@ fn parse_completion_override(v: Item<'_, '_, '_>) -> Option<CompletionSpecOverri
             continue;
         };
         for entry in entries.children() {
-            if let Some(text) = entry.as_str() {
+            if let Some(text) = entry.as_str().filter(|s| single_line(s)) {
+                // The editor inserts these names verbatim as a single shell word.
+                let name = entry.key().trim();
+                if name.is_empty() || !single_line(entry.key()) || !name.chars().all(|c| {
+                    c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '+' | '=' | '/' | '@' | '%')
+                }) {
+                    continue;
+                }
                 target.reserve(1);
-                target.push(NamedDesc::new(entry.key().trim(), text.trim()));
+                target.push(NamedDesc::new(name, text.trim()));
             }
         }
     }
@@ -556,10 +568,11 @@ fn parse_completion_override(v: Item<'_, '_, '_>) -> Option<CompletionSpecOverri
 }
 
 fn trim_trailing_slash(p: &str) -> &str {
-    if p == "/" {
+    let trimmed = p.trim_end_matches('/');
+    if !p.is_empty() && trimmed.is_empty() {
         "/"
     } else {
-        p.trim_end_matches('/')
+        trimmed
     }
 }
 
@@ -577,6 +590,10 @@ fn match_path_prefix(norm_cwd: &str, raw_key: &str, home_trim: &str) -> Option<u
         return check_boundary_prefix(norm_cwd, home_trim);
     }
     if let Some(rest) = key.strip_prefix("~/") {
+        if home_trim.is_empty() {
+            return None;
+        }
+        let home_trim = home_trim.trim_end_matches('/');
         let rest_cwd = norm_cwd.strip_prefix(home_trim)?.strip_prefix('/')?;
         let rest_key = trim_trailing_slash(rest);
         let sub_len = check_boundary_prefix(rest_cwd, rest_key)?;
@@ -665,6 +682,43 @@ mod tests {
         expected.0.0.auto_popup = true;
         assert_eq!(cfg, expected);
         counting.assert_empty();
+    }
+
+    #[test]
+    fn decoded_controls_and_shell_syntax_do_not_enter_completion_words() {
+        let cfg = UserConfig::parse_in(
+            r#"
+[host]
+label = "first\u001B[2J"
+[abbreviations]
+bad = "echo ok\necho hidden"
+good = "echo ok"
+[completions.tool.flags]
+"--ok" = "safe"
+"--bad;run" = "unsafe"
+"--bad\u0000" = "truncated"
+"--hidden" = "bad\rdescription"
+"#,
+            test_alloc(),
+        );
+        assert!(cfg.host.label.is_none());
+        assert_eq!(cfg.abbreviations.len(), 1);
+        assert_eq!(cfg.abbreviations[0].name.as_str(), "good");
+        let spec = cfg.completion_override("tool").expect("safe flag");
+        assert_eq!(spec.flags.len(), 1);
+        assert_eq!(spec.flags[0].name.as_str(), "--ok");
+    }
+
+    #[test]
+    fn project_rules_preserve_spaces_and_distinguish_missing_home_from_root() {
+        let cfg = UserConfig::parse_in(
+            "[projects]\n\"~/work\" = \"repo\"\n\"/other \" = \"space\"\n",
+            test_alloc(),
+        );
+        assert!(cfg.resolve_project("/work", "").is_none());
+        assert!(cfg.resolve_project("/work", "/").is_some());
+        assert!(cfg.resolve_project("/other", "/").is_none());
+        assert!(cfg.resolve_project("/other ", "/").is_some());
     }
 
     #[test]

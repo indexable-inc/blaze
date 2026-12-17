@@ -331,7 +331,7 @@ fn scan_raw_spans(source: &str) -> Vec<RawSpan> using alloc: Alloc<'_> {
         let Some(ch) = rest.chars().next() else {
             break;
         };
-        if ch.is_whitespace() {
+        if ch.is_whitespace() && !matches!(ch, '\n' | '\r') {
             i += ch.len_utf8();
             continue;
         }
@@ -401,11 +401,19 @@ fn match_boundary_operator_or_redir(rest: &str) -> Option<(usize, RawKind)> {
     if rest.starts_with("&&") || rest.starts_with("||") {
         return Some((2, RawKind::Operator));
     }
-    if rest.starts_with('|') || rest.starts_with(';') {
+    if rest.starts_with(['|', ';', '\n', '\r']) || (rest.starts_with('&') && !rest.starts_with("&>")) {
         return Some((1, RawKind::Operator));
     }
-    if rest.starts_with("2>&1") {
-        return Some((4, RawKind::Redir));
+    // A descriptor duplication operator owns its ampersand. Keep its target
+    // separate except for the complete 2>&1 spelling explained below.
+    let op = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    if op.starts_with(">&") || op.starts_with("<&") {
+        if let Some(tail) = rest.strip_prefix("2>&1") {
+            if tail.is_empty() || tail.starts_with(char::is_whitespace) || is_midword_delimiter(tail) {
+                return Some((4, RawKind::Redir));
+            }
+        }
+        return Some((rest.len() - op.len() + 2, RawKind::Redir));
     }
     if rest.starts_with("2>>") || rest.starts_with("&>>") {
         return Some((3, RawKind::Redir));
@@ -428,8 +436,7 @@ fn is_midword_delimiter(tail: &str) -> bool {
         || tail.starts_with(';')
         || tail.starts_with('>')
         || tail.starts_with('<')
-        || tail.starts_with("&&")
-        || tail.starts_with("&>")
+        || tail.starts_with('&')
 }
 
 fn extract_cmd_base(raw: &str) -> &str {
@@ -580,6 +587,7 @@ fn explain_operator_in<'a>(tok: &CommandToken<'_>) -> TokenExplanation<'a> using
         "&&" => "Run the next command only if the previous command exits with status 0",
         "||" => "Run the next command only if the previous command exits with a non-zero status",
         ";" => "Run the next command sequentially regardless of the previous exit status",
+        "&" => "Run the preceding command in the background",
         _ => "Shell command separator",
     };
     TokenExplanation {
@@ -873,7 +881,7 @@ fn explain_flag_in<'a>(
         for ch in flag_part[1..].chars() {
             total_count += 1;
             let ch_len = ch.encode_utf8(&mut short_buf[1..]).len();
-            let short_str = core::str::from_utf8(&short_buf[..1 + ch_len]).unwrap_or("");
+            let short_str = core::str::from_utf8(&short_buf[..1 + ch_len]).expect("ASCII dash and one encoded character");
             if let Some(&f) = aliases.get(short_str) {
                 matched_count += 1;
                 let desc = if !f.description.as_str().is_empty() {
@@ -1491,6 +1499,16 @@ mod tests {
         assert!(var_exp.summary.as_str().contains("home directory"));
         ctoks.drop_with(alloc);
         toks.drop_with(alloc);
+
+        let fds = tokenize_command_spans("echo >&2 3<&0 2>&10 'a&b' & git", alloc);
+        assert_eq!(fds[1].text.as_str(), ">&");
+        assert_eq!(fds[3].text.as_str(), "3<&");
+        assert_eq!(fds[5].text.as_str(), "2>&");
+        assert_eq!(fds[6].text.as_str(), "10");
+        assert_eq!(fds[7].cmd_base.as_str(), "echo");
+        assert_eq!(fds[8].role, TokenRole::Operator);
+        assert_eq!(fds[9].role, TokenRole::Command);
+        fds.drop_with(alloc);
     }
 
     #[test]

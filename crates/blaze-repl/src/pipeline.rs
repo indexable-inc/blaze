@@ -613,7 +613,7 @@ fn charge_bytes(remaining: &mut usize, bytes: usize) -> bool {
 
 // Account for JSON escaping before a persistent binding can make the session
 // too large to reload. Ordinary UTF-8 occupies exactly its original byte length.
-fn charge_text(s: &str, remaining: &mut usize) -> bool {
+pub(crate) fn charge_text(s: &str, remaining: &mut usize) -> bool {
     if !charge_bytes(remaining, s.len()) {
         return false;
     }
@@ -635,6 +635,10 @@ fn charge_strings(items: &[CompactString], remaining: &mut usize) -> bool {
         charge_bytes(remaining, core::mem::size_of::<CompactString>())
             && charge_text(s.as_str(), remaining)
     })
+}
+
+fn valid_binding_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(char::is_control)
 }
 
 // Count owned payloads, including captures and tables, before retaining a new binding.
@@ -692,14 +696,19 @@ fn charge_value(
         }
         PipelineValue::Closure(cl) => {
             charge_text(cl.body_src.as_str(), remaining)
+                && crate::validate_session_code(cl.body_src.as_str()).is_ok()
                 && charge_strings(cl.params.as_slice(), remaining)
+                && cl.params.iter().all(|p| valid_binding_name(p.as_str()))
                 && charge_strings(cl.using_caps.as_slice(), remaining)
+                && cl.using_caps.iter().all(|u| valid_binding_name(u.as_str()))
                 && cl.compiled.as_ref().is_none_or(|c| {
                     charge_bytes(remaining, 192) && charge_bytes(remaining, c.env_bytes.len().saturating_mul(2))
                         && charge_strings(c.using_caps.as_slice(), remaining)
+                        && c.using_caps.iter().all(|u| valid_binding_name(u.as_str()))
                 })
                 && cl.captures.iter().all(|cap| {
                     charge_bytes(remaining, 24) && charge_text(cap.name.as_str(), remaining)
+                        && valid_binding_name(cap.name.as_str())
                         && charge_value(&cap.value, depth + 1, remaining, catalog)
                 })
         }
@@ -717,6 +726,7 @@ fn charge_binding(
 ) -> bool using alloc: Alloc<'_> {
     charge_bytes(remaining, 24)
         && charge_text(name, remaining)
+        && valid_binding_name(name)
         && charge_value(value, 0, remaining, catalog)
 }
 
@@ -4187,7 +4197,10 @@ pub fn decode_session_snapshot_json(
                         pv.free();
                         names.free();
                         env.free();
-                        return Err(ic.invalid("bindings", &"pipeline value size or depth limit exceeded"));
+                        return Err(ic.invalid(
+                            "bindings",
+                            &"invalid binding name or closure source, or pipeline value size or depth limit exceeded",
+                        ));
                     }
                     if !names.insert(name) {
                         pv.free();

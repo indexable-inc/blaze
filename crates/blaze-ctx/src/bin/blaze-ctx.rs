@@ -105,31 +105,31 @@ impl fmt::Display for CtxError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CtxError::UnknownCommand(other) => {
-                write!(f, "unknown subcommand '{other}' (expected index|query|outline|area|map)")
+                write!(f, "unknown subcommand {other:?} (expected index|query|outline|area|map)")
             }
             CtxError::FlagWantsValue { flag, wants } => write!(f, "{flag} requires {wants}"),
-            CtxError::UnknownFormat(val) => write!(f, "unsupported format '{val}' (expected 'tab' or 'json')"),
-            CtxError::BadBudget(val) => write!(f, "invalid --budget '{val}': expected positive integer"),
+            CtxError::UnknownFormat(val) => write!(f, "unsupported format {val:?} (expected 'tab' or 'json')"),
+            CtxError::BadBudget(val) => write!(f, "invalid --budget {val:?}: expected positive integer"),
             CtxError::ZeroBudget => f.write_str("--budget must be > 0"),
-            CtxError::UnknownFlag(flag) => write!(f, "unknown flag '{flag}'"),
+            CtxError::UnknownFlag(flag) => write!(f, "unknown flag {flag:?}"),
             CtxError::RootIsAGrant => {
                 f.write_str("--root is the `root` grant now: `blaze-ctx --grant root=<dir> <subcommand> ..`")
             }
             CtxError::ExtraArgument { command, first } => {
-                write!(f, "unexpected positional argument for '{command}': '{first}'")
+                write!(f, "unexpected positional argument for '{command}': {first:?}")
             }
             CtxError::MissingArgument { command, example } => write!(f, "{command} requires {example}"),
             CtxError::Fs(error) => write!(f, "{error}"),
             CtxError::Walk(error) => write!(f, "{error}"),
             CtxError::CrateName(error) => write!(f, "a folder under crates/ has a name no path holds: {error}"),
-            CtxError::NotUtf8(path) => write!(f, "{path} is not UTF-8"),
+            CtxError::NotUtf8(path) => write!(f, "{:?} is not UTF-8", path.as_str()),
             CtxError::Workspace(error) => write!(f, "Cargo.toml: {error}"),
             CtxError::Cache { path, error } => {
                 write!(f, "failed to load {path} ({error}); delete it and rebuild with `blaze-ctx index`")
             }
             CtxError::NoIndex { path } => write!(f, "no index at {path}; run `blaze-ctx index` first"),
             CtxError::DocNotFound { doc, indexed } => {
-                write!(f, "document '{doc}' not found in index ({indexed} docs indexed)")
+                write!(f, "document {doc:?} not found in index ({indexed} docs indexed)")
             }
             CtxError::Search(error) => write!(f, "{error}"),
             CtxError::Format(error) => write!(f, "{error}"),
@@ -205,7 +205,8 @@ impl Run<'_> {
                  \x20 blaze-ctx [--grant root=<dir>] query <text> [--budget <tokens>] [--format tab|json] [--no-expand] [--include-stale]\n\
                  \x20 blaze-ctx [--grant root=<dir>] outline <doc-path> [--format tab|json]\n\
                  \x20 blaze-ctx [--grant root=<dir>] area <crate-or-topic> [--format tab|json] [--include-stale]\n\
-                 \x20 blaze-ctx [--grant root=<dir>] map [--format tab|json]",
+                 \x20 blaze-ctx [--grant root=<dir>] map [--format tab|json]\n\n\
+                 Use -- before positional arguments that start with --.",
             )
             .map_err(CtxError::Out)
     }
@@ -224,6 +225,14 @@ impl Run<'_> {
         let mut i = 2usize;
         while let Some(arg) = args.get(i) {
             match arg {
+                "--" => {
+                    i += 1;
+                    while let Some(pos) = args.get(i) {
+                        flags.positional.push(pos);
+                        i += 1;
+                    }
+                    break;
+                }
                 "--root" => return Err(CtxError::RootIsAGrant),
                 "--format" => {
                     let val = args
@@ -425,6 +434,9 @@ impl Run<'_> {
                 example: "a document path, e.g. `blaze-ctx outline docs/plan/design/ctx.md`",
             });
         };
+        if let Some(&first) = flags.positional.as_slice().get(1) {
+            return Err(CtxError::ExtraArgument { command: "outline", first });
+        }
         let arena = self.arena()?;
         let index = self.load_index(arena.alloc())?;
         let report = doc_outline(&index, doc_path, alloc)
@@ -442,6 +454,9 @@ impl Run<'_> {
                 example: "a crate or topic name, e.g. `blaze-ctx area blaze-ty`",
             });
         };
+        if let Some(&first) = flags.positional.as_slice().get(1) {
+            return Err(CtxError::ExtraArgument { command: "area", first });
+        }
         let arena = self.arena()?;
         let index = self.load_index(arena.alloc())?;
         let report = area_report(&index, target, AreaOpts { include_stale: flags.include_stale }, alloc);
@@ -481,6 +496,16 @@ impl Run<'_> {
         Ok(bytes)
     }
 
+    /// Reject malformed source text before incremental reuse or anchor extraction.
+    /// The CBOR index and arbitrary files hashed for anchors stay byte-oriented.
+    fn read_source<'f>(&self, frame: &'f Frame, path: Path) -> Result<OwnedFile<'f>, CtxError<'static>> {
+        let bytes = self.read(frame, &path)?;
+        if core::str::from_utf8(bytes.as_slice()).is_err() {
+            return Err(CtxError::NotUtf8(path));
+        }
+        Ok(OwnedFile { path, bytes })
+    }
+
     /// Whether a file (not a folder) is at `path`.
     fn is_file(&self, path: &Path) -> Result<bool, CtxError<'static>> {
         Ok(matches!(self.root.stat(self.cx, path).map_err(CtxError::Fs)?, Some(Meta { dir: false, .. })))
@@ -491,8 +516,7 @@ impl Run<'_> {
         if !self.is_file(&path)? {
             return Ok(None);
         }
-        let bytes = self.read(frame, &path)?;
-        Ok(Some(OwnedFile { path, bytes }))
+        self.read_source(frame, path).map(Some)
     }
 
     fn collect_repo_files<'f>(&self, frame: &'f Frame) -> Result<OwnedRepo<'f>, CtxError<'static>>
@@ -583,15 +607,15 @@ impl Run<'_> {
             if !self.is_file(&cargo_path)? {
                 continue;
             }
-            let cargo_toml = self.read(frame, &cargo_path)?;
+            let cargo_toml = self.read_source(frame, cargo_path)?.bytes;
             let lib_rs = dir.join(&lib_leaf);
             let main_rs = dir.join(&main_leaf);
             let entry = if self.is_file(&lib_rs)? {
-                let bytes = self.read(frame, &lib_rs)?;
-                Some((lib_rs, bytes))
+                let file = self.read_source(frame, lib_rs)?;
+                Some((file.path, file.bytes))
             } else if self.is_file(&main_rs)? {
-                let bytes = self.read(frame, &main_rs)?;
-                Some((main_rs, bytes))
+                let file = self.read_source(frame, main_rs)?;
+                Some((file.path, file.bytes))
             } else {
                 None
             };
@@ -636,8 +660,7 @@ impl Run<'_> {
 
         let mut files = Scratch::with_capacity(paths.len());
         for path in paths {
-            let bytes = self.read(frame, &path)?;
-            files.push(OwnedFile { path, bytes });
+            files.push(self.read_source(frame, path)?);
         }
         Ok(files)
     }

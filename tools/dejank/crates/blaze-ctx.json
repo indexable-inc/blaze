@@ -53,6 +53,24 @@
         "crates/blaze-ctx/src/search.rs",
         "crates/blaze-ctx/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P1",
+      "summary": "Reject invalid UTF-8 instead of indexing empty or incomplete sources.",
+      "mechanism": "Validate manifests, Rust entries, Markdown and KB files before CLI indexing. Keep the cache and anchor hash inputs binary.",
+      "files": [
+        "crates/blaze-ctx/src/bin/blaze-ctx.rs"
+      ]
+    },
+    {
+      "lane": "H217",
+      "severity": "P2",
+      "summary": "Preserve literal flag-like arguments, reject surplus arguments and escape diagnostics.",
+      "mechanism": "Honor --, enforce one argument for outline and area, and debug-quote untrusted arguments and invalid source paths.",
+      "files": [
+        "crates/blaze-ctx/src/bin/blaze-ctx.rs"
+      ]
     }
   ],
   "open": [
@@ -77,6 +95,7 @@
     "Zero-norm cosine handling, guarded BM25 denominators, bounded 1-hop graph expansion, and deterministic ordered collections verified (#3894).",
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894).",
     "H108 cross-crate seam audit unified blaze-ctx <-> blaze-search Unicode/CJK tokenization, closed path-only cache staleness and duplicate canonical IDs in cache v3, and verified full-precision ranking before display rounding (#3989).",
-    "H190 covered cache loading, tree construction, embedding validation and search budgets. No P0 or P1 findings remain."
+    "H190 covered cache loading, tree construction, embedding validation and search budgets. No P0 or P1 findings remain.",
+    "H217 hardened CLI text and argument handling. No raw descriptors, child processes or requested Stage-0 blockers found. Generic CBOR materialization still precedes typed schema validation."
   ]
 }

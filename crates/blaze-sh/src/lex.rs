@@ -609,6 +609,14 @@ impl<'s> Lexer<'s> {
         // Any other UTF-8 char (can appear in unquoted command arguments or paths)
         let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
         self.pos += ch.len_utf8();
+        if ch.is_control() {
+            return Err(ShellError::new(
+                ErrorKind::Lex,
+                Span::from_usize(start, self.pos),
+                "unexpected control character outside a quoted string",
+                alloc,
+            ));
+        }
         Ok(Token { kind: TokKind::Other(ch), span: Span::from_usize(start, self.pos) })
     }
 
@@ -1360,7 +1368,7 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
             && src[i..limit].starts_with(":rs")
             && matches!(bytes.get(i + 3), Some(b' ' | b'\t'))
         {
-            while i < limit && bytes[i] != b'\n' {
+            while i < limit && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             trailing_pipe = false;
@@ -2208,7 +2216,11 @@ fn highlight_range(
                 let ch = src[i..limit].chars().next().unwrap_or('\0');
                 let next = i + ch.len_utf8();
                 out.push(HighlightSpan {
-                    kind: if in_cmd_args { HighlightKind::String } else { HighlightKind::Error },
+                    kind: if in_cmd_args && !ch.is_control() {
+                        HighlightKind::String
+                    } else {
+                        HighlightKind::Error
+                    },
                     span: Span::from_usize(i, next),
                 });
                 i = next;

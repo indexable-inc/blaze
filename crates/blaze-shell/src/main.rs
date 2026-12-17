@@ -31,6 +31,7 @@ fn poll_pty_frame(mut read_chunk: impl FnMut() -> bool, wait: impl FnOnce() -> O
 
 /// EngineState accepts text only. Never panic on an unrelated binary variable,
 /// merge two lossy names or include environment contents in a diagnostic.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn text_environment(
     entries: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Vec<(String, String)> {
@@ -49,7 +50,7 @@ fn text_environment(
 mod event_loop_tests {
     use super::event_poll_timeout_secs;
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn binary_environment_entry_does_not_lose_valid_siblings() {
         use std::ffi::OsString;
@@ -87,6 +88,13 @@ mod event_loop_tests {
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn main() {
+    eprintln!("blaze-shell requires Linux or macOS for POSIX process and socket support");
+    std::process::exit(1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() {
     let mut args = Vec::new();
     for arg in std::env::args_os() {
@@ -101,11 +109,11 @@ fn main() {
     }
     #[cfg(target_os = "macos")]
     macos_app::run(args);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     headless_repl();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn headless_repl() {
     use std::io::{self, BufRead, Read, Write};
 
@@ -229,7 +237,7 @@ mod macos_app {
         AgentHub, AgentHubAction, AgentRecord, AgentStatus, layout_agent_hub_pane,
     };
     use blaze_shell::blocks::{BlockBody, BlockId, BlockStore};
-    use blaze_shell::editor::{CommandPalette, Editor, HistoryEntry, PaletteAction};
+    use blaze_shell::editor::{CommandPalette, Editor, HistoryEntry, PaletteAction, shell_literal};
     use blaze_shell::font::{FontBook, Metrics};
     use blaze_shell::host::{
         ExternalEnd, InteractiveSpawn, RunOpts, RunWatch, RustCellMeta, run_command_line,
@@ -373,16 +381,99 @@ mod macos_app {
         }
     }
 
+    // Create the waiter first so a failed thread launch never strands a child.
+    fn launch_detached(mut command: std::process::Command) {
+        if let Err(error) = std::thread::Builder::new().spawn(move || {
+            if let Err(error) = blaze_shell::run_to_exit(&mut command) {
+                eprintln!("blaze-shell: failed to run {:?}: {error}", command.get_program());
+            }
+        }) {
+            eprintln!("blaze-shell: cannot start process waiter: {error}");
+        }
+    }
+
+    // Only intercept one complete literal call. Leave expansions, redirects and
+    // compound statements to the shell instead of reinterpreting their source.
+    fn native_words(line: &str, head: &str) -> Option<Vec<String>> {
+        use blaze_sh::ast::{CallArg, ExprKind, Stmt};
+
+        let Ok(block) = blaze_sh::parse(line, Alloc::global()) else { return None };
+        let [Stmt::Expr(expr)] = block.stmts.as_slice() else { return None };
+        let ExprKind::Call(call) = &expr.kind else { return None };
+        if call.forced_external || call.head.as_ref() != head {
+            return None;
+        }
+        let mut words = Vec::new();
+        for arg in call.args.iter() {
+            match arg {
+                CallArg::Positional(value) => {
+                    let ExprKind::String(text) = &value.kind else { return None };
+                    let raw = value.span.slice(line);
+                    if text.contains('\0')
+                        || (raw == text.as_ref() && raw.contains(['<', '>', '&', '$', '`']))
+                    {
+                        return None;
+                    }
+                    words.push(text.as_ref().to_owned());
+                }
+                CallArg::Flag { name, short, value: None, .. }
+                    if matches!(head, "top" | "btop" | "htop" | "sysmon")
+                        || (head == "agent" && words.is_empty() && !*short && name.as_ref() == "host") =>
+                {
+                    words.push(format!("{}{}", if *short { "-" } else { "--" }, name.as_ref()));
+                }
+                CallArg::Flag { .. } => return None,
+            }
+        }
+        Some(words)
+    }
+
+    fn local_path_literal(path: &str) -> String {
+        if path.starts_with('-') || (!path.starts_with('/') && path.contains(':')) {
+            shell_literal(&format!("./{path}"))
+        } else {
+            shell_literal(path)
+        }
+    }
+
+    fn ssh_destination(host: &str) -> bool {
+        !host.is_empty() && !host.starts_with('-')
+            && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b))
+    }
+
+    fn remote_cd(path: &str) -> String {
+        let (prefix, literal) = if path == "~" || path.starts_with("~/") {
+            ("\"$HOME\"", &path[1..])
+        } else if path.starts_with('-') {
+            ("./", path)
+        } else {
+            ("", path)
+        };
+        let escaped = literal.replace('\'', "'\\''");
+        format!("cd {prefix}'{escaped}' && exec \"${{SHELL:-/bin/sh}}\" -l")
+    }
+
+    #[test]
+    fn native_directory_jumps_keep_paths_literal() {
+        let path = "srv:~/a'b; $(pwd)";
+        let line = format!("cd {}", shell_literal(path));
+        assert_eq!(native_words(&line, "cd"), Some(vec![path.to_owned()]));
+        assert!(native_words("cd srv:dir; ls", "cd").is_none());
+        assert!(native_words("cd srv:dir>file", "cd").is_none());
+        assert!(!ssh_destination("-oProxyCommand=bad"));
+        assert!(remote_cd("~/a'b").starts_with("cd \"$HOME\"'/a'\\''b' && "));
+    }
+
     /// Spawn a fresh native macOS `blaze-shell` window inheriting `cwd` (`Cmd+N`).
     fn spawn_new_window(cwd: &str) {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
-                .arg("--cwd")
+            let mut command = std::process::Command::new(exe);
+            command.arg("--cwd")
                 .arg(cwd)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+                .stderr(std::process::Stdio::null());
+            launch_detached(command);
         }
     }
 
@@ -1629,29 +1720,26 @@ mod macos_app {
             }
 
             // 1. Native `y` / `y <dir>`: built-in Yazi-class 3-column GPU file manager with previews!
-            if trimmed == "y" || trimmed.starts_with("y ") {
-                let arg = trimmed.strip_prefix("y").unwrap_or("").trim();
-                let target_dir = if arg.is_empty() {
-                    PathBuf::from(&self.prompt.cwd)
-                } else {
-                    let clean = arg.trim_matches(|c| c == '"' || c == '\'');
-                    let p = if let Some(rest) = clean.strip_prefix("~/") {
-                        PathBuf::from(&self.home).join(rest)
-                    } else if clean.starts_with('/') {
-                        PathBuf::from(clean)
-                    } else {
-                        PathBuf::from(&self.prompt.cwd).join(clean)
-                    };
+            let first_tok = trimmed.split([' ', '\t']).next().unwrap_or("");
+            let native = match first_tok {
+                "cd" | "z" | "y" | "agent" | "top" | "btop" | "htop" | "sysmon" =>
+                    native_words(trimmed, first_tok),
+                _ => None,
+            };
+            if let Some(args) = native.as_deref().filter(|args| first_tok == "y" && args.len() <= 1) {
+                let target_dir = if let Some(arg) = args.first() {
+                    let p = blaze_shell::host::resolve_path(arg, &self.prompt.cwd, &self.home);
                     if p.is_dir() { p } else { PathBuf::from(&self.prompt.cwd) }
+                } else {
+                    PathBuf::from(&self.prompt.cwd)
                 };
                 self.yazi = Some(YaziState::open(&target_dir));
                 return;
             }
 
             // 2. Native `agent`: unified multi-server interactive Agent Hub / prompt launcher!
-            if trimmed == "agent" || trimmed.starts_with("agent ") {
-                let arg = trimmed.strip_prefix("agent").unwrap_or("").trim();
-                if arg.is_empty() {
+            if let Some(args) = native.as_deref().filter(|_| first_tok == "agent") {
+                if args.is_empty() {
                     let local_host = self.editor.local_host.clone();
                     let home = self.home.clone();
                     let cwd = self.prompt.cwd.clone();
@@ -1661,21 +1749,21 @@ mod macos_app {
                     return;
                 }
                 // `agent "<prompt>"` or `agent --host <srv> "<prompt>"`: launch an interactive agent session!
-                let (target_host, is_remote, prompt_text) = if let Some(rest) = arg.strip_prefix("--host ") {
-                    let mut parts = rest.trim().splitn(2, char::is_whitespace);
-                    let h = parts.next().unwrap_or("").to_owned();
-                    let p = parts.next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'').to_owned();
-                    (h, true, p)
+                let remote = trimmed.strip_prefix("agent").is_some_and(|rest| {
+                    rest.trim_start().split([' ', '\t']).next() == Some("--host")
+                });
+                let (target_host, prompt_text) = if remote {
+                    let [_, host, prompt @ ..] = args else {
+                        eprintln!("blaze-shell: agent --host requires an SSH destination");
+                        return;
+                    };
+                    (host.clone(), prompt.join(" "))
                 } else {
-                    (
-                        self.editor.local_host.clone(),
-                        false,
-                        arg.trim_matches(|c| c == '"' || c == '\'').to_owned(),
-                    )
+                    (self.editor.local_host.clone(), args.join(" "))
                 };
                 self.launch_agent_session(
                     &target_host,
-                    is_remote,
+                    remote,
                     &self.prompt.cwd.clone(),
                     if prompt_text.is_empty() { None } else { Some(prompt_text) },
                     term_cols,
@@ -1687,21 +1775,15 @@ mod macos_app {
 
             // 2b. Native Metal Activity & GPU Monitor (`top` / `btop` / `htop` / `sysmon`).
             // Use `^top` to bypass and run external `/usr/bin/top` on a PTY if ever needed.
-            let first_tok = trimmed.split_whitespace().next().unwrap_or("");
-            if first_tok == "term"
-                && !trimmed.contains('|')
-                && !trimmed.contains(';')
-                && !trimmed.contains("&&")
-            {
+            if first_tok == "term" {
                 let t0 = Instant::now();
                 let started_ms = now_ms();
-                let tokens = blaze_shell::term_server::split_shell_tokens(trimmed);
-                let srv = blaze_shell::term_server::start_global(&self.home);
-                let res = blaze_shell::term_server::exec_term_command(
-                    &srv,
-                    &self.prompt.cwd,
-                    tokens.get(1..).unwrap_or(&[]),
-                );
+                let res = blaze_shell::term_server::split_shell_tokens(trimmed).and_then(|tokens| {
+                    let srv = blaze_shell::term_server::start_global(&self.home);
+                    blaze_shell::term_server::exec_term_command(
+                        &srv, &self.prompt.cwd, tokens.get(1..).unwrap_or(&[]),
+                    )
+                });
                 let dur_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 let (exit_code, body) = match res {
                     Ok(val) => (0, BlockBody::Value(val)),
@@ -1725,14 +1807,12 @@ mod macos_app {
                 self.scroll_to_block = None;
                 return;
             }
-            if matches!(first_tok, "top" | "btop" | "htop" | "sysmon")
-                && !trimmed.contains('|')
-                && !trimmed.contains(';')
-                && !trimmed.contains("&&")
-            {
+            if let Some(args) = native.as_deref().filter(|_| {
+                matches!(first_tok, "top" | "btop" | "htop" | "sysmon")
+            }) {
                 let mut sm = blaze_shell::sysmon_view::SysMonState::new();
-                for arg in trimmed.split_whitespace().skip(1) {
-                    match arg {
+                for arg in args {
+                    match arg.as_str() {
                         "--gpu" | "-g" => sm.engine.set_sort(blaze_sysmon::SortColumn::Gpu),
                         "--mem" | "-m" => sm.engine.set_sort(blaze_sysmon::SortColumn::Mem),
                         "--pid" | "-p" => sm.engine.set_sort(blaze_sysmon::SortColumn::Pid),
@@ -1780,17 +1860,17 @@ mod macos_app {
 
             // 3. Cross-host Zoxide CRDT `cd` / `z`: fuzzy directory jump + remote `host:path` SSH!
             let mut effective_cmd = trimmed.to_owned();
-            if let Some(raw_arg) = trimmed.strip_prefix("cd ").or_else(|| trimmed.strip_prefix("z ")) {
-                let arg = raw_arg.trim().trim_matches(|c| c == '"' || c == '\'');
+            if let Some([argument]) = native.as_deref().filter(|_| matches!(first_tok, "cd" | "z")) {
+                let arg = argument.as_str();
                 if !arg.is_empty() && arg != "-" && arg != "~" && !arg.starts_with("~/") {
                     // Explicit cross-host jump `host:/path` -> open interactive SSH right into that dir!
                     if let Some((host, rpath)) = arg.split_once(':').filter(|(host, path)| {
-                        !host.is_empty() && !host.contains('/') && !path.is_empty()
+                        ssh_destination(host) && !path.is_empty()
                     })
                     {
                         let state_before = self.store.active_state().fork();
                         let prompt_snap = self.prompt.clone();
-                        let remote_cmd = format!("cd {} && exec ${{SHELL:-/bin/sh}} -l", rpath);
+                        let remote_cmd = remote_cd(rpath);
                         let spawn = InteractiveSpawn {
                             program: "ssh".to_owned(),
                             args: vec!["-t".to_owned(), host.to_owned(), remote_cmd],
@@ -1827,15 +1907,11 @@ mod macos_app {
                             .next()
                         {
                             if best.is_local {
-                                effective_cmd = if best.path.contains(' ') {
-                                    format!("cd \"{}\"", best.path)
-                                } else {
-                                    format!("cd {}", best.path)
-                                };
-                            } else {
+                                effective_cmd = format!("cd {}", local_path_literal(&best.path));
+                            } else if ssh_destination(&best.host) {
                                 let state_before = self.store.active_state().fork();
                                 let prompt_snap = self.prompt.clone();
-                                let remote_cmd = format!("cd {} && exec ${{SHELL:-/bin/sh}} -l", best.path);
+                                let remote_cmd = remote_cd(&best.path);
                                 let spawn = InteractiveSpawn {
                                     program: "ssh".to_owned(),
                                     args: vec!["-t".to_owned(), best.host.clone(), remote_cmd],
@@ -1845,7 +1921,7 @@ mod macos_app {
                                 self.spawn_pty_block(
                                     None,
                                     None,
-                                    format!("cd {}:{}", best.host, best.path),
+                                    format!("cd {}", shell_literal(&format!("{}:{}", best.host, best.path))),
                                     prompt_snap,
                                     state_before.fork(),
                                     state_before,
@@ -1861,12 +1937,9 @@ mod macos_app {
                             std::path::Path::new(&self.prompt.cwd),
                             arg,
                         ) {
-                            let p = found.to_string_lossy().into_owned();
-                            effective_cmd = if p.contains(' ') {
-                                format!("cd \"{p}\"")
-                            } else {
-                                format!("cd {p}")
-                            };
+                            if let Some(path) = found.to_str() {
+                                effective_cmd = format!("cd {}", local_path_literal(path));
+                            }
                         }
                     }
                 }
@@ -2429,31 +2502,36 @@ mod macos_app {
             let state_before = self.store.active_state().fork();
             let prompt_snap = self.prompt.clone();
             let (program, args, display_cmd) = if is_remote {
+                if !ssh_destination(host) {
+                    eprintln!("blaze-shell: invalid SSH destination");
+                    return;
+                }
                 let remote_cmd = match &prompt_text {
                     Some(p) => {
                         let esc = p.replace('\'', "'\\''");
-                        format!("claude '{esc}' || exec ${{SHELL:-/bin/sh}} -l")
+                        format!("claude -- '{esc}' || exec \"${{SHELL:-/bin/sh}}\" -l")
                     }
-                    None => "claude || exec ${SHELL:-/bin/sh} -l".to_owned(),
+                    None => "claude || exec \"${SHELL:-/bin/sh}\" -l".to_owned(),
                 };
                 (
                     "ssh".to_owned(),
                     vec!["-t".to_owned(), host.to_owned(), remote_cmd],
                     match &prompt_text {
-                        Some(p) => format!("agent --host {host} \"{p}\""),
+                        Some(p) => format!("agent --host {host} {}", shell_literal(p)),
                         None => format!("agent --host {host}"),
                     },
                 )
             } else {
                 let mut a = Vec::new();
                 if let Some(p) = &prompt_text {
+                    a.push("--".to_owned());
                     a.push(p.clone());
                 }
                 (
                     "claude".to_owned(),
                     a,
                     match &prompt_text {
-                        Some(p) => format!("agent \"{p}\""),
+                        Some(p) => format!("agent {}", shell_literal(p)),
                         None => "agent".to_owned(),
                     },
                 )
@@ -5024,11 +5102,7 @@ mod macos_app {
                                         shell.yazi = None;
                                         let dir_s = dir.to_string_lossy().into_owned();
                                         if dir_s != shell.prompt.cwd {
-                                            let cmd = if dir_s.contains(' ') {
-                                                format!("cd \"{dir_s}\"")
-                                            } else {
-                                                format!("cd {dir_s}")
-                                            };
+                                            let cmd = format!("cd {}", local_path_literal(&dir_s));
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                             let cpx = cell_px_of(fonts.metrics(shell.font_points));
                                             shell.submit_command(&cmd, cols, rows, cpx, false);
@@ -6599,7 +6673,7 @@ mod macos_app {
                                             active_popover = None;
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                             let cpx = cell_px_of(fonts.metrics(shell.font_points));
-                                            let cmd = format!("git switch {branch}");
+                                            let cmd = format!("git switch -- {}", shell_literal(&branch));
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                             dirty = true;
                                         }
@@ -6607,11 +6681,7 @@ mod macos_app {
                                             active_popover = None;
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                             let cpx = cell_px_of(fonts.metrics(shell.font_points));
-                                            let cmd = if dir.contains(' ') {
-                                                format!("cd \"{dir}\"")
-                                            } else {
-                                                format!("cd {dir}")
-                                            };
+                                            let cmd = format!("cd {}", local_path_literal(&dir));
                                             shell.submit_command(&cmd, cols, rows, cpx, false);
                                             dirty = true;
                                         }
@@ -6682,9 +6752,9 @@ mod macos_app {
                                                 || trimmed.starts_with("https://")
                                                 || trimmed.starts_with("mailto:")
                                             {
-                                                let _ = std::process::Command::new("/usr/bin/open")
-                                                    .arg(trimmed)
-                                                    .spawn();
+                                                let mut command = std::process::Command::new("/usr/bin/open");
+                                                command.arg(trimmed);
+                                                launch_detached(command);
                                             } else if !trimmed.is_empty() {
                                                 let path_part =
                                                     trimmed.split('#').next().unwrap_or(trimmed);
@@ -6701,11 +6771,7 @@ mod macos_app {
                                                     .unwrap_or(&resolved)
                                                     .to_string_lossy()
                                                     .into_owned();
-                                                let quoted = if disp.contains(' ') {
-                                                    format!("\"{disp}\"")
-                                                } else {
-                                                    disp
-                                                };
+                                                let quoted = local_path_literal(&disp);
                                                 let cmd = if resolved.is_dir() {
                                                     format!("ls -l {quoted}")
                                                 } else {
@@ -7166,7 +7232,7 @@ mod macos_app {
                                 } else if !d.active {
                                     // Simple click (without dragging) on any file/folder opens its full
                                     // structured table / expandable record / rendered preview immediately!
-                                    let tok = d.payload.insert_text.trim();
+                                    let tok = d.payload.insert_text.as_str();
                                     if !tok.is_empty() {
                                         let is_dir = d.payload.label.ends_with('/')
                                             || composite_scene.hover_at(x, y).is_some_and(|r| {
@@ -7176,11 +7242,7 @@ mod macos_app {
                                                         | HoverKind::DirPreview { .. }
                                                 )
                                             });
-                                        let quoted = if tok.contains(' ') {
-                                            format!("\"{tok}\"")
-                                        } else {
-                                            tok.to_owned()
-                                        };
+                                        let quoted = local_path_literal(tok);
                                         let cmd = if is_dir {
                                             format!("ls -l {quoted}")
                                         } else {

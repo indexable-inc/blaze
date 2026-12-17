@@ -70,7 +70,7 @@ pub use session_wire::{
     MAX_SESSION_FRAME_BYTES, MAX_SESSION_NAME_LEN, REPL_SESSION_FOLDER, SESSION_IDLE_TIMEOUT_SECS,
     SessionReply, SessionRequest, WORKSPACE_HASH_HEX_LEN, decode_session_reply,
     decode_session_request, encode_session_reply, encode_session_request, session_snapshot_rel,
-    session_socket_rel, validate_session_name, workspace_hash_hex,
+    session_socket_rel, validate_session_code, validate_session_name, workspace_hash_hex,
 };
 pub use state::{
     DropFnAddr, EvictReason, EvictedSlot, ReplStateTable, SlotAddr, StateError, StateSlot,

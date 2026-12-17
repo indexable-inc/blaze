@@ -2214,6 +2214,7 @@ fn snapshot_refuses_ambiguous_tables_and_partial_crate_sets() {
     with alloc = alloc {
         let catalog = sample_workspace();
         for (value, cause) in [
+            (r#"{"kind":"closure","params":["x\u0000"],"body_src":"x"}"#, "invalid binding name"),
             (r#"{"kind":"table","columns":["x","x"],"rows":[]}"#, "duplicate column"),
             (r#"{"kind":"crate_set","packages":["blaze-anchor","missing"]}"#, "unknown or duplicate"),
             (r#"{"kind":"crate_set","packages":["blaze-anchor","blaze-anchor"]}"#, "unknown or duplicate"),
@@ -2582,6 +2583,33 @@ fn session_frames_reject_prefixes_and_excess_diagnostics() {
     let erased = Erased::new(&counting);
     let alloc = erased.handle();
     with alloc = alloc {
+        let ping = br#"{"op":"ping"}"#;
+        let mut line = CompactVec::from_elem(b' ', crate::MAX_SESSION_FRAME_BYTES - ping.len());
+        line.extend_from_slice(ping);
+        line.push(b'\r');
+        crate::decode_session_request(line.as_slice())
+            .map(|req| req.free())
+            .expect_err("a lone CR cannot extend the frame budget")
+            .free();
+        line.push(b'\n');
+        crate::decode_session_request(line.as_slice())
+            .unwrap_or_else(|err| unexpected(err, "exact cap plus CRLF"))
+            .free();
+        line.free();
+        for bad in [
+            br#"{"op":"eval","code":"x\u0000","reset":true}"#.as_slice(),
+            b"{\"op\":\"eval\",\"code\":\"\xff\"}",
+            b"{\"op\":\n\"reset\"}",
+            b"{\"op\":\"close\"}\n\n",
+        ] {
+            crate::decode_session_request(bad)
+                .map(|req| req.free())
+                .expect_err("malformed request must not reach dispatch")
+                .free();
+        }
+        crate::decode_session_request(br#"{"op":"eval","code":"x\r\n\ty"}"#)
+            .unwrap_or_else(|err| unexpected(err, "escaped source whitespace"))
+            .free();
         let frame = br#"{"op":"eval","code":"x"}"#;
         crate::decode_session_request(frame)
             .unwrap_or_else(|err| unexpected(err, "complete frame"))

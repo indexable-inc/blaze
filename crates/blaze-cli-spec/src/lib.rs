@@ -273,12 +273,21 @@ impl<'a> CliSpec<'a> {
     }
 }
 
+// Completion names are inserted as a single unquoted word.
+fn literal_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':'))
+}
+
 /// Binaries a thin host driver must NEVER execute with `--help` (destructive, privileged, or TUI);
 /// they still get completion from fish completions, `man`, and curated manual specs.
 pub fn is_unsafe_to_exec_help(cmd: &str) -> bool {
+    if cmd.chars().any(char::is_control) {
+        return true;
+    }
+    let cmd = cmd.rsplit(['/', '\\']).next().unwrap_or("");
     matches!(
         cmd,
-        "rm" | "rmdir"
+        "" | "." | ".." | "rm" | "rmdir"
             | "dd"
             | "mkfs"
             | "fdisk"

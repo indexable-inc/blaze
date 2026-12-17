@@ -11,6 +11,30 @@ use crate::span::{Span, line_col};
 // Diagnostics can quote entire input tokens, including a rejected script.
 const MAX_DIAGNOSTIC_BYTES: usize = 4096;
 
+// Error text, source excerpts and help can all contain terminal commands.
+// Count the same escaped characters when placing the underline.
+struct Escaped<'s>(&'s str);
+
+impl Escaped<'_> {
+    fn width(&self) -> usize {
+        self.0.chars().map(|ch| if ch.is_control() { ch.escape_debug().count() } else { 1 }).sum()
+    }
+}
+
+impl fmt::Display for Escaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use core::fmt::Write as _;
+        for ch in self.0.chars() {
+            if ch.is_control() {
+                write!(f, "{}", ch.escape_debug())?;
+            } else {
+                f.write_char(ch)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Diagnostic<'s, 'a>(&'s mut Scoped<'a, String>);
 
 impl fmt::Write for Diagnostic<'_, '_> {
@@ -111,7 +135,7 @@ impl<'a> ShellError<'a> {
 
     /// Format a single-line summary plus source underline into `out` for plain-text consumers.
     pub fn format_with_source(&self, src: &str, out: &mut impl fmt::Write) -> fmt::Result {
-        writeln!(out, "error[{}]: {}", self.kind.as_str(), self.message.as_str())?;
+        writeln!(out, "{self}")?;
         if src.len() > crate::MAX_BYTES {
             writeln!(out, "  --> byte {} (source too large to display)", self.span.start)?;
         } else if !src.is_empty() {
@@ -131,23 +155,23 @@ impl<'a> ShellError<'a> {
             }
             let prefix = if start > lc.line_start { "..." } else { "" };
             let suffix = if end < lc.line_end { "..." } else { "" };
-            let line_text = &src[start..end];
+            let line_text = Escaped(&src[start..end]);
             writeln!(out, "  --> line {}:{}", lc.line, lc.col)?;
             writeln!(out, "   |")?;
             writeln!(out, "{:>2} | {prefix}{line_text}{suffix}", lc.line)?;
             write!(out, "   | ")?;
-            let col0 = prefix.len() + src[start..at].chars().count();
+            let col0 = prefix.len() + Escaped(&src[start..at]).width();
             for _ in 0..col0 {
                 out.write_char(' ')?;
             }
-            let caret_len = self.span.slice(&src[..end]).chars().count().max(1);
+            let caret_len = Escaped(self.span.slice(&src[..end])).width().max(1);
             for _ in 0..caret_len {
                 out.write_char('^')?;
             }
             writeln!(out)?;
         }
         if let Some(help) = &self.help {
-            writeln!(out, "   = help: {}", help.as_str())?;
+            writeln!(out, "   = help: {}", Escaped(help.as_str()))?;
         }
         Ok(())
     }
@@ -155,6 +179,6 @@ impl<'a> ShellError<'a> {
 
 impl fmt::Display for ShellError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "error[{}]: {}", self.kind.as_str(), self.message.as_str())
+        write!(f, "error[{}]: {}", self.kind.as_str(), Escaped(self.message.as_str()))
     }
 }

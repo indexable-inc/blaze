@@ -37,6 +37,22 @@ fn initialize_notification_and_ping_lifecycle() {
     with alloc = erased.handle() {
         let mut core = McpCore::with_version("0.9.0-test");
         assert!(!core.is_initialized());
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":42}}"#),
+            ERR_INVALID_PARAMS,
+            Some("protocolVersion"),
+        );
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","method":"initialize","id":2,"params":{"capabilities":[]}}"#),
+            ERR_INVALID_PARAMS,
+            Some("capabilities"),
+        );
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","method":"initialize","id":3,"params":{"clientInfo":{"name":"bad\u0000name"}}}"#),
+            ERR_INVALID_PARAMS,
+            Some("clientInfo"),
+        );
+        assert!(!core.is_initialized());
 
         let step = core.step(
             br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"test"}}}"#,
@@ -260,6 +276,27 @@ fn invalid_envelopes_unknown_methods_and_oversized_frames() {
         let mut core = McpCore::new();
 
         assert_error_code(core.step(b"{not valid json"), ERR_PARSE, None);
+        assert_error_code(core.step(b"\"\xff\""), ERR_PARSE, None);
+        assert_error_code(core.step(b"\"raw\tcontrol\""), ERR_PARSE, None);
+        let step = core.step(br#"{"jsonrpc":"2.0","id":17,"method":"p\u0000ing"}"#);
+        assert!(matches!(&step, Step::Reply(s) if s.as_str().contains(r#""id":17,"#)));
+        assert_error_code(step, ERR_INVALID_REQUEST, Some("method"));
+        let step = core.step(br#"{"jsonrpc":"2.0","method":"p\u0000ing"}"#);
+        assert!(matches!(step, Step::NoReply));
+        step.free();
+        let step = core.step(br#"{"jsonrpc":"2.0","id":"bad\u0000id","method":"ping"}"#);
+        assert!(matches!(&step, Step::Reply(s) if s.as_str().contains(r#""id":null,"#)));
+        assert_error_code(step, ERR_INVALID_REQUEST, Some("id"));
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","id":18,"method":"tools/list","params":{"cursor":"x\n"}}"#),
+            ERR_INVALID_PARAMS,
+            Some("cursor"),
+        );
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"blaze_eval","arguments":{"code":"a\u0000b","reset":true}}}"#),
+            ERR_INVALID_PARAMS,
+            Some("control"),
+        );
         assert_error_code(core.step(b"[1, 2, 3]"), ERR_INVALID_REQUEST, None);
         assert_error_code(
             core.step(br#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#),
@@ -607,6 +644,17 @@ fn only_notifications_can_skip_the_initialized_reply() {
             Some("notifications/initialized"),
         );
         assert!(!core.is_initialized());
+        let step = core.step(br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":{"progressToken":"x\t"}}}"#);
+        assert!(matches!(step, Step::NoReply));
+        step.free();
+        let step = core.step(br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"extra":true}}"#);
+        assert!(matches!(step, Step::NoReply));
+        step.free();
+        assert!(!core.is_initialized());
+        let step = core.step(br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":{}}}"#);
+        assert!(matches!(step, Step::NoReply));
+        step.free();
+        assert!(core.is_initialized());
     }
     counting.assert_empty();
 }

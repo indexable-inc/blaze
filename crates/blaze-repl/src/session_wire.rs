@@ -21,6 +21,7 @@ use blaze_json::{
 use blaze_own::cap::CompactString;
 use blaze_own::{Alloc, DropWith, String as WireString, replace_linear};
 
+use crate::pipeline::charge_text;
 use crate::{EvalResponse, OutputFormat, ReplEdition, decode_eval_response};
 
 /// Folder beneath `<HOME>/.blaze` holding `.blzrepl` snapshots and private `0600` `.sock` files.
@@ -164,6 +165,30 @@ pub fn session_socket_rel(
     Ok(out)
 }
 
+/// Validate decoded source before dispatching an eval that may reset the session.
+/// Preserve multiline source and indentation, including CRLF.
+pub fn validate_session_code(code: &str) -> Result<(), &'static str> {
+    if code.chars().any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n')) {
+        return Err("session code contains a control character");
+    }
+    Ok(())
+}
+
+fn session_line<'a>(frame: &'a [u8]) -> Result<&'a [u8], CompactString> using alloc: Alloc<'_> {
+    // The socket reader strips LF itself. Accept its residual CR, but discount
+    // the terminator from the byte budget only when LF proves it is complete.
+    let line = frame.strip_suffix(b"\n").unwrap_or(frame);
+    let payload = line.strip_suffix(b"\r").unwrap_or(line);
+    let charged = if frame.ends_with(b"\n") { payload.len() } else { frame.len() };
+    if charged > MAX_SESSION_FRAME_BYTES {
+        return Err(CompactString::from_str("session frame exceeds MAX_SESSION_FRAME_BYTES"));
+    }
+    if payload.contains(&b'\n') || payload.contains(&b'\r') {
+        return Err(CompactString::from_str("unexpected line break in session frame"));
+    }
+    Ok(payload)
+}
+
 /// Client-to-worker request over the private `0600` Unix domain socket.
 #[blaze::linear]
 pub enum SessionRequest {
@@ -253,9 +278,11 @@ pub fn encode_session_request(
     let mut map = Map::new_in(alloc);
     match req {
         SessionRequest::Eval { code, reset, edition, format } => {
-            if code.len() > MAX_SESSION_FRAME_BYTES {
+            let mut left = MAX_SESSION_FRAME_BYTES;
+            if !charge_text(code.as_str(), &mut left) {
                 return Err(CompactString::from_str("session code exceeds MAX_SESSION_FRAME_BYTES"));
             }
+            validate_session_code(code.as_str()).map_err(|msg| CompactString::from_str(msg))?;
             put_str(&mut map, "op", "eval", &alloc);
             put_str(&mut map, "code", code.as_str(), &alloc);
             map.insert(WireString::from_str_in("reset", alloc), Value::Bool(*reset));
@@ -285,9 +312,7 @@ pub fn encode_session_request(
 pub fn decode_session_request(
     frame: &[u8],
 ) -> Result<SessionRequest, CompactString> using alloc: Alloc<'_> {
-    if frame.len() > MAX_SESSION_FRAME_BYTES {
-        return Err(CompactString::from_str("session frame exceeds MAX_SESSION_FRAME_BYTES"));
-    }
+    let frame = session_line(frame)?;
     let val = read_frame(frame, 1).map_err(|err| {
         CompactString::from_str(blaze_own::format_in!(alloc, "{err}").as_str())
     })?;
@@ -296,7 +321,9 @@ pub fn decode_session_request(
     let parsed: Result<(), ShapeError<Alloc<'_>>> = cursor.fields(|f| {
         let req = match f.cursor("op")?.one_of(&["eval", "reset", "close", "ping"])? {
             0 => {
-                let code = f.cursor("code")?.text()?;
+                let source = f.cursor("code")?;
+                let code = source.text()?;
+                validate_session_code(code).map_err(|msg| source.invalid("code", &msg))?;
                 let reset = match f.cursor_opt("reset")? {
                     Some(c) => c.bool()?,
                     None => false,
@@ -353,12 +380,12 @@ pub fn encode_session_reply(
             if resp.diagnostics.len() > MAX_SESSION_DIAGNOSTICS {
                 return Err(CompactString::from_str("too many session diagnostics"));
             }
-            // Raw text is a lower bound. The final size check also counts escapes and keys.
+            // Budget escaped payloads before serialization. The final check also counts keys.
             let mut left = MAX_SESSION_FRAME_BYTES;
             let mut charge = |s: &CompactString| {
-                left = left.checked_sub(s.len()).ok_or_else(|| {
-                    CompactString::from_str("session response exceeds MAX_SESSION_FRAME_BYTES")
-                })?;
+                if !charge_text(s.as_str(), &mut left) {
+                    return Err(CompactString::from_str("session response exceeds MAX_SESSION_FRAME_BYTES"));
+                }
                 Ok::<(), CompactString>(())
             };
             charge(&resp.stdout)?;
@@ -393,7 +420,8 @@ pub fn encode_session_reply(
         }
         SessionReply::Closed => put_str(&mut map, "kind", "closed", &alloc),
         SessionReply::Error(msg) => {
-            if msg.len() > MAX_SESSION_FRAME_BYTES {
+            let mut left = MAX_SESSION_FRAME_BYTES;
+            if !charge_text(msg.as_str(), &mut left) {
                 return Err(CompactString::from_str("session error exceeds MAX_SESSION_FRAME_BYTES"));
             }
             put_str(&mut map, "kind", "error", &alloc);
@@ -417,9 +445,7 @@ pub fn encode_session_reply(
 pub fn decode_session_reply(
     frame: &[u8],
 ) -> Result<SessionReply, CompactString> using alloc: Alloc<'_> {
-    if frame.len() > MAX_SESSION_FRAME_BYTES {
-        return Err(CompactString::from_str("session reply exceeds MAX_SESSION_FRAME_BYTES"));
-    }
+    let frame = session_line(frame)?;
     let val = read_frame(frame, 4).map_err(|err| {
         CompactString::from_str(blaze_own::format_in!(alloc, "{err}").as_str())
     })?;

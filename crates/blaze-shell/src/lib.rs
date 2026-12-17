@@ -1,8 +1,9 @@
 //! `blaze-shell`: native macOS GUI shell library & application.
 //!
-//! All GPU-independent modules (`theme`, `blocks`, `prompt`, `editor`, `view`, `layout`,
-//! `rust_cell`, `host`) compile and are unit-tested on every platform without requiring Metal.
+//! Linux and macOS provide the POSIX process and socket APIs used by the runtime.
+//! The portable configuration parser lives in `blaze-shell-config`.
 
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 #![feature(register_tool)]
 #![register_tool(blaze)]
 
@@ -36,6 +37,119 @@ pub mod view;
 pub mod yazi;
 pub mod zoxide;
 
+use blaze_sys::posix::proc::{WaitFlags, wait_pid};
+
+/// The worker closure owns this guard even when thread creation fails and
+/// drops the closure on the caller. Only a terminal status or ECHILD disarms it.
+struct PendingChild(Option<std::process::Child>, ChildScope);
+
+enum ChildScope {
+    Process,
+    Group,
+}
+
+/// Only signal the group while its leader remains unreaped, pinning its PID.
+fn signal_group(pid: u32, signal: i32) -> Result<(), blaze_sys::Errno> {
+    let group = i32::try_from(pid).map_err(|_| blaze_sys::Errno::Inval)?;
+    if group <= 1 {
+        return Err(blaze_sys::Errno::Inval);
+    }
+    match blaze_sys::posix::signal::kill(-group, signal) {
+        Ok(()) | Err(blaze_sys::Errno::Srch) => Ok(()),
+        Err(errno) => Err(errno),
+    }
+}
+
+impl PendingChild {
+    fn wait_call<T>(
+        &mut self,
+        call: impl Fn(i32) -> Result<T, blaze_sys::Errno>,
+    ) -> std::io::Result<T> {
+        let Some(child) = &self.0 else {
+            return Err(std::io::Error::other("child already reaped"));
+        };
+        let pid = i32::try_from(child.id()).map_err(std::io::Error::other)?;
+        loop {
+            match call(pid) {
+                Err(blaze_sys::Errno::Intr) => continue,
+                Err(errno) => {
+                    if errno == blaze_sys::Errno::Child {
+                        self.0 = None;
+                    }
+                    return Err(std::io::Error::from_raw_os_error(i32::from(errno.raw())));
+                }
+                Ok(result) => return Ok(result),
+            }
+        }
+    }
+
+    /// Leave the leader waitable until the owner has finished signalling the group.
+    fn observe_exit(&mut self) -> std::io::Result<()> {
+        use blaze_sys::posix::proc::{Ended, wait_id};
+
+        let flags = WaitFlags::EXITED | WaitFlags::NO_WAIT;
+        let Some(status) = self.wait_call(|pid| wait_id(pid, flags))? else {
+            return Err(std::io::Error::other("blocking waitid returned no status"));
+        };
+        match status.ended {
+            Ended::Exited(_) | Ended::Signaled(_) => Ok(()),
+            Ended::Other(code, status) => Err(std::io::Error::other(
+                format!("unexpected waitid event {code} with status {status}"),
+            )),
+        }
+    }
+
+    fn poll(&mut self, flags: WaitFlags) -> std::io::Result<Option<std::process::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+
+        loop {
+            match self.wait_call(|pid| wait_pid(pid, flags))? {
+                None => return Ok(None),
+                Some((_, status)) => {
+                    // A traced stop must not become a cached Child::wait result.
+                    if status.exit_code().is_some() || status.signal().is_some() {
+                        self.0 = None;
+                        return Ok(Some(std::process::ExitStatus::from_raw(status.0)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.poll(WaitFlags::NONE)?.ok_or_else(|| std::io::Error::other("blocking wait returned no status"))
+    }
+}
+
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        use std::io::Write;
+
+        if let Some(child) = &mut self.0 {
+            let pid = child.id();
+            if let ChildScope::Group = self.1 {
+                if let Err(e) = signal_group(pid, blaze_sys::posix::signal::SIGKILL) {
+                    let _ = writeln!(std::io::stderr(), "blaze-shell: failed stopping group {pid}: {e:?}");
+                }
+            }
+            if let Err(e) = child.kill() {
+                let _ = writeln!(std::io::stderr(), "blaze-shell: failed stopping child {pid}: {e}");
+            }
+            if let Err(e) = self.wait() {
+                let _ = writeln!(std::io::stderr(), "blaze-shell: failed reaping child {pid}: {e}");
+            }
+        }
+    }
+}
+
+/// Run a command with inherited or null stdout and stderr until it exits.
+/// Close piped stdin immediately. This wait does not drain output pipes.
+pub fn run_to_exit(command: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = command.spawn()?;
+    drop(child.stdin.take());
+    PendingChild(Some(child), ChildScope::Process).wait()
+}
+
 #[derive(Clone, Copy)]
 enum CaptureLimit {
     Prefix(usize),
@@ -62,7 +176,9 @@ fn capture_command(
     stderr.set_nonblocking(true)?;
     command.stdout(Stdio::from(OwnedFd::from(out_writer)));
     command.stderr(Stdio::from(OwnedFd::from(err_writer)));
-    let mut child = command.spawn()?;
+    let mut process = command.spawn()?;
+    drop(process.stdin.take());
+    let mut child = PendingChild(Some(process), ChildScope::Process);
     drop(command); // Release our copies of both writers before waiting for EOF.
 
     let mut streams = [Some(stdout), Some(stderr)];
@@ -100,7 +216,7 @@ fn capture_command(
                 }
             }
             if status.is_none() {
-                status = child.try_wait()?;
+                status = child.poll(WaitFlags::NO_HANG)?;
             }
             if let Some(exit) = status {
                 if streams.iter().all(Option::is_none) {
@@ -112,10 +228,10 @@ fn capture_command(
             }
         }
     })();
-    if result.is_err() && status.is_none() {
+    if let Some(process) = &mut child.0 {
         drop(streams);
-        if let Err(e) = child.kill() {
-            let id = child.id();
+        if let Err(e) = process.kill() {
+            let id = process.id();
             eprintln!("blaze-shell: failed stopping child {id}: {e}");
             // A failed kill does not imply exit. Keep the deadline on the caller.
             let _reaper = std::thread::Builder::new().spawn(move || {

@@ -686,6 +686,23 @@ impl<'a> CommandOutput<'a> {
         }
     }
 
+    /// Decode the whole stream before passing it to a text consumer. Display
+    /// placeholders for binary output must never become data or arguments.
+    pub(crate) fn try_stdout_string(
+        &self,
+        span: Span,
+        alloc: Alloc<'a>,
+    ) -> Result<Scoped<'a, String>, ShellError<'a>> {
+        if !self.fits_capture() {
+            return Err(ShellError::new(ErrorKind::Budget, span, "output limit exceeded", alloc));
+        }
+        let raw = self.stdout_bytes(alloc);
+        let text = core::str::from_utf8(raw.as_slice()).map_err(|err| {
+            ShellError::formatted(ErrorKind::Format, span, format_args!("invalid stdout UTF-8: {err}"), alloc)
+        })?;
+        Ok(Scoped::new(with alloc = alloc { String::from_str(text) }, alloc))
+    }
+
     pub fn stdout_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
         let mut out = Scoped::new(String::new(), alloc);
         if self.write_stream(OutputStream::Stdout, &mut out, alloc).is_err() {
@@ -1098,11 +1115,18 @@ impl<'a> Value<'a> {
 
     /// Compact single-cell display string (for table cells, string interpolation, `to text`).
     pub fn format_cell(&self, out: &mut impl fmt::Write) -> fmt::Result {
-        if matches!(self, Value::String(_) | Value::Path { .. } | Value::CellPath(_) | Value::Error(_))
-            && self.measure(1, VALUE_BUDGET, &mut None).is_none()
-        {
+        if !self.fits_display() {
             return out.write_str("<display limit exceeded>");
         }
+        self.write_cell(out)
+    }
+
+    fn fits_display(&self) -> bool {
+        !matches!(self, Value::String(_) | Value::Path { .. } | Value::CellPath(_) | Value::Error(_))
+            || self.measure(1, VALUE_BUDGET, &mut None).is_some()
+    }
+
+    fn write_cell(&self, out: &mut impl fmt::Write) -> fmt::Result {
         match self {
             Value::Nothing => Ok(()),
             Value::Bool(b) => write!(out, "{b}"),
@@ -1150,8 +1174,38 @@ impl<'a> Value<'a> {
                 }
                 Ok(())
             }
-            Value::Error(e) => write!(out, "error[{}]: {}", e.kind.as_str(), e.message.as_str()),
+            Value::Error(e) => write!(out, "{}", &**e),
         }
+    }
+
+    pub(crate) fn try_display_string(
+        &self,
+        span: Span,
+        alloc: Alloc<'a>,
+    ) -> Result<Scoped<'a, String>, ShellError<'a>> {
+        if let Value::Output(o) = self {
+            return o.try_stdout_string(span, alloc);
+        }
+        if let Value::Binary(bytes) = self {
+            if bytes.len() > MAX_BYTES {
+                return Err(ShellError::new(ErrorKind::Budget, span, "binary exceeds byte limit", alloc));
+            }
+            let text = core::str::from_utf8(bytes.as_ref()).map_err(|err| {
+                ShellError::formatted(ErrorKind::Format, span, format_args!("invalid binary UTF-8: {err}"), alloc)
+            })?;
+            return Ok(Scoped::new(with alloc = alloc { String::from_str(text) }, alloc));
+        }
+        if !self.fits_display() {
+            return Err(ShellError::new(ErrorKind::Budget, span, "display limit exceeded", alloc));
+        }
+        let mut text = Scoped::new(String::new(), alloc);
+        self.write_cell(&mut text).map_err(|_| {
+            ShellError::new(ErrorKind::Format, span, "value formatting failed", alloc)
+        })?;
+        if text.len() > MAX_BYTES {
+            return Err(ShellError::new(ErrorKind::Budget, span, "display limit exceeded", alloc));
+        }
+        Ok(text)
     }
 
     pub fn to_display_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {

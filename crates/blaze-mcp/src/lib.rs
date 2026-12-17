@@ -269,7 +269,15 @@ impl McpCore {
         let id: Option<RequestId> = match map.get("id") {
             None => None,
             Some(Value::Int(n)) => Some(RequestId::Int(*n)),
-            Some(Value::Text(s)) => Some(RequestId::Text(CompactString::from_str(s.as_str()))),
+            Some(Value::Text(s)) => {
+                if s.as_str().contains('\0') {
+                    return Step::Reply(encode_null_error_in(
+                        ERR_INVALID_REQUEST,
+                        "invalid request: `id` contains NUL",
+                    ));
+                }
+                Some(RequestId::Text(CompactString::from_str(s.as_str())))
+            }
             Some(Value::Null) => Some(RequestId::Null),
             Some(Value::Bool(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_)) => {
                 return Step::Reply(encode_null_error_in(
@@ -330,45 +338,68 @@ impl McpCore {
         };
 
         let params = map.get("params");
+        let protocol_string = |value: &Value<Alloc<'a>>| {
+            value.as_str().is_some_and(|s| !s.chars().any(char::is_control))
+        };
+        let valid_meta = match params.and_then(Value::as_map).and_then(|p| p.get("_meta")) {
+            None => true,
+            Some(meta) => meta.as_map().is_some_and(|fields| match fields.get("progressToken") {
+                None | Some(Value::Int(_) | Value::Float(_)) => true,
+                Some(token) => protocol_string(token),
+            }),
+        };
 
         // Notifications have no `id` and MUST NEVER receive a reply per JSON-RPC 2.0.
         let Some(req_id) = id else {
-            if method == "notifications/initialized" && matches!(params, None | Some(Value::Map(_))) {
+            let only_meta = match params {
+                None => true,
+                Some(p) => p.as_map().is_some_and(|m| m.iter().all(|(k, _)| k == "_meta")),
+            };
+            if method == "notifications/initialized" && only_meta && valid_meta {
                 self.initialized = true;
             }
             return Step::NoReply;
         };
 
+        if method.chars().any(char::is_control) {
+            let reply = encode_error_in(
+                &req_id,
+                ERR_INVALID_REQUEST,
+                "invalid request: `method` contains a control character",
+            );
+            req_id.free();
+            return Step::Reply(reply);
+        }
+
         // MCP metadata belongs to the request, never to the tool's argument schema.
-        if matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") {
-            if let Some(meta) = params.and_then(Value::as_map).and_then(|p| p.get("_meta")) {
-                let valid = match meta.as_map() {
-                    Some(fields) => matches!(
-                        fields.get("progressToken"),
-                        None | Some(Value::Int(_) | Value::Float(_) | Value::Text(_))
-                    ),
-                    None => false,
-                };
-                if !valid {
-                    let reply = encode_error_in(
-                        &req_id,
-                        ERR_INVALID_PARAMS,
-                        "invalid params: `_meta` must be an object with an optional string or number progressToken",
-                    );
-                    req_id.free();
-                    return Step::Reply(reply);
-                }
-            }
+        if !valid_meta && matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") {
+            let reply = encode_error_in(
+                &req_id,
+                ERR_INVALID_PARAMS,
+                "invalid params: `_meta` requires an object with optional number or control-free string progressToken",
+            );
+            req_id.free();
+            return Step::Reply(reply);
         }
 
         match method {
             "initialize" => {
                 if let Some(p) = params {
-                    if !matches!(p, Value::Map(_)) {
+                    let valid = p.as_map().is_some_and(|fields| {
+                        fields.get("protocolVersion").map_or(true, protocol_string)
+                            && fields.get("capabilities").map_or(true, |v| v.as_map().is_some())
+                            && fields.get("clientInfo").map_or(true, |v| {
+                                v.as_map().is_some_and(|info| {
+                                    info.get("name").map_or(true, protocol_string)
+                                        && info.get("version").map_or(true, protocol_string)
+                                })
+                            })
+                    });
+                    if !valid {
                         let reply = encode_error_in(
                             &req_id,
                             ERR_INVALID_PARAMS,
-                            "invalid params: `initialize` params must be an object",
+                            "invalid params: expected an initialize object with valid protocolVersion, capabilities and clientInfo fields",
                         );
                         req_id.free();
                         return Step::Reply(reply);
@@ -411,11 +442,11 @@ impl McpCore {
                                 req_id.free();
                                 return Step::Reply(reply);
                             }
-                            if k == "cursor" && value.as_str().is_none() {
+                            if k == "cursor" && !protocol_string(value) {
                                 let reply = encode_error_in(
                                     &req_id,
                                     ERR_INVALID_PARAMS,
-                                    "invalid params: `tools/list` cursor must be a string",
+                                    "invalid params: `tools/list` cursor must be a string without control characters",
                                 );
                                 req_id.free();
                                 return Step::Reply(reply);
@@ -528,12 +559,19 @@ fn decode_eval_tool_call<'a>(
     });
 
     match parsed {
-        Ok((code, reset, edition)) => Step::CallEval {
-            id,
-            code: CompactString::from_str(code.as_str()),
-            reset,
-            edition,
-        },
+        Ok((code, reset, edition)) => {
+            if let Err(reason) = blaze_repl::validate_session_code(code.as_str()) {
+                let reply = encode_error_in(&id, ERR_INVALID_PARAMS, reason);
+                id.free();
+                return Step::Reply(reply);
+            }
+            Step::CallEval {
+                id,
+                code: CompactString::from_str(code.as_str()),
+                reset,
+                edition,
+            }
+        }
         Err(err) => {
             let msg = format_in!(alloc, "invalid `blaze_eval` arguments: {err}");
             let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());

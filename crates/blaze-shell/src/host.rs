@@ -5,11 +5,13 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,9 +25,10 @@ use blaze_sh::{
     ExternalResult, FileKind, FsOp, Nanos, OutputChunk, OutputStream, ProcEntry, Request,
     Scoped, ShellError, Span, Step, StreamChunk, SysSnapshot,
 };
+use blaze_sys::posix::io::{PollEvents, PollFd, poll, set_nonblocking};
 use blaze_sys::posix::signal::{SIGINT, SIGKILL, SIGTERM};
 
-use crate::rust_cell;
+use crate::{ChildScope, PendingChild, rust_cell};
 
 /// Hard read cap per `open` / `ReadFile` call so a giant file cannot exhaust memory (rule 18).
 const MAX_READ_BYTES: u64 = 64 << 20;
@@ -290,8 +293,9 @@ fn handle_request(
             }
         }
         Request::WriteFile { path, bytes, append } => {
-            let resolved = resolve_path(path.as_str(), cur_cwd, home);
-            match write_file_bytes(&resolved, bytes.as_slice(), append) {
+            let result = mutation_path(path.as_str(), cur_cwd, home)
+                .and_then(|resolved| write_file_bytes(&resolved, bytes.as_slice(), append));
+            match result {
                 Ok(()) => Answer::Ok,
                 Err(msg) => Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, &msg, alloc)),
             }
@@ -462,11 +466,29 @@ pub fn resolve_path(raw: &str, cwd: &str, home: &str) -> PathBuf {
     }
     if !home.is_empty() {
         if let Some(rest) = raw.strip_prefix("~/") {
-            return Path::new(home).join(rest);
+            return Path::new(home).join(rest.trim_start_matches('/'));
         }
     }
     let p = Path::new(raw);
     if p.is_absolute() { p.to_path_buf() } else { Path::new(cwd).join(p) }
+}
+
+fn mutation_path(raw: &str, cwd: &str, home: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("expected a nonempty path without NUL bytes".to_owned());
+    }
+    Ok(resolve_path(raw, cwd, home))
+}
+
+fn removal_path(raw: &str, cwd: &str, home: &str) -> Result<PathBuf, String> {
+    // Path::components normalizes away a final dot. Inspect the original
+    // operand before resolution, then guard the expanded HOME as well.
+    let reserved = |s: &str| matches!(s.trim_end_matches('/').rsplit('/').next(), Some("" | "." | ".."));
+    let path = mutation_path(raw, cwd, home)?;
+    if reserved(raw) || !path.to_str().is_some_and(|s| !reserved(s)) {
+        return Err(format!("refusing to remove or move root, . or .. in `{raw}`"));
+    }
+    Ok(path)
 }
 
 fn file_kind_from_meta(meta: &fs::Metadata) -> FileKind {
@@ -598,8 +620,8 @@ fn write_file_bytes(path: &Path, bytes: &[u8], append: bool) -> Result<(), Strin
 fn run_fs_op(op: &FsOp<'_>, cwd: &str, home: &str) -> Result<(), String> {
     match op {
         FsOp::Cp { src, dst, recursive } => {
-            let s = resolve_path(src.as_str(), cwd, home);
-            let d = resolve_path(dst.as_str(), cwd, home);
+            let s = mutation_path(src.as_str(), cwd, home)?;
+            let d = mutation_path(dst.as_str(), cwd, home)?;
             if s.is_dir() {
                 if !*recursive {
                     return Err(format!("cp: `{}` is a directory (pass -r)", s.display()));
@@ -617,8 +639,8 @@ fn run_fs_op(op: &FsOp<'_>, cwd: &str, home: &str) -> Result<(), String> {
             }
         }
         FsOp::Mv { src, dst } => {
-            let s = resolve_path(src.as_str(), cwd, home);
-            let d = resolve_path(dst.as_str(), cwd, home);
+            let s = removal_path(src.as_str(), cwd, home)?;
+            let d = mutation_path(dst.as_str(), cwd, home)?;
             let target = if d.is_dir() {
                 if let Some(name) = s.file_name() { d.join(name) } else { d }
             } else {
@@ -628,7 +650,7 @@ fn run_fs_op(op: &FsOp<'_>, cwd: &str, home: &str) -> Result<(), String> {
                 .map_err(|e| format!("mv `{}` -> `{}`: {e}", s.display(), target.display()))
         }
         FsOp::Rm { path, recursive, force, permanent } => {
-            let p = resolve_path(path.as_str(), cwd, home);
+            let p = removal_path(path.as_str(), cwd, home)?;
             let meta = match fs::symlink_metadata(&p) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -657,7 +679,7 @@ fn run_fs_op(op: &FsOp<'_>, cwd: &str, home: &str) -> Result<(), String> {
             }
         }
         FsOp::Mkdir { path, parents } => {
-            let p = resolve_path(path.as_str(), cwd, home);
+            let p = mutation_path(path.as_str(), cwd, home)?;
             if *parents {
                 fs::create_dir_all(&p).map_err(|e| format!("mkdir `{}`: {e}", p.display()))
             } else {
@@ -665,7 +687,7 @@ fn run_fs_op(op: &FsOp<'_>, cwd: &str, home: &str) -> Result<(), String> {
             }
         }
         FsOp::Touch { path } => {
-            let p = resolve_path(path.as_str(), cwd, home);
+            let p = mutation_path(path.as_str(), cwd, home)?;
             OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -948,6 +970,13 @@ fn run_external_captured(
     let mut has_git_cfg = false;
     cmd.env_clear().env("PATH", DEFAULT_EXEC_PATH);
     for (k, v) in env.iter() {
+        if k.as_ref().is_empty() || k.as_ref().contains('=') {
+            return Err(ExternalError::Spawn {
+                program: program.to_owned(),
+                errno: None,
+                kind: std::io::ErrorKind::InvalidInput,
+            });
+        }
         match k.as_ref() {
             "NO_COLOR" if !v.as_ref().is_empty() => has_no_color = true,
             "TERM" => has_term = true,
@@ -1089,8 +1118,8 @@ enum RunEvent {
     Chunk(RunChunk),
     /// Only EOF proves this stream is complete.
     PipeClosed(Result<(), String>),
-    /// The reaper thread's `wait` returned.
-    Reaped(std::io::Result<ExitStatus>),
+    /// Keep the leader waitable until group signalling ends, pinning its PGID.
+    ExitObserved(std::io::Result<()>, PendingChild),
     /// [`RunWatch::cancel`].
     Cancel,
 }
@@ -1148,69 +1177,83 @@ fn run_child(
             Some((at, limit))
         }
     };
-    let mut child = cmd.spawn().map_err(|e| ExternalError::Spawn {
+    let spawn_error = |e: std::io::Error| ExternalError::Spawn {
         program: program.to_owned(),
         errno: e.raw_os_error(),
         kind: e.kind(),
-    })?;
+    };
+    // Closing the peer wakes every pipe worker, including on partial startup
+    // and when a descendant outside the process group keeps a pipe open.
+    let (wake, _run_lifetime) = UnixStream::pair().map_err(spawn_error)?;
+    let wake = Arc::new(wake);
+    let mut child = cmd.spawn().map_err(spawn_error)?;
     let pid = child.id();
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut child = PendingChild(Some(child), ChildScope::Group);
 
     let (tx, rx) = mpsc::channel::<RunEvent>();
-    let cancel_first = watch.is_some_and(|w| w.attach(program, pid, tx.clone()));
 
-    if let (Some(input), Some(mut pipe)) = (stdin_bytes, child.stdin.take()) {
+    if let (Some(input), Some(pipe)) = (stdin_bytes, stdin) {
+        let mut pipe = RunPipe::new(pipe, &wake).map_err(spawn_error)?;
         let data = input.to_vec();
         // A program that exits without reading its input closes the pipe: the write's error
         // is that, and the program's outcome says how it ended.
-        thread::spawn(move || {
+        thread::Builder::new().spawn(move || {
             let _ = pipe.write_all(&data);
-        });
+        }).map_err(spawn_error)?;
     }
     let mut pipes_open = 0u8;
-    if let Some(pipe) = child.stdout.take() {
+    if let Some(pipe) = stdout {
+        let pipe = RunPipe::new(pipe, &wake).map_err(spawn_error)?;
         pipes_open += 1;
-        spawn_reader(pipe, OutputStream::Stdout, MAX_STDOUT_BYTES, started, tx.clone());
+        spawn_reader(pipe, OutputStream::Stdout, MAX_STDOUT_BYTES, started, tx.clone()).map_err(spawn_error)?;
     }
-    if let Some(pipe) = child.stderr.take() {
+    if let Some(pipe) = stderr {
+        let pipe = RunPipe::new(pipe, &wake).map_err(spawn_error)?;
         pipes_open += 1;
-        spawn_reader(pipe, OutputStream::Stderr, MAX_STDERR_BYTES, started, tx.clone());
+        spawn_reader(pipe, OutputStream::Stderr, MAX_STDERR_BYTES, started, tx.clone()).map_err(spawn_error)?;
     }
     {
         let tx = tx.clone();
-        thread::spawn(move || {
-            let _ = tx.send(RunEvent::Reaped(child.wait()));
-        });
+        thread::Builder::new().spawn(move || {
+            let result = child.observe_exit();
+            let _ = tx.send(RunEvent::ExitObserved(result, child));
+        }).map_err(spawn_error)?;
     }
+    let cancel_first = watch.is_some_and(|w| w.attach(program, pid, tx.clone()));
     // `tx` stays alive here, so the channel never disconnects: the wait ends by its events.
 
     let mut chunks: Vec<RunChunk> = Vec::new();
     let mut capture_errors = Vec::new();
-    let mut reaped: Option<ExitStatus> = None;
+    let mut exited: Option<PendingChild> = None;
     let mut stop: Option<Stop> = None;
     let mut status_before_stop: Option<Result<ChildStatus, Box<ExternalError>>> = None;
-    let mut begin_stop = |why: StopWhy, signal: i32, reaped: bool| -> Result<Stop, ExternalError> {
-        if !reaped && matches!(snapshot, Snapshot::Take { .. }) {
+    let mut begin_stop = |why: StopWhy, signal: i32, exited: bool| -> Result<Stop, ExternalError> {
+        if !exited && matches!(snapshot, Snapshot::Take { .. }) {
             status_before_stop = Some(child_status(pid).map_err(Box::new));
         }
-        signal_group(program, pid, signal, reaped)?;
+        signal_group(program, pid, signal)?;
         Ok(Stop { why, signal, next_at: Instant::now() + STOP_GRACE })
     };
-    if cancel_first {
-        // The cancel came before the program started: it is the run's first event.
-        let _ = tx.send(RunEvent::Cancel);
-    }
+    // An earlier cancel takes precedence even if the workers already sent EOF.
+    let mut first = cancel_first.then_some(RunEvent::Cancel);
 
     let result = loop {
-        if reaped.is_some() && pipes_open == 0 {
+        if exited.is_some() && pipes_open == 0 {
             break Ok(());
         }
         let wake_at = match stop {
             Some(s) => Some(s.next_at),
             None => deadline.map(|(at, _)| at),
         };
-        let event = match wake_at {
-            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
-            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        let event = match first.take() {
+            Some(cancel) => Ok(cancel),
+            None => match wake_at {
+                Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            },
         };
         match event {
             Ok(RunEvent::Chunk(chunk)) => {
@@ -1225,23 +1268,23 @@ fn run_child(
                     capture_errors.push(reason);
                     // A watched child can ignore a broken pipe and keep running indefinitely.
                     if stop.is_none() {
-                        match begin_stop(StopWhy::CaptureFailed, SIGTERM, reaped.is_some()) {
+                        match begin_stop(StopWhy::CaptureFailed, SIGTERM, exited.is_some()) {
                             Ok(s) => stop = Some(s),
                             Err(e) => break Err(e),
                         }
                     }
                 }
             }
-            Ok(RunEvent::Reaped(Ok(status))) => reaped = Some(status),
-            Ok(RunEvent::Reaped(Err(e))) => {
+            Ok(RunEvent::ExitObserved(Ok(()), child)) => exited = Some(child),
+            Ok(RunEvent::ExitObserved(Err(e), _child)) => {
                 break Err(ExternalError::Wait { program: program.to_owned(), pid, errno: e.raw_os_error() });
             }
             Ok(RunEvent::Cancel) => {
                 // A second cancel while stopping changes nothing: the steps are already due.
-                // After the child is reaped, a cancel still reaches what it left in its group
+                // After the child exits, a cancel still reaches what it left in its group
                 // holding the pipes open.
                 if stop.is_none() {
-                    match begin_stop(StopWhy::Cancelled, SIGINT, reaped.is_some()) {
+                    match begin_stop(StopWhy::Cancelled, SIGINT, exited.is_some()) {
                         Ok(s) => stop = Some(s),
                         Err(e) => break Err(e),
                     }
@@ -1251,16 +1294,16 @@ fn run_child(
                 None => {
                     let Some((_, limit)) = deadline else { continue };
                     let why = StopWhy::DeadlinePassed { after: started.elapsed(), limit };
-                    match begin_stop(why, SIGTERM, reaped.is_some()) {
+                    match begin_stop(why, SIGTERM, exited.is_some()) {
                         Ok(s) => stop = Some(s),
                         Err(e) => break Err(e),
                     }
                 }
                 Some(s) if Instant::now() < s.next_at => {}
                 Some(s) if s.signal == SIGKILL => {
-                    if reaped.is_some() {
-                        // Reaped, but a process that left the group still holds a pipe: the
-                        // output read so far is the run's, and the readers end with that pipe.
+                    if exited.is_some() {
+                        // Exited, but a process that left the group still holds a pipe: the
+                        // output read so far is the run's. Dropping the wake peer ends the readers.
                         break Ok(());
                     }
                     break Err(ExternalError::Unreaped {
@@ -1272,7 +1315,7 @@ fn run_child(
                 Some(s) => {
                     let (signal, wait) =
                         if s.signal == SIGINT { (SIGTERM, STOP_GRACE) } else { (SIGKILL, REAP_AFTER_KILL) };
-                    if let Err(e) = signal_group(program, pid, signal, reaped.is_some()) {
+                    if let Err(e) = signal_group(program, pid, signal) {
                         break Err(e);
                     }
                     stop = Some(Stop { why: s.why, signal, next_at: Instant::now() + wait });
@@ -1289,20 +1332,23 @@ fn run_child(
     result?;
 
     let elapsed = started.elapsed();
-    let outcome = match (stop, reaped) {
-        (Some(Stop { why: StopWhy::Cancelled, signal, .. }), _) => ExternalOutcome::Cancelled { signal },
-        (Some(Stop { why: StopWhy::DeadlinePassed { after, limit }, .. }), _) => {
+    let Some(mut child) = exited else {
+        return Err(ExternalError::Wait { program: program.to_owned(), pid, errno: None });
+    };
+    let status = child.wait().map_err(|e| ExternalError::Wait {
+        program: program.to_owned(), pid, errno: e.raw_os_error(),
+    })?;
+    let outcome = match stop {
+        Some(Stop { why: StopWhy::Cancelled, signal, .. }) => ExternalOutcome::Cancelled { signal },
+        Some(Stop { why: StopWhy::DeadlinePassed { after, limit }, .. }) => {
             ExternalOutcome::DeadlinePassed { after: Nanos(nanos_of(after)), limit: Nanos(nanos_of(limit)) }
         }
-        (None | Some(Stop { why: StopWhy::CaptureFailed, .. }), Some(status)) => match (status.code(), status.signal()) {
+        None | Some(Stop { why: StopWhy::CaptureFailed, .. }) => match (status.code(), status.signal()) {
             (Some(code), _) => ExternalOutcome::Exited(code),
             (None, Some(signal)) => ExternalOutcome::Signaled(signal),
             // A traced child can report a stop instead of a terminal wait status.
             (None, None) => return Err(ExternalError::Wait { program: program.to_owned(), pid, errno: None }),
         },
-        (None | Some(Stop { why: StopWhy::CaptureFailed, .. }), None) => {
-            unreachable!("the wait ends only with the child reaped or stopped")
-        }
     };
     // Reap before reporting incomplete capture. A stopped run deliberately keeps its prefix.
     if matches!(stop, Some(Stop { why: StopWhy::CaptureFailed, .. })) {
@@ -1333,6 +1379,58 @@ fn program_base(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
 }
 
+/// Only the parent endpoint is nonblocking. Wait for either pipe readiness
+/// or the end of the run whenever the operation would otherwise block.
+struct RunPipe<P> {
+    pipe: P,
+    wake: Arc<UnixStream>,
+}
+
+impl<P: AsRawFd> RunPipe<P> {
+    fn new(pipe: P, wake: &Arc<UnixStream>) -> std::io::Result<Self> {
+        set_nonblocking(blaze_sys::Fd::new(pipe.as_raw_fd()), true)
+            .map_err(|e| std::io::Error::from_raw_os_error(i32::from(e.raw())))?;
+        Ok(Self { pipe, wake: Arc::clone(wake) })
+    }
+
+    fn transfer(
+        &mut self,
+        events: PollEvents,
+        mut op: impl FnMut(&mut P) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        loop {
+            match op(&mut self.pipe) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+            let mut fds = [
+                PollFd::new(blaze_sys::Fd::new(self.pipe.as_raw_fd()), events),
+                PollFd::new(blaze_sys::Fd::new(self.wake.as_raw_fd()), PollEvents::IN),
+            ];
+            poll(&mut fds, None).map_err(|e| std::io::Error::from_raw_os_error(i32::from(e.raw())))?;
+            if fds[1].found() != PollEvents::NONE {
+                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "capture ended"));
+            }
+        }
+    }
+}
+
+impl<P: AsRawFd + Read> Read for RunPipe<P> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.transfer(PollEvents::IN, |pipe| pipe.read(buf))
+    }
+}
+
+impl<P: AsRawFd + Write> Write for RunPipe<P> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.transfer(PollEvents::OUT, |pipe| pipe.write(buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.pipe.flush()
+    }
+}
+
 /// A thread reading `pipe` to its end (or `cap` bytes) into `tx`, then saying it closed.
 fn spawn_reader(
     mut pipe: impl Read + Send + 'static,
@@ -1340,8 +1438,8 @@ fn spawn_reader(
     cap: usize,
     started: Instant,
     tx: mpsc::Sender<RunEvent>,
-) {
-    thread::spawn(move || {
+) -> std::io::Result<()> {
+    thread::Builder::new().spawn(move || {
         let mut total = 0usize;
         let mut chunks_left = MAX_PIPE_CHUNKS;
         let mut buf = [0u8; 8192];
@@ -1374,28 +1472,13 @@ fn spawn_reader(
             }
         };
         let _ = tx.send(RunEvent::PipeClosed(result));
-    });
+    })?;
+    Ok(())
 }
 
-/// `signal` to the process group the child leads (`process_group(0)` made its pid the group),
-/// or to the child itself when it left that group and is not yet `reaped` (a reaped pid may
-/// name another process by now, so it is never signalled alone).
-fn signal_group(program: &str, pid: u32, signal: i32, reaped: bool) -> Result<(), ExternalError> {
-    let failed = |errno| ExternalError::Signal { program: program.to_owned(), pid, signal, errno };
-    // A child's pid is above 1, so `-group` is never 0 (the shell's own group) or -1 (every
-    // process); anything else is refused before `kill` reads it.
-    let group = i32::try_from(pid).ok().filter(|g| *g > 1).ok_or(failed(blaze_sys::Errno::Inval))?;
-    match blaze_sys::posix::signal::kill(-group, signal) {
-        Ok(()) => Ok(()),
-        // No such group: the child left it (`setsid`, its own `setpgid`) or is gone. The child
-        // itself is signalled; no such process either is what the stop wanted.
-        Err(blaze_sys::Errno::Srch) if reaped => Ok(()),
-        Err(blaze_sys::Errno::Srch) => match blaze_sys::posix::signal::kill(group, signal) {
-            Ok(()) | Err(blaze_sys::Errno::Srch) => Ok(()),
-            Err(errno) => Err(failed(errno)),
-        },
-        Err(errno) => Err(failed(errno)),
-    }
+fn signal_group(program: &str, pid: u32, signal: i32) -> Result<(), ExternalError> {
+    crate::signal_group(pid, signal)
+        .map_err(|errno| ExternalError::Signal { program: program.to_owned(), pid, signal, errno })
 }
 
 /// A child's status as `ps` reads it, taken before a stop signal (rule 69).
@@ -1703,7 +1786,7 @@ impl RunView {
         }
         if !self.program.is_empty() {
             out.push_str(" · ");
-            out.push_str(program_base(&self.program));
+            out.extend(program_base(&self.program).chars().filter(|c| !c.is_control()));
         }
         if let Some(pid) = self.pid {
             out.push_str(&format!(" · pid {pid}"));
@@ -1734,6 +1817,7 @@ struct StreamTail {
     /// The last line that ended.
     done: Vec<u8>,
     esc: Esc,
+    pending_c2: bool,
 }
 
 /// Where a stream is inside a terminal escape sequence.
@@ -1749,6 +1833,9 @@ enum Esc {
     Osc,
     /// `ESC` inside an OSC (the start of its `ESC \` end).
     OscEscape,
+    /// DCS, SOS, PM and APC strings end only at ST (or cancellation).
+    String,
+    StringEscape,
 }
 
 impl LiveTail {
@@ -1758,36 +1845,63 @@ impl LiveTail {
             OutputStream::Stderr => &mut self.lines[1],
         };
         for &b in bytes {
-            tail.esc = match (tail.esc, b) {
-                (Esc::Text, 0x1b) => Esc::Escape,
-                (Esc::Text, b'\n' | b'\r') => {
-                    if !tail.current.is_empty() {
-                        core::mem::swap(&mut tail.done, &mut tail.current);
-                        tail.current.clear();
-                    }
-                    Esc::Text
+            // A UTF-8 C1 control can straddle reads. Feed its ESC equivalent
+            // through the same state machine, preserving ordinary C2 scalars.
+            if core::mem::take(&mut tail.pending_c2) {
+                if (0x80..=0x9f).contains(&b) {
+                    tail.feed_byte(0x1b);
+                    tail.feed_byte(b - 0x40);
+                    continue;
                 }
-                (Esc::Text, b) if b == b'\t' || b >= 0x20 => {
-                    if tail.current.len() < LIVE_LINE_MAX_BYTES {
-                        tail.current.push(if b == b'\t' { b' ' } else { b });
-                    }
-                    Esc::Text
-                }
-                (Esc::Text, _) => Esc::Text,
-                (Esc::Escape, b'[') => Esc::Csi,
-                (Esc::Escape, b']') => Esc::Osc,
-                (Esc::Escape, _) => Esc::Text,
-                (Esc::Csi, 0x40..=0x7e) => Esc::Text,
-                (Esc::Csi, _) => Esc::Csi,
-                (Esc::Osc, 0x07) => Esc::Text,
-                (Esc::Osc, 0x1b) => Esc::OscEscape,
-                (Esc::Osc, _) => Esc::Osc,
-                (Esc::OscEscape, _) => Esc::Text,
-            };
+                tail.feed_byte(0xc2);
+            }
+            if b == 0xc2 {
+                tail.pending_c2 = true;
+            } else {
+                tail.feed_byte(b);
+            }
         }
         self.latest = Some(stream);
     }
+}
 
+impl StreamTail {
+    fn feed_byte(&mut self, b: u8) {
+        self.esc = match (self.esc, b) {
+            (Esc::Escape | Esc::Csi | Esc::Osc | Esc::OscEscape | Esc::String | Esc::StringEscape, 0x18 | 0x1a) => Esc::Text,
+            (Esc::Text, 0x1b) => Esc::Escape,
+            (Esc::Text, b'\n' | b'\r') => {
+                if !self.current.is_empty() {
+                    core::mem::swap(&mut self.done, &mut self.current);
+                    self.current.clear();
+                }
+                Esc::Text
+            }
+            (Esc::Text, b) if b == b'\t' || (b >= 0x20 && b != 0x7f) => {
+                if self.current.len() < LIVE_LINE_MAX_BYTES {
+                    self.current.push(if b == b'\t' { b' ' } else { b });
+                }
+                Esc::Text
+            }
+            (Esc::Text, _) => Esc::Text,
+            (Esc::Escape, b'[') => Esc::Csi,
+            (Esc::Escape, b']') => Esc::Osc,
+            (Esc::Escape, b'P' | b'X' | b'^' | b'_') => Esc::String,
+            (Esc::Escape | Esc::Csi, 0x1b) => Esc::Escape,
+            (Esc::Escape, _) => Esc::Text,
+            (Esc::Csi, 0x40..=0x7e) => Esc::Text,
+            (Esc::Csi, _) => Esc::Csi,
+            (Esc::OscEscape | Esc::StringEscape, b'\\') => Esc::Text,
+            (Esc::Osc | Esc::OscEscape, 0x07) => Esc::Text,
+            (Esc::Osc | Esc::OscEscape, 0x1b) => Esc::OscEscape,
+            (Esc::Osc | Esc::OscEscape, _) => Esc::Osc,
+            (Esc::String | Esc::StringEscape, 0x1b) => Esc::StringEscape,
+            (Esc::String | Esc::StringEscape, _) => Esc::String,
+        };
+    }
+}
+
+impl LiveTail {
     fn last_line(&self) -> Option<(OutputStream, String)> {
         let stream = self.latest?;
         let tail = match stream {
@@ -1800,13 +1914,14 @@ impl LiveTail {
         }
         // A read or the line cap can split a scalar. Keep the bytes for the next
         // read without rendering a replacement character for a partial suffix.
-        let text = match core::str::from_utf8(line) {
+        let mut text = match core::str::from_utf8(line) {
             Ok(text) => text.to_owned(),
             Err(err) if err.error_len().is_none() => {
                 String::from_utf8_lossy(&line[..err.valid_up_to()]).into_owned()
             }
             Err(_) => String::from_utf8_lossy(line).into_owned(),
         };
+        text.retain(|c| !c.is_control());
         Some((stream, text))
     }
 }
@@ -1888,6 +2003,40 @@ fn try_run_in_process_bgit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutation_operands_do_not_default_to_the_working_directory() {
+        assert!(mutation_path("", "/work", "/home").is_err());
+        for raw in ["", ".", "..", "dir/./", "dir/..//", "/", "///", "~"] {
+            assert!(removal_path(raw, "/work", "/").is_err());
+        }
+        assert_eq!(resolve_path("~//file", "/work", "/home"), PathBuf::from("/home/file"));
+    }
+
+    #[test]
+    fn live_line_hides_fragmented_control_strings() {
+        let mut tail = LiveTail::default();
+        let stream = OutputStream::Stdout;
+        tail.feed(stream, b"a\x1b]title\x1b");
+        tail.feed(stream, b"xhidden\x07b\x1bPdata\x1b");
+        tail.feed(stream, b"\\c\x7f\xc2\x85d");
+        assert_eq!(tail.last_line(), Some((stream, "abcd".to_owned())));
+        tail.feed(stream, b"\xc2");
+        tail.feed(stream, b"\x9dtitle\xc2");
+        tail.feed(stream, b"\x9c\xc2\x90data\xc2\x9c\xc2");
+        tail.feed(stream, b"\xa3");
+        assert_eq!(tail.last_line(), Some((stream, "abcd£".to_owned())));
+    }
+
+    #[test]
+    fn ending_capture_interrupts_an_idle_pipe_with_a_live_writer() {
+        let (wake, lifetime) = UnixStream::pair().unwrap();
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let mut pipe = RunPipe::new(reader, &Arc::new(wake)).unwrap();
+        drop(lifetime);
+        let err = pipe.read(&mut [0u8; 1]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -2119,7 +2268,7 @@ mod tests {
     fn capture_requires_eof_at_the_limit() {
         for input in [b"abc".as_slice(), b"abcd".as_slice()] {
             let (tx, rx) = mpsc::channel();
-            spawn_reader(input, OutputStream::Stdout, 3, Instant::now(), tx);
+            spawn_reader(input, OutputStream::Stdout, 3, Instant::now(), tx).unwrap();
             let Ok(RunEvent::Chunk(chunk)) = rx.recv() else { panic!("missing output") };
             assert_eq!(chunk.bytes.as_slice(), b"abc");
             let Ok(RunEvent::PipeClosed(result)) = rx.recv() else { panic!("missing close") };
@@ -2136,7 +2285,7 @@ mod tests {
             }
         }
         let (tx, rx) = mpsc::channel();
-        spawn_reader(Broken, OutputStream::Stderr, 3, Instant::now(), tx);
+        spawn_reader(Broken, OutputStream::Stderr, 3, Instant::now(), tx).unwrap();
         let Ok(RunEvent::PipeClosed(Err(reason))) = rx.recv() else { panic!("missing error") };
         assert!(reason.contains("stderr") && reason.contains("pipe failed"));
     }
@@ -2145,15 +2294,16 @@ mod tests {
     fn external_output_reaches_the_block_before_the_program_exits() {
         let dir = unique_temp_dir("live");
         let gate = dir.join("gate");
-        let gate_arg = gate.to_str().expect("utf8 gate").to_owned();
+        let gate_arg = gate.clone();
         let watch = std::sync::Arc::new(RunWatch::new(Instant::now()));
         let job = {
             let watch = std::sync::Arc::clone(&watch);
             thread::spawn(move || {
                 // The program cannot exit until the test makes the gate, so a first line seen
                 // before that was delivered while it ran.
-                let script = format!("echo one; while [ ! -e '{gate_arg}' ]; do sleep 0.01; done; echo two");
-                run_child(sh(&script), "sh", None, RunBound::Watched, Some(&*watch), Snapshot::Skip)
+                let mut cmd = sh(r#"echo one; while [ ! -e "$1" ]; do sleep 0.01; done; echo two"#);
+                cmd.arg("sh").arg(gate_arg);
+                run_child(cmd, "sh", None, RunBound::Watched, Some(&*watch), Snapshot::Skip)
             })
         };
         await_live_line(&watch, "one");

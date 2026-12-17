@@ -18,11 +18,23 @@ pub fn strip_ansi_and_overstrike_in(raw: &str) -> String using alloc: Alloc<'_> 
     let mut out = String::new();
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                let _ = chars.next();
+        if matches!(ch, '\x1b' | '\u{9b}' | '\u{9d}') {
+            if ch == '\u{9b}' || (ch == '\x1b' && chars.next_if_eq(&'[').is_some()) {
                 for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() || c == '~' {
+                    if ('@'..='~').contains(&c) || c == '\n' {
+                        if c == '\n' {
+                            out.push(c);
+                        }
+                        break;
+                    }
+                }
+            } else if ch == '\u{9d}' || chars.next_if_eq(&']').is_some() {
+                while let Some(c) = chars.next() {
+                    if c == '\n' {
+                        out.push(c);
+                        break;
+                    }
+                    if matches!(c, '\x07' | '\u{9c}') || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
                         break;
                     }
                 }
@@ -30,12 +42,17 @@ pub fn strip_ansi_and_overstrike_in(raw: &str) -> String using alloc: Alloc<'_> 
             continue;
         }
         if ch == '\x08' {
-            if let Some((start, _)) = out.as_str().char_indices().next_back() {
-                out.truncate(start);
+            if let Some((start, prev)) = out.as_str().char_indices().next_back() {
+                if prev != '\n' {
+                    out.truncate(start);
+                }
             }
             continue;
         }
-        out.push(ch);
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        out.push(if ch.is_control() && !matches!(ch, '\t' | '\n') { ' ' } else { ch });
     }
     out
 }
@@ -423,6 +440,16 @@ fn collapse_spaces(s: &str) -> String using alloc: Alloc<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_do_not_escape_help_or_erase_a_line_boundary() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let clean = strip_ansi_and_overstrike_in("雪\x08é\x1b]0;title\x07\u{9b}31m!\0\n\x08next");
+            assert_eq!(clean.as_str(), "é! \nnext");
+            clean.free();
+        }
+    }
 
     #[test]
     fn parses_claude_commander_help_no_std() {

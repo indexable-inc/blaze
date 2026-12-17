@@ -434,7 +434,7 @@ fn fetch_remote_body(provider: RemoteProvider, url: &str) -> Option<Vec<u8>> {
 }
 
 fn curl_body(mut cmd: Command, url: &str, limit: usize) -> Option<Vec<u8>> {
-    cmd.arg("--").arg(url).stdin(Stdio::null());
+    cmd.args(["--globoff", "--", url]).stdin(Stdio::null());
     let out = match capture_command(cmd, Duration::from_secs(5), CaptureLimit::Complete(limit)) {
         Ok(out) => out,
         Err(error) => {

@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -458,7 +458,7 @@ impl TermServer {
             fs::create_dir_all(parent)?;
         }
         let tmp = self.store_path.with_extension(format!("json.tmp.{}.{seq}", self.pid));
-        let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
         let result = file.set_permissions(fs::Permissions::from_mode(0o600))
             .and_then(|()| file.write_all(bytes))
             .and_then(|()| file.sync_all())
@@ -693,58 +693,35 @@ fn handle_client(stream: UnixStream, server: &Weak<TermServer>) {
     // Cap requests per connection so a runaway client cannot hold a thread forever.
     for _ in 0..256 {
         line.clear();
-        let mut total = 0usize;
-        let mut too_large = false;
-        loop {
-            let Ok(avail) = reader.fill_buf() else { return };
-            if avail.is_empty() {
-                if total == 0 {
-                    return;
-                }
-                break;
-            }
-            if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
-                let take = nl;
-                if total + take <= MAX_MESSAGE_BYTES {
-                    line.extend_from_slice(&avail[..take]);
-                } else {
-                    too_large = true;
-                }
-                reader.consume(nl + 1);
-                break;
-            }
-            let n = avail.len();
-            if total + n <= MAX_MESSAGE_BYTES {
-                line.extend_from_slice(avail);
-            } else {
-                too_large = true;
-            }
-            total += n;
-            reader.consume(n);
-            if too_large && total > MAX_MESSAGE_BYTES + 65536 {
-                let _ = writer.write_all(
-                    b"{\"ok\":false,\"code\":\"too_large\",\"error\":\"request exceeds 4 MiB limit\"}\n",
-                );
-                let _ = writer.flush();
-                return;
-            }
+        // Reserve both CRLF bytes. EOF without LF never commits a partial request.
+        let mut frame = reader.by_ref().take(MAX_MESSAGE_BYTES as u64 + 2);
+        if frame.read_until(b'\n', &mut line).is_err() {
+            return;
         }
-        while line.last() == Some(&b'\r') {
-            line.pop();
+        let body = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n"));
+        if body.unwrap_or(&line).len() > MAX_MESSAGE_BYTES {
+            // Close instead of interpreting a suffix of this frame as another request.
+            let _ = writer.write_all(
+                b"{\"ok\":false,\"code\":\"too_large\",\"error\":\"request exceeds 4 MiB limit\"}\n",
+            );
+            return;
         }
-        if line.is_empty() {
+        let Some(body) = body else { return };
+        if body.contains(&b'\r') {
+            let _ = writer.write_all(
+                b"{\"ok\":false,\"code\":\"invalid_frame\",\"error\":\"embedded CR in request\"}\n",
+            );
+            return;
+        }
+        if body.is_empty() {
             continue;
         }
-        let reply = if too_large {
-            "{\"ok\":false,\"code\":\"too_large\",\"error\":\"request exceeds 4 MiB limit\"}"
-                .to_owned()
-        } else {
-            let Some(live) = server.upgrade() else { return };
-            if live.stop.load(Ordering::Acquire) {
-                return;
-            }
-            live.handle_json(&line)
-        };
+        let Some(live) = server.upgrade() else { return };
+        if live.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let reply = live.handle_json(body);
+        drop(live);
         if writer.write_all(reply.as_bytes()).is_err()
             || writer.write_all(b"\n").is_err()
             || writer.flush().is_err()
@@ -759,6 +736,10 @@ fn handle_client(stream: UnixStream, server: &Weak<TermServer>) {
 pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<String, String> {
     if request_json.len() > MAX_MESSAGE_BYTES {
         return Err(format!("terminal request exceeds {MAX_MESSAGE_BYTES} bytes"));
+    }
+    let request_json = request_json.trim_matches([' ', '\t', '\r', '\n']);
+    if request_json.is_empty() || request_json.contains(['\r', '\n']) {
+        return Err("expected a single nonempty line of terminal request JSON".to_owned());
     }
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("failed to connect to {}: {e}", sock_path.display()))?;
@@ -786,6 +767,9 @@ pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<Strin
     if body.len() > MAX_MESSAGE_BYTES {
         return Err(format!("response from {} exceeds terminal message limit", sock_path.display()));
     }
+    if body.is_empty() || body.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Err(format!("invalid terminal response from {}", sock_path.display()));
+    }
     Ok(body.to_owned())
 }
 
@@ -808,8 +792,8 @@ fn parse_codepoint_arg(s: &str) -> Result<u32, String> {
     }
 }
 
-fn resolve_cli_path(cwd: &str, raw: &str) -> PathBuf {
-    let mut expanded = Path::new(cwd).join(raw);
+fn resolve_cli_path(cwd: impl AsRef<Path>, raw: &str) -> PathBuf {
+    let mut expanded = cwd.as_ref().join(raw);
     if let Ok(rest) = Path::new(raw).strip_prefix("~") {
         if let Ok(home) = std::env::var("HOME") {
             expanded = PathBuf::from(home).join(rest);
@@ -839,8 +823,17 @@ fn make_record(fields: &[(&str, Value<'static>)]) -> Value<'static> {
     Value::Record(rec)
 }
 
-/// Tokenize a shell command line respecting `'...'` and `"..."` quotes (with `\"` / `\\` escapes).
-pub fn split_shell_tokens(input: &str) -> Vec<String> {
+/// Tokenize one native command. Only complete, literal words may reach the registry.
+pub fn split_shell_tokens(input: &str) -> Result<Vec<String>, String> {
+    tokenize_words(input, false)
+}
+
+/// Layout may inspect the first stage, but execution must consume the entire command.
+pub(crate) fn split_first_stage(input: &str) -> Result<Vec<String>, String> {
+    tokenize_words(input, true)
+}
+
+fn tokenize_words(input: &str, first_stage_only: bool) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -848,8 +841,24 @@ pub fn split_shell_tokens(input: &str) -> Vec<String> {
     let mut escaped = false;
     let mut started = false;
     for ch in input.chars() {
+        if ch == '\0' {
+            return Err("NUL in native command".to_owned());
+        }
         if escaped {
-            cur.push(ch);
+            if in_double {
+                cur.push(match ch {
+                    '"' | '\\' | '(' | '\'' | '/' => ch,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    _ => return Err("invalid double-quoted escape in native command".to_owned()),
+                });
+            } else if ch == '\n' {
+                escaped = false;
+                continue;
+            } else {
+                cur.push(ch);
+            }
             escaped = false;
             started = true;
             continue;
@@ -873,6 +882,10 @@ pub fn split_shell_tokens(input: &str) -> Vec<String> {
             continue;
         }
         match ch {
+            '|' | ';' | '\r' | '\n' if first_stage_only => break,
+            '|' | ';' | '&' | '<' | '>' | '\r' | '\n' => {
+                return Err("quote literal operators or newlines in native command arguments".to_owned());
+            }
             '\\' => escaped = true,
             '\'' => {
                 in_single = true;
@@ -882,7 +895,7 @@ pub fn split_shell_tokens(input: &str) -> Vec<String> {
                 in_double = true;
                 started = true;
             }
-            c if c.is_ascii_whitespace() => {
+            ' ' | '\t' => {
                 if started {
                     out.push(core::mem::take(&mut cur));
                     started = false;
@@ -894,10 +907,13 @@ pub fn split_shell_tokens(input: &str) -> Vec<String> {
             }
         }
     }
+    if escaped || in_double || in_single {
+        return Err("unterminated quote or escape in native command".to_owned());
+    }
     if started {
         out.push(cur);
     }
-    out
+    Ok(out)
 }
 
 /// Execute the built-in `term ...` command directly against the live `TermServer`, returning a
@@ -1031,7 +1047,9 @@ fn exec_symbol_subcommand(
             Ok(Value::Table(tbl))
         }
         "rm" | "remove" | "delete" => {
-            let name = args.get(1).ok_or_else(|| "usage: term symbol rm <name>".to_owned())?;
+            let [_, name] = args else {
+                return Err("usage: term symbol rm <name>".to_owned());
+            };
             let removed = server.unregister_symbol(name)?;
             Ok(make_record(&[("name", str_val(name)), ("removed", Value::Bool(removed))]))
         }
@@ -1195,6 +1213,9 @@ fn exec_bind_subcommand(
     while i < args.len() {
         match args[i].as_str() {
             "--kind" => {
+                if kind.is_some() {
+                    return Err("provide --kind only once".to_owned());
+                }
                 i += 1;
                 let raw = args.get(i).ok_or("--kind requires a kind")?;
                 kind = Some(
@@ -1203,8 +1224,12 @@ fn exec_bind_subcommand(
                 );
             }
             "--id" => {
+                if explicit_id.is_some() {
+                    return Err("provide --id only once".to_owned());
+                }
                 i += 1;
-                explicit_id = Some(args.get(i).ok_or("--id requires a value")?.clone());
+                let id = args.get(i).filter(|s| !s.is_empty()).ok_or("--id requires a value")?;
+                explicit_id = Some(id.clone());
             }
             "--symbol" | "--sym" | "-s" if bind => {
                 i += 1;
@@ -1240,9 +1265,12 @@ fn exec_bind_subcommand(
         i += 1;
     }
 
+    if path_arg.is_some() && (kind.is_some() || explicit_id.is_some()) {
+        return Err("provide a path or --kind and --id, not both".to_owned());
+    }
     let entity_id = if let (Some(k), Some(id)) = (kind, explicit_id) {
         EntityId::new(k, &id)
-    } else if let Some(raw_p) = path_arg {
+    } else if let Some(raw_p) = path_arg.filter(|p| !p.is_empty()) {
         let p = resolve_cli_path(cwd, &raw_p);
         let (dev, ino) = stat_file_dev_ino(&p)
             .ok_or_else(|| format!("cannot stat `{}` to read (dev, ino)", p.display()))?;
@@ -1289,22 +1317,15 @@ fn exec_bind_subcommand(
 /// Connects to the running `blaze-shell` Unix-domain socket server (`$BLAZE_TERM_SOCK`) and prints
 /// the JSON response to stdout.
 pub fn run_cli_api(args: &[String]) -> i32 {
-    let mut sock_path: Option<PathBuf> = None;
-    let mut rest: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < args.len() {
-        if args[i] == "--sock" {
-            if let Some(p) = args.get(i + 1) {
-                sock_path = Some(PathBuf::from(p));
-                i += 2;
-                continue;
-            }
+    // A path or label after the subcommand may itself be named "--sock".
+    let (sock_path, rest) = match args {
+        [flag, path, rest @ ..] if flag == "--sock" => (Some(PathBuf::from(path)), rest),
+        [flag] if flag == "--sock" => {
             eprintln!("blaze-shell api: --sock requires a socket path");
             return 2;
         }
-        rest.push(args[i].clone());
-        i += 1;
-    }
+        rest => (None, rest),
+    };
     let sock = sock_path.or_else(|| {
         std::env::var(ENV_TERM_SOCK).ok().filter(|s| !s.is_empty()).map(PathBuf::from)
     });
@@ -1321,12 +1342,16 @@ pub fn run_cli_api(args: &[String]) -> i32 {
         Some("symbols") => "{\"op\":\"symbol.list\"}".to_owned(),
         Some("entities") => "{\"op\":\"entity.list\"}".to_owned(),
         Some(s) if s.trim_start().starts_with('{') => rest.join(" "),
-        Some("bind") if rest.len() >= 2 => {
+        Some("bind") if (2..=4).contains(&rest.len()) && !rest[1].is_empty() => {
             // Ergonomic external client shorthand: `blaze-shell api bind <path> <symbol> [display_name]`
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| "/".to_owned());
-            let p = resolve_cli_path(&cwd, &rest[1]);
+            let cwd = match std::env::current_dir() {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!("blaze-shell api: cannot resolve current directory: {e}");
+                    return 1;
+                }
+            };
+            let p = resolve_cli_path(cwd, &rest[1]);
             let Some((dev, ino)) = stat_file_dev_ino(&p) else {
                 eprintln!("blaze-shell api: cannot stat {}", p.display());
                 return 1;
@@ -1345,6 +1370,10 @@ pub fn run_cli_api(args: &[String]) -> i32 {
             }
             obj.push('}');
             obj
+        }
+        Some("bind") => {
+            eprintln!("usage: blaze-shell api bind <path> [symbol] [display_name]");
+            return 2;
         }
         Some(other) => {
             eprintln!(
@@ -1366,7 +1395,7 @@ pub fn run_cli_api(args: &[String]) -> i32 {
     }
 }
 
-fn json_quote(s: &str) -> String {
+pub(crate) fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(MAX_MESSAGE_BYTES) + 2);
     out.push('"');
     for ch in s.chars() {
@@ -1388,6 +1417,18 @@ fn json_quote(s: &str) -> String {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn native_words_require_complete_quoting() {
+        let words = split_shell_tokens(r#"term '' 'x | y' "a\"b\\c" a\ b"#).unwrap();
+        assert_eq!(words, ["term", "", "x | y", "a\"b\\c", "a b"]);
+        assert_eq!(split_first_stage("ls 'x|y' | head").unwrap(), ["ls", "x|y"]);
+        let words = split_shell_tokens("term\tbind a\u{a0}b\u{3000}雪").unwrap();
+        assert_eq!(words, ["term", "bind", "a\u{a0}b\u{3000}雪"]);
+        for bad in ["term 'x", "term \"x", "term x\\", "term x\0", "term x > f", "term x\ny"] {
+            assert!(split_shell_tokens(bad).is_err());
+        }
+    }
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();

@@ -910,10 +910,66 @@ impl<A: Allocator> From<FromTabError<A>> for ApiTabDecodeError<A> {
 // Strict FromValue / ToValue implementations
 // ---------------------------------------------------------------------------
 
+// Apply this after JSON/TAB unescaping. Diagnostic text and program output are
+// free-form data, unlike request names, paths and selectors.
+#[blaze::pure]
+fn validate_wire_text(text: &str) -> Result<(), &'static str> {
+    if text.chars().any(char::is_control) {
+        return Err("control characters are not allowed");
+    }
+    Ok(())
+}
+
+fn wire_text<A: Allocator + Clone>(
+    c: &Cursor<'_, '_, A>,
+) -> Result<String<A>, ShapeError<A>> {
+    let text = c.get::<String<A>>()?;
+    validate_wire_text(text.as_str()).map_err(|msg| c.invalid("request text", &msg))?;
+    Ok(text)
+}
+
+fn take_optional_text<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    key: &'static str,
+) -> Result<Option<String<A>>, ShapeError<A>> {
+    match f.cursor_opt(key)? {
+        Some(c) if !c.is_null() => wire_text(&c).map(Some),
+        Some(_) | None => Ok(None),
+    }
+}
+
+fn take_text_list<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    key: &'static str,
+    alloc: A,
+    ty: &'static str,
+    validate: impl Fn(&str) -> Result<(), &'static str>,
+) -> Result<Vec<String<A>, A>, ShapeError<A>> {
+    let values = take_vec_or_empty::<String<A>, A>(f, key, alloc)?;
+    for (index, value) in values.iter().enumerate() {
+        if let Err(msg) = validate(value.as_str()) {
+            return Err(f.cursor(key)?.index(index)?.invalid(ty, &msg));
+        }
+    }
+    Ok(values)
+}
+
+// Program arguments can legitimately include tabs and newlines, but argv
+// cannot represent an embedded NUL.
+fn take_args<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+    alloc: A,
+) -> Result<Vec<String<A>, A>, ShapeError<A>> {
+    take_text_list(f, "args", alloc, "argument", |arg| {
+        if arg.contains('\0') { Err("embedded NUL") } else { Ok(()) }
+    })
+}
+
 /// The test harness parses the words after `--` again. A leading dash there selects
 /// a harness option (for example, `--list` skips execution) instead of a name filter.
 #[blaze::pure]
 pub fn validate_test_filter(filter: &str) -> Result<(), &'static str> {
+    validate_wire_text(filter)?;
     if filter.starts_with('-') {
         return Err("test filter must not start with '-' (reserved for test harness options)");
     }
@@ -934,8 +990,11 @@ fn take_test_filter<A: Allocator + Clone>(
 
 // An empty selection is valid for a build spec. Only the packages target requires names.
 fn validate_package_names<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(), &'static str> {
-    if names.iter().any(|name| name.as_str().is_empty()) {
-        return Err("package names must not be empty");
+    for name in names.iter() {
+        validate_wire_text(name.as_str())?;
+        if name.as_str().is_empty() {
+            return Err("package names must not be empty");
+        }
     }
     if names.len() < 2 {
         return Ok(());
@@ -956,7 +1015,7 @@ impl<A: Allocator + Clone> FromValue<A> for Target<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| match f.cursor("kind")?.one_of(&["workspace", "package", "packages", "bin", "test"])? {
             0 => Ok(Target::Workspace),
-            1 => Ok(Target::Package(f.take("name")?)),
+            1 => Ok(Target::Package(wire_text(&f.cursor("name")?)?)),
             2 => {
                 let names_cur = f.cursor("names")?;
                 let names: Vec<String<A>, A> = names_cur.get()?;
@@ -971,11 +1030,11 @@ impl<A: Allocator + Clone> FromValue<A> for Target<A> {
                 Ok(Target::Packages(names))
             }
             3 => Ok(Target::Bin {
-                package: f.take_opt("package")?,
-                name: f.take("name")?,
+                package: take_optional_text(f, "package")?,
+                name: wire_text(&f.cursor("name")?)?,
             }),
             4 => Ok(Target::Test {
-                package: f.take_opt("package")?,
+                package: take_optional_text(f, "package")?,
                 filter: take_test_filter(f)?,
             }),
             _ => unreachable!("`one_of` returns an index into the 5-element slice"),
@@ -1097,7 +1156,7 @@ impl<A: Allocator + Clone> FromValue<A> for WhyQuery<A> {
             2 => Ok(WhyQuery::Wasted {
                 limit: take_u32_or_default(f, "limit", DEFAULT_WHY_LIMIT)?,
             }),
-            3 => Ok(WhyQuery::Target { target: f.take("target")? }),
+            3 => Ok(WhyQuery::Target { target: wire_text(&f.cursor("target")?)? }),
             _ => unreachable!("`one_of` returns an index into the 4-element slice"),
         })
     }
@@ -1142,14 +1201,14 @@ impl<A: Allocator + Clone> FromValue<A> for Request<A> {
                 Ok(Request::Build {
                     target: take_target_or_workspace(f)?,
                     mode,
-                    out: f.take_opt("out")?,
+                    out: take_optional_text(f, "out")?,
                     safety: take_safety_or_strict(f, c.alloc().clone())?,
                     debug: take_debug_or_none(f)?,
                 })
             }
             2 => Ok(Request::Run {
                 target: take_target_or_workspace(f)?,
-                args: take_vec_or_empty(f, "args", c.alloc().clone())?,
+                args: take_args(f, c.alloc().clone())?,
                 safety: take_safety_or_strict(f, c.alloc().clone())?,
                 debug: take_debug_or_none(f)?,
             }),
@@ -1371,7 +1430,10 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Response<A> {
 // Public JSON & TAB codecs
 // ---------------------------------------------------------------------------
 
-/// Strictly decode a canonical JSON [`Request`] in `alloc`.
+// Match the blaze-cli RPC stdin budget even when a caller supplies text directly.
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+/// Strictly decode a canonical JSON [`Request`] of at most 1 MiB in `alloc`.
 ///
 /// Refuses syntax errors, duplicate keys, unknown keys, missing required fields (such as `mode` on
 /// `build`), invalid variant tags, and type mismatches with exact dotted-path error messages.
@@ -1379,7 +1441,8 @@ pub fn decode_request_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<Request<A>, ApiDecodeError<A>> {
-    from_slice_in::<Request<A>, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(Into::into)
+    let limits = JsonLimits { most_bytes: MAX_REQUEST_BYTES, ..JsonLimits::SHIPPED };
+    from_slice_in::<Request<A>, A>(json.as_bytes(), limits, alloc).map_err(Into::into)
 }
 
 /// Encode `request` as deterministic compact JSON (sorted keys) in `alloc`.
@@ -1431,22 +1494,23 @@ pub fn encode_response_json<A: Allocator, B: Allocator + Clone>(
     }
 }
 
-/// Strictly decode a [`Request`] from compact `blaze-tab` text in `alloc`.
+/// Strictly decode a [`Request`] from at most 1 MiB of compact `blaze-tab` text in `alloc`.
 pub fn decode_request_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<Request<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    decode_tab(tab, alloc)
+    decode_tab(tab, MAX_REQUEST_BYTES, alloc)
 }
 
 fn decode_tab<'a, T: FromValue<Alloc<'a>>>(
     tab: &str,
+    max_bytes: usize,
     alloc: Alloc<'a>,
 ) -> Result<T, ApiTabDecodeError<Alloc<'a>>> {
     // TAB expands repeated column names before schema validation can reject a table.
     // Base that budget on the message while retaining the absolute input limit.
     let limits = TabLimits {
-        most_bytes: tab.len().min(TabLimits::SHIPPED.most_bytes),
+        most_bytes: tab.len().min(max_bytes),
         ..TabLimits::SHIPPED
     };
     read_typed(tab.as_bytes(), limits, alloc).map_err(Into::into)
