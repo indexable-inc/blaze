@@ -12,6 +12,7 @@ use crate::guarded::scratch as scratch_vec;
 use crate::u32_to_usize;
 
 use crate::lower_lir::{LayoutKind, StageBError};
+use crate::layout::PtrBytes;
 use blaze_typeck::typed_body::{AirTy, ConstDecl, ConstId, ConstKind};
 use blaze_lir::builder::{DataReloc, Sink};
 use blaze_lir::func::{RefId, RefKind};
@@ -30,8 +31,8 @@ fn malformed(what: &'static str) -> BuildError {
     BuildError::Malformed { what }
 }
 
-pub(super) fn check_address_width(ptr_bytes: u8, ptr_bits: u32) -> Result<(), BuildError> {
-    if ptr_bytes != 8 || ptr_bits != 64 {
+pub(super) fn check_address_width(ptr_bytes: PtrBytes, ptr_bits: u32) -> Result<(), BuildError> {
+    if ptr_bytes != PtrBytes::B8 || ptr_bits != ptr_bytes.bits() {
         return Err(BuildError::UnsupportedSig {
             what: "a constant address without both a 64-bit layout and a 64-bit LIR builder",
         });
@@ -121,7 +122,7 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
             | ConstKind::Param(_)
             | ConstKind::CStr(_) => return Err(malformed("an AIR constant without an evaluator record")),
         };
-        record.check_for_ptr_size(u64::from(self.layouts.ptr_bytes()))
+        record.check_for_ptr_size(self.target.ptr_bytes.bytes_u64())
             .map_err(|error| malformed(error.reason()))?;
         Ok(Evaluated { record, expr })
     }
@@ -293,8 +294,8 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
 
 #[test]
 fn constant_addresses_require_native_width_on_both_sides() {
-    assert!(check_address_width(8, 64).is_ok());
-    for (bytes, bits) in [(4, 32), (4, 64), (8, 32)] {
+    assert!(check_address_width(PtrBytes::B8, 64).is_ok());
+    for (bytes, bits) in [(PtrBytes::B4, 32), (PtrBytes::B4, 64), (PtrBytes::B8, 32)] {
         assert!(matches!(check_address_width(bytes, bits), Err(BuildError::UnsupportedSig { .. })));
     }
 }

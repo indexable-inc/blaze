@@ -240,7 +240,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     let direct = DirectStage::verify(&mut air.0, None, scratch, alloc)?;
     let air_view = direct.body.view();
     let (prefix_size, prefix_align, local_offsets, flag_offsets, rest_bases) = {
-        let mut layouts = Layouts::new_in(alloc);
+        let mut layouts = Layouts::with_target_layout_in(adts.target_layout(), alloc);
         let mut cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch: subst.scratch };
         let env_id = layouts.of(env_ty, &mut cx).map_err(crate::shims::layout_error)?;
         let env_layout = layouts.get(env_id);
@@ -443,7 +443,8 @@ fn build_poll_entry<A: Allocator + Copy>(
         .map_err(BuildError::Erasure)?;
     let args = subst.ground.intern_list(&[receiver]).map_err(BuildError::Erasure)?;
     let pin = subst.ground.intern(PNode::Adt(items.pin, args)).map_err(BuildError::Erasure)?;
-    let mut layouts = Layouts::new_in(alloc);
+    let target = adts.target_layout();
+    let mut layouts = Layouts::with_target_layout_in(target, alloc);
     let mut cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch: subst.scratch };
     let pin_id = layouts.of(pin, &mut cx).map_err(crate::shims::layout_error)?;
     let poll_id = layouts.of(poll, &mut cx).map_err(crate::shims::layout_error)?;
@@ -461,7 +462,7 @@ fn build_poll_entry<A: Allocator + Copy>(
         )?;
     let context = Pass::Scalar { ty: Ty::PTR, ext: blaze_lir::func::Ext::None, agg: false };
     let (params, returns) = abi::sig_scratch(&[pin_pass, context], &[], poll_pass, cx.scratch);
-    let mut builder = Builder::new_in(u32::from(layouts.ptr_bytes()) * 8, alloc);
+    let mut builder = Builder::new_in(target.ptr_bits(), alloc);
     let sig = builder.sig(Conv::C, Variadic::No, &params.0, &returns.0);
     builder.set_signature(sig);
     let entry = builder.create_block(BlockKind::Normal);

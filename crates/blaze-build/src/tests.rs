@@ -336,6 +336,8 @@ struct Fun {
     /// Its own generic parameters, `Param(0..generics)` in its types.
     generics: u32,
     inputs: Guarded<'static, CapVec<PTy>>,
+    labels: Vec<Option<Name>, Global>,
+    defaults: &'static [bool],
     output: PTy,
     /// Its `#[rustc_legacy_const_generics(..)]` positions (`FnSig::legacy_const_generics`,
     /// `Adts::legacy_const_generics`); empty for most.
@@ -362,6 +364,7 @@ struct TestWorld {
     /// What [`Adts::ub_checks`] answers.
     ub: crate::UbChecks,
     fns: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Fun>>,
+    call_report: Option<Guarded<'static, blaze_typeck::CheckExtrasReport>>,
     structs: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Struct>>,
     /// The fns declared `extern "C"`; every other is of the Rust ABI.
     c_abi: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ItemKey>>,
@@ -473,6 +476,7 @@ impl TestWorld {
             // assertions.
             ub: crate::UbChecks::Off,
             fns: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            call_report: None,
             structs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             c_abi: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             rust_call: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
@@ -611,6 +615,8 @@ impl TestWorld {
                 name: Name::of(name),
                 generics,
                 inputs: ins,
+                labels: Vec::new_in(Global),
+                defaults: &[],
                 output,
                 legacy_const_generics: guard(CapVec::new(), alloc),
             });
@@ -709,6 +715,14 @@ impl TestWorld {
 }
 
 impl World for TestWorld {
+    fn fn_param_names(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
+        Ok(self.fns.0.iter().find(|f| f.key == item && !f.labels.is_empty()).map(|f| f.labels.as_slice()))
+    }
+
+    fn fn_param_defaults(&self, _: Seal, item: ItemKey) -> Fetch<&[bool]> {
+        Ok(self.fns.0.iter().find(|f| f.key == item).map_or(&[][..], |f| f.defaults))
+    }
+
     fn fn_sig(&self, _: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
         Ok(self.sig(item))
     }
@@ -1238,6 +1252,254 @@ fn air_stage_b_drops_only_on_the_initializing_branch() {
     ));
 }
 
+#[test]
+fn lossless_integer_widening_at_let_return_and_call() -> Result<(), BuildError> {
+    use blaze_typeck::typed_body::{CastKind, StmtKind, Value};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[U8], U32);
+    world.func(2, "sink", &[U32], U32);
+    for call in [false, true] {
+        let mut body = BodyBuf::new();
+        body.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+        let x = body.bind("x");
+        with alloc = alloc { body.params.0.push(x); }
+        let y = body.bind("y");
+        let input = body.local(x);
+        let half = fixture_ok(body.types.intern(PNode::Uint(UintTy::U16)), "u16");
+        let init = Stmt::Let { pat: y, ty: Some(half), init: Some(input), else_: None };
+        let value = body.local(y);
+        let tail = if call { body.call("sink", &[value]) } else { value };
+        let root = body.block(&[init], Some(tail));
+        let view = body.view(MAIN, root);
+        let mut infer = InferCtx::new_in(alloc);
+        let Outcome::Done(checked) = fixture_ok(
+            blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc),
+            "check integer widening",
+        ) else { panic!("incomplete integer fixture") };
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+        let Some(sig) = world.sig(MAIN) else { panic!("missing main signature") };
+        let mut adts = test_adts(&world, &body);
+        adts.fn_call_sig = |facts, item| facts.data.0.sig(item);
+        let mut ground = PortableTys::new_in(alloc);
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+        let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global)?;
+        let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, alloc));
+        let verified = fixture_ok(air.body.verify(), "verify widened AIR");
+        let casts = verified.view().statements.iter().filter(|stmt| matches!(
+            stmt.kind, StmtKind::Assign { value: Value::Cast { kind: CastKind::IntToInt, .. }, .. }
+        ));
+        assert_eq!(casts.count(), 2);
+        let stage = crate::build_air_stage_b(&air, &mut subst, &adts, None, alloc, Global)?;
+        let (func, coroutine) = stage.lir.into_parts();
+        assert!(coroutine.is_none());
+        let built = crate::body_layout::build_from_stage_b(func, stage.refs, stage.statics, stage.vtables, Global);
+        if call {
+            assert!(has_call_sig(&built, &[Ty::I32], &[Ty::I32]));
+        } else {
+            assert_eq!(one(&built, &[Val::Int(255)]), 255);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn let_else_widens_before_testing_integer_pattern() -> Result<(), String> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[U8], U32);
+    for (literal, expected) in [(1, 1), (257, 0)] {
+        // Both patterns have the same low byte. Only the first matches 1u8.
+        let mut body = BodyBuf::new();
+        body.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+        let x = body.bind("x");
+        with alloc = alloc { body.params.0.push(x); }
+        let input = body.local(x);
+        let pat = body.pat_int(literal);
+        let half = fixture_ok(body.types.intern(PNode::Uint(UintTy::U16)), "u16");
+        let zero = body.int(0, SU32);
+        let ret = body.e(Expr::Return { value: Some(zero) });
+        let otherwise = body.block(&[], Some(ret));
+        let stmt = Stmt::Let { pat, ty: Some(half), init: Some(input), else_: Some(otherwise) };
+        let yes = body.int(1, SU32);
+        let root = body.block(&[stmt], Some(yes));
+        let built = build(&world, &body, root)?;
+        assert_eq!(one(&built, &[Val::Int(1)]), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn refined_integer_widens_at_return_and_call() -> Result<(), String> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    let mut refined = |kind, width, end| {
+        let base = world.ty(PNode::Int(kind));
+        let pat = fixture_ok(world.types.pattern(base, base, width, &[(0, end)]), "integer range");
+        fixture_ok(world.types.view().node(pat), "refined integer")
+    };
+    let narrow = refined(IntTy::I8, 8, 7);
+    let wide = refined(IntTy::I32, 32, 9);
+    world.func(MAIN.0, "main", &[wide, narrow], wide);
+    let mut body = BodyBuf::new();
+    body.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+    let (x, y) = (body.bind("x"), body.bind("y"));
+    with alloc = alloc { body.params.0.extend_from_slice(&[x, y]); }
+    let value = body.local(y);
+    let built = build(&world, &body, value)?;
+    assert_eq!(one(&built, &[Val::Int(0), Val::Int(7)]), 7);
+
+    let second = body.local(y);
+    let call = body.call("main", &[value, second]);
+    let caller = build(&world, &body, call)?;
+    assert!(has_call_sig(&caller, &[Ty::I32, Ty::I8], &[Ty::I32]));
+    for function in [&built, &caller] {
+        let lir = function.func.view();
+        assert!((0..lir.len()).any(|i| matches!(lir.op(i), blaze_lir::Op::Sext | blaze_lir::Op::Zext)));
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_call_widens_without_fn_call_sig() -> Result<(), String> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    let wide = PNode::Uint(UintTy::U64);
+    world.func(MAIN.0, "main", &[wide, U8], wide);
+    let mut body = BodyBuf::new();
+    body.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+    let (x, y) = (body.bind("x"), body.bind("y"));
+    with alloc = alloc {
+        body.params.0.push(x);
+        body.params.0.push(y);
+    }
+    let (first, second) = (body.local(y), body.local(y));
+    let call = body.call("main", &[first, second]);
+    assert!(test_adts(&world, &body).fn_call_sig(MAIN).is_none());
+    let built = build(&world, &body, call)?;
+    assert!(has_call_sig(&built, &[Ty::I64, Ty::I8], &[Ty::I64]));
+    Ok(())
+}
+
+/// `fn main(a: i8) -> i64 { let f = |x: i64| x; f(a) }`
+#[test]
+fn closure_argument_widens_after_the_implicit_receiver() -> Result<(), BuildError> {
+    use blaze_typeck::typed_body::{CastKind, StmtKind, Value};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[PNode::Int(IntTy::I8)], PNode::Int(IntTy::I64));
+    let mut body = BodyBuf::new();
+    body.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+    let a = body.bind("a");
+    with alloc = alloc { body.params.0.push(a); }
+    let x = body.bind("x");
+    let params = body.pats_list(&[x]);
+    let result = body.local(x);
+    let closure = body.e(Expr::Closure {
+        params, param_tys: List { start: 0, len: 1 }, ret: None, body: result,
+        is_async: false, is_move: false,
+    });
+    let f = body.bind("f");
+    let init = Stmt::Let { pat: f, ty: None, init: Some(closure), else_: None };
+    let callee = body.local(f);
+    let arg = body.local(a);
+    let args = body.exprs_list(&[arg]);
+    let call = body.e(Expr::Call { callee, args });
+    let root = body.block(&[init], Some(call));
+    let annotations = [Some(fixture_ok(body.types.intern(PNode::Int(IntTy::I64)), "i64"))];
+    let mut view = body.view(MAIN, root);
+    view.opt_types = &annotations;
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) = fixture_ok(
+        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc),
+        "check closure widening",
+    ) else { panic!("incomplete closure fixture") };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    let Some(sig) = world.sig(MAIN) else { panic!("missing main signature") };
+    let mut table = PortableTys::new_in(alloc);
+    let (kind, signature, env) = crate::layout::closure_facts(&view, &checked, 0, 0, &mut table, alloc)?;
+    let facts = crate::layout::ClosureFacts { types: table.view(), kind, sig: signature, env };
+    let mut adts = Fixture::new(facts);
+    adts.closure = |f, owner, ordinal| (owner == MAIN && ordinal == 0).then_some(f.data);
+    adts.fn_trait_method = |f, which| (which == f.data.kind).then_some(ItemKey(2));
+    adts.abi = |_, item| if item == MAIN { Some(Abi::Rust) } else { (item == ItemKey(2)).then_some(Abi::RustCall) };
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, alloc)?;
+    let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, alloc));
+    let verified = fixture_ok(air.body.verify(), "verify closure call AIR");
+    assert_eq!(verified.view().statements.iter().filter(|stmt| matches!(
+        stmt.kind, StmtKind::Assign { value: Value::Cast { kind: CastKind::IntToInt, .. }, .. }
+    )).count(), 1);
+    let built = crate::build(&view, &checked, &sig, &mut subst, &adts, Global)?;
+    fixture_ok(blaze_lir::verify(built.func.view()), "verify closure call LIR");
+    assert!(has_call_sig(&built, &[Ty::PTR, Ty::I64], &[Ty::I64]));
+    Ok(())
+}
+
+/// `apply<F: Fn(u64) -> u64>(f: F, x: u8)` instantiated with a function pointer.
+/// The receiver is borrowed, so this goes through Fn::call even after substitution.
+#[test]
+fn overloaded_fn_argument_widens_after_the_borrowed_receiver() -> Result<(), BuildError> {
+    use blaze_typeck::fixture::{Bb, Fx};
+    use blaze_typeck::{FnPtrHeader, Safety};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let once = fx.tr("FnOnce", 2, Vec::new(), &["Output"]);
+    fx.lang(LangItem::FnOnce, once);
+    let (f, args) = (fx.param(0), fx.param(1));
+    let parent = fx.bound(once, &[f, args]);
+    let callable = fx.tr("Fn", 2, alloc::vec![parent], &[]);
+    fx.lang(LangItem::Fn, callable);
+    let borrowed = fx.r(Mutbl::Not, f);
+    let output = fx.alias(once, "Output", &[f, args]);
+    let method = fx.trait_fn(callable, "call", true, &[borrowed, args], output);
+    fx.set_header(method, FnPtrHeader {
+        abi: blaze_typeck::Abi::RustCall, safety: Safety::Safe, c_variadic: false,
+    });
+    let byte = fx.ty(U8);
+    let wide = fx.ty(PNode::Uint(UintTy::U64));
+    let tuple = fx.tuple(&[wide]);
+    let bound = fx.bound(callable, &[f, tuple]);
+    let result = fx.proj(once, &[f, tuple], "Output", wide);
+    let apply = fx.func("apply", 1, &[f, byte], wide, alloc::vec![bound, result]);
+    fx.finish();
+
+    let mut body = Bb::new();
+    body.blaze_edition(Some(blaze_typeck::BlazeEdition::Blaze2026_11));
+    let (f, x) = (body.param("f"), body.param("x"));
+    let (callee, arg) = (body.local(f), body.local(x));
+    let call = body.call(callee, &[arg]);
+    let view = body.view(apply, call);
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) = fixture_ok(
+        blaze_typeck::check(&view, &fx, &mut infer, &Needs::new_in(alloc), alloc),
+        "check overloaded Fn call",
+    ) else { panic!("incomplete Fn fixture") };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    let Some(sig) = fx.sig_of(apply) else { panic!("missing apply signature") };
+    let mut adts = Fixture::new((apply, method));
+    adts.fn_trait_method = |facts, which| (which == crate::FnTrait::Fn).then_some(facts.data.1);
+    adts.abi = |facts, item| {
+        if item == facts.data.0 { Some(Abi::Rust) } else { (item == facts.data.1).then_some(Abi::RustCall) }
+    };
+    let mut ground = PortableTys::new_in(alloc);
+    let wide = fixture_ok(ground.intern(PNode::Uint(UintTy::U64)), "u64");
+    let io = fixture_ok(ground.intern_list(&[wide, wide]), "fn inputs and output");
+    let ptr = fixture_ok(ground.intern(PNode::FnPtr(io, FnPtrHeader::RUST)), "fn pointer");
+    let mut subst = Subst { args: &[ptr], ground: &mut ground, scratch: alloc };
+    let built = crate::build(&view, &checked, &sig, &mut subst, &adts, Global)?;
+    fixture_ok(blaze_lir::verify(built.func.view()), "verify overloaded Fn call");
+    assert!(matches!(built.refs.as_slice(), [instance] if instance.item == method));
+    assert!(has_call_sig(&built, &[Ty::PTR, Ty::I64], &[Ty::I64]));
+    Ok(())
+}
+
 fn union_case(reversed_source: bool) -> (TestWorld, BodyBuf, ExprId) {
     let alloc = blaze_own::testing::heap().alloc();
     let mut world = TestWorld::new();
@@ -1284,6 +1546,9 @@ fn union_widen_lowers_and_remaps_tags_via_air_interp() {
         let view = body.view(MAIN, root);
         let checked = fixture_ok(world.check(&view), "type check");
         assert!(checked.diags.is_empty(), "diags: {:?}", checked.diags);
+        for tag in [0, 1] {
+            assert!(checked.adjusts.column::<1>().contains(&AdjustKind::UnionInject { variant: tag }));
+        }
         assert!(
             checked.adjusts.column::<1>().iter().any(|k| matches!(k, AdjustKind::UnionWiden)),
             "expected AdjustKind::UnionWiden in {:?}",
@@ -1644,6 +1909,271 @@ fn a_call_names_its_callee() {
     let text = blaze_lir::print(built.func.view());
     assert!(text.contains("ref ref0 = func 0"), "{text}");
     assert!(text.lines().any(|l| l.contains("call") && l.contains("ref0")), "{text}");
+}
+
+/// `f(z: 33, x: 11)` supplies the third parameter first and skips a defaulted middle slot.
+#[test]
+fn named_arguments_and_an_omitted_default_reach_formal_slots() {
+    use blaze_typeck::{BlazeEdition, CallArgSpec, CheckExtras, check_with_extras};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[], I32);
+    world.func(7, "f", &[I32, I32, I32], I32);
+    let Some(f) = world.fns.0.last_mut() else { panic!("f was just declared") };
+    let [x, y, z] = ["x", "y", "z"].map(Name::of);
+    f.labels.extend([Some(x), Some(y), Some(z)]);
+    f.defaults = &[false, true, true];
+    let mut body = BodyBuf::new();
+    body.blaze_edition = Some(BlazeEdition::Blaze2026_11);
+    let third = body.int(33, None);
+    let first = body.int(11, None);
+    let call = body.call("f", &[third, first]);
+    let view = body.view(MAIN, call);
+    let specs = [
+        CallArgSpec { expr: third, label: Some(z), span_start: Some(third.0) },
+        CallArgSpec { expr: first, label: Some(x), span_start: Some(first.0) },
+    ];
+    let extras = CheckExtras { named_specs: Some(&specs), ..CheckExtras::default() };
+    let mut infer = InferCtx::new_in(alloc);
+    let (outcome, report) = fixture_ok(
+        check_with_extras(&view, &world, &mut infer, &Needs::new_in(alloc), extras, alloc),
+        "type check named arguments",
+    );
+    world.call_report = Some(guard(report, alloc));
+    let Outcome::Done(checked) = outcome else { panic!("missing call facts") };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    let Some(sig) = world.sig(MAIN) else { panic!("main signature") };
+    let mut adts = test_adts(&world, &body);
+    adts.fn_call_sig = |facts, item| facts.data.0.sig(item);
+    adts.call_arg_binding = |facts, owner, expr| {
+        assert_eq!(owner, MAIN);
+        facts.data.0.call_report.as_ref()?.0.binding_plan(expr)
+    };
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    assert!(matches!(
+        crate::build(&view, &checked, &sig, &mut subst, &adts, Global),
+        Err(BuildError::Unsupported { expr, what }) if expr == call && what.contains("fn_param_default")
+    ));
+    adts.fn_param_default = |_, item, slot| {
+        assert_eq!((item, slot), (ItemKey(7), 1));
+        Some(crate::ParamDefault::Scalar(22))
+    };
+    let built = fixture_ok(crate::build(&view, &checked, &sig, &mut subst, &adts, Global), "build named call");
+    assert_named_call_slots(&built);
+
+    // Match build_nominal_instance's adapter. Even ordinary callees need all three call facts.
+    let occupied = |item| world.sig(item).is_some();
+    let types = guard(crate::ComptimeTypes::new(body.types.view(), &occupied), alloc);
+    let nominal = crate::ComptimeAdts::new(&adts, &types.0);
+    let built = fixture_ok(
+        crate::build(&view, &checked, &sig, &mut subst, &nominal, Global),
+        "build through ComptimeAdts",
+    );
+    assert_named_call_slots(&built);
+}
+
+fn assert_named_call_slots(built: &Built<Global>) {
+    let lir = built.func.view();
+    fixture_ok(blaze_lir::verify(lir), "verify named call");
+    let mut passed = Vec::new_in(Global);
+    for block in 0..lir.blocks() {
+        for inst in lir.block(blaze_lir::Block(fixture_ok(len32(block), "block index"))) {
+            if lir.op(inst) == blaze_lir::Op::Call {
+                let mut operands = lir.operands(inst);
+                let _callee = operands.reference();
+                let _sig = operands.sig();
+                for value in operands.values().iter() {
+                    assert_eq!(lir.op(value.index()), blaze_lir::Op::Iconst);
+                    passed.push(lir.data.get(value.index()).copied());
+                }
+            }
+        }
+    }
+    assert_eq!(passed.as_slice(), &[Some(11), Some(22), Some(33)]);
+}
+
+#[test]
+fn scalar_defaults_must_fit_the_declared_type_on_the_target() {
+    for (ty, bits) in [
+        (U8, 256u128),
+        (PNode::Int(IntTy::I8), 256),
+        (PNode::Bool, 2),
+        (PNode::Char, 0xd800),
+        (USIZE, 1u128 << 32),
+        (PNode::Int(IntTy::Isize), 1u128 << 32),
+        (PNode::Float(blaze_typeck::FloatTy::F32), 1u128 << 32),
+        (PNode::Float(blaze_typeck::FloatTy::F64), 1u128 << 64),
+        (UNIT, 0),
+    ] {
+        check_scalar_default(TestWorld::new(), ty, bits, false);
+    }
+    for (bits, valid) in [(7, true), (8, false), (256, false)] {
+        let mut world = TestWorld::new();
+        let base = world.ty(U8);
+        let refined = fixture_ok(world.types.pattern(base, base, 8, &[(0, 7)]), "u8 is 0..=7");
+        let ty = fixture_ok(world.types.view().node(refined), "refined input");
+        check_scalar_default(world, ty, bits, valid);
+    }
+    for (bits, valid) in [(8, true), (5, false)] {
+        let mut world = TestWorld::new();
+        let base = world.ty(U8);
+        let refined = fixture_ok(
+            world.types.pattern(base, base, 8, &[(1, 3), (7, 9)]),
+            "u8 is 1..=3 | 7..=9",
+        );
+        let ty = fixture_ok(world.types.view().node(refined), "disjoint refined input");
+        check_scalar_default(world, ty, bits, valid);
+    }
+}
+
+#[test]
+fn refined_isize_defaults_accept_only_canonical_extensions_on_a_32_bit_target() {
+    let minus_one = u128::from(u32::MAX);
+    for (bound, bits, valid) in [
+        (u128::MAX, minus_one, true),
+        (u128::MAX, 0, false),
+        (minus_one, minus_one, true),
+        (u128::from(u64::MAX), minus_one, false),
+        (!minus_one, 0, false),
+    ] {
+        let mut world = TestWorld::new();
+        let base = world.ty(PNode::Int(IntTy::Isize));
+        let refined = fixture_ok(world.types.pattern(base, base, 128, &[(bound, bound)]), "portable isize singleton");
+        let ty = fixture_ok(world.types.view().node(refined), "refined isize input");
+        check_scalar_default(world, ty, bits, valid);
+    }
+}
+
+#[test]
+fn char_defaults_reject_malformed_single_ranges_even_when_the_value_matches() {
+    for (pair, value) in [([0xd800, 0xe000], 0xe000), ([0x41, 0xdfff], 0x41), ([0x5a, 0x41], 0x41)] {
+        let mut world = TestWorld::new();
+        let base = world.ty(PNode::Char);
+        let bounds = pair.map(|bits| world.ty(PNode::ConstValue { ty: base, bits }));
+        let ranges = fixture_ok(world.types.intern_list(&bounds), "single character range");
+        check_scalar_default(world, PNode::Pat(base, ranges), value, false);
+    }
+}
+
+#[test]
+fn refined_char_defaults_require_a_unicode_scalar_in_any_declared_range() {
+    for (bits, valid) in [(0x41, true), (0x61, false), (0xd800, false), (0xe000, true)] {
+        let mut world = TestWorld::new();
+        let base = world.ty(PNode::Char);
+        // Both endpoints are valid scalars, but the second range spans the surrogate gap.
+        let refined = fixture_ok(
+            world.types.pattern(base, base, 32, &[(0x41, 0x5a), (0xd7ff, 0xe000)]),
+            "disjoint character ranges",
+        );
+        let ty = fixture_ok(world.types.view().node(refined), "refined character input");
+        check_scalar_default(world, ty, bits, valid);
+    }
+}
+
+fn check_scalar_default(mut world: TestWorld, ty: PNode, bits: u128, valid: bool) {
+    use crate::layout::{PtrBytes, TargetLayout};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    world.func(MAIN.0, "main", &[], I32);
+    world.func(7, "f", &[ty], I32);
+    let Some(f) = world.fns.0.last_mut() else { panic!("missing f") };
+    f.defaults = &[true];
+    let mut body = BodyBuf::new();
+    body.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+    let call = body.call("f", &[]);
+    let view = body.view(MAIN, call);
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) = fixture_ok(
+        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc),
+        "check defaulted call",
+    ) else { panic!("missing call facts") };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    let Some(sig) = world.sig(MAIN) else { panic!("missing main signature") };
+    let mut adts = Fixture::new((&world, bits));
+    adts.target_layout = TargetLayout::new(PtrBytes::B4);
+    adts.abi = |facts, item| facts.data.0.sig(item).map(|_| Abi::Rust);
+    adts.fn_call_sig = |facts, item| facts.data.0.sig(item);
+    adts.fn_param_default = |facts, item, slot| {
+        assert_eq!((item, slot), (ItemKey(7), 0));
+        Some(crate::ParamDefault::Scalar(facts.data.1))
+    };
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let result = crate::build(&view, &checked, &sig, &mut subst, &adts, Global);
+    if valid {
+        let built = fixture_ok(result, "in-range scalar parameter default");
+        fixture_ok(blaze_lir::verify(built.func.view()), "verify scalar parameter default");
+    } else {
+        assert!(matches!(
+            result,
+            Err(BuildError::Malformed { what }) if what.contains("scalar parameter default")
+        ), "unexpected lowering result for {ty:?} = {bits}");
+    }
+}
+
+/// The plain checker has no companion binding report. The signature still identifies
+/// the trailing default in `f(next())`, and the thunk must run after the supplied argument.
+#[test]
+fn trailing_default_thunk_runs_once_after_the_supplied_call() {
+    use blaze_lir::{Block, Op};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[], I32);
+    world.func(3, "next", &[], I32);
+    world.func(4, "default_flag", &[], PNode::Bool);
+    world.func(7, "f", &[I32, PNode::Bool], I32);
+    let Some(f) = world.fns.0.last_mut() else { panic!("f was just declared") };
+    f.defaults = &[false, true];
+    let mut body = BodyBuf::new();
+    body.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+    let next = body.call("next", &[]);
+    let call = body.call("f", &[next]);
+    let view = body.view(MAIN, call);
+    let mut infer = InferCtx::new_in(alloc);
+    let outcome = fixture_ok(
+        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc),
+        "type check trailing default",
+    );
+    let Outcome::Done(checked) = outcome else { panic!("missing call facts") };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    let Some(sig) = world.sig(MAIN) else { panic!("main signature") };
+    let mut adts = test_adts(&world, &body);
+    adts.fn_call_sig = |facts, item| facts.data.0.sig(item);
+    adts.fn_param_default = |_, item, slot| {
+        assert_eq!((item, slot), (ItemKey(7), 1));
+        Some(crate::ParamDefault::Thunk(ItemKey(4)))
+    };
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let built = fixture_ok(crate::build(&view, &checked, &sig, &mut subst, &adts, Global), "build default thunk");
+    let lir = built.func.view();
+    fixture_ok(blaze_lir::verify(lir), "verify default thunk");
+    // Follow the straight-line path, independent of how blocks and reference rows are numbered.
+    let mut block = Block(0);
+    let mut calls = Vec::new_in(Global);
+    for _ in 0..lir.blocks() {
+        for inst in lir.block(block) {
+            let op = lir.op(inst);
+            if op == Op::Call {
+                let mut args = lir.operands(inst);
+                let reference = lir.reference(args.reference());
+                let Some(callee) = built.refs.get(crate::u32_to_usize(reference.place)) else {
+                    panic!("missing direct callee")
+                };
+                let _sig = args.sig();
+                calls.push((callee.item, args.values().len()));
+            } else if op == Op::Jump {
+                block = lir.operands(inst).target().block;
+            } else if op == Op::Return {
+                assert_eq!(calls.as_slice(), &[(ItemKey(3), 0), (ItemKey(4), 0), (ItemKey(7), 2)]);
+                return;
+            }
+        }
+    }
+    panic!("the straight-line call sequence did not return");
 }
 
 /// `#[rustc_legacy_const_generics(1)] fn vget<const N: i32>(v: i32) -> i32;`
@@ -2264,6 +2794,85 @@ fn constant_block_and_instance_indices_use_their_evaluated_values() {
     }
 }
 
+/// `fn propagate(x: Result<u8, E>) -> Result<u8, u32 | bool | char> { Ok(x?) }`.
+/// Only the residual edge constructs the destination error union.
+#[test]
+fn question_mark_adjusts_only_the_error_payload() -> Result<(), BuildError> {
+    use blaze_typeck::AdjustKind;
+    use blaze_typeck::fixture::{Bb, Fx, rung_7c};
+    use blaze_typeck::typed_body::{AggregateKind, StmtKind, Value};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    for (expected, tags) in [
+        (AdjustKind::UnionInject { variant: 2 }, &[2u32][..]),
+        (AdjustKind::UnionWiden, &[1u32, 2][..]),
+    ] {
+        let (mut fx, items) = rung_7c();
+        let ok = fx.u8();
+        let word = fx.u32();
+        let flag = fx.ty(PNode::Bool);
+        let letter = fx.ty(PNode::Char);
+        let src = if expected == AdjustKind::UnionWiden {
+            let members = fx.list(&[flag, letter]);
+            fx.ty(PNode::Union(members))
+        } else {
+            letter
+        };
+        let members = fx.list(&[word, flag, letter]);
+        let dst = fx.ty(PNode::Union(members));
+        let input = Fx::adt(&mut fx, items.result, &[ok, src]);
+        let output = Fx::adt(&mut fx, items.result, &[ok, dst]);
+        let owner = fx.func("propagate", 0, &[input], output, Default::default());
+        fx.finish();
+
+        let mut body = Bb::new();
+        let x = body.param("x");
+        let operand = body.local(x);
+        let question = body.try_op(operand);
+        let ctor = body.path(&["Result", "Ok"]);
+        let root = body.call(ctor, &[question]);
+        let view = body.view(owner, root);
+        let mut infer = InferCtx::new_in(alloc);
+        let Outcome::Done(checked) = fixture_ok(
+            blaze_typeck::check(&view, &fx, &mut infer, &Needs::new_in(alloc), alloc),
+            "check union propagation",
+        ) else { panic!("incomplete try fixture") };
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+        assert_eq!(checked.try_adjustment_of(question).map(|(kind, _)| kind), Some(expected));
+        assert!(!checked.adjusts.column::<0>().contains(&question));
+
+        let Some(sig) = fx.sig_of(owner) else { panic!("missing propagate signature") };
+        let adts: Fixture<&Fx> = Fixture {
+            adt: |f, key| f.data.adt_of(key),
+            abi: |_, _| Some(Abi::Rust),
+            nounwind: |_, _| Some(false),
+            track_caller: |_, _, _| Ok(Some(false)),
+            ..Fixture::new(&fx)
+        };
+        let mut ground = PortableTys::new_in(alloc);
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+        let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global)?;
+        let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, alloc));
+        let verified = fixture_ok(air.body.verify(), "verify propagated AIR");
+        let mut actual = Vec::new_in(Global);
+        for stmt in verified.view().statements {
+            if let StmtKind::Assign {
+                value: Value::Aggregate { kind: AggregateKind::Adt(tag), ty, .. }, ..
+            } = stmt.kind {
+                let Some(&pty) = air.ground_types.get(ty.index()) else { panic!("missing AIR type") };
+                if matches!(subst.ground.view().get(pty), Some(PNode::Union(_))) {
+                    actual.push(tag);
+                }
+            }
+        }
+        assert_eq!(actual.as_slice(), tags);
+        let stage = crate::build_air_stage_b(&air, &mut subst, &adts, None, alloc, Global)?;
+        assert!(stage.refs.iter().any(|r| r.item == fx.key_of("branch")));
+        assert!(stage.refs.iter().all(|r| r.item != fx.key_of("from_residual")));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum ConstTryRoot {
     Inline(u32),
@@ -2869,8 +3478,16 @@ fn drop_glue_runs_the_impl_then_the_fields_in_order() {
         panic!("a signature");
     };
     let mut subst = Subst { args: &[h], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
+    let mut adts = test_adts(&w, &b);
+    adts.target_layout = crate::layout::TargetLayout::new(crate::layout::PtrBytes::B4);
+    let narrow = fixture_ok(
+        crate::build_drop_glue(&view, &checked, &sig, &mut subst, &adts, Global),
+        "32-bit drop glue",
+    );
+    assert_eq!(narrow.func.view().head.ptr_bits, 32);
     let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), Global)
         .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(built.func.view().head.ptr_bits, 64);
     let text = blaze_lir::print(built.func.view());
     let g_ty = fixture_ok(ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)), "intern");
     let h_list = fixture_ok(ground.intern_list(&[h]), "intern");

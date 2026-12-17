@@ -10,7 +10,7 @@
 extern crate alloc;
 
 use self::alloc::{alloc::Global, vec::Vec};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use blaze_id::ItemKey as LibKey;
 use blaze_scope::resolve::{At, Names};
@@ -30,6 +30,7 @@ use super::langs::{lang_name, trait_lang};
 use super::spell::{Spelling, Unspelled};
 use super::types::{Heads, SelfTy};
 use super::source::NamesSource;
+use crate::guarded::OwnedVec;
 use crate::resolve::{Paths, ResolveError};
 
 /// How many heads one question of a seeded body's world imports at most before its answer
@@ -305,8 +306,8 @@ pub struct BodyWorld<'w, 'n, S = &'n Names<'n>> {
 /// a selection or a projection at ground arguments, a callee's instance) are asked in the ADT's
 /// own scope. No path is resolved there (no body has paths), no parameter is in scope (every
 /// question is at ground arguments) and every opaque is its hidden type, as in a built body's
-/// world after its check. A key that is no ctor, or whose ADT has no library key, is the
-/// world's own refusal naming the fn: no world is made for it.
+/// world after its check. Head replay can also use a held function or a trait as
+/// its owner. An unknown owner or module refuses the request before making a world.
 ///
 /// What the questions found unmade (`fills`) or refused (`gaps`) is handed to the program's
 /// `asked` and `asked_gaps`, as a body's world hands its own (program.rs `in_world`). Before,
@@ -340,7 +341,9 @@ pub(super) fn ctor_world<'n, S: NamesSource<'n>, T>(
             Some(super::keys::Origin::Member { container, .. }) if super::heads::is_trait_container(names, keys, store, *container) => *container,
             // An impl's fn: the impl's module, as its library item.
             Some(super::keys::Origin::Member { container, .. }) if store.fns.contains_key(&ctor) => *container,
-            Some(_) | None if store.fns.contains_key(&ctor) => ctor,
+            // A semantic read of a trait's attributes has no callable owner
+            // when replayed in isolation (ProjectWorld::attrs_holds).
+            Some(_) | None if store.fns.contains_key(&ctor) || super::heads::is_trait_container(names, keys, store, ctor) => ctor,
             Some(_) | None => return Err(refused),
         },
     };
@@ -537,7 +540,224 @@ fn checked_scopes_partition_one_cache_and_track_impl_edits() {
     assert_eq!(original, scopes(initial));
 }
 
+#[cfg(test)]
+#[test]
+fn lint_only_adt_and_trait_reads_replay_in_a_fresh_world() {
+    use super::project::ProjectWorld;
+    use super::tables::head_tests::{CORE, CORE_AT, a, cells, paired_world_with_core};
+    use tc::{Question, ReadList, Replay};
+
+    let fixture = |attribute: &str, scalar: &str| {
+        let app = alloc::format!("#![no_std]
+            {attribute} pub trait Clock {{}}
+            pub struct Payload<T> {{ source: (T, *const {scalar}), extra: T }}
+            pub fn observe<T: Clock>(clock: &T) {{}}
+        ").leak();
+        let (names, records, frame) = paired_world_with_core(app, CORE);
+        let mut project = crate::must_ok(ProjectWorld::from_records(records, frame, &[CORE_AT], a()), "project");
+        for want in cells(records).iter().copied() {
+            crate::must_ok(project.store.ensure(records, &mut project.front.keys, want), "head");
+        }
+        let key = |name: &str| checker_of(crate::must_some(names.items(0).find_map(|(key, _, _)| {
+            (names.item_text(key)?.name == Some(name)).then_some(key)
+        }), name));
+        (project, key("observe"), key("Clock"), key("Payload"))
+    };
+    let marked = "#[blaze::capability]";
+    let (original, owner, clock, payload) = fixture(marked, "u8");
+    // Ask the same world methods as semantic_lints. No checker read is
+    // available to shadow a wrong digest in the supplemental list.
+    let empty = ReadList { rows: blaze_own::Soa::with_capacity_in(0, a()) };
+    let pending = crate::must_ok(ctor_world(
+        original.front.names, &original.front.keys, &original.front.index, &original.store, None, owner,
+        &RefCell::new(Vec::new_in(Global)), &RefCell::new(Vec::new_in(Global)), |world| {
+            assert!(world.store.lint_reads.replace(Some(LintReads::new(a()))).is_none());
+            assert!(crate::must_ok(world.lint_adt(payload), "payload").is_some());
+            assert!(crate::must_ok(world.lint_attrs(clock), "bound").is_capability());
+            crate::must_some(world.store.lint_reads.take(), "lint reads")
+        },
+    ), "owner");
+    let mut answers = crate::must_ok(pending.finish(&original.store, &empty, a()), "lint digests");
+    answers.sort_unstable_by_key(|&(q, _)| q);
+    let mut rows = blaze_own::Soa::with_capacity_in(2, a());
+    for &row in answers.iter() {
+        rows.push(row);
+    }
+    let kept = ReadList { rows };
+    assert!(kept.holds(&Question::Adt(payload)) && kept.holds(&Question::Attrs(clock)));
+    let bound_answer = crate::must_some(kept.hash_of(&Question::Attrs(clock)), "trait attributes");
+    for (attr, scalar, expected) in [
+        (marked, "u8", Replay::Holds),
+        ("", "u8", Replay::Moved(Question::Attrs(clock))),
+        (marked, "u16", Replay::Moved(Question::Adt(payload))),
+    ] {
+        let (today, observer, bound, error) = fixture(attr, scalar);
+        assert_eq!((observer, bound, error), (owner, clock, payload));
+        assert_eq!(today.replay_head_reads(owner, &kept, a()), Ok(expected));
+        assert_eq!(today.attrs_holds(bound, bound_answer, a()), attr == marked);
+    }
+}
+
+/// The standalone pass owns a private typeck recorder. Keep ordinary
+/// answers directly and defer tabled ones until checker reuse is known.
+pub(super) struct LintReads {
+    ordinary: OwnedVec<'static, (tc::Question, u64)>,
+    adts: OwnedVec<'static, ItemKey>,
+}
+
+impl LintReads {
+    pub(super) fn new(alloc: blaze_own::Alloc<'static>) -> Self {
+        Self { ordinary: OwnedVec::new_in(alloc), adts: OwnedVec::new_in(alloc) }
+    }
+
+    pub(super) fn finish(
+        mut self, store: &Store<'_>, kept: &tc::ReadList<'_>, scratch: blaze_own::Alloc<'_>,
+    ) -> Result<OwnedVec<'static, (tc::Question, u64)>, tc::CheckError> {
+        use tc::ContentHash;
+        if self.adts.is_empty() {
+            return Ok(self.ordinary);
+        }
+        self.adts.sort_unstable();
+        self.adts.dedup();
+        let types = store.tys.view();
+        let mut memo = blaze_hash::HashMap::<PTy, u64, _>::new_in(scratch);
+        let mut work = OwnedVec::new_in(scratch);
+        let mut kids = OwnedVec::new_in(scratch);
+        for &item in self.adts.iter() {
+            let question = tc::Question::Adt(item);
+            if kept.holds(&question) {
+                continue;
+            }
+            // world.rs: Hashes::rooted<Option<Adt>>. All ADTs read by
+            // adt_once share this store's type table throughout the round.
+            let mut h = tc::StableHasher::new("answer shape");
+            let adt = store.adts.get(&item);
+            h.tag(u8::from(adt.is_some()));
+            if let Some(a) = adt {
+                h.tag(match a.kind {
+                    tc::AdtKind::Struct => 0, tc::AdtKind::Enum => 1, tc::AdtKind::Union => 2,
+                });
+                h.u32(a.generics);
+                a.variants.as_slice().hash_into(&mut h);
+                h.u64(blaze_own::blaze_int::Cast::<usize, u64>::widen(a.fields.len()));
+                for field in a.fields.iter() {
+                    h.u64(field.name.0);
+                }
+                for field in a.fields.iter() {
+                    work.push_in((field.ty, false));
+                    while let Some((ty, expanded)) = work.pop() {
+                        if memo.contains_key(&ty) {
+                            continue;
+                        }
+                        let node = types.node(ty)?;
+                        kids.clear();
+                        types.children_of(node, &mut kids)?;
+                        let invalid = |child: PTy| tc::CheckError::Malformed(tc::Malformed::TypeOrder {
+                            node: ty.0, child: child.0,
+                        });
+                        if !expanded {
+                            work.push_in((ty, true));
+                            for &child in kids.iter() {
+                                if child >= ty {
+                                    return Err(invalid(child));
+                                }
+                                work.push_in((child, false));
+                            }
+                        } else {
+                            let mut term = lint_term_shape(node);
+                            if matches!(node, tc::PNode::Record(..)) {
+                                term.u64(types.record_defaults_tag(ty));
+                            }
+                            for child in kids.iter() {
+                                term.u64(*memo.get(child).ok_or_else(|| invalid(*child))?);
+                            }
+                            memo.insert(ty, term.finish());
+                        }
+                    }
+                    h.u64(*memo.get(&field.ty).ok_or(tc::CheckError::Malformed(tc::Malformed::NoRecord(question)))?);
+                }
+            }
+            self.ordinary.push_in((question, h.finish()));
+        }
+        Ok(self.ordinary)
+    }
+}
+
+/// Typeck's portable::hash_node_shape is private. Use its handle erasure
+/// and exact read-list tags here (the head wire format has different tags).
+fn lint_term_shape(node: tc::PNode) -> tc::StableHasher {
+    use super::head_record::{float_tag, mutbl_tag};
+    use tc::PNode;
+    let mut h = tc::StableHasher::new("term shape");
+    let list = |h: &mut tc::StableHasher, l: tc::List| { h.u32(l.start); h.u32(l.len); };
+    match tc::node_shape(node) {
+        PNode::Bool => h.tag(0),
+        PNode::Char => h.tag(1),
+        PNode::Int(i) => { h.tag(2); h.tag(i.code_u8()); }
+        PNode::Uint(u) => { h.tag(3); h.tag(u.code_u8()); }
+        PNode::Float(f) => { h.tag(4); h.tag(float_tag(f)); }
+        PNode::Str => h.tag(5),
+        PNode::Never => h.tag(6),
+        PNode::Tuple(l) => { h.tag(7); list(&mut h, l); }
+        PNode::Ref(m, t) => { h.tag(8); h.tag(mutbl_tag(m)); h.u32(t.0); }
+        PNode::Ptr(m, t) => { h.tag(9); h.tag(mutbl_tag(m)); h.u32(t.0); }
+        PNode::Array(t, n) => { h.tag(10); h.u32(t.0); h.u32(n.0); }
+        PNode::Slice(t) => { h.tag(11); h.u32(t.0); }
+        PNode::Adt(k, l) => { h.tag(12); h.u128(k.0); list(&mut h, l); }
+        PNode::FnDef(k, l) => { h.tag(13); h.u128(k.0); list(&mut h, l); }
+        PNode::FnPtr(l, hdr) => { h.tag(14); list(&mut h, l); h.u32(u32::from(hdr.bits())); }
+        PNode::Closure { owner, ordinal, args } => { h.tag(15); h.u128(owner.0); h.u32(ordinal); list(&mut h, args); }
+        PNode::Param(i) => { h.tag(16); h.u32(i); }
+        PNode::Alias { trait_, name, args } => { h.tag(17); h.u128(trait_.0); h.u64(name.0); list(&mut h, args); }
+        PNode::Opaque(k, l) => { h.tag(18); h.u128(k.0); list(&mut h, l); }
+        PNode::Infer => h.tag(19),
+        PNode::Error => h.tag(20),
+        PNode::Future(e, output, interior) => { h.tag(21); h.u32(e.0); h.u32(output.0); h.u32(interior.0); }
+        PNode::ConstValue { ty, bits } => { h.tag(22); h.u32(ty.0); h.u128(bits); }
+        PNode::ConstParam(i) => { h.tag(23); h.u32(i); }
+        PNode::Pat(t, l) => { h.tag(24); h.u32(t.0); list(&mut h, l); }
+        PNode::Dynamic(l) => { h.tag(25); list(&mut h, l); }
+        PNode::ExTrait(k, l) => { h.tag(26); h.u128(k.0); list(&mut h, l); }
+        PNode::ExProj { trait_, name, args, term } => {
+            h.tag(27); h.u128(trait_.0); h.u64(name.0); list(&mut h, args); h.u32(term.0);
+        }
+        PNode::ExAuto(k) => { h.tag(28); h.u128(k.0); }
+        PNode::Coroutine { owner, ordinal, args } => { h.tag(29); h.u128(owner.0); h.u32(ordinal); list(&mut h, args); }
+        PNode::Foreign(k) => { h.tag(30); h.u128(k.0); }
+        PNode::Record(s, l) => { h.tag(31); h.u64(s.0); list(&mut h, l); }
+        PNode::Union(l) => { h.tag(32); list(&mut h, l); }
+        PNode::OutRef(t) => { h.tag(33); h.u32(t.0); }
+    }
+    h
+}
+
 impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
+    fn lint_adt(&self, item: ItemKey) -> Fetch<Option<tc::Adt<'_>>> {
+        let adt = self.again(|| self.adt_once(item))?;
+        if let Some(rows) = self.store.lint_reads.borrow_mut().as_mut() {
+            rows.adts.push_in(item);
+        }
+        Ok(adt)
+    }
+
+    fn lint_attrs(&self, item: ItemKey) -> Fetch<TypeAttrs> {
+        let answer = self.again(|| self.attrs_once(item))?;
+        // The semantic pass asks only about trait bounds. A trait has no
+        // const initializer, so Reads::attrs records these bits unchanged.
+        self.note_lint_read(tc::Question::Attrs(item), |h| tc::ContentHash::hash_into(&answer, h));
+        Ok(answer)
+    }
+
+    /// Typeck's standalone semantic pass hides its Reads. Capture its
+    /// additional answers at the World seam, including negative answers.
+    fn note_lint_read(&self, q: tc::Question, hash: impl FnOnce(&mut tc::StableHasher)) {
+        if let Some(rows) = self.store.lint_reads.borrow_mut().as_mut() {
+            let mut h = tc::StableHasher::new("answer");
+            hash(&mut h);
+            rows.ordinary.push_in((q, h.finish()));
+        }
+    }
+
     fn body_proofs(&self) -> Option<(&tc::SharedObligationCache<'static>, u128)> {
         // Whole-program revelation, local definitions and provisional rounds
         // are outside the immutable crate snapshot used for body checking.
@@ -762,6 +982,134 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
     }
 }
 
+/// The extras and deferred check entry points build private, uncounted Reads.
+/// Count their question boundaries here. A single question (e.g. FnSig) can
+/// fetch several columns. Cold syntactic probes between the two prefetch
+/// rounds are not reads. Warm hints need only the final round.
+pub(super) struct Counted<'a, W> {
+    world: &'a W,
+    tally: RefCell<&'a mut tc::Tally>,
+    clock: &'a dyn tc::Clock,
+    phase: Cell<QuestionPhase>,
+}
+
+#[derive(Clone, Copy)]
+enum QuestionPhase {
+    Paths,
+    Prefetch,
+    Ready,
+    Asking(u64),
+}
+
+impl<'a, W: World> Counted<'a, W> {
+    pub(super) fn run<T>(
+        world: &'a W, tally: &'a mut tc::Tally, clock: &'a dyn tc::Clock,
+        empty_hints: bool, check: impl FnOnce(&Self) -> T,
+    ) -> T {
+        let start = clock.now_ns();
+        let phase = if empty_hints { QuestionPhase::Paths } else { QuestionPhase::Prefetch };
+        let counted = Self { world, tally: RefCell::new(tally), clock, phase: Cell::new(phase) };
+        let result = check(&counted);
+        let tally = counted.tally.into_inner();
+        tally.checks = tally.checks.saturating_add(1);
+        tally.check_ns = tally.check_ns.saturating_add(clock.now_ns().saturating_sub(start));
+        result
+    }
+}
+
+macro_rules! counted_fetches {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $answer:ty;)*) => {
+        $(fn $name(&self, seal: Seal, $($arg: $ty),*) -> Fetch<$answer> {
+            let got = self.world.$name(seal, $($arg),*);
+            if got.is_err() && matches!(self.phase.get(), QuestionPhase::Asking(_)) {
+                let mut tally = self.tally.borrow_mut();
+                tally.missing = tally.missing.saturating_add(1);
+            }
+            got
+        })*
+    };
+}
+
+impl<W: World> World for Counted<'_, W> {
+    fn prefetch(&self, seal: Seal, questions: &[tc::Question]) {
+        self.world.prefetch(seal, questions);
+        self.phase.set(match self.phase.get() {
+            QuestionPhase::Paths => QuestionPhase::Prefetch,
+            QuestionPhase::Prefetch => QuestionPhase::Ready,
+            phase @ (QuestionPhase::Ready | QuestionPhase::Asking(_)) => phase,
+        });
+    }
+
+    fn asking(&self, seal: Seal, ask: Option<tc::Asking>) {
+        self.world.asking(seal, ask);
+        match (self.phase.get(), ask) {
+            (QuestionPhase::Paths | QuestionPhase::Prefetch, Some(_) | None) | (QuestionPhase::Ready, None) => {}
+            (QuestionPhase::Ready | QuestionPhase::Asking(_), Some(question)) => {
+                if let Some(n) = self.tally.borrow_mut().asks.get_mut(question.kind) {
+                    *n = n.saturating_add(1);
+                }
+                self.phase.set(QuestionPhase::Asking(self.clock.now_ns()));
+            }
+            (QuestionPhase::Asking(start), None) => {
+                let elapsed = self.clock.now_ns().saturating_sub(start);
+                let mut tally = self.tally.borrow_mut();
+                tally.world_ns = tally.world_ns.saturating_add(elapsed);
+                self.phase.set(QuestionPhase::Ready);
+            }
+        }
+    }
+
+    fn obligation_cache(&self) -> Option<&tc::SharedObligationCache<'_>> { self.world.obligation_cache() }
+    fn impl_scope_fingerprint(&self) -> Option<u128> { self.world.impl_scope_fingerprint() }
+    fn goal_share(&self) -> Option<&dyn blaze_solve::share::GoalShare> { self.world.goal_share() }
+    fn stops_at_holes(&self) -> bool { self.world.stops_at_holes() }
+    fn supports_variant_attrs(&self) -> bool { self.world.supports_variant_attrs() }
+    fn tracks_effect_rows(&self, seal: Seal) -> bool { self.world.tracks_effect_rows(seal) }
+    fn tracks_using_caps(&self, seal: Seal) -> bool { self.world.tracks_using_caps(seal) }
+
+    counted_fetches! {
+        fn_sig(item: ItemKey) -> Option<FnSig<'_>>;
+        fn_param_names(item: ItemKey) -> Option<&[Option<Name>]>;
+        fn_unsafe_hazards(item: ItemKey) -> Option<blaze_zir::UnsafeHazards>;
+        intrinsic_name(item: ItemKey) -> Option<Name>;
+        fn_param_defaults(item: ItemKey) -> &[bool];
+        fn_param_callables(item: ItemKey) -> &[Option<tc::effect_row::Callable>];
+        fn_param_positional_opt_out(item: ItemKey) -> Option<&[bool]>;
+        fn_effect_row(item: ItemKey) -> Option<blaze_ty::effect_ty::EffectRow>;
+        fn_using_caps(item: ItemKey) -> Option<blaze_air::const_eval_seam::ConstUsingCaps>;
+        predicates(item: ItemKey) -> Predicates<'_>;
+        field_defaults(adt: ItemKey) -> &[Option<ItemKey>];
+        member_visible(container: ItemKey, name: Name) -> bool;
+        member_unstable(container: ItemKey, name: Name) -> bool;
+        adt(item: ItemKey) -> Option<tc::Adt<'_>>;
+        adt_header(item: ItemKey) -> Option<tc::AdtHeader<'_>>;
+        const_call(caller: ItemKey, callee: ItemKey) -> tc::ConstCallStatus;
+        same_crate(caller: ItemKey, item: ItemKey) -> bool;
+        impls_of(trait_: ItemKey, shape: Shape) -> &[ItemKey];
+        impl_header(item: ItemKey) -> Option<ImplHeader<'_>>;
+        inherent(shape: Shape, name: Name) -> &[AssocItem];
+        assoc_item(container: ItemKey, name: Name) -> Option<AssocItem>;
+        traits_in_scope(scope: ScopeId) -> &[ItemKey];
+        resolve_path(scope: ScopeId, p: PathIdx, segments: &[Name]) -> tc::PathAnswer;
+        lang_item(item: LangItem) -> Option<ItemKey>;
+        lang_path(item: LangItem) -> Option<Def>;
+        const_(item: ItemKey) -> Option<()>;
+        const_value(item: ItemKey) -> Option<u64>;
+        opaque_hidden(item: ItemKey) -> Option<Hidden<'_>>;
+        coroutine(owner: ItemKey, ordinal: u32) -> Option<tc::CoroutineFacts<'_>>;
+        closure(owner: ItemKey, ordinal: u32) -> Option<tc::ClosureFacts<'_>>;
+        closure_with_captures(owner: ItemKey, ordinal: u32) -> Option<(tc::ClosureFacts<'_>, Option<tc::PTy>)>;
+        attrs(item: ItemKey) -> TypeAttrs;
+        trait_def(trait_: ItemKey) -> Option<TraitDef<'_>>;
+        assoc_parent(item: ItemKey) -> Option<AssocParent>;
+        const_holds(cond: ItemKey, args: &[PTy], types: PTys<'_>) -> tc::ConstHolds;
+        const_params(item: ItemKey) -> tc::ConstParams<'_>;
+        assoc_generics(trait_: ItemKey, name: Name) -> Option<tc::AssocGenerics>;
+        type_alias(item: ItemKey) -> Option<tc::AliasDef<'_>>;
+        comptime_type_nominal(item: ItemKey) -> Option<tc::comptime_types::ComptimeAlias<'_>>;
+    }
+}
+
 /// The world's answers, each asked again after an import on the spot ([`BodyWorld::again`]).
 impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     // Rule 21: typeck skips solving, not the World queries. Selection re-asks
@@ -876,7 +1224,7 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
         self.again(|| self.member_unstable_once(container, name))
     }
     fn adt(&self, _: Seal, item: ItemKey) -> Fetch<Option<tc::Adt<'_>>> {
-        self.again(|| self.adt_once(item))
+        self.lint_adt(item)
     }
     fn adt_header(&self, _: Seal, item: ItemKey) -> Fetch<Option<tc::AdtHeader<'_>>> {
         self.again(|| self.adt_header_once(item))
@@ -894,7 +1242,9 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
         self.again(|| self.impl_header_once(item))
     }
     fn inherent(&self, _: Seal, shape: Shape, name: Name) -> Fetch<&[AssocItem]> {
-        self.again(|| self.inherent_once(shape, name))
+        let answer = self.again(|| self.inherent_once(shape, name))?;
+        self.note_lint_read(tc::Question::Inherent(shape, name), |h| tc::ContentHash::hash_into(answer, h));
+        Ok(answer)
     }
     fn assoc_item(&self, _: Seal, container: ItemKey, name: Name) -> Fetch<Option<AssocItem>> {
         self.again(|| self.assoc_item_once(container, name))
@@ -906,7 +1256,9 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
         self.again(|| self.path(scope, p, segments))
     }
     fn lang_item(&self, _: Seal, item: LangItem) -> Fetch<Option<ItemKey>> {
-        self.lang_item_once(item)
+        let answer = self.lang_item_once(item)?;
+        self.note_lint_read(tc::Question::Lang(item), |h| tc::ContentHash::hash_into(&answer, h));
+        Ok(answer)
     }
     fn lang_path(&self, _: Seal, item: LangItem) -> Fetch<Option<Def>> {
         self.again(|| self.lang_path_once(item))
@@ -954,7 +1306,7 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
         self.closure_once(owner, ordinal)
     }
     fn attrs(&self, _: Seal, item: ItemKey) -> Fetch<TypeAttrs> {
-        self.again(|| self.attrs_once(item))
+        self.lint_attrs(item)
     }
     fn supports_variant_attrs(&self) -> bool {
         true
@@ -1676,6 +2028,10 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             Some(Origin::Item(_)) | None => match self.keys.library_in(self.names, item) {
                 None => self.gap(Gap::Fill(FillError::UnknownKey(item))),
                 Some(lib) => match self.resolver().detail(lib) {
+                    Some(ItemDetail::Trait) => match self.store.maps.traits.get(&lib) {
+                        Some(head) => Ok(TypeAttrs(if head.capability { TypeAttrs::CAPABILITY } else { 0 })),
+                        None => self.want(item),
+                    },
                     Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union) => self.store_want(Want::Adt(lib)),
                     Some(ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. }) => self.want(item),
                     // A variant's ctor: its enum's head makes its row.

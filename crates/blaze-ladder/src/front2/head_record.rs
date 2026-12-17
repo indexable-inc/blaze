@@ -261,7 +261,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// verify legacy packed capabilities alongside explicit using parameters.
 /// 72: preserve positional opt-outs alongside input names for named argument checks.
 /// 73: preserve unsafe hazards, parameter defaults and callable capture/effect contracts.
-pub const VERSION: u32 = 73;
+/// 74: scalar signature defaults, callable contracts, unsafe hazards, trait capabilities and explicit variance.
+pub const VERSION: u32 = 74;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1376,6 +1377,7 @@ fn encode_into_scratch<'b>(
     let mut trait_had_laid_assoc = false;
     let kind = match head {
         HeadRef::Fn { key, head, preds, static_, regions: _, misses } => {
+            validate_signature_columns(head, tys)?;
             o.tkey(key);
             o.terms.extend_from_slice(&head.authority.effects().to_bytes());
             let using_params = head.authority.using_params();
@@ -1434,61 +1436,16 @@ fn encode_into_scratch<'b>(
             o.flag(head.self_param);
             o.byte(head.header.bits());
             o.tys_of(&head.inputs, "a fn's inputs")?;
-            if head.input_names.len() != head.inputs.len() {
-                return Err(E::Shape { what: "a fn's input name count" });
-            }
             for &name in &head.input_names {
                 o.opt(name, |o, name| {
                     o.name(name);
                     Ok(())
                 })?;
             }
-            if head.positional_opt_out.len() != head.inputs.len() {
-                return Err(E::Shape { what: "a fn's positional opt-out count" });
-            }
             for &flag in &head.positional_opt_out {
                 o.flag(flag);
             }
-            o.opt(head.unsafe_hazards, |o, hazards| {
-                if head.header.safety != tc::Safety::Unsafe {
-                    return Err(E::Shape { what: "unsafe hazards on a safe fn" });
-                }
-                match hazards {
-                    UnsafeHazards::Unscoped => o.byte(0),
-                    UnsafeHazards::Invalid => o.byte(1),
-                    UnsafeHazards::Scoped(set) => {
-                        if set.is_empty() {
-                            return Err(E::Shape { what: "empty scoped unsafe hazards" });
-                        }
-                        o.byte(2);
-                        o.byte(set.bits());
-                    }
-                }
-                Ok(())
-            })?;
-            if head.param_defaults.len() != head.inputs.len() || head.param_callables.len() != head.inputs.len() {
-                return Err(E::Shape { what: "a fn's input contract count" });
-            }
-            for (&default, &callable) in head.param_defaults.iter().zip(&head.param_callables) {
-                o.flag(default);
-                o.opt(callable, |o, (capture, row)| {
-                    if row.base() != row.base().intrinsic_only() || !row.base().device_violations().is_pure() {
-                        return Err(E::Shape { what: "a callable's effect base" });
-                    }
-                    o.byte(match capture {
-                        CallableCapture::None => 0,
-                        CallableCapture::Ref => 1,
-                        CallableCapture::RefMut => 2,
-                        CallableCapture::Move => 3,
-                    });
-                    o.body.extend_from_slice(&row.base().bits().to_le_bytes());
-                    o.count(row.var_count(), "a callable's effect variables")?;
-                    for var in row.vars() {
-                        o.u32(var.0);
-                    }
-                    Ok(())
-                })?;
-            }
+            o.fn_contracts(head)?;
             o.ty(head.output)?;
             o.flag(head.has_body);
             o.flag(head.c_variadic);
@@ -1571,6 +1528,16 @@ fn encode_into_scratch<'b>(
                 tc::AdtKind::Union => 2,
             });
             o.u32(row.generics);
+            o.count(row.declared_variance.len(), "an ADT's declared variances")?;
+            for variance in row.declared_variance.iter() {
+                use blaze_zir::TypeParamVariance;
+                o.byte(match variance {
+                    TypeParamVariance::Inferred => 0,
+                    TypeParamVariance::Covariant => 1,
+                    TypeParamVariance::Contravariant => 2,
+                    TypeParamVariance::Invariant => 3,
+                });
+            }
             o.count(row.variants.len(), "an ADT's variants")?;
             for (v, &marked) in row.variants.iter().zip(row.variant_non_exhaustive.iter()) {
                 o.key(v.key);
@@ -1683,6 +1650,7 @@ fn encode_into_scratch<'b>(
             }
             o.coherence_marks(head.marks);
             o.flag(head.all_self_defaults);
+            o.flag(head.capability);
             o.count(head.members.len(), "a trait's member facts")?;
             for m in &head.members {
                 o.member(*m);
@@ -1901,6 +1869,192 @@ fn encode_into_scratch<'b>(
     Ok(EncodedMeta { kind, count: o.count, erased_count, erased_terms_len, erased_body_len, trait_had_laid_assoc })
 }
 
+/// Evaluate in the base type, retaining the declared constraint for validation.
+#[derive(Clone, Copy)]
+pub(super) struct DefaultScalarType<'t> {
+    pub(super) node: PNode,
+    ranges: Option<(PTys<'t>, PTy, &'t [[PTy; 2]])>,
+}
+
+impl<'t> DefaultScalarType<'t> {
+    pub(super) fn new(tys: PTys<'t>, input: PTy) -> Result<Self, &'static str> {
+        let node = *tys.get(input).ok_or("invalid scalar default parameter type")?;
+        let PNode::Pat(base, ranges) = node else {
+            return Ok(Self { node, ranges: None });
+        };
+        let node = *tys.get(base).ok_or("invalid scalar default base type")?;
+        if !matches!(node, PNode::Int(_) | PNode::Uint(_) | PNode::Char) {
+            return Err("unsupported scalar parameter default refinement");
+        }
+        let bounds = tys.list(ranges).map_err(|_| "invalid scalar parameter default bounds")?;
+        let (pairs, rest) = bounds.as_chunks::<2>();
+        if pairs.is_empty() || !rest.is_empty() {
+            return Err("unverifiable scalar parameter default refinement");
+        }
+        Ok(Self { node, ranges: Some((tys, base, pairs)) })
+    }
+
+    /// Reject excess bits before WrappingRange masks two's-complement values.
+    fn fits(self, bits: u128, target: blaze_ty::TargetLayout) -> bool {
+        use blaze_consteval::arith::{int_info_for_layout, mask, sext};
+
+        if self.node == PNode::Bool {
+            return bits <= 1;
+        }
+        if let PNode::Float(float) = self.node {
+            let width = match float {
+                FloatTy::F16 => 16,
+                FloatTy::F32 => 32,
+                FloatTy::F64 => 64,
+                FloatTy::F128 => 128,
+            };
+            return mask(bits, width) == bits;
+        }
+        let valid_char = |b: u128| u32::try_from(b).is_ok_and(|value| char::from_u32(value).is_some());
+        if self.node == PNode::Char && !valid_char(bits) {
+            return false;
+        }
+        let Some((width, signed)) = int_info_for_layout(self.node, target) else { return false };
+        if mask(bits, width) != bits { return false; }
+        let Some((tys, base, pairs)) = self.ranges else { return true };
+        let bound = |id| {
+            let &PNode::ConstValue { ty, bits } = tys.get(id)? else { return None };
+            if ty != base { return None; }
+            // Portable negative bounds may be sign-extended to the full 128-bit slot.
+            let low = mask(bits, width);
+            (bits == low || (signed && sext(low, width).to_ne_bytes() == bits.to_ne_bytes())).then_some(low)
+        };
+        let mut member = false;
+        for &[lo, hi] in pairs {
+            let (Some(start), Some(end)) = (bound(lo), bound(hi)) else { return false };
+            if self.node == PNode::Char && (start > end || !valid_char(start) || !valid_char(end)) {
+                return false;
+            }
+            // A matching pair cannot excuse a malformed later bound.
+            member |= blaze_build::layout::WrappingRange { start, end }.contains(bits, width);
+        }
+        member
+    }
+}
+
+/// Fresh and imported defaults must fit the defining module before publication.
+/// Fixed-width scalars need no cfg reads, including in target-independent fixtures.
+pub(super) fn validate_default_for_module<'n>(
+    names: impl super::source::NamesSource<'n>, module: LibKey, scalar: DefaultScalarType<'_>, bits: u128,
+) -> Result<(), &'static str> {
+    let (layout, error) = if super::consts::is_pointer_int(scalar.node) {
+        let error = "a scalar default outside its defining target's pointer width";
+        let layout = match super::optional_target_layout(names, module)? {
+            Some(layout) => layout,
+            None => {
+                // A set B4 sign bit would denote a positive value on B8.
+                if (matches!(scalar.node, PNode::Int(IntTy::Isize)) && bits > u128::from(0x7fff_ffffu32))
+                    || !scalar.fits(bits, blaze_ty::TargetLayout::new(blaze_ty::PtrBytes::B8))
+                {
+                    return Err(error);
+                }
+                blaze_ty::TargetLayout::new(blaze_ty::PtrBytes::B4)
+            }
+        };
+        (layout, error)
+    } else {
+        (blaze_ty::TargetLayout::new(blaze_ty::PtrBytes::B8), "a scalar default outside its parameter type")
+    };
+    if !scalar.fits(bits, layout) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// The in-memory invariants are identical in both directions. Wire-only checks
+/// (unknown tags, bits or duplicate row variables) precede lossy conversions.
+fn validate_signature_columns(head: &FnHead<'_>, tys: PTys<'_>) -> Result<(), E> {
+    if head.unsafe_hazards.is_some() && head.header.safety != tc::Safety::Unsafe {
+        return Err(E::Shape { what: "unsafe hazards on a safe fn" });
+    }
+    let n = head.inputs.len();
+    if head.input_names.len() != n {
+        return Err(E::Shape { what: "a fn's input name count" });
+    }
+    if head.positional_opt_out.len() != n {
+        return Err(E::Shape { what: "a fn's positional opt-out count" });
+    }
+    for len in [head.param_defaults.len(), head.default_scalars.len(), head.param_callables.len()] {
+        if len != 0 && len != n {
+            return Err(E::Shape { what: "signature contract column length" });
+        }
+    }
+    if !head.param_defaults.is_empty() && !head.param_defaults.contains(&true) {
+        return Err(E::Shape { what: "an empty parameter default column" });
+    }
+    let using = head.authority.using_params();
+    let explicit = n.checked_sub(using.len()).ok_or(E::Shape { what: "a fn's capability count" })?;
+    for (slot, param) in (explicit..n).zip(using) {
+        if usize::try_from(param.param_index) != Ok(slot) {
+            return Err(E::Shape { what: "a capability's input slot" });
+        }
+    }
+    for (slot, &present) in head.param_defaults.iter().enumerate() {
+        if present && ((slot == 0 && head.self_param) || slot >= explicit) {
+            return Err(E::Shape { what: "a receiver or capability default" });
+        }
+    }
+    if head.param_defaults.len() != head.default_scalars.len() {
+        return Err(E::Shape { what: "inconsistent parameter default columns" });
+    }
+    for ((&input, &present), &scalar) in head.inputs.iter().zip(&head.param_defaults).zip(&head.default_scalars) {
+        if present != scalar.is_some()
+            && !(present && (!head.has_body || matches!(tys.get(input), Some(PNode::Adt(..)))))
+        {
+            return Err(E::Shape { what: "inconsistent parameter default columns" });
+        }
+        if let Some(bits) = scalar {
+            use blaze_ty::{PtrBytes, TargetLayout};
+
+            let scalar = DefaultScalarType::new(tys, input).map_err(|what| E::Shape { what })?;
+            // The wire has no target. A negative B4 isize can be positive on B8.
+            if !scalar.fits(bits, TargetLayout::new(PtrBytes::B8))
+                && !scalar.fits(bits, TargetLayout::new(PtrBytes::B4))
+            {
+                return Err(E::Shape { what: "a scalar default outside its parameter type" });
+            }
+        }
+    }
+    if !head.param_callables.is_empty() && !head.param_callables.iter().any(Option::is_some) {
+        return Err(E::Shape { what: "an empty callable column" });
+    }
+    for (_, effects) in head.param_callables.iter().flatten() {
+        let base = effects.base();
+        if base != base.intrinsic_only() || !base.device_violations().is_pure() {
+            return Err(E::Shape { what: "callable effect row" });
+        }
+    }
+    let mut previous_view = None;
+    for &(idx, view) in &head.param_views {
+        if usize::from(idx) >= n || previous_view.is_some_and(|prev| prev >= idx) {
+            return Err(E::Shape { what: "a parameter view's input slot" });
+        }
+        previous_view = Some(idx);
+        if tc::FieldView::from_bytes(view.to_bytes()) != view {
+            return Err(E::Shape { what: "a parameter view's field masks" });
+        }
+    }
+    let mut previous_ptr = None;
+    for &(idx, bound) in &head.fn_ptr_effects {
+        let slot = usize::try_from(idx).map_err(|_| E::TooBig { what: "a function-pointer input slot" })?;
+        if previous_ptr.is_some_and(|prev| prev >= idx)
+            || !head.inputs.as_slice().get(slot).is_some_and(|&ty| matches!(tys.node(ty), Ok(PNode::FnPtr(..))))
+        {
+            return Err(E::Shape { what: "a function-pointer input slot" });
+        }
+        previous_ptr = Some(idx);
+        if !bound.device_violations().is_pure() {
+            return Err(E::Shape { what: "a function-pointer effect bound" });
+        }
+    }
+    Ok(())
+}
+
 /// The writer: the record's term table (first-use order) and the head's fields after it.
 struct Out<'s, 'b, 't, 'o> {
     tys: PTys<'t>,
@@ -1948,6 +2102,49 @@ impl Out<'_, '_, '_, '_> {
     }
     fn coherence_marks(&mut self, marks: CoherenceMarks) {
         self.byte(u8::from(marks.fundamental) | (u8::from(marks.incoherent) << 1));
+    }
+    fn fn_contracts(&mut self, head: &FnHead<'_>) -> Result<(), E> {
+        self.flag(!head.default_scalars.is_empty());
+        for (&present, &scalar) in head.param_defaults.iter().zip(&head.default_scalars) {
+            match scalar {
+                None if present => self.byte(3), // checked at the declaration, no scalar lowering
+                None => self.byte(0),
+                Some(bits) => {
+                    self.byte(2);
+                    self.body.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+        self.flag(!head.param_callables.is_empty());
+        for &contract in &head.param_callables {
+            self.opt(contract, |o, (capture, effects)| {
+                o.byte(match capture {
+                    CallableCapture::None => 0,
+                    CallableCapture::Ref => 1,
+                    CallableCapture::RefMut => 2,
+                    CallableCapture::Move => 3,
+                });
+                o.body.extend_from_slice(&effects.base().bits().to_le_bytes());
+                o.count(effects.vars().len(), "callable effect variables")?;
+                for var in effects.vars() {
+                    o.u32(var.0);
+                }
+                Ok(())
+            })?;
+        }
+        match head.unsafe_hazards {
+            None => self.byte(0),
+            Some(UnsafeHazards::Unscoped) => self.byte(1),
+            Some(UnsafeHazards::Invalid) => self.byte(2),
+            Some(UnsafeHazards::Scoped(set)) => {
+                if set.is_empty() {
+                    return Err(E::Shape { what: "empty scoped unsafe declaration" });
+                }
+                self.byte(3);
+                self.byte(set.bits());
+            }
+        }
+        Ok(())
     }
     fn field_regions(&mut self, row: &AdtRow) -> Result<(), E> {
         use blaze_typeck::borrow_air::FieldRegion;
@@ -3957,9 +4154,9 @@ impl<'r> In<'r, '_, '_, '_> {
             3 => CallableCapture::Move,
             byte => return self.fail_byte("a callable's capture", byte),
         };
-        let base = self.effect_bound("a callable's effect base")?;
+        let base = self.effect_bound("callable effect row")?;
         if base != base.intrinsic_only() {
-            return self.fail(E::Shape { what: "a callable's effect base" });
+            return self.fail(E::Shape { what: "callable effect row" });
         }
         let mut row = EffectRowSet::concrete(base);
         let what = "a callable's effect variables";
@@ -4050,26 +4247,46 @@ impl<'r> In<'r, '_, '_, '_> {
         for _ in &inputs {
             positional_opt_out.push_in(self.flag("a fn's positional opt-out")?);
         }
-        let unsafe_hazards = self.opt("a fn's unsafe hazards", |r| {
-            if header.safety != tc::Safety::Unsafe {
-                return r.fail(E::Shape { what: "unsafe hazards on a safe fn" });
+        let mut param_defaults = OwnedVec::new_in(self.alloc);
+        let mut default_scalars = OwnedVec::new_in(self.alloc);
+        if self.flag("a fn's default column")? {
+            if inputs.is_empty() {
+                return self.fail(E::Shape { what: "an empty parameter default column" });
             }
-            match r.u8("unsafe hazard scope")? {
-                0 => Some(UnsafeHazards::Unscoped),
-                1 => Some(UnsafeHazards::Invalid),
-                2 => match r.u8("unsafe hazard bits")? {
-                    0 => r.fail(E::Shape { what: "empty scoped unsafe hazards" }),
-                    bits => Some(UnsafeHazards::Scoped(UnsafeHazardSet::from_bits_exact(bits))),
-                },
-                byte => r.fail_byte("unsafe hazard scope", byte),
+            for _ in &inputs {
+                let (present, scalar) = match self.u8("a parameter default")? {
+                    0 => (false, None),
+                    1 => return self.fail(E::Shape { what: "a parameter default without scalar bits" }),
+                    2 => (true, Some(self.u128("a parameter default's scalar bits")?)),
+                    3 => (true, None),
+                    byte => return self.fail_byte("a parameter default", byte),
+                };
+                param_defaults.push_in(present);
+                default_scalars.push_in(scalar);
             }
-        })?;
-        let mut param_defaults = OwnedVec::with_capacity_in(inputs.len(), self.alloc);
-        let mut param_callables = OwnedVec::with_capacity_in(inputs.len(), self.alloc);
-        for _ in &inputs {
-            param_defaults.push_in(self.flag("a parameter default")?);
-            param_callables.push_in(self.opt("a parameter callable", Self::callable)?);
         }
+        let mut param_callables = OwnedVec::new_in(self.alloc);
+        if self.flag("a fn's callable column")? {
+            if inputs.is_empty() {
+                return self.fail(E::Shape { what: "an empty callable column" });
+            }
+            for _ in &inputs {
+                param_callables.push_in(self.opt("a callable contract", Self::callable)?);
+            }
+        }
+        let unsafe_hazards = match self.u8("a fn's unsafe hazards")? {
+            0 => None,
+            1 => Some(UnsafeHazards::Unscoped),
+            2 => Some(UnsafeHazards::Invalid),
+            3 => {
+                let bits = self.u8("scoped unsafe hazards")?;
+                if bits == 0 {
+                    return self.fail(E::Shape { what: "empty scoped unsafe declaration" });
+                }
+                Some(UnsafeHazards::Scoped(UnsafeHazardSet::from_bits_exact(bits)))
+            }
+            byte => return self.fail_byte("a fn's unsafe hazards", byte),
+        };
         let output = self.ty("a fn's output")?;
         let has_body = self.flag("a fn's body flag")?;
         let c_variadic = self.flag("a fn's C-variadic flag")?;
@@ -4088,21 +4305,15 @@ impl<'r> In<'r, '_, '_, '_> {
         let consumes_params = u64::from_le_bytes(self.array("a fn's consumed parameters")?);
         let param_views = self.own("a fn's parameter views", |r| {
             let idx = u16::from_le_bytes(r.array("a parameter view's index")?);
-            let view = tc::FieldView::from_bytes(r.array("a parameter view's field masks")?);
+            let masks = r.array("a parameter view's field masks")?;
+            let view = tc::FieldView::from_bytes(masks);
+            if view.to_bytes() != masks {
+                return r.fail(E::Shape { what: "a parameter view's field masks" });
+            }
             Some((idx, view))
         })?;
-        let mut previous = None;
         let fn_ptr_effects = self.own("a fn's pointer effect bounds", |r| {
             let idx = r.u32("a function-pointer input slot")?;
-            let Ok(slot) = usize::try_from(idx) else {
-                return r.fail(E::TooBig { what: "a function-pointer input slot" });
-            };
-            if previous.is_some_and(|prev| prev >= idx)
-                || !inputs.as_slice().get(slot).is_some_and(|&ty| matches!(r.tys.view().node(ty), Ok(PNode::FnPtr(..))))
-            {
-                return r.fail(E::Shape { what: "a function-pointer input slot" });
-            }
-            previous = Some(idx);
             Some((idx, r.effect_bound("a function-pointer effect bound")?))
         })?;
         let effect_type_params = self.own("a fn's type-parameter effect bounds", |r| {
@@ -4151,9 +4362,10 @@ impl<'r> In<'r, '_, '_, '_> {
             inputs,
             input_names,
             positional_opt_out,
-            unsafe_hazards,
             param_defaults,
+            default_scalars,
             param_callables,
+            unsafe_hazards,
             output,
             return_regions,
             param_regions,
@@ -4165,6 +4377,7 @@ impl<'r> In<'r, '_, '_, '_> {
             self_,
             self_assoc,
         };
+        self.accept(validate_signature_columns(&head, self.tys.view()))?;
         let head = blaze_own::Box::new_in(head, self.alloc);
         Some(self.box_head(Head::Fn { key, head, preds, static_, regions: None, misses }))
     }
@@ -4197,6 +4410,16 @@ impl<'r> In<'r, '_, '_, '_> {
             byte => return self.fail_byte("an ADT's kind", byte),
         };
         let generics = self.u32("an ADT's generics")?;
+        let declared_variance = self.own("an ADT's declared variances", |r| {
+            use blaze_zir::TypeParamVariance;
+            match r.u8("a declared variance")? {
+                0 => Some(TypeParamVariance::Inferred),
+                1 => Some(TypeParamVariance::Covariant),
+                2 => Some(TypeParamVariance::Contravariant),
+                3 => Some(TypeParamVariance::Invariant),
+                byte => r.fail_byte("a declared variance", byte),
+            }
+        })?;
         let mut variant_non_exhaustive = OwnedVec::new_in(self.alloc);
         let variants = self.own("an ADT's variants", |r| {
             let key = r.key("a variant's key")?;
@@ -4286,7 +4509,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let fieldless = self.opt("a fieldless enum's variant count", |r| r.u32("a fieldless enum's variant count"))?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.alloc);
         let field_index = AdtRow::index_fields(&fields, self.alloc);
-        let row = AdtRow { kind, generics, variants, variant_non_exhaustive, fields, field_index, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks, always_sized, lifetimes, field_regions };
+        let row = AdtRow { kind, generics, declared_variance, variants, variant_non_exhaustive, fields, field_index, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks, always_sized, lifetimes, field_regions };
         self.accept(row.validate_variant_keys(checker_of(key), self.scratch_alloc).map_err(|what| E::Shape { what }))?;
         if row.field_vis.len() != row.fields.len() {
             return self.fail(E::Shape { what: "an ADT's field visibilities are not one per field" });
@@ -4412,9 +4635,10 @@ impl<'r> In<'r, '_, '_, '_> {
         })?;
         let marks = self.coherence_marks()?;
         let all_self_defaults = self.flag("a trait's parameters all default to Self")?;
+        let capability = self.flag("a trait's capability marker")?;
         let members = self.own("a trait's member facts", |r| r.member())?;
         let self_outlives_params = self.own("a trait's `Self` outlives lifetime parameters", |r| r.u32("a trait's `Self` outlives lifetime parameter"))?;
-        let head = TraitHead { generics, defaults, assoc, fns, flags, linear_type_params, effect_type_params, members, marks, all_self_defaults, self_outlives_params };
+        let head = TraitHead { generics, defaults, assoc, fns, flags, linear_type_params, effect_type_params, members, marks, all_self_defaults, capability, self_outlives_params };
         if head.all_self_defaults != super::heads::all_self_defaults(&head.defaults, self.tys.view()) {
             return self.fail(E::Shape { what: "a trait's Self-default flag disagrees with its parameter defaults" });
         }
@@ -4631,9 +4855,10 @@ fn same_parts(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Result<(
             require(h1.inputs[..] == h2.inputs[..], "a fn's inputs")?;
             require(h1.input_names.as_slice() == h2.input_names.as_slice(), "a fn's input names")?;
             require(h1.positional_opt_out.as_slice() == h2.positional_opt_out.as_slice(), "a fn's positional opt-outs")?;
-            require(h1.unsafe_hazards == h2.unsafe_hazards, "a fn's unsafe hazards")?;
             require(h1.param_defaults.as_slice() == h2.param_defaults.as_slice(), "a fn's parameter defaults")?;
+            require(h1.default_scalars.as_slice() == h2.default_scalars.as_slice(), "a fn's scalar defaults")?;
             require(h1.param_callables.as_slice() == h2.param_callables.as_slice(), "a fn's callable contracts")?;
+            require(h1.unsafe_hazards == h2.unsafe_hazards, "a fn's unsafe hazards")?;
             require(h1.output == h2.output, "a fn's output")?;
             require(h1.has_body == h2.has_body, "a fn's body flag")?;
             require(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag")?;
@@ -4676,6 +4901,7 @@ fn same_parts(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Result<(
             require(f1 == f2, "an ADT's field defaults")?;
             require(k1 == k2, "an ADT's key")?;
             require(r1.kind == r2.kind && r1.generics == r2.generics, "an ADT's kind or generics")?;
+            require(r1.declared_variance[..] == r2.declared_variance[..], "an ADT's declared variances")?;
             require(r1.variants[..] == r2.variants[..], "an ADT's variants")?;
             require(r1.variant_non_exhaustive[..] == r2.variant_non_exhaustive[..], "an ADT's variant non-exhaustive markers")?;
             require(r1.fields[..] == r2.fields[..], "an ADT's fields")?;
@@ -4748,6 +4974,7 @@ fn same_parts(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Result<(
             require(h1.effect_type_params[..] == h2.effect_type_params[..], "a trait's type-parameter effect bounds")?;
             require(h1.marks == h2.marks, "a trait's coherence marks")?;
             require(h1.all_self_defaults == h2.all_self_defaults, "a trait's parameters all default to Self")?;
+            require(h1.capability == h2.capability, "a trait's capability marker")?;
             require(h1.members[..] == h2.members[..], "a trait's member facts")?;
             require(h1.self_outlives_params[..] == h2.self_outlives_params[..], "a trait's `Self` outlives lifetime parameters")?;
             require(
@@ -7273,6 +7500,7 @@ mod region_tests {
         let mut discrs = OwnedVec::new_in(a());
         discrs.extend_from_slice_in(&[0, 1]);
         let mut row = AdtRow {
+            declared_variance: OwnedVec::new_in(a()),
             kind: tc::AdtKind::Enum, generics: 0, marks: CoherenceMarks::default(),
             always_sized: true, lifetimes: 0,
             field_regions: super::super::borrows::FieldRegions::new(
@@ -7292,6 +7520,18 @@ mod region_tests {
         }, tys.view(), a());
         let mut bytes = crate::must_ok(write(&row), "write");
         assert!(decode(&bytes, None, &tys_empty(), a()).is_ok());
+        {
+            use blaze_zir::TypeParamVariance::{Contravariant, Covariant as Out, Inferred, Invariant};
+            let annotations = [Inferred, Out, Contravariant, Invariant];
+            row.declared_variance.extend_from_slice_in(&annotations);
+            assert!(matches!(write(&row), Err(E::Shape { .. })));
+            row.generics = 4;
+            let encoded = crate::must_ok(write(&row), "encode explicit variance");
+            let decoded = crate::must_ok(decode(&encoded, None, &tys_empty(), a()), "decode explicit variance");
+            assert!(matches!(decoded, Head::Adt { row, .. } if row.declared_variance.as_slice() == annotations));
+            row.declared_variance.clear();
+            row.generics = 0;
+        }
         let at = crate::must_some(bytes.windows(16).position(|k| k == hot.key.0.to_le_bytes()), "offset of hot variant key");
         let rejected = |row: &AdtRow| {
             assert!(matches!(write(row), Err(E::Shape { .. })));
@@ -7450,6 +7690,23 @@ mod region_tests {
         assert_eq!(same(head, back.as_ref(), t.tys.view()), None);
     }
 
+    #[test]
+    fn pointer_defaults_fit_the_defining_target() {
+        use blaze_ty::{PtrBytes, TargetLayout};
+
+        let narrow = TargetLayout::new(PtrBytes::B4);
+        let wide = TargetLayout::new(PtrBytes::B8);
+        let t = tys();
+        for node in [PNode::Uint(UintTy::Usize), PNode::Int(tc::IntTy::Isize)] {
+            let input = crate::must_ok(t.tys.intern_shared(node), "pointer integer");
+            let scalar = crate::must_ok(super::DefaultScalarType::new(t.tys.view(), input), "pointer default");
+            assert!(scalar.fits(u128::from(u32::MAX), narrow));
+            assert!(!scalar.fits(0x1_0000_0000, narrow));
+            assert!(scalar.fits(0x1_0000_0000, wide));
+            assert!(!scalar.fits(1u128 << 64, wide));
+        }
+    }
+
     /// Extended `BZHV` head records expose `FnHead::{authority, linear_type_params, consumes_params,
     /// fn_ptr_effects, effect_type_params}` through their embedded `BZHD` payload.
     #[test]
@@ -7459,7 +7716,8 @@ mod region_tests {
         let t = tys();
         let mut effect_type_params = OwnedVec::new_in(a());
         effect_type_params.push_in((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE))));
-        let text = "unsafe fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F, a: fn(&u8) -> S / {}, b: fn(&u8) -> S / {diverge}) using fs: S {}";
+        let text = "unsafe(bounds) fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F, a: fn[&](&u8) -> S / {}, b: fn[move](&u8) -> S / {diverge, ..e}, timeout: u32 = 5000) using fs: S {}";
+        let timeout = crate::must_ok(t.tys.intern_shared(PNode::Uint(UintTy::U32)), "timeout type");
         let fn_key = ItemKey(0xfeed_face);
         let lib_key = LibKey(ContentId([0x33; 32]));
         let head = FnHead {
@@ -7482,7 +7740,7 @@ mod region_tests {
                 blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::NET)),
                 Some(blaze_effects::EffectSet::DIVERGE),
                 super::UsingParams::from_slice_in(&[
-                    tc::UsingParam { name: Name::of("fs"), mutbl: tc::Mutbl::Not, param_index: 4 },
+                    tc::UsingParam { name: Name::of("fs"), mutbl: tc::Mutbl::Not, param_index: 5 },
                 ], a()),
                 false,
             ),
@@ -7495,19 +7753,25 @@ mod region_tests {
             ], a()),
             effect_type_params,
             legacy_const_generics: OwnedVec::new_in(a()),
-            inputs: OwnedVec::from_slice_in(&[t.r, t.s, t.f, t.f, t.s], a()),
+            inputs: OwnedVec::from_slice_in(&[t.r, t.s, t.f, t.f, timeout, t.s], a()),
             input_names: OwnedVec::from_slice_in(&[
-                Some(Name::of("_x")), Some(Name::of("_f")), Some(Name::of("a")), Some(Name::of("b")), Some(Name::of("fs")),
+                Some(Name::of("_x")), Some(Name::of("_f")), Some(Name::of("a")), Some(Name::of("b")),
+                Some(Name::of("timeout")), Some(Name::of("fs")),
             ], a()),
-            positional_opt_out: OwnedVec::from_slice_in(&[true, true, false, false, false], a()),
-            unsafe_hazards: Some(super::UnsafeHazards::Scoped(super::UnsafeHazardSet::ALL)),
-            param_defaults: OwnedVec::from_slice_in(&[false, false, false, true, false], a()),
+            positional_opt_out: OwnedVec::from_slice_in(&[true, true, false, false, false, false], a()),
+            param_defaults: OwnedVec::from_slice_in(&[false, false, false, false, true, false], a()),
+            default_scalars: OwnedVec::from_slice_in(&[None, None, None, None, Some(5000), None], a()),
             param_callables: OwnedVec::from_slice_in(&[
                 None, None,
-                Some((super::CallableCapture::None, super::EffectRowSet::PURE)),
-                Some((super::CallableCapture::Move, super::EffectRowSet::poly(blaze_effects::EffectSet::DIVERGE, super::EffectVar(7)))),
-                None,
+                Some((blaze_ty::CallableCapture::Ref, blaze_ty::effect_ty::EffectRowSet::PURE)),
+                Some((blaze_ty::CallableCapture::Move, blaze_ty::effect_ty::EffectRowSet::poly(
+                    blaze_effects::EffectSet::DIVERGE, blaze_ty::effect_ty::EffectVar(2),
+                ))),
+                None, None,
             ], a()),
+            unsafe_hazards: Some(blaze_zir::UnsafeHazards::Scoped(
+                blaze_zir::UnsafeHazardSet::singleton(blaze_zir::UnsafeHazard::Bounds),
+            )),
             output: t.s,
             return_regions: OwnedVec::new_in(a()),
             param_regions: OwnedVec::new_in(a()),
@@ -7548,9 +7812,11 @@ mod region_tests {
         assert_eq!(inherited.effects(), head.authority.effects());
         assert_eq!(inherited.open_effect_base(), head.authority.open_effect_base());
         assert_eq!(back.positional_opt_out.as_slice(), head.positional_opt_out.as_slice());
-        assert_eq!(back.unsafe_hazards, head.unsafe_hazards);
-        assert_eq!(back.param_defaults.as_slice(), head.param_defaults.as_slice());
         assert_eq!(back.param_callables.as_slice(), head.param_callables.as_slice());
+        assert_eq!(back.param_defaults.as_slice(), head.param_defaults.as_slice());
+        assert_eq!(back.default_scalars.as_slice(), head.default_scalars.as_slice());
+        assert!(matches!(back.param_default(4), Some(blaze_build::ParamDefault::Scalar(5000))));
+        assert_eq!(back.unsafe_hazards, head.unsafe_hazards);
         assert_eq!(back.authority.effects(), head.authority.effects());
         assert_eq!(back.authority.open_effect_base(), head.authority.open_effect_base());
         assert_eq!(back.linear_type_params, 0b01);
@@ -7558,21 +7824,21 @@ mod region_tests {
         assert_eq!(back.fn_ptr_effects.as_slice(), head.fn_ptr_effects.as_slice());
         assert_eq!(back.effect_type_params.as_slice(), head.effect_type_params.as_slice());
 
-        // Locate the unsafe header followed by the input count, and the five
-        // positional flags followed by scoped hazards and parameter contracts.
-        let signature = [head.header.bits(), 5, 0, 0, 0];
+        // Six positional flags, a default column with one u128 payload, then
+        // the callable column (two contracts, one row variable) and scoped grant.
+        let signature = [head.header.bits(), 6, 0, 0, 0];
         let header = crate::must_some(bzhd.windows(signature.len()).position(|w| w == signature), "fn header");
-        let contracts = [1, 1, 0, 0, 0, 1, 2, super::UnsafeHazardSet::ALL.bits(), 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        let contracts = [1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2];
         let at = crate::must_some(bzhd.windows(contracts.len()).position(|w| w == contracts), "fn contracts");
         let [_, fs] = blaze_effects::EffectSet::FS.bits().to_le_bytes();
         for fn_facts in [Some(facts), None] {
             let valid = ExtendedHeadInput { fn_facts, ..input };
             for (offset, bad) in [
                 (header, RUST.bits()),
-                (at + 7, 0),  // empty scoped hazards
-                (at + 8, 2),  // invalid default flag
-                (at + 14, 4), // unknown capture
-                (at + 16, fs), // capability in the pure callable
+                (at + 55, 0), // empty scoped hazards
+                (at + 6, 2),  // invalid default flag
+                (at + 33, 4), // unknown capture
+                (at + 35, fs), // capability in the pure callable
             ] {
                 let mut envelope = crate::must_ok(encode_extended_head(&valid, a()), "encode valid envelope");
                 let start = envelope.len() - bzhd.len();
@@ -7642,6 +7908,7 @@ mod region_tests {
             TraitHead {
                 generics: 1,
                 all_self_defaults: true,
+                capability: true,
                 marks: CoherenceMarks::default(),
                 defaults: OwnedVec::new_in(a()),
                 assoc: OwnedVec::new_in(a()),
@@ -7745,9 +8012,10 @@ mod region_tests {
             inputs: OwnedVec::from_slice_in(&[t.r], a()),
             input_names: OwnedVec::from_slice_in(&[Some(Name::of("p"))], a()),
             positional_opt_out: OwnedVec::from_slice_in(&[false], a()),
+            param_defaults: OwnedVec::new_in(a()),
+            default_scalars: OwnedVec::new_in(a()),
+            param_callables: OwnedVec::new_in(a()),
             unsafe_hazards: None,
-            param_defaults: OwnedVec::from_slice_in(&[false], a()),
-            param_callables: OwnedVec::from_slice_in(&[None], a()),
             output: t.s,
             return_regions,
             param_regions,
@@ -7788,17 +8056,23 @@ mod region_tests {
         assert!(matches!(encode(safe, t.tys.view(), a()), Err(E::Shape { what: "unsafe hazards on a safe fn" })));
         head.header = FnPtrHeader { safety: Safety::Unsafe, ..RUST };
         head.unsafe_hazards = None;
+        let scalar = crate::must_ok(t.tys.intern_shared(PNode::Uint(UintTy::U32)), "scalar default type");
+        head.inputs = OwnedVec::from_slice_in(&[scalar], a());
+        let required = digest(&head);
+        head.default_scalars = OwnedVec::from_slice_in(&[Some(42)], a());
         head.param_defaults = OwnedVec::from_slice_in(&[true], a());
-        assert_ne!(digest(&head), original);
-        head.param_defaults = OwnedVec::from_slice_in(&[false], a());
+        assert_ne!(digest(&head), required);
+        head.inputs = OwnedVec::from_slice_in(&[t.r], a());
+        head.default_scalars = OwnedVec::new_in(a());
+        head.param_defaults = OwnedVec::new_in(a());
         head.param_callables = OwnedVec::from_slice_in(&[Some((super::CallableCapture::Ref, super::EffectRowSet::PURE))], a());
         assert_ne!(digest(&head), original);
         for invalid in [blaze_effects::EffectSet::DEVICE.union(blaze_effects::EffectSet::BLOCK), blaze_effects::EffectSet::FS] {
             head.param_callables = OwnedVec::from_slice_in(&[Some((super::CallableCapture::Ref, super::EffectRowSet::concrete(invalid)))], a());
             let malformed = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
-            assert!(matches!(encode(malformed, t.tys.view(), a()), Err(E::Shape { what: "a callable's effect base" })));
+            assert!(matches!(encode(malformed, t.tys.view(), a()), Err(E::Shape { what: "callable effect row" })));
         }
-        head.param_callables = OwnedVec::from_slice_in(&[None], a());
+        head.param_callables = OwnedVec::new_in(a());
         head.positional_opt_out = OwnedVec::from_slice_in(&[true], a());
         assert_ne!(digest(&head), original);
         head.positional_opt_out = OwnedVec::from_slice_in(&[false], a());

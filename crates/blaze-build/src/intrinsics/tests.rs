@@ -263,6 +263,153 @@ fn type_queries_are_the_layout() {
     assert_eq!(eval(&f, &[0]), [0, 2]);
 }
 
+#[test]
+fn volatile_pieces_use_pointers_only_for_target_words() {
+    use crate::layout::PtrBytes;
+
+    // [u64; 2] needs two full eight-byte accesses even on B4.
+    for (target, wide, narrow) in [
+        (PtrBytes::B4, Ty::I64, Ty::PTR),
+        (PtrBytes::B8, Ty::PTR, Ty::I32),
+    ] {
+        let pieces = super::Pieces::of(16, 3, target, false);
+        assert_eq!(pieces.map(|p| p.ty), Some(wide));
+        assert!(pieces.is_some_and(|p| p.offsets().eq([0, 8])));
+        assert_eq!(super::Pieces::of(16, 2, target, false).map(|p| p.ty), Some(narrow));
+    }
+}
+
+#[test]
+fn volatile_pointer_pairs_require_target_alignment() {
+    use crate::layout::PtrBytes;
+
+    for (target, int, align) in [(PtrBytes::B4, Ty::I32, 2), (PtrBytes::B8, Ty::I64, 3)] {
+        let width = target.bytes_u64();
+        let pieces = super::Pieces::of(2 * width, align, target, true);
+        assert_eq!(pieces, Some(super::Pieces { ty: Ty::PTR, int, width, align, count: 2 }));
+        assert_eq!(super::Pieces::of(width + 1, align, target, true), None);
+        // Packed B4 { u8, *const u8, [u8; 3] } spans two words but splits the pointer at byte 4.
+        for packed in 0..align {
+            assert_eq!(super::Pieces::of(2 * width, packed, target, true), None);
+        }
+    }
+}
+
+#[test]
+fn volatile_copies_reject_a_packed_pointer_inside_an_aligned_struct() -> Result<(), crate::layout::LayoutError> {
+    let mut env = Env::new();
+    let packed = ReprAttrs { c: true, packed: Some(0), ..ReprAttrs::RUST };
+    let aligned = ReprAttrs { c: true, align: Some(3), ..ReprAttrs::RUST };
+    let inner = env.w.strukt(1, &[F::Leaf(U8), F::RawP(0)], packed);
+    let outer = env.w.strukt(1, &[F::P(0)], aligned);
+    let byte = env.g.n(U8);
+    let payload = env.g.adt(inner, &[byte]);
+    let ty = env.g.adt(outer, &[payload]);
+    let unit = env.g.tuple(&[]);
+    let mut cx = LayoutCx { ground: &mut env.g.t, facts: &env.w, scratch: Alloc::global() };
+    let inner_id = env.ls.of(payload, &mut cx)?;
+    let outer_id = env.ls.of(ty, &mut cx)?;
+    assert_eq!(env.ls.field_offset(inner_id, 1), Some(1));
+    assert_eq!(env.ls.field_offset(outer_id, 0), Some(0));
+    assert_eq!((env.ls.get(outer_id).size, env.ls.get(outer_id).align), (16, 3));
+
+    let f = func(&[], &[], |b, _| {
+        let slot = b.slot(16, 3, SlotKind::Temp);
+        let at = b.slot_addr(slot);
+        let ptr = Arg::Scalar(at);
+        let generics = &[GenericArg::Ty(ty)];
+        let load = Call { which: Which::VolatileLoad, generics, args: &[ptr], ret: ty, site: None };
+        let store = Call { which: Which::VolatileStore, generics, args: &[ptr, Arg::Place(at)], ret: unit, site: None };
+        for call in [load, store] {
+            assert!(matches!(env.call(b, &call), Err(IntrinsicError::Unsupported { .. })));
+        }
+        Vec::new()
+    });
+    assert!(ops(&f).iter().all(|(_, flags)| *flags != Flags::VOLATILE));
+    Ok(())
+}
+
+#[test]
+fn b4_volatile_copy_keeps_overaligned_pointers_separate() {
+    let mut env = Env::new();
+    env.ls = Layouts::with_ptr_bytes_in(4, Global);
+    let repr = ReprAttrs { c: true, align: Some(3), ..ReprAttrs::RUST };
+    let key = env.w.strukt(1, &[F::RawP(0), F::RawP(0)], repr);
+    let byte = env.g.n(U8);
+    let pair = env.g.adt(key, &[byte]);
+    let unit = env.g.tuple(&[]);
+    let mut b = Builder::<Global, Full>::new_in(32, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let ptr = Arg::Scalar(b.param(Ty::PTR));
+    let generics = &[GenericArg::Ty(pair)];
+    let load = Call { which: Which::VolatileLoad, generics, args: &[ptr], ret: pair, site: None };
+    let unaligned = Call { which: Which::UnalignedVolatileLoad, ..load };
+    assert!(matches!(env.call(&mut b, &unaligned), Err(IntrinsicError::Unsupported { .. })));
+    let Out::At(at) = env.built(&mut b, &load) else { panic!("missing aggregate temporary") };
+    let store = Call { which: Which::VolatileStore, generics, args: &[ptr, Arg::Place(at)], ret: unit, site: None };
+    let unaligned = Call { which: Which::UnalignedVolatileStore, ..store };
+    assert!(matches!(env.call(&mut b, &unaligned), Err(IntrinsicError::Unsupported { .. })));
+    assert!(matches!(env.built(&mut b, &store), Out::None));
+    b.ret(&[]);
+    let Ok(f) = b.finish_checked() else { panic!("invalid B4 volatile copy LIR") };
+    let view = f.view();
+    for op in [Op::Load, Op::Store] {
+        let offsets = (0..view.len()).filter(|&i| view.op(i) == op && view.flags(i) == Flags::VOLATILE).map(|i| {
+            assert_eq!(view.mem_attrs(i).map_or(0, |m| m.align), 2);
+            let mut operands = view.operands(i);
+            if op == Op::Store {
+                assert_eq!(view.ty(operands.value()), Ty::PTR);
+            } else {
+                assert_eq!(view.tys.get(i).copied().map(Ty), Some(Ty::PTR));
+            }
+            let _address = operands.value();
+            operands.offset()
+        });
+        assert!(offsets.eq([0, 4]));
+    }
+}
+
+#[test]
+fn b4_slice_size_reads_the_second_four_byte_word() {
+    let mut env = Env::new();
+    env.ls = Layouts::with_ptr_bytes_in(4, Global);
+    let elem = env.g.n(U16);
+    let slice = env.g.n(PNode::Slice(elem));
+    let mut b = Builder::<Global, Full>::new_in(32, Global);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let slot = b.slot(8, 2, SlotKind::Temp);
+    let at = b.slot_addr(slot);
+    let len = b.iconst(Ty::I32, 5);
+    b.store(Flags::NONE, len, at, 4, MemAttrs::aligned(2));
+    let call = Call {
+        which: Which::SizeOfVal,
+        generics: &[GenericArg::Ty(slice)],
+        args: &[Arg::Place(at)],
+        ret: env.g.n(USIZE),
+        site: None,
+    };
+    let size = scalar(env.built(&mut b, &call));
+    assert_eq!(b.ty(size), Ty::I32);
+    b.ret(&[size]);
+    let Ok(f) = b.finish_checked() else { panic!("invalid B4 slice size LIR") };
+    let view = f.view();
+    let mut loads = (0..view.len()).filter(|&i| view.op(i) == Op::Load);
+    let Some(i) = loads.next() else { panic!("missing slice length load") };
+    assert_eq!(loads.next(), None);
+    assert_eq!(view.tys.get(i).copied().map(Ty), Some(Ty::I32));
+    assert_eq!(view.mem_attrs(i).map(|m| m.align), Some(2));
+    let mut operands = view.operands(i);
+    assert_eq!(operands.value(), at);
+    assert_eq!(operands.offset(), 4);
+    assert_eq!(eval(&f, &[]), [10]);
+}
+
 /// `size_of_val` / `align_of_val` of `&S<dyn Tr>`, `struct S<T: ?Sized> { a: u64, b: u8, t: T }`
 /// (`ArcInner<dyn Tr>`'s shape), through a vtable of size `vs` and alignment `va` (words 1 and
 /// 2): rustc's `size_and_align_of_dst`, the Reference's "Type layout": the trait object at the
@@ -377,17 +524,19 @@ fn reads_writes_offsets_and_transmutes_go_through_memory() {
 #[test]
 fn volatile_overaligned_pointer_pair_preserves_both_pointers_on_32_bit_targets() {
     assert_eq!(
-        super::Pieces::of(8, 3, 4),
+        super::Pieces::of(8, 3, crate::layout::PtrBytes::B4, true),
         Some(super::Pieces { ty: Ty::PTR, int: Ty::I32, width: 4, align: 2, count: 2 }),
     );
 }
 
 #[test]
 fn volatile_piece_width_matches_the_access_type() {
-    for bytes in [4u8, 8] {
+    use crate::layout::PtrBytes;
+
+    for target in [PtrBytes::B4, PtrBytes::B8] {
         for align in 0..=3 {
-            let Some(piece) = super::Pieces::of(16, align, bytes) else { panic!("small aggregate") };
-            assert_eq!(u64::from(piece.ty.bits(u32::from(bytes) * 8)), piece.width * 8);
+            let Some(piece) = super::Pieces::of(16, align, target, false) else { panic!("small aggregate") };
+            assert_eq!(u64::from(piece.ty.bits(target.bits())), piece.width * 8);
             assert_eq!(piece.width * piece.count, 16);
         }
     }

@@ -66,9 +66,18 @@ pub mod lazy;
 pub use lazy::{IntoWorldBridge, WorldBridge, WorldImage};
 pub mod walk_report;
 
-/// Checked records retain resolved callees but not the extras binding plans.
-/// blaze-build currently passes operands in evaluation order. Require an identity
-/// permutation here, including on replay, until it can permute evaluated values.
+/// Rebind after projection, including bodies loaded from checked records which
+/// retain the callee but do not store CheckExtrasReport.
+fn bind_exec(store: &Store<'_>, body: &mut Body<'_>, checked: &Checked<'_>) -> Result<(), CheckFail> {
+    if body.lowered.view().has_call_arg_labels() {
+        let view = body.typeck.view(PTys::EMPTY);
+        let plans = super::borrows::call_arguments(store, body, view, checked, Some, store.tys.alloc())?;
+        body.call_plans = Some(plans.into_source_ids(&view).boxed(body.owner)?);
+    }
+    Ok(())
+}
+
+/// The const interpreter still accepts only source-ordered calls.
 pub(super) fn require_source_order(store: &Store<'_>, body: &Body<'_>, checked: &Checked<'_>) -> Result<(), CheckFail> {
     super::check::visit_labels(body, |call, input, spec, at| {
         let index = checked.callees.column::<0>().binary_search(&call)
@@ -2291,6 +2300,14 @@ impl FrontEnd for Front2Program<'_> {
         super::const_fn_fact::call_decision(self.front.names, &self.store, caller, callee)
     }
 
+    fn call_arg_binding(&self, owner: ItemKey, call: ExprId) -> Option<&tc::ArgBindingPlan> {
+        self.fns.get(self.fn_index(owner)?)?.body.as_ref()?.call_plans.as_ref()?.binding_plan(call)
+    }
+
+    fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<blaze_build::ParamDefault> {
+        self.store.fns.get(&item)?.param_default(slot)
+    }
+
     fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> {
         self.store.fns.get(&key).map_or(blaze_build::FnSigMeta::default(), |head| head.sig_meta())
     }
@@ -2332,6 +2349,12 @@ impl FrontEnd for Front2Program<'_> {
 
     fn types(&self) -> PTys<'_> {
         self.tys.view()
+    }
+
+    fn body_types(&self, i: usize) -> PTys<'_> {
+        let types = self.tys.view();
+        self.fns.get(i).and_then(|f| f.body.as_ref())
+            .map_or(types, |body| body.typeck.view(types).types)
     }
 
     fn resolve(&self, i: usize, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError> {

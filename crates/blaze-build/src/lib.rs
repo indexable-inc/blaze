@@ -191,6 +191,17 @@ pub struct Subst<'g, 't> {
     pub scratch: blaze_own::Alloc<'g>,
 }
 
+/// A checked default in the declaration's generic environment. Its result type
+/// is the corresponding input of [`Adts::fn_call_sig`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamDefault {
+    /// The scalar's representation at the declared input width.
+    Scalar(u128),
+    /// A zero-argument function returning the default expression, instantiated
+    /// with the callee's generic arguments and evaluated at each omission.
+    Thunk(ItemKey),
+}
+
 /// What the build reads from outside the body form: the structs a body's types name (their
 /// fields, for layout), and the values of the body's literals, which blaze-typeck's body form
 /// does not hold (its `Lit::Int` keeps the suffix, `Lit::ByteStr` the length).
@@ -201,6 +212,12 @@ pub struct Subst<'g, 't> {
 /// [`BuildError::NoLiteralValue`] naming the literal: a lowering that makes literals answers
 /// them, until the body form carries the values itself.
 pub trait Adts {
+    /// The validated compilation target shared by body layout and LIR.
+    /// Worlds using the default 64-bit ABI need no target override.
+    fn target_layout(&self) -> layout::TargetLayout {
+        layout::TargetLayout::new(layout::PtrBytes::B8)
+    }
+
     /// Stage A for frontend analysis carries symbolic types and their drop obligations.
     /// Stage B builds use ground arguments and classify those obligations before emission.
     fn symbolic_air(&self) -> bool {
@@ -446,6 +463,22 @@ pub trait Adts {
     fn fn_sig_meta(&self, item: ItemKey) -> FnSigMeta<'_> {
         let _ = item;
         FnSigMeta::default()
+    }
+
+    /// Formal types for implicit integer conversions and omitted arguments.
+    fn fn_call_sig(&self, _item: ItemKey) -> Option<FnSig<'_>> {
+        None
+    }
+
+    /// The source body's [`blaze_typeck::CheckExtrasReport::binding_plan`].
+    /// Its indices exclude the method receiver and implicit capabilities.
+    fn call_arg_binding(&self, _owner: ItemKey, _call: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+        None
+    }
+
+    /// Declaration input index, including the method receiver, excluding capabilities.
+    fn fn_param_default(&self, _item: ItemKey, _slot: usize) -> Option<ParamDefault> {
+        None
     }
 
     /// For a C-variadic foreign fn `item` (`fn printf(format: *const c_char, ...)`), its
@@ -739,6 +772,13 @@ pub trait Adts {
     /// The struct `core::panic::Location` (lang `panic_location`), the hidden parameter's
     /// pointee. No answer is refused with [`BuildError::NoLangFn`] naming `panic_location`.
     fn location_adt(&self) -> Option<ItemKey> {
+        None
+    }
+
+    /// A hand-built body cannot set typeck's crate-private pattern origin metadata.
+    /// Only the named let expression represents a boolean pattern test.
+    #[cfg(test)]
+    fn fixture_pattern_boolean(&self) -> Option<ExprId> {
         None
     }
 

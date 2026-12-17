@@ -411,6 +411,9 @@ impl Facts for NestedFacts<'_, '_> {
 }
 
 impl blaze_borrow::lower::LowerFacts for NestedFacts<'_, '_> {
+    fn call_arguments(&self) -> (&[tc::CallArgBinding], &[tc::CallArgSpec]) {
+        blaze_borrow::lower::LowerFacts::call_arguments(&self.facts)
+    }
     fn from_trait(&self) -> Option<tc::ItemKey> {
         blaze_borrow::lower::LowerFacts::from_trait(&self.facts)
     }

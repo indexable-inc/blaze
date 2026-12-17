@@ -176,6 +176,20 @@ pub trait FrontEnd {
     fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Result<blaze_driver::world_hooks::ConstCallDecision, ItemKey>;
     /// All declaration flags, including the mode used to select executable owners.
     fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_>;
+    /// The declaration used to map call arguments, including omitted inputs.
+    fn fn_call_sig(&self, item: ItemKey) -> Option<FnSig<'_>> {
+        self.sig(self.fn_index(item)?)
+    }
+    /// Call plans are addressed by source expression even after verification erasure.
+    /// Front ends with positional calls only have no permutation to supply.
+    fn call_arg_binding(&self, _owner: ItemKey, _call: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+        None
+    }
+    /// A missing default for an omitted input is a lowering error.
+    fn fn_param_default(&self, _item: ItemKey, _slot: usize) -> Option<blaze_build::ParamDefault> {
+        None
+    }
+
     /// For a C-variadic foreign fn `key` (`...` last), its declared parameter count; `None`
     /// for any other fn.
     fn c_variadic(&self, key: ItemKey) -> Option<u32> {

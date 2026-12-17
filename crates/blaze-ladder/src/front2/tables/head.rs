@@ -1481,7 +1481,7 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
         plan.file_keys(cell, &[], dst_keys)?;
     }
     file_named_items(cell, dst, dst_keys, &plan.items, tys_before, &mut |first| cache.0.key_beginning(names, None, first))?;
-    dst.file_heads(cell, heads.into_items().map(|(at, h)| (at, blaze_own::Box::into_inner(h))))
+    dst.file_heads(names, cell, heads.into_items().map(|(at, h)| (at, blaze_own::Box::into_inner(h))))
         .map_err(|error| FreezeError::failed(FreezeFailure::Head { want: cell, error }))?;
     for &(at, kind) in refused_regions.iter() {
         dst.regions.file_unlaid(head_record::regions_key(at), kind, kind.name()).map_err(|error| FreezeError::rows(cell, error))?;
@@ -1513,7 +1513,7 @@ pub fn file_frozen<'n, N: NamesSource<'n>>(names: N, cell: Want, frozen: FrozenH
             return Err(e);
         }
     };
-    file_frozen_finish(cell, store, keys, &frozen, &members, heads, tys_before, scratch, &mut |first| names.key_beginning(first))
+    file_frozen_finish(names, cell, store, keys, &frozen, &members, heads, tys_before, scratch, &mut |first| names.key_beginning(first))
 }
 
 /// As [`file_frozen`], reusing `cache`'s stretch-scoped sorted container members and verified
@@ -1567,7 +1567,7 @@ fn file_frozen_cached_in<'n, N: NamesSource<'n>>(
                 return Err(e);
             }
         };
-        file_frozen_finish(cell, store, keys, &frozen, members, heads, tys_before, scratch, &mut |first| {
+        file_frozen_finish(names, cell, store, keys, &frozen, members, heads, tys_before, scratch, &mut |first| {
             cache.key_beginning(names, owner, first)
         })
     })
@@ -1576,6 +1576,7 @@ fn file_frozen_cached_in<'n, N: NamesSource<'n>>(
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "outlined tail of file_frozen to keep stack frame small")]
 fn file_frozen_finish<'n>(
+    names: impl NamesSource<'n>,
     cell: Want,
     store: &Store<'n>,
     keys: &Keys,
@@ -1607,7 +1608,7 @@ fn file_frozen_finish<'n>(
         file_named_items(cell, store, keys, &local.items, tys_before, lookup_beginning)?;
         local.refused.as_slice()
     };
-    store.file_heads(cell, heads.into_items().map(|(at, h)| (at, blaze_own::Box::into_inner(h)))).map_err(|error| FreezeError::failed(FreezeFailure::Head { want: cell, error }))?;
+    store.file_heads(names, cell, heads.into_items().map(|(at, h)| (at, blaze_own::Box::into_inner(h)))).map_err(|error| FreezeError::failed(FreezeFailure::Head { want: cell, error }))?;
     // The same step files each soft refusal into the store's regions: a reader is told its
     // kind by name, as in the store that made it, never `NoHead`.
     for &(key, kind) in refused {

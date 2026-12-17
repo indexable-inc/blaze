@@ -52,7 +52,7 @@ use blaze_typeck::{PNode, Shape};
 
 use super::anon::prim_name;
 use super::check::{Records, make_for};
-use super::consts::{ConstFail, Consts, int_of};
+use super::consts::{ConstFail, Consts, HeadEval};
 use super::heads::Want;
 use super::keys::{MemberKind, anon_const_key, checker_of};
 use super::source::NamesSource;
@@ -838,7 +838,7 @@ fn eval_one<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, need_lib: LibKey
     let need = checker_of(need_lib);
     let (declared, self_node, ty) = prepare_one(r, need_lib, trait_lib, self_, name)?;
     let Some((consts, prepared)) = r.consts.take() else { return Err(ConstFail::Nested { item: need, shown: super::check::key_shown(r, need) }) };
-    let got = consts.trait_const_value(r, prepared, declared, self_node).map(int_of);
+    let got = consts.head_bits(r, prepared, declared, Some(self_node), HeadEval::Standalone);
     r.consts = Some((consts, prepared));
     let bits = got?.ok_or(ConstFail::QPathType { constant: declared })?;
     Ok((bits, ty))
@@ -861,7 +861,7 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
     } else {
         let prepared_leaf = prepare_one(r, c, trait_, self_, name.as_str());
         let eval_res = match prepared_leaf {
-            Ok((declared, self_node, ty)) => match consts.eval_trait_const_key(r, prepared, declared, self_node).map(int_of) {
+            Ok((declared, self_node, ty)) => match consts.head_bits(r, prepared, declared, Some(self_node), HeadEval::Dependency) {
                 Ok(Some(bits)) => Ok((bits, ty)),
                 Ok(None) => Err(ConstFail::QPathType { constant: declared }),
                 Err(e) => Err(e),

@@ -24,6 +24,8 @@
 //! - `DropImpl` (type): the `Drop` impl the type's glue calls.
 //! - `DropWithImpl` (value type, context type): the contextual destructor instance.
 //! - `Abi`, `Nounwind` (item) and `TrackCaller` (instance).
+//!   ABI questions use scalar 0 for the calling convention, 1 for the explicit
+//!   input types and 2 + slot for a default used by this caller.
 //! - `Resolve` (a call's instance): the instance that runs, the impl a trait's fn is selected
 //!   to. Not an `Adts` question: the walk asks the front end's `resolve` as it names a
 //!   reference, and logs it through [`ReadLog::ask_resolve`].
@@ -1265,6 +1267,49 @@ impl LayoutFacts for Recorded<'_, '_> {
 }
 
 impl Adts for Recorded<'_, '_> {
+    // The code key already includes the emission ISA. Its pointer width
+    // is therefore fixed before replay asks the per-item questions.
+    fn target_layout(&self) -> blaze_build::layout::TargetLayout {
+        self.world.target_layout()
+    }
+
+    fn fn_call_sig(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+        let sig = self.world.fn_call_sig(item);
+        let digest = answer_with(ReadKind::Abi, |w| {
+            let Some(sig) = sig else {
+                w.part(&None::<()>);
+                return Ok(());
+            };
+            let inputs = sig.inputs.get(..sig.explicit_input_count()).ok_or(Stop::Malformed)?;
+            w.some_with(|w| {
+                w.seq_with(inputs, |w, &ty| term(w, ty, sig.types, self.log.alloc))?;
+                Ok::<(), Stop>(())
+            })?;
+            Ok(())
+        });
+        self.log.ask(ReadKind::Abi, item, 1, &[], digest);
+        sig
+    }
+
+    fn call_arg_binding(&self, owner: ItemKey, call: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+        // Derived from the owner's argument labels and the checked parameter-name read.
+        self.world.call_arg_binding(owner, call)
+    }
+
+    fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<blaze_build::ParamDefault> {
+        let default = self.world.fn_param_default(item, slot);
+        let Ok(index) = u32::try_from(slot) else {
+            self.log.stop(ReadsError::TooMany);
+            return default;
+        };
+        let value = default.map(|d| match d {
+            blaze_build::ParamDefault::Scalar(bits) => (Some(bits), None),
+            blaze_build::ParamDefault::Thunk(key) => (None, Some(Item(key))),
+        });
+        self.log.ask(ReadKind::Abi, item, 2 + u64::from(index), &[], Ok(answer(ReadKind::Abi, &value)));
+        default
+    }
+
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         let answer = self.world.adt(key);
         self.log.ask(ReadKind::Adt, key, 0, &[], adt_answer(answer, self.log.alloc));
@@ -1801,9 +1846,14 @@ pub fn verify_today<'r>(
                 let &[ty, context] = args.as_slice() else { return Err(ReadsError::Question) };
                 let _ = recorded.drop_with_impl(ty, context, ground);
             }
-            ReadKind::Abi => {
-                recorded.abi(item);
-            }
+            ReadKind::Abi => match extra {
+                0 => { recorded.abi(item); }
+                1 => { recorded.fn_call_sig(item); }
+                2..=u64::MAX => {
+                    let slot = u32::try_from(extra - 2).map_err(|_| ReadsError::Question)?;
+                    recorded.fn_param_default(item, blaze_own::blaze_int::idx(slot));
+                }
+            },
             ReadKind::Nounwind => {
                 recorded.nounwind(item);
             }
@@ -2147,8 +2197,16 @@ mod tests {
 
     #[test]
     fn verify_today_reports_only_newly_kept_rows() {
-        struct ForeignFns;
+        struct ForeignFns(u128);
         impl Adts for ForeignFns {
+            fn target_layout(&self) -> blaze_build::layout::TargetLayout {
+                blaze_build::layout::TargetLayout::new(blaze_build::layout::PtrBytes::B4)
+            }
+
+            fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<blaze_build::ParamDefault> {
+                assert_eq!((item, slot), (ItemKey(3), 1));
+                Some(blaze_build::ParamDefault::Scalar(self.0))
+            }
             fn adt(&self, _: ItemKey) -> Option<Adt<'_>> {
                 panic!("unexpected ADT question")
             }
@@ -2201,7 +2259,7 @@ mod tests {
         let mut newly_kept = None;
         let first = crate::must_ok(
             verify_today(
-                view.reads(), &ForeignFns, &mut ForeignFns, &mut known, true, &mut ground, alloc,
+                view.reads(), &ForeignFns(5000), &mut ForeignFns(5000), &mut known, true, &mut ground, alloc,
                 |kind, question, answer| {
                     assert_eq!(kind, ReadKind::ForeignFn);
                     assert!(newly_kept.replace((question, answer)).is_none());
@@ -2214,12 +2272,30 @@ mod tests {
 
         let second = crate::must_ok(
             verify_today(
-                view.reads(), &ForeignFns, &mut ForeignFns, &mut known, true, &mut ground, alloc,
+                view.reads(), &ForeignFns(5000), &mut ForeignFns(5000), &mut known, true, &mut ground, alloc,
                 |_, _, _| panic!("known answers must not be published again"),
             ),
             "verify warm reads",
         );
         assert_eq!(second, Verified { verdict: Verdict::Holds, asked: 0, known: 2 });
+        // Changing just a default invalidates a caller that omitted it, even
+        // when the ABI and the caller's source text are identical.
+        log.clear();
+        let item = ItemKey(3);
+        let previous = super::Recorded::new(&ForeignFns(4999), &log);
+        assert_eq!(previous.target_layout().ptr_bits(), 32);
+        assert_eq!(previous.fn_param_default(item, 1), Some(blaze_build::ParamDefault::Scalar(4999)));
+        let reads = crate::must_ok(log.seal(&mut ground, alloc), "seal default read");
+        let stub = crate::must_ok(
+            crate::body_ids::make_lir_stub_entry(&mut [], &[], &[], &mut [], &mut [], &reads, alloc),
+            "encode default read",
+        );
+        let view = crate::must_ok(crate::body_ids::LirStubView::read(stub.as_slice()), "read default");
+        let changed = crate::must_ok(
+            verify_today(view.reads(), &ForeignFns(5000), &mut ForeignFns(5000), &mut known, true, &mut ground, alloc, |_, _, _| {}),
+            "verify changed default",
+        );
+        assert_eq!(changed.verdict, Verdict::Stale { kind: ReadKind::Abi, item });
     }
 
     /// Rule 21 on the read answers: a refused resolve never digests as "no impl" (the answer

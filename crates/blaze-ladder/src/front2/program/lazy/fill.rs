@@ -247,7 +247,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     /// File ADTs before their constructors. Return the exact call and function-value
     /// edges to bind once the rows are complete. Specializations have their own key.
-    fn table_body_facts(&mut self, i: usize, fmt_owner: ItemKey, world_id: Option<blaze_build::compiled_world::WorldFnId>, made: Body<'n>, checked: &Checked<'static>, function: &str)
+    fn table_body_facts(&mut self, i: usize, fmt_owner: ItemKey, world_id: Option<blaze_build::compiled_world::WorldFnId>, mut made: Body<'n>, checked: &Checked<'static>, function: &str)
         -> Result<Vec<ItemKey, Alloc<'n>>, LazyRefusal>
     {
         enum Head { Callee(ItemKey), Opaque(ItemKey) }
@@ -308,7 +308,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         for &callee in &callees {
             self.callee_row(callee)?;
         }
-        crate::front2::program::require_source_order(&self.store, &made, checked)
+        crate::front2::program::bind_exec(&self.store, &mut made, checked)
             .map_err(|error| self.check_refusal(function, error))?;
         for head in heads {
             match head {
@@ -1696,17 +1696,19 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// The body owns its suffix of nodes and list entries. OwnTys::view truncates both
     /// head columns to their lengths at conversion, even after another check grew them.
     pub(super) fn types_of_body(&self, i: usize) -> PTys<'_> {
-        #[cfg(test)]
-        if let Some(tys) = &self.refork {
-            return tys.view();
-        }
         // keep_body validated this overlay before publishing the slot. The
         // head columns are append-only and the store is never replaced.
         let why = match self.live_of(i) {
-            Some(live) => match live.made.tys.view(&self.store.tys) {
-                Ok(types) => return types,
-                Err(error) => format!("lost checked head prefix: {error:?}"),
-            },
+            Some(live) => {
+                #[cfg(test)]
+                if let Some(tys) = &self.refork {
+                    return live.made.typeck.view(tys.view()).types;
+                }
+                match live.made.tys.view(&self.store.tys) {
+                    Ok(types) => return live.made.typeck.view(types).types,
+                    Err(error) => format!("lost checked head prefix: {error:?}"),
+                }
+            }
             None => String::from("body types require a live function row"),
         };
         self.internal_bindings.borrow_mut().refused.get_or_insert_with(|| {
@@ -1791,7 +1793,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 
     fn keep_body(&mut self, i: usize, made: Body<'n>, function: &str) -> Result<(), LazyRefusal> {
         #[cfg(test)]
-        let made = if self.refork.is_some() { self.refork(&made, function)? } else { made };
+        let made = if self.refork.is_some() { self.refork(made, function)? } else { made };
         made.tys.view(&self.store.tys)
             .map_err(|error| self.check_failed(function, CheckFail::Check { owner: made.typeck.owner, error }))?;
         let lits = literals(&made, function, self.store.tys.alloc()).map_err(|refusal| LazyRefusal::Row { function: function.into(), refusal: refusal.into() })?;
@@ -1830,23 +1832,24 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     }
 
     #[cfg(test)]
-    fn refork(&mut self, made: &Body<'n>, function: &str) -> Result<Body<'n>, LazyRefusal> {
+    fn refork(&mut self, mut made: Body<'n>, function: &str) -> Result<Body<'n>, LazyRefusal> {
         self.lowerings.forks += 1;
         let mut tys = self.store.tys.fork_in(self.store.tys.alloc()).map_err(|_| LazyRefusal::Table { function: Box::from(function) })?;
-        let mut again = |body: &Body<'n>| {
+        let mut again = |body: &mut Body<'n>| {
             self.lowerings.lower_again += 1;
             let mut lowered = lower_again(self.front.names, self.prepared, &mut self.front.keys, &mut self.store, body, &mut tys)
                 .map_err(|error| LazyRefusal::Lower { function: Box::from(function), error })?;
             if !tc::project_owned_body(&mut lowered.typeck, tys.alloc()) {
                 return Err(LazyRefusal::Table { function: Box::from(function) });
             }
+            lowered.call_plans = body.call_plans.take();
             Ok(lowered)
         };
         // lower_again identifies its input solely by owner, which both lowerings share.
         for live in self.live.iter_mut().flatten() {
-            live.made = again(&live.made)?;
+            live.made = again(&mut live.made)?;
         }
-        let body = again(made)?;
+        let body = again(&mut made)?;
         self.refork = Some(tys);
         Ok(body)
     }

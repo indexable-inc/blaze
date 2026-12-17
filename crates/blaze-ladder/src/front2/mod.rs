@@ -135,6 +135,7 @@ pub mod tait;
 mod type_expand;
 pub(crate) mod type_name;
 pub mod types;
+pub(crate) use types::target_layout;
 pub mod world_items;
 /// The world's E0425 answer: the segment a body path stopped at.
 mod world_path_miss;
@@ -164,6 +165,32 @@ use blaze_scope::resolve::Names;
 
 use crate::refusal::SourceFile;
 use crate::resolve::Resolver;
+
+/// A synthetic, target-independent unit may have no width. A malformed
+/// declaration must never be mistaken for such a unit.
+pub(crate) fn optional_target_layout<'n>(
+    names: impl source::NamesSource<'n>,
+    module: blaze_id::ItemKey,
+) -> Result<Option<blaze_ty::TargetLayout>, &'static str> {
+    let atoms = types::module_cfg(names, module)?;
+    if atoms.is_empty() { Ok(None) } else { types::layout_from_cfg(atoms).map(Some) }
+}
+
+fn target_ptr_bits(target: blaze_ty::TargetLayout) -> blaze_air::checked_arith::TargetPtrBits {
+    use blaze_air::checked_arith::TargetPtrBits;
+    match target.ptr_bytes {
+        blaze_ty::PtrBytes::B4 => TargetPtrBits::Bits32,
+        blaze_ty::PtrBytes::B8 => TargetPtrBits::Bits64,
+    }
+}
+
+pub(crate) fn build_layout(target: blaze_ty::TargetLayout) -> blaze_build::layout::TargetLayout {
+    use blaze_build::layout::{PtrBytes, TargetLayout};
+    TargetLayout::new(match target.ptr_bytes {
+        blaze_ty::PtrBytes::B4 => PtrBytes::B4,
+        blaze_ty::PtrBytes::B8 => PtrBytes::B8,
+    })
+}
 
 /// Why the front end could not start.
 #[derive(Debug)]
@@ -522,7 +549,16 @@ pub extern "C" fn main() -> i32 {
 
     /// Thin `blaze_build::Adts` adapter over a resolved [`Front2Program`] for feeding real lowered +
     /// typechecked Rust bodies directly into [`build_do_machine_body`] / [`split_do_machine_body`].
-    struct ProgramAdts<'a, 'n>(&'a Front2Program<'n>);
+    struct ProgramAdts<'a, 'n>(&'a Front2Program<'n>, blaze_build::layout::TargetLayout);
+
+    impl<'a, 'n> ProgramAdts<'a, 'n> {
+        fn new(program: &'a Front2Program<'n>, names: &'n super::Names<'n>) -> Self {
+            use super::source::NamesSource;
+            let root = crate::must_some(names.root_module(0), "program crate root");
+            let target = crate::must_ok(super::target_layout(names, root), "program target");
+            Self(program, super::build_layout(target))
+        }
+    }
 
     impl LayoutFacts for ProgramAdts<'_, '_> {
         fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
@@ -557,6 +593,22 @@ pub extern "C" fn main() -> i32 {
     }
 
     impl Adts for ProgramAdts<'_, '_> {
+        fn target_layout(&self) -> blaze_build::layout::TargetLayout {
+            self.1
+        }
+
+        fn fn_call_sig(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+            self.0.sig(self.0.fn_index(item)?)
+        }
+
+        fn call_arg_binding(&self, owner: ItemKey, call: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+            self.0.call_arg_binding(owner, call)
+        }
+
+        fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<blaze_build::ParamDefault> {
+            self.0.fn_param_default(item, slot)
+        }
+
         fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
             self.0.adt(key)
         }
@@ -601,7 +653,7 @@ pub extern "C" fn main() -> i32 {
     #[test]
     fn parsed_cold_variants_select_the_split_outline_abi() {
         use blaze_build::abi_split_result::{SplitColdVariantAbi, SplitColdVariantPlan};
-        use blaze_build::layout::{LayoutArch, LayoutCx, Layouts};
+        use blaze_build::layout::{LayoutCx, Layouts};
         use blaze_build::{MonoOutlineTarget, UsingCapList, mono_outline_instance};
         use blaze_typeck::{List, PNode};
 
@@ -636,7 +688,7 @@ pub extern "C" fn main() -> i32 {
         let sources = [SourceFile { path: "src/main.rs", text: source }];
         let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "frame");
         let program = crate::must_ok(Front2Program::new(&names, &frame, &sources, alloc), "front2 program");
-        let facts = ProgramAdts(&program);
+        let facts = ProgramAdts::new(&program, &names);
         for (name, cold) in [("forward", Some(1)), ("plain", None), ("reverse", Some(0))] {
             let idx = (0..program.fn_count()).find(|&i| path_matches(crate::must_some(program.function(i), "function in program").path, name))
                 .unwrap_or_else(|| panic!("missing {name}"));
@@ -653,7 +705,7 @@ pub extern "C" fn main() -> i32 {
             let outline = crate::must_ok(mono_outline_instance(MonoOutlineTarget {
                 owner: function.key, region_index: 0, region_key: ItemKey(109), caps: UsingCapList::EMPTY,
             }, &mut ground), "outline");
-            let mut layouts = Layouts::with_target_in(8, LayoutArch::Other, alloc);
+            let mut layouts = Layouts::with_target_layout_in(facts.target_layout(), alloc);
             let mut cx = LayoutCx { ground: &mut ground, facts: &facts, scratch: alloc };
             let plan = crate::must_ok(SplitColdVariantPlan::new(
                 SplitColdVariantAbi::NativePair, outline, function.abi, result, &mut layouts, &mut cx,
@@ -725,7 +777,7 @@ pub extern "C" fn main() -> i32 {
         let (body, _) = crate::must_some(crate::must_some(program.function(wf_idx), "function in program").body, "workflow body");
         let view = body.view(program.body_types(wf_idx));
         let sig = crate::must_some(program.sig(wf_idx), "function signature");
-        let adts = ProgramAdts(&program);
+        let adts = ProgramAdts::new(&program, &names);
 
         // 3. Lower real parsed/lowered/typechecked body to pre-split LIR with 2 `Op::Suspend`s.
         let mut ground = PortableTys::new_in(alloc);
@@ -1025,7 +1077,7 @@ pub extern "C" fn main() -> i32 {
         let (wf_body, _) = crate::must_some(crate::must_some(program.function(wf_idx), "function in program").body, "bounded_workflow body");
         let wf_view = wf_body.view(program.body_types(wf_idx));
         let wf_sig = crate::must_some(program.sig(wf_idx), "function signature");
-        let adts = ProgramAdts(&program);
+        let adts = ProgramAdts::new(&program, &names);
         assert!(wf_checked.suspends, "`.do` workflow must mark checked.suspends == true");
         assert!(has_do_exprs(&wf_view), "`.do` workflow must report has_do_exprs == true");
 
@@ -1136,7 +1188,7 @@ pub extern "C" fn main() -> i32 {
         let view = body.view(program.body_types(wf_idx));
         assert!(has_do_exprs(&view), "deferred_workflow must report has_do_exprs == true");
         let sig = crate::must_some(program.sig(wf_idx), "function signature");
-        let adts = ProgramAdts(&program);
+        let adts = ProgramAdts::new(&program, &names);
 
         // 1. Build pre-split LIR and confirm 2 suspend points and bounded grace_max_steps == 2.
         let mut ground_pre = PortableTys::new_in(alloc);
@@ -1393,7 +1445,7 @@ pub extern "C" fn main() -> i32 {
         let do_view = do_body.view(program.body_types(do_idx));
         assert!(has_do_exprs(&do_view), "suspending_step must report has_do_exprs == true");
         let do_sig = crate::must_some(program.sig(do_idx), "function signature");
-        let adts = ProgramAdts(&program);
+        let adts = ProgramAdts::new(&program, &names);
 
         let mut ground = PortableTys::new_in(alloc);
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };

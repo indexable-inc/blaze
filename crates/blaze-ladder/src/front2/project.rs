@@ -186,9 +186,12 @@ pub struct BodyVerdict<'a> {
     /// The program's errors, sorted by range.
     pub diagnostics: Covariant<'a, Vec<BodyDiagnostic<'a>>>,
     pub effect_witnesses: Covariant<'a, Vec<EffectWitness<'a>>>,
-    /// The typed lints' findings of a check that finished, sorted by range; none of them makes
-    /// the body unclean ([`BodyVerdict::is_clean`]).
+    /// Registered typed lints, sorted by range. The CLI resolves each name with
+    /// `blaze_lint::Rule::from_name`. These do not affect [`BodyVerdict::is_clean`].
     pub findings: Covariant<'a, Vec<BodyLintFinding<'a>>>,
+    /// Semantic advice without a registered CLI rule. Preserve the typed evidence
+    /// for consumers that can present it directly.
+    pub semantic_advisories: Covariant<'a, Vec<blaze_typeck::semantic_lints::SemanticLintFinding>>,
     /// What a check that finished could not decide, sorted by range: each is "not checked" to
     /// whoever prints the verdict ([`BodyUndecided`]).
     pub undecided: Covariant<'a, Vec<BodyUndecided<'a>>>,
@@ -633,6 +636,14 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         let mut rows = blaze_own::Soa::with_capacity_in(1, alloc);
         rows.push((blaze_typeck::Question::Attrs(item), answer));
         let kept = blaze_typeck::ReadList { rows };
+        matches!(self.replay_head_reads(item, &kept, alloc), Ok(blaze_typeck::Replay::Holds))
+    }
+
+    /// Path-independent questions can be replayed in the recorded owner's
+    /// module without lowering its body. A queried trait need not own a body.
+    pub(super) fn replay_head_reads(
+        &self, item: blaze_typeck::ItemKey, kept: &blaze_typeck::ReadList<'_>, alloc: Alloc<'_>,
+    ) -> Result<blaze_typeck::Replay, blaze_typeck::ResolveError> {
         let empty_tys = blaze_typeck::PortableTys::new_in(alloc);
         let view = blaze_typeck::BodyView {
             owner: item,
@@ -696,20 +707,17 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         };
         let asked = core::cell::RefCell::new(std::vec::Vec::new_in(std::alloc::Global));
         let asked_gaps = core::cell::RefCell::new(std::vec::Vec::new_in(std::alloc::Global));
-        matches!(
-            super::world_items::ctor_world(
-                self.front.names,
-                &self.front.keys,
-                &self.front.index,
-                &self.store,
-                self.buckets.as_ref(),
-                item,
-                &asked,
-                &asked_gaps,
-                |world| blaze_typeck::replay(world, &view, &kept, alloc),
-            ),
-            Ok(Ok(blaze_typeck::Replay::Holds))
-        )
+        super::world_items::ctor_world(
+            self.front.names,
+            &self.front.keys,
+            &self.front.index,
+            &self.store,
+            self.buckets.as_ref(),
+            item,
+            &asked,
+            &asked_gaps,
+            |world| blaze_typeck::replay(world, &view, kept, alloc),
+        )?.map_err(blaze_typeck::ResolveError::Check)
     }
 
     /// Checks one body: lowered, its heads made (an array length's constant evaluated as met),
@@ -754,6 +762,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             diagnostics: Covariant::new(Vec::new(), alloc),
             effect_witnesses: Covariant::new(Vec::new(), alloc),
             findings: Covariant::new(Vec::new(), alloc),
+            semantic_advisories: Covariant::new(Vec::new(), alloc),
             undecided: Covariant::new(Vec::new(), alloc),
             gaps: Covariant::new(Vec::new(), alloc),
             refused: None,
@@ -868,7 +877,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         let rounds = Cost::enter(cost, Part::Rounds);
         let checked = {
             let scope = lowered.scope(&spell);
-            super::body_reads::check_body_filed_as(&mut r, &*lowered, &scope, None, Some(&mut asked), stalls)
+            super::body_reads::check_body_filed_with_findings(&mut r, &*lowered, &scope, None, Some(&mut asked), stalls)
         };
         drop(rounds);
         let _reads = Cost::enter(cost, Part::Reads);
@@ -885,7 +894,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             Ok(BodyReads { rows, reach: Reach::Whole })
         };
         verdict.facts = match (&checked, &asked.finished) {
-            (Ok((_, filed)), _) => whole(&filed.reads.body),
+            (Ok((_, filed, _, _)), _) => whole(&filed.reads.body),
             (Err(_), Some(list)) => whole(list),
             (Err(_), None) => match buckets {
                 Some(b) => seen.and_then(|seen| super::reads::facts_with_buckets(&asked.questions, None, module, written.paths, written.segments, Some((b, seen)), alloc)),
@@ -893,7 +902,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             }
             .map(|rows| BodyReads { rows, reach: Reach::Asked }),
         };
-        if let Ok((_, filed)) = &checked {
+        if let Ok((_, filed, _, _)) = &checked {
             super::borrow_reads::file_borrow_reads(&mut verdict, &filed.reads.defaults, alloc);
         }
         if let Ok(list) = &verdict.facts {
@@ -902,7 +911,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             }
         }
         match checked {
-            Ok((mut done, _)) => {
+            Ok((mut done, _, semantic, report)) => {
                 for d in done.diags.iter() {
                     let about = super::check::diag_about(&r, &spell, done.types.view(), &written, d, &done.why);
                     with alloc = alloc {
@@ -920,6 +929,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 for f in done.findings.iter() {
                     with alloc = alloc { verdict.findings.push(lint_finding(&r, f)); }
                 }
+                append_semantic_findings(&mut verdict, &semantic, alloc);
                 for u in done.undecided.iter() {
                     let at = u.at();
                     let text = match *u {
@@ -932,6 +942,13 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 if done.diags.is_empty() {
                     // Keep the full type verdict and reads above. Runtime effects,
                     // borrows and the executable cache must see the same dense IDs.
+                    match super::borrows::CallArguments::from_report(report, &lowered) {
+                        Ok(plans) => lowered.call_plans = plans,
+                        Err(error) => {
+                            verdict.refused = Some(Refused::Check(error));
+                            return verdict;
+                        }
+                    }
                     match super::program::publish_exec(&mut lowered, &mut done, r.store.tys.alloc()) {
                         Ok(true) => check_contracts(&mut r, prepared, &lowered, &done, &mut verdict, alloc),
                         Ok(false) => {}
@@ -997,7 +1014,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             return None;
         }
         let view = lowered.lowered.view();
-        let _spell = Spelling::of(&view).ok()?;
+        let Ok(spell) = Spelling::of(&view) else { return None };
         // Canonical records omit `inferred_output`. A fresh store with a return-type hole
         // must check the body to fill it; a live Checked can still supply the missing fact.
         if let Some(output) = checked.inferred_output {
@@ -1054,6 +1071,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             diagnostics: Covariant::new(Vec::new(), alloc),
             effect_witnesses: Covariant::new(Vec::new(), alloc),
             findings: Covariant::new(Vec::new(), alloc),
+            semantic_advisories: Covariant::new(Vec::new(), alloc),
             undecided: Covariant::new(Vec::new(), alloc),
             gaps: Covariant::new(Vec::new(), alloc),
             refused: None,
@@ -1065,6 +1083,20 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         };
         for finding in checked.findings.iter() {
             with alloc = alloc { verdict.findings.push(lint_finding(&r, finding)); }
+        }
+        // Semantic findings are outside the checked columns. Recompute them
+        // on replay, requesting a full check if the saved facts are incomplete.
+        {
+            let scope = lowered.scope(&spell);
+            let types = match lowered.tys.view(&r.store.tys) {
+                Ok(types) => types,
+                Err(_) => return None,
+            };
+            let mut body_view = lowered.typeck.view(types);
+            super::check::configure_body(&r, scope.module, &mut body_view);
+            let world = super::check::world_at(&r, &scope);
+            let Ok(semantic) = super::check::semantic_lints(&body_view, checked, &world, alloc) else { return None };
+            append_semantic_findings(&mut verdict, &semantic, alloc);
         }
         check_contracts(&mut r, prepared, &lowered, checked, &mut verdict, alloc);
         then(&mut r, &lowered, checked);
@@ -1115,6 +1147,32 @@ fn check_diagnostics<'a, 'n, S: NamesSource<'n>>(
         verdict.diagnostics.push(BodyDiagnostic {
             code: code.code(), text, start, end, notes: Covariant::new(Vec::new(), alloc),
         });
+    }
+}
+
+fn append_semantic_findings<'a>(
+    verdict: &mut BodyVerdict<'a>, findings: &[blaze_typeck::semantic_lints::SemanticLintFinding], alloc: Alloc<'a>,
+) {
+    use blaze_typeck::semantic_lints::SemanticLintKind;
+    let before = verdict.findings.len();
+    with alloc = alloc {
+        for finding in findings {
+            match finding.kind {
+                SemanticLintKind::LossyMapErrPayloadDiscard => {
+                    let text = "map_err discards an error payload. Keep the source error in the converted value.";
+                    verdict.findings.push(BodyLintFinding {
+                        lint: "lossy-map-err", text: Covariant::new(String::from_str(text), alloc),
+                        start: finding.at.start, end: finding.at.end,
+                    });
+                }
+                SemanticLintKind::CapabilityGenericShouldUseUsingOrDyn => {
+                    verdict.semantic_advisories.push(*finding);
+                }
+            }
+        }
+    }
+    if verdict.findings.len() != before {
+        verdict.findings.sort_by_key(|finding| (finding.start, finding.end, finding.lint));
     }
 }
 
@@ -2427,8 +2485,10 @@ impl From<blaze_build::BuildError> for EffectLowerError {
 }
 
 struct EffectLowerFacts<'a, 'r, 'n, S> {
+    target: blaze_build::layout::TargetLayout,
     records: &'a Records<'r, 'n, S>,
     scope: &'a super::check::BodyScope<'a>,
+    plans: &'a super::borrows::CallArguments<'a>,
     owner: Ck,
     closure_tys: blaze_typeck::PTys<'a>,
     closures: &'a [(blaze_build::FnTrait, PTy, PTy)],
@@ -2515,6 +2575,8 @@ impl<'n, S: NamesSource<'n>> blaze_build::layout::LayoutFacts for EffectLowerFac
 }
 
 impl<'n, S: NamesSource<'n>> blaze_build::Adts for EffectLowerFacts<'_, '_, 'n, S> {
+    fn target_layout(&self) -> blaze_build::layout::TargetLayout { self.target }
+
     fn adt(&self, key: Ck) -> Option<blaze_typeck::Adt<'_>> {
         self.facts().adt(key)
     }
@@ -2536,6 +2598,21 @@ impl<'n, S: NamesSource<'n>> blaze_build::Adts for EffectLowerFacts<'_, '_, 'n, 
             mutable,
             extern_weak,
         })
+    }
+
+    fn fn_call_sig(&self, item: Ck) -> Option<blaze_typeck::FnSig<'_>> {
+        let store = &*self.records.store;
+        let head = store.fns.get(&item)?;
+        Some(head.fn_sig(store.fn_output(item).unwrap_or(head.output), store.tys.view()))
+    }
+
+    fn call_arg_binding(&self, owner: Ck, call: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+        if owner != self.owner { return None; }
+        self.plans.binding_plan(call)
+    }
+
+    fn fn_param_default(&self, item: Ck, slot: usize) -> Option<blaze_build::ParamDefault> {
+        self.records.store.fns.get(&item)?.param_default(slot)
     }
 
     fn fn_sig_meta(&self, item: Ck) -> blaze_build::FnSigMeta<'_> {
@@ -2619,14 +2696,11 @@ fn ensure_lang_trait_fn<'n, S: NamesSource<'n>>(
 /// No statement moves, so argument evaluation and unwind edges stay in source order.
 fn project_effect_operands<'a>(
     air: &mut blaze_build::LoweredAir<Alloc<'a>>,
-    ground: &mut blaze_typeck::PortableTys<'a>,
     bounds: &[(u32, EffectSet)],
-    orders: &[(blaze_typeck::Range, Ck, crate::guarded::OwnedVec<'_, Option<usize>>)],
     scratch: Alloc<'_>,
     output: Alloc<'a>,
 ) -> Result<crate::guarded::OwnedVec<'a, (blaze_typeck::typed_body::AirTy, Callback)>, blaze_build::BuildError> {
-    use blaze_typeck::typed_body::{AirBodyBuilder, AirTy, CastKind, ConstDecl, ConstId,
-        ConstKind, LocalKind, Operand, PortableTy, PortableTys, StmtKind, Value};
+    use blaze_typeck::typed_body::{AirBodyBuilder, AirTy, CastKind, LocalKind, Operand, PortableTy, PortableTys, StmtKind, Value};
     use blaze_own::{DropWith, LinearGuard};
     use crate::guarded::OwnedVec;
     use blaze_build::BuildError;
@@ -2739,7 +2813,7 @@ fn project_effect_operands<'a>(
             states.fill(Origin::Unknown);
         }
     }
-    if orders.is_empty() && !sources.iter().any(|s| matches!(s, Origin::Known(_) | Origin::Reified(_))) {
+    if !sources.iter().any(|s| matches!(s, Origin::Known(_) | Origin::Reified(_))) {
         return Ok(callbacks);
     }
 
@@ -2804,51 +2878,6 @@ fn project_effect_operands<'a>(
         air.ground_types.push(ground);
         place.ty = ty;
         local.ty = ty;
-    }
-    let mut omitted = None;
-    for stmt in b.statements.as_mut_slice() {
-        if orders.is_empty() || stmt.span.hi != u32::MAX { continue; }
-        let index = usize::try_from(stmt.span.lo).map_err(|_| bad())?;
-        let (span, expected, order) = orders.get(index).ok_or_else(bad)?;
-        stmt.span.lo = span.start;
-        stmt.span.hi = span.end;
-        let (StmtKind::CallPoly { callee, args, .. } | StmtKind::TailCall { callee, args }
-            | StmtKind::Intrinsic { callee, args, .. }) = &mut stmt.kind else { continue };
-        // Synthesized calls such as Provide::provide inherit the enclosing expression's span.
-        let target = air.callees.get(callee.index()).ok_or_else(bad)?;
-        let blaze_build::CalleeTarget::Direct(instance) = target else { continue };
-        if instance.item != *expected { continue; }
-        let source = view.operands.get(args.range()).ok_or_else(bad)?;
-        if source.len() != order.iter().flatten().count() { return Err(bad()); }
-        // call_events numbers explicit operands consecutively for bounds,
-        // substitutions and recursion. Reserve each hole in this scan-only
-        // range with a unit constant. It carries no pointer or decrease facts
-        // and cannot certify an unknown default callback as pure.
-        if order.len() != source.len() {
-            let padding = if let Some(op) = omitted {
-                op
-            } else {
-                let unit = ground.intern(PNode::Tuple(blaze_typeck::List::EMPTY)).map_err(BuildError::Erasure)?;
-                let ty = with alloc = output { b.tys.push(PortableTy::Unit) };
-                if ty.index() != air.ground_types.len() { return Err(bad()); }
-                air.ground_types.push(unit);
-                let id = ConstId(u32::try_from(b.consts.len()).map_err(|_| bad())?);
-                with alloc = output { b.consts.push(ConstDecl { ty, kind: ConstKind::Scalar { bits: 0 } }); }
-                omitted = Some(Operand::Const(id));
-                Operand::Const(id)
-            };
-            args.start = u32::try_from(b.operands.len()).map_err(|_| bad())?;
-            args.end = args.start.checked_add(u32::try_from(order.len()).map_err(|_| bad())?).ok_or_else(bad)?;
-            with alloc = output { b.operands.try_resize(args.range().end, padding) }.map_err(|cause| {
-                BuildError::Erasure(blaze_typeck::CheckError::Limit(blaze_typeck::Limit::Allocation(cause)))
-            })?;
-        }
-        let formal = b.operands.as_mut_slice().get_mut(args.range()).ok_or_else(bad)?;
-        for (dest, &slot) in formal.iter_mut().zip(order.iter()) {
-            if let Some(index) = slot {
-                *dest = *source.get(index).ok_or_else(bad)?;
-            }
-        }
     }
     let mut projected = LinearGuard::dismiss(builder).0.finish();
     let result = projected.check();
@@ -3003,7 +3032,11 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
             let facts = blaze_build::layout::closure_facts(&view, done, ordinal, count, &mut closure_tys, alloc)?;
             with alloc = alloc { closures.push(facts); }
         }
+        let plans = super::borrows::call_arguments(r.store, body, view, done, Some, alloc)
+            .map_err(EffectLowerError::Binding)?.into_source_ids(&view);
         let facts = EffectLowerFacts {
+            target: super::build_layout(layout),
+            plans: &plans,
             records: r, scope: &scope, owner: body.owner, closure_tys: closure_tys.view(), closures: &closures,
             ints: &ints, floats: &floats, strings: &strs,
             int_pats: &int_pats, float_pats: &float_pats, string_pats: &str_pats,
@@ -3023,42 +3056,6 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
             with alloc = alloc { args.push(ty); }
         }
         let mut subst = blaze_build::Subst { args: &args, ground: &mut ground, scratch: alloc };
-        // Multiple calls (especially macro expansions) can share a source
-        // range and a callee. Carry a dense plan index through AIR lowering
-        // and restore every affected statement's real span before scanning.
-        let mut orders = crate::guarded::OwnedVec::new_in(alloc);
-        let mut ranges = crate::guarded::OwnedVec::new_in(alloc);
-        super::borrows::visit_reordered_calls(r, body, view, done, Some, alloc, |call, _, key, plan| {
-            let bad = || CheckFail::Check {
-                owner: body.owner,
-                error: blaze_typeck::CheckError::Malformed(blaze_typeck::Malformed::Expr(call)),
-            };
-            if orders.is_empty() {
-                if view.expr_ranges.iter().chain(view.pat_ranges).any(|r| r.end == u32::MAX) {
-                    return Err(bad());
-                }
-                ranges.extend_from_slice_in(view.expr_ranges);
-            }
-            let range = ranges.as_mut_slice().get_mut(call.ix()).ok_or_else(bad)?;
-            let index = u32::try_from(orders.len()).map_err(|_| bad())?;
-            let receiver = usize::from(matches!(view.exprs.get(call.ix()), Some(blaze_typeck::Expr::MethodCall { .. })));
-            let mut order = crate::guarded::OwnedVec::new_in(alloc);
-            order.extend_in((0..receiver).map(Some));
-            for &source in plan.param_to_source.iter() {
-                order.push_in(if source == usize::MAX {
-                    None
-                } else {
-                    Some(receiver.checked_add(source).ok_or_else(bad)?)
-                });
-            }
-            orders.push_in((*range, key, order));
-            *range = blaze_typeck::Range { start: index, end: u32::MAX };
-            Ok(())
-        }).map_err(EffectLowerError::Binding)?;
-        let view = blaze_typeck::BodyView {
-            expr_ranges: if orders.is_empty() { view.expr_ranges } else { ranges.as_slice() },
-            ..view
-        };
         let air = match closure {
             None => blaze_build::lower_checked_to_air(&view, done, &sig, &mut subst, &facts, output),
             Some(expr) => {
@@ -3071,7 +3068,7 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
         }?;
         let mut air = Covariant::new(air, output);
         let bounds = if closure.is_none() { head.fn_ptr_effects.as_slice() } else { &[] };
-        let callbacks = project_effect_operands(&mut air, &mut ground, bounds, orders.as_slice(), alloc, output)?;
+        let callbacks = project_effect_operands(&mut air, bounds, alloc, output)?;
         let verified = air.body.verify().map_err(blaze_build::BuildError::AirBody)?;
         let view = verified.view();
         use blaze_typeck::typed_body::{Callee, StmtKind};
@@ -3109,7 +3106,14 @@ fn ensure_effect_item<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, key: b
         return Ok(());
     }
     let want = super::fill::want_of_key(r.names, r.keys, key).map_err(EffectBodyRefusal::Want)?;
-    r.store.ensure(r.names, r.keys, want).map_err(EffectBodyRefusal::Head)
+    // A fresh replay has no earlier type-check round to settle constants in
+    // the callee's signature, including defaults for omitted arguments.
+    super::program::ensure_want(r, want).map_err(|why| match why {
+        super::program::WantError::Head(error) => EffectBodyRefusal::Head(error),
+        super::program::WantError::Const { key: need, error } => {
+            EffectBodyRefusal::Check(super::check::const_eval_fail(r, key, need, error))
+        }
+    })
 }
 
 /// Whether `ty` in `tys` is completely ground (contains no type/const parameters, aliases,

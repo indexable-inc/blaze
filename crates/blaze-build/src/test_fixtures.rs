@@ -14,6 +14,7 @@ use crate::{
 
 pub(crate) struct Fixture<T = ()> {
     pub(crate) data: T,
+    pub(crate) target_layout: crate::layout::TargetLayout,
     pub(crate) adt: fn(&Self, ItemKey) -> Option<Adt<'_>>,
     pub(crate) repr: fn(&Self, ItemKey) -> Result<ReprAttrs, Missing>,
     pub(crate) discriminant: fn(&Self, ItemKey, u32) -> Result<Option<i128>, Missing>,
@@ -49,6 +50,10 @@ pub(crate) struct Fixture<T = ()> {
     pub(crate) drop_with_alloc: fn(&Self, PTy, Option<PTy>, &mut PortableTys<'_>) -> Result<bool, BuildError>,
     pub(crate) abi: fn(&Self, ItemKey) -> Option<Abi>,
     pub(crate) fn_sig_meta: fn(&Self, ItemKey) -> FnSigMeta<'_>,
+    pub(crate) fn_call_sig: fn(&Self, ItemKey) -> Option<blaze_typeck::FnSig<'_>>,
+    pub(crate) call_arg_binding: fn(&Self, ItemKey, ExprId) -> Option<&blaze_typeck::ArgBindingPlan>,
+    pub(crate) fn_param_default: fn(&Self, ItemKey, usize) -> Option<crate::ParamDefault>,
+    pub(crate) pattern_boolean: Option<ExprId>,
     pub(crate) str_lit: fn(&Self, ItemKey, ExprId) -> Option<&str>,
     pub(crate) intrinsic: fn(&Self, ItemKey) -> Option<Intrinsic>,
     pub(crate) facts: fn(&Self) -> &dyn LayoutFacts,
@@ -80,6 +85,7 @@ impl<T> Fixture<T> {
     pub(crate) fn new(data: T) -> Self {
         Self {
             data,
+            target_layout: crate::layout::TargetLayout::new(crate::layout::PtrBytes::B8),
             adt: |_, _| None,
             repr: |_, _| Ok(ReprAttrs::RUST),
             discriminant: |_, _, _| Ok(None),
@@ -117,6 +123,10 @@ impl<T> Fixture<T> {
             drop_with_alloc: crate::default_drop_with_alloc,
             abi: |_, _| None,
             fn_sig_meta: |_, _| FnSigMeta::default(),
+            fn_call_sig: |_, _| None,
+            call_arg_binding: |_, _, _| None,
+            fn_param_default: |_, _, _| None,
+            pattern_boolean: None,
             str_lit: |_, _, _| None,
             intrinsic: |_, _| None,
             facts: |f| f,
@@ -206,6 +216,10 @@ impl<T> LayoutFacts for Fixture<T> {
 }
 
 impl<T> Adts for Fixture<T> {
+    fn fixture_pattern_boolean(&self) -> Option<ExprId> {
+        self.pattern_boolean
+    }
+
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         (self.adt)(self, key)
     }
@@ -312,6 +326,18 @@ impl<T> Adts for Fixture<T> {
         (self.fn_sig_meta)(self, item)
     }
 
+    fn fn_call_sig(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+        (self.fn_call_sig)(self, item)
+    }
+
+    fn call_arg_binding(&self, owner: ItemKey, call: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+        (self.call_arg_binding)(self, owner, call)
+    }
+
+    fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<crate::ParamDefault> {
+        (self.fn_param_default)(self, item, slot)
+    }
+
     fn str_lit(&self, owner: ItemKey, expr: ExprId) -> Option<&str> {
         (self.str_lit)(self, owner, expr)
     }
@@ -322,6 +348,10 @@ impl<T> Adts for Fixture<T> {
 
     fn facts(&self) -> &dyn LayoutFacts {
         (self.facts)(self)
+    }
+
+    fn target_layout(&self) -> crate::layout::TargetLayout {
+        self.target_layout
     }
 
     fn static_item(&self, item: ItemKey) -> Option<StaticItem> {

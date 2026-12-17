@@ -29,7 +29,7 @@ use crate::instance::{
     hash_item_key, mono_outline_instance,
 };
 use crate::intrinsics::{Which, simd::SimdOp};
-use crate::layout::{IntRepr, LayoutCx, Layouts, Missing, PTR_BYTES};
+use crate::layout::{IntRepr, LayoutCx, Layouts, Missing};
 use crate::mono_outline::{
     MonoOutlinePlan, MonoRegionKind, OutlineOpts, outline_available, plan_mono_outlines,
     visit_extended_place, visit_extended_temps,
@@ -268,6 +268,8 @@ pub(crate) fn lower_checked_direct<A: Allocator + Copy>(
     with alloc = arena
     {
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
+        // Outlines retain body.owner but have a synthetic entry signature.
+        cx.owner_sig = source_entry.then_some(sig);
         #[cfg(test)]
         crate::lowering_counts::visit();
         cx.function(exec, sig)?;
@@ -319,6 +321,7 @@ pub(crate) fn lower_closure_direct<A: Allocator + Copy>(
     with alloc = arena
     {
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
+        cx.owner_sig = owner_sig;
         #[cfg(test)]
         crate::lowering_counts::visit();
         let provider = match owner_sig.map(allocator_parameter).transpose()? {
@@ -902,6 +905,7 @@ impl DropWith<Alloc<'_>> for LowerScratch {
 struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     body: &'b BodyView<'v>,
     checked: &'b Checked<'c>,
+    owner_sig: Option<&'b FnSig<'b>>,
     subst: &'g mut Subst<'s, 't>,
     adts: &'b dyn Adts,
     air: Guarded<'a, AirBodyBuilder>,
@@ -1001,6 +1005,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         Self {
             body,
             checked,
+            owner_sig: None,
             subst,
             adts,
             air: guard(AirBodyBuilder::new(PortableTys::new()), arena),

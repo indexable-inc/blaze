@@ -509,6 +509,14 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         crate::front2::const_fn_fact::call_decision(self.front.names, &self.store, caller, callee)
     }
 
+    fn call_arg_binding(&self, owner: ItemKey, call: ExprId) -> Option<&tc::ArgBindingPlan> {
+        self.live_by_key(owner)?.made.call_plans.as_ref()?.binding_plan(call)
+    }
+
+    fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<blaze_build::ParamDefault> {
+        self.store.fns.get(&item)?.param_default(slot)
+    }
+
     fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> {
         self.store.fns.get(&key).map_or(blaze_build::FnSigMeta::default(), |head| head.sig_meta())
     }

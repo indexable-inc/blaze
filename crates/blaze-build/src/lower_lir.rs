@@ -3,6 +3,7 @@
 
 use core::alloc::Allocator;
 
+use crate::layout::{PtrBytes, TargetLayout};
 use blaze_typeck::typed_body::{
     AggregateKind, AirTy, AsmArch, BinOp, Block as AirBlock, BlockKind as AirBlockKind, Callee, CalleeId,
     CastKind, ConstId, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, PortableTys, Proj, Range,
@@ -1843,9 +1844,13 @@ fn emit_lowering<A: Allocator + Clone, S: Sink<A>>(
     mut slot_names: Option<&mut Vec<SlotName>>,
 ) -> Result<PreparedStageB<A, S>, StageBError>
 using alloc: Alloc<'_> {
-    if !matches!(opts.ptr_bits, 32 | 64) {
+    let target = TargetLayout::new(if opts.ptr_bits == u32::BITS {
+        PtrBytes::B4
+    } else if opts.ptr_bits == u64::BITS {
+        PtrBytes::B8
+    } else {
         return Err(StageBError::Unsupported { statement: 0, operation: "pointer width" });
-    }
+    });
     let mut locals = scratch(
         Vec::try_from_elem(LocalState::default(), view.locals.len())
             .map_err(StageBError::allocation(0, "local state allocation"))?,
@@ -2052,7 +2057,8 @@ using alloc: Alloc<'_> {
         drop_slots: drop_slots.as_slice(),
         drop_affected: affected.as_slice(),
         stats: StageBStats { elided_bump_drops, ..StageBStats::default() },
-        opts,
+        target,
+        conv: opts.conv,
         plan,
         return_local,
         exception: None,
@@ -2215,7 +2221,8 @@ struct Lower<'a, 'b, 's, A: Allocator + Clone, C, S: Sink<A>> {
     drop_slots: &'a [(SlotId, bool)],
     drop_affected: &'a [Range],
     stats: StageBStats,
-    opts: StageBOpts,
+    target: TargetLayout,
+    conv: Conv,
     plan: Option<CoroutinePlan>,
     return_local: Option<Local>,
     exception: Option<SlotId>,
@@ -2327,7 +2334,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
     }
 
     fn emit(&mut self, throw_storage: bool) -> Result<(), StageBError> using alloc: Alloc<'_> {
-        let abi = self.cx.entry_abi(self.opts.conv)?;
+        let abi = self.cx.entry_abi(self.conv)?;
         let mut attrs = self.cx.entry_attrs();
         if abi.nounwind {
             attrs.0 |= FnAttrs::NOUNWIND;
@@ -2368,7 +2375,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             params.push(param);
         }
         if throw_storage {
-            let size = self.opts.ptr_bits / 8;
+            let size = u32::from(self.target.ptr_bytes.bytes());
             let align = u8::try_from(size.trailing_zeros())
                 .map_err(|_| self.unsupported("exception slot alignment"))?;
             self.exception = Some(self.builder.slot(size, align, SlotKind::Temp));
@@ -2447,7 +2454,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     continue;
                 }
                 let pad_gpr = if abi.c_abi {
-                    match registers.advance(pass, self.opts.ptr_bits).map_err(|msg| self.unsupported(msg))? {
+                    match registers.advance(pass, self.target.ptr_bits()).map_err(|msg| self.unsupported(msg))? {
                         CAbiGprAction::Direct => false,
                         CAbiGprAction::PadX7ThenSpill => true,
                     }
@@ -2861,9 +2868,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         self.builder.store(Flags::NONE, value, address, offset, MemAttrs::default());
     }
 
-    // Stage B accepts only 32- and 64-bit targets.
     fn pointer_bytes(&self) -> u8 {
-        if self.opts.ptr_bits == 64 { 8 } else { 4 }
+        self.target.ptr_bytes.bytes()
     }
 
     fn read_wide(&mut self, address: Ssa, metadata: Ty) -> [Ssa; 2] {
@@ -2884,7 +2890,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if from == to {
             return value;
         }
-        let op = if from.bits(self.opts.ptr_bits) > to.bits(self.opts.ptr_bits) {
+        let op = if from.bits(self.target.ptr_bits()) > to.bits(self.target.ptr_bits()) {
             Op::Trunc
         } else if ext == Ext::Sext {
             Op::Sext
@@ -3037,7 +3043,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
 
     fn projection_offset(&self, place: PlaceId, stride: u64, index: u64) -> Result<u64, StageBError> {
         stride.checked_mul(index)
-            .filter(|&offset| self.opts.ptr_bits == 64 || u32::try_from(offset).is_ok())
+            .filter(|&offset| self.target.ptr_bytes == PtrBytes::B8 || u32::try_from(offset).is_ok())
             .ok_or(StageBError::Place { place })
     }
 
@@ -3156,8 +3162,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if from == to {
             return value;
         }
-        let from_bits = if from == Ty::I1 { 1 } else { from.bits(self.opts.ptr_bits) };
-        let to_bits = if to == Ty::I1 { 1 } else { to.bits(self.opts.ptr_bits) };
+        let from_bits = if from == Ty::I1 { 1 } else { from.bits(self.target.ptr_bits()) };
+        let to_bits = if to == Ty::I1 { 1 } else { to.bits(self.target.ptr_bits()) };
         if to_bits < from_bits {
             self.builder.convert(Op::Trunc, Flags::NONE, to, value)
         } else {
@@ -3172,7 +3178,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         work_ty: Ty,
     ) -> Ssa {
         let BitWindow { first: first_byte, bytes: span_bytes, .. } = window;
-        let work_bytes = u64::from(work_ty.bits(self.opts.ptr_bits) / 8);
+        let work_bytes = u64::from(work_ty.bits(self.target.ptr_bits()) / 8);
         if work_bytes == span_bytes {
             let addr = self.add_offset(base_addr, first_byte);
             return self.load_mem(work_ty, addr, 0);
@@ -3201,7 +3207,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         value: Ssa,
     ) {
         let BitWindow { first: first_byte, bytes: span_bytes, .. } = window;
-        let work_bytes = u64::from(work_ty.bits(self.opts.ptr_bits) / 8);
+        let work_bytes = u64::from(work_ty.bits(self.target.ptr_bits()) / 8);
         if work_bytes == span_bytes {
             let addr = self.add_offset(base_addr, first_byte);
             self.store_mem(value, addr, 0);
@@ -3255,7 +3261,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         let window = bf.window(container_size).ok_or_else(|| self.unsupported("invalid bitfield window"))?;
         let local_bit = window.shift;
         let work_ty = self.work_int_ty(local_bit + u32::from(bf.bit_width))?;
-        let work_bits = work_ty.bits(self.opts.ptr_bits);
+        let work_bits = work_ty.bits(self.target.ptr_bits());
         let raw = self.load_bit_window(base_addr, window, work_ty);
         let field_mask = if bf.bit_width >= 128 { u128::MAX } else { (1u128 << bf.bit_width) - 1 };
         let val_w = self.convert_int_width(value, work_ty);
@@ -3532,13 +3538,13 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     ConstKind::StaticAddr(_) => {
                         let addr = self.cx.constant_address(&mut self.builder, id)?;
                         let layout = self.local_layout(row.ty)?;
-                        let ptr_bytes = u64::from(self.opts.ptr_bits / 8);
+                        let ptr_bytes = self.target.ptr_bytes.bytes_u64();
                         match layout.ty {
                             Some(Ty::PTR) => Ok(addr),
                             Some(ty)
                                 if !ty.is_float()
                                     && !ty.is_vector()
-                                    && ty.bits(self.opts.ptr_bits) == self.opts.ptr_bits =>
+                                    && ty.bits(self.target.ptr_bits()) == self.target.ptr_bits() =>
                             {
                                 Ok(self.builder.convert(Op::Expose, Flags::NONE, ty, addr))
                             }
@@ -3647,7 +3653,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             Some(lir_ty) if lir_ty.is_int() => {
                 let bits = match self.bit_int_spec(ty) {
                     Some((signed, width)) => {
-                        normalize_const_bits(bits, lir_ty.bits(self.opts.ptr_bits), signed, width)
+                        normalize_const_bits(bits, lir_ty.bits(self.target.ptr_bits()), signed, width)
                     }
                     None => bits,
                 };
@@ -3721,7 +3727,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
 
     fn normalize_bit_int(&mut self, value: Ssa, signed: bool, bits: u8) -> Ssa {
         let ty = self.builder.ty(value);
-        let storage_bits = ty.bits(self.opts.ptr_bits);
+        let storage_bits = ty.bits(self.target.ptr_bits());
         let width = u32::from(bits);
         if !ty.is_int() || width == 0 || width >= storage_bits {
             return value;
@@ -4031,7 +4037,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if !tag_ty.is_int() || !result.is_int() {
             return Err(StageBError::Layout { ty: air_ty });
         }
-        let op = if tag_ty.bits(self.opts.ptr_bits) < result.bits(self.opts.ptr_bits) {
+        let op = if tag_ty.bits(self.target.ptr_bits()) < result.bits(self.target.ptr_bits()) {
             if signed { Op::Sext } else { Op::Zext }
         } else {
             Op::Trunc
@@ -4178,13 +4184,13 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         let ConstKind::Scalar { bits } = row.kind else { return Ok(None) };
         let Some(ty) = elem.ty else { return Ok(None) };
         if !ty.is_scalar() || ty.is_ptr() && bits != 0
-            || Some(u64::from(ty.bits(self.opts.ptr_bits))) != elem.size.checked_mul(8)
+            || Some(u64::from(ty.bits(self.target.ptr_bits()))) != elem.size.checked_mul(8)
         {
             return Ok(None);
         }
         // The fill byte must match the scalar store, including iN's sign bits.
         let bits = match self.bit_int_spec(row.ty) {
-            Some((signed, width)) => normalize_const_bits(bits, ty.bits(self.opts.ptr_bits), signed, width),
+            Some((signed, width)) => normalize_const_bits(bits, ty.bits(self.target.ptr_bits()), signed, width),
             None => bits,
         };
         let bytes = bits.to_le_bytes();
@@ -4301,11 +4307,11 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     }
                 };
                 let pointer = self.operand(operand)?;
-                let offset = i32::try_from(self.opts.ptr_bits / 8).map_err(|_| StageBError::Layout { ty })?;
+                let offset = i32::from(self.target.ptr_bytes.bytes());
                 let value = self.load_mem(metadata, pointer, offset);
                 let layout = self.local_layout(ty)?;
                 if layout.ty.is_none() {
-                    if layout.size != u64::from(self.opts.ptr_bits / 8) {
+                    if layout.size != self.target.ptr_bytes.bytes_u64() {
                         return Err(StageBError::Layout { ty });
                     }
                     let address = self.address(dest)?;
@@ -4394,7 +4400,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     CastKind::IntToInt => {
                         let converted = if from == to {
                             operand
-                        } else if from.bits(self.opts.ptr_bits) > to.bits(self.opts.ptr_bits) {
+                        } else if from.bits(self.target.ptr_bits()) > to.bits(self.target.ptr_bits()) {
                             self.builder.convert(Op::Trunc, Flags::NONE, to, operand)
                         } else if self.signed(from_air) {
                             self.builder.convert(Op::Sext, Flags::NONE, to, operand)
@@ -4414,7 +4420,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     CastKind::FloatToInt if self.signed(ty) => Op::FptoSi,
                     CastKind::FloatToInt => Op::FptoUi,
                     CastKind::FloatToFloat if from == to => return self.write(dest, operand),
-                    CastKind::FloatToFloat if from.bits(self.opts.ptr_bits) > to.bits(self.opts.ptr_bits) => Op::Fptrunc,
+                    CastKind::FloatToFloat if from.bits(self.target.ptr_bits()) > to.bits(self.target.ptr_bits()) => Op::Fptrunc,
                     CastKind::FloatToFloat => Op::Fpext,
                     CastKind::ExposeAddr => Op::Expose,
                     CastKind::FromExposedAddr => Op::FromExposed,
@@ -4437,7 +4443,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                     if let Some((signed, bits)) = self.bit_int_spec(ty) {
                         // FptoSi/FptoUi saturate at the storage width. Narrower
                         // integers also need a clamp to their logical range.
-                        let storage = to.bits(self.opts.ptr_bits);
+                        let storage = to.bits(self.target.ptr_bits());
                         if bits != 0 && u32::from(bits) < storage {
                             let bound = 1u128 << (bits - u8::from(signed));
                             if signed {
@@ -4647,19 +4653,19 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 return Err(self.unsupported("a trait receiver with a non-pointer ABI"));
             }
             let plan = self.cx.dynamic_receiver_plan(ty)?;
-            let word = self.opts.ptr_bits / 8;
+            let word = self.target.ptr_bytes.bytes();
             let offset = i32::try_from(plan.wide_pointer_offset).map_err(|_| StageBError::Layout { ty })?;
             let end = plan.wide_pointer_offset.checked_add(u64::from(word) * 2).ok_or(StageBError::Layout { ty })?;
             if end > size {
                 return Err(StageBError::Layout { ty });
             }
-            let word = i32::try_from(word).map_err(|_| StageBError::Layout { ty })?;
+            let word = i32::from(word);
             let meta_offset = offset.checked_add(word).ok_or(StageBError::Layout { ty })?;
             let indirect = match plan.indirect {
                 Some(layout) => {
                     let copies = scratch(Vec::try_from_slice(plan.copies)
                         .map_err(StageBError::allocation(self.statement, "receiver copy allocation"))?, alloc);
-                    let pointer_end = layout.pointer_offset.checked_add(u64::from(self.opts.ptr_bits / 8))
+                    let pointer_end = layout.pointer_offset.checked_add(self.target.ptr_bytes.bytes_u64())
                         .ok_or(StageBError::Layout { ty })?;
                     if pointer_end > u64::from(layout.size) {
                         return Err(StageBError::Layout { ty });
@@ -4848,7 +4854,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 continue;
             }
             if abi.c_abi {
-                match registers.advance(pass, self.opts.ptr_bits).map_err(|msg| self.unsupported(msg))? {
+                match registers.advance(pass, self.target.ptr_bits()).map_err(|msg| self.unsupported(msg))? {
                     CAbiGprAction::Direct => {}
                     CAbiGprAction::PadX7ThenSpill => {
                         self.call_params.push(Param::of(Ty::I64));

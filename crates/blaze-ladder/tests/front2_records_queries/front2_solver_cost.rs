@@ -304,6 +304,7 @@ fn the_solver_s_cost_per_real_body() {
     assert_eq!(clean, fns.len(), "every body checks clean\n{lines}");
     // The counters seen through: a body that asked goals counted them.
     assert!(total.solve.stats.evaluations > 0 && total.solve.stats.canonicalized > 0 && total.solve.fills > 0, "the counters reached the tally\n{lines}");
+    assert!(total.asks.iter().any(|&count| count > 0), "counted checks recorded no world questions\n{lines}");
     // Ceilings a quarter over the counts of 2026-11-17 (green d9773a9f76: frames 3194, 2124 of
     // them abandoned by 1445 need stops, 5780 goals canonicalized, 1692 fills all missed), so
     // the checker's own growth passes and a step back in the solver's cost fails here with the

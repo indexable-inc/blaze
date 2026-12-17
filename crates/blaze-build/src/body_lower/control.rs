@@ -6,6 +6,7 @@ use blaze_typeck::typed_body::{
 };
 use blaze_own::{Alloc, blaze_int::Cast, cap::Vec};
 use super::{Guarded, guard, scratch};
+use super::expr::UnionTransfer;
 use blaze_typeck::{
     AdtKind, BinOp as RustBin, Def, Expr, ExprId, FloatTy, List, Lit, Mutbl, Name, PNode, Pat,
     PatId, Stmt, StmtId, UintTy, UnionPat,
@@ -19,7 +20,7 @@ use super::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BindPhase<'g> {
     Immediate,
-    Guard { expr: ExprId, aliases: &'g [(Name, PatId)] },
+    Guard { aliases: &'g [(Name, PatId)] },
     Commit,
     Existing,
 }
@@ -309,6 +310,23 @@ using alloc: Alloc<'a> {
         Ok(plan != DropWithPlan::ElidedBumpNoDrop)
     }
 
+    fn let_source(&mut self, pat: PatId, init: ExprId) -> Result<PlaceId, BuildError>
+    using alloc: Alloc<'a> {
+        // Keep the original place for borrows and moves. Only an integer
+        // coercion needs a new destination before we test the pattern.
+        let init = self.unadjusted_parens(init)?;
+        let src = self.adjusted_type(init)?;
+        if self.is_integer(src)? {
+            let target = self.pattern_type(pat)?.air_ty();
+            if src != target && self.is_integer(target)? {
+                let dest = self.temp(target, init)?;
+                self.lower_into(init, dest)?;
+                return Ok(dest);
+            }
+        }
+        self.place_base(init)
+    }
+
     fn let_stmt(
         &mut self,
         block: ExprId,
@@ -361,7 +379,7 @@ using alloc: Alloc<'a> {
         let defers = self.work.0.defers.len();
         let mut extended = self.extended_temps(init, self.pattern_extends_temps(pat)?)?;
         blaze_own::swap_linear(&mut self.work.0.active_extended, &mut extended.0);
-        let source = self.place_base(init)?;
+        let source = self.let_source(pat, init)?;
         let after_init = self.work.0.live.len();
         let mut choice = scratch(Vec::new(), alloc);
         self.complete_choices(pat, &mut choice)?;
@@ -516,7 +534,7 @@ using alloc: Alloc<'a> {
         }
         let form = self.expr(cond)?;
         if let Expr::Let { pat, init } = form {
-            let src = self.place_base(init)?;
+            let src = self.let_source(pat, init)?;
             let cleanup = self.block(BlockKind::Normal)?;
             let mut choice = scratch(Vec::new(), alloc);
             self.complete_choices(pat, &mut choice)?;
@@ -552,6 +570,29 @@ using alloc: Alloc<'a> {
         }
     }
 
+    pub(super) fn pattern_boolean(
+        &mut self, expr: ExprId, dest: PlaceId,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let span = self.span(expr);
+        let mark = self.work.0.live.len();
+        let defers = self.work.0.defers.len();
+        let fail = self.block(BlockKind::Normal)?;
+        let join = self.block(BlockKind::Normal)?;
+        self.condition(expr, fail, mark, defers)?;
+        self.exit_scope(mark, defers, span)?;
+        self.work.0.live.truncate(mark);
+        self.work.0.defers.truncate(defers);
+        let ty = self.place_row(dest)?.ty;
+        let yes = self.constant(ty, ConstKind::Scalar { bits: 1 })?;
+        self.assign(dest, Value::Use(yes), span)?;
+        self.emit(StmtKind::Goto(join), span)?;
+        self.begin(fail)?;
+        let no = self.constant(ty, ConstKind::Scalar { bits: 0 })?;
+        self.assign(dest, Value::Use(no), span)?;
+        self.emit(StmtKind::Goto(join), span)?;
+        self.begin(join)
+    }
+
     fn boolean_condition(&mut self, cond: ExprId) -> Result<Operand, BuildError> using alloc: Alloc<'a>
     {
         let mark = self.work.0.live.len();
@@ -585,7 +626,7 @@ using alloc: Alloc<'a> {
         let keep = if let Some(Expr::Let { pat, init }) = scrutinee {
             // Before 2024 the enclosing temporary scope owns the scrutinee,
             // including across the join when the if-let is a subexpression.
-            let source = self.place_base(init)?;
+            let source = self.let_source(pat, init)?;
             let keep = self.work.0.live.len();
             let mut choice = scratch(Vec::new(), alloc);
             self.complete_choices(pat, &mut choice)?;
@@ -758,6 +799,7 @@ using alloc: Alloc<'a> {
         scrutinee: ExprId,
         arms: List,
         dest: PlaceId,
+        site: Option<blaze_typeck::const_try::DesugaredTryMatch>,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let span = self.span(expr);
         let outer = self.work.0.live.len();
@@ -772,6 +814,21 @@ using alloc: Alloc<'a> {
         let mut joined = scratch(Vec::new(), alloc);
         for arm in arms {
             let bindings = self.pattern_bindings(arm.pat, None)?;
+            let guarded_residual = if let Some(guard) = arm.guard
+                && self.checked.union_pat_of(arm.pat) == Some(UnionPat::Residual)
+                && let Pat::Bind { .. } = self.pat(arm.pat)?
+            {
+                // A guard could mutate a remapped copy through interior mutability.
+                // Neither a later arm nor the committed binding would see those writes.
+                if self.guard_reads_binding(guard, &bindings.0)? {
+                    return Err(BuildError::UnsupportedPat {
+                        pat: arm.pat, what: "guarded residual union narrowing",
+                    });
+                }
+                true
+            } else {
+                false
+            };
             let mut choice = scratch(Vec::new(), alloc);
             if arm.guard.is_some() || !bindings.0.is_empty() {
                 self.complete_choices(arm.pat, &mut choice)?;
@@ -784,10 +841,13 @@ using alloc: Alloc<'a> {
                 let mut next = scratch(choice.clone_in(), alloc);
                 let more = self.advance_choices(arm.pat, &mut next, &mut nested_combinations)?;
                 let fail = if more { self.block(BlockKind::Normal)? } else { arm_fail };
-                self.test_pattern(arm.pat, scrutinee, fail, expr, &choice)?;
+                let (source, commit) = self.residual_source(arm.pat, scrutinee, fail, expr, guarded_residual)?;
+                self.test_pattern(arm.pat, source, fail, expr, &choice)?;
                 if let Some(guard) = arm.guard {
-                    let phase = BindPhase::Guard { expr: guard, aliases: &bindings.0 };
-                    self.bind_pattern_phase(arm.pat, scrutinee, phase, &choice)?;
+                    if !guarded_residual {
+                        let phase = BindPhase::Guard { aliases: &bindings.0 };
+                        self.bind_pattern_phase(arm.pat, source, phase, &choice)?;
+                    }
                     #[cfg(test)]
                     let guard_fail = if self.adts.planted() == crate::Planted::GuardToNextArm {
                         arm_fail
@@ -797,14 +857,32 @@ using alloc: Alloc<'a> {
                     #[cfg(not(test))]
                     let guard_fail = fail;
                     self.condition(guard, guard_fail, mark, defers)?;
-                    self.bind_pattern_phase(arm.pat, scrutinee, BindPhase::Commit, &choice)?;
-                } else {
-                    self.bind_pattern_phase(arm.pat, scrutinee, BindPhase::Immediate, &choice)?;
                 }
+                let source = if let Some(ty) = commit {
+                    // Take the original payload only after the subpattern and guard succeed.
+                    let owned = self.local(ty, NonParamLocalKind::Temp(expr.0), true)?;
+                    self.remap_union(expr, scrutinee, owned, UnionTransfer::Narrow(fail), span)?;
+                    owned
+                } else {
+                    source
+                };
+                let phase = if arm.guard.is_some() && !guarded_residual {
+                    BindPhase::Commit
+                } else {
+                    BindPhase::Immediate
+                };
+                self.bind_pattern_phase(arm.pat, source, phase, &choice)?;
                 if !choice.is_empty() {
                     self.alias_bindings(arm.pat, &bindings.0, &choice)?;
                 }
-                self.lower_into(arm.body, dest)?;
+                if let Some(site) = site
+                    && arm.body == site.break_body
+                    && let Some((kind, target)) = self.checked.try_adjustment_of(expr)
+                {
+                    self.return_union_error(site, kind, target)?;
+                } else {
+                    self.lower_into(arm.body, dest)?;
+                }
                 if self.current.is_some() {
                     self.finish_branch(mark, defers, &mut joined, span)?;
                     self.emit(StmtKind::Goto(join), span)?;
@@ -1015,11 +1093,17 @@ using alloc: Alloc<'a> {
         span: Span,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let next = self.block(BlockKind::Normal)?;
+        self.branch_switch(on, value, target, next, span)?;
+        self.begin(next)
+    }
+
+    fn branch_switch(
+        &mut self, on: Operand, value: u128, target: Block, otherwise: Block, span: Span,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let start = ix(self.air.0.cases.len())?;
         self.air.0.cases.push(SwitchCase { value, target });
         let cases = Range { start, end: ix(self.air.0.cases.len())? };
-        self.emit(StmtKind::SwitchInt { on, cases, otherwise: next }, span)?;
-        self.begin(next)
+        self.emit(StmtKind::SwitchInt { on, cases, otherwise }, span)
     }
 
     fn declare_pattern(&mut self, pat: PatId) -> Result<(), BuildError> using alloc: Alloc<'a>
@@ -1041,6 +1125,95 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
+    pub(super) fn union_tag(
+        &mut self, expr: ExprId, source: PlaceId, span: Span,
+    ) -> Result<Operand, BuildError> using alloc: Alloc<'a> {
+        let ty = self.new_type(PNode::Uint(UintTy::Usize))?;
+        let tag = self.local(ty, NonParamLocalKind::Temp(expr.0), false)?;
+        self.assign(tag, Value::Discriminant(source), span)?;
+        Ok(Operand::Copy(tag))
+    }
+
+    // A guard may refer to the representative of another or-pattern alternative.
+    // Walk only the guard, since the arm body commonly reads a deferred binding.
+    fn guard_reads_binding(
+        &self, root: ExprId, bindings: &[(Name, PatId)],
+    ) -> Result<bool, BuildError> using alloc: Alloc<'a> {
+        let mut pending = scratch(Vec::new(), alloc);
+        let mut seen = guard(blaze_own::cap::BTreeSet::new(), alloc);
+        let scratch_error = |cause| BuildError::AirBody(blaze_typeck::typed_body::BodyError::Scratch(cause));
+        pending.try_push(root).map_err(|r| scratch_error(r.why))?;
+        while let Some(id) = pending.pop() {
+            if !seen.0.try_insert(id).map_err(|r| scratch_error(r.why))? {
+                continue;
+            }
+            let expr = self.expr(id)?;
+            let mut enqueue = |child| with alloc = alloc {
+                pending.try_push(child).map_err(|r| scratch_error(r.why))
+            };
+            if let Expr::Local(local) = expr {
+                if bindings.iter().any(|&(_, pat)| pat == local) {
+                    return Ok(true);
+                }
+            } else if let Expr::Asm { operands, .. } = expr {
+                let rows = self.body.asm_operands.get(list_range(operands)?)
+                    .ok_or(malformed("AIR assembly operands"))?;
+                for row in rows {
+                    enqueue(row.expr)?;
+                    if let Some(out) = row.out_expr {
+                        enqueue(out)?;
+                    }
+                }
+            } else {
+                crate::mono_outline::visit_expr_children(self.body, expr, enqueue)?;
+            }
+        }
+        Ok(false)
+    }
+
+    // Only an arm's outer catch-all can have a residual type. Prepare it
+    // before testing its subpattern, whose tags refer to the smaller union.
+    fn residual_source(
+        &mut self,
+        pat: PatId,
+        source: PlaceId,
+        fail: Block,
+        expr: ExprId,
+        guarded_residual: bool,
+    ) -> Result<(PlaceId, Option<AirTy>), BuildError> using alloc: Alloc<'a> {
+        if self.checked.union_pat_of(pat) != Some(UnionPat::Residual) {
+            return Ok((source, None));
+        }
+        let Pat::Bind { ann, sub, .. } = self.pat(pat)? else {
+            return Ok((source, None));
+        };
+        let target = self.binding_type(pat)?.air_ty();
+        // Remapping tags creates a distinct value. A reference to it would
+        // lose the original loan and any writes through a mutable binding.
+        if ann.by_ref.is_some()
+            || self.pattern_pointee(self.place_row(source)?.ty)?.is_some()
+            || self.pattern_pointee(target)?.is_some()
+        {
+            return Err(BuildError::UnsupportedPat { pat, what: "borrowed residual union narrowing" });
+        }
+        if guarded_residual {
+            // A wildcard needs no remapped tags before the guard succeeds.
+            if let Some(sub_pat) = sub && self.pat(sub_pat)? != Pat::Wild {
+                return Err(BuildError::UnsupportedPat {
+                    pat, what: "guarded residual union subpattern narrowing",
+                });
+            }
+            return Ok((source, Some(target)));
+        }
+        let dest = self.local(target, NonParamLocalKind::Temp(expr.0), true)?;
+        // A failing subpattern must not take ownership of the payload.
+        let probe = sub.is_some();
+        let transfer = if probe { UnionTransfer::Probe(fail) } else { UnionTransfer::Narrow(fail) };
+        self.remap_union(expr, source, dest, transfer, self.pat_span(pat))?;
+        let take = probe && matches!(self.consume(dest)?, Operand::Move(_));
+        Ok((dest, take.then_some(target)))
+    }
+
     fn pattern_base(
         &mut self, pat: PatId, mut source: PlaceId, test: Option<(ExprId, Block)>,
     ) -> Result<PlaceId, BuildError>
@@ -1051,21 +1224,22 @@ using alloc: Alloc<'a> {
                 source = self.project(source, Proj::Deref, inner)?;
             }
             let ty = self.place_row(source)?.ty;
-            if !matches!(self.node(ty)?, PNode::Union(_)) {
+            let PNode::Union(members) = self.node(ty)? else {
                 return Err(malformed("a checked union pattern on a non-union place"));
-            }
+            };
             // The test must dominate payload reads, including subpatterns
             // and guard loans. Binding reuses the same checked projection.
             if let UnionPat::Variant(variant) = kind {
+                if variant >= members.len {
+                    return Err(malformed("a variant pattern tag past the union"));
+                }
                 let member = self.field_type(ty, variant, 0)?;
-                if let Some((expr, fail)) = test {
+                if let Some((expr, fail)) = test && members.len > 1 {
                     let span = self.pat_span(pat);
-                    let tag_ty = self.new_type(PNode::Uint(UintTy::Usize))?;
-                    let tag = self.temp(tag_ty, expr)?;
-                    self.assign(tag, Value::Discriminant(source), span)?;
-                    let expected = self.constant(tag_ty, ConstKind::Scalar { bits: u128::from(variant) })?;
-                    let matched = self.test_value(expr, BinOp::Eq, Operand::Copy(tag), expected)?;
-                    self.test_switch(matched, 0, fail, span)?;
+                    let tag = self.union_tag(expr, source, span)?;
+                    let target = self.block(BlockKind::Normal)?;
+                    self.branch_switch(tag, u128::from(variant), target, fail, span)?;
+                    self.begin(target)?;
                 }
                 let down = self.project(source, Proj::Downcast(variant), ty)?;
                 return self.project(down, Proj::Field(0), member);
@@ -1141,43 +1315,6 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
-    // A guard may refer to the representative of another or-pattern alternative.
-    // Walk only the guard, since the arm body commonly reads a deferred binding.
-    fn guard_reads_binding(
-        &self, root: ExprId, name: Name, aliases: &[(Name, PatId)],
-    ) -> Result<bool, BuildError> using alloc: Alloc<'a> {
-        let mut pending = scratch(Vec::new(), alloc);
-        let mut seen = guard(blaze_own::cap::BTreeSet::new(), alloc);
-        let scratch_error = |cause| BuildError::AirBody(blaze_typeck::typed_body::BodyError::Scratch(cause));
-        pending.try_push(root).map_err(|r| scratch_error(r.why))?;
-        while let Some(id) = pending.pop() {
-            if !seen.0.try_insert(id).map_err(|r| scratch_error(r.why))? {
-                continue;
-            }
-            let expr = self.expr(id)?;
-            let mut enqueue = |child| with alloc = alloc {
-                pending.try_push(child).map_err(|r| scratch_error(r.why))
-            };
-            if let Expr::Local(local) = expr {
-                if aliases.contains(&(name, local)) {
-                    return Ok(true);
-                }
-            } else if let Expr::Asm { operands, .. } = expr {
-                let rows = self.body.asm_operands.get(list_range(operands)?)
-                    .ok_or(malformed("AIR assembly operands"))?;
-                for row in rows {
-                    enqueue(row.expr)?;
-                    if let Some(out) = row.out_expr {
-                        enqueue(out)?;
-                    }
-                }
-            } else {
-                crate::mono_outline::visit_expr_children(self.body, expr, enqueue)?;
-            }
-        }
-        Ok(false)
-    }
-
     fn bind_pattern_phase(
         &mut self,
         pat: PatId,
@@ -1194,9 +1331,8 @@ using alloc: Alloc<'a> {
                 let binding_ty = self.binding_type(pat)?;
                 let ty = binding_ty.air_ty();
                 let src_ty = self.place_row(source)?.ty;
-                let residual = ty != src_ty && self.checked.union_pat_of(pat) == Some(UnionPat::Residual);
-                if residual && (ann.by_ref.is_some() || !matches!(self.node(ty)?, PNode::Union(_))) {
-                    return Err(BuildError::UnsupportedPat { pat, what: "a borrowed residual union" });
+                if ty != src_ty && self.checked.union_pat_of(pat) == Some(UnionPat::Residual) {
+                    return Err(malformed("a residual pattern without its remapped source"));
                 }
                 let by_ref = ann.by_ref.or(if ty != src_ty {
                     if let PNode::Ref(mutbl, inner) = self.node(ty)? {
@@ -1208,29 +1344,6 @@ using alloc: Alloc<'a> {
                     None
                 });
                 let from = match (phase, by_ref) {
-                    (BindPhase::Guard { expr, aliases }, None) if residual => {
-                        // The residual may have different tag numbers and layout.
-                        // Leave the original intact on every guard failure edge.
-                        if !self.guard_reads_binding(expr, name, aliases)? {
-                            if let Some(sub) = sub {
-                                self.bind_pattern_phase(sub, source, phase, choice)?;
-                            }
-                            return Ok(());
-                        }
-                        if !super::place::is_copy_pty(
-                            self.subst.ground.view(), self.ground_row(ty)?, None, self.backing,
-                        )? {
-                            return Err(BuildError::UnsupportedPat { pat, what: "a guard reading a non-Copy residual union" });
-                        }
-                        let value = self.remap_union(
-                            expr, Operand::Copy(source), ty, span, super::expr::UnionRemap::Residual,
-                        )?;
-                        let Operand::Copy(place) = value else {
-                            return Err(malformed("a residual guard without a copied value"));
-                        };
-                        self.bind(pat, place)?;
-                        source
-                    }
                     // The guard sees the matched place through a shared loan. A failing
                     // guard never moves the place or gives the arm a value to drop.
                     (BindPhase::Guard { .. }, None) => {
@@ -1269,18 +1382,13 @@ using alloc: Alloc<'a> {
                             }
                         } else {
                             let value = self.consume(source)?;
-                            let value = if residual {
-                                self.remap_union(self.body.root, value, ty, span, super::expr::UnionRemap::Residual)?
-                            } else {
-                                value
-                            };
                             self.assign(dest, Value::Use(value), span)?;
                         }
                         self.bind(pat, dest)?;
                         if by_ref.is_some() { source } else { dest }
                     }
                 };
-                if let BindPhase::Guard { aliases, .. } = phase && !choice.is_empty() {
+                if let BindPhase::Guard { aliases } = phase && !choice.is_empty() {
                     self.alias_binding(name, pat, aliases)?;
                 }
                 if let Some(sub) = sub {
@@ -1384,16 +1492,7 @@ using alloc: Alloc<'a> {
         let span = self.pat_span(pat);
         match self.pat(pat)? {
             Pat::Wild | Pat::Bind { sub: None, .. } => {}
-            Pat::Bind { sub: Some(sub), .. } => {
-                // A nested typed pattern uses residual tag numbers. Testing
-                // those against the original tag would select the wrong arm.
-                if self.checked.union_pat_of(pat) == Some(UnionPat::Residual)
-                    && !matches!(self.pat(sub)?, Pat::Wild)
-                {
-                    return Err(BuildError::UnsupportedPat { pat, what: "a nested residual union pattern" });
-                }
-                self.test_pattern(sub, source, fail, expr, choice)?;
-            }
+            Pat::Bind { sub: Some(sub), .. } => self.test_pattern(sub, source, fail, expr, choice)?,
             Pat::Lit(lit @ (Lit::Str | Lit::ByteStr(_))) => {
                 self.test_bytes(pat, source, lit, fail, expr)?;
             }
@@ -1580,7 +1679,7 @@ using alloc: Alloc<'a> {
             FloatTy::F64 => (64, 52),
             FloatTy::F128 => (128, 112),
         };
-        let bits = super::expr::scalar_record_bits(record, width / 8)?
+        let bits = super::expr::scalar_record_bits(record, width / 8, self.adts.target_layout().ptr_bytes)?
             .ok_or(malformed("an AIR float pattern constant with incorrect width or relocations"))?;
         let magnitude = bits & ((1u128 << (width - 1)) - 1);
         let infinity = ((1u128 << (width - fraction - 1)) - 1) << fraction;
