@@ -1,9 +1,9 @@
 {
   "crate": "blaze-h2",
   "status": "clean",
-  "lane": "H332",
+  "lane": "H339",
   "wave": 4,
-  "last_pr": 4165,
+  "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "fixed": [
@@ -98,6 +98,23 @@
       "summary": "Found 0 production numeric, char or raw-pointer as casts. No source changes required.",
       "mechanism": "Checked bare, qualified and parenthesized cast targets and raw pointers against blaze::blaze_edition_as_cast = Deny.",
       "files": []
+    },
+    {
+      "lane": "H339",
+      "severity": "P1",
+      "summary": "Consolidate outgoing head validation and remove the unused zero-on-truncation be32 reader.",
+      "mechanism": "Classify request framing once, return declared content length from head validation, share the output cap check and preserve authority and HPACK errors.",
+      "files": [
+        "crates/blaze-h2/src/conn.rs",
+        "crates/blaze-h2/src/frame.rs",
+        "crates/blaze-h2/src/head.rs",
+        "crates/blaze-h2/src/hpack/decoder.rs",
+        "crates/blaze-h2/src/hpack/encoder.rs",
+        "crates/blaze-h2/src/hpack/huffman.rs",
+        "crates/blaze-h2/src/hpack/int.rs",
+        "crates/blaze-h2/src/hpack/mod.rs",
+        "crates/blaze-h2/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -113,6 +130,7 @@
     "H229 limits control floods and caps HPACK metadata independently of header bytes.",
     "H276 static audit. ControlFlood has error code and display coverage. No stale reset budget callers found. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
     "H314 static sign-off. All six production rules pass review. Unsafe code is forbidden and no listed Stage-0 traps appear in production or test sources. No compilation or tests ran.",
-    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran."
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran.",
+    "H339 static audit. The remaining wildcard arms match numeric codes or byte slices. Buffer cleanup uses function-pointer coercion. No allow attributes or discarded Results via let _ found in src. No production as casts, unwrap, expect or finite-enum wildcard arms found. No builds or tests ran."
   ]
 }

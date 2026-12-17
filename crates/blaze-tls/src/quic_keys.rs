@@ -22,10 +22,8 @@ use blaze_pqc::aes_gcm::{
     ChaCha20Poly1305,
 };
 use blaze_pqc::ct::ct_eq_bytes;
-use blaze_pqc::ml_kem::{
-    MLKEM768_CT_LEN, MLKEM768_EK_LEN, MlKem768Ciphertext, MlKem768DecapKey, MlKem768KeyPair,
-};
-use blaze_pqc::x25519::{x25519_checked, x25519_public_key};
+use blaze_pqc::ml_kem::{MLKEM768_EK_LEN, MlKem768DecapKey, MlKem768KeyPair};
+use blaze_pqc::x25519::x25519_public_key;
 use blaze_pqc::zeroize_bytes;
 
 use crate::error::{AlertDescription, HandshakeError, RecordError, TlsError, X509Error};
@@ -36,7 +34,7 @@ use crate::handshake::{
     HELLO_RETRY_REQUEST_RANDOM, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY, HT_CLIENT_HELLO,
     HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_NEW_SESSION_TICKET, HT_SERVER_HELLO, MAX_ALPN_LEN,
     NamedGroup, Reader, SeenExtensions, SignatureScheme, TLS_VERSION_13, TlsPolicy, Writer,
-    check_downgrade_sentinel, verify_certificate_verify_sig,
+    check_downgrade_sentinel, hybrid_client_secret, verify_certificate_verify_sig, x25519_secret,
 };
 use crate::key_schedule::{
     FixedLabel, HashAlgorithm, KeySchedule, MAX_HASH_LEN, MasterSecret, SecretBytes, TranscriptHash,
@@ -299,7 +297,7 @@ impl QuicPacketKeys {
                 ChaCha20Poly1305::new(k.0).open_in_place(nonce, aad, payload, tag)
             }
         };
-        res.map_err(|_| RecordError::DecryptionFailed)
+        res.map_err(|blaze_pqc::aes_gcm::AesGcmAuthError| RecordError::DecryptionFailed)
     }
 
     /// Derive updated packet protection keys from `next_secret` while retaining this key set's
@@ -921,9 +919,7 @@ impl QuicTlsClient {
             let ext_at = w.reserve_u16()?;
             let list_at = w.reserve_u16()?;
             w.push_u8(0)?;
-            let nlen = u16::try_from(dns.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-            w.push_u16(nlen)?;
-            w.push_slice(dns.as_bytes())?;
+            w.push_vec_u16(dns.as_bytes())?;
             w.patch_u16(list_at)?;
             w.patch_u16(ext_at)?;
         }
@@ -962,12 +958,7 @@ impl QuicTlsClient {
             let ext_at = w.reserve_u16()?;
             let list_at = w.reserve_u16()?;
             for i in 0..config.alpn.len() {
-                if let Some(proto) = config.alpn.get(i) {
-                    let plen =
-                        u8::try_from(proto.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-                    w.push_u8(plen)?;
-                    w.push_slice(proto)?;
-                }
+                w.push_vec_u8(config.alpn.get(i).ok_or(HandshakeError::InvalidAlpn)?)?;
             }
             w.patch_u16(list_at)?;
             w.patch_u16(ext_at)?;
@@ -975,10 +966,7 @@ impl QuicTlsClient {
 
         // 6. quic_transport_parameters (0x0039)
         w.push_u16(EXT_QUIC_TRANSPORT_PARAMETERS)?;
-        let tp_len =
-            u16::try_from(local_transport_params.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-        w.push_u16(tp_len)?;
-        w.push_slice(local_transport_params)?;
+        w.push_vec_u16(local_transport_params)?;
 
         // 7. key_share
         w.push_u16(EXT_KEY_SHARE)?;
@@ -986,14 +974,11 @@ impl QuicTlsClient {
         let ks_list_at = w.reserve_u16()?;
         if let Some(hyb) = hybrid_share.as_ref() {
             w.push_u16(NamedGroup::X25519MlKem768.wire_code())?;
-            let slen = u16::try_from(hyb.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-            w.push_u16(slen)?;
-            w.push_slice(hyb)?;
+            w.push_vec_u16(hyb)?;
         }
         if let Some(x) = x25519_share.as_ref() {
             w.push_u16(NamedGroup::X25519.wire_code())?;
-            w.push_u16(32)?;
-            w.push_slice(x)?;
+            w.push_vec_u16(x)?;
         }
         w.patch_u16(ks_list_at)?;
         w.patch_u16(ks_ext_at)?;
@@ -1022,21 +1007,18 @@ impl QuicTlsClient {
             w.push_u16(EXT_PRE_SHARED_KEY)?;
             let psk_ext_at = w.reserve_u16()?;
             let ids_at = w.reserve_u16()?;
-            let tb = t.ticket_bytes();
-            let tb_len = u16::try_from(tb.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-            w.push_u16(tb_len)?;
-            w.push_slice(tb)?;
+            w.push_vec_u16(t.ticket_bytes())?;
             let age_ms = now_unix_secs
                 .saturating_sub(t.issued_unix_s)
                 .saturating_mul(1_000)
                 .min(u64::from(u32::MAX));
-            let age_ms = u32::try_from(age_ms).map_err(|_| HandshakeError::BufferTooSmall)?;
+            let age_ms = u32::try_from(age_ms).map_err(HandshakeError::from)?;
             // RFC 8446 §4.2.11.1 defines age obfuscation modulo 2^32.
             w.push_u32(age_ms.wrapping_add(t.age_add))?;
             w.patch_u16(ids_at)?;
 
             let binders_start = w.pos;
-            let b_len_u8 = u8::try_from(hash_len).map_err(|_| HandshakeError::BufferTooSmall)?;
+            let b_len_u8 = u8::try_from(hash_len).map_err(HandshakeError::from)?;
             w.push_u16(u16::from(b_len_u8).saturating_add(1))?;
             w.push_u8(b_len_u8)?;
             let binder_value_at = w.pos;
@@ -1448,36 +1430,14 @@ impl QuicTlsClient {
         let shared_len = match group {
             NamedGroup::X25519 => {
                 let sk = self.x25519_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
-                let pk: [u8; 32] =
-                    peer_share.try_into().map_err(|_| HandshakeError::InvalidKeyShare)?;
-                let ss = ZeroizeArray(
-                    x25519_checked(sk.0, pk).map_err(|_| HandshakeError::InvalidKeyShare)?,
-                );
+                let ss = x25519_secret(&sk.0, peer_share)?;
                 copy_prefix(&mut shared.0, &ss.0)?;
                 32
             }
             NamedGroup::X25519MlKem768 => {
-                if peer_share.len() != MLKEM768_CT_LEN + 32 {
-                    return Err(HandshakeError::InvalidKeyShare.into());
-                }
                 let dk = self.mlkem_dk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
                 let sk = self.hybrid_x25519_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
-                let ct_bytes =
-                    peer_share.get(..MLKEM768_CT_LEN).ok_or(HandshakeError::InvalidKeyShare)?;
-                let x_bytes =
-                    peer_share.get(MLKEM768_CT_LEN..).ok_or(HandshakeError::InvalidKeyShare)?;
-                let ct = MlKem768Ciphertext::from_bytes(ct_bytes)
-                    .map_err(|_| HandshakeError::InvalidKeyShare)?;
-                let pk: [u8; 32] =
-                    x_bytes.try_into().map_err(|_| HandshakeError::InvalidKeyShare)?;
-                let ml_ss = dk.decapsulate(&ct);
-                let x_ss = ZeroizeArray(
-                    x25519_checked(sk.0, pk).map_err(|_| HandshakeError::InvalidKeyShare)?,
-                );
-                let mut combined = Writer::new(&mut shared.0);
-                combined.push_slice(ml_ss.as_bytes())?;
-                combined.push_slice(&x_ss.0)?;
-                64
+                hybrid_client_secret(dk, &sk.0, peer_share, &mut shared.0)?
             }
             NamedGroup::Secp256r1 | NamedGroup::Secp384r1 => {
                 return Err(HandshakeError::UnsupportedGroup(group_code).into());
@@ -1788,10 +1748,10 @@ impl QuicTlsClient {
                 if early_data_allowed {
                     return Err(HandshakeError::UnexpectedExtension(et).into());
                 }
-                let max_early = u32::from_be_bytes(
-                    ed.try_into().map_err(|_| HandshakeError::MalformedMessage("NST early_data len"))?,
-                );
-                if max_early != u32::MAX {
+                if ed.len() != 4 {
+                    return Err(HandshakeError::MalformedMessage("NST early_data len").into());
+                }
+                if ed != u32::MAX.to_be_bytes() {
                     return Err(HandshakeError::QUIC_INVALID_EARLY_DATA_SIZE.into());
                 }
                 early_data_allowed = true;
@@ -2379,9 +2339,7 @@ impl QuicTlsServer {
             w.push_u32(self.ticket_age_add)?;
             w.push_u8(8)?;
             w.push_slice(&self.ticket_nonce)?;
-            let blen = u16::try_from(blob_len).map_err(|_| HandshakeError::BufferTooSmall)?;
-            w.push_u16(blen)?;
-            w.push_slice(blob.0.get(..blob_len).ok_or(HandshakeError::BufferTooSmall)?)?;
+            w.push_vec_u16(blob.0.get(..blob_len).ok_or(HandshakeError::BufferTooSmall)?)?;
             // Extensions: early_data(0x002A) with max_early_data_size = 0xFFFF_FFFF (RFC 9001 §4.6.1).
             w.push_u16(8)?;
             w.push_u16(EXT_EARLY_DATA)?;

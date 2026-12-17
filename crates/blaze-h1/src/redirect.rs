@@ -89,7 +89,7 @@ impl Follow {
 }
 
 fn parse<'a>(from: Origin<'a>, location: &'a [u8]) -> Result<Hop<'a>, Why> {
-    let text = core::str::from_utf8(location).map_err(|_| Why::Location)?;
+    let text = core::str::from_utf8(location).map_err(Why::LocationEncoding)?;
     if !text.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
         return Err(Why::Location);
     }

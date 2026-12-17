@@ -207,9 +207,11 @@ impl<'a> Proxies<'a> {
                     // One per proxy variable set, read once as a client is made.
                     Some(Var::Text(text)) => {
                         let value = text.trim();
-                        check_budget(value.len())
-                            .map_err(|_| ProxyError { var, why: ProxyWhy::ValueTooLong })
-                            .map(|()| Some(String::from_str_in(value, alloc)))
+                        if within_budget(value.len()) {
+                            Ok(Some(String::from_str_in(value, alloc)))
+                        } else {
+                            Err(ProxyError { var, why: ProxyWhy::ValueTooLong })
+                        }
                     }
                 };
             });
@@ -388,7 +390,7 @@ pub enum ProxyWhy {
     /// The host and port are no [`HostPort`]: why.
     HostPort(HostPortWhy),
     /// The user or password is not UTF-8 once percent-decoded.
-    NotUtf8,
+    NotUtf8(core::str::Utf8Error),
     /// A password for SOCKS4, which has none.
     Socks4Password,
     /// A user with a NUL in it, which SOCKS4 can't send.
@@ -412,7 +414,7 @@ impl fmt::Display for ProxyWhy {
             ProxyWhy::Scheme => f.write_str("its scheme is no proxy scheme (http, socks4, socks4a, socks5 or socks5h)"),
             ProxyWhy::NoHost => f.write_str("it names no host"),
             ProxyWhy::HostPort(why) => write!(f, "its host and port {}", why.says()),
-            ProxyWhy::NotUtf8 => f.write_str("its user or password is not UTF-8 once percent-decoded"),
+            ProxyWhy::NotUtf8(why) => write!(f, "its percent-decoded user or password is not UTF-8: {why}"),
             ProxyWhy::Socks4Password => f.write_str(
                 "SOCKS4 has no password, only a user: name it socks5:// or socks5h:// for a user and password",
             ),
@@ -517,7 +519,7 @@ fn percent_decoded<'a>(part: &str, alloc: SharedAlloc<'a>) -> Result<String<Shar
         out.push(byte);
         bytes = tail;
     }
-    String::from_utf8(out).map_err(|_| ProxyWhy::NotUtf8)
+    String::from_utf8(out).map_err(|why| ProxyWhy::NotUtf8(why.utf8_error()))
 }
 
 /// `host:port`, an IPv6 host in brackets, in `alloc`.
@@ -655,12 +657,12 @@ fn over_budget() -> TunnelWhy {
     })
 }
 
+fn within_budget(bytes: usize) -> bool {
+    u32::try_from(bytes).is_ok_and(|n| n <= crate::client::ANSWER.most_head)
+}
+
 fn check_budget(bytes: usize) -> Result<(), TunnelWhy> {
-    if u32::try_from(bytes).is_ok_and(|n| n <= crate::client::ANSWER.most_head) {
-        Ok(())
-    } else {
-        Err(TunnelWhy::BudgetExceeded)
-    }
+    within_budget(bytes).then_some(()).ok_or(TunnelWhy::BudgetExceeded)
 }
 
 /// Where a tunnel's handshake is.

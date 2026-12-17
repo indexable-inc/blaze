@@ -1,5 +1,5 @@
 //! HTTP/3 and WebTransport, sans-IO: [`Endpoint`], a synchronous state machine over
-//! quinn-proto's QUIC core, and its driver on blaze-core's effects ([`driver`]: datagram
+//! blaze-quic, and its driver on blaze-core's effects ([`driver`]: datagram
 //! batches and a timer, on io_uring, kqueue or the simulation). The design is
 //! docs/plan/design/http3-sans-io.md.
 //!
@@ -62,21 +62,13 @@
 //!
 //! # What the core reads that is not its input
 //!
-//! quinn-proto draws connection IDs, tokens and its packet-number skips from `rand`'s thread
-//! RNG, and rustls draws its handshake randomness and reads the wall clock through its own
-//! `TimeProvider`. So the bytes on the wire differ from run to run; what the core decides
-//! (sessions, streams, events, errors, deadlines) does not, given the same inputs and clock.
-//! [`check_pinned`] takes the time as an argument; the client's verifier reads rustls's clock
-//! to give it one.
+//! The endpoint seeds QUIC from OS randomness and supplies the wall clock for TLS
+//! verification. Stream deadlines use the monotonic time supplied by the driver.
 
 // Each core module (`endpoint` and its `requests`, `request`, `frame`, `qpack`, `huffman`,
 // `varint`, `config`) is marked `#![blaze::sans_io]` itself, the leaf codecs and `request` with
 // `#![deny(blaze::sans_io_core)]` too: this module is not, since its children are part of a
 // marked module and `driver` is the driver.
-//
-// Third-party boundary: this module names `std` once, by path, in [`Wire::epoch`]: quinn-proto's
-// clock type is `std::time::Instant`, so the instant an endpoint counts from is one. Nothing
-// here reads it; a driver does.
 
 mod config;
 pub mod driver;
@@ -148,7 +140,7 @@ impl fmt::Display for Step {
 /// What went wrong: with which peer, at which step, and why.
 ///
 /// `why` is words in the endpoint's allocator (a `SharedAlloc`: errors cross to the asker's
-/// thread in events): the endpoint's own reasons and those quinn-proto and rustls give as text.
+/// thread in events): the endpoint's own reasons and those blaze-quic and blaze-tls give as text.
 /// A typed reason per step is not written yet; the codecs' are typed ([`NotWebTransport`] and
 /// the frame and QPACK errors) and formatted into `why` where they end a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,8 +180,7 @@ pub enum Waited {
 /// to [`Endpoint::received`], moves [`Endpoint::next_transmit`] onto [`Wire::send`], and calls
 /// [`Endpoint::advance_clock`] with [`Wire::now`].
 pub trait Wire {
-    /// The instant the clock counts from: what the caller's [`Endpoint::new`] is given. The
-    /// quinn boundary: quinn-proto counts from a `std::time::Instant`, so this is one.
+    /// The origin of the driver's monotonic clock, passed to [`Endpoint::new`].
     fn epoch(&self) -> std::time::Instant;
     /// The time since [`Wire::epoch`], monotonic.
     fn now(&mut self) -> Duration;

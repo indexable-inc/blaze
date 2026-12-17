@@ -13,7 +13,7 @@ use core::time::Duration;
 use blaze_own::{Arc, SharedAlloc, Vec, testing::heap};
 use blaze_pqc::nist_ecc::{P256SigningKey, p256_scalar_from_random};
 use blaze_tls::{
-    AlpnList, CertVerifier, OwnedPublicKey, QuicTicketData, ServerName, TlsClientConfig,
+    CertVerifier, OwnedPublicKey, QuicTicketData, ServerName, TlsClientConfig,
     TlsServerConfig, X509Error, parse_certificate,
 };
 
@@ -667,13 +667,6 @@ fn loss_recovery_delivers_stream_under_packet_drops() {
     }
     assert_eq!(got, data);
     assert!(fin);
-}
-
-#[test]
-fn unused_alpn_import_check() {
-    let mut alpn = AlpnList::empty();
-    assert!(alpn.push(b"h3"));
-    assert_eq!(alpn.get(0), Some(b"h3".as_slice()));
 }
 
 #[test]

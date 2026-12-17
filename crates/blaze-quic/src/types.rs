@@ -7,7 +7,7 @@ use core::net::SocketAddr;
 use core::ops::Deref;
 use core::time::Duration;
 
-use blaze_own::{Box, SharedAlloc, Vec};
+use blaze_own::{AllocFailure, Box, Refused, SharedAlloc, Vec};
 use blaze_tls::QuicTicketData;
 
 use crate::varint::VarInt;
@@ -210,7 +210,34 @@ pub struct ConnectionHandle(pub usize);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TransportErrorCode(pub u64);
 
+/// Keep local resource failures distinct from peer errors until connection close.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TransportFailure {
+    Code(TransportErrorCode),
+    Allocation(AllocFailure),
+}
+
+impl From<TransportErrorCode> for TransportFailure {
+    fn from(code: TransportErrorCode) -> Self { Self::Code(code) }
+}
+
+impl From<AllocFailure> for TransportFailure {
+    fn from(error: AllocFailure) -> Self { Self::Allocation(error) }
+}
+
+impl<T> From<Refused<T>> for TransportFailure {
+    fn from(error: Refused<T>) -> Self { Self::Allocation(error.why) }
+}
+
+impl From<core::num::TryFromIntError> for TransportFailure {
+    fn from(_: core::num::TryFromIntError) -> Self { Self::Code(TransportErrorCode::INTERNAL_ERROR) }
+}
+
 impl TransportErrorCode {
+    pub(crate) fn frame_length(_: core::num::TryFromIntError) -> Self {
+        Self::FRAME_ENCODING_ERROR
+    }
+
     pub const NO_ERROR: Self = Self(0x00);
     pub const INTERNAL_ERROR: Self = Self(0x01);
     pub const CONNECTION_REFUSED: Self = Self(0x02);
@@ -257,6 +284,10 @@ pub struct CloseReason {
 }
 
 impl CloseReason {
+    pub(crate) fn from_display(error: &dyn fmt::Display) -> Self {
+        Self::from_bytes(blaze_own::TextHead::<MAX_CLOSE_REASON_LEN>::shown(error).kept().as_bytes())
+    }
+
     #[must_use]
     pub const fn empty() -> Self {
         Self { bytes: [0u8; MAX_CLOSE_REASON_LEN], len: 0 }
@@ -391,6 +422,7 @@ pub enum SendDatagramError {
     UnsupportedByPeer,
     TooLarge,
     Disabled,
+    Allocation(AllocFailure),
 }
 
 impl fmt::Display for SendDatagramError {
@@ -399,6 +431,7 @@ impl fmt::Display for SendDatagramError {
             Self::UnsupportedByPeer => f.write_str("peer does not support QUIC datagrams"),
             Self::TooLarge => f.write_str("datagram exceeds maximum frame size"),
             Self::Disabled => f.write_str("datagrams are disabled locally"),
+            Self::Allocation(e) => fmt::Display::fmt(e, f),
         }
     }
 }
@@ -411,6 +444,18 @@ pub enum ConnectError {
     InvalidServerName,
     Tls(blaze_tls::TlsError),
     TooManyConnections,
+    CachedParameters(TransportErrorCode),
+    Allocation(AllocFailure),
+}
+
+impl From<blaze_tls::TlsError> for ConnectError {
+    fn from(error: blaze_tls::TlsError) -> Self {
+        if error == blaze_tls::TlsError::InvalidServerName {
+            Self::InvalidServerName
+        } else {
+            Self::Tls(error)
+        }
+    }
 }
 
 impl fmt::Display for ConnectError {
@@ -419,6 +464,8 @@ impl fmt::Display for ConnectError {
             Self::InvalidServerName => f.write_str("invalid server name"),
             Self::Tls(e) => fmt::Display::fmt(e, f),
             Self::TooManyConnections => f.write_str("endpoint connection limit reached"),
+            Self::CachedParameters(code) => write!(f, "invalid cached QUIC parameters ({code})"),
+            Self::Allocation(e) => fmt::Display::fmt(e, f),
         }
     }
 }

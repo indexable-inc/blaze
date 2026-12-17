@@ -36,9 +36,8 @@
 //!
 //! # Memory
 //!
-//! Everything the client keeps and hands out is in [`Config::alloc`]: its tables and queues,
-//! each connection's buffers, TLS state and parser, the requests' copies and the events. Only
-//! [`Url`] (blaze-url's, still on the global heap) and rustls's own state are not.
+//! [`Config::alloc`] backs the client's tables, queues, connection buffers, TLS sessions,
+//! requests and events. URLs and shared TLS configuration use the global heap.
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -57,7 +56,7 @@ use crate::{
     gzip::Gunzip,
     pool::{Origin, Pool},
     proxy::{Handshake, Proxies, ProxyKind, TunnelWhy},
-    tls::{Session, Tls, TlsError, TlsStart},
+    tls::{Session, Tls, TlsError},
 };
 
 /// What an answer may hold as blaze-h1 reads it: a head of at most 64 KiB and 100 headers
@@ -389,7 +388,7 @@ pub enum IoWhy<'a> {
     ProxyResolve { via: String<SharedAlloc<'a>>, why: String<SharedAlloc<'a>> },
     /// The tunnel through the proxy `via` did not open: why.
     Tunnel { via: String<SharedAlloc<'a>>, why: TunnelWhy },
-    /// TLS failed: rustls's why.
+    /// TLS setup or transport failed.
     Tls(TlsError),
     /// The answer is not HTTP as blaze-h1 reads it: why.
     Answer(blaze_h1::Error),
@@ -629,7 +628,7 @@ impl Out for Dropped {
         let overflow = AllocFailure::CapacityOverflow {
             what: "redirect body", len: usize::try_from(self.0).unwrap_or(usize::MAX), additional: bytes.len(),
         };
-        let count = u64::try_from(bytes.len()).map_err(|_| overflow)?;
+        let Ok(count) = u64::try_from(bytes.len()) else { return Err(overflow) };
         self.0 = self.0.checked_add(count).ok_or(overflow)?;
         Ok(())
     }
@@ -1039,10 +1038,10 @@ impl<'a> Client<'a> {
                 let session = if origin.https {
                     match Session::tls(&self.config.tls, &origin.host, alloc) {
                         Ok(session) => session,
-                        Err(TlsStart::BadName) => {
+                        Err(TlsError::Tls(blaze_tls::TlsError::InvalidServerName)) => {
                             return self.fail(id, Kind::Url(UrlRefused::TlsName { host: origin.host }));
                         }
-                        Err(TlsStart::Failed(why)) => {
+                        Err(why) => {
                             let (host, port) = (origin.host, origin.port);
                             return self.fail(id, Kind::Io { step: Step::Tls, host, port, why: IoWhy::Tls(why) });
                         }
@@ -1530,7 +1529,7 @@ fn deliver<'a>(
     }
     let most = exchange.request.most;
     let too_big = || Kind::TooBig { most, said: None, decoded: false };
-    let count = u64::try_from(data.len()).map_err(|_| too_big())?;
+    let Ok(count) = u64::try_from(data.len()) else { return Err(too_big()) };
     exchange.raw = exchange.raw.checked_add(count).filter(|n| *n <= most).ok_or_else(too_big)?;
     let bytes = match exchange.gzip.as_mut() {
         Some(gzip) => gzip.feed(&data)?,
@@ -1553,7 +1552,7 @@ fn give<'a>(
     if exchange.gzip.is_some() {
         let most = exchange.request.most;
         let too_big = || Kind::TooBig { most, said: None, decoded: true };
-        let count = u64::try_from(bytes.len()).map_err(|_| too_big())?;
+        let Ok(count) = u64::try_from(bytes.len()) else { return Err(too_big()) };
         exchange.decoded = exchange.decoded.checked_add(count).filter(|n| *n <= most).ok_or_else(too_big)?;
     }
     exchange.unconsumed = exchange.unconsumed.checked_add(bytes.len()).ok_or(Kind::TooBig {

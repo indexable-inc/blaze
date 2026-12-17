@@ -21,9 +21,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 use crate::scheduler::ClusterPlant;
-use crate::unmanaged::{
-    retain_copy, sorted_map_get, sorted_map_remove, sorted_map_try_insert, try_push_linear,
-};
+use crate::unmanaged::{sorted_map_get, sorted_map_try_insert, try_push_linear};
 
 /// Canonical 8-byte wire protocol magic identifying Blaze QUIC Compute v1 frames.
 pub const WIRE_MAGIC: [u8; 8] = *b"BZQC01\0\0";
@@ -290,30 +288,6 @@ impl TaskResultRecord {
             })
         }
     }
-
-    /// Deep-copies this record's output bytes into `alloc`.
-    pub fn try_clone_in(&self) -> Result<TaskResultRecord, AllocFailure> using alloc: Alloc<'_> {
-        let output_bytes = self.output_bytes.try_clone_in()?;
-        Ok(TaskResultRecord {
-            task_id: self.task_id,
-            output_digest: self.output_digest,
-            output_bytes,
-            worker_cpu_ns: self.worker_cpu_ns,
-            worker_cores: self.worker_cores,
-        })
-    }
-
-    /// Interprets [`Self::task_id`] as a portable [`ContentId`].
-    #[inline]
-    pub const fn task_content_id(&self) -> ContentId {
-        ContentId(self.task_id)
-    }
-
-    /// Interprets [`Self::output_digest`] as a portable [`ContentId`].
-    #[inline]
-    pub const fn output_content_id(&self) -> ContentId {
-        ContentId(self.output_digest)
-    }
 }
 
 impl<'a> DropWith<Alloc<'a>> for TaskResultRecord {
@@ -382,16 +356,14 @@ impl SignedSliceResponse {
         if len > MAX_FRAME_BYTES {
             return Err(ProtocolError::FrameTooLarge { len, limit: MAX_FRAME_BYTES });
         }
-        let count_u32 =
-            u32::try_from(self.records.len()).map_err(|_| ProtocolError::LengthOverflow)?;
+        let count_u32 = u32::try_from(self.records.len())?;
         let mut hasher = blaze_blake3::Hasher::new();
         hasher.update(DOMAIN_SLICE_RESPONSE);
         hasher.update(&self.slice_id.to_le_bytes());
         hasher.update(&self.worker_key_id);
         hasher.update(&count_u32.to_le_bytes());
         for record in self.records.as_slice() {
-            let out_len_u32 = u32::try_from(record.output_bytes.len())
-                .map_err(|_| ProtocolError::LengthOverflow)?;
+            let out_len_u32 = u32::try_from(record.output_bytes.len())?;
             hasher.update(&record.task_id);
             hasher.update(&record.output_digest);
             hasher.update(&out_len_u32.to_le_bytes());
@@ -464,23 +436,6 @@ impl KeyedBlake3Verifier {
     ) -> Result<Option<Digest>, AllocFailure> using alloc: Alloc<'_> {
         sorted_map_try_insert(&mut self.keys, worker_key_id, key)
             .map_err(|refused| refused.why)
-    }
-
-    /// Removes the key registered for `worker_key_id`.
-    pub fn remove_key(&mut self, worker_key_id: &WorkerKeyId) -> Option<Digest> {
-        sorted_map_remove(&mut self.keys, worker_key_id)
-    }
-
-    /// Returns the number of registered worker keys.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.keys.len()
-    }
-
-    /// Returns `true` when no worker keys are registered.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
     }
 }
 
@@ -608,8 +563,7 @@ pub(crate) fn verify_slice_response_planted<
             })?;
         }
         ids.sort_unstable();
-        let mut last = None;
-        retain_copy(&mut ids, |&id| last.replace(id) != Some(id));
+        ids.dedup();
         if ids.len() != count {
             return Err(VerifyError::MalformedResponse(ProtocolError::TooManyTasks {
                 count,
@@ -690,14 +644,11 @@ impl WireFrame {
         if total_len > MAX_FRAME_BYTES {
             return Err(ProtocolError::FrameTooLarge { len: total_len, limit: MAX_FRAME_BYTES });
         }
-        let payload_len_u32 =
-            u32::try_from(payload_len).map_err(|_| ProtocolError::LengthOverflow)?;
+        let payload_len_u32 = u32::try_from(payload_len)?;
 
         let start = out.len();
         start.checked_add(total_len).ok_or(ProtocolError::LengthOverflow)?;
-        if let Err(err) = out.try_reserve_exact(total_len) {
-            return Err(ProtocolError::AllocFailed(err));
-        }
+        out.try_reserve_exact(total_len)?;
 
         let res = self.write_envelope_and_body(out, payload_len_u32);
         if res.is_err() {
@@ -724,8 +675,7 @@ impl WireFrame {
 
         let tag = reader.read_u8()?;
         let declared_payload_u32 = reader.read_u32_le()?;
-        let declared_payload =
-            usize::try_from(declared_payload_u32).map_err(|_| ProtocolError::LengthOverflow)?;
+        let declared_payload = usize::try_from(declared_payload_u32)?;
         let declared_total = FRAME_HEADER_LEN
             .checked_add(declared_payload)
             .ok_or(ProtocolError::LengthOverflow)?;
@@ -750,7 +700,7 @@ impl WireFrame {
             FRAME_TAG_BLOB_CHUNK => {
                 let digest = reader.read_array::<DIGEST_LEN>()?;
                 let len_u32 = reader.read_u32_le()?;
-                let len = usize::try_from(len_u32).map_err(|_| ProtocolError::LengthOverflow)?;
+                let len = usize::try_from(len_u32)?;
                 if len > MAX_BLOB_BYTES {
                     return Err(ProtocolError::BlobTooLarge { len, limit: MAX_BLOB_BYTES });
                 }
@@ -767,8 +717,7 @@ impl WireFrame {
             FRAME_TAG_TASK_SLICE_REQUEST => {
                 let slice_id = reader.read_u64_le()?;
                 let count_u32 = reader.read_u32_le()?;
-                let count =
-                    usize::try_from(count_u32).map_err(|_| ProtocolError::LengthOverflow)?;
+                let count = usize::try_from(count_u32)?;
                 if count > MAX_SLICE_TASKS {
                     return Err(ProtocolError::TooManyTasks { count, limit: MAX_SLICE_TASKS });
                 }
@@ -792,8 +741,7 @@ impl WireFrame {
                 let worker_key_id = reader.read_array::<WORKER_KEY_ID_LEN>()?;
                 let auth_tag = reader.read_array::<AUTH_TAG_LEN>()?;
                 let count_u32 = reader.read_u32_le()?;
-                let count =
-                    usize::try_from(count_u32).map_err(|_| ProtocolError::LengthOverflow)?;
+                let count = usize::try_from(count_u32)?;
                 if count > MAX_SLICE_TASKS {
                     return Err(ProtocolError::TooManyTasks { count, limit: MAX_SLICE_TASKS });
                 }
@@ -810,7 +758,7 @@ impl WireFrame {
                 let mut records = LinearGuard::new(records, |v| v.drop_with_alloc_elems(alloc));
                 for _ in 0..count {
                     let record = read_result_record(&mut reader)?;
-                    try_push_linear(&mut records, record).map_err(ProtocolError::AllocFailed)?;
+                    try_push_linear(&mut records, record)?;
                 }
                 WireFrame::SignedSliceResponse(SignedSliceResponse {
                     slice_id,
@@ -893,15 +841,13 @@ impl WireFrame {
                 write_digest_list(out, msg.slice_id, msg.missing_digests.as_slice())
             }
             WireFrame::BlobChunk(chunk) => {
-                let len_u32 = u32::try_from(chunk.bytes.len())
-                    .map_err(|_| ProtocolError::LengthOverflow)?;
+                let len_u32 = u32::try_from(chunk.bytes.len())?;
                 push_bytes(out, &chunk.digest)?;
                 push_bytes(out, &len_u32.to_le_bytes())?;
                 push_bytes(out, chunk.bytes.as_slice())
             }
             WireFrame::TaskSliceRequest(req) => {
-                let count_u32 = u32::try_from(req.tasks.len())
-                    .map_err(|_| ProtocolError::LengthOverflow)?;
+                let count_u32 = u32::try_from(req.tasks.len())?;
                 push_bytes(out, &req.slice_id.to_le_bytes())?;
                 push_bytes(out, &count_u32.to_le_bytes())?;
                 for spec in req.tasks.as_slice() {
@@ -914,15 +860,13 @@ impl WireFrame {
                 Ok(())
             }
             WireFrame::SignedSliceResponse(resp) => {
-                let count_u32 = u32::try_from(resp.records.len())
-                    .map_err(|_| ProtocolError::LengthOverflow)?;
+                let count_u32 = u32::try_from(resp.records.len())?;
                 push_bytes(out, &resp.slice_id.to_le_bytes())?;
                 push_bytes(out, &resp.worker_key_id)?;
                 push_bytes(out, &resp.auth_tag)?;
                 push_bytes(out, &count_u32.to_le_bytes())?;
                 for rec in resp.records.as_slice() {
-                    let out_len_u32 = u32::try_from(rec.output_bytes.len())
-                        .map_err(|_| ProtocolError::LengthOverflow)?;
+                    let out_len_u32 = u32::try_from(rec.output_bytes.len())?;
                     push_bytes(out, &rec.task_id)?;
                     push_bytes(out, &rec.output_digest)?;
                     push_bytes(out, &out_len_u32.to_le_bytes())?;
@@ -951,7 +895,7 @@ fn read_result_record(
     let task_id = reader.read_array::<DIGEST_LEN>()?;
     let output_digest = reader.read_array::<DIGEST_LEN>()?;
     let out_len_u32 = reader.read_u32_le()?;
-    let out_len = usize::try_from(out_len_u32).map_err(|_| ProtocolError::LengthOverflow)?;
+    let out_len = usize::try_from(out_len_u32)?;
     if out_len > MAX_BLOB_BYTES {
         return Err(ProtocolError::BlobTooLarge { len: out_len, limit: MAX_BLOB_BYTES });
     }
@@ -980,7 +924,7 @@ fn write_digest_list(
     slice_id: u64,
     digests: &[Digest],
 ) -> Result<(), ProtocolError> using alloc: Alloc<'_> {
-    let count_u32 = u32::try_from(digests.len()).map_err(|_| ProtocolError::LengthOverflow)?;
+    let count_u32 = u32::try_from(digests.len())?;
     push_bytes(out, &slice_id.to_le_bytes())?;
     push_bytes(out, &count_u32.to_le_bytes())?;
     for digest in digests {
@@ -994,7 +938,7 @@ fn read_digest_list(
 ) -> Result<(u64, Vec<Digest>), ProtocolError> using alloc: Alloc<'_> {
     let slice_id = reader.read_u64_le()?;
     let count_u32 = reader.read_u32_le()?;
-    let count = usize::try_from(count_u32).map_err(|_| ProtocolError::LengthOverflow)?;
+    let count = usize::try_from(count_u32)?;
     if count > MAX_SUBTREE_BLOBS {
         return Err(ProtocolError::TooManyBlobs { count, limit: MAX_SUBTREE_BLOBS });
     }
@@ -1023,30 +967,27 @@ fn push_bytes(
 /// Bounds-checked cursor over a borrowed byte slice; never panics or indexes unchecked.
 struct ByteReader<'a> {
     bytes: &'a [u8],
-    pos: usize,
 }
 
 impl<'a> ByteReader<'a> {
     #[inline]
     const fn new(bytes: &'a [u8]) -> ByteReader<'a> {
-        ByteReader { bytes, pos: 0 }
+        ByteReader { bytes }
     }
 
     #[inline]
     const fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos)
+        self.bytes.len()
     }
 
     #[inline]
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], ProtocolError> {
-        let end = self.pos.checked_add(len).ok_or(ProtocolError::Truncated {
-            needed: len,
-            remaining: self.remaining(),
-        })?;
-        let Some(slice) = self.bytes.get(self.pos..end) else {
-            return Err(ProtocolError::Truncated { needed: len, remaining: self.remaining() });
-        };
-        self.pos = end;
+        let remaining = self.remaining();
+        if len > remaining {
+            return Err(ProtocolError::Truncated { needed: len, remaining });
+        }
+        let (slice, rest) = self.bytes.split_at(len);
+        self.bytes = rest;
         Ok(slice)
     }
 
@@ -1058,9 +999,9 @@ impl<'a> ByteReader<'a> {
 
     #[inline]
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
-        let slice = self.read_slice(N)?;
-        <[u8; N]>::try_from(slice)
-            .map_err(|_| ProtocolError::Truncated { needed: N, remaining: slice.len() })
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.read_slice(N)?);
+        Ok(bytes)
     }
 
     #[inline]
@@ -1103,8 +1044,15 @@ pub enum ProtocolError {
     BlobTooLarge { len: usize, limit: usize },
     BlobDigestMismatch { expected: Digest, actual: Digest },
     OutputDigestMismatch { task_id: Digest, expected: Digest, actual: Digest },
+    LengthConversion(core::num::TryFromIntError),
     LengthOverflow,
     AllocFailed(AllocFailure),
+}
+
+impl From<core::num::TryFromIntError> for ProtocolError {
+    fn from(error: core::num::TryFromIntError) -> Self {
+        Self::LengthConversion(error)
+    }
 }
 
 impl From<AllocFailure> for ProtocolError {
@@ -1159,6 +1107,9 @@ impl fmt::Display for ProtocolError {
                     ContentId(*expected),
                     ContentId(*actual)
                 )
+            }
+            ProtocolError::LengthConversion(error) => {
+                write!(f, "BZQC01 wire length conversion failed: {error}")
             }
             ProtocolError::LengthOverflow => {
                 f.write_str("BZQC01 wire length arithmetic overflow")

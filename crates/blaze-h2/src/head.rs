@@ -78,8 +78,8 @@ impl<'a> Fields<'a> {
         let overflow = || AllocFailure::CapacityOverflow { what: "HTTP/2 field bytes", len, additional };
         let boundary = len.checked_add(name.len()).ok_or_else(overflow)?;
         let end = boundary.checked_add(value.len()).ok_or_else(overflow)?;
-        let name_end = u32::try_from(boundary).map_err(|_| overflow())?;
-        let value_end = u32::try_from(end).map_err(|_| overflow())?;
+        let name_end = crate::wire_len("HTTP/2 field name end", boundary)?;
+        let value_end = crate::wire_len("HTTP/2 field value end", end)?;
         with alloc = self.bytes.alloc() {
             self.bytes.try_reserve(additional)?;
             self.spans.try_reserve(1)?;
@@ -195,6 +195,9 @@ pub enum HeadWhy {
     Status,
     /// `:authority` and `host` that differ (section 8.3.1).
     AuthorityHost,
+    AuthorityEncoding(core::str::Utf8Error),
+    InvalidIpv6,
+    PortOverflow { port: u64 },
     /// An invalid, repeated or forbidden `content-length`.
     ContentLength,
     /// A HEADERS after the final response's that does not end the stream (trailers end it,
@@ -226,6 +229,9 @@ impl fmt::Display for HeadWhy {
             HeadWhy::Method => f.write_str("a :method that is no token (RFC 9113 section 8.3.1)"),
             HeadWhy::Status => f.write_str("an invalid HTTP/2 :status (RFC 9113 sections 8.3.2, 8.6)"),
             HeadWhy::AuthorityHost => f.write_str("invalid or inconsistent :authority or host (RFC 9113 section 8.3.1)"),
+            HeadWhy::AuthorityEncoding(error) => write!(f, "invalid IPv6 literal encoding: {error}"),
+            HeadWhy::InvalidIpv6 => f.write_str("invalid IPv6 address syntax in authority"),
+            HeadWhy::PortOverflow { port } => write!(f, "authority port {port} exceeds 65535"),
             HeadWhy::ContentLength => f.write_str("an invalid, repeated or forbidden content-length (RFC 9113 section 8.1.1)"),
             HeadWhy::TrailersNotEnd => f.write_str("trailers that do not end the stream (RFC 9113 section 8.1)"),
             HeadWhy::InformationalEnd => f.write_str("a 1xx response that ends the stream (RFC 9113 section 8.1)"),
@@ -338,6 +344,24 @@ fn parse_length(value: &[u8]) -> Option<u64> {
     Some(n)
 }
 
+/// Request methods that change response framing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Head,
+    Connect,
+    Other,
+}
+
+impl Method {
+    pub(crate) fn framing(method: &[u8]) -> Self {
+        match method {
+            b"HEAD" => Self::Head,
+            b"CONNECT" => Self::Connect,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// What a received head says that the stream needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Checked {
@@ -345,8 +369,8 @@ pub struct Checked {
     pub content_length: Option<u64>,
     /// For a response, its status; for a request, 0.
     pub status: u16,
-    /// For a request: whether its method is HEAD (its response has no body).
-    pub head_method: bool,
+    /// Request framing, or `Other` for a response.
+    pub method: Method,
 }
 
 #[derive(Clone, Copy)]
@@ -381,8 +405,8 @@ fn check_authority(authority: &[u8], connect: bool) -> Result<Authority<'_>, Hea
     let invalid = HeadWhy::AuthorityHost;
     let (host, suffix) = if let Some(rest) = authority.strip_prefix(b"[") {
         let end = rest.iter().position(|&b| b == b']').ok_or(invalid)?;
-        let literal = core::str::from_utf8(rest.get(..end).ok_or(invalid)?).map_err(|_| invalid)?;
-        let addr = literal.parse::<core::net::Ipv6Addr>().map_err(|_| invalid)?;
+        let literal = core::str::from_utf8(rest.get(..end).ok_or(invalid)?).map_err(HeadWhy::AuthorityEncoding)?;
+        let Ok(addr) = literal.parse::<core::net::Ipv6Addr>() else { return Err(HeadWhy::InvalidIpv6) };
         let suffix = rest.get(end..).and_then(|tail| tail.strip_prefix(b"]")).ok_or(invalid)?;
         (Host::V6(addr), suffix)
     } else {
@@ -397,7 +421,8 @@ fn check_authority(authority: &[u8], connect: bool) -> Result<Authority<'_>, Hea
         return Ok(Authority { host, port: None });
     }
     let port = suffix.strip_prefix(b":").ok_or(invalid)?;
-    let number = u16::try_from(parse_length(port).ok_or(invalid)?).map_err(|_| invalid)?;
+    let port = parse_length(port).ok_or(invalid)?;
+    let Ok(number) = u16::try_from(port) else { return Err(HeadWhy::PortOverflow { port }) };
     if connect && number == 0 {
         return Err(invalid);
     }
@@ -553,10 +578,6 @@ fn check_regulars<'a>(
 
 /// Checks a received request's head (section 8.3.1).
 pub fn check_request(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
-    check_request_method(fields).map(|(checked, _)| checked)
-}
-
-pub(crate) fn check_request_method(fields: &Fields<'_>) -> Result<(Checked, bool), HeadWhy> {
     let (mut method, mut scheme, mut authority, mut path) = (None, None, None, None);
     let mut fields = fields.iter().peekable();
     while let Some(field) = fields.next_if(|field| field.name.first() == Some(&b':')) {
@@ -575,7 +596,7 @@ pub(crate) fn check_request_method(fields: &Fields<'_>) -> Result<(Checked, bool
     let section = check_target(method, scheme, authority, path)?;
     let content_length = check_regulars(fields, section)
         .map_err(|fault| fault.why)?;
-    Ok((Checked { content_length, status: 0, head_method: method == b"HEAD" }, method == b"CONNECT"))
+    Ok(Checked { content_length, status: 0, method: Method::framing(method) })
 }
 
 /// Checks a received response's head (section 8.3.2).
@@ -594,7 +615,7 @@ pub fn check_response(fields: &Fields<'_>) -> Result<Checked, HeadWhy> {
     let status = parse_status(status).ok_or(HeadWhy::Status)?;
     let content_length = check_regulars(fields, Section::Response(status))
         .map_err(|fault| fault.why)?;
-    Ok(Checked { content_length, status, head_method: false })
+    Ok(Checked { content_length, status, method: Method::Other })
 }
 
 /// Checks received trailers (section 8.1: no pseudo-header).
@@ -602,23 +623,15 @@ pub fn check_trailers(fields: &Fields<'_>) -> Result<(), HeadWhy> {
     check_regulars(fields.iter(), Section::Trailers).map(|_| ()).map_err(|fault| fault.why)
 }
 
-/// Checks a request head we are about to send.
-pub fn check_outgoing_request(head: &RequestHead<'_>) -> Result<(), HeadFault> {
-    outgoing_request_length(head).map(|_| ())
-}
-
-pub(crate) fn outgoing_request_length(head: &RequestHead<'_>) -> Result<Option<u64>, HeadFault> {
+/// Checks an outgoing request and returns its declared content length.
+pub fn check_outgoing_request(head: &RequestHead<'_>) -> Result<Option<u64>, HeadFault> {
     let section = check_target(head.method, head.scheme, head.authority, head.path)
         .map_err(|why| HeadFault { index: None, why })?;
     check_regulars(head.fields.iter().copied(), section)
 }
 
-/// Checks a response head we are about to send.
-pub fn check_outgoing_response(head: &ResponseHead<'_>) -> Result<(), HeadFault> {
-    outgoing_response_length(head).map(|_| ())
-}
-
-pub(crate) fn outgoing_response_length(head: &ResponseHead<'_>) -> Result<Option<u64>, HeadFault> {
+/// Checks an outgoing response and returns its declared content length.
+pub fn check_outgoing_response(head: &ResponseHead<'_>) -> Result<Option<u64>, HeadFault> {
     if !valid_status(head.status) {
         return Err(HeadFault { index: None, why: HeadWhy::Status });
     }

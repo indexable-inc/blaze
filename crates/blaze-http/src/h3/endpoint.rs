@@ -219,7 +219,6 @@ pub struct Endpoint<'a> {
     /// Whether a server hands plain requests to its asker ([`ServerConfig::requests`]).
     serves_requests: bool,
     client: Option<config::Client<'a>>,
-    _epoch: Instant,
     now: Duration,
     next_conn: u64,
     conns: BTreeMap<ConnId, Conn<'a>, SharedAlloc<'a>>,
@@ -373,13 +372,27 @@ fn h3_code(code: u64) -> VarInt {
 }
 
 /// An error at `step` with `peer`, its words in `alloc`.
-fn error<'a>(
+pub(super) fn error<'a>(
     alloc: SharedAlloc<'a>,
     peer: Option<SocketAddr>,
     step: Step,
     why: fmt::Arguments<'_>,
 ) -> Error<'a> {
     Error { peer, step, why: format_in!(alloc, "{why}") }
+}
+
+fn handshake<'a>(
+    alloc: SharedAlloc<'a>,
+    peer: SocketAddr,
+    step: Step,
+) -> Result<([u8; 64], u64), Error<'a>> {
+    let seed = crate::roots::os_random::<64>().map_err(|why| {
+        error(alloc, Some(peer), step, format_args!("OS random generation failed: {why}"))
+    })?;
+    let now = crate::roots::wall_clock_unix_secs().map_err(|why| {
+        error(alloc, Some(peer), step, format_args!("system clock before Unix epoch: {why}"))
+    })?;
+    Ok((seed, now))
 }
 
 fn gone<'a>(alloc: SharedAlloc<'a>, stream: u64, conn: ConnId) -> Error<'a> {
@@ -401,7 +414,7 @@ impl<'a> Endpoint<'a> {
     /// instant the driver's clock counts from. Its tables, buffers and events are in `alloc`
     /// (a `SharedAlloc`: events cross to the asker's thread).
     pub fn new(
-        epoch: Instant,
+        _epoch: Instant,
         server: Option<ServerConfig>,
         client: Option<ClientConfig>,
         alloc: SharedAlloc<'a>,
@@ -410,8 +423,8 @@ impl<'a> Endpoint<'a> {
         let serves_requests = server.as_ref().is_some_and(|it| it.requests);
         let server = server.map(|it| config::server(&it, alloc)).transpose()?;
         let client = client.map(|it| config::client(&it, alloc)).transpose()?;
-        let cid_seed = crate::roots::os_random_32().map_err(|()| {
-            error(alloc, None, Step::Config, format_args!("OS random for QUIC endpoint failed"))
+        let cid_seed = crate::roots::os_random::<32>().map_err(|why| {
+            error(alloc, None, Step::Config, format_args!("OS random for QUIC endpoint failed: {why}"))
         })?;
         let quic = blaze_quic::Endpoint::new(EndpointConfig::default(), server, cid_seed, alloc);
         Ok(Endpoint {
@@ -419,7 +432,6 @@ impl<'a> Endpoint<'a> {
             serving,
             serves_requests,
             client,
-            _epoch: epoch,
             now: Duration::ZERO,
             next_conn: 0,
             conns: BTreeMap::new_in(alloc),
@@ -540,28 +552,9 @@ impl<'a> Endpoint<'a> {
                     });
                     return;
                 }
-                let seed = match crate::roots::os_handshake_seed() {
-                    Ok(s) => s,
-                    Err(()) => {
-                        let error = error(
-                            self.alloc,
-                            Some(from),
-                            Step::Handshake,
-                            format_args!("OS random generation failed for incoming QUIC handshake"),
-                        );
-                        self.events.push_back(Event::Refused { peer: from, error });
-                        return;
-                    }
-                };
-                let now_unix_secs = match crate::roots::wall_clock_unix_secs() {
-                    Ok(t) => t,
-                    Err(()) => {
-                        let error = error(
-                            self.alloc,
-                            Some(from),
-                            Step::Handshake,
-                            format_args!("system clock before Unix epoch for incoming QUIC handshake"),
-                        );
+                let (seed, now_unix_secs) = match handshake(self.alloc, from, Step::Handshake) {
+                    Ok(inputs) => inputs,
+                    Err(error) => {
                         self.events.push_back(Event::Refused { peer: from, error });
                         return;
                     }
@@ -596,6 +589,26 @@ impl<'a> Endpoint<'a> {
             }
             None => {}
         }
+    }
+
+    fn connect_quic(
+        &mut self,
+        to: SocketAddr,
+        name: &str,
+        connect: Option<Connect<'a>>,
+    ) -> Result<ConnId, Error<'a>> {
+        let alloc = self.alloc;
+        let Some(client) = self.client.as_mut() else {
+            let step = if connect.is_some() { Step::Connect } else { Step::Config };
+            return Err(error(alloc, Some(to), step, format_args!("this endpoint was made without a ClientConfig")));
+        };
+        let step = if connect.is_some() { Step::Connect } else { Step::Handshake };
+        let (seed, now) = handshake(alloc, to, step)?;
+        let ticket = client.tickets.take(name);
+        let (handle, quic) = self.quic
+            .connect(self.now, client.quic.clone(), to, name, ticket.as_deref(), seed, now)
+            .map_err(|why| error(alloc, Some(to), Step::Handshake, format_args!("{why}")))?;
+        Ok(self.add(handle, quic, to, name, Side::Client, connect))
     }
 
     fn add(
@@ -705,11 +718,20 @@ impl<'a> Endpoint<'a> {
         id: ConnId,
         f: impl FnOnce(&mut Conn<'a>, &mut Cx<'_, 'a>) -> Result<T, Error<'a>>,
     ) -> Result<T, Error<'a>> {
-        let (now, alloc) = (self.now, self.alloc);
-        let conn = self.conns.get_mut(&id);
-        let conn = conn.ok_or_else(|| {
-            error(alloc, None, Step::Session, format_args!("connection {} is gone", id.0))
-        })?;
+        let alloc = self.alloc;
+        self.with_or(id, || {
+            Err(error(alloc, None, Step::Session, format_args!("connection {} is gone", id.0)))
+        }, f)
+    }
+
+    fn with_or<T>(
+        &mut self,
+        id: ConnId,
+        gone: impl FnOnce() -> T,
+        f: impl FnOnce(&mut Conn<'a>, &mut Cx<'_, 'a>) -> T,
+    ) -> T {
+        let Some(conn) = self.conns.get_mut(&id) else { return gone() };
+        let now = self.now;
         let mut cx = Cx {
             events: &mut self.events,
             tickets: self.client.as_mut().map(|c| &mut c.tickets),
@@ -790,21 +812,7 @@ impl<'a> Endpoint<'a> {
         let mut head = Vec::new_in(alloc);
         qpack::encode(fields.as_slice(), &mut head);
         let connect = Connect { head };
-        let (client_quic, ticket) = match self.client.as_mut() {
-            Some(c) => (c.quic.clone(), c.tickets.take(name)),
-            None => {
-                return Err(fail(format_args!("this endpoint was made without a ClientConfig")));
-            }
-        };
-        let seed = crate::roots::os_handshake_seed()
-            .map_err(|()| fail(format_args!("OS random generation failed")))?;
-        let now_unix_secs = crate::roots::wall_clock_unix_secs()
-            .map_err(|()| fail(format_args!("system clock before Unix epoch")))?;
-        let (handle, quic) = self
-            .quic
-            .connect(self.now, client_quic, to, name, ticket.as_deref(), seed, now_unix_secs)
-            .map_err(|why| error(alloc, Some(to), Step::Handshake, format_args!("{why}")))?;
-        let id = self.add(handle, quic, to, name, Side::Client, Some(connect));
+        let id = self.connect_quic(to, name, Some(connect))?;
         let stream = StreamId::new(Side::Client, Dir::Bi, 0);
         if let Some(conn) = self.conns.get_mut(&id) {
             conn.sessions
@@ -978,7 +986,7 @@ impl<'a> Endpoint<'a> {
             // A reset stream is never acknowledged whole: nothing is owed.
             conn.acking.remove(&id);
             // A stream already reset or stopped has nothing left to reset.
-            _ = conn.quic.send_stream(id).reset(h3_code(frame::wt_to_h3(code)));
+            conn.reset_send(id, h3_code(frame::wt_to_h3(code)));
             conn.forget_if_done(id);
             Ok(())
         })
@@ -1005,7 +1013,7 @@ impl<'a> Endpoint<'a> {
             entry.recv_open = false;
             entry.inbuf.clear();
             // A stream the peer already finished or reset has nothing left to stop.
-            _ = conn.quic.recv_stream(id).stop(h3_code(frame::wt_to_h3(code)));
+            conn.stop_recv(id, h3_code(frame::wt_to_h3(code)));
             conn.forget_if_done(id);
             Ok(())
         })
@@ -1014,12 +1022,11 @@ impl<'a> Endpoint<'a> {
     /// Says `bytes` of a stream's [`Event::StreamData`] were taken, so more may be read.
     pub fn consumed(&mut self, stream: StreamRef, bytes: usize) {
         let Some(id) = quic_id(stream.stream) else { return };
-        _ = self.with(stream.conn, |conn, cx| {
+        self.with_or(stream.conn, || (), |conn, cx| {
             if let Some(entry) = conn.streams.get_mut(&id) {
                 entry.unconsumed = entry.unconsumed.saturating_sub(bytes);
                 conn.read(id, cx);
             }
-            Ok(())
         });
     }
 
@@ -1082,7 +1089,7 @@ impl<'a> Endpoint<'a> {
         let reason = frame::close_reason(reason);
         let ids = Vec::from_iter_in(self.conns.keys().copied(), self.alloc);
         for id in ids {
-            _ = self.with(id, |conn, cx| {
+            self.with_or(id, || (), |conn, cx| {
                 let sessions = Vec::from_iter_in(conn.sessions.keys().copied(), conn.alloc);
                 for sid in sessions {
                     conn.close_session(sid, code, reason, cx);
@@ -1094,7 +1101,6 @@ impl<'a> Endpoint<'a> {
                         reason.as_bytes(),
                     );
                 }
-                Ok(())
             });
         }
     }
@@ -1149,6 +1155,26 @@ impl<'a> Endpoint<'a> {
 }
 
 impl<'a> Conn<'a> {
+    // A peer can close either half before our cancellation reaches QUIC.
+    fn stop_recv(&mut self, id: StreamId, code: VarInt) {
+        match self.quic.recv_stream(id).stop(code) {
+            Ok(()) | Err(blaze_quic::ClosedStream) => {}
+        }
+    }
+
+    fn reset_send(&mut self, id: StreamId, code: VarInt) {
+        match self.quic.send_stream(id).reset(code) {
+            Ok(()) | Err(blaze_quic::ClosedStream) => {}
+        }
+    }
+
+    fn reject_stream(&mut self, id: StreamId, reason: u64) {
+        let code = h3_code(reason);
+        self.stop_recv(id, code);
+        self.reset_send(id, code);
+        self.streams.remove(&id);
+    }
+
     /// An error with this connection's peer at `step`, its words in the endpoint's allocator.
     fn error(&self, step: Step, why: fmt::Arguments<'_>) -> Error<'a> {
         error(self.alloc, Some(self.peer), step, why)
@@ -1260,7 +1286,7 @@ impl<'a> Conn<'a> {
         if let Some(stream) = self.streams.get_mut(&sid).filter(|stream| stream.recv_open) {
             stream.recv_open = false;
             stream.inbuf.clear();
-            _ = self.quic.recv_stream(sid).stop(h3_code(code::H3_NO_ERROR));
+            self.stop_recv(sid, h3_code(code::H3_NO_ERROR));
         }
         self.forget_if_done(sid);
         self.drop_session_streams(sid, cx);
@@ -1286,13 +1312,13 @@ impl<'a> Conn<'a> {
             let (sends, receives) = (self.sends(id), self.receives(id));
             let at = StreamRef { conn: cx.id, stream: u64::from(id) };
             if receives && stream.recv_open {
-                _ = self.quic.recv_stream(id).stop(gone);
+                self.stop_recv(id, gone);
                 if told {
                     cx.events.push_back(Event::StreamReset { stream: at, code: None });
                 }
             }
             if sends && !stream.finished {
-                _ = self.quic.send_stream(id).reset(gone);
+                self.reset_send(id, gone);
                 if told {
                     cx.events.push_back(Event::StreamStopped { stream: at, code: None });
                 }
@@ -1345,7 +1371,7 @@ impl<'a> Conn<'a> {
             stream.inbuf.clear();
         }
         self.flush(id, cx);
-        _ = self.quic.recv_stream(id).stop(h3_code(code::H3_NO_ERROR));
+        self.stop_recv(id, h3_code(code::H3_NO_ERROR));
     }
 
     /// Hands what is queued on stream `id` to QUIC, as far as it takes it.
@@ -1550,7 +1576,7 @@ impl<'a> Conn<'a> {
                 format_args!("duplicate handshake completion"), cx);
         }
         self.connected = true;
-        // First, so the streams quinn-proto discarded with refused early data are forgotten
+        // First, so the streams blaze-quic discarded with refused early data are forgotten
         // before any stream (the control stream's included) takes their IDs again.
         self.requests_connected();
         let Some(id) = self.quic.streams().open(Dir::Uni) else {
@@ -1633,7 +1659,7 @@ impl<'a> Conn<'a> {
         }
     }
 
-    /// Reads stream `id` as far as quinn-proto has it and its window allows.
+    /// Reads stream `id` as far as blaze-quic has it and its window allows.
     fn read(&mut self, id: StreamId, cx: &mut Cx<'_, 'a>) {
         while self.failed.is_none() {
             let Some(stream) = self.streams.get(&id) else { return };
@@ -1687,7 +1713,7 @@ impl<'a> Conn<'a> {
                 }
                 // Whether a frame must go out for the credit freed: transmits are polled after
                 // every call anyway.
-                _ = chunks.finalize();
+                chunks.finalize();
             }
             if invalid_chunk {
                 return self.fail(code::H3_FRAME_ERROR, Step::Stream,
@@ -1883,10 +1909,7 @@ impl<'a> Conn<'a> {
                         // A type this endpoint does not know, GREASE included (RFC 9114, 6.2).
                         _ => {
                             self.streams.remove(&id);
-                            _ = self
-                                .quic
-                                .recv_stream(id)
-                                .stop(h3_code(code::H3_STREAM_CREATION_ERROR));
+                            self.stop_recv(id, h3_code(code::H3_STREAM_CREATION_ERROR));
                             return;
                         }
                     }
@@ -1956,9 +1979,9 @@ impl<'a> Conn<'a> {
             if held >= MOST_HELD {
                 self.streams.remove(&id);
                 let refused = h3_code(code::WEBTRANSPORT_BUFFERED_STREAM_REJECTED);
-                _ = self.quic.recv_stream(id).stop(refused);
+                self.stop_recv(id, refused);
                 if id.dir() == Dir::Bi {
-                    _ = self.quic.send_stream(id).reset(refused);
+                    self.reset_send(id, refused);
                 }
                 return;
             }
@@ -2233,10 +2256,7 @@ impl<'a> Conn<'a> {
         let Some(headers) = requests::valid_request(&fields)
             .filter(|headers| !connect || headers.length.is_none())
         else {
-            let malformed = h3_code(code::H3_MESSAGE_ERROR);
-            _ = self.quic.recv_stream(id).stop(malformed);
-            _ = self.quic.send_stream(id).reset(malformed);
-            self.streams.remove(&id);
+            self.reject_stream(id, code::H3_MESSAGE_ERROR);
             self.drop_session_streams(id, cx);
             let error = self.error(Step::Connect, format_args!("malformed request field section"));
             cx.events.push_back(Event::Refused { peer: self.peer, error });
@@ -2345,10 +2365,7 @@ impl<'a> Conn<'a> {
             }
             None => {
                 let error = self.error(Step::Connect, format_args!("malformed CONNECT response fields"));
-                let malformed = h3_code(code::H3_MESSAGE_ERROR);
-                _ = self.quic.recv_stream(id).stop(malformed);
-                _ = self.quic.send_stream(id).reset(malformed);
-                self.streams.remove(&id);
+                self.reject_stream(id, code::H3_MESSAGE_ERROR);
                 self.linger = Some(cx.now);
                 self.end_session(id, Closed::Failed(error), cx);
             }

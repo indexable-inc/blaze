@@ -31,7 +31,7 @@
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure};
 
-use super::HpackFault;
+use super::{HpackFault, low_byte};
 
 /// The code length of each symbol, 0 to 255 then EOS (256). TO VERIFY AGAINST THE RFC TEXT
 /// (see the module doc for where these came from and what the tests prove).
@@ -132,12 +132,6 @@ pub const CANON: Canon = {
     c
 };
 
-/// The low byte of `v`.
-fn low_byte(v: u64) -> u8 {
-    let [low, ..] = v.to_le_bytes();
-    low
-}
-
 /// How many bytes `input` takes Huffman-coded.
 pub fn encoded_len(input: &[u8]) -> usize {
     let mut bits = 0u128;
@@ -199,13 +193,13 @@ pub(super) fn decode_bounded(
         let mut len: u32 = 5;
         while len <= 30 && len <= bits {
             // len is 5..=30 and bits is len..=64, so the right shift is at most 59.
-            let candidate = u32::try_from(acc >> (bits - len)).map_err(|_| HpackFault::IntegerOverflow)?;
-            let i = usize::try_from(len).map_err(|_| HpackFault::IntegerOverflow)?;
+            let candidate = u32::try_from(acc >> (bits - len)).map_err(HpackFault::Conversion)?;
+            let i = usize::try_from(len).map_err(HpackFault::Conversion)?;
             let first = *CANON.first.get(i).ok_or(HpackFault::IntegerOverflow)?;
             let count = *CANON.count.get(i).ok_or(HpackFault::IntegerOverflow)?;
             if let Some(delta) = candidate.checked_sub(first).filter(|&d| d < count) {
                 let base = *CANON.offset.get(i).ok_or(HpackFault::IntegerOverflow)?;
-                let delta = usize::try_from(delta).map_err(|_| HpackFault::IntegerOverflow)?;
+                let delta = usize::try_from(delta).map_err(HpackFault::Conversion)?;
                 let k = usize::from(base).checked_add(delta).ok_or(HpackFault::IntegerOverflow)?;
                 found = Some((*CANON.sorted.get(k).ok_or(HpackFault::IntegerOverflow)?, len));
                 break;
@@ -216,7 +210,7 @@ pub(super) fn decode_bounded(
             Some((EOS, _)) => return Err(HpackFault::HuffmanEos.into()),
             Some((symbol, len)) => {
                 if decoded < budget {
-                    let byte = u8::try_from(symbol).map_err(|_| HpackFault::IntegerOverflow)?;
+                    let byte = u8::try_from(symbol).map_err(HpackFault::Conversion)?;
                     out.try_extend_from_slice(&[byte])?;
                 }
                 decoded = decoded.checked_add(1).ok_or(HpackFault::IntegerOverflow)?;

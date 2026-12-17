@@ -16,9 +16,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod config;
 pub mod known_hosts;
 pub mod proto;
@@ -52,7 +49,7 @@ impl<'a, T: for<'b> DropWith<Alloc<'b>>> Guarded<'a, T> {
         fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
             value.drop_with(alloc);
         }
-        Self { inner: LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))) }
+        Self { inner: LinearGuard::new((value, alloc), release::<T>) }
     }
 
     fn data_mut(&mut self) -> &mut T {

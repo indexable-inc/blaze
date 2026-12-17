@@ -258,7 +258,7 @@ fn bsh1_requires_version_one_canonical_flags_and_utf8_cursor_boundaries() {
         request.push_bytes(b"BSH1\x12\0\0\0\x07");
         request.push_bytes(&1_u64.to_le_bytes());
         request.push_bytes(b"\x02\0\0\0\xc3\xa9\x01\0\0\0");
-        assert!(request.next_message().is_err());
+        assert_eq!(request.next_message(), Err(FrameError::InvalidCursor(1)));
     };
 }
 
@@ -268,11 +268,11 @@ fn bsh1_invalid_outbound_messages_leave_existing_bytes_unchanged() {
         let mut wire = List::new();
         wire.data_mut().extend_from_slice(b"prefix");
         let hello = Message::Hello { version: 2, client_id: Text::from_str("client") };
-        FrameCodec::encode(&hello, wire.data_mut());
+        assert_eq!(FrameCodec::encode(&hello, wire.data_mut()), Err(FrameError::BadMagic));
         assert_eq!(&wire[..], b"prefix");
 
         let request = Message::CompleteReq { req_id: 1, line: Text::from_str("é"), cursor: 1 };
-        FrameCodec::encode(&request, wire.data_mut());
+        assert_eq!(FrameCodec::encode(&request, wire.data_mut()), Err(FrameError::InvalidCursor(1)));
         assert_eq!(&wire[..], b"prefix");
     };
 }
@@ -286,7 +286,7 @@ fn bsh1_rejects_unknown_tags_invalid_utf8_and_impossible_lengths() {
 
         let mut invalid = FrameCodec::new(FrameLimits::SHIPPED);
         invalid.push_bytes(b"BSH1\x07\0\0\0\x01\x01\0\x01\0\0\0\xff");
-        assert_eq!(invalid.next_message(), Err(FrameError::InvalidUtf8));
+        assert!(matches!(invalid.next_message(), Err(FrameError::InvalidUtf8(e)) if e.valid_up_to() == 0));
 
         let mut truncated = FrameCodec::new(FrameLimits::SHIPPED);
         truncated.push_bytes(b"BSH1\x06\0\0\0\x01\x01\0");
@@ -329,7 +329,8 @@ fn bsh1_receive_limit_failure_is_sticky() {
     codec.push_bytes(&wire);
     assert_eq!(codec.next_message(), Ok(Some(Message::Ping { seq: 0 })));
     assert_eq!(codec.next_message(), Ok(Some(Message::Ping { seq: 0 })));
-    let error = codec.next_message().expect_err("receive limit");
+    let error = FrameError::PayloadTooLarge { len: wire.len(), max: 50 };
+    assert_eq!(codec.next_message(), Err(error));
     codec.push_bytes(&wire[..17]);
     assert_eq!(codec.next_message(), Err(error));
 }
@@ -338,11 +339,11 @@ fn bsh1_receive_limit_failure_is_sticky() {
 fn bsh1_protocol_round_trips_chunked_stream() {
     let counting = Counting::new(heap().alloc());
     let erased = Erased::new(&counting);
-    with alloc = erased.handle() { round_trip() };
+    assert_eq!(with alloc = erased.handle() { round_trip() }, Ok(()));
     counting.assert_empty();
 }
 
-fn round_trip() using alloc: Alloc<'_> {
+fn round_trip() -> Result<(), FrameError> using alloc: Alloc<'_> {
     let mut wire = List::new();
 
     let m1 = Message::Hello { version: 1, client_id: Text::from_str("blaze-shell") };
@@ -363,16 +364,16 @@ fn round_trip() using alloc: Alloc<'_> {
         },
     };
 
-    FrameCodec::encode(&m1, wire.data_mut());
-    FrameCodec::encode(&m2, wire.data_mut());
-    FrameCodec::encode(&m3, wire.data_mut());
+    FrameCodec::encode(&m1, wire.data_mut())?;
+    FrameCodec::encode(&m2, wire.data_mut())?;
+    FrameCodec::encode(&m3, wire.data_mut())?;
 
     let mut codec = FrameCodec::new(FrameLimits::SHIPPED);
     let mut decoded = List::new();
     // Feed 3 bytes at a time to test streaming reassembly.
     for chunk in wire.chunks(3) {
         codec.push_bytes(chunk);
-        while let Some(msg) = codec.next_message().expect("valid frame") {
+        while let Some(msg) = codec.next_message()? {
             decoded.push(msg);
         }
     }
@@ -380,6 +381,7 @@ fn round_trip() using alloc: Alloc<'_> {
     assert_eq!(decoded[0], m1);
     assert_eq!(decoded[1], m2);
     assert_eq!(decoded[2], m3);
+    Ok(())
 }
 
 #[test]
@@ -404,21 +406,23 @@ fn truncated_completion_releases_finished_and_partial_items() {
 fn sim_hostile_ssh_config_and_frames_never_panic() {
     check(Config::cases(120), |tape| {
         let alloc = heap().alloc();
-        let len = tape.int_in(0..=160, "len") as usize;
+        let len = tape.int_in(0..=160_usize, "len");
         let mut s = TestText::with_capacity(len);
         let alphabet = b"HostName User Port Include Match * ! ? = \" # \n\t a1.-/%";
         for _ in 0..len {
-            let idx = tape.below(alphabet.len() as u64, "ch") as usize;
-            s.push(alphabet[idx] as char);
+            let idx = tape.index(alphabet.len(), "ch");
+            s.push(char::from(alphabet[idx]));
         }
         let cfg = parse_config(&s, ConfigLimits::SHIPPED, alloc);
-        let _ = cfg.list_hosts(16, alloc);
-        let _ = parse_known_hosts(&s, 16, alloc);
+        assert!(cfg.list_hosts(16, alloc).len() <= 16);
+        assert!(parse_known_hosts(&s, 16, alloc).len() <= 16);
 
         let mut codec = with alloc = alloc {
             FrameCodec::new(FrameLimits { max_payload_bytes: 256 })
         };
         codec.push_bytes(s.as_bytes());
-        let _ = codec.next_message();
+        if let Err(error) = codec.next_message() {
+            assert_eq!(codec.next_message(), Err(error));
+        }
     });
 }

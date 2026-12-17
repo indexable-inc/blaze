@@ -202,7 +202,8 @@ impl<const N: usize> ByteBuf<N> {
         let src = self.as_slice().get(RECORD_HEADER_LEN..total).ok_or(
             RecordError::TruncatedCiphertext { len: self.len.saturating_sub(RECORD_HEADER_LEN) },
         )?;
-        let payload = copy_prefix(scratch, src).map_err(|_| oversized)?;
+        let payload = scratch.get_mut(..payload_len).ok_or(oversized)?;
+        payload.copy_from_slice(src);
         self.consume(total);
         Ok(payload)
     }

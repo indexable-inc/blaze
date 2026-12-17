@@ -25,7 +25,7 @@ use core::{
 };
 
 use blaze_core::{
-    chan::{self, Receiver, RecvTimeoutError, Sender},
+    chan::{self, Receiver, RecvTimeoutError, Sender, TrySendError},
     lock::Lock,
 };
 use blaze_own::{Arc, SharedAlloc};
@@ -48,6 +48,21 @@ impl core::fmt::Display for Unanswered {
 }
 
 impl core::error::Error for Unanswered {}
+
+/// A caller can time out before its reply arrives. Release any handles it would have owned.
+pub(crate) fn deliver<T>(to: &Sender<T>, value: T) {
+    if let Err(disconnected) = to.send(value) {
+        drop(disconnected.into_inner());
+    }
+}
+
+/// Best-effort notifications must never block the driver, even when the queue fills.
+pub(crate) fn try_deliver<T>(to: &Sender<T>, value: T) {
+    match to.try_send(value) {
+        Ok(()) => {}
+        Err(TrySendError::Full(value) | TrySendError::Disconnected(value)) => drop(value),
+    }
+}
 
 /// The next item of `from` within `within`, waiting for `what`: `Ok(None)` once every sender is
 /// gone and every item read (the loop stopped, or it said all it will).

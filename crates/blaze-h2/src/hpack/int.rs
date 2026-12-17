@@ -15,7 +15,7 @@
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure};
 
-use super::HpackFault;
+use super::{HpackFault, low_byte};
 
 /// The prefix mask of an `n`-bit prefix, `n` in 1..=8.
 fn mask(n: u8) -> Option<u32> {
@@ -23,12 +23,6 @@ fn mask(n: u8) -> Option<u32> {
         return None;
     }
     1u32.checked_shl(u32::from(n))?.checked_sub(1)
-}
-
-/// The low byte of `v`.
-fn low_byte(v: u32) -> u8 {
-    let [low, ..] = v.to_le_bytes();
-    low
 }
 
 /// Appends `value` with an `n`-bit prefix (`n` in 1..=8) to `out`, the bits above the prefix in
@@ -69,17 +63,21 @@ pub fn get_int(input: &[u8], at: &mut usize, n: u8) -> Result<u32, HpackFault> {
     if prefix < mask {
         return Ok(prefix);
     }
-    let mut value = u64::from(mask);
-    // Five continuation groups carry 35 bits, including any excess high bits.
+    let mut value = mask;
+    // Only four bits of the fifth continuation group fit in a u32.
     for shift in [0u32, 7, 14, 21, 28] {
         let Some(&byte) = input.get(*at) else {
             return Err(HpackFault::Truncated);
         };
         *at = at.checked_add(1).ok_or(HpackFault::IntegerOverflow)?;
-        value += u64::from(byte & 0x7f) << shift;
+        let group = u32::from(byte & 0x7f);
+        if shift == 28 && group > 15 {
+            return Err(HpackFault::IntegerOverflow);
+        }
+        value = value.checked_add(group << shift).ok_or(HpackFault::IntegerOverflow)?;
         if byte & 0x80 == 0 {
             // Section 5.1 permits zero groups within the encoded length limit.
-            return u32::try_from(value).map_err(|_| HpackFault::IntegerOverflow);
+            return Ok(value);
         }
     }
     Err(HpackFault::IntegerOverflow)

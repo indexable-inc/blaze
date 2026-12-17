@@ -6,7 +6,7 @@ use blaze_own::{SharedAlloc, Vec};
 use blaze_tls::{AEAD_TAG_LEN, MAX_QUIC_TRANSPORT_PARAMS_LEN, QuicPacketKeys};
 
 use crate::config::TransportConfig;
-use crate::types::{ConnectionId, Dir, MAX_CID_LEN, Side, StreamId, TransportErrorCode};
+use crate::types::{ConnectionId, Dir, MAX_CID_LEN, Side, StreamId, TransportErrorCode, TransportFailure};
 use crate::varint::{VARINT_MAX, VarInt};
 
 /// QUIC version 1 wire identifier (RFC 9000 §15).
@@ -80,7 +80,8 @@ pub fn inspect_packet(datagram: &[u8], local_cid_len: usize) -> Result<PacketHea
     let &first = datagram.first().ok_or(())?;
     if first & 0x80 != 0 {
         // Long header (RFC 9000 §17.2)
-        let version = u32::from_be_bytes(datagram.get(1..5).ok_or(())?.try_into().map_err(|_| ())?);
+        let [_, a, b, c, d, ..] = datagram else { return Err(()) };
+        let version = u32::from_be_bytes([*a, *b, *c, *d]);
         // Only interpret version-specific bits for QUIC v1.
         if version == QUIC_VERSION_1 && (first & 0x40) == 0 {
             return Err(());
@@ -117,7 +118,7 @@ pub fn inspect_packet(datagram: &[u8], local_cid_len: usize) -> Result<PacketHea
 
         let (pkt_len, n) = VarInt::decode(datagram.get(pos..).ok_or(())?).ok_or(())?;
         pos = pos.checked_add(n).ok_or(())?;
-        let payload_len = usize::try_from(pkt_len.into_inner()).map_err(|_| ())?;
+        let Ok(payload_len) = usize::try_from(pkt_len.into_inner()) else { return Err(()) };
         let packet_end = pos.checked_add(payload_len).ok_or(())?;
         if payload_len < 4 + 16 || packet_end > datagram.len() {
             return Err(());
@@ -140,7 +141,8 @@ pub fn inspect_packet(datagram: &[u8], local_cid_len: usize) -> Result<PacketHea
 fn read_token(packet: &[u8], pos: usize) -> Result<(&[u8], usize), ()> {
     let (len, n) = VarInt::decode(packet.get(pos..).ok_or(())?).ok_or(())?;
     let start = pos.checked_add(n).ok_or(())?;
-    let end = start.checked_add(usize::try_from(len.into_inner()).map_err(|_| ())?).ok_or(())?;
+    let Ok(len) = usize::try_from(len.into_inner()) else { return Err(()) };
+    let end = start.checked_add(len).ok_or(())?;
     Ok((packet.get(start..end).ok_or(())?, end))
 }
 
@@ -187,8 +189,10 @@ pub fn decode_packet_number(largest_pn: Option<u64>, truncated_pn: u64, pn_nbits
 /// Failure cause when unprotecting and decrypting a QUIC packet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OpenPacketError {
-    /// AEAD tag or truncation failure (packet is silently ignored per RFC 9001 §5.5).
+    /// Truncated or invalid packet envelope.
     DecryptFailed,
+    /// Packet authentication failed. Discard just like an invalid envelope.
+    Record(blaze_tls::RecordError),
     /// Authenticated header violated RFC 9000 §17.2/§17.3 (non-zero reserved bits).
     ProtocolViolation,
 }
@@ -218,8 +222,9 @@ pub fn unprotect_and_open(
         return Err(DecryptFailed);
     }
     let sample_start = pn_offset.checked_add(4).ok_or(DecryptFailed)?;
+    let short = |_: core::array::TryFromSliceError| DecryptFailed;
     let sample = packet.get(sample_start..).and_then(|tail| tail.get(..16))
-        .ok_or(DecryptFailed)?.try_into().map_err(|_| DecryptFailed)?;
+        .ok_or(DecryptFailed)?.try_into().map_err(short)?;
     let mask = keys.header_protection_mask(sample);
     let (&first_mask, pn_mask) = mask.split_first().ok_or(DecryptFailed)?;
     let first = packet.first_mut().ok_or(DecryptFailed)?;
@@ -247,9 +252,9 @@ pub fn unprotect_and_open(
         return Err(DecryptFailed);
     }
     let (ciphertext, tag) = packet.split_at_mut(ct_end);
-    let tag: &[u8; AEAD_TAG_LEN] = (&*tag).try_into().map_err(|_| DecryptFailed)?;
+    let tag: &[u8; AEAD_TAG_LEN] = (&*tag).try_into().map_err(short)?;
     let (aad, body) = ciphertext.split_at_mut(payload_start);
-    keys.open_in_place(pn, aad, body, tag).map_err(|_| DecryptFailed)?;
+    keys.open_in_place(pn, aad, body, tag).map_err(OpenPacketError::Record)?;
     if body.is_empty() {
         return Err(OpenPacketError::ProtocolViolation);
     }
@@ -700,8 +705,9 @@ impl TransportParams {
             // Both varints have been consumed, so the two-byte minimum holds.
             *seen_ids.get_mut(seen_count).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)? = id_val;
             seen_count = seen_count.checked_add(1).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
-            let len_u = usize::try_from(len.into_inner())
-                .map_err(|_| TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
+            let Ok(len_u) = usize::try_from(len.into_inner()) else {
+                return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+            };
             let val = bytes.get(..len_u).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
             bytes = bytes.get(len_u..).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
 
@@ -723,7 +729,9 @@ impl TransportParams {
                 }
                 TP_MAX_IDLE_TIMEOUT => tp.max_idle_timeout_ms = read_vi(val)?,
                 TP_STATELESS_RESET_TOKEN => {
-                    let token = val.try_into().map_err(|_| TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
+                    let Ok(token) = <[u8; 16]>::try_from(val) else {
+                        return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+                    };
                     tp.stateless_reset_token = Some(StatelessResetToken(token));
                 }
                 TP_DISABLE_ACTIVE_MIGRATION => {
@@ -989,14 +997,34 @@ impl Frame<'_, '_> {
     }
 }
 
+// Both CRYPTO and STREAM constrain the end offset to the QUIC varint domain.
+fn frame_data_len(offset: u64, data: &[u8]) -> Result<u64, TransportErrorCode> {
+    let len = u64::try_from(data.len()).map_err(TransportErrorCode::frame_length)?;
+    if offset.checked_add(len).is_some_and(|end| end <= VARINT_MAX) {
+        Ok(len)
+    } else {
+        Err(TransportErrorCode::FRAME_ENCODING_ERROR)
+    }
+}
+
 /// Decode one QUIC frame from `bytes`, returning `(frame, bytes_consumed)`.
 pub fn decode_frame<'a, 'alloc>(
     bytes: &'a [u8],
     alloc: SharedAlloc<'alloc>,
 ) -> Result<(Frame<'a, 'alloc>, usize), TransportErrorCode> {
+    decode_frame_inner(bytes, alloc).map_err(|failure| match failure {
+        TransportFailure::Code(code) => code,
+        TransportFailure::Allocation(_) => TransportErrorCode::INTERNAL_ERROR,
+    })
+}
+
+pub(crate) fn decode_frame_inner<'a, 'alloc>(
+    bytes: &'a [u8],
+    alloc: SharedAlloc<'alloc>,
+) -> Result<(Frame<'a, 'alloc>, usize), TransportFailure> {
     let mut pos = 0usize;
     if bytes.len() > MAX_UDP_PAYLOAD {
-        return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
+        return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
     }
     let take_vi = |pos: &mut usize| -> Result<VarInt, TransportErrorCode> {
         let slice = bytes.get(*pos..).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
@@ -1011,10 +1039,15 @@ pub fn decode_frame<'a, 'alloc>(
         Ok(slice)
     };
 
+    let take_vector = |pos: &mut usize| {
+        let len = usize::try_from(take_vi(pos)?.into_inner()).map_err(TransportErrorCode::frame_length)?;
+        take_bytes(pos, len)
+    };
+
     // RFC 9000 §12.4 requires the shortest encoding only for the frame type.
     let frame_type = take_vi(&mut pos)?;
     if pos != frame_type.encoded_len() {
-        return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
+        return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
     }
     let ty = frame_type.into_inner();
     match ty {
@@ -1036,16 +1069,16 @@ pub fn decode_frame<'a, 'alloc>(
                 .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
             let min_bytes = range_count.checked_mul(2).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
             let remaining = bytes.len().checked_sub(pos).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            let needed = usize::try_from(min_bytes).map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
+            let needed = usize::try_from(min_bytes).map_err(TransportErrorCode::frame_length)?;
             // ACK_ECN also needs three counters, at least one byte each.
             let tail = if ty == FRAME_ACK_ECN { 3 } else { 0 };
             if min_bytes > smallest || needed.saturating_add(tail) > remaining {
-                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
+                return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
             }
-            let count = usize::try_from(range_count).map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
+            let count = needed / 2;
             let capacity = count.checked_add(1).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
             let mut ranges = Vec::new_in(alloc);
-            ranges.try_reserve_exact(capacity).map_err(|_| TransportErrorCode::INTERNAL_ERROR)?;
+            ranges.try_reserve_exact(capacity)?;
             ranges.push((smallest, largest));
             for _ in 0..range_count {
                 let gap = take_vi(&mut pos)?.into_inner();
@@ -1078,22 +1111,15 @@ pub fn decode_frame<'a, 'alloc>(
         }
         FRAME_CRYPTO => {
             let offset = take_vi(&mut pos)?.into_inner();
-            let len = usize::try_from(take_vi(&mut pos)?.into_inner())
-                .map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            let data = take_bytes(&mut pos, len)?;
-            let len = u64::try_from(data.len()).map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            if !offset.checked_add(len).is_some_and(|end| end <= VARINT_MAX) {
-                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
-            }
+            let data = take_vector(&mut pos)?;
+            frame_data_len(offset, data)?;
             Ok((Frame::Crypto { offset, data }, pos))
         }
         FRAME_NEW_TOKEN => {
-            let len = usize::try_from(take_vi(&mut pos)?.into_inner())
-                .map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            if len == 0 {
-                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
+            let tok = take_vector(&mut pos)?;
+            if tok.is_empty() {
+                return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
             }
-            let tok = take_bytes(&mut pos, len)?;
             Ok((Frame::NewToken(tok), pos))
         }
         0x08..=0x0f => {
@@ -1103,17 +1129,12 @@ pub fn decode_frame<'a, 'alloc>(
             let id = StreamId::from(take_vi(&mut pos)?);
             let offset = if has_off { take_vi(&mut pos)?.into_inner() } else { 0 };
             let data = if has_len {
-                let len = usize::try_from(take_vi(&mut pos)?.into_inner())
-                    .map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-                take_bytes(&mut pos, len)?
+                take_vector(&mut pos)?
             } else {
                 let rem = bytes.len().checked_sub(pos).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
                 take_bytes(&mut pos, rem)?
             };
-            let len = u64::try_from(data.len()).map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            if !offset.checked_add(len).is_some_and(|end| end <= VARINT_MAX) {
-                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
-            }
+            frame_data_len(offset, data)?;
             Ok((Frame::Stream { id, offset, fin, data }, pos))
         }
         FRAME_MAX_DATA => Ok((Frame::MaxData(take_vi(&mut pos)?.into_inner()), pos)),
@@ -1122,50 +1143,40 @@ pub fn decode_frame<'a, 'alloc>(
             let limit = take_vi(&mut pos)?.into_inner();
             Ok((Frame::MaxStreamData { id, limit }, pos))
         }
-        FRAME_MAX_STREAMS_BIDI => {
-            let limit = take_vi(&mut pos)?.into_inner();
-            if limit > MAX_STREAM_COUNT {
-                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
-            }
-            Ok((Frame::MaxStreams { dir: Dir::Bi, limit }, pos))
-        }
-        FRAME_MAX_STREAMS_UNI => {
-            let limit = take_vi(&mut pos)?.into_inner();
-            if limit > MAX_STREAM_COUNT {
-                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
-            }
-            Ok((Frame::MaxStreams { dir: Dir::Uni, limit }, pos))
-        }
         FRAME_DATA_BLOCKED => Ok((Frame::DataBlocked(take_vi(&mut pos)?.into_inner()), pos)),
         FRAME_STREAM_DATA_BLOCKED => {
             let id = StreamId::from(take_vi(&mut pos)?);
             let limit = take_vi(&mut pos)?.into_inner();
             Ok((Frame::StreamDataBlocked { id, limit }, pos))
         }
-        FRAME_STREAMS_BLOCKED_BIDI => {
+        FRAME_MAX_STREAMS_BIDI | FRAME_MAX_STREAMS_UNI
+        | FRAME_STREAMS_BLOCKED_BIDI | FRAME_STREAMS_BLOCKED_UNI => {
             let limit = take_vi(&mut pos)?.into_inner();
             if limit > MAX_STREAM_COUNT {
-                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
+                return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
             }
-            Ok((Frame::StreamsBlocked { dir: Dir::Bi, limit }, pos))
-        }
-        FRAME_STREAMS_BLOCKED_UNI => {
-            let limit = take_vi(&mut pos)?.into_inner();
-            if limit > MAX_STREAM_COUNT {
-                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
-            }
-            Ok((Frame::StreamsBlocked { dir: Dir::Uni, limit }, pos))
+            let dir = if matches!(ty, FRAME_MAX_STREAMS_BIDI | FRAME_STREAMS_BLOCKED_BIDI) {
+                Dir::Bi
+            } else {
+                Dir::Uni
+            };
+            let frame = if matches!(ty, FRAME_MAX_STREAMS_BIDI | FRAME_MAX_STREAMS_UNI) {
+                Frame::MaxStreams { dir, limit }
+            } else {
+                Frame::StreamsBlocked { dir, limit }
+            };
+            Ok((frame, pos))
         }
         FRAME_NEW_CONNECTION_ID => {
             let seq = take_vi(&mut pos)?.into_inner();
             let retire_prior_to = take_vi(&mut pos)?.into_inner();
             if retire_prior_to > seq {
-                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
+                return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
             }
             let cid_len = usize::from(*take_bytes(&mut pos, 1)?.first()
                 .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?);
             if !(1..=MAX_CID_LEN).contains(&cid_len) {
-                return Err(TransportErrorCode::FRAME_ENCODING_ERROR);
+                return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
             }
             let cid_bytes = take_bytes(&mut pos, cid_len)?;
             let cid =
@@ -1177,29 +1188,22 @@ pub fn decode_frame<'a, 'alloc>(
             let seq = take_vi(&mut pos)?.into_inner();
             Ok((Frame::RetireConnectionId(seq), pos))
         }
-        FRAME_PATH_CHALLENGE => {
-            let raw = take_bytes(&mut pos, 8)?;
-            let arr: [u8; 8] = raw.try_into().map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            Ok((Frame::PathChallenge(arr), pos))
-        }
-        FRAME_PATH_RESPONSE => {
-            let raw = take_bytes(&mut pos, 8)?;
-            let arr: [u8; 8] = raw.try_into().map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            Ok((Frame::PathResponse(arr), pos))
+        FRAME_PATH_CHALLENGE | FRAME_PATH_RESPONSE => {
+            let Ok(data) = <[u8; 8]>::try_from(take_bytes(&mut pos, 8)?) else {
+                return Err(TransportErrorCode::FRAME_ENCODING_ERROR.into());
+            };
+            let frame = if ty == FRAME_PATH_CHALLENGE { Frame::PathChallenge(data) } else { Frame::PathResponse(data) };
+            Ok((frame, pos))
         }
         FRAME_CONNECTION_CLOSE_TRANSPORT => {
             let error_code = TransportErrorCode(take_vi(&mut pos)?.into_inner());
             let frame_type = take_vi(&mut pos)?.into_inner();
-            let reason_len = usize::try_from(take_vi(&mut pos)?.into_inner())
-                .map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            let reason = take_bytes(&mut pos, reason_len)?;
+            let reason = take_vector(&mut pos)?;
             Ok((Frame::ConnectionCloseTransport { error_code, frame_type, reason }, pos))
         }
         FRAME_CONNECTION_CLOSE_APP => {
             let error_code = take_vi(&mut pos)?;
-            let reason_len = usize::try_from(take_vi(&mut pos)?.into_inner())
-                .map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            let reason = take_bytes(&mut pos, reason_len)?;
+            let reason = take_vector(&mut pos)?;
             Ok((Frame::ConnectionCloseApp { error_code, reason }, pos))
         }
         FRAME_HANDSHAKE_DONE => Ok((Frame::HandshakeDone, pos)),
@@ -1209,12 +1213,10 @@ pub fn decode_frame<'a, 'alloc>(
             Ok((Frame::Datagram { data, encoded_len: pos }, pos))
         }
         FRAME_DATAGRAM_LEN => {
-            let len = usize::try_from(take_vi(&mut pos)?.into_inner())
-                .map_err(|_| TransportErrorCode::FRAME_ENCODING_ERROR)?;
-            let data = take_bytes(&mut pos, len)?;
+            let data = take_vector(&mut pos)?;
             Ok((Frame::Datagram { data, encoded_len: pos }, pos))
         }
-        _ => Err(TransportErrorCode::FRAME_ENCODING_ERROR),
+        _ => Err(TransportErrorCode::FRAME_ENCODING_ERROR.into()),
     }
 }
 
@@ -1293,10 +1295,7 @@ pub fn put_ack<A: core::alloc::Allocator>(
 }
 
 pub fn put_crypto<A: core::alloc::Allocator>(out: &mut Vec<u8, A>, offset: u64, data: &[u8]) {
-    let Ok(len) = u64::try_from(data.len()) else { return };
-    if !offset.checked_add(len).is_some_and(|end| end <= VARINT_MAX) {
-        return;
-    }
+    let Ok(len) = frame_data_len(offset, data) else { return };
     append_frame(out, &[FRAME_CRYPTO, offset, len], data);
 }
 
@@ -1307,20 +1306,11 @@ pub fn put_stream<A: core::alloc::Allocator>(
     fin: bool,
     data: &[u8],
 ) {
-    let Ok(len) = u64::try_from(data.len()) else { return };
-    if !offset.checked_add(len).is_some_and(|end| end <= VARINT_MAX) {
-        return;
-    }
+    let Ok(len) = frame_data_len(offset, data) else { return };
     // Always include OFF (when > 0) and LEN bit so multiple frames can share one packet.
-    let mut ty = FRAME_STREAM_BASE | 0x02;
+    let ty = FRAME_STREAM_BASE | 0x02 | u64::from(fin);
     if offset > 0 {
-        ty |= 0x04;
-    }
-    if fin {
-        ty |= 0x01;
-    }
-    if offset > 0 {
-        append_frame(out, &[ty, u64::from(id), offset, len], data);
+        append_frame(out, &[ty | 0x04, u64::from(id), offset, len], data);
     } else {
         append_frame(out, &[ty, u64::from(id), len], data);
     }

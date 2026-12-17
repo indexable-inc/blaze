@@ -17,7 +17,7 @@
 use core::{fmt, time::Duration};
 use std::sync::Arc as StdArc;
 
-use blaze_own::{Arc, Box as OwnBox, FixedVec, SharedAlloc, String, Vec, format_in};
+use blaze_own::{Arc, Box as OwnBox, FixedVec, SharedAlloc, String, Vec};
 use blaze_quic::TransportConfig;
 use blaze_tls::{
     CertVerifier, MAX_SERIALIZED_TICKET_LEN, OwnedPublicKey, QuicTicketData, ServerName,
@@ -297,8 +297,8 @@ pub(crate) struct Client<'a> {
 }
 
 /// A config error, its words in `alloc`.
-fn config_error<'a>(alloc: SharedAlloc<'a>, why: fmt::Arguments<'_>) -> Error<'a> {
-    Error { peer: None, step: Step::Config, why: format_in!(alloc, "{why}") }
+pub(super) fn config_error<'a>(alloc: SharedAlloc<'a>, why: fmt::Arguments<'_>) -> Error<'a> {
+    super::endpoint::error(alloc, None, Step::Config, why)
 }
 
 /// `blaze-quic`'s transport config of `limits`.
@@ -323,8 +323,8 @@ pub fn server_tls<'a>(
     if !tls.alpn.push(ALPN) {
         return Err(config_error(alloc, format_args!("server TLS refused the h3 ALPN")));
     }
-    let ticket_key = crate::roots::os_random_32().map_err(|()| {
-        config_error(alloc, format_args!("OS random for server ticket key failed"))
+    let ticket_key = crate::roots::os_random::<32>().map_err(|why| {
+        config_error(alloc, format_args!("OS random for server ticket key failed: {why}"))
     })?;
     tls.ticket_key = ticket_key;
     tls.accept_early_data = true;

@@ -72,7 +72,7 @@
 //! [`BIND_WAIT`], and the spawn to [`START_WAIT`].
 
 use core::{
-    fmt::{self, Write as _},
+    fmt,
     mem,
     net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicU64, Ordering},
@@ -85,7 +85,7 @@ use blaze_core::{
     dgram::{Batch, DgramError, Ecn, Options as DgramOptions, Slots},
     sockopt::{Ask as SockAsk, UdpOptions},
 };
-use blaze_own::{Arc, BTreeMap, BTreeSet, CollectIn, SharedAlloc, String, Vec, VecDeque};
+use blaze_own::{Arc, BTreeMap, BTreeSet, CollectIn, SharedAlloc, String, Vec, VecDeque, format_in, format_into};
 
 use crate::{
     Client, Completion, ConnId, Error, Event, Io, Kind, NetDone, Request, RequestId,
@@ -298,14 +298,6 @@ impl<'a> Loop<'a> {
         String::from_str_in(what, self.alloc)
     }
 
-    /// `what` as it displays, in the client's allocator.
-    fn said(&self, what: impl fmt::Display) -> String<SharedAlloc<'a>> {
-        let mut it = String::new_in(self.alloc);
-        // Writing to a `String` never fails.
-        _ = write!(it, "{what}");
-        it
-    }
-
     /// Queues `request` as `id`, unique among this loop's requests; with `until`, a deadline of
     /// its asker's on the driver's clock, past which it ends in [`Told::TimedOut`]. An id in
     /// use ends it at once in [`Event::Failed`] ([`Kind::InUse`]), leaving the other be.
@@ -332,10 +324,7 @@ impl<'a> Loop<'a> {
         }
         #[cfg(test)]
         if self.plant == Plant::StaleClock {
-            match self.client.request(id, request) {
-                Ok(()) => _ = self.running.insert(id, until),
-                Err(error) => self.told.push_back(Told::Event(Event::Failed { request: id, error })),
-            }
+            self.start_request(id, request, until);
             return;
         }
         self.queued_ids.insert(id);
@@ -364,6 +353,15 @@ impl<'a> Loop<'a> {
         self.effects.push(Effect::Timer { after, tag });
     }
 
+    fn start_request(&mut self, id: RequestId, request: Request<'a>, until: Option<Duration>) {
+        match self.client.request(id, request) {
+            Ok(()) => {
+                self.running.insert(id, until);
+            }
+            Err(error) => self.told.push_back(Told::Event(Event::Failed { request: id, error })),
+        }
+    }
+
     /// Starts queued requests while fewer than `most` are in the client: whether it started any.
     /// Called only from [`Loop::step`], after the client's clock is moved to now.
     fn fill(&mut self) -> bool {
@@ -372,12 +370,7 @@ impl<'a> Loop<'a> {
             let Some((id, request, until)) = self.queued.pop_front() else { break };
             self.queued_ids.remove(&id);
             any = true;
-            match self.client.request(id, request) {
-                Ok(()) => {
-                    self.running.insert(id, until);
-                }
-                Err(error) => self.told.push_back(Told::Event(Event::Failed { request: id, error })),
-            }
+            self.start_request(id, request, until);
         }
         any
     }
@@ -571,9 +564,9 @@ impl<'a> Loop<'a> {
 
     /// Why `what` on `conn` was not asked of the system.
     fn not_open(&self, conn: ConnId, what: &str) -> String<SharedAlloc<'a>> {
-        self.said(format_args!(
+        format_in!(self.alloc,
             "{conn:?} is not open in blaze-http's driver: a {what} asked before its connect completed or after its close (the client's driver contract)"
-        ))
+        )
     }
 
     fn driver_error(&self, url: String<SharedAlloc<'a>>, why: &str) -> Error<'a> {
@@ -682,7 +675,7 @@ impl<'a> Loop<'a> {
                         return self.connect(conn, rest, String::new_in(self.alloc));
                     }
                     NetDone::Resolved(_) => self.text("the name resolved to no address"),
-                    NetDone::Unresolved(unresolved) => self.said(&unresolved),
+                    NetDone::Unresolved(unresolved) => format_in!(self.alloc, "{unresolved}"),
                     NetDone::Failed(error) => self.text(&error.0),
                     NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                         | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
@@ -703,7 +696,7 @@ impl<'a> Loop<'a> {
                         Completion::ResolveFailed { conn, why: self.text("too many resolved addresses") }
                     }
                     NetDone::Resolved(at) => Completion::Resolved { conn, addresses: at.iter().map(SocketAddr::ip).collect_in(self.alloc) },
-                    NetDone::Unresolved(unresolved) => Completion::ResolveFailed { conn, why: self.said(&unresolved) },
+                    NetDone::Unresolved(unresolved) => Completion::ResolveFailed { conn, why: format_in!(self.alloc, "{unresolved}") },
                     NetDone::Failed(error) => Completion::ResolveFailed { conn, why: self.text(&error.0) },
                     NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                         | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
@@ -733,7 +726,7 @@ impl<'a> Loop<'a> {
                         tried.push_str("; ");
                     }
                     // Bound diagnostics per address, including driver-supplied error text.
-                    _ = write!(tried, "{at}: {:.256}", error.0);
+                    format_into!(&mut tried, "{at}: {:.256}", error.0);
                     self.connect(conn, rest, tried);
                 }
                 NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
@@ -1040,26 +1033,18 @@ impl Handle {
         // (`START_WAIT`) and returned its own error.
         let thread = crate::driver_thread("blaze-http h1").spawn(move || {
             // No file effect is asked: the root is never read.
-            let mut driver = match effects::native(std::path::Path::new("/"), 1) {
-                Ok(it) => it,
+            let start = || {
+                let mut driver = effects::native(std::path::Path::new("/"), 1).map_err(SpawnError::Driver)?;
+                let waker = driver.waker().ok_or(SpawnError::NoWaker)?;
+                let peer = peer.map(|cfg| PeerState::new(&mut driver, cfg, most)).transpose()?;
+                Ok((driver, waker, peer))
+            };
+            let (mut driver, waker, peer) = match start() {
+                Ok(started) => started,
                 Err(error) => {
-                    _ = ready_to.send(Err(SpawnError::Driver(error)));
+                    mailbox::deliver(&ready_to, Err(error));
                     return;
                 }
-            };
-            let Some(waker) = driver.waker() else {
-                _ = ready_to.send(Err(SpawnError::NoWaker));
-                return;
-            };
-            let peer = match peer {
-                None => None,
-                Some(cfg) => match PeerState::new(&mut driver, cfg, most) {
-                    Ok(it) => Some(it),
-                    Err(error) => {
-                        _ = ready_to.send(Err(error));
-                        return;
-                    }
-                },
             };
             let shared = Arc::new_in(Shared { inbox: Inbox::new(waker), retries: AtomicU64::new(0) }, alloc);
             if ready_to.send(Ok(Arc::clone(&shared))).is_err() {
@@ -1267,8 +1252,7 @@ impl PeerState {
                 for (head, raw) in batch.each() {
                     // A datagram of another size is no `HAS` reply: not this probe's answer.
                     if let Ok(arr) = <&[u8; MAX_UDP_REPLY]>::try_from(raw) {
-                        // Unbounded: never full; a receiver gone wants nothing more.
-                        _ = self.events.try_send(FetchEvent::Datagram { from: head.peer, bytes: *arr });
+                        mailbox::try_deliver(&self.events, FetchEvent::Datagram { from: head.peer, bytes: *arr });
                     }
                 }
                 batch.clear();
@@ -1303,8 +1287,7 @@ impl PeerState {
     fn stop_probing(&mut self, why: ProbeStopped) {
         if let UdpState::Ready { sock } = self.udp {
             self.udp = UdpState::Stopped { sock };
-            // Unbounded: never full; a receiver gone wants nothing more.
-            _ = self.events.try_send(FetchEvent::ProbeStopped { why });
+            mailbox::try_deliver(&self.events, FetchEvent::ProbeStopped { why });
         }
     }
 }
@@ -1527,7 +1510,7 @@ fn tell(
             if let Some(woke) = sleeps.remove(key) {
                 // A sleeper that went away has nothing to wake; its one slot is empty, so the
                 // loop's thread never waits here.
-                _ = woke.try_send(());
+                mailbox::try_deliver(&woke, ());
             }
             return;
         }
@@ -1537,7 +1520,7 @@ fn tell(
     let mut ended_key = None;
     match (asker, told) {
         // An asker that went away has posted its cancel, which the loop reads next.
-        (Asker::Events(events), Told::Event(event)) => _ = events.send(event),
+        (Asker::Events(events), Told::Event(event)) => mailbox::deliver(events, event),
         (Asker::Events(_), Told::TimedOut(_) | Told::Woke(_)) => {}
         (Asker::Collect { key, to, head, body }, told) => {
             let fetched = match told {
@@ -1570,17 +1553,10 @@ fn tell(
             };
             if let Some(fetched) = fetched {
                 match to {
-                    CollectTo::Direct(to) => match to.try_send((*key, fetched)) {
-                        // A reader that is gone wants nothing more.
-                        Ok(()) | Err(chan::TrySendError::Disconnected(_)) => {}
-                        // A caller-provided bounded channel cannot accept the answer.
-                        // Never block unrelated requests on that reader.
-                        Err(chan::TrySendError::Full(_)) => {}
-                    },
+                    CollectTo::Direct(to) => mailbox::try_deliver(to, (*key, fetched)),
                     CollectTo::Unified => {
                         if let Some(events) = unified {
-                            // Unbounded: never full; a receiver gone wants nothing more.
-                            _ = events.try_send(FetchEvent::Http { key: *key, fetched });
+                            mailbox::try_deliver(events, FetchEvent::Http { key: *key, fetched });
                         }
                     }
                 }

@@ -76,11 +76,15 @@ pub enum Why {
     /// A repeated `Location` or one that is no absolute URL, `//authority/path` or `/path` (relative paths are
     /// not followed), or that names a user.
     Location,
+    /// The Location field could not be decoded.
+    LocationEncoding(core::str::Utf8Error),
     /// A redirect to another scheme, which the policy refuses (`https` to `http` most of all).
     RedirectScheme,
     /// A redirect to another origin, which the policy refuses.
     RedirectOrigin,
 
+    /// A wire length or offset does not fit its destination type.
+    Size(core::num::TryFromIntError),
     /// A buffer could not be had.
     Alloc(AllocFailure),
 }
@@ -123,8 +127,10 @@ impl fmt::Display for Error {
             Why::RedirectsOver { most } => write!(f, "more than {most} redirects"),
             Why::NoLocation => f.write_str("a redirect with no Location"),
             Why::Location => f.write_str("an invalid or repeated Location"),
+            Why::LocationEncoding(error) => write!(f, "invalid Location encoding: {error}"),
             Why::RedirectScheme => f.write_str("a redirect to another scheme"),
             Why::RedirectOrigin => f.write_str("a redirect to another origin"),
+            Why::Size(error) => write!(f, "HTTP message size or offset: {error}"),
             Why::Alloc(failure) => write!(f, "{failure}"),
         }
     }

@@ -323,6 +323,32 @@ impl AlpnList {
     }
 }
 
+pub(crate) fn x25519_secret(sk: &[u8; 32], peer: &[u8]) -> Result<ZeroizeArray<32>, HandshakeError> {
+    let Ok(pk) = <[u8; 32]>::try_from(peer) else {
+        return Err(HandshakeError::InvalidKeyShare);
+    };
+    x25519_checked(*sk, pk).map(ZeroizeArray)
+        .map_err(|blaze_pqc::x25519::WeakSharedSecret| HandshakeError::InvalidKeyShare)
+}
+
+/// The hybrid server share is an ML-KEM ciphertext followed by an X25519 key.
+pub(crate) fn hybrid_client_secret(
+    dk: &MlKem768DecapKey,
+    sk: &[u8; 32],
+    peer: &[u8],
+    out: &mut [u8; 64],
+) -> Result<usize, HandshakeError> {
+    let ct = peer.get(..MLKEM768_CT_LEN).ok_or(HandshakeError::InvalidKeyShare)?;
+    let x = peer.get(MLKEM768_CT_LEN..).ok_or(HandshakeError::InvalidKeyShare)?;
+    let ct = MlKem768Ciphertext::from_bytes(ct).map_err(HandshakeError::MlKem)?;
+    let x_ss = x25519_secret(sk, x)?;
+    let ml_ss = dk.decapsulate(&ct);
+    let mut secret = Writer::new(out);
+    secret.push_slice(ml_ss.as_bytes())?;
+    secret.push_slice(&x_ss.0)?;
+    Ok(secret.pos)
+}
+
 /// Ephemeral client key shares kept only until `ServerHello` completes key agreement.
 struct EphemeralKeys {
     x25519_sk: Option<[u8; 32]>,
@@ -379,9 +405,7 @@ impl Drop for EphemeralKeys {
 
 /// Encode a TLS uint24 without discarding the high byte of an oversized length.
 pub(crate) fn u24_bytes(len: usize) -> Result<[u8; 3], HandshakeError> {
-    let [high, a, b, c] = u32::try_from(len)
-        .map_err(|_| HandshakeError::BufferTooSmall)?
-        .to_be_bytes();
+    let [high, a, b, c] = u32::try_from(len)?.to_be_bytes();
     if high != 0 {
         return Err(HandshakeError::BufferTooSmall);
     }
@@ -415,6 +439,16 @@ impl<'a> Writer<'a> {
         self.push_slice(&v.to_be_bytes())
     }
 
+    pub(crate) fn push_vec_u8(&mut self, bytes: &[u8]) -> Result<(), HandshakeError> {
+        self.push_u8(u8::try_from(bytes.len())?)?;
+        self.push_slice(bytes)
+    }
+
+    pub(crate) fn push_vec_u16(&mut self, bytes: &[u8]) -> Result<(), HandshakeError> {
+        self.push_u16(u16::try_from(bytes.len())?)?;
+        self.push_slice(bytes)
+    }
+
     pub(crate) fn push_slice(&mut self, src: &[u8]) -> Result<(), HandshakeError> {
         let end = self.pos.checked_add(src.len()).ok_or(HandshakeError::BufferTooSmall)?;
         self.buf.get_mut(self.pos..end).ok_or(HandshakeError::BufferTooSmall)?
@@ -438,7 +472,7 @@ impl<'a> Writer<'a> {
     pub(crate) fn patch_u16(&mut self, at: usize) -> Result<(), HandshakeError> {
         let end = at.checked_add(2).ok_or(HandshakeError::BufferTooSmall)?;
         let len = self.pos.checked_sub(end).ok_or(HandshakeError::BufferTooSmall)?;
-        let len_u16 = u16::try_from(len).map_err(|_| HandshakeError::BufferTooSmall)?;
+        let len_u16 = u16::try_from(len)?;
         self.buf.get_mut(at..end).ok_or(HandshakeError::BufferTooSmall)?
             .copy_from_slice(&len_u16.to_be_bytes());
         Ok(())
@@ -478,23 +512,26 @@ impl<'a> Reader<'a> {
         Ok(b)
     }
 
+    fn read_array<const N: usize>(&mut self, what: &'static str) -> Result<[u8; N], HandshakeError> {
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.read_exact(N, what)?);
+        Ok(bytes)
+    }
+
     pub(crate) fn read_u16(&mut self, what: &'static str) -> Result<u16, HandshakeError> {
-        let bytes = self.read_exact(2, what)?.try_into()
-            .map_err(|_| HandshakeError::MalformedMessage(what))?;
-        Ok(u16::from_be_bytes(bytes))
+        Ok(u16::from_be_bytes(self.read_array(what)?))
     }
 
     pub(crate) fn read_u24(&mut self, what: &'static str) -> Result<usize, HandshakeError> {
-        let [a, b, c] = <[u8; 3]>::try_from(self.read_exact(3, what)?)
-            .map_err(|_| HandshakeError::MalformedMessage(what))?;
-        usize::try_from(u32::from_be_bytes([0, a, b, c]))
-            .map_err(|_| HandshakeError::MalformedMessage(what))
+        let [a, b, c] = self.read_array::<3>(what)?;
+        let Ok(len) = usize::try_from(u32::from_be_bytes([0, a, b, c])) else {
+            return Err(HandshakeError::MalformedMessage(what));
+        };
+        Ok(len)
     }
 
     pub(crate) fn read_u32(&mut self, what: &'static str) -> Result<u32, HandshakeError> {
-        let bytes = self.read_exact(4, what)?.try_into()
-            .map_err(|_| HandshakeError::MalformedMessage(what))?;
-        Ok(u32::from_be_bytes(bytes))
+        Ok(u32::from_be_bytes(self.read_array(what)?))
     }
 
     pub(crate) fn read_exact(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], HandshakeError> {
@@ -802,9 +839,7 @@ impl HandshakeMachine {
             let ext_len_at = w.reserve_u16()?;
             let list_len_at = w.reserve_u16()?;
             w.push_u8(0)?; // host_name(0)
-            let name_len = u16::try_from(dns.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-            w.push_u16(name_len)?;
-            w.push_slice(dns.as_bytes())?;
+            w.push_vec_u16(dns.as_bytes())?;
             w.patch_u16(list_len_at)?;
             w.patch_u16(ext_len_at)?;
         }
@@ -854,9 +889,7 @@ impl HandshakeMachine {
             let list_len_at = w.reserve_u16()?;
             for i in 0..self.alpn_offered.count {
                 let proto = self.alpn_offered.get(i).ok_or(HandshakeError::InvalidAlpn)?;
-                let plen = u8::try_from(proto.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-                w.push_u8(plen)?;
-                w.push_slice(proto)?;
+                w.push_vec_u8(proto)?;
             }
             w.patch_u16(list_len_at)?;
             w.patch_u16(ext_len_at)?;
@@ -865,7 +898,7 @@ impl HandshakeMachine {
         // 6. cookie (if echoing from HelloRetryRequest)
         if let Some(c) = cookie {
             w.push_u16(EXT_COOKIE)?;
-            let c_len = u16::try_from(c.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
+            let c_len = u16::try_from(c.len())?;
             w.push_u16(c_len.checked_add(2).ok_or(HandshakeError::BufferTooSmall)?)?;
             w.push_u16(c_len)?;
             w.push_slice(c)?;
@@ -877,21 +910,15 @@ impl HandshakeMachine {
         let ks_list_at = w.reserve_u16()?;
         if let Some((group, share)) = hrr_single_share {
             w.push_u16(group.wire_code())?;
-            let slen = u16::try_from(share.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-            w.push_u16(slen)?;
-            w.push_slice(share)?;
+            w.push_vec_u16(share)?;
         } else {
             if let Some(hyb) = hybrid_share {
                 w.push_u16(NamedGroup::X25519MlKem768.wire_code())?;
-                let slen = u16::try_from(hyb.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-                w.push_u16(slen)?;
-                w.push_slice(hyb)?;
+                w.push_vec_u16(hyb)?;
             }
             if let Some(x) = x25519_share {
                 w.push_u16(NamedGroup::X25519.wire_code())?;
-                let slen = u16::try_from(x.len()).map_err(|_| HandshakeError::BufferTooSmall)?;
-                w.push_u16(slen)?;
-                w.push_slice(x)?;
+                w.push_vec_u16(x)?;
             }
         }
         w.patch_u16(ks_list_at)?;
@@ -1040,9 +1067,10 @@ impl HandshakeMachine {
                     if selected_version.is_some() {
                         return Err(HandshakeError::UnexpectedExtension(ext_type).into());
                     }
-                    let bytes = ext_data.try_into()
-                        .map_err(|_| HandshakeError::UnexpectedExtension(ext_type))?;
-                    selected_version = Some(u16::from_be_bytes(bytes));
+                    let &[hi, lo] = ext_data else {
+                        return Err(HandshakeError::UnexpectedExtension(ext_type).into());
+                    };
+                    selected_version = Some(u16::from_be_bytes([hi, lo]));
                 }
                 EXT_KEY_SHARE => {
                     if key_share_ext.is_some() {
@@ -1164,8 +1192,10 @@ impl HandshakeMachine {
         // Determine key share for ClientHello2.
         let mut share_buf = [0u8; 97]; // Largest unoffered share is uncompressed P-384.
         let hrr_single_share: Option<(NamedGroup, usize)> = if let Some(ks) = key_share_ext {
-            let bytes = ks.try_into()
-                .map_err(|_| HandshakeError::InvalidHelloRetryRequest("bad key_share len"))?;
+            let &[hi, lo] = ks else {
+                return Err(HandshakeError::InvalidHelloRetryRequest("bad key_share len").into());
+            };
+            let bytes = [hi, lo];
             let group_code = u16::from_be_bytes(bytes);
             let group = NamedGroup::from_wire(group_code)
                 .ok_or(HandshakeError::UnsupportedGroup(group_code))?;
@@ -1243,7 +1273,7 @@ impl HandshakeMachine {
             NamedGroup::Secp256r1 => {
                 let raw = derive32(b"p256");
                 let sk = ZeroizeArray(p256_scalar_from_random(raw.0));
-                let pk = p256_public_key(&sk.0).map_err(|_| HandshakeError::InvalidKeyShare)?;
+                let pk = p256_public_key(&sk.0)?;
                 self.ephemeral.p256_sk = Some(sk.0);
                 crate::copy_prefix(out, &pk)?;
                 Ok(65)
@@ -1256,7 +1286,7 @@ impl HandshakeMachine {
                     *dst = *src;
                 }
                 let sk = ZeroizeArray(p384_scalar_from_random(raw.0));
-                let pk = p384_public_key(&sk.0).map_err(|_| HandshakeError::InvalidKeyShare)?;
+                let pk = p384_public_key(&sk.0)?;
                 self.ephemeral.p384_sk = Some(sk.0);
                 *out = pk;
                 Ok(97)
@@ -1273,34 +1303,23 @@ impl HandshakeMachine {
         match group {
             NamedGroup::X25519 => {
                 let sk = self.ephemeral.x25519_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
-                let peer_pk: [u8; 32] =
-                    peer_share.try_into().map_err(|_| HandshakeError::InvalidKeyShare)?;
-                let ss = ZeroizeArray(
-                    x25519_checked(*sk, peer_pk).map_err(|_| HandshakeError::InvalidKeyShare)?,
-                );
+                let ss = x25519_secret(sk, peer_share)?;
                 crate::copy_prefix(out, &ss.0)?;
                 Ok(32)
             }
             NamedGroup::Secp256r1 => {
                 let sk = self.ephemeral.p256_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
-                let ss = ZeroizeArray(
-                    p256_ecdh(sk, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?,
-                );
+                let ss = ZeroizeArray(p256_ecdh(sk, peer_share)?);
                 crate::copy_prefix(out, &ss.0)?;
                 Ok(32)
             }
             NamedGroup::Secp384r1 => {
                 let sk = self.ephemeral.p384_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
-                let ss = ZeroizeArray(
-                    p384_ecdh(sk, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?,
-                );
+                let ss = ZeroizeArray(p384_ecdh(sk, peer_share)?);
                 crate::copy_prefix(out, &ss.0)?;
                 Ok(48)
             }
             NamedGroup::X25519MlKem768 => {
-                if peer_share.len() != MLKEM768_CT_LEN + 32 {
-                    return Err(HandshakeError::InvalidKeyShare);
-                }
                 let dk = self.ephemeral.mlkem_dk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
                 let x_sk = self
                     .ephemeral
@@ -1308,23 +1327,7 @@ impl HandshakeMachine {
                     .as_ref()
                     .ok_or(HandshakeError::InvalidKeyShare)?;
 
-                let ct_slice = peer_share.get(..MLKEM768_CT_LEN).ok_or(HandshakeError::InvalidKeyShare)?;
-                let x_slice = peer_share.get(MLKEM768_CT_LEN..).ok_or(HandshakeError::InvalidKeyShare)?;
-                let ct = MlKem768Ciphertext::from_bytes(ct_slice)
-                    .map_err(|_| HandshakeError::InvalidKeyShare)?;
-                let peer_x: [u8; 32] =
-                    x_slice.try_into().map_err(|_| HandshakeError::InvalidKeyShare)?;
-
-                let ml_ss = dk.decapsulate(&ct);
-                let x_ss = ZeroizeArray(
-                    x25519_checked(*x_sk, peer_x).map_err(|_| HandshakeError::InvalidKeyShare)?,
-                );
-
-                // draft-ietf-tls-ecdhe-mlkem: shared_secret = mlkem768_ss (32) || x25519_ss (32)
-                let mut secret = Writer::new(out);
-                secret.push_slice(ml_ss.as_bytes())?;
-                secret.push_slice(&x_ss.0)?;
-                Ok(64)
+                hybrid_client_secret(dk, x_sk, peer_share, out)
             }
         }
     }

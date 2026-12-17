@@ -150,7 +150,7 @@ impl<'a> Decoder<'a> {
                 read_string(block, at, &mut self.name, budget)?
             } else {
                 let (name, _) = lookup(&self.table, index)?;
-                let len = u64::try_from(name.len()).map_err(|_| HpackFault::IntegerOverflow)?;
+                let len = u64::try_from(name.len()).map_err(HpackFault::Conversion)?;
                 if len <= budget {
                     self.name.try_extend_from_slice(name)?;
                 }
@@ -171,7 +171,7 @@ fn lookup<'t>(table: &'t Table<'_>, index: u32) -> Result<(&'t [u8], &'t [u8]), 
     let missing = HpackFault::IndexOutOfRange { index, entries: STATIC_LEN.saturating_add(table.len()) };
     if index <= STATIC_LEN {
         let slot = index.checked_sub(1).ok_or(HpackFault::IndexZero)?;
-        let slot = usize::try_from(slot).map_err(|_| HpackFault::IntegerOverflow)?;
+        let slot = usize::try_from(slot).map_err(HpackFault::Conversion)?;
         return STATIC.get(slot).copied().ok_or(missing);
     }
     table.get(index.checked_sub(STATIC_LEN).ok_or(missing)?).ok_or(missing)
@@ -184,7 +184,7 @@ fn read_string(block: &[u8], at: &mut usize, into: &mut Vec<u8>, budget: u64) ->
     };
     let huffman = first & 0x80 != 0;
     let length = get_int(block, at, 7)?;
-    let len = usize::try_from(length).map_err(|_| HpackFault::IntegerOverflow)?;
+    let len = usize::try_from(length).map_err(HpackFault::Conversion)?;
     let end = at.checked_add(len).ok_or(HpackFault::Truncated)?;
     let Some(bytes) = block.get(*at..end) else {
         return Err(HpackFault::Truncated.into());
