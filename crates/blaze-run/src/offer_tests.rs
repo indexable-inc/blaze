@@ -18,13 +18,14 @@ use blaze_sim::{Broke, Config, Tape, check, control};
 
 use crate::offer::{Body, Edge, Graph, OFFER, OfferBound, OfferError, offer, offer_digest, offer_planted};
 use crate::sim::{key, oracle};
+use crate::guarded::GuardedVec;
 use crate::tier::Callee;
 use crate::{CodeId, InstanceKey, Plant};
 
 /// A call graph over nodes `0..n`; node `i` is `InstanceKey(key(i))`.
 struct Nodes {
-    bodies: Vec<Option<Body>>,
-    edges: Vec<Vec<Edge>>,
+    bodies: GuardedVec<'static, Option<Body>>,
+    edges: GuardedVec<'static, GuardedVec<'static, Edge>>,
     /// List each node's edges back to front: the order the offer must not depend on.
     reversed: bool,
 }
@@ -89,10 +90,10 @@ fn draw_bound(tape: &Tape) -> OfferBound {
 }
 
 /// The same greedy written plainly: every candidate in a list, the best found by a scan.
-fn plain_greedy(root: InstanceKey, graph: &Nodes, bound: OfferBound) -> Result<Vec<Callee>, OfferError> {
+fn plain_greedy(root: InstanceKey, graph: &Nodes, bound: OfferBound) -> Result<GuardedVec<'static, Callee>, OfferError> {
     // (heat, size, instance, depth, code)
     type Row = (u64, u32, InstanceKey, u8, CodeId);
-    fn read(graph: &Nodes, from: InstanceKey, depth: u8, rows: &mut Vec<Row>) -> Result<(), OfferError> {
+    fn read(graph: &Nodes, from: InstanceKey, depth: u8, rows: &mut GuardedVec<'static, Row>) -> Result<(), OfferError> {
         let mut edges = graph.edges[index(from)].clone();
         edges.sort_by(|a, b| a.callee.cmp(&b.callee).then(b.heat.cmp(&a.heat)));
         for edge in edges {
@@ -101,9 +102,9 @@ fn plain_greedy(root: InstanceKey, graph: &Nodes, bound: OfferBound) -> Result<V
         }
         Ok(())
     }
-    let mut rows: Vec<Row> = Vec::new();
-    let mut decided: Vec<InstanceKey> = Vec::new();
-    let mut taken: Vec<Callee> = Vec::new();
+    let mut rows: GuardedVec<'static, Row> = GuardedVec::default();
+    let mut decided: GuardedVec<'static, InstanceKey> = GuardedVec::default();
+    let mut taken: GuardedVec<'static, Callee> = GuardedVec::default();
     let mut running: u64 = 0;
     if bound.depth >= 1 {
         read(graph, root, 1, &mut rows)?;
@@ -117,7 +118,7 @@ fn plain_greedy(root: InstanceKey, graph: &Nodes, bound: OfferBound) -> Result<V
                 best = at;
             }
         }
-        let (_, size, inst, depth, code) = rows.remove(best);
+        let (_, size, inst, depth, code) = rows.remove_shift(best).expect("best index in nonempty rows");
         if inst == root || decided.contains(&inst) {
             continue;
         }
@@ -155,7 +156,7 @@ fn invariants(root: InstanceKey, graph: &Nodes, bound: OfferBound, got: &[Callee
     })?;
     // Breadth-first from the root through members only.
     let member = |i: InstanceKey| got.iter().any(|row| row.instance == i);
-    let mut hops: Vec<Option<u8>> = vec![None; graph.bodies.len()];
+    let mut hops: GuardedVec<'static, Option<u8>> = GuardedVec::from_iter(core::iter::repeat_n(None, graph.bodies.len()));
     hops[index(root)] = Some(0);
     let mut queue = StdDeque::from([root]);
     while let Some(from) = queue.pop_front() {
@@ -219,14 +220,14 @@ fn fixed(reversed: bool, code_of_four: u64) -> Nodes {
     let body = |code: u64, size: u32| Some(Body { code: CodeId(key(code)), size });
     let edge = |callee: usize, heat: u64| Edge { callee: instance(callee), heat };
     Nodes {
-        bodies: vec![body(1000, 50), body(1001, 120), body(1002, 30), body(1003, 900), body(code_of_four, 10)],
-        edges: vec![
-            vec![edge(1, 90), edge(2, 5), edge(3, 40)],
-            vec![edge(0, 7), edge(4, 60), edge(1, 3)],
-            vec![],
-            vec![],
-            vec![],
-        ],
+        bodies: GuardedVec::from_iter([body(1000, 50), body(1001, 120), body(1002, 30), body(1003, 900), body(code_of_four, 10)]),
+        edges: GuardedVec::from_iter([
+            GuardedVec::from_iter([edge(1, 90), edge(2, 5), edge(3, 40)]),
+            GuardedVec::from_iter([edge(0, 7), edge(4, 60), edge(1, 3)]),
+            GuardedVec::default(),
+            GuardedVec::default(),
+            GuardedVec::default(),
+        ]),
         reversed,
     }
 }
@@ -238,11 +239,11 @@ fn the_digest_is_one_for_two_orders_and_moves_with_a_code_id() {
     let root = instance(0);
     let forward = offer(root, &fixed(false, 1004), OFFER, blaze_own::testing::heap().alloc()).expect("all bodies present");
     let backward = offer(root, &fixed(true, 1004), OFFER, blaze_own::testing::heap().alloc()).expect("all bodies present");
-    let members: Vec<InstanceKey> = forward.iter().map(|row| row.instance).collect();
-    assert_eq!(members, vec![instance(1), instance(2), instance(4)], "the fixed graph's offer");
+    let members: GuardedVec<'static, InstanceKey> = forward.iter().map(|row| row.instance).collect();
+    assert_eq!(members.as_slice(), &[instance(1), instance(2), instance(4)], "the fixed graph's offer");
     assert_eq!(offer_digest(&forward), offer_digest(&backward), "two edge orders, one digest");
     let edited = offer(root, &fixed(false, 2004), OFFER, blaze_own::testing::heap().alloc()).expect("all bodies present");
-    let members_edited: Vec<InstanceKey> = edited.iter().map(|row| row.instance).collect();
+    let members_edited: GuardedVec<'static, InstanceKey> = edited.iter().map(|row| row.instance).collect();
     assert_eq!(members, members_edited, "an edit of a body's code keeps the members");
     assert_ne!(offer_digest(&forward), offer_digest(&edited), "a changed CodeId changes the digest");
 }

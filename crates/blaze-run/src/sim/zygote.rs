@@ -60,7 +60,7 @@ fn message_of(row: u32) -> String {
     format!("boom in row {row}")
 }
 
-fn report_of(row: u32, panics: bool) -> Vec<u8> {
+fn report_of(row: u32, panics: bool) -> GuardedVec<'static, u8> {
     let message = message_of(row);
     let entered = entered_of(row);
     let reads = [ReadName(key(77))];
@@ -69,7 +69,7 @@ fn report_of(row: u32, panics: bool) -> Vec<u8> {
         false => Outcome::Returned,
     };
     let report = Report { row, outcome, keep: Ok(()), entered: &entered, reads: &reads };
-    wire::encode(&report, blaze_own::testing::heap().alloc()).expect("a sim report encodes").as_slice().to_vec()
+    wire::encode(&report, blaze_own::testing::heap().alloc()).expect("a sim report encodes")
 }
 
 fn draw_script(tape: &Tape, report_len: usize) -> Script {
@@ -88,7 +88,7 @@ fn draw_script(tape: &Tape, report_len: usize) -> Script {
 
 #[derive(Clone, Debug)]
 enum Ev {
-    Bytes(Vec<u8>),
+    Bytes(GuardedVec<'static, u8>),
     Close,
     Exit(Status),
 }
@@ -111,7 +111,7 @@ fn chunks(tape: &Tape, at: Nanos, bytes: &[u8], into: &mut VecDeque<(Nanos, Ev)>
     let mut from = 0;
     while from < bytes.len() {
         let len = 1 + tape.index((bytes.len() - from).min(97), "chunk");
-        into.push_back((at, Ev::Bytes(bytes[from..from + len].to_vec())));
+        into.push_back((at, Ev::Bytes(GuardedVec::from_iter(bytes[from..from + len].iter().copied()))));
         from += len;
     }
 }
@@ -130,7 +130,7 @@ impl Sim {
             output_closed: false,
         };
         let t = Nanos(now.0 + tape.below(BUDGET.0 / 2, "when it ends"));
-        let output = vec![b'o'; tape.index(300, "output length")];
+        let output = GuardedVec::from_iter(core::iter::repeat_n(b'o', tape.index(300, "output length")));
         chunks(tape, t, &output, &mut sim.output);
         let pass = report_of(row, false);
         let end = |sim: &mut Sim, at: Nanos, status: Status| {
@@ -178,7 +178,7 @@ impl Sim {
         if self.script == (Script::Hang { answers: true }) && !self.report_closed {
             let mut buffer = [0u8; STACKS_CAP];
             let len = encode_stacks_into(self.row, &[0x1000, 0x2000, 0x3000], &mut buffer).expect("stacks fit");
-            self.report.push_back((Nanos(now.0 + GRACE.0 / 4), Ev::Bytes(buffer[..len].to_vec())));
+            self.report.push_back((Nanos(now.0 + GRACE.0 / 4), Ev::Bytes(GuardedVec::from_iter(buffer[..len].iter().copied()))));
         }
     }
 
@@ -233,13 +233,13 @@ fn expect_ok(sim: &Sim, how: How, finished: &crate::zygote::Finished<'_>) -> Res
 
 fn run_with(tape: &Tape, plant: Plant, width_now: u32) -> Result<(), Broke> {
     let pass_len = report_of(0, false).len();
-    let scripts: Vec<Script> = (0..ROWS).map(|_| draw_script(tape, pass_len)).collect();
+    let scripts: GuardedVec<'static, Script> = (0..ROWS).map(|_| draw_script(tape, pass_len)).collect();
     let mut pool = Pool::new(width_now, blaze_own::testing::heap().alloc()).map_err(harness)?;
     pool.plant = plant;
     for row in 0..u32::try_from(ROWS).map_err(harness)? {
         pool.ask(row, TestId(key(u64::from(row) + 500)), BUDGET).map_err(harness)?;
     }
-    let mut sims: Vec<Sim> = Vec::new();
+    let mut sims: GuardedVec<'static, Sim> = GuardedVec::default();
     let mut seen = [false; ROWS];
     let mut now = Nanos(0);
     let mut next_pid = 100u32;
@@ -277,7 +277,7 @@ fn run_with(tape: &Tape, plant: Plant, width_now: u32) -> Result<(), Broke> {
             return oracle(seen.iter().all(|seen| *seen), || format!("rows never ended: {seen:?}"));
         }
         // Every ready head of every child's three queues; the tape picks one.
-        let mut ready: Vec<(usize, usize)> = Vec::new();
+        let mut ready: GuardedVec<'static, (usize, usize)> = GuardedVec::default();
         for (at, sim) in sims.iter().enumerate() {
             for (which, queue) in [&sim.report, &sim.output, &sim.exit].into_iter().enumerate() {
                 if queue.front().is_some_and(|(when, _)| *when <= now) {
@@ -350,7 +350,7 @@ fn the_oracle_catches_a_killed_child_counted_as_passed() {
 #[test]
 fn pending_rows_follow_decisions_even_when_reaping_lags() {
     let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
-    let mut out = Vec::new();
+    let mut out = GuardedVec::default();
     let test = TestId(key(1));
     for row in 0..1024 {
         pool.ask(row, test, BUDGET).expect("queued once");
@@ -381,7 +381,7 @@ fn duplicate_reports_cannot_trigger_early_stack_completion() {
     bytes.extend_from_slice(&stacks[..len]);
     for malformed in [bytes, stacks[..len].repeat(2)] {
         let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
-        let mut out = Vec::new();
+        let mut out = GuardedVec::default();
         let child = ChildId(1);
         pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
         pool.pump(&mut out);
@@ -391,9 +391,9 @@ fn duplicate_reports_cannot_trigger_early_stack_completion() {
         pool.bytes(child, Stream::Report, &malformed, BUDGET, &mut out).expect("malformed stream");
         assert!(out.is_empty());
         pool.tick(BUDGET.after(GRACE), &mut out);
-        assert_eq!(out, vec![Effect::Kill { child }]);
+        assert_eq!(out.as_slice(), &[Effect::Kill { child }]);
         pool.exited(child, Status::Signaled { number: 9 }, BUDGET.after(GRACE), &mut out).expect("reap");
-        assert_eq!(out, vec![Effect::Kill { child }]);
+        assert_eq!(out.as_slice(), &[Effect::Kill { child }]);
     }
 }
 
@@ -401,7 +401,7 @@ fn duplicate_reports_cannot_trigger_early_stack_completion() {
 fn reap_before_tick_obeys_deadline_even_if_pipes_close_later() {
     for now in [Nanos(BUDGET.0 - 1), BUDGET, Nanos(BUDGET.0 + 1)] {
         let mut pool = Pool::new(1, blaze_own::testing::heap().alloc()).expect("width 1");
-        let mut out = Vec::new();
+        let mut out = GuardedVec::default();
         let child = ChildId(1);
         pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
         pool.pump(&mut out);
@@ -471,9 +471,9 @@ fn output_keeps_its_last_bytes_and_counts_all() {
     pool.ask(0, TestId(key(1)), BUDGET).expect("asked");
     pool.pump(&mut out);
     pool.forked(0, ChildId(1), Nanos(0)).expect("forked");
-    let mut all = Vec::new();
+    let mut all = GuardedVec::default();
     for n in 0..5 * OUTPUT_CAP / 1000 {
-        let piece = vec![u8::try_from(n % 251).expect("residue below 251"); 1000];
+        let piece = [u8::try_from(n % 251).expect("residue below 251"); 1000];
         all.extend_from_slice(&piece);
         pool.bytes(ChildId(1), Stream::Output, &piece, Nanos(1), &mut out).expect("output");
     }
@@ -503,8 +503,8 @@ fn the_gate_forks_only_as_one_thread() {
 
 // The form on descriptor 3.
 
-fn sample() -> (Vec<FnName>, Vec<ReadName>) {
-    (vec![FnName(key(1)), FnName(key(2)), FnName(key(9))], vec![ReadName(key(4)), ReadName(key(5))])
+fn sample() -> (GuardedVec<'static, FnName>, GuardedVec<'static, ReadName>) {
+    (GuardedVec::from_iter([FnName(key(1)), FnName(key(2)), FnName(key(9))]), GuardedVec::from_iter([ReadName(key(4)), ReadName(key(5))]))
 }
 
 #[test]
@@ -524,15 +524,15 @@ fn a_report_round_trips_and_every_cut_and_every_flip_is_refused() {
         let bytes = bytes.as_slice();
         let Ok(Message::Ended(back)) = wire::open(bytes) else { panic!("does not open: {:?}", wire::open(bytes)) };
         assert_eq!((back.row, back.outcome, back.keep), (6, outcome, keep));
-        assert_eq!(back.entered().collect::<Vec<_>>(), entered);
-        assert_eq!(back.reads().collect::<Vec<_>>(), reads);
+        assert!(back.entered().eq(entered.iter().copied()));
+        assert!(back.reads().eq(reads.iter().copied()));
         assert_eq!(wire::frame(bytes), Ok(Frame::Whole { len: bytes.len() }));
         for cut in 0..bytes.len() {
             assert!(wire::open(&bytes[..cut]).is_err(), "a report cut at {cut} opened");
             assert!(matches!(wire::frame(&bytes[..cut]), Ok(Frame::Need { .. })), "cut at {cut}");
         }
         for at in 0..bytes.len() {
-            let mut flipped = bytes.to_vec();
+            let mut flipped = GuardedVec::from_iter(bytes.iter().copied());
             flipped[at] ^= 0x01;
             assert!(wire::open(&flipped).is_err(), "a report with byte {at} changed opened");
         }
@@ -542,11 +542,11 @@ fn a_report_round_trips_and_every_cut_and_every_flip_is_refused() {
 #[test]
 fn stacks_round_trip_without_allocating() {
     let mut buffer = [0u8; STACKS_CAP];
-    let frames: Vec<u64> = (0..300).map(|n| 0x1_0000 + n * 4).collect();
+    let frames: GuardedVec<'static, u64> = (0..300).map(|n| 0x1_0000 + n * 4).collect();
     let len = encode_stacks_into(2, &frames, &mut buffer).expect("fits");
     let Ok(Message::Stacks(back)) = wire::open(&buffer[..len]) else { panic!("stacks do not open") };
     assert_eq!(back.row, 2);
-    assert_eq!(back.frames().collect::<Vec<_>>(), frames[..wire::FRAMES_CAP].to_vec());
+    assert!(back.frames().eq(frames[..wire::FRAMES_CAP].iter().copied()));
     let mut small = [0u8; 16];
     assert!(matches!(encode_stacks_into(2, &frames, &mut small), Err(WireError::Buffer { .. })));
 }
@@ -595,7 +595,7 @@ fn a_child_takes_its_steps_in_order_and_reports_once() {
     let env = [("HOME", "/nonexistent"), ("PATH", "/usr/bin")];
     let spec = Spec { row: 4, temp: "/tmp/blaze-test/t4", env: &env, control: None };
     let mut child = Child::new(spec, blaze_own::testing::heap().alloc()).expect("a good spec");
-    let mut names = Vec::new();
+    let mut names = GuardedVec::default();
     while let Some(step) = child.next() {
         names.push(step.index());
         if let Step::Sandbox { profile } = step {
@@ -606,7 +606,7 @@ fn a_child_takes_its_steps_in_order_and_reports_once() {
             assert!(profile.contains("(allow network-outbound (remote ip \"localhost:*\") (subpath \"/tmp/blaze-test/t4\") (subpath \"/private/tmp\"))"));
         }
     }
-    assert_eq!(names, vec![0, 1, 2, 3, 4, 5, 7]);
+    assert_eq!(names.as_slice(), &[0, 1, 2, 3, 4, 5, 7]);
     assert!(child.running());
     assert_eq!(child.saw(Op::Open { at: Where::Root("Cargo.toml"), access: Access::Read }), Allowed::Go);
     assert_eq!(child.saw(Op::Clock(Clock::Wall)), Allowed::Go);
@@ -615,8 +615,8 @@ fn a_child_takes_its_steps_in_order_and_reports_once() {
     let mut entered = [FnName(key(5)), FnName(key(1)), FnName(key(5))];
     let bytes = child.report(Ending::Returned, &mut entered, blaze_own::testing::heap().alloc()).expect("reports");
     let Ok(Message::Ended(back)) = wire::open(bytes.as_slice()) else { panic!("the child's report does not open") };
-    assert_eq!(back.entered().collect::<Vec<_>>(), vec![FnName(key(1)), FnName(key(5))]);
-    assert_eq!(back.reads().collect::<Vec<_>>(), vec![read_name(&Asked::File("Cargo.toml"))]);
+    assert!(back.entered().eq([FnName(key(1)), FnName(key(5))]));
+    assert!(back.reads().eq([read_name(&Asked::File("Cargo.toml"))]));
     assert_eq!(back.keep, Err(NotKept::Clock));
     assert!(child.report(Ending::Returned, &mut [], blaze_own::testing::heap().alloc()).is_err());
 }
@@ -625,11 +625,11 @@ fn a_child_takes_its_steps_in_order_and_reports_once() {
 fn a_refusal_decides_the_outcome_and_a_bad_spec_is_refused_before_the_fork() {
     let spec = Spec { row: 1, temp: "/tmp/t1", env: &[], control: Some("/tmp/launcher.sock") };
     let mut child = Child::new(spec, blaze_own::testing::heap().alloc()).expect("a good spec");
-    let mut steps = Vec::new();
+    let mut steps = GuardedVec::default();
     while let Some(step) = child.next() {
         steps.push(step.index());
     }
-    assert_eq!(steps, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(steps.as_slice(), &[0, 1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(child.saw(Op::Open { at: Where::Outside("/etc/hosts"), access: Access::Write }), Allowed::Stop);
     let bytes = child.report(Ending::Panicked { message: "io error", at: None }, &mut [], blaze_own::testing::heap().alloc()).expect("reports");
     let Ok(Message::Ended(back)) = wire::open(bytes.as_slice()) else { panic!("does not open") };
@@ -647,9 +647,9 @@ fn a_refusal_decides_the_outcome_and_a_bad_spec_is_refused_before_the_fork() {
 // The classifier.
 
 /// Every operation form the wrappers can give, for the coverage check.
-fn every_op() -> Vec<Op<'static>> {
+fn every_op() -> GuardedVec<'static, Op<'static>> {
     let places = [Where::Root("src/a.txt"), Where::Temp, Where::Constant, Where::Random, Where::Outside("/etc/hosts")];
-    let mut ops = Vec::new();
+    let mut ops = GuardedVec::default();
     for at in places {
         ops.push(Op::Open { at, access: Access::Read });
         ops.push(Op::Open { at, access: Access::Write });

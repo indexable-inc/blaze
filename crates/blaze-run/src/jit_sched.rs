@@ -1158,8 +1158,8 @@ impl<'a> JitScheduler<'a> {
                     }
                 }
             }
-            if let Some(idx) = worst_idx.filter(|_| weight > worst_score.0) {
-                let evicted = self.spec_queue.remove_swap(idx);
+            let evicted = worst_idx.filter(|_| weight > worst_score.0).and_then(|idx| self.spec_queue.remove_swap(idx));
+            if let Some(evicted) = evicted {
                 self.jobs.swap_remove(&evicted);
                 out.extend([JitEffect::EvictSpeculative { run: evicted.run, symbol: evicted.symbol }]);
             } else {
@@ -1214,7 +1214,7 @@ impl<'a> JitScheduler<'a> {
                 }
             }
         }
-        Some(self.compile_idle.remove_shift(best_pos))
+        self.compile_idle.remove_shift(best_pos)
     }
 
     fn dispatch_compile(&mut self, out: &mut impl Extend<JitEffect>) {
@@ -1286,7 +1286,7 @@ impl<'a> JitScheduler<'a> {
                 self.spec_queue.clear();
                 break;
             };
-            let key = self.spec_queue.remove_swap(idx);
+            let Some(key) = self.spec_queue.remove_swap(idx) else { break };
             let affinity = self.jobs.get(&key).and_then(|job| job.affinity);
             let Some(worker) = self.take_idle_compile_worker(affinity) else {
                 self.spec_queue.push(key);
@@ -1515,7 +1515,7 @@ impl<'a> JitScheduler<'a> {
                 self.tier_up_queue.clear();
                 break;
             };
-            let key = self.tier_up_queue.remove_swap(idx);
+            let Some(key) = self.tier_up_queue.remove_swap(idx) else { break };
             let Some(worker) = self.tier_up_idle.pop() else {
                 self.tier_up_queue.push(key);
                 break;
@@ -1686,7 +1686,7 @@ impl<'a> JitScheduler<'a> {
             let Some(idx) = best_idx else {
                 break;
             };
-            let chosen = self.osr_deferred.remove_swap(idx);
+            let Some(chosen) = self.osr_deferred.remove_swap(idx) else { break };
             self.dispatch_osr_job(chosen.key, chosen.slot, out);
         }
     }
@@ -1935,7 +1935,7 @@ impl<'a> JitScheduler<'a> {
 
 fn remove_from_vec<T: PartialEq>(vec: &mut GuardedVec<'_, T>, target: T) {
     if let Some(pos) = vec.iter().position(|item| *item == target) {
-        vec.remove_swap(pos);
+        let _removed = vec.remove_swap(pos);
     }
 }
 
@@ -2038,8 +2038,10 @@ mod tests {
         let mut sched = JitScheduler::new_planted(cfg, plant, alloc).map_err(harness)?;
         let mut effects: GuardedVec<'_, JitEffect> = GuardedVec::new_in(alloc);
 
-        let mut compile_busy: std::vec::Vec<Option<(RunId, Symbol)>> = vec![None; blaze_int::idx(compile_workers)];
-        let mut tier_up_busy: std::vec::Vec<Option<(RunId, Symbol)>> = vec![None; blaze_int::idx(tier_up_workers)];
+        let mut compile_busy: GuardedVec<'_, Option<(RunId, Symbol)>> =
+            with alloc = alloc { GuardedVec::from_elem(None, blaze_int::idx(compile_workers)) };
+        let mut tier_up_busy: GuardedVec<'_, Option<(RunId, Symbol)>> =
+            with alloc = alloc { GuardedVec::from_elem(None, blaze_int::idx(tier_up_workers)) };
         // Active in-flight compiles per (run, sym) to catch DuplicateCompile.
         let mut active_compiles: BTreeMap<(u32, u8), usize> = BTreeMap::new();
         // Settled symbols (compiled OK once) per (run, sym).
@@ -2135,7 +2137,7 @@ mod tests {
                 }
                 // Complete one busy Tier-0 compile worker.
                 4 => {
-                    let busy_workers: std::vec::Vec<usize> = compile_busy
+                    let busy_workers: GuardedVec<'static, usize> = compile_busy
                         .iter()
                         .enumerate()
                         .filter_map(|(i, slot)| slot.map(|_| i))
@@ -2197,7 +2199,7 @@ mod tests {
                 }
                 // Complete a Tier-1 worker or advance Tick.
                 _ => {
-                    let busy_tu: std::vec::Vec<usize> = tier_up_busy
+                    let busy_tu: GuardedVec<'static, usize> = tier_up_busy
                         .iter()
                         .enumerate()
                         .filter_map(|(i, slot)| slot.map(|_| i))
@@ -2753,7 +2755,7 @@ mod tests {
         let mut effects: GuardedVec<'_, JitEffect> = GuardedVec::new_in(alloc);
 
         let run = RunId(0);
-        let mut compile_busy: std::vec::Vec<Option<(Symbol, JobClass)>> = vec![None; cw];
+        let mut compile_busy: GuardedVec<'_, Option<(Symbol, JobClass)>> = with alloc = alloc { GuardedVec::from_elem(None, cw) };
         let mut pending_waiters: BTreeMap<(u64, [u8; 32]), u64> = BTreeMap::new();
         let mut answered_waiters: BTreeSet<(u64, [u8; 32])> = BTreeSet::new();
         let mut spec_finished = 0usize;
@@ -2855,7 +2857,7 @@ mod tests {
                     }));
                 }
             } else {
-                let busy_workers: std::vec::Vec<usize> = compile_busy
+                let busy_workers: GuardedVec<'static, usize> = compile_busy
                     .iter()
                     .enumerate()
                     .filter_map(|(i, slot)| slot.map(|_| i))
@@ -3137,7 +3139,7 @@ mod tests {
             let alloc = blaze_own::testing::heap().alloc();
             let mut sched = JitScheduler::new(cfg, alloc).map_err(harness)?;
             let mut effects: GuardedVec<'_, JitEffect> = GuardedVec::new_in(alloc);
-            let mut busy: std::vec::Vec<Option<Symbol>> = vec![None; blaze_int::idx(cw)];
+            let mut busy: GuardedVec<'_, Option<Symbol>> = with alloc = alloc { GuardedVec::from_elem(None, blaze_int::idx(cw)) };
             let mut pending_waiters: BTreeMap<(u64, [u8; 32]), ()> = BTreeMap::new();
             let run = RunId(0);
             let mut now = 0u64;
@@ -3224,7 +3226,7 @@ mod tests {
                         }
                     }
                     _ => {
-                        let busy_workers: std::vec::Vec<usize> = busy
+                        let busy_workers: GuardedVec<'static, usize> = busy
                             .iter()
                             .enumerate()
                             .filter_map(|(i, s)| s.map(|_| i))

@@ -60,11 +60,11 @@ unsafe extern "C" fn personality(_version: c_int, actions: c_int, _class: u64, _
     if actions & SEARCH_PHASE != 0 {
         return CONTINUE_UNWIND;
     }
-    for (k, seen) in SEEN.iter().enumerate() {
+    for (reg, seen) in (19..=22).zip(SEEN.iter()) {
         // SAFETY: `context` is the unwinder's for this frame, valid during the call; 19..22
         // are the DWARF numbers of x19..x22.
-        let value = unsafe { _Unwind_GetGR(context, 19 + k as c_int) };
-        seen.store(value as u64, Ordering::SeqCst);
+        let value = unsafe { _Unwind_GetGR(context, reg) };
+        seen.store(crate::wide(value), Ordering::SeqCst);
     }
     CONTINUE_UNWIND
 }
@@ -123,7 +123,7 @@ const LANDING: u32 = 52;
 fn run(old: bool) -> [u64; 4] {
     let alloc = alloc();
     let mut area = crate::unwind::code_area();
-    let base = area.base() as u64;
+    let base = crate::wide(area.base());
     let outer = function([0xA19, 0xA20, 0xA21, 0xA22], 1, false);
     let inner = function([0xB19, 0xB20, 0xB21, 0xB22], 0, old);
     // Both frames say the same: a frame record and the pairs x19:x20 and x21:x22.
@@ -142,22 +142,24 @@ fn run(old: bool) -> [u64; 4] {
         // Fixed capacity: the entries' addresses are absolute, so their bytes never move.
         let mut outer_eh = crate::guarded::guard(Vec::with_capacity(1024), alloc);
         let mut inner_eh = crate::guarded::guard(Vec::with_capacity(1024), alloc);
-        let (outer_eh_at, inner_eh_at) = (outer_eh.as_ptr() as u64, inner_eh.as_ptr() as u64);
-        let at = Placed { entry_at: outer_eh_at, code_at: base, personality: Some(personality as *const () as u64) };
-        let outer_made = eh_bytes(&outer_rec, at, &mut outer_eh).expect("outer's entry");
-        let at = Placed { entry_at: inner_eh_at, code_at: base + INNER_AT as u64, personality: None };
-        let inner_made = eh_bytes(&inner_rec, at, &mut inner_eh).expect("inner's entry");
+        let (outer_eh_at, inner_eh_at) = (crate::wide(outer_eh.as_slice().as_ptr().expose_provenance()), crate::wide(inner_eh.as_slice().as_ptr().expose_provenance()));
+        let routine: unsafe extern "C" fn(c_int, c_int, u64, *mut c_void, *mut c_void) -> c_int = personality;
+        // SAFETY: the typed binding coerces the routine to a thin C function pointer.
+        let at = Placed { entry_at: outer_eh_at, code_at: base, personality: Some(unsafe { crate::fn_address(routine) }) };
+        let outer_made = eh_bytes(&outer_rec, at, &mut outer_eh.get_mut().0).expect("outer's entry");
+        let at = Placed { entry_at: inner_eh_at, code_at: base + crate::wide(INNER_AT), personality: None };
+        let inner_made = eh_bytes(&inner_rec, at, &mut inner_eh.get_mut().0).expect("inner's entry");
         (outer_eh, inner_eh, outer_eh_at, inner_eh_at, outer_made, inner_made)
     };
-    assert_eq!((outer_eh.as_ptr() as u64, inner_eh.as_ptr() as u64), (outer_eh_at, inner_eh_at), "the entries stayed where they were made for");
+    assert_eq!((crate::wide(outer_eh.as_slice().as_ptr().expose_provenance()), crate::wide(inner_eh.as_slice().as_ptr().expose_provenance())), (outer_eh_at, inner_eh_at), "the entries stayed where they were made for");
 
     area.write(0, &outer).expect("outer written");
     area.write(INNER_AT, &inner).expect("inner written");
     // SAFETY: each entry's bytes are in its buffer and the code in `area`, all alive and
     // unchanged until `deregister` below.
     unsafe {
-        register(outer_eh_at as usize, outer_made.entry.fde);
-        register(inner_eh_at as usize, inner_made.entry.fde);
+        register(usize::from_ne_bytes(outer_eh_at.to_ne_bytes()), outer_made.entry.fde);
+        register(usize::from_ne_bytes(inner_eh_at.to_ne_bytes()), inner_made.entry.fde);
     }
     for seen in SEEN.iter() {
         seen.store(0, Ordering::SeqCst);
@@ -167,14 +169,14 @@ fn run(old: bool) -> [u64; 4] {
     // x0, `inner` in x1), a frame record, callee-saved registers kept; it unwinds only through
     // its registered entry, as `inner` does.
     let outer_fn: extern "C-unwind" fn(extern "C-unwind" fn(), Inner) =
-        unsafe { core::mem::transmute::<*const (), extern "C-unwind" fn(extern "C-unwind" fn(), Inner)>(core::ptr::with_exposed_provenance(base as usize)) };
+        unsafe { core::mem::transmute::<*const (), extern "C-unwind" fn(extern "C-unwind" fn(), Inner)>(core::ptr::with_exposed_provenance(area.base())) };
     // SAFETY: as above, for `inner` at `INNER_AT`: one argument, `boom`, in x0.
-    let inner_fn: Inner = unsafe { core::mem::transmute::<*const (), Inner>(core::ptr::with_exposed_provenance(base as usize + INNER_AT)) };
+    let inner_fn: Inner = unsafe { core::mem::transmute::<*const (), Inner>(core::ptr::with_exposed_provenance(area.base() + INNER_AT)) };
     let caught = std::panic::catch_unwind(|| outer_fn(boom, inner_fn));
     // SAFETY: no thread is in the placed code (the call returned by unwinding).
     unsafe {
-        deregister(inner_eh_at as usize, inner_made.entry.fde);
-        deregister(outer_eh_at as usize, outer_made.entry.fde);
+        deregister(usize::from_ne_bytes(inner_eh_at.to_ne_bytes()), inner_made.entry.fde);
+        deregister(usize::from_ne_bytes(outer_eh_at.to_ne_bytes()), outer_made.entry.fde);
     }
     assert!(caught.is_err(), "the panic reached catch_unwind above outer");
     drop((outer_eh, inner_eh));

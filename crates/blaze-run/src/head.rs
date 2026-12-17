@@ -632,7 +632,7 @@ mod tests {
             assert_eq!(Head::open(&bytes.as_slice()[..len]).map(|h| h.len()), Err(want), "truncated at {len}");
         }
         // A failure carrying an address is not this form.
-        let mut bad = bytes.as_slice().to_vec();
+        let mut bad = bytes.clone();
         let failed_row = 24 + 2 * 88;
         bad[failed_row + 40] = 1;
         assert_eq!(Head::open(&bad).map(|h| h.len()), Err(HeadError::Outcome { row: 2 }));

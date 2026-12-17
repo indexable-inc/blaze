@@ -52,13 +52,13 @@ fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let mut crossed = BTreeSet::new();
         let mut hot = GuardedVec::new_in(heap);
         let mut effects = GuardedVec::new_in(heap);
-        let mut running: Vec<Job> = Vec::new();
+        let mut running: GuardedVec<'static, Job> = GuardedVec::default();
         let mut optimized: BTreeMap<SlotId, u32> = BTreeMap::new();
         let mut snapshot = Snapshot(0);
         // Jobs whose optimizer lacked a record, and the records being made.
         let mut lacked = BTreeSet::new();
         let mut blocked = BTreeSet::new();
-        let mut makes: Vec<RecordKey> = Vec::new();
+        let mut makes: GuardedVec<'static, RecordKey> = GuardedVec::default();
         let steps = tape.range(1..200, "steps");
         let mut step = 0;
         while step < steps || !running.is_empty() || !makes.is_empty() {
@@ -86,7 +86,7 @@ fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     give(&mut hot, &mut tier, &mut effects)?;
                 }
                 2 if !running.is_empty() => {
-                    let job = running.remove(tape.index(running.len(), "ended"));
+                    let job = running.remove_shift(tape.index(running.len(), "ended")).ok_or_else(|| harness("invalid simulation queue index"))?;
                     let mut inlined = GuardedVec::new_in(heap);
                     inlined.push(Inlined { instance: InstanceKey(key(99)), code: CodeId(key(98)) });
                     let lacks = [RecordKey(key(60 + u64::from(job.slot.0)))];
@@ -109,7 +109,7 @@ fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 }
                 // An event queued before the stub was off, handed over late.
                 3 if !crossed.is_empty() => {
-                    let late: Vec<SlotId> = crossed.iter().copied().collect();
+                    let late: GuardedVec<'static, SlotId> = crossed.iter().copied().collect();
                     heat.reached(late[tape.index(late.len(), "late")], &mut hot).map_err(harness)?;
                     give(&mut hot, &mut tier, &mut effects)?;
                 }
@@ -118,7 +118,7 @@ fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     tier.newer(snapshot).map_err(harness)?;
                 }
                 5 if !makes.is_empty() => {
-                    let made = makes.remove(tape.index(makes.len(), "made"));
+                    let made = makes.remove_shift(tape.index(makes.len(), "made")).ok_or_else(|| harness("invalid simulation queue index"))?;
                     tier.made(made, Ok(()), &mut effects).map_err(harness)?;
                 }
                 _ => continue,
@@ -325,7 +325,7 @@ fn shared_needs_and_inlined_bodies_count_each_job_once() {
         let common = Inlined { instance: InstanceKey(key(201)), code: CodeId(key(202)) };
         let other = Inlined { instance: InstanceKey(key(203)), code: CodeId(key(204)) };
         let mut published = GuardedVec::new_in(heap);
-        let mut expected = Vec::new();
+        let mut expected = GuardedVec::default();
         for effect in out.drain(..) {
             let tier::Effect::Optimize(job) = effect else { panic!("expected retry") };
             expected.push(job.slot);

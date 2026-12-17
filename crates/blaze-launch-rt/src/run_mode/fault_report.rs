@@ -219,14 +219,12 @@ use core::ptr;
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 
 use blaze_core::lock::Lock;
-use blaze_launch::wire::RecordId;
+use blaze_launch::wire::{RecordId, WireError};
 use blaze_launch::wire::fault::{AROUND, Around, Callers, Fault, MOST_CALLERS, NAMED_CALLERS, Placed, Regs, Signal, Spot, WalkEnd};
 #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
 use blaze_launch::wire::fault::Arm64;
 use blaze_launch::wire::run::{Symbol as WireSymbol, Up};
 use blaze_sys::posix::{io, signal as os};
-#[cfg(test)]
-use blaze_sys::posix::types::sighandler_t;
 use blaze_sys::posix::net::{MsgFlags, send};
 use blaze_sys::{Errno, Fd, Timespec};
 
@@ -968,12 +966,14 @@ fn spot(at: u64, rows: &[Row]) -> Option<Spot> {
 
 /// `fault`'s frame (id 0) onto `out`, which must hold [`FRAME_ROOM`] bytes already reserved so
 /// the encoder never asks the allocator again.
-pub fn fault_frame<A: core::alloc::Allocator>(fault: &Fault, out: &mut std::vec::Vec<u8, A>) -> Result<(), &'static str> {
-    Up::Fault { fault: *fault }.encode(0, out).map_err(|_| "the fault's frame is longer than a frame carries")?;
-    match out.len() <= FRAME_ROOM {
-        true => Ok(()),
-        false => Err("the fault's frame outgrew its room in the handler's scratch"),
+pub fn fault_frame(fault: &Fault, out: &mut impl blaze_launch::sink::Bytes) -> Result<(), WireError> {
+    let start = out.as_mut_slice().len();
+    Up::Fault { fault: *fault }.encode(0, out)?;
+    if out.as_mut_slice().len() > FRAME_ROOM {
+        out.truncate(start);
+        return Err(WireError::Range { at: start, what: "the fault's frame outgrew its room in the handler's scratch" });
     }
+    Ok(())
 }
 
 /// Writes the fault frame for `struck` on the parent's socket, async-signal-safely: encoded in
@@ -1026,15 +1026,17 @@ fn tell_parent_in_scratch(
         }
     }
     scratch.room.reset();
-    let mut frame: std::vec::Vec<u8, &blaze_own::Inline<FRAME_ROOM>> = match std::vec::Vec::try_with_capacity_in(FRAME_ROOM, &scratch.room) {
-        Ok(frame) => frame,
+    let storage = blaze_own::Erased::new(&scratch.room);
+    let alloc = storage.handle();
+    let mut frame = match with alloc = alloc { blaze_own::cap::Vec::<u8>::try_with_capacity(FRAME_ROOM) } {
+        Ok(frame) => crate::guarded::guard(frame, alloc),
         Err(_) => return Err(TellError::NoRoom),
     };
-    scratch.up.encode(0, &mut frame).map_err(|_| TellError::FrameTooLong)?;
-    if frame.len() > FRAME_ROOM {
+    scratch.up.encode(0, &mut (&mut frame.get_mut().0, alloc)).map_err(|_| TellError::FrameTooLong)?;
+    if frame.as_slice().len() > FRAME_ROOM {
         return Err(TellError::RoomOverflow);
     }
-    let mut bytes: &[u8] = &frame;
+    let mut bytes = frame.as_slice();
     let mut tries = 0u32;
     loop {
         if bytes.is_empty() {
@@ -1307,7 +1309,7 @@ mod tests {
     fn regions() -> Regions {
         let mut edges = [0u64; REGION_NAMES.len() + 1];
         for (i, edge) in edges.iter_mut().enumerate() {
-            *edge = BASE + 0x1000 * i as u64;
+            *edge = BASE + 0x1000 * crate::wide(i);
         }
         Regions { edges }
     }
@@ -1334,7 +1336,9 @@ mod tests {
             crate::signals::set_errno(777);
         }
         let mut action = os::sigaction::DEFAULT;
-        action.sa_sigaction = returning_handler as extern "C" fn(c_int) as sighandler_t;
+        let handler: extern "C" fn(c_int) = returning_handler;
+        // SAFETY: handler is a thin C function pointer.
+        action.sa_sigaction = unsafe { crate::fn_raw_ptr(handler) }.expose_provenance();
         action.sa_flags = os::SA_RESETHAND;
         // SAFETY: the child owns these dispositions, and the handler accesses TLS and atomics only.
         unsafe {
@@ -1392,10 +1396,10 @@ mod tests {
         panic!("the default trap disposition must terminate the child");
     }
 
-    fn said(sig: c_int, pc: Option<u64>, address: u64, write: Option<bool>, rows: &[Row]) -> std::string::String {
+    fn said(sig: c_int, pc: Option<u64>, address: u64, write: Option<bool>, rows: &[Row]) -> Line {
         let mut line = Line::new();
         report(&mut line, Struck { sig, pc, address, write }, rows, &regions(), 0);
-        std::string::String::from_utf8(line.text().to_vec()).expect("the line is text")
+        line
     }
 
     /// The coordinator's stop of 11:40 on 2026-11-17, in its shape: a SIGBUS whose pc is inside
@@ -1408,14 +1412,17 @@ mod tests {
         let f = Row::new(Kind::Code, area + 0x100, 0x80, blaze_code::record::Symbol([0xf1; 32]), RecordId([0xc1; 32]));
         let s = Row::new(Kind::ReadOnlyDatum, area + 0x40, 0x10, blaze_code::record::Symbol([0x51; 32]), RecordId([0x77; 32]));
         let line = said(os::SIGBUS, Some(area + 0x140), area + 0x48, Some(true), &[s, f]);
+        let line = core::str::from_utf8(line.text()).expect("SIGBUS report");
         assert_eq!(
             line,
             "blaze run: the program was killed by SIGBUS: pc 0x7000006140 is +0x40 in the code of function f1f1f1f1f1f1f1f1.. (record c1c1c1c1c1c1c1c1..); it wrote 0x7000006048, which is +0x8 in the read-only datum of static 5151515151515151.. (record 7777777777777777..)\n"
         );
         let stub = said(os::SIGSEGV, Some(area + 0x200), BASE + 0x3008, None, &[s, f]);
+        let stub = core::str::from_utf8(stub.text()).expect("SIGSEGV report");
         assert!(stub.contains("pc 0x7000006200 is in the code area, in no placed record (+0x200)"), "{stub}");
         assert!(stub.contains("the address 0x7000003008, which is in the statics' words (+0x8)"), "{stub}");
         let outside = said(os::SIGILL, None, BASE + 0x9000, Some(false), &[]);
+        let outside = core::str::from_utf8(outside.text()).expect("SIGILL report");
         assert!(outside.contains("SIGILL: pc unknown; it read 0x7000009000, which is outside the run's reservation"), "{outside}");
         let mut x = [0u64; 31];
         x[0] = 0x11;
@@ -1423,7 +1430,7 @@ mod tests {
         let low_regs = Regs::Arm64(blaze_launch::wire::fault::Arm64 { x, sp: 0x1_6fd0_0000, pc: 0x0, pstate: 0 });
         let mut low_line = Line::new();
         report_with_regs(&mut low_line, Struck { sig: os::SIGSEGV, pc: Some(0x0), address: 0x0, write: None }, Some(low_regs), &[], &regions(), 0);
-        let low_text = std::string::String::from_utf8(low_line.text().to_vec()).expect("valid utf8");
+        let low_text = core::str::from_utf8(low_line.text()).expect("valid utf8");
         assert!(low_text.contains("(x0=0x11 lr=0x7000006120 sp=0x16fd00000 si_addr=0x0)"), "{low_text}");
         std::println!("{}", line.trim_end());
     }
@@ -1504,7 +1511,9 @@ mod tests {
         TEST_SCRATCH.store(scratch, Ordering::Release);
 
         let mut act = os::sigaction::DEFAULT;
-        act.sa_sigaction = on_usr1 as unsafe extern "C" fn(c_int, *mut SignalInfo, *mut c_void) as sighandler_t;
+        let handler: unsafe extern "C" fn(c_int, *mut SignalInfo, *mut c_void) = on_usr1;
+        // SAFETY: handler is a thin C function pointer.
+        act.sa_sigaction = unsafe { crate::fn_raw_ptr(handler) }.expose_provenance();
         act.sa_flags = os::SA_SIGINFO | os::SA_ONSTACK;
         // SAFETY: `on_usr1` is async-signal-safe and a function of this binary.
         let installed = unsafe { os::set_action(os::SIGUSR1, &act) };
@@ -1528,7 +1537,7 @@ mod tests {
         assert_eq!(alt_size % 256, 0);
         let mut lowest_touched = alt_size;
         for off in (0..alt_size).step_by(256) {
-            let at = alt_raw.as_ptr().wrapping_add(off).addr() as u64;
+            let at = crate::wide(alt_raw.as_ptr().wrapping_add(off).addr());
             let bytes = crate::sample::read_word::<256>(at).expect("read alternate stack");
             if let Some(i) = bytes.iter().position(|&b| b != 0xA5) {
                 lowest_touched = off + i;

@@ -7,6 +7,7 @@
 //! `test sim::steps::a_timed_out_test_prints_the_step_it_was_in ... ok`.
 
 use crate::Nanos;
+use crate::guarded::GuardedVec;
 use crate::report::Style;
 use crate::report::steps::{
     Blocked, On, OpenSpan, Peer, Process, StepTrace, Steps, StepsError, Thread, timed_out,
@@ -104,7 +105,7 @@ fn a_timed_out_test_prints_the_step_it_was_in() {
     }
     let chatty = StepTrace { own: Process { output: long.as_bytes(), ..empty.own }, ..empty };
     let text = render(&chatty);
-    let shown: Vec<&str> = text.lines().filter(|line| line.contains("m-tests: \"line ")).collect();
+    let shown: GuardedVec<'static, &str> = text.lines().filter(|line| line.contains("m-tests: \"line ")).collect();
     assert_eq!(shown.len(), 20, "{text}");
     assert_eq!(shown[0], "  output m-tests: \"line 6\"");
     assert_eq!(shown[19], "         m-tests: \"line 25\"");

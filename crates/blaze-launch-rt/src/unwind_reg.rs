@@ -732,7 +732,7 @@ mod macos {
     pub(super) fn call_find(addr: u64) -> Option<DynamicSections> {
         let mut out: DynamicSections = [0; 5];
         // SAFETY: `out` is a valid `DynamicSections` for the call.
-        let found = unsafe { find(addr as usize, &mut out) };
+        let found = unsafe { find(usize::from_ne_bytes(addr.to_ne_bytes()), &mut out) };
         (found != 0).then_some(out)
     }
 }

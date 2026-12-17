@@ -634,7 +634,9 @@ mod tests {
     #[test]
     fn native_thread_key_gives_valid_per_thread_root_slot() {
         extern "C" fn noop_ender(_table: *mut core::ffi::c_void) {}
-        let pending = native_thread_key(noop_ender as *const () as usize as u64).expect("native_thread_key succeeds");
+        let ender: extern "C" fn(*mut core::ffi::c_void) = noop_ender;
+        // SAFETY: the test destructor is a thin C function pointer.
+        let pending = native_thread_key(unsafe { crate::fn_address(ender) }).expect("native_thread_key succeeds");
         let tk = pending.release();
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -696,8 +698,11 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         blaze_sys::posix::thread::key_delete(tk.key).expect("delete test TLS key");
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: `tk.key` was created above and no thread holds a value under it.
-        assert_eq!(unsafe { blaze_sys::posix::thread::pthread_key_delete(tk.key as blaze_sys::posix::thread::pthread_key_t) }, 0);
+        #[cfg(target_os = "linux")]
+        {
+            let key = blaze_sys::posix::thread::pthread_key_t::try_from(tk.key).expect("native key round trip");
+            // SAFETY: `tk.key` was created above and no thread holds a value under it.
+            assert_eq!(unsafe { blaze_sys::posix::thread::pthread_key_delete(key) }, 0);
+        }
     }
 }

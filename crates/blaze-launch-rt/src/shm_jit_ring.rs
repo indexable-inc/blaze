@@ -1709,7 +1709,7 @@ mod tests {
         const TOTAL_ITEMS: u32 = PRODUCERS * ITEMS_PER_PRODUCER;
         const NATIVE_BASE: usize = 0x1000_0000;
 
-        let slot_table: Vec<AtomicUsize> = (0..SLOTS).map(|_| AtomicUsize::new(0)).collect();
+        let slot_table = [const { AtomicUsize::new(0) }; blaze_own::blaze_int::idx(SLOTS)];
         let producers_done = AtomicBool::new(false);
         let enqueued_count = AtomicU32::new(0);
         let dropped_full_count = AtomicU32::new(0);

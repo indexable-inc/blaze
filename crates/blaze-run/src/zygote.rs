@@ -606,7 +606,7 @@ impl<'a> Pool<'a> {
         live.exited = Some(status);
         if live.decided {
             // Decided at a kill that did not end it in time: reaped now, gone.
-            self.live.remove_swap(at);
+            drop(self.live.remove_swap(at));
             return Ok(());
         }
         // The driver drains ready pipes and reaps before the next tick. A late reap
@@ -654,7 +654,7 @@ impl<'a> Pool<'a> {
                 self.settle(at, now);
             }
             if self.live.get(at).is_some_and(|row| row.decided && row.exited.is_some()) {
-                self.live.remove_swap(at);
+                drop(self.live.remove_swap(at));
                 continue;
             }
             at += 1;
@@ -696,7 +696,7 @@ impl<'a> Pool<'a> {
     fn settle_if_whole(&mut self, at: usize, now: Nanos) {
         if self.live.get(at).is_some_and(|live| !live.decided && live.exited.is_some() && !live.report_open && !live.output_open) {
             self.settle(at, now);
-            self.live.remove_swap(at);
+            drop(self.live.remove_swap(at));
         }
     }
 

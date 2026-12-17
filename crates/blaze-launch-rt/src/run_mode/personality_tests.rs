@@ -119,8 +119,8 @@ impl Memory for Sim {
     }
 
     fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
-        let at = self.next.next_multiple_of(align as u64);
-        self.next = at + len as u64;
+        let at = self.next.next_multiple_of(crate::wide(align));
+        self.next = at + crate::wide(len);
         Ok(at)
     }
 
@@ -176,10 +176,10 @@ struct Seen {
 /// `Personality` message when `bind` says, and the `Publish` of `f`'s record; the acts carried
 /// as the native driver does, until the placement's result.
 fn run(bind: bool) -> Seen {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let bytes = record(alloc);
     let source = One {
-        id: RecordId(blaze_blake3::hash(&bytes)),
+        id: RecordId(blaze_blake3::hash(bytes.as_slice())),
         bytes,
     };
     let mut memory = Sim {
@@ -198,20 +198,20 @@ fn run(bind: bool) -> Seen {
     mode.on(Event::Fired { thread: Thread(1), slot: entry }, &mut acts).expect("the entry's stub fires");
     mode.sent();
 
-    let mut down = std::vec::Vec::new();
+    let mut down = guard(cap::Vec::new(), alloc);
     let pairs = [Declared { symbol: WireSymbol(F.0), slot: F_WIRE }, Declared { symbol: WireSymbol(P.0), slot: P_WIRE }];
-    Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut down).expect("Declare encodes");
+    Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut (&mut down.get_mut().0, alloc)).expect("Declare encodes");
     if bind {
-        Down::Personality { slot: P_WIRE }.encode(2, &mut down).expect("Personality encodes");
+        Down::Personality { slot: P_WIRE }.encode(2, &mut (&mut down.get_mut().0, alloc)).expect("Personality encodes");
     }
-    Down::Publish { slot: F_WIRE, tier: Tier::Zero, record: source.id }.encode(3, &mut down).expect("Publish encodes");
-    mode.on(Event::Frame(&down), &mut acts).expect("the parent's frames read");
+    Down::Publish { slot: F_WIRE, tier: Tier::Zero, record: source.id }.encode(3, &mut (&mut down.get_mut().0, alloc)).expect("Publish encodes");
+    mode.on(Event::Frame(down.as_slice()), &mut acts).expect("the parent's frames read");
     let p_local = SlotId(1);
 
     let mut placed = Err(RunModeError::NotBuilt { what: "the test saw no placement" });
     let mut next = 0;
-    while next < acts.len() {
-        let act = acts[next];
+    while next < acts.as_slice().len() {
+        let act = acts.as_slice()[next];
         next += 1;
         match act {
             Act::Stub { slot } => memory.stub(slot).expect("a stub"),
@@ -286,23 +286,23 @@ fn a_landing_record_is_refused_before_the_personality_and_names_its_thunk_after(
     assert_ne!(named, after.memory.thunk(SlotId(0)), "not f's own thunk");
 
     // A second `Personality`, and one for a slot never declared, each in a fresh run.
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut acts = guard(cap::Vec::new(), alloc);
     let mut mode = RunMode::new(alloc);
     mode.start(F, &mut acts).expect("the entry is numbered");
-    let mut down = std::vec::Vec::new();
+    let mut down = guard(cap::Vec::new(), alloc);
     let pairs = [Declared { symbol: WireSymbol(P.0), slot: P_WIRE }];
-    Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut down).expect("Declare encodes");
-    Down::Personality { slot: P_WIRE }.encode(2, &mut down).expect("Personality encodes");
-    mode.on(Event::Frame(&down), &mut acts).expect("Declare and one Personality read");
-    down.clear();
-    Down::Personality { slot: P_WIRE }.encode(3, &mut down).expect("Personality encodes");
-    assert_eq!(mode.on(Event::Frame(&down), &mut acts), Err(RunModeError::PersonalityTwice { slot: P_WIRE }));
+    Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut (&mut down.get_mut().0, alloc)).expect("Declare encodes");
+    Down::Personality { slot: P_WIRE }.encode(2, &mut (&mut down.get_mut().0, alloc)).expect("Personality encodes");
+    mode.on(Event::Frame(down.as_slice()), &mut acts).expect("Declare and one Personality read");
+    down.get_mut().0.clear();
+    Down::Personality { slot: P_WIRE }.encode(3, &mut (&mut down.get_mut().0, alloc)).expect("Personality encodes");
+    assert_eq!(mode.on(Event::Frame(down.as_slice()), &mut acts), Err(RunModeError::PersonalityTwice { slot: P_WIRE }));
 
     let mut fresh = RunMode::new(alloc);
     fresh.start(F, &mut acts).expect("the entry is numbered");
-    down.clear();
-    Down::Personality { slot: Slot(40) }.encode(1, &mut down).expect("Personality encodes");
-    assert_eq!(fresh.on(Event::Frame(&down), &mut acts), Err(RunModeError::Undeclared { slot: Slot(40) }));
+    down.get_mut().0.clear();
+    Down::Personality { slot: Slot(40) }.encode(1, &mut (&mut down.get_mut().0, alloc)).expect("Personality encodes");
+    assert_eq!(fresh.on(Event::Frame(down.as_slice()), &mut acts), Err(RunModeError::Undeclared { slot: Slot(40) }));
     println!("run_mode: personality bound once; refused before, placed after");
 }

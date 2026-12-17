@@ -128,7 +128,7 @@ fn derive_host_root(entries: &[Entry], alloc: Alloc<'static>) -> Guarded<'static
             return out;
         }
     }
-    with alloc = alloc { out.extend_from_slice(root); }
+    with alloc = alloc { out.get_mut().0.extend_from_slice(root); }
     out
 }
 
@@ -173,7 +173,7 @@ fn install_scratch(alloc: Alloc<'static>) -> Result<&'static ScratchPool, BinRem
     let ptr = ptr::from_mut(&mut *pool.get_mut().0);
     let published = match SCRATCH.compare_exchange(ptr::null_mut(), ptr, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => {
-            core::mem::forget(pool);
+            let _published = core::mem::ManuallyDrop::new(pool);
             ptr
         }
         Err(existing) => {
@@ -199,7 +199,7 @@ fn derive_dir_entries(entries: &[Entry], host_root: &[u8], alloc: Alloc<'static>
         let mut h = guard(with alloc = alloc { cap::Vec::with_capacity(host_root.len() + 1) }, alloc);
         with alloc = alloc { h.get_mut().0.extend_from_slice(host_root); }
         with alloc = alloc { h.get_mut().0.push(0); }
-        with alloc = alloc { dirs.push(Entry { source_line: 0, guest: g, host: h }); }
+        with alloc = alloc { dirs.get_mut().0.push(Entry { source_line: 0, guest: g, host: h }); }
     }
     // Sort borrowed directory names once, preserving the first usable mapping
     // for duplicate names. Avoid scanning every prior package for every binary.
@@ -216,11 +216,11 @@ fn derive_dir_entries(entries: &[Entry], host_root: &[u8], alloc: Alloc<'static>
         if host_dir.is_empty() {
             continue;
         }
-        with alloc = alloc { parents.push((guest_dir, entry.source_line, host_dir)); }
+        with alloc = alloc { parents.get_mut().0.push((guest_dir, entry.source_line, host_dir)); }
     }
-    parents.sort_unstable();
-    for &(guest_dir, source_line, host_dir) in parents.iter() {
-        if dirs.last().is_some_and(|d| d.guest.as_slice() == guest_dir) {
+    parents.as_mut_slice().sort_unstable();
+    for &(guest_dir, source_line, host_dir) in parents.as_slice().iter() {
+        if dirs.as_slice().last().is_some_and(|d| d.guest.as_slice() == guest_dir) {
             continue;
         }
         let mut g = guard(with alloc = alloc { cap::Vec::with_capacity(guest_dir.len()) }, alloc);
@@ -228,7 +228,7 @@ fn derive_dir_entries(entries: &[Entry], host_root: &[u8], alloc: Alloc<'static>
         let mut h = guard(with alloc = alloc { cap::Vec::with_capacity(host_dir.len() + 1) }, alloc);
         with alloc = alloc { h.get_mut().0.extend_from_slice(host_dir); }
         with alloc = alloc { h.get_mut().0.push(0); }
-        with alloc = alloc { dirs.push(Entry { source_line, guest: g, host: h }); }
+        with alloc = alloc { dirs.get_mut().0.push(Entry { source_line, guest: g, host: h }); }
     }
     dirs
 }
@@ -238,7 +238,7 @@ fn derive_dir_entries(entries: &[Entry], host_root: &[u8], alloc: Alloc<'static>
 /// Returns `Ok(true)` if at least one mapping was installed, `Ok(false)` if `raw` was empty.
 pub fn install(raw: &[u8], alloc: Alloc<'static>) -> Result<bool, BinRemapError> {
     let entries = parse_entries(raw, alloc)?;
-    if entries.is_empty() {
+    if entries.as_slice().is_empty() {
         return Ok(false);
     }
     let host_root = derive_host_root(entries.as_slice(), alloc);
@@ -253,7 +253,7 @@ pub fn install(raw: &[u8], alloc: Alloc<'static>) -> Result<bool, BinRemapError>
         .is_ok()
     {
         // The published table is read by the interposers for the life of this process.
-        core::mem::forget(table);
+        let _published = core::mem::ManuallyDrop::new(table);
     }
     Ok(true)
 }
@@ -287,9 +287,9 @@ fn parse_entries(raw: &[u8], alloc: Alloc<'static>) -> Result<Guarded<'static, c
         let mut host_buf = guard(with alloc = alloc { cap::Vec::with_capacity(host.len() + 1) }, alloc);
         with alloc = alloc { host_buf.get_mut().0.extend_from_slice(host); }
         with alloc = alloc { host_buf.get_mut().0.push(0); }
-        with alloc = alloc { out.push(Entry { source_line, guest: guest_buf, host: host_buf }); }
+        with alloc = alloc { out.get_mut().0.push(Entry { source_line, guest: guest_buf, host: host_buf }); }
     }
-    out.sort_unstable_by(|a, b| {
+    out.as_mut_slice().sort_unstable_by(|a, b| {
         a.guest.as_slice().cmp(b.guest.as_slice()).then(a.source_line.cmp(&b.source_line))
     });
     Ok(out)
@@ -432,7 +432,7 @@ fn embedded_entry<'a>(mut entries: &'a [Entry], input: &[u8]) -> Option<&'a Entr
         let n = entries.partition_point(|e| e.guest.get().0.get(i) == Some(&byte));
         entries = entries.get(..n)?;
         let Some(first) = entries.first() else { break };
-        if first.guest.len() == i + 1 && input.get(i + 1).is_none_or(|&b| !is_path_cont(b)) {
+        if first.guest.as_slice().len() == i + 1 && input.get(i + 1).is_none_or(|&b| !is_path_cont(b)) {
             matched = Some(first);
         }
     }
@@ -653,7 +653,7 @@ unsafe fn remap_cstr_list<'a>(
     // SAFETY: `map_ptr` was published once and never freed for the life of the process.
     let table: &'a RemapTable = unsafe { &*map_ptr };
     // SAFETY: the caller supplies the vector and empty guard. The acquired table is permanent.
-    unsafe { remap_cstr_list_with(list, table.entries.get().0.as_slice(), table.slots, guard) }
+    unsafe { remap_cstr_list_with(list, table.entries.as_slice(), table.slots, guard) }
 }
 
 // SAFETY: list is null or one aligned null-terminated pointer array of stable C strings.
@@ -746,7 +746,7 @@ unsafe fn remap_cstr_list_malloc(
     // SAFETY: the caller supplies the stable vector. malloc supplies a disjoint,
     // pointer-aligned allocation initialized by MallocBuf and retained in buf_guard.
     unsafe {
-        rewrite_cstr_list(list, table.entries.get().0.as_slice(), |total| {
+        rewrite_cstr_list(list, table.entries.as_slice(), |total| {
             *buf_guard = MallocBuf::alloc(total)?;
             Ok(buf_guard.base())
         })
@@ -803,7 +803,7 @@ unsafe fn remap_cmd_cstr_malloc(
     // SAFETY: `map_ptr` was published once and never freed for the life of the process.
     let table = unsafe { &*map_ptr };
     // SAFETY: caller supplies the stable command and buffer. The table is permanent.
-    unsafe { remap_cmd_cstr_malloc_with(cmd, table.entries.get().0.as_slice(), buf_guard) }
+    unsafe { remap_cmd_cstr_malloc_with(cmd, table.entries.as_slice(), buf_guard) }
 }
 
 #[cfg(target_os = "macos")]
@@ -833,7 +833,7 @@ unsafe fn remap_search_path_cstr<'a>(
     *guard = SlotGuard::acquire(table.slots, SCRATCH_SLOT_BYTES)?;
     // SAFETY: `guard` exclusively leases `guard.len()` writable bytes.
     let buf = unsafe { slice::from_raw_parts_mut(guard.base(), guard.len()) };
-    match rewrite_search_path(bytes, table.host_root.get().0.as_slice(), buf)? {
+    match rewrite_search_path(bytes, table.host_root.as_slice(), buf)? {
         None => Ok(search_path),
         Some(_) => Ok(buf.as_ptr().cast::<c_char>()),
     }
@@ -918,7 +918,7 @@ pub fn install_workspace(host: &[u8], alloc: Alloc<'static>) -> Result<(), Works
         return Err(WorkspaceRemapError::Twice);
     }
     // The published root is read by the interposers for the life of this process.
-    core::mem::forget(root);
+    let _published = core::mem::ManuallyDrop::new(root);
     Ok(())
 }
 
@@ -981,7 +981,7 @@ pub(crate) unsafe fn remap_cstr(path: *const c_char, scratch: &mut PathScratch) 
     let workspace = WORKSPACE.load(Ordering::Acquire);
     if !workspace.is_null() {
         // SAFETY: published once and never freed for the life of the process.
-        let host = unsafe { &*workspace }.host.get().0.as_slice();
+        let host = unsafe { &*workspace }.host.as_slice();
         // SAFETY: caller passes a valid NUL-terminated C string pointer.
         let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
         if workspace_rewrite(bytes, host, &mut scratch.bytes).is_some() {
@@ -1001,7 +1001,7 @@ pub(crate) unsafe fn remap_cstr(path: *const c_char, scratch: &mut PathScratch) 
     }
     if bytes.starts_with(GUEST_PREFIX) {
         if let Some(entry) = exact_entry(table.entries.as_slice(), bytes) {
-            return entry.host.as_ptr().cast::<c_char>();
+            return entry.host.as_slice().as_ptr().cast::<c_char>();
         }
     }
     let mut trimmed = bytes;
@@ -1013,7 +1013,7 @@ pub(crate) unsafe fn remap_cstr(path: *const c_char, scratch: &mut PathScratch) 
         }
     }
     if let Some(dir) = exact_entry(table.dir_entries.as_slice(), trimmed) {
-        return dir.host.as_ptr().cast::<c_char>();
+        return dir.host.as_slice().as_ptr().cast::<c_char>();
     }
     path
 }
@@ -1110,7 +1110,7 @@ pub(crate) unsafe extern "C" fn remap_execvpe(
 pub(crate) unsafe extern "C" fn remap_execv_p(
     file: *const c_char,
     search_path: *const c_char,
-    argv: *const *const c_char,
+    argv: *const *mut c_char,
 ) -> c_int {
     let mut path_slot = SlotGuard::EMPTY;
     let mut argv_slot = SlotGuard::EMPTY;
@@ -1120,7 +1120,7 @@ pub(crate) unsafe extern "C" fn remap_execv_p(
         return -1;
     };
     // SAFETY: `argv` is a caller-supplied NULL-terminated C string vector per Darwin `execvP`.
-    let new_argv = match unsafe { remap_cstr_list(argv, &mut argv_slot) } {
+    let new_argv = match unsafe { remap_cstr_list(argv.cast(), &mut argv_slot) } {
         Ok(list) => list,
         Err(error) => {
             crate::signals::set_errno(error.errno());
@@ -1128,7 +1128,7 @@ pub(crate) unsafe extern "C" fn remap_execv_p(
         }
     };
     // SAFETY: `remap_cstr`, `new_path`, and `new_argv` stay live across Darwin `execvP`.
-    unsafe { libc_interpose::execv_p(remap_cstr(file, &mut PathScratch::new()), new_path, new_argv) }
+    unsafe { libc_interpose::execv_p(remap_cstr(file, &mut PathScratch::new()), new_path, new_argv.cast()) }
 }
 
 /// Collects variadic `execl`/`execlp`/`execle` arguments into a tiny 32-pointer stack buffer
@@ -1635,8 +1635,8 @@ mod tests {
             alloc,
         ).expect("entries");
         let dirs = derive_dir_entries(entries.as_slice(), &[], alloc);
-        assert_eq!(dirs.len(), 2);
-        assert_eq!(dirs[1].host.as_slice(), b"/first\0");
+        assert_eq!(dirs.as_slice().len(), 2);
+        assert_eq!(dirs.as_slice()[1].host.as_slice(), b"/first\0");
         let exact = super::exact_entry(entries.as_slice(), b"/target/debug/bin/z/a").expect("first");
         assert_eq!(exact.host.as_slice(), b"/first/a\0");
         let longest = super::embedded_entry(entries.as_slice(), b"/target/debug/bin/z/a+ --flag").expect("longest");
@@ -1646,20 +1646,20 @@ mod tests {
 
     #[test]
     fn mode_vararg_matches_libc_flags() {
-        use super::{c_int, io::OpenFlags, open_needs_mode};
-        assert!(open_needs_mode(OpenFlags::CREATE.bits() as c_int));
-        let directory = OpenFlags::DIRECTORY.bits() as c_int;
+        use super::{io::OpenFlags, open_needs_mode};
+        assert!(open_needs_mode(OpenFlags::CREATE.bits().cast_signed()));
+        let directory = OpenFlags::DIRECTORY.bits().cast_signed();
         assert!(!open_needs_mode(directory));
         #[cfg(target_os = "linux")]
         {
             assert!(!open_needs_mode(0o20000000));
-            assert!(open_needs_mode(0o20000000 | directory | OpenFlags::READ_WRITE.bits() as c_int));
+            assert!(open_needs_mode(0o20000000 | directory | OpenFlags::READ_WRITE.bits().cast_signed()));
         }
     }
 
     #[test]
     fn spawn_scratch_is_initialized_before_forming_typed_slices() {
-        assert!(matches!(MallocBuf::alloc(isize::MAX as usize + 1), Err(super::RemapErr::TooBig)));
+        assert!(matches!(MallocBuf::alloc(isize::MAX.cast_unsigned() + 1), Err(super::RemapErr::TooBig)));
         let buf = MallocBuf::alloc(32).expect("small spawn buffer");
         // SAFETY: the allocation owns 32 initialized bytes until buf drops.
         assert_eq!(unsafe { core::slice::from_raw_parts(buf.base(), 32) }, &[0; 32]);
@@ -1705,9 +1705,9 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let ok = parse_entries(b"/target/debug/bin/app/cli\t/tmp/stub/cli\n\n/target/debug/bin/app/srv\t/tmp/stub/srv\n", alloc)
             .expect("valid entries");
-        assert_eq!(ok.len(), 2);
-        assert_eq!(ok[0].guest.get().0.as_slice(), b"/target/debug/bin/app/cli");
-        assert_eq!(ok[0].host.get().0.as_slice(), b"/tmp/stub/cli\0");
+        assert_eq!(ok.as_slice().len(), 2);
+        assert_eq!(ok.as_slice()[0].guest.as_slice(), b"/target/debug/bin/app/cli");
+        assert_eq!(ok.as_slice()[0].host.as_slice(), b"/tmp/stub/cli\0");
         assert_eq!(parse_entries(b"no-tab", alloc).err(), Some(BinRemapError::MalformedLine));
         assert_eq!(parse_entries(b"/usr/bin/foo\t/tmp/foo", alloc).err(), Some(BinRemapError::BadGuestPrefix));
         assert_eq!(parse_entries(b"/target/debug/bin/a/b\t/tmp/a\0b", alloc).err(), Some(BinRemapError::NulByte));
@@ -1782,11 +1782,11 @@ mod tests {
         );
 
         let dirs = derive_dir_entries(entries.as_slice(), host_root.as_slice(), alloc);
-        assert_eq!(dirs.len(), 2);
-        assert_eq!(dirs[0].guest.get().0.as_slice(), b"/target/debug/bin");
-        assert_eq!(dirs[0].host.get().0.as_slice(), b"/tmp/bzb-0123-r0-0\0");
-        assert_eq!(dirs[1].guest.get().0.as_slice(), b"/target/debug/bin/app");
-        assert_eq!(dirs[1].host.get().0.as_slice(), b"/tmp/bzb-0123-r0-0/app\0");
+        assert_eq!(dirs.as_slice().len(), 2);
+        assert_eq!(dirs.as_slice()[0].guest.as_slice(), b"/target/debug/bin");
+        assert_eq!(dirs.as_slice()[0].host.as_slice(), b"/tmp/bzb-0123-r0-0\0");
+        assert_eq!(dirs.as_slice()[1].guest.as_slice(), b"/target/debug/bin/app");
+        assert_eq!(dirs.as_slice()[1].host.as_slice(), b"/tmp/bzb-0123-r0-0/app\0");
 
         let mut sp_buf = [0u8; 256];
         let sp_len = rewrite_search_path(

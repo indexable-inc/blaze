@@ -664,7 +664,7 @@ mod tests {
         assert!(out.is_empty(), "a refused record leaves nothing written");
         let sorted = [unsorted[1], unsorted[0]];
         encode(&TapesRecord { kind: TapeKind::Regression, test, address, path, tapes: &sorted }, &mut out).expect("sorted encodes");
-        let mut swapped = out.as_slice().to_vec();
+        let mut swapped = out.clone();
         let first = 88 + path.len() + 8;
         let second = first + 3 + 8;
         swapped[first..first + 3].copy_from_slice(b"1 3");
@@ -717,13 +717,13 @@ mod tests {
         // Another version, kind or trailing bytes are not this record.
         let mut good = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         encode(&rec, &mut good).expect("encodes");
-        let mut other = good.as_slice().to_vec();
+        let mut other = good.clone();
         other[4] = 2;
         assert_eq!(open(&other).map(|v| v.len()), Err(TapesError::Version { found: 2 }));
-        let mut other = good.as_slice().to_vec();
+        let mut other = good.clone();
         other[8] = 4;
         assert_eq!(open(&other).map(|v| v.len()), Err(TapesError::Kind { byte: 4 }));
-        let mut other = good.as_slice().to_vec();
+        let mut other = good.clone();
         other.push(b'0');
         assert_eq!(open(&other).map(|v| v.len()), Err(TapesError::Trailing { end: good.len(), len: good.len() + 1 }));
         assert_eq!(open(b"BZTH").map(|v| v.len()), Err(TapesError::NotThisRecord));

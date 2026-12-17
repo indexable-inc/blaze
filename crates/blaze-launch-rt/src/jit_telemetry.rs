@@ -62,15 +62,6 @@ impl JitTier {
         }
     }
 
-    /// Array index in `JitTelemetryReport::tiers`.
-    pub const fn index(self) -> usize {
-        match self {
-            JitTier::Interp => 0,
-            JitTier::Tier1 => 1,
-            JitTier::Tier2 => 2,
-        }
-    }
-
     /// All tiers in canonical order.
     pub const ALL: [JitTier; 3] = [JitTier::Interp, JitTier::Tier1, JitTier::Tier2];
 }
@@ -453,7 +444,12 @@ impl JitTelemetryAccumulator {
     /// Incorporates one [`JitFnRecord`] into the running summary.
     pub fn push(&mut self, rec: &JitFnRecord) {
         self.total_functions = self.total_functions.saturating_add(1);
-        let t = &mut self.tiers[rec.tier.index()];
+        let [interp, tier1, tier2] = &mut self.tiers;
+        let t = match rec.tier {
+            JitTier::Interp => interp,
+            JitTier::Tier1 => tier1,
+            JitTier::Tier2 => tier2,
+        };
         t.fn_count = t.fn_count.saturating_add(1);
         t.call_count = t.call_count.saturating_add(rec.call_count);
         t.compile_ns = t.compile_ns.saturating_add(rec.compile_ns);
@@ -628,7 +624,12 @@ impl JitTelemetryReport {
 
     /// Returns tier summary for `tier`.
     pub const fn tier(&self, tier: JitTier) -> &TierSummary {
-        &self.tiers[tier.index()]
+        let [interp, tier1, tier2] = &self.tiers;
+        match tier {
+            JitTier::Interp => interp,
+            JitTier::Tier1 => tier1,
+            JitTier::Tier2 => tier2,
+        }
     }
 
     /// Active slice of ranked cold-compile waste offenders.

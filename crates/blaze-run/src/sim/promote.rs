@@ -50,10 +50,10 @@ fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         }
         writes.clear();
         let mut hot: GuardedVec<'_, SlotId> = GuardedVec::new_in(scratch);
-        let mut optimizing: Vec<SlotId> = Vec::new();
+        let mut optimizing: GuardedVec<'static, SlotId> = GuardedVec::default();
         let mut made = BTreeSet::new();
         let mut laid: BTreeSet<SlotId> = BTreeSet::new();
-        let mut spans: Vec<(u64, u64)> = Vec::new();
+        let mut spans: GuardedVec<'static, (u64, u64)> = GuardedVec::default();
         let mut placements: GuardedVec<'_, Placement> = GuardedVec::new_in(scratch);
         let steps = tape.range(1..120, "steps");
         let mut step = 0;
@@ -65,8 +65,8 @@ fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             let action = if step < steps { tape.below(3, "action") } else if !optimizing.is_empty() { 1 } else { 2 };
             match action {
                 0 => {
-                    let mut rows = Vec::new();
-                    let mut edges = Vec::new();
+                    let mut rows = GuardedVec::default();
+                    let mut edges = GuardedVec::default();
                     for at in 0..SLOTS {
                         if tape.coin("sampled") {
                             rows.push(SlotSamples { slot: SlotId(at), samples: u32::try_from(tape.below(12, "samples")).map_err(harness)? });
@@ -90,7 +90,7 @@ fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                     }
                 }
                 1 if !optimizing.is_empty() => {
-                    let slot = optimizing.remove(tape.index(optimizing.len(), "ended"));
+                    let slot = optimizing.remove_shift(tape.index(optimizing.len(), "ended")).ok_or_else(|| harness("invalid simulation queue index"))?;
                     let len = 4 * tape.range(1..200, "words");
                     promote.ready(slot, optimized(slot), len).map_err(harness)?;
                     made.insert(slot);
@@ -112,7 +112,7 @@ fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                         }
                         spans.push((placement.at, end));
                         slots.publish(slot, Tier::Optimized, placement.code, alloc, &mut writes).map_err(harness)?;
-                        let stores: Vec<Write> =
+                        let stores: GuardedVec<'static, Write> =
                             writes.drain(..).filter(|write| matches!(write, Write::Slot { .. })).collect();
                         let one = match stores[..] {
                             [Write::Slot { slot: at, word }] => {
@@ -200,12 +200,12 @@ fn a_hot_callee_follows_its_caller_in_the_hot_region() {
         }
         let mut out: GuardedVec<'_, Placement> = GuardedVec::new_in(scratch);
         promote.place(&mut out).expect("placed");
-        let order: Vec<u32> = out.iter().map(|it| it.slot.0).collect();
+        let order: GuardedVec<'static, u32> = out.iter().map(|it| it.slot.0).collect();
         // Slot 1 (the densest, 50 over 64 bytes) joins its caller 0's cluster (a call of 30 is
         // more than a tenth of 50), which then holds 60 over 128 bytes; slot 2 alone holds 40 over
         // 64, denser, so it comes first, then the cluster of 0 and 1 in its merge order.
-        assert_eq!(order, [2, 0, 1], "callee first: {callee_first}");
-        let offsets: Vec<u64> = out.iter().map(|it| it.at).collect();
-        assert_eq!(offsets, [0, 64, 128]);
+        assert_eq!(order.as_slice(), &[2, 0, 1], "callee first: {callee_first}");
+        let offsets: GuardedVec<'static, u64> = out.iter().map(|it| it.at).collect();
+        assert_eq!(offsets.as_slice(), &[0, 64, 128]);
     }
 }

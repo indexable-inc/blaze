@@ -22,7 +22,7 @@ unsafe extern "C" {
 }
 
 /// Clears `out` and writes the entry of a function at `start`, `len` bytes long
-/// (`blaze_launch::frame::entry`, where the bytes are made and their layout is said). Gives
+/// (`blaze_launch::frame::write_entry`, where the bytes are made and their layout is said). Gives
 /// the FDE's offset in `out`.
 pub fn entry(
     unwind: &Unwind<'_>,
@@ -30,9 +30,9 @@ pub fn entry(
     len: u64,
     personality: Option<u64>,
     lsda: Option<u64>,
-    out: &mut Vec<u8>,
-) -> Result<usize, String> {
-    blaze_launch::frame::entry(unwind, start, len, personality, lsda, out).map(|made| made.fde)
+    out: &mut impl blaze_launch::sink::Bytes,
+) -> Result<usize, blaze_launch::frame::FrameError> {
+    blaze_launch::frame::write_entry(unwind, start, len, personality, lsda, out).map(|made| made.fde)
 }
 
 /// What [`register`] takes of an entry at `at` whose FDE is `fde` bytes in.

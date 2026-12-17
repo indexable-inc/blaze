@@ -22,6 +22,7 @@
 use blaze_sim::{Broke, Config as SimConfig, Tape, check};
 
 use super::{harness, key, oracle};
+use crate::guarded::GuardedVec;
 use crate::plan::{Address, Basis, Failure, Missed, NotKept, Outcome};
 use crate::report::{DEFAULT_SHOWN, Ending, Entry, Style, failure, summary};
 use crate::result::{Captured, Ended, FLAKY_RULE, Failed, Finding, Flaky};
@@ -31,9 +32,9 @@ fn test_id(t: u64) -> TestId {
     TestId(key(200 + t))
 }
 
-fn entries() -> Vec<Entry<'static>> {
+fn entries() -> [Entry<'static>; 7] {
     let entry = |t: u64, path: &'static str, outcome: Outcome| Entry { test: test_id(t), path, outcome, not_kept_detail: None };
-    vec![
+    [
         entry(0, "m::a", Outcome::Passed { ran: Missed::NoRecord, kept: Ok(()) }),
         entry(1, "m::b", Outcome::Failed { ran: Missed::LastFailed, why: Failure::Panicked }),
         entry(2, "n::c", Outcome::Passed { ran: Missed::RunAll, kept: Err(NotKept::Clock) }),
@@ -44,7 +45,7 @@ fn entries() -> Vec<Entry<'static>> {
     ]
 }
 
-fn findings() -> Vec<Finding> {
+fn findings() -> [Finding; 2] {
     let finding = |t: u64, passed: u64, failed: u64, why: Failure| Finding {
         rule: FLAKY_RULE,
         start: 0,
@@ -57,7 +58,7 @@ fn findings() -> Vec<Finding> {
             why,
         },
     };
-    vec![finding(1, 1, 2, Failure::Panicked), finding(0, 3, 3, Failure::Signal { number: 11 })]
+    [finding(1, 1, 2, Failure::Panicked), finding(0, 3, 3, Failure::Signal { number: 11 })]
 }
 
 fn render(style: Style, entries: &[Entry<'_>], flaky: &[Finding], filtered_out: u32) -> String {
@@ -67,8 +68,8 @@ fn render(style: Style, entries: &[Entry<'_>], flaky: &[Finding], filtered_out: 
 }
 
 /// A drawn order of `n` items (Fisher-Yates over the tape).
-fn shuffled<T: Clone>(tape: &Tape, items: &[T]) -> Vec<T> {
-    let mut out = items.to_vec();
+fn shuffled<T: Clone>(tape: &Tape, items: &[T]) -> GuardedVec<'static, T> {
+    let mut out = GuardedVec::from_iter(items.iter().cloned());
     for i in (1..out.len()).rev() {
         let j = tape.index(i + 1, "the order tests ended in");
         out.swap(i, j);
@@ -155,7 +156,7 @@ fn the_summary_says_each_count() {
 
 #[test]
 fn a_mebibyte_of_output_is_capped_with_the_cut_line() {
-    let mut all = vec![b'x'; 1 << 20];
+    let mut all = GuardedVec::from_iter(core::iter::repeat_n(b'x', 1 << 20));
     all[(1 << 20) - 1] = b'\n';
     let failed = Failed {
         run: CheckoutKey(key(2)),

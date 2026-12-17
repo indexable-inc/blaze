@@ -15,7 +15,9 @@
 use blaze_check::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicU64, Ordering};
-use core::{alloc::Allocator, num::NonZeroU64};
+use core::num::NonZeroU64;
+
+use blaze_own::SharedAlloc;
 
 use blaze_tier::sample::SampleEntry;
 
@@ -76,8 +78,8 @@ impl Slot {
 }
 
 /// A fixed single-producer single-consumer ring of sample entries with a dropped count.
-pub struct Ring<A: Allocator> {
-    slots: Slots<Slot, A>,
+pub struct Ring<'a> {
+    slots: Slots<'a, Slot>,
     capacity: NonZeroU64,
     /// Entries pushed (the producer's position); only the producer stores it.
     tail: AtomicU64,
@@ -87,14 +89,14 @@ pub struct Ring<A: Allocator> {
     dropped: AtomicU64,
 }
 
-impl<A: Allocator> Ring<A> {
+impl<'a> Ring<'a> {
     /// A ring of `capacity` slots, all allocated now in `alloc`; refused by name when `capacity`
     /// is zero or the slots cannot be allocated.
-    pub fn try_new_in(capacity: u32, alloc: A) -> Result<Ring<A>, SampleError> {
+    pub fn try_new_in(capacity: u32, alloc: SharedAlloc<'a>) -> Result<Ring<'a>, SampleError> {
         let Some(count) = NonZeroU64::new(u64::from(capacity)) else {
             return Err(SampleError::Zero { what: "the sample ring's capacity" });
         };
-        let slots = Slots::try_new(capacity, "the sample ring", alloc, || Ok(Slot::empty()))?;
+        let slots = super::slots(capacity, "the sample ring", alloc, || Ok(Slot::empty()))?;
         Ok(Ring { slots, capacity: count, tail: AtomicU64::new(0), head: AtomicU64::new(0), dropped: AtomicU64::new(0) })
     }
 
@@ -124,7 +126,7 @@ impl<A: Allocator> Ring<A> {
         }
         // `% NonZeroU64` cannot divide by zero, and the result is below the slot count, which the
         // constructor made equal to the capacity: `get` always finds the slot.
-        let Some(slot) = self.slots.get(usize::from_ne_bytes((tail % self.capacity).to_ne_bytes())) else {
+        let Some(slot) = self.slots.0.as_slice().get(usize::from_ne_bytes((tail % self.capacity).to_ne_bytes())) else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         };
@@ -146,7 +148,7 @@ impl<A: Allocator> Ring<A> {
         if head == tail {
             return None;
         }
-        let slot = self.slots.get(usize::from_ne_bytes((head % self.capacity).to_ne_bytes()))?;
+        let slot = self.slots.0.as_slice().get(usize::from_ne_bytes((head % self.capacity).to_ne_bytes()))?;
         let entry = slot.read();
         self.head.store(head.wrapping_add(1), Ordering::Release);
         Some(entry)

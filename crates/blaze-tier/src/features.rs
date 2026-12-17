@@ -487,10 +487,9 @@ impl Features {
         row_of(table(self.arch), rust.as_bytes()).map(|i| self.bits & (1u128 << i) != 0)
     }
 
-    /// Both sets. Panics on two arches: a caller's bug, never data.
-    pub fn union(self, other: Features) -> Features {
-        assert_eq!(self.arch, other.arch, "a union of two arches' feature sets");
-        Features { arch: self.arch, bits: self.bits | other.bits }
+    /// Both sets, or `None` if their bits refer to different architecture tables.
+    pub fn union(self, other: Features) -> Option<Features> {
+        (self.arch == other.arch).then_some(Features { arch: self.arch, bits: self.bits | other.bits })
     }
 
     /// Whether the arches match and every feature of `self` is in `other`.

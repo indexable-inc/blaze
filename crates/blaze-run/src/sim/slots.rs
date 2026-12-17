@@ -27,21 +27,21 @@ const WATCHES: [Watch; 3] = [Watch::HEAT, Watch::MARK, Watch::hooks(Hooks::TRACE
 
 /// The program's memory as the driver has written it.
 struct Memory {
-    slot_words: Vec<Word>,
-    body_words: Vec<Word>,
-    placed: Vec<bool>,
-    freed: Vec<bool>,
+    slot_words: GuardedVec<'static, Word>,
+    body_words: GuardedVec<'static, Word>,
+    placed: GuardedVec<'static, bool>,
+    freed: GuardedVec<'static, bool>,
     epoch: u64,
 }
 
 struct Thread {
     id: ThreadId,
     /// The bodies its frames are in, the innermost last.
-    stack: Vec<Body>,
+    stack: GuardedVec<'static, Body>,
 }
 
 fn carry(write: Write, memory: &mut Memory, threads: &[Thread]) -> Result<(), Broke> {
-    let grow = |flags: &mut Vec<bool>, body: Body| {
+    let grow = |flags: &mut GuardedVec<'static, bool>, body: Body| {
         if flags.len() <= idx(body.0) {
             flags.resize(idx(body.0) + 1, false);
         }
@@ -112,23 +112,23 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         );
         core.plant = plant;
         let mut memory = Memory {
-            slot_words: vec![Word::NEED; idx(SLOTS)],
-            body_words: vec![Word::NEED; idx(SLOTS)],
-            placed: Vec::new(),
-            freed: Vec::new(),
+            slot_words: GuardedVec::from_iter([Word::NEED; idx(SLOTS)]),
+            body_words: GuardedVec::from_iter([Word::NEED; idx(SLOTS)]),
+            placed: GuardedVec::default(),
+            freed: GuardedVec::default(),
             epoch: 0,
         };
         let mut asked = [Watch::NONE; idx(SLOTS)];
         let mut newest = [Word::NEED; idx(SLOTS)];
         let mut pending: VecDeque<Write> = VecDeque::new();
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
-        let mut threads: Vec<Thread> = Vec::new();
+        let mut threads: GuardedVec<'static, Thread> = GuardedVec::default();
         let mut next_thread = 0u64;
         let mut next_code = 0u64;
         for _ in 0..2 {
             next_thread += 1;
             core.thread_began(ThreadId(next_thread), memory.epoch, alloc).map_err(harness)?;
-            threads.push(Thread { id: ThreadId(next_thread), stack: Vec::new() });
+            threads.push(Thread { id: ThreadId(next_thread), stack: GuardedVec::default() });
         }
         let steps = tape.range(1..160, "steps");
         for _ in 0..steps {
@@ -176,10 +176,10 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                         next_thread += 1;
                         core.thread_began(ThreadId(next_thread), memory.epoch, alloc)
                             .map_err(harness)?;
-                        threads.push(Thread { id: ThreadId(next_thread), stack: Vec::new() });
+                        threads.push(Thread { id: ThreadId(next_thread), stack: GuardedVec::default() });
                     } else if let Some(at) = threads.iter().position(|thread| thread.stack.is_empty()) {
                         core.thread_ended(threads[at].id).map_err(harness)?;
-                        threads.remove(at);
+                        threads.remove_shift(at).ok_or_else(|| harness("invalid thread index"))?;
                     }
                 }
                 // A watch on or off at any time, a publish's writes still pending or not.
@@ -206,7 +206,7 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             carry(write, &mut memory, &threads)?;
         }
         settled(&memory, &asked, &newest)?;
-        for thread in &mut threads {
+        for thread in threads.iter_mut() {
             thread.stack.clear();
             core.report(thread.id, memory.epoch, &[], true).map_err(harness)?;
         }

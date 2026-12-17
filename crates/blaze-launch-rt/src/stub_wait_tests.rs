@@ -73,8 +73,8 @@ fn refused_push_does_not_strand_a_waiting_row() {
     waiters.ring.tail.store(2, Ordering::Relaxed);
     waiters.ring.head.store(2, Ordering::Relaxed);
     assert!(waiters.claim(1, 1).is_err());
-    for (i, cell) in waiters.ring.cells.iter().enumerate() {
-        cell.seq.store(2 + i as u64, Ordering::Release);
+    for (i, cell) in waiters.ring.cells.as_slice().iter().enumerate() {
+        cell.seq.store(2 + crate::wide(i), Ordering::Release);
     }
     assert_eq!(waiters.claim(2, 2).expect("untouched"), 1);
     assert_eq!(waiters.claim(3, 3).expect("rolled back"), 0);
@@ -121,7 +121,7 @@ fn eight_waiters_on_one_slot_eight_answers_none_lost() {
             let waiters = &waiters;
             scope.spawn(move || {
                 let clock = Monotonic::new();
-                let row = waiters.claim(SLOT, 100 + index as u64).expect("a free row of eight");
+                let row = waiters.claim(SLOT, 100 + crate::wide(index)).expect("a free row of eight");
                 let answer = waiters.wait(row, Deadline::after(clock.now(), LONG), &clock);
                 if answer.is_ok() {
                     waiters.release(row);
@@ -143,7 +143,7 @@ fn eight_waiters_on_one_slot_eight_answers_none_lost() {
         assert!(rows.windows(2).all(|pair| pair[0] != pair[1]), "a row was popped twice: {rows:?}");
         let mut threads = popped.map(|it| it.thread);
         threads.sort_unstable();
-        assert_eq!(threads, core::array::from_fn::<u64, 8, _>(|index| 100 + index as u64), "a thread's row was lost or named another");
+        assert_eq!(threads, core::array::from_fn::<u64, 8, _>(|index| 100 + crate::wide(index)), "a thread's row was lost or named another");
         handles.map(|handle| handle.join().expect("a waiting thread"))
     });
     for (index, answer) in answers.iter().enumerate() {

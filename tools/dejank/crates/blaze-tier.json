@@ -1,5 +1,9 @@
 {
   "crate": "blaze-tier",
+  "lane": "H457",
+  "edition_2026_11_ready": false,
+  "zero_as_cast": true,
+  "blaze_edition_as_cast_ready": true,
   "status": "clean",
   "wave": 5,
   "last_pr": 4015,
@@ -57,6 +61,18 @@
       "files": [
         "crates/blaze-tier/src/record/form.rs"
       ]
+    },
+    {
+      "lane": "H457",
+      "severity": "P1",
+      "summary": "Return None on mixed-architecture feature unions and invalid record row indices.",
+      "mechanism": "Features::union and RecordView::{inline_frame,position,read_row,name_row,trap} now return Option. Private bounded loops share the row decoders. Added boundary cases and replaced the diagnostic test's allocator-backed format_in! string with FixedString.",
+      "files": [
+        "crates/blaze-tier/src/features.rs",
+        "crates/blaze-tier/src/record/form.rs",
+        "crates/blaze-tier/src/record/form_tests.rs",
+        "crates/blaze-tier/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -67,6 +83,59 @@
         "crates/blaze-tier/src/record/stencil.rs"
       ],
       "blocked_by": null
+    },
+    {
+      "lane": "H457",
+      "severity": "P2",
+      "summary": "Edition safety defaults still cover production expect calls, indexing in record and fixed tables, and the unsafe AuthenticatedCode trust boundary. The manifest already selects blaze-2026.11.",
+      "files": [
+        "crates/blaze-tier/src/record/form.rs",
+        "crates/blaze-tier/src/record/stencil.rs",
+        "crates/blaze-tier/src/features.rs",
+        "crates/blaze-tier/src/routines.rs"
+      ],
+      "blocked_by": "Changing the remaining infallible record accessors or the unsafe store trait requires edits outside this lane. The fixed table and internal row indices rely on compile-time or validated bounds.",
+      "external_callers": {
+        "RecordView::target, reloc, word": [
+          "crates/blaze-emit/src/record_tests.rs:163,166,168",
+          "crates/blaze-export/src/layout.rs:481,483,485",
+          "crates/blaze-bootstrap/src/jit.rs:901,908,931",
+          "crates/blaze-cli/src/boot_image.rs:804,808,849",
+          "crates/blaze-icf/src/lib.rs:225,233",
+          "crates/blaze-ladder/src/run/export_lto_all.rs:279,301"
+        ],
+        "RecordView::pad, unwind_row, loop_header": [
+          "crates/blaze-cli/src/test_cache/a64.rs:46-48",
+          "crates/blaze-cli/src/test_cache/x86.rs:38-40",
+          "crates/blaze-export/src/eh_out.rs:1468",
+          "crates/blaze-export/src/layout.rs:490,4526,4537",
+          "crates/blaze-bootstrap/src/codegen.rs:1703",
+          "crates/blaze-icf/src/lib.rs:247,277"
+        ],
+        "RecordView::loop_header, live_of, live": [
+          "crates/blaze-cli/src/run_parent.rs:6690,6691,6694"
+        ],
+        "RecordView::poll": [
+          "crates/blaze-export/src/layout.rs:467,487,2813,6722",
+          "crates/blaze-icf/src/lib.rs:239,274"
+        ],
+        "RecordView::declared": [
+          "crates/blaze-cli/src/run_bytes.rs:98",
+          "crates/blaze-cli/src/native_module_compile.rs:6355"
+        ],
+        "RecordView::position_slot": [
+          "crates/blaze-cli/src/run_parent.rs:1613",
+          "crates/blaze-cli/src/test_cache.rs:522,1602",
+          "crates/blaze-cli/src/native_module_compile.rs:6352",
+          "crates/blaze-export/src/layout.rs:3505",
+          "crates/blaze-emit/src/record_tests.rs:170,237,238,247",
+          "crates/blaze-emit/src/tier_tests/own_data.rs:203",
+          "crates/blaze-ladder/tests/jit_run/front2_field_defaults_run.rs:2269",
+          "crates/blaze-ladder/tests/ladder_rungs/front_equal.rs:581"
+        ],
+        "stencil_digest": ["crates/blaze-export/src/layout.rs:635"],
+        "AuthenticatedCode": ["crates/blaze-cas/src/plain/extent.rs:350"]
+      }
     }
   ],
   "placement": {
@@ -85,6 +154,7 @@
     "H327 source-only review covered 14/14 production files. Imports and calls match blaze-lir, blaze-code, blaze-own and blaze-ids. Public signatures are unchanged. No compilation or tests ran.",
     "H327 changed six files. features.rs checks feature lookups, preserves UTF-8 diagnostic prefixes and returns false for cross-architecture subset checks. regs.rs avoids register array indexing. routines.rs checks SoftFloat slot order and bounds at compile time. record/form.rs carries checked section counts through sealing and checks target remapping. record/declared.rs deduplicates rows by iteration and reuses fixed-width readers. record/stencil.rs uses LinearGuard for teardown and removes the small-table digest assertion.",
     "H327 retained the same-architecture precondition for Features::union. Infallible record access relies on validated fixed fields and tags, valid row indices and live ranges. The wide stencil digest relies on each new ID consuming a distinct non-sentinel u32 wire index.",
-    "H378 source review found no production numeric or pointer casts, legacy allocator containers or macro_rules definitions. Public signatures are unchanged. No builds or tests ran."
+    "H378 source review found no production numeric or pointer casts, legacy allocator containers or macro_rules definitions. Public signatures are unchanged. No builds or tests ran.",
+    "H457 static audit only. No local builds, checks or tests. All six idx calls and six usize-to-u64 widenings in #4291 match blaze_own::blaze_int on both target architectures. No cast, Deref, forget, macro definition, manual Future, legacy vector, ambient test allocator or allow attribute remains. Edition safety defaults remain open."
   ]
 }

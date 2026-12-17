@@ -19,11 +19,11 @@
 //! of a stack is bounds-checked first ([`frame_ret_address`]); every suspend has its resume on every
 //! path; the period, the deadline and the maximum are a [`Plan`] the caller gives.
 
-use core::{alloc::Allocator, fmt, ops::Deref};
+use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_own::cap::Vec;
-use blaze_own::{DropWith, Erased};
+use blaze_own::{DropWith, LinearGuard, SharedAlloc};
 use blaze_tier::sample::SampleEntry;
 
 pub mod clock;
@@ -45,63 +45,36 @@ mod attribute_tests;
 #[cfg(all(test, blaze_check))]
 mod ring_wait;
 
-#[inline]
-fn wrap_slots<T>(#[blaze::consumes] value: T) -> core::mem::ManuallyDrop<T> {
-    core::mem::ManuallyDrop::new(value)
-}
+/// The ring and thread tables can cross threads. Keep their shared allocation
+/// grant with the cleanup obligation, including during partial initialization.
+type Slots<'a, T> = LinearGuard<(Vec<T>, SharedAlloc<'a>), for<'b> fn((Vec<T>, SharedAlloc<'b>))>;
 
-/// Fixed sampler storage that owns the allocator supplied by the sampler's caller.
-/// The erased handle only borrows that allocator while filling or releasing the slots.
-struct Slots<T, A: Allocator> {
-    values: core::mem::ManuallyDrop<Vec<T>>,
-    allocator: Erased<A>,
-}
-
-impl<T, A: Allocator> Slots<T, A> {
-    fn try_new(
-        count: u32,
-        what: &'static str,
-        allocator: A,
-        mut init: impl FnMut() -> Result<T, SampleError>,
-    ) -> Result<Self, SampleError> {
-        let allocator = Erased::new(allocator);
-        let values = with alloc = allocator.handle() {
-            let capacity = usize::from_ne_bytes(u64::from(count).to_ne_bytes());
-            Vec::try_with_capacity(capacity)
-                .map_err(|_| SampleError::Alloc { what, count: u64::from(count) })?
-        };
-        let mut slots = Self { values: wrap_slots(values), allocator };
-        with alloc = slots.allocator.handle() {
-            for _ in 0..count {
-                slots.values.push(init()?);
-            }
+fn slots<'a, T>(
+    count: u32,
+    what: &'static str,
+    shared: SharedAlloc<'a>,
+    mut init: impl FnMut() -> Result<T, SampleError>,
+) -> Result<Slots<'a, T>, SampleError> {
+    fn release<T>(#[blaze::consumes] (values, shared): (Vec<T>, SharedAlloc<'_>)) {
+        values.drop_with(shared.local());
+    }
+    let cleanup: for<'b> fn((Vec<T>, SharedAlloc<'b>)) = release::<T>;
+    with alloc = shared.local() {
+        let values = Vec::try_with_capacity(blaze_own::blaze_int::idx(count))
+            .map_err(|_| SampleError::Alloc { what, count: u64::from(count) })?;
+        let mut slots = LinearGuard::new((values, shared), cleanup);
+        for _ in 0..count {
+            // Reserved exactly count entries before the first fallible initializer.
+            slots.0.push(init()?);
         }
         Ok(slots)
     }
-
-    fn full(&self) -> SampleError {
-        // Only try_new builds Slots, from a u32 count.
-        match u32::try_from(self.len()) {
-            Ok(capacity) => SampleError::Full { capacity },
-            Err(_) => SampleError::Alloc { what: "the sampler's thread table", count: crate::wide(self.len()) },
-        }
-    }
 }
 
-impl<T, A: Allocator> Deref for Slots<T, A> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
-        self.values.as_slice()
-    }
-}
-
-impl<T, A: Allocator> Drop for Slots<T, A> {
-    fn drop(&mut self) {
-        // SAFETY: try_new installs a valid Vec before the first fallible slot
-        // initialization. Drop alone takes it, once, with its allocator still live.
-        let values = unsafe { core::mem::ManuallyDrop::take(&mut self.values) };
-        values.drop_with(self.allocator.handle());
+fn full(len: usize) -> SampleError {
+    match u32::try_from(len) {
+        Ok(capacity) => SampleError::Full { capacity },
+        Err(_) => SampleError::Alloc { what: "the sampler's thread table", count: crate::wide(len) },
     }
 }
 

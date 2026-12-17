@@ -806,7 +806,9 @@ mod test_read_bind_tests {
             );
         }
         // Core launcher intercepts and unintercepted libc symbols stay intact.
-        assert_eq!(test_bind.intercept("pthread_create"), Some(crate::threads::create as *const () as u64));
+        let create: unsafe extern "C" fn(_, _, _, _) -> _ = crate::threads::create;
+        // SAFETY: the signature above coerces the entry to a thin C function pointer.
+        assert_eq!(test_bind.intercept("pthread_create"), Some(unsafe { crate::fn_address(create) }));
         assert_eq!(test_bind.intercept("memcpy"), None);
 
         // When layered under `ObservedBind`, test-mode `getenv` wins over telemetry `traced_getenv`.

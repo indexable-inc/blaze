@@ -527,6 +527,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use blaze_own::testing::{Counting, heap};
+    use crate::guarded::GuardedVec;
     use blaze_own::{BrandedAlloc, LinearGuard};
     use blaze_sim::{Broken, Config, Tape, controls, plants};
 
@@ -602,19 +603,19 @@ mod tests {
         current_slots: &[CurrentSlotSpec],
         current_identity: WarmImageIdentity,
     ) -> (
-        std::vec::Vec<PlannedSlot>,
-        std::vec::Vec<PlannedSlot>,
-        std::vec::Vec<PlannedSlot>,
+        GuardedVec<'static, PlannedSlot>,
+        GuardedVec<'static, PlannedSlot>,
+        GuardedVec<'static, PlannedSlot>,
     ) {
         let epoch_matches = prev.identity.sota_tier_epoch == current_identity.sota_tier_epoch;
         let prev_map: BTreeMap<[u8; 32], PlacedSlotRecord> =
             prev.slots.iter().copied().map(|r| (r.symbol_digest, r)).collect();
-        let mut sorted_cur = current_slots.to_vec();
+        let mut sorted_cur = GuardedVec::from_iter(current_slots.iter().copied());
         sorted_cur.sort_by_key(|c| c.symbol_digest);
 
-        let mut carry = std::vec::Vec::new();
-        let mut recomp = std::vec::Vec::new();
-        let mut promo = std::vec::Vec::new();
+        let mut carry = GuardedVec::default();
+        let mut recomp = GuardedVec::default();
+        let mut promo = GuardedVec::default();
         for cur in sorted_cur {
             match prev_map.get(&cur.symbol_digest).copied() {
                 Some(p) if p.code_key == cur.code_key => match (p.tier, cur.desired_tier) {
@@ -698,8 +699,8 @@ mod tests {
             },
         };
 
-        let mut prev_slots = std::vec::Vec::with_capacity(n_slots);
-        let mut cur_slots = std::vec::Vec::with_capacity(n_slots);
+        let mut prev_slots = GuardedVec::with_capacity_in(n_slots, blaze_own::testing::heap().alloc());
+        let mut cur_slots = GuardedVec::with_capacity_in(n_slots, blaze_own::testing::heap().alloc());
         for i in 0..n_slots {
             let idx = u32::try_from(i).expect("small");
             let sym = digest_u32(0xAA, idx);
@@ -923,7 +924,7 @@ mod tests {
     #[test]
     fn sparse_index_only_proves_baseline_keys() {
         use super::WarmSlotIndex;
-        let mut rows: std::vec::Vec<_> = (0..4096u32)
+        let mut rows: GuardedVec<'static, _> = (0..4096u32)
             .map(|i| WarmSlotIndex::row(digest_u32(1, i), i, digest_u32(2, i)))
             .collect();
         rows.sort_unstable();
@@ -945,8 +946,8 @@ mod tests {
             pgo_digest: digest_u32(2, 7),
             sota_tier_epoch: 9,
         };
-        let mut prev_slots = std::vec::Vec::with_capacity(500);
-        let mut cur_slots = std::vec::Vec::with_capacity(500);
+        let mut prev_slots = GuardedVec::with_capacity_in(500, blaze_own::testing::heap().alloc());
+        let mut cur_slots = GuardedVec::with_capacity_in(500, blaze_own::testing::heap().alloc());
         for i in 0..500u32 {
             let sym = digest_u32(0x10, i);
             let key = digest_u32(0x20, i);

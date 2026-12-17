@@ -711,7 +711,16 @@ pub const fn first_reason(a: NotKept, b: NotKept) -> NotKept {
 #[cfg(test)]
 mod tests {
     use super::{Class, Clock, Kind, Op, RULES, Rule, Site, classify, classify_with, key, key_with, rule};
+    use crate::guarded::GuardedString;
     use crate::plan::NotKept;
+
+    fn binary_path(root: &str, name: &str) -> GuardedString<'static> {
+        let mut path = GuardedString::from_str_in(root, blaze_own::testing::heap().alloc());
+        path.push_str(blaze_paths::home::BINS);
+        path.push_str("/");
+        path.push_str(name);
+        path
+    }
 
     /// test.md, "Not kept, refused, own", and test.md "C.
     /// End-to-end tests": a spawn of the launcher stub a `CARGO_BIN_EXE_<n>` names is traced
@@ -722,8 +731,8 @@ mod tests {
     /// Prints: `test oscall::tests::a_workspace_binary_is_traced_and_another_program_is_not ... ok`
     #[test]
     fn a_workspace_binary_is_traced_and_another_program_is_not() {
-        let stub_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/work/shop/{}/shop-server", blaze_paths::home::BINS);
-        let cli_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/work/shop/{}/shop-cli", blaze_paths::home::BINS);
+        let stub_owned = binary_path("/work/shop/", "shop-server");
+        let cli_owned = binary_path("/work/shop/", "shop-cli");
         let stub = stub_owned.as_str();
         let bins: [&str; 2] = [cli_owned.as_str(), stub];
         let ours = Op::Spawn { program: stub };
@@ -751,7 +760,7 @@ mod tests {
     /// Prints: `test oscall::tests::monotonic_and_cpu_clocks_keep_a_test ... ok`
     #[test]
     fn monotonic_and_cpu_clocks_keep_a_test() {
-        let bin_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/work/shop/{}/shop-server", blaze_paths::home::BINS);
+        let bin_owned = binary_path("/work/shop/", "shop-server");
         let bins: [&str; 1] = [bin_owned.as_str()];
         for clock in [Clock::Monotonic, Clock::Cpu] {
             assert_eq!(classify(&Op::Clock(clock)), Class::Own, "{clock:?}");
@@ -804,7 +813,7 @@ mod tests {
         use crate::child::read_name;
         use crate::result::Refusal;
 
-        let helper_owned = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "/wt/{}/helper", blaze_paths::home::BINS);
+        let helper_owned = binary_path("/wt/", "helper");
         let bins = [(helper_owned.as_str(), "helper")];
         assert_eq!(
             classify_checkout_op(&Op::Open { at: Where::Root("tests/fixture.txt"), access: Access::Read }, &bins),

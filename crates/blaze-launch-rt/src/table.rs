@@ -47,7 +47,7 @@ pub enum Told {
     Began { thread: Thread, epoch: u64 },
     Ended { thread: Thread },
     /// A thread's stack as it was after the thread loaded `epoch`.
-    Report { thread: Thread, epoch: u64, frames: Vec<Frame>, complete: bool },
+    Report { thread: Thread, epoch: u64, frames: SharedBuffer<Frame>, complete: bool },
 }
 
 /// What the control thread's queue holds.
@@ -58,7 +58,7 @@ pub enum Event {
     /// is answered once, through `Waiters::answer` (stub_wait.rs).
     Need { slot: Slot, thread: Thread, row: u32 },
     /// One frame's item from the daemon.
-    Frame(Vec<u8>),
+    Frame(Box<[u8]>),
     /// The daemon's socket ended, and why.
     Closed(String),
     /// Main returned and requests a synchronous flush of hot counters & real call-count heat
@@ -68,15 +68,37 @@ pub enum Event {
     Stop,
 }
 
-#[cfg(unix)]
-struct BundleCold {
-    symbols: blaze_own::cap::Vec<(Slot, [u8; 32])>,
-    alloc: SharedAlloc<'static>,
+type Storage<T> = (blaze_own::cap::Vec<T>, SharedAlloc<'static>);
+
+/// An owning guard for a capability vector crossing the control-thread queue.
+/// The shared provider outlives producers, consumers and queued messages.
+pub struct SharedBuffer<T>(blaze_own::LinearGuard<Storage<T>, fn(Storage<T>)>);
+
+impl<T> SharedBuffer<T> {
+    pub(crate) fn new(alloc: SharedAlloc<'static>) -> Self {
+        fn release<T>(#[blaze::consumes] (items, alloc): Storage<T>) {
+            with alloc = alloc.local() { items.free() };
+        }
+        Self(blaze_own::LinearGuard::new((blaze_own::cap::Vec::new(), alloc), release::<T>))
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.0.0.as_slice()
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut blaze_own::cap::Vec<T> {
+        &mut self.0.0
+    }
+
+    pub(crate) fn alloc(&self) -> blaze_own::Alloc<'static> {
+        self.0.1.local()
+    }
 }
 
-#[cfg(unix)]
-fn release_bundle_cold(#[blaze::consumes] cold: BundleCold) {
-    with alloc = cold.alloc.local() { cold.symbols.free() };
+impl<T: core::fmt::Debug> core::fmt::Debug for SharedBuffer<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_slice(), f)
+    }
 }
 
 /// The words, the epoch and the queue of one launcher.
@@ -102,7 +124,7 @@ pub struct Shared {
     /// Bundle-only cold slots in slot order, written during loading before the resolver
     /// context is installed. Parent-driven stubs instead ask the control thread for code.
     #[cfg(unix)]
-    bundle_cold: Option<blaze_own::LinearGuard<BundleCold, fn(BundleCold)>>,
+    bundle_cold: Option<SharedBuffer<(Slot, [u8; 32])>>,
     /// The address of slot 0's entry thunk.
     thunks: usize,
     /// What threads say to the control thread, in the order they said it. A queue, not a
@@ -112,6 +134,7 @@ pub struct Shared {
     /// Its segments are made in the allocator [`Shared::new`] was handed: one that crosses
     /// threads and lives for the process, as the `Shared` does.
     queue: SegQueue<Event, SharedAlloc<'static>>,
+    report_alloc: SharedAlloc<'static>,
     /// The control thread's bell: a counter each [`Shared::ring`] adds one to and wakes
     /// (`blaze_core::wait::wake_shared`), which the control thread sleeps on in
     /// [`Shared::wait`]. One word for the queue and the waiters' ring alike, so a stub (which
@@ -226,6 +249,7 @@ impl Shared {
             bundle_cold: None,
             thunks,
             queue: SegQueue::new_in(alloc),
+            report_alloc: alloc,
             bell: AtomicU64::new(0),
             waiters,
             #[cfg(unix)]
@@ -246,17 +270,14 @@ impl Shared {
 
     #[cfg(unix)]
     pub(crate) fn for_bundle(mut self, alloc: SharedAlloc<'static>) -> Self {
-        self.bundle_cold = Some(blaze_own::LinearGuard::new(
-            BundleCold { symbols: blaze_own::cap::Vec::new(), alloc },
-            release_bundle_cold,
-        ));
+        self.bundle_cold = Some(SharedBuffer::new(alloc));
         self
     }
 
     #[cfg(unix)]
     pub(crate) fn add_bundle_cold(&mut self, slot: Slot, symbol: [u8; 32]) -> Result<(), RunModeError> {
         let cold = self.bundle_cold.as_mut().ok_or(RunModeError::BootImage { why: "missing bundle resolver context" })?;
-        with alloc = cold.alloc.local() { cold.symbols.try_push((slot, symbol)) }
+        with alloc = cold.alloc() { cold.get_mut().try_push((slot, symbol)) }
             .map_err(|failure| RunModeError::BootImage {
                 why: match failure.why {
                     blaze_own::AllocFailure::CapacityOverflow { .. } => "bundle cold symbol table capacity overflow",
@@ -267,7 +288,7 @@ impl Shared {
 
     #[cfg(unix)]
     pub(crate) fn bundle_cold_symbol(&self, slot: Slot) -> Option<&[u8; 32]> {
-        let cold = &self.bundle_cold.as_ref()?.symbols;
+        let cold = self.bundle_cold.as_ref()?.as_slice();
         let index = cold.binary_search_by_key(&slot.0, |(slot, _)| slot.0).ok()?;
         cold.get(index).map(|(_, symbol)| symbol)
     }
@@ -820,9 +841,9 @@ impl Mutator {
         }
         // alloc: the frames found in the area, handed to the control thread; few, and only
         // while a batch waits.
-        let mut frames = Vec::new();
-        let complete = walk(&self.birth.shared.area, &mut frames);
-        if complete && frames.is_empty() {
+        let mut frames = SharedBuffer::new(self.birth.shared.report_alloc);
+        let complete = with alloc = frames.alloc() { walk(&self.birth.shared.area, frames.get_mut()) };
+        if complete && frames.as_slice().is_empty() {
             self.clear.set(Some(epoch));
         }
         let thread = self.birth.thread;
@@ -868,7 +889,7 @@ fn read_word<const N: usize>(at: u64) -> Option<[u8; N]> {
 /// chain, so the walk uses the ABI's `.pdata` unwind tables via `RtlCaptureContext` +
 /// `RtlLookupFunctionEntry` + `RtlVirtualUnwind`.
 #[inline(never)]
-pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
+pub(crate) fn walk(area: &Range<usize>, frames: &mut blaze_own::cap::Vec<Frame>) -> bool using alloc: blaze_own::Alloc<'_> {
     let Ok((low, high)) = sys::stack() else {
         return false;
     };
@@ -904,7 +925,10 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
                 let Ok(at) = u64::try_from(rip_usize - area.start) else {
                     return false;
                 };
-                frames.push(Frame { at, kind: FrameKind::Return });
+                // Losing even one frame must keep the batch pinned.
+                if frames.try_push(Frame { at, kind: FrameKind::Return }).is_err() {
+                    return false;
+                }
             }
             let mut image_base: u64 = 0;
             // SAFETY: `image_base` and `history` are valid writable stack outputs.
@@ -984,7 +1008,10 @@ pub(crate) fn walk(area: &Range<usize>, frames: &mut Vec<Frame>) -> bool {
                 let Ok(at) = u64::try_from(returns - area.start) else {
                     return false;
                 };
-                frames.push(Frame { at, kind: FrameKind::Return });
+                // Losing even one frame must keep the batch pinned.
+                if frames.try_push(Frame { at, kind: FrameKind::Return }).is_err() {
+                    return false;
+                }
             }
             // A caller's record is above its callee's: anything else is not a chain of records.
             if next != 0 && next <= record {
@@ -1145,8 +1172,8 @@ pub(crate) unsafe extern "C" fn resolve(stub: usize, context: *const c_void) -> 
             if thread.0 != 0 && shared.waiting.load(Ordering::Relaxed) != 0 {
                 let epoch = shared.epoch();
                 // alloc: the frames found in the area; few, and only while a batch waits.
-                let mut frames = Vec::new();
-                let complete = walk(&shared.area, &mut frames);
+                let mut frames = SharedBuffer::new(shared.report_alloc);
+                let complete = with alloc = frames.alloc() { walk(&shared.area, frames.get_mut()) };
                 shared.send(Event::Thread(Told::Report { thread, epoch, frames, complete }));
             }
             core::ptr::with_exposed_provenance(word)

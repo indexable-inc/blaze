@@ -178,10 +178,29 @@ pub unsafe fn apply_overlay_from_paths(
     use std::io::Read as _;
 
     let exe_path = std::env::current_exe().map_err(StartupOverlayError::CurrentExe)?;
-    let mut exe_head = std::vec::Vec::with_capacity(64 * 1024);
-    std::fs::File::open(&exe_path)
-        .and_then(|file| file.take(64 * 1024).read_to_end(&mut exe_head))
-        .map_err(|error| StartupOverlayError::ReadCurrentExe { path: exe_path.clone(), error })?;
+    let alloc = crate::PROCESS_ALLOC.handle();
+    let bytes = with alloc = alloc { blaze_own::cap::Vec::try_from_elem(0u8, 64 * 1024) }
+        .map_err(|cause| StartupOverlayError::Plan(OverlayApplyError::Allocation { what: "executable header", cause }))?;
+    let mut exe_head = crate::guarded::guard(bytes, alloc);
+    let read_error = |error| StartupOverlayError::ReadCurrentExe { path: exe_path.clone(), error };
+    let mut file = std::fs::File::open(&exe_path).map_err(read_error)?;
+    let mut tail = exe_head.as_mut_slice();
+    while !tail.is_empty() {
+        match file.read(tail) {
+            Ok(0) => break,
+            Ok(n) => {
+                tail = tail.get_mut(n..).ok_or_else(|| read_error(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "file read exceeded executable header buffer",
+                )))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(read_error(error)),
+        }
+    }
+    drop(file);
+    let unread = tail.len();
+    let len = exe_head.as_slice().len() - unread;
+    exe_head.get_mut().0.truncate(len);
 
     let overlay_bytes = std::fs::read(overlay_path).map_err(|error| {
         StartupOverlayError::ReadOverlay { path: overlay_path.to_path_buf(), error }
@@ -189,11 +208,10 @@ pub unsafe fn apply_overlay_from_paths(
     let slots_bytes = std::fs::read(slots_path).map_err(|error| {
         StartupOverlayError::ReadSlots { path: slots_path.to_path_buf(), error }
     })?;
-    let alloc = blaze_own::SharedAlloc::global().local();
     let manifest = OverlayManifest::decode(&overlay_bytes, alloc)
         .map_err(StartupOverlayError::DecodeOverlay)?;
     let slots = SlotTable::decode(&slots_bytes, alloc).map_err(StartupOverlayError::DecodeSlots)?;
-    if !executable_matches_slots_identity(&exe_head, &slots) {
+    if !executable_matches_slots_identity(exe_head.as_slice(), &slots) {
         return Err(StartupOverlayError::ExecutableIdentityMismatch {
             exe: exe_path,
             slots: slots_path.to_path_buf(),
@@ -222,7 +240,7 @@ pub unsafe fn apply_overlay_bytes(
     got_memory_is_readonly: bool,
     verify_expected_got: bool,
 ) -> Result<AppliedOverlay, StartupOverlayError> {
-    let alloc = blaze_own::SharedAlloc::global().local();
+    let alloc = crate::PROCESS_ALLOC.handle();
     let manifest = OverlayManifest::decode(overlay_bytes, alloc)
         .map_err(StartupOverlayError::DecodeOverlay)?;
     let slots = SlotTable::decode(slots_bytes, alloc).map_err(StartupOverlayError::DecodeSlots)?;
@@ -256,7 +274,7 @@ pub unsafe fn apply_overlay_manifest(
     got_memory_is_readonly: bool,
     verify_expected_got: bool,
 ) -> Result<AppliedOverlay, StartupOverlayError> {
-    let alloc = blaze_own::SharedAlloc::global().local();
+    let alloc = crate::PROCESS_ALLOC.handle();
     // Phase 1: fail-fast ABI + UUID + target verification BEFORE mapping any executable memory.
     if manifest.platform != host_platform() {
         return Err(StartupOverlayError::Plan(OverlayApplyError::PlatformMismatch {
@@ -473,9 +491,9 @@ impl MappedOverlaySlab {
     }
 
     fn leak_for_process_lifetime(self) -> (usize, usize) {
-        let mapping = (self.base.addr().get(), self.len);
-        core::mem::forget(self);
-        mapping
+        // Published entry points remain callable for the process lifetime.
+        let published = core::mem::ManuallyDrop::new(self);
+        (published.base.addr().get(), published.len)
     }
 }
 
@@ -491,7 +509,8 @@ impl Drop for MappedOverlaySlab {
 /// RAII guard restoring read-only protection on temporarily writable GOT pages (`__DATA_CONST` /
 /// `PT_GNU_RELRO`) even if an error or unwind occurs mid-batch.
 struct GotPageRwGuard {
-    pages: std::vec::Vec<NonNull<u8>>,
+    pages: crate::guarded::Guarded<'static, blaze_own::cap::Vec<NonNull<u8>>>,
+    unlocked: usize,
     page_size: usize,
 }
 
@@ -503,19 +522,23 @@ impl GotPageRwGuard {
         page_size: usize,
     ) -> Result<Self, StartupOverlayError> {
         let mask = !(page_size - 1);
-        let mut addrs = std::vec::Vec::with_capacity(swaps.len());
+        let alloc = crate::PROCESS_ALLOC.handle();
+        let pages = with alloc = alloc { blaze_own::cap::Vec::try_with_capacity(swaps.len()) }
+            .map_err(|cause| StartupOverlayError::Plan(OverlayApplyError::Allocation { what: "GOT pages", cause }))?;
+        let mut guard = Self { pages: crate::guarded::guard(pages, alloc), unlocked: 0, page_size };
+        let addrs = &mut guard.pages.get_mut().0;
         for swap in swaps {
             let addr = usize::from_ne_bytes(swap.got_vm_addr.to_ne_bytes());
             let page_addr = addr & mask;
-            addrs.push(NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(page_addr)).ok_or(
+            let ptr = NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(page_addr)).ok_or(
                 StartupOverlayError::MprotectFailed { addr: page_addr, len: page_size, errno: 14 },
-            )?);
+            )?;
+            with alloc = alloc { addrs.push(ptr); }
         }
         // Swaps are in symbol order. Avoid scanning all prior pages for each slot.
         addrs.sort_unstable();
         addrs.dedup();
-        let mut guard = Self { pages: std::vec::Vec::with_capacity(addrs.len()), page_size };
-        for ptr in addrs {
+        while let Some(&ptr) = guard.pages.as_slice().get(guard.unlocked) {
             // SAFETY: the caller permits changing the containing page's protection.
             // Masking by the system page size gives that page's aligned base.
             if let Err(errno) = unsafe { mprotect(ptr, page_size, Prot::READ | Prot::WRITE) } {
@@ -526,7 +549,7 @@ impl GotPageRwGuard {
                     errno: i32::from(errno.raw()),
                 });
             }
-            guard.pages.push(ptr);
+            guard.unlocked += 1;
         }
         Ok(guard)
     }
@@ -539,7 +562,10 @@ impl GotPageRwGuard {
         // Drain even on failure so every unlocked page gets a restoration
         // attempt and Drop has nothing left to do after explicit finish.
         let mut result = Ok(());
-        while let Some(ptr) = self.pages.pop() {
+        let pages = &mut self.pages.get_mut().0;
+        pages.truncate(self.unlocked);
+        self.unlocked = 0;
+        while let Some(ptr) = pages.pop() {
             // SAFETY: these are the same live page bases and size used to unlock the GOT.
             if let Err(errno) = unsafe { mprotect(ptr, self.page_size, Prot::READ) } {
                 if result.is_ok() {
@@ -634,33 +660,17 @@ mod tests {
     use super::*;
     use blaze_code::record::Symbol;
     use blaze_export::{
-        Entry, ExportError, ImageSink, IncrementalLayoutConfig, OverlayEntryIn, Panic,
+        Entry, IncrementalLayoutConfig, OverlayEntryIn, Panic, VecImageSink,
         RecordFunction, RecordsProgramIn, SequentialExportRunner, Tier, encode_overlay,
         export_records_par_into_sink_with_slots,
     };
     use blaze_tier::record::{BasicDeclares, Emitted, declare, encoded, read, seal, seal_x86_64};
 
-    #[derive(Default)]
-    struct VecSink(std::vec::Vec<u8>);
-
-    impl ImageSink for VecSink {
-        type Error = core::convert::Infallible;
-        fn write_image<R>(
-            &mut self,
-            len: usize,
-            write: impl FnOnce(&mut [u8]) -> Result<R, ExportError>,
-        ) -> Result<Result<R, ExportError>, Self::Error> {
-            self.0.clear();
-            self.0.resize(len, 0);
-            Ok(write(&mut self.0))
-        }
-    }
-
     fn overlay_bytes(
         slots: &SlotTable<'_>,
         entry: OverlayEntryIn<'_>,
     ) -> crate::guarded::Guarded<'static, blaze_own::cap::Vec<u8>> {
-        let alloc = blaze_own::SharedAlloc::global().local();
+        let alloc = blaze_own::testing::heap().alloc();
         let bytes = with alloc = alloc {
             encode_overlay(slots.platform(), slots.binary_uuid(), slots.generation(), &[entry])
                 .expect("encode BZOV01")
@@ -669,7 +679,7 @@ mod tests {
     }
 
     fn make_const_fn(platform: Platform, val: u16) -> blaze_tier::record::RecordBytes<'static> {
-        let alloc = blaze_own::SharedAlloc::global().local();
+        let alloc = blaze_own::testing::heap().alloc();
         let mut rec = Emitted::new_in(alloc);
         with alloc = alloc {
             if platform.is_x86_64() {
@@ -698,7 +708,7 @@ mod tests {
         let first = base.as_ptr().expose_provenance();
         let swaps = [page, 0, page + 8, 8].map(|offset| GotSwap {
             symbol: Symbol::of_name("overlay_page"),
-            got_vm_addr: (first + offset) as u64,
+            got_vm_addr: crate::wide(first + offset),
             expected_old_addr: 0,
             new_exec_addr: 0,
             home_vm_addr: 0,
@@ -706,9 +716,9 @@ mod tests {
         });
         // SAFETY: both pages are private to this test and remain mapped until guard drop.
         let guard = unsafe { GotPageRwGuard::unlock_pages(&swaps, page) }.expect("unlock GOT pages");
-        assert_eq!(guard.pages.len(), 2);
-        assert_eq!(guard.pages[0], base);
-        assert_eq!(guard.pages[1].addr().get(), first + page);
+        assert_eq!(guard.pages.as_slice().len(), 2);
+        assert_eq!(guard.pages.as_slice()[0], base);
+        assert_eq!(guard.pages.as_slice()[1].addr().get(), first + page);
         guard.finish().expect("restore read-only GOT pages");
         // SAFETY: the guard has released the two pages and no references remain.
         unsafe { munmap(base, 2 * page) }.expect("unmap GOT pages");
@@ -717,7 +727,7 @@ mod tests {
     #[test]
     fn runtime_wx_overlay_executes_patched_code_and_swaps_readonly_got_page() {
         let platform = host_platform();
-        let alloc = blaze_own::SharedAlloc::global().local();
+        let alloc = blaze_own::testing::heap().alloc();
         let main_sym = Symbol::of_name("overlay_rt_main");
         let new_rec = make_const_fn(platform, 77);
         let slots = baseline(main_sym);
@@ -737,7 +747,7 @@ mod tests {
         let image_base_addr = u64::try_from(got_cell_addr).unwrap().wrapping_sub(slot.got_at);
         let expected_old = image_base_addr.wrapping_add(slot.at);
         // SAFETY: `got_cell_addr` is 8-byte aligned inside our freshly mapped RW page.
-        unsafe { (*(got_cell_addr as *const AtomicU64)).store(expected_old, Ordering::Release) };
+        unsafe { (*core::ptr::with_exposed_provenance::<AtomicU64>(got_cell_addr)).store(expected_old, Ordering::Release) };
         // Lock the GOT page read-only, mirroring dyld `__DATA_CONST` / ld.so `PT_GNU_RELRO`.
         // SAFETY: `got_page` is uniquely owned by this test and no mutable refs exist.
         unsafe { mprotect(got_page, page, Prot::READ) }.expect("mprotect RO");
@@ -749,7 +759,7 @@ mod tests {
             record: read(new_rec.as_slice()).expect("read new"),
         };
         let ov_bytes = overlay_bytes(&slots, entry);
-        let manifest = OverlayManifest::decode(&ov_bytes, alloc).expect("decode BZOV01");
+        let manifest = OverlayManifest::decode(ov_bytes.as_slice(), alloc).expect("decode BZOV01");
 
         // Apply overlay: must unlock RO GOT page, swap atomically, re-lock RO, and map W^X code!
         // SAFETY: `image_base_addr + slot.got_at` lands on the 8-byte aligned `got_cell_addr`
@@ -761,10 +771,11 @@ mod tests {
         // Read back the swapped function pointer and execute it directly!
         // SAFETY: the aligned word is initialized, read-only and private to
         // this thread. No concurrent access or live atomic borrow remains.
-        let fn_ptr_u64 = unsafe { (got_cell_addr as *const u64).read() };
+        let fn_ptr_u64 = unsafe { core::ptr::with_exposed_provenance::<u64>(got_cell_addr).read() };
         assert_ne!(fn_ptr_u64, expected_old);
-        // SAFETY: `fn_ptr_u64` points to valid, icache-flushed executable code with C ABI `() -> u32`.
-        let patched_fn: extern "C" fn() -> u32 = unsafe { core::mem::transmute(fn_ptr_u64 as usize) };
+        let code = core::ptr::with_exposed_provenance::<()>(usize::from_ne_bytes(fn_ptr_u64.to_ne_bytes()));
+        // SAFETY: `code` points to valid, icache-flushed executable code with C ABI `() -> u32`.
+        let patched_fn: extern "C" fn() -> u32 = unsafe { core::mem::transmute(code) };
         assert_eq!(patched_fn(), 77);
 
         // Clean up the test's synthetic GOT page.
@@ -774,7 +785,7 @@ mod tests {
 
     fn baseline(main_sym: Symbol) -> SlotTable<'static> {
         let platform = host_platform();
-        let alloc = blaze_own::SharedAlloc::global().local();
+        let alloc = blaze_own::testing::heap().alloc();
         let base_rec = make_const_fn(platform, 5);
         let fns = [RecordFunction {
             symbol: main_sym,
@@ -797,7 +808,8 @@ mod tests {
             symbol_names: &[],
             producer: None,
         };
-        let mut sink = VecSink::default();
+        let mut image = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let mut sink = VecImageSink::new(&mut image.get_mut().0, alloc);
         let (_, _, slots) = export_records_par_into_sink_with_slots(
             &prog,
             &[],
@@ -814,7 +826,7 @@ mod tests {
 
     #[test]
     fn overlay_refuses_empty_entry_and_foreign_platform_before_publication() {
-        let alloc = blaze_own::SharedAlloc::global().local();
+        let alloc = blaze_own::testing::heap().alloc();
         let symbol = Symbol::of_name("overlay_empty");
         let slots = baseline(symbol);
         let mut rec = Emitted::new_in(alloc);
@@ -827,9 +839,9 @@ mod tests {
             record: read(empty.as_slice()).expect("valid container"),
         };
         let bytes = overlay_bytes(&slots, entry);
-        let mut manifest = OverlayManifest::decode(&bytes, alloc).expect("manifest");
+        let mut manifest = OverlayManifest::decode(bytes.as_slice(), alloc).expect("manifest");
         let cell = AtomicU64::new(0);
-        let base = (cell.as_ptr() as u64).wrapping_sub(slots.slot_of(symbol).expect("slot").got_at);
+        let base = crate::wide(cell.as_ptr().expose_provenance()).wrapping_sub(slots.slot_of(symbol).expect("slot").got_at);
         // SAFETY: the only GOT cell is the live, aligned atomic above.
         let err = unsafe { apply_overlay_manifest(&manifest, &slots, base, false, true) }
             .expect_err("empty entry");
@@ -847,7 +859,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn sysv_overlay_refuses_windows_saves_before_publication() {
-        let alloc = blaze_own::SharedAlloc::global().local();
+        let alloc = blaze_own::testing::heap().alloc();
         let symbol = Symbol::of_name("overlay_windows_saves");
         let slots = baseline(symbol);
         let slot = slots.slot_of(symbol).expect("slot");
@@ -864,9 +876,9 @@ mod tests {
             expected_abi_hash: slot.abi_hash,
             record: read(record.as_slice()).expect("valid container"),
         });
-        let manifest = OverlayManifest::decode(&bytes, alloc).expect("manifest");
+        let manifest = OverlayManifest::decode(bytes.as_slice(), alloc).expect("manifest");
         let cell = AtomicU64::new(0);
-        let base = (cell.as_ptr() as u64).wrapping_sub(slot.got_at);
+        let base = crate::wide(cell.as_ptr().expose_provenance()).wrapping_sub(slot.got_at);
         // SAFETY: the sole GOT address resolves to the live, aligned atomic above.
         let err = unsafe { apply_overlay_manifest(&manifest, &slots, base, false, true) }
             .expect_err("Windows frame on SysV");
@@ -878,7 +890,7 @@ mod tests {
 
     #[test]
     fn runtime_overlay_refuses_abi_hash_mismatch_without_touching_got() {
-        let alloc = blaze_own::SharedAlloc::global().local();
+        let alloc = blaze_own::testing::heap().alloc();
         let main_sym = Symbol::of_name("overlay_abi_mismatch");
         let slots = baseline(main_sym);
         let new_rec = make_const_fn(host_platform(), 9);
@@ -892,10 +904,10 @@ mod tests {
             record: read(new_rec.as_slice()).expect("read new"),
         };
         let ov_bytes = overlay_bytes(&slots, entry);
-        let manifest = OverlayManifest::decode(&ov_bytes, alloc).expect("decode BZOV01");
+        let manifest = OverlayManifest::decode(ov_bytes.as_slice(), alloc).expect("decode BZOV01");
 
         let cell = AtomicU64::new(0);
-        let base = (cell.as_ptr() as u64).wrapping_sub(slot.got_at);
+        let base = crate::wide(cell.as_ptr().expose_provenance()).wrapping_sub(slot.got_at);
         // SAFETY: the sole GOT address resolves to the live, aligned atomic above.
         let err = unsafe { apply_overlay_manifest(&manifest, &slots, base, false, false) }
             .expect_err("must refuse ABI mismatch");

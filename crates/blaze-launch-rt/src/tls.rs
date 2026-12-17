@@ -19,6 +19,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use blaze_own::cap::Vec;
 use blaze_sys::posix::thread::{self, pthread_key_t};
 
 /// One thread-local static of the program: what [`get`] makes a thread's copy from. Lives
@@ -40,6 +41,12 @@ struct Table {
     copies: Vec<(*const Var, *mut u8, core::alloc::Layout)>,
     /// How many times the key's destructor has run for this thread.
     rounds: u8,
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        with alloc = crate::PROCESS_ALLOC.handle() { self.copies.clear_and_free(); }
+    }
 }
 
 /// The launcher's pthread key plus one; 0 until [`key`] made it.
@@ -79,7 +86,7 @@ unsafe extern "C" fn ended(table: *mut c_void) {
     }
     // SAFETY: as above; the box was made by `get` and is dropped once, here.
     let table = unsafe { Box::from_raw(table) };
-    for (_, copy, layout) in &table.copies {
+    for (_, copy, layout) in table.copies.as_slice() {
         if !copy.is_null() {
             // SAFETY: get stores each fresh allocation in one slot with its original
             // nonzero layout. The final round has exclusive ownership of the copies.
@@ -119,13 +126,14 @@ unsafe extern "C" fn get(var: *const Var) -> *mut u8 {
         let Some(len) = var.index.checked_add(1) else {
             stop("thread-local index exceeds address space");
         };
-        if table.copies.try_reserve(len - table.copies.len()).is_err() {
-            stop("cannot grow thread-local table");
-        }
         let none = (core::ptr::null(), core::ptr::null_mut(), core::alloc::Layout::new::<u8>());
-        table.copies.resize(len, none);
+        with alloc = crate::PROCESS_ALLOC.handle() {
+            if table.copies.try_resize(len, none).is_err() {
+                stop("cannot grow thread-local table");
+            }
+        }
     }
-    let Some(slot) = table.copies.get_mut(var.index) else {
+    let Some(slot) = table.copies.as_mut_slice().get_mut(var.index) else {
         stop("thread-local index outside the resized table");
     };
     let (owner, copy, _) = *slot;

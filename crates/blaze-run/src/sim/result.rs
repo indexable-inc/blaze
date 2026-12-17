@@ -8,6 +8,7 @@
 //! `test sim::result::every_cut_of_a_record_is_refused ... ok`,
 //! `test sim::result::a_failure_beside_a_pass_is_one_flaky_finding ... ok`.
 use super::key;
+use crate::guarded::GuardedVec;
 use crate::plan::{Address, Failure, NotKept};
 use crate::postings::FnName;
 use crate::result::{
@@ -36,8 +37,8 @@ fn failed<'r>(run: u64, ended: Ended<'r>, output: Captured<'r>) -> Verdict<'r> {
 
 /// Every pass (kept, and not kept for each reason), and every ending with and without a place,
 /// with no output, a short output and an output over the cap.
-fn table<'r>(short: &'r [u8], long: &'r [u8], refused: &'r str) -> Vec<Verdict<'r>> {
-    let mut out = vec![Verdict::Pass(pass(1, Ok(())))];
+fn table<'r>(short: &'r [u8], long: &'r [u8], refused: &'r str) -> GuardedVec<'static, Verdict<'r>> {
+    let mut out = GuardedVec::from_iter([Verdict::Pass(pass(1, Ok(())))]);
     out.push(Verdict::Pass(Passed { output: Some(key(5)), ..pass(1, Ok(())) }));
     for why in [
         NotKept::Clock,
@@ -82,7 +83,7 @@ fn table<'r>(short: &'r [u8], long: &'r [u8], refused: &'r str) -> Vec<Verdict<'
 fn every_result_round_trips() {
     assert_eq!(VERSION, 3);
     assert_eq!(PASS_LEN, 16);
-    let long = vec![b'y'; OUTPUT_CAP + 1_000];
+    let long = GuardedVec::from_iter(core::iter::repeat_n(b'y', OUTPUT_CAP + 1_000));
     let refused = "/Users/someone/.ssh/known_hosts";
     for value in table(b"hello\n\xff", &long, refused) {
         let bytes = value.encode(blaze_own::testing::heap().alloc()).expect("a table value encodes");
@@ -118,7 +119,7 @@ fn every_result_round_trips() {
 /// not allow is refused by its place.
 #[test]
 fn every_cut_of_a_record_is_refused() {
-    let long = vec![b'y'; OUTPUT_CAP + 10];
+    let long = GuardedVec::from_iter(core::iter::repeat_n(b'y', OUTPUT_CAP + 10));
     for value in table(b"out", &long, "/etc/passwd") {
         let bytes = value.encode(blaze_own::testing::heap().alloc()).expect("a table value encodes");
         let bytes = bytes.as_slice();
@@ -130,29 +131,29 @@ fn every_cut_of_a_record_is_refused() {
                 bytes.len()
             );
         }
-        let mut more = bytes.to_vec();
+        let mut more = GuardedVec::from_iter(bytes.iter().copied());
         more.push(0);
         assert!(matches!(open(&more), Err(ResultError::Length { .. })));
     }
     // Unknown kind, kept reason, or output tag, and nonzero padding are named by byte.
     let pass = Verdict::Pass(pass(1, Ok(()))).encode(blaze_own::testing::heap().alloc()).expect("a pass encodes");
     assert_eq!(pass.len(), PASS_LEN);
-    let mut bad = pass.as_slice().to_vec();
+    let mut bad = pass.clone();
     bad[10] = 2;
     assert_eq!(open(&bad), Err(ResultError::Tag { at: 10, byte: 2 }));
-    let mut bad = pass.as_slice().to_vec();
+    let mut bad = pass.clone();
     bad[15] = 1;
     assert_eq!(open(&bad), Err(ResultError::NotZero { at: 15 }));
-    let mut bad = pass.as_slice().to_vec();
+    let mut bad = pass.clone();
     bad[8] = 2;
     assert_eq!(open(&bad), Err(ResultError::Tag { at: 8, byte: 2 }));
-    let mut bad = pass.as_slice().to_vec();
+    let mut bad = pass.clone();
     // 9: one past the last reason (`NotKept::Untraced` is 8).
     bad[9] = 9;
     assert_eq!(open(&bad), Err(ResultError::Tag { at: 9, byte: 9 }));
     // A signal number on a panic is a field its ending does not use.
     let panic = failed(3, Ended::DidNotPanic, Captured::NONE).encode(blaze_own::testing::heap().alloc()).expect("a failure encodes");
-    let mut bad = panic.as_slice().to_vec();
+    let mut bad = panic.clone();
     bad[60] = 9;
     assert_eq!(open(&bad), Err(ResultError::NotZero { at: 60 }));
 }
@@ -160,8 +161,8 @@ fn every_cut_of_a_record_is_refused() {
 /// An address's two slots, as the store holds them: each written once.
 #[derive(Default)]
 struct Store {
-    pass: Option<Vec<u8>>,
-    failure: Option<Vec<u8>>,
+    pass: Option<GuardedVec<'static, u8>>,
+    failure: Option<GuardedVec<'static, u8>>,
 }
 
 impl Store {
@@ -180,7 +181,7 @@ impl Store {
     /// Files `new` as the driver does; the finding, when there is one.
     fn file(&mut self, new: &Verdict<'_>) -> Option<Finding> {
         let filed = file(TEST, ADDRESS, &self.at(), new).expect("a kept pass or a failure files");
-        let bytes = new.encode(blaze_own::testing::heap().alloc()).expect("encodes").as_slice().to_vec();
+        let bytes = new.encode(blaze_own::testing::heap().alloc()).expect("encodes");
         match filed.filing {
             Filing::Write(Slot::Pass) => {
                 assert!(self.pass.is_none(), "a pass written over a pass");
@@ -219,11 +220,11 @@ fn a_failure_beside_a_pass_is_one_flaky_finding() {
     // A pass, then a failure: both readable, one finding; a second failure adds none and
     // leaves the first in its slot; a second pass adds none.
     let mut store = Store::default();
-    let mut found = Vec::new();
+    let mut found = GuardedVec::default();
     for value in [Verdict::Pass(passed), first, second, Verdict::Pass(passed)] {
         found.extend(store.file(&value));
     }
-    assert_eq!(found, vec![expected]);
+    assert_eq!(found.as_slice(), &[expected]);
     assert_eq!(open(store.pass.as_deref().expect("the pass slot")), Ok(Verdict::Pass(passed)));
     assert_eq!(open(store.failure.as_deref().expect("the failure slot")), Ok(first));
     assert_eq!(found[0], flaky(TEST, ADDRESS, &passed, &match first {
@@ -233,11 +234,11 @@ fn a_failure_beside_a_pass_is_one_flaky_finding() {
 
     // A failure, then a pass: the same one finding.
     let mut store = Store::default();
-    let mut found = Vec::new();
+    let mut found = GuardedVec::default();
     for value in [first, Verdict::Pass(passed), second] {
         found.extend(store.file(&value));
     }
-    assert_eq!(found, vec![expected]);
+    assert_eq!(found.as_slice(), &[expected]);
 
     // A pass not kept is never filed.
     let unkept = Verdict::Pass(pass(1, Err(NotKept::Clock)));

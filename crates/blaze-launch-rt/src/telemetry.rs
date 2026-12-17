@@ -180,7 +180,7 @@ impl<'r> Telemetry<'r> {
         core::mem::align_of::<Cell>()
     }
 
-    fn check_region(base: NonNull<u8>, bytes: usize, cap: u32) -> Result<usize, TelemetryError> {
+    fn check_region(base: NonNull<u8>, bytes: usize, cap: u32) -> Result<(), TelemetryError> {
         let need = Self::bytes_for(cap)?;
         let addr = base.as_ptr().addr();
         let align = core::mem::align_of::<Cell>();
@@ -190,7 +190,7 @@ impl<'r> Telemetry<'r> {
         if bytes < need {
             return Err(TelemetryError::TooSmall { have: bytes, need });
         }
-        Ok(need)
+        Ok(())
     }
 
     /// Initializes a fresh ring in `base..base + bytes` before any producer or consumer
@@ -544,8 +544,8 @@ static ACTIVE_RING: AtomicPtr<Telemetry<'static>> = AtomicPtr::new(ptr::null_mut
 #[cfg(test)]
 static READERS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
-static BORROWED: std::sync::Mutex<Vec<std::sync::Arc<Telemetry<'static>>>> =
-    std::sync::Mutex::new(Vec::new());
+static BORROWED: std::sync::Mutex<blaze_own::cap::Vec<std::sync::Arc<Telemetry<'static>>>> =
+    std::sync::Mutex::new(blaze_own::cap::Vec::new());
 
 /// Serializes unit tests that install the process-global telemetry ring.
 #[cfg(test)]
@@ -560,7 +560,7 @@ pub(crate) fn install_global(base: NonNull<u8>, bytes: usize) -> Result<(), Tele
     // only after clear_global has drained readers and dropped the descriptors.
     let ring = std::sync::Arc::new(unsafe { Telemetry::attach(base, bytes) }?);
     let raw = std::sync::Arc::as_ptr(&ring).cast_mut();
-    owners.push(ring);
+    with alloc = blaze_own::testing::heap().alloc() { owners.push(ring); }
     ACTIVE_RING.store(raw, Ordering::SeqCst);
     Ok(())
 }
@@ -576,7 +576,7 @@ pub fn clear_global() {
         core::hint::spin_loop();
     }
     #[cfg(test)]
-    owners.clear();
+    with alloc = blaze_own::testing::heap().alloc() { owners.clear_and_free(); }
 }
 
 #[cfg(test)]
@@ -910,7 +910,7 @@ mod tests {
                 while !start_consumer_ref.load(Ordering::Acquire) {
                     core::hint::spin_loop();
                 }
-                let mut per_thread_last = [0u64; PRODUCERS as usize];
+                let mut per_thread_last = [0u64; blaze_own::blaze_int::idx(PRODUCERS)];
                 loop {
                     let n = ring_ref.drain(256, |ev| {
                         let ok_kind = ev.event_kind() == Some(EventKind::HookHit);
@@ -918,11 +918,9 @@ mod tests {
                         let seq = ev.a;
                         let tag = ev.b;
                         let expect_tag = seq ^ (u64::from(t) << 32);
-                        let ok_order = t < PRODUCERS && seq > per_thread_last[t as usize];
-                        if !ok_kind || tag != expect_tag || !ok_order {
-                            bad.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            per_thread_last[t as usize] = seq;
+                        match per_thread_last.get_mut(blaze_own::blaze_int::idx(t)) {
+                            Some(last) if ok_kind && tag == expect_tag && seq > *last => *last = seq,
+                            Some(_) | None => { bad.fetch_add(1, Ordering::Relaxed); }
                         }
                         received.fetch_add(1, Ordering::Relaxed);
                     });
@@ -945,9 +943,9 @@ mod tests {
                 }
             });
 
-            let mut handles = Vec::new();
-            for tid in 0..PRODUCERS {
-                handles.push(s.spawn(move || {
+            let handles: [_; blaze_own::blaze_int::idx(PRODUCERS)] = core::array::from_fn(|index| {
+                let tid = u32::try_from(index).expect("producer index fits");
+                s.spawn(move || {
                     for seq in prefill + 1..=prefill + PER_PRODUCER {
                         let mut ev = Event::hook_hit(tid, Slot(tid), seq, seq);
                         ev.b = seq ^ (u64::from(tid) << 32);
@@ -956,8 +954,8 @@ mod tests {
                             start_consumer_ref.store(true, Ordering::Release);
                         }
                     }
-                }));
-            }
+                })
+            });
             for h in handles {
                 h.join().expect("producer thread");
             }

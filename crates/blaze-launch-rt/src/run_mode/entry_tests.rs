@@ -15,7 +15,7 @@ const HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDE
 fn symbol() -> CodeSymbol {
     let mut bytes = [0u8; 32];
     for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = (index as u8 % 16) * 0x11;
+        *byte = (u8::try_from(index).expect("small index") % 16) * 0x11;
     }
     CodeSymbol(bytes)
 }
@@ -64,17 +64,19 @@ fn a_comptime_entry_is_called_with_the_hosts_arguments() {
     extern "C-unwind" fn count(argc: c_int, argv: *const *const core::ffi::c_char) -> c_int {
         // SAFETY: both calls forward the nonnegative count and matching live pointer
         // array from build_guest_args, including the aligned slot at index argc.
-        if unsafe { !(*argv.add(argc as usize)).is_null() } { -1 } else { argc }
+        if unsafe { !(*argv.add(usize::try_from(argc).expect("nonnegative argc"))).is_null() } { -1 } else { argc }
     }
+    // SAFETY: count has the guest C main signature.
+    let entry = unsafe { crate::fn_address::<extern "C-unwind" fn(c_int, *const *const core::ffi::c_char) -> c_int>(count) };
     let (argc, words) = super::in_process::build_guest_args(&["macro", "--derive"]).expect("guest args");
     // SAFETY: the builder retains both C strings and the null-terminated array for
     // the process lifetime. The only consumer, count, reads the terminator.
     let two = unsafe { ComptimeArgs::new(argc, words) };
-    assert_eq!(call_entry(count as usize as u64, Handed::Comptime(two)), EntryExit::Returned(2));
+    assert_eq!(call_entry(entry, Handed::Comptime(two)), EntryExit::Returned(2));
     let (argc, empty) = super::in_process::build_guest_args(&[]).expect("empty guest args");
     // SAFETY: the sole pointer slot stays null and live for the process lifetime.
     let none = unsafe { ComptimeArgs::new(argc, empty) };
-    assert_eq!(call_entry(count as usize as u64, Handed::Comptime(none)), EntryExit::Returned(0));
+    assert_eq!(call_entry(entry, Handed::Comptime(none)), EntryExit::Returned(0));
 }
 
 /// A stand-in for bstd's host table: only its address is compared, never read.
@@ -92,11 +94,13 @@ extern "C-unwind" fn hosted_seven(table: *const c_void) -> c_int {
 fn a_hosted_entry_returning_seven_ends_with_seven() {
     // These fixtures are address tokens only. Keep them private to hosted_seven,
     // which compares pointers and never reads a wire table.
+    // SAFETY: hosted_seven takes the host table pointer and returns a C status.
+    let entry = unsafe { crate::fn_address::<extern "C-unwind" fn(*const c_void) -> c_int>(hosted_seven) };
     let table = HostTableAt(NonNull::from(&TABLE).cast::<c_void>());
-    assert_eq!(call_entry(hosted_seven as usize as u64, Handed::Hosted(table)), EntryExit::Returned(7));
+    assert_eq!(call_entry(entry, Handed::Hosted(table)), EntryExit::Returned(7));
     static OTHER: [u64; 4] = [0; 4];
     let other = HostTableAt(NonNull::from(&OTHER).cast::<c_void>());
-    assert_eq!(call_entry(hosted_seven as usize as u64, Handed::Hosted(other)), EntryExit::Returned(1));
+    assert_eq!(call_entry(entry, Handed::Hosted(other)), EntryExit::Returned(1));
 }
 
 /// An uncaught guest panic raised by the guest's `panic_unwind` carries `MOZ\0RUST` with the
@@ -166,8 +170,12 @@ fn a_guest_unwind_with_foreign_canary_is_caught_at_the_entry_boundary() {
     DROPPED.store(false, Ordering::Relaxed);
     CLEANUP_CALLED.store(false, Ordering::Relaxed);
 
-    assert_eq!(call_entry(guest_returns as *const () as usize as u64, Handed::Unit), EntryExit::Returned(0));
-    assert_eq!(call_entry(guest_unwinds as *const () as usize as u64, Handed::Unit), EntryExit::Unwound);
+    // SAFETY: both unit entries are thin C-unwind pointers taking no arguments.
+    let (returns, unwinds) = unsafe {
+        (crate::fn_address::<extern "C-unwind" fn()>(guest_returns), crate::fn_address::<extern "C-unwind" fn()>(guest_unwinds))
+    };
+    assert_eq!(call_entry(returns, Handed::Unit), EntryExit::Returned(0));
+    assert_eq!(call_entry(unwinds, Handed::Unit), EntryExit::Unwound);
     assert!(DROPPED.load(Ordering::Relaxed), "phase 2 unwinding must run guest destructors before stopping at call_entry");
     assert!(!CLEANUP_CALLED.load(Ordering::Relaxed), "call_entry must not invoke _Unwind_DeleteException on a guest panic");
 }

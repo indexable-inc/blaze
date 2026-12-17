@@ -149,7 +149,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
     let n = usize::try_from(tape.range(1..17, "children")).expect("small");
     let workers = u32::try_from(tape.range(1..6, "workers")).expect("small");
     let width = usize::try_from(tape.range(1..9, "width")).expect("small");
-    let scripts: std::vec::Vec<Script> = (0..n)
+    let scripts: GuardedVec<'static, Script> = (0..n)
         .map(|_| {
             let asks = tape.below(6, "asks");
             let hang = tape.one_in(6, "hangs");
@@ -169,8 +169,8 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
     let scratch = blaze_own::testing::heap().alloc();
     let mut serve: ServeLoop<'_, Sim, ServePlant> = with alloc = scratch { ServeLoop::planted(workers, plant).map_err(harness)? };
     let mut effects: GuardedVec<'_, Effect<Sim>> = GuardedVec::new_in(scratch);
-    let mut kids: std::vec::Vec<Kid> = (0..n).map(|_| Kid::default()).collect();
-    let mut busy: std::vec::Vec<Option<Token>> = vec![None; idx(workers)];
+    let mut kids: GuardedVec<'static, Kid> = (0..n).map(|_| Kid::default()).collect();
+    let mut busy: GuardedVec<'static, Option<Token>> = with alloc = scratch { GuardedVec::from_elem(None, idx(workers)) };
     let mut next = 0usize;
     let mut no_more = false;
     let mut stopped = false;
@@ -178,7 +178,7 @@ fn serve_case(tape: &Tape, plant: ServePlant) -> Result<(), Broken<ServeBroken>>
     let mut now = 0u64;
     let mut events = 0u64;
     let mut said = 0u64;
-    let mut acts: std::vec::Vec<Act> = std::vec::Vec::new();
+    let mut acts: GuardedVec<'static, Act> = GuardedVec::default();
     loop {
         acts.clear();
         let live = kids.iter().filter(|kid| kid.started && !kid.exited).count();

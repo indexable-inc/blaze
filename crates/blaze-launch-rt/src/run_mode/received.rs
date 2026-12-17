@@ -187,12 +187,13 @@ impl<'a> Received<'a> {
     /// Record `record`'s bytes, read the one way this run reads: held, in a run whose records
     /// come inline (one never sent is `SentRefused::NotSent`); else from `source`, the store's
     /// files, into `scratch` (and from then on a `Bytes` is refused).
-    pub(super) fn bytes_of<'s>(&'s self, record: RecordId, source: &'s impl RecordSource, scratch: &'s mut std::vec::Vec<u8>) -> Result<&'s [u8], RunModeError> {
+    pub(super) fn bytes_of<'s>(&'s self, record: RecordId, source: &'s impl RecordSource, scratch: &'s mut Guarded<'_, cap::Vec<u8>>) -> Result<&'s [u8], RunModeError> {
         match self.inline() {
             true => self.held(record).ok_or(RunModeError::Sent { record, why: SentRefused::NotSent }),
             false => {
                 self.files.set(true);
-                source.read_into(record, scratch)
+                let (bytes, alloc) = scratch.get_mut();
+                with alloc = *alloc { source.read_into(record, bytes) }
             }
         }
     }

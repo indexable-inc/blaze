@@ -372,11 +372,12 @@ mod tests {
 
     use super::*;
 
-    fn make_payload() -> std::vec::Vec<u8> {
-        let mut payload = std::vec::Vec::with_capacity(8192);
-        payload.extend_from_slice(&blaze_launch::bundle_archive::MAGIC);
-        for i in 0..(8192 - blaze_launch::bundle_archive::MAGIC.len()) {
-            payload.push((i.wrapping_mul(31) ^ 0x5A) as u8);
+    fn make_payload() -> [u8; 8192] {
+        let mut payload = [0; 8192];
+        let (prefix, body) = payload.split_at_mut(blaze_launch::bundle_archive::MAGIC.len());
+        prefix.copy_from_slice(&blaze_launch::bundle_archive::MAGIC);
+        for (i, byte) in body.iter_mut().enumerate() {
+            *byte = blaze_own::blaze_int::Cast::<usize, u8>::truncate(i.wrapping_mul(31) ^ 0x5A);
         }
         payload
     }
@@ -387,7 +388,7 @@ mod tests {
         prefix.copy_from_slice(&hash[0..8]);
         Trailer {
             payload_offset: offset,
-            payload_len: payload.len() as u64,
+            payload_len: crate::wide(payload.len()),
             digest_prefix: prefix,
         }
     }
@@ -432,12 +433,15 @@ mod tests {
         std::fs::create_dir_all(&cache_dir).expect("cache dir");
 
         let payload = make_payload();
-        let unaligned_offset = 137u64;
-        let mut file_bytes = std::vec![0xCCu8; unaligned_offset as usize];
-        file_bytes.extend_from_slice(&payload);
+        let prefix = [0xCCu8; 137];
+        let unaligned_offset = crate::wide(prefix.len());
         let trailer = trailer_for(unaligned_offset, &payload);
-        file_bytes.extend_from_slice(&trailer.encode());
-        std::fs::write(&exe_path, &file_bytes).expect("write bundle");
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&exe_path).expect("create bundle");
+        file.write_all(&prefix).expect("write prefix");
+        file.write_all(&payload).expect("write payload");
+        file.write_all(&trailer.encode()).expect("write trailer");
+        drop(file);
 
         let mut pbuf = [0u8; 4096];
         let sys_path = SysPath::in_buffer(exe_path.as_os_str().as_bytes(), &mut pbuf).expect("path");
@@ -452,13 +456,16 @@ mod tests {
 
         let base_stamp = BundleStamp {
             boot_id: [0x11; 16],
-            dev: st.st_dev as u64,
+            #[cfg(target_os = "linux")]
+            dev: st.st_dev,
+            #[cfg(target_os = "macos")]
+            dev: i64::from(st.st_dev).cast_unsigned(),
             ino: st.st_ino,
-            size: st.st_size as u64,
+            size: u64::try_from(st.st_size).expect("nonnegative file length"),
             mtime_sec: st.st_mtime,
             mtime_nsec: st.st_mtime_nsec,
             payload_offset: unaligned_offset,
-            payload_len: payload.len() as u64,
+            payload_len: crate::wide(payload.len()),
             digest_prefix: trailer.digest_prefix,
         };
         let cache_bytes = cache_dir.as_os_str().as_bytes();

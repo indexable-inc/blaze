@@ -94,7 +94,7 @@ struct ParentInbox {
 
 struct GuestLink {
     shared: Option<Arc<Shared>>,
-    pending_down: VecDeque<std::vec::Vec<u8, blaze_launch::Kept>>,
+    pending_down: VecDeque<Box<[u8]>>,
     parent_closed: bool,
     guest_closed: bool,
 }
@@ -175,8 +175,7 @@ impl InProcessBridge {
         if bytes.is_empty() {
             return true;
         }
-        let mut chunk = std::vec::Vec::with_capacity_in(bytes.len(), blaze_launch::KEPT);
-        chunk.extend_from_slice(bytes);
+        let chunk = Box::<[u8]>::from(bytes);
         let Ok(mut link) = self.guest_link.lock() else {
             return false;
         };
@@ -439,15 +438,17 @@ pub(super) fn build_guest_args(guest_args: &[&str]) -> Result<(c_int, *const *co
     if guest_args.iter().any(|arg| arg.as_bytes().contains(&0)) {
         return Err(RunModeError::BootImage { why: "guest argument contains a NUL byte" });
     }
-    let mut args = std::vec::Vec::with_capacity_in(guest_args.len() + 1, blaze_launch::KEPT);
+    let alloc = super::PROCESS_ALLOC.handle();
+    let mut args = guard(with alloc = alloc { cap::Vec::with_capacity(guest_args.len() + 1) }, alloc);
     for arg in guest_args {
         let cstr = CString::new(arg.as_bytes())
             .map_err(|_| RunModeError::BootImage { why: "guest argument contains a NUL byte" })?;
-        args.push(cstr.into_raw().cast_const());
+        with alloc = alloc { args.get_mut().0.push(cstr.into_raw().cast_const()); }
     }
-    args.push(core::ptr::null());
-    let argv = args.leak().as_mut_ptr().cast_const();
-    Ok((argc, argv))
+    with alloc = alloc { args.get_mut().0.push(core::ptr::null()); }
+    let (args, _) = args.dismiss();
+    let (argv, _, _) = args.into_raw_parts();
+    Ok((argc, argv.as_ptr().cast_const()))
 }
 
 /// Native initializers may have armed guest TLS before hosted setup fails.
@@ -718,7 +719,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         Err(why) => return ready.send(Err(why)),
     };
     if let Some((image_path, image_digest)) = boot_image {
-        acts.clear();
+        acts.get_mut().0.clear();
         if let Err(why) = boot_image_rt::load_repeated_boot_image(
             source, image_path, image_digest, entry_symbol, &mut mode, &mut memory, |memory| {
                 if let Some(start) = native {
@@ -741,7 +742,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         if let Err(why) = memory.finish_code_batch() {
             return ready.send(Err(why));
         }
-        acts.clear();
+        acts.get_mut().0.clear();
     }
 
     let mut expect = match native {
@@ -771,7 +772,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         }
         let event = match shared.wait_timeout(tick) {
             Some(ev) => ev,
-            None => Queued::Frame(std::vec::Vec::new_in(blaze_launch::KEPT)),
+            None => Queued::Frame(Box::default()),
         };
         if shared.is_stopping() {
             return;
@@ -920,7 +921,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         if let Err(why) = expect.check_ready(now, mode.closed) {
             return ready.send(Err(why));
         }
-        acts.clear();
+        acts.get_mut().0.clear();
         if shared.is_stopping() {
             return;
         }
@@ -1078,12 +1079,12 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let mut inbox = guard(cap::Vec::new(), alloc);
-        let recv = bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::from_millis(50));
+        let recv = bridge.recv_into_sink(&mut (&mut inbox.get_mut().0, alloc), Duration::from_millis(50));
         assert!(matches!(recv, InProcessRecv::Bytes(n) if n > 0));
         let (item, consumed) = blaze_launch::wire::split(inbox.as_slice())
             .expect("valid frame")
             .expect("whole frame");
-        assert_eq!(consumed, inbox.len());
+        assert_eq!(consumed, inbox.as_slice().len());
         let (_, up) = TierUpUp::decode(item).expect("decode TierUpUp");
         assert_eq!(
             up,
@@ -1103,11 +1104,11 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let mut inbox = guard(cap::Vec::new(), alloc);
-        assert_eq!(bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::ZERO), InProcessRecv::TimedOut);
+        assert_eq!(bridge.recv_into_sink(&mut (&mut inbox.get_mut().0, alloc), Duration::ZERO), InProcessRecv::TimedOut);
 
         bridge.close_guest();
         assert!(!bridge.send_to_guest(b"after-close"));
-        assert_eq!(bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::from_millis(50)), InProcessRecv::Closed);
+        assert_eq!(bridge.recv_into_sink(&mut (&mut inbox.get_mut().0, alloc), Duration::from_millis(50)), InProcessRecv::Closed);
     }
 
     #[test]
@@ -1129,7 +1130,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let mut inbox = guard(cap::Vec::new(), alloc);
-        assert_eq!(bridge.recv_into_sink(&mut (&mut *inbox, alloc), Duration::from_millis(10)), InProcessRecv::Bytes(4));
+        assert_eq!(bridge.recv_into_sink(&mut (&mut inbox.get_mut().0, alloc), Duration::from_millis(10)), InProcessRecv::Bytes(4));
         assert_eq!(inbox.as_slice(), b"ping");
         assert!(!bridge.has_parent_readable());
 

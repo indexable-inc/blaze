@@ -1077,7 +1077,7 @@ mod verified_tests {
         }
         for (i, trap) in sealed.record().traps.iter().enumerate() {
             assert_eq!(view.row_of(super::TRAPS, i)[4], trap.kind.wire_byte());
-            assert_eq!(view.trap(i).kind, trap.kind);
+            assert_eq!(view.trap(i).map(|row| row.kind), Some(trap.kind));
         }
     }
 
@@ -1546,27 +1546,24 @@ impl<'b> RecordView<'b> {
         self.rows_of(FRAMES)
     }
 
-    pub fn inline_frame(&self, i: usize) -> InlineFrame {
-        let b = self.row_of(FRAMES, i);
-        InlineFrame { parent: get32(b, 0), call_lo: get32(b, 4), call_hi: get32(b, 8), instance: InstanceKey(bytes32(b, 16)) }
+    pub fn inline_frame(&self, i: usize) -> Option<InlineFrame> {
+        (i < self.inline_frames()).then(|| Rows::inline_frame(self, i))
     }
 
     pub fn positions(&self) -> usize {
         self.rows_of(POSITIONS)
     }
 
-    pub fn position(&self, i: usize) -> Position {
-        let b = self.row_of(POSITIONS, i);
-        Position { at: get32(b, 0), frame: get32(b, 4), span_lo: get32(b, 8), span_hi: get32(b, 12) }
+    pub fn position(&self, i: usize) -> Option<Position> {
+        (i < self.positions()).then(|| Rows::position_row(self, i))
     }
 
     pub fn reads(&self) -> usize {
         self.rows_of(READS)
     }
 
-    pub fn read_row(&self, i: usize) -> Read {
-        let b = self.row_of(READS, i);
-        Read { fact: bytes32(b, 0), digest: bytes32(b, 32) }
+    pub fn read_row(&self, i: usize) -> Option<Read> {
+        (i < self.reads()).then(|| Rows::read_row(self, i))
     }
 
     pub fn names(&self) -> usize {
@@ -1574,15 +1571,14 @@ impl<'b> RecordView<'b> {
     }
 
     /// Name `i`: its symbol and its text's start and length in the text.
-    pub fn name_row(&self, i: usize) -> (Symbol, u32, u32) {
-        let b = self.row_of(NAMES, i);
-        (Symbol(bytes32(b, 0)), get32(b, 32), get32(b, 36))
+    pub fn name_row(&self, i: usize) -> Option<(Symbol, u32, u32)> {
+        (i < self.names()).then(|| Rows::name_row(self, i))
     }
 
     /// The name kept for an outside target's symbol, by halving over the sorted names.
     pub fn name(&self, symbol: Symbol) -> Option<&'b str> {
-        let i = search(self.names(), |i| self.name_row(i).0, &symbol)?;
-        let (_, at, len) = self.name_row(i);
+        let i = search(self.names(), |i| Rows::name_row(self, i).0, &symbol)?;
+        let (_, at, len) = self.name_row(i)?;
         let bytes = super::text_bytes(self.parts[TEXT], at, len)?;
         match core::str::from_utf8(bytes) {
             Ok(name) => Some(name),
@@ -1625,25 +1621,15 @@ impl<'b> RecordView<'b> {
     }
 
     /// Trap row `i` (by offset), with its subject.
-    pub fn trap(&self, i: usize) -> TrapRow {
-        let mut row = trap_of_bytes(self.row_of(TRAPS, i));
-        let found = search(self.rows_of(SUBJECTS), |k| get32(self.row_of(SUBJECTS, k), 0), &row.at);
-        row.subject = found.map(|k| {
-            let b = self.row_of(SUBJECTS, k);
-            let mut discriminants = [0u64; SUBJECT_SHOWN];
-            for (n, d) in discriminants.iter_mut().enumerate() {
-                *d = get64(b, 24 + 8 * n);
-            }
-            Subject { item: u128::from_le_bytes(bytes16(b, 8)), count: get32(b, 4), discriminants }
-        });
-        row
+    pub fn trap(&self, i: usize) -> Option<TrapRow> {
+        (i < self.traps()).then(|| Rows::trap(self, i))
     }
 
     /// The trap row of the `brk` at code offset `at`, by halving: what a fault at that
     /// instruction ended (blaze-code trap.rs's question of a record).
     pub fn trap_at(&self, at: u32) -> Option<TrapRow> {
         let i = search(self.traps(), |i| get32(self.row_of(TRAPS, i), 0), &at)?;
-        Some(self.trap(i))
+        self.trap(i)
     }
 
     /// The count of source-position slots: the placer's `values` hold one `u32` for each.
@@ -1697,16 +1683,16 @@ impl<'b> RecordView<'b> {
                 e.polls.push(self.poll(i));
             }
             for i in 0..self.inline_frames() {
-                e.frames.push(self.inline_frame(i));
+                e.frames.push(Rows::inline_frame(self, i));
             }
             for i in 0..self.positions() {
                 e.positions.push(self.position_row(i));
             }
             for i in 0..self.reads() {
-                e.reads.push(self.read_row(i));
+                e.reads.push(Rows::read_row(self, i));
             }
             for i in 0..self.names() {
-                e.names.push(self.name_row(i));
+                e.names.push(Rows::name_row(self, i));
             }
             for i in 0..self.declared_count() {
                 e.declared.push(self.declared_raw(i));
@@ -1715,7 +1701,7 @@ impl<'b> RecordView<'b> {
             e.code_align = self.code_align;
             e.relro_align = self.relro_align;
             for i in 0..self.traps() {
-                e.traps.push(self.trap(i));
+                e.traps.push(Rows::trap(self, i));
             }
             for i in 0..self.position_slots() {
                 e.position_slots.push(self.position_slot(i));
@@ -1954,25 +1940,29 @@ impl Rows for RecordView<'_> {
         RecordView::inline_frames(self)
     }
     fn inline_frame(&self, i: usize) -> InlineFrame {
-        RecordView::inline_frame(self, i)
+        let b = self.row_of(FRAMES, i);
+        InlineFrame { parent: get32(b, 0), call_lo: get32(b, 4), call_hi: get32(b, 8), instance: InstanceKey(bytes32(b, 16)) }
     }
     fn positions(&self) -> usize {
         RecordView::positions(self)
     }
     fn position_row(&self, i: usize) -> Position {
-        RecordView::position(self, i)
+        let b = self.row_of(POSITIONS, i);
+        Position { at: get32(b, 0), frame: get32(b, 4), span_lo: get32(b, 8), span_hi: get32(b, 12) }
     }
     fn reads(&self) -> usize {
         RecordView::reads(self)
     }
     fn read_row(&self, i: usize) -> Read {
-        RecordView::read_row(self, i)
+        let b = self.row_of(READS, i);
+        Read { fact: bytes32(b, 0), digest: bytes32(b, 32) }
     }
     fn names(&self) -> usize {
         RecordView::names(self)
     }
     fn name_row(&self, i: usize) -> (Symbol, u32, u32) {
-        RecordView::name_row(self, i)
+        let b = self.row_of(NAMES, i);
+        (Symbol(bytes32(b, 0)), get32(b, 32), get32(b, 36))
     }
     fn declared_rows(&self) -> usize {
         self.declared_count()
@@ -1990,7 +1980,17 @@ impl Rows for RecordView<'_> {
         RecordView::traps(self)
     }
     fn trap(&self, i: usize) -> TrapRow {
-        RecordView::trap(self, i)
+        let mut row = trap_of_bytes(self.row_of(TRAPS, i));
+        let found = search(self.rows_of(SUBJECTS), |k| get32(self.row_of(SUBJECTS, k), 0), &row.at);
+        row.subject = found.map(|k| {
+            let b = self.row_of(SUBJECTS, k);
+            let mut discriminants = [0u64; SUBJECT_SHOWN];
+            for (n, d) in discriminants.iter_mut().enumerate() {
+                *d = get64(b, 24 + 8 * n);
+            }
+            Subject { item: u128::from_le_bytes(bytes16(b, 8)), count: get32(b, 4), discriminants }
+        });
+        row
     }
     fn slots(&self) -> usize {
         self.position_slots()

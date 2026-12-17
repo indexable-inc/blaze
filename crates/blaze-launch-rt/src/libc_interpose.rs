@@ -170,7 +170,7 @@ unsafe extern "C" {
     pub fn execvpe(file: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     #[cfg(target_os = "macos")]
     #[link_name = "execvP"]
-    pub(crate) fn execv_p(file: *const c_char, search_path: *const c_char, argv: *const *const c_char) -> c_int;
+    pub(crate) fn execv_p(file: *const c_char, search_path: *const c_char, argv: *const *mut c_char) -> c_int;
     pub fn posix_spawn(
         pid: *mut pid_t,
         path: *const c_char,

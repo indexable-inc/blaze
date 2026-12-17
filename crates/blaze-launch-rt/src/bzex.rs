@@ -131,7 +131,8 @@ impl Geometry {
 
     /// Computes geometry for the current host OS page size.
     pub fn for_host() -> Result<Geometry, BzexError> {
-        Geometry::for_page_size(host_page_size())
+        let page = crate::sys::page().map_err(|error| BzexError::InvalidGeometry { what: error.call })?;
+        Geometry::for_page_size(page)
     }
 
     /// Offset of slot `slot`'s jump word from `Code::base()`.
@@ -162,18 +163,6 @@ impl Geometry {
     /// Offset of slot `slot`'s lazy stub from `Code::base()`.
     pub const fn stub_off(self, slot: u32) -> u64 {
         Cast::<u32, u64>::widen(self.stubs) + wide(ARCH_STUB_HEAD) + Cast::<u32, u64>::widen(slot) * wide(ARCH_STUB)
-    }
-}
-
-/// Safe host OS page size lookup.
-pub fn host_page_size() -> usize {
-    #[cfg(target_os = "macos")]
-    {
-        crate::sys::page().unwrap_or(16_384)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        crate::sys::page().unwrap_or(4096)
     }
 }
 
@@ -1406,9 +1395,8 @@ impl PinnedImage {
         self.digest
     }
 
-    pub(crate) fn view(&self) -> BzexView<'_> {
-        BzexView::sections(&self.bytes)
-            .expect("owned image sections were validated before publication").0
+    pub(crate) fn view(&self) -> Result<BzexView<'_>, BzexError> {
+        BzexView::sections(&self.bytes).map(|(view, _)| view)
     }
 }
 
@@ -1496,20 +1484,26 @@ mod sealed {
         }
         let start = idx(view.header.geometry.area_start);
         let base = start / page;
-        let mut marked = vec![false; (start + view.area_bytes().len()).div_ceil(page) - base];
+        let pages = (start + view.area_bytes().len()).div_ceil(page) - base;
+        let alloc = crate::PROCESS_ALLOC.handle();
+        let bits = with alloc = alloc { blaze_own::cap::BitCol::try_from_elem(false, pages) }
+            .map_err(|_| BzexError::BadSection { what: "cannot allocate patch page bitmap" })?;
+        let mut marked = crate::guarded::guard(bits, alloc);
         for i in 0..view.fix_count() {
             let fix = view.fix_entry(i)?;
             if fix.slab == Slab::Area {
                 let at = start + idx(fix.offset);
                 // The parser checked all eight bytes, including unaligned page crossings.
-                marked.get_mut(at / page - base..=(at + 7) / page - base)
-                    .ok_or(BzexError::BadSection { what: "fix outside marked pages" })?
-                    .fill(true);
+                let last = (at + 7) / page - base;
+                if last >= pages {
+                    return Err(BzexError::BadSection { what: "fix outside marked pages" });
+                }
+                for index in at / page - base..=last {
+                    marked.get_mut().0.set(index, true);
+                }
             }
         }
-        Ok(marked.into_iter().enumerate()
-            .filter_map(|(i, set)| set.then_some((base + i) * page))
-            .collect())
+        Ok(marked.get().0.ones().map(|i| (base + i) * page).collect())
     }
 
     /// Source and destination have identical page phase. Exclude both partial pages so
@@ -1669,9 +1663,9 @@ mod sealed {
             Ok(Self { fd, mapping, wire, digest: checked.digest(), slabs, slots, patch_pages })
         }
 
-        pub fn view(&self) -> BzexView<'_> {
-            BzexView::sections(&self.mapping.as_bytes()[self.wire.clone()])
-                .expect("sealed image sections were validated before publication").0
+        pub fn view(&self) -> Result<BzexView<'_>, BzexError> {
+            let bytes = self.mapping.as_bytes().get(self.wire.clone()).ok_or(BzexError::BadSection { what: "sealed image range" })?;
+            BzexView::sections(bytes).map(|(view, _)| view)
         }
 
         pub const fn digest(&self) -> [u8; 32] {
@@ -1704,20 +1698,24 @@ mod sealed {
 #[cfg(test)]
 mod extent_tests {
     use super::*;
+    use blaze_run::guarded::GuardedVec;
 
     // Deliberately unaligned data, a complete cold stub block and a block with no stubs.
-    fn image(page: usize) -> Vec<u8> {
+    fn image(page: usize) -> GuardedVec<'static, u8> {
         let g = Geometry::for_page_size(page).expect("test geometry");
+        let word = |n: usize| u32::try_from(n).expect("fixture length fits");
         let area = 4 * page + 8;
         let data = page + 8;
         let count = 6 * page / ARCH_STUB;
         let slots = HEADER_LEN + area + data;
-        let mut bytes = vec![0u8; slots + count * SLOT_ROW_LEN];
+        let mut bytes = with alloc = blaze_own::testing::heap().alloc() {
+            GuardedVec::from_elem(0u8, slots + count * SLOT_ROW_LEN)
+        };
         for (off, word) in [
             (36, g.page_size), (40, g.area_start),
             (44, NONE_U32), (48, NONE_U32), (52, NONE_U32),
-            (60, (2 * page) as u32), (64, area as u32), (68, area as u32),
-            (72, data as u32), (76, data as u32), (80, count as u32),
+            (60, word(2 * page)), (64, word(area)), (68, word(area)),
+            (72, word(data)), (76, word(data)), (80, word(count)),
             (108, g.words), (112, g.address_words), (116, g.outside), (120, g.statics),
             (124, g.stubs), (128, g.thunks),
         ] {
@@ -1727,7 +1725,7 @@ mod extent_tests {
         bytes[HEADER_LEN..HEADER_LEN + area].fill(0x51);
         bytes[HEADER_LEN + area..slots].fill(0x63);
         for (i, row) in bytes[slots..].chunks_exact_mut(SLOT_ROW_LEN).enumerate() {
-            row[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            row[..4].copy_from_slice(&word(i).to_le_bytes());
             if i > 0 && i < count / 2 {
                 row[64..68].copy_from_slice(&NONE_U32.to_le_bytes());
             } else {
@@ -1783,7 +1781,7 @@ mod extent_tests {
     #[test]
     fn unwind_run_matches_its_slot_and_ends_before_the_lsda() {
         use blaze_code::{eh, unwind::{Action, Frame, Row, of_rows, of_rows_x86_64}};
-        let alloc = blaze_own::Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let cleanup = [Row { start: 8, len: 4, landing: 12, action: Action::Cleanup }];
         for rows in [&cleanup[..], &[][..]] {
             for decode in [of_rows, of_rows_x86_64] {
@@ -1792,15 +1790,16 @@ mod extent_tests {
                 let area = u64::from(Geometry::for_page_size(4096).expect("geometry").area_start);
                 let placed = eh::Placed { entry_at: area + 8192, code_at: area, personality: Some(128) };
                 let mut out = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
-                let entry = eh::entry(&unwind, placed, &mut (&mut *out, alloc)).expect("entry");
+                let entry = eh::entry(&unwind, placed, &mut (&mut out.get_mut().0, alloc)).expect("entry");
+                let out = out.as_mut_slice();
                 let len = entry.lsda.unwrap_or(out.len());
                 let start = HEADER_LEN + 8192;
-                bytes[start..start + out.len()].copy_from_slice(&out);
+                bytes[start..start + out.len()].copy_from_slice(out);
                 let slot = HEADER_LEN + (4 * 4096 + 8) + (4096 + 8);
                 bytes[slot + 68..slot + 72].copy_from_slice(&16u32.to_le_bytes());
                 let count = MANIFEST_HEADER_LEN + 104;
                 bytes[count..count + 4].copy_from_slice(&1u32.to_le_bytes());
-                for word in [0u32, 16, 8192, len as u32, 0, 0] {
+                for word in [0u32, 16, 8192, u32::try_from(len).expect("fixture index fits"), 0, 0] {
                     bytes.extend_from_slice(&word.to_le_bytes());
                 }
                 seal_image(&mut bytes).expect("matching frame");
@@ -1808,9 +1807,9 @@ mod extent_tests {
                 let validate = |entry_bytes: &[u8]| validate_eh_run(len, rebased, 16, |at| {
                     entry_bytes.as_chunks::<4>().0.get(at / 4).copied().map(u32::from_le_bytes)
                 });
-                assert!(validate(&out).is_err(), "missing FDE rebase");
+                assert!(validate(out).is_err(), "missing FDE rebase");
                 out[entry.fde + 8..entry.fde + 16].copy_from_slice(&rebased.to_le_bytes());
-                validate(&out).expect("rebased code address");
+                validate(out).expect("rebased code address");
                 for at in [slot + 68, start, start + 8, start + 11, start + 15, start + 16,
                     start + entry.fde, start + entry.fde + 4, start + entry.fde + 8,
                     start + entry.fde + 16, start + entry.fde + 24, start + len - 4] {
@@ -1848,7 +1847,7 @@ mod extent_tests {
         let row = bytes.len();
         bytes.resize(row + STATIC_ROW_LEN, 0);
         for (slab, limit) in [(Slab::Area, 4 * 4096u32 + 8), (Slab::Data, 4096 + 8)] {
-            bytes[row + 44] = slab as u8;
+            bytes[row + 44] = match slab { Slab::Area => 0, Slab::Data => 1 };
             bytes[row + 36..row + 40].copy_from_slice(&8u32.to_le_bytes());
             bytes[row + 40..row + 44].copy_from_slice(&8u32.to_le_bytes());
             bytes[row + 32..row + 36].copy_from_slice(&8u32.to_le_bytes());
@@ -1971,7 +1970,7 @@ mod extent_tests {
             let original = graph.header.root;
             assert_eq!(graph.header.prefix_len, HEADER_LEN);
             assert_eq!(graph.entries().next().expect("code").extent.alignment, 4096);
-            assert_eq!(graph.entries().nth(2).expect("data").extent.alignment, page as u64);
+            assert_eq!(graph.entries().nth(2).expect("data").extent.alignment, wide(page));
             add_bundle_flags(&mut bytes, blaze_launch::BUNDLE_HOT_IMAGE_FLAG).expect("mark hot");
             let view = BzexView::verify(&bytes).expect("updated ABI");
             assert_ne!(view.header.content_digest, original);
@@ -2032,7 +2031,7 @@ mod extent_tests {
         assert!(matches!(PinnedImage::new(&bytes, digest), Err(BzexError::DigestMismatch)));
         drop(bytes);
         assert_eq!(pinned.digest(), digest);
-        assert_eq!(pinned.view().area_bytes()[0], 0x51);
+        assert_eq!(pinned.view().expect("pinned sections").area_bytes()[0], 0x51);
     }
 
     #[cfg(target_os = "linux")]
@@ -2040,7 +2039,7 @@ mod extent_tests {
     fn patch_pages_include_both_sides_of_a_crossing_only_once() {
         let page = crate::sys::page().expect("page size");
         let mut bytes = image(page);
-        let start = BzexView::read(&bytes).expect("test image").header.geometry.area_start as usize;
+        let start = idx(BzexView::read(&bytes).expect("test image").header.geometry.area_start);
         let edge = (start + 2 * page).next_multiple_of(page);
         bytes[MANIFEST_HEADER_LEN + 100..MANIFEST_HEADER_LEN + 104].copy_from_slice(&3u32.to_le_bytes());
         for (at, slab) in [
@@ -2049,8 +2048,8 @@ mod extent_tests {
             (0, Slab::Data),
         ] {
             let mut row = [0; FIX_ROW_LEN];
-            row[..4].copy_from_slice(&(at as u32).to_le_bytes());
-            row[8] = slab as u8;
+            row[..4].copy_from_slice(&u32::try_from(at).expect("fixture index fits").to_le_bytes());
+            row[8] = match slab { Slab::Area => 0, Slab::Data => 1 };
             bytes.extend_from_slice(&row);
         }
         bytes.resize(bytes.len().next_multiple_of(8), 0);
@@ -2070,7 +2069,7 @@ mod extent_tests {
         let sealed = SealedImage::new(&bytes, root).expect("seal image");
         bytes[HEADER_LEN] ^= 1;
         assert!(matches!(SealedImage::new(&bytes, root), Err(BzexError::DigestMismatch)));
-        assert_eq!(sealed.view().area_bytes()[0], 0x51);
+        assert_eq!(sealed.view().expect("sealed sections").area_bytes()[0], 0x51);
         assert_eq!(sealed.digest(), root);
         let [rx, ro, rw] = sealed.extents();
         assert_eq!(rx.access, ExtentAccess::Execute);
@@ -2080,24 +2079,24 @@ mod extent_tests {
         assert_eq!(rw.len, page);
         assert!(!sealed.contains(&PageMapping { access: ExtentAccess::Execute, ..rw }));
         let [stubs, thunks] = sealed.slot_extents();
-        let g = sealed.view().header.geometry;
-        assert!(stubs.target_offset >= g.stubs as usize + ARCH_STUB_HEAD);
-        assert!(stubs.target_offset + stubs.len <= g.thunks as usize);
+        let g = sealed.view().expect("sealed sections").header.geometry;
+        assert!(stubs.target_offset >= idx(g.stubs) + ARCH_STUB_HEAD);
+        assert!(stubs.target_offset + stubs.len <= idx(g.thunks));
         for extent in [rx, ro, rw, stubs, thunks] {
             assert!(extent.len > 0 && extent.len.is_multiple_of(page));
             assert!(extent.file_offset.is_multiple_of(page));
             assert!(extent.target_offset.is_multiple_of(page));
             let mapped = crate::bundle_mmap::MmapBundleSlice::map_fd(
-                sealed.fd(), extent.file_offset as u64, extent.len, page,
+                sealed.fd(), wide(extent.file_offset), extent.len, page,
             ).expect("map checked extent");
             assert_eq!(
-                ExtentRef::new(extent.access.kind(), page as u64, mapped.as_bytes()).id,
+                ExtentRef::new(extent.access.kind(), wide(page), mapped.as_bytes()).id,
                 extent.digest,
             );
-            assert!(io::pwrite(sealed.fd(), &[0xff], extent.file_offset as u64).is_err());
+            assert!(io::pwrite(sealed.fd(), &[0xff], wide(extent.file_offset)).is_err());
             if extent == stubs {
-                let first = (stubs.target_offset - g.stubs as usize - ARCH_STUB_HEAD) / ARCH_STUB;
-                let expected = crate::arch::stub(first as u32).expect("cold stub");
+                let first = (stubs.target_offset - idx(g.stubs) - ARCH_STUB_HEAD) / ARCH_STUB;
+                let expected = crate::arch::stub(u32::try_from(first).expect("fixture index fits")).expect("cold stub");
                 assert_eq!(&mapped.as_bytes()[..ARCH_STUB], &expected);
                 assert!(mapped.as_bytes()[stubs.len - page..].iter().all(|&b| b == 0));
             }

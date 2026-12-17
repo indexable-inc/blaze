@@ -27,6 +27,7 @@ use blaze_sim::check::search_on_board;
 use blaze_sim::{Broke, Config as SimConfig, Tape, Verdict, check, control};
 
 use super::{harness, key, oracle};
+use crate::guarded::GuardedVec;
 use crate::TestId;
 use crate::property::{ChildEnd, PropAct, PropPlant, PropVerdict, Property, PropertyConfig, PropertyError, write_tape};
 
@@ -68,11 +69,11 @@ fn panicking(tape: &Tape) {
 
 /// One child from the zygote: a fresh board of `spec`, check 1 run on it, the page after and
 /// how the child ended.
-fn child(spec: &Spec<'_>, fails: Fails) -> Result<(Vec<u8>, ChildEnd), Broke> {
+fn child(spec: &Spec<'_>, fails: Fails) -> Result<(GuardedVec<'static, u8>, ChildEnd), Broke> {
     let shape = Shape::of(spec).map_err(harness)?;
-    let mut page = vec![0u8; shape.end()];
+    let mut page = GuardedVec::from_iter(core::iter::repeat_n(0u8, shape.end()));
     encode(spec, &mut page).map_err(harness)?;
-    let front = page[..shape.tape_at()].to_vec();
+    let front = GuardedVec::from_iter(page[..shape.tape_at()].iter().copied());
     let plan = Plan::open(&shape, &front).map_err(harness)?;
     let config = SimConfig::cases(16).shrink_runs(SHRINK);
     let mut writer = Writer::new(Bytes(&mut page), shape);
@@ -117,7 +118,7 @@ fn replay_rejects_extra_seeds_and_another_cases_progress_without_consuming_the_r
     let seeded = Spec { seeds: Seeds::Range { first: 0, count: 1 }, ..replay };
     let (extra, how) = child(&seeded, Fails::Returns).expect("extra seed");
     let shape = Shape::of(&replay).expect("shape");
-    let mut wrong = vec![0; shape.end()];
+    let mut wrong = GuardedVec::from_iter(core::iter::repeat_n(0u8, shape.end()));
     encode(&replay, &mut wrong).expect("replay plan");
     let mut writer = Writer::new(Bytes(&mut wrong), shape);
     writer.begin(1, 1, Declared { first: 0, cases: 1, shrink_runs: 0, most_choices: run.budget.most_choices }).expect("check");
@@ -189,7 +190,7 @@ fn drive(given: &[&[u64]], fails: Fails, plant: PropPlant) -> Result<(), Broke> 
 
 /// A first child with up to three passing given tapes, then one failing tape drawn from the case.
 fn run(tape: &Tape, plant: PropPlant) -> Result<(), Broke> {
-    let passing: Vec<[u64; 5]> = (0..tape.below(4, "passing tapes"))
+    let passing: GuardedVec<'static, [u64; 5]> = (0..tape.below(4, "passing tapes"))
         .map(|_| {
             [
                 tape.below(256, "a"),
@@ -207,7 +208,7 @@ fn run(tape: &Tape, plant: PropPlant) -> Result<(), Broke> {
         tape.below(256, "m"),
         255,
     ];
-    let mut given: Vec<&[u64]> = passing.iter().map(|values| &values[..]).collect();
+    let mut given: GuardedVec<'static, &[u64]> = passing.iter().map(|values| &values[..]).collect();
     given.push(&failing);
     drive(&given, Fails::Returns, plant)
 }
