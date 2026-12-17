@@ -730,10 +730,10 @@ macro_rules! prefix_trie {
             net: $net,
             value: V,
         ) -> Result<Option<V>, AllocFailure> {
-            if arena.is_empty()
-                && let Err(refused) = arena.try_push(TrieNode::empty())
-            {
-                return Err(refused.why);
+            if arena.is_empty() {
+                if let Err(refused) = arena.try_push(TrieNode::empty()) {
+                    return Err(refused.why);
+                }
             }
 
             let mut cur = 0usize;
@@ -782,11 +782,10 @@ macro_rules! prefix_trie {
                     break;
                 };
                 cur = child_idx;
-                if let Some(child) = arena.get(cur)
-                    && let Some(ref val) = child.value
-                    && (!plant_short_override || best.is_none())
-                {
-                    best = Some((depth + 1, val));
+                if !plant_short_override || best.is_none() {
+                    if let Some(val) = arena.get(cur).and_then(|child| child.value.as_ref()) {
+                        best = Some((depth + 1, val));
+                    }
                 }
             }
 

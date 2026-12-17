@@ -11,7 +11,7 @@
 //!   `Cx`, so it cannot wait, so no other task of that worker runs while it holds the slot.
 //!   Built by blaze, the `nonblocking` check proves the closure does not wait. Built by rustc,
 //!   a closure could still reach a wait through a `Cx` it captured; so every slot carries an
-//!   entered flag that `with` sets and clears, and a second entry on one worker stops with a
+//!   atomic flag that also excludes workers with equal indices in different pools. Reentry stops with a
 //!   message naming the task (on in every build: it is one byte on the slot's own line, and
 //!   it is what makes the `&mut` sound under rustc).
 //! - **Collecting.** With the value to itself (its scope has ended): [`PerWorker::iter`],
@@ -26,12 +26,12 @@
 
 use core::alloc::Allocator;
 use core::{
-    cell::{Cell, UnsafeCell},
+    cell::UnsafeCell,
     fmt,
     marker::PhantomData,
     sync::atomic::{
         AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicI64, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
-        AtomicUsize,
+        AtomicUsize, Ordering,
     },
 };
 
@@ -81,8 +81,8 @@ unsafe impl<A: Racy, B: Racy, C: Racy> Racy for (A, B, C) {}
 /// One worker's slot.
 struct Slot<T> {
     value: UnsafeCell<T>,
-    /// Whether `with` is inside this slot now: touched only on the slot's own worker.
-    entered: Cell<bool>,
+    /// Serializes exclusive access even when two pools share a worker index.
+    entered: AtomicBool,
 }
 
 /// One slot per worker of the pool (the module's doc).
@@ -93,10 +93,9 @@ pub struct PerWorker<T, A: Allocator + Clone, S = Exclusive> {
     plant: FoldPlant,
 }
 
-// SAFETY: slot `w` is touched by worker `w`'s thread only (`with`, and `fold`'s visit, which
-// runs there), one task at a time (the module's doc), or through `&mut self`; so a `T: Send`
-// is only ever used by one thread at a time. The `Shared` form's `snapshot_racy` reads from
-// any thread, and needs `T: Racy` (so `Sync`) for it.
+// SAFETY: exclusive slots are accessed through &mut self or under the slot's acquire/release
+// guard, so T: Send suffices even across pools. Shared slots permit concurrent reads only
+// through &T with T: Racy (hence Sync).
 unsafe impl<T: Send, A: Allocator + Clone + Sync, S> Sync for PerWorker<T, A, S> {}
 
 /// A planted bug for `fold`'s control (rule 53).
@@ -143,7 +142,7 @@ pub enum FoldError {
     NotAWorker(NotAWorker),
     /// A visit could not be queued on its worker in time and was not made.
     Unvisited { worker: u32 },
-    /// A visit panicked.
+    /// A visit panicked or the joining thread could not park.
     Visit(TaskError),
 }
 
@@ -164,11 +163,11 @@ impl fmt::Display for FoldError {
 impl core::error::Error for FoldError {}
 
 /// Resets a slot's entered flag when `with` leaves it, by return or unwind.
-struct Entered<'s>(&'s Cell<bool>);
+struct Entered<'s>(&'s AtomicBool);
 
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
-        self.0.set(false);
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -184,9 +183,7 @@ impl<T, A: Allocator + Clone> PerWorker<T, A, Exclusive> {
     pub fn with<R>(&self, cx: &Cx, f: impl FnOnce(&mut T) -> R) -> Result<R, NotAWorker> {
         let slot = self.slot(cx)?;
         let _entered = enter(slot, cx.name());
-        // SAFETY: this thread is the slot's worker, its flag says no other `with` or visit is
-        // inside it, and `f` cannot wait (the module's doc), so no other reference to the slot
-        // exists while `f` runs.
+        // SAFETY: the guard excludes all other visits and exclusive borrows until f returns.
         Ok(f(unsafe { &mut *slot.value.get() }))
     }
 }
@@ -220,7 +217,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
     fn made(workers: u32, alloc: A, mut make: impl FnMut(u32) -> T) -> PerWorker<T, A, S> {
         let mut slots = Vec::with_capacity_in(workers as usize, alloc.clone());
         for at in 0..workers {
-            slots.push(Padded(Slot { value: UnsafeCell::new(make(at)), entered: Cell::new(false) }));
+            slots.push(Padded(Slot { value: UnsafeCell::new(make(at)), entered: AtomicBool::new(false) }));
         }
         PerWorker { slots, alloc, form: PhantomData, plant: FoldPlant::None }
     }
@@ -300,8 +297,9 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
         if self.plant == FoldPlant::ReadsDirectly {
             let mut acc = init;
             for slot in self.slots.iter().take(workers as usize) {
-                // The planted bug: a slot read on this thread while its owner may write it.
-                // SAFETY: none; the control's slots are atomics, so it is torn, not undefined.
+                // The planted bug reads from the wrong thread, still excluding &mut borrows.
+                let _entered = enter(&slot.0, span);
+                // SAFETY: exclusive writers require the same guard. Shared writers use atomics.
                 acc = merge(acc, visit(unsafe { &*slot.0.value.get() }));
             }
             return Ok(acc);
@@ -309,6 +307,7 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
         let tally = Tally::new(cx.canceller());
         // alloc: the fold's scratch, in the calling task's frame: freed when the task ends.
         let mut visits = Vec::with_capacity_in(workers as usize, cx.frame());
+        let mut read = Vec::with_capacity_in(workers as usize, cx.frame());
         for at in 0..workers {
             let (this, visit) = (self, &visit);
             let body = move |here: Here| -> Ran<Option<V>> {
@@ -340,10 +339,13 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
             }
             visits.push(queued);
         }
-        let mut read = Vec::with_capacity_in(visits.len(), cx.frame());
+        // Both scratch vectors were reserved before publishing the first borrowed visit.
         for queued in &visits {
             outlast(cx, pool, &tally, "bstd.per_worker.fold", cx.deadline(), || queued.done());
             read.push(queued.take());
+        }
+        if let Some((_, error)) = tally.take_failed() {
+            return Err(FoldError::Visit(error));
         }
         let mut acc = init;
         for (at, ran) in read.into_iter().enumerate() {
@@ -360,10 +362,9 @@ impl<T, A: Allocator + Clone, S> PerWorker<T, A, S> {
 
 /// Marks `slot` entered for `task`: a second entry on its worker stops.
 fn enter<'s, T>(slot: &'s Slot<T>, task: &'static str) -> Entered<'s> {
-    if slot.entered.replace(true) {
+    if slot.entered.swap(true, Ordering::Acquire) {
         panic!(
-            "bstd::task::PerWorker in {task}: a worker's slot entered twice (with's closure reached a wait through a Cx \
-             it captured, and another task of the worker entered it): with's closure must not wait"
+            "bstd::task::PerWorker in {task}: a worker's slot entered twice through reentry or overlapping worker pools"
         );
     }
     Entered(&slot.entered)

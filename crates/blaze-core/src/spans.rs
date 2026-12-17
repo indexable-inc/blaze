@@ -392,7 +392,9 @@ pub(crate) fn read_run(
     let mut taken = [Resolved { at: NonNull::dangling(), len: 0 }; MOST];
     let mut count = 0;
     for span in spans {
-        assert!(count < MOST, "a run of at most {MOST} spans");
+        if count == MOST {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many spans in a read run"));
+        }
         taken[count] = span;
         count += 1;
     }
@@ -401,7 +403,7 @@ pub(crate) fn read_run(
     let mut sorted = taken;
     let sorted = &mut sorted[..count];
     sorted.sort_unstable_by_key(|span| span.addr());
-    if let Some(pair) = sorted.windows(2).find(|pair| pair[0].addr() + pair[0].len as u64 > pair[1].addr()) {
+    if let Some(pair) = sorted.windows(2).find(|pair| pair[1].addr() - pair[0].addr() < pair[0].len as u64) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             // alloc: an error path.
@@ -415,20 +417,28 @@ pub(crate) fn read_run(
         ));
     }
     let mut slices: [io::IoSliceMut<'_>; MOST] = core::array::from_fn(|_| io::IoSliceMut::new(&mut []));
-    let mut want = 0;
+    let mut want = 0usize;
     for (slice, span) in slices.iter_mut().zip(&taken[..count]) {
         // SAFETY: as `Resolved::with_mut`: `Spans::register`'s contract makes the bytes the
         // registrant's, alive while it is registered (checked as the span was resolved), and
         // nothing else touches a read's span while it is in flight; no two spans of the run
         // overlap (checked above), so no two slices alias. The slices live only for this call.
         *slice = io::IoSliceMut::new(unsafe { core::slice::from_raw_parts_mut(span.at.as_ptr(), span.len) });
-        want += span.len;
+        want = want.checked_add(span.len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "read run length exceeds usize")
+        })?;
+    }
+    if !crate::valid_positional_span(at, want) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "read run exceeds i64::MAX"));
     }
     let mut left: &mut [io::IoSliceMut<'_>] = &mut slices[..count];
     let (mut read, mut interrupted) = (0, 0);
     while read < want {
         match crate::raw::preadv(file.as_fd(), left, at + read as u64) {
             Ok(0) => break,
+            Ok(n) if n > want - read => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "preadv exceeded the read run"));
+            }
             Ok(n) => {
                 read += n;
                 if cache == Cache::Bypassed && read as u64 % DIRECT_ALIGN != 0 {

@@ -215,7 +215,7 @@ mod os {
 
     use blaze_sys::windows::{
         Handle,
-        foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError},
+        foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_OUTOFMEMORY, GetLastError},
         security::{GetUserProfileDirectoryW, TOKEN_QUERY},
         threading::{GetCurrentProcess, OpenProcessToken},
     };
@@ -242,7 +242,12 @@ mod os {
             if asked.is_true() || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || len == 0 {
                 return Err(failed("GetUserProfileDirectoryW"));
             }
-            let mut buffer = vec![0u16; len as usize]; // alloc: once per ask, only when no variable names the home
+            let no_room = || NoRecord::Profile { call: "GetUserProfileDirectoryW", code: ERROR_OUTOFMEMORY };
+            let units = usize::try_from(len).map_err(|_| no_room())?;
+            // alloc: once per ask, only when no variable names the home
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(units).map_err(|_| no_room())?;
+            buffer.resize(units, 0u16);
             // SAFETY: `buffer` has `len` units, which the call is told; it writes at most that
             // many, NUL-terminated.
             if !unsafe { GetUserProfileDirectoryW(token, buffer.as_mut_ptr(), &raw mut len) }
@@ -250,10 +255,9 @@ mod os {
             {
                 return Err(failed("GetUserProfileDirectoryW"));
             }
-            let end = buffer.iter().position(|&it| it == 0).unwrap_or(buffer.len());
-            if end == 0 {
+            let Some(end) = buffer.iter().position(|&it| it == 0).filter(|&end| end > 0) else {
                 return Err(NoRecord::Profile { call: "GetUserProfileDirectoryW", code: 0 });
-            }
+            };
             Ok(PathBuf::from(OsString::from_wide(&buffer[..end])))
         })();
         // SAFETY: `token` was opened above and is closed once, here.

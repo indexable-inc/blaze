@@ -215,7 +215,7 @@ impl<'a> RingView<'a> {
 /// driver needs them for the rest of the process (`&'static`: a leaked vector).
 pub fn slots_in<A: Allocator>(workers: u32, period: Option<Period>, alloc: A) -> Result<Vec<Slot, A>, SamplerError> {
     let n = if period.is_some() { workers as usize } else { 0 };
-    let mut slots = Vec::try_with_capacity_in(n, alloc).map_err(|_| SamplerError::Reserve { bytes: n * size_of::<Slot>() })?;
+    let mut slots = Vec::try_with_capacity_in(n, alloc).map_err(|_| SamplerError::Reserve { bytes: n.saturating_mul(size_of::<Slot>()) })?;
     for _ in 0..n {
         slots.push(Slot::new());
     }
@@ -493,7 +493,7 @@ fn run(entries: &[Entry], at: usize, same: impl Fn(&Entry, &Entry) -> bool) -> (
     let mut end = at;
     let mut weight = 0u64;
     while end < entries.len() && same(&entries[at], &entries[end]) {
-        weight += entries[end].weight;
+        weight = weight.saturating_add(entries[end].weight);
         end += 1;
     }
     (end, weight)
@@ -508,14 +508,14 @@ fn top<const N: usize>(rows: &mut [(u32, u64)], symbols: &impl Symbolize) -> ([O
         if at < N {
             out[at] = Some(FuncRow { key: *key, name: name_of(symbols, *key), ticks: *ticks });
         } else {
-            other += ticks;
+            other = other.saturating_add(ticks);
         }
     }
     (out, other)
 }
 
 fn reserve<T, A: Allocator>(rows: &mut Vec<T, A>, more: usize) -> Result<(), TelemetryError> {
-    rows.try_reserve(more).map_err(|_| TelemetryError::Reserve { what: "the sampler's fold", bytes: more * size_of::<T>() })
+    rows.try_reserve(more).map_err(|_| TelemetryError::Reserve { what: "the sampler's fold", bytes: more.saturating_mul(size_of::<T>()) })
 }
 
 /// The rings folded into the report's profile: `symbols` names the functions (a caller's
@@ -533,10 +533,10 @@ pub fn fold<'r, A: Allocator + Copy>(
     let mut parked = 0u64;
     let mut stops = [0u64; 5];
     for ring in rings {
-        on_cpu += ring.seen;
-        parked += ring.parked;
+        on_cpu = on_cpu.saturating_add(ring.seen);
+        parked = parked.saturating_add(ring.parked);
         for (at, n) in ring.stops.iter().enumerate() {
-            stops[at] += n;
+            stops[at] = stops[at].saturating_add(*n);
         }
         reserve(&mut entries, ring.samples.len())?;
         for sample in ring.samples {
@@ -548,7 +548,7 @@ pub fn fold<'r, A: Allocator + Copy>(
         }
     }
     let kept = entries.len() as u64;
-    let weighed: u64 = entries.iter().map(|e| e.weight).sum();
+    let weighed: u64 = entries.iter().fold(0u64, |sum, e| sum.saturating_add(e.weight));
 
     // By leaf, and by (leaf, caller) inside each leaf's run.
     entries.sort_unstable_by(|a, b| a.leaf.cmp(&b.leaf).then(a.caller.cmp(&b.caller)));
@@ -594,7 +594,7 @@ pub fn fold<'r, A: Allocator + Copy>(
     let mut other_spans = 0u64;
     for (n, (span, ticks, start, end)) in groups.iter().copied().enumerate() {
         if n >= TOP_SPANS {
-            other_spans += ticks;
+            other_spans = other_spans.saturating_add(ticks);
             continue;
         }
         rows.clear();
@@ -629,7 +629,7 @@ struct Share(u64, u64);
 
 impl fmt::Display for Share {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let permille = if self.1 == 0 { 0 } else { (u128::from(self.0) * 1000 / u128::from(self.1)) as u64 };
+        let permille = if self.1 == 0 { 0 } else { u128::from(self.0) * 1000 / u128::from(self.1) };
         write!(f, "{}.{}%", permille / 10, permille % 10)
     }
 }

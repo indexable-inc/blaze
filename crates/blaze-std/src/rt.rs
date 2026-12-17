@@ -757,7 +757,7 @@ mod machine {
     pub(super) fn read() -> Result<Topology, TopologyError> {
         let levels = sysctl(c"hw.nperflevels")?;
         let mut groups = StdVec::new();
-        let mut next = 0;
+        let mut next = 0u32;
         for level in 0..levels.min(2) {
             let (cpus, per_l2) = match level {
                 0 => (sysctl(c"hw.perflevel0.logicalcpu")?, sysctl(c"hw.perflevel0.cpusperl2")?),
@@ -768,8 +768,11 @@ mod machine {
             let mut left = cpus;
             while left > 0 {
                 let size = left.min(per_l2);
-                groups.push((class, (next..next + size).collect::<StdVec<u32>>()));
-                next += size;
+                let end = next.checked_add(size).ok_or_else(|| {
+                    failed("sysctlbyname", format!("logical CPU count exceeds u32 at performance level {level}"))
+                })?;
+                groups.push((class, (next..end).collect::<StdVec<u32>>()));
+                next = end;
                 left -= size;
             }
         }
@@ -1415,7 +1418,7 @@ impl<T> PendingRing<T> {
         let mut pos = self.enqueue_pos.load(Ordering::Relaxed);
         loop {
             let Some(slot) = self.slots.get(pos & self.mask) else {
-                unreachable!("reaper ring mask is one less than its capacity");
+                return Err(item);
             };
             let seq = slot.seq.load(Ordering::Acquire);
             let diff = seq.wrapping_sub(pos);

@@ -366,7 +366,7 @@ struct Journal {
 struct Shared<S> {
     tag: Tag,
     /// The watched directory, from the first start on: a named one, or the root itself.
-    dir: Option<DirName>,
+    dir: DirName,
     /// The root with its symlinks resolved, as FSEvents names paths.
     root: PathBuf,
     /// The watched directory with its symlinks resolved, where it is one of its own.
@@ -446,7 +446,7 @@ fn trace<S: Tell>(shared: &Shared<S>, journal: &Journal, flag: u32, path: *const
 }
 
 /// A name in [`Heard::text`]: its start and end.
-type Span = (u32, u32);
+type Span = (usize, usize);
 
 /// The callback's buffers, grown once to their most and reused, so a batch allocates only what
 /// its completion carries (docs/plan/design/memory.md: scratch reused per worker).
@@ -462,12 +462,12 @@ struct Heard {
     text: String,
     names: Vec<Span>,
     /// A journal batch's lost subtrees: the name, why, and the order it was heard in.
-    lost: Vec<(Span, Lost, u32)>,
+    lost: Vec<(Span, Lost, usize)>,
 }
 
 impl Heard {
     fn str(&self, span: Span) -> &str {
-        &self.text[span.0 as usize..span.1 as usize]
+        &self.text[span.0..span.1]
     }
 }
 
@@ -630,16 +630,18 @@ fn c_string(path: &Path, into: &mut Vec<u8>) -> io::Result<()> {
 /// is on an error): `realpath(3)` into a buffer on the stack, as `std::fs::canonicalize` does
 /// into one it allocates.
 fn realpath(path: &[u8], out: &mut PathBuf) -> io::Result<()> {
-    debug_assert_eq!(path.last(), Some(&0));
-    let mut resolved = [0 as c_char; proc::PATH_MAX as usize];
+    let path = CStr::from_bytes_with_nul(path)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let mut resolved = [0u8; proc::PATH_MAX as usize];
     // SAFETY: a NUL-terminated path, and a buffer of `PATH_MAX` bytes, the most realpath
     // writes.
-    let got = unsafe { proc::realpath(path.as_ptr().cast(), resolved.as_mut_ptr()) };
+    let got = unsafe { proc::realpath(path.as_ptr(), resolved.as_mut_ptr().cast()) };
     if got.is_null() {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: realpath wrote a NUL-terminated path into `resolved`, alive for this borrow.
-    let bytes = unsafe { CStr::from_ptr(resolved.as_ptr()) }.to_bytes();
+    let bytes = CStr::from_bytes_until_nul(&resolved)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .to_bytes();
     let out = out.as_mut_os_string();
     out.clear();
     out.push(OsStr::from_bytes(bytes));
@@ -687,7 +689,7 @@ fn store_of(fw: &Frameworks, path: &Path) -> io::Result<[u8; 16]> {
 impl<S: Tell> Shared<S> {
     /// The watched directory's name under the root: `""` for the root itself.
     fn dir(&self) -> &str {
-        dir_text(self.dir.as_ref().expect("a stream runs only once its directory is set"))
+        dir_text(&self.dir)
     }
 
     /// Where under the watched directory a path FSEvents gave is: `None` for one outside it,
@@ -697,7 +699,7 @@ impl<S: Tell> Shared<S> {
     fn name(&self, path: &Path, text: &mut String) -> Option<Option<Span>> {
         let dir = self.dir();
         let start = text.len();
-        let span = |text: &String| (start as u32, text.len() as u32);
+        let span = |text: &String| (start, text.len());
         if let Ok(rest) = path.strip_prefix(&self.real_dir) {
             if rest.as_os_str().is_empty() {
                 text.push_str(dir);
@@ -862,7 +864,7 @@ impl<S: Tell> Watch<S> {
         }
         let shared = Shared {
             tag: Tag(0),
-            dir: None,
+            dir: DirName::Root,
             // alloc: setup, once per watch: the resolved paths, at the size most have.
             root: PathBuf::with_capacity(256),
             real_dir: PathBuf::with_capacity(256), // alloc: as above.
@@ -948,14 +950,12 @@ impl<S: Tell> Watch<S> {
         })?;
         // SAFETY: no arguments; reads the system's last event ID.
         let now = unsafe { (self.fw.get_current_event_id)() };
-        let resumed = match since {
-            Cursor::FsEvents { event, volume: of } if of == volume && event <= now => Some(event),
-            _ => None,
-        };
-        let whole = match (resumed, since) {
-            (Some(_), _) => None,
-            (None, Cursor::None) => Some(None),
-            (None, _) => Some(Some(Lost::Reset)),
+        let (from, whole) = match since {
+            Cursor::FsEvents { event, volume: of } if of == volume && event <= now => (event, None),
+            Cursor::None => (now, Some(None)),
+            Cursor::FsEvents { .. } | Cursor::Usn { .. } | Cursor::Sim { .. } => {
+                (now, Some(Some(Lost::Reset)))
+            }
         };
         let batch = whole.map(|whole| Journaled {
             files: Vec::new(), // alloc: none, an empty vector.
@@ -965,7 +965,6 @@ impl<S: Tell> Watch<S> {
             cursor: Cursor::FsEvents { event: now, volume },
             caught_up: false,
         });
-        let from = resumed.unwrap_or(now);
         let journal =
             Journal { volume, from, last: AtomicU64::new(from), caught_up: AtomicBool::new(false) };
         let before = || {
@@ -979,8 +978,10 @@ impl<S: Tell> Watch<S> {
     /// `root` and the watched directory under it resolved into the shared paths, as FSEvents
     /// names them; a directory that is not there (yet) is watched as the root names it.
     fn locate(&mut self, root: &Path, dir: &DirName) -> io::Result<()> {
-        assert!(!self.is_running(), "a watch runs one stream at a time");
-        // SAFETY: no stream runs, asserted above.
+        if self.is_running() {
+            return Err(io::Error::other("a watch runs one stream at a time"));
+        }
+        // SAFETY: no stream runs, checked above.
         let Shared { root: real_root, real_dir, .. } = unsafe { self.shared.get_mut() };
         let resolved =
             c_string(root, &mut self.c_path).and_then(|()| realpath(&self.c_path, real_root));
@@ -1014,17 +1015,19 @@ impl<S: Tell> Watch<S> {
             // alloc: an error path.
             io::Error::other(format!("watching {}: {why}", shared.real_dir.display()))
         };
-        assert!(!self.is_running(), "a watch runs one stream at a time");
+        if self.is_running() {
+            return Err(io::Error::other("a watch runs one stream at a time"));
+        }
         // A journal's history whole (`CREATE_FULL_HISTORY`'s doc); a live watch has none.
         let history = match mode {
             Mode::Journal(_) => CREATE_FULL_HISTORY,
             Mode::Watch => 0,
         };
         {
-            // SAFETY: no stream runs, asserted above.
+            // SAFETY: no stream runs, checked above.
             let shared = unsafe { self.shared.get_mut() };
             shared.tag = tag;
-            shared.dir = Some(dir);
+            shared.dir = dir;
             shared.mode = mode;
         }
         c_string(&self.shared.get().real_dir, &mut self.c_path)?;
@@ -1284,9 +1287,10 @@ fn collect_exclusion_paths(real_dir: &Path, cookies: &Path) -> FixedVec<PathBuf,
         push_exclusion_if_safe(&mut out, cookies, real_dir.join(blaze_paths::home::STORE));
     }
 
-    if out.len() < MAX_FSEVENTS_EXCLUSIONS
-        && let Ok(raw) = std::fs::read_to_string(real_dir.join(".gitignore"))
-    {
+    if out.len() >= MAX_FSEVENTS_EXCLUSIONS {
+        return out;
+    }
+    if let Ok(raw) = std::fs::read_to_string(real_dir.join(".gitignore")) {
         for line in raw.lines() {
             if out.len() >= MAX_FSEVENTS_EXCLUSIONS {
                 break;
@@ -1393,7 +1397,7 @@ fn hear<S: Tell>(shared: &Shared<S>, flags: &[u32], paths: &[*const c_char], ids
 fn sort_names(heard: &mut Heard) {
     let Heard { text, names, .. } = heard;
     let text: &str = text;
-    let at = |span: &Span| &text[span.0 as usize..span.1 as usize];
+    let at = |span: &Span| &text[span.0..span.1];
     names.sort_unstable_by(|a, b| at(a).cmp(at(b)));
     names.dedup_by(|a, b| at(a) == at(b));
 }
@@ -1444,7 +1448,7 @@ fn lose(heard: &mut Heard, name: Span, why: Lost) {
     let seen =
         heard.lost.iter().any(|&(it, was, _)| was == why && heard.str(it) == heard.str(name));
     if !seen {
-        let order = heard.lost.len() as u32;
+        let order = heard.lost.len();
         heard.lost.push((name, why, order));
     }
 }
@@ -1473,7 +1477,7 @@ fn journaled<S: Tell>(
     heard.names.clear();
     heard.lost.clear();
     heard.text.push_str(shared.dir());
-    let dir: Span = (0, heard.text.len() as u32);
+    let dir: Span = (0, heard.text.len());
     let before = journal.last.load(Ordering::Relaxed);
     let was_caught_up = journal.caught_up.load(Ordering::Relaxed);
     let (mut last, mut caught_up) = (before, was_caught_up);
@@ -1541,8 +1545,8 @@ fn journaled<S: Tell>(
     // rule for a named directory and the root.
     let itself = {
         let Heard { text, names, .. } = &mut *heard;
-        let at = |span: &Span| &text[span.0 as usize..span.1 as usize];
-        let own = &text[dir.0 as usize..dir.1 as usize];
+        let at = |span: &Span| &text[span.0..span.1];
+        let own = &text[dir.0..dir.1];
         let before = names.len();
         names.retain(|span| at(span) != own);
         names.len() != before
@@ -1551,7 +1555,7 @@ fn journaled<S: Tell>(
     {
         let Heard { text, lost, .. } = &mut *heard;
         let text: &str = text;
-        let at = |span: Span| &text[span.0 as usize..span.1 as usize];
+        let at = |span: Span| &text[span.0..span.1];
         lost.sort_unstable_by(|a, b| at(a.0).cmp(at(b.0)).then(a.2.cmp(&b.2)));
     }
     // The watched directory lost (its own name, or a name that was no `FileName` after all):
@@ -1563,7 +1567,7 @@ fn journaled<S: Tell>(
         for &(span, why, _) in &heard.lost {
             match FileName::new(heard.str(span)) {
                 Some(name) if heard.str(span) != own => lost.push((name, why)),
-                _ => whole = whole.or(Some(why)),
+                Some(_) | None => whole = whole.or(Some(why)),
             }
         }
         lost

@@ -164,17 +164,17 @@ impl<'s> SimChild<'s> {
         match self.acts[at] {
             Act::Send { message, .. } => message,
             Act::DieMidMessage { message, keep, .. } => &message[..keep.min(message.len())],
-            _ => &[],
+            Act::Await { .. } | Act::Exit { .. } | Act::Signal { .. } | Act::Hang => &[],
         }
     }
 
     /// How many sent bytes are not read yet.
     fn in_flight(&self) -> usize {
-        let mut left = 0;
+        let mut left = 0usize;
         let mut at = self.reading;
         while at < self.next {
             let bytes = self.sent(at).len();
-            left += if at == self.reading { bytes - self.read_off } else { bytes };
+            left = left.saturating_add(if at == self.reading { bytes - self.read_off } else { bytes });
             at += 1;
         }
         left
@@ -230,6 +230,7 @@ impl SimChild<'_> {
             let want = match into.first_chunk::<PREFIX>() {
                 Some(prefix) => {
                     let len = u32::from_be_bytes(*prefix);
+                    let most = most.min(u32::try_from(usize::MAX - PREFIX).unwrap_or(u32::MAX));
                     if len > most {
                         return Err(self.error(RunStep::Recv, RunFault::Channel(ChannelError::TooLong { len, most })));
                     }
@@ -272,7 +273,7 @@ impl SimChild<'_> {
             }
             match self.due() {
                 Some(at) if at <= until => self.act(at),
-                _ => {
+                Some(_) | None => {
                     self.now = self.now.max(until);
                     return Ok(Message::Deadline);
                 }
@@ -293,7 +294,7 @@ impl SimChild<'_> {
         let mut at = 0;
         while let Some(prefix) = bytes[at..].first_chunk::<PREFIX>() {
             at += PREFIX + u32::from_be_bytes(*prefix) as usize;
-            self.answers += 1;
+            self.answers = self.answers.saturating_add(1);
         }
         Ok(())
     }
@@ -307,7 +308,7 @@ impl SimChild<'_> {
             }
             match self.due() {
                 Some(at) if at <= until => self.act(at),
-                _ => {
+                Some(_) | None => {
                     self.now = self.now.max(until);
                     return Ok(None);
                 }

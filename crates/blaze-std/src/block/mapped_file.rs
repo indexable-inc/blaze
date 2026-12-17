@@ -43,6 +43,9 @@ pub struct MappedFileIo {
 impl MappedFileIo {
     /// Opens or creates the container file at `path`, ensuring it is at least `min_blocks` 4 KiB
     /// pages long (preallocated and synced on creation/growth) and mapped read-only.
+    ///
+    /// The container requires exclusive write access. Other handles, including copies of
+    /// the raw descriptor, must not truncate the file or modify borrowed mapped bytes.
     pub fn open_or_create(path: SysPath<'_>, min_blocks: Blocks) -> Result<Self, BlockError> {
         if min_blocks.0 < 2 {
             return Err(errno_err(
@@ -59,7 +62,9 @@ impl MappedFileIo {
 
         let stat = stat_fd(fd.fd())
             .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fstat", e))?;
-        let current_bytes = u64::try_from(stat.st_size).unwrap_or(0);
+        let current_bytes = u64::try_from(stat.st_size).map_err(|_| {
+            errno_err(&DirName::Root, BlockOp::Open, None, BlockKind::InvalidArg { what: "negative file size" })
+        })?;
         if !current_bytes.is_multiple_of(PAGE_BYTES as u64) {
             return Err(errno_err(
                 &DirName::Root,
@@ -164,7 +169,7 @@ impl MappedFileIo {
                     )
                 })
             }
-            _ => Err(errno_err(
+            Some(_) | None => Err(errno_err(
                 &self.device,
                 op,
                 Some(Range { at, len: pages }),
@@ -265,13 +270,13 @@ impl BlockIoExt for MappedFileIo {
         let ptr = self.map_ptr?;
         let start = usize::try_from(byte_offset).ok()?;
         let end = start.checked_add(len)?;
-        if end > self.map_len {
+        if end > self.map_len || isize::try_from(len).is_err() {
             return None;
         }
-        // SAFETY: `ptr..ptr+map_len` is a valid read-only mapping owned by `self` for the
-        // lifetime of `&self`, and `start..end` is bounds-checked above.
-        let all = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), self.map_len) };
-        all.get(start..end)
+        // SAFETY: the requested range fits the live mapping and the slice size limit.
+        // Writes and unmapping require &mut self. As documented on open_or_create,
+        // external handles must neither truncate the file nor write the borrowed bytes.
+        Some(unsafe { core::slice::from_raw_parts(ptr.as_ptr().wrapping_add(start), len) })
     }
 }
 

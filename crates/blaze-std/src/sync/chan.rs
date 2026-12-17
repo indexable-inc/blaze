@@ -31,7 +31,9 @@
 //! - The ring (`Queue`) is a lock-free bounded Vyukov MPMC atomic ring buffer (per-slot `AtomicUsize`
 //!   sequence number with `2 * pos` / `2 * pos + 1` encoding supporting any `NonZeroUsize` capacity
 //!   including 1, cache-line-padded `head`/`tail` cursors with `CLOSED_BIT` packed into `tail` for
-//!   linearizable close). Fast-path `send`/`recv`/`try_send`/`try_recv` never acquire a lock; the
+//!   linearizable close). The final ticket (after `usize::MAX >> 1` successful sends) closes
+//!   the channel automatically. Receivers can drain all accepted values before observing close.
+//!   Fast-path `send`/`recv`/`try_send`/`try_recv` never acquire a lock. The
 //!   slow-path `Signal` pair (`not_empty`/`not_full`) is touched only when the ring is full/empty
 //!   or a waiter is parked. Both kinds are this one type, told apart by its [`Messages`] parameter
 //!   (rule strategy-is-a-type-parameter): only the constructors differ.
@@ -244,7 +246,7 @@ impl<T, A: Allocator> Queue<T, A> {
 
     pub(crate) fn slipped(capacity: NonZeroUsize, alloc: A, plant: Plant, slip: Slip) -> Queue<T, A> {
         let cap = match plant {
-            Plant::ChanPassesCapacity => capacity.get() + 1,
+            Plant::ChanPassesCapacity => capacity.get().saturating_add(1),
             Plant::None | Plant::SubdirKeepsParent | Plant::OpenCreates | Plant::LexicalParent | Plant::WaitIgnoresDeadline | Plant::UntilWidens | Plant::WaitIgnoresCancel | Plant::ArenaUnlimited | Plant::SyncSkipped | Plant::EnvOnlyReplaces | Plant::CancelSkipsWait | Plant::CloseSkipsSync | Plant::JoinDropsFailure | Plant::OffersIgnored | Plant::OnlyWidens | Plant::KvPutUnsynced | Plant::LocalDropsChunk | Plant::HttpOnlyIgnored | Plant::BudgetCheckedAfter | Plant::KeyIgnoresLast | Plant::MemoNeverEvicts | Plant::MemoSharesPoints | Plant::NestedUnderGrandparent | Plant::PublishBeforeRename | Plant::DurableSkipsNameSync | Plant::UnsyncedRenameSyncs | Plant::FlushedBeforeFlush | Plant::StaleFlushedCloned | Plant::ParJoinsInRunOrder | Plant::FreezeLeaks | Plant::SwapFreesAtOnce | Plant::FlightComputesTwice | Plant::PublishOnceOverwrites | Plant::OrderTokenTwice | Plant::TaskMigrates | Plant::AncestorsUnbounded | Plant::SharedTemporary | Plant::ReplaceOnPublish => capacity.get(),
         };
         let mut slots = Vec::with_capacity_in(cap, alloc);
@@ -303,7 +305,10 @@ impl<T, A: Allocator> Queue<T, A> {
             let want = pos.wrapping_mul(2);
             let diff = seq.wrapping_sub(want).cast_signed();
             if diff == 0 {
-                let next_raw = pos.wrapping_add(1) << 1;
+                // Reserve the final representable ticket and close in the same CAS.
+                // Reusing a ticket could let a suspended producer claim a stale slot,
+                // and a wrapped tail would no longer agree with head on drain.
+                let next_raw = if raw_tail >= usize::MAX - 3 { usize::MAX } else { raw_tail + 2 };
                 match self.tail.compare_exchange(
                     raw_tail,
                     next_raw,
@@ -479,13 +484,12 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
     #[inline]
     fn wake_receiver_if_waiting(&self) {
         fence(Ordering::SeqCst);
-        if self.recv_waiters.load(Ordering::Relaxed) > 0 {
-            if self.queue.tail.load(Ordering::Acquire) & CLOSED_BIT != 0 {
-                // All receivers must recheck for drain after a late publication.
-                self.not_empty.notify_all();
-            } else {
-                self.not_empty.notify_one();
-            }
+        if self.queue.tail.load(Ordering::Acquire) & CLOSED_BIT != 0 {
+            // A late publication or the last representable ticket can complete a drain.
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+        } else if self.recv_waiters.load(Ordering::Relaxed) > 0 {
+            self.not_empty.notify_one();
         }
     }
 

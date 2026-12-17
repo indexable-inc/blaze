@@ -182,7 +182,7 @@ fn stamp_name(prefix: &[u16], name: &str, path: &mut Vec<u16>) -> Stamp {
                 ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DIRECTORY | ERROR_INVALID_NAME
                 | ERROR_BAD_PATHNAME,
             ) => Stamp::GONE,
-            _ => Stamp::UNKNOWN,
+            Some(_) | None => Stamp::UNKNOWN,
         },
     }
 }
@@ -230,7 +230,7 @@ pub(crate) fn stamps(root: &Path, names: &Names) -> io::Result<Vec<Stamp>> {
 }
 
 fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
-    bytes.get(at..at + N)?.try_into().ok()
+    bytes.get(at..)?.first_chunk::<N>().copied()
 }
 
 /// One entry of a listing: its name's UTF-16 and its stamp; `None` where the bytes end first.
@@ -244,12 +244,15 @@ fn entry(bytes: &[u8]) -> Option<(&[u8], Stamp)> {
         0 => 0,
         _ => u32_at(64)?,
     };
-    let name = bytes.get(104..104 + name_len)?;
+    if name_len % 2 != 0 {
+        return None;
+    }
+    let name = bytes.get(104..)?.get(..name_len)?;
     Some((
         name,
         Stamp {
             ino: i64_at(96)? as u64,
-            size: i64_at(40)? as u64,
+            size: u64::try_from(i64_at(40)?).ok()?,
             mtime_ns: ns(i64_at(24)?),
             ctime_ns: ns(i64_at(32)?),
             // As `stamp_of`'s.
@@ -272,7 +275,7 @@ pub(crate) fn entries(dir: &Path, name: &crate::DirName) -> io::Result<crate::Li
             root = PathBuf::from(format!("{drive}\\"));
             &root
         }
-        _ => dir,
+        Some(_) | None => dir,
     };
     BUFFER.with_borrow_mut(|buffer| list(dir, name, buffer))
 }
@@ -308,7 +311,7 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
         }
         class = FileIdBothDirectoryInfo;
         let bytes = &crate::pod::bytes_of_slice(buffer)[..LISTING];
-        let mut at = 0;
+        let mut rest = bytes;
         let malformed = || {
             named(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -316,9 +319,12 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
             ))
         };
         loop {
-            let rest = bytes.get(at..).ok_or_else(malformed)?;
-            let (leaf, stamp) = entry(rest).ok_or_else(malformed)?;
             let next = word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(malformed)? as usize;
+            let record = match next {
+                0 => rest,
+                n => rest.get(..n).ok_or_else(malformed)?,
+            };
+            let (leaf, stamp) = entry(record).ok_or_else(malformed)?;
             let units = leaf.chunks_exact(2).map(|it| u16::from_le_bytes([it[0], it[1]]));
             text.clear();
             for unit in char::decode_utf16(units) {
@@ -335,7 +341,7 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
             if next == 0 {
                 break;
             }
-            at += next;
+            rest = rest.get(next..).ok_or_else(malformed)?;
         }
     }
 }

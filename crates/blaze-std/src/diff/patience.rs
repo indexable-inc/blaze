@@ -186,10 +186,10 @@ fn unique_lis_anchors<T: Eq + Hash, A: Allocator + Copy>(
     // Scan `old` in index order so output is completely independent of hash map order.
     let mut pairs: Vec<(usize, usize), A> = Vec::new_in(alloc);
     for (old_idx, item) in old.iter().enumerate() {
-        if let Some(Seen::Once(_)) = old_seen.get(&item)
-            && let Some(&Seen::Once(new_idx)) = new_seen.get(&item)
-        {
-            pairs.try_push((old_idx, new_idx)).map_err(|r| DiffError::Alloc(r.why))?;
+        if let Some(Seen::Once(_)) = old_seen.get(&item) {
+            if let Some(&Seen::Once(new_idx)) = new_seen.get(&item) {
+                pairs.try_push((old_idx, new_idx)).map_err(|r| DiffError::Alloc(r.why))?;
+            }
         }
     }
 
@@ -221,11 +221,10 @@ fn unique_lis_anchors<T: Eq + Hash, A: Allocator + Copy>(
                 hi = mid;
             }
         }
-        if lo > 0
-            && let Some(&prev_idx) = tails.get(lo - 1)
-            && let Some(slot) = prev.get_mut(i)
-        {
-            *slot = prev_idx;
+        if lo > 0 {
+            if let (Some(&prev_idx), Some(slot)) = (tails.get(lo - 1), prev.get_mut(i)) {
+                *slot = prev_idx;
+            }
         }
         if lo == tails.len() {
             tails.try_push(i).map_err(|r| DiffError::Alloc(r.why))?;

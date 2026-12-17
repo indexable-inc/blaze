@@ -618,8 +618,7 @@ impl Provided {
     /// past the tail the kernel was shown, which it does not read until then.
     fn give(&mut self, bid: u16) {
         let mask = RECV_BUFFERS - 1;
-        let entry: *mut ProvidedBuf =
-            self.ring.at((self.tail & mask) as u32 * size_of::<ProvidedBuf>() as u32);
+        let entry = self.ring.at.cast::<ProvidedBuf>().wrapping_add(usize::from(self.tail & mask));
         let addr = self.buffer(bid) as u64;
         // SAFETY: `entry` is slot `tail & mask` of the ring `new` mapped for `RECV_BUFFERS`
         // entries; the kernel does not read it until `publish` stores a tail past it (at most
@@ -640,9 +639,11 @@ impl Provided {
             return;
         }
         self.published = self.tail;
-        // SAFETY: the tail is the `resv` of the first entry, the kernel's to read; the release
-        // publishes the entries `give` wrote before it.
-        unsafe { (*self.ring.at::<AtomicU16>(14)).store(self.tail, Ordering::Release) };
+        // SAFETY: the page-aligned mapping holds at least one 16-byte entry. Its last
+        // aligned u16 is the tail. The release publishes the entries written by `give`.
+        unsafe {
+            (*self.ring.at.wrapping_add(14).cast::<AtomicU16>()).store(self.tail, Ordering::Release)
+        };
     }
 
     /// Buffers given back and not yet shown to the kernel.
@@ -656,7 +657,7 @@ impl Provided {
     fn shown(&self) -> u16 {
         // SAFETY: the tail word at the fixed `resv` offset 14 of the ring `new` mapped, which
         // only `publish` stores.
-        unsafe { (*self.ring.at::<AtomicU16>(14)).load(Ordering::Acquire) }
+        unsafe { (*self.ring.at.wrapping_add(14).cast::<AtomicU16>()).load(Ordering::Acquire) }
     }
 }
 
@@ -799,17 +800,15 @@ impl Mapping {
         Ok(Mapping { at: at.as_ptr(), len })
     }
 
-    /// The `T` at `offset`, which the kernel's offsets say is one. Checked against the mapping
-    /// in every build (one compare, at setup or once per buffer given back), so a pointer it
-    /// returns is always inside it; reading through one is the caller's `unsafe`.
-    fn at<T>(&self, offset: u32) -> *mut T {
-        assert!(
-            offset as usize + size_of::<T>() <= self.len,
-            "offset {offset} of a {}-byte value is past the {}-byte ring mapping",
-            size_of::<T>(),
-            self.len,
-        );
-        self.at.wrapping_add(offset as usize).cast()
+    /// Validate the kernel's offsets before any typed access to a ring mapping.
+    fn checked_at<T>(&self, offset: u32) -> io::Result<*mut T> {
+        let at = self.at.wrapping_add(offset as usize).cast::<T>();
+        if !at.is_aligned()
+            || self.len.checked_sub(offset as usize).is_none_or(|n| n < size_of::<T>())
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring mapping offset"));
+        }
+        Ok(at)
     }
 }
 
@@ -899,13 +898,23 @@ impl Ring {
                 ),
             ));
         }
-        let sq_len = params.sq_off.array as usize + params.sq_entries as usize * size_of::<u32>();
-        let cq_len = params.cq_off.cqes as usize + params.cq_entries as usize * size_of::<Cqe>();
+        let ring_len = |offset: u32, count: u32, stride: usize| {
+            (count as usize)
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(offset as usize))
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "io_uring size overflow"))
+        };
+        if !params.sq_entries.is_power_of_two() || !params.cq_entries.is_power_of_two() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring entry count"));
+        }
+        let sq_len = ring_len(params.sq_off.array, params.sq_entries, size_of::<u32>())?;
+        let cq_len = ring_len(params.cq_off.cqes, params.cq_entries, size_of::<Cqe>())?;
         let rings = Mapping::new(fd.as_raw_fd(), sq_len.max(cq_len), OFF_SQ_RING)?;
-        let sqes =
-            Mapping::new(fd.as_raw_fd(), params.sq_entries as usize * size_of::<Sqe>(), OFF_SQES)?;
+        let sqes_len = ring_len(0, params.sq_entries, size_of::<Sqe>())?;
+        let sqes = Mapping::new(fd.as_raw_fd(), sqes_len, OFF_SQES)?;
         let (sq, cq) = (&params.sq_off, &params.cq_off);
-        let array: *mut u32 = rings.at(sq.array);
+        let array: *mut u32 = rings.checked_at(sq.array)?;
         for index in 0..params.sq_entries {
             // SAFETY: `index < sq_entries` and the kernel's array at `sq.array` has
             // `sq_entries` `u32` slots in `rings`.
@@ -916,20 +925,23 @@ impl Ring {
         }
         // SAFETY: the kernel put the submission ring's mask, a `u32` it never changes, at
         // `sq.ring_mask` of `rings`.
-        let sq_mask = unsafe { *rings.at::<u32>(sq.ring_mask) };
+        let sq_mask = unsafe { *rings.checked_at::<u32>(sq.ring_mask)? };
         // SAFETY: as above, the completion ring's mask at `cq.ring_mask`.
-        let cq_mask = unsafe { *rings.at::<u32>(cq.ring_mask) };
+        let cq_mask = unsafe { *rings.checked_at::<u32>(cq.ring_mask)? };
+        if sq_mask != params.sq_entries - 1 || cq_mask != params.cq_entries - 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring ring mask"));
+        }
         Ok(Ring {
-            sq_head: rings.at(sq.head),
-            sq_tail: rings.at(sq.tail),
-            sq_flags: rings.at(sq.flags),
+            sq_head: rings.checked_at::<AtomicU32>(sq.head)?.cast_const(),
+            sq_tail: rings.checked_at::<AtomicU32>(sq.tail)?.cast_const(),
+            sq_flags: rings.checked_at::<AtomicU32>(sq.flags)?.cast_const(),
             sq_mask,
             sq_entries: params.sq_entries,
-            sqes: sqes.at(0),
-            cq_head: rings.at(cq.head),
-            cq_tail: rings.at(cq.tail),
+            sqes: sqes.checked_at(0)?,
+            cq_head: rings.checked_at::<AtomicU32>(cq.head)?.cast_const(),
+            cq_tail: rings.checked_at::<AtomicU32>(cq.tail)?.cast_const(),
             cq_mask,
-            cqes: rings.at(cq.cqes),
+            cqes: rings.checked_at::<Cqe>(cq.cqes)?.cast_const(),
             sq_local: 0,
             sq_shown: 0,
             sq_seen: 0,
@@ -943,17 +955,18 @@ impl Ring {
     /// none (a linked chain is links of requests next to each other). The kernel sees them at
     /// the next [`Ring::publish`].
     fn push(&mut self, sqes: &[Sqe]) -> bool {
-        let wanted = sqes.len() as u32;
-        if self.sq_local.wrapping_sub(self.sq_seen) + wanted > self.sq_entries {
+        let Ok(wanted) = u32::try_from(sqes.len()) else { return false };
+        let Some(limit) = self.sq_entries.checked_sub(wanted) else { return false };
+        if self.sq_local.wrapping_sub(self.sq_seen) > limit {
             // SAFETY: `sq_head` points at the kernel's `AtomicU32` in `rings`, mapped while
             // `self` lives; the kernel moves it, so only atomic loads.
             self.sq_seen = unsafe { (*self.sq_head).load(Ordering::Acquire) };
-            if self.sq_local.wrapping_sub(self.sq_seen) + wanted > self.sq_entries {
+            if self.sq_local.wrapping_sub(self.sq_seen) > limit {
                 return false;
             }
         }
-        for (n, sqe) in sqes.iter().enumerate() {
-            let at = self.sq_local.wrapping_add(n as u32) & self.sq_mask;
+        for (n, sqe) in (0..wanted).zip(sqes) {
+            let at = self.sq_local.wrapping_add(n) & self.sq_mask;
             // SAFETY: `at` is masked by `sq_mask`, so below `sq_entries`, the length of the SQE
             // array.
             let slot = unsafe { self.sqes.add(at as usize) };
@@ -963,7 +976,7 @@ impl Ring {
             unsafe { slot.write(*sqe) };
         }
         self.sq_local = self.sq_local.wrapping_add(wanted);
-        self.unsubmitted += wanted;
+        self.unsubmitted = self.unsubmitted.saturating_add(wanted);
         true
     }
 
@@ -2216,7 +2229,9 @@ impl Uring {
         cache: crate::Cache,
         idle: bool,
     ) -> io::Result<()> {
-        let count = parts.len();
+        let count = u32::try_from(parts.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "more than u32::MAX batched reads")
+        })?;
         if count == 0 {
             self.ready.push(Completion { tag, done: Done::ReadMany(parts) });
             return Ok(());
@@ -2226,13 +2241,12 @@ impl Uring {
             return Err(io::Error::other(format!("a batched read is in flight as {tag:?} already")));
         }
         // alloc: a slot of the table of batches, grown once to the most at once.
-        self.batches.insert(tag, Batch { parts, left: count });
-        for index in 0..count {
+        self.batches.insert(tag, Batch { parts, left: count as usize });
+        for index32 in 0..count {
             let (file, at, into) = {
-                let part = &self.batches[&tag].parts[index];
+                let part = &self.batches[&tag].parts[index32 as usize];
                 (part.file.clone(), part.at, part.into) // clone: a refcount
             };
-            let index32 = u32::try_from(index).expect("a batch of at most u32::MAX parts");
             if let Err(error) =
                 self.on_memory(tag, Kind::ReadInto, &file, at, &into, cache, idle, Some(index32))
             {
@@ -2712,10 +2726,21 @@ fn links_of(fd: RawFd) -> io::Result<u64> {
     Ok(stat.st_nlink as u64)
 }
 
-fn size_of_file(fd: RawFd) -> io::Result<u64> {
+/// Reserve exactly the requested read size, as the ring reads up to the spare capacity.
+fn read_buffer(len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // alloc: the read's result, handed to its asker.
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    Ok(bytes)
+}
+
+fn whole_file_buffer(fd: RawFd) -> io::Result<Vec<u8>> {
     let stat = blaze_sys::linux::task::fstat(blaze_sys::Fd::new(fd))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    Ok(stat.st_size as u64)
+    let len = usize::try_from(stat.st_size).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "file size outside the addressable range")
+    })?;
+    read_buffer(len)
 }
 
 /// A socket made for a connect, the connect's options set on it before it connects
@@ -2923,12 +2948,12 @@ impl Driver for Uring {
                 },
                 Effect::Read { file, at, len, .. } => flight::positional(at, len).and_then(|()| {
                     match self.names.contains_key(&file) {
-                        true => self.file(&file, Wants::Read).map(|file| {
+                        true => self.file(&file, Wants::Read).and_then(|file| {
+                            let bytes = read_buffer(len)?;
                             let file = self.hold(file);
                             let hot = Hot::new(tag, Kind::Read, file.to_bits());
-                            // alloc: the read's result, handed to its asker.
-                            self.start(hot, Vec::with_capacity(len), Cold { at, ..Cold::EMPTY });
-                            None
+                            self.start(hot, bytes, Cold { at, ..Cold::EMPTY });
+                            Ok(None)
                         }),
                         false => self.load(tag, &file, at, Some(len)).map(|()| None),
                     }
@@ -3185,10 +3210,10 @@ mod tests {
     #[test]
     fn a_ring_offset_past_its_mapping_is_refused() {
         let map = anonymous(4096).unwrap();
-        let last: *mut u32 = map.at(4092);
+        let last: *mut u32 = map.checked_at(4092).unwrap();
         assert_eq!(last.addr() - map.at.addr(), 4092);
-        let past = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| map.at::<u32>(4093)));
-        assert!(past.is_err(), "a u32 at 4093 of 4096 bytes was handed out");
+        assert!(map.checked_at::<u32>(4096).is_err());
+        assert!(map.checked_at::<u32>(1).is_err());
     }
     #[test]
     fn as_threads_do() {

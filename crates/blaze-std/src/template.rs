@@ -219,10 +219,10 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
             };
 
             let tag_start = pos + rel_open;
-            if tag_start > pos
-                && let Some(lit) = src.get(pos..tag_start)
-            {
-                push_node(&mut nodes, Node::Literal(lit), limits.most_nodes)?;
+            if tag_start > pos {
+                if let Some(lit) = src.get(pos..tag_start) {
+                    push_node(&mut nodes, Node::Literal(lit), limits.most_nodes)?;
+                }
             }
 
             let after_open = src.get(tag_start..).unwrap_or("");
@@ -360,11 +360,11 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
         let mut steps = 0usize;
 
         while let Some(node) = self.nodes.get(pc) {
-            steps += 1;
-            if steps > limits.most_steps {
+            if steps >= limits.most_steps {
                 return Err(TemplateError::StepLimitExceeded { limit: limits.most_steps });
             }
 
+            steps += 1;
             match *node {
                 Node::Literal(lit) => {
                     bw.write_str_checked(lit)?;
@@ -507,10 +507,10 @@ impl<'a, A: Allocator + Copy> Template<'a, A> {
         if let Err(err) =
             self.render_into_planted(data, limits, &mut sink, alloc, plant_skip_html_escape)
         {
-            if err == TemplateError::Fmt
-                && let Some(alloc_err) = sink.alloc_err
-            {
-                return Err(TemplateError::Alloc(alloc_err));
+            if err == TemplateError::Fmt {
+                if let Some(alloc_err) = sink.alloc_err {
+                    return Err(TemplateError::Alloc(alloc_err));
+                }
             }
             return Err(err);
         }
@@ -605,12 +605,11 @@ impl<W: fmt::Write> BoundedWriter<'_, W> {
         if let Some(err) = self.err {
             return Err(err);
         }
-        let next = self.written.saturating_add(s.len());
-        if next > self.limit {
+        let Some(next) = self.written.checked_add(s.len()).filter(|&n| n <= self.limit) else {
             let err = TemplateError::OutputTooLarge { limit: self.limit };
             self.err = Some(err);
             return Err(err);
-        }
+        };
         match self.inner.write_str(s) {
             Ok(()) => {
                 self.written = next;
@@ -681,10 +680,10 @@ fn write_html_escaped<W: fmt::Write>(
             _ => None,
         };
         if let Some(esc) = entity {
-            if i > seg_start
-                && let Some(chunk) = text.get(seg_start..i)
-            {
-                out.write_str_checked(chunk)?;
+            if i > seg_start {
+                if let Some(chunk) = text.get(seg_start..i) {
+                    out.write_str_checked(chunk)?;
+                }
             }
             out.write_str_checked(esc)?;
             i += 1;
@@ -693,10 +692,10 @@ fn write_html_escaped<W: fmt::Write>(
         }
         i += 1;
     }
-    if i > seg_start
-        && let Some(chunk) = text.get(seg_start..i)
-    {
-        out.write_str_checked(chunk)?;
+    if i > seg_start {
+        if let Some(chunk) = text.get(seg_start..i) {
+            out.write_str_checked(chunk)?;
+        }
     }
     Ok(())
 }

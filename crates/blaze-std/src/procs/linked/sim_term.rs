@@ -88,7 +88,7 @@ impl<'s> TermChild<'s> {
             return Ok(Message::Closed);
         }
         let want = match into.first_chunk::<PREFIX>() {
-            Some(prefix) => PREFIX + u32::from_be_bytes(*prefix) as usize,
+            Some(prefix) => PREFIX.saturating_add(u32::from_be_bytes(*prefix) as usize),
             None => PREFIX,
         };
         Err(RunError { step: RunStep::Recv, proc: Some(self.id), fault: RunFault::Channel(ChannelError::Torn { have: into.len(), want }) })
@@ -165,7 +165,7 @@ impl RunChild for &mut TermChild<'_> {
     }
 
     fn terminate(&mut self) -> Result<(), RunError> {
-        self.terminations += 1;
+        self.terminations = self.terminations.saturating_add(1);
         let now = self.inner.now();
         if self.terminated_at.is_none() {
             self.terminated_at = Some(now);

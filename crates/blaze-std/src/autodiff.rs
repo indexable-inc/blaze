@@ -234,7 +234,7 @@ impl fmt::Display for PureIrError {
                 write!(f, "pure ir: unsupported version {actual} (expected {expected})")
             }
             Self::EmptyReturns => f.write_str("pure ir: function must have at least one return"),
-            Self::NodeCountOverflow => f.write_str("pure ir: node count exceeds u32::MAX"),
+            Self::NodeCountOverflow => f.write_str("pure ir: parameter, node or return count exceeds u32::MAX"),
             Self::InvalidParam { node, param, param_count } => write!(
                 f,
                 "pure ir: node {node} references out-of-range param {param} (params: {param_count})"
@@ -348,7 +348,11 @@ pub fn verify_pure_ir(ir: &PureIr) -> Result<VerifiedPureIr<'_>, PureIrError> {
     if ir.returns.is_empty() {
         return Err(PureIrError::EmptyReturns);
     }
-    if ir.nodes.len() > u32::MAX as usize {
+    // The infallible BZPI01 encoder writes all three counts as u32.
+    if ir.nodes.len() > u32::MAX as usize
+        || ir.params.len() > u32::MAX as usize
+        || ir.returns.len() > u32::MAX as usize
+    {
         return Err(PureIrError::NodeCountOverflow);
     }
 
@@ -519,8 +523,14 @@ const WIRE_MAX_RETURNS: u32 = 4096;
 /// Encodes a verified [`PureIr`] into the deterministic `BZPI01` wire format read by [`decode_pure_ir_v1`].
 pub fn encode_pure_ir_v1(verified: &VerifiedPureIr<'_>) -> Vec<u8> using alloc: Alloc<'_> {
     let ir = verified.as_ir();
-    let est = 6 + 4 + 12 + ir.params.len() + ir.nodes.len() * 14 + ir.returns.len() * 4;
-    let mut out = Vec::with_capacity(est);
+    // A worst-case size estimate may exceed the address space even when the
+    // actual encoding fits. In that case grow the buffer as records arrive.
+    let est = ir.nodes.len().checked_mul(14)
+        .and_then(|n| n.checked_add(ir.params.len()))
+        .and_then(|n| n.checked_add(ir.returns.len().checked_mul(4)?))
+        .and_then(|n| n.checked_add(6 + 4 + 12))
+        .filter(|&n| n <= isize::MAX as usize);
+    let mut out = Vec::with_capacity(est.unwrap_or(0));
     out.extend_from_slice(&PURE_IR_WIRE_MAGIC);
     out.extend_from_slice(&ir.version.to_le_bytes());
     out.extend_from_slice(&(ir.params.len() as u32).to_le_bytes());
@@ -712,14 +722,16 @@ using alloc: Alloc<'_> {
 
     let mut ir = LinearGuard::new(PureIr::new(), |ir: PureIr| ir.drop_with(alloc));
     ir.version = version;
-    ir.params.reserve(n_params as usize);
+    ir.params.reserve((n_params as usize).min(bytes.len() - r.pos));
     for _ in 0..n_params {
         let tag = r.u8()?;
         let ty = PureTy::from_byte(tag).ok_or(PureIrWireError::InvalidTypeTag(tag))?;
         ir.params.push(ty);
     }
 
-    ir.nodes.reserve(n_nodes as usize);
+    // Even the shortest node uses three bytes. A truncated header alone
+    // must not trigger a reservation for a million nodes.
+    ir.nodes.reserve((n_nodes as usize).min((bytes.len() - r.pos) / 3));
     for _ in 0..n_nodes {
         let ty_tag = r.u8()?;
         let ty = PureTy::from_byte(ty_tag).ok_or(PureIrWireError::InvalidTypeTag(ty_tag))?;
@@ -757,7 +769,7 @@ using alloc: Alloc<'_> {
         ir.nodes.push(PureNode { ty, op });
     }
 
-    ir.returns.reserve(n_returns as usize);
+    ir.returns.reserve((n_returns as usize).min((bytes.len() - r.pos) / 4));
     for _ in 0..n_returns {
         ir.returns.push(r.val_id()?);
     }
@@ -1013,10 +1025,10 @@ impl SimpBuilder {
     }
 
     fn div(&mut self, ty: PureTy, a: PureValId, b: PureValId) -> PureValId using alloc: Alloc<'_> {
-        if let (Some(va), Some(vb)) = (self.const_val(a), self.const_val(b))
-            && vb != 0.0
-        {
-            return self.fold_binary(ty, va, vb, 3);
+        if let (Some(va), Some(vb)) = (self.const_val(a), self.const_val(b)) {
+            if vb != 0.0 {
+                return self.fold_binary(ty, va, vb, 3);
+            }
         }
         if self.is_zero(a) {
             return self.const_float(ty, 0.0);

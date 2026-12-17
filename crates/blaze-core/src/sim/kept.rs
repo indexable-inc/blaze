@@ -33,14 +33,12 @@ struct Entry {
 
 impl Descriptors {
     pub(super) fn new(bound: usize) -> Descriptors {
-        assert!(bound > 0, "a table of descriptors keeps at least one");
         // alloc: none until the first read into memory.
         Descriptors { bound, entries: Vec::new(), clock: 0, opened: 0, closed: 0 }
     }
 
     /// The table's bound set to `bound`, closing the least recently read past it.
     pub(super) fn bound(&mut self, bound: usize) {
-        assert!(bound > 0, "a table of descriptors keeps at least one");
         self.bound = bound;
         while self.entries.len() > self.bound {
             self.close_oldest();
@@ -50,7 +48,7 @@ impl Descriptors {
     /// Whether `name` is kept open through `cache`, read now: `Some` of what it reads from (an
     /// orphan's bytes, or `None` for the file at the name).
     pub(super) fn read(&mut self, name: &FileName, cache: Cache) -> Option<Option<Arc<[u8]>>> {
-        self.clock += 1;
+        self.clock = self.clock.saturating_add(1);
         let now = self.clock;
         let entry = self.entries.iter_mut().find(|it| it.name == *name && it.cache == cache)?;
         entry.used = now;
@@ -60,25 +58,29 @@ impl Descriptors {
     /// `name` opened through `cache` and kept, the least recently read closed where the table
     /// is at its bound.
     pub(super) fn open(&mut self, name: &FileName, cache: Cache) {
+        self.opened = self.opened.saturating_add(1);
+        if self.bound == 0 {
+            // No cache: the descriptor closes as soon as this read completes.
+            self.closed = self.closed.saturating_add(1);
+            return;
+        }
         if self.entries.len() >= self.bound {
             self.close_oldest();
         }
-        self.clock += 1;
+        self.clock = self.clock.saturating_add(1);
         // clone: a refcount, the key it is kept under.
         self.entries.push(Entry { name: name.share(), cache, used: self.clock, orphan: None });
-        self.opened += 1;
     }
 
     fn close_oldest(&mut self) {
-        let oldest = self
+        let Some((oldest, _)) = self
             .entries
             .iter()
             .enumerate()
             .min_by_key(|(_, it)| it.used)
-            .map(|(at, _)| at)
-            .expect("a table at its bound holds some");
+        else { return };
         self.entries.remove(oldest);
-        self.closed += 1;
+        self.closed = self.closed.saturating_add(1);
     }
 
     /// The descriptors of `name` and of everything under it closed: the driver changed what
@@ -86,7 +88,7 @@ impl Descriptors {
     pub(super) fn forget(&mut self, name: &FileName) {
         let before = self.entries.len();
         self.entries.retain(|it| !it.name.is_under(name));
-        self.closed += (before - self.entries.len()) as u64;
+        self.closed = self.closed.saturating_add((before - self.entries.len()) as u64);
     }
 
     /// The names under `name` kept open and reading the file at their name, which another
@@ -114,7 +116,7 @@ impl Descriptors {
 
     /// Every descriptor closed: the process ended.
     pub(super) fn crash(&mut self) {
-        self.closed += self.entries.len() as u64;
+        self.closed = self.closed.saturating_add(self.entries.len() as u64);
         self.entries.clear();
     }
 

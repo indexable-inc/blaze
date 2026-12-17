@@ -103,10 +103,11 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         highest = highest.max(target);
     }
     // The parent's copies, closed on exec and when this returns: the child has its own by then.
+    let lowest = highest.checked_add(1).ok_or_else(|| refuse(LinkOp::Target, 0))?;
     let mut copies: [Option<OwnedFd>; MOST_INHERITED] = Default::default();
     let mut extra: [(RawFd, RawFd); MOST_INHERITED] = [(-1, -1); MOST_INHERITED];
     for (at, (fd, target)) in link.inherit.iter().enumerate() {
-        let copy = copy_past(*fd, highest + 1).map_err(|error| refuse(LinkOp::Copy, os_of(&error)))?;
+        let copy = copy_past(*fd, lowest).map_err(|error| refuse(LinkOp::Copy, os_of(&error)))?;
         // `target` was checked to fit a `RawFd` above.
         extra[at] = (copy.as_raw_fd(), *target as RawFd);
         copies[at] = Some(copy);

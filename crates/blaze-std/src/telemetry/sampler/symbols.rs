@@ -167,15 +167,18 @@ impl<'b, A: Allocator> Symbols<'b, A> {
         if at >= f.end {
             return None;
         }
-        Some(Found { index: index as u32, name: self.name(index as u32)?, offset: at - f.start })
+        let Ok(index) = u32::try_from(index) else { return None };
+        Some(Found { index, name: self.name(index)?, offset: at - f.start })
     }
 
     /// The name of function `index`.
     pub fn name(&self, index: u32) -> Option<&'b str> {
         let f = self.funcs.get(index as usize)?;
-        let start = f.name_at as usize;
+        let Ok(start) = usize::try_from(f.name_at) else { return None };
+        let Ok(len) = usize::try_from(f.name_len) else { return None };
+        let end = start.checked_add(len)?;
         let bytes: &'b [u8] = self.bytes;
-        core::str::from_utf8(bytes.get(start..start + f.name_len as usize)?).ok()
+        core::str::from_utf8(bytes.get(start..end)?).ok()
     }
 
     pub fn len(&self) -> usize {
@@ -212,7 +215,7 @@ fn macho<A: Allocator>(bytes: &[u8], funcs: &mut Vec<Func, A>) -> Result<(), Sym
         if cmd == LC_SEGMENT_64 {
             let sections = u32_at(bytes, at + 64, "segment's section count")?;
             for s in 0..u64::from(sections) {
-                ordinal += 1;
+                ordinal = ordinal.checked_add(1).ok_or(SymbolsError::Short { what: "section ordinal", at })?;
                 let header = at + 72 + s * 80;
                 let sect = get::<16>(bytes, header, "section name")?;
                 let seg = get::<16>(bytes, header + 16, "section's segment name")?;
@@ -269,6 +272,10 @@ fn elf<A: Allocator>(bytes: &[u8], funcs: &mut Vec<Func, A>) -> Result<(), Symbo
     if shentsize != 64 {
         return Err(SymbolsError::Short { what: "64-byte section header", at: 58 });
     }
+    // Validate whole tables before adding field offsets to file-supplied bases.
+    if shoff > bytes.len() as u64 || shnum * 64 > bytes.len() as u64 - shoff {
+        return Err(SymbolsError::Short { what: "section headers", at: shoff });
+    }
     let mut table = None;
     for s in 0..shnum {
         let header = shoff + s * 64;
@@ -281,9 +288,19 @@ fn elf<A: Allocator>(bytes: &[u8], funcs: &mut Vec<Func, A>) -> Result<(), Symbo
     let symoff = u64_at(bytes, header + 24, "symbol table offset")?;
     let symsize = u64_at(bytes, header + 32, "symbol table size")?;
     let link = u64::from(u32_at(bytes, header + 40, "symbol table's string table")?);
+    if link >= shnum {
+        return Err(SymbolsError::Short { what: "string table section", at: header + 40 });
+    }
+    if symoff > bytes.len() as u64 || symsize > bytes.len() as u64 - symoff {
+        return Err(SymbolsError::Short { what: "symbol table", at: symoff });
+    }
     let strings = shoff + link * 64;
     let stroff = u64_at(bytes, strings + 24, "string table offset")?;
-    let str_end = stroff.saturating_add(u64_at(bytes, strings + 32, "string table size")?);
+    let strsize = u64_at(bytes, strings + 32, "string table size")?;
+    if stroff > bytes.len() as u64 || strsize > bytes.len() as u64 - stroff {
+        return Err(SymbolsError::Short { what: "string table", at: stroff });
+    }
+    let str_end = stroff + strsize;
     for n in 0..symsize / 24 {
         let entry = symoff + n * 24;
         let strx = u64::from(u32_at(bytes, entry, "symbol name")?);

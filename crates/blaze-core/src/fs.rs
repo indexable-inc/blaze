@@ -419,7 +419,8 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
 /// Reads directly into uninitialized spare capacity via `pread` (zero `memset(0)` on Unix).
 pub(crate) fn read_file_at(file: &std::fs::File, at: u64, len: usize) -> io::Result<Vec<u8>> {
     // alloc: the read's payload (uninitialized until kernel `pread` fills it).
-    let mut bytes = Vec::with_capacity(len);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
     let spare = &mut bytes.spare_capacity_mut()[..len];
     let mut filled = 0;
     while filled < len {
@@ -432,6 +433,7 @@ pub(crate) fn read_file_at(file: &std::fs::File, at: u64, len: usize) -> io::Res
         }
         filled += n;
     }
+    // SAFETY: each read initialized its returned prefix of the remaining spare capacity.
     #[expect(unsafe_code, reason = "pread initialized exactly `filled` bytes within reserved capacity `len`")]
     unsafe {
         bytes.set_len(filled);
@@ -770,31 +772,15 @@ pub(crate) fn prewarm(like: &Path, file: &Path, most: u64) -> io::Result<u64> {
             while next < end && held[next] & 1 != 0 {
                 next += 1;
             }
-            let (from, to) = ((first * page).max(data as usize), (next * page).min(hole as usize));
-            // One call takes a count that fits its integer, and no more than is left of `most`.
-            let run = ((to - from) as u64).min(most - bytes).min(1 << 30);
-            read_ahead(file.as_raw_fd(), from as u64, run)?;
+            let from = (first * page).max(data as usize);
+            let to = next.saturating_mul(page).min(hole as usize);
+            let run = ((to - from) as u64).min(most - bytes);
+            read_advise_fd(&file, from as u64, run)?;
             bytes += run;
         }
         Ok(())
     })?;
     Ok(bytes)
-}
-
-/// The system's read-ahead asked for `len` bytes of `fd` at `at`: begun, not waited for.
-#[cfg(target_os = "macos")]
-fn read_ahead(fd: std::os::fd::RawFd, at: u64, len: u64) -> io::Result<()> {
-    // The only caller caps each run at 1 GiB.
-    sys_io::read_advise(Fd::new(fd), at, len as u32)
-        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
-}
-
-/// The system's read-ahead asked for `len` bytes of `fd` at `at`: begun, not waited for.
-#[cfg(target_os = "linux")]
-fn read_ahead(fd: std::os::fd::RawFd, at: u64, len: u64) -> io::Result<()> {
-    use blaze_sys::linux::task::{fadvise64, FileAdvice};
-    fadvise64(Fd::new(fd), at as i64, len as i64, FileAdvice::WillNeed)
-        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 
 /// [`crate::Effect::Prewarm`] where no call that says which ranges of a file the cache holds
@@ -847,21 +833,7 @@ pub(crate) fn write_at(path: &Path, at: u64, bytes: &[u8]) -> io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn write_at(path: &Path, at: u64, bytes: &[u8]) -> io::Result<()> {
     let file = OpenOptions::new().write(true).open(path)?;
-    #[cfg(unix)]
-    return std::os::unix::fs::FileExt::write_all_at(&file, bytes, at);
-    #[cfg(windows)]
-    {
-        let mut done = 0;
-        while done < bytes.len() {
-            let n =
-                std::os::windows::fs::FileExt::seek_write(&file, &bytes[done..], at + done as u64)?;
-            if n == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero));
-            }
-            done += n;
-        }
-        Ok(())
-    }
+    write_from(&file, bytes, at)
 }
 
 /// [`crate::Effect::Allocate`] on an already-opened writable descriptor: preallocates disk
@@ -1726,6 +1698,7 @@ fn copy_extent(
                 "it ended at {at}, inside data that ran to {hole}: it was cut while it was copied"
             )));
         }
+        // SAFETY: the read initialized the prefix of `spare` and the vector was cleared.
         #[expect(unsafe_code, reason = "read_at_uninit initialized exactly `read` bytes within reserved capacity")]
         unsafe {
             scratch.set_len(read);

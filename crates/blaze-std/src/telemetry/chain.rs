@@ -77,7 +77,7 @@ struct Kept<T: Copy, A: Allocator + Copy> {
 
 impl<T: Copy, A: Allocator + Copy> Kept<T, A> {
     fn new(most: usize, alloc: A, what: &'static str) -> Result<Kept<T, A>, TelemetryError> {
-        let rows = Vec::try_with_capacity_in(most, alloc).map_err(|_| TelemetryError::Reserve { what, bytes: most * size_of::<T>() })?;
+        let rows = Vec::try_with_capacity_in(most, alloc).map_err(|_| TelemetryError::Reserve { what, bytes: most.saturating_mul(size_of::<T>()) })?;
         Ok(Kept { rows, past: 0, heaped: false })
     }
 
@@ -88,7 +88,7 @@ impl<T: Copy, A: Allocator + Copy> Kept<T, A> {
             return;
         }
         if self.rows.is_empty() {
-            self.past += 1;
+            self.past = self.past.saturating_add(1);
             return;
         }
         if !self.heaped {
@@ -98,7 +98,7 @@ impl<T: Copy, A: Allocator + Copy> Kept<T, A> {
             }
             self.heaped = true;
         }
-        self.past += 1;
+        self.past = self.past.saturating_add(1);
         if key(&row) > key(&self.rows[0]) {
             self.rows[0] = row;
             sift_down(&mut self.rows, 0, key);
@@ -220,15 +220,19 @@ pub fn longest_chain<A: Allocator + Copy>(
 ) -> Result<Option<ChainReport>, TelemetryError> {
     let reserve = |what: &'static str, bytes: usize| TelemetryError::Reserve { what, bytes };
     let n = tasks.len();
+    let w = waits.len();
+    // Both index arrays and the public chain length use u32.
+    if n > u32::MAX as usize || w > u32::MAX as usize {
+        return Err(reserve("the chain's 32-bit indices", n.max(w).saturating_mul(4)));
+    }
     // Tasks by id, for a wait's lookup.
-    let mut by_id: Vec<u32, A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's index", n * 4))?;
+    let mut by_id: Vec<u32, A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's index", n.saturating_mul(size_of::<u32>())))?;
     for at in 0..n {
         by_id.push(at as u32);
     }
     by_id.sort_unstable_by_key(|at| tasks[*at as usize].task);
     // Waits by waiter, then start, then position: one task's waits are a run.
-    let w = waits.len();
-    let mut by_waiter: Vec<u32, A> = Vec::try_with_capacity_in(w, alloc).map_err(|_| reserve("the chain's wait index", w * 4))?;
+    let mut by_waiter: Vec<u32, A> = Vec::try_with_capacity_in(w, alloc).map_err(|_| reserve("the chain's wait index", w.saturating_mul(size_of::<u32>())))?;
     for at in 0..w {
         by_waiter.push(at as u32);
     }
@@ -244,8 +248,8 @@ pub fn longest_chain<A: Allocator + Copy>(
         let end = by_waiter.partition_point(|at| waits[*at as usize].task <= id);
         (first, end)
     };
-    let mut value: Vec<u64, A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's values", n * 8))?;
-    let mut best: Vec<(u64, Back), A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's links", n * 16))?;
+    let mut value: Vec<u64, A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's values", n.saturating_mul(size_of::<u64>())))?;
+    let mut best: Vec<(u64, Back), A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's links", n.saturating_mul(size_of::<(u64, Back)>())))?;
     // 0: not met, 1: on the walk's stack, 2: valued.
     let mut state: Vec<u8, A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's marks", n))?;
     for _ in 0..n {
@@ -254,7 +258,7 @@ pub fn longest_chain<A: Allocator + Copy>(
         state.push(0);
     }
     // The walk's stack: a task and the next of its waits to look at.
-    let mut stack: Vec<(u32, usize, usize), A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's walk", n * 24))?;
+    let mut stack: Vec<(u32, usize, usize), A> = Vec::try_with_capacity_in(n, alloc).map_err(|_| reserve("the chain's walk", n.saturating_mul(size_of::<(u32, usize, usize)>())))?;
     for root in 0..n {
         if state[root] != 0 {
             continue;
@@ -308,7 +312,7 @@ pub fn longest_chain<A: Allocator + Copy>(
             Some(t) => match value[at].cmp(&value[t]) {
                 Ordering::Greater => Some(at),
                 Ordering::Equal if tasks[at].task < tasks[t].task => Some(at),
-                _ => Some(t),
+                Ordering::Equal | Ordering::Less => Some(t),
             },
         };
     }
@@ -328,7 +332,7 @@ pub fn longest_chain<A: Allocator + Copy>(
         len += 1;
         match best[at].1 {
             Back::Task(j) if (len as usize) <= n => at = j as usize,
-            _ => break,
+            Back::Nothing | Back::Wait(_) | Back::Task(_) => break,
         }
     }
     Ok(Some(ChainReport { total_ns, links, len, partial }))

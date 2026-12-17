@@ -137,8 +137,8 @@ impl SpanRow {
 
     #[inline]
     pub fn take(&mut self, wall_ns: u64, used: &Brief) {
-        self.count += 1;
-        self.wall_ns = self.wall_ns.wrapping_add(wall_ns);
+        self.count = self.count.saturating_add(1);
+        self.wall_ns = self.wall_ns.saturating_add(wall_ns);
         if wall_ns > self.wall_most {
             self.wall_most = wall_ns;
         }
@@ -147,8 +147,8 @@ impl SpanRow {
     }
 
     pub fn join(&mut self, other: &SpanRow) {
-        self.count = self.count.wrapping_add(other.count);
-        self.wall_ns = self.wall_ns.wrapping_add(other.wall_ns);
+        self.count = self.count.saturating_add(other.count);
+        self.wall_ns = self.wall_ns.saturating_add(other.wall_ns);
         if other.wall_most > self.wall_most {
             self.wall_most = other.wall_most;
         }
@@ -169,7 +169,7 @@ impl<A: Allocator + Copy> Spans<A> {
     pub(super) fn new(keeps: bool, alloc: A) -> Result<Spans<A>, TelemetryError> {
         let slots = if keeps { SPAN_ROWS } else { 0 };
         let mut rows = Vec::try_with_capacity_in(slots, alloc)
-            .map_err(|_| TelemetryError::Reserve { what: "the span table", bytes: slots * size_of::<Option<SpanRow>>() })?;
+            .map_err(|_| TelemetryError::Reserve { what: "the span table", bytes: slots.saturating_mul(size_of::<Option<SpanRow>>()) })?;
         for _ in 0..slots {
             rows.push(None);
         }

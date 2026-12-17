@@ -572,9 +572,13 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa<STATES, STRIDE> {
     }
 
     /// Advances `state` by one input byte in O(1) using power-of-2 shift-OR indexing
-    /// `((state << CLASS_SHIFT) | class)` (zero multiply, branchless).
+    /// `((state << CLASS_SHIFT) | class)`. Out-of-range states transition to
+    /// the absorbing [`DEAD_STATE`] and accept no patterns.
     #[inline(always)]
     pub fn step(&self, state: u16, b: u8) -> u16 {
+        if state as usize >= STATES {
+            return DEAD_STATE;
+        }
         let cls = self.class_map[b as usize] as usize;
         self.next.as_flattened()[((state as usize) << Self::CLASS_SHIFT) | cls]
     }
@@ -582,13 +586,16 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa<STATES, STRIDE> {
     /// Bitmask of all patterns (bit `p` = pattern `p`) ending at `state`.
     #[inline(always)]
     pub const fn accepts(&self, state: u16) -> u128 {
+        if state as usize >= STATES {
+            return 0;
+        }
         self.accept[state as usize]
     }
 
     /// Lower 64-bit accepting bitmask for `<= 64` patterns.
     #[inline(always)]
     pub const fn accepts_u64(&self, state: u16) -> u64 {
-        self.accept[state as usize] as u64
+        self.accepts(state) as u64
     }
 
     /// Total in-memory footprint in bytes of this DFA table.
@@ -716,14 +723,22 @@ impl<const STATES: usize, const STRIDE: usize> ByteDfa8<STATES, STRIDE> {
     pub const START: u8 = 0;
     pub const CLASS_SHIFT: u32 = STRIDE.trailing_zeros();
 
+    /// Out-of-range states transition to the absorbing `u8::MAX` and accept
+    /// no patterns. The compact table has at most 255 states.
     #[inline(always)]
     pub fn step(&self, state: u8, b: u8) -> u8 {
+        if state as usize >= STATES {
+            return u8::MAX;
+        }
         let cls = self.class_map[b as usize] as usize;
         self.next.as_flattened()[((state as usize) << Self::CLASS_SHIFT) | cls]
     }
 
     #[inline(always)]
     pub const fn accepts(&self, state: u8) -> u64 {
+        if state as usize >= STATES {
+            return 0;
+        }
         self.accept[state as usize]
     }
 
@@ -1040,6 +1055,8 @@ const fn build_token_dfa_raw(patterns: &[TokenPattern], alphabet: usize) -> Comp
     while pass < 2 {
         let want_starter = pass == 1;
         if want_starter {
+            // Class zero is reserved. Never wrap the first starter back to it.
+            assert!(n_classes < MAX_TOKEN_CLASSES, "too many symbol equivalence classes");
             starter_start = n_classes as u8;
         }
         let mut s = 0;
@@ -1379,11 +1396,16 @@ impl<
     }
 
     /// Advances the automaton by one symbol `sym` from `state` in O(1) amortized time.
+    /// Out-of-range states transition to the absorbing [`DEAD_STATE`] and
+    /// have no matches, so `for_each_match` invokes no callbacks for them.
     ///
     /// Fast-paths `(state | cls) == 0` and `state == 0 && cls < starter_start` so 90%+ dead/root
     /// tokens perform **zero** `root[]`/`base[]`/`check[]`/`fail[]` table loads.
     #[inline(always)]
     pub fn step(&self, mut state: u16, sym: u8) -> u16 {
+        if state as usize >= STATES {
+            return DEAD_STATE;
+        }
         let cls = self.class(sym) as usize;
         if (state as u32 | cls as u32) == 0 {
             return 0;
@@ -1412,12 +1434,15 @@ impl<
     /// Returns `true` iff at least one pattern ends at `state` (or a suffix of `state`).
     #[inline(always)]
     pub const fn has_match(&self, state: u16) -> bool {
-        self.match_head[state as usize] != 0
+        (state as usize) < STATES && self.match_head[state as usize] != 0
     }
 
     /// Invokes `on_match(pattern_id)` for every pattern ending at `state`, longest suffix first.
     #[inline(always)]
     pub fn for_each_match(&self, state: u16, mut on_match: impl FnMut(u16)) {
+        if state as usize >= STATES {
+            return;
+        }
         let mut m_state = self.match_head[state as usize];
         // Bounded: dictionary suffix chain strictly decreases depth toward `0`.
         while m_state != 0 {
@@ -1567,17 +1592,17 @@ mod tests {
                     }
                 }
                 Pat::AnyOf(bytes) => {
-                    if let Some(&b) = haystack.get(pos)
-                        && bytes.contains(&b)
-                    {
-                        out_ends.push(pos + 1);
+                    if let Some(&b) = haystack.get(pos) {
+                        if bytes.contains(&b) {
+                            out_ends.push(pos + 1);
+                        }
                     }
                 }
                 Pat::ByteRange(lo, hi) => {
-                    if let Some(&b) = haystack.get(pos)
-                        && (lo..=hi).contains(&b)
-                    {
-                        out_ends.push(pos + 1);
+                    if let Some(&b) = haystack.get(pos) {
+                        if (lo..=hi).contains(&b) {
+                            out_ends.push(pos + 1);
+                        }
                     }
                 }
                 Pat::Seq(parts) => {

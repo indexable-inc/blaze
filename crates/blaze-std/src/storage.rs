@@ -1440,10 +1440,10 @@ impl CowBlockStore {
             if self.dirty_lbas.get(idx).copied() == Some(lba) {
                 let mut shift = idx;
                 while shift + 1 < self.dirty_len {
-                    if let Some(next_lba) = self.dirty_lbas.get(shift + 1).copied()
-                        && let Some(dst) = self.dirty_lbas.get_mut(shift)
-                    {
-                        *dst = next_lba;
+                    if let Some(next_lba) = self.dirty_lbas.get(shift + 1).copied() {
+                        if let Some(dst) = self.dirty_lbas.get_mut(shift) {
+                            *dst = next_lba;
+                        }
                     }
                     shift += 1;
                 }
@@ -1465,10 +1465,10 @@ impl CowBlockStore {
                 while insert_at > 0
                     && self.dirty_lbas.get(insert_at - 1).is_some_and(|it| it.as_u64() < 2)
                 {
-                    if let Some(prev) = self.dirty_lbas.get(insert_at - 1).copied()
-                        && let Some(dst) = self.dirty_lbas.get_mut(insert_at)
-                    {
-                        *dst = prev;
+                    if let Some(prev) = self.dirty_lbas.get(insert_at - 1).copied() {
+                        if let Some(dst) = self.dirty_lbas.get_mut(insert_at) {
+                            *dst = prev;
+                        }
                     }
                     insert_at -= 1;
                 }
@@ -1839,22 +1839,22 @@ impl CowKv {
     /// the committed CoW `Data` [`CheckedPage`] from `driver`.
     pub fn get(&self, driver: &impl BlockDriver, key: &[u8]) -> Result<KvValue, StorageError> {
         validate_key(key)?;
-        if let Some(staged_idx) = self.find_staged(key)
-            && let Some(op) = self.staged.get(staged_idx)
-        {
-            return match op.kind {
-                StagedKind::Put => {
-                    let mut out = KvValue::EMPTY;
-                    let src = op.val_slice();
-                    if let Some(dst) = out.data.get_mut(..src.len()) {
-                        dst.copy_from_slice(src);
+        if let Some(staged_idx) = self.find_staged(key) {
+            if let Some(op) = self.staged.get(staged_idx) {
+                return match op.kind {
+                    StagedKind::Put => {
+                        let mut out = KvValue::EMPTY;
+                        let src = op.val_slice();
+                        if let Some(dst) = out.data.get_mut(..src.len()) {
+                            dst.copy_from_slice(src);
+                        }
+                        out.len = src.len();
+                        Ok(out)
                     }
-                    out.len = src.len();
-                    Ok(out)
-                }
-                StagedKind::Delete => Err(StorageError::KeyNotFound),
-                StagedKind::Empty => Err(StorageError::KeyNotFound),
-            };
+                    StagedKind::Delete => Err(StorageError::KeyNotFound),
+                    StagedKind::Empty => Err(StorageError::KeyNotFound),
+                };
+            }
         }
         self.get_committed(driver, key)
     }
@@ -1912,16 +1912,16 @@ impl CowKv {
             return Err(StorageError::PayloadTooLarge { len: val.len(), max: MAX_KV_VAL_LEN });
         };
 
-        if let Some(idx) = self.find_staged(key)
-            && let Some(op) = self.staged.get_mut(idx)
-        {
-            op.kind = StagedKind::Put;
-            op.val.fill(0);
-            if let Some(dst) = op.val.get_mut(..val.len()) {
-                dst.copy_from_slice(val);
+        if let Some(idx) = self.find_staged(key) {
+            if let Some(op) = self.staged.get_mut(idx) {
+                op.kind = StagedKind::Put;
+                op.val.fill(0);
+                if let Some(dst) = op.val.get_mut(..val.len()) {
+                    dst.copy_from_slice(val);
+                }
+                op.val_len = val_len_u16;
+                return Ok(());
             }
-            op.val_len = val_len_u16;
-            return Ok(());
         }
 
         let Some(slot) = self.staged.get_mut(self.staged_len) else {
@@ -2061,22 +2061,22 @@ impl CowKv {
                     }
                 }
                 StagedKind::Delete => {
-                    if let Some(pos) = find_dir_entry(&next_entries, next_entry_count, key)
-                        && let Some(old_lba) = next_entries.get(pos).map(|e| e.val_lba)
-                    {
-                        push_lba(&mut trim_lbas, &mut trim_len, old_lba)?;
-                        let mut shift = pos;
-                        while shift + 1 < next_entry_count {
-                            if let Some(next_entry) = next_entries.get(shift + 1).copied()
-                                && let Some(dst) = next_entries.get_mut(shift)
-                            {
-                                *dst = next_entry;
+                    if let Some(pos) = find_dir_entry(&next_entries, next_entry_count, key) {
+                        if let Some(old_lba) = next_entries.get(pos).map(|e| e.val_lba) {
+                            push_lba(&mut trim_lbas, &mut trim_len, old_lba)?;
+                            let mut shift = pos;
+                            while shift + 1 < next_entry_count {
+                                if let Some(next_entry) = next_entries.get(shift + 1).copied() {
+                                    if let Some(dst) = next_entries.get_mut(shift) {
+                                        *dst = next_entry;
+                                    }
+                                }
+                                shift += 1;
                             }
-                            shift += 1;
-                        }
-                        next_entry_count -= 1;
-                        if let Some(tail) = next_entries.get_mut(next_entry_count) {
-                            *tail = DirEntry::EMPTY;
+                            next_entry_count -= 1;
+                            if let Some(tail) = next_entries.get_mut(next_entry_count) {
+                                *tail = DirEntry::EMPTY;
+                            }
                         }
                     }
                 }
@@ -2140,7 +2140,7 @@ impl CowKv {
             generation: next_gen,
             root_lba: new_root_lba,
             live_blocks,
-            total_commits: self.store.total_commits() + 1,
+            total_commits: self.store.total_commits().saturating_add(1),
             free_bitmap_lba: new_bitmap_lba,
         };
         let superblock_lba = Lba::superblock_for_gen(next_gen);
@@ -2266,10 +2266,10 @@ impl CowKv {
     fn remove_staged_at(&mut self, idx: usize) {
         let mut shift = idx;
         while shift + 1 < self.staged_len {
-            if let Some(next_op) = self.staged.get(shift + 1).copied()
-                && let Some(dst) = self.staged.get_mut(shift)
-            {
-                *dst = next_op;
+            if let Some(next_op) = self.staged.get(shift + 1).copied() {
+                if let Some(dst) = self.staged.get_mut(shift) {
+                    *dst = next_op;
+                }
             }
             shift += 1;
         }
@@ -2385,7 +2385,7 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
                 if let Some(dst) = self.unsynced_data.get_mut(idx) {
                     *dst = *src;
                 }
-                self.write_count += 1;
+                self.write_count = self.write_count.saturating_add(1);
                 return Ok(());
             }
             idx += 1;
@@ -2399,7 +2399,7 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
         *lba_slot = lba;
         *data_slot = *src;
         self.unsynced_len += 1;
-        self.write_count += 1;
+        self.write_count = self.write_count.saturating_add(1);
         Ok(())
     }
 
@@ -2423,7 +2423,7 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
             *alloc_slot = true;
         }
         self.unsynced_len = 0;
-        self.sync_count += 1;
+        self.sync_count = self.sync_count.saturating_add(1);
         Ok(())
     }
 
@@ -2486,12 +2486,14 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
                     let span = BLOCK_SIZE_U64 - 1;
                     let tear_u64 = 1 + (rng.next_u64() % span);
                     let tear_len = tear_u64.saturate::<usize>();
-                    if let Some(dst_blk) = self.platter.get_mut(idx)
-                        && let Some(src_blk) = self.unsynced_data.get(i)
-                        && let (Some(dst), Some(src)) =
-                            (dst_blk.0.get_mut(..tear_len), src_blk.0.get(..tear_len))
-                    {
-                        dst.copy_from_slice(src);
+                    if let Some(dst_blk) = self.platter.get_mut(idx) {
+                        if let Some(src_blk) = self.unsynced_data.get(i) {
+                            if let (Some(dst), Some(src)) =
+                                (dst_blk.0.get_mut(..tear_len), src_blk.0.get(..tear_len))
+                            {
+                                dst.copy_from_slice(src);
+                            }
+                        }
                     }
                     if let Some(alloc_slot) = self.platter_allocated.get_mut(idx) {
                         *alloc_slot = true;
@@ -2500,10 +2502,10 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
                 }
                 _ => {
                     // Persist: NVMe write reordering flushed this block early.
-                    if let Some(src_blk) = self.unsynced_data.get(i).copied()
-                        && let Some(dst_blk) = self.platter.get_mut(idx)
-                    {
-                        *dst_blk = src_blk;
+                    if let Some(src_blk) = self.unsynced_data.get(i).copied() {
+                        if let Some(dst_blk) = self.platter.get_mut(idx) {
+                            *dst_blk = src_blk;
+                        }
                     }
                     if let Some(alloc_slot) = self.platter_allocated.get_mut(idx) {
                         *alloc_slot = true;
@@ -2558,15 +2560,15 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> SimBlockVol<BLOCKS, UNSYNCE
             if self.unsynced_lba.get(i).copied() == Some(lba) {
                 let mut shift = i;
                 while shift + 1 < self.unsynced_len {
-                    if let Some(next_lba) = self.unsynced_lba.get(shift + 1).copied()
-                        && let Some(dst_lba) = self.unsynced_lba.get_mut(shift)
-                    {
-                        *dst_lba = next_lba;
+                    if let Some(next_lba) = self.unsynced_lba.get(shift + 1).copied() {
+                        if let Some(dst_lba) = self.unsynced_lba.get_mut(shift) {
+                            *dst_lba = next_lba;
+                        }
                     }
-                    if let Some(next_data) = self.unsynced_data.get(shift + 1).copied()
-                        && let Some(dst_data) = self.unsynced_data.get_mut(shift)
-                    {
-                        *dst_data = next_data;
+                    if let Some(next_data) = self.unsynced_data.get(shift + 1).copied() {
+                        if let Some(dst_data) = self.unsynced_data.get_mut(shift) {
+                            *dst_data = next_data;
+                        }
                     }
                     shift += 1;
                 }
@@ -2591,11 +2593,11 @@ impl<const BLOCKS: usize, const UNSYNCED_CAP: usize> BlockDriver
         let mut i = self.unsynced_len;
         while i > 0 {
             i -= 1;
-            if self.unsynced_lba.get(i).copied() == Some(lba)
-                && let Some(&data) = self.unsynced_data.get(i)
-            {
-                *dst = data;
-                return Ok(());
+            if self.unsynced_lba.get(i).copied() == Some(lba) {
+                if let Some(&data) = self.unsynced_data.get(i) {
+                    *dst = data;
+                    return Ok(());
+                }
             }
         }
         let Some(&blk) = self.platter.get(idx) else {
@@ -2721,18 +2723,18 @@ fn bitmap_word_bit(lba: Lba) -> Option<(usize, u32)> {
 }
 
 fn bitmap_set(bitmap: &mut [u64; BITMAP_WORDS], lba: Lba) {
-    if let Some((word, bit)) = bitmap_word_bit(lba)
-        && let Some(slot) = bitmap.get_mut(word)
-    {
-        *slot |= 1u64 << bit;
+    if let Some((word, bit)) = bitmap_word_bit(lba) {
+        if let Some(slot) = bitmap.get_mut(word) {
+            *slot |= 1u64 << bit;
+        }
     }
 }
 
 fn bitmap_clear(bitmap: &mut [u64; BITMAP_WORDS], lba: Lba) {
-    if let Some((word, bit)) = bitmap_word_bit(lba)
-        && let Some(slot) = bitmap.get_mut(word)
-    {
-        *slot &= !(1u64 << bit);
+    if let Some((word, bit)) = bitmap_word_bit(lba) {
+        if let Some(slot) = bitmap.get_mut(word) {
+            *slot &= !(1u64 << bit);
+        }
     }
 }
 

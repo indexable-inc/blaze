@@ -139,7 +139,7 @@ pub(crate) fn chosen() -> Waits {
 fn first_wait() -> Waits {
     match CHOSEN.compare_exchange(UNCHOSEN, WAITED, Ordering::SeqCst, Ordering::SeqCst) {
         Err(DIRECT) => Waits::Direct,
-        _ => Waits::Ring,
+        Ok(_) | Err(_) => Waits::Ring,
     }
 }
 

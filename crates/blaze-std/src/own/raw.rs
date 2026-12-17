@@ -155,9 +155,10 @@ pub fn args(id: TypeId) -> usize {
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn arg(id: TypeId, at: usize) -> Option<TypeId> {
-    match &id.generics()[at] {
-        Generic::Type(it) => Some(it.ty),
-        _ => None,
+    if let Some(Generic::Type(it)) = id.generics().get(at) {
+        Some(it.ty)
+    } else {
+        None
     }
 }
 
@@ -204,13 +205,16 @@ pub fn name(id: TypeId) -> &'static str {
     "a type rustc's reflection does not name"
 }
 
-/// The first `len` bytes of `bytes` as text.
-#[blaze::pure(trusted = "from_raw_parts constructs a read-only subslice of bytes without mutating ambient state")]
+/// The first `len` bytes as text, or a diagnostic for an invalid length or UTF-8 prefix.
+#[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub const fn text(bytes: &[u8], len: usize) -> &str {
-    // SAFETY: `len` is at most `bytes.len()` (`Reason` counts what it wrote into its own
-    // array), and the bytes are whole `&str`s written one after another (`Reason::push`), so
-    // they are UTF-8.
-    unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(bytes.as_ptr(), len)) }
+    let Some((prefix, _)) = bytes.split_at_checked(len) else {
+        return "reflection text length exceeds buffer";
+    };
+    match core::str::from_utf8(prefix) {
+        Ok(text) => text,
+        Err(_) => "reflection text is not valid UTF-8",
+    }
 }

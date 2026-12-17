@@ -91,8 +91,6 @@ pub struct Muxer<A: Allocator + Clone> {
     data: Vec<u8, A>,
     /// Bytes ready for the caller.
     out: Vec<u8, A>,
-    /// Bytes the caller has taken.
-    taken: u64,
     /// The first packet's decode and presentation times.
     first: Option<(i64, i64)>,
     last_dts: i64,
@@ -140,7 +138,6 @@ impl<A: Allocator + Clone> Muxer<A> {
             samples: Vec::new_in(alloc.clone()),
             data: Vec::new_in(alloc.clone()),
             out: Vec::new_in(alloc.clone()),
-            taken: 0,
             first: None,
             last_dts: 0,
             count: 0,
@@ -191,9 +188,18 @@ impl<A: Allocator + Clone> Muxer<A> {
             what: "sample size",
             value: i64::try_from(packet.data.len()).unwrap_or(i64::MAX),
         })?;
-        let shown_end = packet.pts.saturating_sub(p0).saturating_add(i64::from(packet.duration));
+        let shown_end = packet.pts.checked_sub(p0)
+            .and_then(|start| start.checked_add(i64::from(packet.duration)))
+            .ok_or(MuxError::Range { sample: n, what: "presentation end", value: packet.pts })?;
+        let count = n.checked_add(1).ok_or(MuxError::TooLarge { kind: *b"stsz", size: n })?;
         if self.layout == Layout::Fragmented && packet.key && !self.samples.is_empty() {
             self.fragment(Some(dt))?;
+        }
+        // All table counts, run lengths and one-based sample indices fit a u32.
+        let held = self.samples.len() as u64 + 1;
+        if held > u64::from(u32::MAX) {
+            let kind = if self.layout == Layout::Fragmented { *b"trun" } else { *b"stsz" };
+            return Err(MuxError::TooLarge { kind, size: held });
         }
         self.samples
             .try_reserve(1)
@@ -206,7 +212,7 @@ impl<A: Allocator + Clone> Muxer<A> {
         self.first = Some((d0, p0));
         self.last_dts = packet.dts;
         self.end = self.end.max(shown_end);
-        self.count += 1;
+        self.count = count;
         Ok(())
     }
 
@@ -216,9 +222,7 @@ impl<A: Allocator + Clone> Muxer<A> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn bytes(&mut self) -> Vec<u8, A> {
-        let ready = core::mem::replace(&mut self.out, Vec::new_in(self.alloc.clone()));
-        self.taken += ready.len() as u64;
-        ready
+        core::mem::replace(&mut self.out, Vec::new_in(self.alloc.clone()))
     }
 
     /// The rest of the bytes: the whole file (progressive) or the last fragment.
@@ -515,7 +519,8 @@ impl<A: Allocator + Clone> Muxer<A> {
             w.u32((data_len + 8) as u32)?;
             w.put(b"mdat")?;
         }
-        let data_at = self.taken + self.out.len() as u64;
+        // Progressive output starts here in finish(); bytes() could only take empty buffers.
+        let data_at = self.out.len() as u64;
         if let Some(at) = chunk_at {
             let offset = u32::try_from(data_at).map_err(|_| MuxError::TooLarge { kind: *b"stco", size: data_at })?;
             Out(&mut self.out).patch(at, offset);
@@ -534,7 +539,8 @@ impl<A: Allocator + Clone> Muxer<A> {
             self.moov()?;
         }
         self.durations(next)?;
-        self.sequence += 1;
+        self.sequence = self.sequence.checked_add(1)
+            .ok_or(MuxError::TooLarge { kind: *b"mfhd", size: u64::from(self.sequence) + 1 })?;
         let base = self.samples.first().map_or(0, |s| s.dt);
         let large = self.data.len() as u64 + 8 > u64::from(u32::MAX);
         let Muxer { samples, data, out, sequence, .. } = self;
@@ -565,8 +571,10 @@ impl<A: Allocator + Clone> Muxer<A> {
         w.close(moof, *b"moof")?;
         let moof_len = w.here() - moof;
         let header = if large { 16 } else { 8 };
-        let offset = u32::try_from(moof_len + header).map_err(|_| MuxError::TooLarge { kind: *b"moof", size: moof_len as u64 })?;
-        w.patch(offset_at, offset);
+        // trun.data_offset is signed even in version zero.
+        let size = moof_len as u64 + header;
+        let offset = i32::try_from(size).map_err(|_| MuxError::TooLarge { kind: *b"moof", size })?;
+        w.patch(offset_at, u32::from_be_bytes(offset.to_be_bytes()));
         let data_len = data.len() as u64;
         if large {
             w.u32(1)?;

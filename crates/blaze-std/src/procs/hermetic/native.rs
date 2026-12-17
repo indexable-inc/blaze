@@ -157,7 +157,11 @@ impl<C: Confiner> Port for NativePort<'_, '_, C> {
     fn start(&mut self, start: &StartView<'_>) -> Result<(), Fault> {
         let streams = streams_of(start.spec);
         let started = self.confiner.start(self.spawner, self.cx, start, streams, self.alloc)?;
-        self.group = Some(started.child.id().0 as i32);
+        let group = match i32::try_from(started.child.id().0) {
+            Ok(pid) if pid > 0 => pid,
+            Ok(_) | Err(_) => return Err(Fault::Host { call: "invalid child process group", code: 22 }),
+        };
+        self.group = Some(group);
         self.run = Some(started.child);
         self.stdout = started.pipes.stdout;
         self.stderr = started.pipes.stderr;
@@ -186,9 +190,11 @@ impl<C: Confiner> Port for NativePort<'_, '_, C> {
                     Waited::Running(run) => self.run = Some(run),
                 }
             }
-            if !piped && let Some(exit) = self.ended.take() {
-                self.pending = Some(Pending::Exited(exit));
-                return Ok(());
+            if !piped {
+                if let Some(exit) = self.ended.take() {
+                    self.pending = Some(Pending::Exited(exit));
+                    return Ok(());
+                }
             }
             if self.now() >= until || (!piped && self.run.is_some()) {
                 return Ok(());

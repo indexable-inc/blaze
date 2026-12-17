@@ -88,7 +88,7 @@ impl RunDirs {
                 Some(ERROR_ALREADY_EXISTS) if tries < 3 => self.remove_tree(),
                 // alloc: the first run's, once: `.blaze-spawn` and the root.
                 Some(ERROR_PATH_NOT_FOUND) if tries < 3 => std::fs::create_dir_all(&self.dir)?,
-                _ => {
+                Some(_) | None => {
                     // alloc: an error path.
                     return Err(io::Error::new(
                         error.kind(),

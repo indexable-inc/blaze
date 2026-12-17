@@ -266,14 +266,22 @@ impl<V: Copy> Dirs<V> {
     }
 
     /// `key` kept with `value` and `name`, in place of what it had.
-    fn insert(&mut self, key: &[u8], value: V, name: &str) {
+    fn insert(&mut self, key: &[u8], value: V, name: &str) -> io::Result<()> {
+        let key_len = u32::try_from(key.len()).map_err(io::Error::other)?;
+        let bytes = key.len().checked_add(name.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "fanotify key and path too long")
+        })?;
         self.remove(key);
         if self.strings.wasteful() {
             self.squeeze();
         }
+        if self.free == NONE {
+            self.entries.reserve(1).map_err(io::Error::other)?;
+        }
+        self.strings.reserve(bytes)?;
         let span = self.strings.push(key);
         let span = Span::joined(span, self.strings.push(name.as_bytes()));
-        let entry = Entry { span, key: key.len() as u32, next: NONE, value };
+        let entry = Entry { span, key: key_len, next: NONE, value };
         let at = match self.free {
             NONE => self.entries.push_id(entry),
             at => {
@@ -286,6 +294,7 @@ impl<V: Copy> Dirs<V> {
         self.entries[at as usize].next = *head;
         *head = at;
         self.len += 1;
+        Ok(())
     }
 
     fn remove(&mut self, key: &[u8]) {
@@ -410,9 +419,10 @@ impl Fanotify {
         let event_flags = linux::OpenFlags::READ | linux::OpenFlags::CLOSE_ON_EXEC;
         let fd = linux::fanotify_init(flags, event_flags).map_err(|errno| {
             let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
-            match errno {
-                Errno::Perm => error,
-                Errno::Inval => io::Error::new(
+            if errno == Errno::Perm {
+                error
+            } else if errno == Errno::Inval {
+                io::Error::new(
                     io::ErrorKind::Unsupported,
                     // alloc: the error of a watch that failed.
                     format!(
@@ -420,8 +430,9 @@ impl Fanotify {
                          and name (FAN_REPORT_DFID_NAME), and this is Linux {}",
                         crate::cgroup::kernel()
                     ),
-                ),
-                _ => named(&error, "fanotify_init"),
+                )
+            } else {
+                named(&error, "fanotify_init")
             }
         })?;
         // SAFETY: into_raw transfers the new open descriptor's sole ownership.
@@ -461,7 +472,7 @@ impl Fanotify {
             .map_err(|error| keep_eperm(error, &format!("opening {}", c.to_string_lossy())))?;
         *calls += 1;
         let (fsid, handle) = mark(fanotify, mounts, c, opened, calls)?;
-        known.insert(Key::of(&fsid, handle.handle_type, handle.bytes()).bytes(), (), dir);
+        known.insert(Key::of(&fsid, handle.handle_type, handle.bytes()).bytes(), (), dir)?;
         // Each directory above it, to the root, by path: no descriptor, two calls each.
         let mut above = dir.as_str();
         while !above.is_empty() {
@@ -478,7 +489,7 @@ impl Fanotify {
             *calls += 2;
             // One on a file system not marked sends nothing to place.
             if mounts.iter().any(|it| it.fsid == fsid) {
-                known.insert(Key::of(&fsid, handle.handle_type, handle.bytes()).bytes(), (), above);
+                known.insert(Key::of(&fsid, handle.handle_type, handle.bytes()).bytes(), (), above)?;
             }
         }
         #[cfg(test)]
@@ -619,7 +630,7 @@ impl Fanotify {
         if self.room.seen.len() >= SEEN {
             self.room.seen.clear();
         }
-        self.room.seen.insert(record.key, kind, rel);
+        self.room.seen.insert(record.key, kind, rel)?;
         Ok(kind)
     }
 
@@ -700,15 +711,16 @@ fn mark<A: Allocator>(
     *calls += 1;
     if let Err(errno) = marked {
         let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
-        return Err(match errno {
-            Errno::XDev | Errno::OpNotSupp | Errno::NoDev => io::Error::new(
+        return Err(if matches!(errno, Errno::XDev | Errno::OpNotSupp | Errno::NoDev) {
+            io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
                     "fanotify cannot watch the file system of {} by file handles: {error}",
                     path.to_string_lossy()
                 ),
-            ),
-            _ => keep_eperm(error, &format!("fanotify_mark of {}", path.to_string_lossy())),
+            )
+        } else {
+            keep_eperm(error, &format!("fanotify_mark of {}", path.to_string_lossy()))
         });
     }
     // Opening a handle needs CAP_DAC_READ_SEARCH, which marking did not: asked here, once per
@@ -735,7 +747,7 @@ fn no_handles(error: io::Error, path: &CStr) -> io::Error {
                 path.to_string_lossy()
             ),
         ),
-        _ => keep_eperm(error, &format!("name_to_handle_at of {}", path.to_string_lossy())),
+        Some(_) | None => keep_eperm(error, &format!("name_to_handle_at of {}", path.to_string_lossy())),
     }
 }
 
@@ -807,13 +819,11 @@ fn mount_points<A: Allocator>(
         point.clear();
         let mut at = 0;
         while at < field.len() {
-            let octal = |it: u8| (b'0'..=b'7').contains(&it).then(|| it - b'0');
             let escape = match field.get(at..at + 4) {
-                Some(&[b'\\', a, b, c]) => match (octal(a), octal(b), octal(c)) {
-                    (Some(a), Some(b), Some(c)) if a <= 3 => Some(a << 6 | b << 3 | c),
-                    _ => None,
-                },
-                _ => None,
+                Some(&[b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7']) => {
+                    Some((a - b'0') << 6 | (b - b'0') << 3 | (c - b'0'))
+                }
+                Some(_) | None => None,
             };
             match escape {
                 Some(byte) => {
@@ -868,33 +878,35 @@ struct Record<'a> {
 /// be read.
 fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
     let mut lost = false;
-    let mut at = 0;
-    while at + METADATA <= bytes.len() {
-        let len = u32_at(bytes, at) as usize;
-        let metadata_len = u16_at(bytes, at + 6) as usize;
-        let mask = u64_at(bytes, at + 8);
-        if len < METADATA || metadata_len < METADATA || metadata_len > len || at + len > bytes.len()
-        {
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let Some(head) = remaining.first_chunk::<METADATA>() else { return true };
+        let len = u32::from_ne_bytes([head[0], head[1], head[2], head[3]]);
+        let Ok(len) = usize::try_from(len) else { return true };
+        let metadata_len = usize::from(u16::from_ne_bytes([head[6], head[7]]));
+        let mask = u64::from_ne_bytes([
+            head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+        ]);
+        if metadata_len < METADATA || metadata_len > len {
             return true;
         }
-        let event = &bytes[at..at + len];
-        at += len;
+        let Some((event, rest)) = remaining.split_at_checked(len) else { return true };
+        remaining = rest;
         if mask & Q_OVERFLOW != 0 {
             lost = true;
             continue;
         }
         let mut record = None;
-        let mut info = metadata_len;
-        while info + 4 <= event.len() {
-            let kind = event[info];
-            let info_len = u16_at(event, info + 2) as usize;
-            if info_len < 4 || info + info_len > event.len() {
-                break;
-            }
-            let body = &event[info + 4..info + info_len];
-            info += info_len;
+        let mut info = &event[metadata_len..];
+        while !info.is_empty() {
+            let Some(&[kind, _, lo, hi]) = info.first_chunk::<4>() else { return true };
+            let size = usize::from(u16::from_ne_bytes([lo, hi]));
+            let Some((item, rest)) = info.split_at_checked(size) else { return true };
+            let Some(body) = item.get(4..) else { return true };
+            info = rest;
             if kind == INFO_DFID_NAME || kind == INFO_DFID {
                 record = fid(body, kind == INFO_DFID_NAME);
+                lost |= record.is_none();
             }
         }
         match record {
@@ -902,37 +914,27 @@ fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
             None => lost = true,
         }
     }
-    lost || at != bytes.len()
+    lost
 }
 
 /// `struct fanotify_event_info_fid` after its header: the file system's id, a
 /// `struct file_handle`, and of a named record the name, NUL-terminated.
 fn fid(body: &[u8], named: bool) -> Option<Record<'_>> {
-    let fsid = body.get(..8)?;
-    let size = u32_at(body.get(..16)?, 8) as usize;
-    let kind = i32::from_ne_bytes(body[12..16].try_into().ok()?);
-    let handle = body.get(16..16 + size)?;
-    let key = &body[..16 + size];
+    let head = body.first_chunk::<16>()?;
+    let fsid = &head[..8];
+    let size = u32::from_ne_bytes([head[8], head[9], head[10], head[11]]);
+    let size = usize::try_from(size).ok()?;
+    if size > MAX_HANDLE {
+        return None;
+    }
+    let kind = i32::from_ne_bytes([head[12], head[13], head[14], head[15]]);
+    let (key, rest) = body.split_at_checked(16 + size)?;
+    let handle = &key[16..];
     let name = match named {
-        true => {
-            let rest = &body[16 + size..];
-            &rest[..rest.iter().position(|&it| it == 0)?]
-        }
+        true => &rest[..rest.iter().position(|&it| it == 0)?],
         false => &[],
     };
     Some(Record { fsid, key, kind, handle, name })
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_ne_bytes(bytes[at..at + 2].try_into().expect("two bytes"))
-}
-
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_ne_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
-}
-
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    u64::from_ne_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
 }
 
 /// A directory's key: its file system's id, then its `struct file_handle` (length, type,
@@ -1020,8 +1022,8 @@ fn open_by_handle(mount: RawFd, kind: i32, bytes: &[u8]) -> io::Result<OwnedFd> 
 /// its bytes; `ESTALE` for one removed since.
 fn path_of(fd: &OwnedFd, link: &mut Vec<u8>) -> io::Result<usize> {
     let mut proc = [0u8; 32];
-    _ = write!(&mut proc[..], "/proc/self/fd/{}\0", fd.as_raw_fd());
-    let proc = CStr::from_bytes_until_nul(&proc).expect("a NUL written after the digits");
+    write!(&mut proc[..], "/proc/self/fd/{}\0", fd.as_raw_fd())?;
+    let proc = CStr::from_bytes_until_nul(&proc).map_err(io::Error::other)?;
     if link.len() < PATH_MAX as usize {
         link.resize(PATH_MAX as usize, 0);
     }
@@ -1053,7 +1055,7 @@ fn canonical(root: &Path, into: &mut PathBuf) -> io::Result<()> {
 fn keep_eperm(error: io::Error, what: &str) -> io::Error {
     match error.raw_os_error() {
         Some(code) if code == i32::from(Errno::Perm.raw()) => error,
-        _ => named(&error, what),
+        Some(_) | None => named(&error, what),
     }
 }
 
@@ -1173,7 +1175,7 @@ mod tests {
                     }
                     _ => {
                         let name = format!("d/{step}{}", "n".repeat(rng.below(30) as usize));
-                        ours.insert(key.bytes(), step, &name);
+                        ours.insert(key.bytes(), step, &name).unwrap();
                         theirs.insert(key.bytes().to_vec(), (step, name));
                     }
                 }
@@ -1190,7 +1192,7 @@ mod tests {
             // Grows the squeeze's list to every entry kept, as a warm table's is.
             ours.squeeze();
             blaze_alloc_count::assert_at_most(0, "a warm insert, lookup and removal", || {
-                ours.insert(key.bytes(), 1, "d/warm");
+                ours.insert(key.bytes(), 1, "d/warm").unwrap();
                 assert_eq!(ours.get(key.bytes()), Some((1, "d/warm")));
                 ours.remove(key.bytes());
                 assert_eq!(ours.get(key.bytes()), None);
@@ -1212,9 +1214,9 @@ mod tests {
         let mut watch = Fanotify { fd, room };
         let fsid = [3; 8];
         let (under, beside, top) = ([1; 8], [2; 8], [4; 8]);
-        watch.room.seen.insert(Key::of(&fsid, 1, &under).bytes(), Kind::Under, "src/a");
-        watch.room.seen.insert(Key::of(&fsid, 1, &beside).bytes(), Kind::Outside, "");
-        watch.room.seen.insert(Key::of(&fsid, 1, &top).bytes(), Kind::Above, "");
+        watch.room.seen.insert(Key::of(&fsid, 1, &under).bytes(), Kind::Under, "src/a").unwrap();
+        watch.room.seen.insert(Key::of(&fsid, 1, &beside).bytes(), Kind::Outside, "").unwrap();
+        watch.room.seen.insert(Key::of(&fsid, 1, &top).bytes(), Kind::Above, "").unwrap();
         let mut bytes = event(CREATE, &dfid_name(fsid, 1, &under, b"x.rs"));
         bytes.extend(event(MODIFY, &dfid_name(fsid, 1, &under, b"x.rs")));
         bytes.extend(event(CLOSE_WRITE, &dfid_name(fsid, 1, &beside, b"out.o")));

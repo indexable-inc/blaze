@@ -10,7 +10,7 @@
 //! the most watched at once, and a handle to an entry taken out names nothing, even once its
 //! slot is another process's.
 
-use std::{io, sync::Once, time::Duration};
+use std::{io, time::Duration};
 
 use blaze_mem::{Slab, Tag as MemTag};
 use blaze_sys::{Errno, posix::types::pid_t};
@@ -42,7 +42,6 @@ struct Sampler {
 }
 
 static SAMPLER: Sampler = Sampler { entries: Lock::new("core.footprint.entries", None), wake: Signal::new("core.footprint.wake") };
-static STARTED: Once = Once::new();
 
 fn entries() -> LockGuard<'static, Option<Slab<Entry>>> {
     SAMPLER.entries.lock()
@@ -57,25 +56,27 @@ impl Watch {
     /// Watches `pid`'s physical footprint (proc_pid_rusage RUSAGE_INFO_V4 ri_phys_footprint)
     /// on the one footprint thread, every few milliseconds, and SIGKILLs it once it passes
     /// `limit`.
-    /// Stops when the slab's room cannot be reserved, or the most processes are watched,
-    /// naming the subsystem.
+    /// Fails if the thread or its slab cannot be started or the slab is full.
     #[track_caller]
-    pub(crate) fn start(pid: pid_t, limit: u64) -> Watch {
-        STARTED.call_once(|| {
-            std::thread::Builder::new()
-                .name("blaze-footprint".into()) // alloc: setup, once per process.
-                .spawn(sample)
-                .expect("starting the footprint watch");
-        });
+    pub(crate) fn start(pid: pid_t, limit: u64) -> io::Result<Watch> {
         let mut entries = entries();
-        let slab = entries.get_or_insert_with(|| match Slab::new(MOST, MemTag::Io) {
-            Ok(slab) => slab,
-            Err(error) => panic!("{error}"),
-        });
-        let id = slab.insert(Entry { pid, limit, seen: 0, done: false });
+        // Publish the slab only with a live sampler. A failed start leaves it
+        // absent so the next watch can retry under the same lock.
+        let slab = match &mut *entries {
+            Some(slab) => slab,
+            absent @ None => {
+                let slab = Slab::new(MOST, MemTag::Io).map_err(io::Error::other)?;
+                std::thread::Builder::new()
+                    .name("blaze-footprint".into()) // alloc: setup, once per process.
+                    .spawn(sample)?;
+                absent.insert(slab)
+            }
+        };
+        let id = slab.try_insert(Entry { pid, limit, seen: 0, done: false })
+            .map_err(io::Error::other)?;
         drop(entries);
         SAMPLER.wake.notify_one();
-        Watch { id, pid }
+        Ok(Watch { id, pid })
     }
 
     /// Called once the process exited and before it is reaped (a zombie, so its pid is still
@@ -222,7 +223,7 @@ mod tests {
     #[test]
     fn a_peak_that_cannot_be_read_is_an_error() {
         let child = spawn("exit 0");
-        let watch = Watch::start(child, 1 << 30);
+        let watch = Watch::start(child, 1 << 30).unwrap();
         crate::process::wait_exited(child).unwrap();
         crate::process::reap(child).unwrap();
         let error = watch.stop().expect_err("a reaped process has no footprint to read");
@@ -235,7 +236,7 @@ mod tests {
         // Doubles a string until it is a gigabyte, unless it is stopped first.
         let child =
             spawn(r#"x=a; i=0; while [ $i -lt 30 ]; do x="$x$x"; i=$((i+1)); done; exit 0"#);
-        let watch = Watch::start(child, limit);
+        let watch = Watch::start(child, limit).unwrap();
         let (status, peak) = end(child, watch);
         assert!(proc::WIFSIGNALED(status), "it ran to its end: {status:#x}");
         assert_eq!(proc::WTERMSIG(status), SIGKILL);
@@ -245,7 +246,7 @@ mod tests {
     #[test]
     fn a_process_within_its_limit_runs_to_its_end() {
         let child = spawn("exit 3");
-        let watch = Watch::start(child, 1 << 30);
+        let watch = Watch::start(child, 1 << 30).unwrap();
         let (status, peak) = end(child, watch);
         assert!(!proc::WIFSIGNALED(status));
         assert_eq!(proc::WEXITSTATUS(status), 3);
@@ -257,12 +258,12 @@ mod tests {
     #[test]
     fn a_watch_taken_out_names_nothing_once_its_slot_is_another_s() {
         let first = spawn("sleep 0.2; exit 0");
-        let watch = Watch::start(first, 1 << 30);
+        let watch = Watch::start(first, 1 << 30).unwrap();
         let late = Watch { id: watch.id, pid: watch.pid };
         let (status, _) = end(first, watch);
         assert!(!proc::WIFSIGNALED(status));
         let second = spawn("sleep 0.2; exit 0");
-        let live = Watch::start(second, 1 << 30);
+        let live = Watch::start(second, 1 << 30).unwrap();
         assert_eq!(late.remove(), 0, "a stale handle");
         drop(late);
         assert!(entries().as_ref().unwrap().contains(live.id), "the live watch is left as it is");
@@ -276,8 +277,8 @@ mod tests {
         let grows =
             spawn(r#"x=a; i=0; while [ $i -lt 30 ]; do x="$x$x"; i=$((i+1)); done; exit 0"#);
         let small = spawn("sleep 0.3; exit 0");
-        let small_watch = Watch::start(small, 1 << 30);
-        let grows_watch = Watch::start(grows, 32 << 20);
+        let small_watch = Watch::start(small, 1 << 30).unwrap();
+        let grows_watch = Watch::start(grows, 32 << 20).unwrap();
         let (grew, _) = end(grows, grows_watch);
         let (stayed, _) = end(small, small_watch);
         assert!(proc::WIFSIGNALED(grew) && proc::WTERMSIG(grew) == SIGKILL, "{grew:#x}");

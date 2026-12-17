@@ -444,7 +444,8 @@ impl Hosting {
     }
 
     /// The table a program is started with. It points into `self`, which must outlive every
-    /// call the program makes through it.
+    /// call the program makes through it. Callers must serialize entries, keep this host
+    /// at its original address and access the exchange only between calls.
     pub fn table(&self) -> HostTable {
         HostTable {
             version: wire::VERSION,
@@ -576,7 +577,8 @@ impl Hosting {
     fn through(&self, call: Call, effect: Option<&blaze_core::Effect>, real: impl FnOnce() -> Answer) -> Answer {
         let mut held = self.held.lock();
         let at = held.made;
-        held.made += 1;
+        let Some(made) = at.checked_add(1) else { return Answer::refused(code::FAILED) };
+        held.made = made;
         let Held { hold, next, diverged, planted_unchecked, planted_drops_back, planted_reaches_host, .. } = &mut *held;
         match hold {
             Hold::Real => {
@@ -587,9 +589,12 @@ impl Hosting {
                 let drops_back = *planted_drops_back;
                 drop(held);
                 let answer = self.layered(at, &call, effect, real);
-                let back = match (call.answers_bytes() && !drops_back, answer.code) {
-                    (true, code::OK) => self.range(0, answer.value as usize).map(<[u8]>::to_vec).unwrap_or_default(),
-                    _ => Vec::new(),
+                let back = if call.answers_bytes() && !drops_back && answer.code == code::OK {
+                    let Ok(len) = usize::try_from(answer.value) else { return Answer::refused(code::FAILED) };
+                    let Some(bytes) = self.range(0, len) else { return Answer::refused(code::OUT_OF_RANGE) };
+                    bytes.to_vec()
+                } else {
+                    Vec::new()
                 };
                 self.held.lock().kept.calls.push(Called { call, code: answer.code, value: answer.value, back });
                 answer
@@ -628,23 +633,23 @@ impl Hosting {
     /// changing effect withheld is answered as performed and never reaches the provider), then
     /// the provider: a fake standing in for the call's capability, else the world (`real`).
     fn layered(&self, at: usize, call: &Call, effect: Option<&blaze_core::Effect>, real: impl FnOnce() -> Answer) -> Answer {
-        if let Some(effect) = effect
-            && let mut gate = self.gate.lock()
-            && !gate.is_open()
-        {
-            if !crate::layers::changes(effect) {
-                gate.read(effect);
-            } else {
-                let pass = gate.pass(at, effect);
-                drop(gate);
-                match pass {
-                    Pass::Perform => {}
-                    Pass::Pretend => return self.answer_done(&crate::layers::performed(effect)),
-                    Pass::Refuse => {
-                        if self.held.lock().planted_no_reaches_host {
-                            let _ = self.faked(call, Some(effect)).unwrap_or_else(real);
+        if let Some(effect) = effect {
+            let mut gate = self.gate.lock();
+            if !gate.is_open() {
+                if !crate::layers::changes(effect) {
+                    gate.read(effect);
+                } else {
+                    let pass = gate.pass(at, effect);
+                    drop(gate);
+                    match pass {
+                        Pass::Perform => {}
+                        Pass::Pretend => return self.answer_done(&crate::layers::performed(effect)),
+                        Pass::Refuse => {
+                            if self.held.lock().planted_no_reaches_host {
+                                let _ = self.faked(call, Some(effect)).unwrap_or_else(real);
+                            }
+                            return Answer::refused(code::REFUSED);
                         }
-                        return Answer::refused(code::REFUSED);
                     }
                 }
             }
@@ -666,19 +671,19 @@ impl Hosting {
             // A fixed clock: no time passes, so a timer fires at once.
             return Some(self.answer_done(&blaze_core::Done::Fired));
         }
-        if let Some(folder) = &mut fakes.files
-            && let Some(done) = folder.answer(effect)
-        {
-            return Some(self.answer_done(&done));
+        if let Some(folder) = &mut fakes.files {
+            if let Some(done) = folder.answer(effect) {
+                return Some(self.answer_done(&done));
+            }
         }
-        if let (Some(recorded), Call::Effect { bytes, .. }) = (&mut fakes.recorded, call)
-            && recorded.capability() == crate::layers::capability(effect)
-        {
-            return Some(match recorded.answer(bytes) {
-                Some((code::OK, _, back)) => self.answer_with(&back),
-                Some((code, value, _)) => Answer { code, value },
-                None => Answer::refused(code::FAILED),
-            });
+        if let (Some(recorded), Call::Effect { bytes, .. }) = (&mut fakes.recorded, call) {
+            if recorded.capability() == crate::layers::capability(effect) {
+                return Some(match recorded.answer(bytes) {
+                    Some((code::OK, _, back)) => self.answer_with(&back),
+                    Some((code, value, _)) => Answer { code, value },
+                    None => Answer::refused(code::FAILED),
+                });
+            }
         }
         None
     }
@@ -720,7 +725,9 @@ impl Hosting {
         if bytes.len() > self.exchange.len() {
             return Answer::refused(code::TOO_SMALL);
         }
-        // SAFETY: fits, checked above; nothing else views the exchange during this entry.
+        // SAFETY: the checked destination consists of contiguous UnsafeCell<u8> cells.
+        // The answer comes from separate host storage and the guest cannot access the
+        // exchange until this entry returns.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), core::cell::UnsafeCell::raw_get(self.exchange.as_ptr()), bytes.len());
         }
@@ -731,9 +738,10 @@ impl Hosting {
 /// The host behind `host`.
 ///
 /// # Safety
-/// `host` is the pointer [`Hosting::table`] put in the table, and the `Hosting` lives.
+/// `host` is the pointer [`Hosting::table`] put in the table, with the host live and
+/// unmoved for all of `'a`.
 unsafe fn of<'a>(host: *mut c_void) -> &'a Hosting {
-    // SAFETY: the caller's.
+    // SAFETY: the caller supplies the original aligned Hosting pointer for this borrow.
     unsafe { &*host.cast::<Hosting>() }
 }
 

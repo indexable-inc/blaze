@@ -652,13 +652,13 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
                 }
             }
         } else {
-            for slot_idx in 0..self.slots.len() {
+            // Insertion bounds the slot count by max_slots, so every index fits.
+            for (index, slot_idx) in (0..self.max_slots).zip(0..self.slots.len()) {
                 let owned_by_task = matches!(
                     self.slots.get(slot_idx).map(|s| &s.state),
                     Some(SlotState::Live { owner, .. }) if *owner == task
                 );
                 if owned_by_task {
-                    let index = u32::try_from(slot_idx).expect("slot allocated with a u32 index");
                     if let Some(v) = self.release_slot(index) {
                         on_reclaim(v);
                         reclaimed += 1;

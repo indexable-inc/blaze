@@ -25,17 +25,20 @@ impl<const W: usize> KindSet<W> {
 
     /// Returns a copy with `bit` set. Panics (compile error in `const`) if `bit >= W * 64`.
     pub const fn with(mut self, bit: usize) -> Self {
-        assert!(bit < W * 64, "KindSet bit index out of range");
+        assert!((bit >> 6) < W, "KindSet bit index out of range");
         self.words[bit >> 6] |= 1u64 << (bit & 63);
         self
     }
 
     /// Returns a copy with every bit in `lo..=hi` set.
     pub const fn with_range(mut self, lo: usize, hi: usize) -> Self {
-        assert!(lo <= hi && hi < W * 64, "KindSet range out of bounds");
+        assert!(lo <= hi && (hi >> 6) < W, "KindSet range out of bounds");
         let mut b = lo;
-        while b <= hi {
+        loop {
             self.words[b >> 6] |= 1u64 << (b & 63);
+            if b == hi {
+                break;
+            }
             b += 1;
         }
         self
@@ -61,12 +64,12 @@ impl<const W: usize> KindSet<W> {
         (self.words[word] & (1u64 << (bit & 63))) != 0
     }
 
-    /// Number of bits set.
+    /// Number of bits set, saturated at `u32::MAX`.
     pub const fn count(&self) -> u32 {
         let mut total = 0u32;
         let mut i = 0;
         while i < W {
-            total += self.words[i].count_ones();
+            total = total.saturating_add(self.words[i].count_ones());
             i += 1;
         }
         total

@@ -212,12 +212,14 @@ impl Plan {
         for arg in program.args {
             argv.push(offset(push(&mut bytes, &[arg.as_bytes()], "an argument")?));
         }
-        // alloc: once per spawn, the environment as the system takes it.
-        let mut envp = Vec::with_capacity(program.env.len() + 1);
         let env = program.env;
+        let count = u32::try_from(env.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many environment entries"))?;
+        // alloc: once per spawn, the environment as the system takes it.
+        let mut envp = Vec::with_capacity(env.len() + 1);
         let name = |at: u32| env[at as usize].0.as_bytes();
         blaze_mem::scratch::with_u32s(|order| {
-            order.extend(0..env.len() as u32);
+            order.extend(0..count);
             order.sort_unstable_by(|&a, &b| name(a).cmp(name(b)).then(a.cmp(&b)));
             let mut at = 0;
             while at < order.len() {
@@ -719,8 +721,7 @@ fn posix_spawn(
         // SIGPIPE, which std ignores in the daemon, back to its default in the child, and the
         // child's mask empty, as std's spawn makes them. On macOS `sigset_t` is an integer.
         let mut defaults: signal::sigset_t = 0;
-        // SAFETY: a `sigset_t` to fill.
-        unsafe { signal::sigaddset(&mut defaults, signal::SIGPIPE) };
+        signal::add_to_set(&mut defaults, signal::SIGPIPE).map_err(os_error)?;
         // SAFETY: made above; a `sigset_t` to read.
         check(unsafe { proc::posix_spawnattr_setsigdefault(&mut attr, &defaults) })?;
         let none: signal::sigset_t = 0;

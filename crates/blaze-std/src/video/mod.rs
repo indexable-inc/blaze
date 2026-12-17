@@ -103,13 +103,19 @@ impl<A: Allocator> Frame<A> {
             return Err(VideoError::Frame { time, why: "its timescale is 0" });
         }
         // Both planes' rows are `width` samples wide: luma one a pixel, CbCr two a pair of pixels.
-        let row = width as usize * format.sample_bytes();
-        let rows = [height as usize, height as usize / 2];
+        let row = usize::try_from(width)
+            .map_err(|_| VideoError::Frame { time, why: "its width exceeds the address space" })?
+            .checked_mul(format.sample_bytes())
+            .ok_or(VideoError::Frame { time, why: "its row exceeds the address space" })?;
+        let lines = usize::try_from(height).map_err(|_| VideoError::Frame { time, why: "its height exceeds the address space" })?;
+        let rows = [lines, lines / 2];
         for (plane, rows) in planes.iter().zip(rows) {
             if plane.stride < row {
                 return Err(VideoError::Frame { time, why: "a plane's stride is shorter than its row" });
             }
-            let need = plane.stride * (rows - 1) + row;
+            let need = plane.stride.checked_mul(rows - 1)
+                .and_then(|offset| offset.checked_add(row))
+                .ok_or(VideoError::Frame { time, why: "a plane exceeds the address space" })?;
             if plane.bytes.len() < need {
                 return Err(VideoError::Frame { time, why: "a plane's bytes are fewer than its rows" });
             }

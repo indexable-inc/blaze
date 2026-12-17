@@ -66,7 +66,7 @@ impl<'dir> Txn<'dir> {
         cx.event(how.says());
         if let Some(existing) = self.steps.iter_mut().find_map(|step| match step {
             Step::Publish { temp: old, target: t } if *t == target => Some(old),
-            _ => None,
+            Step::Publish { .. } | Step::Rename { .. } | Step::Remove { .. } => None,
         }) {
             let replaced = core::mem::replace(existing, temp);
             let _ = remove(&self.dir.io, cx, FsOp::Remove, &replaced);

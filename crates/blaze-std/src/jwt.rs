@@ -595,10 +595,10 @@ fn validate_claims<A: Allocator>(
             None => return Err(JwtError::InvalidClaimType { claim: "nbf" }),
         },
     };
-    if let Some(val) = map.get("iat")
-        && val.as_i64().is_none()
-    {
-        return Err(JwtError::InvalidClaimType { claim: "iat" });
+    if let Some(val) = map.get("iat") {
+        if val.as_i64().is_none() {
+            return Err(JwtError::InvalidClaimType { claim: "iat" });
+        }
     }
 
     if opts.require_exp && exp.is_none() {
@@ -609,17 +609,16 @@ fn validate_claims<A: Allocator>(
         let now_128 = i128::from(now);
         let leeway_128 = i128::from(opts.leeway_secs);
 
-        if !plant_skip_exp
-            && let Some(exp_ts) = exp
-            && now_128 >= i128::from(exp_ts) + leeway_128
-        {
-            return Err(JwtError::Expired { exp: exp_ts, now });
+        if let Some(exp_ts) = exp {
+            if !plant_skip_exp && now_128 >= i128::from(exp_ts) + leeway_128 {
+                return Err(JwtError::Expired { exp: exp_ts, now });
+            }
         }
 
-        if let Some(nbf_ts) = nbf
-            && now_128 + leeway_128 < i128::from(nbf_ts)
-        {
-            return Err(JwtError::NotYetValid { nbf: nbf_ts, now });
+        if let Some(nbf_ts) = nbf {
+            if now_128 + leeway_128 < i128::from(nbf_ts) {
+                return Err(JwtError::NotYetValid { nbf: nbf_ts, now });
+            }
         }
     }
 

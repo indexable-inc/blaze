@@ -37,8 +37,7 @@ impl<T: Acyclic, K, const D: usize> Shares<T, K, D, D> {
         let () = const { assert!(none::<T, Cycle>()) };
         let _used: Token<K> = token;
         // alloc: the one allocation of the value its parts share; freed by `whole`.
-        // SAFETY: `Box::into_raw` on a freshly allocated `Box` always returns a non-null pointer.
-        let value = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(value))) };
+        let value = NonNull::from(Box::leak(Box::new(value)));
         Shares { value, kind: PhantomData, owns: PhantomData }
     }
 }

@@ -142,7 +142,7 @@ pub(crate) fn refused(effect: crate::Effect) -> Done {
         Effect::Bind { .. } => Done::Failed(IoError(format!("Effect::Bind is refused {why}"))),
         // alloc: an error path.
         Effect::Unbind { .. } => Done::Failed(IoError(format!("Effect::Unbind is refused {why}"))),
-        effect => unreachable!("{:?} is no socket's or stream's", effect.tag()),
+        effect => Done::Failed(IoError(format!("{:?} is no socket's or stream's", effect.tag()))),
     }
 }
 
@@ -351,10 +351,13 @@ mod unix {
                     }
                 }
                 Effect::Bind { at, options, tag } => {
+                    let Some(next) = self.next.checked_add(1) else {
+                        return self.tell(tag, Done::Failed(IoError("UDP socket IDs exhausted".into())));
+                    };
                     let sock = Dgram(self.next);
                     let done = match bind(sock, at, options) {
                         Ok(bound) => {
-                            self.next += 1;
+                            self.next = next;
                             let (local, buffers) = (bound.local, bound.buffers);
                             // Once per socket bound, shared with its receiving thread.
                             self.socks.insert(sock.0, Arc::new_in(bound, Global));
@@ -390,7 +393,9 @@ mod unix {
                 Effect::Resolve { name, port, tag } => self.resolve(name, port, tag),
                 Effect::WriteOut { stream, bytes, tag } => self.write_out(stream, bytes, tag),
                 Effect::ReadStdin { most, into, tag } => self.read_stdin(most, into, tag),
-                effect => unreachable!("{:?} is no effect of the host's", effect.tag()),
+                effect => self.tell(effect.tag(), Done::Failed(IoError(format!(
+                    "{:?} is no effect of the host's", effect.tag()
+                )))),
             }
         }
 
@@ -573,7 +578,9 @@ mod unix {
         }
 
         fn read_stdin(&mut self, most: usize, into: Vec<u8>, tag: Tag) {
-            if self.stdin.is_none() {
+            let queue: &Sender<Read> = if let Some(queue) = self.stdin.as_ref() {
+                queue
+            } else {
                 let started = self.shared().and_then(|shared| {
                     // alloc: once per host that reads its input, the queue of its reads.
                     let (send, take): (Sender<Read>, Receiver<Read>) =
@@ -587,7 +594,7 @@ mod unix {
                     Ok(send)
                 });
                 match started {
-                    Ok(send) => self.stdin = Some(send),
+                    Ok(send) => self.stdin.insert(send),
                     Err(error) => {
                         let done = Done::unread(
                             into,
@@ -598,8 +605,7 @@ mod unix {
                         return self.tell(tag, done);
                     }
                 }
-            }
-            let queue = self.stdin.as_ref().expect("started above");
+            };
             if let Err(crate::chan::SendError(read)) = queue.send(Read { tag, most, into }) {
                 let why = "reading the standard input: its thread has ended";
                 self.tell(tag, Done::unread(read.into, why));
@@ -924,7 +930,7 @@ mod unix {
             Stream::Stdout => out.as_fd(),
             Stream::Stderr => err.as_fd(),
         };
-        let mut at = 0;
+        let mut at = 0usize;
         while at < bytes.len() {
             let what = "room in a standard stream for an Effect::WriteOut";
             match wait_for(what, fd, PollEvents::OUT.bits(), None, shared) {
@@ -936,8 +942,9 @@ mod unix {
                     return Done::unsent(bytes, format_args!("writing {stream}: {error}"));
                 }
             }
-            let end = bytes.len().min(at + WRITE_MOST);
+            let end = bytes.len().min(at.saturating_add(WRITE_MOST));
             match crate::raw::write(fd, &bytes[at..end]) {
+                Ok(0) => return Done::unsent(bytes, format_args!("writing {stream}: zero progress")),
                 Ok(n) => at += n,
                 Err(error)
                     if matches!(
@@ -975,6 +982,9 @@ mod unix {
             }
             let kept = into.len();
             // alloc: none once the asker's buffer has room for what comes.
+            if let Err(error) = into.try_reserve(most) {
+                return Done::unread(into, format_args!("reserving standard input buffer: {error}"));
+            }
             into.resize(kept + most, 0);
             match crate::raw::read(fd, &mut into[kept..]) {
                 Ok(n) => {

@@ -22,17 +22,13 @@ fn write_html_escaped<W: fmt::Write>(
             b'"' => "&quot;",
             _ => continue,
         };
-        if i > start
-            && let Some(chunk) = text.get(start..i)
-        {
+        if let Some(chunk) = text.get(start..i).filter(|s| !s.is_empty()) {
             out.write_str(chunk)?;
         }
         out.write_str(replacement)?;
         start = i + 1;
     }
-    if start < text.len()
-        && let Some(tail) = text.get(start..)
-    {
+    if let Some(tail) = text.get(start..).filter(|s| !s.is_empty()) {
         out.write_str(tail)?;
     }
     Ok(())

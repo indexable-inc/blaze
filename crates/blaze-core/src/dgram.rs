@@ -163,10 +163,13 @@ impl Batch {
     }
 
     /// `datagram` to `peer` as a run of its own, with `ecn`, from the system's choice of
-    /// address.
+    /// address. An unrepresentable length records an invalid empty run so
+    /// [`Batch::refused`] rejects the entire batch before sending any bytes.
     pub fn push(&mut self, peer: SocketAddr, ecn: Ecn, datagram: &[u8]) {
-        let len = u32::try_from(datagram.len()).expect("a datagram is shorter than 4 GiB");
-        self.bytes.extend_from_slice(datagram);
+        let len = u32::try_from(datagram.len()).unwrap_or(0);
+        if len != 0 {
+            self.bytes.extend_from_slice(datagram);
+        }
         self.heads.push(Head { peer, local: None, ecn, len, segment: len, truncated: false });
     }
 
@@ -182,18 +185,17 @@ impl Batch {
 
     /// How many datagrams it carries, every run's counted.
     pub fn datagrams(&self) -> usize {
-        self.heads.iter().map(Head::datagrams).sum()
+        self.heads.iter().map(Head::datagrams).fold(0, usize::saturating_add)
     }
 
-    /// Each run's head and bytes, in order.
+    /// Each complete run in order, stopping at the first incomplete run.
     pub fn runs(&self) -> impl Iterator<Item = (&Head, &[u8])> + '_ {
-        let mut at = 0;
-        self.heads.iter().map(move |head| {
-            let end = at + head.len as usize;
-            let bytes = &self.bytes[at..end];
-            at = end;
-            (head, bytes)
-        })
+        let mut remaining = self.bytes.as_slice();
+        self.heads.iter().map_while(move |head| {
+            let (bytes, rest) = remaining.split_at_checked(head.len as usize)?;
+            remaining = rest;
+            Some((head, bytes))
+        }).fuse()
     }
 
     /// Each datagram's head and bytes, in order, a run's cut at its segment length.
@@ -214,7 +216,7 @@ impl Batch {
         if self.heads.len() > BATCH_MOST {
             return Some(Refused::Runs { runs: self.heads.len() });
         }
-        let total: usize = self.heads.iter().map(|it| it.len as usize).sum();
+        let total = self.heads.iter().fold(0usize, |sum, it| sum.saturating_add(it.len as usize));
         if total != self.bytes.len() {
             return Some(Refused::Lengths { heads: total, bytes: self.bytes.len() });
         }

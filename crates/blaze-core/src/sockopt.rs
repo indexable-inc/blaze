@@ -764,7 +764,7 @@ pub(crate) mod native {
 
     use blaze_sys::{
         Fd,
-        posix::{net, types::{c_int, socklen_t}},
+        posix::{net, types::c_int},
     };
 
     use super::{
@@ -903,8 +903,7 @@ pub(crate) mod native {
 
     /// `bytes` written as `knob` of `fd`.
     fn set_bytes(fd: RawFd, knob: Knob, value: &[u8]) -> io::Result<()> {
-        let len = (value.len() as socklen_t as usize).min(value.len());
-        net::setsockopt_bytes(Fd::new(fd), knob.level, knob.name, &value[..len]).map_err(|errno| {
+        net::setsockopt_bytes(Fd::new(fd), knob.level, knob.name, value).map_err(|errno| {
             let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
             // alloc: an error path.
             io::Error::new(error.kind(), format!("setting socket option {}: {error}", knob.text))
@@ -965,8 +964,7 @@ pub(crate) mod native {
 
     /// `knob` of `fd` read back into `into`: how many bytes the kernel wrote.
     fn get_bytes(fd: RawFd, knob: Knob, into: &mut [u8]) -> io::Result<usize> {
-        let len = (into.len() as socklen_t as usize).min(into.len());
-        net::getsockopt_bytes(Fd::new(fd), knob.level, knob.name, &mut into[..len]).map_err(|errno| {
+        net::getsockopt_bytes(Fd::new(fd), knob.level, knob.name, into).map_err(|errno| {
             let error = io::Error::from_raw_os_error(i32::from(errno.raw()));
             // alloc: an error path.
             io::Error::new(error.kind(), format!("reading socket option {}: {error}", knob.text))
@@ -975,7 +973,9 @@ pub(crate) mod native {
 
     pub(crate) fn get_int(fd: RawFd, knob: Knob) -> io::Result<c_int> {
         let mut value: c_int = 0;
-        get_bytes(fd, knob, crate::pod::bytes_of_mut(&mut value))?;
+        if get_bytes(fd, knob, crate::pod::bytes_of_mut(&mut value))? != size_of::<c_int>() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "short integer socket option"));
+        }
         Ok(value)
     }
 
@@ -1252,8 +1252,12 @@ pub(crate) mod native {
     pub(crate) fn buffers(fd: RawFd, v6: bool) -> io::Result<Buffers> {
         let recv = get_int(fd, knob_in(knob, Call::RecvBuffer, v6)?)?;
         let send = get_int(fd, knob_in(knob, Call::SendBuffer, v6)?)?;
-        let bytes = |n: c_int| Bytes(u32::try_from(n).expect("the kernel says a buffer's size as a positive int"));
-        Ok(Buffers { recv: bytes(recv), send: bytes(send) })
+        let bytes = |n: c_int| {
+            u32::try_from(n).map(Bytes).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "negative socket buffer size")
+            })
+        };
+        Ok(Buffers { recv: bytes(recv)?, send: bytes(send)? })
     }
 }
 

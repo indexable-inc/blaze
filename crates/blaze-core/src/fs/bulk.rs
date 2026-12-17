@@ -112,11 +112,10 @@ impl<'a> Fields<'a> {
     /// length the name's with its NUL.
     fn name(&mut self) -> Option<&'a [u8]> {
         let (entry, from) = (self.entry, self.at);
-        let offset = usize::try_from(self.u32()? as i32).ok()?;
-        let len = self.u32()? as usize;
-        let bytes = entry.get(from + offset..from + offset + len)?;
-        let end = bytes.iter().position(|&it| it == 0).unwrap_or(bytes.len());
-        Some(&bytes[..end])
+        let offset = usize::try_from(self.u32()?.cast_signed()).ok()?;
+        let len = usize::try_from(self.u32()?).ok()?;
+        let bytes = entry.get(from.checked_add(offset)?..)?.get(..len)?;
+        Some(core::ffi::CStr::from_bytes_with_nul(bytes).ok()?.to_bytes())
     }
 }
 
@@ -139,7 +138,7 @@ fn entry(entry: &[u8]) -> Option<(&[u8], Result<Stamp, &'static str>, Option<u64
     let name = fields.name()?;
     // The rest in the order of their bits, each there only when returned. `dev_t` is an
     // `i32`, widened as std's `MetadataExt::dev` widens `st_dev`.
-    let dev = if has(proc::ATTR_CMN_DEVID) { Some(fields.u32()? as i32 as u64) } else { None };
+    let dev = if has(proc::ATTR_CMN_DEVID) { Some(i64::from(fields.u32()?.cast_signed()).cast_unsigned()) } else { None };
     let vtype = if has(proc::ATTR_CMN_OBJTYPE) { Some(fields.u32()?) } else { None };
     let modified = if has(proc::ATTR_CMN_MODTIME) { Some(fields.time_ns()?) } else { None };
     let changed = if has(proc::ATTR_CMN_CHGTIME) { Some(fields.time_ns()?) } else { None };

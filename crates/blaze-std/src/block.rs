@@ -101,7 +101,7 @@ impl BlockSize {
     pub const fn new(bytes: u32) -> Option<BlockSize> {
         match NonZeroU32::new(bytes) {
             Some(n) if bytes.is_power_of_two() && bytes >= 512 && bytes <= 65_536 => Some(BlockSize(n)),
-            _ => None,
+            Some(_) | None => None,
         }
     }
 
@@ -219,7 +219,7 @@ pub enum BlockPlant {
 impl Plants for BlockPlant {}
 
 fn whole(addr: usize, len: usize, size: BlockSize, plant: impl Planted<BlockPlant>) -> Result<(), Misaligned> {
-    let n = size.get() as usize;
+    let n = usize::try_from(size.get()).map_err(|_| Misaligned { addr, len, size })?;
     match (addr.checked_rem(n) == Some(0) && len.checked_rem(n) == Some(0) && len > 0)
         || plant.has(BlockPlant::AlignmentNotEnforced)
     {
@@ -314,7 +314,8 @@ impl<'a> AlignedMut<'a> {
         let Some(len) = asked else {
             return Err(Stopped::OutOfMemory { arena, asked: usize::MAX });
         };
-        let layout = Layout::from_size_align(len, size.get() as usize)
+        let align = usize::try_from(size.get()).map_err(|_| Stopped::OutOfMemory { arena, asked: len })?;
+        let layout = Layout::from_size_align(len, align)
             .map_err(|_| Stopped::OutOfMemory { arena, asked: len })?;
         let at: NonNull<u8> = frame.try_alloc_layout(layout).map_err(|_| Stopped::OutOfMemory { arena, asked: len })?;
         // SAFETY: `at` is `len` bytes the frame handed out for `'a` (the frame's borrow), to this
@@ -637,14 +638,14 @@ impl<#[blaze::linear] D: Device, P: Planted<BlockPlant>> Block<D, P> {
 
     /// That `len` blocks at `at` are on the device, in a buffer of `buffer`-byte blocks.
     fn within(&self, op: BlockOp, range: Range, buffer: Option<BlockSize>) -> Result<(), BlockError> {
-        if let Some(buffer) = buffer
-            && !self.facts.logical.divides(buffer)
-        {
-            return Err(self.error(op, Some(range), BlockKind::OtherBlock { buffer, logical: self.facts.logical }));
+        if let Some(buffer) = buffer {
+            if !self.facts.logical.divides(buffer) {
+                return Err(self.error(op, Some(range), BlockKind::OtherBlock { buffer, logical: self.facts.logical }));
+            }
         }
         match range.at.plus(range.len) {
             Some(end) if end.0 <= self.facts.size.0 => Ok(()),
-            _ => Err(self.error(op, Some(range), BlockKind::Past { size: self.facts.size })),
+            Some(_) | None => Err(self.error(op, Some(range), BlockKind::Past { size: self.facts.size })),
         }
     }
 

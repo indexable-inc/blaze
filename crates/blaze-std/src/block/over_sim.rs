@@ -233,7 +233,7 @@ impl<A: Allocator + Clone, P: Planted<BlockModelPlant>> SimBlockIo<A, P> {
                     kind: BlockKind::Past { size: self.total_pages },
                 })
             }
-            _ => Err(BlockError {
+            Some(_) | None => Err(BlockError {
                 device: self.name.clone(),
                 range: Some(Range { at, len: pages }),
                 op,

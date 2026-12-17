@@ -624,7 +624,10 @@ impl Uring {
         } else if res >= 0 && hot.kind == Kind::Accept {
             drop(self.table.accepted(res as u32));
         } else if hot.kind == Kind::Recv && flags & CQE_F_BUFFER != 0 {
-            self.provided.give((flags >> CQE_BUFFER_SHIFT) as u16);
+            let bid = (flags >> CQE_BUFFER_SHIFT) as u16;
+            if bid < RECV_BUFFERS {
+                self.provided.give(bid);
+            }
         }
     }
 
@@ -645,8 +648,22 @@ impl Uring {
             return;
         }
         let (tag, kind) = (hot.tag, hot.kind);
-        // A part of a batched read ends into its batch, told once the batch's last part is in.
         let is_part = kind == Kind::ReadInto && hot.flags & PART != 0;
+        if kind == Kind::Recv {
+            let selected = flags & CQE_F_BUFFER != 0;
+            if (selected && flags >> CQE_BUFFER_SHIFT >= u32::from(RECV_BUFFERS))
+                || (res > 0 && (!selected || res as usize > RECV_BUFFER))
+            {
+                // A multishot receive can still be live. Abandon its storage along with
+                // the ring instead of recycling an unknown buffer or ending it early.
+                self.fail_unsubmitted(&io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid io_uring receive buffer or byte count",
+                ));
+                return;
+            }
+        }
+        // A part of a batched read ends into its batch, told once the batch's last part is in.
         let part = is_part.then(|| self.ops.cold(id).names[3]);
         // A zero-copy send's result carries `CQE_F_MORE` for the notification that follows: it
         // is not a multishot request, and its step says when it is asked again.
@@ -770,10 +787,14 @@ impl Uring {
                 let spawn = Handle::from_bits(hot.of);
                 let stderr = hot.flags & STDERR != 0;
                 if res > 0 {
+                    let Some(bytes) = self.ops.buf(id).get(..res as usize) else {
+                        self.spoil(spawn, "pipe read exceeds its io_uring buffer".to_owned());
+                        return Step::Ends(None);
+                    };
                     if let Some(it) = self.spawns.get_mut(spawn) {
                         let to = if stderr { &mut it.stderr } else { &mut it.stdout };
                         // alloc: the spawn's own output, grown as it comes.
-                        to.extend_from_slice(&self.ops.buf(id)[..res as usize]);
+                        to.extend_from_slice(bytes);
                     }
                     return Step::Again;
                 }
@@ -857,7 +878,7 @@ impl Uring {
                 unflushed(ready, flushes);
                 Step::Ends(Some(Done::Unwatched))
             }
-            1.. => {
+            1.. if res as usize <= buffer.len() => {
                 let done = told(journal.as_ref(), tree.take(&buffer[..res as usize]));
                 ready.push(Completion { tag, done });
                 if !*stopping {

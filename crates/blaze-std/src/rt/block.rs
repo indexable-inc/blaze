@@ -46,9 +46,9 @@ mod darwin {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod glibc {
     use core::ffi::{c_char, c_int};
-    use core::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
+    use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 
-    static ARGC: AtomicIsize = AtomicIsize::new(-1);
+    static ARGC: AtomicI32 = AtomicI32::new(-1);
     static ARGV: AtomicPtr<*const c_char> = AtomicPtr::new(core::ptr::null_mut());
     static ENVP: AtomicPtr<*const c_char> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -61,14 +61,14 @@ mod glibc {
     extern "C" fn capture(argc: c_int, argv: *const *const c_char, envp: *const *const c_char) {
         ARGV.store(argv.cast_mut(), Ordering::Relaxed);
         ENVP.store(envp.cast_mut(), Ordering::Relaxed);
-        ARGC.store(argc as isize, Ordering::Release);
+        ARGC.store(argc, Ordering::Release);
     }
 
     /// `None` when glibc never called [`capture`].
     pub(super) fn get() -> Option<(c_int, *const *const c_char, *const *const c_char)> {
         let argc = ARGC.load(Ordering::Acquire);
         (argc >= 0).then(|| {
-            (argc as c_int, ARGV.load(Ordering::Relaxed).cast_const(), ENVP.load(Ordering::Relaxed).cast_const())
+            (argc, ARGV.load(Ordering::Relaxed).cast_const(), ENVP.load(Ordering::Relaxed).cast_const())
         })
     }
 }
@@ -391,29 +391,23 @@ fn decode() -> Result<&'static Block, String> {
             }
 
             // Leak the single contiguous byte slab once for the process's life.
-            let slab_ptr = slab.as_ptr();
-            let slab_len = slab.len();
-            core::mem::forget(slab);
-            // SAFETY: `slab` was allocated on the process's static heap and forgotten above, so its
-            // `slab_len` bytes stay valid and immutable until the process exits.
-            let static_bytes: &'static [u8] =
-                if slab_len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(slab_ptr, slab_len) } };
+            let static_bytes: &'static [u8] = slab.leak_static();
 
             args.reserve(arg_spans.len());
             for &(start, len) in arg_spans.iter() {
-                if let Some(bytes) = static_bytes.get(start..(start + len))
-                    && let Ok(text) = core::str::from_utf8(bytes)
-                {
-                    args.push(text);
-                }
+                let bytes = static_bytes.get(start..).and_then(|tail| tail.get(..len))
+                    .ok_or_else(|| String::from("bstd::rt: invalid Windows argument span"))?;
+                let text = core::str::from_utf8(bytes)
+                    .map_err(|_| String::from("bstd::rt: invalid UTF-8 in decoded Windows argument"))?;
+                args.push(text);
             }
             env.reserve(env_spans.len());
             for &(start, len) in env_spans.iter() {
-                if let Some(bytes) = static_bytes.get(start..(start + len))
-                    && let Ok(entry) = CStr::from_bytes_with_nul(bytes)
-                {
-                    env.push(entry);
-                }
+                let bytes = static_bytes.get(start..).and_then(|tail| tail.get(..len))
+                    .ok_or_else(|| String::from("bstd::rt: invalid Windows environment span"))?;
+                let entry = CStr::from_bytes_with_nul(bytes)
+                    .map_err(|_| String::from("bstd::rt: invalid NUL in decoded Windows environment entry"))?;
+                env.push(entry);
             }
         }
     }

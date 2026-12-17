@@ -82,10 +82,10 @@ fn scan_escape_len(bytes: &[u8]) -> usize {
                     break;
                 }
             }
-            if let Some(&b) = bytes.get(i)
-                && (0x40..=0x7e).contains(&b)
-            {
-                i += 1;
+            if let Some(&b) = bytes.get(i) {
+                if (0x40..=0x7e).contains(&b) {
+                    i += 1;
+                }
             }
             i
         }
@@ -114,10 +114,10 @@ fn scan_escape_len(bytes: &[u8]) -> usize {
                     break;
                 }
             }
-            if let Some(&b) = bytes.get(i)
-                && (0x30..=0x7e).contains(&b)
-            {
-                i += 1;
+            if let Some(&b) = bytes.get(i) {
+                if (0x30..=0x7e).contains(&b) {
+                    i += 1;
+                }
             }
             i
         }

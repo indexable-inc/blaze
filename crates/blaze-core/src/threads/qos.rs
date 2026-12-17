@@ -95,7 +95,7 @@ impl Qos {
     pub const fn settable(self) -> Qos {
         match self {
             Qos::Unspecified => Qos::Default,
-            other => other,
+            Qos::UserInteractive | Qos::UserInitiated | Qos::Default | Qos::Utility | Qos::Background => self,
         }
     }
 
@@ -106,7 +106,7 @@ impl Qos {
         const fn rank(class: Qos) -> u32 {
             match class {
                 Qos::Unspecified => u32::MAX,
-                other => other.raw(),
+                Qos::UserInteractive | Qos::UserInitiated | Qos::Default | Qos::Utility | Qos::Background => class.raw(),
             }
         }
         rank(self) > rank(other)
@@ -171,14 +171,11 @@ impl Lowered {
 impl Drop for Lowered {
     fn drop(&mut self) {
         let Some((class, relative)) = self.was else { return };
-        // Giving a thread back a class it had is refused only for a class the system no
-        // longer allows the process (none blaze asks for): a typed failure of this job, unless
-        // the thread is unwinding a panic already, which fails the job itself; a second panic
-        // there would abort the process, and the class left lowered slows only this thread.
-        if let Err(error) = set_this_thread(class, relative)
-            && !std::thread::panicking()
-        {
-            panic!("the class the thread had before a stretch lowered to it was not given back: {error}");
+        // Drop can run during unwinding. A refused restore leaves only this thread
+        // lowered, so report the refusal without panicking even if stderr is closed.
+        if let Err(error) = set_this_thread(class, relative) {
+            use std::io::Write as _;
+            _ = writeln!(std::io::stderr().lock(), "blaze: restoring thread QoS failed: {error}");
         }
     }
 }

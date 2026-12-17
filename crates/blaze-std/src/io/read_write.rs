@@ -351,8 +351,8 @@ impl<'b, R: ReadSome> BufReader<'b, R> {
                 Some(at) => (at + 1, true),
                 None => (held.len(), false),
             };
-            if appended + take > most {
-                let room = most - appended;
+            let room = most - appended;
+            if take > room {
                 into.try_extend(&held[..room]).map_err(BufError::Full)?;
                 self.window.consume(room);
                 return Err(BufError::TooLong { most });

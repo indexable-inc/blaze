@@ -313,7 +313,8 @@ impl Channel {
                     if len > most {
                         return Err(ChannelError::TooLong { len, most });
                     }
-                    PREFIX + len as usize
+                    let body = usize::try_from(len).map_err(|_| sys(ChannelOp::Read, Errno::Overflow))?;
+                    body.checked_add(PREFIX).ok_or_else(|| sys(ChannelOp::Read, Errno::Overflow))?
                 }
                 None => PREFIX,
             };
@@ -322,19 +323,20 @@ impl Channel {
             }
             // What the message still lacks, at least: a read takes what is there, up to
             // READ_MOST, so the next messages come in the same call.
-            let ask = (want - into.len()).max(READ_MOST.min(4 * want)).min(READ_MOST);
-            into.reserve(ask);
+            let ask = want.saturating_mul(4).min(READ_MOST);
+            into.try_reserve(ask).map_err(|_| sys(ChannelOp::Read, Errno::NoMem))?;
             let at = into.len();
-            let spare = &mut into.spare_capacity_mut()[..ask];
-            // SAFETY: `read` writes at most `ask` bytes into this spare capacity, which a byte
-            // slice may view as written-to memory: the bytes past what `read` fills are never
-            // read (the length is set to `at + n` alone below).
-            let room = unsafe { core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), ask) };
-            match self.end.read_some(room, deadline, clock)? {
-                Read::Bytes(n) => {
-                    // SAFETY: `read` initialised `n <= ask` bytes from `at`, within capacity.
-                    unsafe { into.set_len(at + n) };
-                }
+            // read_some takes initialized bytes. Keep only the bytes read, including
+            // when the call returns a deadline, EOF or an error.
+            into.resize(at + ask, 0);
+            let read = self.end.read_some(&mut into.as_mut_slice()[at..], deadline, clock);
+            let filled = match &read {
+                Ok(Read::Bytes(n)) => *n,
+                Ok(Read::Deadline | Read::Closed) | Err(_) => 0,
+            };
+            into.truncate(at + filled);
+            match read? {
+                Read::Bytes(_) => {}
                 Read::Deadline => return Ok(Message::Deadline),
                 Read::Closed if into.is_empty() => return Ok(Message::Closed),
                 Read::Closed => return Err(ChannelError::Torn { have: into.len(), want }),

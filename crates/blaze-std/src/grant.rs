@@ -442,6 +442,12 @@ impl<'g> Granting<'g> {
         self.given.spec.alloc()
     }
 
+    fn failed(&self, why: &dyn fmt::Display) -> Want {
+        let mut said = String::new_in(self.alloc());
+        blaze_text::PutDisplay::put_display(&mut said, why);
+        Want::Failed(said)
+    }
+
     /// The spec's grant of this parameter's name (of the member's, for a [`Many`]'s member).
     pub fn granted(&self) -> Option<&'g Granted<LaunchAlloc>> {
         self.given.spec.get().grant(self.member.unwrap_or(self.name))
@@ -610,16 +616,11 @@ fn granted_dir(from: &Granting<'_>, wants_write: bool) -> Result<Dir<ReadWrite>,
         return Err(Want::Widens);
     }
     let fs = io.need_fs().map_err(Want::NotOffered)?;
-    let failed = |why: &dyn fmt::Display| {
-        let mut said = String::new_in(from.alloc());
-        blaze_text::PutDisplay::put_display(&mut said, why);
-        Want::Failed(said)
-    };
     if path.as_str() == START_FOLDER {
         return Ok(fs.root());
     }
-    let path = Path::new(path.as_str()).map_err(|why| failed(&why))?;
-    fs.open_dir(from.cx, &path).map_err(|why| failed(&why))
+    let path = Path::new(path.as_str()).map_err(|why| from.failed(&why))?;
+    fs.open_dir(from.cx, &path).map_err(|why| from.failed(&why))
 }
 
 impl Grant for Dir<ReadOnly> {
@@ -646,10 +647,7 @@ impl Grant for crate::net::Net {
         let (scope, io) = from.scope("net")?;
         let Scope::Net { at, listen } = scope else { return Err(Want::WrongKind { given: scope.kind_name() }) };
         let net = io.need_net().map_err(Want::NotOffered)?;
-        let at = match HostPort::parse(at.as_str()) {
-            Ok(at) => Addr::Tcp(at),
-            Err(_) => unreachable!("a spec's endpoint was checked as it was read"),
-        };
+        let at = Addr::Tcp(HostPort::parse(at.as_str()).map_err(|why| from.failed(&why))?);
         Ok(match listen {
             true => net.listen_only(&at),
             false => net.connect_only(&at),
@@ -666,10 +664,7 @@ impl Grant for crate::env::Env {
         let env = io.need_env().map_err(Want::NotOffered)?;
         let mut kept = Vec::with_capacity_in(names.len(), from.alloc());
         for name in names.iter() {
-            match crate::env::VarName::new(name.as_str()) {
-                Ok(name) => kept.push(name),
-                Err(_) => unreachable!("a spec's variable names were checked as it was read"),
-            }
+            kept.push(crate::env::VarName::new(name.as_str()).map_err(|why| from.failed(&why))?);
         }
         Ok(env.only(&kept))
     }
@@ -696,7 +691,9 @@ macro_rules! whole {
                     Scope::Whole { capability, device: Some(_) } if capability.as_str() == $name => {
                         Err(Want::WrongKind { given: "device" })
                     }
-                    _ => Err(Want::WrongKind { given: scope.kind_name() }),
+                    Scope::Dir { .. } | Scope::Net { .. } | Scope::Env { .. } | Scope::Whole { .. } => {
+                        Err(Want::WrongKind { given: scope.kind_name() })
+                    }
                 }
             }
         }
@@ -746,7 +743,9 @@ impl Grant for crate::procs::hermetic::Hermetic {
                     Scope::Whole { capability, device: Some(_) } if capability.as_str() == "hermetic" => {
                         return Err(Want::WrongKind { given: "device" });
                     }
-                    _ => return Err(Want::WrongKind { given: scope.kind_name() }),
+                    Scope::Dir { .. } | Scope::Net { .. } | Scope::Env { .. } | Scope::Whole { .. } => {
+                        return Err(Want::WrongKind { given: scope.kind_name() });
+                    }
                 }
             }
         };

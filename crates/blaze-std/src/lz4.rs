@@ -376,10 +376,10 @@ fn compress_block_into_cursor<A: Allocator>(
     let mf_limit = input.len() - MFLIMIT;
     let match_limit = input.len() - LASTLITERALS;
 
-    if let Some(seq0) = read_u32_le_fast(input, 0)
-        && let Some(slot) = table.get_mut(match_hash(seq0, HASH_PRIME))
-    {
-        *slot = 0;
+    if let Some(seq0) = read_u32_le_fast(input, 0) {
+        if let Some(slot) = table.get_mut(match_hash(seq0, HASH_PRIME)) {
+            *slot = 0;
+        }
     }
 
     let mut anchor: usize = 0;
@@ -432,13 +432,13 @@ fn compress_block_into_cursor<A: Allocator>(
         }
 
         let max_extra = match_limit.saturating_sub(ip + match_len);
-        if max_extra > 0
-            && let (Some(a), Some(b)) = (
+        if max_extra > 0 {
+            if let (Some(a), Some(b)) = (
                 input.get(cand + match_len..cand + match_len + max_extra),
                 input.get(ip + match_len..match_limit),
-            )
-        {
-            match_len += count_match(a, b);
+            ) {
+                match_len += count_match(a, b);
+            }
         }
 
         let lit_len = ip - anchor;
@@ -478,11 +478,12 @@ fn compress_block_into_cursor<A: Allocator>(
             break;
         }
 
-        if let Some(prev_idx) = ip.checked_sub(2)
-            && let Some(prev_seq) = read_u32_le_fast(input, prev_idx)
-            && let Some(slot) = table.get_mut(match_hash(prev_seq, HASH_PRIME))
-        {
-            *slot = u32::try_from(prev_idx).unwrap_or(0);
+        if let Some(prev_idx) = ip.checked_sub(2) {
+            if let Some(prev_seq) = read_u32_le_fast(input, prev_idx) {
+                if let Some(slot) = table.get_mut(match_hash(prev_seq, HASH_PRIME)) {
+                    *slot = u32::try_from(prev_idx).unwrap_or(0);
+                }
+            }
         }
     }
 
@@ -647,7 +648,7 @@ fn decompress_block_into<A: Allocator>(
                 Some(block_max) if block_max <= 256 * 1024 => {
                     input.len().saturating_mul(255).min(block_max).min(max_growth)
                 }
-                _ => input.len().saturating_mul(4).max(4096).min(max_growth).min(1 << 20),
+                Some(_) | None => input.len().saturating_mul(4).max(4096).min(max_growth).min(1 << 20),
             },
         };
         cur.try_reserve(initial.saturating_add(32))?;
@@ -820,10 +821,10 @@ pub fn compress_frame_in<A: Allocator + Copy>(
         out.try_extend_from_slice(&[0u8; 4])?;
         let payload_start = out.len();
 
-        let compressed_len = if chunk.len() > MFLIMIT
-            && let Some(ref mut tvec) = table_vec
-            && let Ok(table_arr) = <&mut [u32; HASH_SIZE]>::try_from(tvec.as_mut_slice())
-        {
+        let compressed_len = if chunk.len() > MFLIMIT {
+            let tvec = table_vec.as_mut().ok_or(Lz4Error::Truncated)?;
+            let table_arr: &mut [u32; HASH_SIZE] =
+                tvec.as_mut_slice().try_into().map_err(|_| Lz4Error::Truncated)?;
             table_arr.fill(0);
             let mut cur = out.byte_cursor();
             let fitted = compress_block_into_cursor(chunk, &mut cur, table_arr, chunk.len() - 1)?;
@@ -841,7 +842,7 @@ pub fn compress_frame_in<A: Allocator + Copy>(
                     limit: block_max,
                 })?
             }
-            _ => {
+            Some(_) | None => {
                 let size_u32 = u32::try_from(chunk.len()).map_err(|_| Lz4Error::BlockTooLarge {
                     size: chunk.len(),
                     limit: block_max,

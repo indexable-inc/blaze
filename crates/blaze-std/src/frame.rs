@@ -353,7 +353,7 @@ impl ColumnData {
 
     #[must_use]
     pub fn from_str_slice(vals: &[&str]) -> Self using alloc: Alloc<'_> {
-        let total_bytes: usize = vals.iter().map(|s| s.len()).sum();
+        let total_bytes = vals.iter().fold(0usize, |total, s| total.saturating_add(s.len()));
         let mut offsets = Vec::with_capacity(vals.len() + 1);
         let mut data = Vec::with_capacity(total_bytes);
         offsets.push(0u32);
@@ -367,6 +367,12 @@ impl ColumnData {
         Self::Str { offsets, data }
     }
 
+    fn str_bytes<'a>(offsets: &[u32], data: &'a [u8], row: usize) -> Option<&'a [u8]> {
+        let start = usize::try_from(*offsets.get(row)?).ok()?;
+        let end = usize::try_from(*offsets.get(row.checked_add(1)?)?).ok()?;
+        data.get(start..end)
+    }
+
     #[must_use]
     pub fn get(&self, row: usize) -> Option<ScalarRef<'_>> {
         match self {
@@ -374,9 +380,7 @@ impl ColumnData {
             Self::Float64(v) => v.as_slice().get(row).copied().map(ScalarRef::Float64),
             Self::Bool(v) => v.as_slice().get(row).copied().map(ScalarRef::Bool),
             Self::Str { offsets, data } => {
-                let start = usize::try_from(*offsets.as_slice().get(row)?).ok()?;
-                let end = usize::try_from(*offsets.as_slice().get(row + 1)?).ok()?;
-                let slice = data.as_slice().get(start..end)?;
+                let slice = Self::str_bytes(offsets.as_slice(), data.as_slice(), row)?;
                 let s = core::str::from_utf8(slice).ok()?;
                 Some(ScalarRef::Str(s))
             }
@@ -405,19 +409,13 @@ impl ColumnData {
             Self::Float64(v) => Self::Float64(gather_values(v.as_slice(), indices, 0.0)),
             Self::Bool(v) => Self::Bool(gather_values(v.as_slice(), indices, false)),
             Self::Str { offsets, data } => {
-                let offs = offsets.as_slice();
-                let bytes = data.as_slice();
                 let mut out_offs = Vec::with_capacity(indices.len() + 1);
                 let mut out_data = Vec::new();
                 out_offs.push(0u32);
                 for &idx in indices {
-                    if let (Some(&s), Some(&e)) = (offs.get(idx), offs.get(idx + 1)) {
-                        let start = usize::try_from(s).unwrap_or(0);
-                        let end = usize::try_from(e).unwrap_or(start);
-                        if let Some(seg) = bytes.get(start..end) {
-                            for &b in seg {
-                                out_data.push(b);
-                            }
+                    if let Some(seg) = Self::str_bytes(offsets.as_slice(), data.as_slice(), idx) {
+                        for &b in seg {
+                            out_data.push(b);
                         }
                     }
                     let end = u32::try_from(out_data.len()).unwrap_or(u32::MAX);
@@ -438,8 +436,12 @@ impl ColumnData {
             Self::Float64(v) => Self::from_f64_slice(&v.as_slice()[..take]),
             Self::Bool(v) => Self::from_bool_slice(&v.as_slice()[..take]),
             Self::Str { offsets, data } => {
+                let Some(&end) = offsets.as_slice().get(take) else {
+                    // An empty offset vector lacks even the zero-row sentinel.
+                    return Self::from_str_slice(&[]);
+                };
                 let out_offs = Vec::from_slice(&offsets.as_slice()[..=take]);
-                let byte_end = usize::try_from(offsets.as_slice()[take]).unwrap_or(0).min(data.len());
+                let byte_end = usize::try_from(end).unwrap_or(0).min(data.len());
                 let out_data = Vec::from_slice(&data.as_slice()[..byte_end]);
                 Self::Str { offsets: out_offs, data: out_data }
             }
@@ -1672,17 +1674,17 @@ fn fold_and_fuse(
                 return plan.push_node(PlanOp::Empty { schema });
             }
             // Fuse stacked Pure Filter(Filter(inner, p1), p2) into Filter(inner, p1 && p2).
-            if let Some(PlanOp::Filter { input: grand, pred: inner_pred }) = plan.node(child)
-                && inner_pred.purity == Purity::Pure
-            {
-                let grand_id = *grand;
-                let inner_expr = inner_pred.expr;
-                let fused = plan.and(inner_expr, folded_expr);
-                let fused = const_fold_expr(plan, fused, stats);
-                stats.fused_passes += 1;
-                return plan.push_node(
-                    PlanOp::Filter { input: grand_id, pred: PurePred::pure(fused) },
-                );
+            if let Some(PlanOp::Filter { input: grand, pred: inner_pred }) = plan.node(child) {
+                if inner_pred.purity == Purity::Pure {
+                    let grand_id = *grand;
+                    let inner_expr = inner_pred.expr;
+                    let fused = plan.and(inner_expr, folded_expr);
+                    let fused = const_fold_expr(plan, fused, stats);
+                    stats.fused_passes += 1;
+                    return plan.push_node(
+                        PlanOp::Filter { input: grand_id, pred: PurePred::pure(fused) },
+                    );
+                }
             }
             plan.push_node(
                 PlanOp::Filter { input: child, pred: PurePred::pure(folded_expr) },
@@ -2543,17 +2545,16 @@ fn exec_node(
                 return Err(FrameError { message: msg });
             };
             let mut columns = Vec::new();
+            stats.rows_scanned = stats.rows_scanned.saturating_add(df.row_count());
             match projected_cols {
                 None => {
-                    stats.columns_scanned += df.col_count();
-                    stats.rows_scanned += df.row_count();
+                    stats.columns_scanned = stats.columns_scanned.saturating_add(df.col_count());
                     for c in df.columns() {
                         columns.push(c.clone_in());
                     }
                 }
                 Some(cols) => {
-                    stats.columns_scanned += cols.len();
-                    stats.rows_scanned += df.row_count();
+                    stats.columns_scanned = stats.columns_scanned.saturating_add(cols.len());
                     for &c_idx in cols.iter() {
                         let Some(col) = df.column(c_idx) else {
                             columns.drop_with_alloc_elems(alloc);
@@ -2621,7 +2622,10 @@ fn exec_node(
                 child.free();
                 return Err(FrameError::new_in("sort column index out of bounds"));
             };
-            let mut perm = Vec::with_capacity(child.row_count());
+            let Ok(mut perm) = Vec::try_with_capacity(child.row_count()) else {
+                child.free();
+                return Err(FrameError::new_in("cannot allocate sort permutation"));
+            };
             for i in 0..child.row_count() {
                 perm.push(i);
             }
@@ -2632,7 +2636,7 @@ fn exec_node(
                 let primary = if *desc { ord.reverse() } else { ord };
                 match primary {
                     Ordering::Equal => a.cmp(&b),
-                    other => other,
+                    Ordering::Less | Ordering::Greater => primary,
                 }
             });
             let out = child.gather_rows_in(perm.as_slice());
@@ -2649,7 +2653,9 @@ fn exec_node(
                     return Err(e);
                 }
             };
-            stats.rows_entering_join += lhs.row_count() + rhs.row_count();
+            stats.rows_entering_join = stats.rows_entering_join
+                .saturating_add(lhs.row_count())
+                .saturating_add(rhs.row_count());
             let res = exec_hash_join(&lhs, &rhs, *left_key, *right_key, *build_side);
             lhs.free();
             rhs.free();
@@ -2662,6 +2668,18 @@ fn exec_node(
             res
         }
     }
+}
+
+// A null column can describe usize::MAX rows without allocating row storage.
+fn hash_heads(rows: usize) -> Result<Vec<usize>, FrameError> using alloc: Alloc<'_> {
+    let cap = rows.checked_mul(2)
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or_else(|| FrameError::new_in("hash table capacity overflow"))?
+        .max(8);
+    let mut heads = Vec::try_with_capacity(cap)
+        .map_err(|_| FrameError::new_in("cannot allocate hash table buckets"))?;
+    heads.resize(cap, 0usize);
+    Ok(heads)
 }
 
 /// Vectorized open-addressed hash join building on `build_side` and probing with the opposite side.
@@ -2685,14 +2703,21 @@ fn exec_hash_join(
     };
 
     let mut pairs: Vec<(usize, usize)> = Vec::new();
-
     if build_rows > 0 && probe_rows > 0 {
-        let cap = (build_rows.saturating_mul(2)).next_power_of_two().max(8);
-        let mask = cap - 1;
         // Bucket head index (+1, 0 = empty) and per-row intrusive next pointer (+1, 0 = end).
-        let mut heads = Vec::with_capacity(cap);
-        heads.resize(cap, 0usize);
-        let mut next = Vec::with_capacity(build_rows);
+        let mut heads = match hash_heads(build_rows) {
+            Ok(heads) => heads,
+            Err(error) => {
+                pairs.free();
+                return Err(error);
+            }
+        };
+        let mask = heads.len() - 1;
+        let Ok(mut next) = Vec::try_with_capacity(build_rows) else {
+            heads.free();
+            pairs.free();
+            return Err(FrameError::new_in("cannot allocate join row links"));
+        };
         next.resize(build_rows, 0usize);
 
         // Build hash table in reverse so bucket chains preserve original row order.
@@ -2784,15 +2809,15 @@ fn exec_group_agg(
         }
     }
 
+    let mut heads = hash_heads(input.row_count())?;
+    let mask = heads.len() - 1;
+    // Row -> group_id mapping.
+    let Ok(mut row_group) = Vec::try_with_capacity(input.row_count()) else {
+        heads.free();
+        return Err(FrameError::new_in("cannot allocate group row indices"));
+    };
     // Representative row index for each distinct group (preserving first-seen order).
     let mut group_rep = Vec::new();
-    // Row -> group_id mapping.
-    let mut row_group = Vec::with_capacity(input.row_count());
-
-    let cap = (input.row_count().saturating_mul(2)).next_power_of_two().max(8);
-    let mask = cap - 1;
-    let mut heads = Vec::with_capacity(cap);
-    heads.resize(cap, 0usize);
     let mut next_group = Vec::new();
 
     for row in 0..input.row_count() {
@@ -2842,7 +2867,12 @@ fn exec_group_agg(
 
     // Emit key columns by gathering representative rows.
     for &k in keys {
-        let col = input.column(k).expect("validated key col");
+        let Some(col) = input.column(k) else {
+            out_cols.drop_with_alloc_elems(alloc);
+            group_rep.free();
+            row_group.free();
+            return Err(FrameError::new_in("group_agg key column out of bounds"));
+        };
         out_cols.push(
             Column {
                 name: String::from_str(col.name.as_str()),
@@ -2853,7 +2883,12 @@ fn exec_group_agg(
 
     // Compute each aggregate in a single columnar pass.
     for spec in aggs {
-        let src = input.column(spec.col).expect("validated agg col");
+        let Some(src) = input.column(spec.col) else {
+            out_cols.drop_with_alloc_elems(alloc);
+            group_rep.free();
+            row_group.free();
+            return Err(FrameError::new_in("group_agg aggregate column out of bounds"));
+        };
         let data = match spec.op {
             AggOp::Count => {
                 let mut counts = Vec::with_capacity(num_groups);
@@ -3037,7 +3072,8 @@ fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
     let b_trunc = b as i64;
     match a.cmp(&b_trunc) {
         Ordering::Equal => (0.0_f64).total_cmp(&(b - (b_trunc as f64))),
-        other => other,
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
     }
 }
 

@@ -112,7 +112,7 @@ pub(crate) fn split_word_tokens<'a, A: Allocator>(
             (WordKind::Punct, _) | (_, WordKind::Punct) => true,
             (WordKind::Word, WordKind::Word) => false,
             (WordKind::Space, WordKind::Space) => prev_nl || ch == '\n',
-            _ => true,
+            (WordKind::Word, WordKind::Space) | (WordKind::Space, WordKind::Word) => true,
         };
         if split {
             if let Some(slice) = text.get(start..idx) {

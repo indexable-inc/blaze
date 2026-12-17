@@ -719,7 +719,10 @@ impl Io {
         let ns = u64::try_from(self.now().saturating_sub(began).as_nanos()).unwrap_or(u64::MAX);
         cx.on_worker(|w| w.meter().call_took(kind, ns));
         Some(Ok(match read {
-            LentRead::Read { len } => ReadAllLent::Read(len as usize),
+            LentRead::Read { len } => match usize::try_from(len) {
+                Ok(len) => ReadAllLent::Read(len),
+                Err(_) => return Some(Err(Stopped::OutOfMemory { arena, asked: usize::MAX })),
+            },
             LentRead::NoRoom { len } => {
                 let asked = usize::try_from(len).unwrap_or(usize::MAX);
                 return Some(Err(Stopped::OutOfMemory { arena, asked }));

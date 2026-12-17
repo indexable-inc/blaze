@@ -510,8 +510,8 @@ impl Listener {
         let (io, tag) = (listening.io.clone(), listening.tag);
         let _ = io.submit(|_| Effect::Unlisten { tag });
         let most = io.limits().close_most;
-        let mut accepted = 0;
-        while accepted <= most {
+        let mut accepted = 0usize;
+        loop {
             let done = match cx.wait(&io, tag, Ends::Stream) {
                 Ok(done) => done,
                 Err(stopped) => {
@@ -522,9 +522,13 @@ impl Listener {
             match done {
                 Done::Unlistened => return Ok(()),
                 Done::Accepted { conn } => {
-                    accepted += 1;
                     let hangup = io.submit(|tag| Effect::Hangup { conn, tag });
                     io.forget(hangup, Ends::Once);
+                    if accepted == most {
+                        accepted = accepted.saturating_add(1);
+                        break;
+                    }
+                    accepted += 1;
                 }
                 done => return Err(unexpected(NetOp::Close, &self.at, done)),
             }
@@ -601,7 +605,7 @@ impl<'buf> pending::Complete<'buf> for ReadInto<'buf> {
         match self {
             ReadInto::Refused(err) => Err(err),
             ReadInto::InFlight { peer, budget, most } => match done {
-                Ok(Done::Read(bytes)) if bytes.len() <= most => {
+                Ok(Done::Read(bytes)) if bytes.len() <= most && bytes.len() <= into.len() => {
                     into[..bytes.len()].copy_from_slice(&bytes);
                     if let Some(budget) = budget {
                         budget.give_back((most - bytes.len()) as u64);
@@ -682,7 +686,11 @@ impl Conn {
     pub fn send_vectored(&self, cx: &Cx, parts: &[&[u8]]) -> Result<(), NetError> {
         cx.stopped_by(self.link.io.now())
             .map_err(|stopped| error(NetOp::Send, &self.peer, NetKind::Stopped(stopped)))?;
-        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let out_of_memory = |asked| error(NetOp::Send, &self.peer, NetKind::Stopped(
+            Stopped::OutOfMemory { arena: "bstd::net send_vectored", asked },
+        ));
+        let total = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len()))
+            .ok_or_else(|| out_of_memory(usize::MAX))?;
         let asked = total as u64;
         let after = self.link.io.plant() == Plant::BudgetCheckedAfter;
         let budget = self.budget.as_deref();
@@ -690,7 +698,13 @@ impl Conn {
             budget.take(asked).map_err(|short| error(NetOp::Send, &self.peer, NetKind::OverLimit(short)))?;
         }
         // alloc: the effect's bytes, filled once directly from `parts`.
-        let mut bytes = Vec::with_capacity(total);
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(total).is_err() {
+            if let Some(budget) = budget.filter(|_| !after) {
+                budget.give_back(asked);
+            }
+            return Err(out_of_memory(total));
+        }
         for part in parts {
             bytes.extend_from_slice(part);
         }

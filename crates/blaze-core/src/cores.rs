@@ -220,7 +220,7 @@ pub fn parse(value: Option<&std::ffi::OsStr>) -> Result<Setting, CoresError> {
         _ => match text.parse::<usize>().ok().and_then(NonZero::new) {
             Some(n) if text.bytes().all(|it| it.is_ascii_digit()) => Ok(Setting::Exactly(n)),
             // alloc: error path, once
-            _ => Err(CoresError::Invalid { value: text.to_owned() }),
+            Some(_) | None => Err(CoresError::Invalid { value: text.to_owned() }),
         },
     }
 }

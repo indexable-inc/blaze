@@ -545,12 +545,11 @@ pub fn analyze_in<A: Allocator + Copy>(summary: &ProfileSummary<A>, alloc: A) ->
     let mut out = Vec::new_in(alloc);
 
     // 1. Critical path: hottest span > 25% of wall_ns -> exact share + Amdahl max speedup.
-    if summary.wall_ns > 0
-        && let Some(top) = summary.top_spans.iter().max_by(|a, b| {
-            a.wall_ns.cmp(&b.wall_ns).then_with(|| b.path.as_str().cmp(a.path.as_str()))
-        })
-        && u128::from(top.wall_ns) * 100 > u128::from(summary.wall_ns) * 25
-    {
+    let top = summary.top_spans.iter().max_by(|a, b| {
+        a.wall_ns.cmp(&b.wall_ns).then_with(|| b.path.as_str().cmp(a.path.as_str()))
+    });
+    let critical = top.filter(|span| summary.wall_ns > 0 && u128::from(span.wall_ns) * 4 > u128::from(summary.wall_ns));
+    if let Some(top) = critical {
         let share = pct_of(top.wall_ns, summary.wall_ns);
         let severity = if share >= 50 { Severity::High } else { Severity::Medium };
         out.push(Advice {

@@ -154,10 +154,8 @@ impl Dir<ReadWrite> {
         let key = self.beneath(path);
         cx.stopped_by(self.io.now())
             .map_err(|s| FsError::new(FsOp::Publish, &key, FsKind::Stopped(s)))?;
-        if let Some(quota) = self.quota.as_deref()
-            && let Err(over) = quota.take(room)
-        {
-            return Err(FsError::new(FsOp::Publish, &key, FsKind::OverQuota(over)));
+        if let Some(quota) = self.quota.as_deref() {
+            quota.take(room).map_err(|over| FsError::new(FsOp::Publish, &key, FsKind::OverQuota(over)))?;
         }
         let fresh = self.io.fresh();
         let unique = if self.io.is_sim() {
@@ -598,12 +596,12 @@ mod tests {
                             // has already submitted a concurrent `Rename` may appear after a crash.
                             let mut next_allowed = alloc::vec![Some(actor.payload.clone())];
                             let other_slot = 1 - slot;
-                            if let Some(other) = actors[other_slot].as_ref()
-                                && other.renamed_submitted
-                            {
-                                let cand = Some(other.payload.clone());
-                                if !next_allowed.contains(&cand) {
-                                    next_allowed.push(cand);
+                            if let Some(other) = actors[other_slot].as_ref() {
+                                if other.renamed_submitted {
+                                    let cand = Some(other.payload.clone());
+                                    if !next_allowed.contains(&cand) {
+                                        next_allowed.push(cand);
+                                    }
                                 }
                             }
                             allowed = next_allowed;

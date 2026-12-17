@@ -237,7 +237,12 @@ impl<A: Allocator> PartialEq for RpcRequest<A> {
                 RpcRequest::Annotate { tag: t1, note: n1 },
                 RpcRequest::Annotate { tag: t2, note: n2 },
             ) => t1 == t2 && n1 == n2,
-            _ => false,
+            (
+                RpcRequest::Status | RpcRequest::SetProfiling { .. } | RpcRequest::Snapshot { .. }
+                | RpcRequest::ListSnapshots { .. } | RpcRequest::GetSnapshot { .. }
+                | RpcRequest::Analyze { .. } | RpcRequest::Annotate { .. },
+                _,
+            ) => false,
         }
     }
 }
@@ -265,7 +270,7 @@ impl<A: Allocator> PartialEq for SnapshotMeta<A> {
             && match (&self.top_advice, &other.top_advice) {
                 (Some(a), Some(b)) => a == b,
                 (None, None) => true,
-                _ => false,
+                (Some(_), None) | (None, Some(_)) => false,
             }
     }
 }
@@ -329,7 +334,12 @@ impl<A: Allocator> PartialEq for RpcResponse<A> {
                 RpcResponse::Error { code: c1, message: m1 },
                 RpcResponse::Error { code: c2, message: m2 },
             ) => c1 == c2 && m1 == m2,
-            _ => false,
+            (
+                RpcResponse::Status(_) | RpcResponse::ProfilingSet { .. } | RpcResponse::Snapshot(_)
+                | RpcResponse::Snapshots(_) | RpcResponse::Analysis { .. }
+                | RpcResponse::Annotated { .. } | RpcResponse::Error { .. },
+                _,
+            ) => false,
         }
     }
 }
@@ -688,55 +698,76 @@ impl<'a, A: Allocator> CborDec<'a, A> {
     }
 
     fn start_array_exact(&mut self, expected: usize, what: &'static str) -> Result<(), RpcError> {
-        match self.next_event()? {
-            Event::StartList { len } if len == expected => Ok(()),
-            _ => Err(RpcError::InvalidValue { what }),
+        let Event::StartList { len } = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if len != expected {
+            return Err(RpcError::InvalidValue { what });
         }
+        Ok(())
     }
 
     fn start_array_bounded(&mut self, max: usize, what: &'static str) -> Result<usize, RpcError> {
-        match self.next_event()? {
-            Event::StartList { len } if len <= max => Ok(len),
-            _ => Err(RpcError::InvalidValue { what }),
+        let Event::StartList { len } = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if len > max {
+            return Err(RpcError::InvalidValue { what });
         }
+        Ok(len)
     }
 
     fn opt_array_exact(&mut self, expected: usize, what: &'static str) -> Result<bool, RpcError> {
-        match self.next_event()? {
-            Event::Null => Ok(false),
-            Event::StartList { len } if len == expected => Ok(true),
-            _ => Err(RpcError::InvalidValue { what }),
+        let event = self.next_event()?;
+        if let Event::Null = event {
+            return Ok(false);
         }
+        let Event::StartList { len } = event else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if len != expected {
+            return Err(RpcError::InvalidValue { what });
+        }
+        Ok(true)
     }
 
     fn opt_array_bounded(&mut self, max: usize, what: &'static str) -> Result<Option<usize>, RpcError> {
-        match self.next_event()? {
-            Event::Null => Ok(None),
-            Event::StartList { len } if len <= max => Ok(Some(len)),
-            _ => Err(RpcError::InvalidValue { what }),
+        let event = self.next_event()?;
+        if let Event::Null = event {
+            return Ok(None);
         }
+        let Event::StartList { len } = event else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if len > max {
+            return Err(RpcError::InvalidValue { what });
+        }
+        Ok(Some(len))
     }
 
     fn end_array(&mut self) -> Result<(), RpcError> {
-        match self.next_event()? {
-            Event::EndList => Ok(()),
-            _ => Err(RpcError::InvalidValue { what: "array end" }),
-        }
+        let Event::EndList = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what: "array end" });
+        };
+        Ok(())
     }
 
     fn u64(&mut self) -> Result<u64, RpcError> {
-        match self.next_event()? {
-            Event::Int(n) => n.as_u64().ok_or(RpcError::InvalidValue { what: "u64" }),
-            _ => Err(RpcError::InvalidValue { what: "u64" }),
-        }
+        let Event::Int(n) = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what: "u64" });
+        };
+        n.as_u64().ok_or(RpcError::InvalidValue { what: "u64" })
     }
 
     fn opt_u64(&mut self) -> Result<Option<u64>, RpcError> {
-        match self.next_event()? {
-            Event::Null => Ok(None),
-            Event::Int(n) => n.as_u64().map(Some).ok_or(RpcError::InvalidValue { what: "optional u64" }),
-            _ => Err(RpcError::InvalidValue { what: "optional u64" }),
+        let event = self.next_event()?;
+        if let Event::Null = event {
+            return Ok(None);
         }
+        let Event::Int(n) = event else {
+            return Err(RpcError::InvalidValue { what: "optional u64" });
+        };
+        n.as_u64().map(Some).ok_or(RpcError::InvalidValue { what: "optional u64" })
     }
 
     fn u32(&mut self) -> Result<u32, RpcError> {
@@ -748,32 +779,38 @@ impl<'a, A: Allocator> CborDec<'a, A> {
     }
 
     fn i64(&mut self) -> Result<i64, RpcError> {
-        match self.next_event()? {
-            Event::Int(n) => n.as_i64().ok_or(RpcError::InvalidValue { what: "i64" }),
-            _ => Err(RpcError::InvalidValue { what: "i64" }),
-        }
+        let Event::Int(n) = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what: "i64" });
+        };
+        n.as_i64().ok_or(RpcError::InvalidValue { what: "i64" })
     }
 
     fn bool(&mut self) -> Result<bool, RpcError> {
-        match self.next_event()? {
-            Event::Bool(b) => Ok(b),
-            _ => Err(RpcError::InvalidValue { what: "bool" }),
-        }
+        let Event::Bool(b) = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what: "bool" });
+        };
+        Ok(b)
     }
 
     fn opt_bool(&mut self) -> Result<Option<bool>, RpcError> {
-        match self.next_event()? {
-            Event::Null => Ok(None),
-            Event::Bool(b) => Ok(Some(b)),
-            _ => Err(RpcError::InvalidValue { what: "optional bool" }),
+        let event = self.next_event()?;
+        if let Event::Null = event {
+            return Ok(None);
         }
+        let Event::Bool(b) = event else {
+            return Err(RpcError::InvalidValue { what: "optional bool" });
+        };
+        Ok(Some(b))
     }
 
     fn string_in<B: Allocator>(&mut self, max: usize, what: &'static str, alloc: B) -> Result<String<B>, RpcError> {
-        match self.next_event()? {
-            Event::Text(s) if s.len() <= max => Ok(String::from_str_in(s, alloc)),
-            _ => Err(RpcError::InvalidValue { what }),
+        let Event::Text(s) = self.next_event()? else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if s.len() > max {
+            return Err(RpcError::InvalidValue { what });
         }
+        Ok(String::from_str_in(s, alloc))
     }
 
     fn opt_string_in<B: Allocator>(
@@ -782,11 +819,17 @@ impl<'a, A: Allocator> CborDec<'a, A> {
         what: &'static str,
         alloc: B,
     ) -> Result<Option<String<B>>, RpcError> {
-        match self.next_event()? {
-            Event::Null => Ok(None),
-            Event::Text(s) if s.len() <= max => Ok(Some(String::from_str_in(s, alloc))),
-            _ => Err(RpcError::InvalidValue { what }),
+        let event = self.next_event()?;
+        if let Event::Null = event {
+            return Ok(None);
         }
+        let Event::Text(s) = event else {
+            return Err(RpcError::InvalidValue { what });
+        };
+        if s.len() > max {
+            return Err(RpcError::InvalidValue { what });
+        }
+        Ok(Some(String::from_str_in(s, alloc)))
     }
 }
 
@@ -1649,7 +1692,7 @@ impl<A: Allocator + Copy> RpcAgent<A> {
                         let advice = analyze_in(&latest.summary, self.alloc);
                         RpcResponse::Analysis { snapshot_id: latest.id, advice }
                     }
-                    _ => {
+                    (Some(_), _) | (None, None) => {
                         let summary = self.build_summary(uptime_ns, report);
                         let advice = analyze_in(&summary, self.alloc);
                         RpcResponse::Analysis { snapshot_id: 0, advice }

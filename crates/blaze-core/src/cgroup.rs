@@ -585,7 +585,7 @@ fn ready(own: &Path) -> io::Result<()> {
                 ),
             )
         }
-        _ => error,
+        Some(_) | None => error,
     })
 }
 

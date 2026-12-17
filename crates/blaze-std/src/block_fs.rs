@@ -711,10 +711,10 @@ fn decode_dir_stream(stream: &[u8]) -> Result<Vec<(String, InodeId)>, FsError> {
     let mut prev: Option<&str> = None;
     for i in 0..count {
         let (name, ino) = read_dir_record(stream, header_len, i)?;
-        if let Some(p) = prev
-            && name.as_bytes() <= p.as_bytes()
-        {
-            return Err(FsError::Corrupt("directory entries not strictly sorted"));
+        if let Some(p) = prev {
+            if name.as_bytes() <= p.as_bytes() {
+                return Err(FsError::Corrupt("directory entries not strictly sorted"));
+            }
         }
         prev = Some(name);
         out.push((String::from(name), ino));
@@ -765,18 +765,18 @@ fn bitmap_pos(lba: Lba, total_blocks: u64) -> Option<(usize, u32)> {
 }
 
 fn bitmap_set(bm: &mut [u64; BITMAP_WORDS], lba: Lba, total_blocks: u64) {
-    if let Some((word, bit)) = bitmap_pos(lba, total_blocks)
-        && let Some(slot) = bm.get_mut(word)
-    {
-        *slot |= 1u64 << bit;
+    if let Some((word, bit)) = bitmap_pos(lba, total_blocks) {
+        if let Some(slot) = bm.get_mut(word) {
+            *slot |= 1u64 << bit;
+        }
     }
 }
 
 fn bitmap_clear(bm: &mut [u64; BITMAP_WORDS], lba: Lba, total_blocks: u64) {
-    if let Some((word, bit)) = bitmap_pos(lba, total_blocks)
-        && let Some(slot) = bm.get_mut(word)
-    {
-        *slot &= !(1u64 << bit);
+    if let Some((word, bit)) = bitmap_pos(lba, total_blocks) {
+        if let Some(slot) = bm.get_mut(word) {
+            *slot &= !(1u64 << bit);
+        }
     }
 }
 
@@ -1291,11 +1291,8 @@ impl FsTx {
         let direct_u64 = DIRECT_PTRS.widen_to::<u64>();
         let ind_u64 = INDIRECT_PTRS.widen_to::<u64>();
 
-        for i in 0..DIRECT_PTRS {
-            if i.widen_to::<u64>() >= keep_blocks
-                && let Some(slot) = inode.direct.get_mut(i)
-                && *slot != 0
-            {
+        for (i, slot) in inode.direct.iter_mut().enumerate() {
+            if i.widen_to::<u64>() >= keep_blocks && *slot != 0 {
                 let old = Lba(*slot);
                 *slot = 0;
                 self.free_lba(old);
@@ -2691,22 +2688,18 @@ impl<D: BlockDriver> FileSystem for BlockFs<D> {
                     .binary_search_by(|(n, _)| n.as_bytes().cmp(to_name.as_bytes()))
                 {
                     Ok(to_pos) => {
-                        let existing_id = from_entries.get(to_pos).ok_or(FsError::NotFound)?.1;
+                        let entry = from_entries.get_mut(to_pos).ok_or(FsError::NotFound)?;
+                        let existing_id = entry.1;
                         let existing_inode = tx.require_inode(driver, existing_id)?;
                         validate_rename_replace(tx, driver, moving_inode.kind, &existing_inode)?;
-                        Some((to_pos, existing_id))
+                        entry.1 = moving_id;
+                        Some(existing_id)
                     }
                     Err(_) => None,
                 };
 
                 from_entries.remove(from_pos);
-                if let Some((_, existing_id)) = replaced_id {
-                    if let Ok(new_to_pos) = from_entries
-                        .binary_search_by(|(n, _)| n.as_bytes().cmp(to_name.as_bytes()))
-                        && let Some(slot) = from_entries.get_mut(new_to_pos)
-                    {
-                        slot.1 = moving_id;
-                    }
+                if let Some(existing_id) = replaced_id {
                     let mut existing_inode = tx.require_inode(driver, existing_id)?;
                     tx.free_blocks_from(driver, &mut existing_inode, 0)?;
                     tx.clear_inode(driver, existing_id)?;

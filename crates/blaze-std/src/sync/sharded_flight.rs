@@ -44,7 +44,7 @@ pub enum ClaimResult<V, G> {
     /// deadlocking.
     TimedOut,
     /// Singleflight wait/tracking was bypassed because `may_wait` was `false` (acyclicity guard)
-    /// or the shard reached `per_shard_cap` (Rule 18 bound); caller computes independently without
+    /// or the shard capacity or unique token space was exhausted. The caller computes independently without
     /// holding a flight slot.
     Bypassed,
 }
@@ -175,11 +175,11 @@ impl<K, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A, SHARDS> {
     }
 
     #[inline]
-    fn next_token(&self) -> u64 {
-        let previous = self.next_token
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .expect("ShardedFlight exhausted its claim tokens");
-        previous + 1
+    fn next_token(&self) -> Option<u64> {
+        match self.next_token.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) {
+            Ok(previous) => previous.checked_add(1),
+            Err(_) => None,
+        }
     }
 
     fn release_in_shard(&self, shard_idx: usize, token: u64, matches_key: impl Fn(&K) -> bool) -> bool {
@@ -296,7 +296,10 @@ impl<K: Eq + Hash, A: Allocator + Copy, const SHARDS: usize> ShardedFlight<K, A,
                 drop(guard);
                 return ClaimResult::Bypassed;
             }
-            let token = self.next_token();
+            let Some(token) = self.next_token() else {
+                drop(guard);
+                return ClaimResult::Bypassed;
+            };
             guard.push(Entry { key, token });
             shard.active.store(guard.len(), Ordering::Release);
             drop(guard);

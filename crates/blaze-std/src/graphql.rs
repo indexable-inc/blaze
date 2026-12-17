@@ -1075,7 +1075,7 @@ impl<'a> Lexer<'a> {
         if self.bytes.get(self.pos..self.pos + 3) == Some(b"\"\"\"") {
             self.pos += 3;
             let content_start = self.pos;
-            while self.pos < self.bytes.len() {
+            while let Some(&b) = self.bytes.get(self.pos) {
                 if self.bytes.get(self.pos..self.pos + 4) == Some(b"\\\"\"\"") {
                     self.pos += 4;
                     continue;
@@ -1085,7 +1085,6 @@ impl<'a> Lexer<'a> {
                     self.pos += 3;
                     return Ok(Token { kind: TokKind::Str(s), start, end: self.pos, line: start_line });
                 }
-                let b = self.bytes[self.pos];
                 if b == b'\n' {
                     self.line = self.line.saturating_add(1);
                 } else if b == b'\r' {
@@ -1170,7 +1169,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                 }
             }
-            _ => {
+            Some(_) | None => {
                 let lex = self.src.get(start..self.pos).unwrap_or("-");
                 return Err(GqlError::InvalidNumber { lexeme: TextHead::of(lex), line });
             }
@@ -2339,7 +2338,7 @@ fn resolve_root_def<'r, 's>(
     let root_name = schema.root_type_name(query.operation());
     match schema.find_type(root_name) {
         Some(def) if def.kind == GqlTypeKind::Object => Ok(def),
-        _ => Err(GqlError::MissingRootType {
+        Some(_) | None => Err(GqlError::MissingRootType {
             operation: query.operation(),
             expected_type: TextHead::of(root_name),
         }),
@@ -2854,7 +2853,15 @@ fn validate_value_against_pool<'s, 'q>(
             match def.kind {
                 GqlTypeKind::Enum => match val {
                     GqlValue::Enum(ev) if schema.enum_values_of(def).contains(&ev) => Ok(()),
-                    _ => Err(GqlError::ArgumentTypeMismatch {
+                    GqlValue::Enum(_)
+                    | GqlValue::Var(_)
+                    | GqlValue::Int(_)
+                    | GqlValue::Float(_)
+                    | GqlValue::String(_)
+                    | GqlValue::Bool(_)
+                    | GqlValue::Null
+                    | GqlValue::List(_)
+                    | GqlValue::Object(_) => Err(GqlError::ArgumentTypeMismatch {
                         type_name: TextHead::of(parent_type),
                         field_name: TextHead::of(field_name),
                         arg_name: TextHead::of(arg_name),
@@ -2971,7 +2978,7 @@ fn are_types_compatible(
             GqlTypeNode::NonNull(var_inner) => {
                 are_types_compatible(var_pool, var_inner, loc_pool, loc_inner, depth + 1)
             }
-            _ => false,
+            GqlTypeNode::Named(_) | GqlTypeNode::List(_) => false,
         },
         GqlTypeNode::List(loc_elem) => match var_node {
             GqlTypeNode::NonNull(var_inner) => {

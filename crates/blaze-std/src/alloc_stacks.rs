@@ -314,6 +314,12 @@ unsafe fn init_str_in<'a>(block: NonNull<[u8]>, text: &str) -> &'a mut str {
 /// Defaults to [`RefuseOversize`], which returns `Err(AllocError)` cleanly with zero silent
 /// global-heap fallback. Callers that want oversized support opt in explicitly with
 /// [`SliceOversize`] or [`RegionOversize`].
+///
+/// # Safety
+///
+/// Each successful allocation must grant exclusive access to the entire reported block,
+/// aligned and large enough for the requested layout, until deallocation or reset. If the
+/// block has excess capacity, deallocation must accept any fitting layout as for `Allocator`.
 #[expect(
     unsafe_code,
     reason = "`OversizePolicy` returns raw memory blocks that `SizeClassAlloc` exposes through `Allocator`"
@@ -326,8 +332,8 @@ pub unsafe trait OversizePolicy {
     ///
     /// # Safety
     ///
-    /// `ptr` must have been allocated by `self.allocate_oversize(layout)` and not yet freed or
-    /// invalidated by [`reset_oversize`](Self::reset_oversize).
+    /// `ptr` must identify a live block returned by `self.allocate_oversize` since the last
+    /// reset, and `layout` must fit that block under the `Allocator` rules.
     unsafe fn deallocate_oversize(&self, ptr: NonNull<u8>, layout: Layout);
 
     /// Resets any bump/slab state in bulk when [`SizeClassAlloc::reset`] runs.
@@ -566,7 +572,7 @@ impl SizeClassBin {
         if live > self.high_water_count.get() {
             self.high_water_count.set(live);
         }
-        self.total_allocs.set(self.total_allocs.get() + 1);
+        self.total_allocs.set(self.total_allocs.get().saturating_add(1));
     }
 }
 
@@ -741,7 +747,7 @@ impl<'buf, O: OversizePolicy> SizeClassAlloc<'buf, O> {
             let live_count = bin.live_count.get();
             let lifo_reuse_hits = bin.lifo_reuse_hits.get();
             total_live_count += live_count;
-            total_lifo_reuse_hits += lifo_reuse_hits;
+            total_lifo_reuse_hits = total_lifo_reuse_hits.saturating_add(lifo_reuse_hits);
             SizeClassBinStats {
                 class_bytes: SIZE_CLASS_BYTES[idx],
                 live_count,
@@ -816,7 +822,7 @@ impl<'buf, O: OversizePolicy> SizeClassAlloc<'buf, O> {
             let next = unsafe { slot_ptr.cast::<usize>().read() };
             bin.free_head.set(next);
             bin.free_list_count.set(bin.free_list_count.get().saturating_sub(1));
-            bin.lifo_reuse_hits.set(bin.lifo_reuse_hits.get() + 1);
+            bin.lifo_reuse_hits.set(bin.lifo_reuse_hits.get().saturating_add(1));
             bin.record_alloc();
             return Ok(NonNull::slice_from_raw_parts(slot_ptr, requested_size));
         }
@@ -889,7 +895,7 @@ impl<'buf, O: OversizePolicy> SizeClassAlloc<'buf, O> {
         bin.free_head.set(offset);
         bin.live_count.set(bin.live_count.get().saturating_sub(1));
         bin.free_list_count.set(bin.free_list_count.get() + 1);
-        bin.total_frees.set(bin.total_frees.get() + 1);
+        bin.total_frees.set(bin.total_frees.get().saturating_add(1));
     }
 }
 
@@ -973,11 +979,11 @@ unsafe impl<O: OversizePolicy> Allocator for SizeClassAlloc<'_, O> {
             Some(bin_idx) => self.alloc_from_bin(bin_idx, layout.size()),
             None => match self.oversize.allocate_oversize(layout) {
                 Ok(block) => {
-                    self.oversize_allocs.set(self.oversize_allocs.get() + 1);
+                    self.oversize_allocs.set(self.oversize_allocs.get().saturating_add(1));
                     Ok(block)
                 }
                 Err(err) => {
-                    self.oversize_refusals.set(self.oversize_refusals.get() + 1);
+                    self.oversize_refusals.set(self.oversize_refusals.get().saturating_add(1));
                     Err(err)
                 }
             },
@@ -1029,7 +1035,7 @@ unsafe impl<O: OversizePolicy> Allocator for SizeClassAlloc<'_, O> {
                 let grown = unsafe { self.backing.base().add(offset) };
                 return Ok(NonNull::slice_from_raw_parts(grown, new_layout.size()));
             }
-            return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
+            return Err(AllocError);
         }
         let fresh = self.allocate(new_layout)?;
         let copy_len = old_layout.size().min(new_layout.size());
@@ -2215,7 +2221,7 @@ unsafe impl VirtualPageDriver for SimVirtualDriver<'_> {
             return Err(VirtualMemError::CommitFailed { committed: current, wanted: target });
         }
         self.committed_bytes.set(target);
-        self.commit_calls.set(self.commit_calls.get() + 1);
+        self.commit_calls.set(self.commit_calls.get().saturating_add(1));
         Ok(())
     }
 
@@ -2237,7 +2243,7 @@ unsafe impl VirtualPageDriver for SimVirtualDriver<'_> {
         // SAFETY: `[keep_aligned, before)` is exclusively owned and `freed == before - keep_aligned`.
         unsafe { tail.write_bytes(0, freed) };
         self.committed_bytes.set(keep_aligned);
-        self.decommit_calls.set(self.decommit_calls.get() + 1);
+        self.decommit_calls.set(self.decommit_calls.get().saturating_add(1));
         let freed_u64 = u64::try_from(freed).unwrap_or(u64::MAX);
         self.decommitted_bytes_total.set(self.decommitted_bytes_total.get().saturating_add(freed_u64));
         Ok(freed)

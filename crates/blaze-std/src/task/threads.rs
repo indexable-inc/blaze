@@ -298,16 +298,21 @@ impl Tally {
         match self.policy {
             super::FailurePolicy::CancelSiblings => {
                 self.cancel.cancel();
-                let mut failed = self.failed.lock();
-                let keep = match &*failed {
-                    Some((kept, _)) => index < *kept,
-                    None => true,
-                };
-                if keep {
-                    *failed = Some((index, error));
-                }
+                self.record_failure(index, error);
             }
             super::FailurePolicy::IsolateChildren => {}
+        }
+    }
+
+    /// A join failure belongs to the scope itself, even when child failures are isolated.
+    pub(super) fn record_failure(&self, index: u32, error: TaskError) {
+        let mut failed = self.failed.lock();
+        let keep = match &*failed {
+            Some((kept, _)) => index < *kept,
+            None => true,
+        };
+        if keep {
+            *failed = Some((index, error));
         }
     }
 
@@ -1203,11 +1208,11 @@ impl Pool {
             if left.is_zero() {
                 return Ok(false);
             }
-            if let Here::Worker(at) = here
-                && let Some(job) = self.own(at)
-            {
-                self.run_job(at, job);
-                continue;
+            if let Here::Worker(at) = here {
+                if let Some(job) = self.own(at) {
+                    self.run_job(at, job);
+                    continue;
+                }
             }
             let Some(start) = park_start else {
                 spins += 1;
@@ -1517,7 +1522,7 @@ impl Pool {
                     match victim_worker.0.deque.steal_half_into(&worker.deque) {
                         Steal::Taken(job) => {
                             let counter = if at_group == me { &worker.stole_near } else { &worker.stole_far };
-                            counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+                            counter.store(counter.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
                             return Some(FoundJob { job: JobPtr(job), from_inject: false });
                         }
                         Steal::Empty | Steal::Lost => {}
@@ -1527,17 +1532,17 @@ impl Pool {
                     }
                 }
             }
-            if at_group != me
-                && let Some(job) = take(group, classes[0])
-            {
-                return Some(FoundJob { job, from_inject: true });
+            if at_group != me {
+                if let Some(job) = take(group, classes[0]) {
+                    return Some(FoundJob { job, from_inject: true });
+                }
             }
         }
         for step in 0..groups {
-            if let Some(group) = shared.groups.get((me + step) % groups)
-                && let Some(job) = take(group, classes[1])
-            {
-                return Some(FoundJob { job, from_inject: true });
+            if let Some(group) = shared.groups.get((me + step) % groups) {
+                if let Some(job) = take(group, classes[1]) {
+                    return Some(FoundJob { job, from_inject: true });
+                }
             }
         }
         None

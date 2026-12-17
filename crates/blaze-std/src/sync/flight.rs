@@ -49,7 +49,7 @@ pub enum FlightError<E> {
     Failed { flight: &'static str, error: E },
     /// The computation of the key panicked (rule panics-fail-one-job: its own task failed too).
     Panicked { flight: &'static str },
-    /// The table held `capacity` keys, every one still being computed.
+    /// All table entries are busy or the flight exhausted its unique attempt numbers.
     Full { flight: &'static str, capacity: usize },
     /// The wait for the table or for another asker's computation stopped so.
     Stopped(Stopped),
@@ -84,7 +84,7 @@ pub(crate) enum Ask<K, H> {
     Compute { attempt: u64, held: H, evicted: Option<Entry<K, H>> },
     /// Wait for this computation's outcome (one that ended has it already).
     Wait { attempt: u64, held: H },
-    /// Every key is running and the table is full.
+    /// No free entry or unique attempt number remains.
     Full,
 }
 
@@ -112,7 +112,10 @@ impl<K: Eq + Clone, H: Clone, A: core::alloc::Allocator> Table<K, H, A> {
             None
         };
         let attempt = self.next;
-        self.next = attempt.checked_add(1).expect("Flight exhausted its attempt numbers");
+        let Some(next) = attempt.checked_add(1) else {
+            return Ask::Full;
+        };
+        self.next = next;
         let held = make();
         // Prepare the replacement before unlinking anything. A failed allocation or
         // clone leaves the old entry in place. Its destructor must run after unlock.
@@ -234,7 +237,7 @@ impl<E: fmt::Display> fmt::Display for FlightError<E> {
             FlightError::Failed { flight, error } => write!(f, "bstd::sync::flight {flight}: the computation failed: {error}"),
             FlightError::Panicked { flight } => write!(f, "bstd::sync::flight {flight}: the computation panicked (rule panics-fail-one-job)"),
             FlightError::Full { flight, capacity } => {
-                write!(f, "bstd::sync::flight {flight}: all {capacity} keys are being computed; none can give its place")
+                write!(f, "bstd::sync::flight {flight}: no free entry or attempt number (capacity {capacity})")
             }
             FlightError::Stopped(stopped) => write!(f, "bstd::sync::flight: a wait stopped: {stopped}"),
         }

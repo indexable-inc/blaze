@@ -461,7 +461,7 @@ pub struct Threads {
     ready: Vec<Completion>,
     /// How many of `ready` end an effect in flight.
     ready_ends: usize,
-    workers: Vec<JoinHandle<()>>,
+    workers: io::Result<Vec<JoinHandle<()>>>,
     /// By ticks since `start`.
     timers: Wheel<Tag>,
     watches: Tagged<Watching>,
@@ -536,17 +536,29 @@ impl Threads {
         });
         // alloc: once per driver, shared with each spawn's errand.
         let spawn_dirs: Arc<Path> = Arc::from(shared.root.as_path());
-        let workers = (0..threads.max(1))
-            .map(|n| {
-                let shared = Arc::clone(&shared); // clone: once per worker, the state it shares.
-                std::thread::Builder::new()
+        // Grow only as workers start. On failure, release any workers already
+        // waiting and report the cause on file requests through the driver.
+        let workers = (|| {
+            let mut workers = Vec::<JoinHandle<()>>::new();
+            for n in 0..threads.max(1) {
+                let worker = Arc::clone(&shared); // clone: once per worker
+                match std::thread::Builder::new()
                     // alloc: once per worker, its name.
                     .name(format!("blaze-io-{n}"))
-                    .spawn(move || work_on(&shared))
-                    .expect("starting an IO thread")
-            })
-            // alloc: once per driver.
-            .collect();
+                    .spawn(move || work_on(&worker))
+                {
+                    Ok(handle) => workers.push(handle),
+                    Err(error) => {
+                        shared.files.close();
+                        for worker in workers {
+                            _ = worker.join();
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(workers)
+        })();
         // clone: a count of the state the host's threads tell through; alloc: once per driver.
         #[cfg(unix)]
         let host = crate::host::Host::new(Arc::new(HostSink(Arc::clone(&shared))));
@@ -1109,8 +1121,10 @@ impl Drop for Threads {
             self.shared.errand.notify_all();
         }
         self.shared.done.close();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        if let Ok(workers) = &mut self.workers {
+            for worker in workers.drain(..) {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -1362,15 +1376,15 @@ fn read_run(root: &Path, kept: &Descriptors, run: &mut [crate::ReadPart], cache:
     // Each stretch of parts whose spans resolved, read by one call.
     let mut first = 0;
     while first < run.len() {
-        if resolved[first].is_none() {
+        let Some(head) = resolved[first] else {
             first += 1;
             continue;
-        }
-        let mut end = first;
-        let mut spans = [None; RUN_MOST];
+        };
+        let mut end = first + 1;
+        let mut spans = [head; RUN_MOST];
         while end < run.len() {
             let Some(span) = resolved[end] else { break };
-            spans[end - first] = Some(span);
+            spans[end - first] = span;
             end += 1;
         }
         let stretch: &mut [ReadPart] = &mut run[first..end];
@@ -1378,9 +1392,9 @@ fn read_run(root: &Path, kept: &Descriptors, run: &mut [crate::ReadPart], cache:
         match read {
             Ok(mut left) => {
                 for part in stretch.iter_mut() {
-                    let got = left.min(part.into.len as usize);
-                    part.got = Got::Read(u32::try_from(got).expect("at most a span's u32 length"));
-                    left -= got;
+                    let got = u32::try_from(left).unwrap_or(u32::MAX).min(part.into.len);
+                    part.got = Got::Read(got);
+                    left -= got as usize;
                 }
             }
             Err(error) => {
@@ -1400,11 +1414,10 @@ fn read_run(root: &Path, kept: &Descriptors, run: &mut [crate::ReadPart], cache:
 fn read_stretch(
     opened: &std::fs::File,
     stretch: &[crate::ReadPart],
-    spans: &[Option<crate::spans::Resolved>],
+    spans: &[crate::spans::Resolved],
     cache: crate::Cache,
 ) -> io::Result<usize> {
-    let spans = spans.iter().map(|span| span.expect("a stretch is of resolved spans"));
-    crate::spans::read_run(opened, stretch[0].at, spans, cache)
+    crate::spans::read_run(opened, stretch[0].at, spans.iter().copied(), cache)
 }
 
 /// Windows and WASI have no `preadv` blaze calls: each part is one read of the kept descriptor.
@@ -1412,14 +1425,13 @@ fn read_stretch(
 fn read_stretch(
     opened: &std::fs::File,
     stretch: &[crate::ReadPart],
-    spans: &[Option<crate::spans::Resolved>],
+    spans: &[crate::spans::Resolved],
     cache: crate::Cache,
 ) -> io::Result<usize> {
-    let mut read = 0;
-    for (part, span) in stretch.iter().zip(spans) {
-        let span = span.expect("a stretch is of resolved spans");
+    let mut read = 0usize;
+    for (part, &span) in stretch.iter().zip(spans) {
         let got = span.with_mut(|bytes| fs::read_into(opened, bytes, part.at, cache))?;
-        read += got;
+        read = read.checked_add(got).ok_or_else(|| io::Error::other("batched read length overflow"))?;
         if got < span.len() {
             break;
         }
@@ -1477,7 +1489,8 @@ fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<
                 span.with_mut(|bytes| fs::read_into(&opened, bytes, from, cache))
             })
             .map_err(|error| named(&file, &error))?;
-            Ok(Done::ReadInto { len: u32::try_from(read).expect("at most a span's u32 length") })
+            let len = u32::try_from(read).map_err(|_| io::Error::other("read length exceeds u32"))?;
+            Ok(Done::ReadInto { len })
         }
         Effect::ReadMany { mut parts, cache, priority, .. } => {
             at_priority(priority, || {
@@ -2687,11 +2700,25 @@ impl Driver for Threads {
                     self.tell(effect.tag(), Done::Failed(IoError(UNIX_ONLY.into())))
                 }
                 effect => {
-                    self.in_flight += 1;
-                    if self.shared.files.push(effect).is_err() {
-                        unreachable!(
-                            "the IO threads' queue is closed only as the driver is dropped"
-                        );
+                    if let Err(effect) = self.shared.files.push(effect) {
+                        // alloc: the worker startup error, once per refused file request.
+                        let why = match &self.workers {
+                            Err(error) => format!("starting an IO thread: {error}"),
+                            Ok(_) => "the IO threads' queue is closed".to_owned(),
+                        };
+                        let tag = effect.tag();
+                        let done = if let Effect::ReadMany { mut parts, .. } = effect {
+                            let error = io::Error::other(why);
+                            for part in &mut parts {
+                                part.got = crate::Got::Failed(part_error(part, &error));
+                            }
+                            Done::ReadMany(parts)
+                        } else {
+                            Done::Failed(IoError(why))
+                        };
+                        self.tell(tag, done);
+                    } else {
+                        self.in_flight += 1;
                     }
                 }
             }

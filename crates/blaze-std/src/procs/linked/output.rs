@@ -340,12 +340,12 @@ impl<'a> OutputSpec<'a> {
         }
         let mut at = 0usize;
         while let Some(arg) = opts.args.get(at) {
-            no_nul(arg.as_bytes(), Part::Arg(at as u32)).map_err(refuse)?;
+            no_nul(arg.as_bytes(), Part::Arg(u32::try_from(at).unwrap_or(u32::MAX))).map_err(refuse)?;
             at = at.wrapping_add(1);
         }
         let mut at = 0usize;
         while let Some((name, value)) = opts.env.get(at) {
-            let idx = at as u32;
+            let idx = u32::try_from(at).unwrap_or(u32::MAX);
             let name = name.as_bytes();
             if name.is_empty() {
                 return Err(refuse(part(Part::EnvName(idx), PartFault::Empty)));
@@ -520,7 +520,7 @@ impl<P: Planted<CollectPlant>> Collector<P> {
         let [_, err_open] = self.open;
         self.turn = match (stream, err_open) {
             (OutStream::Stdout, true) => 1,
-            _ => 2,
+            (OutStream::Stdout, false) | (OutStream::Stderr, _) => 2,
         };
     }
 
@@ -595,7 +595,15 @@ impl<P: Planted<CollectPlant>> Collector<P> {
 /// macOS also `EPERM` for a group whose members all ended) is the end the kill asks for; any
 /// other answer is named, with its errno.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn kill_reaped_group(group: i32) -> Result<(), RunError> {
+fn kill_reaped_group(id: crate::procs::ProcId) -> Result<(), RunError> {
+    let group = match i32::try_from(id.0) {
+        Ok(pid) if pid > 0 => pid,
+        Ok(_) | Err(_) => return Err(RunError {
+            step: super::run::RunStep::Kill,
+            proc: Some(id),
+            fault: super::run::RunFault::Host { what: "invalid child process group", os: 0 },
+        }),
+    };
     #[cfg(target_os = "macos")]
     let killed = blaze_sys::seatbelt::kill_group(group, SIGKILL);
     #[cfg(target_os = "linux")]
@@ -606,7 +614,7 @@ fn kill_reaped_group(group: i32) -> Result<(), RunError> {
         Err(blaze_sys::Errno::Perm) => Ok(()),
         Err(errno) => Err(RunError {
             step: super::run::RunStep::Kill,
-            proc: Some(crate::procs::ProcId(group as u32)),
+            proc: Some(id),
             fault: super::run::RunFault::Host { what: "killpg (what the ended child left in its group)", os: i32::from(errno.raw()) },
         }),
     }
@@ -666,7 +674,7 @@ impl Spawner {
         plant: P,
     ) -> Result<Collected, OutputFault> using alloc: Alloc<'_> {
         let Started { child, pipes: Pipes { stdout, stderr } } = started;
-        let group = child.id().0 as i32;
+        let group = child.id();
         let task = cx.deadline();
         let mut core = Collector::new(spec.stdout, spec.stderr, spec.own_group, plant);
         let mut kept = LinearGuard::new((Vec::new(), Vec::new()), |streams| streams.drop_with(alloc));
@@ -741,7 +749,7 @@ fn texts<'p>(out: &mut Vec<&'p str>, parts: &[&'p OsStr]) -> Result<(), OutputFa
     out.try_reserve(parts.len())
         .map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: parts.len() * size_of::<&str>() }))?;
     for (at, arg) in parts.iter().enumerate() {
-        out.push(text(arg, Part::Arg(at as u32))?);
+        out.push(text(arg, Part::Arg(u32::try_from(at).unwrap_or(u32::MAX)))?);
     }
     Ok(())
 }
@@ -753,7 +761,7 @@ using alloc: Alloc<'_>
     out.try_reserve(pairs.len())
         .map_err(|_| OutputFault::Stopped(Stopped::OutOfMemory { arena: OUTPUT_SPAN, asked: pairs.len() * size_of::<(&str, &str)>() }))?;
     for (at, (name, value)) in pairs.iter().enumerate() {
-        let at = at as u32;
+        let at = u32::try_from(at).unwrap_or(u32::MAX);
         out.push((text(name, Part::EnvName(at))?, text(value, Part::EnvValue(at))?));
     }
     Ok(())

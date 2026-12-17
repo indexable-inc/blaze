@@ -70,13 +70,14 @@ pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
     )?;
     let raw = sys::handle_of(&handle);
-    let size = usize::try_from(size(raw)?).unwrap_or(usize::MAX);
+    let size = usize::try_from(size(raw)?).map_err(io::Error::other)?;
     // alloc: the bytes read, `Done::Read`'s payload, which the reads write in place.
-    let mut bytes = Vec::with_capacity(size.saturating_add(1));
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size.saturating_add(1)).map_err(io::Error::other)?;
     loop {
         if bytes.len() == bytes.capacity() {
             // alloc: the file grew after its length was asked.
-            bytes.reserve(bytes.capacity().max(4096));
+            bytes.try_reserve(bytes.capacity().max(4096)).map_err(io::Error::other)?;
         }
         let room = (bytes.capacity() - bytes.len()).min(u32::MAX as usize);
         let mut got = 0u32;
@@ -105,7 +106,7 @@ pub(super) fn size(handle: Handle) -> io::Result<u64> {
     let mut size = 0i64;
     // SAFETY: an open handle (the caller's) and an `i64` to write.
     sys::check(unsafe { GetFileSizeEx(handle, &mut size) })?;
-    Ok(size as u64)
+    u64::try_from(size).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative file size"))
 }
 
 fn moved(from: &Path, to: &Path) -> io::Result<()> {
@@ -499,7 +500,7 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
             Flags: integrity.Flags,
         };
         control::<_, ()>(&target, FSCTL_SET_INTEGRITY_INFORMATION, Some(&set), None)?;
-        let end = FILE_END_OF_FILE_INFO { EndOfFile: len as i64 };
+        let end = FILE_END_OF_FILE_INFO { EndOfFile: i64::try_from(len).map_err(io::Error::other)? };
         // SAFETY: an open handle and the information of the class named, of its size.
         sys::check(unsafe {
             SetFileInformationByHandle(
@@ -514,13 +515,13 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
         let most = (u64::from(u32::MAX) / cluster) * cluster;
         let mut at = 0;
         while at < len {
-            let count = (len - at).div_ceil(cluster) * cluster;
-            let count = count.min(most);
+            let count = (len - at).min(most).div_ceil(cluster) * cluster;
+            let offset = i64::try_from(at).map_err(io::Error::other)?;
             let extents = DUPLICATE_EXTENTS_DATA {
                 FileHandle: sys::handle_of(&source),
-                SourceFileOffset: at as i64,
-                TargetFileOffset: at as i64,
-                ByteCount: count as i64,
+                SourceFileOffset: offset,
+                TargetFileOffset: offset,
+                ByteCount: i64::try_from(count).map_err(io::Error::other)?,
             };
             control::<_, ()>(&target, FSCTL_DUPLICATE_EXTENTS_TO_FILE, Some(&extents), None)?;
             at += count;

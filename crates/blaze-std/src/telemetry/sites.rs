@@ -35,8 +35,8 @@ impl SiteRow {
     }
 
     pub fn join(&mut self, other: &SiteRow) {
-        self.count = self.count.wrapping_add(other.count);
-        self.bytes = self.bytes.wrapping_add(other.bytes);
+        self.count = self.count.saturating_add(other.count);
+        self.bytes = self.bytes.saturating_add(other.bytes);
         self.sizes.plus(&other.sizes);
     }
 }
@@ -51,7 +51,7 @@ impl<A: Allocator + Copy> Sites<A> {
     pub(super) fn new(keeps: bool, alloc: A) -> Result<Sites<A>, TelemetryError> {
         let most = if keeps { SITE_ROWS } else { 0 };
         let rows = Vec::try_with_capacity_in(most, alloc)
-            .map_err(|_| TelemetryError::Reserve { what: "the allocation sites", bytes: most * size_of::<SiteRow>() })?;
+            .map_err(|_| TelemetryError::Reserve { what: "the allocation sites", bytes: most.saturating_mul(size_of::<SiteRow>()) })?;
         Ok(Sites { rows, other: SiteRow::empty("other") })
     }
 
@@ -68,8 +68,8 @@ impl<A: Allocator + Copy> Sites<A> {
             None if self.rows.capacity() == 0 => return,
             None => &mut self.other,
         };
-        row.count += 1;
-        row.bytes = row.bytes.wrapping_add(bytes);
+        row.count = row.count.saturating_add(1);
+        row.bytes = row.bytes.saturating_add(bytes);
         row.sizes.record(bytes);
     }
 

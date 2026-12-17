@@ -214,14 +214,14 @@ where
         let config = Config { cases, first: seed ^ TAPE_SALT, shrink_runs: SHRINK_RUNS, ..Config::DEFAULT }.given(given);
         let mut search = Search::new(config);
         let tape = Tape::new(&[], Tail::Calm, Tape::MOST_CHOICES);
-        let mut effects = 0;
+        let mut effects = 0u64;
         loop {
             match search.next() {
                 Next::Run(proposal) => tape.reset(proposal.prefix, proposal.tail),
                 Next::Done(verdict) => return (verdict.clone(), effects),
             }
             let (run, record, _) = self.case(seed, &tape, None);
-            effects += run.counts.effects;
+            effects = effects.saturating_add(run.counts.effects);
             search.ran(&record, ended_of(&run));
         }
     }
@@ -376,11 +376,11 @@ where
     if let Some(file) = kept {
         replay_kept(&runner, &listed, file, &mut out)?;
     }
-    let mut effects = 0;
+    let mut effects = 0u64;
     for at in 0..count {
         let seed = first.wrapping_add(u64::from(at));
         let (verdict, did) = runner.search(seed, tape.as_deref());
-        effects += did;
+        effects = effects.saturating_add(did);
         // alloc: once per failure, blaze-sim's form of the values (`values_into` takes it).
         let mut values = alloc::vec::Vec::new();
         let mut how = String::new_in(runner.alloc);

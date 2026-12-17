@@ -511,11 +511,12 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                 }
             }
 
-            if reached_existing
-                && let Some(target_node) = self.nodes.get(cur_idx)
-                && (target_node.methods.bits() & methods.bits()) != 0
-            {
-                return Err(RouterError::DuplicateRoute);
+            if reached_existing {
+                if let Some(target_node) = self.nodes.get(cur_idx) {
+                    if (target_node.methods.bits() & methods.bits()) != 0 {
+                        return Err(RouterError::DuplicateRoute);
+                    }
+                }
             }
         }
 
@@ -539,10 +540,10 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                     };
                     match lookup {
                         Ok(pos) => {
-                            if let Some(node) = self.nodes.get(cur_idx)
-                                && let Some(edge) = node.statics.get(pos)
-                            {
-                                cur_idx = edge.child;
+                            if let Some(node) = self.nodes.get(cur_idx) {
+                                if let Some(edge) = node.statics.get(pos) {
+                                    cur_idx = edge.child;
+                                }
                             }
                         }
                         Err(insert_pos) => {
@@ -705,16 +706,17 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                     if !node.methods.is_empty() {
                         return Ok(finish_node(node, &self.handlers, method, params));
                     }
-                    if let Some(ref wc) = node.wildcard
-                        && let Some(wc_node) = self.nodes.get(wc.child)
-                        && !wc_node.methods.is_empty()
-                    {
-                        if wc_node.methods.contains(method) {
-                            params
-                                .try_push((wc.name.as_str(), ""))
-                                .map_err(|r| r.why)?;
+                    if let Some(ref wc) = node.wildcard {
+                        if let Some(wc_node) = self.nodes.get(wc.child) {
+                            if !wc_node.methods.is_empty() {
+                                if wc_node.methods.contains(method) {
+                                    params
+                                        .try_push((wc.name.as_str(), ""))
+                                        .map_err(|r| r.why)?;
+                                }
+                                return Ok(finish_node(wc_node, &self.handlers, method, params));
+                            }
                         }
-                        return Ok(finish_node(wc_node, &self.handlers, method, params));
                     }
                 }
                 PathTail::More(rest) => {
@@ -743,47 +745,48 @@ impl<T, A: Allocator + Copy> Router<T, A> {
                             if let Ok(edge_pos) = node
                                 .statics
                                 .as_slice()
-                                .binary_search_by(|e| e.segment.as_str().cmp(seg))
-                                && let Some(edge) = node.statics.get(edge_pos)
-                            {
-                                stack
-                                    .try_push(SearchFrame {
-                                        node_idx: edge.child,
-                                        tail: next_tail,
-                                        params_len: params.len(),
-                                        stage: BranchStage::First,
-                                    })
-                                    .map_err(|r| r.why)?;
+                                .binary_search_by(|e| e.segment.as_str().cmp(seg)) {
+                                if let Some(edge) = node.statics.get(edge_pos) {
+                                    stack
+                                        .try_push(SearchFrame {
+                                            node_idx: edge.child,
+                                            tail: next_tail,
+                                            params_len: params.len(),
+                                            stage: BranchStage::First,
+                                        })
+                                        .map_err(|r| r.why)?;
+                                }
                             }
                         }
                         BranchAction::Param => {
-                            if !seg.is_empty()
-                                && let Some(ref p_edge) = node.param
-                            {
-                                params
-                                    .try_push((p_edge.name.as_str(), seg))
-                                    .map_err(|r| r.why)?;
-                                stack
-                                    .try_push(SearchFrame {
-                                        node_idx: p_edge.child,
-                                        tail: next_tail,
-                                        params_len: params.len(),
-                                        stage: BranchStage::First,
-                                    })
-                                    .map_err(|r| r.why)?;
+                            if !seg.is_empty() {
+                                if let Some(ref p_edge) = node.param {
+                                    params
+                                        .try_push((p_edge.name.as_str(), seg))
+                                        .map_err(|r| r.why)?;
+                                    stack
+                                        .try_push(SearchFrame {
+                                            node_idx: p_edge.child,
+                                            tail: next_tail,
+                                            params_len: params.len(),
+                                            stage: BranchStage::First,
+                                        })
+                                        .map_err(|r| r.why)?;
+                                }
                             }
                         }
                         BranchAction::Wildcard => {
-                            if let Some(ref wc_edge) = node.wildcard
-                                && let Some(wc_node) = self.nodes.get(wc_edge.child)
-                                && !wc_node.methods.is_empty()
-                            {
-                                if wc_node.methods.contains(method) {
-                                    params
-                                        .try_push((wc_edge.name.as_str(), rest))
-                                        .map_err(|r| r.why)?;
+                            if let Some(ref wc_edge) = node.wildcard {
+                                if let Some(wc_node) = self.nodes.get(wc_edge.child) {
+                                    if !wc_node.methods.is_empty() {
+                                        if wc_node.methods.contains(method) {
+                                            params
+                                                .try_push((wc_edge.name.as_str(), rest))
+                                                .map_err(|r| r.why)?;
+                                        }
+                                        return Ok(finish_node(wc_node, &self.handlers, method, params));
+                                    }
                                 }
-                                return Ok(finish_node(wc_node, &self.handlers, method, params));
                             }
                         }
                         BranchAction::Skip => {}
@@ -844,10 +847,10 @@ fn finish_node<'r, 'p, T, A: Allocator>(
     method: Method,
     params: Vec<(&'r str, &'p str), A>,
 ) -> RouteOutcome<'r, 'p, T, A> {
-    if let Some(Some(handler_idx)) = node.handlers.get(method.index())
-        && let Some(handler) = handlers.get(*handler_idx)
-    {
-        return RouteOutcome::Matched { handler, params };
+    if let Some(Some(handler_idx)) = node.handlers.get(method.index()) {
+        if let Some(handler) = handlers.get(*handler_idx) {
+            return RouteOutcome::Matched { handler, params };
+        }
     }
     RouteOutcome::MethodNotAllowed { allowed: node.methods }
 }

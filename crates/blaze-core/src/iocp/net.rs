@@ -298,7 +298,7 @@ impl Accepting {
 
     /// The connection the completed accept made.
     pub(super) fn take(&mut self) -> io::Result<OwnedSocket> {
-        let accepted = self.accepted.take().expect("an accept completed");
+        let accepted = self.accepted.take().ok_or_else(|| io::Error::other("no accepted socket"))?;
         let listener = raw(&self.listener.socket);
         // So the socket is the listener's in every call that asks (shutdown, its names).
         set(&accepted, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, &listener)?;
@@ -318,7 +318,7 @@ fn pending(ok: bool) -> io::Result<()> {
     let error = last();
     match error.raw_os_error() {
         Some(WSA_IO_PENDING) => Ok(()),
-        _ => Err(error),
+        Some(_) | None => Err(error),
     }
 }
 
@@ -401,7 +401,7 @@ impl Connecting {
 
     /// The connection, once the connect has completed.
     pub(super) fn take(self) -> io::Result<OwnedSocket> {
-        let socket = self.socket.expect("a connect completed was asked for");
+        let socket = self.socket.ok_or_else(|| io::Error::other("no connecting socket"))?;
         // So the socket is connected in every call that asks (shutdown, its names).
         // SAFETY: a connected socket; the option takes no value.
         if unsafe {
@@ -522,6 +522,6 @@ pub(super) fn hang_up(socket: &OwnedSocket) -> io::Result<()> {
     let error = last();
     match error.raw_os_error() {
         Some(WSAENOTCONN) => Ok(()),
-        _ => Err(error),
+        Some(_) | None => Err(error),
     }
 }

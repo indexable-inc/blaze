@@ -496,8 +496,7 @@ impl Uring {
         let mut hot = Hot::new(tag, Kind::Load, 0);
         hot.phase = QUEUED;
         let buf = match len {
-            // alloc: the read's result, handed to its asker.
-            Some(len) => Vec::with_capacity(len),
+            Some(len) => read_buffer(len)?,
             None => {
                 hot.flags |= WHOLE;
                 ops::NO_BYTES
@@ -562,16 +561,11 @@ impl Uring {
             // Its size as the file now open has it, so a rename over the name meanwhile never
             // sizes the read of the file it replaced. No ring op `fstat`s a descriptor at 6.0.
             if whole {
-                match size_of_file(fd.as_raw_fd()) {
-                    Ok(size) => {
-                        // A file's bytes: made in a task of the VFS's tag, which the memory
-                        // line names.
-                        // alloc: the read's result, handed to its asker.
-                        let bytes = blaze_mem::frame::task(blaze_mem::Tag::Vfs, |_| {
-                            Vec::with_capacity(size as usize)
-                        });
-                        *self.ops.buf_mut(id) = bytes;
-                    }
+                let bytes = blaze_mem::frame::task(blaze_mem::Tag::Vfs, |_| {
+                    whole_file_buffer(fd.as_raw_fd())
+                });
+                match bytes {
+                    Ok(bytes) => *self.ops.buf_mut(id) = bytes,
                     Err(error) => {
                         return Step::Ends(Some(Done::Failed(IoError(error.to_string()))));
                     } // alloc: an error.
@@ -661,11 +655,10 @@ impl Uring {
         }
         let fd = kept.fixed.fd();
         self.ops.get_mut(id).expect("in flight").phase = SIZED;
-        let done = match size_of_file(fd) {
-            Ok(0) => Done::Read(mem::take(self.ops.buf_mut(id))),
-            Ok(size) => {
-                // alloc: the read's result, handed to its asker.
-                *self.ops.buf_mut(id) = Vec::with_capacity(size as usize);
+        let done = match whole_file_buffer(fd) {
+            Ok(bytes) if bytes.capacity() == 0 => Done::Read(bytes),
+            Ok(bytes) => {
+                *self.ops.buf_mut(id) = bytes;
                 return true;
             }
             Err(error) => Done::Failed(IoError(error.to_string())), // alloc: an error.

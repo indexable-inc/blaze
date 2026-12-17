@@ -222,14 +222,14 @@ pub fn decode_and_verify_envelope(
     expected_val_schema_hash: [u8; 32],
     now_unix_s: u64,
 ) -> Result<&[u8], MissReason> {
-    let (header, payload) = raw.split_first_chunk::<HEADER_LEN>()
-        .ok_or(MissReason::Corrupt(EnvelopeError::Truncated { actual: raw.len() }))?;
+    let truncated = MissReason::Corrupt(EnvelopeError::Truncated { actual: raw.len() });
+    let (header, payload) = raw.split_first_chunk::<HEADER_LEN>().ok_or(truncated)?;
     if header[..8] != MAGIC {
         return Err(MissReason::Corrupt(EnvelopeError::BadMagic));
     }
     // Fixed ranges within the checked 156-byte header. Compare the remaining length
     // directly to avoid overflowing the host word size on malformed input.
-    let declared = u32::from_le_bytes(header[120..124].try_into().expect("four header bytes"));
+    let declared = u32::from_le_bytes(header[120..124].try_into().map_err(|_| truncated)?);
     if u32::try_from(payload.len()) != Ok(declared) {
         return Err(MissReason::Corrupt(EnvelopeError::PayloadLength { declared, actual: payload.len() }));
     }
@@ -241,9 +241,9 @@ pub fn decode_and_verify_envelope(
     {
         return Err(MissReason::SchemaOrCodeChanged);
     }
-    let expires_at_s = u64::from_le_bytes(header[112..120].try_into().expect("eight header bytes"));
+    let expires_at_s = u64::from_le_bytes(header[112..120].try_into().map_err(|_| truncated)?);
     if expires_at_s != 0 && now_unix_s >= expires_at_s {
-        let stored_at_s = u64::from_le_bytes(header[104..112].try_into().expect("eight header bytes"));
+        let stored_at_s = u64::from_le_bytes(header[104..112].try_into().map_err(|_| truncated)?);
         return Err(MissReason::Expired { stored_at_s, expires_at_s, now_unix_s });
     }
     Ok(payload)
@@ -488,7 +488,8 @@ impl<T: CacheCodec> CacheCodec for Option<T> {
             None => copy_bytes(&[0]),
             Some(value) => {
                 let body = LinearGuard::new(value.encode_cache_bytes()?, move |v| v.drop_with(alloc));
-                let mut out = Vec::try_with_capacity(1 + body.len()).map_err(CodecError::Allocation)?;
+                let capacity = body.len().checked_add(1).ok_or(CodecError::TooLong(body.len()))?;
+                let mut out = Vec::try_with_capacity(capacity).map_err(CodecError::Allocation)?;
                 out.extend_from_slice(&[1]);
                 out.extend_from_slice(body.as_slice());
                 Ok(out)
@@ -522,7 +523,8 @@ impl CacheCodec for () {
 fn take_field<'a>(raw: &mut &'a [u8]) -> Result<&'a [u8], CodecError> {
     let (&prefix, rest) = raw.split_first_chunk::<4>()
         .ok_or(CodecError::Length { expected: 4, actual: raw.len() })?;
-    let len = u32::from_le_bytes(prefix) as usize;
+    let len = usize::try_from(u32::from_le_bytes(prefix))
+        .map_err(|_| CodecError::Invalid("cache field length exceeds host capacity"))?;
     let (field, tail) = rest.split_at_checked(len)
         .ok_or(CodecError::Length { expected: len, actual: rest.len() })?;
     *raw = tail;

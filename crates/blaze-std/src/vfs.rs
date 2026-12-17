@@ -572,6 +572,9 @@ pub trait ReadOnlyFileSystem {
                 out.truncate(off);
                 break;
             }
+            if n > dst.len() {
+                return Err(FsError::Corrupt("read_file returned more bytes than requested"));
+            }
             off += n;
         }
         Ok(out)
@@ -1155,31 +1158,36 @@ impl FileSystem for OsFs {
         }
         let from_rel = Self::to_rel(from)?;
         let to_rel = Self::to_rel(to)?;
+        // Validate all changed paths before committing the rename. A longer destination
+        // prefix may put a dirty descendant over MAX_PATH_LEN.
+        let remap_set = |set: &BTreeSet<VfsPathBuf>| -> Result<BTreeSet<VfsPathBuf>, FsError> {
+            let mut updated = BTreeSet::new();
+            for item in set {
+                if item.as_path() == from {
+                    updated.insert(to.to_owned_buf());
+                } else if item.is_descendant_of(from) {
+                    let suffix = item
+                        .as_str()
+                        .strip_prefix(from.as_str())
+                        .ok_or(FsError::Corrupt("missing ancestor prefix"))?;
+                    let mut joined = String::from(to.as_str());
+                    joined.push_str(suffix);
+                    VfsPath::parse(&joined)?;
+                    updated.insert(VfsPathBuf(joined));
+                }
+            }
+            Ok(updated)
+        };
+        let dirty_files = remap_set(&self.dirty_files)?;
+        let dirty_dirs = remap_set(&self.dirty_dirs)?;
         self.dir
             .rename_replacing_unsynced(&self.cx, &from_rel, &to_rel, Unsynced::No)
             .map_err(|e| Self::map_dir_err(&e))?;
-        let remap_set = |set: &mut BTreeSet<VfsPathBuf>| {
-            let mut updated = BTreeSet::new();
-            let from_prefix = from.as_str();
-            let to_buf = to.to_owned_buf();
-            for item in core::mem::take(set) {
-                if item.as_path() == from {
-                    updated.insert(to_buf.clone());
-                } else if item.is_descendant_of(from)
-                    && let Some(suffix) = item.as_str().strip_prefix(from_prefix)
-                    && let Some(rel_suffix) = suffix.strip_prefix('/')
-                    && let Ok(rel_path) = VfsPath::parse(rel_suffix)
-                    && let Ok(joined) = to_buf.join(rel_path)
-                {
-                    updated.insert(joined);
-                } else {
-                    updated.insert(item);
-                }
-            }
-            *set = updated;
-        };
-        remap_set(&mut self.dirty_files);
-        remap_set(&mut self.dirty_dirs);
+        let unchanged = |p: &VfsPathBuf| p.as_path() != from && !p.is_descendant_of(from);
+        self.dirty_files.retain(unchanged);
+        self.dirty_dirs.retain(unchanged);
+        self.dirty_files.extend(dirty_files);
+        self.dirty_dirs.extend(dirty_dirs);
         if from_meta.kind == FileKind::File {
             self.dirty_files.insert(to.to_owned_buf());
         }
@@ -1471,10 +1479,10 @@ impl<U, L> OverlayFs<U, L> {
     where
         U: FileSystem,
     {
-        if let Some(parent) = path.parent()
-            && !parent.is_root()
-        {
-            self.upper.create_dir_all(parent)?;
+        if let Some(parent) = path.parent() {
+            if !parent.is_root() {
+                self.upper.create_dir_all(parent)?;
+            }
         }
         Ok(())
     }
@@ -1905,10 +1913,10 @@ impl MemFs {
         self.clock_ns
     }
 
-    fn alloc_ino(&mut self) -> u64 {
+    fn alloc_ino(&mut self) -> Result<u64, FsError> {
         let ino = self.next_ino;
-        self.next_ino = self.next_ino.saturating_add(1);
-        ino
+        self.next_ino = ino.checked_add(1).ok_or(FsError::OutOfSpace)?;
+        Ok(ino)
     }
 
     fn resolve_ino(&self, path: VfsPath<'_>) -> Result<u64, FsError> {
@@ -1956,8 +1964,7 @@ impl MemFs {
         let mut stack = Vec::new();
         stack.push(root_ino);
         while let Some(ino) = stack.pop() {
-            if let Some(node) = self.nodes.remove(&ino)
-                && let MemNodeKind::Dir(children) = node.kind
+            if let Some(MemNode { kind: MemNodeKind::Dir(children), .. }) = self.nodes.remove(&ino)
             {
                 for &child_ino in children.values() {
                     stack.push(child_ino);
@@ -2081,7 +2088,7 @@ impl FileSystem for MemFs {
                         dst.copy_from_slice(data);
                     }
                 }
-                let ino = self.alloc_ino();
+                let ino = self.alloc_ino()?;
                 self.nodes.insert(
                     ino,
                     MemNode {
@@ -2091,11 +2098,11 @@ impl FileSystem for MemFs {
                         kind: MemNodeKind::File(bytes),
                     },
                 );
-                if let Some(parent) = self.nodes.get_mut(&parent_ino)
-                    && let MemNodeKind::Dir(children) = &mut parent.kind
+                if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
+                    self.nodes.get_mut(&parent_ino)
                 {
                     children.insert(String::from(name), ino);
-                    parent.modified_ns = now;
+                    *modified_ns = now;
                 }
                 Ok(data.len())
             }
@@ -2108,15 +2115,15 @@ impl FileSystem for MemFs {
         }
         let (parent_ino, name) = self.resolve_parent(path)?;
         let existing_ino = self.dir_children(parent_ino)?.get(name).copied();
-        if let Some(ino) = existing_ino
-            && let Some(node) = self.nodes.get(&ino)
-            && matches!(node.kind, MemNodeKind::Dir(_))
-        {
+        if matches!(
+            existing_ino.and_then(|ino| self.nodes.get(&ino)),
+            Some(MemNode { kind: MemNodeKind::Dir(_), .. })
+        ) {
             return Err(FsError::IsADirectory);
         }
 
         let now = self.tick();
-        let new_ino = self.alloc_ino();
+        let new_ino = self.alloc_ino()?;
         self.nodes.insert(
             new_ino,
             MemNode {
@@ -2126,11 +2133,11 @@ impl FileSystem for MemFs {
                 kind: MemNodeKind::File(data.to_vec()),
             },
         );
-        if let Some(parent) = self.nodes.get_mut(&parent_ino)
-            && let MemNodeKind::Dir(children) = &mut parent.kind
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
+            self.nodes.get_mut(&parent_ino)
         {
             let old = children.insert(String::from(name), new_ino);
-            parent.modified_ns = now;
+            *modified_ns = now;
             if let Some(old_ino) = old {
                 self.nodes.remove(&old_ino);
             }
@@ -2164,13 +2171,11 @@ impl FileSystem for MemFs {
             return Err(FsError::AlreadyExists);
         }
         let (parent_ino, name) = self.resolve_parent(path)?;
-        if let Some(MemNode { kind: MemNodeKind::Dir(children), .. }) = self.nodes.get(&parent_ino)
-            && children.contains_key(name)
-        {
+        if self.dir_children(parent_ino)?.contains_key(name) {
             return Err(FsError::AlreadyExists);
         }
         let now = self.tick();
-        let ino = self.alloc_ino();
+        let ino = self.alloc_ino()?;
         self.nodes.insert(
             ino,
             MemNode {
@@ -2180,11 +2185,11 @@ impl FileSystem for MemFs {
                 kind: MemNodeKind::Dir(BTreeMap::new()),
             },
         );
-        if let Some(parent) = self.nodes.get_mut(&parent_ino)
-            && let MemNodeKind::Dir(children) = &mut parent.kind
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
+            self.nodes.get_mut(&parent_ino)
         {
             children.insert(String::from(name), ino);
-            parent.modified_ns = now;
+            *modified_ns = now;
         }
         Ok(())
     }
@@ -2201,11 +2206,11 @@ impl FileSystem for MemFs {
             None => return Err(FsError::Corrupt("missing target inode in MemFs")),
         }
         let now = self.tick();
-        if let Some(parent) = self.nodes.get_mut(&parent_ino)
-            && let MemNodeKind::Dir(children) = &mut parent.kind
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
+            self.nodes.get_mut(&parent_ino)
         {
             children.remove(name);
-            parent.modified_ns = now;
+            *modified_ns = now;
         }
         self.nodes.remove(&target_ino);
         Ok(())
@@ -2229,11 +2234,11 @@ impl FileSystem for MemFs {
             None => return Err(FsError::Corrupt("missing target inode in MemFs")),
         }
         let now = self.tick();
-        if let Some(parent) = self.nodes.get_mut(&parent_ino)
-            && let MemNodeKind::Dir(children) = &mut parent.kind
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
+            self.nodes.get_mut(&parent_ino)
         {
             children.remove(name);
-            parent.modified_ns = now;
+            *modified_ns = now;
         }
         self.nodes.remove(&target_ino);
         Ok(())
@@ -2253,11 +2258,11 @@ impl FileSystem for MemFs {
             None => return Err(FsError::Corrupt("missing target inode in MemFs")),
         }
         let now = self.tick();
-        if let Some(parent) = self.nodes.get_mut(&parent_ino)
-            && let MemNodeKind::Dir(children) = &mut parent.kind
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
+            self.nodes.get_mut(&parent_ino)
         {
             children.remove(name);
-            parent.modified_ns = now;
+            *modified_ns = now;
         }
         self.remove_subtree_nodes(target_ino);
         Ok(())
@@ -2305,17 +2310,17 @@ impl FileSystem for MemFs {
         }
 
         let now = self.tick();
-        if let Some(from_parent) = self.nodes.get_mut(&from_parent_ino)
-            && let MemNodeKind::Dir(children) = &mut from_parent.kind
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
+            self.nodes.get_mut(&from_parent_ino)
         {
             children.remove(from_name);
-            from_parent.modified_ns = now;
+            *modified_ns = now;
         }
-        if let Some(to_parent) = self.nodes.get_mut(&to_parent_ino)
-            && let MemNodeKind::Dir(children) = &mut to_parent.kind
+        if let Some(MemNode { kind: MemNodeKind::Dir(children), modified_ns, .. }) =
+            self.nodes.get_mut(&to_parent_ino)
         {
             children.insert(String::from(to_name), from_ino);
-            to_parent.modified_ns = now;
+            *modified_ns = now;
         }
         if let Some(old_to) = existing_to {
             self.nodes.remove(&old_to);

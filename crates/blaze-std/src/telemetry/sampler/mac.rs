@@ -49,7 +49,7 @@ impl<'r> MacSampler<'r> {
     /// One pass over every entered worker. Called on the sampler thread only, which never
     /// enters the roster.
     pub fn pass(&mut self) -> Result<(), SamplerError> {
-        self.tick += 1;
+        self.tick = self.tick.saturating_add(1);
         for (worker, slot) in self.roster.slots().iter().enumerate() {
             macos_sample::sample(slot, self.tick).map_err(|kern| mach(worker as u32, "thread_suspend/get_state/resume", kern))?;
         }
@@ -69,11 +69,11 @@ impl<'r> MacSampler<'r> {
                 break;
             }
             let ended = clock.now();
-            own = own.saturating_add(ended.saturating_sub(began).as_nanos() as u64);
-            self.row.passes += 1;
+            own = own.saturating_add(u64::try_from(ended.saturating_sub(began).as_nanos()).unwrap_or(u64::MAX));
+            self.row.passes = self.row.passes.saturating_add(1);
             next = next.saturating_add(period);
             if next < ended {
-                self.row.late += 1;
+                self.row.late = self.row.late.saturating_add(1);
                 next = ended.saturating_add(period);
             }
             if sleep_until("the sampler's next pass", Deadline::at(next), clock).is_err() {

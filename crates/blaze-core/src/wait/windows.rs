@@ -40,7 +40,10 @@ pub(crate) fn completions(
         if ok.is_true() {
             return Ok(match got {
                 0 => Once::Spurious,
-                got => Once::Ready(got as usize),
+                got if got <= room => Once::Ready(usize::try_from(got).map_err(|_| {
+                    io::Error::other("GetQueuedCompletionStatusEx: count exceeds usize")
+                })?),
+                _ => return Err(io::Error::other("GetQueuedCompletionStatusEx: count exceeds buffer")),
             });
         }
         // SAFETY: reads this thread's last error, which the call just set.

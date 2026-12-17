@@ -178,11 +178,11 @@ pub(crate) fn common_suffix_len<T: Eq>(a: &[T], b: &[T]) -> usize {
 /// Push `op` into `ops`, coalescing adjacent runs of the same kind and keeping `Delete` before
 /// `Insert` within an adjacent change block for canonical deterministic output. Non-recursive.
 pub(crate) fn push_op<A: Allocator>(ops: &mut Vec<Op, A>, op: Op) -> Result<(), DiffError> {
-    match op {
-        Op::Equal { len: 0, .. } | Op::Delete { len: 0, .. } | Op::Insert { len: 0, .. } => {
-            return Ok(());
-        }
-        _ => {}
+    let len = match op {
+        Op::Equal { len, .. } | Op::Delete { len, .. } | Op::Insert { len, .. } => len,
+    };
+    if len == 0 {
+        return Ok(());
     }
 
     if let Some(last) = ops.last_mut() {
@@ -212,13 +212,12 @@ pub(crate) fn push_op<A: Allocator>(ops: &mut Vec<Op, A>, op: Op) -> Result<(), 
             (Op::Insert { .. }, Op::Delete { old_start: os2, len: l2 }) => {
                 if let Some(prev_insert) = ops.pop() {
                     // Merge `op` into any Delete now at the back, else push it.
-                    let merged = if let Some(Op::Delete { old_start: os1, len: l1 }) = ops.last_mut()
-                        && *os1 + *l1 == os2
-                    {
-                        *l1 += l2;
-                        true
-                    } else {
-                        false
+                    let merged = match ops.last_mut() {
+                        Some(Op::Delete { old_start: os1, len: l1 }) if *os1 + *l1 == os2 => {
+                            *l1 += l2;
+                            true
+                        }
+                        Some(Op::Equal { .. } | Op::Insert { .. } | Op::Delete { .. }) | None => false,
                     };
                     if !merged {
                         ops.try_push(op).map_err(|r| DiffError::Alloc(r.why))?;
@@ -227,7 +226,8 @@ pub(crate) fn push_op<A: Allocator>(ops: &mut Vec<Op, A>, op: Op) -> Result<(), 
                 }
                 return Ok(());
             }
-            _ => {}
+            (Op::Equal { .. } | Op::Delete { .. }, Op::Equal { .. } | Op::Delete { .. } | Op::Insert { .. })
+            | (Op::Insert { .. }, Op::Equal { .. } | Op::Insert { .. }) => {}
         }
     }
 

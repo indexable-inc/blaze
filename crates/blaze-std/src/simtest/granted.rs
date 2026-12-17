@@ -554,9 +554,7 @@ pub fn spec_of(test: &Test, alloc: LaunchAlloc) -> Result<Spec, SetupError> {
                 Scope::Env { names }
             }
             Kind::Whole(capability) => Scope::Whole { capability: String::from_str_in(capability, alloc), device: None },
-            // The rest fill themselves (`Kind::fills_itself`, and `In`), or were refused as the
-            // crate compiled (a whole `Io`, by `Setup::checked`).
-            _ => continue,
+            Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap => continue,
         };
         let name = GrantName::new(param.name, alloc).map_err(|_| SetupError::GrantName { param: param.name })?;
         spec.put_grant(Granted { name, scope, provider: None, layers: None });

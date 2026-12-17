@@ -1871,10 +1871,10 @@ mod tests {
             for _ in 0..fuzz_len {
                 fuzz.push(tape.int_in(0u8..=255, "fuzz_byte"));
             }
-            if let Ok(msg) = decode_message_in(fuzz.as_slice(), DnsLimits::USUAL, alloc)
-                && msg.header.opcode > 15
-            {
-                return Err(Broke::Oracle("decoded opcode exceeded 4-bit range".into()));
+            if let Ok(msg) = decode_message_in(fuzz.as_slice(), DnsLimits::USUAL, alloc) {
+                if msg.header.opcode > 15 {
+                    return Err(Broke::Oracle("decoded opcode exceeded 4-bit range".into()));
+                }
             }
 
             // Cyclic compression pointers must always be refused as CompressionLoop.

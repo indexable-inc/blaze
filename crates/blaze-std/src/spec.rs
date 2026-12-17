@@ -386,7 +386,18 @@ impl<A: Allocator + Clone> RunSpec<A> {
             let (line, col) = error.line_col(bytes);
             match error.what {
                 What::DuplicateKey => SpecError::Duplicate { key: key_at(bytes, error.at, alloc.clone()), line, col },
-                _ => SpecError::Json { error, line, col },
+                What::Utf8
+                | What::TooLarge { .. }
+                | What::TooDeep { .. }
+                | What::End { .. }
+                | What::Unexpected { .. }
+                | What::Control { .. }
+                | What::BadEscape { .. }
+                | What::LoneSurrogate
+                | What::LeadingZero
+                | What::NumberTooLong { .. }
+                | What::IntegerOutOfRange
+                | What::FloatOutOfRange => SpecError::Json { error, line, col },
             }
         })?;
         let root = Cursor::root(&value, alloc.clone());
@@ -597,7 +608,7 @@ fn read_stream<A: Allocator + Clone>(at: &Cursor<'_, '_, A>) -> Result<Stream<A>
                 Err(why) => Err(file.invalid("path", &why)),
             }
         }),
-        _ => match at.one_of(&["inherit", "null"])? {
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) => match at.one_of(&["inherit", "null"])? {
             0 => Ok(Stream::Inherit),
             _ => Ok(Stream::Null),
         },
@@ -650,10 +661,10 @@ fn read_scope<A: Allocator + Clone>(key: &str, at: &Cursor<'_, '_, A>, alloc: A)
         "dir" => at.fields(|f| {
             let path_at = f.cursor("path")?;
             let path: String<A> = path_at.get()?;
-            if path.as_str() != crate::grant::START_FOLDER
-                && let Err(why) = Path::new(path.as_str())
-            {
-                return Err(path_at.invalid("folder", &why));
+            if path.as_str() != crate::grant::START_FOLDER {
+                if let Err(why) = Path::new(path.as_str()) {
+                    return Err(path_at.invalid("folder", &why));
+                }
             }
             Ok(Scope::Dir { path, write: f.take("write")? })
         }),

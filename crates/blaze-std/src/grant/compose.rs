@@ -111,7 +111,8 @@ pub(crate) const fn same_kind(a: Kind, b: Kind) -> bool {
     match (a, b) {
         (Kind::Dir { write: x }, Kind::Dir { write: y }) => x == y,
         (Kind::Whole(x), Kind::Whole(y)) => same(x, y),
-        _ => same(a.name(), b.name()),
+        (Kind::Dir { .. } | Kind::Whole(_), _) => false,
+        (Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap | Kind::Net | Kind::Env, _) => same(a.name(), b.name()),
     }
 }
 
@@ -397,7 +398,7 @@ fn directed(from: &Granting<'_>, listen: bool) -> Result<Net, Want> {
         Scope::Net { listen: given, .. } if *given == listen => <Net as Grant>::grant(from),
         Scope::Net { listen: true, .. } => Err(Want::WrongKind { given: "net (listen)" }),
         Scope::Net { .. } => Err(Want::WrongKind { given: "net (connect)" }),
-        other => Err(Want::WrongKind { given: other.kind_name() }),
+        Scope::Dir { .. } | Scope::Env { .. } | Scope::Whole { .. } => Err(Want::WrongKind { given: scope.kind_name() }),
     }
 }
 
@@ -472,7 +473,7 @@ pub(crate) fn write_shape<A: Allocator + Clone>(param: &Param, map: &mut Map<A>,
                     Kind::Whole(capability) => {
                         alternative.insert(key("capability"), Value::Text(key(capability)));
                     }
-                    _ => {}
+                    Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap | Kind::Net | Kind::Env => {}
                 }
                 alternatives.push(Value::Map(alternative));
             }
@@ -492,7 +493,7 @@ pub const fn prefix(kind: Kind) -> &'static str {
         Kind::Dir { write: true } => "dir",
         Kind::Dir { write: false } => "read",
         Kind::Whole(capability) => capability,
-        _ => kind.name(),
+        Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap | Kind::Net | Kind::Env => kind.name(),
     }
 }
 
@@ -564,8 +565,8 @@ pub fn scope_of<A: Allocator + Clone>(
             let device = Some(String::from_str_in(device, alloc.clone()));
             Ok(Scope::Whole { capability: String::from_str_in(capability, alloc), device })
         }
-        kind if kind.fills_itself() => Err(GrantArgError::FillsItself),
-        _ => Err(bad),
+        Kind::Args | Kind::Out | Kind::In | Kind::Clock | Kind::Mem | Kind::Spec | Kind::Heap => Err(GrantArgError::FillsItself),
+        Kind::Whole(_) => Err(bad),
     }
 }
 

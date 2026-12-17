@@ -175,16 +175,17 @@ pub(super) fn parse(bytes: &[u8], records: &mut Vec<Record>) -> Result<i64, Stri
         ) else {
             return Err(bad("is shorter than its fields"));
         };
-        let (name_at, name_len) = (usize::from(name_at), usize::from(name_len));
-        if name_len % 2 != 0 || (name_len > 0 && name_at + name_len > len) {
+        let name_at = usize::from(name_at);
+        if name_len % 2 != 0 || (name_len > 0 && name_at + usize::from(name_len) > len) {
             return Err(bad("has a name past its end"));
         }
+        let start = u32::try_from(at + name_at).map_err(|_| bad("has a name offset past u32"))?;
         records.push(Record {
             id,
             parent,
             reason,
             attributes,
-            name: ((at + name_at) as u32, name_len as u32),
+            name: (start, u32::from(name_len)),
         });
         at += len;
     }
@@ -218,9 +219,9 @@ pub(super) trait System {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Place {
     /// The watched directory or under it: its name, in [`Names::paths`].
-    Under(u32),
+    Under(usize),
     /// Under a name that is not UTF-8: the directory that name is in, in [`Names::paths`].
-    Unnameable(u32),
+    Unnameable(usize),
     Outside,
     Gone,
 }
@@ -324,8 +325,8 @@ impl Names {
                 if let Place::Under(at) | Place::Unnameable(at) = place {
                     if *at != 0 {
                         // clone: as above.
-                        paths.push(self.paths[*at as usize].clone());
-                        *at = (paths.len() - 1) as u32;
+                        paths.push(self.paths[*at].clone());
+                        *at = paths.len() - 1;
                     }
                 }
             }
@@ -333,9 +334,9 @@ impl Names {
         }
     }
 
-    fn intern(&mut self, name: FileName) -> u32 {
+    fn intern(&mut self, name: FileName) -> usize {
         self.paths.push(name);
-        (self.paths.len() - 1) as u32
+        self.paths.len() - 1
     }
 
     fn place(&mut self, found: Found) -> Place {
@@ -349,9 +350,9 @@ impl Names {
         }
     }
 
-    fn lose(&mut self, at: u32, lost: Lost) {
+    fn lose(&mut self, at: usize, lost: Lost) {
         // clone: a name the batch owns, as `Journaled::lost` holds them.
-        self.lost.push((self.paths[at as usize].clone(), lost));
+        self.lost.push((self.paths[at].clone(), lost));
     }
 
     fn root_changed(&mut self) {
@@ -376,9 +377,9 @@ impl Names {
     }
 
     /// The directory at `at`, a `/`, and `name` (UTF-16, little-endian), if that is a name.
-    fn join(&mut self, at: u32, name: &[u8]) -> Option<FileName> {
+    fn join(&mut self, at: usize, name: &[u8]) -> Option<FileName> {
         self.text.clear();
-        self.text.push_str(self.paths[at as usize].as_str());
+        self.text.push_str(self.paths[at].as_str());
         self.text.push('/');
         let units = name.chunks_exact(2).map(|it| u16::from_le_bytes([it[0], it[1]]));
         for unit in char::decode_utf16(units) {
@@ -395,7 +396,7 @@ impl Names {
         let paths = &self.paths;
         self.dirs.retain(|_, place| match place {
             Place::Under(at) | Place::Unnameable(at) => {
-                *at == 0 || !paths[*at as usize].is_under(path)
+                *at == 0 || !paths[*at].is_under(path)
             }
             Place::Outside | Place::Gone => true,
         });
@@ -431,7 +432,8 @@ impl Names {
                 Some(named) => Some(named),
                 None => return self.lose(at, Lost::Rescan),
             },
-            _ => None,
+            (Place::Under(_), None)
+            | (Place::Outside | Place::Unnameable(_) | Place::Gone, _) => None,
         };
         if is_dir && (how.gone || how.arrived) {
             // A directory known is named where it was, wherever its parent is now.
@@ -477,8 +479,8 @@ impl Names {
         self.seen.clear();
         let known = match self.dirs.remove(&record.id) {
             // clone: a name the batch owns, once per directory renamed or removed.
-            Some(Place::Under(at)) => Some(self.paths[at as usize].clone()),
-            _ => None,
+            Some(Place::Under(at)) => Some(self.paths[at].clone()),
+            Some(Place::Outside | Place::Unnameable(_) | Place::Gone) | None => None,
         };
         if how.arrived {
             // Come in from elsewhere: what was under it outside may be under the watched one now.
@@ -503,7 +505,7 @@ impl Names {
     fn unnamed(
         &mut self,
         record: &Record,
-        at: u32,
+        at: usize,
         is_dir: bool,
         how: How,
         system: &mut impl System,
@@ -518,10 +520,9 @@ impl Names {
         let found = match is_dir {
             true => match self.dirs.get(&record.id) {
                 // clone: a name the batch owns.
-                Some(&Place::Under(it)) if !how.arrived => {
-                    Found::Under(self.paths[it as usize].clone())
-                }
-                _ => system.find(record.id),
+                Some(&Place::Under(it)) if !how.arrived => Found::Under(self.paths[it].clone()),
+                Some(Place::Under(_) | Place::Outside | Place::Unnameable(_) | Place::Gone)
+                | None => system.find(record.id),
             },
             false if !self.seen.insert(record.id) => return,
             false => system.find(record.id),
@@ -620,7 +621,7 @@ impl System for Volume {
                         | ERROR_DELETE_PENDING,
                     ) => Found::Gone,
                     Some(ERROR_ACCESS_DENIED | ERROR_CANT_ACCESS_FILE) => Found::Outside,
-                    _ => Found::Unknown,
+                    Some(_) | None => Found::Unknown,
                 };
             }
         };
@@ -641,14 +642,14 @@ impl System for Volume {
 /// The path of what `handle` is open on, as `flags` asks, into `into` (no NUL).
 fn final_path(handle: &OwnedHandle, flags: u32, into: &mut Vec<u16>) -> io::Result<()> {
     loop {
-        let room = into.capacity().max(260);
-        into.resize(room, 0);
+        let room = u32::try_from(into.capacity().max(260)).map_err(io::Error::other)?;
+        into.resize(room as usize, 0);
         // SAFETY: an open handle and a buffer of the length given.
         let len = unsafe {
             GetFinalPathNameByHandleW(
                 sys::handle_of(handle),
                 into.as_mut_ptr(),
-                room as u32,
+                room,
                 flags,
             )
         };
@@ -656,12 +657,12 @@ fn final_path(handle: &OwnedHandle, flags: u32, into: &mut Vec<u16>) -> io::Resu
         if len == 0 {
             return Err(io::Error::last_os_error());
         }
-        if len < room {
+        if len < room as usize {
             into.truncate(len);
             return Ok(());
         }
         // Too short: `len` is the room it needs, its NUL too.
-        into.reserve(len - into.len() + 1);
+        into.try_reserve(len - into.len() + 1).map_err(io::Error::other)?;
     }
 }
 
@@ -829,7 +830,7 @@ impl Journal {
             Some(ERROR_INVALID_FUNCTION) => refuse(format!("{shown} is on a {system} volume, which keeps no USN journal")),
             // alloc: an error path.
             Some(ERROR_JOURNAL_DELETE_IN_PROGRESS) => refuse(format!("the USN journal of the volume of {shown} is being deleted")),
-            _ => context("querying it", error),
+            Some(_) | None => context("querying it", error),
         })?;
         let now = data.NextUsn;
         let (next, lost) = match since {
@@ -843,7 +844,9 @@ impl Journal {
                 }
             }
             Cursor::None => (now, None),
-            _ => (now, Some(Lost::Reset)),
+            Cursor::Usn { .. } | Cursor::FsEvents { .. } | Cursor::Sim { .. } => {
+                (now, Some(Lost::Reset))
+            }
         };
         // clone: setup.
         let mut names = Names::new(dir.clone(), root_id);
@@ -1064,13 +1067,13 @@ impl Journal {
                         self.names.lose_all(Lost::Reset);
                         self.end(format_args!("it was deleted"))
                     }
-                    _ => self.end(format_args!("querying it: {again}")),
+                    Some(_) | None => self.end(format_args!("querying it: {again}")),
                 },
             },
             Some(ERROR_INVALID_FUNCTION) => {
                 self.end(format_args!("reading it unprivileged needs Windows 10 1709 or later"))
             }
-            _ => self.end(format_args!("reading it: {error}")),
+            Some(_) | None => self.end(format_args!("reading it: {error}")),
         }
     }
 }

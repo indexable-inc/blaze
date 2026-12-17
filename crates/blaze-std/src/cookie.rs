@@ -363,15 +363,15 @@ pub fn format_set_cookie_into<W: fmt::Write>(
     if !is_valid_cookie_value(cookie.value) {
         return Err(CookieError::InvalidValue);
     }
-    if let Some(domain) = cookie.domain
-        && !is_valid_domain(domain)
-    {
-        return Err(CookieError::InvalidDomain);
+    if let Some(domain) = cookie.domain {
+        if !is_valid_domain(domain) {
+            return Err(CookieError::InvalidDomain);
+        }
     }
-    if let Some(path) = cookie.path
-        && !is_valid_path(path)
-    {
-        return Err(CookieError::InvalidPath);
+    if let Some(path) = cookie.path {
+        if !is_valid_path(path) {
+            return Err(CookieError::InvalidPath);
+        }
     }
     let expires_utc = match cookie.expires {
         None => None,
@@ -666,7 +666,7 @@ fn parse_max_age(raw: &str) -> Result<i64, CookieError> {
     let digits = if first == b'-' {
         match bytes.get(1..) {
             Some(rest) if !rest.is_empty() => rest,
-            _ => return Err(CookieError::InvalidMaxAge),
+            Some(_) | None => return Err(CookieError::InvalidMaxAge),
         }
     } else {
         bytes

@@ -293,10 +293,12 @@ mod unix {
     /// `fchmodat2`, which some seccomp filters refuse.
     #[cfg(target_os = "macos")]
     pub(crate) fn chmod_no_follow(path: &CStr, mode: u32) -> io::Result<()> {
+        let mode = blaze_sys::posix::types::mode_t::try_from(mode)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: a NUL-terminated path borrowed across the call.
         checked(unsafe {
             blaze_sys::posix::proc::fchmodat(
-                blaze_sys::posix::thread::AT_FDCWD, path.as_ptr(), mode as blaze_sys::posix::types::mode_t,
+                blaze_sys::posix::thread::AT_FDCWD, path.as_ptr(), mode,
                 blaze_sys::posix::thread::AT_SYMLINK_NOFOLLOW,
             )
         })
@@ -348,7 +350,7 @@ mod unix {
                 dir.as_raw_fd(), (&raw mut list).cast(), into.as_mut_ptr().cast(), into.len(), 0,
             )
         })?;
-        Ok(count as usize)
+        usize::try_from(count).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
     }
 
     /// `F_NOCACHE` on `fd`: its reads and writes stay out of the unified buffer cache.

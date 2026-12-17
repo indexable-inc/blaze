@@ -298,8 +298,10 @@ fn park(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, ready: impl FnM
     outlast(cx, pool, tally, task, cx.deadline(), ready);
     let waited = clock.now().saturating_sub(from);
     let joins = tally.joins();
-    joins.parks.fetch_add(1, Ordering::Relaxed);
-    joins.parked_ns.fetch_add(u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    // Only the scope thread writes these totals.
+    joins.parks.store(joins.parks.load(Ordering::Relaxed).saturating_add(1), Ordering::Relaxed);
+    let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+    joins.parked_ns.store(joins.parked_ns.load(Ordering::Relaxed).saturating_add(nanos), Ordering::Relaxed);
 }
 
 /// A queued task's outcome for its join: run here if no worker started it; else, while it has
@@ -547,7 +549,7 @@ impl<'s, 'p, T: Send, A: Allocator> Batch<'s, 'p, T, A> {
         let Batch { live, parent: _, open, inline, next, ring } = self;
         let seat = match (cx.here(), live.cx.pool()) {
             (Here::Outside, Some(pool)) => pool.adopt(),
-            _ => None,
+            (Here::Outside, None) | (Here::Worker(_), _) => None,
         };
         let left = next.widen_to::<usize>();
         let mut run = Run { live, cx, open, left, inline, read: 0, seat, each, ring };

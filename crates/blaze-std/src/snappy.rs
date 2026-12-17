@@ -385,12 +385,10 @@ fn compress_raw_into_cursor<A: Allocator>(
 
         let mut match_len: usize = 4;
         let max_extra = input.len().saturating_sub(ip + 4);
-        if max_extra > 0
-            && let (Some(a), Some(b)) = (
-                input.get(found_prev + 4..found_prev + 4 + max_extra),
-                input.get(ip + 4..input.len()),
-            )
-        {
+        if let (Some(a), Some(b)) = (
+            input.get(found_prev + 4..found_prev + 4 + max_extra),
+            input.get(ip + 4..),
+        ) {
             match_len += count_match(a, b);
         }
 
@@ -399,9 +397,7 @@ fn compress_raw_into_cursor<A: Allocator>(
         let seq_bytes = literal_encoded_len(lit_len) + copy_encoded_len(offset, match_len);
         let next_op = cur.len().saturating_add(seq_bytes);
 
-        if let Some(lim) = abort_limit
-            && next_op > lim
-        {
+        if abort_limit.is_some_and(|lim| next_op > lim) {
             return Ok(false);
         }
         if cur.spare() < seq_bytes.saturating_add(32) {
@@ -415,21 +411,19 @@ fn compress_raw_into_cursor<A: Allocator>(
         ip += match_len;
         anchor = ip;
 
-        if let Some(prev_idx) = ip.checked_sub(1)
-            && prev_idx <= input_limit
-            && let Some(prev_seq) = read_u32_le_fast(input, prev_idx)
-            && let Some(slot) = table.get_mut(match_hash(prev_seq, HASH_PRIME))
-        {
-            *slot = u32::try_from(prev_idx).unwrap_or(0);
+        if let Some(prev_idx) = ip.checked_sub(1).filter(|&idx| idx <= input_limit) {
+            if let Some(prev_seq) = read_u32_le_fast(input, prev_idx) {
+                if let Some(slot) = table.get_mut(match_hash(prev_seq, HASH_PRIME)) {
+                    *slot = u32::try_from(prev_idx).unwrap_or(0);
+                }
+            }
         }
     }
 
     let tail_len = input.len().saturating_sub(anchor);
     let tail_bytes = literal_encoded_len(tail_len);
     let final_op = cur.len().saturating_add(tail_bytes);
-    if let Some(lim) = abort_limit
-        && final_op > lim
-    {
+    if abort_limit.is_some_and(|lim| final_op > lim) {
         return Ok(false);
     }
     if cur.spare() < tail_bytes.saturating_add(32) {
@@ -470,12 +464,6 @@ pub fn compress_in<A: Allocator + Copy>(
     let mut table_vec = alloc_hash_table(alloc)?;
     let table_arr: &mut [u32; HASH_SIZE] =
         table_vec.as_mut_slice().try_into().map_err(|_| SnappyError::Truncated)?;
-
-    if let Some(seq0) = read_u32_le_fast(input, 0)
-        && let Some(slot) = table_arr.get_mut(match_hash(seq0, HASH_PRIME))
-    {
-        *slot = 0;
-    }
 
     let mut cur = out.byte_cursor();
     write_varint_u32(&mut cur, len_u32)?;
@@ -702,18 +690,19 @@ pub fn compress_framed_in<A: Allocator + Copy>(
         out.try_extend_from_slice(&[0u8; 8])?;
         let payload_start = out.len();
 
-        let compressed_len = if chunk.len() >= 4
-            && let Some(ref mut tvec) = table_vec
-            && let Ok(table_arr) = <&mut [u32; HASH_SIZE]>::try_from(tvec.as_mut_slice())
-        {
+        let compressed_len = if chunk.len() >= 4 {
+            let tvec = table_vec.as_mut().ok_or(SnappyError::Truncated)?;
+            let table_arr: &mut [u32; HASH_SIZE] =
+                tvec.as_mut_slice().try_into().map_err(|_| SnappyError::Truncated)?;
             table_arr.fill(0);
-            if let Some(seq0) = read_u32_le_fast(chunk, 0)
-                && let Some(slot) = table_arr.get_mut(match_hash(seq0, HASH_PRIME))
-            {
-                *slot = 0;
-            }
-            let chunk_len_u32 = u32::try_from(chunk.len()).unwrap_or(0);
-            let abort_at = payload_start + chunk.len() - 1;
+            let chunk_len_u32 = u32::try_from(chunk.len()).map_err(|_| SnappyError::ChunkTooLarge {
+                bytes: chunk.len(),
+                limit: MAX_CHUNK_UNCOMPRESSED,
+            })?;
+            let abort_at = payload_start.checked_add(chunk.len() - 1).ok_or(SnappyError::InputTooLarge {
+                bytes: input.len(),
+                limit: usize::MAX - payload_start,
+            })?;
             let mut cur = out.byte_cursor();
             write_varint_u32(&mut cur, chunk_len_u32)?;
             let fitted = compress_raw_into_cursor(chunk, &mut cur, table_arr, Some(abort_at))?;
@@ -726,7 +715,7 @@ pub fn compress_framed_in<A: Allocator + Copy>(
 
         let (chunk_type, payload_len) = match compressed_len {
             Some(clen) if clen < chunk.len() => (CHUNK_COMPRESSED, clen),
-            _ => {
+            Some(_) | None => {
                 out.truncate(payload_start);
                 out.try_extend_from_slice(chunk)?;
                 (CHUNK_UNCOMPRESSED, chunk.len())

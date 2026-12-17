@@ -176,7 +176,12 @@ impl DirectIo {
 
         let st = linux::task::fstat(data_fd.fd())
             .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fstat", e))?;
-        let current_bytes = u64::try_from(st.st_size).unwrap_or(0);
+        let current_bytes = u64::try_from(st.st_size).map_err(|_| BlockError {
+            device: DirName::Root,
+            range: None,
+            op: BlockOp::Open,
+            kind: BlockKind::InvalidArg { what: "negative file size" },
+        })?;
         let min_bytes = min_blocks.0.checked_mul(PAGE_BYTES as u64).ok_or_else(|| BlockError {
             device: DirName::Root,
             range: None,
@@ -359,7 +364,7 @@ impl DirectIo {
                     kind: BlockKind::Past { size: self.total_pages },
                 })
             }
-            _ => Err(BlockError {
+            Some(_) | None => Err(BlockError {
                 device: self.device.clone(),
                 range: Some(Range { at, len: pages }),
                 op,
@@ -385,12 +390,21 @@ impl DirectIo {
         loop {
             // SAFETY: `cq_head` and `cq_tail` point into `rings_map`, synchronized via Acquire/Release.
             let head: u32 = unsafe { (*self.cq_head).load(Ordering::Relaxed) };
+            // SAFETY: the mapped tail's acquire load makes the kernel's CQE writes visible.
             let tail: u32 = unsafe { (*self.cq_tail).load(Ordering::Acquire) };
             if head != tail {
+                // SAFETY: the mask bounds the slot and the kernel has published this entry.
                 let cqe: Cqe = unsafe { *self.cqes.add((head & self.cq_mask) as usize) };
+                // SAFETY: this sole consumer has copied the entry and can release its slot.
                 unsafe { (*self.cq_head).store(head.wrapping_add(1), Ordering::Release) };
                 if cqe.res < 0 {
-                    let errno: Errno = Errno::from_raw((-cqe.res) as u16);
+                    let raw = u16::try_from(cqe.res.unsigned_abs()).map_err(|_| BlockError {
+                        device: self.device.clone(),
+                        range,
+                        op,
+                        kind: BlockKind::InvalidArg { what: "io_uring CQE errno exceeds u16" },
+                    })?;
+                    let errno = Errno::from_raw(raw);
                     return Err(sys_err(&self.device, op, range, "io_uring cqe", errno));
                 }
                 return Ok(cqe.res);
@@ -406,10 +420,11 @@ impl DirectIo {
                     if to_submit > 0 {
                         unsubmitted_retries = unsubmitted_retries.saturating_add(1);
                         if unsubmitted_retries >= MAX_ENTER_RETRIES {
-                            // Kernel has not consumed our SQE; roll `sq_tail` back before returning.
+                            // SAFETY: the live SQ head reports whether the kernel consumed our SQE.
                             let now_head: u32 = unsafe { (*self.sq_head).load(Ordering::Acquire) };
                             if now_head == prev_sq_tail {
                                 self.local_sq_tail = prev_sq_tail;
+                                // SAFETY: single issuer without SQPOLL, so no concurrent submission.
                                 unsafe { (*self.sq_tail).store(prev_sq_tail, Ordering::Release) };
                                 return Err(sys_err(&self.device, op, range, "io_uring_enter", e));
                             }
@@ -417,10 +432,12 @@ impl DirectIo {
                     }
                 }
                 Err(e) => {
+                    // SAFETY: the SQ head stays mapped for the entire submission.
                     let now_head: u32 = unsafe { (*self.sq_head).load(Ordering::Acquire) };
                     if now_head == prev_sq_tail {
                         // SQE was never consumed by the kernel; safe to roll back and return error.
                         self.local_sq_tail = prev_sq_tail;
+                        // SAFETY: single issuer without SQPOLL, so no concurrent submission.
                         unsafe { (*self.sq_tail).store(prev_sq_tail, Ordering::Release) };
                         return Err(sys_err(&self.device, op, range, "io_uring_enter", e));
                     }

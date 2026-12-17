@@ -367,7 +367,10 @@ impl Live {
     #[track_caller]
     fn prepare<T>(&self, name: &'static str, scratch: usize) -> Result<(u32, Frame), Task<'_, T>> {
         self.last.set(name);
-        let index = self.placed.get() + 1;
+        let Some(index) = self.placed.get().checked_add(1) else {
+            let error = self.fail(u32::MAX, name, TaskWhy::Failed("scope exhausted its task indices".to_owned()));
+            return Err(Scope::handle(name, Held::Ended(Err(error))));
+        };
         self.placed.set(index);
         match Frame::with_reserve(scratch, blaze_mem::Tag::Frames) {
             Ok(frame) => Ok((index, frame)),
@@ -497,9 +500,7 @@ impl Live {
             Ok(prepared) => prepared,
             Err(failed) => return failed,
         };
-        if let (Some(pool), Some(tally)) = (self.cx.pool(), &self.shared)
-            && self.workers() > 1
-        {
+        if let (Some(pool), Some(tally), true) = (self.cx.pool(), &self.shared, self.workers() > 1) {
             let (queued, job) = self.pool_job(tally, name, index, frame, Start::Open, task);
             let here = self.cx.here();
             let spawned = match group {
@@ -582,7 +583,13 @@ fn outlast_now(cx: &Cx, pool: &Pool, tally: &Tally, task: &'static str, until: D
     match waited {
         Ok(true) => return,
         Ok(false) => {}
-        Err(why) => panic!("bstd::task {task} of a scope in {}: the join's park failed: {why}", cx.name()),
+        // Unwinding could release a frame still borrowed by a worker. Record the failure
+        // and drain through the same cancellation and grace period as a deadline.
+        Err(why) => tally.record_failure(u32::MAX, TaskError {
+            scope: cx.name(),
+            task,
+            why: TaskWhy::Failed(alloc::format!("the join's park failed: {why}")),
+        }),
     }
     tally.cancel();
     let clock = *pool.clock();
@@ -977,13 +984,17 @@ impl<'p> SupervisorScope<'p> {
     ///
     /// Returns `Ok(())` once all children have settled (individual child errors/panics were
     /// captured on their [`Task::join`] handles), or `Err(TaskError { why: TaskWhy::Unended, .. })`
-    /// if tasks remained unended when the wait stopped.
+    /// if tasks remained unended when the wait stopped. A failure to park the joining
+    /// thread is reported after draining the children, even if every child succeeded.
     #[blaze::consumes]
     pub fn join(mut self, cx: &Cx) -> Result<(), TaskError> {
         self.unfinished.finished();
         self.live.armed = false;
         match self.live.settle(cx.deadline()) {
-            Settled::All => Ok(()),
+            Settled::All => match self.live.take_failed() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
             Settled::Left { running, stopped } => Err(TaskError {
                 scope: self.live.cx.name(),
                 task: self.live.last.get(),

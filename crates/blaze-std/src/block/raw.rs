@@ -98,7 +98,7 @@ impl RawFacts {
             BlockSize::new(self.logical).ok_or(BlockKind::Facts(super::FactsError::Logical { bytes: self.logical }))?;
         let physical = match self.physical.and_then(BlockSize::new) {
             Some(physical) if logical.divides(physical) => physical,
-            _ => logical,
+            Some(_) | None => logical,
         };
         let atomic_write = match (cache, self.atomic_max) {
             // Only `O_DIRECT` with `RWF_ATOMIC` is held to the device's unit: the largest power
@@ -107,7 +107,7 @@ impl RawFacts {
                 let blocks = u64::from(max / logical.get());
                 Blocks(1u64 << (63 - blocks.leading_zeros()))
             }
-            _ => Blocks(1),
+            (Cache::Buffered | Cache::Direct, Some(_) | None) => Blocks(1),
         };
         DeviceFacts::new(DeviceFactsOpts {
             logical,

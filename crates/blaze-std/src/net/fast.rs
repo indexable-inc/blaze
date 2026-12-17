@@ -136,7 +136,7 @@ pub enum FastNetError {
     RdmaUnavailable { tier: FastDatapathTier },
     /// NIC RX queue count must be >= 1.
     InvalidRssQueueCount { num_rx_queues: u16 },
-    /// Requested `target_rx_queue >= num_rx_queues`.
+    /// Requested `target_rx_queue >= num_rx_queues`. Wider IDs saturate at `u16::MAX`.
     InvalidRssTargetQueue { target_rx_queue: u16, num_rx_queues: u16 },
     /// Bounded O(1) Toeplitz RSS port search did not find a matching ephemeral port.
     RssSolveExhausted,
@@ -1113,7 +1113,7 @@ impl<const RING_CAP: usize> AfXdpRingState<RING_CAP> {
         let max_q = proof.rx_queue_count();
         if queue_id >= (max_q as u32) {
             return Err(FastNetError::InvalidRssTargetQueue {
-                target_rx_queue: queue_id as u16,
+                target_rx_queue: if queue_id > u16::MAX as u32 { u16::MAX } else { queue_id as u16 },
                 num_rx_queues: max_q,
             });
         }
