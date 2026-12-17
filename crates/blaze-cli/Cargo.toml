@@ -76,8 +76,11 @@ blaze-lir.workspace = true
 # `blaze build --aot-experimental` (engine_export.rs): experimental standalone native AArch64 executable writer (Mach-O on macOS,
 # ELF PIE on Linux), pure `#![no_std]` with zero third-party deps.
 blaze-export.workspace = true
+blaze-cli-journal.workspace = true
+blaze-cli-sandbox.workspace = true
 # Declarative CLI schema, argv parser, and help/usage renderer (single source of truth, rule 30).
 blaze-cli-spec.workspace = true
+blaze-cli-ui.workspace = true
 # Read and verify the lock for the outdated-version warning.
 blaze-env.workspace = true
 blaze-sha256.workspace = true
@@ -112,8 +115,6 @@ blaze-h1.workspace = true
 blaze-report.workspace = true
 # `blaze run`'s live status line: the run's events (`Step`, `Watch`) and the line's sans-IO core.
 blaze-screen.workspace = true
-# Compiler-enforced capability sandbox (`CapabilityPolicy`, `.blzcap` manifest, Seatbelt/Landlock).
-blaze-cap.workspace = true
 # The workspace's layout (`layout::Layout`), sans-IO: members, targets, dependencies, each on its
 # line, plus `[workspace.metadata.blaze.native.*]` pinned native inputs (`native`).
 blaze-manifest = { workspace = true, features = ["native"] }

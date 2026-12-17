@@ -5,7 +5,7 @@
 //! stopping streams (tempo, score-c1725wave42: "journal replayed" 99 ms on an edit, 141 ms on a
 //! no-op, of which the streams' setup is nearly all).
 //!
-//! **What it is made of.** The answer's logic is [`super::since::Watcher`], unchanged: places
+//! **What it is made of.** The answer's logic is `super::since::Watcher`, unchanged: places
 //! issued at a flush's completion, names kept with the newest place's tag, one flush per ask
 //! asked after the ask came, memory fixed when made, a forgotten place refused by name
 //! ([`CannotVouch::Forgotten`]: "lost: sweep"), expiry by the times passed in. This module adds
@@ -45,10 +45,10 @@
 //! its name appears (blaze-core net.rs). The peer's uid read on accept (`getpeereid`) would be
 //! a second wall; blaze-core's `Done::Accepted` carries none yet. One listener per checkout: a
 //! helper that finds a live one there exits, one that finds a stale one replaces it. The
-//! frames are a `u32` LE length, then one deterministic CBOR array whose first item is [`FORM`].
+//! frames are a `u32` LE length, then one deterministic CBOR array whose first item is `FORM`.
 //!
 //! **What it never does** (rule 70): build, check, read a source file, or hold anything a
-//! command's records do not rebuild. It exits after [`IDLE`] without an ask, when its checkout
+//! command's records do not rebuild. It exits after `IDLE` without an ask, when its checkout
 //! is gone, when its binary is replaced, or on any fault of its stream (the core's deaths).
 
 use core::alloc::Allocator;
@@ -69,20 +69,20 @@ pub(crate) const FORM: u64 = 1;
 /// it listens and by a command before it connects, so a socket found there was made by this
 /// user. Under the home, not the checkout (since 2026-11-21): the path's length is the home's
 /// plus a constant, never the checkout's depth, so no checkout is too deep for a helper.
-pub(crate) const SOCKET_FOLDER: &str = blaze_paths::home::names::JOURNAL;
+pub const SOCKET_FOLDER: &str = blaze_paths::home::names::JOURNAL;
 
 /// Bytes of a socket's name in [`SOCKET_FOLDER`] ([`socket_path`]): 16 hex digits, `.sock`.
-pub(crate) const SOCKET_NAME_BYTES: usize = 16 + ".sock".len();
+pub const SOCKET_NAME_BYTES: usize = 16 + ".sock".len();
 
 /// Bytes of [`socket_path`]: the folder, a `/`, the name.
-pub(crate) const SOCKET_PATH_BYTES: usize = SOCKET_FOLDER.len() + 1 + SOCKET_NAME_BYTES;
+pub const SOCKET_PATH_BYTES: usize = SOCKET_FOLDER.len() + 1 + SOCKET_NAME_BYTES;
 
 /// The checkout's socket, relative to blaze's folder in the home: `journal/<the first 8
 /// bytes of its key in hex>.sock`, mode 0600 (blaze-core net.rs makes it so before its name
 /// appears). Named by the key, never by a path (no absolute path in a name): two checkouts
 /// whose keys share their first 8 bytes (2^-64 a pair) meet at one socket, where the hello's
 /// whole key refuses the other's helper ([`NotAsked::OtherCheckout`]), never trusts it.
-pub(crate) fn socket_path(key: &CheckoutKey) -> [u8; SOCKET_PATH_BYTES] {
+pub fn socket_path(key: &CheckoutKey) -> [u8; SOCKET_PATH_BYTES] {
     let mut out = [0u8; SOCKET_PATH_BYTES];
     let folder = SOCKET_FOLDER.as_bytes();
     out[..folder.len()].copy_from_slice(folder);
@@ -97,10 +97,9 @@ pub(crate) fn socket_path(key: &CheckoutKey) -> [u8; SOCKET_PATH_BYTES] {
 /// How long a command waits for the whole ask (connect, hello, ask, answer): a helper that
 /// has not answered by then is not waited for (rule 18). Ten times the barrier's expected
 /// trip, which the profile prints until it is measured.
-pub(crate) const ASK_DEADLINE: Nanos = Nanos::millis(50);
+pub const ASK_DEADLINE: Nanos = Nanos::millis(50);
 
 /// A helper exits this long after its last ask (rule 70).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const IDLE: Nanos = Nanos::secs(30 * 60);
 
 /// The most names one answer carries (the core's own cap, [`since::Config::new`]).
@@ -116,33 +115,33 @@ const REFUSED: u64 = 3;
 
 /// A blaze binary's version: its build id (the Mach-O `LC_UUID`, the ELF build-id note), at
 /// most 32 bytes.
-pub(crate) use bstd::host::BuildId as Version;
+pub use bstd::host::BuildId as Version;
 
 /// A place in the system's journal of changes as the driver's cursor encodes it (bstd
 /// `Cursor::to_bytes`, 25 bytes), carried opaque: the place of the flush that issued a helper's
 /// place (its cookie's event), which a command saves beside the helper's so a helper's death
 /// costs it one replay from there, never a sweep of every row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct JournalAt {
+pub struct JournalAt {
     bytes: [u8; JournalAt::MOST],
     len: u8,
 }
 
 impl JournalAt {
     /// The most bytes of one.
-    pub(crate) const MOST: usize = 32;
+    pub const MOST: usize = 32;
 
     /// No place yet: before the first flush.
     pub(crate) const NONE: JournalAt = JournalAt { bytes: [0; JournalAt::MOST], len: 0 };
 
     /// `bytes` as a place: `None` when longer than [`JournalAt::MOST`].
-    pub(crate) fn of(bytes: &[u8]) -> Option<JournalAt> {
+    pub fn of(bytes: &[u8]) -> Option<JournalAt> {
         let mut out = [0; JournalAt::MOST];
         out.get_mut(..bytes.len())?.copy_from_slice(bytes);
         Some(JournalAt { bytes: out, len: u8::try_from(bytes.len()).ok()? })
     }
 
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len)]
     }
 }
@@ -150,11 +149,11 @@ impl JournalAt {
 /// The checkout a helper watches: the digest of its name as the helper's and the command's
 /// drivers both reach it, so a socket of another checkout is refused by name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct CheckoutKey(pub(crate) [u8; 32]);
+pub struct CheckoutKey(pub [u8; 32]);
 
 /// The helper's first frame on a connection.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Hello {
+pub struct Hello {
     pub(crate) version: Version,
     pub(crate) instance: u64,
     pub(crate) checkout: CheckoutKey,
@@ -162,14 +161,13 @@ pub(crate) struct Hello {
 
 /// A command's ask.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Ask {
-    pub(crate) version: Version,
+pub struct Ask {
+    pub version: Version,
     /// The place the command's stored answer saved: `None` for none.
-    pub(crate) since: Option<Place>,
+    pub since: Option<Place>,
 }
 
 /// A planted bug of the helper's own, for the simulation's controls (rule 53).
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HelperPlant {
     None,
@@ -179,7 +177,7 @@ pub(crate) enum HelperPlant {
 }
 
 /// The helper's session: the core, and the identity every hello says (the module's doc).
-pub(crate) struct Helper<A: Allocator + Copy> {
+pub struct Helper<A: Allocator + Copy> {
     core: Watcher<A>,
     hello: Hello,
     /// The journal's place of the newest place issued.
@@ -191,14 +189,14 @@ pub(crate) struct Helper<A: Allocator + Copy> {
 
 impl<A: Allocator + Copy> Helper<A> {
     /// A helper of binary `version` for `checkout`, its core's tables in `alloc` (once), made
-    /// with its first flush out ([`Watcher::new_in`]).
-    pub(crate) fn new_in(config: since::Config, version: Version, checkout: CheckoutKey, instance: u64, now: Nanos, alloc: A) -> Result<Helper<A>, SinceError> {
+    /// with its first flush out (`Watcher::new_in`).
+    pub fn new_in(config: since::Config, version: Version, checkout: CheckoutKey, instance: u64, now: Nanos, alloc: A) -> Result<Helper<A>, SinceError> {
         let core = Watcher::new_in(config, instance, now, alloc)?;
         Ok(Helper { core, hello: Hello { version, instance, checkout }, journal: JournalAt::NONE, replaced_ask: None, plant: HelperPlant::None })
     }
 
     /// As [`Helper::new_in`], with the core's and the session's plants.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn planted_in(
         config: since::Config, hello: Hello, now: Nanos, alloc: A, core_plant: since::SincePlant, plant: HelperPlant,
     ) -> Result<Helper<A>, SinceError> {
@@ -207,13 +205,13 @@ impl<A: Allocator + Copy> Helper<A> {
     }
 
     /// What every connection is told first.
-    pub(crate) fn hello(&self) -> Hello {
+    pub fn hello(&self) -> Hello {
         self.hello
     }
 
     /// A command asks: of another version, the helper ends ([`Death::Replaced`]) and the ask
-    /// is refused for it; else the core's [`Watcher::asked`].
-    pub(crate) fn asked(&mut self, id: AskId, ask: &Ask, now: Nanos) -> Result<Step, SinceError> {
+    /// is refused for it; else the core's `Watcher::asked`.
+    pub fn asked(&mut self, id: AskId, ask: &Ask, now: Nanos) -> Result<Step, SinceError> {
         if ask.version != self.hello.version && self.plant != HelperPlant::SurvivesReplace {
             // The core refuses the asks it holds; this one is refused here, so the core's
             // answers' room (its `most_asks`) never has to hold one more.
@@ -225,7 +223,7 @@ impl<A: Allocator + Copy> Helper<A> {
     }
 
     /// The driver found its own executable replaced (another inode or build id at its path).
-    pub(crate) fn binary_replaced(&mut self) -> Result<Step, SinceError> {
+    pub fn binary_replaced(&mut self) -> Result<Step, SinceError> {
         match self.plant {
             HelperPlant::SurvivesReplace => Ok(Step::default()),
             HelperPlant::None => self.core.replaced(),
@@ -233,12 +231,12 @@ impl<A: Allocator + Copy> Helper<A> {
     }
 
     /// The checkout's folder is gone or moved: the watch's root changed.
-    pub(crate) fn checkout_gone(&mut self) -> Result<Step, SinceError> {
+    pub fn checkout_gone(&mut self) -> Result<Step, SinceError> {
         self.core.failed(Fault::RootChanged)
     }
 
     /// The watch told `names` (relative to the checkout); `lost`: it dropped some.
-    pub(crate) fn heard<'n>(&mut self, names: impl IntoIterator<Item = &'n str>, lost: bool) -> Result<Step, SinceError> {
+    pub fn heard<'n>(&mut self, names: impl IntoIterator<Item = &'n str>, lost: bool) -> Result<Step, SinceError> {
         self.core.heard(names, lost)
     }
 
@@ -247,26 +245,26 @@ impl<A: Allocator + Copy> Helper<A> {
     /// first, every one after it will be: the place and it are one moment). The
     /// answers it makes carry it: a command saves both places, so a helper's death costs the
     /// next command one replay from `journal`, never a sweep of every row.
-    pub(crate) fn flushed(&mut self, journal: JournalAt) -> Result<Step, SinceError> {
+    pub fn flushed(&mut self, journal: JournalAt) -> Result<Step, SinceError> {
         self.journal = journal;
         self.core.flushed()
     }
 
     /// The journal's place of the newest place issued ([`Helper::flushed`]); none before the
     /// first.
-    pub(crate) fn journal(&self) -> JournalAt {
+    pub fn journal(&self) -> JournalAt {
         self.journal
     }
 
-    pub(crate) fn failed(&mut self, fault: Fault) -> Result<Step, SinceError> {
+    pub fn failed(&mut self, fault: Fault) -> Result<Step, SinceError> {
         self.core.failed(fault)
     }
 
-    pub(crate) fn tick(&mut self, now: Nanos) -> Result<Step, SinceError> {
+    pub fn tick(&mut self, now: Nanos) -> Result<Step, SinceError> {
         self.core.tick(now)
     }
 
-    pub(crate) fn take_answer(&mut self) -> Option<(AskId, Answer)> {
+    pub fn take_answer(&mut self) -> Option<(AskId, Answer)> {
         if let Some(answer) = self.core.take_answer() {
             return Some(answer);
         }
@@ -274,7 +272,7 @@ impl<A: Allocator + Copy> Helper<A> {
         Some((id, Answer::CannotVouch { why: CannotVouch::Dead(Death::Replaced), place: None }))
     }
 
-    pub(crate) fn names_since(&self, since: Place) -> impl Iterator<Item = &str> + '_ {
+    pub fn names_since(&self, since: Place) -> impl Iterator<Item = &str> + '_ {
         self.core.names_since(since)
     }
 }
@@ -282,7 +280,7 @@ impl<A: Allocator + Copy> Helper<A> {
 /// Why a command's ask got no answer from a helper: the command replays the journal itself,
 /// and the profile says this.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum NotAsked {
+pub enum NotAsked {
     /// No socket at [`socket_path`]: no helper was started, or it exited and removed it.
     NoSocket,
     /// A socket with no process behind it (the connect was refused): a helper that died.
@@ -313,7 +311,7 @@ impl fmt::Display for NotAsked {
 
 /// Where in an ask a command is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum AskStep {
+pub enum AskStep {
     Connect,
     Hello,
     Answer,
@@ -331,8 +329,8 @@ impl fmt::Display for AskStep {
 
 /// What the command's driver does next.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum AskNext {
-    /// Connect to [`socket_path`], by [`Asking::deadline`].
+pub enum AskNext {
+    /// Connect to [`socket_path`], by `Asking::deadline`.
     Connect,
     /// Read a frame (the hello, then the answer), by the deadline.
     Read,
@@ -346,7 +344,7 @@ pub(crate) enum AskNext {
 
 /// A helper's answer as the command takes it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum AskAnswer {
+pub enum AskAnswer {
     /// `journal`: the journal's place of `place` ([`Helper::journal`]), saved beside it.
     Vouched { since: Place, place: Place, journal: JournalAt },
     /// The helper could not vouch: the command replays from the journal place it saved (every
@@ -359,7 +357,7 @@ pub(crate) enum AskAnswer {
 
 /// The command's side of one ask (sans-IO): one deadline over every step.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Asking {
+pub struct Asking {
     version: Version,
     checkout: CheckoutKey,
     since: Option<Place>,
@@ -371,7 +369,6 @@ pub(crate) struct Asking {
 }
 
 /// A planted bug of the command's side, for the simulation's controls.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AskPlant {
     None,
@@ -381,18 +378,18 @@ pub(crate) enum AskPlant {
 
 impl Asking {
     /// An ask from `since` by a command of `version` in `checkout`, begun at `now`: connect.
-    pub(crate) fn new(version: Version, checkout: CheckoutKey, since: Option<Place>, now: Nanos) -> (Asking, AskNext) {
+    pub fn new(version: Version, checkout: CheckoutKey, since: Option<Place>, now: Nanos) -> (Asking, AskNext) {
         let asking = Asking { version, checkout, since, deadline: now.after(ASK_DEADLINE), step: AskStep::Connect, done: false, theirs: None };
         (asking, AskNext::Connect)
     }
 
     /// The time every step of this ask ends by.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn deadline(&self) -> Nanos {
         self.deadline
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn is_done(&self) -> bool {
         self.done
     }
@@ -403,7 +400,7 @@ impl Asking {
     }
 
     /// The connect's outcome: `Ok` connected; `Err(NotAsked::NoSocket | Stale)` refused.
-    pub(crate) fn connected(&mut self, result: Result<(), NotAsked>) -> AskNext {
+    pub fn connected(&mut self, result: Result<(), NotAsked>) -> AskNext {
         match result {
             Ok(()) => {
                 self.step = AskStep::Hello;
@@ -414,7 +411,7 @@ impl Asking {
     }
 
     /// The helper's hello was read.
-    pub(crate) fn hello(&mut self, hello: &Hello) -> AskNext {
+    pub fn hello(&mut self, hello: &Hello) -> AskNext {
         if hello.checkout != self.checkout {
             return self.end(AskNext::Replay { why: NotAsked::OtherCheckout, start: false });
         }
@@ -427,7 +424,7 @@ impl Asking {
 
     /// The helper's answer. Of a helper of another build it is not taken: that helper ended at
     /// this ask, and this command's build starts its own.
-    pub(crate) fn answered(&mut self, answer: AskAnswer) -> AskNext {
+    pub fn answered(&mut self, answer: AskAnswer) -> AskNext {
         let Some(theirs) = self.theirs else {
             return self.end(AskNext::Replay { why: NotAsked::Broken { at: AskStep::Hello }, start: false });
         };
@@ -445,13 +442,13 @@ impl Asking {
     }
 
     /// The connection broke, or a frame did not parse.
-    pub(crate) fn broke(&mut self) -> AskNext {
+    pub fn broke(&mut self) -> AskNext {
         let at = self.step;
         self.end(AskNext::Replay { why: NotAsked::Broken { at }, start: false })
     }
 
     /// The time is `now`: past the deadline the ask is given up (rule 18).
-    pub(crate) fn tick(&mut self, now: Nanos) -> Option<AskNext> {
+    pub fn tick(&mut self, now: Nanos) -> Option<AskNext> {
         self.tick_planted(now, AskPlant::None)
     }
 
@@ -466,16 +463,16 @@ impl Asking {
 
 /// Why a frame was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum WireError {
+pub enum WireError {
     Cbor(cbor::Error),
-    /// The frame's form is not [`FORM`].
+    /// The frame's form is not `FORM`.
     Form(u64),
     /// Its kind is not the one expected here.
     Kind(u64),
     /// A version of no bytes or more than 32, a checkout key not 32 bytes, a refusal's code of
     /// none, a name that is not a relative path.
     Field(&'static str),
-    /// The length word says more than [`MOST_FRAME`], or less than the frame holds.
+    /// The length word says more than `MOST_FRAME`, or less than the frame holds.
     Length(u64),
 }
 
@@ -515,8 +512,8 @@ fn framed<A: Allocator>(out: &mut Vec<u8, A>, body: impl FnOnce(&mut Vec<u8, A>)
 }
 
 /// The length a frame's first four bytes say: `None` for fewer than four, refused past
-/// [`MOST_FRAME`].
-pub(crate) fn frame_len(head: &[u8]) -> Option<Result<usize, WireError>> {
+/// `MOST_FRAME`.
+pub fn frame_len(head: &[u8]) -> Option<Result<usize, WireError>> {
     let word = u32::from_le_bytes(head.get(..4)?.try_into().ok()?);
     let Ok(len) = usize::try_from(word) else { return Some(Err(WireError::Length(u64::from(word)))) };
     Some(if len > MOST_FRAME { Err(WireError::Length(u64::from(word))) } else { Ok(len) })
@@ -541,7 +538,7 @@ fn version_of(reader: &mut cbor::Reader<'_>) -> Result<Version, WireError> {
 
 impl Hello {
     /// `[FORM, 0, version, instance, checkout]`, framed.
-    pub(crate) fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) -> Result<(), WireError> {
+    pub fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) -> Result<(), WireError> {
         framed(out, |out| {
             cbor::array(out, 5);
             cbor::uint(out, FORM);
@@ -553,7 +550,7 @@ impl Hello {
     }
 
     /// Of a frame's body (after its length word).
-    pub(crate) fn decode(body: &[u8]) -> Result<Hello, WireError> {
+    pub fn decode(body: &[u8]) -> Result<Hello, WireError> {
         let mut reader = cbor::Reader::new(body);
         head(&mut reader, 5, HELLO)?;
         let version = version_of(&mut reader)?;
@@ -566,7 +563,7 @@ impl Hello {
 
 impl Ask {
     /// `[FORM, 1, version, instance, seq]` (seq 0: no place), framed.
-    pub(crate) fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) -> Result<(), WireError> {
+    pub fn encode<A: Allocator>(&self, out: &mut Vec<u8, A>) -> Result<(), WireError> {
         let place = self.since.unwrap_or(Place { instance: 0, seq: 0 });
         framed(out, |out| {
             cbor::array(out, 5);
@@ -578,7 +575,7 @@ impl Ask {
         })
     }
 
-    pub(crate) fn decode(body: &[u8]) -> Result<Ask, WireError> {
+    pub fn decode(body: &[u8]) -> Result<Ask, WireError> {
         let mut reader = cbor::Reader::new(body);
         head(&mut reader, 5, ASK)?;
         let version = version_of(&mut reader)?;
@@ -629,7 +626,7 @@ fn refusal_of(code: u64, a: u64, b: u64) -> Result<CannotVouch, WireError> {
 /// (each name once, sorted: the reader takes them as bstd `Changes::files` are; `journal` the
 /// place's [`Helper::journal`], its bytes), else `[FORM, 3, code, a, b, instance, place,
 /// journal]` (place 0: none issued, and `journal` empty).
-pub(crate) fn encode_answer<'n, A: Allocator>(out: &mut Vec<u8, A>, answer: Answer, journal: JournalAt, names: &[&'n str]) -> Result<(), WireError> {
+pub fn encode_answer<'n, A: Allocator>(out: &mut Vec<u8, A>, answer: Answer, journal: JournalAt, names: &[&'n str]) -> Result<(), WireError> {
     framed(out, |out| match answer {
         Answer::Vouched { since, place } => {
             cbor::array(out, 7);
@@ -664,7 +661,7 @@ pub(crate) fn encode_answer<'n, A: Allocator>(out: &mut Vec<u8, A>, answer: Answ
 }
 
 /// Read an answer and borrow its names directly from the frame body.
-pub(crate) fn decode_answer<'b>(body: &'b [u8], frame: &'b bstd::mem::Frame) -> Result<(AskAnswer, &'b [&'b str]), WireError> {
+pub fn decode_answer<'b>(body: &'b [u8], frame: &'b bstd::mem::Frame) -> Result<(AskAnswer, &'b [&'b str]), WireError> {
     let mut reader = cbor::Reader::new(body);
     let items = reader.array(8, "an answer's fields")?;
     let form = reader.uint()?;
@@ -766,13 +763,15 @@ mod tests {
     const CHECKOUT: CheckoutKey = CheckoutKey([7; 32]);
 
     fn version(build: u64) -> Version {
-        Version::of(&build.to_le_bytes()).expect("eight bytes are a version")
+        let Some(version) = Version::of(&build.to_le_bytes()) else { panic!("eight bytes are a version") };
+        version
     }
 
     /// The simulated journal's length as the wire carries a journal's place (the driver's cursor,
     /// opaque to the helper).
     fn at_of(log: u64) -> JournalAt {
-        JournalAt::of(&log.to_le_bytes()).expect("eight bytes are a journal's place")
+        let Some(at) = JournalAt::of(&log.to_le_bytes()) else { panic!("eight bytes are a journal's place") };
+        at
     }
 
     /// [`at_of`] read back, as the command's driver reads a journal's place (blaze-cli
@@ -1412,31 +1411,35 @@ mod tests {
 
     /// The frames round-trip, and a frame of another form is refused whole.
     #[test]
-    fn the_frames_round_trip_and_another_form_is_refused() {
+    fn the_frames_round_trip_and_another_form_is_refused() -> Result<(), helper::WireError> {
         let heap = Heap::new();
-        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let Ok(frame) = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other) else { panic!("reserve frame") };
+        let length = |bytes: &[u8]| {
+            let Some(len) = helper::frame_len(bytes) else { panic!("missing frame length") };
+            len
+        };
         let hello = Hello { version: version(3), instance: 9, checkout: CHECKOUT };
         let mut out = blaze_own::Vec::new_in(&heap);
-        hello.encode(&mut out).expect("valid helper frame");
-        let len = helper::frame_len(&out).expect("a length word").expect("within the cap");
+        hello.encode(&mut out)?;
+        let len = length(&out)?;
         assert_eq!(Hello::decode(&out[4..4 + len]), Ok(hello));
         let place = Place { instance: 9, seq: 4 };
         let since = Place { instance: 9, seq: 2 };
         out.clear();
-        helper::encode_answer(&mut out, Answer::CannotVouch { why: CannotVouch::NoPlace, place: Some(place) }, at_of(76), &[]).expect("valid helper frame");
-        let len = helper::frame_len(&out).expect("a length word").expect("within the cap");
+        helper::encode_answer(&mut out, Answer::CannotVouch { why: CannotVouch::NoPlace, place: Some(place) }, at_of(76), &[])?;
+        let len = length(&out)?;
         {
             let refused = AskAnswer::CannotVouch { why: CannotVouch::NoPlace, place: Some(place), journal: at_of(76) };
-            let (answer, names) = helper::decode_answer(&out[4..4 + len], &frame).expect("refusal");
+            let (answer, names) = helper::decode_answer(&out[4..4 + len], &frame)?;
             assert_eq!(answer, refused);
             assert!(names.is_empty());
         }
         out.clear();
-        helper::encode_answer(&mut out, Answer::Vouched { since, place }, at_of(77), &["a", "c/d"]).expect("valid helper frame");
-        let len = helper::frame_len(&out).expect("a length word").expect("within the cap");
+        helper::encode_answer(&mut out, Answer::Vouched { since, place }, at_of(77), &["a", "c/d"])?;
+        let len = length(&out)?;
         {
             // In a block of its own: the names borrow the frame's bytes, which the control changes.
-            let (answer, names) = helper::decode_answer(&out[4..4 + len], &frame).expect("vouched");
+            let (answer, names) = helper::decode_answer(&out[4..4 + len], &frame)?;
             assert_eq!(answer, AskAnswer::Vouched { since, place, journal: at_of(77) });
             assert_eq!(&names[..], &["a", "c/d"]);
         }
@@ -1444,5 +1447,6 @@ mod tests {
         let form_at = 4 + 1;
         out[form_at] = 2;
         assert_eq!(helper::decode_answer(&out[4..4 + len], &frame), Err(helper::WireError::Form(2)));
+        Ok(())
     }
 }

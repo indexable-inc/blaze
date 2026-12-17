@@ -11,35 +11,34 @@ use blaze_own::{SharedAlloc, String, Vec};
 
 /// Maximum number of entries retained in each per-worker and merged top-N compile profile table
 /// (Rule 18: strictly bounded memory).
-pub(crate) const TOP_FN_LIMIT: usize = 10;
+pub const TOP_FN_LIMIT: usize = 10;
 
 /// Empty timing data for synthetic profile entries.
-#[cfg(test)]
-pub(crate) fn zero_lower_breakdown() -> LowerBreakdown {
+pub fn zero_lower_breakdown() -> LowerBreakdown {
     LowerBreakdown::default()
 }
 
 /// Borrowed comparison key shared by [`FnCompileStat`] and [`MakeSizes`] so fast-path rejection
 /// before allocation and bounded insertion use one ordering (Rule 30).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FnCompileKey<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) lower_ns: u64,
-    pub(crate) lower_breakdown: LowerBreakdown,
-    pub(crate) build_ns: u64,
-    pub(crate) emit_ns: u64,
-    pub(crate) insts: u64,
-    pub(crate) blocks: u64,
-    pub(crate) frame_estimate: u64,
-    pub(crate) entry_bytes: u64,
+pub struct FnCompileKey<'a> {
+    pub name: &'a str,
+    pub lower_ns: u64,
+    pub lower_breakdown: LowerBreakdown,
+    pub build_ns: u64,
+    pub emit_ns: u64,
+    pub insts: u64,
+    pub blocks: u64,
+    pub frame_estimate: u64,
+    pub entry_bytes: u64,
 }
 
 impl<'a> FnCompileKey<'a> {
-    pub(crate) fn of_sizes(sizes: &'a MakeSizes) -> Self {
+    pub fn of_sizes(sizes: &'a MakeSizes) -> Self {
         Self::of_named_sizes(&sizes.function.path, sizes)
     }
 
-    pub(crate) fn of_named_sizes(name: &'a str, sizes: &'a MakeSizes) -> Self {
+    pub fn of_named_sizes(name: &'a str, sizes: &'a MakeSizes) -> Self {
         let label: &'a str = if name.is_empty() { &*sizes.function.path } else { name };
         Self {
             name: label,
@@ -55,7 +54,7 @@ impl<'a> FnCompileKey<'a> {
     }
 
     #[inline]
-    pub(crate) const fn total_ns(&self) -> u64 {
+    pub const fn total_ns(&self) -> u64 {
         self.lower_ns.saturating_add(self.build_ns).saturating_add(self.emit_ns)
     }
 }
@@ -93,20 +92,20 @@ fn cmp_largest_key(a: &FnCompileKey<'_>, b: &FnCompileKey<'_>) -> core::cmp::Ord
 
 /// One compiled function's bounded profiling sample held in a worker or coordinator top-10 table.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FnCompileStat {
-    pub(crate) name: String<SharedAlloc<'static>>,
-    pub(crate) lower_ns: u64,
-    pub(crate) lower_breakdown: LowerBreakdown,
-    pub(crate) build_ns: u64,
-    pub(crate) emit_ns: u64,
-    pub(crate) insts: u64,
-    pub(crate) blocks: u64,
-    pub(crate) frame_estimate: u64,
-    pub(crate) entry_bytes: u64,
+pub struct FnCompileStat {
+    pub name: String<SharedAlloc<'static>>,
+    pub lower_ns: u64,
+    pub lower_breakdown: LowerBreakdown,
+    pub build_ns: u64,
+    pub emit_ns: u64,
+    pub insts: u64,
+    pub blocks: u64,
+    pub frame_estimate: u64,
+    pub entry_bytes: u64,
 }
 
 impl FnCompileStat {
-    pub(crate) fn from_key(key: &FnCompileKey<'_>, alloc: SharedAlloc<'static>) -> Self {
+    pub fn from_key(key: &FnCompileKey<'_>, alloc: SharedAlloc<'static>) -> Self {
         let mut name = String::with_capacity_in(key.name.len(), alloc);
         name.push_str(key.name);
         Self {
@@ -122,7 +121,7 @@ impl FnCompileStat {
         }
     }
 
-    pub(crate) fn key(&self) -> FnCompileKey<'_> {
+    pub fn key(&self) -> FnCompileKey<'_> {
         FnCompileKey {
             name: self.name.as_str(),
             lower_ns: self.lower_ns,
@@ -170,14 +169,14 @@ fn insert_bounded(
 /// Lock-free per-worker (and post-join merged coordinator) bounded top-10 slowest and largest
 /// compiled function tables collected across `blaze build` and `blaze run`.
 #[derive(Debug)]
-pub(crate) struct CompileTopStats {
-    pub(crate) slowest: Vec<FnCompileStat, SharedAlloc<'static>>,
-    pub(crate) largest: Vec<FnCompileStat, SharedAlloc<'static>>,
+pub struct CompileTopStats {
+    pub slowest: Vec<FnCompileStat, SharedAlloc<'static>>,
+    pub largest: Vec<FnCompileStat, SharedAlloc<'static>>,
     alloc: SharedAlloc<'static>,
 }
 
 impl CompileTopStats {
-    pub(crate) fn new_in(alloc: SharedAlloc<'static>) -> Self {
+    pub fn new_in(alloc: SharedAlloc<'static>) -> Self {
         Self {
             slowest: Vec::with_capacity_in(TOP_FN_LIMIT, alloc),
             largest: Vec::with_capacity_in(TOP_FN_LIMIT, alloc),
@@ -185,11 +184,11 @@ impl CompileTopStats {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.slowest.is_empty() && self.largest.is_empty()
     }
 
-    pub(crate) fn record_sizes(&mut self, sizes: &MakeSizes) {
+    pub fn record_sizes(&mut self, sizes: &MakeSizes) {
         let key = FnCompileKey::of_sizes(sizes);
         self.record_key(&key);
     }
@@ -197,12 +196,12 @@ impl CompileTopStats {
     /// Records one compiled function's `MakeSizes` under an explicit display `name` (falling back
     /// to `sizes.function.path` when `name` is empty). Shared by `run_parent.rs` (JIT) and
     /// `engine_export.rs` (AOT).
-    pub(crate) fn record_make_sizes(&mut self, name: &str, sizes: &MakeSizes) {
+    pub fn record_make_sizes(&mut self, name: &str, sizes: &MakeSizes) {
         let key = FnCompileKey::of_named_sizes(name, sizes);
         self.record_key(&key);
     }
 
-    pub(crate) fn record_key(&mut self, key: &FnCompileKey<'_>) {
+    pub fn record_key(&mut self, key: &FnCompileKey<'_>) {
         let enter_slow = would_accept_key(self.slowest.as_slice(), key, cmp_slowest_key);
         let enter_large = would_accept_key(self.largest.as_slice(), key, cmp_largest_key);
         if !enter_slow && !enter_large {
@@ -222,8 +221,7 @@ impl CompileTopStats {
     }
 
     /// Deterministically merges another worker's bounded top-10 tables into `self`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by parallel worker top-N merges and tests"))]
-    pub(crate) fn merge(&mut self, other: CompileTopStats) {
+    pub fn merge(&mut self, other: CompileTopStats) {
         for entry in other.slowest {
             insert_bounded(&mut self.slowest, entry, cmp_slowest_key);
         }
@@ -367,7 +365,7 @@ fn format_lower_top_col(b: &LowerBreakdown) -> Result<StackBuf, fmt::Error> {
 
 /// Formats the top-10 slowest and top-10 largest compiled function tables for `.blaze/start.txt`
 /// and `--stats`, including the dominant `lower` sub-phase from [`LowerBreakdown`].
-pub(crate) fn format_top_fn_tables(out: &mut impl fmt::Write, top: &CompileTopStats) -> fmt::Result {
+pub fn format_top_fn_tables(out: &mut impl fmt::Write, top: &CompileTopStats) -> fmt::Result {
     if !top.slowest.is_empty() {
         writeln!(out, "build top-{TOP_FN_LIMIT} slowest compiled fns:")?;
         writeln!(
@@ -426,7 +424,10 @@ mod tests {
     use blaze_own::Erased;
     use bstd::mem::Frame;
 
-    use super::*;
+    use super::{
+        CompileTopStats, Duration, FnCompileKey, LowerBreakdown, SharedAlloc, String, TOP_FN_LIMIT,
+        Vec, format_lower_top_col, format_top_fn_tables, zero_lower_breakdown,
+    };
 
     #[test]
     fn top_slow_and_large_bounds_eviction_and_tie_breaking() {
@@ -451,14 +452,12 @@ mod tests {
         assert_eq!(top.slowest.len(), TOP_FN_LIMIT);
         assert_eq!(top.largest.len(), TOP_FN_LIMIT);
         // Slowest: fn_24 down to fn_15.
-        for (rank, entry) in top.slowest.iter().enumerate() {
-            let want = 24 - u64::try_from(rank).expect("rank");
+        for (want, entry) in (0..=24u64).rev().zip(top.slowest.iter()) {
             assert_eq!(entry.name.as_str(), std::format!("crate_a::fn_{want:02}"));
             assert_eq!(entry.key().total_ns(), want * 3_500_000);
         }
         // Largest: fn_00 down to fn_09.
-        for (rank, entry) in top.largest.iter().enumerate() {
-            let want = u64::try_from(rank).expect("rank");
+        for (want, entry) in (0u64..).zip(top.largest.iter()) {
             assert_eq!(entry.name.as_str(), std::format!("crate_a::fn_{want:02}"));
             assert_eq!(entry.insts, (24 - want) * 100);
         }
@@ -467,7 +466,7 @@ mod tests {
         // reverse alphabetical order; top-10 must keep the lexicographically first 10 names.
         let mut tied = CompileTopStats::new_in(shared);
         for c in (b'a'..=b'l').rev() {
-            let name = std::format!("tied::fn_{}", c as char);
+            let name = std::format!("tied::fn_{}", char::from(c));
             tied.record_key(&FnCompileKey {
                 name: name.as_str(),
                 lower_ns: 1_000_000,
@@ -483,7 +482,7 @@ mod tests {
         assert_eq!(tied.slowest.len(), TOP_FN_LIMIT);
         assert_eq!(tied.largest.len(), TOP_FN_LIMIT);
         for (rank, c) in (b'a'..=b'j').enumerate() {
-            let want = std::format!("tied::fn_{}", c as char);
+            let want = std::format!("tied::fn_{}", char::from(c));
             assert_eq!(tied.slowest[rank].name.as_str(), want);
             assert_eq!(tied.largest[rank].name.as_str(), want);
         }
@@ -520,8 +519,8 @@ mod tests {
     fn top_slow_parallel_worker_merge_matches_sequential_for_all_schedules() {
         let shared = blaze_own::testing::heap().shared();
         blaze_sim::check(blaze_sim::Config::cases(80), |tape| {
-            let worker_count = usize::try_from(tape.int_in(1..=8u64, "workers")).expect("workers");
-            let fn_count = usize::try_from(tape.int_in(0..=64u64, "fns")).expect("fns");
+            let worker_count = tape.int_in(1..=8usize, "workers");
+            let fn_count = tape.int_in(0..=64usize, "fns");
 
             let mut seq = CompileTopStats::new_in(shared);
             let mut workers: Vec<CompileTopStats, SharedAlloc<'static>> = Vec::with_capacity_in(worker_count, shared);
@@ -530,7 +529,7 @@ mod tests {
             }
 
             for i in 0..fn_count {
-                let w = usize::try_from(tape.int_in(0..=u64::try_from(worker_count - 1).expect("w"), "owner")).expect("owner");
+                let w = tape.int_in(0..=worker_count - 1, "owner");
                 // Deliberately small value domains to force frequent ties across workers.
                 let lower_ns = tape.int_in(0..=6u64, "lower") * 1_000_000;
                 let build_ns = tape.int_in(0..=6u64, "build") * 1_000_000;
@@ -560,7 +559,7 @@ mod tests {
                 order.push(w);
             }
             for i in (1..order.len()).rev() {
-                let j = usize::try_from(tape.int_in(0..=u64::try_from(i).expect("i"), "shuffle")).expect("j");
+                let j = tape.int_in(0..=i, "shuffle");
                 order.swap(i, j);
             }
 
@@ -583,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn lower_details_keep_nested_timings_separate_from_the_peak() {
+    fn lower_details_keep_nested_timings_separate_from_the_peak() -> core::fmt::Result {
         let breakdown = LowerBreakdown {
             table_facts: Duration::from_millis(5),
             fact_consts: Duration::from_millis(3),
@@ -597,21 +596,24 @@ mod tests {
             ..LowerBreakdown::default()
         };
         assert_eq!(
-            format_lower_top_col(&breakdown).expect("lower phase column").as_str(),
+            format_lower_top_col(&breakdown)?.as_str(),
             "resolve_refs 8.0ms fact_consts=3.0ms fact_statics=1.0ms consts=2.0ms vtables=7.0ms seal_reads=0.5ms ref_fills=6.0ms ref_retries=2",
         );
-        assert_eq!(format_lower_top_col(&LowerBreakdown::default()).expect("empty column").as_str(), "-");
+        assert_eq!(format_lower_top_col(&LowerBreakdown::default())?.as_str(), "-");
+        Ok(())
     }
 
     #[test]
-    fn top_fn_tables_render_dominant_lower_subphase() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+    fn top_fn_tables_render_dominant_lower_subphase() -> core::fmt::Result {
+        let Ok(frame) = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other) else {
+            panic!("could not reserve a frame for the table test");
+        };
         let erased = Erased::new(&frame);
         let shared = blaze_own::testing::heap().shared();
 
         let mut top = CompileTopStats::new_in(shared);
         let mut empty_tables = String::new_in(erased.handle());
-        format_top_fn_tables(&mut empty_tables, &top).expect("write tables");
+        format_top_fn_tables(&mut empty_tables, &top)?;
         assert!(empty_tables.as_str().is_empty());
 
         let mut breakdown = zero_lower_breakdown();
@@ -642,7 +644,7 @@ mod tests {
             entry_bytes: 40_960,
         });
         let mut tables = String::new_in(erased.handle());
-        format_top_fn_tables(&mut tables, &top).expect("write tables");
+        format_top_fn_tables(&mut tables, &top)?;
         let rendered = tables.as_str();
         assert!(rendered.contains("build top-10 slowest compiled fns:"), "{rendered}");
         assert!(rendered.contains("build top-10 largest compiled fns (by LIR insts / frame_estimate):"), "{rendered}");
@@ -654,5 +656,6 @@ mod tests {
         assert!(rendered.contains("312"), "{rendered}");
         assert!(rendered.contains("142.5"), "{rendered}");
         assert!(rendered.contains("my_crate::big_parser::parse_expr"), "{rendered}");
+        Ok(())
     }
 }

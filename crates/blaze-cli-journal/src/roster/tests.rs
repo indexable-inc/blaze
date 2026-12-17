@@ -2,6 +2,9 @@
 //! in the simulated tree, each a 64-bit Mach-O header with its `LC_UUID`, read back through
 //! bstd's effect layer as the command reads them.
 
+use std::borrow::ToOwned;
+use std::format;
+
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
 use bstd::cx::Cx;
@@ -80,9 +83,17 @@ fn roster_case(tape: &Tape, plant: RosterPlant) -> Result<(), Broke> {
 
     // Before the rebuild the running binary's entry lives.
     let before = live(&cx, &fs, &home, today, Alloc::global()).map_err(|e| Broke::Harness(format!("live: {e}")))?;
-    let own_before = (0..before.len()).find(|&i| before.path(i).expect("roster index in range") == OWN).ok_or_else(|| Broke::Oracle("the running binary has no entry".to_owned()))?;
-    if before.row(own_before).expect("roster index in range").state != State::Live {
-        return Err(Broke::Oracle(format!("the running, installed binary is {:?}, not live", before.row(own_before).expect("roster index in range").state)));
+    let missing = || Broke::Oracle("missing roster row or path at an in-range index".to_owned());
+    let mut own_before = None;
+    for i in 0..before.len() {
+        if before.path(i).ok_or_else(missing)? == OWN {
+            own_before = before.row(i);
+            break;
+        }
+    }
+    let own = own_before.ok_or_else(|| Broke::Oracle("the running binary has no entry".to_owned()))?;
+    if own.state != State::Live {
+        return Err(Broke::Oracle(format!("the running, installed binary is {:?}, not live", own.state)));
     }
 
     // A rebuild replaces the file at the running binary's path.
@@ -91,22 +102,26 @@ fn roster_case(tape: &Tape, plant: RosterPlant) -> Result<(), Broke> {
     if after.len() != 4 || after.is_empty() {
         return Err(Broke::Oracle(format!("{} entries, not 4", after.len())));
     }
+    let mut previous = None;
     for i in 0..after.len() {
-        let want = match after.path(i).expect("roster index in range") {
+        let path = after.path(i).ok_or_else(missing)?;
+        let row = after.row(i).ok_or_else(missing)?;
+        let want = match path {
             OWN => State::Replaced,
             "/sim/bin/blaze-old" => State::Live,
             "/sim/opt/blaze-gone" => State::Gone,
             "/sim/bin/blaze-stale" => State::Stale,
             other => return Err(Broke::Oracle(format!("an entry for {other}, which no command wrote"))),
         };
-        let got = after.row(i).expect("roster index in range").state;
+        let got = row.state;
         if got != want {
             let says = if got.is_live() { "counted live" } else { "dead" };
-            return Err(Broke::Oracle(format!("{}: {got:?} ({says}), not {want:?}", after.path(i).expect("roster index in range"))));
+            return Err(Broke::Oracle(format!("{path}: {got:?} ({says}), not {want:?}")));
         }
-        if i > 0 && after.row(i - 1).expect("roster index in range").name >= after.row(i).expect("roster index in range").name {
+        if previous.is_some_and(|name| name >= row.name) {
             return Err(Broke::Oracle("the rows are not in the order of their names".to_owned()));
         }
+        previous = Some(row.name);
     }
     let live_ids: std::vec::Vec<&BuildId> = after.live_ids().collect();
     if live_ids != [&id(&[0xb0; 16])?] {

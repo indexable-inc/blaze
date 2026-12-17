@@ -31,7 +31,7 @@ mod code_pool;
 // The code index over the home's store: run_parent.rs `Lazy` finds and keeps a program's code
 // entries there across commands.
 mod code_store;
-mod compile_stats;
+pub(crate) use blaze_cli_ui::compile_stats;
 mod item_name;
 pub(crate) use blaze_tool_rt::checkout;
 mod clean;
@@ -120,7 +120,7 @@ mod split_pane_driver;
 mod run_names;
 // `blaze run`'s program: `-p`, `--bin` and the workspace's defaults.
 mod run_package;
-mod roster;
+pub(crate) use blaze_cli_journal::roster;
 mod seal;
 // `blaze run`'s start list (run.md stage 7): one mutable root a (program, request shape).
 mod start_list;
@@ -154,7 +154,7 @@ mod journal_ask {
     pub(crate) use crate::journal_driver::Shipped;
 }
 mod journal_helper;
-mod journal_wire;
+pub(crate) use blaze_cli_journal::journal_wire;
 mod graph;
 mod graph_payload;
 mod doctest;
@@ -197,7 +197,7 @@ mod engine_memory;
 mod engine_status;
 mod engine_why;
 mod engine_names;
-mod engine_times;
+pub(crate) use blaze_cli_ui::engine_times;
 mod engine_pool;
 mod engine_phase_mem;
 mod engine_records;
@@ -234,32 +234,7 @@ use bstd::{Cx, Io, entry::Error};
 
 use crate::phases::Phases;
 
-/// Both halves and the power-of-two scale are exact in binary64. Only the final
-/// sum rounds, to the nearest representable value with ties to even.
-#[blaze::pure]
-pub(crate) fn metric(value: u64) -> f64 {
-    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
-    let low = u32::from_le_bytes([a, b, c, d]);
-    let high = u32::from_le_bytes([e, f, g, h]);
-    f64::from(high) * 4_294_967_296.0 + f64::from(low)
-}
-
-/// Maximal nonempty runs whose adjacent pairs satisfy `same`.
-pub(crate) fn adjacent_runs<'a, T>(
-    mut rest: &'a [T],
-    mut same: impl FnMut(&T, &T) -> bool + 'a,
-) -> impl Iterator<Item = &'a [T]> + 'a {
-    core::iter::from_fn(move || {
-        rest.first()?;
-        let end = rest.windows(2).position(|pair| {
-            let [a, b] = pair else { return false };
-            !same(a, b)
-        }).map_or(rest.len(), |i| i + 1);
-        let run = rest.get(..end)?;
-        rest = rest.get(end..)?;
-        Some(run)
-    })
-}
+pub(crate) use blaze_cli_ui::util::{adjacent_runs, metric};
 
 /// One-line experimental notice printed on stderr when running on Windows v0.2.
 #[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "printed on Windows hosts and asserted in tests"))]

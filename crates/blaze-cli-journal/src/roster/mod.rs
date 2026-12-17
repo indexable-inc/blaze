@@ -29,13 +29,9 @@
 //! binary's first bytes are read with one `read_at` (a `read_sized` asks the whole file's
 //! length, and a binary is far longer than the 64 KiB read); roster entries themselves are
 //! read with `read_sized` at the length their listing gave.
-#![expect(
-    dead_code,
-    reason = "wave 2: the DRIVER lane's main.rs call writes the entry and the collector (piece 10) reads `live` and `Row::day`; remove with those calls"
-)]
 
 use blaze_own::{Alloc, AllocFailure};
-use crate::guarded::Scratch;
+use blaze_tool_rt::guarded::Scratch;
 use bstd::cx::Cx;
 use bstd::digest::blake3;
 use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsError, FsKind, HomeError, HomeWhy, ReadWrite, SizedError};
@@ -49,8 +45,8 @@ mod tests;
 
 /// The roster's folder beneath blaze's folder in the home (store.rs `HOME_FOLDER`, `.blaze`),
 /// beside the store root (store/plain_place.rs `STORE_ROOT`, `v2/store`; this blaze's store is
-/// the folder of its forms in it, `STORE_DIR`: [`crate::store::Home::open_store`]).
-pub(crate) const ROSTER: &str = "roster";
+/// the folder of its forms in it, `STORE_DIR`, opened by `blaze-cli` in `store::Home::open_store`).
+pub const ROSTER: &str = "roster";
 /// An entry lives while its binary ran within this many days (remote-read.md section 3).
 pub const WINDOW_DAYS: u32 = 30;
 /// How much of a binary's file is read for its build id.
@@ -72,7 +68,7 @@ const PUBLISHING: &str = ".bstd-new";
 
 /// A planted bug for the test that proves the oracle sees it (rule 23).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RosterPlant {
+enum RosterPlant {
     None,
     /// Liveness by path alone: a file at the path counts, whatever build id it carries.
     PathOnly,
@@ -249,7 +245,7 @@ pub fn write_own(cx: &Cx, home: &Dir<ReadWrite>, host: &Host, today: u32) -> Res
 
 /// The entry of the binary at `exe` with `id`, run on `today`: [`write_own`]'s body, and the
 /// test's way to write another binary's entry.
-pub(crate) fn write_entry(cx: &Cx, home: &Dir<ReadWrite>, exe: &str, id: &BuildId, today: u32) -> Result<(), RosterError> {
+fn write_entry(cx: &Cx, home: &Dir<ReadWrite>, exe: &str, id: &BuildId, today: u32) -> Result<(), RosterError> {
     let name = entry_name(exe);
     let path = entry_path(&name)?;
     if let Some(meta) = home.stat(cx, &path).map_err(RosterError::Fs)? {
@@ -277,7 +273,7 @@ pub fn live<'a>(cx: &Cx, fs: &Fs, home: &Dir<ReadWrite>, today: u32, alloc: Allo
     live_with(cx, fs, home, today, alloc, RosterPlant::None)
 }
 
-pub(crate) fn live_with<'a>(
+fn live_with<'a>(
     cx: &Cx,
     fs: &Fs,
     home: &Dir<ReadWrite>,
@@ -325,11 +321,11 @@ pub(crate) fn live_with<'a>(
             head.clear();
             match read_head(cx, fs, name, entry.path, &mut head)? {
                 false => State::Gone,
-                true => match (build_id_in(head.as_slice()), plant) {
-                    (_, RosterPlant::PathOnly) => State::Live,
-                    (Some(found), RosterPlant::None) if found == entry.id => State::Live,
-                    (Some(_), RosterPlant::None) => State::Replaced,
-                    (None, RosterPlant::None) => State::NoId,
+                true if plant == RosterPlant::PathOnly => State::Live,
+                true => match build_id_in(head.as_slice()) {
+                    Some(found) if found == entry.id => State::Live,
+                    Some(_) => State::Replaced,
+                    None => State::NoId,
                 },
             }
         };
