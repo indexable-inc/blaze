@@ -644,7 +644,9 @@ fn import_iter<S: ClosureSource>(
                     | PNode::Never | PNode::Error | PNode::ExAuto(_) | PNode::Foreign(_) | PNode::Param(_)
                     | PNode::ConstParam(_) | PNode::Future(..) | PNode::Infer | PNode::Ref(..) | PNode::OutRef(_)
                     | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..) | PNode::ConstValue { .. }
-                    | PNode::ExProj { .. } => unreachable!("non-list nodes handled above"),
+                    | PNode::ExProj { .. } => return Err(CheckError::Malformed(Malformed::Unreadable {
+                        node: cur_t.0, what: crate::error::Unreadable::NotAList,
+                    }).into()),
                 };
                 let items = types.list(l)?;
                 if let Some(&first) = items.first() {
@@ -654,7 +656,10 @@ fn import_iter<S: ClosureSource>(
                     cur_d = d;
                     continue;
                 }
-                let value = finish(cx, src, kind, &values[val_base..], d)?;
+                let slice = values.get(val_base..).ok_or(CheckError::Malformed(Malformed::RegionColumn {
+                    root: cur_t, why: RegionColumnWhy::Unbalanced,
+                }))?;
+                let value = finish(cx, src, kind, slice, d)?;
                 values.truncate(val_base);
                 value
             }
@@ -684,7 +689,9 @@ fn import_iter<S: ClosureSource>(
                 return Ok(val);
             };
             binder_depth -= u32::from(matches!(frame.kind, Kind::FnPtr(_) | Kind::ExTrait(_) | Kind::ExProj { .. }));
-            let slice = values.get(frame.val_base..).unwrap_or(&[]);
+            let slice = values.get(frame.val_base..).ok_or(CheckError::Malformed(Malformed::RegionColumn {
+                root: t, why: RegionColumnWhy::Unbalanced,
+            }))?;
             val = finish(cx, src, frame.kind, slice, frame.depth)?;
             values.truncate(frame.val_base);
         }
@@ -917,7 +924,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
                     | TyView::Never | TyView::Error | TyView::ExAuto(_) | TyView::Foreign(_) | TyView::Param(_)
                     | TyView::ConstParam(_) | TyView::Future(..) | TyView::Infer(_) | TyView::Ref(..) | TyView::OutRef(_)
                     | TyView::Ptr(..) | TyView::Array(..) | TyView::Slice(_) | TyView::Pat(..) | TyView::ConstValue { .. }
-                    | TyView::Closure(..) | TyView::ConstInfer(_) => unreachable!("non-list views handled above"),
+                    | TyView::Closure(..) | TyView::ConstInfer(_) => return Ok(None),
                 };
                 let n = cx.list_len(l);
                 if n > 0 {
@@ -957,7 +964,7 @@ pub(crate) fn export_as(cx: &mut Exporter<'_, '_, '_>, t: Ty, ground: &mut Porta
             let Some(frame) = frames.pop() else {
                 return Ok(Some(val));
             };
-            let slice = values.get(frame.val_base..).unwrap_or(&[]);
+            let Some(slice) = values.get(frame.val_base..) else { return Ok(None) };
             val = match finish(ground, frame.kind, slice)? {
                 Some(p) => p,
                 None => return Ok(None),
@@ -1034,7 +1041,9 @@ pub(crate) fn header_args<'a>(
     let columns = crate::regions::HeaderRegions::read(h)?;
     for (i, p) in core::iter::once(h.self_ty).chain(rest.iter().copied()).enumerate() {
         let ty = match &columns {
-            Some(cols) if cols.repeats_self(i as u32, p)? => args[0],
+            Some(cols) if cols.repeats_self(i as u32, p)? => *args.first().ok_or(
+                CheckError::Malformed(Malformed::RegionColumn { root: h.self_ty, why: RegionColumnWhy::Unbalanced }),
+            )?,
             Some(cols) => import_with_regions(
                 cx, h.types, p, subst, cols.slots(i as u32)?, cols.arity, 0, None, &mut path, params.as_deref_mut(),
             )?,
@@ -1054,7 +1063,7 @@ pub(crate) fn unify_header<'a>(
     args: crate::ty::TyList,
 ) -> Result<Option<(Vec<Ty, Alloc<'a>>, FreshRegions<'a>)>, CheckError> {
     let rest = h.types.list(h.trait_args.list())?;
-    if rest.len() as u32 + 1 != cx.list_len(args) {
+    if cx.list_len(args).checked_sub(1) != Some(rest.len() as u32) {
         return Ok(None);
     }
     let alloc = cx.alloc();

@@ -126,7 +126,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             usize::try_from(self.ty.list_len(l)).ok().unwrap_or(0).saturating_sub(1)
         };
         for &arg in args.iter().skip(declared) {
-            let t = self.expr_ty[arg.ix()];
+            let t = self.checked_expr_ty(arg)?;
             let t = self.try_structurally_resolve(t)?;
             let view = self.view(t);
             if promotion_refusal(view).is_some() {

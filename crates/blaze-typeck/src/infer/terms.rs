@@ -65,8 +65,7 @@ pub struct Terms<'a> {
     goals: Vec<blaze_ty::Pred, Alloc<'a>>,
 }
 
-/// Typeck probes snapshot the arena directly, outside the solver's own snapshots.
-/// Keep their region marks here so a probe also undoes changes to preexisting roots.
+/// Track typeck and solver probes together so only live marks reach the arena.
 pub struct TermCx<'a> {
     arena: TyCx<'a>,
     probes: Vec<TermsSnapshot, Alloc<'a>>,
@@ -105,42 +104,55 @@ impl<'a> core::ops::DerefMut for TermCx<'a> {
 
 impl TermCx<'_> {
     fn mark(&mut self) -> TermsSnapshot {
-        TermsSnapshot { ty: self.arena.snapshot(), re_log: self.re_log.len(), probes: self.probes.len() }
+        let s = TermsSnapshot { ty: self.arena.snapshot(), re_log: self.re_log.len(), probes: self.probes.len() };
+        self.probes.push(s);
+        s
     }
 
     fn rewind(&mut self, s: TermsSnapshot) {
+        if self.probes.get(s.probes).map(|p| p.ty) != Some(s.ty) {
+            return;
+        }
         self.arena.rollback_to(s.ty);
         self.probes.truncate(s.probes);
-        for &(_, v) in self.re_log[s.re_log..].iter().rev() {
-            let link = self.re_binds[v as usize].link.take().expect("logged region binding");
+        for &(_, v) in self.re_log.iter().skip(s.re_log).rev() {
+            let Some(class) = self.re_binds.get_mut(v as usize) else { continue };
+            let Some(link) = class.link.take() else { continue };
+            let size = class.size;
             if let RegionKind::Var(root) = self.arena.tys.region_kind(link) {
-                let size = self.re_binds[v as usize].size;
-                self.re_binds[root as usize].size -= size;
+                if let Some(parent) = self.re_binds.get_mut(root as usize) {
+                    parent.size = parent.size.saturating_sub(size);
+                }
             }
         }
         self.re_log.truncate(s.re_log);
     }
 
     fn keep(&mut self, s: TermsSnapshot) {
+        if self.probes.last().map(|p| p.ty) != Some(s.ty) {
+            return;
+        }
         self.arena.commit(s.ty);
+        self.probes.truncate(s.probes);
     }
 
     pub fn snapshot(&mut self) -> blaze_ty::Snapshot {
-        let s = self.mark();
-        self.probes.push(s);
-        s.ty
+        self.mark().ty
     }
 
-    pub fn rollback_to(&mut self, ty: blaze_ty::Snapshot) {
-        let at = self.probes.iter().rposition(|s| s.ty == ty).expect("open typeck probe");
-        let s = self.probes[at];
-        self.rewind(s);
+    pub fn rollback_to(&mut self, ty: blaze_ty::Snapshot) -> bool {
+        if let Some(&s) = self.probes.iter().rev().find(|s| s.ty == ty) {
+            self.rewind(s);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn commit(&mut self, ty: blaze_ty::Snapshot) {
-        let s = self.probes.pop().expect("open typeck probe");
-        assert_eq!(s.ty, ty, "typeck probes commit innermost first");
-        self.keep(s);
+        if let Some(&s) = self.probes.last().filter(|s| s.ty == ty) {
+            self.keep(s);
+        }
     }
 }
 
@@ -168,9 +180,11 @@ const fn kind_code(k: VarKind) -> u32 {
     }
 }
 
-/// The solver's index of a blaze-ty variable: unique across kinds.
+/// Unique across kinds. The reserved kind code 7 marks an unrepresentable index.
 pub const fn var_index(v: VarId) -> u32 {
-    assert!(v.index <= u32::MAX / 8, "blaze-typeck: solver variable index exhausted");
+    if v.index > u32::MAX / 8 {
+        return u32::MAX;
+    }
     v.index * 8 + kind_code(v.kind)
 }
 
@@ -195,7 +209,8 @@ fn svar(kind: VarKind, index: u32) -> K {
         VarKind::Region => SVarKind::Region,
         VarKind::Const => SVarKind::Const,
     };
-    K::Infer(SVar { kind: sk, index: var_index(VarId { kind, index }) })
+    let index = var_index(VarId { kind, index });
+    if index == u32::MAX { K::Error } else { K::Infer(SVar { kind: sk, index }) }
 }
 
 pub(crate) fn s_int(i: IntTy) -> s::IntTy {
@@ -313,14 +328,13 @@ pub(super) fn b_header(h: s::FnPtrHeader, bound_vars: u16) -> FnHeader {
     FnHeader::new(h.bits() & 0x3f, h.safety == s::Safety::Unsafe, h.c_variadic, bound_vars)
 }
 
-/// The inverse of [`b_header`]. A header this crate never made (an unknown ABI number) is a
-/// broken invariant of the arena, not an input.
-pub(crate) fn s_header(h: FnHeader) -> s::FnPtrHeader {
-    let bits = h.abi() | if h.c_variadic() { 0x40 } else { 0 } | if h.is_unsafe() { 0x80 } else { 0 };
-    match s::FnPtrHeader::from_bits(bits) {
-        Some(x) if h.abi() < 0x40 => x,
-        Some(_) | None => panic!("blaze-typeck: a fn pointer header it never made: {h:?}"),
+/// The inverse of [`b_header`]. Unknown ABI codes have no solver representation.
+pub(crate) fn s_header(h: FnHeader) -> Option<s::FnPtrHeader> {
+    if h.abi() >= 0x40 {
+        return None;
     }
+    let bits = h.abi() | if h.c_variadic() { 0x40 } else { 0 } | if h.is_unsafe() { 0x80 } else { 0 };
+    s::FnPtrHeader::from_bits(bits)
 }
 
 fn s_mut(m: Mutability) -> s::Mutbl {
@@ -402,10 +416,75 @@ impl<'a> Terms<'a> {
 
     #[track_caller]
     fn node(&self, t: STy) -> Result<Node, SolveError> {
-        match self.cx.tys.node_at(t.0) {
-            Some(n) => Ok(n),
-            None => Err(sort(t.0, Met::Nothing)),
+        use blaze_ty::Flags;
+
+        let Some(n) = self.cx.tys.node_at(t.0) else { return Err(sort(t.0, Met::Nothing)) };
+        // A rollback drops variable slots but leaves the corresponding rows interned.
+        // Reject stale handles before probe or unification indexes a variable table.
+        if self.cx.tys.node_flags(n).has(Flags::TY_INFER | Flags::CT_INFER | Flags::RE_INFER) {
+            let kind = blaze_solve::Tys::kind(self, t);
+            if kind == K::Error {
+                return Err(sort(t.0, met(n)));
+            }
+            if let K::Infer(v) = kind {
+                let Some(id) = var_of_index(v.index) else { return Err(sort(t.0, Met::Nothing)) };
+                if id.index as usize >= self.cx.vars.var_count(id.kind) {
+                    return Err(sort(t.0, Met::Nothing));
+                }
+            }
         }
+        Ok(n)
+    }
+
+    /// Arena rows survive rollback. Check the entire inference-bearing DAG before
+    /// letting blaze-ty follow any variable slots, including those under binders.
+    pub(super) fn live_node(&self, t: STy) -> Result<Node, SolveError> {
+        use blaze_solve::Tys as _;
+        use blaze_ty::Flags;
+        use s::Children;
+
+        let root = self.node(t)?;
+        let has_vars = |n| self.cx.tys.node_flags(n).has(Flags::TY_INFER | Flags::CT_INFER | Flags::RE_INFER);
+        if !has_vars(root) || matches!(self.kind(t), K::Infer(_)) {
+            return Ok(root);
+        }
+        let alloc = self.cx.tys.allocator();
+        let mut work = Vec::new_in(alloc);
+        let mut seen = blaze_hash::HashSet::new_in(alloc);
+        work.push(t);
+        while let Some(term) = work.pop() {
+            if !seen.insert(term.0) {
+                continue;
+            }
+            let n = self.node(term)?;
+            if !has_vars(n) {
+                continue;
+            }
+            // Solver constants omit the arena's value type.
+            if let Some(c) = n.as_const() {
+                if let ConstKind::Value(ty, _) = self.cx.tys.const_kind(c) {
+                    work.push(STy(ty.node().bits()));
+                }
+            }
+            let children = s::children(self.kind(term));
+            match children {
+                Children::None => {}
+                Children::One(x) => work.push(x),
+                Children::Two(x, y) => {
+                    work.push(x);
+                    work.push(y);
+                }
+                Children::List(l) | Children::ListThen(l, _) => {
+                    for i in 0..l.len {
+                        work.push(self.list_get(l, i));
+                    }
+                    if let Children::ListThen(_, x) = children {
+                        work.push(x);
+                    }
+                }
+            }
+        }
+        Ok(root)
     }
 
     /// The node of `t`, refused as `Sort` (naming what it held) unless `want` takes it.
@@ -627,7 +706,10 @@ impl<'a> Terms<'a> {
             TyKind::Ref(r, p, m) => K::Ref(STy(r.node().bits()), STy(p.node().bits()), s_mut(m)),
             TyKind::OutRef(r, p) => K::OutRef(STy(r.node().bits()), STy(p.node().bits())),
             TyKind::FnDef(d, l) => K::FnDef(self.sdef(d), self.slist(l)),
-            TyKind::FnPtr(l, h) => K::FnPtr(self.slist(l), s_header(h)),
+            TyKind::FnPtr(l, h) => match s_header(h) {
+                Some(header) => K::FnPtr(self.slist(l), header),
+                None => K::Error,
+            },
             TyKind::Dynamic(l, r) => K::Dynamic(self.slist(l), STy(r.node().bits())),
             TyKind::Closure(d, l) => K::Closure(self.sdef(d), self.slist(l)),
             TyKind::Coroutine(d, l) => K::Coroutine(self.sdef(d), self.slist(l)),
@@ -652,17 +734,22 @@ impl<'a> Terms<'a> {
                 Some(PredKind::ExTrait(d, l)) => K::ExTrait(self.sdef(d), self.slist(l)),
                 Some(PredKind::ExProjection(d, l)) => {
                     let l = self.slist(l);
-                    K::ExProj(self.sdef(d), Self::init(l), self.last(l))
+                    let term = self.last(l);
+                    if term == STy::NONE { K::Error } else { K::ExProj(self.sdef(d), Self::init(l), term) }
                 }
                 Some(PredKind::ExAuto(d)) => K::ExAuto(self.sdef(d)),
-                // A predicate is never a term the solver is handed: its goals are `Pred` rows.
-                p => panic!("blaze-typeck: the solver read predicate {p:?} as a term"),
+                None | Some(
+                    PredKind::Trait(..) | PredKind::NotTrait(..) | PredKind::Projection(..)
+                    | PredKind::RegionOutlives(..) | PredKind::TypeOutlives(..) | PredKind::WellFormed(_)
+                    | PredKind::ConstHasType(..) | PredKind::ConstEvaluatable(_) | PredKind::Subtype(..)
+                    | PredKind::Coerce(..) | PredKind::AliasEq(..) | PredKind::AliasSub(..)
+                    | PredKind::DynCompatible(_) | PredKind::NormalizesTo(..) | PredKind::ConstEquate(..)
+                    | PredKind::Ambiguous | PredKind::NotAPred
+                ) => K::Error,
             },
             // Typeck makes only async blocks' coroutines (`TyView::Future`); an async closure is
             // a closure whose output is one, and the witness is the coroutine's interior tuple.
-            k @ (TyKind::CoroutineClosure(..) | TyKind::CoroutineWitness(..)) => {
-                panic!("blaze-typeck: the solver has no term for {k:?}")
-            }
+            TyKind::CoroutineClosure(..) | TyKind::CoroutineWitness(..) => K::Error,
         }
     }
 
@@ -681,6 +768,13 @@ impl<'a> Terms<'a> {
 
         let a = self.resolve_region(a);
         let b = self.resolve_region(b);
+        for r in [a, b] {
+            if let Var(v) = self.cx.tys.region_kind(r) {
+                if v as usize >= self.cx.vars.var_count(VarKind::Region) {
+                    return false;
+                }
+            }
+        }
         if a == b {
             return true;
         }
@@ -722,7 +816,9 @@ impl<'a> Terms<'a> {
         if self.cx.re_binds.len() <= last {
             self.cx.re_binds.resize(last + 1, RegionClass { link: None, size: 1 });
         }
-        debug_assert!(self.cx.re_binds[i].link.is_none());
+        if self.cx.re_binds[i].link.is_some() {
+            return false;
+        }
         if let Some(r) = root {
             let size = self.cx.re_binds[i].size;
             self.cx.re_binds[r].size += size;
@@ -741,7 +837,7 @@ impl<'a> Terms<'a> {
         how: Relate,
         deferred: &mut Vec<(STy, STy), Alloc<'_>>,
     ) -> Result<bool, SolveError> {
-        let (Some(x), Some(y)) = (self.node(a)?.arg(), self.node(b)?.arg()) else {
+        let (Some(x), Some(y)) = (self.live_node(a)?.arg(), self.live_node(b)?.arg()) else {
             return Err(sort(a.0, Met::List));
         };
         use blaze_solve::Tys as _;
@@ -786,7 +882,11 @@ impl<'a> Terms<'a> {
         let start = deferred.len();
         for &g in self.goals.iter() {
             let PredKind::Projection(alias, term) = self.cx.tys.pred_kind(g) else {
-                panic!("blaze-typeck: invariant relation emitted a non-projection goal");
+                deferred.truncate(start);
+                self.rollback_to(snap);
+                return Err(SolveError::Malformed(Malformed::Pred {
+                    at: core::panic::Location::caller(), goal: None, asked_by: None,
+                }));
             };
             // Deferred pairs are registered outside the surrounding binder.
             if self.cx.tys.node_flags(alias.node()).escapes(0) || self.cx.tys.node_flags(term.node()).escapes(0) {
@@ -806,7 +906,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
     const REGIONS_BIND: bool = true;
 
     fn kind(&self, t: STy) -> K {
-        let Some(n) = self.cx.tys.node_at(t.0) else { panic!("blaze-typeck: term {} is not in the arena", t.0) };
+        let Some(n) = self.cx.tys.node_at(t.0) else { return K::Error };
         if let Some(t) = n.as_ty() {
             return self.ty_kind(t);
         }
@@ -833,18 +933,18 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
                     (Some(vt), _) => K::ConstValue(vt, bits),
                     (None, TyKind::Adt(d, _)) => K::ConstValue(s::ValTy::Enum(self.sdef(d)), bits),
                     // `InferCtx::mk` refuses a value of any other type (`Malformed::ConstValueType`).
-                    (None, _) => panic!("blaze-typeck: a const value of a type no const generic has"),
+                    (None, _) => K::Error,
                 },
                 ConstKind::Unevaluated(d, l) => K::Alias(Rigid::No, SAlias::Const, self.sdef(d), self.slist(l)),
                 ConstKind::Error => K::Error,
                 ConstKind::Canonical(_) => K::Canonical(n.bits()),
             };
         }
-        panic!("blaze-typeck: list {} read as a term", t.0)
+        K::Error
     }
 
     fn flags(&self, t: STy) -> SFlags {
-        let Some(n) = self.cx.tys.node_at(t.0) else { return SFlags(0) };
+        let Some(n) = self.cx.tys.node_at(t.0) else { return SFlags(SFlags::HAS_ERROR) };
         let f = self.cx.tys.node_flags(n);
         let map = [
             (blaze_ty::Flags::TY_INFER | blaze_ty::Flags::CT_INFER, SFlags::HAS_INFER),
@@ -875,7 +975,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
             return slot & !CONST_SLOT;
         }
         // Only kind(original) can issue an indirect slot to an arena walk.
-        self.raw_slot(slot, matches!(self.kind(original), K::Bound(..))).expect("interned slot")
+        self.raw_slot(slot, matches!(self.kind(original), K::Bound(..))).unwrap_or(u32::MAX)
     }
 
     fn mk_slot(&mut self, bound: bool, level: u32, index: u32, konst: bool) -> Result<STy, SolveError> {
@@ -892,12 +992,12 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
         if index < SCOPED_PARAM {
             return (None, index);
         }
-        let r = self.region(t).expect("region parameter from Terms::kind");
+        let Ok(r) = self.region(t) else { return (None, index) };
         match self.cx.tys.region_kind(r) {
             RegionKind::LateParam(d, i) => (Some(self.sdef(d)), i),
             RegionKind::EarlyParam(i) => (None, i),
             RegionKind::Bound(..) | RegionKind::Static | RegionKind::Var(_) | RegionKind::Placeholder(..)
-            | RegionKind::Erased | RegionKind::Error | RegionKind::Canonical(_) => unreachable!("not a region parameter"),
+            | RegionKind::Erased | RegionKind::Error | RegionKind::Canonical(_) => (None, index),
         }
     }
 
@@ -913,8 +1013,8 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
     }
 
     fn fn_binder(&self, ptr: STy) -> blaze_solve::tys::FnBinder {
-        let ty = self.ty(ptr).expect("fn pointer from Terms::kind");
-        let TyKind::FnPtr(_, h) = self.cx.tys.ty_kind(ty) else { unreachable!("expected fn pointer") };
+        let Ok(ty) = self.ty(ptr) else { return blaze_solve::tys::FnBinder::default() };
+        let TyKind::FnPtr(_, h) = self.cx.tys.ty_kind(ty) else { return blaze_solve::tys::FnBinder::default() };
         blaze_solve::tys::FnBinder {
             bound_vars: h.bound_vars(),
             effects: h.declared_effects().map(|row| row.bits()),
@@ -934,7 +1034,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
             Met::Ty => self.cx.tys.bound(depth, var).node(),
             Met::Region => self.cx.tys.re_bound(depth, var).node(),
             Met::Const => self.cx.tys.const_bound(depth, var).node(),
-            other => return Err(sort(original.0, other)),
+            other @ (Met::Nothing | Met::List | Met::Canonical) => return Err(sort(original.0, other)),
         };
         Ok(STy(shifted.bits()))
     }
@@ -960,7 +1060,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
                 return STy(a.bits());
             }
         }
-        panic!("blaze-typeck: element {i} of a list of {}", l.len)
+        STy(Ty::ERROR.node().bits())
     }
 
     fn mk(&mut self, k: K) -> Result<STy, SolveError> {
@@ -1036,19 +1136,15 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
                 let (l, r) = (self.blist(l)?, self.region(r)?);
                 self.cx.tys.dynamic(l, r).node()
             }
-            K::Alias(_, SAlias::Const, d, l) => {
-                let (d, l) = (self.bdef(d), self.blist(l)?);
-                self.cx.tys.const_unevaluated(d, l).node()
-            }
             K::Alias(r, a, d, l) => {
+                let (d, l) = (self.bdef(d), self.blist(l)?);
                 let kind = match a {
                     SAlias::Projection => AliasKind::Projection,
                     SAlias::Inherent => AliasKind::Inherent,
                     SAlias::Opaque => AliasKind::Opaque,
                     SAlias::Free => AliasKind::Free,
-                    SAlias::Const => unreachable!("matched above"),
+                    SAlias::Const => return Ok(STy(self.cx.tys.const_unevaluated(d, l).node().bits())),
                 };
-                let (d, l) = (self.bdef(d), self.blist(l)?);
                 match r {
                     Rigid::Yes => self.cx.tys.rigid_alias(kind, d, l).node(),
                     Rigid::No => self.cx.tys.alias(kind, d, l).node(),
@@ -1160,8 +1256,8 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
     }
 
     fn shallow_resolve(&self, t: STy) -> STy {
-        match self.cx.tys.node_at(t.0) {
-            Some(n) => match (n.as_ty(), n.as_const()) {
+        match self.live_node(t) {
+            Ok(n) => match (n.as_ty(), n.as_const()) {
                 (Some(ty), _) => STy(self.cx.probe(ty).node().bits()),
                 (_, Some(c)) => STy(self.cx.probe_const(c).node().bits()),
                 (None, None) => match n.as_region() {
@@ -1169,7 +1265,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
                     None => t,
                 },
             },
-            None => t,
+            Err(_) => STy(Ty::ERROR.node().bits()),
         }
     }
 
@@ -1190,7 +1286,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
     }
 
     fn bindings_len(&self) -> u32 {
-        u32::try_from(self.cx.vars.bindings().len() + self.cx.re_log.len()).expect("solver binding log exhausted")
+        u32::try_from(self.cx.vars.bindings().len().saturating_add(self.cx.re_log.len())).unwrap_or(u32::MAX)
     }
 
     fn binding(&self, i: u32) -> u32 {
@@ -1200,7 +1296,10 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
                 return var_index(VarId { kind: VarKind::Region, index });
             }
         }
-        var_index(self.cx.vars.bindings()[i as usize - regions])
+        (i as usize).checked_sub(regions)
+            .and_then(|at| self.cx.vars.bindings().get(at))
+            .copied()
+            .map_or(u32::MAX, var_index)
     }
 
     fn var_count(&self) -> u32 {
@@ -1208,7 +1307,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
             .into_iter()
             .filter_map(|kind| {
                 let index = self.cx.vars.var_count(kind).checked_sub(1)?;
-                Some(var_index(VarId { kind, index: index as u32 }) + 1)
+                Some(var_index(VarId { kind, index: u32::try_from(index).unwrap_or(u32::MAX) }).saturating_add(1))
             })
             .max()
             .unwrap_or(0)
@@ -1239,6 +1338,36 @@ fn solver_indices_keep_their_kind_and_exact_high_water_mark() -> Result<(), Solv
     terms.rollback_to(snap);
     assert_eq!(terms.var_count(), 1);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn rollback_rejects_reused_marks_and_nested_stale_variables() {
+    use blaze_solve::Tys as _;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut terms = Terms::new_in(alloc);
+    let mark = terms.cx.snapshot();
+    let var = terms.cx.next_ty_var();
+    let slice = terms.cx.tys.slice(var);
+    let tuple = terms.cx.tys.tuple_of(&[slice]);
+    let t = STy(tuple.node().bits());
+    assert!(terms.live_node(t).is_ok());
+    assert!(terms.cx.rollback_to(mark));
+    let fresh = terms.cx.snapshot();
+    assert!(!terms.cx.rollback_to(mark));
+    assert_eq!(terms.shallow_resolve(t), STy(Ty::ERROR.node().bits()));
+    let mut deferred = Vec::new_in(alloc);
+    assert!(terms.relate(t, t, Relate::Structural, &mut deferred).is_err());
+    assert!(terms.cx.rollback_to(fresh));
+}
+
+#[cfg(test)]
+#[test]
+fn unknown_abi_cannot_alias_rust_or_header_flags() {
+    for abi in [0x3f, 0x40, 0x80] {
+        assert!(s_header(FnHeader::new(abi, false, false, 0)).is_none());
+    }
 }
 
 #[cfg(test)]

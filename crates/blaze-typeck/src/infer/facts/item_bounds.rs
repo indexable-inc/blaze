@@ -99,7 +99,9 @@ impl<'a> FactCache<'a> {
             return Ok(None);
         }
         let malformed = || -> Stop { CheckError::Malformed(Malformed::TypeOrder { node: l.start, child: l.start }).into() };
-        let first = *self.lists.get(l.start as usize).ok_or_else(malformed)?;
+        let end = l.start.checked_add(l.len).ok_or_else(malformed)? as usize;
+        let original = self.lists.get(l.start as usize..end).ok_or_else(malformed)?;
+        let first = *original.first().ok_or_else(malformed)?;
         let node = *self.nodes.get(first.0 as usize).ok_or_else(malformed)?;
         let K::Alias(rigid, SAlias::Opaque, def, args) = node else { return Ok(None) };
         if def != SDef(opaque.0) {
@@ -109,8 +111,8 @@ impl<'a> FactCache<'a> {
         self.nodes.push(K::Alias(rigid, SAlias::Projection, assoc, args));
         let start = self.lists.len() as u32;
         self.lists.push(projection);
-        for j in 1..l.len {
-            let t = *self.lists.get((l.start + j) as usize).ok_or_else(malformed)?;
+        for j in l.start as usize + 1..end {
+            let t = *self.lists.get(j).ok_or_else(malformed)?;
             self.lists.push(t);
         }
         Ok(Some(SList { start, len: l.len }))
@@ -139,10 +141,10 @@ impl<'a> FactCache<'a> {
                 continue;
             }
             with.clear();
-            for j in 0..args.len {
-                let a = *self.lists.get((args.start + j) as usize).ok_or(CheckError::Malformed(Malformed::NoRecord(q)))?;
-                with.push(a);
-            }
+            let terms = args.start.checked_add(args.len)
+                .and_then(|end| self.lists.get(args.start as usize..end as usize))
+                .ok_or(CheckError::Malformed(Malformed::NoRecord(q)))?;
+            with.extend_from_slice(terms);
             let c = Conv { q, tab: INSTANCE_TAB, t: t.types };
             put.clear();
             for cl in t.supertraits {
@@ -168,12 +170,15 @@ impl<'a> FactCache<'a> {
     fn bound_listed(&self, from: usize, p: Pred, seen: &mut ListIndex<'a>, indexed: &mut usize) -> Result<bool, CheckError> {
         let Pred::Trait { trait_, args, polarity } = p else { return Ok(false) };
         let listed = self.preds.get(from..).unwrap_or(&[]);
+        let terms = |l: SList| l.start.checked_add(l.len)
+            .and_then(|end| self.lists.get(l.start as usize..end as usize));
+        let Some(query) = terms(args) else { return Ok(false) };
         let same = |q: &Pred| match *q {
             Pred::Trait { trait_: t2, args: a2, polarity: p2 } => {
                 t2 == trait_
                     && p2 == polarity
                     && a2.len == args.len
-                    && (0..args.len).all(|j| self.lists.get((args.start + j) as usize) == self.lists.get((a2.start + j) as usize))
+                    && terms(a2) == Some(query)
             }
             Pred::HostEffect { .. } | Pred::Projection { .. }
             | Pred::NormalizesTo { .. } | Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. }
@@ -192,7 +197,7 @@ impl<'a> FactCache<'a> {
             }
             if *indexed == self.preds.len() {
                 if let Some(hash) = self.bound_hash(p) {
-                    return Ok(seen.find(hash, |id| same(&listed[id as usize])).is_some());
+                    return Ok(seen.find(hash, |id| listed.get(id as usize).is_some_and(same)).is_some());
                 }
             }
         }
@@ -270,9 +275,9 @@ impl<'a> FactCache<'a> {
         put: &mut Vec<u32, blaze_own::Alloc<'a>>,
         site: crate::error::ParamSite,
     ) -> Result<SList, Stop> {
-        let mut terms: Vec<STy, blaze_own::Alloc<'a>> = Vec::with_capacity_in(l.len as usize, self.alloc);
-        for i in l.range() {
-            let p = c.t.list_slot(i as usize).ok_or(CheckError::Malformed(Malformed::NoRecord(c.q)))?;
+        let items = c.t.list(l)?;
+        let mut terms: Vec<STy, blaze_own::Alloc<'a>> = Vec::with_capacity_in(items.len(), self.alloc);
+        for &p in items {
             terms.push(self.instance_ty(c, p, with, put, site)?);
         }
         let start = self.lists.len() as u32;

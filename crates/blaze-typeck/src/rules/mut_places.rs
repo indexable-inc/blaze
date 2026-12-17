@@ -110,7 +110,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     x = base;
                 } else if let Expr::Unary { op: UnOp::Deref, operand } = node {
                     // `*p` of a raw pointer: the place below is only read for the pointer.
-                    let &op_ty = self.expr_ty.get(operand.ix()).ok_or(Stop::Error(CheckError::Malformed(Malformed::Expr(operand))))?;
+                    let op_ty = self.checked_expr_ty(operand)?;
                     let t = self.try_structurally_resolve(op_ty)?;
                     if matches!(self.view(t), TyView::Ptr(..)) {
                         break;
@@ -150,7 +150,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             let source = match *prev {
                 Some(t) => t,
-                None => *self.expr_ty.get(e.ix()).ok_or(Stop::Error(CheckError::Malformed(Malformed::Expr(e))))?,
+                None => self.checked_expr_ty(e)?,
             };
             *prev = Some(target);
             if kind != shared_deref || !mutable[e.ix()] {
@@ -190,9 +190,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             let e = ExprId(ix as u32);
-            let self_ty = adjusted[base.ix()].unwrap_or(self.expr_ty[base.ix()]);
+            let operand_ty = |id: ExprId| match adjusted.get(id.ix()) {
+                Some(Some(ty)) => Ok(*ty),
+                Some(None) => self.checked_expr_ty(id),
+                None => Err(CheckError::Malformed(Malformed::Expr(id))),
+            };
+            let self_ty = operand_ty(base)?;
+            let idx_ty = operand_ty(index)?;
             let self_ty = self.try_structurally_resolve(self_ty)?;
-            let idx_ty = adjusted[index.ix()].unwrap_or(self.expr_ty[index.ix()]);
             let idx_ty = self.try_structurally_resolve(idx_ty)?;
             if self.is_err(self_ty) || self.is_err(idx_ty) {
                 continue;

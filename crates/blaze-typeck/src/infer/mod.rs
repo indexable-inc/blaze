@@ -1056,6 +1056,13 @@ impl<'x, 'a, 'f> Seen<'x, 'a, 'f> {
         }
     }
 
+    fn live_node(self, bits: u32) -> Node {
+        match self.terms.live_node(STy(bits)) {
+            Ok(n) => n,
+            Err(e) => self.unreadable(bits, crate::error::Unreadable::Resolve(e), blaze_ty::Ty::ERROR.node()),
+        }
+    }
+
     fn bty(self, t: Ty) -> blaze_ty::Ty {
         match self.node(t.0).as_ty() {
             Some(t) => t,
@@ -1124,7 +1131,11 @@ impl<'x, 'a, 'f> Seen<'x, 'a, 'f> {
         let tys = &self.terms.cx.tys;
         let n = tys.list_len(l);
         let same = |a: blaze_ty::Arg, b: blaze_ty::Arg| match (a.ty(), b.ty()) {
-            (Some(x), Some(y)) => self.terms.cx.probe(x) == self.terms.cx.probe(y),
+            (Some(x), Some(y)) => {
+                self.terms.live_node(STy(a.bits())).is_ok()
+                    && self.terms.live_node(STy(b.bits())).is_ok()
+                    && self.terms.cx.probe(x) == self.terms.cx.probe(y)
+            }
             (None, _) | (Some(_), None) => a == b,
         };
         self.rows.foreign.iter().find(|f| {
@@ -1191,7 +1202,10 @@ impl<'x, 'a, 'f> Seen<'x, 'a, 'f> {
             TyKind::FnDef(d, l) => TyView::FnDef(key(d), list(l)),
             TyKind::FnPtr(l, h) => {
                 let io = if h.bound_vars() == 0 && h.declared_effects().is_none() { list(l) } else { TyList(t.0) };
-                TyView::FnPtr(io, terms::s_header(h))
+                match terms::s_header(h) {
+                    Some(header) => TyView::FnPtr(io, header),
+                    None => bad(U::NoView),
+                }
             }
             TyKind::Closure(d, l) => {
                 let k = def_of(tys.item_key(d));
@@ -1288,7 +1302,7 @@ impl<'x, 'a, 'f> Exporter<'x, 'a, 'f> {
 
     /// Owner-scoped defaults tag of a `TyView::Record` (`0` for untagged records or other types).
     pub(crate) fn record_defaults_tag(&self, t: Ty) -> u64 {
-        let Some(b) = self.seen().node(t.0).as_ty() else { return 0 };
+        let Some(b) = self.seen().live_node(t.0).as_ty() else { return 0 };
         let b = self.terms.cx.probe(b);
         self.terms.cx.tys.record_defaults_tag(b)
     }
@@ -1303,7 +1317,7 @@ impl<'x, 'a, 'f> Exporter<'x, 'a, 'f> {
 
     /// `t` with every bound variable replaced (`TypeCtx::resolve`, the same body).
     pub(crate) fn resolve(&mut self, t: Ty) -> Result<Ty, CheckError> {
-        let n = self.seen().node(t.0);
+        let n = self.terms.live_node(STy(t.0))?;
         let n = self.terms.cx.resolve(n);
         if !self.terms.cx.tys.node_flags(n).has(blaze_ty::Flags::RE_INFER) {
             return Ok(Ty(n.bits()));
@@ -2010,7 +2024,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         use crate::portable::PNode;
         // Older roots can still have wake entries even after an ambiguity
         // diagnostic. Only bypass fulfillment for the sole obligation.
-        if i != 0 || self.buffers.obs.len() != 1 || self.buffers.state[i] != State::Pending || i < self.fulfill_registered
+        if i != 0 || self.buffers.obs.len() != 1 || *self.buffers.state.get(i)? != State::Pending || i < self.fulfill_registered
             || self.observe_roots || self.obs_floor != 0
             || !self.env_clauses.is_empty() || self.spec_depth != 0 || !matches!(self.mode, TypingMode::Analysis)
             || self.rows.malformed.get().is_some() || reads.holed() || reads.structural_reads.is_some()
@@ -2022,7 +2036,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         if self.plant != InferPlant::None || self.stop_for_facts {
             return None;
         }
-        let Goal::Trait { trait_, args } = self.buffers.obs[i].goal else { return None };
+        let Goal::Trait { trait_, args } = self.buffers.obs.get(i)?.goal else { return None };
         if self.list_len(args) != 1 {
             return None;
         }
@@ -2117,16 +2131,26 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
             // diagnostic ordering regardless of which wake pass resolved each obligation.
             f.resolved.sort_unstable();
             for &j in f.resolved.iter() {
-                let i = self.buffers.fulfill_obs[j as usize];
-                let s = f.state[j as usize];
-                if s == State::Fails && self.buffers.state[i] == State::Pending {
-                    let (kind, because) = match self.buffers.obs[i].goal {
+                let Some((&i, &s)) = self.buffers.fulfill_obs.get(j as usize).zip(f.state.get(j as usize)) else {
+                    self.invalidate_fulfill();
+                    return Err(CheckError::Malformed(crate::error::Malformed::List {
+                        column: "fulfill.resolved", start: j, len: 1,
+                    }).into());
+                };
+                let Some((&obligation, &old)) = self.buffers.obs.get(i).zip(self.buffers.state.get(i)) else {
+                    self.invalidate_fulfill();
+                    return Err(CheckError::Malformed(crate::error::Malformed::List {
+                        column: "fulfill.obligations", start: i as u32, len: 1,
+                    }).into());
+                };
+                if s == State::Fails && old == State::Pending {
+                    let (kind, because) = match obligation.goal {
                         Goal::Projection { .. } => (FulfillErrorKind::Mismatch, None),
                         Goal::Trait { trait_, args } => (FulfillErrorKind::Unsatisfied, self.because(trait_, args)),
                         Goal::ConstHolds { cond, args } => (FulfillErrorKind::Unsatisfied, self.because_of(cond, args)),
                         Goal::WellFormed(_) | Goal::ForFields { .. } => (FulfillErrorKind::Unsatisfied, None),
                     };
-                    self.buffers.errors.push(FulfillError { obligation: self.buffers.obs[i], kind, because });
+                    self.buffers.errors.push(FulfillError { obligation, kind, because });
                 }
                 self.set_state(i, s);
             }
@@ -2548,10 +2572,13 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
     }
 
     fn shallow_resolve(&mut self, t: Ty) -> Ty {
-        if let Some(c) = self.node(t.0).as_const() {
+        let n = self.seen().live_node(t.0);
+        if let Some(c) = n.as_const() {
             return Ty(self.terms.cx.shallow_resolve_const(c).node().bits());
         }
-        let b = self.bty(t);
+        let Some(b) = n.as_ty() else {
+            return self.unreadable(t.0, crate::error::Unreadable::NotAType, Ty(blaze_ty::Ty::ERROR.node().bits()));
+        };
         Ty(self.terms.cx.shallow_resolve(b).node().bits())
     }
 
@@ -2662,7 +2689,9 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
 
     fn rollback_to(&mut self, s: InferSnapshot) {
         let bindings_before = self.terms.bindings_len();
-        self.terms.cx.rollback_to(s.cx);
+        if !self.terms.cx.rollback_to(s.cx) {
+            return;
+        }
         let state_undone = self.buffers.undo.len() > s.undo;
         while self.buffers.undo.len() > s.undo {
             let Some((i, old)) = self.buffers.undo.pop() else { break };
@@ -2788,16 +2817,15 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
     }
 
     fn pending_goals(&self, out: &mut blaze_own::Vec<Goal, blaze_own::Alloc<'_>>) {
-        for i in self.first_pending_ob..self.buffers.obs.len() {
-            if self.buffers.state[i] == State::Pending {
-                out.push(self.buffers.obs[i].goal);
+        for (ob, &st) in self.buffers.obs.iter().zip(self.buffers.state.iter()).skip(self.first_pending_ob) {
+            if st == State::Pending {
+                out.push(ob.goal);
             }
         }
     }
 
     fn pending_obligations(&self, out: &mut blaze_own::Vec<Obligation, blaze_own::Alloc<'_>>) {
-        let start = self.first_pending_ob.min(self.buffers.obs.len());
-        for (ob, &st) in self.buffers.obs[start..].iter().zip(self.buffers.state[start..].iter()) {
+        for (ob, &st) in self.buffers.obs.iter().zip(self.buffers.state.iter()).skip(self.first_pending_ob) {
             if st == State::Pending {
                 out.push(*ob);
             }
@@ -2976,17 +3004,23 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
             let mut new_active = start;
             let mut prefix_dead = v_is_infer;
             for pos in start..len {
-                let i = self.obs_2arg_by_trait[&want_trait].indices[pos] as usize;
+                let Some(&idx) = self.obs_2arg_by_trait.get(&want_trait).and_then(|entry| entry.indices.get(pos)) else {
+                    return Ok(None);
+                };
+                let i = idx as usize;
                 if best.is_some_and(|(best_i, _, _, _)| i >= best_i) {
                     break;
                 }
-                if self.buffers.state[i] != State::Pending {
+                let Some((&ob, &state)) = self.buffers.obs.get(i).zip(self.buffers.state.get(i)) else {
+                    return Ok(None);
+                };
+                if state != State::Pending {
                     if prefix_dead {
                         new_active = pos + 1;
                     }
                     continue;
                 }
-                let (is_trait, args) = match self.buffers.obs[i].goal {
+                let (is_trait, args) = match ob.goal {
                     Goal::Trait { args, .. } => (true, args),
                     Goal::Projection { args, .. } => (false, args),
                     Goal::WellFormed(_) | Goal::ConstHolds { .. } | Goal::ForFields { .. } => continue,
@@ -3007,7 +3041,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
                             1 => crate::ty::ClosureKind::FnMut,
                             _ => crate::ty::ClosureKind::FnOnce,
                         };
-                        best = Some((i, l, self.buffers.obs[i].cause, kind));
+                        best = Some((i, l, ob.cause, kind));
                         break;
                     }
                 }
@@ -3042,9 +3076,15 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
                 0
             };
             for pos in start..len {
-                let i = self.obs_2arg_by_trait[&once_trait].indices[pos] as usize;
-                let Goal::Projection { trait_, args, name, term } = self.buffers.obs[i].goal else { continue };
-                if self.buffers.state[i] == State::Pending
+                let Some(&idx) = self.obs_2arg_by_trait.get(&once_trait).and_then(|entry| entry.indices.get(pos)) else {
+                    return Ok(None);
+                };
+                let i = idx as usize;
+                let Some((&ob, &state)) = self.buffers.obs.get(i).zip(self.buffers.state.get(i)) else {
+                    return Ok(None);
+                };
+                let Goal::Projection { trait_, args, name, term } = ob.goal else { continue };
+                if state == State::Pending
                     && trait_ == once_trait
                     && name == output
                     && self.shallow_resolve(self.list_get(args, 0)) == v
@@ -3062,8 +3102,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
                         can?
                     };
                     if same {
-                        let ob_cause = self.buffers.obs[i].cause;
-                        return Ok(Some(((inputs, cause, kind), Some((term, ob_cause)))));
+                        return Ok(Some(((inputs, cause, kind), Some((term, ob.cause)))));
                     }
                 }
             }
@@ -3106,8 +3145,11 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         let unresolved_len = self.closure_obs.unresolved.len();
         for pos in 0..unresolved_len {
             let idx = self.closure_obs.unresolved[pos];
-            let i = idx as usize;
-            let (trait_, args) = match self.buffers.obs[i].goal {
+            let Some(ob) = self.buffers.obs.get(idx as usize) else {
+                self.closure_obs.valid = false;
+                return false;
+            };
+            let (trait_, args) = match ob.goal {
                 Goal::Trait { trait_, args } | Goal::Projection { trait_, args, .. } => (trait_, args),
                 Goal::WellFormed(_) | Goal::ConstHolds { .. } | Goal::ForFields { .. } => continue,
             };
@@ -3132,8 +3174,8 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
     }
 
     fn record_defaults_tag(&self, t: Ty) -> u64 {
-        let resolved = self.terms.cx.probe(self.bty(t));
-        self.terms.cx.tys.record_defaults_tag(resolved)
+        let Some(b) = self.seen().live_node(t.0).as_ty() else { return 0 };
+        self.terms.cx.tys.record_defaults_tag(self.terms.cx.probe(b))
     }
 
     fn inherent_into<W: World>(

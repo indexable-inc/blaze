@@ -400,7 +400,9 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
         pass.const_paths.resize(body.exprs.len(), false);
         for &(at, def) in pass.machine.defs.iter() {
             if let crate::diag::At::Expr(e) = at {
-                pass.const_paths[e.ix()] = matches!(def, Def::Const(..));
+                let slot = pass.const_paths.get_mut(e.ix())
+                    .ok_or(CheckError::Malformed(crate::error::Malformed::Expr(e)))?;
+                *slot = matches!(def, Def::Const(..));
             }
         }
     }
@@ -459,7 +461,7 @@ impl LintRow {
         if self.0 == Self::MISSING.0 {
             return None;
         }
-        Some(&rows[self.0 as usize])
+        rows.get(self.0 as usize)
     }
 }
 
@@ -546,12 +548,16 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         self.report(rule, self.machine.body.expr_range(expr));
     }
 
-    pub fn expr_ty(&mut self, e: ExprId) -> Ty {
-        self.machine.ty.shallow_resolve(self.machine.expr_ty[e.ix()])
+    pub fn expr_ty(&mut self, e: ExprId) -> Result<Ty, Stop> {
+        let ty = self.machine.checked_expr_ty(e)?;
+        Ok(self.machine.ty.shallow_resolve(ty))
     }
 
     pub fn view(&mut self, e: ExprId) -> TyView {
-        self.machine.view(self.machine.expr_ty[e.ix()])
+        match self.machine.checked_expr_ty(e) {
+            Ok(ty) => self.machine.view(ty),
+            Err(_) => TyView::Error,
+        }
     }
 
     pub fn text(&self, range: Range) -> Option<&str> {

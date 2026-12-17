@@ -180,7 +180,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::Lit(lit) => self.expr_lit(f, e, lit),
             Expr::Local(p) => {
                 if self.mode == FnMode::Exec && self.ghost_binding(p) {
-                    self.diag(DiagCode::ModeRead, At::Expr(e), About::found(self.local_ty[p.ix()]));
+                    let ty = self.checked_local_ty(p)?;
+                    self.diag(DiagCode::ModeRead, At::Expr(e), About::found(ty));
                     return Ok(Flow::Done(self.common.err));
                 }
                 Ok(Flow::Done(self.snapshot_local(p)?))
@@ -293,7 +294,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Ok(t);
                 }
                 let Some(v) = adt.variants.first() else { return Ok(t) };
-                let Some(last) = adt.fields.get(v.fields.range()).and_then(|f| f.last()).copied() else { return Ok(t) };
+                let Some(last) = adt.checked_fields(v)?.last().copied() else { return Ok(t) };
                 self.lower(adt.types, last.ty, crate::machine::Lower::Args(args), crate::ty::Cause::Body)?
             } else {
                 return Ok(t);

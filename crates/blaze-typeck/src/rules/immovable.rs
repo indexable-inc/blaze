@@ -31,7 +31,7 @@ use blaze_own::{Alloc, Vec};
 use crate::body::{Expr, Pat, Stmt, UnOp};
 use crate::columns::{AdjustKind, CaptureKind};
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId};
 use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
@@ -80,12 +80,7 @@ fn push_adt_fields<'w>(
     depth: u8,
 ) -> Result<(), CheckError> {
     for v in adt.variants {
-        let fields = adt.fields.get(v.fields.range()).ok_or(CheckError::Malformed(Malformed::List {
-            column: "adt.fields",
-            start: v.fields.start,
-            len: v.fields.len,
-        }))?;
-        for f in fields {
+        for f in adt.checked_fields(v)? {
             work.push(TyWork::Portable { owner, tys: adt.types, ty: f.ty, env, depth });
         }
     }

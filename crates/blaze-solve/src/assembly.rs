@@ -680,6 +680,11 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 pub(crate) fn import_pred<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, p: Portable<'_>, pred: Pred, args: &[Ty]) -> Result<Pred, SolveError> {
     let site = core::panic::Location::caller();
     let inst = Inst { args, bound: &[] };
+    let pair = |tys: &mut T, s: &mut Scratch<'_>, a, b| -> Result<[Ty; 2], SolveError> {
+        let mut out = [Ty::NONE; 2];
+        fold::import_slice(tys, s, p, &[a, b], inst, &mut out, site)?;
+        Ok(out)
+    };
     Ok(match pred {
         Pred::Trait { trait_, args: a, polarity } => {
             Pred::Trait { trait_, args: fold::import_list_at(tys, s, p, a, inst, site)?, polarity }
@@ -697,27 +702,33 @@ pub(crate) fn import_pred<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, p: Portable<
         },
         Pred::WellFormed(x) => Pred::WellFormed(fold::import_at(tys, s, p, x, inst, site)?),
         Pred::ConstEvaluatable(x) => Pred::ConstEvaluatable(fold::import_at(tys, s, p, x, inst, site)?),
-        Pred::Projection { alias: a, term: b }
-        | Pred::NormalizesTo { alias: a, term: b }
-        | Pred::TypeOutlives { ty: a, region: b }
-        | Pred::RegionOutlives { a, b }
-        | Pred::Subtype { a, b }
-        | Pred::Coerce { a, b }
-        | Pred::ConstArgHasType { ct: a, ty: b } => {
-            let mut out = [Ty::NONE; 2];
-            fold::import_slice(tys, s, p, &[a, b], inst, &mut out, site)?;
-            match pred {
-                Pred::Projection { .. } => Pred::Projection { alias: out[0], term: out[1] },
-                Pred::NormalizesTo { .. } => Pred::NormalizesTo { alias: out[0], term: out[1] },
-                Pred::TypeOutlives { .. } => Pred::TypeOutlives { ty: out[0], region: out[1] },
-                Pred::RegionOutlives { .. } => Pred::RegionOutlives { a: out[0], b: out[1] },
-                Pred::Subtype { .. } => Pred::Subtype { a: out[0], b: out[1] },
-                Pred::Coerce { .. } => Pred::Coerce { a: out[0], b: out[1] },
-                Pred::ConstArgHasType { .. } => Pred::ConstArgHasType { ct: out[0], ty: out[1] },
-                Pred::Trait { .. } | Pred::HostEffect { .. } | Pred::ConstHolds { .. }
-                | Pred::ForFields { .. } | Pred::WellFormed(_) | Pred::ConstEvaluatable(_)
-                | Pred::DynCompatible(_) | Pred::Eq { .. } => unreachable!(),
-            }
+        Pred::Projection { alias, term } => {
+            let [alias, term] = pair(tys, s, alias, term)?;
+            Pred::Projection { alias, term }
+        }
+        Pred::NormalizesTo { alias, term } => {
+            let [alias, term] = pair(tys, s, alias, term)?;
+            Pred::NormalizesTo { alias, term }
+        }
+        Pred::TypeOutlives { ty, region } => {
+            let [ty, region] = pair(tys, s, ty, region)?;
+            Pred::TypeOutlives { ty, region }
+        }
+        Pred::RegionOutlives { a, b } => {
+            let [a, b] = pair(tys, s, a, b)?;
+            Pred::RegionOutlives { a, b }
+        }
+        Pred::Subtype { a, b } => {
+            let [a, b] = pair(tys, s, a, b)?;
+            Pred::Subtype { a, b }
+        }
+        Pred::Coerce { a, b } => {
+            let [a, b] = pair(tys, s, a, b)?;
+            Pred::Coerce { a, b }
+        }
+        Pred::ConstArgHasType { ct, ty } => {
+            let [ct, ty] = pair(tys, s, ct, ty)?;
+            Pred::ConstArgHasType { ct, ty }
         }
         Pred::DynCompatible(d) => Pred::DynCompatible(d),
         Pred::Eq { .. } => return Err(SolveError::Malformed(crate::error::bad_pred())),
@@ -767,7 +778,7 @@ pub fn filter_specialized_impls(
     // candidates incrementally, then compact once in original order. Both
     // strict inclusion and the response guard are transitive, so defeated
     // candidates never need revisiting. A specialization chain costs O(n).
-    let mut maximal: Vec<usize, Alloc<'_>> = Vec::new_in(*cands.allocator());
+    let mut maximal: Vec<(usize, Def), Alloc<'_>> = Vec::new_in(*cands.allocator());
     let mut keep = Vec::new_in(*cands.allocator());
     let may_drop = |a: &Done, b: &Done| {
         allow == InferenceConstraints::Allowed || m.vars_identity(a.resp) || m.equal(a.resp, b.resp)
@@ -780,9 +791,8 @@ pub fn filter_specialized_impls(
         let Source::Impl(a) = row.cand.source else { continue };
         let mut j = 0;
         while j < maximal.len() {
-            let k = maximal[j];
+            let (k, b) = maximal[j];
             let other = &cands[k];
-            let Source::Impl(b) = other.cand.source else { unreachable!() };
             let can_ab = may_drop(row, other);
             let can_ba = may_drop(other, row);
             if a != b && (can_ab || can_ba) {
@@ -806,7 +816,7 @@ pub fn filter_specialized_impls(
             j += 1;
         }
         if keep[i] {
-            maximal.push(i);
+            maximal.push((i, a));
         }
     }
     let mut i = 0;

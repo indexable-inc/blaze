@@ -125,9 +125,18 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         self.resolved.clear();
     }
 
+    /// The public goal/state columns must still match the registered IDs.
+    fn validate_columns(&self) -> Result<(), SolveError> {
+        if self.goal.len() != self.stamp.len() || self.state.len() != self.stamp.len() {
+            return Err(SolveError::Malformed(crate::error::bad_pred()));
+        }
+        Ok(())
+    }
+
     /// Adds an obligation; it is evaluated on the next `select`.
     pub fn register(&mut self, g: Goal) -> Result<u32, SolveError> {
-        let id = crate::error::row(self.goal.len())?;
+        self.validate_columns()?;
+        let id = crate::error::row(self.stamp.len())?;
         self.goal.push(g);
         self.state.push(State::Pending);
         self.stamp.push(0);
@@ -193,8 +202,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
     fn wait(&mut self, ob: u32) -> Result<(), SolveError> {
         let stamp = self.stamp[ob as usize];
         self.wait_entries.reserve(self.vars.len());
-        for k in 0..self.vars.len() {
-            let v = self.vars[k];
+        for &v in self.vars.iter() {
             let e = crate::error::row(self.wait_entries.len())?;
             let prev = self.wait_head.insert(v, e).unwrap_or(NONE);
             self.wait_entries.push((ob, stamp, prev));
@@ -279,6 +287,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         mode: TypingMode,
         mut reads: Option<&mut Vec<Read, Alloc<'a>>>,
     ) -> Result<(), Stop> {
+        self.validate_columns()?;
         for _ in 0..MAX_PASSES {
             if S::WAKE {
                 self.wake(&*tys);
@@ -295,10 +304,9 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                 return Ok(());
             }
             let before = tys.bindings_len();
-            while self.next_ready < self.ready.len() {
-                let ob = self.ready[self.next_ready];
-                let g = self.goal[ob as usize];
-                self.evaluations += 1;
+            while let Some(&ob) = self.ready.get(self.next_ready) {
+                let g = *self.goal.get(ob as usize).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
+                self.evaluations = self.evaluations.saturating_add(1);
                 self.stamp[ob as usize] = self.stamp[ob as usize]
                     .checked_add(1)
                     .ok_or(SolveError::Limit(crate::error::Limit::Rounds))?;

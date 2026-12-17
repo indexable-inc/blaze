@@ -578,12 +578,10 @@ fn edition_in<I: Ord + Copy>(runs: &[(I, Edition)], id: I, body: Edition) -> Edi
     }
 }
 
-fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], CheckError> {
-    all.get(l.range()).ok_or(CheckError::Malformed(Malformed::List {
-        column,
-        start: l.start,
-        len: l.len,
-    }))
+pub(crate) fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], CheckError> {
+    l.start.checked_add(l.len)
+        .and_then(|end| all.get(l.start as usize..end as usize))
+        .ok_or(CheckError::Malformed(Malformed::List { column, start: l.start, len: l.len }))
 }
 
 impl<'b> BodyView<'b> {
@@ -604,12 +602,12 @@ impl<'b> BodyView<'b> {
 
     /// Resolve a projected expression before reading original ZIR columns.
     pub fn source_expr(&self, id: ExprId) -> ExprId {
-        if self.source_exprs.is_empty() { id } else { self.source_exprs[id.ix()] }
+        self.source_exprs.get(id.ix()).copied().unwrap_or(id)
     }
 
     /// Resolve a projected pattern before reading original ZIR columns.
     pub fn source_pat(&self, id: PatId) -> PatId {
-        if self.source_pats.is_empty() { id } else { self.source_pats[id.ix()] }
+        self.source_pats.get(id.ix()).copied().unwrap_or(id)
     }
 
     /// The written non-elided lifetime at `(closure, param, path, own)`, if any.

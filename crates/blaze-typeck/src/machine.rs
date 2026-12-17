@@ -383,7 +383,7 @@ impl Iterator for AdjustRowsRev<'_> {
             return None;
         }
         let idx = self.cur as usize;
-        self.cur = self.prev.get(idx).copied().unwrap_or(u32::MAX);
+        self.cur = *self.prev.get(idx)?;
         Some(idx)
     }
 }
@@ -1253,8 +1253,20 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.expr_modes.get(e.ix()).copied().unwrap_or(self.body.fn_mode)
     }
 
+    pub(crate) fn checked_expr_ty(&self, e: ExprId) -> Result<Ty, CheckError> {
+        self.expr_ty.get(e.ix()).copied().ok_or(CheckError::Malformed(Malformed::Expr(e)))
+    }
+
+    pub(crate) fn checked_local_ty(&self, p: PatId) -> Result<Ty, CheckError> {
+        self.local_ty.get(p.ix()).copied().ok_or(CheckError::Malformed(Malformed::Pat(p)))
+    }
+
+    pub(crate) fn checked_pat_ty(&self, p: PatId) -> Result<Ty, CheckError> {
+        self.pat_ty.get(p.ix()).copied().ok_or(CheckError::Malformed(Malformed::Pat(p)))
+    }
+
     pub(crate) fn snapshot_local(&mut self, p: PatId) -> Result<Ty, Stop> {
-        let t = self.local_ty[p.ix()];
+        let t = self.checked_local_ty(p)?;
         if self.mode == FnMode::Exec || self.ghost_binding(p) {
             return Ok(t);
         }
@@ -1363,7 +1375,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     self.mode = inner;
                 }
             }
-            self.expr_modes[e.ix()] = f.mode;
+            *self.expr_modes.get_mut(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))? = f.mode;
         }
         if self.mode != FnMode::Exec {
             use crate::body::Expr;
@@ -1413,8 +1425,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     /// Writes `e`'s type, folds divergence, and sends the result where `f.then` says.
     fn finish_expr(&mut self, f: Frame, e: ExprId, ty: Ty) -> Result<(), Stop> {
-        self.expr_ty[e.ix()] = ty;
-        self.reached[e.ix()] = true;
+        *self.expr_ty.get_mut(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))? = ty;
+        *self.reached.get_mut(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))? = true;
         if self.in_device_body {
             self.record_expr_uniformity(e, ty)?;
         }
@@ -1467,6 +1479,18 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     // Coercion sites.
 
+    pub(crate) fn checked_coerce_site(&self, site: u32) -> Result<CoerceMany, CheckError> {
+        self.coerce_many.get(site as usize).copied().ok_or(CheckError::Malformed(Malformed::List {
+            column: "coerce_many", start: site, len: 1,
+        }))
+    }
+
+    pub(crate) fn checked_coerce_source(&self, index: u32) -> Result<(ExprId, u32), CheckError> {
+        self.coerce_sources.get(index as usize).copied().ok_or(CheckError::Malformed(Malformed::List {
+            column: "coerce_sources", start: index, len: 1,
+        }))
+    }
+
     pub(crate) fn new_coerce_many(&mut self, expected: Ty) -> Result<u32, Stop> {
         let at = u32::try_from(self.coerce_many.len())
             .map_err(|_| CheckError::Limit(Limit::Table))?;
@@ -1494,7 +1518,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// own coercions (a tuple's fields, a closure's signature, a literal's type); the source
     /// still joins the site through `coerce_many_push`.
     pub(crate) fn coerce_many_hint(&mut self, site: u32) -> Ty {
-        let cm = self.coerce_many[site as usize];
+        let Ok(cm) = self.checked_coerce_site(site) else { return self.common.err };
         let expected = self.ty.shallow_resolve(cm.expected);
         if !self.is_ty_var(expected) {
             return expected;
@@ -1505,16 +1529,25 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         }
     }
 
+    fn next_coerce_source(&self) -> Result<u32, CheckError> {
+        // MAX terminates both the ordinary and diverging source lists.
+        if self.coerce_sources.len() >= u32::MAX as usize {
+            return Err(CheckError::Limit(Limit::Table));
+        }
+        Ok(self.coerce_sources.len() as u32)
+    }
+
     pub(crate) fn coerce_many_push(&mut self, site: u32, source: Source, ty: Ty) -> Result<(), Stop> {
         let (e, at) = match source {
             Source::Expr(e) => (Some(e), At::Expr(e)),
             Source::Unit(of) => (None, At::Expr(of)),
         };
-        let cm = self.coerce_many[site as usize];
+        let cm = self.checked_coerce_site(site)?;
+        let bad_site = CheckError::Malformed(Malformed::List { column: "coerce_many", start: site, len: 1 });
         let ty = self.try_structurally_resolve(ty)?;
         let merged = self.ty.shallow_resolve(cm.final_ty.unwrap_or(cm.expected));
         if self.is_err(ty) || self.is_err(merged) {
-            self.coerce_many[site as usize].final_ty = Some(self.common.err);
+            self.coerce_many.get_mut(site as usize).ok_or(bad_site)?.final_ty = Some(self.common.err);
             return Ok(());
         }
         // A diverging source (`!`) does not constrain the site's type yet; its `NeverToAny`
@@ -1522,11 +1555,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         // `coerce_many_complete`.
         if let Some(e) = e {
             if self.is_never(ty) {
-                let idx = u32::try_from(self.coerce_sources.len())
-                    .map_err(|_| CheckError::Limit(Limit::Table))?;
-                let prev = self.coerce_many[site as usize].first_never;
-                self.coerce_sources.push((e, prev));
-                self.coerce_many[site as usize].first_never = idx;
+                let idx = self.next_coerce_source()?;
+                self.coerce_sources.push((e, cm.first_never));
+                self.coerce_many.get_mut(site as usize).ok_or(bad_site)?.first_never = idx;
                 return Ok(());
             }
         }
@@ -1560,18 +1591,23 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         };
         match ok {
             Some(t) => {
-                let entry = &mut self.coerce_many[site as usize];
+                let source = match e {
+                    Some(expr) => Some((expr, self.next_coerce_source()?)),
+                    None => None,
+                };
+                let entry = self.coerce_many.get_mut(site as usize).ok_or(bad_site)?;
                 entry.final_ty = Some(t);
-                entry.pushed += 1;
-                if let Some(e) = e {
-                    let idx = u32::try_from(self.coerce_sources.len())
-                        .map_err(|_| CheckError::Limit(Limit::Table))?;
+                entry.pushed = entry.pushed.checked_add(1).ok_or(CheckError::Limit(Limit::Table))?;
+                if let Some((e, idx)) = source {
                     self.coerce_sources.push((e, u32::MAX));
-                    let entry = &mut self.coerce_many[site as usize];
                     if entry.first_source == u32::MAX {
                         entry.first_source = idx;
                     } else {
-                        self.coerce_sources[entry.last_source as usize].1 = idx;
+                        let previous = self.coerce_sources.get_mut(entry.last_source as usize)
+                            .ok_or(CheckError::Malformed(Malformed::List {
+                                column: "coerce_sources", start: entry.last_source, len: 1,
+                            }))?;
+                        previous.1 = idx;
                     }
                     entry.last_source = idx;
                 }
@@ -1579,7 +1615,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             None => {
                 let code = if cm.pushed == 0 { DiagCode::Mismatch } else { DiagCode::IncompatibleArms };
                 self.diag(code, at, About::types(merged, ty));
-                self.coerce_many[site as usize].final_ty = Some(self.common.err);
+                self.coerce_many.get_mut(site as usize).ok_or(bad_site)?.final_ty = Some(self.common.err);
             }
         }
         Ok(())
@@ -1637,7 +1673,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     /// `CoerceMany::complete`: the merged type, or `!` when nothing was pushed.
     pub(crate) fn coerce_many_complete(&mut self, site: u32) -> Result<Ty, Stop> {
-        let cm = self.coerce_many[site as usize];
+        let cm = self.checked_coerce_site(site)?;
         let final_ty = match cm.final_ty {
             Some(t) => t,
             None if cm.first_never != u32::MAX => {
@@ -1664,8 +1700,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if !self.is_err(final_ty) {
             let mut cur = cm.first_never;
             while cur != u32::MAX {
-                let Ok(ix) = usize::try_from(cur) else { break };
-                let (e, next) = self.coerce_sources[ix];
+                let (e, next) = self.checked_coerce_source(cur)?;
                 self.adjust.push((e, AdjustKind::NeverToAny, final_ty));
                 cur = next;
             }
@@ -1747,9 +1782,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if n == 0 {
             return self.mk_list(&[]);
         }
+        let end = from.checked_add(n).ok_or(CheckError::Limit(Limit::Table))?;
         let consts = self.reads.const_params(item)?;
         let mut v: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(n as usize, self.alloc);
-        for i in from..from + n {
+        for i in from..end {
             v.push(match consts.type_of(i) {
                 Some(_) => self.ty.fresh(VarKind::Const)?,
                 None => self.fresh_from(crate::diag::VarOrigin::GenericArg { item, index: i })?,
@@ -1889,7 +1925,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn bind_witnesses(&mut self, exact: bool) -> Result<(), Stop> {
         for i in 0..self.pending_witnesses.len() {
             let (index, solver) = self.pending_witnesses[i];
-            let f = self.futures[index];
+            let f = *self.futures.get(index).ok_or(CheckError::Malformed(Malformed::List {
+                column: "futures", start: u32::try_from(index).unwrap_or(u32::MAX), len: 1,
+            }))?;
             if (f.witness == crate::CoroutineWitness::Complete) == exact {
                 self.demand_eq(At::Expr(f.expr), solver, f.interior)?;
             }
@@ -3370,6 +3408,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             List::EMPTY
         } else {
             let start = u32::try_from(self.record_names.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+            start.checked_add(len).ok_or(CheckError::Limit(Limit::Table))?;
             self.record_names.extend_from_slice(sorted_names);
             List { start, len }
         };
@@ -3383,7 +3422,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if list.len == 0 {
             return Some(&[]);
         }
-        self.record_names.get(list.range())
+        self.record_names.get(list.start as usize..list.start.checked_add(list.len)? as usize)
     }
 
     /// Canonical field index of `name` in `schema`, if known. Uses a zero-alloc linear scan for
@@ -3393,7 +3432,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if list.len == 0 {
             return None;
         }
-        let range = list.range();
+        let range = list.start as usize..list.start.checked_add(list.len)? as usize;
         if range.len() <= NAME_HASH_THRESHOLD {
             let names = self.record_names.get(range)?;
             return names.iter().position(|&n| n == name).and_then(|i| u32::try_from(i).ok());

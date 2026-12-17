@@ -1120,14 +1120,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Ok(precise) => {
                     // A binding the analysis widened (capture_places.rs `widen`, a place the
                     // build does not lower) is filed as one whole-binding place.
-                    debug_assert!(
-                        places_cx
-                            .widened()
-                            .iter()
-                            .filter(|w| w.0 == owner)
-                            .all(|w| places_cx.places(precise).iter().any(|c| c.base == w.1 && c.len == 0)),
-                        "owner {owner:?}: a widened binding filed with places below it"
-                    );
+                    if cfg!(debug_assertions) && places_cx.widened().iter().filter(|w| w.0 == owner)
+                        .any(|w| !places_cx.places(precise).iter().any(|c| c.base == w.1 && c.len == 0))
+                    {
+                        return Err(CheckError::Malformed(crate::error::Malformed::Expr(owner)).into());
+                    }
                     let whole = self.rows_from_places(&places_cx, owner, first, precise);
                     let tuple = self.places_tuple(&places_cx, first, precise)?;
                     // The places themselves, one row per environment field (stage 2): beside
@@ -1283,7 +1280,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // because Copy is still possible. Probe this goal in isolation from
                     // the pending Fn obligations whose answer depends on these captures.
                     let copied = if let Some(copy) = self.lang(LangItem::Copy)? {
-                        let ty = self.ty.resolve(self.local_ty[binding.ix()])?;
+                        let local = self.checked_local_ty(binding)?;
+                        let ty = self.ty.resolve(local)?;
                         let args = self.mk_list(&[ty])?;
                         let goal = Goal::Trait { trait_: copy, args };
                         self.ty.probe_answer(goal, &|_| false, &mut self.reads)?.0 == blaze_solve::Answer::Yes
@@ -1473,7 +1471,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // base is refused by the borrow check, never miscompiled. A field through a
             // reference cannot be moved out (only reborrowed or copied): a read of its base.
             Expr::Field { base, .. } | Expr::TupleField { base, .. } => {
-                let held = self.ty.resolve(self.expr_ty[base.ix()])?;
+                let base_ty = self.checked_expr_ty(base)?;
+                let held = self.ty.resolve(base_ty)?;
                 let by_value = !matches!(self.view(held), TyView::Ref(..) | TyView::Ptr(..));
                 let of_block = matches!(self.body.expr(closure)?, Expr::AsyncBlock { .. });
                 let moves = usage == USE_MOVE && by_value && if of_block { self.block_moved_out(x)? } else { self.moved_out(x)? };
@@ -1577,7 +1576,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         // A by-value method may autoderef to a Copy receiver. The value taken
         // is that adjusted value, while the pointer used to reach it stays put.
-        let t = self.adjust.last_ty(x).unwrap_or(self.expr_ty[x.ix()]);
+        let t = self.adjust.last_ty(x).unwrap_or(self.checked_expr_ty(x)?);
         // Without `Copy` nothing can be told copied: the finding names the lang item (the body
         // is tainted), and the use counts as a move, the Reference's case for a non-`Copy` place.
         let Some(copy) = self.need_lang(LangItem::Copy, At::Expr(x))? else { return Ok(true) };
@@ -1598,7 +1597,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.has_callee(call) {
             return Some(self.receiver_usage(callee));
         }
-        let ty = self.ty.shallow_resolve(self.expr_ty[callee.ix()]);
+        let ty = self.ty.shallow_resolve(*self.expr_ty.get(callee.ix())?);
         let callable = self.view(ty);
         let kind = if let TyView::Closure(e, _) = callable {
             self.closure_kind_of(e)?

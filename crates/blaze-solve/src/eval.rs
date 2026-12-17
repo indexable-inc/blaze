@@ -455,12 +455,12 @@ macro_rules! stats_fields {
         impl Stats {
             /// Adds `o` into `self`.
             pub fn add(&mut self, o: &Stats) {
-                $(self.$f += o.$f;)*
+                $(self.$f = self.$f.saturating_add(o.$f);)*
             }
 
             /// `self - earlier`: what happened between two readings.
             pub fn since(&self, earlier: &Stats) -> Stats {
-                Stats { $($f: self.$f - earlier.$f,)* }
+                Stats { $($f: self.$f.saturating_sub(earlier.$f),)* }
             }
         }
     };
@@ -816,15 +816,20 @@ impl<'a, E: Emit> Solver<'a, E> {
     /// Intern a canonical term in the active congruence epoch.
     pub fn canonical_term_id(&mut self, words: &[u32]) -> Result<CanonicalTermId, CongruenceError> {
         self.refresh_congruence_epoch();
+        if self.congruence_generation == u64::MAX {
+            return Err(CongruenceError::Limit);
+        }
         let alloc = self.alloc;
         let (id, _) = with alloc = alloc { self.congruence.0.intern_canon_term(words) }?;
         Ok(CanonicalTermId { id, generation: self.congruence_generation })
     }
 
     /// Resolve an ID issued in the active epoch to its current representative.
+    /// A stale ID retains only its own identity, never a newer term's class.
     pub fn canonical_class_id(&self, term: CanonicalTermId) -> CanonicalTermId {
-        assert_eq!(self.dbsp_revision, self.congruence_revision(), "canonical ID is from a previous fact epoch");
-        assert_eq!(term.generation, self.congruence_generation, "canonical ID is from a cleared table");
+        if self.dbsp_revision != self.congruence_revision() || term.generation != self.congruence_generation {
+            return term;
+        }
         CanonicalTermId { id: self.congruence.0.class_id(term.id), generation: term.generation }
     }
 
@@ -834,7 +839,8 @@ impl<'a, E: Emit> Solver<'a, E> {
     }
 
     fn reset_congruence(&mut self) {
-        self.congruence_generation = self.congruence_generation.checked_add(1).expect("congruence generation overflow");
+        // MAX is terminal: no further public IDs can be issued.
+        self.congruence_generation = self.congruence_generation.saturating_add(1);
         let alloc = self.alloc;
         with alloc = alloc { self.congruence.0.clear() }
         self.congruence_inputs.clear();
@@ -1434,8 +1440,8 @@ impl<'a, E: Emit> Solver<'a, E> {
             return None;
         }
         if let Some(reads) = reads {
-            for &id in &self.marker_pool[s..s + l] {
-                reads.push(self.reads.read(id));
+            for &id in self.marker_pool.get(s..s.checked_add(l)?)? {
+                reads.push(self.reads.read(id)?);
             }
         }
         Some(if holds { Answer::Yes } else { Answer::No })
@@ -1519,8 +1525,10 @@ impl<'a, E: Emit> Solver<'a, E> {
                     Some(&(s, l)) => crate::search::hash_words(&self.env_words[s as usize..(s + l) as usize]),
                     None => 0,
                 };
-                let words = self.inputs.words_of(input);
-                let key = crate::search::hash_words(&words[2..]) ^ env.rotate_left(17) ^ u64::from(words[0]);
+                let [mode_word, _, tail @ ..] = self.inputs.words_of(input) else {
+                    return Err(Stop::Error(SolveError::Malformed(Malformed::Canonical { at: 0 })));
+                };
+                let key = crate::search::hash_words(tail) ^ env.rotate_left(17) ^ u64::from(*mode_word);
                 if let Some(keys) = self.root_keys.as_mut() {
                     keys.push(key);
                 }
@@ -1632,7 +1640,8 @@ impl<'a, E: Emit> Solver<'a, E> {
     /// number of canonical variables of its input. For a finished frame, `goal` is the
     /// instantiated input; the encoded response is checked separately.
     fn share_refusal<T: Tys>(&mut self, tys: &T, goal: Goal, vars: u32) -> Result<Option<Refuse>, SolveError> {
-        let (_, sharing) = self.env_properties[goal.env.0 as usize];
+        let &(_, sharing) = self.env_properties.get(goal.env.0 as usize)
+            .ok_or(SolveError::Malformed(Malformed::Canonical { at: 1 }))?;
         if sharing == EnvShare::Local || (vars != 0 && sharing == EnvShare::Generic) {
             return Ok(Some(Refuse::Local));
         }
@@ -1820,8 +1829,8 @@ impl<'a, E: Emit> Solver<'a, E> {
                 {
                     return;
                 }
-                if equal {
-                    self.congruence.0.explain_equivalence(alias, output, &mut premises.0);
+                if equal && self.congruence.0.explain_equivalence(alias, output, &mut premises.0).is_err() {
+                    return;
                 }
                 premises.0.sort_unstable();
                 if premises.0.last().is_some_and(|&label| label >= proof) {
@@ -2236,7 +2245,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             };
             rs.clear();
             for &id in self.reads.seg.from(root_lo) {
-                rs.push(self.reads.read(id));
+                rs.push(self.reads.read(id).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?);
             }
             rs.sort_unstable();
             rs.dedup();
@@ -2262,7 +2271,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             let mut const_holds = false;
             let mut local_read = false;
             for &id in self.inputs.reads_of(&n.entry) {
-                match self.reads.read(id).question {
+                match self.reads.read(id).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?.question {
                     Question::ConstHolds(..) => const_holds = true,
                     // An opaque's hidden type (and its digest when read inside its defining body)
                     // and any closure/coroutine impl bucket depend on the asking body's scope:
@@ -2300,7 +2309,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             }
             rs.clear();
             for &id in self.inputs.reads_of(&n.entry) {
-                rs.push(self.reads.read(id));
+                rs.push(self.reads.read(id).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?);
             }
             rs.sort_unstable();
             rs.dedup();
@@ -2569,7 +2578,8 @@ impl<'a, E: Emit> Solver<'a, E> {
         }
         self.origs.extend_from_slice(&self.decode.slots);
         let vars = self.decode.slots.len() as u32;
-        let (env_universe, _) = self.env_properties[goal.env.0 as usize];
+        let &(env_universe, _) = self.env_properties.get(goal.env.0 as usize)
+            .ok_or(SolveError::Malformed(Malformed::Canonical { at: 1 }))?;
         let input_universe = self.decode.max_universe.max(env_universe);
         {
             let f = &mut self.frames[top];
@@ -3184,8 +3194,10 @@ impl<'a, E: Emit> Solver<'a, E> {
                     // owner, the seed still cannot justify a global answer.
                     if self.frames[h].iterations == 0 {
                         if let Some(owner) = self.inputs.seed_owner(input) {
+                            let owner_input = self.frames.get(owner as usize)
+                                .ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?.input;
                             self.frames[top].heads.insert(owner);
-                            self.nested_ids.push(f.nested_lo, self.frames[owner as usize].input)?;
+                            self.nested_ids.push(f.nested_lo, owner_input)?;
                         }
                     }
                     a
@@ -3371,7 +3383,11 @@ impl<'a, E: Emit> Solver<'a, E> {
         let f = self.frames[top];
         let mut heads = f.heads;
         heads.remove(top as u32);
-        let is_scc_root = heads.is_empty();
+        let outer_head = heads.highest();
+        if outer_head.is_some_and(|h| h as usize >= top) {
+            return Err(Stop::Error(SolveError::Malformed(crate::error::bad_pred())));
+        }
+        let is_scc_root = outer_head.is_none();
         let mut reached = true;
         if f.used != 0 {
             for k in PathKind::ALL {
@@ -3416,7 +3432,8 @@ impl<'a, E: Emit> Solver<'a, E> {
         let share_why = if self.sharing && is_scc_root {
             // `start` has already entered the binder. Use the original count to
             // exclude bound projection inputs even if their body did not use it.
-            let bound = self.inputs.words_of(f.input)[2];
+            let bound = *self.inputs.words_of(f.input).get(2)
+                .ok_or(SolveError::Malformed(Malformed::Canonical { at: 2 }))?;
             let mut why = self.share_refusal(&*tys, Goal { bound, ..f.goal }, f.vars)?;
             if why.is_none() && f.vars == 1 && !self.share_projection_response(tys, ans)? {
                 why = Some(Refuse::Local);
@@ -3470,7 +3487,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                     None => self.share_new.push(NewGoal { input: f.input, entry, overflow: f.overflow, why: None }),
                 }
             }
-        } else if let Some(highest) = heads.highest() {
+        } else if let Some(highest) = outer_head {
             self.scratch.stats.provisional += 1;
             let path = {
                 let mut p = f.from_parent;
@@ -3768,11 +3785,16 @@ fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, rule: Ru
 
 /// Both host-effect candidate sources must compare the normalized receiver.
 fn host_effect_args<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, args: List, receiver: Ty) -> Result<List, Stop> {
+    if args.len == 0 {
+        return Err(Stop::Error(SolveError::Malformed(crate::error::bad_pred())));
+    }
     if cx.arg(args, 0) == receiver {
         return Ok(args);
     }
     let mut normalized = cx.list_small(args);
-    normalized.as_mut_slice()[0] = receiver;
+    let first = normalized.as_mut_slice().first_mut()
+        .ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
+    *first = receiver;
     cx.mk_list(&normalized)
 }
 

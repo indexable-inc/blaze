@@ -1299,6 +1299,11 @@ fn portable_usize(value: u32) -> Result<usize, Stop> {
     usize::try_from(value).map_err(|cause| Stop::Error(SolveError::Malformed(Malformed::PortableWidth { value, cause })))
 }
 
+pub(crate) fn assoc_bounds<'a>(pool: &'a [Pred], at: &crate::facts::AssocTy) -> Result<&'a [Pred], Stop> {
+    let end = at.bounds_start.checked_add(at.bounds_len).ok_or_else(malformed)?;
+    pool.get(portable_usize(at.bounds_start)?..portable_usize(end)?).ok_or_else(malformed)
+}
+
 /// Whether `hl` in `p` consists solely of distinct generic parameters (so `Adt<P0, P1, ..>`
 /// unconditionally matches every instantiation of that ADT without importing any term).
 fn portable_adt_all_distinct_params(p: Portable<'_>, hl: List, alloc: Alloc<'_>) -> Result<bool, Stop> {
@@ -1584,9 +1589,7 @@ fn step_object<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Resu
         if at.own_generics != 0 {
             continue;
         }
-        let (s, e) = (at.bounds_start as usize, at.bounds_start as usize + at.bounds_len as usize);
-        let Some(bs) = td.item_bounds.get(s..e) else { return Err(malformed()) };
-        for &p in bs {
+        for &p in assoc_bounds(td.item_bounds, at)? {
             reqs.push(cx.import_pred(td.portable, p, assumption)?);
         }
     }
@@ -1918,29 +1921,24 @@ pub(crate) fn params_reached(
     // before it can enqueue a duplicate child, the last popped index is enough to deduplicate
     // without a table-sized visited bitset.
     let mut last = u32::MAX;
-    while !work.is_empty() {
-        let i = {
-            let top = work[0];
-            let last_item = work.pop().expect("the non-empty worklist has a last item");
-            if !work.is_empty() {
-                work[0] = last_item;
-                let mut at = 0;
-                loop {
-                    let left = at * 2 + 1;
-                    if left >= work.len() {
-                        break;
-                    }
-                    let right = left + 1;
-                    let child = if right < work.len() && work[right] > work[left] { right } else { left };
-                    if work[at] >= work[child] {
-                        break;
-                    }
-                    work.swap(at, child);
-                    at = child;
+    while let Some(mut i) = work.pop() {
+        if let Some(top) = work.first_mut() {
+            core::mem::swap(&mut i, top);
+            let mut at = 0;
+            loop {
+                let left = at * 2 + 1;
+                if left >= work.len() {
+                    break;
                 }
+                let right = left + 1;
+                let child = if right < work.len() && work[right] > work[left] { right } else { left };
+                if work[at] >= work[child] {
+                    break;
+                }
+                work.swap(at, child);
+                at = child;
             }
-            top
-        };
+        }
         if i == last {
             continue;
         }

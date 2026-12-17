@@ -163,7 +163,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         if let (Some(sig), Some(list)) = (&sig, u.written) {
             if let Some(k) = param.checked_sub(sig.parent_count) {
                 if list.len == sig.declared_count && k < list.len {
-                    if let Some(r) = self.body.type_arg_range(list.start + k) {
+                    let ix = list.start.checked_add(k).ok_or(CheckError::Malformed(Malformed::List {
+                        column: "written generic arguments",
+                        start: list.start,
+                        len: list.len,
+                    }))?;
+                    if let Some(r) = self.body.type_arg_range(ix) {
                         return Ok(At::Written(r));
                     }
                 }

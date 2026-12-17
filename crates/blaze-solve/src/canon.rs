@@ -291,18 +291,19 @@ impl<'a> Canon<'a> {
 
     /// Writes `root` (resolved) to `out`.
     pub fn term<T: Tys>(&mut self, tys: &T, out: &mut Vec<u32, Alloc<'_>>, root: Ty) -> Result<(), SolveError> {
-        let base = self.work.len();
         self.work.push((root, false));
-        while self.work.len() > base {
-            let (t, after) = self.work.pop().expect("nonempty canonical work stack");
+        while let Some((t, after)) = self.work.pop() {
             // Each pending entry must still emit at least one word, including
             // ancestors whose children have not finished yet.
-            if out.len() + self.work.len() >= MAX_WORDS {
-                self.work.truncate(base);
+            if out.len().saturating_add(self.work.len()) >= MAX_WORDS {
+                self.work.clear();
                 return Err(SolveError::Limit(Limit::CanonicalSize));
             }
             if after {
-                emit(tys, out, t);
+                if let Err(e) = emit(tys, out, t) {
+                    self.work.clear();
+                    return Err(e);
+                }
                 continue;
             }
             let t = tys.shallow_resolve(t);
@@ -321,18 +322,18 @@ impl<'a> Canon<'a> {
                     self.max_universe = self.max_universe.max(u);
                 }
                 if let TyKind::Canonical(i) = k {
-                    self.work.truncate(base);
+                    self.work.clear();
                     return Err(SolveError::Malformed(Malformed::Canonical { at: i }));
                 }
                 // Even a nullary function has an output term.
                 if matches!(k, TyKind::FnPtr(io, _) if io.len == 0) {
-                    self.work.truncate(base);
+                    self.work.clear();
                     return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
                 }
                 let c = crate::term::children(k);
                 if let crate::term::Children::List(l) | crate::term::Children::ListThen(l, _) = c {
                     if l.len as usize > MAX_WORDS - self.work.len() - out.len() {
-                        self.work.truncate(base);
+                        self.work.clear();
                         return Err(SolveError::Limit(Limit::CanonicalSize));
                     }
                 }
@@ -445,7 +446,7 @@ impl<'a> Canon<'a> {
 }
 
 /// Writes one level `k` (its children already written).
-fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) {
+fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), SolveError> {
     match tys.kind(t) {
         TyKind::Bool => out.push(header(T_BOOL, 0)),
         TyKind::Char => out.push(header(T_CHAR, 0)),
@@ -539,7 +540,9 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) {
                 out.push(u32::from(sort != 0));
             }
         }
-        TyKind::Canonical(_) | TyKind::Infer(_) => unreachable!("handled before scheduling children"),
+        TyKind::Canonical(_) | TyKind::Infer(_) => {
+            return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
+        }
         TyKind::Error => out.push(header(T_ERROR, 0)),
         TyKind::ReStatic => out.push(header(T_RE_STATIC, 0)),
         TyKind::ReParam(i) => {
@@ -590,6 +593,7 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) {
             push_def(out, d);
         }
     }
+    Ok(())
 }
 
 fn mode_word(m: TypingMode) -> u32 {
@@ -1056,8 +1060,16 @@ impl<'a> Responses<'a> {
         matches!(words, [IDENTITY, 0])
     }
 
-    fn row(&self, r: RespId) -> Row {
-        if r.is_cached() { self.cached.rows[(r.0 & !RespId::CACHED) as usize] } else { self.scratch.rows[r.0 as usize] }
+    fn row(&self, r: RespId) -> Result<Row, SolveError> {
+        let pool = if r.is_cached() { &self.cached } else { &self.scratch };
+        let index = r.0 & !RespId::CACHED;
+        let bad = SolveError::Malformed(Malformed::Canonical { at: index });
+        let row = *pool.rows.get(index as usize).ok_or(bad)?;
+        // A stale scratch mark may leave a row whose words were truncated.
+        if row.start.checked_add(row.len).is_none_or(|end| end as usize > pool.words.len()) {
+            return Err(bad);
+        }
+        Ok(row)
     }
 
     /// A shared goal's answer taken into the cached pool (share.rs: a hit's response, its
@@ -1068,7 +1080,7 @@ impl<'a> Responses<'a> {
 
     /// A response's words (what a shared goal's answer holds: share.rs).
     pub(crate) fn words_of(&self, r: RespId) -> &[u32] {
-        let row = self.row(r);
+        let Ok(row) = self.row(r) else { return &[] };
         let pool = if r.is_cached() { &self.cached } else { &self.scratch };
         &pool.words[row.start as usize..(row.start + row.len) as usize]
     }
@@ -1088,26 +1100,27 @@ impl<'a> Responses<'a> {
     }
 
     pub fn certainty(&self, r: RespId) -> Certainty {
-        self.row(r).certainty
+        self.row(r).map_or(Certainty::Ambiguous, |row| row.certainty)
     }
 
     pub fn via(&self, r: RespId) -> Via {
-        self.row(r).via
+        self.row(r).map_or(Via::None, |row| row.via)
     }
 
     /// No inference constraints and no goals.
     pub fn is_identity(&self, r: RespId) -> bool {
-        self.row(r).identity
+        self.row(r).is_ok_and(|row| row.identity)
     }
 
     /// Each value preserves both the index and sort of its input variable.
     pub fn vars_identity(&self, r: RespId) -> bool {
-        self.row(r).vars_identity
+        self.row(r).is_ok_and(|row| row.vars_identity)
     }
 
     /// Equal certainty and words (`via` aside).
     pub fn equal(&self, a: RespId, b: RespId) -> bool {
-        self.certainty(a) == self.certainty(b) && self.words_of(a) == self.words_of(b)
+        let (Ok(left), Ok(right)) = (self.row(a), self.row(b)) else { return false };
+        left.certainty == right.certainty && self.words_of(a) == self.words_of(b)
     }
 
     /// The scratch pool's marks, to truncate back to.
@@ -1125,8 +1138,9 @@ impl<'a> Responses<'a> {
         let pool = if cached { &mut self.cached } else { &mut self.scratch };
         let id = crate::error::row(pool.rows.len())?;
         let start = crate::error::row(pool.words.len())?;
+        let len = crate::error::row(words.len())?;
         pool.words.extend_from_slice(words);
-        pool.rows.push(Row { start, len: words.len() as u32, certainty, via, identity, vars_identity: identity });
+        pool.rows.push(Row { start, len, certainty, via, identity, vars_identity: identity });
         Ok(RespId(if cached { id | RespId::CACHED } else { id }))
     }
 
@@ -1137,10 +1151,10 @@ impl<'a> Responses<'a> {
 
     /// `r` with `via` set (a copy in scratch).
     pub fn with_via(&mut self, r: RespId, via: Via) -> Result<RespId, SolveError> {
-        if self.via(r) == via {
+        let row = self.row(r)?;
+        if row.via == via {
             return Ok(r);
         }
-        let row = self.row(r);
         let id = crate::error::row(self.scratch.rows.len())?;
         let start = crate::error::row(self.scratch.words.len())?;
         let (s, e) = (row.start as usize, (row.start + row.len) as usize);
@@ -1159,10 +1173,10 @@ impl<'a> Responses<'a> {
 
     /// Copies `r` into the cached pool (a frame's final answer).
     pub fn keep(&mut self, r: RespId) -> Result<RespId, SolveError> {
+        let row = self.row(r)?;
         if r.is_cached() {
             return Ok(r);
         }
-        let row = self.row(r);
         let start = crate::error::row(self.cached.words.len())?;
         let id = crate::error::row(self.cached.rows.len())?;
         let (s, e) = (row.start as usize, (row.start + row.len) as usize);
@@ -1245,7 +1259,7 @@ impl<'a> Responses<'a> {
         orig: &[Ty],
         goals: &mut Vec<RespGoal, Alloc<'_>>,
     ) -> Result<bool, SolveError> {
-        if self.is_identity(r) {
+        if self.row(r)?.identity {
             return Ok(true);
         }
         let snapshot = tys.snapshot();

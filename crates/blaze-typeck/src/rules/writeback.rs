@@ -678,7 +678,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let names = if list.len == 0 {
                 &[][..]
             } else {
-                self.record_names.get(list.range()).unwrap_or(&[])
+                crate::body::slice("record_names", &self.record_names, list)?
             };
             ex.out
                 .register_record_schema(schema, names)
@@ -708,7 +708,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let (lit_ids, lit_payloads) = self.expr_buckets.lit_columns();
         for (&e, &lit) in lit_ids.iter().zip(lit_payloads.iter()) {
             let ix = e.ix();
-            let t = self.expr_ty[ix];
+            let &t = self.expr_ty.get(ix).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
             match lit {
                 Lit::Bool(_) if t == self.common.bool_ => lit_tag[ix] = LIT_BOOL,
                 Lit::Char if t == self.common.char_ => lit_tag[ix] = LIT_CHAR,
@@ -889,10 +889,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut capture_projs: CaptureProjs<'a> = Soa::with_capacity_in(self.capture_proj_rows.len(), alloc);
         for i in 0..self.capture_place_rows.len() {
             let (c, p, start, len, k, t) = self.capture_place_rows[i];
-            if start as usize != capture_projs.len() || (start + len) as usize > self.capture_proj_rows.len() {
-                return Err(CheckError::Malformed(Malformed::List { column: "capture_projs", start, len }));
+            let malformed = CheckError::Malformed(Malformed::List { column: "capture_projs", start, len });
+            let end = start.checked_add(len).ok_or(malformed)?;
+            if start as usize != capture_projs.len() || end as usize > self.capture_proj_rows.len() {
+                return Err(malformed);
             }
-            for j in start..start + len {
+            for j in start..end {
                 let (pk, v, f, pt) = self.capture_proj_rows[j as usize];
                 let pt = self.export(ex, pt, At::Expr(c))?;
                 capture_projs.push((pk, v, f, pt));
@@ -942,7 +944,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     .find(|&&(c, _, _)| c == e)
                     .map_or((ClosureKind::Fn, None), |&(_, k, env)| (k, env)),
             };
-            let t = self.ty.resolve(self.expr_ty[i])?;
+            let &raw = self.expr_ty.get(i).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
+            let t = self.ty.resolve(raw)?;
             let sig = if let TyView::Closure(_, sig) = self.ty.view(t) {
                 self.export(ex, sig, At::Expr(e))?
             } else {

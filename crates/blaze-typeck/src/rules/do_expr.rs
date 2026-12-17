@@ -187,16 +187,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // (each closure/async block is its own suspension scope).
         let mut roots: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
         roots.push(self.body.root);
-        let _ = self.expr_buckets.try_for_each_pair_sorted(
+        self.expr_buckets.try_for_each_pair_sorted(
             ExprArchetype::Closure,
             ExprArchetype::AsyncBlock,
-            |e| -> Result<(), core::convert::Infallible> {
-                if let Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. } = self.body.exprs[e.ix()] {
+            |e| -> Result<(), CheckError> {
+                if let Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. } = self.body.expr(e)? {
                     roots.push(body);
                 }
                 Ok(())
             },
-        );
+        )?;
 
         let mut emitted: Vec<(Name, Range), Alloc<'a>> = Vec::new_in(alloc);
         for &root in roots.iter() {
@@ -398,7 +398,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Step::BranchRestore { join_idx, restore_scrutinee } => {
                     let j = joins.pop().ok_or(CheckError::Malformed(crate::error::Malformed::Expr(root)))?;
-                    debug_assert_eq!(joins.len(), join_idx);
+                    if joins.len() != join_idx {
+                        return Err(CheckError::Malformed(crate::error::Malformed::Expr(root)).into());
+                    }
                     state.clear();
                     state.extend_from_slice(&j.before);
                     if restore_scrutinee {
@@ -408,7 +410,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Step::BranchFinish { expr, join_idx } => {
                     let j = joins.pop().ok_or(CheckError::Malformed(crate::error::Malformed::Expr(expr)))?;
-                    debug_assert_eq!(joins.len(), join_idx);
+                    if joins.len() != join_idx {
+                        return Err(CheckError::Malformed(crate::error::Malformed::Expr(expr)).into());
+                    }
                     state.clear();
                     if j.any_done {
                         state.extend_from_slice(&j.joined);
@@ -451,7 +455,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Step::BlockExitDefers { defer_idx } => {
                     let scope_defers =
                         defer_scopes.pop().ok_or(CheckError::Malformed(crate::error::Malformed::Expr(root)))?;
-                    debug_assert_eq!(defer_scopes.len(), defer_idx);
+                    if defer_scopes.len() != defer_idx {
+                        return Err(CheckError::Malformed(crate::error::Malformed::Expr(root)).into());
+                    }
                     // Push in registration order onto the LIFO work stack so later `defer` blocks
                     // execute first (LIFO scope-exit semantics).
                     for &body in scope_defers.iter() {

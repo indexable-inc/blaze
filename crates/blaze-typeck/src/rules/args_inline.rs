@@ -226,7 +226,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             },
         );
         for &e in call_ids.iter() {
-            if let Expr::Call { args: list, .. } | Expr::MethodCall { args: list, .. } = body.exprs[e.ix()] {
+            if let Expr::Call { args: list, .. } | Expr::MethodCall { args: list, .. } = body.expr(e)? {
                 for &a in body.expr_list(list)? {
                     let a = self.unparen(a)?;
                     if let Some(slot) = is_arg.get_mut(a.ix()) {
@@ -237,7 +237,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         for &e in self.expr_buckets.of(ExprArchetype::Closure) {
-            if let Expr::Closure { params, .. } = body.exprs[e.ix()] {
+            if let Expr::Closure { params, .. } = body.expr(e)? {
                 for &p in body.pat_list(params)? {
                     if let Some(slot) = is_param.get_mut(p.ix()) {
                         *slot = true;
@@ -260,7 +260,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if is_arg.get(e.ix()).copied().unwrap_or(false) {
                 continue;
             }
-            let t = self.expr_ty[e.ix()];
+            let t = self.checked_expr_ty(e)?;
             if let Some(adt) = self.args_adt(t, &mut marks)? {
                 self.file_args(ArgsMisuse::Literal, adt, At::Expr(e));
             }
@@ -271,7 +271,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // A non-parameter binding of the type is found where it is bound.
                 continue;
             }
-            let t = self.local_ty[p.ix()];
+            let t = self.checked_local_ty(p)?;
             if let Some(adt) = self.args_adt(t, &mut marks)? {
                 self.file_args(ArgsMisuse::Forwarded, adt, At::Expr(a));
             }
@@ -281,7 +281,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             let p = PatId(i as u32);
-            let t = self.local_ty[p.ix()];
+            let t = self.checked_local_ty(p)?;
             if let Some(adt) = self.args_adt(t, &mut marks)? {
                 self.file_args(ArgsMisuse::Bound, adt, At::Pat(p));
             }

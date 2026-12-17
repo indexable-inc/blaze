@@ -981,7 +981,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         );
         let mut checked = blaze_hash::HashSet::new_in(alloc);
         for &e in targets.iter() {
-            let t = self.expr_ty[e.ix()];
+            let &t = self.expr_ty.get(e.ix()).ok_or(CheckError::Malformed(crate::Malformed::Expr(e)))?;
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
             };

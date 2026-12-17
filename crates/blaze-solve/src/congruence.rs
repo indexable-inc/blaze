@@ -25,7 +25,10 @@ const NO_LINK: u32 = u32::MAX;
 pub struct CanonTyId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CongruenceMark(usize);
+pub struct CongruenceMark {
+    len: usize,
+    epoch: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CongruenceError {
@@ -145,6 +148,7 @@ pub struct CongruenceTable {
     // Digest collisions are chained through nodes and compared by their full signature.
     hashcons: Map<u64, CanonTyId>,
     trail: Vec<Undo>,
+    epoch: u64,
     parser: Vec<Parsed>,
     dirty: Vec<CanonTyId>,
     pending: Vec<Equality>,
@@ -166,6 +170,7 @@ impl CongruenceTable {
             edges: Vec::new(),
             hashcons: Map::new(),
             trail: Vec::new(),
+            epoch: 0,
             parser: Vec::new(),
             dirty: Vec::new(),
             pending: Vec::new(),
@@ -176,18 +181,25 @@ impl CongruenceTable {
 
     /// Begin a new fact epoch. All prior IDs and checkpoint marks expire.
     pub fn clear(&mut self) using alloc: Alloc<'_> {
+        let epoch = self.epoch.saturating_add(1);
         replace_linear(self, Self::new()).drop_with(alloc);
+        self.epoch = epoch;
     }
 
     pub fn checkpoint(&self) -> CongruenceMark {
-        CongruenceMark(self.trail.len())
+        CongruenceMark { len: self.trail.len(), epoch: self.epoch }
+    }
+
+    fn valid_mark(&self, mark: CongruenceMark) -> bool {
+        self.epoch != u64::MAX && mark.epoch == self.epoch && mark.len <= self.trail.len()
     }
 
     pub(crate) fn merged_classes_since(
         &self,
         mark: CongruenceMark,
     ) -> impl Iterator<Item = (CanonTyId, CanonTyId)> + '_ {
-        self.trail[mark.0..].iter().filter_map(|undo| match *undo {
+        let start = if self.valid_mark(mark) { mark.len } else { self.trail.len() };
+        self.trail.iter().skip(start).filter_map(|undo| match *undo {
             Undo::Union { winner, loser, .. } => Some((winner, loser)),
             Undo::Insert | Undo::Signature { .. } => None,
         })
@@ -195,10 +207,20 @@ impl CongruenceTable {
 
     /// Restore the forest, its indexed signatures and the use lists in reverse
     /// mutation order. The work is proportional to the recorded changes.
+    /// A successful rollback expires every mark from the previous epoch.
     pub fn rollback(&mut self, mark: CongruenceMark) using alloc: Alloc<'_> {
-        assert!(mark.0 <= self.trail.len());
-        while self.trail.len() > mark.0 {
-            match self.trail.pop().expect("congruence undo") {
+        if !self.valid_mark(mark) {
+            return;
+        }
+        self.epoch += 1;
+        self.undo_to(mark.len);
+    }
+
+    // Failed parses never publish their temporary changes or invalidate caller marks.
+    fn undo_to(&mut self, len: usize) using alloc: Alloc<'_> {
+        for _ in len..self.trail.len() {
+            let Some(undo) = self.trail.pop() else { break };
+            match undo {
                 Undo::Insert => self.undo_insert(),
                 Undo::Signature { node, old } => {
                     self.remove_signature(node);
@@ -207,8 +229,6 @@ impl CongruenceTable {
                     }
                 }
                 Undo::Union { winner, loser, uses, size } => {
-                    debug_assert_eq!(self.parent[loser.0 as usize], winner.0);
-                    debug_assert_eq!(self.parent_proof[loser.0 as usize] as usize + 1, self.proofs.len());
                     self.parent[loser.0 as usize] = loser.0;
                     self.parent_proof[loser.0 as usize] = NO_LINK;
                     let _ = self.proofs.pop();
@@ -222,10 +242,14 @@ impl CongruenceTable {
         }
     }
 
+    /// Out-of-range IDs stay invalid, so they cannot alias a live class.
     pub fn class_id(&self, id: CanonTyId) -> CanonTyId {
         let mut at = id.0;
-        while self.parent[at as usize] != at {
-            at = self.parent[at as usize];
+        while let Some(&parent) = self.parent.get(at as usize) {
+            if parent == at {
+                break;
+            }
+            at = parent;
         }
         CanonTyId(at)
     }
@@ -285,20 +309,25 @@ impl CongruenceTable {
         left: CanonTyId,
         right: CanonTyId,
         labels: &mut Vec<u32>,
-    ) using alloc: Alloc<'_> {
-        assert!(self.equiv(left, right));
-        self.note_equivalence(left, right, NO_LINK);
-        self.drain_explanation(labels);
+    ) -> Result<(), CongruenceError> using alloc: Alloc<'_> {
+        if let Err(error) = self.note_equivalence(left, right, NO_LINK) {
+            self.clear_explanation();
+            return Err(error);
+        }
+        self.drain_explanation(labels)
     }
 
-    fn drain_explanation(&mut self, labels: &mut Vec<u32>) using alloc: Alloc<'_> {
+    fn drain_explanation(&mut self, labels: &mut Vec<u32>) -> Result<(), CongruenceError> using alloc: Alloc<'_> {
         let mut at = 0;
-        while at < self.explain_pending.len() {
-            let stamp = self.explain_pending[at];
-            self.expand_proof(stamp, labels);
+        while let Some(&stamp) = self.explain_pending.get(at) {
+            if let Err(error) = self.expand_proof(stamp, labels) {
+                self.clear_explanation();
+                return Err(error);
+            }
             at += 1;
         }
         self.clear_explanation();
+        Ok(())
     }
 
     fn clear_explanation(&mut self) {
@@ -316,8 +345,7 @@ impl CongruenceTable {
         match parsed {
             Ok(form) => {
                 let class = self.class_id(form.root.id);
-                self.note_equivalence(form.root.id, class, NO_LINK);
-                self.drain_explanation(labels);
+                self.explain_equivalence(form.root.id, class, labels)?;
                 Ok(class)
             }
             Err(error) => {
@@ -337,20 +365,32 @@ impl CongruenceTable {
 
     // The strictly increasing stamps along each path let the two walks meet at
     // their first common ancestor. The shared suffix contributes no equality proof.
-    fn note_equivalence(&mut self, mut a: CanonTyId, mut b: CanonTyId, before: u32) using alloc: Alloc<'_> {
+    fn note_equivalence(
+        &mut self,
+        mut a: CanonTyId,
+        mut b: CanonTyId,
+        before: u32,
+    ) -> Result<(), CongruenceError> using alloc: Alloc<'_> {
+        if !self.valid(a) {
+            return Err(CongruenceError::InvalidId(a));
+        }
         while a != b {
-            let left = self.parent_proof[a.0 as usize];
-            let right = self.parent_proof[b.0 as usize];
+            let left = *self.parent_proof.get(a.0 as usize).ok_or(CongruenceError::InvalidId(a))?;
+            let right = *self.parent_proof.get(b.0 as usize).ok_or(CongruenceError::InvalidId(b))?;
+            // Distinct roots both have NO_LINK. Neither can prove a step
+            // before the requested stamp, even on an unrestricted walk.
+            if left.min(right) >= before {
+                return Err(CongruenceError::Malformed { at: self.explain_pending.len() });
+            }
             if left < right {
-                assert!(left < before);
                 self.note_edge(left);
                 a = CanonTyId(self.parent[a.0 as usize]);
             } else {
-                assert!(right < before);
                 self.note_edge(right);
                 b = CanonTyId(self.parent[b.0 as usize]);
             }
         }
+        Ok(())
     }
 
     fn note_previous_root(&mut self, mut node: CanonTyId, before: u32) using alloc: Alloc<'_> {
@@ -364,7 +404,7 @@ impl CongruenceTable {
         }
     }
 
-    fn expand_proof(&mut self, stamp: u32, labels: &mut Vec<u32>) using alloc: Alloc<'_> {
+    fn expand_proof(&mut self, stamp: u32, labels: &mut Vec<u32>) -> Result<(), CongruenceError> using alloc: Alloc<'_> {
         let Equality { left, right, reason } = self.proofs[stamp as usize].equality;
         self.note_previous_root(left, stamp);
         self.note_previous_root(right, stamp);
@@ -375,10 +415,11 @@ impl CongruenceTable {
                 let a = self.nodes[left.0 as usize].children.range();
                 let b = self.nodes[right.0 as usize].children.range();
                 for (i, j) in a.zip(b) {
-                    self.note_equivalence(self.children[i], self.children[j], stamp);
+                    self.note_equivalence(self.children[i], self.children[j], stamp)?;
                 }
             }
         }
+        Ok(())
     }
 
     /// Terms for a fully ground projection equality. The caller must establish the
@@ -397,7 +438,7 @@ impl CongruenceTable {
         words: &[u32],
         value: &[u32],
     ) -> Result<Option<(CanonTyId, CanonTyId)>, CongruenceError> using alloc: Alloc<'_> {
-        let mark = self.checkpoint();
+        let start = self.trail.len();
         let Some((alias, output)) = self.ground_projection(words)? else { return Ok(None) };
         if !output.first_ty_var {
             return Ok(None);
@@ -405,7 +446,7 @@ impl CongruenceTable {
         let term = match self.read_term(value) {
             Ok(form) => form.root,
             Err(error) => {
-                self.rollback(mark);
+                self.undo_to(start);
                 return Err(error);
             }
         };
@@ -423,7 +464,7 @@ impl CongruenceTable {
         if words.len() > canon::MAX_WORDS {
             return Err(CongruenceError::Limit);
         }
-        let mark = self.checkpoint();
+        let start = self.trail.len();
         let scratch = replace_linear(&mut self.parser, Vec::new());
         let mut parser = LinearGuard::new(scratch, move |v: Vec<Parsed>| v.drop_with(alloc));
         let mut at = 0;
@@ -431,7 +472,7 @@ impl CongruenceTable {
         parser.clear();
         replace_linear(&mut self.parser, LinearGuard::dismiss(parser)).drop_with(alloc);
         if result.is_err() {
-            self.rollback(mark);
+            self.undo_to(start);
         }
         result
     }
@@ -451,14 +492,14 @@ impl CongruenceTable {
         }
         let env_end = 5usize.checked_add(*env_len as usize).filter(|&end| end < words.len())
             .ok_or(CongruenceError::Malformed { at: 4 })?;
-        let mark = self.checkpoint();
+        let start = self.trail.len();
         let scratch = replace_linear(&mut self.parser, Vec::new());
         let mut parser = LinearGuard::new(scratch, move |v: Vec<Parsed>| v.drop_with(alloc));
         let result = self.read_goal_parts(words, env_end, &mut parser);
         parser.clear();
         replace_linear(&mut self.parser, LinearGuard::dismiss(parser)).drop_with(alloc);
         if result.is_err() {
-            self.rollback(mark);
+            self.undo_to(start);
         }
         result
     }
@@ -514,7 +555,12 @@ impl CongruenceTable {
             *at += 1 + spec.payload_len;
             let ground = spec.ground && operands.iter().all(|operand| operand.ground);
             let concrete = spec.ground && !spec.alias && operands.iter().all(|operand| operand.concrete);
-            let projection = if spec.projection_predicate { Some((operands[0], operands[1])) } else { None };
+            let projection = if spec.projection_predicate {
+                let [alias, term] = operands else { return Err(malformed) };
+                Some((*alias, *term))
+            } else {
+                None
+            };
             // A flat N-ary signature rescans N children after each of N independent
             // merges. Fold wide rows in place; each update now touches a logarithmic
             // path of bounded signatures. Each internal edge uses the same undo and
@@ -532,7 +578,8 @@ impl CongruenceTable {
                 len = written;
             }
             let children = row[..len].iter().map(|child| child.id);
-            let (id, hit) = self.intern(spec.tag as u16, &words[pos + 1..*at], children)?;
+            let payload = words.get(pos + 1..*at).ok_or(malformed)?;
+            let (id, hit) = self.intern(spec.tag as u16, payload, children)?;
             let root = Parsed {
                 id,
                 kind: spec.kind,
@@ -605,7 +652,7 @@ impl CongruenceTable {
             if self.explaining {
                 let old = self.nodes[id.0 as usize].children.range();
                 for (i, child) in old.zip(children) {
-                    self.note_equivalence(child, self.children[i], NO_LINK);
+                    self.note_equivalence(child, self.children[i], NO_LINK)?;
                 }
             }
             return Ok((id, true));
@@ -648,21 +695,23 @@ impl CongruenceTable {
     }
 
     fn undo_insert(&mut self) {
+        let Some(&node) = self.nodes.last() else { return };
         let id = CanonTyId((self.nodes.len() - 1) as u32);
         self.remove_signature(id);
-        let node = self.nodes.pop().expect("interned congruence node");
-        for _ in node.children.range() {
-            let child = self.children.pop().expect("congruence operand");
+        // Each operand and its use edge are appended in lockstep. Unlink
+        // newest first, then discard both tails at the same boundary.
+        let operands = self.children.iter().rev().zip(self.edges.iter().rev());
+        for (&child, edge) in operands.take(node.children.range().len()) {
             let class = self.class_id(child).0 as usize;
-            let edge = self.edges.pop().expect("congruence parent use");
             let list = &mut self.uses[class];
-            debug_assert_eq!(edge.parent, id);
-            debug_assert_eq!(list.first as usize, self.edges.len());
             list.first = edge.next;
             if list.first == NO_LINK {
                 list.last = NO_LINK;
             }
         }
+        self.nodes.truncate(id.0 as usize);
+        self.children.truncate(node.children.start as usize);
+        self.edges.truncate(node.children.start as usize);
         self.payload.truncate(node.payload.start as usize);
         self.parent.truncate(id.0 as usize);
         self.parent_proof.truncate(id.0 as usize);
@@ -685,7 +734,7 @@ impl CongruenceTable {
         node.indexed = false;
         let hash = node.hash;
         let next = core::mem::replace(&mut node.hash_next, NO_LINK);
-        let head = self.hashcons.get_mut(&hash).expect("congruence signature chain");
+        let Some(head) = self.hashcons.get_mut(&hash) else { return };
         if *head == id {
             if next == NO_LINK {
                 let _ = self.hashcons.remove(&hash);
@@ -695,9 +744,8 @@ impl CongruenceTable {
             return;
         }
         let mut at = head.0;
-        loop {
-            let link = &mut self.nodes[at as usize].hash_next;
-            assert_ne!(*link, NO_LINK, "congruence signature link");
+        while let Some(entry) = self.nodes.get_mut(at as usize) {
+            let link = &mut entry.hash_next;
             if *link == id.0 {
                 *link = next;
                 break;
@@ -880,5 +928,12 @@ fn wide_signatures_bound_rehash_work_and_rollback_the_whole_path() {
         table.0.rollback(mark);
         assert!(!table.0.equiv(x, y));
         assert_eq!(table.0.intern_canon_term(&words(right)).unwrap(), (y, true));
+        let fresh = table.0.checkpoint();
+        table.0.merge_proven(a, b, CongruencePlant::None, 18).unwrap();
+        table.0.rollback(mark);
+        assert!(table.0.equiv(x, y));
+        assert_eq!(table.0.merged_classes_since(mark).count(), 0);
+        table.0.rollback(fresh);
+        assert!(!table.0.equiv(x, y));
     }
 }

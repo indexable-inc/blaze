@@ -162,10 +162,10 @@ impl<'a> Iterator for RecordSchemas<'a> {
 
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
         let i = self.remaining.nth(n)?;
-        let (schema, list) = self.rows.at(i..i + 1).expect("snapshot schema ordinal")[0];
+        let &(schema, list) = self.rows.at(i..i.checked_add(1)?)?.first()?;
         // Registration publishes a row only after its whole list. Kept views
         // also check the base split before exposing these columns.
-        Some((schema, self.names.at(list.range()).expect("registered schema names")))
+        Some((schema, self.names.list(list)?))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -199,6 +199,11 @@ impl<T> core::fmt::Debug for Live<'_, T> {
 
 impl<'a, T> Col<'a, T> {
     const EMPTY: Col<'a, T> = Col { base: &[], own: &[], live: None };
+
+    fn list(&self, list: List) -> Option<&'a [T]> {
+        let end = list.start.checked_add(list.len)?;
+        self.at(list.start as usize..end as usize)
+    }
 
     /// The snapshot's length.
     #[inline]
@@ -439,7 +444,7 @@ impl<'a> PTys<'a> {
 
     /// The children of a list.
     pub fn list(&self, l: List) -> Result<&'a [PTy], CheckError> {
-        match l.start.checked_add(l.len).and_then(|end| self.list_at(l.start as usize..end as usize)) {
+        match self.lists.list(l) {
             Some(s) => Ok(s),
             None => Err(CheckError::Malformed(Malformed::List {
                 column: "types.lists",
@@ -462,7 +467,7 @@ impl<'a> PTys<'a> {
         if list.len == 0 {
             return Some(&[]);
         }
-        self.record_names.at(list.range())
+        self.record_names.list(list)
     }
 
     /// Canonical field index of `name` in `schema`, if registered.
@@ -1078,47 +1083,51 @@ const _: () = assert!(core::mem::size_of::<NodeIndex<'static>>() == 32);
 impl<'a> NodeIndex<'a> {
     const EMPTY: u32 = u32::MAX;
 
-    fn new_in(count: usize, alloc: Alloc<'a>) -> Self {
+    fn with_capacity_in(count: usize, alloc: Alloc<'a>) -> Result<Self, CheckError> {
         let mut slots = Vec::new_in(alloc);
         if count != 0 {
             let capacity = count.checked_add(count.div_ceil(3)).and_then(usize::checked_next_power_of_two)
-                .expect("portable node index capacity overflow");
+                .ok_or_else(|| table_full(Full))?;
+            slots.try_reserve_exact(capacity.max(8)).map_err(|_| table_full(Full))?;
             slots.resize(capacity.max(8), Self::EMPTY);
         }
-        Self { slots }
+        Ok(Self { slots })
     }
 
     /// At most 3/4 full, with no deletions. A vacant slot ends every probe.
-    fn probe(&self, nodes: &[PNode], n: &PNode) -> Result<u32, usize> {
+    /// An invalid ordinal in the backing column is not a vacant slot.
+    fn probe(&self, nodes: &[PNode], n: &PNode) -> Result<u32, Option<usize>> {
         if self.slots.is_empty() {
-            return Err(0);
+            return Err(Some(0));
         }
         let mask = self.slots.len() - 1;
         let mut slot = blaze_hash::FixedState.hash_one(n) as usize & mask;
         loop {
             let ordinal = self.slots[slot];
             if ordinal == Self::EMPTY {
-                return Err(slot);
+                return Err(Some(slot));
             }
-            if nodes[ordinal as usize] == *n {
+            let Some(node) = nodes.get(ordinal as usize) else { return Err(None) };
+            if node == n {
                 return Ok(ordinal);
             }
             slot = (slot + 1) & mask;
         }
     }
 
-    fn grow(&mut self, nodes: &[PNode], count: usize) {
-        let mut next = Self::new_in(count, *self.slots.allocator());
+    fn grow(&mut self, nodes: &[PNode], count: usize) -> Result<(), CheckError> {
+        let mut next = Self::with_capacity_in(count, *self.slots.allocator())?;
         for &ordinal in self.slots.iter() {
             if ordinal != Self::EMPTY {
-                let slot = match next.probe(nodes, &nodes[ordinal as usize]) {
-                    Err(slot) => slot,
-                    Ok(duplicate) => panic!("duplicate portable node: {duplicate:?}"),
+                let node = nodes.get(ordinal as usize).ok_or_else(|| table_full(Full))?;
+                let Err(Some(slot)) = next.probe(nodes, node) else {
+                    return Err(table_full(Full));
                 };
-                next.slots[slot] = ordinal;
+                *next.slots.get_mut(slot).ok_or_else(|| table_full(Full))? = ordinal;
             }
         }
         *self = next;
+        Ok(())
     }
 
     fn clear(&mut self) {
@@ -1155,7 +1164,7 @@ const _: () = assert!(core::mem::size_of::<OwnIndex<'static>>() <= 192);
 impl<'a> OwnIndex<'a> {
     fn new_in(alloc: Alloc<'a>) -> OwnIndex<'a> {
         OwnIndex {
-            node_index: NodeIndex::new_in(0, alloc),
+            node_index: NodeIndex { slots: Vec::new_in(alloc) },
             records: None,
             list_index: ListIndex::new_in(alloc),
             list_rows: Vec::new_in(alloc),
@@ -1181,9 +1190,12 @@ impl<'a> OwnIndex<'a> {
     /// The own list equal to `tys` (hash `hash`), its entries `offset` on in the whole column.
     fn find_list(&self, lists: &[PTy], offset: usize, hash: u64, tys: &[PTy]) -> Option<List> {
         let rows = &self.list_rows;
-        let own_range = |l: List| l.start as usize - offset..l.start as usize - offset + l.len as usize;
-        let found = self.list_index.find(hash, |id| lists.get(own_range(rows[id as usize])) == Some(tys))?;
-        Some(rows[found as usize])
+        let found = self.list_index.find(hash, |id| {
+            let Some(row) = rows.get(id as usize) else { return false };
+            let Some(start) = (row.start as usize).checked_sub(offset) else { return false };
+            lists.get(start..).and_then(|rest| rest.get(..row.len as usize)) == Some(tys)
+        })?;
+        rows.get(found as usize).copied()
     }
 
     fn clear(&mut self) {
@@ -1264,10 +1276,10 @@ trait StableOwn {
     fn record_schemas(&self) -> &[(RecordSchema, List)];
     fn record_names(&self) -> &[Name];
     fn record_defaults(&self) -> &[(PTy, u64)];
-    fn find_node(&self, n: &PNode) -> Option<u32>;
+    fn find_node(&self, n: &PNode) -> Result<Option<u32>, CheckError>;
     fn schema(&self, schema: RecordSchema) -> Option<List>;
-    fn find_record_default(&self, key: &(RecordSchema, List, u64)) -> Option<PTy>;
-    fn find_list(&self, offset: usize, hash: u64, tys: &[PTy]) -> Option<List>;
+    fn find_record_default(&self, key: &(RecordSchema, List, u64)) -> Result<Option<PTy>, CheckError>;
+    fn find_list(&self, offset: usize, hash: u64, tys: &[PTy]) -> Result<Option<List>, CheckError>;
     fn intern(&self, base: Option<&PortableTys<'_>>, n: PNode) -> Result<PTy, CheckError>;
     fn intern_record_with_defaults(&self, base: Option<&PortableTys<'_>>, schema: RecordSchema, list: List, defaults_tag: u64) -> Result<PTy, CheckError>;
     fn intern_list(&self, base: Option<&PortableTys<'_>>, hash: u64, tys: &[PTy]) -> Result<List, CheckError>;
@@ -1315,8 +1327,9 @@ impl StableOwn for StableCols<'_> {
         self.record_defaults.as_slice()
     }
 
-    fn find_node(&self, n: &PNode) -> Option<u32> {
-        self.index.borrow().node_index.probe(self.nodes.as_slice(), n).ok()
+    fn find_node(&self, n: &PNode) -> Result<Option<u32>, CheckError> {
+        let index = self.index.try_borrow().map_err(|_| CheckError::Malformed(Malformed::SharedIntern))?;
+        Ok(index.node_index.probe(self.nodes.as_slice(), n).ok())
     }
 
     fn schema(&self, schema: RecordSchema) -> Option<List> {
@@ -1328,16 +1341,18 @@ impl StableOwn for StableCols<'_> {
         }
     }
 
-    fn find_record_default(&self, key: &(RecordSchema, List, u64)) -> Option<PTy> {
-        self.index.borrow().record_default(key)
+    fn find_record_default(&self, key: &(RecordSchema, List, u64)) -> Result<Option<PTy>, CheckError> {
+        let index = self.index.try_borrow().map_err(|_| CheckError::Malformed(Malformed::SharedIntern))?;
+        Ok(index.record_default(key))
     }
 
-    fn find_list(&self, offset: usize, hash: u64, tys: &[PTy]) -> Option<List> {
-        self.index.borrow().find_list(self.lists.as_slice(), offset, hash, tys)
+    fn find_list(&self, offset: usize, hash: u64, tys: &[PTy]) -> Result<Option<List>, CheckError> {
+        let index = self.index.try_borrow().map_err(|_| CheckError::Malformed(Malformed::SharedIntern))?;
+        Ok(index.find_list(self.lists.as_slice(), offset, hash, tys))
     }
 
     fn intern(&self, base: Option<&PortableTys<'_>>, n: PNode) -> Result<PTy, CheckError> {
-        let mut index = self.index.borrow_mut();
+        let mut index = self.index.try_borrow_mut().map_err(|_| CheckError::Malformed(Malformed::SharedIntern))?;
         place_node(base, &mut index, self.nodes.as_slice(), n)?
             .finish(|| {
                 if self.overlays.get() != 0 {
@@ -1351,7 +1366,7 @@ impl StableOwn for StableCols<'_> {
         if defaults_tag == 0 {
             return self.intern(base, PNode::Record(schema, list));
         }
-        let mut index = self.index.borrow_mut();
+        let mut index = self.index.try_borrow_mut().map_err(|_| CheckError::Malformed(Malformed::SharedIntern))?;
         intern_tagged_record(
             base,
             &mut index,
@@ -1370,7 +1385,7 @@ impl StableOwn for StableCols<'_> {
     }
 
     fn intern_list(&self, base: Option<&PortableTys<'_>>, hash: u64, tys: &[PTy]) -> Result<List, CheckError> {
-        let mut index = self.index.borrow_mut();
+        let mut index = self.index.try_borrow_mut().map_err(|_| CheckError::Malformed(Malformed::SharedIntern))?;
         match place_list(base, &index, self.lists.as_slice(), hash, tys)? {
             Ok(found) => Ok(found),
             Err(new) => {
@@ -1402,7 +1417,8 @@ impl StableOwn for StableCols<'_> {
     }
 
     fn list_rows(&self, each: &mut dyn FnMut(List) -> Result<(), CheckError>) -> Result<(), CheckError> {
-        self.index.borrow().list_rows.iter().try_for_each(|&l| each(l))
+        let index = self.index.try_borrow().map_err(|_| CheckError::Malformed(Malformed::SharedIntern))?;
+        index.list_rows.iter().try_for_each(|&l| each(l))
     }
 
     fn node_col(&self) -> &dyn Stable<PNode> {
@@ -1459,27 +1475,29 @@ impl NodePlace<'_> {
 fn place_node<'a>(
     base: Option<&PortableTys<'_>>, index: &'a mut OwnIndex<'_>, nodes: &[PNode], n: PNode,
 ) -> Result<NodePlace<'a>, CheckError> {
-    if let Some(found) = base.and_then(|b| b.find_node(&n)) {
+    if let Some(found) = base.map_or(Ok(None), |b| b.find_node(&n))? {
         return Ok(NodePlace::Found(PTy(found)));
     }
     let base_n = base.map_or(0, PortableTys::len);
     let table = &mut index.node_index;
     let mut slot = match table.probe(nodes, &n) {
         Ok(own) => return Ok(NodePlace::Found(PTy::from_parts(base_n, own as usize)?)),
-        Err(slot) => slot,
+        Err(slot) => slot.ok_or_else(|| table_full(Full))?,
     };
     let at = PTy::from_parts(base_n, nodes.len())?;
     let own = u32::try_from(nodes.len()).map_err(|_| table_full(Full))?;
     // Each indexed default owns a separate committed node outside this index.
-    let count = nodes.len() - index.records.as_ref().map_or(0, |r| r.defaults.len());
+    let count = nodes.len().checked_sub(index.records.as_ref().map_or(0, |r| r.defaults.len()))
+        .ok_or_else(|| table_full(Full))?;
     if count >= table.slots.len() - table.slots.len() / 4 {
-        table.grow(nodes, count + 1);
+        table.grow(nodes, count + 1)?;
         slot = match table.probe(nodes, &n) {
-            Err(slot) => slot,
-            Ok(duplicate) => panic!("new portable node present after growth: {duplicate:?}"),
+            Err(slot) => slot.ok_or_else(|| table_full(Full))?,
+            Ok(duplicate) => return Ok(NodePlace::Found(PTy::from_parts(base_n, duplicate as usize)?)),
         };
     }
-    Ok(NodePlace::New { at, own, slot: &mut table.slots[slot] })
+    let slot = table.slots.get_mut(slot).ok_or_else(|| table_full(Full))?;
+    Ok(NodePlace::New { at, own, slot })
 }
 
 /// Interns a `PNode::Record(schema, list)` carrying a non-zero owner-scoped `defaults_tag` at its
@@ -1494,7 +1512,7 @@ fn intern_tagged_record(
     push: impl FnOnce(PNode, (PTy, u64)) -> Result<(), CheckError>,
 ) -> Result<PTy, CheckError> {
     let key = (schema, list, defaults_tag);
-    if let Some(found) = base.and_then(|b| b.find_record_default(&key)) {
+    if let Some(found) = base.map_or(Ok(None), |b| b.find_record_default(&key))? {
         return Ok(found);
     }
     if let Some(found) = index.record_default(&key) {
@@ -1520,7 +1538,7 @@ fn appended_list(base: usize, own: usize, count: usize) -> Result<List, Full> {
 /// over `base`: `Ok` found, `Err` the list it is once its entries are appended
 /// ([`file_list`]), as [`place_node`] does for a node.
 fn place_list(base: Option<&PortableTys<'_>>, index: &OwnIndex<'_>, lists: &[PTy], hash: u64, tys: &[PTy]) -> Result<Result<List, List>, CheckError> {
-    if let Some(found) = base.and_then(|b| b.find_list(hash, tys)) {
+    if let Some(found) = base.map_or(Ok(None), |b| b.find_list(hash, tys))? {
         return Ok(Ok(found));
     }
     let base_l = base.map_or(0, |b| b.own.lists().len());
@@ -1720,30 +1738,56 @@ impl<'a> PortableTys<'a> {
             let l = self.intern_list(children)?;
             return self.intern_record_with_defaults(s, l, defaults_tag);
         }
+        let bad_children = || CheckError::Malformed(Malformed::List {
+            column: "types.children", start: 0, len: u32::try_from(children.len()).unwrap_or(u32::MAX),
+        });
+        let unary = || {
+            let &[child] = children else { return Err(bad_children()) };
+            Ok(child)
+        };
+        let binary = || {
+            let &[a, b] = children else { return Err(bad_children()) };
+            Ok((a, b))
+        };
         let node = match node {
-            PNode::ConstValue { bits, .. } => PNode::ConstValue { ty: children[0], bits },
+            PNode::ConstValue { bits, .. } => PNode::ConstValue { ty: unary()?, bits },
             PNode::Tuple(_) => PNode::Tuple(self.intern_list(children)?),
             PNode::Record(s, _) => PNode::Record(s, self.intern_list(children)?),
             PNode::Union(_) => PNode::Union(self.intern_list(children)?),
-            PNode::Ref(m, _) => PNode::Ref(m, children[0]),
-            PNode::OutRef(_) => PNode::OutRef(children[0]),
-            PNode::Ptr(m, _) => PNode::Ptr(m, children[0]),
-            PNode::Array(..) => PNode::Array(children[0], children[1]),
-            PNode::Slice(_) => PNode::Slice(children[0]),
-            PNode::Pat(..) => PNode::Pat(children[0], self.intern_list(&children[1..])?),
+            PNode::Ref(m, _) => PNode::Ref(m, unary()?),
+            PNode::OutRef(_) => PNode::OutRef(unary()?),
+            PNode::Ptr(m, _) => PNode::Ptr(m, unary()?),
+            PNode::Array(..) => {
+                let (elem, len) = binary()?;
+                PNode::Array(elem, len)
+            }
+            PNode::Slice(_) => PNode::Slice(unary()?),
+            PNode::Pat(_, ranges) => {
+                let (&base, values) = children.split_first().ok_or_else(bad_children)?;
+                if values.len() != ranges.len as usize {
+                    return Err(bad_children());
+                }
+                PNode::Pat(base, self.intern_list(values)?)
+            }
             PNode::Adt(k, _) => PNode::Adt(k, self.intern_list(children)?),
             PNode::FnDef(k, _) => PNode::FnDef(k, self.intern_list(children)?),
             PNode::FnPtr(_, h) => PNode::FnPtr(self.intern_list(children)?, h),
             PNode::Closure { owner, ordinal, .. } => PNode::Closure { owner, ordinal, args: self.intern_list(children)? },
-            PNode::Future(e, ..) => PNode::Future(e, children[0], children[1]),
+            PNode::Future(e, ..) => {
+                let (output, interior) = binary()?;
+                PNode::Future(e, output, interior)
+            }
             PNode::Coroutine { owner, ordinal, .. } => PNode::Coroutine { owner, ordinal, args: self.intern_list(children)? },
             PNode::Alias { trait_, name, .. } => PNode::Alias { trait_, name, args: self.intern_list(children)? },
             PNode::Opaque(k, _) => PNode::Opaque(k, self.intern_list(children)?),
             PNode::Dynamic(_) => return self.dynamic(children),
             PNode::ExTrait(k, _) => PNode::ExTrait(k, self.intern_list(children)?),
             PNode::ExProj { trait_, name, args, .. } => {
-                let n = args.len as usize;
-                PNode::ExProj { trait_, name, args: self.intern_list(&children[..n])?, term: children[n] }
+                let (&term, values) = children.split_last().ok_or_else(bad_children)?;
+                if values.len() != args.len as usize {
+                    return Err(bad_children());
+                }
+                PNode::ExProj { trait_, name, args: self.intern_list(values)?, term }
             }
             PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
             | PNode::Never | PNode::Param(_) | PNode::ConstParam(_) | PNode::Infer | PNode::Error | PNode::ExAuto(_)
@@ -1778,15 +1822,17 @@ impl<'a> PortableTys<'a> {
 
     /// An empty table pre-sized for decoding a verified `CheckedRecord`, avoiding repeated
     /// reallocations and rehashes when `nodes`/`lists`/`list_rows` are non-empty.
-    pub(crate) fn with_capacity_in(nodes: usize, lists: usize, list_rows: usize, alloc: Alloc<'a>) -> PortableTys<'a> {
-        let node_index = NodeIndex::new_in(nodes, alloc);
-        PortableTys {
+    pub(crate) fn with_capacity_in(
+        nodes: usize, lists: usize, list_rows: usize, alloc: Alloc<'a>,
+    ) -> Result<PortableTys<'a>, CheckError> {
+        let node_index = NodeIndex::with_capacity_in(nodes, alloc)?;
+        Ok(PortableTys {
             base: None,
             lease: None,
             alloc,
             own: Own::Owned {
-                nodes: if nodes > 0 { Vec::with_capacity_in(nodes, alloc) } else { Vec::new_in(alloc) },
-                lists: if lists > 0 { Vec::with_capacity_in(lists, alloc) } else { Vec::new_in(alloc) },
+                nodes: Vec::try_with_capacity_in(nodes, alloc).map_err(|_| table_full(Full))?,
+                lists: Vec::try_with_capacity_in(lists, alloc).map_err(|_| table_full(Full))?,
                 record_schemas: Vec::new_in(alloc),
                 record_names: Vec::new_in(alloc),
                 record_defaults: Vec::new_in(alloc),
@@ -1794,10 +1840,10 @@ impl<'a> PortableTys<'a> {
                     node_index,
                     records: None,
                     list_index: ListIndex::new_in(alloc),
-                    list_rows: if list_rows > 0 { Vec::with_capacity_in(list_rows, alloc) } else { Vec::new_in(alloc) },
+                    list_rows: Vec::try_with_capacity_in(list_rows, alloc).map_err(|_| table_full(Full))?,
                 },
             },
-        }
+        })
     }
 
     /// An empty table over the caller's [`Stable`] columns (empty when handed in), interned
@@ -1886,17 +1932,17 @@ impl<'a> PortableTys<'a> {
     }
 
     /// The own node `n`'s own index (a table of its own: its `PTy`), if interned.
-    fn find_node(&self, n: &PNode) -> Option<u32> {
+    fn find_node(&self, n: &PNode) -> Result<Option<u32>, CheckError> {
         match &self.own {
-            Own::Owned { index, nodes, .. } => index.node_index.probe(nodes, n).ok(),
+            Own::Owned { index, nodes, .. } => Ok(index.node_index.probe(nodes, n).ok()),
             Own::Stable(s) => s.find_node(n),
         }
     }
 
     /// The own tagged record node for `(schema, list, defaults_tag)`, if interned.
-    fn find_record_default(&self, key: &(RecordSchema, List, u64)) -> Option<PTy> {
+    fn find_record_default(&self, key: &(RecordSchema, List, u64)) -> Result<Option<PTy>, CheckError> {
         match &self.own {
-            Own::Owned { index, .. } => index.record_default(key),
+            Own::Owned { index, .. } => Ok(index.record_default(key)),
             Own::Stable(s) => s.find_record_default(key),
         }
     }
@@ -1928,10 +1974,10 @@ impl<'a> PortableTys<'a> {
     }
 
     /// The own list equal to `tys` (hash `hash`), if interned; for a table of its own (a base).
-    fn find_list(&self, hash: u64, tys: &[PTy]) -> Option<List> {
+    fn find_list(&self, hash: u64, tys: &[PTy]) -> Result<Option<List>, CheckError> {
         let offset = self.base_lens().1;
         match &self.own {
-            Own::Owned { lists, index, .. } => index.find_list(lists, offset, hash, tys),
+            Own::Owned { lists, index, .. } => Ok(index.find_list(lists, offset, hash, tys)),
             Own::Stable(s) => s.find_list(offset, hash, tys),
         }
     }
@@ -2530,8 +2576,12 @@ impl<'a> OwnTys<'a> {
         };
         // A different base can have enough rows but put the split inside
         // a name list. Nonempty ranges are consecutive in registration order.
-        let names_end = rs.iter().rev().find(|(_, list)| list.len != 0)
-            .map_or(0, |(_, list)| list.range().end);
+        let names_end = match rs.iter().rev().find(|(_, list)| list.len != 0) {
+            Some((_, list)) => list.start.checked_add(list.len).ok_or(CheckError::Malformed(Malformed::List {
+                column: "types.record_names", start: list.start, len: list.len,
+            }))? as usize,
+            None => 0,
+        };
         if names_end != rn.len() {
             return Err(CheckError::Malformed(Malformed::Overlay {
                 base: self.base_record_names, have: have(names_end),
@@ -3344,7 +3394,7 @@ mod ptys_view_tests {
     fn node_slots_compare_content_on_a_probe_collision() {
         use core::hash::BuildHasher;
 
-        let mut table = PortableTys::with_capacity_in(2, 0, 0, heap().alloc());
+        let mut table = PortableTys::with_capacity_in(2, 0, 0, heap().alloc()).expect("eight-slot table");
         // Nine keys guarantee a shared initial slot in the eight-slot table.
         let mut first = [None; 8];
         for i in 0..9 {

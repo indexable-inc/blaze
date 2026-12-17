@@ -1315,7 +1315,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             *offset = end_offset;
                         }
                         if *next < *end {
-                            let child_ty = pending[*next];
+                            let Some(&child_ty) = pending.get(*next) else {
+                                return Ok(None);
+                            };
                             *next += 1;
                             cur = (child_ty, *child_depth);
                         } else {
@@ -1402,9 +1404,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let Some(v) = adt.variants.first() else {
                         return Ok(None);
                     };
-                    let Some(fields) = adt.fields.get(v.fields.range()) else {
-                        return Ok(None);
-                    };
+                    let fields = adt.checked_fields(v)?;
                     for &field in fields {
                         pending.push(self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)?);
                     }
@@ -1461,7 +1461,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(v) = adt.variants.first() else {
             return Ok(None);
         };
-        let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
+        let fields = adt.checked_fields(v)?;
         if fields.is_empty() {
             return Ok(None);
         }

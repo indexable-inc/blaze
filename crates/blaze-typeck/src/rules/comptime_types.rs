@@ -1467,11 +1467,15 @@ fn extract_type_alias_rhs<'a>(view: ZirView<'a>, item: ItemIdx) -> Option<(&'a s
         return None;
     }
 
+    let token_text = |t: usize| -> Option<&'a str> {
+        let range = view.token_ranges.get(t)?;
+        core::str::from_utf8(view.strings.get(range.as_range())?).ok()
+    };
     // Locate top-level `type` keyword (skipping outer attributes `#[...]`).
     let mut type_kw = None;
     let mut attr_depth = 0u32;
     for t in start..end {
-        match view.raw_token_text(t) {
+        match token_text(t)? {
             "[" | "(" | "{" => attr_depth = attr_depth.saturating_add(1),
             "]" | ")" | "}" => attr_depth = attr_depth.saturating_sub(1),
             "type" if attr_depth == 0 => {
@@ -1489,7 +1493,7 @@ fn extract_type_alias_rhs<'a>(view: ZirView<'a>, item: ItemIdx) -> Option<(&'a s
     let mut angle_depth = 0u32;
     let mut prev = "";
     for t in after_type..end {
-        let tok = view.raw_token_text(t);
+        let tok = token_text(t)?;
         match tok {
             "[" | "(" | "{" => delim_depth = delim_depth.saturating_add(1),
             "]" | ")" | "}" => delim_depth = delim_depth.saturating_sub(1),
@@ -1516,7 +1520,7 @@ fn extract_type_alias_rhs<'a>(view: ZirView<'a>, item: ItemIdx) -> Option<(&'a s
     let mut r_angle = 0u32;
     let mut r_prev = "";
     for t in rhs_start..end {
-        let tok = view.raw_token_text(t);
+        let tok = token_text(t)?;
         match tok {
             "[" | "(" | "{" => r_delim = r_delim.saturating_add(1),
             "]" | ")" | "}" => r_delim = r_delim.saturating_sub(1),
@@ -1536,13 +1540,17 @@ fn extract_type_alias_rhs<'a>(view: ZirView<'a>, item: ItemIdx) -> Option<(&'a s
         return None;
     }
 
-    let lo = usize::try_from(view.token_ranges[rhs_start].start).ok()?;
-    let hi = usize::try_from(view.token_ranges[rhs_end - 1].end).ok()?;
+    let lo = usize::try_from(view.token_ranges.get(rhs_start)?.start).ok()?;
+    let hi = usize::try_from(view.token_ranges.get(rhs_end - 1)?.end).ok()?;
     let rhs = core::str::from_utf8(view.strings.get(lo..hi)?).ok()?.trim();
     if rhs.is_empty() {
         return None;
     }
-    Some((view.item_name_text(idx), rhs))
+    let pos = usize::try_from(*view.item_name.get(idx)?).ok()?;
+    let offset = *view.extra.get(pos)?;
+    let limit = offset.checked_add(*view.extra.get(pos.checked_add(1)?)?)?;
+    let name = view.strings.get(usize::try_from(offset).ok()?..usize::try_from(limit).ok()?)?;
+    Some((core::str::from_utf8(name).ok()?, rhs))
 }
 
 /// Parses a single double-quoted field key literal (`"email"` -> `Some("email")`), rejecting

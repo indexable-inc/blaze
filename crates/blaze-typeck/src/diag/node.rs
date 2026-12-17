@@ -238,7 +238,7 @@ impl Sketch<'_, '_, '_, '_> {
         if path.anchor.is_some() {
             self.out.write_str("<..>::")?;
         }
-        let segments = self.view.segments.get(path.segments.range()).unwrap_or(&[]);
+        let segments = self.view.segment_list(path.segments).unwrap_or(&[]);
         if segments.is_empty() {
             return match path.lang {
                 Some(l) => write!(self.out, "{{lang {l:?}}}"),
@@ -263,7 +263,7 @@ impl Sketch<'_, '_, '_, '_> {
                 SketchTask::Name(n) => self.name(n)?,
                 SketchTask::TupleIndex(index) => write!(self.out, ".{index}")?,
                 SketchTask::ExprList { list, next, depth } => {
-                    let items = self.view.expr_lists.get(list.range()).unwrap_or(&[]);
+                    let items = self.view.expr_list(list).unwrap_or(&[]);
                     if let Some(&e) = items.get(next) {
                         if next + 1 < items.len() {
                             let _ = stack.push(SketchTask::ExprList { list, next: next + 1, depth });
@@ -275,7 +275,7 @@ impl Sketch<'_, '_, '_, '_> {
                     }
                 }
                 SketchTask::PatList { list, next, sep, depth } => {
-                    let items = self.view.pat_lists.get(list.range()).unwrap_or(&[]);
+                    let items = self.view.pat_list(list).unwrap_or(&[]);
                     if let Some(&p) = items.get(next) {
                         if next + 1 < items.len() {
                             let _ = stack.push(SketchTask::PatList { list, next: next + 1, sep, depth });

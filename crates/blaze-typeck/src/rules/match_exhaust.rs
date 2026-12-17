@@ -887,7 +887,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             while let Some(&parent) = stack.last() {
                 if empty {
                     // One empty field rules out this variant. Try the next variant.
-                    fields.truncate(variants.pop().expect("active variant"));
+                    let Some(start) = variants.pop() else {
+                        // No complete proof of emptiness. Leave the root uncached.
+                        return Ok(false);
+                    };
+                    fields.truncate(start);
                 }
                 if let Some(child) = parent.next_field(variants, fields) {
                     next = child;

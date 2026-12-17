@@ -48,11 +48,12 @@ impl<'a> SegLog<'a> {
 
     /// The ids from position `lo` on.
     pub fn from(&self, lo: usize) -> &[u32] {
-        &self.log[lo..]
+        self.log.get(lo..).unwrap_or(&[])
     }
 
     /// Appends `id` to the segment that starts at `lo`, unless it holds it already.
     pub fn push(&mut self, lo: u32, id: u32) -> Result<(), SolveError> {
+        crate::error::row(id as usize)?;
         let i = id as usize;
         if i >= self.last.len() {
             self.last.resize(i + 1, NONE);
@@ -126,9 +127,9 @@ impl<'a> ReadLog<'a> {
         }
     }
 
-    /// The read with id `id`.
-    pub fn read(&self, id: u32) -> Read {
-        self.rows[id as usize]
+    /// The read with id `id`, if it was interned in this log.
+    pub fn read(&self, id: u32) -> Option<Read> {
+        self.rows.get(id as usize).copied()
     }
 
     /// The id of `r`, interning it.

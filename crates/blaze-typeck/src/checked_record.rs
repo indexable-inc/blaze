@@ -1486,7 +1486,7 @@ impl<'r, T: Copy> ColU32View<'r, T> {
     #[inline]
     pub fn raw_u32(&self, i: usize) -> Option<u32> {
         let off = i.checked_mul(4)?;
-        let b = self.bytes.get(off..off + 4)?;
+        let b = self.bytes.get(off..off.checked_add(4)?)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
@@ -1562,7 +1562,7 @@ impl<'r> ColListView<'r> {
     #[inline]
     pub fn get(&self, i: usize) -> Option<List> {
         let off = i.checked_mul(8)?;
-        let b = self.bytes.get(off..off + 8)?;
+        let b = self.bytes.get(off..off.checked_add(8)?)?;
         Some(List {
             start: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             len: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
@@ -1804,7 +1804,7 @@ impl<'r> CheckedRecord<'r> {
             b.lists as usize,
             self.rows(Col::TyListRows) as usize,
             alloc,
-        );
+        ).map_err(E::Types)?;
         self.each(Col::TyNodes, |g| {
             let (n, dtag) = get_node(g, b)?;
             let t = match n {

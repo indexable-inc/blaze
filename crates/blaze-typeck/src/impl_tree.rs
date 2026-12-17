@@ -32,8 +32,9 @@ pub fn select_impl<W: World>(
             if let Ok(Some(row)) = ImplTree::ground_row(world, trait_, node, alloc) {
                 match row.verdict(0) {
                     BitMatVerdict::ProvenUnconditional(i) => {
-                        let imp = row.impl_key(i).expect("missing trait matrix winner");
-                        return Ok(Some((imp, List::EMPTY)));
+                        if let Some(imp) = row.impl_key(i) {
+                            return Ok(Some((imp, List::EMPTY)));
+                        }
                     }
                     BitMatVerdict::ProvenUnsat | BitMatVerdict::NeedFullSolver => {}
                 }
@@ -193,9 +194,6 @@ impl<'a> ImplTree<'a> {
                 words += 1 + run.len();
             }
         }
-        // append_columns bounds the whole fingerprint matrix to u32::MAX
-        // bytes. Even at two posting words per row this fits in 31 bits.
-        assert!(words <= POSTING as usize, "ImplTree posting offset overflow");
         // Install the owner before any reservation can unwind. CompactVec
         // relies on the tree's Drop to free previously allocated buffers.
         let mut tree = Self {
@@ -207,6 +205,10 @@ impl<'a> ImplTree<'a> {
             lane,
             alloc,
         };
+        // An empty index delegates to the full scan. Never truncate a tagged offset.
+        if words > POSTING as usize {
+            return tree;
+        }
         with alloc = alloc {
             tree.keys.reserve_exact(keys);
             tree.entries.reserve_exact(keys);
@@ -235,6 +237,9 @@ impl<'a> ImplTree<'a> {
     }
 
     pub(crate) fn compile(cols: Columns<'_>, alloc: Alloc<'a>) -> Self {
+        if !cols.valid_layout() {
+            return Self::from_sorted(&[], DEEP, alloc);
+        }
         let stride = cols.stride as usize;
         let len = cols.len as usize;
         // Rank lanes by the largest rigid posting list plus its wildcards.
@@ -305,11 +310,17 @@ impl<'a> ImplTree<'a> {
     }
 
     pub(crate) fn filter(&self, goal: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) {
+        if !cols.valid_layout() {
+            return prefilter::filter(goal, cols, out);
+        }
         let Some(rows) = self.candidates(goal) else {
             return prefilter::filter(goal, cols, out);
         };
         // Check every remaining lane too. Hash collisions can only add work.
         for row in rows {
+            if row >= cols.len {
+                break;
+            }
             if goal.iter().enumerate().all(|(p, &g)| {
                 let b = cols.bytes[p * cols.stride as usize + row as usize];
                 g == 0 || b == 0 || b == g

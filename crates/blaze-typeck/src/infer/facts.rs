@@ -635,8 +635,9 @@ fn portable_deep_hash(types: PTys<'_>, root: PTy) -> Option<u64> {
                 if len > prefilter::DEEP_STACK_CAP - sp {
                     return None;
                 }
-                for slot in l.range().rev() {
-                    stack[sp] = (types.list_slot(slot)?, next_depth);
+                let Ok(children) = types.list(l) else { return None };
+                for &child in children.iter().rev() {
+                    stack[sp] = (child, next_depth);
                     sp += 1;
                 }
             }
@@ -648,8 +649,9 @@ fn portable_deep_hash(types: PTys<'_>, root: PTy) -> Option<u64> {
                 }
                 stack[sp] = (base, next_depth);
                 sp += 1;
-                for slot in ranges.range().rev() {
-                    stack[sp] = (types.list_slot(slot)?, next_depth);
+                let Ok(children) = types.list(ranges) else { return None };
+                for &child in children.iter().rev() {
+                    stack[sp] = (child, next_depth);
                     sp += 1;
                 }
             }
@@ -666,8 +668,10 @@ fn portable_deep_hash(types: PTys<'_>, root: PTy) -> Option<u64> {
 fn portable_first_children(types: PTys<'_>, n: PNode) -> [Option<PTy>; 3] {
     let list_first3 = |l: crate::ids::List| -> [Option<PTy>; 3] {
         let mut out = [None; 3];
-        for (i, slot) in l.range().take(3).enumerate() {
-            out[i] = types.list_slot(slot);
+        if let Ok(children) = types.list(l) {
+            for (slot, &child) in out.iter_mut().zip(children) {
+                *slot = Some(child);
+            }
         }
         out
     };
@@ -720,8 +724,8 @@ pub fn fingerprint_portable_impl(types: PTys<'_>, self_ty: PTy, trait_args: crat
         }
     };
     fill_arg(0, self_ty);
-    for (idx, slot) in trait_args.range().take(3).enumerate() {
-        if let Some(p) = types.list_slot(slot) {
+    if let Ok(args) = types.list(trait_args) {
+        for (idx, &p) in args.iter().take(3).enumerate() {
             fill_arg(1 + idx, p);
         }
     }
@@ -1642,9 +1646,9 @@ impl<'a> FactCache<'a> {
 
     /// The list `l` of `c`'s table as a list of solver terms, its terms converted first.
     fn list(&mut self, c: Conv<'_>, l: crate::ids::List) -> Result<SList, Stop> {
-        let mut terms: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(l.len as usize, self.alloc);
-        for i in l.range() {
-            let p = c.t.list_slot(i as usize).ok_or(CheckError::Malformed(Malformed::NoRecord(c.q)))?;
+        let items = c.t.list(l)?;
+        let mut terms: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(items.len(), self.alloc);
+        for &p in items {
             terms.push(self.ty(c, p)?);
         }
         let start = self.lists.len() as u32;
@@ -1663,8 +1667,7 @@ impl<'a> FactCache<'a> {
         };
         let mut list = |l: crate::ids::List| -> Result<SList, Stop> {
             let start = lists.len() as u32;
-            for i in l.range() {
-                let p = t.list_slot(i as usize).ok_or(CheckError::Malformed(Malformed::NoRecord(q)))?;
+            for &p in t.list(l)? {
                 lists.push(ty(p)?);
             }
             Ok(SList { start, len: l.len })
@@ -1844,11 +1847,7 @@ impl<'a> FactCache<'a> {
         let mut work: Vec<RegWork, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut vals: Vec<STy, Alloc<'a>> = Vec::new_in(self.alloc);
         let push_list = |work: &mut Vec<RegWork, Alloc<'a>>, l: crate::ids::List, child_depth: u32| -> Result<(), Stop> {
-            for i in l.range().rev() {
-                let Ok(idx) = usize::try_from(i) else {
-                    return Err(CheckError::Malformed(Malformed::NoRecord(c.q)).into());
-                };
-                let p = c.t.list_slot(idx).ok_or(CheckError::Malformed(Malformed::NoRecord(c.q)))?;
+            for &p in c.t.list(l)?.iter().rev() {
                 work.push(RegWork::Visit { t: p, depth: child_depth });
             }
             Ok(())
@@ -2439,7 +2438,9 @@ impl<'a> FactCache<'a> {
         self.impl_arg_scratch.reserve(rest.len() + 1);
         for (idx, p) in core::iter::once(h.self_ty).chain(rest.iter().copied()).enumerate() {
             let st = match &columns {
-                Some(cols) if cols.repeats_self(idx as u32, p)? => self.impl_arg_scratch[0],
+                Some(cols) if cols.repeats_self(idx as u32, p)? => *self.impl_arg_scratch.first().ok_or(
+                    CheckError::Malformed(Malformed::RegionColumn { root: h.self_ty, why: RegionColumnWhy::Unbalanced }),
+                )?,
                 Some(cols) => self.ty_with_regions(c, p, cols.slots(idx as u32)?, cols.arity, &mut scope)?,
                 None => self.ty(c, p)?,
             };
@@ -2473,7 +2474,11 @@ impl<'a> FactCache<'a> {
         let where_bounds_start = if where_bounds.len == 0 {
             u32::MAX
         } else {
-            assert_eq!(where_bounds.len, wheres.len, "impl binder counts must cover every emitted predicate");
+            if where_bounds.len != wheres.len {
+                return Err(CheckError::Malformed(Malformed::RegionColumn {
+                    root: h.self_ty, why: RegionColumnWhy::Unbalanced,
+                }).into());
+            }
             // The checked column end is strictly greater than this nonempty span's start.
             where_bounds.start
         };
@@ -2582,8 +2587,12 @@ impl<'a> FactCache<'a> {
         let variants = self.variants.len();
         for v in a.variants {
             let at = (self.fields.len() - fields) as u32;
-            for i in v.fields.range() {
-                let f = a.fields.get(i).ok_or(CheckError::Malformed(Malformed::NoRecord(q)))?;
+            let start = v.fields.start;
+            let len = v.fields.len;
+            let variant_fields = start.checked_add(len)
+                .and_then(|end| a.fields.get(start as usize..end as usize))
+                .ok_or(CheckError::Malformed(Malformed::List { column: "adt.fields", start, len }))?;
+            for f in variant_fields {
                 let ty = self.ty(c, f.ty)?;
                 self.fields.push(ty);
             }
@@ -2591,7 +2600,7 @@ impl<'a> FactCache<'a> {
         }
         let sized_tail = match (a.kind, a.variants) {
             (AdtKind::Struct, [v]) if v.fields.len > 0 => {
-                Some(self.fields[fields + v.fields.len as usize - 1])
+                self.fields.last().copied()
             }
             (AdtKind::Struct | AdtKind::Enum | AdtKind::Union, _) => None,
         };
@@ -2680,14 +2689,16 @@ impl<'a> FactCache<'a> {
             self.push_read(reads, q, &mut reusable);
         }
         let c = self.table(q, s.types);
-        let mut terms: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(s.inputs.len() + 1, self.alloc);
+        let len = u32::try_from(s.inputs.len()).map_err(|_| CheckError::Limit(Limit::Table))?
+            .checked_add(1).ok_or(CheckError::Limit(Limit::Table))?;
+        let mut terms: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(len as usize, self.alloc);
         for &p in s.inputs {
             terms.push(self.ty(c, p)?);
         }
         terms.push(self.ty(c, s.output)?);
         let at = self.lists.len() as u32;
         self.lists.extend_from_slice(&terms);
-        let io = SList { start: at, len: s.inputs.len() as u32 + 1 };
+        let io = SList { start: at, len };
         // `FnSig::is_fn_trait_compatible` reads the safety and the ABI from the header.
         let mut flags = 0;
         if s.header.safety == crate::ids::Safety::Unsafe {
@@ -2989,8 +3000,9 @@ impl<'a> FactCache<'a> {
         let Some((facts, upvars)) = reads.closure(owner, ordinal)? else {
             return Err(CheckError::Malformed(Malformed::BodyTypeInRecord(cq)).into());
         };
-        let mut all: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(args.len as usize + 3, self.alloc);
-        for &p in hc.t.list(args)? {
+        let arguments = hc.t.list(args)?;
+        let mut all: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(arguments.len() + 3, self.alloc);
+        for &p in arguments {
             all.push(self.ty(hc, p)?);
         }
         // The kind: the solver's `CLOSURE_FN*` value as a `usize` constant.
@@ -3007,21 +3019,18 @@ impl<'a> FactCache<'a> {
         let PNode::FnPtr(io, _) = facts.types.node(facts.sig).map_err(Stop::from)? else {
             return Err(CheckError::Malformed(Malformed::NoRecord(cq)).into());
         };
-        let Some(last) = io.len.checked_sub(1) else {
+        let Some((&output, inputs)) = facts.types.list(io)?.split_last() else {
             return Err(CheckError::Malformed(Malformed::NoRecord(cq)).into());
         };
-        let mut ins: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(last as usize, self.alloc);
-        let mut out = None;
-        for (n, i) in io.range().enumerate() {
-            let p = facts.types.list_slot(i as usize).ok_or(CheckError::Malformed(Malformed::NoRecord(cq)))?;
-            let s = self.ty(fc, p)?;
-            if n as u32 == last { out = Some(s) } else { ins.push(s) }
+        let mut ins: Vec<STy, Alloc<'a>> = Vec::with_capacity_in(inputs.len(), self.alloc);
+        for &p in inputs {
+            ins.push(self.ty(fc, p)?);
         }
-        let out = out.ok_or(CheckError::Malformed(Malformed::NoRecord(cq)))?;
+        let out = self.ty(fc, output)?;
         let start = self.lists.len() as u32;
         self.lists.extend_from_slice(&ins);
         let tupled = STy(self.nodes.len() as u32);
-        self.nodes.push(K::Tuple(SList { start, len: last }));
+        self.nodes.push(K::Tuple(SList { start, len: inputs.len() as u32 }));
         let start = self.lists.len() as u32;
         self.lists.push(tupled);
         self.lists.push(out);
@@ -3102,7 +3111,9 @@ impl<'a> FactCache<'a> {
                 let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
                 r.index.filter(&goal_fp, columns, &mut self.survivor_scratch, self.alloc);
                 for &idx in self.survivor_scratch.iter() {
-                    out.push(ItemKey(impls[idx as usize].0));
+                    let imp = impls.get(idx as usize)
+                        .ok_or(CheckError::Malformed(Malformed::NoRecord(Question::ImplsOf(trait_, shape))))?;
+                    out.push(ItemKey(imp.0));
                 }
                 return Ok(());
             }
@@ -3144,7 +3155,9 @@ impl<'a> FactCache<'a> {
                 let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
                 index.filter(&goal_fp, columns, &mut self.survivor_scratch, self.alloc);
                 for &idx in self.survivor_scratch.iter() {
-                    out.push(impls[idx as usize]);
+                    let imp = impls.get(idx as usize)
+                        .ok_or(CheckError::Malformed(Malformed::NoRecord(Question::ImplsOf(trait_, shape))))?;
+                    out.push(*imp);
                 }
                 return Ok(());
             }

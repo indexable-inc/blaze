@@ -320,6 +320,11 @@ fn child(c: Children, i: u32, get: impl Fn(List, u32) -> Ty) -> Ty {
 /// `k` with its children replaced by `kids` (in `children` order), made in the arena.
 pub fn rebuild<T: Tys>(tys: &mut T, k: TyKind, kids: &[Ty]) -> Result<Ty, SolveError> {
     let n = kids.len();
+    // Fixed child positions and the trailing operand of ListThen require the
+    // exact arity of the original node. A function pointer also needs an output.
+    if n != arity(children(k)) as usize || (n == 0 && matches!(k, TyKind::FnPtr(..))) {
+        return Err(SolveError::Malformed(crate::error::bad_pred()));
+    }
     let k2 = match k {
         TyKind::Tuple(_) => TyKind::Tuple(tys.mk_list(kids)?),
         TyKind::Record(s, d, _) => TyKind::Record(s, d, tys.mk_list(kids)?),
@@ -434,27 +439,19 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
             let k = tys.kind(t);
             let c = children(k);
             let n = arity(c);
-            let mut same = true;
-            for i in 0..n {
-                if s.out[start + i as usize] != child(c, i, |l, j| tys.list_get(l, j)) {
-                    same = false;
-                    break;
-                }
-            }
+            let kids = s.out.get(start..).filter(|tail| tail.len() == n as usize)
+                .ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
+            let same = kids.iter().enumerate().all(|(i, &kid)| {
+                kid == child(c, i as u32, |l, j| tys.list_get(l, j))
+            });
             let r = if same {
                 t
             } else if let TyKind::FnPtr(_, h) = k {
                 let binder = tys.fn_binder(t);
-                let io = tys.mk_list(&s.out[start..start + n as usize])?;
+                let io = tys.mk_list(kids)?;
                 tys.mk_fn_ptr(io, h, binder)?
-            } else if (n as usize) <= 8 {
-                let mut kids: [Ty; 8] = [Ty::NONE; 8];
-                kids[..n as usize].copy_from_slice(&s.out[start..start + n as usize]);
-                rebuild(tys, k, &kids[..n as usize])?
             } else {
-                s.kids.clear();
-                s.kids.extend_from_slice(&s.out[start..start + n as usize]);
-                rebuild(tys, k, &s.kids)?
+                rebuild(tys, k, kids)?
             };
             s.out.truncate(start);
             if RESOLVE {
@@ -463,7 +460,7 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
             s.out.push(r);
         }
     }
-    Ok(s.out[base_out])
+    s.out.get(base_out).copied().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))
 }
 
 /// How a portable term's generic parameters are instantiated.
@@ -706,7 +703,7 @@ fn import_walk<T: Tys>(
     fuel.charge(1)?;
     s.work.push((root, 0, 0));
     while s.work.len() > base {
-        let (t, depth, exit) = s.work.pop().expect("nonempty portable import stack");
+        let (t, depth, exit) = s.work.pop().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
         if exit == 0 && s.memo.get(t, depth).is_some() {
             continue;
         }
@@ -748,30 +745,29 @@ fn import_walk<T: Tys>(
         // The walk is post-order over a DAG (every child is below its parent, refused above as
         // `PortableIndex` otherwise) and the memo never evicts, so every child was memoized at
         // `next_depth` before its parent's exit: a miss is a bug in this walk, not in the input.
+        let memo = &s.memo;
+        let memo_child = |j| {
+            let ch = child(c, j, get);
+            memo.get(ch, next_depth).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))
+        };
         let made = if (n as usize) <= 8 {
             let mut kids = [Ty::NONE; 8];
             for j in 0..n {
-                let ch = child(c, j, get);
-                kids[j as usize] = s.memo.get(ch, next_depth).expect(MEMO_CHILD_INVARIANT);
+                kids[j as usize] = memo_child(j)?;
             }
             rebuild(tys, k, &kids[..n as usize])?
         } else {
             s.kids.clear();
             for j in 0..n {
-                let ch = child(c, j, get);
-                s.kids.push(s.memo.get(ch, next_depth).expect(MEMO_CHILD_INVARIANT));
+                s.kids.push(memo_child(j)?);
             }
             rebuild(tys, k, &s.kids)?
         };
         s.stats.terms_imported += 1;
         s.memo.insert(t, depth, made);
     }
-    Ok(s.memo.get(root, 0).expect("import_walk invariant: the walk ends with its root memoized at depth 0"))
+    s.memo.get(root, 0).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))
 }
-
-/// The `expect` message of [`import_walk`]'s post-order invariant.
-const MEMO_CHILD_INVARIANT: &str =
-    "import_walk invariant: every child is memoized at its binder depth before its parent's exit";
 
 /// An argument entering a binder must retain references to its own surrounding binders.
 fn land<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32) -> Result<Ty, SolveError> {
@@ -898,7 +894,7 @@ fn visit_with_fuel<T: Tys>(
     let base = work.len();
     work.push((root, 0));
     while work.len() > base {
-        let (t, _) = work.pop().expect("nonempty term visit stack");
+        let (t, _) = work.pop().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
         let t = tys.shallow_resolve(t);
         let k = tys.kind(t);
         if !f(t, k) {

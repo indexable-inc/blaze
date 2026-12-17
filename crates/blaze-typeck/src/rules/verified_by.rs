@@ -219,7 +219,8 @@ fn check_constructors<'a>(
 /// `checked` against all `#[blaze::verified_by(verifier_fn)]` declarations in `decls`.
 ///
 /// Any construction of a protected proof-token struct outside its designated `verifier_fn` is
-/// refused with [`VerifiedByViolation`].
+/// refused with [`VerifiedByViolation`]. An empty error vector means the expression count
+/// cannot be represented in the proof, so no whole-body proof can be issued.
 pub fn check_verified_by_constructions<'a>(
     owner_fn: ItemKey,
     owner_fn_name: Name,
@@ -231,8 +232,11 @@ pub fn check_verified_by_constructions<'a>(
     if decls.is_empty() {
         return Ok(VerifiedByProof { owner_fn, exprs_checked: 0, decls_checked: 0 });
     }
-    let sites = body.exprs.iter().enumerate().filter_map(|(raw_idx, &expr)| {
-        let site = ExprId(u32::try_from(raw_idx).expect("body expression index must fit ExprId"));
+    let Ok(count) = u32::try_from(body.exprs.len()) else {
+        return Err(Vec::new_in(alloc));
+    };
+    let sites = (0..count).zip(body.exprs.iter()).filter_map(|(raw_idx, &expr)| {
+        let site = ExprId(raw_idx);
         if let Expr::Struct { .. } | Expr::Record { .. } = expr {
             let (Def::Adt(adt) | Def::Ctor { adt, .. }) = expr_def_of(checked, site)? else { return None };
             Some((site, adt, ConstructionKind::StructLiteral))
