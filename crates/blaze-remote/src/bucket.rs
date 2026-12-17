@@ -59,7 +59,7 @@ impl Op<'_> {
     /// The bytes it sends.
     pub fn sends(&self) -> u64 {
         match self {
-            Op::Put { bytes, .. } | Op::Part { bytes, .. } => bytes.len() as u64,
+            Op::Put { bytes, .. } | Op::Part { bytes, .. } => crate::wide(bytes.len()),
             Op::Get { .. } | Op::Head { .. } | Op::Begin { .. } | Op::Finish { .. } => 0,
         }
     }

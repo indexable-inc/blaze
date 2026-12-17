@@ -124,7 +124,7 @@ pub fn decode_worktrees<'a>(
 ) -> Result<Scratch<'a, WorktreeRecord<'a>>, GitError> using alloc: Alloc<'a> {
     let mal = |at: usize| GitError {
         file: GitFile::Worktree,
-        at: at as u64,
+        at: crate::offset(at),
         kind: ErrorKind::Malformed,
     };
     if bytes.len() < 16 {
@@ -147,24 +147,24 @@ pub fn decode_worktrees<'a>(
     if blaze_deflate::crc32(bytes) != stored_crc {
         return Err(GitError {
             file: GitFile::Worktree,
-            at: body_end as u64,
+            at: crate::offset(body_end),
             kind: ErrorKind::ChecksumMismatch,
         });
     }
 
     let count = u32::from_le_bytes(bytes.get(8..).and_then(crate::read_array).ok_or(mal(8))?);
     let most_records = most_records.min(MAX_WORKTREES);
-    if count as usize > most_records {
+    if crate::index32(count) > most_records {
         return Err(GitError {
             file: GitFile::Worktree,
             at: 8,
-            kind: ErrorKind::TooManyEntries { count, most: u32::try_from(most_records).map_err(|_| mal(8))? },
+            kind: ErrorKind::TooManyEntries { count, most: crate::narrow(most_records, mal(8))? },
         });
     }
 
     let mut at = 12usize;
     // Four length prefixes, three OIDs and one flag byte per record, at minimum.
-    let mut out = Scratch::with_capacity((count as usize).min((body_end - at) / 77));
+    let mut out = Scratch::with_capacity(crate::index32(count).min((body_end - at) / 77));
     for _ in 0..count {
         let name = read_str(bytes, &mut at)?;
         let path = read_str(bytes, &mut at)?;
@@ -204,11 +204,12 @@ fn read_str<'a>(
     bytes: &'a [u8],
     at: &mut usize,
 ) -> Result<&'a str, GitError> {
-    let mal = |pos: usize| GitError { file: GitFile::Worktree, at: pos as u64, kind: ErrorKind::Malformed };
-    let len = u32::from_le_bytes(bytes.get(*at..).and_then(crate::read_array).ok_or(mal(*at))?) as usize;
+    let mal = |pos: usize| GitError { file: GitFile::Worktree, at: crate::offset(pos), kind: ErrorKind::Malformed };
+    let len = crate::index32(u32::from_le_bytes(bytes.get(*at..).and_then(crate::read_array).ok_or(mal(*at))?));
     *at += 4;
     let end = at.checked_add(len).ok_or(mal(*at))?;
-    let s = core::str::from_utf8(bytes.get(*at..end).ok_or(mal(*at))?).map_err(|_| mal(*at))?;
+    let s = core::str::from_utf8(bytes.get(*at..end).ok_or(mal(*at))?)
+        .map_err(|e| mal(*at + e.valid_up_to()))?;
     *at = end;
     Ok(s)
 }
@@ -752,9 +753,9 @@ using alloc: Alloc<'a> {
     {
         return Err(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::Malformed });
     }
-    let name_str = core::str::from_utf8(name).map_err(|_| GitError {
+    let name_str = core::str::from_utf8(name).map_err(|e| GitError {
         file: GitFile::Worktree,
-        at: 0,
+        at: crate::offset(prefix.len() + usize::from(!prefix.is_empty()) + e.valid_up_to()),
         kind: ErrorKind::Malformed,
     })?;
     if prefix.is_empty() {

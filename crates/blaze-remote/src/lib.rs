@@ -172,6 +172,32 @@ pub use trust::Signer;
 pub use trust::{PublicKey, Refusal, Trusted, Why};
 pub use wire::Bounded;
 
+/// Wire lengths cover the full address space, including in const size limits.
+#[inline]
+const fn wide(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    let bytes = value.to_le_bytes();
+    #[cfg(target_pointer_width = "32")]
+    let bytes = {
+        let [a, b, c, d] = value.to_le_bytes();
+        [a, b, c, d, 0, 0, 0, 0]
+    };
+    u64::from_le_bytes(bytes)
+}
+
+/// A 32-bit wire count fits every supported target's address width.
+#[inline]
+const fn index(value: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    let bytes = value.to_le_bytes();
+    #[cfg(target_pointer_width = "64")]
+    let bytes = {
+        let [a, b, c, d] = value.to_le_bytes();
+        [a, b, c, d, 0, 0, 0, 0]
+    };
+    usize::from_le_bytes(bytes)
+}
+
 /// A bug planted by a test, to show the oracle catches it: only ever in this crate's tests.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Plant {

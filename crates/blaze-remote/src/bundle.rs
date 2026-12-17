@@ -43,9 +43,9 @@ pub(crate) fn sketch_id(verified_manifest: &[u8]) -> ContentId {
 }
 pub(crate) const SEGMENTS_MOST_WIRE: u32 = 4096;
 /// The most segments a bundle names.
-pub const SEGMENTS_MOST: usize = SEGMENTS_MOST_WIRE as usize;
+pub const SEGMENTS_MOST: usize = crate::index(SEGMENTS_MOST_WIRE);
 /// The most bytes a manifest may be.
-pub const MANIFEST_MOST: u64 = (HEADER + SEGMENTS_MOST * ROW + 96) as u64;
+pub const MANIFEST_MOST: u64 = crate::wide(HEADER + SEGMENTS_MOST * ROW + 96);
 
 /// What a bundle is for.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -144,8 +144,9 @@ impl<'a> Bundle<'a> {
         let refuse = |why| Refusal::new(object, None, why);
         let truncated = || refuse(Why::Malformed("truncated bundle manifest"));
         id.object(namespace).map_err(|why| refuse(Why::Name(why)))?;
-        if bytes.len() as u64 > MANIFEST_MOST {
-            return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: MANIFEST_MOST }));
+        let len = crate::wide(bytes.len());
+        if len > MANIFEST_MOST {
+            return Err(refuse(Why::TooLarge { len, most: MANIFEST_MOST }));
         }
         if bytes.len() < HEADER + 96 || !bytes.starts_with(b"BLRB") || u32_at(bytes, 4).ok_or_else(truncated)? != 1 {
             return Err(refuse(Why::Malformed("not a bundle manifest of format 1")));
@@ -153,10 +154,9 @@ impl<'a> Bundle<'a> {
         if !matches!(u32_at(bytes, 36).ok_or_else(truncated)?, 0 | SKETCH_FORMAT) {
             return Err(refuse(Why::Malformed("unknown bundle sketch format")));
         }
-        let count = usize::try_from(u32_at(bytes, 32).ok_or_else(truncated)?)
-            .map_err(|_| refuse(Why::Malformed("bundle segment count exceeds address space")))?;
+        let count = crate::index(u32_at(bytes, 32).ok_or_else(truncated)?);
         if count > SEGMENTS_MOST || bytes.len() != HEADER + count * ROW + 96 {
-            return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: (HEADER + count.min(SEGMENTS_MOST) * ROW + 96) as u64 }));
+            return Err(refuse(Why::Length { len, wanted: crate::wide(HEADER + count.min(SEGMENTS_MOST) * ROW + 96) }));
         }
         let body = bytes.len() - 64;
         let signer = PublicKey(key_at(bytes, body - 32).ok_or_else(truncated)?);

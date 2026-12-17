@@ -42,7 +42,7 @@ pub(crate) fn parse_commit_body(oid: Oid, body: &[u8]) -> Result<blaze_git_fetch
     // The fetch parser stops after the committer. Require a complete header
     // block and keep extension headers from redefining the parsed fields.
     let malformed = |at| GitError {
-        file: GitFile::CommitObject(oid), at: at as u64, kind: ErrorKind::Malformed,
+        file: GitFile::CommitObject(oid), at: crate::offset(at), kind: ErrorKind::Malformed,
     };
     if parsed.tree == crate::storage::ZERO_OID {
         return Err(malformed(0usize));
@@ -50,7 +50,7 @@ pub(crate) fn parse_commit_body(oid: Oid, body: &[u8]) -> Result<blaze_git_fetch
     for (i, parent) in parsed.parents().enumerate() {
         if i >= crate::commit_graph::MAX_PARENTS {
             return Err(GitError {
-                file: GitFile::CommitObject(oid), at: i as u64, kind: ErrorKind::BudgetExceeded,
+                file: GitFile::CommitObject(oid), at: crate::offset(i), kind: ErrorKind::BudgetExceeded,
             });
         }
         if parent == crate::storage::ZERO_OID {
@@ -116,7 +116,7 @@ impl<'b> TreeIter<'b> {
         }
         let start = self.pos;
         let malformed = |at: usize| GitError {
-            file: GitFile::TreeObject(self.tree_oid), at: at as u64, kind: ErrorKind::Malformed,
+            file: GitFile::TreeObject(self.tree_oid), at: crate::offset(at), kind: ErrorKind::Malformed,
         };
         let rest = self.bytes.get(start..).ok_or_else(|| malformed(start))?;
         let sp = memchr(b' ', rest).ok_or_else(|| malformed(start))?;
@@ -160,12 +160,12 @@ impl<'b> TreeIter<'b> {
     // only in this case so the streaming API needs no allocator.
     fn has_file(&self, name: &[u8]) -> Result<bool, GitError> {
         let mut prior = self.bytes.get(..self.pos).ok_or(GitError {
-            file: GitFile::TreeObject(self.tree_oid), at: self.pos as u64, kind: ErrorKind::Malformed,
+            file: GitFile::TreeObject(self.tree_oid), at: crate::offset(self.pos), kind: ErrorKind::Malformed,
         })?;
         while !prior.is_empty() {
             let malformed = GitError {
                 file: GitFile::TreeObject(self.tree_oid),
-                at: (self.pos - prior.len()) as u64,
+                at: crate::offset(self.pos - prior.len()),
                 kind: ErrorKind::Malformed,
             };
             let nul = memchr(0, prior).ok_or(malformed)?;
@@ -227,8 +227,8 @@ impl<'a> DiffDir<'a> {
                 file: GitFile::TreeObject(self.tree_oid), at: 0, kind: ErrorKind::BudgetExceeded,
             });
         }
-        let name = core::str::from_utf8(name).map_err(|_| GitError {
-            file: GitFile::TreeObject(self.tree_oid), at: 0, kind: ErrorKind::Malformed,
+        let name = core::str::from_utf8(name).map_err(|e| GitError {
+            file: GitFile::TreeObject(self.tree_oid), at: crate::offset(e.valid_up_to()), kind: ErrorKind::Malformed,
         })?;
         let mut path = guard(String::from_str(self.prefix.0.as_str()), alloc);
         if !path.0.is_empty() {
@@ -372,7 +372,7 @@ impl<'a> StagedDiff<'a> {
                     kind: ErrorKind::ObjectMissing(dir.tree_oid),
                 });
             };
-            if tree_bytes.len() as u64 > self.limits.most_object_bytes {
+            if crate::offset(tree_bytes.len()) > self.limits.most_object_bytes {
                 return Err(GitError {
                     file: GitFile::TreeObject(dir.tree_oid), at: 0, kind: ErrorKind::BudgetExceeded,
                 });
@@ -394,7 +394,7 @@ impl<'a> StagedDiff<'a> {
         let mut next_tree = tree_iter.next_entry()?;
         let mut idx_pos = dir.index_start;
         let mut pending_group: Option<(&[u8], bool, usize, usize)> = None;
-        let bad_index = GitError { file: GitFile::Index, at: idx_pos as u64, kind: ErrorKind::Malformed };
+        let bad_index = GitError { file: GitFile::Index, at: crate::offset(idx_pos), kind: ErrorKind::Malformed };
         if dir.index_end > index.entries.len() {
             return Err(bad_index);
         }
@@ -469,7 +469,7 @@ impl<'a> StagedDiff<'a> {
                                 let pruned = child_cache.is_some_and(|c_idx| {
                                     index
                                         .cache_tree
-                                        .and_then(|nodes| nodes.get(c_idx as usize))
+                                        .and_then(|nodes| nodes.get(crate::index32(c_idx)))
                                         .and_then(|node| node.oid)
                                         == Some(te.oid)
                                 });

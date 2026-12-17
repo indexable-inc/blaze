@@ -1,5 +1,6 @@
 //! Thin CLI entry point over `libbgit` (`bgit::run_bgit_to_writers`).
 
+#![feature(allocator_api)]
 #![forbid(unsafe_code)]
 
 use std::{
@@ -9,16 +10,17 @@ use std::{
     process::ExitCode,
 };
 
+use blaze_git::guarded::Scratch;
 use blaze_own::Erased;
 
 fn main() -> ExitCode {
     let erased = Erased::new(Global);
     let alloc = erased.handle();
     let mut stderr = io::stderr().lock();
-    let mut owned_args = Vec::new();
+    let mut owned_args = Scratch::new_in(alloc);
     for arg in env::args_os().skip(1) {
         match arg.into_string() {
-            Ok(arg) => owned_args.push(arg),
+            Ok(arg) => owned_args.push_in(arg),
             Err(_) => {
                 if writeln!(stderr, "bgit: expected a UTF-8 command argument").is_err() {
                     return ExitCode::FAILURE;
@@ -27,7 +29,10 @@ fn main() -> ExitCode {
             }
         }
     }
-    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let mut arg_refs = Scratch::with_capacity_in(owned_args.len(), alloc);
+    for arg in &owned_args {
+        arg_refs.push_in(arg.as_str());
+    }
     let cwd = match env::current_dir() {
         Ok(path) => path,
         Err(e) => {

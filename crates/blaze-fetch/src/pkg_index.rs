@@ -58,7 +58,7 @@ pub const MAX_INDEX_ENTRIES: u32 = 65_536;
 pub const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum UTF-8 byte length of one entry field (`u16::MAX`).
-pub const MAX_FIELD_BYTES: usize = u16::MAX as usize;
+pub const MAX_FIELD_BYTES: usize = (1usize << u16::BITS) - 1;
 
 /// One package entry in the index (borrowed directly from either [`BUILTIN_SEED`] or a
 /// verified [`PkgIndexView`]).
@@ -214,7 +214,17 @@ impl Show for PkgIndexError {
     }
 }
 
-debug_via_show!(PkgIndexError);
+impl blaze_text::DebugForm for PkgIndexError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
+
+// The wire format's offset conversions can fail only when the value does
+// not fit the destination integer. TryFromIntError carries no other data.
+fn offset_overflow(_: core::num::TryFromIntError) -> PkgIndexError {
+    PkgIndexError::OffsetOverflow
+}
 
 impl fmt::Display for PkgIndexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -288,8 +298,8 @@ impl<'a> PkgIndexView<'a> {
             return Err(PkgIndexError::TooManyEntries { count: count_u32 });
         }
         let pool_len_u32 = read_u32_le(bytes, 12).ok_or(PkgIndexError::TruncatedHeader { got: bytes.len() })?;
-        let count = usize::try_from(count_u32).map_err(|_| PkgIndexError::OffsetOverflow)?;
-        let pool_len = usize::try_from(pool_len_u32).map_err(|_| PkgIndexError::OffsetOverflow)?;
+        let count = usize::try_from(count_u32).map_err(offset_overflow)?;
+        let pool_len = usize::try_from(pool_len_u32).map_err(offset_overflow)?;
 
         let table_bytes = count.checked_mul(ENTRY_BYTES).ok_or(PkgIndexError::OffsetOverflow)?;
         let pool_start = HEADER_BYTES.checked_add(table_bytes).ok_or(PkgIndexError::OffsetOverflow)?;
@@ -300,11 +310,15 @@ impl<'a> PkgIndexView<'a> {
 
         let table = bytes.get(HEADER_BYTES..pool_start).ok_or(PkgIndexError::OffsetOverflow)?;
         let pool_bytes = bytes.get(pool_start..expected_total).ok_or(PkgIndexError::OffsetOverflow)?;
-        let pool = core::str::from_utf8(pool_bytes).map_err(|_| PkgIndexError::InvalidUtf8Pool)?;
+        // The public refusal identifies the pool as a whole, not a row. A
+        // malformed byte may be shared by several rows or referenced by none.
+        let Ok(pool) = core::str::from_utf8(pool_bytes) else {
+            return Err(PkgIndexError::InvalidUtf8Pool);
+        };
 
         let view = Self { table, pool, count };
         for (idx, row) in table.chunks_exact(ENTRY_BYTES).enumerate() {
-            let index = u32::try_from(idx).map_err(|_| PkgIndexError::OffsetOverflow)?;
+            let index = u32::try_from(idx).map_err(offset_overflow)?;
             let flags = read_u16_le(row, 18).ok_or(PkgIndexError::EntryOutOfBounds { index })?;
             if flags != 0 {
                 return Err(PkgIndexError::NonZeroFlags { index, flags });
@@ -371,8 +385,8 @@ pub fn encode_pkg_index_in<A: Allocator + Copy>(
     entries: &[PkgEntry<'_>],
     alloc: A,
 ) -> Result<OwnVec<u8, A>, PkgIndexError> {
-    let count_u32 = u32::try_from(entries.len())
-        .map_err(|_| PkgIndexError::TooManyEntries { count: u32::MAX })?;
+    // The public count field is u32. Saturation still exceeds MAX_INDEX_ENTRIES.
+    let count_u32 = u32::try_from(entries.len()).unwrap_or(u32::MAX);
     if count_u32 > MAX_INDEX_ENTRIES {
         return Err(PkgIndexError::TooManyEntries { count: count_u32 });
     }
@@ -392,7 +406,9 @@ pub fn encode_pkg_index_in<A: Allocator + Copy>(
                 .ok_or(PkgIndexError::PoolTooLarge { bytes: usize::MAX })?;
         }
     }
-    let pool_len_u32 = u32::try_from(pool_bytes).map_err(|_| PkgIndexError::PoolTooLarge { bytes: pool_bytes })?;
+    let Ok(pool_len_u32) = u32::try_from(pool_bytes) else {
+        return Err(PkgIndexError::PoolTooLarge { bytes: pool_bytes });
+    };
     let table_bytes = entries
         .len()
         .checked_mul(ENTRY_BYTES)

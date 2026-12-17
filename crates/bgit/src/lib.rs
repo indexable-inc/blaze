@@ -4,7 +4,7 @@
 //! in-process inside `blaze-shell` (zero `fork`/`exec`, thread-safe captured stdout/stderr,
 //! explicit `cwd`, and Git CLI compatibility via [`try_run_git_via_bgit`]).
 
-#![feature(default_field_values, register_tool, custom_inner_attributes)]
+#![feature(allocator_api, default_field_values, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
@@ -42,6 +42,7 @@ use blaze_git::{
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 use bstd::cli::{Matches, ParseOutcome, format_help_with_path_in, parse_in};
+use bstd::int::Int;
 
 use crate::{
     disk::{BgitDiskStore, disinfect_repo_on_disk, infect_repo_on_disk, open_or_infect},
@@ -75,6 +76,18 @@ pub struct ExecOutput {
 }
 
 impl ExecOutput {
+    fn capture(write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> Self {
+        let mut stdout = Vec::new();
+        match write(&mut stdout) {
+            Ok(()) => Self { exit_code: 0, stdout, stderr: Vec::new() },
+            Err(error) => Self::fatal(error),
+        }
+    }
+
+    fn line(value: impl std::fmt::Display) -> Self {
+        Self::capture(|out| writeln!(out, "{value}"))
+    }
+
     fn fatal(cause: impl std::fmt::Display) -> Self {
         Self { exit_code: 128, stdout: Vec::new(), stderr: format!("fatal: {cause}\n").into_bytes() }
     }
@@ -221,7 +234,7 @@ pub(crate) fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     }
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
+    if bytes.len().widen_to::<u64>() > limit {
         return Err(too_large());
     }
     Ok(bytes)
@@ -437,9 +450,7 @@ fn try_git_bgit_passthrough<'a>(
     {
         return None;
     }
-    let mut bgit_args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
-    bgit_args.push(sub);
-    bgit_args.extend_from_slice(rest);
+    let bgit_args = command_args(sub, rest, alloc);
     // Validate strictly against `BGIT_CLI` first so any exotic git-only flag cleanly falls through.
     match parse_in(&cli::BGIT_CLI, &bgit_args, alloc) {
         Ok(ParseOutcome::Matched(_)) => Some(run_bgit_in_process(&bgit_args, work_dir, use_color, alloc)),
@@ -572,18 +583,15 @@ fn try_git_status_in_process<'a>(
             return None;
         }
     }
-    let mut bgit_args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
-    bgit_args.push("status");
-    bgit_args.extend_from_slice(rest);
+    let bgit_args = command_args("status", rest, alloc);
     Some(run_bgit_in_process(&bgit_args, work_dir, use_color, alloc))
 }
 
-macro_rules! capture_line {
-    ($($args:tt)*) => {
-        if let Err(error) = writeln!($($args)*) {
-            return Some(ExecOutput::fatal(error));
-        }
-    };
+fn command_args<'a, 's>(sub: &'s str, rest: &[&'s str], alloc: Alloc<'a>) -> Scratch<'a, &'s str> {
+    let mut args = Scratch::with_capacity_in(rest.len() + 1, alloc);
+    args.push_in(sub);
+    with alloc = alloc { args.extend_from_slice(rest) }
+    args
 }
 
 fn try_git_rev_parse_in_process<'a>(
@@ -592,23 +600,18 @@ fn try_git_rev_parse_in_process<'a>(
     alloc: Alloc<'a>,
 ) -> Option<ExecOutput> {
     let root = find_repo_root(work_dir)?;
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
 
     match rest {
         ["--show-toplevel"] => {
-            capture_line!(stdout, "{}", root.display());
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
+            Some(ExecOutput::line(root.display()))
         }
         ["--is-inside-work-tree"] => {
-            capture_line!(stdout, "true");
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
+            Some(ExecOutput::line("true"))
         }
         ["--git-dir"] => {
             let gd = if root.join(".git").exists() { root.join(".git") } else { root.join(".bgit") };
             let rel = gd.strip_prefix(work_dir).unwrap_or(&gd);
-            capture_line!(stdout, "{}", rel.display());
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
+            Some(ExecOutput::line(rel.display()))
         }
         ["--abbrev-ref", "HEAD"] => {
             match open_existing_bgit_fresh(&root, alloc) {
@@ -617,12 +620,10 @@ fn try_git_rev_parse_in_process<'a>(
                 Ok(Some(store)) => match store.read_head(alloc) {
                     Ok(Some(RefTarget::Symbolic(sym))) => {
                         let name = sym.as_str().strip_prefix("refs/heads/").unwrap_or(sym.as_str());
-                        capture_line!(stdout, "{name}");
-                        return Some(ExecOutput { exit_code: 0, stdout, stderr });
+                        return Some(ExecOutput::line(name));
                     }
                     Ok(Some(RefTarget::Direct(_))) => {
-                        capture_line!(stdout, "HEAD");
-                        return Some(ExecOutput { exit_code: 0, stdout, stderr });
+                        return Some(ExecOutput::line("HEAD"));
                     }
                     Ok(None) => {}
                     Err(e) => return Some(ExecOutput::fatal(e)),
@@ -645,13 +646,12 @@ fn try_git_rev_parse_in_process<'a>(
                     return Some(ExecOutput::fatal("invalid symbolic HEAD"));
                 }
                 let name = sym.strip_prefix("refs/heads/").unwrap_or(sym);
-                capture_line!(stdout, "{name}");
+                Some(ExecOutput::line(name))
             } else if Oid::parse_hex(line.as_bytes()).is_some() {
-                capture_line!(stdout, "HEAD");
+                Some(ExecOutput::line("HEAD"))
             } else {
                 return Some(ExecOutput::fatal("invalid detached HEAD"));
             }
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
         }
         ["--short", rev] if !rev.starts_with('-') => {
             let store = match open_existing_bgit_fresh(&root, alloc) {
@@ -660,17 +660,12 @@ fn try_git_rev_parse_in_process<'a>(
             };
             match store.resolve_rev(rev) {
                 Ok(Some(oid)) => {
-                    capture_line!(stdout, "{}", ShortOid::from_oid(oid, 7));
-                    Some(ExecOutput { exit_code: 0, stdout, stderr })
+                    Some(ExecOutput::line(ShortOid::from_oid(oid, 7)))
                 }
                 Ok(None) => {
-                    capture_line!(stderr, "fatal: ambiguous argument '{rev}': unknown revision");
-                    Some(ExecOutput { exit_code: 128, stdout, stderr })
+                    Some(ExecOutput::fatal(format_args!("ambiguous argument '{rev}': unknown revision")))
                 }
-                Err(e) => {
-                    capture_line!(stderr, "fatal: {e}");
-                    Some(ExecOutput { exit_code: 128, stdout, stderr })
-                }
+                Err(e) => Some(ExecOutput::fatal(e)),
             }
         }
         [rev] if !rev.starts_with('-') => {
@@ -680,17 +675,12 @@ fn try_git_rev_parse_in_process<'a>(
             };
             match store.resolve_rev(rev) {
                 Ok(Some(oid)) => {
-                    capture_line!(stdout, "{oid}");
-                    Some(ExecOutput { exit_code: 0, stdout, stderr })
+                    Some(ExecOutput::line(oid))
                 }
                 Ok(None) => {
-                    capture_line!(stderr, "fatal: ambiguous argument '{rev}': unknown revision");
-                    Some(ExecOutput { exit_code: 128, stdout, stderr })
+                    Some(ExecOutput::fatal(format_args!("ambiguous argument '{rev}': unknown revision")))
                 }
-                Err(e) => {
-                    capture_line!(stderr, "fatal: {e}");
-                    Some(ExecOutput { exit_code: 128, stdout, stderr })
-                }
+                Err(e) => Some(ExecOutput::fatal(e)),
             }
         }
         _ => None,
@@ -745,35 +735,30 @@ fn try_git_log_in_process<'a>(
         }
     }
 
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
     let target_rev = rev.unwrap_or("HEAD");
     match collect_log_entries(&store, target_rev, limit, alloc) {
-        Ok(entries) => {
+        Ok(entries) => Some(ExecOutput::capture(|stdout| {
             for e in entries {
                 if oneline {
                     if use_color {
-                        capture_line!(stdout, "\x1b[33m{}\x1b[0m {}", e.short_oid, e.subject);
+                        writeln!(stdout, "\x1b[33m{}\x1b[0m {}", e.short_oid, e.subject)?;
                     } else {
-                        capture_line!(stdout, "{} {}", e.short_oid, e.subject);
+                        writeln!(stdout, "{} {}", e.short_oid, e.subject)?;
                     }
                 } else {
                     if use_color {
-                        capture_line!(stdout, "\x1b[33mcommit {}\x1b[0m", e.oid);
+                        writeln!(stdout, "\x1b[33mcommit {}\x1b[0m", e.oid)?;
                     } else {
-                        capture_line!(stdout, "commit {}", e.oid);
+                        writeln!(stdout, "commit {}", e.oid)?;
                     }
-                    capture_line!(stdout, "Author: {} <{}>", e.author_name, e.author_email);
-                    capture_line!(stdout, "Date:   {}\n", e.timestamp_secs);
-                    capture_line!(stdout, "    {}\n", e.subject);
+                    writeln!(stdout, "Author: {} <{}>", e.author_name, e.author_email)?;
+                    writeln!(stdout, "Date:   {}\n", e.timestamp_secs)?;
+                    writeln!(stdout, "    {}\n", e.subject)?;
                 }
             }
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
-        }
-        Err(e) => {
-            capture_line!(stderr, "fatal: {e}");
-            Some(ExecOutput { exit_code: 128, stdout, stderr })
-        }
+            Ok(())
+        })),
+        Err(e) => Some(ExecOutput::fatal(e)),
     }
 }
 
@@ -793,8 +778,6 @@ fn try_git_merge_base_in_process<'a>(
         Ok(store) => store?,
         Err(e) => return Some(ExecOutput::fatal(e)),
     };
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
     let a = match store.resolve_commit(rev_a) {
         Ok(Some(oid)) => oid,
         Ok(None) => return Some(ExecOutput::fatal(format!("Not a valid commit {rev_a}"))),
@@ -812,17 +795,16 @@ fn try_git_merge_base_in_process<'a>(
     match find_merge_bases(&store, cg.as_ref(), a, b, MergeLimits::SHIPPED, alloc) {
         Ok(bases) => {
             if bases.is_empty() {
-                return Some(ExecOutput { exit_code: 1, stdout, stderr });
+                return Some(ExecOutput { exit_code: 1, stdout: Vec::new(), stderr: Vec::new() });
             }
-            for &base in &bases {
-                capture_line!(stdout, "{base}");
-            }
-            Some(ExecOutput { exit_code: 0, stdout, stderr })
+            Some(ExecOutput::capture(|stdout| {
+                for &base in &bases {
+                    writeln!(stdout, "{base}")?;
+                }
+                Ok(())
+            }))
         }
-        Err(e) => {
-            capture_line!(stderr, "fatal: {e}");
-            Some(ExecOutput { exit_code: 128, stdout, stderr })
-        }
+        Err(e) => Some(ExecOutput::fatal(e)),
     }
 }
 
@@ -843,14 +825,11 @@ fn try_git_show_ref_in_process<'a>(
         Err(e) => return Some(ExecOutput::fatal(e)),
     };
     let mut refs = Scratch::new_in(alloc);
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
     let result = with alloc = alloc { store.list_refs_into(prefix, &mut refs) };
     if let Err(e) = result {
-        capture_line!(stderr, "fatal: {e}");
-        return Some(ExecOutput { exit_code: 128, stdout, stderr });
+        return Some(ExecOutput::fatal(e));
     }
-    let mut rows: Vec<(String, String)> = Vec::with_capacity(refs.len());
+    let mut rows = Scratch::with_capacity_in(refs.len(), alloc);
     for r in &refs {
         let oid = match &r.target {
             RefTarget::Direct(o) => Some(*o),
@@ -859,24 +838,26 @@ fn try_git_show_ref_in_process<'a>(
                 Err(e) => {
                     return Some(ExecOutput {
                         exit_code: 128,
-                        stdout,
+                        stdout: Vec::new(),
                         stderr: format!("fatal: {}: {e}\n", r.name.as_str()).into_bytes(),
                     });
                 }
             },
         };
         if let Some(o) = oid {
-            rows.push((r.name.as_str().to_string(), format!("{o}")));
+            rows.push_in((r.name.as_str(), o));
         }
     }
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.sort_by(|a, b| a.0.cmp(b.0));
     if rows.is_empty() {
-        return Some(ExecOutput { exit_code: 1, stdout, stderr });
+        return Some(ExecOutput { exit_code: 1, stdout: Vec::new(), stderr: Vec::new() });
     }
-    for (name, oid) in rows {
-        capture_line!(stdout, "{oid} {name}");
-    }
-    Some(ExecOutput { exit_code: 0, stdout, stderr })
+    Some(ExecOutput::capture(|stdout| {
+        for (name, oid) in &rows {
+            writeln!(stdout, "{oid} {name}")?;
+        }
+        Ok(())
+    }))
 }
 
 fn try_git_ls_remote_in_process<'a>(
@@ -904,9 +885,7 @@ fn try_git_worktree_in_process<'a>(
     let is_bgit_specific = matches!(rest.first().copied(), Some("sync"))
         || rest.iter().any(|&a| matches!(a, "--track" | "--vfs" | "--no-auto-delete"));
     if is_bgit_specific || (has_bgit_wt && matches!(rest.first().copied(), Some("list" | "ls"))) {
-        let mut bgit_args: Vec<&str> = Vec::with_capacity(rest.len() + 1);
-        bgit_args.push("worktree");
-        bgit_args.extend_from_slice(rest);
+        let bgit_args = command_args("worktree", rest, alloc);
         return Some(run_bgit_in_process(&bgit_args, &root, use_color, alloc));
     }
     None
@@ -1037,15 +1016,21 @@ pub(crate) fn required_positional<'a>(
     })
 }
 
+// Panic payloads are Send but need not be Sync. Keep arbitrary panic_any values intact.
+fn worker_panic(message: &'static str, payload: Box<dyn std::any::Any + Send>) -> io::Error {
+    error::with_detail(io::Error::other(message), std::sync::Mutex::new(payload))
+}
+
 // Join even after an error so a later worker panic cannot escape through thread::scope.
 pub(crate) fn join_workers<T>(
-    handles: Vec<io::Result<std::thread::ScopedJoinHandle<'_, io::Result<Vec<T>>>>>,
+    mut handles: Scratch<'_, io::Result<std::thread::ScopedJoinHandle<'_, io::Result<Vec<T>>>>>,
     message: &'static str,
 ) -> io::Result<Vec<T>> {
     let mut output = Vec::new();
     let mut first_error = None;
-    for handle in handles {
-        match handle.and_then(|h| h.join().map_err(|_| io::Error::other(message))?) {
+    handles.reverse();
+    while let Some(handle) = handles.pop() {
+        match handle.and_then(|h| h.join().map_err(|payload| worker_panic(message, payload))?) {
             Ok(rows) => output.extend(rows),
             Err(error) => {
                 first_error.get_or_insert(error);

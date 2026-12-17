@@ -108,20 +108,20 @@ impl<'a> CacheTree<'a> {
     /// Name slice of `node_idx` in `index_bytes`, empty for an invalid node or span.
     #[inline]
     pub fn name<'b>(&self, index_bytes: &'b [u8], node_idx: u32) -> &'b [u8] {
-        let Some(node) = self.nodes.get(node_idx as usize) else { return &[] };
-        index_bytes.get(node.name_start as usize..)
-            .and_then(|tail| tail.get(..node.name_len as usize))
+        let Some(node) = self.nodes.get(crate::index32(node_idx)) else { return &[] };
+        index_bytes.get(crate::index32(node.name_start)..)
+            .and_then(|tail| tail.get(..crate::index32(node.name_len)))
             .unwrap_or_default()
     }
 }
 
 fn find_child(nodes: &[CacheTreeNode], raw: &[u8], parent_idx: u32, name: &[u8]) -> Option<u32> {
-    let mut child = nodes.get(parent_idx as usize)?.first_child;
+    let mut child = nodes.get(crate::index32(parent_idx))?.first_child;
     let mut previous = parent_idx;
     while child != u32::MAX && child > previous {
-        let node = nodes.get(child as usize)?;
+        let node = nodes.get(crate::index32(child))?;
         let end = node.name_start.checked_add(node.name_len)?;
-        let node_name = raw.get(node.name_start as usize..end as usize)?;
+        let node_name = raw.get(crate::index32(node.name_start)..crate::index32(end))?;
         // Git's cache-tree children sort by length first, then by bytes.
         if node_name == name {
             return Some(child);
@@ -229,7 +229,7 @@ impl<'a> IndexView<'a> {
     #[inline]
     fn path_slice(&self, start: u32, len: u32) -> Option<&'a [u8]> {
         let bytes = if self.is_v4 { self.v4_paths } else { self.raw };
-        bytes.get(start as usize..)?.get(..len as usize)
+        bytes.get(crate::index32(start)..)?.get(..crate::index32(len))
     }
 
     /// Returns an empty path for a span outside this view.
@@ -343,7 +343,7 @@ fn be16(bytes: &[u8], at: usize) -> Result<u16, GitError> {
 
 #[inline]
 fn err(at: usize, kind: ErrorKind) -> GitError {
-    GitError { file: GitFile::Index, at: at as u64, kind }
+    GitError { file: GitFile::Index, at: crate::offset(at), kind }
 }
 
 // Match bgit's index I/O budget for both mapped and expanded v4 path spans.
@@ -377,7 +377,7 @@ fn index_header(bytes: &[u8], limits: Limits) -> Result<(u32, u32), GitError> {
     }
     let end = bytes.len() - 20;
     // 62 fixed bytes plus at least two bytes of path, padding or v4 prefix.
-    if count as usize > (end - 12) / 64 {
+    if crate::index32(count) > (end - 12) / 64 {
         return Err(err(8, ErrorKind::Malformed));
     }
     // index.skipHash supplies no integrity proof. Require a real digest.
@@ -403,7 +403,7 @@ fn parse_index_body<'i, 'a>(
     plant: impl Planted<GitStatusPlant>,
 ) -> Result<ParsedIndex<'i, 'a>, GitError> using alloc: Alloc<'a> {
     let (version, count) = index_header(bytes, limits)?;
-    let mut entries = Scratch::with_capacity(count as usize);
+    let mut entries = Scratch::with_capacity(crate::index32(count));
     let mut conflicts = Scratch::new();
     let end = bytes.len() - 20;
     let is_v4 = version == 4;
@@ -470,7 +470,7 @@ fn parse_index_body<'i, 'a>(
                     .ok_or_else(|| err(pos, ErrorKind::Malformed))?
                     | u64::from(byte & 0x7f);
             }
-            let drop = usize::try_from(drop).map_err(|_| err(at, ErrorKind::Malformed))?;
+            let drop = crate::narrow::<_, usize>(drop, err(at, ErrorKind::Malformed))?;
             let kept = prev_v4.len().checked_sub(drop).ok_or_else(|| err(at, ErrorKind::Malformed))?;
             let suffix = delimited(bytes, pos, end, 0)?;
             let len = kept + suffix.len();
@@ -526,8 +526,8 @@ fn parse_index_body<'i, 'a>(
             false
         };
         previous = Some((path_start, path_len, stage));
-        let path_start = u32::try_from(path_start).map_err(|_| err(start, ErrorKind::BudgetExceeded))?;
-        let path_len = u32::try_from(path_len).map_err(|_| err(start, ErrorKind::BudgetExceeded))?;
+        let path_start = crate::narrow::<_, u32>(path_start, err(start, ErrorKind::BudgetExceeded))?;
+        let path_len = crate::narrow::<_, u32>(path_len, err(start, ErrorKind::BudgetExceeded))?;
 
         if stage > 0 {
             if !plant.has(GitStatusPlant::SkipConflictCount) {
@@ -577,7 +577,7 @@ fn parse_index_body<'i, 'a>(
             return Err(err(at, ErrorKind::Malformed));
         }
         let sig = bytes.get(at..at + 4).ok_or_else(|| err(at, ErrorKind::Malformed))?;
-        let ext_len = be32(bytes, at + 4)? as usize;
+        let ext_len = crate::index32(be32(bytes, at + 4)?);
         let data_start = at + 8;
         let Some(data_end) = data_start.checked_add(ext_len) else {
             return Err(err(at, ErrorKind::Malformed));
@@ -621,7 +621,7 @@ fn parse_cache_tree<'a>(
     count: u32,
 ) -> Result<CacheTree<'a>, GitError> using alloc: Alloc<'a> {
     let mut nodes = Scratch::<CacheTreeNode>::new();
-    let count = i32::try_from(count).map_err(|_| err(start, ErrorKind::BudgetExceeded))?;
+    let count = crate::narrow::<_, i32>(count, err(start, ErrorKind::BudgetExceeded))?;
     // Stack frames: (node_idx, remaining_children, last_child_idx).
     let mut stack: Scratch<'a, (u32, u32, u32)> = Scratch::new();
     let mut pos = start;
@@ -629,7 +629,7 @@ fn parse_cache_tree<'a>(
     let depth = limits.most_dir_depth.min(Limits::SHIPPED.most_dir_depth);
 
     while pos < end {
-        let my_idx = u32::try_from(nodes.len()).map_err(|_| err(pos, ErrorKind::BudgetExceeded))?;
+        let my_idx = crate::narrow::<_, u32>(nodes.len(), err(pos, ErrorKind::BudgetExceeded))?;
         if my_idx >= most {
             return Err(err(
                 pos,
@@ -647,17 +647,26 @@ fn parse_cache_tree<'a>(
         } else if stack.is_empty() || !crate::valid_git_entry(name, 0o040000) {
             return Err(err(pos, ErrorKind::Malformed));
         }
-        let name_start = u32::try_from(pos).map_err(|_| err(pos, ErrorKind::BudgetExceeded))?;
-        let name_len = u32::try_from(name.len()).map_err(|_| err(pos, ErrorKind::BudgetExceeded))?;
+        let name_start = crate::narrow::<_, u32>(pos, err(pos, ErrorKind::BudgetExceeded))?;
+        let name_len = crate::narrow::<_, u32>(name.len(), err(pos, ErrorKind::BudgetExceeded))?;
         pos += name.len() + 1;
 
         let counts = delimited(bytes, pos, end, b'\n')?;
         let counts_str =
-            core::str::from_utf8(counts).map_err(|_| err(pos, ErrorKind::Malformed))?;
+            core::str::from_utf8(counts).map_err(|e| err(pos + e.valid_up_to(), ErrorKind::Malformed))?;
         let (ec_str, sc_str) =
             counts_str.split_once(' ').ok_or_else(|| err(pos, ErrorKind::Malformed))?;
-        let entry_count: i32 = ec_str.parse().map_err(|_| err(pos, ErrorKind::Malformed))?;
-        let subtree_count: u32 = sc_str.parse().map_err(|_| err(pos, ErrorKind::Malformed))?;
+        let bad_count = |at, cause: core::num::ParseIntError| {
+            use core::num::IntErrorKind;
+            let kind = if matches!(cause.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) {
+                ErrorKind::BudgetExceeded
+            } else {
+                ErrorKind::Malformed
+            };
+            err(at, kind)
+        };
+        let entry_count: i32 = ec_str.parse().map_err(|e| bad_count(pos, e))?;
+        let subtree_count: u32 = sc_str.parse().map_err(|e| bad_count(pos + ec_str.len() + 1, e))?;
         if entry_count < -1 || entry_count > count
             || (nodes.is_empty() && entry_count >= 0 && entry_count != count)
         {
@@ -686,10 +695,10 @@ fn parse_cache_tree<'a>(
         // Attach to parent if stack is non-empty.
         if let Some((parent_idx, rem, last_child)) = stack.last_mut() {
             if *last_child == u32::MAX {
-                nodes.get_mut(*parent_idx as usize).ok_or_else(|| err(pos, ErrorKind::Malformed))?
+                nodes.get_mut(crate::index32(*parent_idx)).ok_or_else(|| err(pos, ErrorKind::Malformed))?
                     .first_child = my_idx;
             } else {
-                nodes.get_mut(*last_child as usize).ok_or_else(|| err(pos, ErrorKind::Malformed))?
+                nodes.get_mut(crate::index32(*last_child)).ok_or_else(|| err(pos, ErrorKind::Malformed))?
                     .next_sibling = my_idx;
             }
             *last_child = my_idx;

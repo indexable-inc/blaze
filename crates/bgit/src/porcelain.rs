@@ -62,6 +62,11 @@ pub(crate) fn open_repo_from_cwd<'a>(
     Ok((root, store))
 }
 
+fn commit_parse_error(cause: (u64, blaze_git_fetch::store::CommitWhy)) -> io::Error {
+    let context = io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", cause.1));
+    crate::error::with_detail(context, cause)
+}
+
 fn current_head_branch<'a>(store: &BgitDiskStore<'a>, alloc: Alloc<'a>) -> io::Result<Option<String>> {
     Ok(current_head_ref(store, alloc)?
         .map(|name| name.strip_prefix("refs/heads/").unwrap_or(&name).to_owned()))
@@ -100,7 +105,7 @@ fn read_blob_bytes<'a>(
     store: &BgitDiskStore<'a>,
     oid: Oid,
     alloc: Alloc<'a>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Scratch<'a, u8>> {
     let mut buf = Scratch::new_in(alloc);
     let kind = with alloc = alloc { store.read_object_into(&oid, &mut buf) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
@@ -110,7 +115,7 @@ fn read_blob_bytes<'a>(
             format!("object {oid} is not a blob"),
         ));
     }
-    Ok(buf.as_slice().to_vec())
+    Ok(buf)
 }
 
 fn head_flat_tree<'a>(
@@ -379,8 +384,8 @@ pub(crate) fn cmd_branch<'a>(
     with alloc = alloc { store.list_refs_into(ref_prefix, &mut refs) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
 
-    let mut local: Vec<(String, Oid)> = Vec::new();
-    let mut remote: Vec<(String, Oid)> = Vec::new();
+    let mut local = Scratch::new_in(alloc);
+    let mut remote = Scratch::new_in(alloc);
     for r in &refs {
         let oid = match &r.target {
             RefTarget::Direct(o) => Some(*o),
@@ -390,9 +395,9 @@ pub(crate) fn cmd_branch<'a>(
             continue;
         };
         if let Some(short) = r.name.as_str().strip_prefix("refs/heads/") {
-            local.push((short.to_owned(), oid));
+            local.push_in((short.to_owned(), oid));
         } else if let Some(short) = r.name.as_str().strip_prefix("refs/remotes/") {
-            remote.push((short.to_owned(), oid));
+            remote.push_in((short.to_owned(), oid));
         }
     }
     local.sort_by(|a, b| a.0.cmp(&b.0));
@@ -689,20 +694,20 @@ pub(crate) fn cmd_add<'a>(
     let (repo_root, mut store) = open_repo_from_cwd(cwd, alloc)?;
     let mut index = load_index(&repo_root, alloc)?;
 
-    let mut filters = Vec::with_capacity(pos.len());
+    let mut filters = Scratch::with_capacity_in(pos.len(), alloc);
     for &raw in pos {
-        filters.push(to_repo_relative(&repo_root, cwd, raw)?);
+        filters.push_in(to_repo_relative(&repo_root, cwd, raw)?);
     }
 
     // Ignore rules only govern new files. An ignored but tracked file is still tracked.
-    let mut matched = stage_tracked_updates(&repo_root, &mut store, &mut index, &filters)?;
+    let mut matched = stage_tracked_updates(&repo_root, &mut store, &mut index, &filters, alloc)?;
     if !update {
-        for rel in walk_working_tree(&repo_root, force, alloc)? {
-            if !index.contains_key(&rel)
-                && !under_gitlink(&index, &rel)
-                && path_matches_filters(&rel, &filters)
+        for rel in &walk_working_tree(&repo_root, force, alloc)? {
+            if !index.contains_key(rel)
+                && !under_gitlink(&index, rel)
+                && path_matches_filters(rel, &filters)
             {
-                stage_single_file(&repo_root, &mut store, &mut index, &rel)?;
+                stage_single_file(&repo_root, &mut store, &mut index, rel)?;
                 matched = true;
             }
         }
@@ -726,26 +731,28 @@ fn stage_tracked_updates<'a>(
     store: &mut BgitDiskStore<'a>,
     index: &mut BTreeMap<String, WritableIndexEntry>,
     filters: &[String],
+    alloc: Alloc<'a>,
 ) -> io::Result<bool> {
-    let keys: Vec<_> = index
-        .iter()
-        .filter(|(p, _)| path_matches_filters(p, filters))
-        .map(|(path, entry)| (path.clone(), entry.mode))
-        .collect();
+    let mut keys = Scratch::new_in(alloc);
+    for (path, entry) in index.iter() {
+        if path_matches_filters(path, filters) {
+            keys.push_in((path.clone(), entry.mode));
+        }
+    }
     let matched = !keys.is_empty();
-    for (rel, mode) in keys {
-        match worktree_target(repo_root, &rel).and_then(fs::symlink_metadata) {
+    for (rel, mode) in &keys {
+        match worktree_target(repo_root, rel).and_then(fs::symlink_metadata) {
             Ok(meta) if meta.is_dir() => {
                 // A submodule's directory represents its recorded commit.
-                if mode != 0o160000 {
-                    index.remove(&rel);
+                if *mode != 0o160000 {
+                    index.remove(rel);
                 }
             }
-            Ok(_) => stage_single_file(repo_root, store, index, &rel)?,
+            Ok(_) => stage_single_file(repo_root, store, index, rel)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound
-                || (e.kind() == io::ErrorKind::NotADirectory && has_file_parent(repo_root, &rel)?) =>
+                || (e.kind() == io::ErrorKind::NotADirectory && has_file_parent(repo_root, rel)?) =>
             {
-                index.remove(&rel);
+                index.remove(rel);
             }
             Err(e) => return Err(e),
         }
@@ -815,7 +822,7 @@ pub(crate) fn cmd_commit<'a>(
     let mut index = load_index(&repo_root, alloc)?;
 
     if all {
-        stage_tracked_updates(&repo_root, &mut store, &mut index, &[])?;
+        stage_tracked_updates(&repo_root, &mut store, &mut index, &[], alloc)?;
     }
 
     let head_oid = store.resolve_commit("HEAD").map_err(|e| io::Error::other(format!("{e}")))?;
@@ -846,7 +853,8 @@ pub(crate) fn cmd_commit<'a>(
 
     let tree_oid = build_tree_from_index(&mut store, &index, alloc)?;
 
-    let (parents, prev_tree_oid): (Vec<Oid>, Option<Oid>) = if amend {
+    let mut parents = Scratch::new_in(alloc);
+    let prev_tree_oid = if amend {
         let Some(prev) = head_oid else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -857,10 +865,9 @@ pub(crate) fn cmd_commit<'a>(
         (with alloc = alloc { store.read_object_into(&prev, &mut buf) })
             .map_err(|e| io::Error::other(format!("{e}")))?;
         let parsed = Commit::parse(&buf)
-            .map_err(|(_, why)| io::Error::new(io::ErrorKind::InvalidData, format!("{why:?}")))?;
-        let ps: Vec<Oid> = parsed.parents().collect();
-        let pt = ps.first().map(|&p| read_commit_tree(&store, p, alloc)).transpose()?;
-        (ps, pt)
+            .map_err(commit_parse_error)?;
+        with alloc = alloc { parents.extend_from_iter(parsed.parents()); }
+        parents.first().map(|&p| read_commit_tree(&store, p, alloc)).transpose()?
     } else if let Some(prev) = head_oid {
         let pt = read_commit_tree(&store, prev, alloc)?;
         if pt == tree_oid && !allow_empty {
@@ -869,7 +876,8 @@ pub(crate) fn cmd_commit<'a>(
                 "nothing to commit (stage changes with `bgit add` or pass `--allow-empty`)",
             ));
         }
-        (vec![prev], Some(pt))
+        parents.push_in(prev);
+        Some(pt)
     } else {
         if index.is_empty() && !allow_empty {
             return Err(io::Error::new(
@@ -877,7 +885,7 @@ pub(crate) fn cmd_commit<'a>(
                 "nothing to commit (stage files with `bgit add` or pass `--allow-empty`)",
             ));
         }
-        (Vec::new(), None)
+        None
     };
 
     let (name, email, ts) = resolve_identity(&repo_root)?;
@@ -942,9 +950,9 @@ fn diff_entry_bytes<'a>(
     store: &BgitDiskStore<'a>,
     (mode, oid): (u32, Oid),
     alloc: Alloc<'a>,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Scratch<'a, u8>> {
     if mode == 0o160000 {
-        return Ok(format!("Subproject commit {oid}\n").into_bytes());
+        return Ok(Scratch::from_slice_in(format!("Subproject commit {oid}\n").as_bytes(), alloc));
     }
     read_blob_bytes(store, oid, alloc)
 }
@@ -960,8 +968,8 @@ fn summarize_changed_entries<'a>(
         let old_b = a.map(|entry| diff_entry_bytes(store, entry, alloc)).transpose()?;
         let new_b = b.map(|entry| diff_entry_bytes(store, entry, alloc)).transpose()?;
         let (ins, del) = diff_line_stats(
-            old_b.as_deref().unwrap_or(b""),
-            new_b.as_deref().unwrap_or(b""),
+            old_b.as_ref().map(|buf| buf.as_slice()).unwrap_or(b""),
+            new_b.as_ref().map(|buf| buf.as_slice()).unwrap_or(b""),
         );
         total_ins = total_ins.checked_add(ins).ok_or_else(|| io::Error::other("insertion count overflow"))?;
         total_del = total_del.checked_add(del).ok_or_else(|| io::Error::other("deletion count overflow"))?;
@@ -973,24 +981,66 @@ fn summarize_changed_entries<'a>(
 // 5. `bgit diff` & 6. `bgit show`
 // ============================================================================
 
+fn dirty_worktree<'a>(
+    repo_root: &Path,
+    filters: &[String],
+    alloc: Alloc<'a>,
+) -> io::Result<Scratch<'a, (WritableIndexEntry, Option<Vec<u8>>)>> {
+    let mut dirty = Scratch::new_in(alloc);
+    match crate::fsmonitor::try_diff_candidates(repo_root, alloc)? {
+        Some(crate::fsmonitor::DiffFastPath::Clean) => {}
+        Some(crate::fsmonitor::DiffFastPath::Candidates(mut cands)) => {
+            let mut paths = BTreeSet::new();
+            cands.reverse();
+            while let Some(entry) = cands.pop() {
+                if let Some(bytes) = check_worktree_entry_dirty(repo_root, &entry)? {
+                    paths.insert(entry.path.clone());
+                    if path_matches_filters(&entry.path, filters) {
+                        dirty.push_in((entry, bytes));
+                    }
+                }
+            }
+            crate::fsmonitor::update_diff_known_dirty(repo_root, paths)?;
+        }
+        None => {
+            let scan_gen = crate::fsmonitor::begin_full_scan(repo_root)?;
+            let idx = load_index(repo_root, alloc)?;
+            let full = filters.is_empty() || crate::fsmonitor::is_watching(repo_root)?;
+            let scan_filters: &[String] = if full { &[] } else { filters };
+            let entries = collect_dirty_worktree_entries(repo_root, &idx, scan_filters, alloc)?;
+            if full {
+                let paths = entries.iter().map(|(e, _)| e.path.clone()).collect();
+                crate::fsmonitor::record_diff_baseline(repo_root, paths, scan_gen)?;
+            }
+            for (entry, bytes) in entries {
+                if !full || path_matches_filters(&entry.path, filters) {
+                    dirty.push_in((entry.clone(), bytes));
+                }
+            }
+        }
+    }
+    Ok(dirty)
+}
+
 /// Scans `index` entries against the working tree IN PARALLEL across CPU cores using the index
 /// stat cache (`mtime`, `size`, `ino`, `mode`), skipping stat-clean files with zero file reads!
 fn collect_dirty_worktree_entries<'a>(
     repo_root: &Path,
     index: &'a BTreeMap<String, WritableIndexEntry>,
     filters: &[String],
+    alloc: Alloc<'_>,
 ) -> io::Result<Vec<(&'a WritableIndexEntry, Option<Vec<u8>>)>> {
-    let candidates: Vec<&WritableIndexEntry> = index
-        .values()
-        .filter(|e| path_matches_filters(&e.path, filters))
-        .collect();
+    let mut candidates = Scratch::new_in(alloc);
+    with alloc = alloc {
+        candidates.extend_from_iter(index.values().filter(|e| path_matches_filters(&e.path, filters)));
+    }
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
     if candidates.len() < 128 || workers <= 1 {
         let mut dirty = Vec::new();
-        for e in candidates {
+        for &e in &candidates {
             if let Some(d) = check_worktree_entry_dirty(repo_root, e)? {
                 dirty.push((e, d));
             }
@@ -998,11 +1048,11 @@ fn collect_dirty_worktree_entries<'a>(
         return Ok(dirty);
     }
     let chunk_sz = blaze_core::chunks_for(candidates.len(), workers);
-    let chunks: Vec<&[&WritableIndexEntry]> = candidates.chunks(chunk_sz).collect();
+    let chunks = candidates.chunks(chunk_sz);
     std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(chunks.len());
+        let mut handles = Scratch::with_capacity_in(chunks.len(), alloc);
         for chunk in chunks {
-            handles.push(std::thread::Builder::new().spawn_scoped(s, move || {
+            handles.push_in(std::thread::Builder::new().spawn_scoped(s, move || {
                 let mut local = Vec::new();
                 for &e in chunk {
                     if let Some(d) = check_worktree_entry_dirty(repo_root, e)? {
@@ -1046,7 +1096,7 @@ fn emit_diff_entry(
     name_status: bool,
     stat_only: bool,
     use_color: bool,
-    stat_rows: &mut Vec<(String, usize, usize)>,
+    stat_rows: &mut Scratch<'_, (String, usize, usize)>,
     out: &mut dyn Write,
 ) -> io::Result<()> {
     if old_bytes.is_none() && new_bytes.is_none() {
@@ -1063,7 +1113,7 @@ fn emit_diff_entry(
         writeln!(out, "{status}\t{path}")?;
     } else if stat_only {
         let (ins, del) = diff_line_stats(old_bytes.unwrap_or(b""), new_bytes.unwrap_or(b""));
-        stat_rows.push((path.to_owned(), ins, del));
+        stat_rows.push_in((path.to_owned(), ins, del));
     } else {
         let patch = format_unified_diff(path, old_bytes, new_bytes, use_color);
         write!(out, "{patch}")?;
@@ -1087,66 +1137,29 @@ pub(crate) fn cmd_diff<'a>(
     let (repo_root, store) = open_repo_from_cwd(cwd, alloc)?;
 
     // Parse optional revisions vs path filters.
-    let mut revs: Vec<String> = Vec::new();
-    let mut filters: Vec<String> = Vec::new();
+    let mut revs = Scratch::new_in(alloc);
+    let mut filters = Scratch::new_in(alloc);
     for &arg in pos {
         if revs.len() < 2
             && filters.is_empty()
             && (arg.contains("..") || store.resolve_commit(arg).map_err(|e| io::Error::other(format!("{e}")))?.is_some())
         {
-            revs.push(arg.to_owned());
+            revs.push_in(arg.to_owned());
         } else {
-            filters.push(to_repo_relative(&repo_root, cwd, arg)?);
+            filters.push_in(to_repo_relative(&repo_root, cwd, arg)?);
         }
     }
 
-    let mut stat_rows: Vec<(String, usize, usize)> = Vec::new();
+    let mut stat_rows = Scratch::new_in(alloc);
 
     // Fast path 1: Working tree vs Index (`bgit diff` with no revs and not `--staged`).
     // When an in-process FSEvents monitor (`blaze-shell`) is active, checks ONLY the K dirty paths
     // (0 index parsing when clean!); otherwise runs parallel stat-cache check across cores.
     if revs.is_empty() && !staged {
-        let dirty: Vec<(WritableIndexEntry, Option<Vec<u8>>)> =
-            match crate::fsmonitor::try_diff_candidates(&repo_root, alloc)? {
-                Some(crate::fsmonitor::DiffFastPath::Clean) => Vec::new(),
-                Some(crate::fsmonitor::DiffFastPath::Candidates(cands)) => {
-                    let mut all_dirty_paths = BTreeSet::new();
-                    let mut out = Vec::new();
-                    for e in cands {
-                        if let Some(d) = check_worktree_entry_dirty(&repo_root, &e)? {
-                            all_dirty_paths.insert(e.path.clone());
-                            if path_matches_filters(&e.path, &filters) {
-                                out.push((e, d));
-                            }
-                        }
-                    }
-                    crate::fsmonitor::update_diff_known_dirty(&repo_root, all_dirty_paths)?;
-                    out
-                }
-                None => {
-                    let scan_gen = crate::fsmonitor::begin_full_scan(&repo_root)?;
-                    let idx = load_index(&repo_root, alloc)?;
-                    let all_dirty = if filters.is_empty() || crate::fsmonitor::is_watching(&repo_root)? {
-                        let d = collect_dirty_worktree_entries(&repo_root, &idx, &[])?;
-                        let dirty_names: BTreeSet<String> =
-                            d.iter().map(|(e, _)| e.path.clone()).collect();
-                        crate::fsmonitor::record_diff_baseline(&repo_root, dirty_names, scan_gen)?;
-                        d.into_iter()
-                            .filter(|(e, _)| path_matches_filters(&e.path, &filters))
-                            .map(|(e, b)| (e.clone(), b))
-                            .collect()
-                    } else {
-                        collect_dirty_worktree_entries(&repo_root, &idx, &filters)?
-                            .into_iter()
-                            .map(|(e, b)| (e.clone(), b))
-                            .collect()
-                    };
-                    all_dirty
-                }
-            };
-        for (entry, new_opt) in dirty {
+        let dirty = dirty_worktree(&repo_root, &filters, alloc)?;
+        for (entry, new_opt) in &dirty {
             let old_opt = if name_only || name_status {
-                Some(Vec::new())
+                Some(Scratch::new_in(alloc))
             } else {
                 Some(read_blob_bytes(&store, entry.oid, alloc)?)
             };
@@ -1157,7 +1170,7 @@ pub(crate) fn cmd_diff<'a>(
             };
             emit_diff_entry(
                 &entry.path,
-                old_opt.as_deref(),
+                old_opt.as_ref().map(|buf| buf.as_slice()),
                 new_ref,
                 name_only,
                 name_status,
@@ -1215,24 +1228,24 @@ pub(crate) fn cmd_diff<'a>(
     };
 
     if let Some((lt, rt)) = tree_pair {
-        for (path, a, b) in diff_trees_changed(&store, Some(lt), Some(rt), alloc)? {
+        for (path, a, b) in &diff_trees_changed(&store, Some(lt), Some(rt), alloc)? {
             if !path_matches_filters(&path, &filters) {
                 continue;
             }
             let old_b = if name_only || name_status {
-                a.map(|_| Vec::new())
+                a.map(|_| Scratch::new_in(alloc))
             } else {
                 a.map(|entry| diff_entry_bytes(&store, entry, alloc)).transpose()?
             };
             let new_b = if name_only || name_status {
-                b.map(|_| vec![1u8])
+                b.map(|_| Scratch::new_in(alloc))
             } else {
                 b.map(|entry| diff_entry_bytes(&store, entry, alloc)).transpose()?
             };
             emit_diff_entry(
                 &path,
-                old_b.as_deref(),
-                new_b.as_deref(),
+                old_b.as_ref().map(|buf| buf.as_slice()),
+                new_b.as_ref().map(|buf| buf.as_slice()),
                 name_only,
                 name_status,
                 stat_only,
@@ -1280,19 +1293,19 @@ pub(crate) fn cmd_diff<'a>(
                 continue;
             }
             let old_b = if name_only || name_status {
-                left.map(|_| Vec::new())
+                left.map(|_| Scratch::new_in(alloc))
             } else {
                 left.map(|entry| diff_entry_bytes(&store, entry, alloc)).transpose()?
             };
             let new_b = if name_only || name_status {
-                right.map(|_| vec![1u8])
+                right.map(|_| Scratch::new_in(alloc))
             } else {
                 right.map(|entry| diff_entry_bytes(&store, entry, alloc)).transpose()?
             };
             emit_diff_entry(
                 path,
-                old_b.as_deref(),
-                new_b.as_deref(),
+                old_b.as_ref().map(|buf| buf.as_slice()),
+                new_b.as_ref().map(|buf| buf.as_slice()),
                 name_only,
                 name_status,
                 stat_only,
@@ -1331,7 +1344,7 @@ pub(crate) fn cmd_diff<'a>(
             let old_b = left.map(|entry| diff_entry_bytes(&store, entry, alloc)).transpose()?;
             emit_diff_entry(
                 path,
-                old_b.as_deref(),
+                old_b.as_ref().map(|buf| buf.as_slice()),
                 new_bytes.as_deref(),
                 name_only,
                 name_status,
@@ -1367,9 +1380,10 @@ fn write_diffstat(
         tot_del = tot_del.checked_add(*del).ok_or_else(|| io::Error::other("deletion count overflow"))?;
         let tot = ins.checked_add(*del).ok_or_else(|| io::Error::other("line count overflow"))?;
         // Round each bar to the nearest column, giving insertions priority on ties.
+        let denominator = u128::try_from(tot.max(40)).map_err(io::Error::other)?;
         let width = |lines: usize| {
-            let denominator = tot.max(40) as u128;
-            usize::try_from((lines as u128 * 40 + denominator / 2) / denominator)
+            let lines = u128::try_from(lines).map_err(io::Error::other)?;
+            usize::try_from((lines * 40 + denominator / 2) / denominator)
                 .map_err(io::Error::other)
         };
         let plus_n = width(*ins)?;
@@ -1447,7 +1461,7 @@ pub(crate) fn cmd_show<'a>(
         }
         Some(ObjectKind::Commit) => {
             let parsed = Commit::parse(&buf)
-                .map_err(|(_, why)| io::Error::new(io::ErrorKind::InvalidData, format!("{why:?}")))?;
+                .map_err(commit_parse_error)?;
             let text = core::str::from_utf8(&buf).unwrap_or("");
             let (yellow, reset) = if use_color { ("\x1b[33m", "\x1b[0m") } else { ("", "") };
             writeln!(io.out, "{yellow}commit {oid}{reset}")?;
@@ -1472,10 +1486,11 @@ pub(crate) fn cmd_show<'a>(
                 Some(p) => Some(read_commit_tree(&store, p, alloc)?),
                 None => None,
             };
-            let changed = diff_trees_changed(&store, parent_tree, Some(parsed.tree), alloc)?;
+            let mut changed = diff_trees_changed(&store, parent_tree, Some(parsed.tree), alloc)?;
 
-            let mut stat_rows = Vec::new();
-            for (path, a, b) in changed {
+            let mut stat_rows = Scratch::new_in(alloc);
+            changed.reverse();
+            while let Some((path, a, b)) = changed.pop() {
                 if name_only {
                     writeln!(io.out, "{path}")?;
                     continue;
@@ -1484,15 +1499,20 @@ pub(crate) fn cmd_show<'a>(
                 let new_b = b.map(|entry| diff_entry_bytes(&store, entry, alloc)).transpose()?;
                 if stat_only {
                     let (ins, del) = diff_line_stats(
-                        old_b.as_deref().unwrap_or(b""),
-                        new_b.as_deref().unwrap_or(b""),
+                        old_b.as_ref().map(|buf| buf.as_slice()).unwrap_or(b""),
+                        new_b.as_ref().map(|buf| buf.as_slice()).unwrap_or(b""),
                     );
-                    stat_rows.push((path, ins, del));
+                    stat_rows.push_in((path, ins, del));
                 } else {
                     write!(
                         io.out,
                         "{}",
-                        format_unified_diff(&path, old_b.as_deref(), new_b.as_deref(), use_color)
+                        format_unified_diff(
+                            &path,
+                            old_b.as_ref().map(|buf| buf.as_slice()),
+                            new_b.as_ref().map(|buf| buf.as_slice()),
+                            use_color,
+                        )
                     )?;
                 }
             }
@@ -1619,9 +1639,9 @@ fn restore_paths_inner<'a>(
     alloc: Alloc<'a>,
     _io: &mut IoStreams<'_>,
 ) -> io::Result<()> {
-    let mut filters = Vec::with_capacity(paths.len());
+    let mut filters = Scratch::with_capacity_in(paths.len(), alloc);
     for &p in paths {
-        filters.push(to_repo_relative(repo_root, cwd, p)?);
+        filters.push_in(to_repo_relative(repo_root, cwd, p)?);
     }
 
     let mut index = load_index(repo_root, alloc)?;
@@ -1642,16 +1662,7 @@ fn restore_paths_inner<'a>(
 
     if restore_staged {
         let src = source_tree_map.as_ref().ok_or_else(|| io::Error::other("missing staged restore tree"))?;
-        let existing_keys: Vec<String> = index
-            .keys()
-            .filter(|p| path_matches_filters(p, &filters))
-            .cloned()
-            .collect();
-        for k in existing_keys {
-            if !src.contains_key(&k) {
-                index.remove(&k);
-            }
-        }
+        index.retain(|p, _| !path_matches_filters(p, &filters) || src.contains_key(p));
         for (p, &(mode, oid)) in src {
             if path_matches_filters(p, &filters) {
                 index.insert(p.clone(), WritableIndexEntry::from_tree(p, mode, oid));
@@ -1720,7 +1731,7 @@ pub(crate) fn cmd_rm<'a>(
     }
     let (repo_root, store) = open_repo_from_cwd(cwd, alloc)?;
     let mut index = load_index(&repo_root, alloc)?;
-    let mut filters = Vec::with_capacity(pos.len());
+    let mut filters = Scratch::with_capacity_in(pos.len(), alloc);
     for &p in pos {
         let rel = to_repo_relative(&repo_root, cwd, p)?;
         if !recursive && worktree_type(&repo_root, &rel)?.is_some_and(|ty| ty.is_dir()) {
@@ -1729,14 +1740,13 @@ pub(crate) fn cmd_rm<'a>(
                 format!("not removing '{p}' recursively without -r"),
             ));
         }
-        filters.push(rel);
+        filters.push_in(rel);
     }
 
-    let targets: Vec<String> = index
-        .keys()
-        .filter(|p| path_matches_filters(p, &filters))
-        .cloned()
-        .collect();
+    let mut targets = Scratch::new_in(alloc);
+    with alloc = alloc {
+        targets.extend_from_iter(index.keys().filter(|p| path_matches_filters(p, &filters)).cloned());
+    }
     if targets.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -1768,10 +1778,10 @@ pub(crate) fn cmd_rm<'a>(
             }
         }
     }
-    for rel in targets {
-        index.remove(&rel);
+    for rel in &targets {
+        index.remove(rel);
         if !cached {
-            let full = worktree_target(&repo_root, &rel)?;
+            let full = worktree_target(&repo_root, rel)?;
             remove_file_if_present(&full, FsOp::RemoveFile)?;
             prune_empty_parents(&repo_root, full.parent())?;
         }
@@ -1875,12 +1885,12 @@ pub(crate) fn cmd_tag<'a>(
         let mut refs = Scratch::new_in(alloc);
         with alloc = alloc { store.list_refs_into("refs/tags/", &mut refs) }
             .map_err(|e| io::Error::other(format!("{e}")))?;
-        let mut names: Vec<String> = refs
-            .iter()
-            .filter_map(|r| r.name.as_str().strip_prefix("refs/tags/").map(str::to_owned))
-            .collect();
+        let mut names = Scratch::new_in(alloc);
+        with alloc = alloc {
+            names.extend_from_iter(refs.iter().filter_map(|r| r.name.as_str().strip_prefix("refs/tags/")));
+        }
         names.sort();
-        for name in names {
+        for name in &names {
             writeln!(io.out, "{name}")?;
         }
         return Ok(());
@@ -2012,7 +2022,7 @@ pub(crate) fn cmd_show_ref<'a>(
     let mut refs = Scratch::new_in(alloc);
     with alloc = alloc { store.list_refs_into("refs/", &mut refs) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
-    let mut rows: Vec<(String, Oid)> = Vec::new();
+    let mut rows = Scratch::new_in(alloc);
     for r in &refs {
         let name = r.name.as_str();
         if heads && !name.starts_with("refs/heads/") {
@@ -2026,11 +2036,11 @@ pub(crate) fn cmd_show_ref<'a>(
             RefTarget::Symbolic(_) => store.resolve_ref(name).map_err(|e| io::Error::other(format!("{e}")))?,
         };
         if let Some(o) = oid {
-            rows.push((name.to_owned(), o));
+            rows.push_in((name.to_owned(), o));
         }
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, oid) in rows {
+    for (name, oid) in &rows {
         if hash_only {
             writeln!(io.out, "{oid}")?;
         } else {
@@ -2214,13 +2224,13 @@ fn stash_log_path(repo_root: &Path) -> PathBuf {
 
 const MAX_STASH_LOG: u64 = 16 * 1024 * 1024;
 
-fn read_stash_entries(repo_root: &Path) -> io::Result<Vec<(Oid, String)>> {
+fn read_stash_entries<'a>(repo_root: &Path, alloc: Alloc<'a>) -> io::Result<Scratch<'a, (Oid, String)>> {
     let raw = match crate::read_bounded_text(&stash_log_path(repo_root), MAX_STASH_LOG) {
         Ok(raw) => raw,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Scratch::new_in(alloc)),
         Err(e) => return Err(e),
     };
-    let mut out = Vec::new();
+    let mut out = Scratch::new_in(alloc);
     for (i, line) in raw.lines().enumerate() {
         let invalid = || io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2228,7 +2238,7 @@ fn read_stash_entries(repo_root: &Path) -> io::Result<Vec<(Oid, String)>> {
         );
         let (hex, msg) = line.split_once(' ').ok_or_else(invalid)?;
         let oid = Oid::parse_hex(hex.as_bytes()).ok_or_else(invalid)?;
-        out.push((oid, msg.to_owned()));
+        out.push_in((oid, msg.to_owned()));
     }
     Ok(out)
 }
@@ -2268,7 +2278,10 @@ pub(crate) fn cmd_stash<'a>(
             let mut wt_flat: BTreeMap<String, (u32, Oid)> = BTreeMap::new();
             let mut wt_files: BTreeSet<String> = index.keys().cloned().collect();
             if include_untracked {
-                wt_files.extend(walk_working_tree(&repo_root, false, alloc)?);
+                let mut files = walk_working_tree(&repo_root, false, alloc)?;
+                while let Some(file) = files.pop() {
+                    wt_files.insert(file);
+                }
             }
             for rel in wt_files {
                 let full = worktree_target(&repo_root, &rel)?;
@@ -2330,8 +2343,10 @@ pub(crate) fn cmd_stash<'a>(
                 .write_object(ObjectKind::Commit, &cbuf)
                 .map_err(|e| io::Error::other(format!("{e}")))?;
 
-            let mut entries = read_stash_entries(&repo_root)?;
-            entries.insert(0, (stash_oid, label.lines().next().unwrap_or("").to_owned()));
+            let mut entries = read_stash_entries(&repo_root, alloc)?;
+            with alloc = alloc {
+                entries.insert_shift(0, (stash_oid, label.lines().next().unwrap_or("").to_owned()));
+            }
             // Only push grows the log. Budget the 40 hex digits, space and newline
             // per entry before publishing the new stash ref.
             let mut remaining = usize::try_from(MAX_STASH_LOG).map_err(io::Error::other)?;
@@ -2351,7 +2366,7 @@ pub(crate) fn cmd_stash<'a>(
             Ok(())
         }
         "list" => {
-            let entries = read_stash_entries(&repo_root)?;
+            let entries = read_stash_entries(&repo_root, alloc)?;
             for (idx, (_, msg)) in entries.iter().enumerate() {
                 writeln!(io.out, "stash@{{{idx}}}: {msg}")?;
             }
@@ -2359,7 +2374,7 @@ pub(crate) fn cmd_stash<'a>(
         }
         "apply" | "pop" => {
             let idx = parse_stash_index(matches.positional(0))?;
-            let mut entries = read_stash_entries(&repo_root)?;
+            let mut entries = read_stash_entries(&repo_root, alloc)?;
             let (stash_oid, msg) = entries.get(idx).cloned().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -2371,7 +2386,7 @@ pub(crate) fn cmd_stash<'a>(
             let head_flat = head_flat_tree(&store, alloc)?;
             checkout_tree_to_worktree(&repo_root, &store, &head_flat, &stash_flat, false, alloc)?;
             if sub == "pop" {
-                entries.remove(idx);
+                entries.remove_shift(idx);
                 write_stash_entries(&repo_root, &entries)?;
                 let top = entries.first().map(|(o, _)| *o).unwrap_or(ZERO_OID);
                 apply_single_ref_update(&mut store, &repo_root, "refs/stash", top, alloc)?;
@@ -2381,14 +2396,14 @@ pub(crate) fn cmd_stash<'a>(
         }
         "drop" => {
             let idx = parse_stash_index(matches.positional(0))?;
-            let mut entries = read_stash_entries(&repo_root)?;
+            let mut entries = read_stash_entries(&repo_root, alloc)?;
             if idx >= entries.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("stash@{{{idx}}} does not exist"),
                 ));
             }
-            let (oid, _) = entries.remove(idx);
+            let (oid, _) = entries.remove_shift(idx);
             write_stash_entries(&repo_root, &entries)?;
             let top = entries.first().map(|(o, _)| *o).unwrap_or(ZERO_OID);
             apply_single_ref_update(&mut store, &repo_root, "refs/stash", top, alloc)?;
@@ -2397,7 +2412,7 @@ pub(crate) fn cmd_stash<'a>(
         }
         "show" => {
             let idx = parse_stash_index(matches.positional(0))?;
-            let entries = read_stash_entries(&repo_root)?;
+            let entries = read_stash_entries(&repo_root, alloc)?;
             let (stash_oid, _) = entries.get(idx).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, format!("stash@{{{idx}}} does not exist"))
             })?;
@@ -2405,7 +2420,7 @@ pub(crate) fn cmd_stash<'a>(
             (with alloc = alloc { store.read_object_into(stash_oid, &mut buf) })
                 .map_err(|e| io::Error::other(format!("{e}")))?;
             let parsed = Commit::parse(&buf)
-                .map_err(|(_, why)| io::Error::new(io::ErrorKind::InvalidData, format!("{why:?}")))?;
+                .map_err(commit_parse_error)?;
             let base_flat = match parsed.parents().next() {
                 Some(p) => flatten_tree(&store, read_commit_tree(&store, p, alloc)?, alloc)?,
                 None => BTreeMap::new(),
@@ -2422,7 +2437,12 @@ pub(crate) fn cmd_stash<'a>(
                 write!(
                     io.out,
                     "{}",
-                    format_unified_diff(path, old_b.as_deref(), new_b.as_deref(), use_color)
+                    format_unified_diff(
+                        path,
+                        old_b.as_ref().map(|buf| buf.as_slice()),
+                        new_b.as_ref().map(|buf| buf.as_slice()),
+                        use_color,
+                    )
                 )?;
             }
             Ok(())
@@ -2526,7 +2546,7 @@ fn apply_commit_delta<'a>(
     (with alloc = alloc { store.read_object_into(&target_oid, &mut cbuf) })
         .map_err(|e| io::Error::other(format!("{e}")))?;
     let parsed = Commit::parse(&cbuf)
-        .map_err(|(_, why)| io::Error::new(io::ErrorKind::InvalidData, format!("{why:?}")))?;
+        .map_err(commit_parse_error)?;
     let orig_msg = commit_message(&cbuf)?.to_owned();
     let parent_tree = match parsed.parents().next() {
         Some(p) => Some(read_commit_tree(&store, p, alloc)?),
@@ -2626,14 +2646,14 @@ pub(crate) fn cmd_clean<'a>(
     let (repo_root, _store) = open_repo_from_cwd(cwd, alloc)?;
     let index = load_index(&repo_root, alloc)?;
     let wt_files = walk_working_tree(&repo_root, include_ignored, alloc)?;
-    for rel in wt_files {
-        if index.contains_key(&rel) || under_gitlink(&index, &rel) {
+    for rel in &wt_files {
+        if index.contains_key(rel) || under_gitlink(&index, rel) {
             continue;
         }
         if dry_run {
             writeln!(io.out, "Would remove {rel}")?;
         } else {
-            let full = worktree_target(&repo_root, &rel)?;
+            let full = worktree_target(&repo_root, rel)?;
             remove_file_if_present(&full, FsOp::RemoveFile)?;
             prune_empty_parents(&repo_root, full.parent())?;
             writeln!(io.out, "Removing {rel}")?;
@@ -2838,8 +2858,8 @@ pub(crate) fn query_branches_in_repo<'a>(
     with alloc = alloc { store.list_refs_into(ref_prefix, &mut refs) }
         .map_err(|e| io::Error::other(format!("{e}")))?;
 
-    let mut local: Vec<(String, Oid)> = Vec::new();
-    let mut remote: Vec<(String, Oid)> = Vec::new();
+    let mut local = Scratch::new_in(alloc);
+    let mut remote = Scratch::new_in(alloc);
     for r in &refs {
         let oid = match &r.target {
             RefTarget::Direct(o) => Some(*o),
@@ -2849,9 +2869,9 @@ pub(crate) fn query_branches_in_repo<'a>(
             continue;
         };
         if let Some(short) = r.name.as_str().strip_prefix("refs/heads/") {
-            local.push((short.to_owned(), oid));
+            local.push_in((short.to_owned(), oid));
         } else if let Some(short) = r.name.as_str().strip_prefix("refs/remotes/") {
-            remote.push((short.to_owned(), oid));
+            remote.push_in((short.to_owned(), oid));
         }
     }
     local.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2873,11 +2893,12 @@ pub(crate) fn query_branches_in_repo<'a>(
                 });
             }
         }
-        for (name, oid) in local {
+        for (name, oid) in local.as_mut_slice() {
+            let oid = *oid;
             let is_current = active.as_deref() == Some(name.as_str());
             let subject = read_commit_subject(store, oid, alloc)?;
             out.push(crate::BranchInfo {
-                name,
+                name: std::mem::take(name),
                 short_oid: ShortOid::from_oid(oid, 7).as_str().to_owned(),
                 oid: oid.to_string(),
                 subject,
@@ -2887,7 +2908,7 @@ pub(crate) fn query_branches_in_repo<'a>(
         }
     }
     if include_all || remotes_only {
-        for (name, oid) in remote {
+        for &(ref name, oid) in &remote {
             let subject = read_commit_subject(store, oid, alloc)?;
             out.push(crate::BranchInfo {
                 name: format!("remotes/{name}"),
@@ -2912,38 +2933,13 @@ pub(crate) fn query_diff_stat_in_repo<'a>(
 ) -> io::Result<Vec<crate::DiffStatEntry>> {
     let mut rows = Vec::new();
     if !staged {
-        let dirty: Vec<(WritableIndexEntry, Option<Vec<u8>>)> =
-            match crate::fsmonitor::try_diff_candidates(repo_root, alloc)? {
-                Some(crate::fsmonitor::DiffFastPath::Clean) => Vec::new(),
-                Some(crate::fsmonitor::DiffFastPath::Candidates(cands)) => {
-                    let mut all_dirty_paths = BTreeSet::new();
-                    let mut out = Vec::new();
-                    for e in cands {
-                        if let Some(d) = check_worktree_entry_dirty(repo_root, &e)? {
-                            all_dirty_paths.insert(e.path.clone());
-                            out.push((e, d));
-                        }
-                    }
-                    crate::fsmonitor::update_diff_known_dirty(repo_root, all_dirty_paths)?;
-                    out
-                }
-                None => {
-                    let scan_gen = crate::fsmonitor::begin_full_scan(repo_root)?;
-                    let idx = load_index(repo_root, alloc)?;
-                    let d = collect_dirty_worktree_entries(repo_root, &idx, &[])?;
-                    let dirty_names: BTreeSet<String> =
-                        d.iter().map(|(e, _)| e.path.clone()).collect();
-                    crate::fsmonitor::record_diff_baseline(repo_root, dirty_names, scan_gen)?;
-                    d.into_iter().map(|(e, b)| (e.clone(), b)).collect()
-                }
-            };
-        for (entry, new_opt) in dirty {
-            let old_opt = Some(read_blob_bytes(store, entry.oid, alloc)?);
+        let mut dirty = dirty_worktree(repo_root, &[], alloc)?;
+        for (entry, new_opt) in dirty.as_mut_slice() {
+            let old = read_blob_bytes(store, entry.oid, alloc)?;
             let status = if new_opt.is_none() { 'D' } else { 'M' };
-            let (ins, del) =
-                diff_line_stats(old_opt.as_deref().unwrap_or(b""), new_opt.as_deref().unwrap_or(b""));
+            let (ins, del) = diff_line_stats(old.as_slice(), new_opt.as_deref().unwrap_or(b""));
             rows.push(crate::DiffStatEntry {
-                path: entry.path,
+                path: std::mem::take(&mut entry.path),
                 status,
                 insertions: ins,
                 deletions: del,
@@ -2974,8 +2970,10 @@ pub(crate) fn query_diff_stat_in_repo<'a>(
         };
         let old_b = left_oid.map(|o| read_blob_bytes(store, o, alloc)).transpose()?;
         let new_b = right_oid.map(|o| read_blob_bytes(store, o, alloc)).transpose()?;
-        let (ins, del) =
-            diff_line_stats(old_b.as_deref().unwrap_or(b""), new_b.as_deref().unwrap_or(b""));
+        let (ins, del) = diff_line_stats(
+            old_b.as_ref().map(|buf| buf.as_slice()).unwrap_or(b""),
+            new_b.as_ref().map(|buf| buf.as_slice()).unwrap_or(b""),
+        );
         rows.push(crate::DiffStatEntry {
             path: path.to_owned(),
             status,

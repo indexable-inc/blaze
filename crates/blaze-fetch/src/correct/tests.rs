@@ -64,9 +64,8 @@ fn syn_1_parser_parse_is_kept_on_wasi_and_pinned_by_content() {
     let pinned = Table::read(&text, Cpu::SCALAR, alloc).unwrap_or_else(|error| panic!("{error}"));
     let row = pinned.find_text("syn", "1.0.109").expect("the syn row");
     let files = row.correct_crate("1.0.109", syn_file, Cpu::SCALAR, alloc).unwrap_or_else(|why| panic!("{why}"));
-    let counts: std::vec::Vec<(&str, usize)> = files.iter().map(|(path, c)| (*path, c.replaced.len())).collect();
-    assert_eq!(counts, [("src/buffer.rs", 1), ("src/export.rs", 1), ("src/lib.rs", 1), ("src/parse.rs", 1)]);
-    println!("syn row on its pinned bytes: {counts:?}");
+    let counts = files.iter().map(|(path, c)| (*path, c.replaced.len()));
+    assert!(counts.eq([("src/buffer.rs", 1), ("src/export.rs", 1), ("src/lib.rs", 1), ("src/parse.rs", 1)]));
 
     let unlisted = TABLE.replace("\"file\": \"src/export.rs\"", "\"file\": \"src/token.rs\"");
     let error = Table::read(&unlisted, Cpu::SCALAR, alloc).err().expect("refused");
@@ -113,6 +112,7 @@ impl MacroResult for proc_macro::TokenStream {
 "#;
 
 /// synstructure 0.13.2 src/macros.rs, its four gated sites (lines 10, 15, 84, 147).
+/// Only the predicates matter here. Functions stand in for the two gated exports.
 const MACROS_RS: &str = r#"pub use syn::{parse2, parse_str, DeriveInput};
 
 #[cfg(all(
@@ -130,19 +130,13 @@ pub use syn::parse;
     not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "wasi"))),
     feature = "proc-macro"
 ))]
-#[macro_export]
-macro_rules! decl_derive {
-    () => {};
-}
+pub fn decl_derive() {}
 
 #[cfg(all(
     not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "wasi"))),
     feature = "proc-macro"
 ))]
-#[macro_export]
-macro_rules! decl_attribute {
-    () => {};
-}
+pub fn decl_attribute() {}
 "#;
 
 const GATE: &str = r#"not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "wasi")))"#;
@@ -179,15 +173,17 @@ fn synstructure_seven_sites() {
     assert!(table.find_text("synstructure", "0.15.0").is_none());
     assert!(table.find_text("syn", "0.13.2").is_none());
     let files = row.correct_crate("0.13.2", file, Cpu::SCALAR, blaze_own::testing::heap().alloc()).expect("corrected");
-    let counts: std::vec::Vec<(&str, usize)> = files.iter().map(|(path, c)| (*path, c.replaced.len())).collect();
-    assert_eq!(counts, [("src/lib.rs", 3), ("src/macros.rs", 4)]);
+    let counts = files.iter().map(|(path, c)| (*path, c.replaced.len()));
+    assert!(counts.eq([("src/lib.rs", 3), ("src/macros.rs", 4)]));
     for (path, corrected) in files.iter() {
         let text = corrected.text.as_str();
         assert!(!text.contains("wasm32"), "{path} still gates on wasm32");
         assert!(text.contains("not(any())"), "{path}");
         let original = if *path == "src/lib.rs" { LIB_RS } else { MACROS_RS };
         for range in corrected.replaced.iter() {
-            assert_eq!(&original[range.start as usize..range.end as usize], &GATE[4..GATE.len() - 1]);
+            let start = usize::try_from(range.start).expect("fixture start");
+            let end = usize::try_from(range.end).expect("fixture end");
+            assert_eq!(&original[start..end], &GATE[4..GATE.len() - 1]);
         }
     }
 }

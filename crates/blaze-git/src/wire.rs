@@ -20,7 +20,7 @@ use core::alloc::Allocator;
 
 use blaze_git_fetch::{
     Kind as ObjectKind, Oid, PackLimits, oid_of,
-    pkt::{self, Lines, Pkt},
+    pkt::{self, Lines, Pkt, PktWhy},
 };
 use blaze_hash::BuildKeyHasher;
 use blaze_hash::cap::{Map, Set};
@@ -158,7 +158,7 @@ fn collect_with_boundary<'a, S: ObjectStore<'a> + ?Sized>(
     if wants.len() > limits.most_wants || haves.len() > limits.most_haves {
         return Err(wire_budget(0));
     }
-    let most = usize::try_from(limits.pack_limits().most_objects).map_err(|_| wire_budget(0))?;
+    let most = crate::index32(limits.pack_limits().most_objects);
     let mut seen = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
     let mut buf = Scratch::new();
     let mut commits = Scratch::new();
@@ -284,7 +284,7 @@ fn write_sideband(band: u8, payload: &[u8], out: &mut CodecVec<u8, impl Allocato
     // Max pkt-line payload is 65516; reserve 1 byte for band prefix.
     const CHUNK: usize = 65_500;
     for chunk in payload.chunks(CHUNK) {
-        pkt::line(&[&[band], chunk], out).map_err(|_| pkt_err(out.len()))?;
+        pkt::line(&[&[band], chunk], out).map_err(|why| packet_error(out.len(), why))?;
     }
     Ok(())
 }
@@ -319,11 +319,33 @@ fn advertised_refs<'a, S: RepoStore<'a> + ?Sized>(
 }
 
 fn wire_budget(at: usize) -> GitError {
-    GitError { file: GitFile::Wire, at: at as u64, kind: ErrorKind::BudgetExceeded }
+    GitError { file: GitFile::Wire, at: crate::offset(at), kind: ErrorKind::BudgetExceeded }
+}
+
+fn packet_error(at: usize, why: PktWhy) -> GitError {
+    match why {
+        PktWhy::Alloc(_) => wire_budget(at),
+        PktWhy::Remote | PktWhy::Unexpected => GitError {
+            file: GitFile::Wire, at: crate::offset(at), kind: ErrorKind::UnexpectedReply,
+        },
+        PktWhy::Length | PktWhy::Truncated | PktWhy::Band { .. } => pkt_err(at),
+    }
+}
+
+fn wire_text(bytes: &[u8], at: usize) -> Result<&str, GitError> {
+    core::str::from_utf8(bytes).map_err(|error| pkt_err(at + error.valid_up_to()))
+}
+
+fn number_error(at: usize, error: core::num::ParseIntError) -> GitError {
+    if matches!(error.kind(), core::num::IntErrorKind::PosOverflow) {
+        wire_budget(at)
+    } else {
+        pkt_err(at)
+    }
 }
 
 fn pkt_err(at: usize) -> GitError {
-    GitError { file: GitFile::Wire, at: at as u64, kind: ErrorKind::WireProtocol }
+    GitError { file: GitFile::Wire, at: crate::offset(at), kind: ErrorKind::WireProtocol }
 }
 
 // ---------------------------------------------------------------------------
@@ -338,15 +360,15 @@ impl UploadPackServer {
     pub fn advertise(transport: Transport, out: &mut CodecVec<u8, impl Allocator>) -> Result<(), GitError> {
         out.clear();
         if transport == Transport::Http {
-            pkt::data(b"# service=git-upload-pack\n", out).map_err(|_| pkt_err(0))?;
-            pkt::flush(out).map_err(|_| pkt_err(0))?;
+            pkt::data(b"# service=git-upload-pack\n", out).map_err(|why| packet_error(out.len(), why))?;
+            pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
         }
-        pkt::data(b"version 2\n", out).map_err(|_| pkt_err(0))?;
-        pkt::line(&[SERVER_AGENT, b"\n"], out).map_err(|_| pkt_err(0))?;
-        pkt::data(b"ls-refs=unborn\n", out).map_err(|_| pkt_err(0))?;
-        pkt::data(b"fetch=shallow wait-for-done\n", out).map_err(|_| pkt_err(0))?;
-        pkt::data(b"object-format=sha1\n", out).map_err(|_| pkt_err(0))?;
-        pkt::flush(out).map_err(|_| pkt_err(0))?;
+        pkt::data(b"version 2\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::line(&[SERVER_AGENT, b"\n"], out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::data(b"ls-refs=unborn\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::data(b"fetch=shallow wait-for-done\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::data(b"object-format=sha1\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
         Ok(())
     }
 
@@ -381,7 +403,7 @@ impl UploadPackServer {
         let mut command: Option<&[u8]> = None;
 
         loop {
-            match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
+            match lines.expect_line().map_err(|why| packet_error(lines.offset(), why))? {
                 Pkt::Data(line) => {
                     let t = pkt::text(line);
                     if let Some(cmd) = t.strip_prefix(b"command=") {
@@ -419,7 +441,7 @@ impl UploadPackServer {
                     let mut unborn = false;
                     let mut prefixes = Scratch::new();
                     loop {
-                        match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
+                        match lines.expect_line().map_err(|why| packet_error(lines.offset(), why))? {
                             Pkt::Flush => break,
                             Pkt::Data(arg) => {
                                 let t = pkt::text(arg);
@@ -433,7 +455,7 @@ impl UploadPackServer {
                                     if prefixes.len() >= limits.most_commands || pfx.len() > crate::MAX_PATH_BYTES {
                                         return Err(wire_budget(lines.offset()));
                                     }
-                                    prefixes.push(core::str::from_utf8(pfx).map_err(|_| pkt_err(lines.offset()))?);
+                                    prefixes.push(wire_text(pfx, lines.offset() - arg.len() + b"ref-prefix ".len())?);
                                 }
                             }
                             Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
@@ -453,7 +475,7 @@ impl UploadPackServer {
                     let mut ofs_delta = false;
 
                     loop {
-                        match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
+                        match lines.expect_line().map_err(|why| packet_error(lines.offset(), why))? {
                             Pkt::Flush => break,
                             Pkt::Data(arg) => {
                                 let t = pkt::text(arg);
@@ -476,8 +498,9 @@ impl UploadPackServer {
                                 } else if t == b"ofs-delta" {
                                     ofs_delta = true;
                                 } else if let Some(bytes) = t.strip_prefix(b"deepen ") {
-                                    let d = core::str::from_utf8(bytes).map_err(|_| pkt_err(lines.offset()))?
-                                        .parse::<u32>().map_err(|_| pkt_err(lines.offset()))?;
+                                    let at = lines.offset() - arg.len() + b"deepen ".len();
+                                    let d = wire_text(bytes, at)?.parse::<u32>()
+                                        .map_err(|error| number_error(at, error))?;
                                     if deepen.is_some() || d == 0 || !bytes.iter().all(u8::is_ascii_digit) {
                                         return Err(pkt_err(lines.offset()));
                                     }
@@ -499,21 +522,21 @@ impl UploadPackServer {
                                 common_haves.push(h);
                             }
                         }
-                        pkt::data(b"acknowledgments\n", out).map_err(|_| pkt_err(0))?;
+                        pkt::data(b"acknowledgments\n", out).map_err(|why| packet_error(out.len(), why))?;
                         if common_haves.is_empty() {
-                            pkt::data(b"NAK\n", out).map_err(|_| pkt_err(0))?;
-                            pkt::flush(out).map_err(|_| pkt_err(0))?;
+                            pkt::data(b"NAK\n", out).map_err(|why| packet_error(out.len(), why))?;
+                            pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
                             return Ok(());
                         }
                         for c in common_haves.iter() {
-                            pkt::line(&[b"ACK ", &c.hex(), b"\n"], out).map_err(|_| pkt_err(0))?;
+                            pkt::line(&[b"ACK ", &c.hex(), b"\n"], out).map_err(|why| packet_error(out.len(), why))?;
                         }
                         if wait_for_done {
-                            pkt::flush(out).map_err(|_| pkt_err(0))?;
+                            pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
                             return Ok(());
                         }
-                        pkt::data(b"ready\n", out).map_err(|_| pkt_err(0))?;
-                        pkt::delim(out).map_err(|_| pkt_err(0))?;
+                        pkt::data(b"ready\n", out).map_err(|why| packet_error(out.len(), why))?;
+                        pkt::delim(out).map_err(|why| packet_error(out.len(), why))?;
                     }
 
                     let mut closure = Scratch::new();
@@ -534,17 +557,17 @@ impl UploadPackServer {
                     )?;
                     // Optional shallow-info section if `deepen` was requested.
                     if !shallow_oids.is_empty() {
-                        pkt::data(b"shallow-info\n", out).map_err(|_| pkt_err(0))?;
+                        pkt::data(b"shallow-info\n", out).map_err(|why| packet_error(out.len(), why))?;
                         for s in shallow_oids.iter() {
                             pkt::line(&[b"shallow ", &s.hex(), b"\n"], out)
-                                .map_err(|_| pkt_err(0))?;
+                                .map_err(|why| packet_error(out.len(), why))?;
                         }
-                        pkt::delim(out).map_err(|_| pkt_err(0))?;
+                        pkt::delim(out).map_err(|why| packet_error(out.len(), why))?;
                     }
 
-                    pkt::data(b"packfile\n", out).map_err(|_| pkt_err(0))?;
+                    pkt::data(b"packfile\n", out).map_err(|why| packet_error(out.len(), why))?;
                     write_sideband(1, &pack_bytes, out)?;
-                    pkt::flush(out).map_err(|_| pkt_err(0))?;
+                    pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
                     Ok(())
                 }
                 Some(_) | None => Err(pkt_err(lines.offset())),
@@ -573,7 +596,7 @@ impl UploadPackServer {
                     if *oid == ZERO_OID {
                         return Err(pkt_err(0));
                     }
-                    pkt::line(&[&oid.hex(), b" HEAD\n"], out).map_err(|_| pkt_err(0))?;
+                    pkt::line(&[&oid.hex(), b" HEAD\n"], out).map_err(|why| packet_error(out.len(), why))?;
                 }
                 RefTarget::Symbolic(sym) => {
                     if !valid_ref_name(sym.as_str().as_bytes()) {
@@ -588,10 +611,10 @@ impl UploadPackServer {
                                 &[&resolved.hex(), b" HEAD symref-target:", sym.as_str().as_bytes(), b"\n"],
                                 out,
                             )
-                            .map_err(|_| pkt_err(0))?;
+                            .map_err(|why| packet_error(out.len(), why))?;
                         } else {
                             pkt::line(&[&resolved.hex(), b" HEAD\n"], out)
-                                .map_err(|_| pkt_err(0))?;
+                                .map_err(|why| packet_error(out.len(), why))?;
                         }
                     } else if unborn {
                         if symrefs {
@@ -599,9 +622,9 @@ impl UploadPackServer {
                                 &[b"unborn HEAD symref-target:", sym.as_str().as_bytes(), b"\n"],
                                 out,
                             )
-                            .map_err(|_| pkt_err(0))?;
+                            .map_err(|why| packet_error(out.len(), why))?;
                         } else {
-                            pkt::data(b"unborn HEAD\n", out).map_err(|_| pkt_err(0))?;
+                            pkt::data(b"unborn HEAD\n", out).map_err(|why| packet_error(out.len(), why))?;
                         }
                     }
                 }
@@ -644,12 +667,12 @@ impl UploadPackServer {
                 line.push(b'\n');
                 line
             };
-            pkt::data(&line, out).map_err(|_| pkt_err(0))?;
+            pkt::data(&line, out).map_err(|why| packet_error(out.len(), why))?;
             if out.len() + 4 > MAX_CONTROL_BYTES {
                 return Err(wire_budget(0));
             }
         }
-        pkt::flush(out).map_err(|_| pkt_err(0))?;
+        pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
         Ok(())
     }
 }
@@ -685,8 +708,8 @@ impl ReceivePackServer {
     ) -> Result<(), GitError> {
         out.clear();
         if transport == Transport::Http {
-            pkt::data(b"# service=git-receive-pack\n", out).map_err(|_| pkt_err(0))?;
-            pkt::flush(out).map_err(|_| pkt_err(0))?;
+            pkt::data(b"# service=git-receive-pack\n", out).map_err(|why| packet_error(out.len(), why))?;
+            pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
         }
         let refs = advertised_refs(store, alloc)?;
         let mut emitted = 0usize;
@@ -703,10 +726,10 @@ impl ReceivePackServer {
                     &[&oid.hex(), b" ", r.name.as_str().as_bytes(), b"\0", RECEIVE_CAPS, b"\n"],
                     out,
                 )
-                .map_err(|_| pkt_err(0))?;
+                .map_err(|why| packet_error(out.len(), why))?;
             } else {
                 pkt::line(&[&oid.hex(), b" ", r.name.as_str().as_bytes(), b"\n"], out)
-                    .map_err(|_| pkt_err(0))?;
+                    .map_err(|why| packet_error(out.len(), why))?;
             }
             emitted += 1;
             if out.len() + 4 > MAX_CONTROL_BYTES {
@@ -715,9 +738,9 @@ impl ReceivePackServer {
         }
         if emitted == 0 {
             pkt::line(&[&ZERO_OID.hex(), b" capabilities^{}\0", RECEIVE_CAPS, b"\n"], out)
-                .map_err(|_| pkt_err(0))?;
+                .map_err(|why| packet_error(out.len(), why))?;
         }
-        pkt::flush(out).map_err(|_| pkt_err(0))?;
+        pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
         Ok(())
     }
 
@@ -754,7 +777,7 @@ impl ReceivePackServer {
             let mut any_non_delete = false;
 
             loop {
-                match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
+                match lines.expect_line().map_err(|why| packet_error(lines.offset(), why))? {
                     Pkt::Flush => break,
                     Pkt::Data(line) => {
                         if updates.len() >= limits.most_commands || lines.offset() > MAX_CONTROL_BYTES {
@@ -785,7 +808,7 @@ impl ReceivePackServer {
                         }
                         let old_oid = Oid::parse_hex(old).ok_or_else(bad)?;
                         let new_oid = Oid::parse_hex(new).ok_or_else(bad)?;
-                        let ref_str = core::str::from_utf8(name).map_err(|_| bad())?;
+                        let ref_str = wire_text(name, lines.offset() - line.len() + cmd_part.len() - name.len())?;
                         if !valid_ref_name(ref_str.as_bytes()) || !names.0.insert(ref_str) {
                             return Err(pkt_err(lines.offset()));
                         }
@@ -816,7 +839,7 @@ impl ReceivePackServer {
             let mut unpack_err_msg: &[u8] = b"";
 
             if !pack_slice.is_empty() {
-                if pack_slice.len() as u64 > limits.most_pack_bytes {
+                if crate::offset(pack_slice.len()) > limits.most_pack_bytes {
                     return Err(wire_budget(lines.offset()));
                 }
                 match unpack_pack_into_store_planted(pack_slice, store, limits.pack_limits(), alloc, plant) {
@@ -844,7 +867,7 @@ impl ReceivePackServer {
 
             let mut report_raw = CodecVec::new_in(alloc);
             if unpack_ok {
-                pkt::data(b"unpack ok\n", &mut report_raw).map_err(|_| pkt_err(0))?;
+                pkt::data(b"unpack ok\n", &mut report_raw).map_err(|why| packet_error(report_raw.len(), why))?;
                 let statuses = store.apply_ref_updates(&updates, want_atomic, alloc)?;
                 if statuses.len() != updates.len() {
                     return Err(pkt_err(lines.offset()));
@@ -865,7 +888,7 @@ impl ReceivePackServer {
                                 )))?;
                             }
                             pkt::line(&[b"ok ", u.name.as_str().as_bytes(), b"\n"], &mut report_raw)
-                                .map_err(|_| pkt_err(0))?;
+                                .map_err(|why| packet_error(report_raw.len(), why))?;
                         }
                         RefUpdateStatus::CasMismatch { .. } => {
                             handled.rejected_refs += 1;
@@ -873,7 +896,7 @@ impl ReceivePackServer {
                                 &[b"ng ", u.name.as_str().as_bytes(), b" non-fast-forward or stale old oid\n"],
                                 &mut report_raw,
                             )
-                            .map_err(|_| pkt_err(0))?;
+                            .map_err(|why| packet_error(report_raw.len(), why))?;
                         }
                         RefUpdateStatus::InvalidName => {
                             handled.rejected_refs += 1;
@@ -881,7 +904,7 @@ impl ReceivePackServer {
                                 &[b"ng ", u.name.as_str().as_bytes(), b" invalid ref name\n"],
                                 &mut report_raw,
                             )
-                            .map_err(|_| pkt_err(0))?;
+                            .map_err(|why| packet_error(report_raw.len(), why))?;
                         }
                         RefUpdateStatus::RejectedAtomic => {
                             handled.rejected_refs += 1;
@@ -889,24 +912,24 @@ impl ReceivePackServer {
                                 &[b"ng ", u.name.as_str().as_bytes(), b" atomic push failed\n"],
                                 &mut report_raw,
                             )
-                            .map_err(|_| pkt_err(0))?;
+                            .map_err(|why| packet_error(report_raw.len(), why))?;
                         }
                     }
                 }
             } else {
-                handled.rejected_refs = u32::try_from(updates.len()).map_err(|_| wire_budget(lines.offset()))?;
-                pkt::data(unpack_err_msg, &mut report_raw).map_err(|_| pkt_err(0))?;
+                handled.rejected_refs = crate::narrow(updates.len(), wire_budget(lines.offset()))?;
+                pkt::data(unpack_err_msg, &mut report_raw).map_err(|why| packet_error(report_raw.len(), why))?;
                 for u in updates.iter() {
                     pkt::line(&[b"ng ", u.name.as_str().as_bytes(), b" unpacker error\n"], &mut report_raw)
-                        .map_err(|_| pkt_err(0))?;
+                        .map_err(|why| packet_error(report_raw.len(), why))?;
                 }
             }
-            pkt::flush(&mut report_raw).map_err(|_| pkt_err(0))?;
+            pkt::flush(&mut report_raw).map_err(|why| packet_error(report_raw.len(), why))?;
 
             if want_report_status {
                 if want_sideband {
                     write_sideband(1, &report_raw, out)?;
-                    pkt::flush(out).map_err(|_| pkt_err(0))?;
+                    pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
                 } else {
                     out.extend_from_slice(&report_raw);
                 }
@@ -979,22 +1002,22 @@ impl WireClient {
         if prefixes.len() > WireLimits::SHIPPED.most_commands {
             return Err(wire_budget(0));
         }
-        pkt::data(b"command=ls-refs\n", out).map_err(|_| pkt_err(0))?;
-        pkt::line(&[SERVER_AGENT, b"\n"], out).map_err(|_| pkt_err(0))?;
-        pkt::data(b"object-format=sha1\n", out).map_err(|_| pkt_err(0))?;
-        pkt::delim(out).map_err(|_| pkt_err(0))?;
-        pkt::data(b"peel\n", out).map_err(|_| pkt_err(0))?;
-        pkt::data(b"symrefs\n", out).map_err(|_| pkt_err(0))?;
+        pkt::data(b"command=ls-refs\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::line(&[SERVER_AGENT, b"\n"], out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::data(b"object-format=sha1\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::delim(out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::data(b"peel\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::data(b"symrefs\n", out).map_err(|why| packet_error(out.len(), why))?;
         for p in prefixes {
             if p.len() > crate::MAX_PATH_BYTES {
                 return Err(wire_budget(0));
             }
-            pkt::line(&[b"ref-prefix ", p.as_bytes(), b"\n"], out).map_err(|_| pkt_err(0))?;
+            pkt::line(&[b"ref-prefix ", p.as_bytes(), b"\n"], out).map_err(|why| packet_error(out.len(), why))?;
             if out.len() + 4 > MAX_CONTROL_BYTES {
                 return Err(wire_budget(0));
             }
         }
-        pkt::flush(out).map_err(|_| pkt_err(0))?;
+        pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
         Ok(())
     }
 
@@ -1009,7 +1032,7 @@ impl WireClient {
         let mut out = Scratch::new();
         let mut saw_head = false;
         loop {
-            match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
+            match lines.expect_line().map_err(|why| packet_error(lines.offset(), why))? {
                 Pkt::Flush => break,
                 Pkt::Data(line) => {
                     let t = pkt::text(line);
@@ -1021,7 +1044,8 @@ impl WireClient {
                         Some(Oid::parse_hex(first).filter(|oid| *oid != ZERO_OID).ok_or_else(|| pkt_err(lines.offset()))?)
                     };
                     let name_b = parts.next().ok_or_else(|| pkt_err(lines.offset()))?;
-                    let name_s = core::str::from_utf8(name_b).map_err(|_| pkt_err(lines.offset()))?;
+                    let name_at = lines.offset() - line.len() + first.len() + 1;
+                    let name_s = wire_text(name_b, name_at)?;
                     // The server emits HEAD separately from its bounded refs list.
                     if name_s == "HEAD" {
                         if saw_head {
@@ -1035,9 +1059,11 @@ impl WireClient {
                     }
                     let mut symref_target = None;
                     let mut peeled = None;
+                    let mut attr_end = name_at + name_b.len();
                     for attr in parts {
+                        attr_end += 1 + attr.len();
                         if let Some(sym) = attr.strip_prefix(b"symref-target:") {
-                            let s = core::str::from_utf8(sym).map_err(|_| pkt_err(lines.offset()))?;
+                            let s = wire_text(sym, attr_end - sym.len())?;
                             if symref_target.is_some() || !valid_ref_name(sym) {
                                 return Err(pkt_err(lines.offset()));
                             }
@@ -1078,32 +1104,32 @@ impl WireClient {
         if wants.len() > WireLimits::SHIPPED.most_wants || haves.len() > WireLimits::SHIPPED.most_haves {
             return Err(wire_budget(0));
         }
-        pkt::data(b"command=fetch\n", out).map_err(|_| pkt_err(0))?;
-        pkt::line(&[SERVER_AGENT, b"\n"], out).map_err(|_| pkt_err(0))?;
-        pkt::data(b"object-format=sha1\n", out).map_err(|_| pkt_err(0))?;
-        pkt::delim(out).map_err(|_| pkt_err(0))?;
+        pkt::data(b"command=fetch\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::line(&[SERVER_AGENT, b"\n"], out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::data(b"object-format=sha1\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::delim(out).map_err(|why| packet_error(out.len(), why))?;
         if thin_pack {
-            pkt::data(b"thin-pack\n", out).map_err(|_| pkt_err(0))?;
+            pkt::data(b"thin-pack\n", out).map_err(|why| packet_error(out.len(), why))?;
         }
-        pkt::data(b"ofs-delta\n", out).map_err(|_| pkt_err(0))?;
-        pkt::data(b"no-progress\n", out).map_err(|_| pkt_err(0))?;
+        pkt::data(b"ofs-delta\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::data(b"no-progress\n", out).map_err(|why| packet_error(out.len(), why))?;
         if let Some(spec) = filter.filter(|s| !s.is_empty()) {
-            pkt::line(&[b"filter ", spec.as_bytes(), b"\n"], out).map_err(|_| pkt_err(0))?;
+            pkt::line(&[b"filter ", spec.as_bytes(), b"\n"], out).map_err(|why| packet_error(out.len(), why))?;
         }
         for w in wants {
-            pkt::line(&[b"want ", &w.hex(), b"\n"], out).map_err(|_| pkt_err(0))?;
+            pkt::line(&[b"want ", &w.hex(), b"\n"], out).map_err(|why| packet_error(out.len(), why))?;
         }
         for h in haves {
-            pkt::line(&[b"have ", &h.hex(), b"\n"], out).map_err(|_| pkt_err(0))?;
+            pkt::line(&[b"have ", &h.hex(), b"\n"], out).map_err(|why| packet_error(out.len(), why))?;
         }
         if let Some(d) = deepen {
             let mut digits = [0u8; 10];
-            let depth = usize::try_from(d.max(1)).map_err(|_| wire_budget(0))?;
+            let depth = crate::index32(d.max(1));
             let decimal = format_usize_dec(depth, &mut digits);
-            pkt::line(&[b"deepen ", decimal, b"\n"], out).map_err(|_| pkt_err(0))?;
+            pkt::line(&[b"deepen ", decimal, b"\n"], out).map_err(|why| packet_error(out.len(), why))?;
         }
-        pkt::data(b"done\n", out).map_err(|_| pkt_err(0))?;
-        pkt::flush(out).map_err(|_| pkt_err(0))?;
+        pkt::data(b"done\n", out).map_err(|why| packet_error(out.len(), why))?;
+        pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
         Ok(())
     }
 
@@ -1127,7 +1153,7 @@ impl WireClient {
         let limits = limits.bounded();
         let mut pack = CodecVec::new_in(alloc);
         blaze_git_fetch::fetched_pack(body, limits.most_pack_bytes, &mut pack)
-            .map_err(|_| pkt_err(0))?;
+            .map_err(|why| packet_error(0, why))?;
         unpack_pack_into_store_planted(&pack, store, limits.pack_limits(), alloc, NoPlant)
     }
 
@@ -1139,12 +1165,12 @@ impl WireClient {
             return Err(wire_budget(0));
         }
         let mut lines = Lines::new(body);
-        let mut first = lines.expect_line().map_err(|_| pkt_err(lines.offset()))?;
+        let mut first = lines.expect_line().map_err(|why| packet_error(lines.offset(), why))?;
         if matches!(first, Pkt::Data(line) if pkt::text(line) == b"# service=git-receive-pack") {
-            if lines.expect_line().map_err(|_| pkt_err(lines.offset()))? != Pkt::Flush {
+            if lines.expect_line().map_err(|why| packet_error(lines.offset(), why))? != Pkt::Flush {
                 return Err(pkt_err(lines.offset()));
             }
-            first = lines.expect_line().map_err(|_| pkt_err(lines.offset()))?;
+            first = lines.expect_line().map_err(|why| packet_error(lines.offset(), why))?;
         }
 
         let mut advert = ReceivePackAdvert {
@@ -1189,8 +1215,7 @@ impl WireClient {
                         let oid = ref_part.get(..40).and_then(Oid::parse_hex)
                             .ok_or_else(|| pkt_err(lines.offset()))?;
                         let name = ref_part.get(41..).ok_or_else(|| pkt_err(lines.offset()))?;
-                        let name_s = core::str::from_utf8(name)
-                            .map_err(|_| pkt_err(lines.offset()))?;
+                        let name_s = wire_text(name, lines.offset() - line.len() + 41)?;
                         if name_s == "capabilities^{}" {
                             if oid != ZERO_OID || caps_part.is_none() {
                                 return Err(pkt_err(lines.offset()));
@@ -1219,7 +1244,7 @@ impl WireClient {
                 }
                 Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
             }
-            cur = lines.expect_line().map_err(|_| pkt_err(lines.offset()))?;
+            cur = lines.expect_line().map_err(|why| packet_error(lines.offset(), why))?;
         }
         if lines.offset() != body.len() {
             return Err(pkt_err(lines.offset()));
@@ -1285,19 +1310,19 @@ impl WireClient {
                         &[&old.hex(), b" ", &u.new.hex(), b" ", u.name.as_str().as_bytes(), b"\0", &caps, b"\n"],
                         out,
                     )
-                    .map_err(|_| pkt_err(0))?;
+                    .map_err(|why| packet_error(out.len(), why))?;
                 } else {
                     pkt::line(
                         &[&old.hex(), b" ", &u.new.hex(), b" ", u.name.as_str().as_bytes(), b"\n"],
                         out,
                     )
-                    .map_err(|_| pkt_err(0))?;
+                    .map_err(|why| packet_error(out.len(), why))?;
                 }
                 if out.len() + 4 > MAX_CONTROL_BYTES {
                     return Err(wire_budget(0));
                 }
             }
-            pkt::flush(out).map_err(|_| pkt_err(0))?;
+            pkt::flush(out).map_err(|why| packet_error(out.len(), why))?;
 
             if !wants.is_empty() {
                 let mut haves = Scratch::new();
@@ -1332,33 +1357,33 @@ impl WireClient {
         let mut inner = CodecVec::new_in(alloc);
         let raw = if sideband {
             let mut lines = Lines::new(body);
-            pkt::sideband(&mut lines, 1 << 20, &mut inner).map_err(|_| pkt_err(0))?;
+            pkt::sideband(&mut lines, 1 << 20, &mut inner).map_err(|why| packet_error(lines.offset(), why))?;
             inner.as_slice()
         } else {
             body
         };
 
         let mut lines = Lines::new(raw);
-        let Pkt::Data(first) = lines.expect_line().map_err(|_| pkt_err(lines.offset()))? else {
+        let Pkt::Data(first) = lines.expect_line().map_err(|why| packet_error(lines.offset(), why))? else {
             return Err(pkt_err(lines.offset()));
         };
         let message = pkt::text(first).strip_prefix(b"unpack ").ok_or_else(|| pkt_err(lines.offset()))?;
         let unpack_ok = message == b"ok";
         let unpack_message = Text::from_str_in(
-            core::str::from_utf8(message).map_err(|_| pkt_err(lines.offset()))?,
+            wire_text(message, lines.offset() - first.len() + b"unpack ".len())?,
             alloc,
         );
         let mut refs = Scratch::new();
         let mut names = guard(Set::with_hasher(BuildKeyHasher::default()), alloc);
 
         loop {
-            match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
+            match lines.expect_line().map_err(|why| packet_error(lines.offset(), why))? {
                 Pkt::Flush => break,
                 Pkt::Data(line) => {
                     if refs.len() >= WireLimits::SHIPPED.most_commands {
                         return Err(wire_budget(lines.offset()));
                     }
-                    let t = core::str::from_utf8(pkt::text(line)).map_err(|_| pkt_err(lines.offset()))?;
+                    let t = wire_text(pkt::text(line), lines.offset() - line.len())?;
                     let (name, ok, message) = if let Some(name) = t.strip_prefix("ok ") {
                         (name, true, None)
                     } else if let Some(rest) = t.strip_prefix("ng ") {
@@ -1419,7 +1444,7 @@ pub fn parse_http_request<'a>(
         return Err(wire_budget(0));
     }
     let header = bytes.get(..hdr_end).ok_or_else(|| pkt_err(0))?;
-    let head_str = core::str::from_utf8(header).map_err(|_| pkt_err(0))?;
+    let head_str = wire_text(header, 0)?;
     let mut lines = head_str.split("\r\n");
     let req_line = lines.next().ok_or_else(|| pkt_err(0))?;
     let mut parts = req_line.split(' ');
@@ -1445,7 +1470,7 @@ pub fn parse_http_request<'a>(
             if chunked || content_len.is_some() || !v.as_bytes().iter().all(u8::is_ascii_digit) {
                 return Err(pkt_err(0));
             }
-            content_len = Some(v.parse::<usize>().map_err(|_| pkt_err(0))?);
+            content_len = Some(v.parse::<usize>().map_err(|error| number_error(0, error))?);
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
             if chunked || content_len.is_some() || !v.eq_ignore_ascii_case("chunked") {
                 return Err(pkt_err(0));
@@ -1474,12 +1499,13 @@ pub fn parse_http_request<'a>(
                 return Err(wire_budget(pos));
             }
             let size_bytes = pending.get(..crlf).ok_or_else(|| pkt_err(pos))?;
-            let size_line = core::str::from_utf8(size_bytes).map_err(|_| pkt_err(pos))?;
+            let size_line = wire_text(size_bytes, body_start + pos)?;
             let size_hex = size_line.split(';').next().ok_or_else(|| pkt_err(pos))?;
             if !size_hex.as_bytes().iter().all(u8::is_ascii_hexdigit) {
                 return Err(pkt_err(pos));
             }
-            let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| pkt_err(pos))?;
+            let chunk_len = usize::from_str_radix(size_hex, 16)
+                .map_err(|error| number_error(body_start + pos, error))?;
             pos += crlf + 2;
             if chunk_len == 0 {
                 // Consume final `\r\n` after 0-chunk (and any optional trailers).

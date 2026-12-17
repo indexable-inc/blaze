@@ -125,14 +125,16 @@ fn different_lines_cannot_choose_different_outcomes_for_one_exact_version() {
     let first = br#"{"name":"demo","vers":"1.0.0+a","deps":[],"cksum":"abababababababababababababababababababababababababababababababab"}"#;
     let other = br#"{"name":"demo","vers":"1.0.0+b","deps":[],"cksum":"abababababababababababababababababababababababababababababababab"}"#;
     let yanked = br#"{"name":"demo","vers":"1.0.0+a","deps":[],"cksum":"abababababababababababababababababababababababababababababababab","yanked":true}"#;
-    let mut file = blaze_own::Vec::new_in(alloc());
-    for line in [first.as_slice(), other.as_slice(), first.as_slice()] {
-        file.extend_from_slice(line);
-        file.push(b'\n');
+    let mut file = super::test_vec();
+    with alloc = alloc() {
+        for line in [first.as_slice(), other.as_slice(), first.as_slice()] {
+            file.extend_from_slice(line);
+            file.push(b'\n');
+        }
     }
     let record = parse_in("demo", file.as_slice(), Validator::None, IndexLimits::REAL, alloc()).unwrap();
     assert_eq!(IndexView::open(record.as_slice()).unwrap().len(), 3);
-    file.extend_from_slice(yanked);
+    with alloc = alloc() { file.extend_from_slice(yanked); }
     let error = parse_in("demo", file.as_slice(), Validator::None, IndexLimits::REAL, alloc()).unwrap_err();
     assert_eq!((error.line, error.field, error.bad), (4, Field::Vers, Bad::Twice));
 }

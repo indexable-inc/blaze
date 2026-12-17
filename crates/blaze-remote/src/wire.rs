@@ -56,10 +56,12 @@ pub struct Bounded<T, const MOST: usize, A: Allocator>(Vec<T, A>);
 impl<T, const MOST: usize, A: Allocator> Bounded<T, MOST, A> {
     /// `items`, or [`Why::TooMany`] when there are more than `MOST`.
     pub fn new(items: Vec<T, A>) -> Result<Bounded<T, MOST, A>, Why> {
-        if items.len() > MOST {
-            return Err(Why::TooMany { count: items.len() as u64, most: MOST as u64 });
-        }
-        Ok(Bounded(items))
+        let count = crate::wide(items.len());
+        Self::within_limit(items).ok_or(Why::TooMany { count, most: crate::wide(MOST) })
+    }
+
+    pub(crate) fn within_limit(items: Vec<T, A>) -> Option<Self> {
+        if items.len() <= MOST { Some(Bounded(items)) } else { None }
     }
 
     /// No items, in `alloc`.

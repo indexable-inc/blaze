@@ -184,9 +184,9 @@ fn load_commit_meta<'a, S: ObjectStore<'a> + ?Sized>(
 ) -> Result<(u32, u64, Scratch<'a, Oid>), GitError> using alloc: Alloc<'a> {
     // A wide merge can discover many commits before the next queue pop.
     let most = most_commits.min(MergeLimits::SHIPPED.most_commits);
-    if discovered >= usize::try_from(most).unwrap_or(usize::MAX) {
+    if discovered >= crate::index32(most) {
         return Err(GitError {
-            file: GitFile::Merge, at: discovered as u64 + 1, kind: ErrorKind::BudgetExceeded,
+            file: GitFile::Merge, at: crate::offset(discovered) + 1, kind: ErrorKind::BudgetExceeded,
         });
     }
     if let Some((g, c, layer_idx)) = graph.and_then(|g| {
@@ -198,7 +198,7 @@ fn load_commit_meta<'a, S: ObjectStore<'a> + ?Sized>(
         let mut p_positions = Scratch::new();
         g.parents_into(layer_idx, &c, &mut p_positions);
         *remaining_edges = remaining_edges.checked_sub(p_positions.len()).ok_or(GitError {
-            file: GitFile::Merge, at: discovered as u64, kind: ErrorKind::BudgetExceeded,
+            file: GitFile::Merge, at: crate::offset(discovered), kind: ErrorKind::BudgetExceeded,
         })?;
         for &p in p_positions.iter() {
             parents.push(g.oid_of(p).ok_or(GitError {
@@ -211,7 +211,7 @@ fn load_commit_meta<'a, S: ObjectStore<'a> + ?Sized>(
     let mut parents = Scratch::new();
     for p in parsed.parents() {
         *remaining_edges = remaining_edges.checked_sub(1).ok_or(GitError {
-            file: GitFile::Merge, at: discovered as u64, kind: ErrorKind::BudgetExceeded,
+            file: GitFile::Merge, at: crate::offset(discovered), kind: ErrorKind::BudgetExceeded,
         })?;
         parents.push(p);
     }
@@ -822,11 +822,11 @@ fn read_tree_entries<'a, S: ObjectStore<'a> + ?Sized>(
     while let Some(e) = iter.next_entry()? {
         let path_len = prefix.len() + usize::from(!prefix.is_empty()) + e.name.len();
         if path_len > crate::MAX_PATH_BYTES {
-            return Err(GitError { file: GitFile::TreeObject(oid), at: path_len as u64, kind: ErrorKind::Malformed });
+            return Err(GitError { file: GitFile::TreeObject(oid), at: crate::offset(path_len), kind: ErrorKind::Malformed });
         }
         // Charge each expanded path, including repeated visits to shared subtrees.
         *remaining = remaining.checked_sub(path_len + core::mem::size_of::<OwnedTreeEntry<'a>>()).ok_or(GitError {
-            file: GitFile::TreeObject(oid), at: out.len() as u64, kind: ErrorKind::BudgetExceeded,
+            file: GitFile::TreeObject(oid), at: crate::offset(out.len()), kind: ErrorKind::BudgetExceeded,
         })?;
         if e.mode == 0o120000 {
             let target = read_blob(store, e.oid)?;
@@ -851,8 +851,10 @@ fn empty_tree_oid<'a, S: ObjectStore<'a> + ?Sized>(store: &mut S) -> Result<Oid,
 }
 
 fn join_path<'a>(prefix: &str, name: &[u8]) -> Result<Guarded<'a, CapString>, GitError> using alloc: Alloc<'a> {
-    let name_str = core::str::from_utf8(name).map_err(|_| GitError {
-        file: GitFile::Merge, at: prefix.len() as u64, kind: ErrorKind::Malformed,
+    let name_str = core::str::from_utf8(name).map_err(|e| GitError {
+        file: GitFile::Merge,
+        at: crate::offset(prefix.len() + usize::from(!prefix.is_empty()) + e.valid_up_to()),
+        kind: ErrorKind::Malformed,
     })?;
     let mut s = guard(CapString::with_capacity(prefix.len() + name_str.len() + 1), alloc);
     if !prefix.is_empty() {
@@ -1078,7 +1080,7 @@ fn merge_tree_rec<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
                 if let Some(&dst_idx) = renames.get(&b.oid) {
                     stats.renames_detected = stats.renames_detected.saturating_add(1);
                     let dst = entries.get(dst_idx).ok_or(GitError {
-                        file: GitFile::Merge, at: dst_idx as u64, kind: ErrorKind::Malformed,
+                        file: GitFile::Merge, at: crate::offset(dst_idx), kind: ErrorKind::Malformed,
                     })?;
                     let name = copy_bytes(&dst.name);
                     result_entries.push(OwnedTreeEntry { mode: modified.mode, name, oid: modified.oid });
@@ -1315,7 +1317,7 @@ fn merge_commits_in<'a, S: ObjectStore<'a> + ?Sized>(
         let mut virtual_tree = commit_tree(store, graph, first)?;
         if rest.len() > usize::from(opts.limits.most_virtual_depth) {
             return Err(GitError {
-                file: GitFile::Merge, at: bases.len() as u64, kind: ErrorKind::BudgetExceeded,
+                file: GitFile::Merge, at: crate::offset(bases.len()), kind: ErrorKind::BudgetExceeded,
             });
         }
         for &next_base in rest {

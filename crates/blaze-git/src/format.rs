@@ -479,7 +479,7 @@ fn write_git_path(path: &str, out: &mut impl fmt::Write) -> fmt::Result {
             b'\n' => out.write_str("\\n")?,
             b'\r' => out.write_str("\\r")?,
             b'\t' => out.write_str("\\t")?,
-            0x20..=0x7e => out.write_char(b as char)?,
+            0x20..=0x7e => out.write_char(char::from(b))?,
             other => write!(out, "\\{:03o}", other)?,
         }
     }

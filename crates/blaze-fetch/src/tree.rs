@@ -14,10 +14,10 @@
 //! another file or a symlink. [`parse`] refuses all of it as [`listing`] does. A change to any
 //! of this is `blaze tree 4`.
 
-use alloc::{string::String, vec::Vec};
+use alloc::{alloc::Global, collections::TryReserveError, string::String, vec::Vec};
 use core::fmt;
 
-use blaze_own::{AllocFailure, Erased};
+use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, blaze_int::Cast, cap::Vec as CapVec};
 pub use blaze_pack::tree::Kind;
 use blaze_pack::tree::{self, ParseProblem, TreeEntry, TreeProblem};
 
@@ -93,7 +93,9 @@ impl fmt::Display for TreeRefused {
 
 impl core::error::Error for TreeRefused {}
 
-fn reserve_failure<T>(what: &'static str, len: usize) -> AllocFailure {
+// TryReserveError's kind is unstable. For an empty buffer reserving exactly
+// len, the requested layout distinguishes overflow from allocator refusal.
+fn reserve_failure<T>(_error: TryReserveError, what: &'static str, len: usize) -> AllocFailure {
     match core::alloc::Layout::array::<T>(len) {
         Ok(layout) => AllocFailure::Refused { what, layout },
         Err(_) => AllocFailure::CapacityOverflow { what, len: 0, additional: len },
@@ -102,13 +104,13 @@ fn reserve_failure<T>(what: &'static str, len: usize) -> AllocFailure {
 
 fn tree_buffer<T>(what: &'static str, len: usize) -> Result<Vec<T>, TreeRefused> {
     let mut buffer = Vec::new();
-    buffer.try_reserve_exact(len).map_err(|_| TreeRefused::Alloc(reserve_failure::<T>(what, len)))?;
+    buffer.try_reserve_exact(len).map_err(|error| TreeRefused::Alloc(reserve_failure::<T>(error, what, len)))?;
     Ok(buffer)
 }
 
 fn path_buffer(len: usize) -> Result<String, AllocFailure> {
     let mut path = String::new();
-    path.try_reserve_exact(len).map_err(|_| reserve_failure::<u8>("tree path", len))?;
+    path.try_reserve_exact(len).map_err(|error| reserve_failure::<u8>(error, "tree path", len))?;
     Ok(path)
 }
 
@@ -170,8 +172,8 @@ pub(crate) fn bad_path(path: &str) -> Option<&'static str> {
 }
 
 // Bound both copies of the listing and the component index built by blaze-pack.
-const MAX_ENTRIES: usize = crate::unpack::Limits::REAL.pack.most_files as usize;
-const MAX_PATH: usize = crate::unpack::Limits::REAL.pack.most_path as usize;
+const MAX_ENTRIES: usize = Cast::<u32, usize>::widen(crate::unpack::Limits::REAL.pack.most_files);
+const MAX_PATH: usize = Cast::<u16, usize>::widen(crate::unpack::Limits::REAL.pack.most_path);
 pub(crate) const MAX_PATH_BYTES: usize = 32 << 20;
 pub(crate) const MAX_COMPONENTS: usize = 2 << 20;
 
@@ -205,18 +207,23 @@ pub fn listing(entries: &mut [Entry]) -> Result<Vec<u8>, TreeRefused> {
         TreeProblem::Path { path: blaze_pack::Cut::of(path.as_bytes()), why }.into()
     })?;
     entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
-    let mut borrowed = tree_buffer("tree entries", entries.len())?;
-    for entry in entries.iter() {
-        borrowed.push(TreeEntry {
-            path: &entry.path,
-            kind: entry.kind,
-            blake3: entry.blake3,
-            len: entry.len,
-        });
+    let erased = Erased::new(Global);
+    let alloc = erased.handle();
+    let mut borrowed = LinearGuard::new(
+        with alloc = alloc { CapVec::try_with_capacity(entries.len()) }.map_err(TreeRefused::Alloc)?,
+        move |v: CapVec<TreeEntry<'_>>| v.drop_with(alloc),
+    );
+    with alloc = alloc {
+        for entry in entries.iter() {
+            borrowed.try_push(TreeEntry {
+                path: &entry.path,
+                kind: entry.kind,
+                blake3: entry.blake3,
+                len: entry.len,
+            }).map_err(|refused| TreeRefused::Alloc(refused.why))?;
+        }
     }
-    // Give pack the same global allocator as the entry buffer, including in no_std builds.
-    let erased = Erased::new(*borrowed.allocator());
-    let out = tree::listing_in(&mut borrowed, erased.handle())?;
+    let out = tree::listing_in(borrowed.as_mut_slice(), alloc)?;
     let mut bytes = tree_buffer("tree listing", out.len())?;
     bytes.extend_from_slice(out.as_slice());
     Ok(bytes)
@@ -229,18 +236,16 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Entry>, TreeRefused> {
         return Err(TreeRefused::Line { line: 0, why: "exceeds the tree listing limit" });
     }
     let body = bytes.strip_prefix(tree::HEADER.as_bytes()).ok_or(TreeRefused::NoHeader)?;
-    let text = core::str::from_utf8(body)
-        .map_err(|_| TreeRefused::Line { line: 0, why: "is not UTF-8" })?;
+    let text = core::str::from_utf8(body).map_err(|error| TreeRefused::Line {
+        line: 2 + body.iter().take(error.valid_up_to()).filter(|&&b| b == b'\n').count(),
+        why: "is not UTF-8",
+    })?;
     // A malformed row without three separators cannot yield an entry in parse_in.
     let paths = text.split_terminator('\n').map(|row| row.splitn(4, ' ').nth(3).unwrap_or(""));
     check_paths(paths, |at, _, why| TreeRefused::Line { line: at + 2, why })?;
-    let mut entries = tree_buffer::<Entry>("tree entries", 0)?;
-    // Give pack the same global allocator as the entry buffer, including in no_std builds.
-    let erased = Erased::new(*entries.allocator());
+    let erased = Erased::new(Global);
     let parsed = tree::parse_in(bytes, erased.handle())?;
-    entries
-        .try_reserve_exact(parsed.len())
-        .map_err(|_| TreeRefused::Alloc(reserve_failure::<Entry>("tree entries", parsed.len())))?;
+    let mut entries = tree_buffer::<Entry>("tree entries", parsed.len())?;
     for entry in parsed.iter() {
         let mut path = path_buffer(entry.path.len()).map_err(TreeRefused::Alloc)?;
         path.push_str(entry.path);

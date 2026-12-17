@@ -11,14 +11,14 @@
 
 use blaze_ids::ContentId;
 use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap::{Vec as CapVec, VecDeque};
 use blaze_own::{
     Alloc, BTreeMap, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, String as OwnString,
-    Vec as OwnVec, VecDeque,
 };
 use blaze_sim::{Broke, Config, Tape};
 use blaze_text::{Writes as _, text_in};
 
+use super::{TestVec, test_bytes, test_vec};
 use crate::auth::{
     AUTHORIZATION_HEADER, AuthError, AuthToken, CredentialProcess, CredentialSource, CredentialsFiles,
     DEFAULT_REGISTRY_NAME, EnvLookup, EnvReadError, MAX_STDERR_SNIPPET_BYTES, NoCredentialProcess, NoEnv,
@@ -61,51 +61,37 @@ const SECRET_TOKEN: &str = "cio_super_secret_token_do_not_leak_9f8e7d6c";
 const SUM: &str = "abababababababababababababababababababababababababababababababab";
 
 struct ScriptedProcess {
-    result: Result<(i32, OwnVec<u8, Alloc<'static>>, OwnString<Alloc<'static>>), ProcessFailure>,
+    result: Result<(i32, TestVec<u8>, OwnString<Alloc<'static>>), ProcessFailure>,
     last_program: Option<OwnString<Alloc<'static>>>,
-    last_args: OwnVec<OwnString<Alloc<'static>>, Alloc<'static>>,
-    last_stdin: OwnVec<u8, Alloc<'static>>,
-    last_env: OwnVec<(OwnString<Alloc<'static>>, OwnString<Alloc<'static>>), Alloc<'static>>,
+    last_args: TestVec<OwnString<Alloc<'static>>>,
+    last_stdin: TestVec<u8>,
+    last_env: TestVec<(OwnString<Alloc<'static>>, OwnString<Alloc<'static>>)>,
     last_timeout_ms: u64,
 }
 
 impl ScriptedProcess {
     fn ok(stdout: &[u8]) -> Self {
-        let a = alloc();
-        let mut out = OwnVec::with_capacity_in(stdout.len(), a);
-        out.extend_from_slice(stdout);
-        Self {
-            result: Ok((0, out, OwnString::new_in(a))),
-            last_program: None,
-            last_args: OwnVec::new_in(a),
-            last_stdin: OwnVec::new_in(a),
-            last_env: OwnVec::new_in(a),
-            last_timeout_ms: 0,
-        }
+        Self::exit(0, stdout, "")
     }
 
     fn exit(code: i32, stdout: &[u8], stderr: &str) -> Self {
-        let a = alloc();
-        let mut out = OwnVec::with_capacity_in(stdout.len(), a);
-        out.extend_from_slice(stdout);
         Self {
-            result: Ok((code, out, OwnString::from_str_in(stderr, a))),
+            result: Ok((code, test_bytes(stdout), OwnString::from_str_in(stderr, alloc()))),
             last_program: None,
-            last_args: OwnVec::new_in(a),
-            last_stdin: OwnVec::new_in(a),
-            last_env: OwnVec::new_in(a),
+            last_args: test_vec(),
+            last_stdin: test_vec(),
+            last_env: test_vec(),
             last_timeout_ms: 0,
         }
     }
 
     fn fail(failure: ProcessFailure) -> Self {
-        let a = alloc();
         Self {
             result: Err(failure),
             last_program: None,
-            last_args: OwnVec::new_in(a),
-            last_stdin: OwnVec::new_in(a),
-            last_env: OwnVec::new_in(a),
+            last_args: test_vec(),
+            last_stdin: test_vec(),
+            last_env: test_vec(),
             last_timeout_ms: 0,
         }
     }
@@ -123,15 +109,17 @@ impl CredentialProcess for ScriptedProcess {
     ) -> Result<ProcessOutput, ProcessFailure> using alloc: Alloc<'_> {
         let a = self::alloc();
         self.last_program = Some(OwnString::from_str_in(program, a));
-        self.last_args.clear();
-        for &s in args {
-            self.last_args.push(OwnString::from_str_in(s, a));
-        }
-        self.last_stdin.clear();
-        self.last_stdin.extend_from_slice(stdin);
-        self.last_env.clear();
-        for &(k, v) in extra_env {
-            self.last_env.push((OwnString::from_str_in(k, a), OwnString::from_str_in(v, a)));
+        with alloc = a {
+            self.last_args.clear();
+            for &s in args {
+                self.last_args.push(OwnString::from_str_in(s, a));
+            }
+            self.last_stdin.clear();
+            self.last_stdin.extend_from_slice(stdin);
+            self.last_env.clear();
+            for &(k, v) in extra_env {
+                self.last_env.push((OwnString::from_str_in(k, a), OwnString::from_str_in(v, a)));
+            }
         }
         self.last_timeout_ms = timeout_ms;
         match &self.result {
@@ -520,6 +508,10 @@ fn token_from_stdout_and_credential_process_v1_providers() {
     assert!(matches!(err, AuthError::CredentialProcessProtocol { .. }));
     assert!(msg.as_str().contains("token expired"), "msg: {}", msg.as_str());
     assert!(!msg.as_str().contains(SECRET_TOKEN), "protocol error leaked token: {}", msg.as_str());
+
+    let mut trailing = ScriptedProcess::ok(br#"{"v":1,"ok":true,"token":"valid"}{"v":1}"#);
+    let err = resolve_credential(&proc_input, &NoEnv, &mut trailing, a).expect_err("second response refused");
+    assert!(matches!(err, AuthError::CredentialProcessProtocol { .. }));
 }
 
 #[test]
@@ -590,7 +582,7 @@ fn index_auth_case_inner(tape: &Tape) -> Result<(), Broke> {
             .str(r#"","features":{},"yanked":false}"#)
     });
     let mut now = 0u64;
-    let mut pending = OwnVec::new_in(a);
+    let mut pending = test_vec();
     for _ in 0..500 {
         match index.poll(now) {
             Some(IndexEffect::Read { file }) => index.read(file, None),
@@ -603,7 +595,7 @@ fn index_auth_case_inner(tape: &Tape) -> Result<(), Broke> {
                 }
                 let IndexEffect::Http { ask, authorization, .. } = effect else { unreachable!() };
                 let sent = authorization.map(|t| OwnString::from_str_in(t.as_header_value(), a));
-                pending.push((ask, sent));
+                with alloc = a { pending.push((ask, sent)); }
             }
             Some(IndexEffect::Write { file, .. }) => index.written(file, Ok(())),
             None if !pending.is_empty() => {
@@ -694,11 +686,16 @@ struct PrivateCrateIo<'d> {
     expected_url: OwnString<Alloc<'static>>,
     expected_token: OwnString<Alloc<'static>>,
     archive: &'d [u8],
-    store: BTreeMap<ContentId, OwnVec<u8, Alloc<'static>>, Alloc<'static>>,
-    wire: VecDeque<(Ask, Option<OwnString<Alloc<'static>>>), Alloc<'static>>,
-    last: Option<(u32, OwnVec<u8, Alloc<'static>>)>,
+    store: BTreeMap<ContentId, TestVec<u8>, Alloc<'static>>,
+    wire: VecDeque<(Ask, Option<OwnString<Alloc<'static>>>)>,
     peer_probes: u32,
     broke: Option<OwnString<Alloc<'static>>>,
+}
+
+impl Drop for PrivateCrateIo<'_> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.wire, VecDeque::new()).drop_with(self.alloc);
+    }
 }
 
 impl FetchIo for PrivateCrateIo<'_> {
@@ -709,9 +706,7 @@ impl FetchIo for PrivateCrateIo<'_> {
         self.store.contains_key(key)
     }
     fn put(&mut self, key: &ContentId, record: &[u8]) -> Result<(), StoreFailure> {
-        let mut copy = OwnVec::with_capacity_in(record.len(), self.alloc);
-        copy.extend_from_slice(record);
-        self.store.insert(*key, copy);
+        self.store.insert(*key, test_bytes(record));
         Ok(())
     }
     fn send(
@@ -735,18 +730,14 @@ impl FetchIo for PrivateCrateIo<'_> {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(AUTHORIZATION_HEADER))
             .map(|(_, v)| OwnString::from_str_in(v, self.alloc));
-        self.wire.push_back((ask, auth));
+        with alloc = self.alloc { self.wire.push_back((ask, auth)); }
     }
     fn wait(&mut self, _until_ns: Option<u64>) -> Woke<'_> {
-        self.last = None;
         let Some((ask, sent_auth)) = self.wire.pop_front() else {
             return Woke::Due;
         };
         if sent_auth.as_deref() == Some(self.expected_token.as_str()) {
-            let mut copy = OwnVec::with_capacity_in(self.archive.len(), self.alloc);
-            copy.extend_from_slice(self.archive);
-            let (_, body) = self.last.insert((ask.unit, copy));
-            Woke::Answer { ask, reply: Reply::Body { status: 200, bytes: body.as_slice() } }
+            Woke::Answer { ask, reply: Reply::Body { status: 200, bytes: self.archive } }
         } else {
             Woke::Answer { ask, reply: Reply::Body { status: 401, bytes: b"unauthorized" } }
         }
@@ -819,8 +810,7 @@ fn crate_auth_case_inner(tape: &Tape) -> Result<(), Broke> {
         expected_token: OwnString::from_str_in(token_val.as_str(), a),
         archive: archive.as_slice(),
         store: BTreeMap::new_in(a),
-        wire: VecDeque::new_in(a),
-        last: None,
+        wire: VecDeque::new(),
         peer_probes: 0,
         broke: None,
     };
@@ -830,7 +820,7 @@ fn crate_auth_case_inner(tape: &Tape) -> Result<(), Broke> {
         }
         drive::step(&mut machine, &mut io, 1_000_000);
     }
-    if let Some(err) = io.broke {
+    if let Some(err) = &io.broke {
         return Err(oracle(err.as_str()));
     }
     if io.peer_probes != 0 {

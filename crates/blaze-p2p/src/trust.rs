@@ -128,20 +128,36 @@ pub fn namespace_hash(namespace: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
+pub(crate) enum NamespaceError {
+    Length(usize),
+    Utf8(core::str::Utf8Error),
+    NonCanonical,
+}
+
 /// Names are signed byte-for-byte. Reject ambiguous components before hashing or signing.
-pub(crate) fn validate_namespace(namespace: &[u8]) -> Result<u8, TrustError> {
-    if namespace.is_empty() || namespace.len() > MAX_NAMESPACE_LEN {
-        return Err(TrustError::InvalidNamespace);
-    }
-    let name = core::str::from_utf8(namespace).map_err(|_| TrustError::InvalidNamespace)?;
+pub(crate) fn namespace_length(namespace: &[u8]) -> Result<u8, NamespaceError> {
+    let len = match u8::try_from(namespace.len()) {
+        Ok(len) if len != 0 && namespace.len() <= MAX_NAMESPACE_LEN => len,
+        Ok(_) | Err(_) => return Err(NamespaceError::Length(namespace.len())),
+    };
+    let name = core::str::from_utf8(namespace).map_err(NamespaceError::Utf8)?;
     if name.chars().any(|c| c.is_control() || c == '\\' || c == ':')
         || name.split('/').any(|part| {
             part.is_empty() || part == "." || part == ".." || part.trim() != part
         })
     {
-        return Err(TrustError::InvalidNamespace);
+        return Err(NamespaceError::NonCanonical);
     }
-    u8::try_from(namespace.len()).map_err(|_| TrustError::InvalidNamespace)
+    Ok(len)
+}
+
+fn validate_namespace(namespace: &[u8]) -> Result<u8, TrustError> {
+    match namespace_length(namespace) {
+        Ok(len) => Ok(len),
+        Err(NamespaceError::Length(_) | NamespaceError::Utf8(_) | NamespaceError::NonCanonical) => {
+            Err(TrustError::InvalidNamespace)
+        }
+    }
 }
 
 // Both private buffers are immutable copies of validated UTF-8. Keep this display-only
@@ -156,7 +172,7 @@ fn display_namespace(bytes: &[u8]) -> &str {
 /// Encodes the canonical Ed25519 signing preimage for a `CodeRecord` statement into `out`.
 ///
 /// Format:
-/// `RECORD_STATEMENT_DOMAIN || (ns_len as u16 LE) || namespace || record_digest || (byte_len as u64 LE) || publisher_key`
+/// `RECORD_STATEMENT_DOMAIN || u16_le(ns_len) || namespace || record_digest || u64_le(byte_len) || publisher_key`
 pub fn encode_signing_message_parts(
     namespace: &[u8],
     record_digest: &[u8; 32],
@@ -522,10 +538,7 @@ pub(crate) fn verify_bytes_against_statement<'a>(
     verified_stmt: &VerifiedStatement,
     raw_bytes: &'a [u8],
 ) -> Result<VerifiedArtifactBytes<'a>, TrustError> {
-    let actual_len_u64 = u64::try_from(raw_bytes.len()).map_err(|_| {
-        TrustError::ByteLenMismatch { declared: verified_stmt.byte_len, actual: raw_bytes.len() }
-    })?;
-    if actual_len_u64 != verified_stmt.byte_len {
+    if usize::try_from(verified_stmt.byte_len) != Ok(raw_bytes.len()) {
         return Err(TrustError::ByteLenMismatch {
             declared: verified_stmt.byte_len,
             actual: raw_bytes.len(),

@@ -42,9 +42,12 @@ use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
 pub use blaze_keyed::exec::{Action, NotAnInput, RecordRef};
 use blaze_keyed::kind::{ActionInputs, ActionResult, Kind, Tag, ToolId};
+use blaze_keyed::store::WireError;
 #[cfg(any(feature = "sign", test))]
 use blaze_keyed::store::StoreError;
 use blaze_own::{Alloc, BTreeMap, Vec};
+#[cfg(any(feature = "sign", test))]
+use blaze_own::{DropWith, LinearGuard, cap};
 
 use crate::{
     bundle::SEGMENTS_MOST,
@@ -130,7 +133,7 @@ impl Sent<'_> {
 
     /// Its bytes on the wire: made (36), inputs u32, inputs (36 each).
     fn wire_len(&self) -> u64 {
-        40 + 36 * self.inputs.len() as u64
+        40 + 36 * crate::wide(self.inputs.len())
     }
 }
 
@@ -202,13 +205,13 @@ impl<'a> Batch<'a> {
 
     /// The batch in `bytes`, within its bounds, in `alloc`.
     pub fn decode(bytes: &[u8], alloc: Alloc<'a>) -> Result<Batch<'a>, ExecRefused> {
-        if bytes.len() as u64 > BATCH_MOST {
+        if crate::wide(bytes.len()) > BATCH_MOST {
             return Err(ExecRefused::BatchTooLarge);
         }
         if bytes.len() < 56 || !bytes.starts_with(b"BLRA") || u32_at(bytes, 4).ok_or(ExecRefused::CutShort)? != 1 || u32_at(bytes, 52).ok_or(ExecRefused::CutShort)? != 0 {
             return Err(ExecRefused::NotABatch);
         }
-        let count = usize::try_from(u32_at(bytes, 48).ok_or(ExecRefused::CutShort)?).map_err(|_| ExecRefused::TooManyActions)?;
+        let count = crate::index(u32_at(bytes, 48).ok_or(ExecRefused::CutShort)?);
         if count > ACTIONS_MOST {
             return Err(ExecRefused::TooManyActions);
         }
@@ -219,7 +222,7 @@ impl<'a> Batch<'a> {
         let mut actions = Vec::with_capacity_in(count, alloc);
         for _ in 0..count {
             let made = ref_at(bytes, at).ok_or(ExecRefused::CutShort)?;
-            let n = usize::try_from(u32_at(bytes, at + 36).ok_or(ExecRefused::CutShort)?).map_err(|_| ExecRefused::TooManyInputs)?;
+            let n = crate::index(u32_at(bytes, at + 36).ok_or(ExecRefused::CutShort)?);
             if n > INPUTS_MOST || n > (bytes.len() - at - 40) / 36 {
                 return Err(ExecRefused::TooManyInputs);
             }
@@ -229,7 +232,7 @@ impl<'a> Batch<'a> {
                 inputs.push(ref_at(bytes, at).ok_or(ExecRefused::CutShort)?);
                 at += 36;
             }
-            let inputs = Bounded::new(inputs).map_err(|_| ExecRefused::TooManyInputs)?;
+            let inputs = Bounded::within_limit(inputs).ok_or(ExecRefused::TooManyInputs)?;
             actions.push(Sent { made, inputs });
         }
         if at != bytes.len() {
@@ -299,8 +302,8 @@ impl<'a> Outcome<'a> {
             return Err(ExecRefused::OtherAction);
         }
         let status = u32_at(bytes, 40).ok_or(ExecRefused::CutShort)?;
-        let segments = usize::try_from(u32_at(bytes, 44).ok_or(ExecRefused::CutShort)?).map_err(|_| ExecRefused::OutcomePastBounds)?;
-        let log = usize::try_from(u32_at(bytes, 48).ok_or(ExecRefused::CutShort)?).map_err(|_| ExecRefused::OutcomePastBounds)?;
+        let segments = crate::index(u32_at(bytes, 44).ok_or(ExecRefused::CutShort)?);
+        let log = crate::index(u32_at(bytes, 48).ok_or(ExecRefused::CutShort)?);
         if log > LOG_MOST || segments > SEGMENTS_MOST || u32_at(bytes, 52).ok_or(ExecRefused::CutShort)? != 0 {
             return Err(ExecRefused::OutcomePastBounds);
         }
@@ -322,9 +325,14 @@ impl<'a> Outcome<'a> {
             0 => {
                 let mut refs = Vec::with_capacity_in(segments, alloc);
                 for row in bytes.get(72..logs_at).ok_or(ExecRefused::CutShort)?.chunks_exact(ROW) {
-                    refs.push(SegmentRef::decode(row).map_err(|_| ExecRefused::MalformedSegment)?);
+                    refs.push(SegmentRef::decode(row).map_err(|cause| match cause {
+                        WireError::Length { len, wanted } if len < wanted => ExecRefused::CutShort,
+                        WireError::Length { .. } | WireError::Magic { .. } | WireError::Format { .. }
+                        | WireError::Padding { .. } | WireError::Tier { .. } | WireError::SegmentLen { .. }
+                        | WireError::Index { .. } => ExecRefused::MalformedSegment,
+                    })?);
                 }
-                Status::Made(Bounded::new(refs).map_err(|_| ExecRefused::OutcomePastBounds)?)
+                Status::Made(Bounded::within_limit(refs).ok_or(ExecRefused::OutcomePastBounds)?)
             }
             1 => {
                 let asked = ref_at(bytes, end).ok_or(ExecRefused::CutShort)?;
@@ -334,7 +342,7 @@ impl<'a> Outcome<'a> {
             other => return Err(ExecRefused::UnknownStatus(other)),
         };
         let logs = bytes.get(logs_at..end).ok_or(ExecRefused::CutShort)?;
-        let logs = Bounded::new(Vec::from_slice_in(logs, alloc)).map_err(|_| ExecRefused::OutcomePastBounds)?;
+        let logs = Bounded::within_limit(Vec::from_slice_in(logs, alloc)).ok_or(ExecRefused::OutcomePastBounds)?;
         Ok(Outcome { action: action.key, status, logs, usage: Usage { cpu_ns: u64_at(bytes, 56).ok_or(ExecRefused::CutShort)?, peak_bytes: u64_at(bytes, 64).ok_or(ExecRefused::CutShort)? } })
     }
 
@@ -384,16 +392,20 @@ pub type Task<'t, 'a> = &'t dyn Fn(&Inputs<'_, 'a>, Alloc<'a>) -> Result<Vec<u8,
 /// Only under `sign` or a test, as [`crate::segment::make`] it calls.
 #[cfg(any(feature = "sign", test))]
 pub fn run<'a>(batch: &Batch<'_>, records: &Records<'a>, task: Task<'_, 'a>, alloc: Alloc<'a>) -> Result<(Vec<u8, Alloc<'a>>, Vec<Outcome<'a>, Alloc<'a>>), StoreError> {
-    let mut made = Vec::with_capacity_in(batch.actions.len(), alloc);
+    let mut made = with alloc = alloc {
+        LinearGuard::new(cap::Vec::with_capacity(batch.actions.len()), |v: cap::Vec<(RecordRef, Vec<u8, Alloc<'a>>)>| v.drop_with(alloc))
+    };
     let mut outcomes = Vec::with_capacity_in(batch.actions.len(), alloc);
     let mut remaining = blaze_keyed::store::SEGMENT_MOST;
     for sent in &batch.actions {
         let inputs = Inputs::new(sent.as_action(), records);
         let status = match task(&inputs, alloc) {
             Ok(bytes) => {
-                remaining = remaining.checked_sub(bytes.len() as u64)
+                remaining = remaining.checked_sub(crate::wide(bytes.len()))
                     .ok_or(StoreError::Other { what: "action outputs exceed one store segment" })?;
-                made.push((sent.made, bytes));
+                with alloc = alloc {
+                    made.push((sent.made, bytes));
+                }
                 Status::Made(Bounded::empty(alloc))
             }
             Err(not) => Status::NotAnInput(not),
@@ -402,6 +414,6 @@ pub fn run<'a>(batch: &Batch<'_>, records: &Records<'a>, task: Task<'_, 'a>, all
     }
     // blaze-cas's `seal_segment` writes a std vector (see `segment::make`); its bytes are copied
     // into this crate's vector until it writes a blaze-own one.
-    let sealed = crate::segment::make(batch.namespace, &made, alloc)?;
+    let sealed = crate::segment::make(batch.namespace, made.as_slice(), alloc)?;
     Ok((Vec::from_slice_in(&sealed, alloc), outcomes))
 }

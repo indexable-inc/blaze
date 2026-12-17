@@ -16,7 +16,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use blaze_own::{Alloc, String, Vec, format_in, format_into};
+use blaze_own::{Alloc, DropWith, LinearGuard, String, Vec, cap, format_in, format_into};
 
 use crate::settings::Credentials;
 
@@ -111,7 +111,15 @@ pub fn sign<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Signed<'a>, &'static str> {
     check_address(endpoint, name)?;
-    crate::name::part("bucket", bucket).map_err(|_| "invalid S3 bucket")?;
+    use crate::name::NameWhy;
+    crate::name::part("bucket", bucket).map_err(|error| match error.why {
+        NameWhy::Empty => "empty S3 bucket",
+        NameWhy::TooLong => "S3 bucket name too long",
+        NameWhy::Dot => "leading or trailing dot in S3 bucket",
+        NameWhy::Reserved => "reserved S3 bucket name",
+        NameWhy::Byte { .. } => "invalid byte in S3 bucket",
+        NameWhy::Local => "local namespace used as S3 bucket",
+    })?;
     if credentials.access_key_id.is_empty() || credentials.access_key_id.len() > 1024
         || !credentials.access_key_id.bytes().all(|b| b.is_ascii_graphic())
         || credentials.secret.expose().len() > FIELD_MOST
@@ -136,14 +144,16 @@ pub fn sign<'a>(
     encode_into(&mut uri, bucket, false);
     uri.push('/');
     encode_into(&mut uri, name, true);
-    let mut pairs: Vec<(String<Alloc<'a>>, String<Alloc<'a>>), Alloc<'a>> = Vec::with_capacity_in(query.len(), alloc);
-    for (k, v) in query {
-        pairs.push((encode(k, false, alloc), encode(v, false, alloc)));
-    }
+    let mut pairs = LinearGuard::new(with alloc = alloc { cap::Vec::with_capacity(query.len()) }, |v| v.drop_with(alloc));
+    with alloc = alloc {
+        for (k, v) in query {
+            pairs.push((encode(k, false, alloc), encode(v, false, alloc)));
+        }
+    };
     // A total order over (key, value): equal pairs are indistinguishable, so unstable is exact.
-    pairs.sort_unstable();
+    pairs.as_mut_slice().sort_unstable();
     let mut canonical_query = String::new_in(alloc);
-    for (i, (k, v)) in pairs.iter().enumerate() {
+    for (i, (k, v)) in pairs.as_slice().iter().enumerate() {
         if i > 0 {
             canonical_query.push('&');
         }

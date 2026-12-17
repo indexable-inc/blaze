@@ -114,7 +114,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 impl fmt::Display for B3Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let hex = self.hex();
-        let s = core::str::from_utf8(&hex).map_err(|_| fmt::Error)?;
+        let Ok(s) = core::str::from_utf8(&hex) else { return Err(fmt::Error) };
         f.write_str(s)
     }
 }
@@ -122,7 +122,7 @@ impl fmt::Display for B3Id {
 impl fmt::Debug for B3Id {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let hex = self.hex();
-        let s = core::str::from_utf8(hex.get(..16).ok_or(fmt::Error)?).map_err(|_| fmt::Error)?;
+        let Ok(s) = core::str::from_utf8(hex.get(..16).ok_or(fmt::Error)?) else { return Err(fmt::Error) };
         write!(f, "B3Id({s}..)")
     }
 }
@@ -272,7 +272,7 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
     if entries.len() > MAX_TREE_ENTRIES {
         return Err(GitError { file: GitFile::MerkleTree, at: 0, kind: ErrorKind::BudgetExceeded });
     }
-    let count = u32::try_from(entries.len()).map_err(|_| GitError {
+    let count: u32 = crate::narrow(entries.len(), GitError {
         file: GitFile::MerkleTree,
         at: 0,
         kind: ErrorKind::BudgetExceeded,
@@ -285,7 +285,7 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
         {
             return Err(GitError {
                 file: GitFile::MerkleTree,
-                at: i as u64,
+                at: crate::offset(i),
                 kind: ErrorKind::Malformed,
             });
         }
@@ -299,7 +299,7 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
         if left.1.name == right.1.name {
             return Err(GitError {
                 file: GitFile::MerkleTree,
-                at: right.0 as u64,
+                at: crate::offset(right.0),
                 kind: ErrorKind::Malformed,
             });
         }
@@ -319,7 +319,7 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
     for (pos, &(_, e)) in order.iter().enumerate() {
         let overflow = GitError {
             file: GitFile::MerkleTree,
-            at: pos as u64,
+            at: crate::offset(pos),
             kind: ErrorKind::BudgetExceeded,
         };
         subtree_files = subtree_files.checked_add(e.subtree_files).ok_or(overflow)?;
@@ -330,7 +330,7 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
             .checked_add(mode_bytes.len() + 1 + e.name.len() + 1 + 20)
             .ok_or(GitError {
                 file: GitFile::MerkleTree,
-                at: pos as u64,
+                at: crate::offset(pos),
                 kind: ErrorKind::BudgetExceeded,
             })?;
     }
@@ -366,8 +366,8 @@ pub fn encode_b3_tree_into_planted<P: Planted<GitEnginePlant>>(
 
     let mut name_off = 0u32;
     for &(idx, e) in order.iter() {
-        let name_len = u16::try_from(e.name.len()).map_err(|_| GitError {
-            file: GitFile::MerkleTree, at: idx as u64, kind: ErrorKind::BudgetExceeded,
+        let name_len: u16 = crate::narrow(e.name.len(), GitError {
+            file: GitFile::MerkleTree, at: crate::offset(idx), kind: ErrorKind::BudgetExceeded,
         })?;
         out.extend_from_slice(&e.mode.to_le_bytes());
         out.extend_from_slice(&name_off.to_le_bytes());
@@ -423,12 +423,12 @@ impl<'b> B3TreeView<'b> {
             });
         }
         let count = u32_le(bytes, 0);
-        if count as usize > MAX_TREE_ENTRIES || bytes.len() > MAX_OBJECT_BYTES {
+        if crate::index32(count) > MAX_TREE_ENTRIES || bytes.len() > MAX_OBJECT_BYTES {
             return Err(GitError { file: GitFile::MerkleTree, at: 0, kind: ErrorKind::BudgetExceeded });
         }
         let subtree_files = u32_le(bytes, 4);
         let subtree_bytes = u64_le(bytes, 8);
-        let table_bytes = (count as usize).checked_mul(B3_TREE_ENTRY_LEN).ok_or(GitError {
+        let table_bytes = crate::index32(count).checked_mul(B3_TREE_ENTRY_LEN).ok_or(GitError {
             file: GitFile::MerkleTree,
             at: 0,
             kind: ErrorKind::Malformed,
@@ -441,21 +441,21 @@ impl<'b> B3TreeView<'b> {
         if arena_off > bytes.len() {
             return Err(GitError {
                 file: GitFile::MerkleTree,
-                at: arena_off as u64,
+                at: crate::offset(arena_off),
                 kind: ErrorKind::Malformed,
             });
         }
         let view = B3TreeView { bytes, count, subtree_files, subtree_bytes, arena_off };
         let bad = |at: usize| GitError {
-            file: GitFile::MerkleTree, at: at as u64, kind: ErrorKind::Malformed,
+            file: GitFile::MerkleTree, at: crate::offset(at), kind: ErrorKind::Malformed,
         };
         let mut previous: Option<B3TreeEntry<'b>> = None;
         let mut next_name = arena_off;
         let mut leaves = 0u32;
         for i in 0..count {
-            let off = B3_TREE_HEADER_LEN + i as usize * B3_TREE_ENTRY_LEN;
+            let off = B3_TREE_HEADER_LEN + crate::index32(i) * B3_TREE_ENTRY_LEN;
             let e = view.entry(i)?;
-            if u32_le(bytes, off + 4) as usize != next_name - arena_off
+            if crate::index32(u32_le(bytes, off + 4)) != next_name - arena_off
                 || u16_le(bytes, off + 10) != 0
                 || !valid_tree_child(e.mode, e.name, e.child_b3, e.child_sha1)
             {
@@ -484,7 +484,7 @@ impl<'b> B3TreeView<'b> {
             for i in 0..count {
                 let e = view.entry(i)?;
                 if e.is_dir() && view.binary_search_kind(e.name, false)?.is_some() {
-                    return Err(bad(B3_TREE_HEADER_LEN + i as usize * B3_TREE_ENTRY_LEN));
+                    return Err(bad(B3_TREE_HEADER_LEN + crate::index32(i) * B3_TREE_ENTRY_LEN));
                 }
             }
         }
@@ -525,21 +525,21 @@ impl<'b> B3TreeView<'b> {
                 kind: ErrorKind::Malformed,
             });
         }
-        let off = B3_TREE_HEADER_LEN + (idx as usize) * B3_TREE_ENTRY_LEN;
+        let off = B3_TREE_HEADER_LEN + crate::index32(idx) * B3_TREE_ENTRY_LEN;
         let mode = u32_le(self.bytes, off);
-        let name_off = u32_le(self.bytes, off + 4) as usize;
+        let name_off = crate::index32(u32_le(self.bytes, off + 4));
         let name_len = usize::from(u16_le(self.bytes, off + 8));
         let name_start = self.arena_off.checked_add(name_off).ok_or(GitError {
             file: GitFile::MerkleTree,
-            at: off as u64,
+            at: crate::offset(off),
             kind: ErrorKind::Malformed,
         })?;
         let name_end = name_start.checked_add(name_len).ok_or(GitError {
             file: GitFile::MerkleTree,
-            at: off as u64,
+            at: crate::offset(off),
             kind: ErrorKind::Malformed,
         })?;
-        let bad = GitError { file: GitFile::MerkleTree, at: off as u64, kind: ErrorKind::Malformed };
+        let bad = GitError { file: GitFile::MerkleTree, at: crate::offset(off), kind: ErrorKind::Malformed };
         let child_b3 = B3Id(crate::read_array(self.bytes.get(off + 12..).ok_or(bad)?).ok_or(bad)?);
         let child_sha1 = Oid(crate::read_array(self.bytes.get(off + 44..).ok_or(bad)?).ok_or(bad)?);
         let name = self.bytes.get(name_start..name_end).ok_or(bad)?;
@@ -617,7 +617,7 @@ impl<'b> B3TreeView<'b> {
         let mut h = blaze_blake3::Hasher::new_derive_key(TREE_DOMAIN);
         for i in 0..self.count {
             let e = self.entry(i)?;
-            let name_len = u16::try_from(e.name.len()).map_err(|_| GitError {
+            let name_len: u16 = crate::narrow(e.name.len(), GitError {
                 file: GitFile::MerkleTree,
                 at: u64::from(i),
                 kind: ErrorKind::Malformed,
@@ -718,7 +718,7 @@ pub fn encode_b3_commit_planted<P: Planted<GitEnginePlant>>(
     out: &mut CapVec<u8>,
     plant: P,
 ) -> Result<DualId, GitError> using alloc: Alloc<'_> {
-    let parent_count = u16::try_from(input.parent_b3s.len()).map_err(|_| GitError {
+    let parent_count: u16 = crate::narrow(input.parent_b3s.len(), GitError {
         file: GitFile::CommitObject(ZERO_OID),
         at: 0,
         kind: ErrorKind::BudgetExceeded,
@@ -825,12 +825,12 @@ impl<'b> B3CommitView<'b> {
         if git_body_off > bytes.len() || u16_le(bytes, 34) != 0 {
             return Err(GitError {
                 file: GitFile::CommitObject(ZERO_OID),
-                at: git_body_off as u64,
+                at: crate::offset(git_body_off),
                 kind: ErrorKind::Malformed,
             });
         }
         let bad = GitError { file: GitFile::CommitObject(ZERO_OID), at: 0, kind: ErrorKind::Malformed };
-        let tree: &[u8; 32] = bytes.get(..32).ok_or(bad)?.try_into().map_err(|_| bad)?;
+        let Ok(tree) = <&[u8; 32]>::try_from(bytes.get(..32).ok_or(bad)?) else { return Err(bad) };
         let parents = bytes.get(B3_COMMIT_PREFIX_LEN..git_body_off).ok_or(bad)?;
         let raw = bytes.get(git_body_off..).ok_or(bad)?;
         let parsed = crate::objects::parse_commit_body(ZERO_OID, raw)?;
@@ -904,7 +904,9 @@ impl<'b> B3TagView<'b> {
             return Err(GitError { file: GitFile::TagObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded });
         }
         let bad = GitError { file: GitFile::TagObject(ZERO_OID), at: 0, kind: ErrorKind::Malformed };
-        let target: &[u8; 32] = bytes.get(..B3_TAG_PREFIX_LEN).ok_or(bad)?.try_into().map_err(|_| bad)?;
+        let Ok(target) = <&[u8; 32]>::try_from(bytes.get(..B3_TAG_PREFIX_LEN).ok_or(bad)?) else {
+            return Err(bad);
+        };
         if *target == [0u8; 32] {
             return Err(bad);
         }
@@ -1253,7 +1255,7 @@ impl<'a, S: DualObjectStore<'a> + ?Sized> ObjectStore<'a> for DualAsGitStore<'_,
             out.push(d.sha1);
         }
         out.get_mut(start..).ok_or(GitError {
-            file: GitFile::Slab, at: start as u64, kind: ErrorKind::Malformed,
+            file: GitFile::Slab, at: crate::offset(start), kind: ErrorKind::Malformed,
         })?.sort_unstable();
         Ok(())
     }
@@ -1327,7 +1329,7 @@ impl<'a> DualObjectStore<'a> for SimDualStore<'a> {
     }
 
     fn blob_len_b3(&self, id: &B3Id) -> Option<u64> {
-        self.by_b3.0.get(id).filter(|obj| obj.kind == ObjectKind::Blob).map(|obj| obj.body.len() as u64)
+        self.by_b3.0.get(id).filter(|obj| obj.kind == ObjectKind::Blob).map(|obj| crate::offset(obj.body.len()))
     }
 
     fn write_raw_dual(
@@ -1364,7 +1366,7 @@ impl<'a> DualObjectStore<'a> for SimDualStore<'a> {
             out.push(DualId { b3, sha1: obj.sha1 });
         }
         out.get_mut(start..).ok_or(GitError {
-            file: GitFile::Slab, at: start as u64, kind: ErrorKind::Malformed,
+            file: GitFile::Slab, at: crate::offset(start), kind: ErrorKind::Malformed,
         })?.sort_unstable();
         Ok(())
     }

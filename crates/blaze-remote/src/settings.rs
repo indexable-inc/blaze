@@ -31,7 +31,7 @@ use core::fmt;
 
 use blaze_cas::plain::Namespace;
 use blaze_data::{Cursor, FromValue, ShapeError};
-use blaze_own::{Alloc, EnvView, OsStr, String, Vec};
+use blaze_own::{Alloc, DropWith, EnvView, LinearGuard, OsStr, String, Vec, cap};
 
 use crate::{
     name::{self, BadName},
@@ -42,8 +42,9 @@ pub const FILE: &str = "remote.json";
 pub const CREDENTIALS: &str = "remote-credentials.json";
 
 /// The most bytes a settings or credentials file may be: a few hundred are expected.
-pub const FILE_MOST: u64 = FILE_BYTES as u64;
-const FILE_BYTES: usize = 1 << 20;
+pub const FILE_MOST: u64 = 1 << FILE_BITS;
+const FILE_BYTES: usize = 1 << FILE_BITS;
+const FILE_BITS: u32 = 20;
 
 /// The environment, as the entry point hands it down: the pairs it chose (rule 75).
 pub type Env<'e> = EnvView<'e>;
@@ -78,35 +79,31 @@ impl fmt::Display for Secret<'_> {
 struct FileForm<'a> {
     enabled: bool,
     bucket: Option<BucketForm<'a>>,
-    namespaces: Vec<NamespaceForm<'a>, Alloc<'a>>,
+    namespaces: cap::Vec<NamespaceForm<'a>>,
     root: Option<String<Alloc<'a>>>,
     sample_per_1024: Option<u32>,
 }
 
 impl<'a> FileForm<'a> {
     /// No file: enabled, nothing else set.
-    fn absent(alloc: Alloc<'a>) -> FileForm<'a> {
-        FileForm { enabled: true, bucket: None, namespaces: Vec::new_in(alloc), root: None, sample_per_1024: None }
+    fn absent() -> FileForm<'a> {
+        FileForm { enabled: true, bucket: None, namespaces: cap::Vec::new(), root: None, sample_per_1024: None }
     }
 }
 
 impl<'a> FromValue<Alloc<'a>> for FileForm<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<FileForm<'a>, ShapeError<Alloc<'a>>> {
-        c.fields(|f| {
+        let alloc = *c.alloc();
+        let mut namespaces = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+        let (enabled, bucket, root, sample_per_1024) = c.fields(|f| {
             let enabled = f.take_opt("enabled")?.unwrap_or(true);
             let bucket = f.take_opt("bucket")?;
-            let namespaces = match f.cursor_opt("namespaces")? {
-                Some(list) => list.get::<Vec<NamespaceForm<'a>, Alloc<'a>>>()?,
-                None => Vec::new_in(*c.alloc()),
-            };
-            Ok(FileForm {
-                enabled,
-                bucket,
-                namespaces,
-                root: f.take_opt("root")?,
-                sample_per_1024: f.take_opt("sample_per_1024")?,
-            })
-        })
+            if let Some(list) = f.cursor_opt("namespaces")? {
+                read_form_list(&list, &mut namespaces)?;
+            }
+            Ok::<_, ShapeError<Alloc<'a>>>((enabled, bucket, f.take_opt("root")?, f.take_opt("sample_per_1024")?))
+        })?;
+        Ok(FileForm { enabled, bucket, namespaces: LinearGuard::dismiss(namespaces), root, sample_per_1024 })
     }
 }
 
@@ -138,12 +135,24 @@ impl<'a> FromValue<Alloc<'a>> for BucketForm<'a> {
 
 struct NamespaceForm<'a> {
     name: String<Alloc<'a>>,
-    anchors: Vec<String<Alloc<'a>>, Alloc<'a>>,
+    anchors: cap::Vec<String<Alloc<'a>>>,
+}
+
+impl Drop for NamespaceForm<'_> {
+    fn drop(&mut self) {
+        // The name and list were decoded by the same cursor.
+        blaze_own::replace_linear(&mut self.anchors, cap::Vec::new()).drop_with(*self.name.allocator());
+    }
 }
 
 impl<'a> FromValue<Alloc<'a>> for NamespaceForm<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<NamespaceForm<'a>, ShapeError<Alloc<'a>>> {
-        c.fields(|f| Ok(NamespaceForm { name: f.take("name")?, anchors: f.take("anchors")? }))
+        c.fields(|f| {
+            let name = f.take("name")?;
+            let mut anchors = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(*c.alloc()));
+            read_form_list(&f.cursor("anchors")?, &mut anchors)?;
+            Ok(NamespaceForm { name, anchors: LinearGuard::dismiss(anchors) })
+        })
     }
 }
 
@@ -195,6 +204,21 @@ pub(crate) fn read_json<'a, T: FromValue<Alloc<'a>>>(bytes: &[u8], alloc: Alloc<
     Cursor::root(&value, alloc).get().map_err(Unread::Shape)
 }
 
+/// Keep the caller's guard live through item decoding and strict field validation.
+pub(crate) fn read_form_list<'a, T: FromValue<Alloc<'a>>>(
+    list: &Cursor<'_, '_, Alloc<'a>>, out: &mut cap::Vec<T>,
+) -> Result<(), ShapeError<Alloc<'a>>> {
+    let alloc = *list.alloc();
+    with alloc = alloc {
+        // Match the initial item bound used by blaze_data's list decoder.
+        out.reserve_exact(list.list()?.len().min(32));
+        list.each(|item| {
+            out.push(item.get()?);
+            Ok(())
+        })
+    }
+}
+
 /// Why a file was not read.
 #[derive(Debug)]
 pub enum FileWhy {
@@ -214,8 +238,8 @@ impl fmt::Display for FileWhy {
 }
 
 /// A file read whole, with its permission bits on Unix.
-pub(crate) struct Whole<'a> {
-    pub(crate) bytes: Vec<u8, Alloc<'a>>,
+pub(crate) struct Whole<F: FnOnce(cap::Vec<u8>)> {
+    pub(crate) bytes: LinearGuard<cap::Vec<u8>, F>,
     #[cfg(unix)]
     pub(crate) mode: u32,
 }
@@ -236,7 +260,9 @@ pub(crate) fn reject_symlinks(path: &std::path::Path) -> std::io::Result<()> {
                 if !name::valid_component(name.as_encoded_bytes()) {
                     return Err(invalid());
                 }
-                prefixes.try_push(prefix).map_err(|_| invalid())?;
+                if prefixes.try_push(prefix).is_err() {
+                    return Err(Error::new(ErrorKind::InvalidInput, "cache path exceeds 256 components"));
+                }
             }
             Some(Component::RootDir | Component::CurDir | Component::Prefix(_)) | None => {}
         }
@@ -254,7 +280,9 @@ pub(crate) fn reject_symlinks(path: &std::path::Path) -> std::io::Result<()> {
 
 /// The file at `path` read whole into `alloc`, at most `most` bytes; `None` when there is no
 /// such file. The mode is the opened file's own (no second lookup of the name).
-pub(crate) fn read_whole<'a>(path: &std::path::Path, most: u64, alloc: Alloc<'a>) -> Result<Option<Whole<'a>>, FileWhy> {
+pub(crate) fn read_whole<'a>(
+    path: &std::path::Path, most: u64, alloc: Alloc<'a>,
+) -> Result<Option<Whole<impl FnOnce(cap::Vec<u8>) + use<'a>>>, FileWhy> {
     use std::io::Read;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -270,22 +298,27 @@ pub(crate) fn read_whole<'a>(path: &std::path::Path, most: u64, alloc: Alloc<'a>
     }
     #[cfg(unix)]
     let mode = metadata.permissions().mode();
-    let mut bytes = Vec::new_in(alloc);
+    let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
     let mut chunk = [0u8; 8192];
     // One byte past the bound, so a file past it is seen to be.
     let mut reader = file.take(most.saturating_add(1));
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => bytes.extend_from_slice(chunk.get(..n).ok_or_else(|| {
-                FileWhy::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache read exceeded buffer"))
-            })?),
+            Ok(n) => {
+                let part = chunk.get(..n).ok_or_else(|| {
+                    FileWhy::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache read exceeded buffer"))
+                })?;
+                with alloc = alloc {
+                    bytes.extend_from_slice(part);
+                }
+            }
             // A signal arrived before any byte: the read is the same read, not a second try.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(FileWhy::Io(e)),
         }
     }
-    if bytes.len() as u64 > most {
+    if crate::wide(bytes.len()) > most {
         return Err(FileWhy::TooBig { most });
     }
     Ok(Some(Whole {
@@ -298,15 +331,19 @@ pub(crate) fn read_whole<'a>(path: &std::path::Path, most: u64, alloc: Alloc<'a>
 /// `dir`/`file` as a path's bytes, in `alloc`: [`as_path`] reads them as a path (no `PathBuf`
 /// in the global heap).
 #[cfg(unix)]
-pub(crate) fn joined<'a>(dir: &std::path::Path, file: &str, alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
+pub(crate) fn joined<'a>(
+    dir: &std::path::Path, file: &str, alloc: Alloc<'a>,
+) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + use<'a>> {
     use std::os::unix::ffi::OsStrExt;
     let dir = dir.as_os_str().as_bytes();
-    let mut out = Vec::new_in(alloc);
-    out.extend_from_slice(dir);
-    if !dir.is_empty() && !dir.ends_with(b"/") {
-        out.push(b'/');
+    let mut out = LinearGuard::new(cap::Vec::<u8>::new(), move |v| v.drop_with(alloc));
+    with alloc = alloc {
+        out.extend_from_slice(dir);
+        if !dir.is_empty() && !dir.ends_with(b"/") {
+            out.push(b'/');
+        }
+        out.extend_from_slice(file.as_bytes());
     }
-    out.extend_from_slice(file.as_bytes());
     out
 }
 
@@ -600,9 +637,10 @@ impl<'a> Settings<'a> {
         reject_symlinks(root).map_err(|e| SettingsError::File { at, why: FileWhy::Io(e) })?;
         let form: FileForm<'a> = match read_whole(as_path(&joined(root, FILE, alloc)), FILE_MOST, alloc) {
             Err(why) => return Err(SettingsError::File { at, why }),
-            Ok(None) => FileForm::absent(alloc),
+            Ok(None) => FileForm::absent(),
             Ok(Some(file)) => read_json(&file.bytes, alloc).map_err(|why| SettingsError::Form { at, why })?,
         };
+        let configured = LinearGuard::new(form.namespaces, |v| v.drop_with(alloc));
         let cat = Place { dir: root, file: CREDENTIALS };
         let creds: CredentialsForm<'a> = match read_whole(as_path(&joined(root, CREDENTIALS, alloc)), FILE_MOST, alloc) {
             Err(why) => return Err(SettingsError::File { at: cat, why }),
@@ -642,9 +680,9 @@ impl<'a> Settings<'a> {
             name::part("bucket", name)?;
         }
 
-        let mut namespaces = Vec::with_capacity_in(form.namespaces.len().min(256) + 1, alloc);
+        let mut namespaces = Vec::with_capacity_in(configured.len().min(256) + 1, alloc);
         let mut seen = blaze_own::BTreeSet::new_in(alloc);
-        for it in &form.namespaces {
+        for it in configured.iter() {
             let namespace = name::namespace_named(&it.name)?;
             if !seen.insert(namespace) {
                 let why = FileWhy::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "duplicate namespace"));
@@ -657,9 +695,11 @@ impl<'a> Settings<'a> {
             if namespaces.iter().any(|it| it.namespace == Namespace::PUBLIC) {
                 return Err(SettingsError::PublicAnchorsTwice);
             }
-            let mut texts: Vec<&str, Alloc<'a>> = Vec::new_in(alloc);
-            texts.extend(text.split(',').map(str::trim).filter(|it| !it.is_empty()));
-            let anchors = anchors(&AnchorsOf::PublicVar, &texts, alloc)?;
+            let mut texts = LinearGuard::new(cap::Vec::<&str>::new(), |v| v.drop_with(alloc));
+            with alloc = alloc {
+                texts.extend_from_iter(text.split(',').map(str::trim).filter(|it| !it.is_empty()));
+            }
+            let anchors = anchors(&AnchorsOf::PublicVar, texts.as_slice(), alloc)?;
             namespaces.push(NamespaceSettings { name: String::from_str_in("public", alloc), namespace: Namespace::PUBLIC, anchors });
             from.push(("namespaces.public.anchors (BLAZE_CACHE_PUBLIC_ANCHORS)", "environment"));
         }

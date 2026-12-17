@@ -32,11 +32,13 @@ use blaze_git::{
 use blaze_git_fetch::{Kind as ObjectKind, Oid, store::Commit};
 use blaze_own::Alloc;
 use bstd::cli::Matches;
+use bstd::int::Int;
+use bstd::safety::ScopeGuard;
 
 use crate::{
     IoStreams, check_dir, read_bounded, read_bounded_text,
     disk::{BgitDiskStore, ensure_directory, open_or_infect, write_file_atomic},
-    error::{BgitError, FsOp, fs_err, remove_file_if_present},
+    error::{BgitError, FsOp, fs_err, remove_file_if_present, with_cause},
     required_positional, resolve_bgit_binary, resolve_path,
 };
 
@@ -106,8 +108,9 @@ fn read_mount_info(state_dir: &Path) -> io::Result<Option<MountInfo>> {
     let mut lines = text.lines();
     let mountpoint = PathBuf::from(lines.next().ok_or_else(malformed)?);
     let repo_dir = PathBuf::from(lines.next().ok_or_else(malformed)?);
-    let pid: u32 = lines.next().ok_or_else(malformed)?.parse().map_err(|_| malformed())?;
-    let port: u16 = lines.next().ok_or_else(malformed)?.parse().map_err(|_| malformed())?;
+    let invalid_number = |source| with_cause(malformed(), source);
+    let pid: u32 = lines.next().ok_or_else(malformed)?.parse().map_err(invalid_number)?;
+    let port: u16 = lines.next().ok_or_else(malformed)?.parse().map_err(invalid_number)?;
     if lines.next().is_some() || !mountpoint.is_absolute() || !repo_dir.is_absolute()
         || state_dir != vfs_registry_root().join(mount_id_for(&mountpoint)).as_path()
     {
@@ -132,20 +135,20 @@ fn write_mount_info(info: &MountInfo) -> io::Result<()> {
     write_file_atomic(&info.state_dir.join("mount.info"), body.as_bytes())
 }
 
-fn list_active_mounts() -> io::Result<Vec<MountInfo>> {
+fn list_active_mounts(alloc: Alloc<'_>) -> io::Result<Scratch<'_, MountInfo>> {
     let root = vfs_registry_root();
     check_dir(&root).map_err(io::Error::other)?;
     let rd = match fs::read_dir(&root) {
         Ok(rd) => rd,
         // No registry directory: nothing was ever mounted.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Scratch::new_in(alloc)),
         Err(e) => return Err(fs_err(FsOp::ReadStateFile, &root)(e)),
     };
-    let mut active = Vec::new();
+    let mut active = Scratch::new_in(alloc);
     for entry in rd {
         let p = entry.map_err(fs_err(FsOp::ReadStateFile, &root))?.path();
         if let Some(info) = read_mount_info(&p)?.filter(|info| is_actively_mounted(&info.mountpoint)) {
-            active.push(info);
+            active.push_in(info);
         }
     }
     active.sort_unstable_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
@@ -165,7 +168,7 @@ pub(crate) fn try_vfs_mount_status<'a>(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(fs_err(FsOp::Canonicalize, start)(e)),
     };
-    for info in list_active_mounts()? {
+    for info in &list_active_mounts(alloc)? {
         if canon == info.mountpoint || canon.starts_with(&info.mountpoint) {
             let overlay_path = info.state_dir.join("overlay.bgov");
             let bytes = read_bounded(&overlay_path, MAX_OVERLAY_BYTES)?;
@@ -221,12 +224,12 @@ pub(crate) fn cmd_mount<'a>(
     io: &mut IoStreams<'_>,
 ) -> io::Result<()> {
     if matches.flag("list") {
-        let active = list_active_mounts()?;
+        let active = list_active_mounts(alloc)?;
         if active.is_empty() {
             writeln!(io.out, "No active bgit VFS mounts.")?;
             return Ok(());
         }
-        for info in active {
+        for info in &active {
             // An active mount always has a published overlay (the daemon writes gen 0 first).
             let overlay_path = info.state_dir.join("overlay.bgov");
             let bytes = read_bounded(&overlay_path, MAX_OVERLAY_BYTES).map_err(fs_err(FsOp::ReadStateFile, &overlay_path))?;
@@ -294,12 +297,7 @@ pub(crate) fn spawn_background_mount(
     ensure_directory(&state_dir)?;
     let ready_file = state_dir.join("ready");
     remove_file_if_present(&ready_file, FsOp::RemoveFile)?;
-    let mut ready_cleaned = false;
-    defer {
-        if !ready_cleaned {
-            _ = remove_file_if_present(&ready_file, FsOp::RemoveFile);
-        }
-    }
+    let ready_cleanup = ScopeGuard::new(ready_file.as_path(), cleanup_mount_file);
     remove_file_if_present(&state_dir.join("stop"), FsOp::RemoveFile)?;
 
     let exe = resolve_bgit_binary();
@@ -330,12 +328,13 @@ pub(crate) fn spawn_background_mount(
         };
         if let Some(text) = ready.filter(|text| !text.is_empty()) {
             remove_file_if_present(&ready_file, FsOp::RemoveFile)?;
-            ready_cleaned = true;
+            ready_cleanup.defuse();
             if let Some(rest) = text.strip_prefix("ok\t") {
                 let mut parts = rest.trim_end().splitn(3, '\t');
                 let malformed = || io::Error::new(io::ErrorKind::InvalidData, "invalid VFS ready file");
-                let port: u16 = parts.next().ok_or_else(malformed)?.parse().map_err(|_| malformed())?;
-                let pid: u32 = parts.next().ok_or_else(malformed)?.parse().map_err(|_| malformed())?;
+                let invalid_number = |source| with_cause(malformed(), source);
+                let port: u16 = parts.next().ok_or_else(malformed)?.parse().map_err(invalid_number)?;
+                let pid: u32 = parts.next().ok_or_else(malformed)?.parse().map_err(invalid_number)?;
                 let head_desc = parts.next().ok_or_else(malformed)?;
                 writeln!(
                     out,
@@ -476,7 +475,7 @@ impl<'a> SharedVfsState<'a> {
                 &mut buf,
             );
         }
-        if buf.is_empty() || buf.len() as u64 > MAX_OVERLAY_BYTES {
+        if buf.is_empty() || buf.len().widen_to::<u64>() > MAX_OVERLAY_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid overlay size"));
         }
         let dst = self.state_dir.join("overlay.bgov");
@@ -590,14 +589,11 @@ fn serve_vfs_mount<'a>(
         port,
     };
     write_mount_info(&info)?;
-    let mut registry_cleaned = false;
-    defer {
-        if !registry_cleaned {
-            _ = remove_file_if_present(&state_dir.join("mount.info"), FsOp::RemoveFile);
-            _ = remove_file_if_present(&state_dir.join("overlay.bgov"), FsOp::RemoveFile);
-            _ = remove_file_if_present(&state_dir.join("stop"), FsOp::RemoveFile);
+    let registry_cleanup = ScopeGuard::new(state_dir.as_path(), |dir| {
+        for name in ["mount.info", "overlay.bgov", "stop"] {
+            cleanup_mount_file(&dir.join(name));
         }
-    }
+    });
 
     // Write initial clean `overlay.bgov` (gen = 0).
     let mut init_buf = Scratch::new_in(alloc);
@@ -611,7 +607,7 @@ fn serve_vfs_mount<'a>(
             &mut init_buf,
         );
     }
-    if init_buf.is_empty() || init_buf.len() as u64 > MAX_OVERLAY_BYTES {
+    if init_buf.is_empty() || init_buf.len().widen_to::<u64>() > MAX_OVERLAY_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid initial overlay size"));
     }
     write_file_atomic(&state_dir.join("overlay.bgov"), init_buf.as_slice())?;
@@ -699,8 +695,9 @@ fn serve_vfs_mount<'a>(
         // Lock-free single-threaded non-blocking event loop over all active NFSv3 TCP clients.
         // One client's socket or protocol failure drops that client only (it is one NFS
         // connection, and the kernel client reconnects); each drop is logged to `vfs.log`.
-        let mut conns: Vec<(TcpStream, Nfs3Conn<'a>)> = Vec::new();
-        let mut rx_chunk = vec![0u8; 65_536];
+        let mut conns: Scratch<'_, (TcpStream, Nfs3Conn<'a>)> = Scratch::new_in(alloc);
+        let mut rx_chunk = Scratch::with_capacity_in(65_536, alloc);
+        with alloc = alloc { rx_chunk.resize(65_536, 0u8); }
         let mut tx_out = Scratch::with_capacity_in(65_536, alloc);
         let mut last_check = Instant::now();
         let mut idle_spins = 0u32;
@@ -730,7 +727,7 @@ fn serve_vfs_mount<'a>(
                             log(format_args!("bgit vfs: refused client {peer} ({dropped_conns} dropped): socket options: {e}"));
                             continue;
                         }
-                        conns.push((stream, Nfs3Conn::new(alloc)));
+                        conns.push_in((stream, Nfs3Conn::new(alloc)));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => {
@@ -746,7 +743,7 @@ fn serve_vfs_mount<'a>(
             while let Some((stream, conn)) = conns.get_mut(i) {
                 let mut drop_conn = false;
                 loop {
-                    match stream.read(&mut rx_chunk) {
+                    match stream.read(rx_chunk.as_mut_slice()) {
                         Ok(0) => {
                             drop_conn = true;
                             break;
@@ -807,7 +804,7 @@ fn serve_vfs_mount<'a>(
                     } else {
                         log(format_args!("bgit vfs: dropped a closed client ({dropped_conns} dropped)"));
                     }
-                    conns.swap_remove(i);
+                    drop(conns.remove_swap(i));
                 } else {
                     i += 1;
                 }
@@ -848,11 +845,21 @@ fn serve_vfs_mount<'a>(
     });
 
     // Registry cleanup runs whether serving failed or not, then the first error is returned.
-    registry_cleaned = true;
+    registry_cleanup.defuse();
     let cleaned = remove_file_if_present(&state_dir.join("mount.info"), FsOp::RemoveFile)
         .and_then(|()| remove_file_if_present(&state_dir.join("overlay.bgov"), FsOp::RemoveFile))
         .and_then(|()| remove_file_if_present(&state_dir.join("stop"), FsOp::RemoveFile));
     served.and(cleaned)
+}
+
+// During early return or unwinding the original error takes priority. Report
+// cleanup failures without panicking if the daemon's log is itself unavailable.
+fn cleanup_mount_file(path: &Path) {
+    if let Err(error) = remove_file_if_present(path, FsOp::RemoveFile) {
+        if writeln!(io::stderr(), "bgit vfs: cleanup failed: {error}").is_err() {
+            return;
+        }
+    }
 }
 
 fn write_all_nonblocking(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {

@@ -137,6 +137,36 @@
         "crates/blaze-git/src/wire.rs",
         "crates/blaze-git/src/worktree.rs"
       ]
+    },
+    {
+      "lane": "H371",
+      "severity": "P1",
+      "summary": "Migrate 1 SSH Base64 buffer to cap::Vec, remove 298 production casts and replace 189 wildcard map_err sites.",
+      "mechanism": "The 298 casts comprise 193 to u64, 101 to usize, 1 to u128, 1 codec tag, 1 character and 1 function pointer. Use checked narrowing, word-size conversions, typed codec failures and UTF-8 positions. Reuse the inflation buffer at 2 additional legacy construction sites. Keep allocator-generic buffers required by external codec APIs and zero-copy buffer swaps. Found 0 production macro_rules!, 0 allow attributes and 0 ignored Results.",
+      "files": [
+        "crates/blaze-git/src/commit_graph.rs",
+        "crates/blaze-git/src/format.rs",
+        "crates/blaze-git/src/guarded.rs",
+        "crates/blaze-git/src/index.rs",
+        "crates/blaze-git/src/infect.rs",
+        "crates/blaze-git/src/lib.rs",
+        "crates/blaze-git/src/machine.rs",
+        "crates/blaze-git/src/merge.rs",
+        "crates/blaze-git/src/merkle.rs",
+        "crates/blaze-git/src/merkle_tests.rs",
+        "crates/blaze-git/src/merkle_vfs.rs",
+        "crates/blaze-git/src/nfs3.rs",
+        "crates/blaze-git/src/objects.rs",
+        "crates/blaze-git/src/pack_write.rs",
+        "crates/blaze-git/src/refs.rs",
+        "crates/blaze-git/src/slab.rs",
+        "crates/blaze-git/src/ssh_sign.rs",
+        "crates/blaze-git/src/storage.rs",
+        "crates/blaze-git/src/vfs.rs",
+        "crates/blaze-git/src/wal.rs",
+        "crates/blaze-git/src/wire.rs",
+        "crates/blaze-git/src/worktree.rs"
+      ]
     }
   ],
   "open": [
@@ -161,6 +191,7 @@
     "H171 production panic-free untrusted-input sweep hardened 16 production files and confirmed #![forbid(unsafe_code)], zero production unwrap/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
     "H194 path/symlink/ref containment, delta-chain/decompression/allocation bounding, and digest-integrity sweep hardened 24 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
     "H275 static review found no signature drift in workspace calls, including Git fetch re-exports, hashing, compression and allocator APIs. No compilation ran.",
-    "H310 reviewed all 23 production Rust files for the six Safe-by-Default rules and listed Stage-0 traps. Source review only, with no builds or tests."
+    "H310 reviewed all 23 production Rust files for the six Safe-by-Default rules and listed Stage-0 traps. Source review only, with no builds or tests.",
+    "H371 reviewed 23 production files and changed 21 plus 1 SSH test file and this ledger (23 files total). Static review only. External public declarations are unchanged. Existing error types limit how much detail can reach callers. The component_str function now follows the VFS module’s inner attribute."
   ]
 }

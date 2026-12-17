@@ -34,9 +34,9 @@ use std::path::Path;
 use blaze_cas::plain::{Driven, Namespace, Settings as StoreSettings};
 use blaze_data::{Cursor, FromValue, ShapeError};
 use blaze_keyed::store::StoreError;
-use blaze_own::{Alloc, BTreeMap, Box, OsStr, String, Vec, format_in, format_into, vec_in};
+use blaze_own::{Alloc, BTreeMap, Box, DropWith, LinearGuard, OsStr, String, Vec, cap, format_in, format_into, vec_in};
 
-use crate::settings::{FILE_MOST, FileWhy, Place, Unread, as_path, joined, read_json, read_whole, reject_symlinks};
+use crate::settings::{FILE_MOST, FileWhy, Place, Unread, as_path, joined, read_form_list, read_json, read_whole, reject_symlinks};
 use crate::{
     Bounded,
     bucket::{Bucket, Failure, drive::drive},
@@ -189,7 +189,8 @@ pub fn main<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, heap: 
     let (alloc, shared) = (heap.alloc(), heap.shared());
     let connect: Connect<'_, '_, 'a> = &mut |settings: &Settings<'a>| {
         let bucket = HttpBucket::new(settings, env, clock, shared, alloc)?;
-        Ok(Box::new_in(bucket, alloc) as Box<dyn Bucket<'a> + '_, Alloc<'a>>)
+        let bucket: Box<dyn Bucket<'a> + '_, Alloc<'a>> = Box::new_in(bucket, alloc);
+        Ok(bucket)
     };
     run(root, env, words, now_s, connect, alloc, alloc)
 }
@@ -465,7 +466,7 @@ fn push<'a>(root: &'a Path, env: Env<'_>, json: &str, now_s: u64, connect: Conne
         }
         return Err(CmdError::Failure(Failure::NotConfigured { missing }));
     };
-    let tier = tier_named(&input.tier).map_err(|_| CmdError::Tier { text: input.tier.clone() })?;
+    let tier = tier_named(&input.tier).map_err(|crate::trust::NotATier| CmdError::Tier { text: input.tier.clone() })?;
     let toolchain = Toolchain::new(&input.toolchain)?;
     let ns = name::namespace_named(&input.namespace)?;
     let store_settings = read_store_settings(root, alloc)?;
@@ -496,7 +497,7 @@ fn push<'a>(root: &'a Path, env: Env<'_>, json: &str, now_s: u64, connect: Conne
     let (report, counts, other) = {
         let core = driven.core();
         let mut other = 0usize;
-        let mut segments: Vec<&[u8], Alloc<'_>> = Vec::new_in(alloc);
+        let mut segments = LinearGuard::new(cap::Vec::<&[u8]>::new(), |v| v.drop_with(alloc));
         let mut digests = Vec::new_in(alloc);
         for (id, _) in core.segments() {
             let Some((seg, bytes)) = core.segment(id) else {
@@ -511,7 +512,9 @@ fn push<'a>(root: &'a Path, env: Env<'_>, json: &str, now_s: u64, connect: Conne
             };
             ids.push(id);
             digests.push(SegmentId(seg.digest));
-            segments.push(bytes);
+            with alloc = alloc {
+                segments.push(bytes);
+            }
         }
         if segments.is_empty() {
             return Err(CmdError::NothingToPush { namespace: input.namespace, other });
@@ -528,7 +531,7 @@ fn push<'a>(root: &'a Path, env: Env<'_>, json: &str, now_s: u64, connect: Conne
             signer,
             key_list: &key_list,
             trusted,
-            segments: &segments,
+            segments: segments.as_slice(),
             bundles,
             rebuilt: &[],
             sample_per_1024: settings.sample_per_1024,
@@ -593,43 +596,53 @@ struct SignInput<'a> {
     namespace: String<Alloc<'a>>,
     serial: u64,
     issued: u64,
-    keys: Vec<KeyInput<'a>, Alloc<'a>>,
+    keys: cap::Vec<KeyInput<'a>>,
     /// The path to write the list to.
     out: String<Alloc<'a>>,
 }
 
 impl<'a> FromValue<Alloc<'a>> for SignInput<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<SignInput<'a>, ShapeError<Alloc<'a>>> {
-        c.fields(|f| {
-            Ok(SignInput {
-                namespace: f.take("namespace")?,
-                serial: f.take("serial")?,
-                issued: f.take("issued")?,
-                keys: f.take("keys")?,
-                out: f.take("out")?,
-            })
-        })
+        let mut keys = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(*c.alloc()));
+        let (namespace, serial, issued, out) = c.fields(|f| {
+            let namespace = f.take("namespace")?;
+            let serial = f.take("serial")?;
+            let issued = f.take("issued")?;
+            read_form_list(&f.cursor("keys")?, &mut keys)?;
+            Ok::<_, ShapeError<Alloc<'a>>>((namespace, serial, issued, f.take("out")?))
+        })?;
+        Ok(SignInput { namespace, serial, issued, keys: LinearGuard::dismiss(keys), out })
     }
 }
 
 /// `revoked` false when absent; unknown fields refused.
 struct KeyInput<'a> {
     key: String<Alloc<'a>>,
-    roles: Vec<String<Alloc<'a>>, Alloc<'a>>,
+    roles: cap::Vec<String<Alloc<'a>>>,
     from: u64,
     until: u64,
     revoked: bool,
 }
 
+impl Drop for KeyInput<'_> {
+    fn drop(&mut self) {
+        // The key and list were decoded by the same cursor.
+        blaze_own::replace_linear(&mut self.roles, cap::Vec::new()).drop_with(*self.key.allocator());
+    }
+}
+
 impl<'a> FromValue<Alloc<'a>> for KeyInput<'a> {
     fn from_value(c: &Cursor<'_, '_, Alloc<'a>>) -> Result<KeyInput<'a>, ShapeError<Alloc<'a>>> {
         c.fields(|f| {
+            let key = f.take("key")?;
+            let mut roles = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(*c.alloc()));
+            read_form_list(&f.cursor("roles")?, &mut roles)?;
             Ok(KeyInput {
-                key: f.take("key")?,
-                roles: f.take("roles")?,
+                key,
                 from: f.take("from")?,
                 until: f.take("until")?,
                 revoked: f.take_opt("revoked")?.unwrap_or(false),
+                roles: LinearGuard::dismiss(roles),
             })
         })
     }
@@ -706,22 +719,23 @@ fn keys_sign<'a>(env: Env<'_>, json: &str, alloc: Alloc<'a>) -> Result<String<Al
     use core::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let input: SignInput<'a> = read_json(json.as_bytes(), alloc).map_err(CmdError::SignInput)?;
+    let entries = LinearGuard::new(input.keys, |v| v.drop_with(alloc));
     let Some(anchor) = anchor_seed(env)? else {
         return Err(not_configured("the anchor seed (BLAZE_CACHE_ANCHOR_SEED)", alloc));
     };
     let namespace = name::namespace_named(&input.namespace)?;
-    if input.keys.len() > KEYS_MOST {
+    if entries.len() > KEYS_MOST {
         return Err(CmdError::KeyList {
             namespace: input.namespace,
-            why: Why::TooMany { count: input.keys.len() as u64, most: KEYS_MOST as u64 },
+            why: Why::TooMany { count: crate::wide(entries.len()), most: crate::wide(KEYS_MOST) },
         });
     }
     if !name::valid_relative(&input.out) {
         return Err(CmdError::Write { path: input.out, why: std::io::ErrorKind::InvalidInput.into() });
     }
-    let mut keys = Vec::with_capacity_in(input.keys.len(), alloc);
+    let mut keys = Vec::with_capacity_in(entries.len(), alloc);
     let mut unique = blaze_own::BTreeSet::new_in(alloc);
-    for it in input.keys.iter() {
+    for it in entries.iter() {
         let Some(key) = PublicKey::from_hex(&it.key) else {
             return Err(CmdError::NotAKey { text: it.key.clone() });
         };

@@ -33,7 +33,7 @@ pub fn parse_loose_ref(bytes: &[u8]) -> Result<HeadFile<'_>, GitError> {
 
 fn parse_ref(bytes: &[u8], file: GitFile) -> Result<HeadFile<'_>, GitError> {
     let malformed = |at| GitError { file, at, kind: ErrorKind::Malformed };
-    let text = core::str::from_utf8(bytes).map_err(|_| malformed(0))?;
+    let text = core::str::from_utf8(bytes).map_err(|e| malformed(crate::offset(e.valid_up_to())))?;
     let trimmed = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
     if let Some(target) = trimmed.strip_prefix("ref:") {
         let ref_name = target.trim_start_matches(|c| c == ' ' || c == '\t');
@@ -66,7 +66,11 @@ pub(crate) fn valid_ref_name(name: &[u8]) -> bool {
 /// Parse a `.git` file pointing to a worktree/submodule gitdir (`gitdir: <path>`).
 pub fn parse_gitdir_file(bytes: &[u8]) -> Result<&str, GitError> {
     let text = core::str::from_utf8(bytes)
-        .map_err(|_| GitError { file: GitFile::GitPointer, at: 0, kind: ErrorKind::Malformed })?;
+        .map_err(|e| GitError {
+            file: GitFile::GitPointer,
+            at: crate::offset(e.valid_up_to()),
+            kind: ErrorKind::Malformed,
+        })?;
     let first = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
     let target = first
         .strip_prefix("gitdir:")

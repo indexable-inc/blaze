@@ -38,7 +38,7 @@ use blaze_keyed::{
     exec::RecordRef,
     store::{Located, StoreError},
 };
-use blaze_own::{Alloc, BTreeMap, BTreeSet, CollectIn, Vec, VecDeque};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, CollectIn, DropWith, LinearGuard, Vec, cap, replace_linear};
 
 use crate::{
     bucket::{Asks, Bucket, Counts, Failure, Machine, Misuse, Op, Pending, Replies, Reply, Step, drive::drive, failed},
@@ -125,8 +125,8 @@ impl Trusted<'_> {
         let object = name::segment(namespace, &self.toolchain, &want.digest().0).map_err(|it| Refusal::new("a segment", None, Why::Name(it)))?;
         let st_object = name::statement(namespace, &self.toolchain, &want.digest().0).map_err(|it| Refusal::new("a segment's statement", None, Why::Name(it)))?;
         let statement = self.statement(&st_object, namespace, &want, &statement, ledger)?;
-        if bytes.len() as u64 != want.size() {
-            return Err(Refusal::new(&object, None, Why::Length { len: bytes.len() as u64, wanted: want.size() }));
+        if crate::wide(bytes.len()) != want.size() {
+            return Err(Refusal::new(&object, None, Why::Length { len: crate::wide(bytes.len()), wanted: want.size() }));
         }
         let read = segment::read(&bytes, alloc, ledger).map_err(|why| Refusal::new(&object, None, Why::Segment(why)))?;
         if read.segment.digest() != want.digest() && !crate::planted(crate::Plant::SkipSegmentDigest) {
@@ -160,24 +160,35 @@ pub struct Fetch<'a> {
     namespace: Namespace,
     toolchain: name::Toolchain,
     alloc: Alloc<'a>,
-    wanted: VecDeque<SegmentRef, Alloc<'a>>,
+    wanted: cap::VecDeque<SegmentRef>,
     arriving: BTreeMap<SegmentId, (SegmentRef, Arriving<'a>), Alloc<'a>>,
     pending: Pending<'a, Part>,
-    ready: VecDeque<Fetched<'a>, Alloc<'a>>,
+    ready: cap::VecDeque<Fetched<'a>>,
     handed: usize,
+}
+
+impl Drop for Fetch<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.wanted, cap::VecDeque::new()).drop_with(self.alloc);
+        replace_linear(&mut self.ready, cap::VecDeque::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> Fetch<'a> {
     /// A fetch of `wanted` (each segment once, in the order first named), in `alloc`.
     pub fn new(namespace: Namespace, toolchain: name::Toolchain, wanted: &[SegmentRef], alloc: Alloc<'a>) -> Fetch<'a> {
+        Self::from_segments(namespace, toolchain, wanted.iter().copied(), alloc)
+    }
+
+    fn from_segments(namespace: Namespace, toolchain: name::Toolchain, wanted: impl Iterator<Item = SegmentRef>, alloc: Alloc<'a>) -> Fetch<'a> {
         let mut seen = BTreeSet::new_in(alloc);
-        let mut queue = VecDeque::new_in(alloc);
+        let mut queue = LinearGuard::new(cap::VecDeque::new(), |v| v.drop_with(alloc));
         for it in wanted {
             if seen.insert(it.digest()) {
-                queue.push_back(*it);
+                with alloc = alloc { queue.push_back(it); }
             }
         }
-        Fetch { namespace, toolchain, alloc, wanted: queue, arriving: BTreeMap::new_in(alloc), pending: Pending::new(alloc), ready: VecDeque::new_in(alloc), handed: 0 }
+        Fetch { namespace, toolchain, alloc, wanted: LinearGuard::dismiss(queue), arriving: BTreeMap::new_in(alloc), pending: Pending::new(alloc), ready: cap::VecDeque::new(), handed: 0 }
     }
 
     fn names(&self, digest: &SegmentId) -> Result<(ObjectName, ObjectName), name::BadName> {
@@ -195,10 +206,10 @@ impl<'a> Fetch<'a> {
             other => return Err(failed(if is_bytes { object } else { st_object }, other)),
         };
         let (want, arriving) = self.arriving.get_mut(&digest).ok_or(Failure::Misused(Misuse::SegmentNotAsked { object }))?;
-        let wanted = if is_bytes { want.size() } else { Statement::LEN as u64 };
-        if got.len() as u64 != wanted {
+        let wanted = if is_bytes { want.size() } else { crate::wide(Statement::LEN) };
+        if crate::wide(got.len()) != wanted {
             let name = if is_bytes { object } else { st_object };
-            return Err(Refusal::new(&name, None, Why::Length { len: got.len() as u64, wanted }).into());
+            return Err(Refusal::new(&name, None, Why::Length { len: crate::wide(got.len()), wanted }).into());
         }
         if is_bytes {
             arriving.bytes = Some(got);
@@ -208,7 +219,7 @@ impl<'a> Fetch<'a> {
         if arriving.bytes.is_some() && arriving.statement.is_some() {
             let (want, arriving) = self.arriving.remove(&digest).ok_or(Failure::Misused(Misuse::SegmentNotAsked { object }))?;
             let (bytes, statement) = arriving.bytes.zip(arriving.statement).ok_or(Failure::Misused(Misuse::SegmentNotAsked { object }))?;
-            self.ready.push_back(Fetched { namespace: self.namespace, segment: want, bytes, statement });
+            with alloc = self.alloc { self.ready.push_back(Fetched { namespace: self.namespace, segment: want, bytes, statement }); }
         }
         Ok(())
     }
@@ -221,12 +232,12 @@ impl<'a> Fetch<'a> {
             let Some(want) = self.wanted.pop_front() else { break };
             bytes += want.size();
             if bytes > segment::SegmentLen::MOST {
-                self.wanted.push_front(want);
+                with alloc = self.alloc { self.wanted.push_front(want); }
                 break;
             }
             let (object, st_object) = self.names(&want.digest())?;
             self.arriving.insert(want.digest(), (want, Arriving::default()));
-            self.pending.ask(out, now, Op::Get { name: st_object, range: None, most: Statement::LEN as u64 }, Part::Statement(want.digest()));
+            self.pending.ask(out, now, Op::Get { name: st_object, range: None, most: crate::wide(Statement::LEN) }, Part::Statement(want.digest()));
             self.pending.ask(out, now, Op::Get { name: object, range: None, most: want.size() }, Part::Bytes(want.digest()));
         }
         Ok(())
@@ -401,8 +412,8 @@ impl<'b, 'a> Remote<'b, 'a> {
     /// refusal by the proof ends the pull with it, typed.
     pub fn pull(&mut self, namespace: Namespace, keys: Vec<[u8; 32], Alloc<'a>>, sink: &mut dyn FnMut(Proven<'a>) -> Result<(), Failure<'a>>) -> Result<usize, Failure<'a>> {
         let answer = self.find_entries(namespace, keys)?;
-        let wanted: Vec<SegmentRef, Alloc<'a>> = answer.found.iter().map(|it| *it.segment()).collect_in(self.alloc);
-        let mut fetch = Fetch::new(namespace, self.trusted.toolchain.clone(), &wanted, self.alloc);
+        let wanted = answer.found.iter().map(|it| *it.segment());
+        let mut fetch = Fetch::from_segments(namespace, self.trusted.toolchain.clone(), wanted, self.alloc);
         let (trusted, ledger, alloc) = (&self.trusted, self.ledger, self.alloc);
         let done = drive(&mut fetch, &mut *self.bucket, &mut |fetched| sink(trusted.prove(fetched, alloc, ledger)?), alloc);
         self.report.counts = self.bucket.counts();
@@ -460,19 +471,19 @@ impl<'b, 'a> Remote<'b, 'a> {
             }
         }
         let mut fetch = Fetch::new(namespace, self.trusted.toolchain.clone(), missing, alloc);
-        let mut held = Vec::new_in(alloc);
+        let mut held = LinearGuard::new(cap::VecDeque::new(), |v| v.drop_with(alloc));
         let done = drive(
             &mut fetch,
             &mut *self.bucket,
             &mut |fetched| {
-                held.push(fetched);
+                with alloc = alloc { held.push_back(fetched); }
                 Ok(())
             },
             alloc,
         );
         self.report.counts = self.bucket.counts();
         let done = done?;
-        for fetched in held {
+        while let Some(fetched) = held.pop_front() {
             self.held.insert(fetched.segment.digest(), fetched);
         }
         for it in &bundle.segments {
@@ -491,7 +502,7 @@ impl<'b, 'a> Remote<'b, 'a> {
         let alloc = self.alloc;
         let object = name::bundle_sketch(bundle.namespace, &bundle.id.toolchain, &bundle::sketch_id(manifest))
             .map_err(|why| Refusal::new("a bundle's sketch", None, Why::Name(why)))?;
-        let invalid = |_| Refusal::new(&object, None, Why::Malformed("invalid or incomplete bundle reconciliation sketch"));
+        let invalid = |error| Refusal::new(&object, None, sketch_error(error));
         let mismatch = || Refusal::new(&object, None, Why::Malformed("bundle reconciliation disagrees with the signed manifest"));
         let mut remote = BTreeSet::new_in(alloc);
         let mut local = BTreeSet::new_in(alloc);
@@ -531,18 +542,19 @@ impl<'b, 'a> Remote<'b, 'a> {
                 }
             }
         }
-        let keys: Vec<[u8; 32], Alloc<'a>> = local.iter().copied().collect_in(alloc);
+        let mut keys = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
+        with alloc = alloc { keys.extend_from_iter(local.iter().copied()); }
         let mut receiver = Reconciler::new(&keys, alloc).map_err(invalid)?;
         let (mut offset, mut at) = (0, 0);
         while at < symbol_limit(bundle.segments.len()) && !receiver.is_complete() {
             let count = frame_symbols(at);
-            let len = frame_len(count).map_err(invalid)? as u64;
+            let len = crate::wide(frame_len(count).map_err(invalid)?);
             let bytes = self.get(Op::Get { name: object, range: Some((offset, len)), most: len }, object)?;
-            if bytes.len() as u64 != len {
+            if crate::wide(bytes.len()) != len {
                 return Err(mismatch().into());
             }
             let decoded = decode_frame(&bytes, count, alloc).map_err(invalid)?;
-            let batch = Batch::decode(&decoded, count).map_err(invalid)?;
+            let batch = Batch::decode(decoded.as_slice(), count).map_err(invalid)?;
             for symbol in batch.symbols() {
                 receiver.push(symbol).map_err(invalid)?;
             }
@@ -607,9 +619,26 @@ impl<'b, 'a> Remote<'b, 'a> {
     }
 }
 
+pub(crate) fn sketch_error(error: blaze_cas::iblt::Error) -> Why {
+    use blaze_cas::iblt::Error;
+    Why::Malformed(match error {
+        Error::Frame => "invalid bundle reconciliation frame",
+        Error::Corrupt => "inconsistent bundle reconciliation symbols",
+        Error::Incomplete => "incomplete bundle reconciliation stream",
+        Error::Capacity => "bundle reconciliation capacity exceeded",
+    })
+}
+
 /// A name built from parts already validated: one that fails is a bug here, said as one.
 fn named(name: Result<ObjectName, name::BadName>) -> Result<ObjectName, StoreError> {
-    name.map_err(|_| StoreError::Other { what: "a bucket object's name from parts already validated" })
+    name.map_err(|bad| StoreError::Other { what: match bad.why {
+        name::NameWhy::Empty => "empty bucket name part",
+        name::NameWhy::TooLong => "bucket name too long",
+        name::NameWhy::Dot => "bucket name part starts or ends with a dot",
+        name::NameWhy::Reserved => "reserved bucket name part",
+        name::NameWhy::Byte { .. } => "invalid byte in bucket name",
+        name::NameWhy::Local => "local namespace has no bucket name",
+    } })
 }
 
 /// A failure of the bucket as the store's error, at the [`Source`] boundary. The object a
@@ -688,7 +717,7 @@ impl Source for Remote<'_, '_> {
     fn fetch_into(&mut self, segment: &SegmentRef, range: Range<u64>, out: &mut [u8]) -> Result<(), StoreError> {
         let id = segment.digest();
         let len = match range.end.checked_sub(range.start) {
-            Some(len) if range.end <= segment.size() && len == out.len() as u64 => len,
+            Some(len) if range.end <= segment.size() && len == crate::wide(out.len()) => len,
             Some(_) | None => return Err(StoreError::Other { what: "a fetch whose range is not inside its segment, or not its buffer's length" }),
         };
         let namespace = self.located(&id)?;
@@ -696,12 +725,13 @@ impl Source for Remote<'_, '_> {
             return Ok(());
         }
         if let Some(held) = self.held.get(&id) {
-            if held.bytes.len() as u64 != segment.size() {
-                return Err(StoreError::Fetched { segment: id, len: held.bytes.len() as u64, wanted: segment.size() });
+            if crate::wide(held.bytes.len()) != segment.size() {
+                return Err(StoreError::Fetched { segment: id, len: crate::wide(held.bytes.len()), wanted: segment.size() });
             }
             let invalid = || StoreError::Other { what: "requested range outside the held segment" };
-            let start = usize::try_from(range.start).map_err(|_| invalid())?;
-            let end = usize::try_from(range.end).map_err(|_| invalid())?;
+            let (Ok(start), Ok(end)) = (usize::try_from(range.start), usize::try_from(range.end)) else {
+                return Err(StoreError::Other { what: "held segment offset exceeds address space" });
+            };
             out.copy_from_slice(held.bytes.as_slice().get(start..end).ok_or_else(invalid)?);
             if range.start == 0 && range.end == segment.size() {
                 self.held.remove(&id);
@@ -710,8 +740,8 @@ impl Source for Remote<'_, '_> {
         }
         let object = named(name::segment(namespace, &self.trusted.toolchain, &id.0))?;
         let bytes = self.get(Op::Get { name: object, range: Some((range.start, len)), most: len }, object).map_err(|it| store_error(&it))?;
-        if bytes.len() as u64 != len {
-            return Err(StoreError::Fetched { segment: id, len: bytes.len() as u64, wanted: len });
+        if crate::wide(bytes.len()) != len {
+            return Err(StoreError::Fetched { segment: id, len: crate::wide(bytes.len()), wanted: len });
         }
         out.copy_from_slice(&bytes);
         Ok(())
@@ -724,7 +754,7 @@ impl Source for Remote<'_, '_> {
             Some(held) => Statement::decode(&held.statement),
             None => {
                 let object = named(name::statement(namespace, &self.trusted.toolchain, &id.0))?;
-                let bytes = self.get(Op::Get { name: object, range: None, most: Statement::LEN as u64 }, object).map_err(|it| store_error(&it))?;
+                let bytes = self.get(Op::Get { name: object, range: None, most: crate::wide(Statement::LEN) }, object).map_err(|it| store_error(&it))?;
                 Statement::decode(&bytes)
             }
         };

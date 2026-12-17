@@ -23,7 +23,8 @@
 use blaze_deflate::Limits as Inflate;
 use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::native::{Archive, TreePin};
-use blaze_own::{Alloc, AllocFailure, String, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, Int as _, LinearGuard, String};
 use blaze_tar::Reader;
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
@@ -205,14 +206,19 @@ impl Verified<'_> {
     }
 }
 
+fn check_size(bytes: &[u8], pinned: u64) -> Result<(), NativeError> {
+    let got = bytes.len().widen_to::<u64>();
+    if got != pinned {
+        return Err(NativeError::Size { pinned, got });
+    }
+    Ok(())
+}
+
 /// `bytes` checked against `archive`'s pin: its format and limit ([`admit`]), then its exact
 /// length, then its SHA-256. Nothing of it is decoded here.
 pub fn verify<'b>(bytes: &'b [u8], archive: &Archive<'_>, limits: &Limits) -> Result<Verified<'b>, NativeError> {
     admit(archive, limits)?;
-    let got = bytes.len() as u64;
-    if got != archive.size {
-        return Err(NativeError::Size { pinned: archive.size, got });
-    }
+    check_size(bytes, archive.size)?;
     let sha256 = blaze_sha256::digest(bytes);
     if sha256 != archive.sha256 {
         return Err(NativeError::Digest { pinned: archive.sha256, got: sha256 });
@@ -232,9 +238,7 @@ pub fn record_in<'a, S: Sink>(
     let bytes = verified.bytes;
     // The caller can supply a different pin or tighter limits after verification.
     let format = admit(archive, limits)?;
-    if archive.size != bytes.len() as u64 {
-        return Err(NativeError::Size { pinned: archive.size, got: bytes.len() as u64 });
-    }
+    check_size(bytes, archive.size)?;
     if archive.sha256 != verified.sha256 {
         return Err(NativeError::Digest { pinned: archive.sha256, got: verified.sha256 });
     }
@@ -278,9 +282,10 @@ pub fn record_in<'a, S: Sink>(
             // the decoder (no `BZh` where a next stream would start).
             let limits = blaze_bzip2::Limits { most_level: 9, most_out: most_unpacked };
             let mut bzip2 = blaze_bzip2::Decoder::new(blaze_bzip2::DecoderOpts { alloc, limits });
-            let mut piece: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-            piece.try_reserve_exact(PIECE).map_err(NativeError::Alloc)?;
-            piece.resize(PIECE, 0);
+            let mut piece = LinearGuard::new(
+                with alloc = alloc { Vec::try_from_elem(0u8, PIECE) }.map_err(NativeError::Alloc)?,
+                move |v| v.drop_with(alloc),
+            );
             let mut fed_at = 0usize;
             // Bounded: a pass that stops for room wrote a whole piece, counted against
             // `most_unpacked`; any other pass took the rest of the input.

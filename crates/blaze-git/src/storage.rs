@@ -30,12 +30,12 @@ pub(crate) fn resolve_symbolic<'s>(
     file: GitFile,
     lookup: impl Fn(&str) -> Result<Option<BorrowedRefTarget<'s>>, GitError>,
 ) -> Result<Option<Oid>, GitError> {
-    const MAX_HOPS: u16 = 16;
+    const MAX_HOPS: usize = 16;
     // Callers probe short branch names before trying the full refs/... form.
     if !ref_name_safe(start) {
         return Err(GitError { file, at: 0, kind: ErrorKind::Malformed });
     }
-    let mut seen = [start; MAX_HOPS as usize + 1];
+    let mut seen = [start; MAX_HOPS + 1];
     let mut current = start;
     let mut slots = 1usize;
     loop {
@@ -49,9 +49,10 @@ pub(crate) fn resolve_symbolic<'s>(
                 if seen.contains(&next) {
                     return Err(GitError { file, at: 0, kind: ErrorKind::RefCycle });
                 }
-                let slot = seen.get_mut(slots).ok_or(GitError {
-                    file, at: 0, kind: ErrorKind::DepthExceeded { most: MAX_HOPS },
-                })?;
+                let Some(slot) = seen.get_mut(slots) else {
+                    let most = crate::narrow(MAX_HOPS, GitError { file, at: 0, kind: ErrorKind::BudgetExceeded })?;
+                    return Err(GitError { file, at: 0, kind: ErrorKind::DepthExceeded { most } });
+                };
                 *slot = next;
                 slots += 1;
                 current = next;
@@ -200,7 +201,7 @@ pub trait ObjectStore<'a> {
     fn object_size(&self, oid: &Oid, alloc: Alloc<'a>) -> Result<Option<u64>, GitError> {
         with alloc = alloc {
             let mut bytes = Scratch::new();
-            Ok(read_verified(self, oid, &mut bytes)?.map(|_| bytes.len() as u64))
+            Ok(read_verified(self, oid, &mut bytes)?.map(|_| crate::offset(bytes.len())))
         }
     }
 
@@ -307,13 +308,13 @@ pub fn encode_tree_into(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) ->
 fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8])) -> Result<(), GitError>
     using alloc: Alloc<'_>
 {
-    if entries.len() > crate::Limits::SHIPPED.most_worktree_entries as usize {
+    if entries.len() > crate::index32(crate::Limits::SHIPPED.most_worktree_entries) {
         return Err(GitError { file: GitFile::Worktree, at: 0, kind: ErrorKind::BudgetExceeded });
     }
     let mut order = Scratch::with_capacity(entries.len());
     let mut remaining = crate::slab::MAX_OBJECT_BYTES;
     let bad = |i: usize| GitError {
-        file: GitFile::Worktree, at: i as u64, kind: ErrorKind::Malformed,
+        file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::Malformed,
     };
     for (i, entry) in entries.iter().enumerate() {
         if !crate::valid_git_entry(entry.name, entry.mode) || entry.oid == ZERO_OID
@@ -324,7 +325,7 @@ fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8])) -> R
         // Six mode digits (five for directories), space, name, NUL, raw OID.
         let overhead = if entry.mode == 0o040000 { 27 } else { 28 };
         remaining = remaining.checked_sub(entry.name.len() + overhead).ok_or(GitError {
-            file: GitFile::Worktree, at: i as u64, kind: ErrorKind::BudgetExceeded,
+            file: GitFile::Worktree, at: crate::offset(i), kind: ErrorKind::BudgetExceeded,
         })?;
         order.push((i, entry));
     }
@@ -468,7 +469,7 @@ pub fn parse_tag(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, GitError> {
 }
 
 pub(crate) fn parse_tag_body(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, GitError> {
-    let bad = |at: usize| GitError { file: GitFile::TagObject(oid), at: at as u64, kind: ErrorKind::Malformed };
+    let bad = |at: usize| GitError { file: GitFile::TagObject(oid), at: crate::offset(at), kind: ErrorKind::Malformed };
     let mut pos = 0usize;
     let mut object = None;
     let mut target_kind = None;
@@ -645,11 +646,11 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
     }
 
     fn object_size(&self, oid: &Oid, _alloc: Alloc<'a>) -> Result<Option<u64>, GitError> {
-        Ok(self.objects.0.get(oid).map(|object| object.body.0.len() as u64))
+        Ok(self.objects.0.get(oid).map(|object| crate::offset(object.body.0.len())))
     }
 
     fn write_object(&mut self, kind: ObjectKind, body: &[u8]) -> Result<Oid, GitError> {
-        if body.len() as u64 > crate::pack_write::MAX_PACK.most_object {
+        if crate::offset(body.len()) > crate::pack_write::MAX_PACK.most_object {
             return Err(GitError { file: GitFile::LooseObject(ZERO_OID), at: 0, kind: ErrorKind::BudgetExceeded });
         }
         let oid = oid_of(kind, body);
@@ -674,7 +675,7 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
             out.push(*oid);
         }
         out.get_mut(start..).ok_or(GitError {
-            file: GitFile::SlabIndex, at: start as u64, kind: ErrorKind::Malformed,
+            file: GitFile::SlabIndex, at: crate::offset(start), kind: ErrorKind::Malformed,
         })?.sort_unstable();
         Ok(())
     }
@@ -749,7 +750,7 @@ impl<'a> MemStore<'a> {
         updates: &[RefUpdate<'_>],
         atomic: bool,
     ) -> Result<Scratch<'a, RefUpdateStatus>, GitError> using alloc: Alloc<'a> {
-        if updates.len() > crate::Limits::SHIPPED.most_index_entries as usize {
+        if updates.len() > crate::index32(crate::Limits::SHIPPED.most_index_entries) {
             return Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::BudgetExceeded });
         }
         let mut statuses = Scratch::with_capacity(updates.len());

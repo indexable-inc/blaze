@@ -29,14 +29,11 @@ const _: () = assert!(16 + "/t/".len() + PART_MOST + "/segments/".len() + 64 + "
 
 /// `text`'s first `N` bytes at most, cut at a character's boundary.
 pub(crate) fn cut_to<const N: usize>(text: &str) -> FixedString<N> {
-    let mut end = text.len().min(N);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
     let mut held = FixedString::new();
-    // A fresh buffer has N bytes free and end only decreases from min(len, N).
-    if let Some(prefix) = text.get(..end) {
-        let _ = held.try_push_str(prefix);
+    for ch in text.chars() {
+        if ch.len_utf8() > N - held.len() || held.try_push(ch).is_err() {
+            break;
+        }
     }
     held
 }
@@ -61,7 +58,7 @@ impl ObjectName {
     fn built(parts: fmt::Arguments<'_>) -> Result<ObjectName, BadName> {
         let mut text = FixedString::new();
         fmt::Write::write_fmt(&mut text, parts)
-            .map_err(|_| BadName::of("object", text.as_str(), NameWhy::TooLong))?;
+            .map_err(|fmt::Error| BadName::of("object", text.as_str(), NameWhy::TooLong))?;
         let len = text.len();
         Ok(ObjectName { text, len })
     }

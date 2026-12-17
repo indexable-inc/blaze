@@ -11,6 +11,7 @@
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 
+use alloc::alloc::Global;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -21,6 +22,7 @@ use blaze_ids::extent::{
     UnifiedExtentManifest,
 };
 use blaze_ids::{ContentId, b3};
+use blaze_own::{DropWith, Erased, LinearGuard, cap::Vec as CapVec};
 
 pub type Digest = [u8; 32];
 pub const DOMAIN: &[u8] = b"blaze-bzsc01-shard-manifest-v1\0";
@@ -139,7 +141,9 @@ pub fn key_id(public_key: &Digest) -> Digest {
 
 pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, RemoteShardError> {
     manifest.check()?;
-    let count = u16::try_from(manifest.entries.len()).map_err(|_| Security(Refusal::InvalidLength))?;
+    let Ok(count) = u16::try_from(manifest.entries.len()) else {
+        return Err(Security(Refusal::InvalidLength));
+    };
     let capacity = manifest.entries.len().checked_mul(ROW)
         .and_then(|n| n.checked_add(HEADER + SIGNATURE))
         .ok_or(Security(Refusal::InvalidLength))?;
@@ -168,9 +172,10 @@ fn split_field(bytes: &[u8], len: usize) -> Option<(&[u8], &[u8])> {
 
 fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], RemoteShardError> {
     let (field, tail) = split_field(bytes, N).ok_or(Security(Refusal::InvalidLength))?;
-    let field = field.try_into().map_err(|_| Security(Refusal::InvalidLength))?;
+    let mut value = [0; N];
+    value.copy_from_slice(field);
     *bytes = tail;
-    Ok(field)
+    Ok(value)
 }
 
 pub fn decode_manifest(mut bytes: &[u8]) -> Result<Manifest, RemoteShardError> {
@@ -215,8 +220,8 @@ pub fn encode_signed_bundle(
 
 pub fn decode_signed_bundle(bytes: &[u8]) -> Result<SignedShardBundle, RemoteShardError> {
     let len = bytes.len().checked_sub(SIGNATURE).ok_or(Security(Refusal::InvalidLength))?;
-    let (body, signature) = split_field(bytes, len).ok_or(Security(Refusal::InvalidLength))?;
-    let signature = signature.try_into().map_err(|_| Security(Refusal::InvalidLength))?;
+    let (body, mut suffix) = split_field(bytes, len).ok_or(Security(Refusal::InvalidLength))?;
+    let signature = take(&mut suffix)?;
     Ok(SignedShardBundle { manifest: decode_manifest(body)?, signature })
 }
 
@@ -331,18 +336,40 @@ fn wave(
     Ok(replies)
 }
 
+// The public shard API uses Global. Bind scratch to that same allocator,
+// including teardown when a request fails partway through a wave.
+type BatchScratch<T> = LinearGuard<CapVec<T>, fn(CapVec<T>)>;
+
+fn batch_scratch<T>(
+    items: impl ExactSizeIterator<Item = Result<T, RemoteShardError>>,
+) -> Result<BatchScratch<T>, RemoteShardError> {
+    static HEAP: Erased<Global> = Erased::new(Global);
+    fn release<T>(values: CapVec<T>) {
+        values.drop_with(HEAP.handle());
+    }
+    with alloc = HEAP.handle() {
+        let values = CapVec::try_with_capacity(items.len())
+            .map_err(|why| Local(alloc::format!("shard batch: {why}")))?;
+        let mut scratch: BatchScratch<T> = LinearGuard::new(values, release);
+        for item in items {
+            scratch.try_push(item?).map_err(|failure| Local(alloc::format!("shard batch: {}", failure.why)))?;
+        }
+        Ok(scratch)
+    }
+}
+
 fn requested_keys(
     keys: &[Digest], pins: &[Digest],
-) -> Result<Vec<Digest>, RemoteShardError> {
+) -> Result<BatchScratch<Digest>, RemoteShardError> {
     if keys.len() > MAX_ENTRIES {
         return Err(Local("invalid shard batch size or concurrency".into()));
     }
-    let mut requested = keys.to_vec();
-    requested.sort_unstable();
-    requested.dedup();
     if !keys.is_empty() && pins.is_empty() {
         return Err(Security(Refusal::UntrustedKey));
     }
+    let mut requested = batch_scratch(keys.iter().copied().map(Ok))?;
+    requested.sort_unstable();
+    requested.dedup();
     Ok(requested)
 }
 
@@ -362,10 +389,10 @@ pub fn fetch_inline_batch(
     if requested.is_empty() {
         return Ok((expiry, rows));
     }
-    let requests: Vec<_> = requested.iter().map(|&key| Request {
+    let requests = batch_scratch(requested.iter().map(|&key| Ok(Request {
         path: inline_path(key), limit: INLINE_PREFIX + MAX_EXTENT_BYTES,
-    }).collect();
-    let replies = get(&requests)?;
+    })))?;
+    let replies = get(requests.as_slice())?;
     if replies.len() != requested.len() {
         return Err(Security(Refusal::InvalidLength));
     }
@@ -416,7 +443,6 @@ pub fn fetch_batch(
     }
     let requested = requested_keys(keys, pins)?;
     let trusted = pin_index(pins)?;
-    let mut entries = Vec::with_capacity(requested.len());
     let mut unique = BTreeMap::<Digest, Entry>::new();
     let mut total = 0usize;
     let mut metadata = 0usize;
@@ -424,10 +450,10 @@ pub fn fetch_batch(
     let mut manifests = BTreeMap::new();
     let mut claims = BTreeMap::new();
     for group in requested.chunks(max_in_flight) {
-        let requests: Vec<_> = group.iter().map(|&key| Request {
+        let requests = batch_scratch(group.iter().map(|&key| Ok(Request {
             path: manifest_path(key), limit: MAX_BUNDLE_BYTES,
-        }).collect();
-        let replies = wave(&requests, &mut get)?;
+        })))?;
+        let replies = wave(requests.as_slice(), &mut get)?;
         for (key, bytes) in group.iter().zip(replies) {
             // Several key paths may point at the same signed release index.
             // Reuse only a byte-identical envelope under this batch's policy.
@@ -464,25 +490,25 @@ pub fn fetch_batch(
             {
                 return Err(Security(Refusal::InvalidLength));
             }
-            entries.push(entry);
         }
     }
-    let extents: Vec<_> = unique.into_values().collect();
+    let extents = batch_scratch(unique.into_values().map(Ok))?;
     let mut verified = BTreeMap::<Digest, Arc<[u8]>>::new();
     for group in extents.chunks(max_in_flight) {
-        let mut requests = Vec::with_capacity(group.len());
-        for entry in group {
+        let requests = batch_scratch(group.iter().map(|entry| {
             let limit = usize::try_from(entry.byte_len).map_err(|why| Security(Refusal::ExtentSize(why)))?;
-            requests.push(Request { path: extent_path(entry.extent_digest), limit });
-        }
-        let replies = wave(&requests, &mut get)?;
+            Ok(Request { path: extent_path(entry.extent_digest), limit })
+        }))?;
+        let replies = wave(requests.as_slice(), &mut get)?;
         for (entry, bytes) in group.iter().zip(replies) {
             verify_extent(entry, &bytes)?;
             verified.insert(entry.extent_digest, Arc::from(bytes));
         }
     }
-    let mut rows = Vec::with_capacity(entries.len());
-    for entry in entries {
+    // Each requested key was found in its own manifest. Claims includes
+    // exactly these keys in the original sorted, deduplicated order.
+    let mut rows = Vec::with_capacity(claims.len());
+    for entry in claims.into_values() {
         let object = verified.get(&entry.extent_digest).ok_or(Security(Refusal::InvalidExtent))?;
         rows.push((entry, Arc::clone(object)));
     }

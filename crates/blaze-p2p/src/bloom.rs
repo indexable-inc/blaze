@@ -82,12 +82,11 @@ impl core::error::Error for BloomError {}
 
 /// Validates that `byte_len` is `1024`, `2048`, `3072`, or `4096` and returns it as `u16`.
 fn validate_bloom_len(byte_len: usize) -> Result<u16, BloomError> {
-    if !(BLOOM_MIN_BYTES..=BLOOM_MAX_BYTES).contains(&byte_len)
-        || byte_len % BLOOM_FRAGMENT_MAX_BYTES != 0
-    {
-        return Err(BloomError::InvalidByteLen(byte_len));
+    match u16::try_from(byte_len) {
+        Ok(len) if (BLOOM_MIN_BYTES..=BLOOM_MAX_BYTES).contains(&byte_len)
+            && byte_len % BLOOM_FRAGMENT_MAX_BYTES == 0 => Ok(len),
+        Ok(_) | Err(_) => Err(BloomError::InvalidByteLen(byte_len)),
     }
-    u16::try_from(byte_len).map_err(|_| BloomError::InvalidByteLen(byte_len))
 }
 
 fn validate_hash_k(hash_k: u8) -> Result<(), BloomError> {
@@ -346,7 +345,7 @@ impl BloomAssembler {
             return Err(BloomError::NamespaceMismatch);
         }
         let total_usize = usize::from(total_bloom_bytes);
-        let _ = validate_bloom_len(total_usize)?;
+        validate_bloom_len(total_usize)?;
         validate_hash_k(hash_k)?;
 
         if fragment_count == 0

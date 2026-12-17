@@ -11,7 +11,8 @@
 
 #![blaze::sans_io]
 
-use blaze_base64::STANDARD;
+use blaze_base64::{DecodeError, OutputTooSmall, STANDARD};
+use blaze_ed25519::Refused;
 use blaze_ed25519::sha512::Sha512;
 use blaze_memchr::memchr;
 use blaze_own::cap::{String, Vec};
@@ -34,7 +35,8 @@ struct Fe([u64; 5]);
 
 #[inline]
 const fn wide(x: u64) -> u128 {
-    x as u128
+    let [a, b, c, d, e, f, g, h] = x.to_le_bytes();
+    u128::from_le_bytes([a, b, c, d, e, f, g, h, 0, 0, 0, 0, 0, 0, 0, 0])
 }
 
 // Extract the low limb without branching on secret data. The high limb
@@ -503,17 +505,20 @@ impl Ed25519SigningKey {
 
     /// Encodes the OpenSSH public key line (`ssh-ed25519 AAAA... <comment>\n`), ready for
     /// `gh ssh-key add --type signing` and GitHub Settings -> SSH and GPG keys (Signing Key).
-    /// Returns empty text for multiline, NUL-containing or oversized comments.
+    /// Returns empty text for multiline, NUL-containing or oversized comments or an encoding size error.
     pub fn encode_openssh_public_key<'a>(&self, comment: &str) -> Text<'a> using alloc: Alloc<'a> {
-        let blob = ed25519_blob(&self.public_key);
-        let b64 = encode_base64(blob.as_slice());
         if comment.len() > MAX_COMMENT || comment.contains(['\r', '\n', '\0']) {
             return Text::new("");
         }
+        let blob = ed25519_blob(&self.public_key);
+        let Ok(b64) = encode_base64(blob.as_slice()) else {
+            return Text::new("");
+        };
         let mut out = guard(String::from_str("ssh-ed25519 "), alloc);
         for &byte in b64.as_slice() {
             out.0.push(char::from(byte));
         }
+        b64.free();
         if !comment.is_empty() {
             out.0.push(' ');
             out.0.push_str(comment);
@@ -524,7 +529,7 @@ impl Ed25519SigningKey {
 
     /// Encodes this unencrypted Ed25519 key in standard OpenSSH `openssh-key-v1` PEM format
     /// (`-----BEGIN OPENSSH PRIVATE KEY-----`), usable by both `bgit` and standard `ssh-keygen`.
-    /// Returns empty text for multiline, NUL-containing or oversized comments.
+    /// Returns empty text for multiline, NUL-containing or oversized comments or an encoding size error.
     pub fn encode_openssh_private_key<'a>(
         &self,
         comment: &str,
@@ -562,9 +567,12 @@ impl Ed25519SigningKey {
 
         push_ssh_str(&mut raw, &priv_sec);
 
-        let b64 = encode_base64(raw.as_slice());
+        let Ok(b64) = encode_base64(raw.as_slice()) else {
+            return Text::new("");
+        };
         let mut out = guard(String::from_str(BEGIN), alloc);
         append_wrapped_70(b64.as_slice(), &mut out.0);
+        b64.free();
         out.0.push_str(END);
         Text::from_guard(out)
     }
@@ -659,8 +667,7 @@ fn read_ssh_str(buf: &[u8]) -> Result<(&[u8], &[u8]), SshKeyError> {
     let [a, b, c, d, rest @ ..] = buf else {
         return Err(SshKeyError::Malformed);
     };
-    let len = usize::try_from(u32::from_be_bytes([*a, *b, *c, *d]))
-        .map_err(|_| SshKeyError::Malformed)?;
+    let len = crate::index32(u32::from_be_bytes([*a, *b, *c, *d]));
     let field = rest.get(..len).ok_or(SshKeyError::Malformed)?;
     let tail = rest.get(len..).ok_or(SshKeyError::Malformed)?;
     Ok((field, tail))
@@ -674,10 +681,19 @@ fn final_ssh_str(buf: &[u8]) -> Result<&[u8], SshKeyError> {
     Ok(field)
 }
 
-pub(crate) fn encode_base64<'a>(input: &[u8]) -> blaze_own::Vec<u8, Alloc<'a>> using alloc: Alloc<'a> {
-    let mut out = blaze_own::Vec::new_in(alloc);
-    STANDARD.encode_append_bytes(input, &mut out);
-    out
+pub(crate) fn encode_base64(input: &[u8]) -> Result<Vec<u8>, OutputTooSmall> using alloc: Alloc<'_> {
+    let len = STANDARD.encoded_len(input.len()).ok_or(OutputTooSmall { need: usize::MAX, have: 0 })?;
+    let mut out = Vec::from_elem(0, len);
+    match STANDARD.encode_into(input, out.as_mut_slice()) {
+        Ok(written) => {
+            out.truncate(written);
+            Ok(out)
+        }
+        Err(error) => {
+            out.free();
+            Err(error)
+        }
+    }
 }
 
 fn append_wrapped_70(bytes: &[u8], out: &mut String) using alloc: Alloc<'_> {
@@ -723,7 +739,12 @@ fn decode_pem_block<'a>(
     let mut decoded = Scratch::with_capacity(STANDARD.decoded_len_most(clean.len()));
     decoded.resize(STANDARD.decoded_len_most(clean.len()), 0);
     let len = STANDARD.decode_into(clean.as_slice(), decoded.as_mut_slice())
-        .map_err(|_| SshKeyError::Malformed)?;
+        .map_err(|error| match error {
+            DecodeError::NotASymbol { .. } | DecodeError::Length { .. }
+            | DecodeError::Padding { .. } | DecodeError::TrailingBits { .. } => SshKeyError::Malformed,
+            // A short buffer violates decoded_len_most, independent of the input format.
+            DecodeError::OutputTooSmall(_) => SshKeyError::CheckFailed,
+        })?;
     decoded.truncate(len);
     Ok(decoded)
 }
@@ -749,7 +770,7 @@ fn build_sshsig_preimage<'a>(prefix: &[u8], suffix: &[u8]) -> Scratch<'a, u8> us
 /// `-----END SSH SIGNATURE-----`) for `payload` under namespace `"git"` (`sha512`).
 ///
 /// Bit-for-bit compatible with `ssh-keygen -Y sign -n git` and GitHub's native SSH commit
-/// signature verification!
+/// signature verification. Returns empty text if the base64 encoder rejects its computed buffer size.
 pub fn sign_sshsig_git(
     key: &Ed25519SigningKey,
     payload: &[u8],
@@ -770,9 +791,12 @@ pub fn sign_sshsig_git(
     push_ssh_str(&mut wire, b"sha512");
     push_ssh_str(&mut wire, &sig_blob);
 
-    let b64 = encode_base64(wire.as_slice());
+    let Ok(b64) = encode_base64(wire.as_slice()) else {
+        return String::new();
+    };
     let mut out = guard(String::from_str("-----BEGIN SSH SIGNATURE-----\n"), alloc);
     append_wrapped_70(b64.as_slice(), &mut out.0);
+    b64.free();
     out.0.push_str("-----END SSH SIGNATURE-----");
     out.dismiss().0
 }
@@ -824,18 +848,22 @@ fn verify_sshsig_parts(
     }
     let (pub_alg, pub_rest) = read_ssh_str(pub_blob)?;
     let pk_bytes = final_ssh_str(pub_rest)?;
-    if pub_alg != b"ssh-ed25519" {
+    if pub_alg != b"ssh-ed25519" || pk_bytes.len() != 32 {
         return Err(SshKeyError::UnsupportedAlgorithm);
     }
-    let pk32: [u8; 32] = pk_bytes.try_into().map_err(|_| SshKeyError::UnsupportedAlgorithm)?;
+    let pk32 = crate::read_array(pk_bytes).ok_or(SshKeyError::UnsupportedAlgorithm)?;
     let (sig_alg, sig_rest) = read_ssh_str(sig_blob)?;
     let sig_bytes = final_ssh_str(sig_rest)?;
-    if sig_alg != b"ssh-ed25519" {
+    if sig_alg != b"ssh-ed25519" || sig_bytes.len() != 64 {
         return Err(SshKeyError::UnsupportedAlgorithm);
     }
-    let sig64: [u8; 64] = sig_bytes.try_into().map_err(|_| SshKeyError::UnsupportedAlgorithm)?;
+    let sig64 = crate::read_array(sig_bytes).ok_or(SshKeyError::UnsupportedAlgorithm)?;
     let preimage = with alloc = alloc { build_sshsig_preimage(prefix, suffix) };
-    blaze_ed25519::verify(&pk32, &preimage, &sig64).map_err(|_| SshKeyError::CheckFailed)?;
+    blaze_ed25519::verify(&pk32, &preimage, &sig64).map_err(|reason| match reason {
+        Refused::KeyEncoding(_) | Refused::REncoding(_) | Refused::SNotBelowOrder => SshKeyError::Malformed,
+        Refused::KeySmallOrder | Refused::KeyMixedOrder | Refused::RSmallOrder
+        | Refused::Mismatch => SshKeyError::CheckFailed,
+    })?;
     Ok(pk32)
 }
 
@@ -854,6 +882,9 @@ pub fn sign_git_commit_ssh(
         return Err(SshKeyError::Malformed);
     }
     let armored = guard(sign_sshsig_git(key, unsigned_commit), alloc);
+    if armored.0.is_empty() {
+        return Err(SshKeyError::CheckFailed);
+    }
 
     let capacity = unsigned_commit.len() + armored.0.len() + 32;
     if capacity > crate::slab::MAX_OBJECT_BYTES {

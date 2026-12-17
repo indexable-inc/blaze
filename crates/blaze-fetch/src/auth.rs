@@ -1224,10 +1224,13 @@ fn run_provider(
     if plugin {
         return parse_credential_response_in(input.registry_name, program, output.stdout.as_slice(), alloc);
     }
-    let text = core::str::from_utf8(output.stdout.as_slice()).map_err(|_| AuthError::ProcessNonUtf8 {
-        registry: fixed_truncate(input.registry_name),
-        program: fixed_truncate(program),
-    })?;
+    // The public error names the provider and registry. Never include credential bytes.
+    let Ok(text) = core::str::from_utf8(output.stdout.as_slice()) else {
+        return Err(AuthError::ProcessNonUtf8 {
+            registry: fixed_truncate(input.registry_name),
+            program: fixed_truncate(program),
+        });
+    };
     let trimmed = text.trim_end_matches(['\r', '\n']);
     AuthToken::new(trimmed).map_err(|why| AuthError::InvalidToken {
         registry: fixed_truncate(input.registry_name),
@@ -1301,11 +1304,34 @@ pub fn parse_credential_response_in(
         program: fixed_truncate(program),
         detail: fixed_truncate(msg),
     };
-    let mut reader = JsonReader::new_in(stdout, PROCESS_JSON_LIMITS, alloc)
-        .map_err(|_| proto_err("response was not valid UTF-8 or exceeded JSON limits"))?;
+    // JSON diagnostics can quote the offending character, which may belong to a token.
+    // Keep the cause and offset while redacting all bytes from the provider.
+    let json_err = |error: blaze_json::Error| {
+        use blaze_json::What;
+
+        let reason = match error.what {
+            What::Utf8 => "invalid UTF-8",
+            What::TooLarge { .. } => "response exceeds the byte limit",
+            What::TooDeep { .. } => "nesting exceeds the depth limit",
+            What::End { .. } => "unexpected end of response",
+            What::Unexpected { .. } => "unexpected character",
+            What::Control { .. } => "control character in string",
+            What::BadEscape { .. } => "invalid escape",
+            What::LoneSurrogate => "unpaired surrogate",
+            What::LeadingZero => "leading zero",
+            What::NumberTooLong { .. } => "number exceeds the digit limit",
+            What::IntegerOutOfRange => "integer out of range",
+            What::FloatOutOfRange => "float out of range",
+            What::DuplicateKey => "duplicate key",
+        };
+        let mut detail = FixedString::<MAX_STDERR_SNIPPET_BYTES>::new();
+        detail.str("invalid JSON at byte ").int(error.at).str(": ").str(reason);
+        proto_err(detail.as_str())
+    };
+    let mut reader = JsonReader::new_in(stdout, PROCESS_JSON_LIMITS, alloc).map_err(json_err)?;
     let first = reader
         .next()
-        .map_err(|_| proto_err("response was not valid JSON"))?
+        .map_err(json_err)?
         .ok_or_else(|| proto_err("response was empty"))?;
     if !matches!(first.event, JsonEvent::StartMap) {
         return Err(proto_err("response must be a JSON object"));
@@ -1318,16 +1344,23 @@ pub fn parse_credential_response_in(
     let mut key = String::new_in(alloc);
 
     loop {
-        let next = reader
-            .next()
-            .map_err(|_| proto_err("malformed JSON in credential-process response"))?;
-        let Some(item) = next else { break };
-        let JsonEvent::Key(raw_key) = item.event else { break };
+        let next = reader.next().map_err(json_err)?;
+        let item = next.ok_or_else(|| proto_err("truncated credential-process response"))?;
+        if matches!(item.event, JsonEvent::EndMap) {
+            // The reader checks for trailing data only after yielding the closing brace.
+            if reader.next().map_err(json_err)?.is_some() {
+                return Err(proto_err("expected a single credential-process response"));
+            }
+            break;
+        }
+        let JsonEvent::Key(raw_key) = item.event else {
+            return Err(proto_err("expected a credential-process field name"));
+        };
         key.clear();
         raw_key.decode_into(&mut key);
         let val = reader
             .next()
-            .map_err(|_| proto_err("malformed JSON value in credential-process response"))?
+            .map_err(json_err)?
             .ok_or_else(|| proto_err("truncated JSON in credential-process response"))?;
         match key.as_str() {
             "v" => {
@@ -1360,7 +1393,7 @@ pub fn parse_credential_response_in(
                     while reader.depth() > base {
                         let elem = reader
                             .next()
-                            .map_err(|_| proto_err("malformed `errors` array"))?
+                            .map_err(json_err)?
                             .ok_or_else(|| proto_err("truncated `errors` array"))?;
                         if let JsonEvent::Text(text) = elem.event {
                             if !errors.is_empty() {
@@ -1372,11 +1405,11 @@ pub fn parse_credential_response_in(
                         }
                     }
                 } else {
-                    skip_json_value(&mut reader, val.event).map_err(|()| proto_err("malformed `errors` value"))?;
+                    skip_json_value(&mut reader, val.event).map_err(json_err)?;
                 }
             }
             _ => {
-                skip_json_value(&mut reader, val.event).map_err(|()| proto_err("malformed JSON field"))?;
+                skip_json_value(&mut reader, val.event).map_err(json_err)?;
             }
         }
     }
@@ -1411,13 +1444,15 @@ pub fn parse_credential_response_in(
     }
 }
 
-fn skip_json_value(reader: &mut JsonReader<'_, Alloc<'_>>, event: JsonEvent<'_>) -> Result<(), ()> {
+fn skip_json_value(reader: &mut JsonReader<'_, Alloc<'_>>, event: JsonEvent<'_>) -> Result<(), blaze_json::Error> {
     if matches!(event, JsonEvent::StartMap | JsonEvent::StartList) {
         let base = reader.depth() - 1;
         while reader.depth() > base {
-            match reader.next() {
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => return Err(()),
+            if reader.next()?.is_none() {
+                return Err(blaze_json::Error {
+                    at: reader.text().len(),
+                    what: blaze_json::What::End { expected: blaze_json::Expected::Value },
+                });
             }
         }
     }
@@ -1721,7 +1756,14 @@ impl<'t> TomlCursor<'t> {
         let Some(slice) = self.text.get(start..start + digits) else {
             return Err(self.err(start));
         };
-        let code = u32::from_str_radix(slice, 16).map_err(|_| self.err(start))?;
+        // Four or eight hex digits fit in u32. Report the first bad digit using
+        // the public TOML file, line and column diagnostic.
+        if let Some(offset) = slice.bytes().position(|byte| !byte.is_ascii_hexdigit()) {
+            return Err(self.err(start + offset));
+        }
+        let Ok(code) = u32::from_str_radix(slice, 16) else {
+            return Err(self.err(start));
+        };
         let ch = char::from_u32(code).ok_or_else(|| self.err(start))?;
         self.at += digits;
         Ok(ch)

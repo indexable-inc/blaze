@@ -162,6 +162,40 @@
         "crates/blaze-fetch/src/submodule.rs",
         "crates/blaze-fetch/src/unpack.rs"
       ]
+    },
+    {
+      "lane": "H371",
+      "severity": "P1",
+      "summary": "Migrate 50 production buffers across 26 changed source files and remove 107 production numeric casts. Replace 4 macro definitions and 2 declarations embedded in test fixtures.",
+      "mechanism": "Move 38 vectors to cap::Vec, 11 deques to cap::VecDeque and 1 UTF-8 folder buffer to cap::String. Use the originating allocator for guarded cleanup and owner teardown. Remove 1 duplicate shard entries vector. Replace stream_metadata, debug_via_show, branded_drop and index_fields with explicit methods, trait implementations and field mappings. Keep the cfg predicates of the decl_derive and decl_attribute fixtures on ordinary functions. Replace or document all 239 production wildcard map_err sites. Preserve causes and context where public variants permit them. Fixed variants such as AllocFailure and NotUtf8 cannot store allocator layouts or UTF-8 offsets. Handle 2 ignored formatting results and 5 ignored test pushes. Migrate 28 original test vector construction sites (13 in auth including consolidated constructors, 5 in peer_race, 1 in index, 1 in tests.rs and 8 in local) and 1 test deque. Eliminate 13 further test vectors (10 local copies or lists, 1 auth archive copy and 2 correction collections) and remove 2 test casts.",
+      "files": [
+        "crates/blaze-fetch/src/attested.rs",
+        "crates/blaze-fetch/src/auth.rs",
+        "crates/blaze-fetch/src/correct.rs",
+        "crates/blaze-fetch/src/correct/tests.rs",
+        "crates/blaze-fetch/src/delta_sync.rs",
+        "crates/blaze-fetch/src/digest.rs",
+        "crates/blaze-fetch/src/fetch.rs",
+        "crates/blaze-fetch/src/github.rs",
+        "crates/blaze-fetch/src/index/line.rs",
+        "crates/blaze-fetch/src/index/machine.rs",
+        "crates/blaze-fetch/src/index/record.rs",
+        "crates/blaze-fetch/src/lib.rs",
+        "crates/blaze-fetch/src/local.rs",
+        "crates/blaze-fetch/src/native.rs",
+        "crates/blaze-fetch/src/p2p_swarm.rs",
+        "crates/blaze-fetch/src/pkg_index.rs",
+        "crates/blaze-fetch/src/remote_cas.rs",
+        "crates/blaze-fetch/src/shard_cas.rs",
+        "crates/blaze-fetch/src/stream_exec.rs",
+        "crates/blaze-fetch/src/submodule.rs",
+        "crates/blaze-fetch/src/tests.rs",
+        "crates/blaze-fetch/src/tests/auth.rs",
+        "crates/blaze-fetch/src/tests/index.rs",
+        "crates/blaze-fetch/src/tests/peer_race.rs",
+        "crates/blaze-fetch/src/tree.rs",
+        "crates/blaze-fetch/src/unpack.rs"
+      ]
     }
   ],
   "open": [
@@ -188,6 +222,7 @@
     "H171 production panic-free untrusted-input sweep hardened 10 production files and confirmed zero reachable panics on untrusted inputs, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
     "H194 path-containment, bounded-allocation/decompression, and digest-verification sweep hardened 24 files and confirmed #![cfg_attr(not(test), forbid(unsafe_code))], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105).",
     "H275 static review caught a slice type mismatch in the Ribbon decoder. A checked conversion restores the borrowed 32-byte array required by VerifiedRibbonFilter. All 33 replacements were reviewed without compilation.",
-    "H310 source-only review covered all 27 production files against the six Safe-by-Default rules and listed Stage-0 traps. No builds or tests ran."
+    "H310 source-only review covered all 27 production files against the six Safe-by-Default rules and listed Stage-0 traps. No builds or tests ran.",
+    "H371 static review found no production numeric or pointer casts, macro_rules! definitions, allow attributes or calls to div_ceil, is_multiple_of, split_first_chunk, split_at_checked or is_none_or. Public APIs retain their concrete vector types. GzipDecoder::feed, ObjectDb::read_object and fetched_pack still require legacy output vectors. No builds or tests ran. Credential parsing now rejects trailing response data, with a regression assertion covering that case."
   ]
 }

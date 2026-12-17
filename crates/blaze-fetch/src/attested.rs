@@ -89,7 +89,11 @@ impl Show for ArtifactKind {
     }
 }
 
-debug_via_show!(ArtifactKind);
+impl blaze_text::DebugForm for ArtifactKind {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// File entry kind recorded in a minimal bundle manifest.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -441,7 +445,11 @@ impl Show for MinimalBundleError {
     }
 }
 
-debug_via_show!(MinimalBundleError);
+impl blaze_text::DebugForm for MinimalBundleError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Rule-74 proof returned ONLY by [`MinimalBundleGuard::verify_entries`], certifying that every
 /// entry in the bundle belongs strictly to the minimal build output whitelist.
@@ -750,7 +758,11 @@ impl Show for AttestationError {
     }
 }
 
-debug_via_show!(AttestationError);
+impl blaze_text::DebugForm for AttestationError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Rule-74 proof type certifying that a prebuilt artifact passed OIDC SLSA provenance checks,
 /// repository/commit/target binding, [`MinimalBundleGuard`], and exact cryptographic payload
@@ -1111,7 +1123,11 @@ impl Show for PrebuiltSource {
     }
 }
 
-debug_via_show!(PrebuiltSource);
+impl blaze_text::DebugForm for PrebuiltSource {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Target coordinates requested by `blaze run` when probing for a prebuilt artifact.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1309,7 +1325,11 @@ impl Show for UnattestedReason {
     }
 }
 
-debug_via_show!(UnattestedReason);
+impl blaze_text::DebugForm for UnattestedReason {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Why the resolver skipped a prebuilt. The CLI reports a missing attestation only
 /// when the caller explicitly requires one.
@@ -1354,7 +1374,11 @@ impl Show for UnattestedWarning {
     }
 }
 
-debug_via_show!(UnattestedWarning);
+impl blaze_text::DebugForm for UnattestedWarning {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Answer delivered by the thin driver to [`PrebuiltRunResolver::on_fetch_outcome`].
 #[derive(Clone, Copy)]
@@ -1442,7 +1466,11 @@ impl Show for PrebuiltResolveError {
     }
 }
 
-debug_via_show!(PrebuiltResolveError);
+impl blaze_text::DebugForm for PrebuiltResolveError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Current decision / next effect of [`PrebuiltRunResolver`].
 #[derive(Clone, Copy, PartialEq, Eq)]

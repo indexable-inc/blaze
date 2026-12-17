@@ -54,6 +54,7 @@ pub const MAX_OUTBOUND_ACTIONS: usize = 32;
 
 /// Maximum 32-byte digests carried per queued [`OutboundAction::SendWantBatch`] action.
 pub const MAX_ACTION_WANT_KEYS: usize = 4;
+const _: () = assert!(MAX_ACTION_WANT_KEYS < 256); // SendWantBatch.count is one byte.
 
 /// Default stripe width `K` assumed for peers prior to receiving [`PeerAnnounceFrame`].
 pub const DEFAULT_STRIPE_DATA_SLICES: u16 = 4;
@@ -740,7 +741,7 @@ impl P2pMeshCore {
         #[derive(Clone, Copy, Default)]
         struct PendingBatch {
             digests: [[u8; 32]; MAX_ACTION_WANT_KEYS],
-            len: usize,
+            len: u8,
             transfer_id: u64,
         }
         let mut peer_batches = [PendingBatch::default(); MAX_PEERS];
@@ -792,7 +793,8 @@ impl P2pMeshCore {
                     break;
                 }
                 let batch = peer_batches.get_mut(p_idx).ok_or(MeshError::PeerTableFull)?;
-                let need_new_batch = batch.len == 0 || batch.len == MAX_ACTION_WANT_KEYS;
+                let full = usize::from(batch.len) == MAX_ACTION_WANT_KEYS;
+                let need_new_batch = batch.len == 0 || full;
                 let required = 1 + usize::from(need_new_batch);
                 if committed + required > MAX_OUTBOUND_ACTIONS {
                     continue;
@@ -802,7 +804,7 @@ impl P2pMeshCore {
                 };
 
                 // Flush peer batch if already full so every key fits cleanly under MTU/action cap.
-                if batch.len == MAX_ACTION_WANT_KEYS {
+                if full {
                     self.flush_peer_want_batch(
                         p_idx, batch.transfer_id, &batch.digests, batch.len, now_us,
                     )?;
@@ -815,7 +817,7 @@ impl P2pMeshCore {
 
                 let peer = self.peers.get_mut(p_idx).ok_or(MeshError::PeerTableFull)?;
                 let slot = self.slots.get_mut(slot_idx).ok_or(MeshError::SlotTableFull)?;
-                *batch.digests.get_mut(batch.len).ok_or(MeshError::OutboundQueueFull)? = *digest;
+                *batch.digests.get_mut(usize::from(batch.len)).ok_or(MeshError::OutboundQueueFull)? = *digest;
                 batch.len += 1;
                 slot.activate(p_idx, peer, batch.transfer_id, *digest, now_us, est_bytes);
                 peer.score.inflight_bytes = peer.score.inflight_bytes.saturating_add(est_bytes);
@@ -848,15 +850,9 @@ impl P2pMeshCore {
         p_idx: usize,
         transfer_id: u64,
         digests: &[[u8; 32]; MAX_ACTION_WANT_KEYS],
-        count: usize,
+        count: u8,
         now_us: u64,
     ) -> Result<(), MeshError> {
-        let count_u8 = u8::try_from(count).map_err(|_| {
-            MeshError::Wire(WireError::InvalidFieldValue {
-                field: "want_count",
-                value: u64::try_from(count).unwrap_or(u64::MAX),
-            })
-        })?;
         let to_peer = self.peers.get(p_idx).ok_or(MeshError::PeerTableFull)?.peer_id;
         let want_parity = self.config.want_parity_slices.min(2);
         self.push_outbound(OutboundAction::SendWantBatch {
@@ -864,7 +860,7 @@ impl P2pMeshCore {
             transfer_id,
             sent_at_us: now_us,
             want_parity,
-            count: count_u8,
+            count,
             digests: *digests,
         })?;
         self.stats.want_batches_sent = self.stats.want_batches_sent.saturating_add(1);
@@ -1493,15 +1489,16 @@ impl P2pMeshCore {
         )
         .map_err(MeshError::Fec)?;
 
-        if recovered_slices > 0 {
-            stripe.data_present_mask = mask_all;
-            stripe.recovered = true;
-            slot.fec_recovered_stripes = slot.fec_recovered_stripes.saturating_add(1);
-
-            self.stats.fec_recoveries = self.stats.fec_recoveries.saturating_add(1);
-            score.fec_recoveries = score.fec_recoveries.saturating_add(1);
-            score.on_loss(u64::try_from(recovered_slices).map_err(|_| invalid)?);
+        if u32::try_from(recovered_slices) != Ok(missing) {
+            return Err(invalid);
         }
+        stripe.data_present_mask = mask_all;
+        stripe.recovered = true;
+        slot.fec_recovered_stripes = slot.fec_recovered_stripes.saturating_add(1);
+
+        self.stats.fec_recoveries = self.stats.fec_recoveries.saturating_add(1);
+        score.fec_recoveries = score.fec_recoveries.saturating_add(1);
+        score.on_loss(u64::from(missing));
 
         Ok(())
     }
@@ -1654,6 +1651,13 @@ pub struct P2pPeerResponder {
     stripe_data_slices: u16,
     slice_len: u16,
     sends: [ActiveResponderSend; MAX_RESPONDER_SENDS],
+}
+
+struct StripeLayout {
+    num_stripes: usize,
+    first_slice: usize,
+    width: u16,
+    total_bytes: u32,
 }
 
 impl P2pPeerResponder {
@@ -1849,21 +1853,26 @@ impl P2pPeerResponder {
     /// exceeding the mesh receiver's byte or stripe capacity.
     #[must_use]
     pub fn stripe_geometry(&self, payload_len: usize, stripe_id: u32) -> Option<(usize, u16)> {
+        self.stripe_layout(payload_len, stripe_id).map(|s| (s.num_stripes, s.width))
+    }
+
+    fn stripe_layout(&self, payload_len: usize, stripe_id: u32) -> Option<StripeLayout> {
         if payload_len == 0 || payload_len > MAX_SLOT_RECORD_BYTES {
             return None;
         }
+        let Ok(total_bytes) = u32::try_from(payload_len) else { return None };
         let sl = usize::from(self.slice_len);
         let nominal_k = usize::from(self.stripe_data_slices);
         let total_slices = ceil_div(payload_len, sl);
         let num_stripes = ceil_div(total_slices, nominal_k);
-        let s_idx = usize::try_from(stripe_id).ok()?;
+        let Ok(s_idx) = usize::try_from(stripe_id) else { return None };
         if num_stripes > MAX_STRIPES_PER_SLOT || s_idx >= num_stripes {
             return None;
         }
         let first_slice = s_idx * nominal_k;
         let this_k = (total_slices - first_slice).min(nominal_k);
-        let this_k_u16 = u16::try_from(this_k).ok()?;
-        Some((num_stripes, this_k_u16))
+        let Ok(width) = u16::try_from(this_k) else { return None };
+        Some(StripeLayout { num_stripes, first_slice, width, total_bytes })
     }
 
     /// Encodes one zero-padded [`DataSliceFrame`] for `(stripe_id, slice_index)` of `payload`.
@@ -1876,13 +1885,13 @@ impl P2pPeerResponder {
         slice_index: u16,
         out: &mut [u8],
     ) -> Result<usize, WireError> {
-        let Some((_, this_k)) = self.stripe_geometry(payload.len(), stripe_id) else {
+        let Some(stripe) = self.stripe_layout(payload.len(), stripe_id) else {
             return Err(WireError::InvalidFieldValue {
                 field: "stripe_id",
                 value: u64::from(stripe_id),
             });
         };
-        if slice_index >= this_k {
+        if slice_index >= stripe.width {
             return Err(WireError::InvalidFieldValue {
                 field: "slice_index",
                 value: u64::from(slice_index),
@@ -1890,12 +1899,7 @@ impl P2pPeerResponder {
         }
 
         let sl = usize::from(self.slice_len);
-        let nominal_k = usize::from(self.stripe_data_slices);
-        let global_slice =
-            usize::try_from(stripe_id).map_err(|_| WireError::InvalidFieldValue {
-                field: "stripe_id",
-                value: u64::from(stripe_id),
-            })? * nominal_k + usize::from(slice_index);
+        let global_slice = stripe.first_slice + usize::from(slice_index);
         let start = global_slice * sl;
         let end = start.saturating_add(sl).min(payload.len());
 
@@ -1910,18 +1914,13 @@ impl P2pPeerResponder {
         })?;
         data.get_mut(..present.len()).ok_or(WireError::Truncated)?.copy_from_slice(present);
 
-        let total_bytes = u32::try_from(payload.len()).map_err(|_| WireError::InvalidFieldValue {
-            field: "total_bytes",
-            value: u64::try_from(payload.len()).unwrap_or(u64::MAX),
-        })?;
-
         let frame = Frame::DataSlice(DataSliceFrame {
             transfer_id,
             record_digest: *record_digest,
             stripe_id,
             slice_index,
-            stripe_data_slices: this_k,
-            total_bytes,
+            stripe_data_slices: stripe.width,
+            total_bytes: stripe.total_bytes,
             slice_len: self.slice_len,
             data,
         });
@@ -1945,7 +1944,7 @@ impl P2pPeerResponder {
                 value: u64::from(parity_index),
             });
         }
-        let Some((_, this_k)) = self.stripe_geometry(payload.len(), stripe_id) else {
+        let Some(stripe) = self.stripe_layout(payload.len(), stripe_id) else {
             return Err(WireError::InvalidFieldValue {
                 field: "stripe_id",
                 value: u64::from(stripe_id),
@@ -1953,11 +1952,6 @@ impl P2pPeerResponder {
         };
 
         let sl = usize::from(self.slice_len);
-        let nominal_k = usize::from(self.stripe_data_slices);
-        let first_slice = usize::try_from(stripe_id).map_err(|_| WireError::InvalidFieldValue {
-            field: "stripe_id",
-            value: u64::from(stripe_id),
-        })? * nominal_k;
 
         let mut p_buf = [0u8; MAX_SLICE_DATA_BYTES];
         let mut q_buf = [0u8; MAX_SLICE_DATA_BYTES];
@@ -1967,8 +1961,8 @@ impl P2pPeerResponder {
         };
         let p = p_buf.get_mut(..sl).ok_or(invalid_len)?;
         let q = q_buf.get_mut(..sl).ok_or(invalid_len)?;
-        for local_idx in (0..usize::from(this_k)).rev() {
-            let start = (first_slice + local_idx) * sl;
+        for local_idx in (0..usize::from(stripe.width)).rev() {
+            let start = (stripe.first_slice + local_idx) * sl;
             let end = start.saturating_add(sl).min(payload.len());
             let present = payload.get(start..end).ok_or(WireError::InvalidFieldValue {
                 field: "stripe_id",
@@ -1990,7 +1984,7 @@ impl P2pPeerResponder {
             record_digest: *record_digest,
             stripe_id,
             parity_index,
-            stripe_data_slices: this_k,
+            stripe_data_slices: stripe.width,
             slice_len: self.slice_len,
             data: parity_slice,
         });

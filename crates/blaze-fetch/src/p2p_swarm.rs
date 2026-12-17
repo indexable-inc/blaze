@@ -40,8 +40,8 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard};
-use blaze_text::{Put, Show, Writes};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, Erased, FixedString, LinearGuard, Refused};
+use blaze_text::{DebugForm, Put, Show, Writes};
 
 use crate::delta_sync::{DeltaSyncError, DeltaSyncLimits, RecordTrust, verify_record_for_cas};
 use crate::digest::ct_eq_32;
@@ -105,7 +105,11 @@ impl Show for PeerId {
     }
 }
 
-debug_via_show!(PeerId);
+impl DebugForm for PeerId {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Source from which a `BZST01` chunk may be fetched.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,7 +146,11 @@ impl Show for ChunkSource {
     }
 }
 
-debug_via_show!(ChunkSource);
+impl DebugForm for ChunkSource {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// 4-state health and trust model for a P2P swarm peer.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,7 +189,11 @@ impl Show for PeerState {
     }
 }
 
-debug_via_show!(PeerState);
+impl DebugForm for PeerState {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Cryptographic reason an untrusted peer was permanently banned (`PeerState::BannedTamper`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -201,7 +213,11 @@ impl Show for BanReason {
     }
 }
 
-debug_via_show!(BanReason);
+impl DebugForm for BanReason {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Deterministic Jacobson/Karels RTT + goodput + dynamic BDP window + 4-state health tracker.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -572,7 +588,13 @@ impl<'id> SwarmStartOutcome<'id> {
     }
 }
 
-branded_drop!(SwarmStartOutcome);
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SwarmStartOutcome<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
+    }
+}
 
 /// SOTA Hybrid Latency/Throughput/Dead-Peer Cryptographic Chunk Scheduler over [`StreamExecMachine`].
 #[blaze::linear]
@@ -653,7 +675,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         let in_flight = with alloc = grant {
             LinearGuard::new(
                 CapVec::try_from_elem(InFlightChunk::EMPTY, chunk_count)
-                    .map_err(|_| StreamExecError::AllocFailure)?,
+                    .map_err(StreamExecError::allocation)?,
                 move |v: CapVec<InFlightChunk>| v.drop_with(grant),
             )
         };
@@ -721,8 +743,9 @@ impl<'id> SwarmPeerScheduler<'id> {
         chunk_count: u32,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
+        let word_len = chunk_count / 64 + u32::from(chunk_count % 64 != 0);
         if chunk_count != self.machine.header().chunk_count()
-            || u32::try_from(words.len()) != Ok(chunk_count / 64 + u32::from(chunk_count % 64 != 0))
+            || u32::try_from(words.len()) != Ok(word_len)
         {
             return Err(StreamExecError::InvalidHeader);
         }
@@ -730,14 +753,12 @@ impl<'id> SwarmPeerScheduler<'id> {
         if self.bitset_words.len().saturating_add(words.len()) > MAX_SWARM_PEERS * words.len() {
             return Err(StreamExecError::AllocFailure);
         }
-        let word_offset = u32::try_from(self.bitset_words.len())
-            .map_err(|_| StreamExecError::AllocFailure)?;
-        let word_len = u32::try_from(words.len()).map_err(|_| StreamExecError::AllocFailure)?;
+        let word_offset = Self::span_size(self.bitset_words.len())?;
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() {
             self.bitset_words
                 .try_reserve(words.len())
-                .map_err(|_| StreamExecError::AllocFailure)?;
+                .map_err(StreamExecError::allocation)?;
             self.register_peer_span(
                 id,
                 is_lan,
@@ -766,15 +787,13 @@ impl<'id> SwarmPeerScheduler<'id> {
         {
             return Err(StreamExecError::AllocFailure);
         }
-        let block_offset = u32::try_from(self.bloom_blocks.len())
-            .map_err(|_| StreamExecError::AllocFailure)?;
-        let block_count =
-            u32::try_from(blocks.len()).map_err(|_| StreamExecError::AllocFailure)?;
+        let block_offset = Self::span_size(self.bloom_blocks.len())?;
+        let block_count = Self::span_size(blocks.len())?;
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() {
             self.bloom_blocks
                 .try_reserve(blocks.len())
-                .map_err(|_| StreamExecError::AllocFailure)?;
+                .map_err(StreamExecError::allocation)?;
             self.register_peer_span(
                 id,
                 is_lan,
@@ -785,6 +804,12 @@ impl<'id> SwarmPeerScheduler<'id> {
             self.bloom_blocks.extend_from_slice(blocks);
             Ok(())
         }
+    }
+
+    // A span beyond the u32 table capacity is the same resource limit as
+    // exhausted retained history. TryFromIntError carries no further detail.
+    fn span_size(size: usize) -> Result<u32, StreamExecError> {
+        u32::try_from(size).map_err(|_overflow| StreamExecError::AllocFailure)
     }
 
     fn register_peer_span(
@@ -810,7 +835,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         }
         self.peers
             .try_push(PeerEntry { id, is_lan, endpoint: ep, stats, availability })
-            .map_err(|_| StreamExecError::AllocFailure)
+            .map_err(StreamExecError::push_refused)
     }
 
     /// Periodic sans-IO timer tick: revives expired `DeadTransient` peers, detects stalled/dead
@@ -828,6 +853,14 @@ impl<'id> SwarmPeerScheduler<'id> {
         self.run_health_and_stealing(now_us, out_actions, alloc)
     }
 
+    fn flight_chunk(&self, chunk_id: u32) -> Result<(usize, ChunkDesc), StreamExecError> {
+        let header = self.machine.header();
+        let unknown = StreamExecError::UnknownChunkId { chunk_id, chunk_count: header.chunk_count() };
+        let index = usize::try_from(chunk_id).map_err(|_overflow| unknown)?;
+        let desc = header.chunks().get(index).copied().ok_or(unknown)?;
+        Ok((index, desc))
+    }
+
     /// Handles an explicit transport-layer transfer failure (TCP RST / EOF / socket timeout) on
     /// `(source, chunk_id)`: transitions the peer `Active -> Suspect -> DeadTransient` and
     /// immediately steals/re-dispatches the chunk to the fastest clean source.
@@ -843,12 +876,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         if self.machine.is_halted() {
             return Err(StreamExecError::MachineHalted);
         }
-        let chunk_count = self.machine.header().chunk_count();
-        let Some(desc) = self.machine.header().chunk(chunk_id).copied() else {
-            return Err(StreamExecError::UnknownChunkId { chunk_id, chunk_count });
-        };
-        let ci = usize::try_from(chunk_id)
-            .map_err(|_| StreamExecError::UnknownChunkId { chunk_id, chunk_count })?;
+        let (ci, desc) = self.flight_chunk(chunk_id)?;
         let byte_len = u64::from(desc.byte_len);
 
         let mut released = false;
@@ -1228,12 +1256,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         if self.machine.is_halted() {
             return Err(StreamExecError::MachineHalted);
         }
-        let chunk_count = self.machine.header().chunk_count();
-        let Some(desc) = self.machine.header().chunk(chunk_id).copied() else {
-            return Err(StreamExecError::UnknownChunkId { chunk_id, chunk_count });
-        };
-        let ci = usize::try_from(chunk_id)
-            .map_err(|_| StreamExecError::UnknownChunkId { chunk_id, chunk_count })?;
+        let (ci, desc) = self.flight_chunk(chunk_id)?;
         let byte_len = u64::from(desc.byte_len);
 
         // Release this source's in-flight slot for `chunk_id`.
@@ -1599,7 +1622,13 @@ impl<'id> SwarmPeerScheduler<'id> {
     }
 }
 
-branded_drop!(SwarmPeerScheduler);
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SwarmPeerScheduler<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
+    }
+}
 
 pub(crate) fn security_failure_for(
     chunk_id: u32,
@@ -1642,7 +1671,11 @@ impl Show for RaceTransport {
     }
 }
 
-debug_via_show!(RaceTransport);
+impl DebugForm for RaceTransport {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Canonical identifier for a raced fetch source (LAN `IXTP01` peer or Cloudflare R2 edge).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1654,7 +1687,11 @@ impl Show for SourceId {
     }
 }
 
-debug_via_show!(SourceId);
+impl DebugForm for SourceId {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Monotonic request identifier assigned to each speculative transport leg.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1666,7 +1703,11 @@ impl Show for ReqId {
     }
 }
 
-debug_via_show!(ReqId);
+impl DebugForm for ReqId {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Content-addressed payload class raced by [`SpeculativeRaceCoordinator`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1758,6 +1799,20 @@ pub enum StoreBundleVerificationError {
     AllocFailure,
 }
 
+impl RaceError {
+    // The public error has one category for local resource exhaustion.
+    // Neither allocator layouts nor rejected internal actions cross this API.
+    fn allocation(failure: AllocFailure) -> Self {
+        match failure {
+            AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => Self::AllocFailure,
+        }
+    }
+
+    fn push_refused<T>(refusal: Refused<T>) -> Self {
+        Self::allocation(refusal.why)
+    }
+}
+
 impl Show for RaceError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
@@ -1794,7 +1849,11 @@ impl Show for RaceError {
     }
 }
 
-debug_via_show!(RaceError);
+impl DebugForm for RaceError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        Show::show(self, out);
+    }
+}
 
 /// Planted-bug seam for the 64-seed speculative race DST oracle (Rules 43 & 53).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1927,7 +1986,7 @@ impl SpeculativeRaceCoordinator {
         }
         self.sources
             .try_push(RaceSourceEntry { source_id, transport, stats })
-            .map_err(|_| RaceError::AllocFailure)
+            .map_err(RaceError::push_refused)
     }
 
     /// Launches a 0-RTT speculative race across the fastest healthy LAN `IXTP01` peer AND
@@ -1937,7 +1996,8 @@ impl SpeculativeRaceCoordinator {
         let max_bytes = match spec.kind {
             RaceTargetKind::StartupSpine { .. } => u64::from(STREAM_CHUNK_SIZE),
             RaceTargetKind::CodeRecord { namespace } => {
-                namespace.validate().map_err(|_| RaceError::InvalidNamespace)?;
+                // The only invalid namespace is a malformed private organization ID.
+                namespace.validate().map_err(|_invalid_org| RaceError::InvalidNamespace)?;
                 self.limits.max_record_bytes.min(DeltaSyncLimits::SHIPPED.max_record_bytes)
             }
             // BZEX01 directory validation bounds the segment. Its wire length can
@@ -1962,7 +2022,7 @@ impl SpeculativeRaceCoordinator {
 
         let target_idx = self.targets.len();
         // At most two live legs per target. Completed targets remain for deduplication.
-        if target_idx >= usize::try_from(MAX_CHUNKS).map_err(|_| RaceError::AllocFailure)? {
+        if target_idx >= usize::try_from(MAX_CHUNKS).map_err(|_overflow| RaceError::AllocFailure)? {
             return Err(RaceError::AllocFailure);
         }
         self.targets
@@ -1976,7 +2036,7 @@ impl SpeculativeRaceCoordinator {
                 verified: false,
                 winner_latency_us: None,
             })
-            .map_err(|_| RaceError::AllocFailure)?;
+            .map_err(RaceError::push_refused)?;
         self.stats.races_started = self.stats.races_started.saturating_add(1);
         let legs = match self.dispatch_race_legs(target_idx, spec.now_us) {
             Ok(legs) => legs,
@@ -2202,7 +2262,7 @@ impl SpeculativeRaceCoordinator {
         {
             return Err(RaceError::AllocFailure);
         }
-        self.actions.try_reserve(additional).map_err(|_| RaceError::AllocFailure)
+        self.actions.try_reserve(additional).map_err(RaceError::allocation)
     }
 
     fn commit_winner(
@@ -2250,7 +2310,7 @@ impl SpeculativeRaceCoordinator {
                             source_id: other.source_id,
                             req_id: other.req_id,
                         })
-                        .map_err(|_| RaceError::AllocFailure)?;
+                        .map_err(RaceError::push_refused)?;
                     self.stats.cancels_emitted = self.stats.cancels_emitted.saturating_add(1);
                 } else {
                     idx += 1;
@@ -2266,7 +2326,7 @@ impl SpeculativeRaceCoordinator {
                 kind: target.kind,
                 byte_len: target.byte_len,
             })
-            .map_err(|_| RaceError::AllocFailure)?;
+            .map_err(RaceError::push_refused)?;
         Ok(true)
     }
 
@@ -2326,7 +2386,7 @@ impl SpeculativeRaceCoordinator {
                 }
                 self.actions
                     .try_push(RaceAction::BanTamperedSource { source_id: leg.source_id, reason })
-                    .map_err(|_| RaceError::AllocFailure)?;
+                    .map_err(RaceError::push_refused)?;
 
                 // Immediately cancel & prune ALL other outstanding legs on this banned peer.
                 let mut idx = 0usize;
@@ -2339,7 +2399,7 @@ impl SpeculativeRaceCoordinator {
                                 source_id: other.source_id,
                                 req_id: other.req_id,
                             })
-                            .map_err(|_| RaceError::AllocFailure)?;
+                            .map_err(RaceError::push_refused)?;
                         self.stats.cancels_emitted = self.stats.cancels_emitted.saturating_add(1);
                     } else {
                         idx += 1;
@@ -2390,7 +2450,7 @@ impl SpeculativeRaceCoordinator {
         }
         // Reserve both legs before publishing either. A failed start can then remove its target
         // without leaving a dispatched leg pointing into the removed slot.
-        self.in_flight.try_reserve(usize::from(legs)).map_err(|_| RaceError::AllocFailure)?;
+        self.in_flight.try_reserve(usize::from(legs)).map_err(RaceError::allocation)?;
         self.reserve_actions(usize::from(legs))?;
         if let Some(lan_id) = best_lan {
             self.emit_leg(target_idx, lan_id, RaceTransport::LanIxtp01UdpFec, now_us)?;
@@ -2421,7 +2481,7 @@ impl SpeculativeRaceCoordinator {
                 transport,
                 dispatched_us: now_us,
             })
-            .map_err(|_| RaceError::AllocFailure)?;
+            .map_err(RaceError::push_refused)?;
         // Dispatch reserves both queues and adds at most one leg per transport.
         state.active_legs = active_legs;
         self.increment_source_in_flight(source_id, u64::from(target.byte_len));
@@ -2435,7 +2495,7 @@ impl SpeculativeRaceCoordinator {
                 byte_offset: target.byte_offset,
                 byte_len: target.byte_len,
             })
-            .map_err(|_| RaceError::AllocFailure)
+            .map_err(RaceError::push_refused)
     }
 
     fn pick_best_by_transport(
@@ -2726,11 +2786,11 @@ mod tests {
             }
             let mut payloads = FixedVec::<SlotPayload<'_>, 8>::new();
             for i in 0usize..8usize {
-                let _ = payloads.try_push(SlotPayload {
+                must_ok(payloads.try_push(SlotPayload {
                     slot_id: u32::try_from(i).unwrap_or(0),
                     bytes: &bufs[i].buf,
                     shared_dep: false,
-                });
+                }), "slot payload capacity exceeded");
             }
             let bundle = LinearGuard::new(
                 must_ok(
@@ -3237,11 +3297,11 @@ mod tests {
             }
             let mut payloads = FixedVec::<SlotPayload<'_>, 12>::new();
             for i in 0..chunk_n {
-                let _ = payloads.try_push(SlotPayload {
+                payloads.try_push(SlotPayload {
                     slot_id: u32::try_from(i).unwrap_or(0),
                     bytes: &bufs[i].buf,
                     shared_dep: false,
-                });
+                }).map_err(|_full| oracle("slot payload capacity exceeded"))?;
             }
             let bundle = LinearGuard::new(
                 pack_stream_bundle_with_chunk_size(
@@ -3769,14 +3829,14 @@ mod tests {
                                 }
                             }
                         };
-                        let _ = flights.try_push(NetFlight {
+                        flights.try_push(NetFlight {
                             source_id,
                             req_id,
                             transport,
                             arrive_us: base_t.saturating_add(rtt),
                             dropped,
                             tampered,
-                        });
+                        }).map_err(|_full| oracle("flight capacity exceeded"))?;
                     }
                 }
                 initial_acts.clear();
@@ -3808,14 +3868,14 @@ mod tests {
                                         RaceTransport::LanIxtp01UdpFec => sample.lan_rtt_us,
                                         RaceTransport::CloudflareR2Http3 => sample.r2_rtt_us,
                                     };
-                                    let _ = flights.try_push(NetFlight {
+                                    flights.try_push(NetFlight {
                                         source_id,
                                         req_id,
                                         transport,
                                         arrive_us: clock_us.saturating_add(rtt),
                                         dropped: false,
                                         tampered: false,
-                                    });
+                                    }).map_err(|_full| oracle("flight capacity exceeded"))?;
                                 }
                             }
                             if !flights.is_empty() {
@@ -3902,14 +3962,14 @@ mod tests {
                                         sample.r2_rtt_us.saturating_add(RETRANSMIT_PENALTY_US)
                                     }
                                 };
-                                let _ = flights.try_push(NetFlight {
+                                flights.try_push(NetFlight {
                                     source_id,
                                     req_id,
                                     transport,
                                     arrive_us: ev.arrive_us.saturating_add(rtt),
                                     dropped: false,
                                     tampered: false,
-                                });
+                                }).map_err(|_full| oracle("flight capacity exceeded"))?;
                             }
                             RaceAction::CommitVerifiedPayload { digest: d, kind: k, .. } => {
                                 if ct_eq_32(&d, &digest) && k == kind {

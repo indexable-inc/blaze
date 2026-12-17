@@ -3,6 +3,7 @@
 //! unified diff engine for `bgit`'s porcelain commands.
 
 use std::{
+    alloc::Global,
     collections::{BTreeMap, BTreeSet},
     fs,
     io,
@@ -21,7 +22,8 @@ use blaze_git::{
 };
 use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of, store::Commit};
 use blaze_git::guarded::Scratch;
-use blaze_own::{Alloc, cap::Vec as CapVec, planted::NoPlant};
+use blaze_own::{Alloc, Erased, cap::Vec as CapVec, planted::NoPlant};
+use bstd::safety::{IntNarrowExt, WireSlice};
 
 use crate::{
     disk::{
@@ -88,7 +90,9 @@ pub(crate) fn verify_index(raw: &[u8], idx_path: &Path) -> io::Result<()> {
     })?;
     let body = raw.get(..checksum_at).ok_or_else(truncated)?;
     let trailer = raw.get(checksum_at..).ok_or_else(truncated)?;
-    let entries = body.get(12..).ok_or_else(truncated)?;
+    let mut entries = WireSlice::new(body);
+    entries.take_bytes(8).ok_or_else(truncated)?;
+    let count = entries.take_u32_be().ok_or_else(truncated)?;
     if &blaze_sha1::digest(body) != trailer {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
             "index SHA-1 mismatch at {}", idx_path.display()
@@ -96,11 +100,11 @@ pub(crate) fn verify_index(raw: &[u8], idx_path: &Path) -> io::Result<()> {
     }
     // Every supported DIRC version needs at least 64 bytes per entry. Reject
     // impossible counts before the parser reserves its entry table.
-    let count = u32::from_be_bytes(body.get(8..12).ok_or_else(truncated)?.try_into().map_err(|_| truncated())?);
     if count > Limits::SHIPPED.most_index_entries {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "too many index entries"));
     }
-    if u64::from(count) > (entries.len() / 64) as u64 {
+    let count = usize::try_from(count).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if entries.checked_reserve_count(count, 64).is_none() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated index entries"));
     }
     Ok(())
@@ -130,7 +134,8 @@ pub(crate) fn load_index<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<BTreeMap<String, WritableIndexEntry>> {
     let idx_path = index_path_for(repo_root)?;
-    let raw = match crate::read_bounded(&idx_path, MAX_INDEX_BYTES as u64) {
+    let limit = u64::try_from(MAX_INDEX_BYTES).map_err(io::Error::other)?;
+    let raw = match crate::read_bounded(&idx_path, limit) {
         Ok(raw) => raw,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(fs_err(FsOp::ReadStateFile, &idx_path)(e)),
@@ -187,49 +192,52 @@ pub(crate) fn write_index(
     if count > Limits::SHIPPED.most_index_entries {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many index entries"));
     }
-    let mut out = Vec::new();
-    out.extend_from_slice(b"DIRC");
-    out.extend_from_slice(&2u32.to_be_bytes());
-    out.extend_from_slice(&count.to_be_bytes());
+    let erased = Erased::new(Global);
+    let mut out = Scratch::new_in(erased.handle());
+    with alloc = erased.handle() {
+        out.extend_from_slice(b"DIRC");
+        out.extend_from_slice(&2u32.to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
 
-    // BTreeMap already iterates in Git byte order when the key matches the path.
-    for (path, e) in entries {
-        if !blaze_git::valid_entry_path(path.as_bytes(), e.mode) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid index path {path:?}")));
-        }
-        if path != &e.path {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "index key and path disagree"));
-        }
-        let entry_len = path.len().checked_add(70).map(|n| n & !7)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "index path too long"))?;
-        if out.len().checked_add(entry_len).map_or(true, |n| n > MAX_INDEX_BYTES - 20) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "index too large"));
-        }
-        let entry_start = out.len();
-        out.extend_from_slice(&e.ctime_sec.to_be_bytes());
-        out.extend_from_slice(&e.ctime_nsec.to_be_bytes());
-        out.extend_from_slice(&e.mtime_sec.to_be_bytes());
-        out.extend_from_slice(&e.mtime_nsec.to_be_bytes());
-        out.extend_from_slice(&e.dev.to_be_bytes());
-        out.extend_from_slice(&e.ino.to_be_bytes());
-        out.extend_from_slice(&e.mode.to_be_bytes());
-        out.extend_from_slice(&e.uid.to_be_bytes());
-        out.extend_from_slice(&e.gid.to_be_bytes());
-        out.extend_from_slice(&e.file_size.to_be_bytes());
-        out.extend_from_slice(&e.oid.0);
-        let name_bytes = e.path.as_bytes();
-        let flags = u16::try_from(name_bytes.len()).unwrap_or(u16::MAX).min(0x0fff);
-        out.extend_from_slice(&flags.to_be_bytes());
-        out.extend_from_slice(name_bytes);
-        out.push(0);
-        // Git DIRC v2 pads each entry to a multiple of 8 bytes from `entry_start` (at least 1 NUL).
-        while (out.len() - entry_start) % 8 != 0 {
+        // BTreeMap already iterates in Git byte order when the key matches the path.
+        for (path, e) in entries {
+            if !blaze_git::valid_entry_path(path.as_bytes(), e.mode) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid index path {path:?}")));
+            }
+            if path != &e.path {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "index key and path disagree"));
+            }
+            let entry_len = path.len().checked_add(70).map(|n| n & !7)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "index path too long"))?;
+            if out.len().checked_add(entry_len).map_or(true, |n| n > MAX_INDEX_BYTES - 20) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "index too large"));
+            }
+            let entry_start = out.len();
+            out.extend_from_slice(&e.ctime_sec.to_be_bytes());
+            out.extend_from_slice(&e.ctime_nsec.to_be_bytes());
+            out.extend_from_slice(&e.mtime_sec.to_be_bytes());
+            out.extend_from_slice(&e.mtime_nsec.to_be_bytes());
+            out.extend_from_slice(&e.dev.to_be_bytes());
+            out.extend_from_slice(&e.ino.to_be_bytes());
+            out.extend_from_slice(&e.mode.to_be_bytes());
+            out.extend_from_slice(&e.uid.to_be_bytes());
+            out.extend_from_slice(&e.gid.to_be_bytes());
+            out.extend_from_slice(&e.file_size.to_be_bytes());
+            out.extend_from_slice(&e.oid.0);
+            let name_bytes = e.path.as_bytes();
+            let flags = u16::try_from(name_bytes.len()).unwrap_or(u16::MAX).min(0x0fff);
+            out.extend_from_slice(&flags.to_be_bytes());
+            out.extend_from_slice(name_bytes);
             out.push(0);
+            // Git DIRC v2 pads each entry to a multiple of 8 bytes from `entry_start` (at least 1 NUL).
+            while (out.len() - entry_start) % 8 != 0 {
+                out.push(0);
+            }
         }
-    }
 
-    let digest = blaze_sha1::digest(&out);
-    out.extend_from_slice(&digest);
+        let digest = blaze_sha1::digest(&out);
+        out.extend_from_slice(&digest);
+    }
 
     let idx_path = index_path_for(repo_root)?;
     write_file_atomic(&idx_path, &out)
@@ -293,12 +301,6 @@ fn index_round_trip_rejects_corruption_and_unmerged_stages() {
     assert_eq!(fs::read(root.join("a")).unwrap(), b"unstaged");
 }
 
-// Git DIRC stores the low 32 bits of stat fields, including 64-bit inode numbers.
-fn dirc_word(bytes: [u8; 8]) -> u32 {
-    let [a, b, c, d, _, _, _, _] = bytes;
-    u32::from_le_bytes([a, b, c, d])
-}
-
 /// Builds a `WritableIndexEntry` from on-disk `symlink_metadata` + blob `oid`.
 pub(crate) fn stat_to_index_entry(
     repo_root: &Path,
@@ -318,18 +320,22 @@ pub(crate) fn stat_to_index_entry(
     } else {
         0o100644
     };
+    // DIRC keeps the low 32 bits of stat words, including signed timestamps.
     Ok(WritableIndexEntry {
-        ctime_sec: dirc_word(meta.ctime().to_le_bytes()),
-        ctime_nsec: dirc_word(meta.ctime_nsec().to_le_bytes()),
-        mtime_sec: dirc_word(meta.mtime().to_le_bytes()),
-        mtime_nsec: dirc_word(meta.mtime_nsec().to_le_bytes()),
-        dev: dirc_word(meta.dev().to_le_bytes()),
-        ino: dirc_word(meta.ino().to_le_bytes()),
+        ctime_sec: u64::from_le_bytes(meta.ctime().to_le_bytes()).trunc_u32(),
+        ctime_nsec: u64::from_le_bytes(meta.ctime_nsec().to_le_bytes()).trunc_u32(),
+        mtime_sec: u64::from_le_bytes(meta.mtime().to_le_bytes()).trunc_u32(),
+        mtime_nsec: u64::from_le_bytes(meta.mtime_nsec().to_le_bytes()).trunc_u32(),
+        dev: meta.dev().trunc_u32(),
+        ino: meta.ino().trunc_u32(),
         mode,
         uid: meta.uid(),
         gid: meta.gid(),
-        file_size: u32::try_from(meta.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("index size overflow at {rel_path:?}"))
+        file_size: u32::try_from(meta.len()).map_err(|source| {
+            crate::error::with_cause(
+                io::Error::new(io::ErrorKind::InvalidData, format!("index size overflow at {rel_path:?}")),
+                source,
+            )
         })?,
         oid,
         path: rel_path.to_owned(),
@@ -432,10 +438,10 @@ pub(crate) fn build_tree_from_map<'a>(
     files: &BTreeMap<String, (u32, Oid)>,
     alloc: Alloc<'a>,
 ) -> io::Result<Oid> {
-    let items: Vec<(&str, u32, Oid)> = files
-        .iter()
-        .map(|(p, &(mode, oid))| (p.as_str(), mode, oid))
-        .collect();
+    let mut items = Scratch::with_capacity_in(files.len(), alloc);
+    for (path, &(mode, oid)) in files {
+        items.push_in((path.as_str(), mode, oid));
+    }
     build_tree_rec(store, &items, alloc, 0)
 }
 
@@ -445,10 +451,10 @@ pub(crate) fn build_tree_from_index<'a>(
     entries: &BTreeMap<String, WritableIndexEntry>,
     alloc: Alloc<'a>,
 ) -> io::Result<Oid> {
-    let items: Vec<(&str, u32, Oid)> = entries
-        .values()
-        .map(|e| (e.path.as_str(), e.mode, e.oid))
-        .collect();
+    let mut items = Scratch::with_capacity_in(entries.len(), alloc);
+    for e in entries.values() {
+        items.push_in((e.path.as_str(), e.mode, e.oid));
+    }
     build_tree_rec(store, &items, alloc, 0)
 }
 
@@ -459,22 +465,22 @@ fn build_tree_rec<'a>(
     depth: usize,
 ) -> io::Result<Oid> {
     check_directory_depth(depth)?;
-    let mut direct: Vec<(String, u32, Oid)> = Vec::new();
-    let mut subdirs: BTreeMap<String, Vec<(&str, u32, Oid)>> = BTreeMap::new();
+    let mut direct = Scratch::new_in(alloc);
+    let mut subdirs = BTreeMap::new();
 
     for &(rel, mode, oid) in items {
         if depth == 0 && !blaze_git::valid_entry_path(rel.as_bytes(), mode) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid tree path {rel:?}")));
         }
         if let Some((dir, rest)) = rel.split_once('/') {
-            subdirs.entry(dir.to_owned()).or_default().push((rest, mode, oid));
+            subdirs.entry(dir).or_insert_with(|| Scratch::new_in(alloc)).push_in((rest, mode, oid));
         } else {
-            direct.push((rel.to_owned(), mode, oid));
+            direct.push_in((rel, mode, oid));
         }
     }
 
     for (name, _, _) in &direct {
-        if subdirs.contains_key(name) {
+        if subdirs.contains_key(*name) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
                 "{name:?} is both a file and a directory"
             )));
@@ -482,17 +488,17 @@ fn build_tree_rec<'a>(
     }
     for (dir_name, children) in subdirs {
         let sub_oid = build_tree_rec(store, &children, alloc, depth + 1)?;
-        direct.push((dir_name, 0o040000, sub_oid));
+        direct.push_in((dir_name, 0o040000, sub_oid));
     }
 
     direct.sort_by(|a, b| {
         git_tree_name_cmp(a.0.as_bytes(), a.1 == 0o040000, b.0.as_bytes(), b.1 == 0o040000)
     });
 
-    let build_entries: Vec<TreeBuildEntry<'_>> = direct
-        .iter()
-        .map(|(name, mode, oid)| TreeBuildEntry { mode: *mode, name: name.as_bytes(), oid: *oid })
-        .collect();
+    let mut build_entries = Scratch::with_capacity_in(direct.len(), alloc);
+    for &(name, mode, oid) in &direct {
+        build_entries.push_in(TreeBuildEntry { mode, name: name.as_bytes(), oid });
+    }
     let mut encoded = Scratch::new_in(alloc);
     (with alloc = alloc { encode_tree_into(&build_entries, &mut encoded) })
         .map_err(|e| io::Error::other(format!("encode_tree: {e}")))?;
@@ -527,7 +533,7 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
     let mut removals = BTreeMap::new();
-    let mut dirty = Vec::new();
+    let mut dirty = Scratch::new_in(alloc);
     for (path, &(old_mode, old_oid)) in old_flat {
         let new_entry = new_flat.get(path);
         if new_entry == Some(&(old_mode, old_oid)) && !(force && old_mode == 0o160000) {
@@ -545,7 +551,7 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
         };
         if meta.is_dir() {
             if old_mode != 0o160000 && !force {
-                dirty.push(path.clone());
+                dirty.push_in(path.as_str());
             }
             if remove && fs::read_dir(&full)?.next().transpose()?.is_some() {
                 return Err(checkout_obstruction(&full));
@@ -554,7 +560,7 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
             let (mode, bytes) = read_worktree_blob(&full)
                 .map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
             if mode != old_mode || oid_of(ObjectKind::Blob, &bytes) != old_oid {
-                dirty.push(path.clone());
+                dirty.push_in(path.as_str());
             }
         }
         if remove {
@@ -575,7 +581,7 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
     // Validate the complete replacement before deleting the first tracked file.
     // Reuse one scratch buffer so the worktree size does not determine live memory.
     let mut buf = Scratch::new_in(alloc);
-    let mut untracked = Vec::new();
+    let mut untracked = Scratch::new_in(alloc);
     for (path, &(mode, oid)) in new_flat {
         if !blaze_git::valid_entry_path(path.as_bytes(), mode) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid checkout path {path:?}")));
@@ -608,7 +614,7 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
             let (actual_mode, bytes) = read_worktree_blob(&dst)
                 .map_err(fs_err(FsOp::ReadWorktreeFile, &dst))?;
             if actual_mode != mode || oid_of(ObjectKind::Blob, &bytes) != oid {
-                untracked.push(path.clone());
+                untracked.push_in(path.as_str());
             }
         }
     }
@@ -893,7 +899,7 @@ pub(crate) fn walk_working_tree<'a>(
     repo_root: &Path,
     include_ignored: bool,
     alloc: Alloc<'a>,
-) -> io::Result<Vec<String>> {
+) -> io::Result<Scratch<'a, String>> {
     let mut stack = IgnoreStack::new(Limits::SHIPPED, alloc);
     if !include_ignored {
         match locate_git_dir(repo_root) {
@@ -909,9 +915,9 @@ pub(crate) fn walk_working_tree<'a>(
             Err(e) => return Err(e),
         }
     }
-    let mut files = Vec::new();
+    let mut files = Scratch::new_in(alloc);
     let mut remaining = Limits::SHIPPED.most_worktree_entries;
-    walk_dir_rec(repo_root, "", include_ignored, &mut stack, &mut files, &mut remaining)?;
+    walk_dir_rec(repo_root, "", include_ignored, &mut stack, &mut files, &mut remaining, alloc)?;
     files.sort();
     Ok(files)
 }
@@ -921,8 +927,9 @@ fn walk_dir_rec(
     rel_dir: &str,
     include_ignored: bool,
     stack: &mut IgnoreStack<'_>,
-    out: &mut Vec<String>,
+    out: &mut Scratch<'_, String>,
     remaining: &mut u32,
+    alloc: Alloc<'_>,
 ) -> io::Result<()> {
     check_directory_depth(rel_dir.split_terminator('/').count())?;
     let abs_dir = if rel_dir.is_empty() {
@@ -948,7 +955,7 @@ fn walk_dir_rec(
         }
     }
 
-    let mut entries: Vec<(String, fs::FileType)> = Vec::new();
+    let mut entries = Scratch::new_in(alloc);
     for ent in fs::read_dir(&abs_dir)? {
         let ent = ent?;
         count_entry(remaining)?;
@@ -961,11 +968,12 @@ fn walk_dir_rec(
             continue;
         }
         let ft = ent.file_type()?;
-        entries.push((name, ft));
+        entries.push_in((name, ft));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (name, ft) in entries {
+    entries.reverse();
+    while let Some((name, ft)) = entries.pop() {
         if !blaze_git::git_name_allows_kind(name.as_bytes(), ft.is_file()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid entry {name:?} under {rel_dir:?}")));
         }
@@ -980,9 +988,9 @@ fn walk_dir_rec(
         }
         validate_worktree_path(&rel)?;
         if is_dir {
-            walk_dir_rec(repo_root, &rel, include_ignored, stack, out, remaining)?;
+            walk_dir_rec(repo_root, &rel, include_ignored, stack, out, remaining, alloc)?;
         } else if ft.is_file() || ft.is_symlink() {
-            out.push(rel);
+            out.push_in(rel);
         }
     }
     Ok(())
@@ -1193,7 +1201,7 @@ impl GitConfig {
     pub(crate) fn save_file(&self, path: &Path) -> io::Result<()> {
         crate::check_file(path).map_err(io::Error::other)?;
         let text = self.to_ini();
-        if text.len() as u64 > MAX_CONFIG_BYTES {
+        if u64::try_from(text.len()).map_err(io::Error::other)? > MAX_CONFIG_BYTES {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Git config too large"));
         }
         write_file_atomic(path, text.as_bytes())
@@ -1202,17 +1210,19 @@ impl GitConfig {
     fn to_ini(&self) -> String {
         let mut out = String::new();
         // Index sections by name but emit them in first-seen order, including repeated keys.
+        let erased = Erased::new(Global);
+        let alloc = erased.handle();
         let mut grouped = BTreeMap::new();
-        let mut headers = Vec::new();
+        let mut headers = Scratch::new_in(alloc);
         for (s, sb, k, v) in &self.entries {
             let header = (s.as_str(), sb.as_deref());
             let kvs = grouped.entry(header).or_insert_with(|| {
-                headers.push(header);
-                Vec::new()
+                headers.push_in(header);
+                Scratch::new_in(alloc)
             });
-            kvs.push((k.as_str(), v.as_str()));
+            kvs.push_in((k.as_str(), v.as_str()));
         }
-        for (s, sb) in headers {
+        for &(s, sb) in &headers {
             if let Some(sub) = sb {
                 out.push_str(&format!("[{s} \"{sub}\"]\n"));
             } else {
@@ -1315,12 +1325,14 @@ pub(crate) fn diff_line_stats(old: &[u8], new: &[u8]) -> (usize, usize) {
     if is_binary(old) || is_binary(new) {
         return (0, 0);
     }
-    let a = split_lines(old);
-    let b = split_lines(new);
-    let ops = compute_line_diff(&a, &b);
+    let erased = Erased::new(Global);
+    let alloc = erased.handle();
+    let a = split_lines(old, alloc);
+    let b = split_lines(new, alloc);
+    let ops = compute_line_diff(&a, &b, alloc);
     let mut ins = 0usize;
     let mut del = 0usize;
-    for op in ops {
+    for op in &ops {
         match op {
             DiffOp::Insert(_) => ins += 1,
             DiffOp::Delete(_) => del += 1,
@@ -1367,36 +1379,34 @@ pub(crate) fn format_unified_diff(
     out.push_str(&format!("{bold}--- {old_hdr}{reset}\n"));
     out.push_str(&format!("{bold}+++ {new_hdr}{reset}\n"));
 
-    let a = split_lines(old_b);
-    let b = split_lines(new_b);
-    let ops = compute_line_diff(&a, &b);
+    let erased = Erased::new(Global);
+    let alloc = erased.handle();
+    let a = split_lines(old_b, alloc);
+    let b = split_lines(new_b, alloc);
+    let ops = compute_line_diff(&a, &b, alloc);
 
     // Group changes into unified hunks with 3 lines of context.
     const CONTEXT: usize = 3;
-    let mut change_indices = Vec::new();
+    let mut hunks: Scratch<'_, (usize, usize)> = Scratch::new_in(alloc);
     for (idx, op) in ops.iter().enumerate() {
-        if !matches!(op, DiffOp::Equal(_)) {
-            change_indices.push(idx);
+        if matches!(op, DiffOp::Equal(_)) {
+            continue;
         }
-    }
-    if change_indices.is_empty() {
-        return String::new();
-    }
-
-    let mut hunks: Vec<(usize, usize)> = Vec::new();
-    for idx in change_indices {
         let start = idx.saturating_sub(CONTEXT);
         let end = (idx + CONTEXT + 1).min(ops.len());
         if let Some(last) = hunks.last_mut().filter(|last| start <= last.1) {
             last.1 = end;
             continue;
         }
-        hunks.push((start, end));
+        hunks.push_in((start, end));
+    }
+    if hunks.is_empty() {
+        return String::new();
     }
 
     // Gaps between hunks contain only unchanged lines.
     let (mut cursor, mut la, mut lb) = (0usize, 1usize, 1usize);
-    for (h_start, h_end) in hunks {
+    for &(h_start, h_end) in &hunks {
         la += h_start - cursor;
         lb += h_start - cursor;
         let hunk = ops.iter().skip(h_start).take(h_end - h_start);
@@ -1445,11 +1455,14 @@ enum DiffOp<'a> {
     Insert(&'a [u8]),
 }
 
-fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
+fn split_lines<'a, 's>(bytes: &'a [u8], alloc: Alloc<'s>) -> Scratch<'s, &'a [u8]> {
+    let mut lines = Scratch::new_in(alloc);
     if bytes.is_empty() {
-        return Vec::new();
+        return lines;
     }
-    let mut lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+    for line in bytes.split(|&b| b == b'\n') {
+        lines.push_in(line);
+    }
     if lines.last() == Some(&b"".as_slice()) {
         lines.pop();
     }
@@ -1457,14 +1470,18 @@ fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
 }
 
 /// Myers O((N+M)D) line diff (with common prefix/suffix trimming and bounded fallback for huge files).
-fn compute_line_diff<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Vec<DiffOp<'a>> {
+fn compute_line_diff<'a, 's>(
+    a: &[&'a [u8]],
+    b: &[&'a [u8]],
+    alloc: Alloc<'s>,
+) -> Scratch<'s, DiffOp<'a>> {
     let (mut left, mut right) = (a, b);
-    let mut ops = Vec::new();
+    let mut ops = Scratch::new_in(alloc);
     while let (Some((&x, xs)), Some((&y, ys))) = (left.split_first(), right.split_first()) {
         if x != y {
             break;
         }
-        ops.push(DiffOp::Equal(x));
+        ops.push_in(DiffOp::Equal(x));
         left = xs;
         right = ys;
     }
@@ -1477,23 +1494,31 @@ fn compute_line_diff<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Vec<DiffOp<'a>> {
         right = ys;
     }
 
-    if left.is_empty() || right.is_empty() {
-        ops.extend(left.iter().copied().map(DiffOp::Delete));
-        ops.extend(right.iter().copied().map(DiffOp::Insert));
-    } else if let Some(mid) = bounded_diff(left, right) {
-        ops.extend(mid);
+    let middle = if left.is_empty() || right.is_empty() {
+        None
     } else {
-        // Replace the entire middle when the edit distance exceeds the budget.
-        ops.extend(left.iter().copied().map(DiffOp::Delete));
-        ops.extend(right.iter().copied().map(DiffOp::Insert));
+        bounded_diff(left, right, alloc)
+    };
+    with alloc = alloc {
+        if let Some(mid) = middle {
+            ops.extend_from_slice(mid.as_slice());
+        } else {
+            // Replace the entire middle when the edit distance exceeds the budget.
+            ops.extend_from_iter(left.iter().copied().map(DiffOp::Delete));
+            ops.extend_from_iter(right.iter().copied().map(DiffOp::Insert));
+        }
+        ops.extend_from_iter(tail.iter().skip(left.len()).copied().map(DiffOp::Equal));
     }
-    ops.extend(tail.iter().skip(left.len()).copied().map(DiffOp::Equal));
     ops
 }
 
 // Row d stores the furthest x at each deletion count j, i.e. diagonal k = 2*j - d.
 // Use the same tie break when walking the trace backwards.
-fn bounded_diff<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Option<Vec<DiffOp<'a>>> {
+fn bounded_diff<'a, 's>(
+    a: &[&'a [u8]],
+    b: &[&'a [u8]],
+    alloc: Alloc<'s>,
+) -> Option<Scratch<'s, DiffOp<'a>>> {
     fn predecessor(row: &[usize], j: usize) -> Option<(usize, usize)> {
         let insert = row.get(j).copied();
         let delete = j.checked_sub(1).and_then(|i| row.get(i)).copied();
@@ -1505,11 +1530,12 @@ fn bounded_diff<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Option<Vec<DiffOp<'a>>> {
     }
 
     // The common prefix has already been consumed, so row zero ends at (0, 0).
-    let mut trace = vec![vec![0usize]];
+    let mut trace = Scratch::new_in(alloc);
+    trace.push_in(Scratch::from_slice_in(&[0usize], alloc));
     let mut end = None;
     'search: for d in 1..=(a.len() + b.len()).min(4096) {
         let prev = trace.last()?;
-        let mut row = Vec::with_capacity(d + 1);
+        let mut row = Scratch::with_capacity_in(d + 1, alloc);
         for j in 0..=d {
             let (prev_j, prev_x) = predecessor(prev, j)?;
             let mut x = prev_x + (j - prev_j);
@@ -1525,28 +1551,28 @@ fn bounded_diff<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Option<Vec<DiffOp<'a>>> {
                 end = Some(j);
                 break 'search;
             }
-            row.push(x);
+            row.push_in(x);
         }
-        trace.push(row);
+        trace.push_in(row);
     }
 
     let mut j = end?;
     let (mut x, mut y) = (a.len(), b.len());
-    let mut ops = Vec::new();
+    let mut ops = Scratch::new_in(alloc);
     for (depth, row) in trace.iter().enumerate().rev() {
         let (prev_j, prev_x) = predecessor(row, j)?;
         let prev_y = (prev_x + depth).checked_sub(2 * prev_j)?;
         while x > prev_x && y > prev_y {
             x -= 1;
             y -= 1;
-            ops.push(DiffOp::Equal(*a.get(x)?));
+            ops.push_in(DiffOp::Equal(*a.get(x)?));
         }
         if j == prev_j {
             y = y.checked_sub(1)?;
-            ops.push(DiffOp::Insert(*b.get(y)?));
+            ops.push_in(DiffOp::Insert(*b.get(y)?));
         } else {
             x = x.checked_sub(1)?;
-            ops.push(DiffOp::Delete(*a.get(x)?));
+            ops.push_in(DiffOp::Delete(*a.get(x)?));
         }
         j = prev_j;
     }
@@ -1610,7 +1636,7 @@ pub(crate) fn index_entry_stat_clean(repo_root: &Path, e: &WritableIndexEntry) -
         && meta.ctime() == i64::from(e.ctime_sec)
         && meta.ctime_nsec() == i64::from(e.ctime_nsec)
         && meta.len() == u64::from(e.file_size)
-        && (e.ino == 0 || dirc_word(meta.ino().to_le_bytes()) == e.ino)
+        && (e.ino == 0 || meta.ino().trunc_u32() == e.ino)
 }
 
 /// O(changed) recursive tree diff: skips any subtree whose OID is identical on both sides!
@@ -1620,8 +1646,8 @@ pub(crate) fn diff_trees_changed<'a, S: ObjectStore<'a> + ?Sized>(
     old_tree: Option<Oid>,
     new_tree: Option<Oid>,
     alloc: Alloc<'a>,
-) -> io::Result<Vec<(String, Option<(u32, Oid)>, Option<(u32, Oid)>)>> {
-    let mut out = Vec::new();
+) -> io::Result<Scratch<'a, (String, Option<(u32, Oid)>, Option<(u32, Oid)>)>> {
+    let mut out = Scratch::new_in(alloc);
     let mut remaining = Limits::SHIPPED.most_worktree_entries * 2;
     diff_trees_rec(store, old_tree, new_tree, "", alloc, &mut out, &mut remaining)?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1669,7 +1695,7 @@ fn diff_trees_rec<'a, S: ObjectStore<'a> + ?Sized>(
     new_tree: Option<Oid>,
     prefix: &str,
     alloc: Alloc<'a>,
-    out: &mut Vec<(String, Option<(u32, Oid)>, Option<(u32, Oid)>)>,
+    out: &mut Scratch<'a, (String, Option<(u32, Oid)>, Option<(u32, Oid)>)>,
     remaining: &mut u32,
 ) -> io::Result<()> {
     if old_tree == new_tree {
@@ -1695,17 +1721,17 @@ fn diff_trees_rec<'a, S: ObjectStore<'a> + ?Sized>(
             (true, false) => {
                 diff_trees_rec(store, a.map(|(_, o)| o), None, &path, alloc, out, remaining)?;
                 if b.is_some() {
-                    out.push((path, None, b));
+                    out.push_in((path, None, b));
                 }
             }
             (false, true) => {
                 if a.is_some() {
-                    out.push((path.clone(), a, None));
+                    out.push_in((path.clone(), a, None));
                 }
                 diff_trees_rec(store, None, b.map(|(_, o)| o), &path, alloc, out, remaining)?;
             }
             (false, false) => {
-                out.push((path, a, b));
+                out.push_in((path, a, b));
             }
         }
     }

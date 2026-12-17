@@ -14,7 +14,7 @@ use crate::bloom::{
     BLOOM_MIN_HASH_K, MAX_BLOOM_FRAGMENTS,
 };
 use crate::fec::{MAX_STRIPE_DATA_SLICES, PARITY_SLICE_COUNT};
-use crate::trust::{MAX_NAMESPACE_LEN, validate_namespace};
+use crate::trust::{MAX_NAMESPACE_LEN, NamespaceError, namespace_length};
 
 /// Outer 6-byte transport magic for Blaze's `IXTP01` UDP transport.
 pub const IXTP_MAGIC: [u8; 6] = *b"IXTP01";
@@ -401,7 +401,9 @@ impl<'a> Reader<'a> {
     }
 
     fn take_array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
-        self.take(N)?.try_into().map_err(|_| WireError::Truncated)
+        let mut bytes = [0; N];
+        bytes.copy_from_slice(self.take(N)?);
+        Ok(bytes)
     }
 
     fn take_u8(&mut self) -> Result<u8, WireError> {
@@ -533,9 +535,13 @@ pub(crate) fn validate_want_batch(f: &RecordWantBatchFrame<'_>) -> Result<(), Wi
 }
 
 fn validate_statement_frame(f: &RecordStatementFrame<'_>) -> Result<u16, WireError> {
-    validate_namespace(f.namespace).map(u16::from).map_err(|_| WireError::InvalidFieldValue {
-        field: "namespace_len",
-        value: u64::try_from(f.namespace.len()).unwrap_or(u64::MAX),
+    namespace_length(f.namespace).map(u16::from).map_err(|error| {
+        let (field, value) = match error {
+            NamespaceError::Length(len) => ("namespace_len", len),
+            NamespaceError::Utf8(error) => ("namespace_utf8_offset", error.valid_up_to()),
+            NamespaceError::NonCanonical => ("namespace", f.namespace.len()),
+        };
+        WireError::InvalidFieldValue { field, value: u64::try_from(value).unwrap_or(u64::MAX) }
     })
 }
 
@@ -719,10 +725,9 @@ pub fn encode_frame(
 
     let total_len = w.pos;
     let payload_len = total_len.checked_sub(FRAME_HEADER_LEN).ok_or(WireError::Truncated)?;
-    let payload_len_u16 = u16::try_from(payload_len).map_err(|_| WireError::PacketExceedsMtu {
-        actual: total_len,
-        max: MAX_UDP_PACKET_BYTES,
-    })?;
+    let Ok(payload_len_u16) = u16::try_from(payload_len) else {
+        return Err(WireError::PacketExceedsMtu { actual: total_len, max: MAX_UDP_PACKET_BYTES });
+    };
     w.buf.get_mut(10..12).ok_or(WireError::Truncated)?
         .copy_from_slice(&payload_len_u16.to_le_bytes());
     Ok(total_len)

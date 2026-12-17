@@ -46,7 +46,8 @@ use blaze_ids::extent::{ExtentId, ExtentKind, ExtentRef, STORE_EXTENT_ALIGNMENT}
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::{CodeRecord, ItemRows, Kind as _, SpanTable, Tag, TestIndex, TestPostings};
 use blaze_keyed::store::StoreError;
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, Vec, replace_linear};
 
 use crate::read::form::COUNT_MOST;
 
@@ -151,21 +152,25 @@ impl fmt::Display for WireSegmentError {
 impl core::error::Error for WireSegmentError {}
 
 fn read_u16(bytes: &[u8], at: usize) -> Result<u16, WireSegmentError> {
-    let slice = bytes.get(at..).and_then(|tail| tail.get(..2)).ok_or(WireSegmentError::Malformed { what: "truncated u16", at: u64::try_from(at).unwrap_or(u64::MAX) })?;
-    let arr: [u8; 2] = slice.try_into().map_err(|_| WireSegmentError::Malformed { what: "u16 slice", at: u64::try_from(at).unwrap_or(u64::MAX) })?;
-    Ok(u16::from_le_bytes(arr))
+    bytes.get(at..).and_then(|tail| tail.first_chunk::<2>()).copied().map(u16::from_le_bytes)
+        .ok_or(WireSegmentError::Malformed { what: "truncated u16", at: crate::wide(at) })
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Result<u32, WireSegmentError> {
-    let slice = bytes.get(at..).and_then(|tail| tail.get(..4)).ok_or(WireSegmentError::Malformed { what: "truncated u32", at: u64::try_from(at).unwrap_or(u64::MAX) })?;
-    let arr: [u8; 4] = slice.try_into().map_err(|_| WireSegmentError::Malformed { what: "u32 slice", at: u64::try_from(at).unwrap_or(u64::MAX) })?;
-    Ok(u32::from_le_bytes(arr))
+    crate::wire::u32_at(bytes, at)
+        .ok_or(WireSegmentError::Malformed { what: "truncated u32", at: crate::wide(at) })
 }
 
 fn read_u64(bytes: &[u8], at: usize) -> Result<u64, WireSegmentError> {
-    let slice = bytes.get(at..).and_then(|tail| tail.get(..8)).ok_or(WireSegmentError::Malformed { what: "truncated u64", at: u64::try_from(at).unwrap_or(u64::MAX) })?;
-    let arr: [u8; 8] = slice.try_into().map_err(|_| WireSegmentError::Malformed { what: "u64 slice", at: u64::try_from(at).unwrap_or(u64::MAX) })?;
-    Ok(u64::from_le_bytes(arr))
+    crate::wire::u64_at(bytes, at)
+        .ok_or(WireSegmentError::Malformed { what: "truncated u64", at: crate::wide(at) })
+}
+
+fn address(len: u64, what: &'static str) -> Result<usize, WireSegmentError> {
+    let Ok(value) = usize::try_from(len) else {
+        return Err(WireSegmentError::TooLarge { what, len, most: crate::wide(usize::MAX) });
+    };
+    Ok(value)
 }
 
 fn align_up(at: u64) -> Option<u64> {
@@ -214,11 +219,9 @@ fn compress_column<A: Allocator + Copy>(
         false
     };
     let (codec, bytes) = if use_bzwc { (Codec::Bzwc01, scratch.as_slice()) } else { (Codec::Raw, raw) };
-    let wire_len = u32::try_from(bytes.len()).map_err(|_| WireSegmentError::TooLarge {
-        what: "compressed column length",
-        len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        most: u64::from(u32::MAX),
-    })?;
+    let Ok(wire_len) = u32::try_from(bytes.len()) else {
+        return Err(WireSegmentError::TooLarge { what: "compressed column length", len: crate::wide(bytes.len()), most: u64::from(u32::MAX) });
+    };
     out.try_push(codec.to_byte()).map_err(|r| r.why)?;
     out.try_extend_from_slice(&wire_len.to_le_bytes())?;
     out.try_extend_from_slice(bytes)?;
@@ -243,7 +246,7 @@ fn decode_column<A: Allocator + Copy>(
             out.try_extend_from_slice(wire)?;
         }
         Codec::Bzwc01 => {
-            let max_bytes = u64::try_from(expected_len).unwrap_or(u64::MAX);
+            let max_bytes = crate::wide(expected_len);
             let hdr = wire_codec::decode_payload(wire, max_bytes, out, alloc)
                 .map_err(|error| WireSegmentError::Codec { stream: stream_name, error })?;
             if hdr.kind != expected_kind {
@@ -261,40 +264,58 @@ fn decode_column<A: Allocator + Copy>(
 /// reuses its working scratch buffers across all segments in a publish batch (zero per-segment
 /// allocation churn on bump allocators).
 pub struct WireSegmentEncoder<A: Allocator + Copy> {
-    alloc: A,
-    keys_raw: Vec<u8, A>,
-    tags_raw: Vec<u8, A>,
-    lens_raw: Vec<u8, A>,
-    tag_table: Vec<TagMeta, A>,
-    record_stream: Vec<u16, A>,
-    record_ranges: Vec<(usize, usize), A>,
-    perm: Vec<usize, A>,
-    sorted_tags: Vec<TagMeta, A>,
-    old_to_new: Vec<u16, A>,
-    grouped: Vec<u8, A>,
+    keys_raw: CapVec<u8>,
+    tags_raw: CapVec<u8>,
+    lens_raw: CapVec<u8>,
+    tag_table: CapVec<TagMeta>,
+    record_stream: CapVec<u16>,
+    record_ranges: CapVec<(usize, usize)>,
+    perm: CapVec<usize>,
+    sorted_tags: CapVec<TagMeta>,
+    old_to_new: CapVec<u16>,
+    grouped: CapVec<u8>,
+    // wire_codec requires a stored-allocator output. Reuse its allocator for all columns.
     scratch: Vec<u8, A>,
-    dir_bytes: Vec<u8, A>,
-    stream_blobs: Vec<u8, A>,
+    dir_bytes: CapVec<u8>,
+    stream_blobs: CapVec<u8>,
+}
+
+impl<A: Allocator + Copy> Drop for WireSegmentEncoder<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(*self.scratch.allocator());
+        let alloc = erased.handle();
+        replace_linear(&mut self.keys_raw, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.tags_raw, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.lens_raw, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.tag_table, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.record_stream, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.record_ranges, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.perm, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.sorted_tags, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.old_to_new, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.grouped, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.dir_bytes, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.stream_blobs, CapVec::new()).drop_with(alloc);
+    }
 }
 
 impl<A: Allocator + Copy> WireSegmentEncoder<A> {
     /// Create a reusable encoder backed by `alloc`.
     pub fn new_in(alloc: A) -> Self {
         Self {
-            alloc,
-            keys_raw: Vec::new_in(alloc),
-            tags_raw: Vec::new_in(alloc),
-            lens_raw: Vec::new_in(alloc),
-            tag_table: Vec::new_in(alloc),
-            record_stream: Vec::new_in(alloc),
-            record_ranges: Vec::new_in(alloc),
-            perm: Vec::new_in(alloc),
-            sorted_tags: Vec::new_in(alloc),
-            old_to_new: Vec::new_in(alloc),
-            grouped: Vec::new_in(alloc),
+            keys_raw: CapVec::new(),
+            tags_raw: CapVec::new(),
+            lens_raw: CapVec::new(),
+            tag_table: CapVec::new(),
+            record_stream: CapVec::new(),
+            record_ranges: CapVec::new(),
+            perm: CapVec::new(),
+            sorted_tags: CapVec::new(),
+            old_to_new: CapVec::new(),
+            grouped: CapVec::new(),
             scratch: Vec::new_in(alloc),
-            dir_bytes: Vec::new_in(alloc),
-            stream_blobs: Vec::new_in(alloc),
+            dir_bytes: CapVec::new(),
+            stream_blobs: CapVec::new(),
         }
     }
 
@@ -303,6 +324,20 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
     ///
     /// Deterministic: identical `BLPS` bytes always produce byte-identical `BZS1` output.
     pub fn encode(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>) -> Result<(), WireSegmentError> {
+        self.encode_into(raw_blps, out, true)
+    }
+
+    pub(crate) fn encode_append(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>) -> Result<(), WireSegmentError> {
+        self.encode_into(raw_blps, out, false)
+    }
+
+    fn encode_into(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>, clear: bool) -> Result<(), WireSegmentError> {
+        let erased = Erased::new(*self.scratch.allocator());
+        with alloc = erased.handle() { self.encode_columns(raw_blps, out, clear) }
+    }
+
+    fn encode_columns(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>, clear: bool) -> Result<(), WireSegmentError>
+    using alloc: Alloc<'_> {
         let described = check_segment(raw_blps)?;
         if described.count > COUNT_MOST {
             return Err(WireSegmentError::TooLarge { what: "record count", len: u64::from(described.count), most: u64::from(COUNT_MOST) });
@@ -313,18 +348,10 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         let footer_at = raw_blps.len().checked_sub(FOOTER)
             .ok_or(WireSegmentError::NonCanonical { what: "missing format-4 footer", at: 0 })?;
         let temperature = raw_blps.get(footer_at..).and_then(footer_temperature)
-            .ok_or(WireSegmentError::NonCanonical { what: "invalid format-4 footer temperature", at: footer_at as u64 })?;
+            .ok_or(WireSegmentError::NonCanonical { what: "invalid format-4 footer temperature", at: crate::wide(footer_at) })?;
 
-        let count = usize::try_from(described.count).map_err(|_| WireSegmentError::TooLarge {
-            what: "record count",
-            len: u64::from(described.count),
-            most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-        })?;
-        let index_at = usize::try_from(described.index_at).map_err(|_| WireSegmentError::TooLarge {
-            what: "index offset",
-            len: described.index_at,
-            most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-        })?;
+        let count = crate::index(described.count);
+        let index_at = address(described.index_at, "index offset")?;
         let run_len = count.checked_mul(ENTRY).ok_or(WireSegmentError::Malformed { what: "index size overflow", at: described.index_at })?;
         let run = raw_blps.get(index_at..index_at.saturating_add(run_len)).ok_or(WireSegmentError::Malformed { what: "index slice out of bounds", at: described.index_at })?;
 
@@ -340,29 +367,33 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         self.record_stream.try_reserve(count)?;
         self.record_ranges.try_reserve(count)?;
 
-        let mut expected_at = u64::try_from(HEADER).unwrap_or(128);
+        let mut expected_at = crate::wide(HEADER);
         let mut total_payload_bytes: usize = 0;
 
         for i in 0..count {
             let entry_off = i.saturating_mul(ENTRY);
             let raw_entry = run.get(entry_off..entry_off.saturating_add(ENTRY)).ok_or(WireSegmentError::Malformed { what: "entry slice out of bounds", at: described.index_at })?;
-            let entry = Entry::decode(raw_entry).map_err(|what| WireSegmentError::NonCanonical { what, at: described.index_at.saturating_add(u64::try_from(entry_off).unwrap_or(0)) })?;
+            let entry = Entry::decode(raw_entry).map_err(|what| WireSegmentError::NonCanonical { what, at: described.index_at.saturating_add(crate::wide(entry_off)) })?;
             if entry.at != expected_at {
                 return Err(WireSegmentError::NonCanonical {
                     what: "payloads are not canonically packed in ascending key order",
                     at: entry.at,
                 });
             }
-            let start = usize::try_from(entry.at).map_err(|_| WireSegmentError::NonCanonical { what: "payload offset exceeds usize", at: entry.at })?;
-            let len = usize::try_from(entry.len).map_err(|_| WireSegmentError::NonCanonical { what: "payload length exceeds usize", at: entry.at })?;
+            let Ok(start) = usize::try_from(entry.at) else {
+                return Err(WireSegmentError::NonCanonical { what: "payload offset exceeds usize", at: entry.at });
+            };
+            let len = crate::index(entry.len);
             let end = start.checked_add(len).ok_or(WireSegmentError::NonCanonical { what: "payload end overflow", at: entry.at })?;
             let payload = raw_blps.get(start..end).ok_or(WireSegmentError::NonCanonical { what: "payload out of bounds", at: entry.at })?;
 
             let next_at = align_up(entry.at.saturating_add(u64::from(entry.len))).ok_or(WireSegmentError::NonCanonical { what: "aligned offset overflow", at: entry.at })?;
-            let next_at_usize = usize::try_from(next_at).map_err(|_| WireSegmentError::NonCanonical { what: "aligned offset exceeds usize", at: next_at })?;
+            let Ok(next_at_usize) = usize::try_from(next_at) else {
+                return Err(WireSegmentError::NonCanonical { what: "aligned offset exceeds usize", at: next_at });
+            };
             let pad = raw_blps.get(end..next_at_usize).ok_or(WireSegmentError::NonCanonical { what: "padding out of bounds", at: next_at })?;
             if pad.iter().any(|&b| b != 0) {
-                return Err(WireSegmentError::NonCanonical { what: "non-zero alignment padding between payloads", at: u64::try_from(end).unwrap_or(0) });
+                return Err(WireSegmentError::NonCanonical { what: "non-zero alignment padding between payloads", at: crate::wide(end) });
             }
             if entry.crc != record_crc(&entry.key, entry.tag, payload) {
                 return Err(WireSegmentError::NonCanonical { what: "entry CRC-32C does not match record_crc(key, tag, payload)", at: entry.at });
@@ -391,9 +422,10 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
                 .ok_or(WireSegmentError::Malformed { what: "missing tag slot", at: entry.at })?;
             let mut slot_u16 = *slot;
             if self.tag_table.as_slice().get(usize::from(slot_u16)).map(|meta| meta.tag) != Some(tag_val) {
-                slot_u16 = u16::try_from(self.tag_table.len()).map_err(|_| WireSegmentError::Malformed {
-                    what: "tag slot exceeds u16 domain", at: entry.at,
-                })?;
+                let Ok(new_slot) = u16::try_from(self.tag_table.len()) else {
+                    return Err(WireSegmentError::Malformed { what: "tag slot exceeds u16 domain", at: entry.at });
+                };
+                slot_u16 = new_slot;
                 self.tag_table.try_push(TagMeta { tag: tag_val, record_count: 0, raw_bytes: 0, group_start: 0, cursor: 0 }).map_err(|r| r.why)?;
                 *slot = slot_u16;
             }
@@ -430,16 +462,10 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
             let Some(&meta) = self.tag_table.as_slice().get(old_idx) else {
                 return Err(WireSegmentError::Malformed { what: "tag permutation index", at: 0 });
             };
-            let raw_len = usize::try_from(meta.raw_bytes).map_err(|_| WireSegmentError::TooLarge {
-                what: "tag stream bytes",
-                len: meta.raw_bytes,
-                most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-            })?;
-            let new_u16 = u16::try_from(new_idx).map_err(|_| WireSegmentError::TooLarge {
-                what: "stream count",
-                len: u64::try_from(new_idx).unwrap_or(u64::MAX),
-                most: u64::from(u16::MAX),
-            })?;
+            let raw_len = address(meta.raw_bytes, "tag stream bytes")?;
+            let Ok(new_u16) = u16::try_from(new_idx) else {
+                return Err(WireSegmentError::TooLarge { what: "stream count", len: crate::wide(new_idx), most: u64::from(u16::MAX) });
+            };
             *self.old_to_new.as_mut_slice().get_mut(old_idx)
                 .ok_or(WireSegmentError::Malformed { what: "tag remapping index", at: 0 })? = new_u16;
             self.sorted_tags.try_push(TagMeta {
@@ -460,11 +486,11 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         self.grouped.resize(total_payload_bytes, 0);
         for (&old_slot, &(start, end)) in self.record_stream.as_slice().iter().zip(self.record_ranges.as_slice()) {
             let &new_slot = self.old_to_new.as_slice().get(usize::from(old_slot))
-                .ok_or(WireSegmentError::Malformed { what: "missing tag remapping", at: start as u64 })?;
+                .ok_or(WireSegmentError::Malformed { what: "missing tag remapping", at: crate::wide(start) })?;
             let payload = raw_blps.get(start..end)
-                .ok_or(WireSegmentError::Malformed { what: "record range out of bounds", at: start as u64 })?;
+                .ok_or(WireSegmentError::Malformed { what: "record range out of bounds", at: crate::wide(start) })?;
             let meta = self.sorted_tags.as_mut_slice().get_mut(usize::from(new_slot))
-                .ok_or(WireSegmentError::Malformed { what: "missing sorted tag metadata", at: start as u64 })?;
+                .ok_or(WireSegmentError::Malformed { what: "missing sorted tag metadata", at: crate::wide(start) })?;
             let dst_start = meta.cursor;
             let dst_end = dst_start.checked_add(payload.len()).ok_or(WireSegmentError::Malformed {
                 what: "grouped payload offset overflow", at: 0,
@@ -476,17 +502,13 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         }
 
         // Emit header + keys + framed tags + framed lens.
-        out.clear();
-        let stream_count_u32 = u32::try_from(stream_count).map_err(|_| WireSegmentError::TooLarge {
-            what: "stream count",
-            len: u64::try_from(stream_count).unwrap_or(u64::MAX),
-            most: u64::from(u32::MAX),
-        })?;
-        let raw_len = u64::try_from(raw_blps.len()).map_err(|_| WireSegmentError::TooLarge {
-            what: "raw segment length",
-            len: u64::MAX,
-            most: SEGMENT_MOST,
-        })?;
+        if clear {
+            out.clear();
+        }
+        let Ok(stream_count_u32) = u32::try_from(stream_count) else {
+            return Err(WireSegmentError::TooLarge { what: "stream count", len: crate::wide(stream_count), most: u64::from(u32::MAX) });
+        };
+        let raw_len = crate::wide(raw_blps.len());
 
         out.try_extend_from_slice(&MAGIC)?;
         out.try_extend_from_slice(&VERSION.to_le_bytes())?;
@@ -495,11 +517,16 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         out.try_extend_from_slice(&stream_count_u32.to_le_bytes())?;
         out.try_extend_from_slice(&raw_len.to_le_bytes())?;
         out.try_extend_from_slice(&described.digest.0)?;
-        out.try_push(temperature as u8).map_err(|r| r.why)?;
+        out.try_push(match temperature {
+            Temperature::Cold => 0,
+            Temperature::Warm => 1,
+            Temperature::Hot => 2,
+        }).map_err(|r| r.why)?;
 
         out.try_extend_from_slice(self.keys_raw.as_slice())?;
-        compress_column(self.alloc, PayloadKind::Tags, self.tags_raw.as_slice(), "tags", &mut self.scratch, out)?;
-        compress_column(self.alloc, PayloadKind::SymbolIds, self.lens_raw.as_slice(), "lens", &mut self.scratch, out)?;
+        let backing = *self.scratch.allocator();
+        compress_column(backing, PayloadKind::Tags, self.tags_raw.as_slice(), "tags", &mut self.scratch, out)?;
+        compress_column(backing, PayloadKind::SymbolIds, self.lens_raw.as_slice(), "lens", &mut self.scratch, out)?;
 
         // Compress each homogeneous tag stream with schema-aware `BZWC01` and record its directory entry.
         self.dir_bytes.clear();
@@ -507,31 +534,23 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         self.stream_blobs.clear();
 
         for meta in self.sorted_tags.as_slice() {
-            let len = usize::try_from(meta.raw_bytes).map_err(|_| WireSegmentError::TooLarge {
-                what: "tag stream length",
-                len: meta.raw_bytes,
-                most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-            })?;
+            let len = address(meta.raw_bytes, "tag stream length")?;
             let raw_stream = self.grouped.as_slice().get(meta.group_start..meta.group_start.saturating_add(len)).ok_or(WireSegmentError::Malformed { what: "grouped stream slice", at: 0 })?;
             self.scratch.clear();
             let kind = payload_kind_for_tag(Tag(meta.tag));
             let use_bzwc = if raw_stream.len() > wire_codec::HEADER_LEN {
-                wire_codec::encode_payload(kind, raw_stream, &mut self.scratch, self.alloc)
+                wire_codec::encode_payload(kind, raw_stream, &mut self.scratch, backing)
                     .map_err(|error| WireSegmentError::Codec { stream: "payload", error })?;
                 // The uncompressed keys already cover the index and alignment
                 // overhead within the ratio. Keep each payload stream within it too.
-                let compressed = u64::try_from(self.scratch.len()).unwrap_or(u64::MAX);
+                let compressed = crate::wide(self.scratch.len());
                 self.scratch.len() < raw_stream.len()
                     && (raw_len <= EXPANSION_FLOOR || meta.raw_bytes <= compressed.saturating_mul(EXPANSION_RATIO))
             } else {
                 false
             };
             let (codec, blob) = if use_bzwc { (Codec::Bzwc01, self.scratch.as_slice()) } else { (Codec::Raw, raw_stream) };
-            let wire_bytes = u64::try_from(blob.len()).map_err(|_| WireSegmentError::TooLarge {
-                what: "compressed stream length",
-                len: u64::MAX,
-                most: WIRE_MOST,
-            })?;
+            let wire_bytes = crate::wide(blob.len());
 
             self.dir_bytes.try_extend_from_slice(&meta.tag.to_le_bytes())?;
             self.dir_bytes.try_push(codec.to_byte()).map_err(|r| r.why)?;
@@ -567,26 +586,26 @@ struct Columns<'w, A: Allocator> {
     keys_slice: &'w [u8],
     tags_buf: Vec<u8, A>,
     lens_buf: Vec<u8, A>,
-    record_stream: Vec<u16, A>,
-    stream_slices: Vec<StreamSlice, A>,
-    decoded_streams: Vec<u8, A>,
+    record_stream: CapVec<u16>,
+    stream_slices: CapVec<StreamSlice>,
+    decoded_streams: CapVec<u8>,
     stream_count: usize,
 }
 
 fn decode_columns<'w, A: Allocator + Copy>(
     wire: &'w [u8],
     max_raw_len: u64,
-    alloc: A,
-) -> Result<Columns<'w, A>, WireSegmentError> {
-    let wire_len = u64::try_from(wire.len()).unwrap_or(u64::MAX);
+    backing: A,
+) -> Result<Columns<'w, A>, WireSegmentError> using alloc: Alloc<'_> {
+    let wire_len = crate::wide(wire.len());
     if wire_len > WIRE_MOST {
         return Err(WireSegmentError::TooLarge { what: "wire segment length", len: wire_len, most: WIRE_MOST });
     }
     if wire.len() < WIRE_HEADER {
-        return Err(WireSegmentError::Malformed { what: "wire segment shorter than 65-byte header", at: u64::try_from(wire.len()).unwrap_or(u64::MAX) });
+        return Err(WireSegmentError::Malformed { what: "wire segment shorter than 65-byte header", at: crate::wide(wire.len()) });
     }
-    let magic_slice = wire.get(0..4).ok_or(WireSegmentError::Malformed { what: "missing magic", at: 0 })?;
-    let found_magic: [u8; 4] = magic_slice.try_into().map_err(|_| WireSegmentError::Malformed { what: "magic bytes", at: 0 })?;
+    let found_magic = crate::wire::u32_at(wire, 0)
+        .ok_or(WireSegmentError::Malformed { what: "missing magic", at: 0 })?.to_le_bytes();
     if found_magic != MAGIC {
         return Err(WireSegmentError::BadMagic { found: found_magic });
     }
@@ -601,13 +620,12 @@ fn decode_columns<'w, A: Allocator + Copy>(
     let count_u32 = read_u32(wire, 16)?;
     let stream_count_u32 = read_u32(wire, 20)?;
     let raw_len = read_u64(wire, 24)?;
-    let digest_slice = wire.get(32..64).ok_or(WireSegmentError::Malformed { what: "missing digest", at: 32 })?;
-    let digest_arr: [u8; 32] = digest_slice.try_into().map_err(|_| WireSegmentError::Malformed { what: "digest bytes", at: 32 })?;
-    let claimed = ContentId(digest_arr);
+    let claimed = crate::wire::id_at(wire, 32)
+        .ok_or(WireSegmentError::Malformed { what: "missing digest", at: 32 })?;
 
     let expansion_max = wire_len.saturating_mul(EXPANSION_RATIO).max(EXPANSION_FLOOR);
     let effective_max = max_raw_len.min(SEGMENT_MOST).min(expansion_max);
-    let min_blps = u64::try_from(HEADER + FOOTER).unwrap_or(176);
+    let min_blps = crate::wide(HEADER + FOOTER);
     if raw_len > effective_max {
         return Err(WireSegmentError::TooLarge { what: "raw segment length", len: raw_len, most: effective_max });
     }
@@ -618,7 +636,7 @@ fn decode_columns<'w, A: Allocator + Copy>(
         return Err(WireSegmentError::TooLarge { what: "record count", len: u64::from(count_u32), most: u64::from(COUNT_MOST) });
     }
     let min_for_count = min_blps
-        .checked_add(u64::from(count_u32).saturating_mul(u64::try_from(ENTRY).unwrap_or(48)))
+        .checked_add(u64::from(count_u32).saturating_mul(crate::wide(ENTRY)))
         .ok_or(WireSegmentError::TooLarge { what: "index bytes", len: u64::MAX, most: raw_len })?;
     if min_for_count > raw_len {
         return Err(WireSegmentError::Malformed { what: "record count exceeds raw_len budget", at: 16 });
@@ -627,21 +645,13 @@ fn decode_columns<'w, A: Allocator + Copy>(
         return Err(WireSegmentError::Malformed { what: "stream count exceeds record count or Tag domain", at: 20 });
     }
 
-    let count = usize::try_from(count_u32).map_err(|_| WireSegmentError::TooLarge {
-        what: "record count",
-        len: u64::from(count_u32),
-        most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-    })?;
-    let stream_count = usize::try_from(stream_count_u32).map_err(|_| WireSegmentError::TooLarge {
-        what: "stream count",
-        len: u64::from(stream_count_u32),
-        most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-    })?;
+    let count = crate::index(count_u32);
+    let stream_count = crate::index(stream_count_u32);
 
     let mut cursor = WIRE_HEADER;
     let keys_bytes = count.checked_mul(32).ok_or(WireSegmentError::Malformed { what: "keys length overflow", at: 16 })?;
     let keys_end = cursor.checked_add(keys_bytes).ok_or(WireSegmentError::Malformed { what: "keys end overflow", at: 16 })?;
-    let keys_slice = wire.get(cursor..keys_end).ok_or(WireSegmentError::Malformed { what: "wire truncated inside keys", at: u64::try_from(cursor).unwrap_or(u64::MAX) })?;
+    let keys_slice = wire.get(cursor..keys_end).ok_or(WireSegmentError::Malformed { what: "wire truncated inside keys", at: crate::wide(cursor) })?;
     cursor = keys_end;
 
     // Enforce strictly ascending keys (identical to `check_segment`'s sorted-index invariant).
@@ -649,33 +659,33 @@ fn decode_columns<'w, A: Allocator + Copy>(
         let prev = keys_slice.get(i.saturating_sub(1).saturating_mul(32)..i.saturating_mul(32)).ok_or(WireSegmentError::Malformed { what: "prev key slice", at: 0 })?;
         let curr = keys_slice.get(i.saturating_mul(32)..i.saturating_add(1).saturating_mul(32)).ok_or(WireSegmentError::Malformed { what: "curr key slice", at: 0 })?;
         if prev >= curr {
-            return Err(WireSegmentError::Malformed { what: "wire segment keys are not strictly ascending", at: u64::try_from(i).unwrap_or(u64::MAX) });
+            return Err(WireSegmentError::Malformed { what: "wire segment keys are not strictly ascending", at: crate::wide(i) });
         }
     }
 
-    let tags_codec = Codec::decode(*wire.get(cursor).ok_or(WireSegmentError::Malformed { what: "missing tags codec", at: u64::try_from(cursor).unwrap_or(u64::MAX) })?)
-        .ok_or(WireSegmentError::Malformed { what: "unknown tags codec", at: u64::try_from(cursor).unwrap_or(u64::MAX) })?;
-    let tags_wire_len = usize::try_from(read_u32(wire, cursor.saturating_add(1))?).map_err(|_| WireSegmentError::Malformed { what: "tags wire len", at: u64::try_from(cursor).unwrap_or(u64::MAX) })?;
+    let tags_codec = Codec::decode(*wire.get(cursor).ok_or(WireSegmentError::Malformed { what: "missing tags codec", at: crate::wide(cursor) })?)
+        .ok_or(WireSegmentError::Malformed { what: "unknown tags codec", at: crate::wide(cursor) })?;
+    let tags_wire_len = crate::index(read_u32(wire, cursor.saturating_add(1))?);
     cursor = cursor.checked_add(5).ok_or(WireSegmentError::Malformed { what: "tags header overflow", at: 0 })?;
     let tags_end = cursor.checked_add(tags_wire_len).ok_or(WireSegmentError::Malformed { what: "tags end overflow", at: 0 })?;
-    let tags_wire = wire.get(cursor..tags_end).ok_or(WireSegmentError::Malformed { what: "wire truncated inside tags column", at: u64::try_from(cursor).unwrap_or(u64::MAX) })?;
+    let tags_wire = wire.get(cursor..tags_end).ok_or(WireSegmentError::Malformed { what: "wire truncated inside tags column", at: crate::wide(cursor) })?;
     cursor = tags_end;
 
-    let lens_codec = Codec::decode(*wire.get(cursor).ok_or(WireSegmentError::Malformed { what: "missing lens codec", at: u64::try_from(cursor).unwrap_or(u64::MAX) })?)
-        .ok_or(WireSegmentError::Malformed { what: "unknown lens codec", at: u64::try_from(cursor).unwrap_or(u64::MAX) })?;
-    let lens_wire_len = usize::try_from(read_u32(wire, cursor.saturating_add(1))?).map_err(|_| WireSegmentError::Malformed { what: "lens wire len", at: u64::try_from(cursor).unwrap_or(u64::MAX) })?;
+    let lens_codec = Codec::decode(*wire.get(cursor).ok_or(WireSegmentError::Malformed { what: "missing lens codec", at: crate::wide(cursor) })?)
+        .ok_or(WireSegmentError::Malformed { what: "unknown lens codec", at: crate::wide(cursor) })?;
+    let lens_wire_len = crate::index(read_u32(wire, cursor.saturating_add(1))?);
     cursor = cursor.checked_add(5).ok_or(WireSegmentError::Malformed { what: "lens header overflow", at: 0 })?;
     let lens_end = cursor.checked_add(lens_wire_len).ok_or(WireSegmentError::Malformed { what: "lens end overflow", at: 0 })?;
-    let lens_wire = wire.get(cursor..lens_end).ok_or(WireSegmentError::Malformed { what: "wire truncated inside lens column", at: u64::try_from(cursor).unwrap_or(u64::MAX) })?;
+    let lens_wire = wire.get(cursor..lens_end).ok_or(WireSegmentError::Malformed { what: "wire truncated inside lens column", at: crate::wide(cursor) })?;
     cursor = lens_end;
 
     let dir_bytes = stream_count.checked_mul(STREAM_DIR_ENTRY).ok_or(WireSegmentError::Malformed { what: "stream directory overflow", at: 20 })?;
     let dir_end = cursor.checked_add(dir_bytes).ok_or(WireSegmentError::Malformed { what: "stream directory end overflow", at: 20 })?;
     if dir_end > wire.len() {
-        return Err(WireSegmentError::Malformed { what: "wire truncated inside stream directory", at: u64::try_from(cursor).unwrap_or(u64::MAX) });
+        return Err(WireSegmentError::Malformed { what: "wire truncated inside stream directory", at: crate::wide(cursor) });
     }
 
-    let mut streams: Vec<StreamDir, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
+    let mut streams = LinearGuard::new(CapVec::<StreamDir>::try_with_capacity(stream_count)?, |v| v.drop_with(alloc));
     let mut stream_wire_cursor = dir_end;
     let mut dir_record_sum: u64 = 0;
     let mut dir_raw_sum: u64 = 0;
@@ -684,37 +694,33 @@ fn decode_columns<'w, A: Allocator + Copy>(
     for s in 0..stream_count {
         let entry_at = cursor.saturating_add(s.saturating_mul(STREAM_DIR_ENTRY));
         let tag = read_u16(wire, entry_at)?;
-        let codec_byte = *wire.get(entry_at.saturating_add(2)).ok_or(WireSegmentError::Malformed { what: "missing stream codec", at: u64::try_from(entry_at).unwrap_or(u64::MAX) })?;
-        let reserved = *wire.get(entry_at.saturating_add(3)).ok_or(WireSegmentError::Malformed { what: "missing stream reserved byte", at: u64::try_from(entry_at).unwrap_or(u64::MAX) })?;
-        let codec = Codec::decode(codec_byte).ok_or(WireSegmentError::Malformed { what: "unknown stream codec", at: u64::try_from(entry_at).unwrap_or(u64::MAX) })?;
+        let codec_byte = *wire.get(entry_at.saturating_add(2)).ok_or(WireSegmentError::Malformed { what: "missing stream codec", at: crate::wide(entry_at) })?;
+        let reserved = *wire.get(entry_at.saturating_add(3)).ok_or(WireSegmentError::Malformed { what: "missing stream reserved byte", at: crate::wide(entry_at) })?;
+        let codec = Codec::decode(codec_byte).ok_or(WireSegmentError::Malformed { what: "unknown stream codec", at: crate::wide(entry_at) })?;
         if reserved != 0 {
-            return Err(WireSegmentError::Malformed { what: "non-zero reserved byte in stream directory", at: u64::try_from(entry_at.saturating_add(3)).unwrap_or(u64::MAX) });
+            return Err(WireSegmentError::Malformed { what: "non-zero reserved byte in stream directory", at: crate::wide(entry_at.saturating_add(3)) });
         }
         let record_count = read_u32(wire, entry_at.saturating_add(4))?;
         let raw_bytes = read_u64(wire, entry_at.saturating_add(8))?;
         let wire_bytes = read_u64(wire, entry_at.saturating_add(16))?;
         if record_count == 0 {
-            return Err(WireSegmentError::Malformed { what: "empty tag stream in directory", at: u64::try_from(entry_at).unwrap_or(u64::MAX) });
+            return Err(WireSegmentError::Malformed { what: "empty tag stream in directory", at: crate::wide(entry_at) });
         }
         if streams.as_slice().last().is_some_and(|prev| prev.tag >= tag) {
-            return Err(WireSegmentError::Malformed { what: "stream directory tags are not strictly ascending", at: u64::try_from(entry_at).unwrap_or(u64::MAX) });
+            return Err(WireSegmentError::Malformed { what: "stream directory tags are not strictly ascending", at: crate::wide(entry_at) });
         }
         if codec == Codec::Raw && wire_bytes != raw_bytes {
-            return Err(WireSegmentError::Malformed { what: "raw stream wire_bytes disagrees with raw_bytes", at: u64::try_from(entry_at).unwrap_or(u64::MAX) });
+            return Err(WireSegmentError::Malformed { what: "raw stream wire_bytes disagrees with raw_bytes", at: crate::wide(entry_at) });
         }
-        dir_record_sum = dir_record_sum.checked_add(u64::from(record_count)).ok_or(WireSegmentError::Malformed { what: "stream record sum overflow", at: u64::try_from(entry_at).unwrap_or(u64::MAX) })?;
-        dir_raw_sum = dir_raw_sum.checked_add(raw_bytes).ok_or(WireSegmentError::Malformed { what: "stream raw byte sum overflow", at: u64::try_from(entry_at).unwrap_or(u64::MAX) })?;
+        dir_record_sum = dir_record_sum.checked_add(u64::from(record_count)).ok_or(WireSegmentError::Malformed { what: "stream record sum overflow", at: crate::wide(entry_at) })?;
+        dir_raw_sum = dir_raw_sum.checked_add(raw_bytes).ok_or(WireSegmentError::Malformed { what: "stream raw byte sum overflow", at: crate::wide(entry_at) })?;
         if dir_raw_sum > max_payload_budget {
             return Err(WireSegmentError::TooLarge { what: "declared tag streams raw bytes", len: dir_raw_sum, most: max_payload_budget });
         }
-        let wire_bytes_usize = usize::try_from(wire_bytes).map_err(|_| WireSegmentError::TooLarge {
-            what: "stream wire bytes",
-            len: wire_bytes,
-            most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-        })?;
-        let wire_end = stream_wire_cursor.checked_add(wire_bytes_usize).ok_or(WireSegmentError::Malformed { what: "stream wire end overflow", at: u64::try_from(entry_at).unwrap_or(u64::MAX) })?;
+        let wire_bytes_usize = address(wire_bytes, "stream wire bytes")?;
+        let wire_end = stream_wire_cursor.checked_add(wire_bytes_usize).ok_or(WireSegmentError::Malformed { what: "stream wire end overflow", at: crate::wide(entry_at) })?;
         if wire_end > wire.len() {
-            return Err(WireSegmentError::Malformed { what: "wire truncated inside tag payload stream", at: u64::try_from(stream_wire_cursor).unwrap_or(u64::MAX) });
+            return Err(WireSegmentError::Malformed { what: "wire truncated inside tag payload stream", at: crate::wide(stream_wire_cursor) });
         }
         streams.try_push(StreamDir { tag, codec, record_count, raw_bytes, wire_bytes, wire_start: stream_wire_cursor }).map_err(|r| r.why)?;
         stream_wire_cursor = wire_end;
@@ -724,47 +730,51 @@ fn decode_columns<'w, A: Allocator + Copy>(
         return Err(WireSegmentError::Malformed { what: "stream directory record counts do not sum to segment count", at: 20 });
     }
     if stream_wire_cursor != wire.len() {
-        return Err(WireSegmentError::Malformed { what: "trailing bytes after tag payload streams", at: u64::try_from(stream_wire_cursor).unwrap_or(u64::MAX) });
+        return Err(WireSegmentError::Malformed { what: "trailing bytes after tag payload streams", at: crate::wide(stream_wire_cursor) });
     }
 
     let expected_tags_bytes = count.checked_mul(2).ok_or(WireSegmentError::Malformed { what: "tags byte length overflow", at: 16 })?;
     let expected_lens_bytes = count.checked_mul(4).ok_or(WireSegmentError::Malformed { what: "lens byte length overflow", at: 16 })?;
 
-    let mut tags_buf: Vec<u8, A> = Vec::try_with_capacity_in(expected_tags_bytes, alloc)?;
-    decode_column(alloc, tags_codec, PayloadKind::Tags, tags_wire, expected_tags_bytes, "tags", &mut tags_buf)?;
+    let mut tags_buf: Vec<u8, A> = Vec::try_with_capacity_in(expected_tags_bytes, backing)?;
+    decode_column(backing, tags_codec, PayloadKind::Tags, tags_wire, expected_tags_bytes, "tags", &mut tags_buf)?;
 
-    let mut lens_buf: Vec<u8, A> = Vec::try_with_capacity_in(expected_lens_bytes, alloc)?;
-    decode_column(alloc, lens_codec, PayloadKind::SymbolIds, lens_wire, expected_lens_bytes, "lens", &mut lens_buf)?;
+    let mut lens_buf: Vec<u8, A> = Vec::try_with_capacity_in(expected_lens_bytes, backing)?;
+    decode_column(backing, lens_codec, PayloadKind::SymbolIds, lens_wire, expected_lens_bytes, "lens", &mut lens_buf)?;
 
-    let mut record_stream: Vec<u16, A> = Vec::try_with_capacity_in(count, alloc)?;
-    let mut seen_records: Vec<u32, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
+    let mut record_stream = LinearGuard::new(CapVec::<u16>::try_with_capacity(count)?, |v| v.drop_with(alloc));
+    let mut seen_records = LinearGuard::new(CapVec::<u32>::try_with_capacity(stream_count)?, |v| v.drop_with(alloc));
     seen_records.resize(stream_count, 0);
-    let mut seen_bytes: Vec<u64, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
+    let mut seen_bytes = LinearGuard::new(CapVec::<u64>::try_with_capacity(stream_count)?, |v| v.drop_with(alloc));
     seen_bytes.resize(stream_count, 0);
 
-    let mut at = u64::try_from(HEADER).unwrap_or(128);
+    let mut at = crate::wide(HEADER);
     for i in 0..count {
         let tag = read_u16(tags_buf.as_slice(), i.saturating_mul(2))?;
         let len = read_u32(lens_buf.as_slice(), i.saturating_mul(4))?;
-        let stream_idx = streams.as_slice().binary_search_by_key(&tag, |s| s.tag).map_err(|_| WireSegmentError::Malformed {
-            what: "record tag not present in stream directory",
-            at: u64::try_from(i).unwrap_or(u64::MAX),
-        })?;
+        let Ok(stream_idx) = streams.as_slice().binary_search_by_key(&tag, |s| s.tag) else {
+            return Err(WireSegmentError::Malformed {
+                what: "record tag not present in stream directory",
+                at: crate::wide(i),
+            });
+        };
         if let Some(rc) = seen_records.as_mut_slice().get_mut(stream_idx) {
             *rc = rc.saturating_add(1);
         }
         if let Some(sb) = seen_bytes.as_mut_slice().get_mut(stream_idx) {
             *sb = sb.saturating_add(u64::from(len));
         }
-        let s_u16 = u16::try_from(stream_idx).map_err(|_| WireSegmentError::Malformed { what: "stream index", at: 0 })?;
+        let Ok(s_u16) = u16::try_from(stream_idx) else {
+            return Err(WireSegmentError::Malformed { what: "stream index", at: 0 });
+        };
         record_stream.try_push(s_u16).map_err(|r| r.why)?;
         at = align_up(at.saturating_add(u64::from(len))).ok_or(WireSegmentError::Malformed { what: "reconstructed payload offset overflow", at: 24 })?;
     }
 
     let index_at = at;
     let expected_raw_len = index_at
-        .checked_add(u64::from(count_u32).saturating_mul(u64::try_from(ENTRY).unwrap_or(48)))
-        .and_then(|v| v.checked_add(u64::try_from(FOOTER).unwrap_or(48)))
+        .checked_add(u64::from(count_u32).saturating_mul(crate::wide(ENTRY)))
+        .and_then(|v| v.checked_add(crate::wide(FOOTER)))
         .ok_or(WireSegmentError::Malformed { what: "reconstructed raw length overflow", at: 24 })?;
     if expected_raw_len != raw_len {
         return Err(WireSegmentError::Malformed { what: "reconstructed BLPS length disagrees with wire header raw_len", at: 24 });
@@ -776,20 +786,12 @@ fn decode_columns<'w, A: Allocator + Copy>(
     }
 
     // Grow only after each compressed frame passes its length and digest checks.
-    let mut decoded_streams: Vec<u8, A> = Vec::new_in(alloc);
-    let mut stream_scratch: Vec<u8, A> = Vec::new_in(alloc);
-    let mut stream_slices: Vec<StreamSlice, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
+    let mut decoded_streams = LinearGuard::new(CapVec::<u8>::new(), |v| v.drop_with(alloc));
+    let mut stream_scratch: Vec<u8, A> = Vec::new_in(backing);
+    let mut stream_slices = LinearGuard::new(CapVec::<StreamSlice>::try_with_capacity(stream_count)?, |v| v.drop_with(alloc));
     for dir in streams.as_slice() {
-        let raw_usize = usize::try_from(dir.raw_bytes).map_err(|_| WireSegmentError::TooLarge {
-            what: "tag stream raw bytes",
-            len: dir.raw_bytes,
-            most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-        })?;
-        let wire_usize = usize::try_from(dir.wire_bytes).map_err(|_| WireSegmentError::TooLarge {
-            what: "tag stream wire bytes",
-            len: dir.wire_bytes,
-            most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-        })?;
+        let raw_usize = address(dir.raw_bytes, "tag stream raw bytes")?;
+        let wire_usize = address(dir.wire_bytes, "tag stream wire bytes")?;
         match dir.codec {
             Codec::Raw => {
                 stream_slices.try_push(StreamSlice::Raw { wire_start: dir.wire_start, len: raw_usize }).map_err(|r| r.why)?;
@@ -798,14 +800,14 @@ fn decode_columns<'w, A: Allocator + Copy>(
                 let buf_start = decoded_streams.len();
                 let wire_slice = wire
                     .get(dir.wire_start..dir.wire_start.saturating_add(wire_usize))
-                    .ok_or(WireSegmentError::Malformed { what: "tag stream wire slice", at: u64::try_from(dir.wire_start).unwrap_or(u64::MAX) })?;
-                let hdr = wire_codec::decode_payload(wire_slice, dir.raw_bytes, &mut stream_scratch, alloc)
+                    .ok_or(WireSegmentError::Malformed { what: "tag stream wire slice", at: crate::wide(dir.wire_start) })?;
+                let hdr = wire_codec::decode_payload(wire_slice, dir.raw_bytes, &mut stream_scratch, backing)
                     .map_err(|error| WireSegmentError::Codec { stream: "payload", error })?;
                 if hdr.kind != payload_kind_for_tag(Tag(dir.tag)) {
-                    return Err(WireSegmentError::Malformed { what: "tag stream BZWC01 payload kind disagrees with tag schema", at: u64::try_from(dir.wire_start).unwrap_or(u64::MAX) });
+                    return Err(WireSegmentError::Malformed { what: "tag stream BZWC01 payload kind disagrees with tag schema", at: crate::wide(dir.wire_start) });
                 }
                 if stream_scratch.len() != raw_usize {
-                    return Err(WireSegmentError::Malformed { what: "decompressed tag stream length disagrees with directory", at: u64::try_from(dir.wire_start).unwrap_or(u64::MAX) });
+                    return Err(WireSegmentError::Malformed { what: "decompressed tag stream length disagrees with directory", at: crate::wide(dir.wire_start) });
                 }
                 decoded_streams.try_extend_from_slice(stream_scratch.as_slice())?;
                 stream_slices.try_push(StreamSlice::Decoded { buf_start, len: raw_usize }).map_err(|r| r.why)?;
@@ -815,7 +817,10 @@ fn decode_columns<'w, A: Allocator + Copy>(
 
     Ok(Columns {
         namespace, temperature, count_u32, count, raw_len, claimed, index_at,
-        keys_slice, tags_buf, lens_buf, record_stream, stream_slices, decoded_streams, stream_count,
+        keys_slice, tags_buf, lens_buf, stream_count,
+        record_stream: LinearGuard::dismiss(record_stream),
+        stream_slices: LinearGuard::dismiss(stream_slices),
+        decoded_streams: LinearGuard::dismiss(decoded_streams),
     })
 }
 
@@ -830,34 +835,41 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
     out: &mut Vec<u8, A>,
     alloc: A,
 ) -> Result<(), WireSegmentError> {
+    let backing = alloc;
+    let erased = Erased::new(backing);
+    let cx = erased.handle();
     let Columns {
         namespace, temperature, count_u32, count, raw_len, claimed, index_at,
         keys_slice, tags_buf, lens_buf, record_stream, stream_slices, decoded_streams, stream_count,
-    } = decode_columns(wire, max_raw_len, alloc)?;
+    } = with alloc = cx { decode_columns(wire, max_raw_len, backing) }?;
+    let record_stream = LinearGuard::new(record_stream, |v| v.drop_with(cx));
+    let stream_slices = LinearGuard::new(stream_slices, |v| v.drop_with(cx));
+    let decoded_streams = LinearGuard::new(decoded_streams, |v| v.drop_with(cx));
 
     // Reconstruct the exact `BLPS` format-4 segment in `out`.
-    let raw_len_usize = usize::try_from(raw_len).map_err(|_| WireSegmentError::TooLarge {
-        what: "raw segment length",
-        len: raw_len,
-        most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-    })?;
+    let raw_len_usize = address(raw_len, "raw segment length")?;
     out.clear();
     out.try_reserve(raw_len_usize)?;
 
     out.try_extend_from_slice(&header(namespace))?;
 
-    let mut index_buf: Vec<u8, A> = Vec::try_with_capacity_in(count.saturating_mul(ENTRY), alloc)?;
-    let mut stream_pos: Vec<usize, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
-    stream_pos.resize(stream_count, 0);
+    let mut index_buf = LinearGuard::new(
+        with alloc = cx { CapVec::<u8>::try_with_capacity(count.saturating_mul(ENTRY)) }?,
+        |v| v.drop_with(cx),
+    );
+    let mut stream_pos = LinearGuard::new(
+        with alloc = cx { CapVec::<usize>::try_with_capacity(stream_count) }?,
+        |v| v.drop_with(cx),
+    );
+    with alloc = cx { stream_pos.resize(stream_count, 0) };
 
     for i in 0..count {
         let key_off = i.saturating_mul(32);
-        let key_slice = keys_slice.get(key_off..key_off.saturating_add(32)).ok_or(WireSegmentError::Malformed { what: "key slice", at: 0 })?;
-        let key_arr: [u8; 32] = key_slice.try_into().map_err(|_| WireSegmentError::Malformed { what: "key array", at: 0 })?;
-        let key = ContentId(key_arr);
+        let key = crate::wire::id_at(keys_slice, key_off)
+            .ok_or(WireSegmentError::Malformed { what: "key slice", at: 0 })?;
         let tag = Tag(read_u16(tags_buf.as_slice(), i.saturating_mul(2))?);
         let len_u32 = read_u32(lens_buf.as_slice(), i.saturating_mul(4))?;
-        let len = usize::try_from(len_u32).map_err(|_| WireSegmentError::Malformed { what: "record length", at: 0 })?;
+        let len = crate::index(len_u32);
 
         let s = usize::from(*record_stream.as_slice().get(i).ok_or(WireSegmentError::Malformed { what: "stream index", at: 0 })?);
         let pos = *stream_pos.as_slice().get(s).ok_or(WireSegmentError::Malformed { what: "stream cursor", at: 0 })?;
@@ -885,7 +897,7 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
             *p = next_pos;
         }
 
-        let payload_at = u64::try_from(out.len()).map_err(|_| WireSegmentError::Malformed { what: "payload offset", at: 0 })?;
+        let payload_at = crate::wide(out.len());
         out.try_extend_from_slice(payload)?;
         let align_usize = usize::try_from(ALIGN).unwrap_or(16);
         let rem = out.len() % align_usize;
@@ -897,14 +909,14 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
         }
 
         let entry = Entry { key, tag, at: payload_at, len: len_u32, crc: record_crc(&key, tag, payload) };
-        index_buf.try_extend_from_slice(&entry.encode_array())?;
+        with alloc = cx { index_buf.try_extend_from_slice(&entry.encode_array()) }?;
     }
 
     out.try_extend_from_slice(index_buf.as_slice())?;
 
     out.try_extend_from_slice(&footer(footer_head(temperature, count_u32, index_at), claimed))?;
 
-    if u64::try_from(out.len()).unwrap_or(u64::MAX) != raw_len {
+    if crate::wide(out.len()) != raw_len {
         return Err(WireSegmentError::Malformed { what: "reconstructed segment length mismatch", at: 24 });
     }
     Ok(())
@@ -930,11 +942,20 @@ struct VerifiedRecord {
 /// BLAKE3 digest (streaming over header, payloads, alignment padding, sorted index entries, and
 /// footer) WITHOUT materializing a redundant contiguous `BLPS` copy in RAM.
 pub struct VerifiedWireSegment<'w, A: Allocator + Copy> {
+    alloc: A,
     wire: &'w [u8],
     described: Described,
     pub(crate) extent: ExtentRef,
-    decoded_streams: Vec<u8, A>,
-    records: Vec<VerifiedRecord, A>,
+    decoded_streams: CapVec<u8>,
+    records: CapVec<VerifiedRecord>,
+}
+
+impl<A: Allocator + Copy> Drop for VerifiedWireSegment<'_, A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(self.alloc);
+        replace_linear(&mut self.records, CapVec::new()).drop_with(erased.handle());
+        replace_linear(&mut self.decoded_streams, CapVec::new()).drop_with(erased.handle());
+    }
 }
 
 impl<'w, A: Allocator + Copy> VerifiedWireSegment<'w, A> {
@@ -976,10 +997,16 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
     max_raw_len: u64,
     alloc: A,
 ) -> Result<VerifiedWireSegment<'w, A>, WireSegmentError> {
+    let backing = alloc;
+    let erased = Erased::new(backing);
+    let cx = erased.handle();
     let Columns {
         namespace, temperature, count_u32, count, raw_len, claimed, index_at,
         keys_slice, tags_buf, lens_buf, record_stream, stream_slices, decoded_streams, stream_count,
-    } = decode_columns(wire, max_raw_len, alloc)?;
+    } = with alloc = cx { decode_columns(wire, max_raw_len, backing) }?;
+    let record_stream = LinearGuard::new(record_stream, |v| v.drop_with(cx));
+    let stream_slices = LinearGuard::new(stream_slices, |v| v.drop_with(cx));
+    let decoded_streams = LinearGuard::new(decoded_streams, |v| v.drop_with(cx));
 
     // Stream the exact canonical BLPS bytes through BLAKE3 without copying payloads into a second
     // whole-segment buffer.
@@ -991,22 +1018,30 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
     };
     absorb(&header(namespace));
 
-    let mut index_buf: Vec<u8, A> = Vec::try_with_capacity_in(count.saturating_mul(ENTRY), alloc)?;
-    let mut records: Vec<VerifiedRecord, A> = Vec::try_with_capacity_in(count, alloc)?;
-    let mut stream_pos: Vec<usize, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
-    stream_pos.resize(stream_count, 0);
+    let mut index_buf = LinearGuard::new(
+        with alloc = cx { CapVec::<u8>::try_with_capacity(count.saturating_mul(ENTRY)) }?,
+        |v| v.drop_with(cx),
+    );
+    let mut records = LinearGuard::new(
+        with alloc = cx { CapVec::<VerifiedRecord>::try_with_capacity(count) }?,
+        |v| v.drop_with(cx),
+    );
+    let mut stream_pos = LinearGuard::new(
+        with alloc = cx { CapVec::<usize>::try_with_capacity(stream_count) }?,
+        |v| v.drop_with(cx),
+    );
+    with alloc = cx { stream_pos.resize(stream_count, 0) };
 
-    let mut payload_at = u64::try_from(HEADER).unwrap_or(128);
+    let mut payload_at = crate::wide(HEADER);
     let align_usize = usize::try_from(ALIGN).unwrap_or(16);
 
     for i in 0..count {
         let key_off = i.saturating_mul(32);
-        let key_slice = keys_slice.get(key_off..key_off.saturating_add(32)).ok_or(WireSegmentError::Malformed { what: "key slice", at: 0 })?;
-        let key_arr: [u8; 32] = key_slice.try_into().map_err(|_| WireSegmentError::Malformed { what: "key array", at: 0 })?;
-        let key = ContentId(key_arr);
+        let key = crate::wire::id_at(keys_slice, key_off)
+            .ok_or(WireSegmentError::Malformed { what: "key slice", at: 0 })?;
         let tag = Tag(read_u16(tags_buf.as_slice(), i.saturating_mul(2))?);
         let len_u32 = read_u32(lens_buf.as_slice(), i.saturating_mul(4))?;
-        let len = usize::try_from(len_u32).map_err(|_| WireSegmentError::Malformed { what: "record length", at: 0 })?;
+        let len = crate::index(len_u32);
 
         let s = usize::from(*record_stream.as_slice().get(i).ok_or(WireSegmentError::Malformed { what: "stream index", at: 0 })?);
         let pos = *stream_pos.as_slice().get(s).ok_or(WireSegmentError::Malformed { what: "stream cursor", at: 0 })?;
@@ -1042,13 +1077,13 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
             let pad = align_usize.saturating_sub(rem);
             if let Some(z) = ZEROS.get(..pad) {
                 absorb(z);
-                payload_at = payload_at.saturating_add(u64::try_from(pad).unwrap_or(0));
+                payload_at = payload_at.saturating_add(crate::wide(pad));
             }
         }
 
         let entry = Entry { key, tag, at: entry_at, len: len_u32, crc: record_crc(&key, tag, payload) };
-        index_buf.try_extend_from_slice(&entry.encode_array())?;
-        records.try_push(VerifiedRecord { key, tag, loc }).map_err(|r| r.why)?;
+        with alloc = cx { index_buf.try_extend_from_slice(&entry.encode_array()) }?;
+        with alloc = cx { records.try_push(VerifiedRecord { key, tag, loc }) }.map_err(|r| r.why)?;
     }
 
     if payload_at != index_at {
@@ -1073,8 +1108,9 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
         wire,
         extent,
         described: Described { namespace, count: count_u32, index_at, digest: claimed },
-        decoded_streams,
-        records,
+        alloc,
+        decoded_streams: LinearGuard::dismiss(decoded_streams),
+        records: LinearGuard::dismiss(records),
     })
 }
 

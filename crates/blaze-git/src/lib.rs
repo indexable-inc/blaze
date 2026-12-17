@@ -63,6 +63,42 @@ pub mod guarded;
 pub(crate) const MAX_PATH_BYTES: usize = 4096;
 pub(crate) const MAX_PATH_DEPTH: usize = 128;
 
+/// Git byte offsets cover the entire address space on both supported word sizes.
+#[inline]
+const fn offset(value: usize) -> u64 {
+    #[cfg(target_pointer_width = "64")]
+    { u64::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+}
+
+/// A 32-bit Git table index always fits a native slice index.
+#[inline]
+const fn index32(value: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    { usize::from_le_bytes(value.to_le_bytes()) }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = value.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+}
+
+/// Integer conversion errors carry no payload. Keep the field and offset at the call site.
+#[inline]
+fn narrow<T, U: TryFrom<T, Error = core::num::TryFromIntError>>(
+    value: T,
+    overflow: GitError,
+) -> Result<U, GitError> {
+    match U::try_from(value) {
+        Ok(number) => Ok(number),
+        Err(_) => Err(overflow),
+    }
+}
+
 /// Keep raw byte names portable across Git trees and checkout hosts.
 pub(crate) fn valid_git_component(name: &[u8]) -> bool {
     !name.is_empty()

@@ -32,7 +32,8 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, BTreeMap, BTreeSet, Box, FixedString, Int as _, String, Vec, VecDeque};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Box, FixedString, Int as _, String, Vec};
+use blaze_own::cap::{Vec as CapVec, VecDeque};
 use blaze_text::{Put, Show, Writes as _};
 
 use super::line::{self, IndexLimits, IndexRefused};
@@ -311,13 +312,13 @@ pub struct Index<'a> {
     update: Update,
     limits: Limits,
     file_limits: IndexLimits,
-    files: Vec<File<'a>, Alloc<'a>>,
+    files: CapVec<File<'a>>,
     /// Each ask's run in `ask_files`: its first and how many.
-    asks: Vec<(u32, u32), Alloc<'a>>,
-    ask_files: Vec<u32, Alloc<'a>>,
-    reads: VecDeque<u32, Alloc<'a>>,
-    ready: VecDeque<u32, Alloc<'a>>,
-    writes: VecDeque<(u32, Vec<u8, Alloc<'a>>), Alloc<'a>>,
+    asks: CapVec<(u32, u32)>,
+    ask_files: CapVec<u32>,
+    reads: VecDeque<u32>,
+    ready: VecDeque<u32>,
+    writes: VecDeque<(u32, Vec<u8, Alloc<'a>>)>,
     /// Deadline first, with file ID breaking ties between simultaneous requests.
     asked: BTreeSet<(u64, u32), Alloc<'a>>,
     reads_left: usize,
@@ -327,6 +328,19 @@ pub struct Index<'a> {
     parsed: u32,
     rebuilt: u32,
     alloc: Alloc<'a>,
+}
+
+impl Drop for Index<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.files.clear_and_free();
+            self.asks.clear_and_free();
+            self.ask_files.clear_and_free();
+            blaze_own::replace_linear(&mut self.reads, VecDeque::new()).free();
+            blaze_own::replace_linear(&mut self.ready, VecDeque::new()).free();
+            blaze_own::replace_linear(&mut self.writes, VecDeque::new()).free();
+        }
+    }
 }
 
 impl<'a> Index<'a> {
@@ -372,12 +386,12 @@ impl<'a> Index<'a> {
             update,
             limits,
             file_limits,
-            files: Vec::new_in(alloc),
-            asks: Vec::with_capacity_in(asks.len(), alloc),
-            ask_files: Vec::with_capacity_in(asks.len(), alloc),
-            reads: VecDeque::new_in(alloc),
-            ready: VecDeque::new_in(alloc),
-            writes: VecDeque::new_in(alloc),
+            files: CapVec::new(),
+            asks: CapVec::new(),
+            ask_files: CapVec::new(),
+            reads: VecDeque::new(),
+            ready: VecDeque::new(),
+            writes: VecDeque::new(),
             asked: BTreeSet::new_in(alloc),
             reads_left: 0,
             left: 0,
@@ -387,14 +401,20 @@ impl<'a> Index<'a> {
             rebuilt: 0,
             alloc,
         };
+        with alloc = alloc {
+            index.asks.reserve_exact(asks.len());
+            index.ask_files.reserve_exact(asks.len());
+        }
         // The lower-case spelling is the final path component and determines the prefix.
         let mut by_spelling: BTreeMap<String<Alloc<'a>>, u32, Alloc<'a>> = BTreeMap::new_in(alloc);
         let mut spelling = String::new_in(alloc);
+        // Each narrowing failure means a file or ask index exceeded the u32 batch limit.
+        let batch_index = |n: usize| u32::try_from(n).map_err(|_overflow| Refused::TooManyFiles);
         for (at, ask) in asks.iter().enumerate() {
-            let ask_id = u32::try_from(at).map_err(|_| Refused::TooManyFiles)?;
+            let ask_id = batch_index(at)?;
             let refused = |why| Refused::Name { ask: ask_id, why };
             request::check_name(ask.name).map_err(refused)?;
-            let first = u32::try_from(index.ask_files.len()).map_err(|_| Refused::TooManyFiles)?;
+            let first = batch_index(index.ask_files.len())?;
             // The separators' places: each spelling swaps some of them.
             let swaps = ask.name.bytes().filter(|it| matches!(it, b'-' | b'_')).count();
             let spellings = match ask.kind {
@@ -418,7 +438,7 @@ impl<'a> Index<'a> {
                         ch => spelling.push(ch.to_ascii_lowercase()),
                     }
                 }
-                let next = u32::try_from(index.files.len()).map_err(|_| Refused::TooManyFiles)?;
+                let next = batch_index(index.files.len())?;
                 let file = *by_spelling.get_or_insert_with(spelling.as_str(), |name| {
                     (String::from_str_in(name, alloc), next)
                 });
@@ -426,9 +446,9 @@ impl<'a> Index<'a> {
                     index.add_file(file, spelling.as_str(), ask_id)?;
                 }
                 // Different combos differ at a separator, so a single ask never repeats a file.
-                index.ask_files.push(file);
+                with alloc = alloc { index.ask_files.push(file); }
             }
-            index.asks.push((first, spellings));
+            with alloc = alloc { index.asks.push((first, spellings)); }
         }
         Ok(index)
     }
@@ -440,16 +460,18 @@ impl<'a> Index<'a> {
         if path.len() > request::MAX_URL_BYTES - self.base.len() {
             return Err(Refused::Url);
         }
-        self.files.push(File {
-            spelling: String::from_str_in(spelling, self.alloc),
-            path,
-            held: Held::None,
-            token_sent: false,
-            phase: Phase::ReadQueued,
-            seq: 0,
-            end: FileEnd::Pending,
-        });
-        self.reads.push_back(at);
+        with alloc = self.alloc {
+            self.files.push(File {
+                spelling: String::from_str_in(spelling, self.alloc),
+                path,
+                held: Held::None,
+                token_sent: false,
+                phase: Phase::ReadQueued,
+                seq: 0,
+                end: FileEnd::Pending,
+            });
+            self.reads.push_back(at);
+        }
         self.reads_left += 1;
         self.left += 1;
         Ok(())
@@ -486,8 +508,8 @@ impl<'a> Index<'a> {
         self.reads_left -= 1;
         state.phase = Phase::Ready;
         if let Some(bytes) = record {
-            if bytes.len() as u64 > MAX_RECORD_BYTES {
-                return self.fail(file, IndexWhy::TooBig { most: MAX_RECORD_BYTES, got: bytes.len() as u64 });
+            if bytes.len().widen_to::<u64>() > MAX_RECORD_BYTES {
+                return self.fail(file, IndexWhy::TooBig { most: MAX_RECORD_BYTES, got: bytes.len().widen_to::<u64>() });
             }
             match IndexView::open(bytes) {
                 Ok(view) if view.name() != state.spelling.as_str() => {
@@ -520,7 +542,7 @@ impl<'a> Index<'a> {
             self.fail(file, IndexWhy::Net { failure: NetFailure::Refused });
             return;
         }
-        self.ready.push_back(file);
+        with alloc = self.alloc { self.ready.push_back(file); }
     }
 
     fn ask(&mut self, file: u32, now: u64) -> Option<IndexEffect<'a>> {
@@ -585,17 +607,17 @@ impl<'a> Index<'a> {
         match request::answer_kind(status) {
             AnswerKind::New => {
                 let most = self.file_limits.most_bytes.min(IndexLimits::REAL.most_bytes);
-                if bytes.len() as u64 > most {
-                    return self.fail(file, IndexWhy::TooBig { most, got: bytes.len() as u64 });
+                if bytes.len().widen_to::<u64>() > most {
+                    return self.fail(file, IndexWhy::TooBig { most, got: bytes.len().widen_to::<u64>() });
                 }
-                self.fetched_bytes = self.fetched_bytes.saturating_add(bytes.len() as u64);
+                self.fetched_bytes = self.fetched_bytes.saturating_add(bytes.len().widen_to::<u64>());
                 self.parsed += 1;
                 let validator = request::validator_of(etag, last_modified);
                 let spelling = state.spelling.as_str();
                 match line::parse_in(spelling, bytes, validator, self.file_limits, self.alloc) {
                     Ok(record) => {
                         state.phase = Phase::WriteQueued;
-                        self.writes.push_back((file, record));
+                        with alloc = self.alloc { self.writes.push_back((file, record)); }
                     }
                     Err(why) => self.fail(file, IndexWhy::Refused(why)),
                 }

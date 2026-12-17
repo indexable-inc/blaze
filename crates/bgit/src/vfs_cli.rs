@@ -31,6 +31,7 @@ use blaze_git::{
 use blaze_git_fetch::{Kind as ObjectKind, Oid, PackLimits, oid_of, store::Commit};
 use blaze_own::{Alloc, Vec as OwnVec};
 use bstd::cli::Matches;
+use bstd::int::Int;
 
 use crate::{
     IoStreams, check_dir, read_bounded, read_bounded_text,
@@ -310,7 +311,7 @@ fn read_vfs_input(cwd: &Path, from: Option<&str>) -> io::Result<Vec<u8>> {
     }
     let mut bytes = Vec::new();
     io::stdin().take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
+    if bytes.len().widen_to::<u64>() > limit {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "VFS input exceeds object limit"));
     }
     Ok(bytes)
@@ -831,16 +832,16 @@ fn populate_import<'a>(
         let pack_dir = common_dir.join("objects").join("pack");
         check_dir(&pack_dir).map_err(io::Error::other)?;
         if pack_dir.try_exists()? {
-            let mut packs: Vec<PathBuf> = Vec::new();
+            let mut packs = Scratch::new_in(alloc);
             for ent in fs::read_dir(&pack_dir)? {
                 let p = ent?.path();
                 if p.extension().is_some_and(|e| e == "pack") {
-                    packs.push(p);
+                    packs.push_in(p);
                 }
             }
             packs.sort();
-            for p in packs {
-                let bytes = read_bounded(&p, limits.most_total)?;
+            for p in &packs {
+                let bytes = read_bounded(p, limits.most_total)?;
                 builder
                     .feed_packfile(&bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", p.display())))?;
@@ -880,13 +881,17 @@ fn populate_import<'a>(
         let refs_dir = common_dir.join("refs");
         check_dir(&refs_dir).map_err(io::Error::other)?;
         if refs_dir.try_exists()? {
-            let mut stack = vec![(refs_dir, String::from("refs"))];
+            let mut stack = Scratch::new_in(alloc);
+            stack.push_in((refs_dir, String::from("refs")));
             while let Some((dir, prefix)) = stack.pop() {
                 for ent in fs::read_dir(&dir)? {
                     let ent = ent?;
                     let p = ent.path();
-                    let component = ent.file_name().into_string().map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 ref: {}", p.display()))
+                    let component = ent.file_name().into_string().map_err(|component| {
+                        crate::error::with_detail(
+                            io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 ref: {}", p.display())),
+                            component,
+                        )
                     })?;
                     if component.ends_with(".lock") {
                         continue;
@@ -894,7 +899,7 @@ fn populate_import<'a>(
                     let name = format!("{prefix}/{component}");
                     let kind = ent.file_type()?;
                     if kind.is_dir() {
-                        stack.push((p, name));
+                        stack.push_in((p, name));
                     } else if kind.is_file() {
                         if !valid_ref_name(&name) {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid ref: {name}")));
@@ -1011,11 +1016,16 @@ fn import_os_dir_into_vfs<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
     // Pop in sorted depth-first order without using one call frame per directory.
-    let mut pending = Vec::new();
-    let enqueue = |dir: &Path, stack: &mut Vec<fs::DirEntry>| -> io::Result<()> {
-        let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    let mut pending = Scratch::new_in(alloc);
+    let enqueue = |dir: &Path, stack: &mut Scratch<'_, fs::DirEntry>| -> io::Result<()> {
+        let start = stack.len();
+        for entry in fs::read_dir(dir)? {
+            stack.push_in(entry?);
+        }
+        let entries = stack.as_mut_slice().get_mut(start..)
+            .ok_or_else(|| io::Error::other("VFS import stack shrank while reading directory"))?;
         entries.sort_by_key(|e| e.file_name());
-        stack.extend(entries.into_iter().rev());
+        entries.reverse();
         Ok(())
     };
     enqueue(cur_dir, &mut pending)?;
@@ -1083,7 +1093,8 @@ fn export_b3_tree_to_dir<'a>(
     // A shared subtree expands once per occurrence, even with a small object store.
     let mut entries_left = blaze_git::Limits::SHIPPED.most_worktree_entries;
     let mut directory_bytes_left = 64usize << 20;
-    let mut stack = vec![(root, out_dir.to_path_buf(), blaze_git::Limits::SHIPPED.most_dir_depth)];
+    let mut stack = Scratch::new_in(alloc);
+    stack.push_in((root, out_dir.to_path_buf(), blaze_git::Limits::SHIPPED.most_dir_depth));
     let mut tree_buf = Scratch::new_in(alloc);
     let mut blob_buf = Scratch::new_in(alloc);
     let mut written = 0u32;
@@ -1121,7 +1132,7 @@ fn export_b3_tree_to_dir<'a>(
                     io::Error::new(io::ErrorKind::InvalidData, "VFS export exceeds directory path budget")
                 })?;
                 ensure_directory(&target)?;
-                stack.push((child, target, next_depth));
+                stack.push_in((child, target, next_depth));
                 continue;
             }
             if entry.mode == 0o160000 {

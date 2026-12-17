@@ -447,7 +447,7 @@ fn openssh_private_key_roundtrip_and_refuses_encrypted_or_hardware_keys() {
         enc_raw.extend_from_slice(&pub_blob);
         enc_raw.extend_from_slice(&0u32.to_be_bytes());
 
-        let b64 = crate::ssh_sign::encode_base64(&enc_raw);
+        let b64 = crate::ssh_sign::encode_base64(&enc_raw).expect("bounded SSH key");
         let enc_pem = crate::guarded::format_scratch(
             alloc,
             format_args!(
@@ -455,6 +455,7 @@ fn openssh_private_key_roundtrip_and_refuses_encrypted_or_hardware_keys() {
                 core::str::from_utf8(&b64).expect("ASCII base64"),
             ),
         );
+        b64.free();
         assert_eq!(
             Ed25519SigningKey::parse_openssh_private_key(enc_pem.0.as_str().as_bytes(), alloc),
             Err(SshKeyError::EncryptedPassphraseRequired)
