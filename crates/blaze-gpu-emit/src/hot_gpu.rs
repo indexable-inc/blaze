@@ -833,9 +833,13 @@ fn pair_snapshots<'a, T, K: Copy + Ord>(
     }
     keys.as_mut_slice().sort_unstable_by_key(|row| (row.0, row.1, (row.2).0));
     let mut pairs = Vec::with_capacity(keys.len());
-    for group in keys.as_slice().chunk_by(|a, b| a.0 == b.0) {
+    let mut remaining = keys.as_slice();
+    while let Some((first, tail)) = remaining.split_first() {
+        let len = 1 + tail.iter().take_while(|row| row.0 == first.0).count();
+        let (group, rest) = remaining.split_at(len);
+        remaining = rest;
         if group.iter().any(|row| row.1) {
-            let old = group.first().filter(|row| !row.1).map(|row| row.2);
+            let old = (!first.1).then_some(first.2);
             for &(_, _, new) in group.iter().filter(|row| row.1) {
                 pairs.push(SnapshotPair::Present { old, new });
             }

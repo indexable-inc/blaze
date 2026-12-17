@@ -126,6 +126,7 @@
     "ECS <-> WASM cross-crate seam audit verified 32-bit slot/32-bit generation packing vs 16-bit WASM handle packing and 32-byte GPU node/edge layouts, fixed 10 P1 seam bugs, and completely decoupled explorer.rs and ui/** onto public crate-root core APIs for zero-friction extraction into blaze-ecs-explorer (#3954); zero open P0/P1 issues remain after adversarial diff review.",
     "H193 moved ten reflection, HTTP and UI tests plus two graph tests to blaze-ecs-explorer.",
     "H237 reviewed blaze-comptime, blaze-data, blaze-int, blaze-json, blaze-own and test-only blaze-sim calls. No unordered hash iteration was found in archetype, query or snapshot output. Source review only. No compilation or tests ran.",
-    "H265 after #4098. Replaced one query DSL lint expectation. No listed method calls. No mismatch found in reflection, data and JSON types, integer conversions, allocation and teardown, or simulation APIs. Static source review against origin/main only. No compilation or tests ran."
+    "H265 after #4098. Replaced one query DSL lint expectation. No listed method calls. No mismatch found in reflection, data and JSON types, integer conversions, allocation and teardown, or simulation APIs. Static source review against origin/main only. No compilation or tests ran.",
+    "H298 static review. Snapshot and reflection maps preserve insertion order. Query, observer, pipeline, prefab and reactive traversal showed no hash-order leak. No ECS dependency mismatch or listed Stage-0 trap found. No compilation or tests ran."
   ]
 }
