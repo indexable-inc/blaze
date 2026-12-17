@@ -32,7 +32,7 @@
 use blaze_id::{ContentId, ItemKey};
 use crate::guarded::{GuardedVec, guard};
 use blaze_own::cap::Vec;
-use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
+use blaze_own::{ABTreeMap, ABTreeSet, Alloc, blaze_int::idx};
 
 use super::groups::{ABSENT, NameGroup, RecordError, globs_cell, scope_in};
 
@@ -644,7 +644,7 @@ pub(crate) fn re_solve_planted<'a, S: GroupSolver<'a>>(edit: Edit<'_, 'a>, solve
     let mut groups: GuardedVec<'a, NameGroup<'a>> = GuardedVec::new_in(alloc);
     groups.extend(now.slots.iter().flatten().cloned());
     groups.sort_unstable_by_key(|g| g.members.first().copied());
-    let replaced = u32::try_from(replaced_old.len()).map_err(|_| EditError::TooManyEntries { most: u32::MAX as usize })?;
+    let replaced = u32::try_from(replaced_old.len()).map_err(|_| EditError::TooManyEntries { most: idx(u32::MAX) })?;
     Ok(Edited { groups, entered, replaced })
 }
 

@@ -43,6 +43,7 @@ use blaze_expand::seen::{MemberDirError, SeenRoot};
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::{Lock, LockId};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
 use blaze_surface::Edition;
@@ -522,18 +523,18 @@ fn toolchain_crates<'a>(
     let all = all.0.as_slice();
     let mut keep = guard(Vec::from_elem(false, all.len()), alloc);
     let mut todo = guard(Vec::new(), alloc);
-    todo.0.extend_from_iter([sys.core.0 as usize, sys.alloc.0 as usize]);
+    todo.0.extend_from_iter([idx(sys.core.0), idx(sys.alloc.0)]);
     if rust_std {
-        todo.0.push(sys.std.0 as usize);
+        todo.0.push(idx(sys.std.0));
         if let Ok(pm) = usize::try_from(sys.proc_macro.0) {
             todo.0.push(pm);
         }
     }
     if blaze {
-        todo.0.push(sys.bstd.0 as usize);
+        todo.0.push(idx(sys.bstd.0));
     }
     if let Some(tu) = test_unit {
-        todo.0.push(tu.0 as usize);
+        todo.0.push(idx(tu.0));
     }
     while let Some(u) = todo.0.pop() {
         if keep.0[u] {
@@ -541,7 +542,7 @@ fn toolchain_crates<'a>(
         }
         keep.0[u] = true;
         if all[u].kind != ToolchainKind::ProcMacro {
-            todo.0.extend_from_iter(all[u].deps().map(|(_, d)| d as usize));
+            todo.0.extend_from_iter(all[u].deps().map(|(_, d)| idx(d)));
         }
     }
     let kept = |row: &blaze_toolchain::UnitRow<'_>| row.kind == ToolchainKind::ProcMacro || (row.kind == ToolchainKind::Lib && !row.for_host);
@@ -582,9 +583,9 @@ fn toolchain_crates<'a>(
         let mut deps = GuardedVec::new_in(alloc);
         if !proc_macro {
             for (name, d) in row.deps() {
-                let to = at_of[d as usize];
+                let to = at_of[idx(d)];
                 if to == usize::MAX {
-                    let dep = &all[d as usize];
+                    let dep = &all[idx(d)];
                     return Err(UnitsError::DependencyNotKept {
                         krate: krate.lib,
                         kind: "lib",

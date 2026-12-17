@@ -16,7 +16,8 @@
 use core::fmt;
 
 use blaze_id::ItemKey;
-use blaze_own::{Alloc, Arena, Bump};
+use blaze_own::blaze_int::idx;
+use blaze_own::{Alloc, Arena, Bump, FrameStringIdx, FrameVecIdx, Int};
 
 use super::{BodyScope, BodyScopeRefusal};
 use crate::guarded::GuardedVec;
@@ -113,10 +114,10 @@ impl<'o> ModulesSide<'o> {
         }
 
         // Assign one dense chain id per module and size the flat copy before allocating.
-        let item = |r: &CompactScopeImpl| source.get(r.source as usize)
-            .ok_or(ItemsRecordError::Short { what: "impl source", at: r.source as usize });
+        let item = |r: &CompactScopeImpl| source.get(idx(r.source))
+            .ok_or(ItemsRecordError::Short { what: "impl source", at: idx(r.source) });
         let chain = |m: ItemKey| c.chains.get(&m).map_or(&[][..], |keys| keys.as_slice());
-        order.sort_unstable_by_key(|r| source.get(r.source as usize).map(|i| i.module));
+        order.sort_unstable_by_key(|r| source.get(idx(r.source)).map(|i| i.module));
         let mut modules = 0u32;
         let mut total = 0usize;
         let mut previous = None;
@@ -132,20 +133,20 @@ impl<'o> ModulesSide<'o> {
         }
         u32::try_from(total).map_err(|_| ItemsRecordError::TooBig { what: "impl module chains" })?;
         let chains = arena.put_iter((0..modules).map(|_| ModuleChain { row: 0, end: 0 }));
-        let mut ancestors = blaze_own::Vec::with_capacity_in(total, out);
+        let mut ancestors = FrameVecIdx::<ItemKey, u32>::with_capacity_in(&arena, total);
         let mut previous_module = None;
         for r in order.iter() {
             if previous_module != Some(r.module) {
                 previous_module = Some(r.module);
                 let module = item(r)?.module;
-                ancestors.extend_from_slice(chain(module));
-                let entry = chains.get_mut(r.module as usize).ok_or(ItemsRecordError::NotListed { module })?;
+                ancestors.extend_from_slice(&arena, chain(module));
+                let entry = chains.get_mut(idx(r.module)).ok_or(ItemsRecordError::NotListed { module })?;
                 entry.end = u32::try_from(ancestors.len()).map_err(|_| ItemsRecordError::TooBig { what: "impl module chains" })?;
             }
         }
 
         // Intern by exact bytes, with no hash table and no growth in the output bump.
-        order.sort_unstable_by_key(|r| source.get(r.source as usize).map(|i| i.header));
+        order.sort_unstable_by_key(|r| source.get(idx(r.source)).map(|i| i.header));
         let mut range = HeaderRange { start: 0, end: 0 };
         let mut previous = None;
         for r in order.iter_mut() {
@@ -159,24 +160,24 @@ impl<'o> ModulesSide<'o> {
             }
             r.header = range;
         }
-        let mut text = blaze_own::String::with_capacity_in(range.end as usize, out);
+        let mut text = FrameStringIdx::<u32>::with_capacity_in(&arena, idx(range.end));
         let mut previous_header = None;
         for r in order.iter() {
             if previous_header != Some(r.header) {
                 previous_header = Some(r.header);
-                text.push_str(item(r)?.header);
+                text.push_str(&arena, item(r)?.header);
             }
         }
 
-        order.sort_unstable_by_key(|r| (source.get(r.source as usize).map(|i| i.key), r.source));
+        order.sort_unstable_by_key(|r| (source.get(idx(r.source)).map(|i| i.key), r.source));
         let mut rows = GuardedVec::with_capacity_in(source.len(), out.alloc());
         for (row, r) in (0..count).zip(order.iter()) {
             let i = item(r)?;
-            chains.get_mut(r.module as usize).ok_or(ItemsRecordError::NotListed { module: i.module })?.row = row;
+            chains.get_mut(idx(r.module)).ok_or(ItemsRecordError::NotListed { module: i.module })?.row = row;
             rows.push(filed_row(c, i, scratch)?);
         }
         let headers = arena.put_iter(order.iter().map(|r| r.header));
-        Ok(ModulesSide { rows, chains, ancestors: ancestors.into_bump_slice(), headers, text: text.into_bump_str() })
+        Ok(ModulesSide { rows, chains, ancestors: ancestors.into_slice(), headers, text: text.into_str() })
     }
 
     /// The chain of `module` (a module a row is written in), itself first.
@@ -185,9 +186,9 @@ impl<'o> ModulesSide<'o> {
         if self.rows.len() != self.headers.len() {
             return None;
         }
-        let i = self.chains.binary_search_by_key(&Some(module), |c| self.rows.get(c.row as usize).map(|r| r.module)).ok()?;
+        let i = self.chains.binary_search_by_key(&Some(module), |c| self.rows.get(idx(c.row)).map(|r| r.module)).ok()?;
         let start = if i == 0 { 0 } else { self.chains.get(i - 1)?.end };
-        self.ancestors.get(start as usize..self.chains.get(i)?.end as usize)
+        self.ancestors.get(idx(start)..idx(self.chains.get(i)?.end))
     }
 }
 
@@ -328,7 +329,7 @@ impl<'a> ImplHeaders<'a> {
         // ModulesSide::of builds these offsets from whole UTF-8 headers.
         // A missing range stays absent for Named's missing-header diagnostic.
         self.rows.extend(side.rows.iter().zip(side.headers).filter_map(|(row, h)| {
-            text.get(h.start as usize..h.end as usize).map(|header| (row.key, header))
+            text.get(idx(h.start)..idx(h.end)).map(|header| (row.key, header))
         }));
         self.rows.sort_unstable_by_key(|r| r.0);
         self.rows.dedup_by_key(|r| r.0);
@@ -511,16 +512,16 @@ impl BlocksTally {
             crates: 1,
             differ: u64::from(!v.agrees()),
             failed: 0,
-            held: v.held as u64,
-            solved: v.solved as u64,
-            refused: v.refused.len() as u64,
-            modules_rows: v.modules_rows as u64,
-            bodies_rows: v.bodies_rows as u64,
-            only_modules: v.diff.only_modules.len() as u64,
-            only_modules_refused: v.only_modules_refused as u64,
-            only_bodies: v.diff.only_bodies.len() as u64,
-            differ_rows: v.diff.differ.len() as u64,
-            modules_made: v.modules_made as u64,
+            held: v.held.widen_to::<u64>(),
+            solved: v.solved.widen_to::<u64>(),
+            refused: v.refused.len().widen_to::<u64>(),
+            modules_rows: v.modules_rows.widen_to::<u64>(),
+            bodies_rows: v.bodies_rows.widen_to::<u64>(),
+            only_modules: v.diff.only_modules.len().widen_to::<u64>(),
+            only_modules_refused: v.only_modules_refused.widen_to::<u64>(),
+            only_bodies: v.diff.only_bodies.len().widen_to::<u64>(),
+            differ_rows: v.diff.differ.len().widen_to::<u64>(),
+            modules_made: v.modules_made.widen_to::<u64>(),
         }
     }
 

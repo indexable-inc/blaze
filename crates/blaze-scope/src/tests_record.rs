@@ -36,6 +36,7 @@
 //! path with a binary search in place.
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
 use blaze_surface::{AttrKind, ItemDetail, RecordBytes};
@@ -219,7 +220,7 @@ fn literal<'t>(s: &'t str, out: &mut RecordBytes<'_>) -> Option<&'t str> {
                                 b'}' => break,
                                 b'_' => {}
                                 _ => {
-                                    value = value.checked_mul(16)?.checked_add((d as char).to_digit(16)?)?;
+                                    value = value.checked_mul(16)?.checked_add(char::from(d).to_digit(16)?)?;
                                     digits += 1;
                                 }
                             }
@@ -325,7 +326,7 @@ fn encode_in<'b>(names: &CrateNames<'_>) -> Result<TestsSection<'b>, TestsRecord
     let padded = rows_end.checked_add(strings.len()).and_then(crate::names_record::padded_end)
         .filter(|&n| isize::try_from(n).is_ok())
         .ok_or(TestsRecordError::TooBig { what: "the padded record" })?;
-    let of = |s: (u32, u32)| &strings[s.0 as usize..s.0 as usize + s.1 as usize];
+    let of = |s: (u32, u32)| &strings[idx(s.0)..idx(s.0) + idx(s.1)];
     found.0.sort_unstable_by(|a, b| of(a.path).cmp(of(b.path)).then(a.key.cmp(&b.key)));
     let found = found.0.as_slice();
 
@@ -355,7 +356,7 @@ fn test_of(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'_>) 
     let key = &key;
     let (it, at) = names.tables.texts.get(key).ok_or(TestsRecordError::NoOutline { item: *key })?;
     let (text, outline) = names.outline_at(*at).ok_or(TestsRecordError::NoOutline { item: *key })?;
-    let entry = outline.items().get(it.item.0 as usize).ok_or(TestsRecordError::NoOutline { item: *key })?;
+    let entry = outline.items().get(it.item.at()).ok_or(TestsRecordError::NoOutline { item: *key })?;
     if !matches!(entry.detail, ItemDetail::Fn { .. }) {
         return Ok(None);
     }
@@ -515,13 +516,13 @@ pub struct TestsRecord<'a> {
 impl<'a> TestsRecord<'a> {
     /// Checks the header and that the rows and the strings lie inside `bytes`.
     pub fn open(bytes: &'a [u8]) -> Result<TestsRecord<'a>, TestsRecordError> {
-        if bytes.as_ptr() as usize % ALIGN != 0 {
+        if bytes.as_ptr().addr() % ALIGN != 0 {
             return Err(TestsRecordError::Unaligned);
         }
         if bytes.len() < HEADER || bytes[..4] != MAGIC || le32(bytes, 4) != VERSION {
             return Err(TestsRecordError::NotThisRecord);
         }
-        let (count, strings_at, strings_len) = (le32(bytes, 8) as usize, le32(bytes, 12) as usize, le32(bytes, 16) as usize);
+        let (count, strings_at, strings_len) = (idx(le32(bytes, 8)), idx(le32(bytes, 12)), idx(le32(bytes, 16)));
         let rows_end = count.checked_mul(ROW).and_then(|n| n.checked_add(HEADER));
         if rows_end != Some(strings_at) {
             return Err(TestsRecordError::Short { what: "the test rows", at: HEADER });
@@ -548,7 +549,7 @@ impl<'a> TestsRecord<'a> {
 
     fn string(&self, row: usize, at: usize, what: &'static str) -> Result<&'a str, TestsRecordError> {
         let bytes: &'a [u8] = self.bytes;
-        let (start, len) = (le32(bytes, at) as usize, le32(bytes, at + 4) as usize);
+        let (start, len) = (idx(le32(bytes, at)), idx(le32(bytes, at + 4)));
         if start.checked_add(len).map_or(true, |end| end > self.strings_len) {
             return Err(TestsRecordError::Row { row, what });
         }

@@ -15,7 +15,7 @@
 //! keeps any program from being built on the choice.
 
 use blaze_id::ItemKey;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, blaze_int::idx};
 use blaze_own::cap::Vec;
 use blaze_surface::{ScopeBuilder, ScopeError};
 
@@ -65,7 +65,7 @@ fn written_path<'v, N>(v: &'v WrittenVis<Path<N>>) -> (PathKind, &'v [N]) {
 impl<'a, N: crate::Name> Cells<'a, N> {
     /// Visible within module `at` and its descendants: the crate at the root.
     pub(super) fn vis_at(&self, at: ModId) -> Visibility {
-        if at == self.root { Visibility::Crate(self.krate) } else { Visibility::Restricted(self.modules[at as usize].key) }
+        if at == self.root { Visibility::Crate(self.krate) } else { Visibility::Restricted(self.modules[idx(at)].key) }
     }
 
     /// Private to module `m`: to the nearest module around it that is no block's (a block is
@@ -107,9 +107,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     return VisOf::Bad;
                 }
                 for s in p.segments.iter() {
-                    let down = self.ancestor_at(m, self.modules[at as usize].depth + 1);
+                    let down = self.ancestor_at(m, self.modules[idx(at)].depth + 1);
                     match down {
-                        Some(d) if self.modules[d as usize].name == Some(*s) => at = d,
+                        Some(d) if self.modules[idx(d)].name == Some(*s) => at = d,
                         Some(_) | None => return VisOf::Bad,
                     }
                 }
@@ -166,7 +166,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let found = &mut storage.0;
         for &i in bad_vis {
             let b = &self.bad_vis[i];
-            found.push((call_of[b.at.frag as usize], b.at.ord, b.kind, &b.segments[..]));
+            found.push((call_of[idx(b.at.frag)], b.at.ord, b.kind, &b.segments[..]));
         }
         // (call, place) is one declaration's own: no two rows share it.
         found.as_mut_slice().sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));

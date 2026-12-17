@@ -21,6 +21,7 @@
 
 use blaze_format::cursor::{self, Reader};
 use blaze_id::{ContentId, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
@@ -158,7 +159,7 @@ fn key(r: &mut Reader<'_>) -> Result<ItemKey, TreeRecordError> {
 }
 
 fn count(r: &mut Reader<'_>) -> Result<usize, TreeRecordError> {
-    Ok(r.u32().map_err(TreeRecordError::Short)? as usize)
+    Ok(idx(r.u32().map_err(TreeRecordError::Short)?))
 }
 
 /// Reject impossible counts before allocating. The in-memory row can be
@@ -188,7 +189,7 @@ impl<'r> TreeRecord<'r> {
     pub fn write<'b>(&self, alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, TreeRecordError> {
         let mut out = Out { bytes: GuardedVec::new_in(alloc) };
         out.bytes.extend_from_slice(&MAGIC);
-        out.u32(VERSION as usize, "version")?;
+        out.u32(idx(VERSION), "version")?;
         out.flag(self.no_std);
         out.flag(self.no_core);
         out.flag(self.arbitrary_ints);
@@ -208,8 +209,8 @@ impl<'r> TreeRecord<'r> {
             out.key(m.key);
             out.opt(m.parent)?;
             out.opt(m.item)?;
-            out.u32(m.exports as usize, "exports")?;
-            out.u32(m.macros as usize, "macros")?;
+            out.u32(idx(m.exports), "exports")?;
+            out.u32(idx(m.macros), "macros")?;
             out.flag(m.no_implicit_prelude);
             out.flag(m.macro_use);
             out.flag(m.name.is_some());
@@ -241,7 +242,7 @@ impl<'r> TreeRecord<'r> {
         out.u32(self.enums.len(), "enums")?;
         for e in self.enums.iter() {
             out.key(e.key);
-            out.u32(e.module as usize, "enum module")?;
+            out.u32(idx(e.module), "enum module")?;
             out.u32(e.variants.len(), "variants")?;
             for v in e.variants.iter() {
                 out.key(v.key);
@@ -284,7 +285,7 @@ impl<'r> TreeRecord<'r> {
         for at in 0..n {
             let module = key(&mut r)?;
             let parent = opt(&mut r)?;
-            if parent.map_or(false, |p| p as usize >= at) || (parent.is_none() != (at == 0)) {
+            if parent.map_or(false, |p| idx(p) >= at) || (parent.is_none() != (at == 0)) {
                 return Err(TreeRecordError::Malformed { what: "parent" });
             }
             let item = opt(&mut r)?;
@@ -298,7 +299,7 @@ impl<'r> TreeRecord<'r> {
             // Only a named child in its parent's file can carry an inline item
             // index. The root is always the file itself.
             if named != parent.is_some()
-                || (item.is_some() && parent.and_then(|p| modules.get(p as usize)).map_or(true, |m| m.file != file))
+                || (item.is_some() && parent.and_then(|p| modules.get(idx(p))).map_or(true, |m| m.file != file))
             {
                 return Err(TreeRecordError::Malformed { what: "module location" });
             }
@@ -340,7 +341,7 @@ impl<'r> TreeRecord<'r> {
                 return Err(TreeRecordError::Malformed { what: "enum order" });
             }
             let module = r.u32().map_err(TreeRecordError::Short)?;
-            if module as usize >= modules.len() {
+            if idx(module) >= modules.len() {
                 return Err(TreeRecordError::Malformed { what: "enum module" });
             }
             let (v, mut variants) = table(&mut r, 37, "variants", alloc)?;

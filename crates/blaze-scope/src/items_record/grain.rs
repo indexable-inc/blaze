@@ -4,6 +4,7 @@
 
 use blaze_zir::file_items::Outline;
 use blaze_id::{ContentId, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_surface::{Item, RecordBytes};
 
 use super::{ItemsRecord, ItemsRecordError, NONE, T_ITEMS, id_at, le32, pad, put32, u32_of};
@@ -47,7 +48,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, names: &CrateNames<'_>, items: &
     for key in items {
         let (it, place) = names.tables.texts.get(key).ok_or(ItemsRecordError::NoOutline { item: *key })?;
         let (text, outline) = names.outline_at(*place).ok_or(ItemsRecordError::NoOutline { item: *key })?;
-        let item = outline.items().get(it.item.0 as usize).ok_or(ItemsRecordError::NoOutline { item: *key })?;
+        let item = outline.items().get(it.item.at()).ok_or(ItemsRecordError::NoOutline { item: *key })?;
         out.extend_from_slice(&item_chain(outline, item, text).0);
         let offset = match place {
             At::Expansion(_) => {
@@ -114,8 +115,8 @@ impl<'a> ItemsRecord<'a> {
                 self.file_body_hash(file, self.item_outline(i))?
             }
             Some(At::Expansion(_)) => {
-                let offset = offset as usize;
-                let limit = self.field(super::owners::F_OWNED_AT) as usize;
+                let offset = idx(offset);
+                let limit = idx(self.field(super::owners::F_OWNED_AT));
                 let hashes = self.counts[T_ITEMS].checked_mul(GRAIN_ROW).and_then(|n| base.checked_add(n)).ok_or(short)?;
                 let pos = hashes.checked_add(offset).filter(|n| offset % 32 == 0 && n.checked_add(32).map_or(false, |end| end <= limit))
                     .ok_or(ItemsRecordError::Short { what: "an expansion item hash", at: offset })?;

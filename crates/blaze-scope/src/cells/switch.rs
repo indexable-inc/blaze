@@ -136,10 +136,10 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
             }
             c.outside = Some(r);
             part(NamesPart::Outside);
-            c.pend(0..c.modules.len() as super::ModId);
+            c.pend(0..c.module_count(root).map_err(Unwritten::Load)?);
             c.fill_macro_use_children();
             if every {
-                for m in 0..c.modules.len() as super::ModId {
+                for m in 0..c.module_count(root).map_err(Unwritten::Load)? {
                     c.fill_pending(m);
                 }
             }

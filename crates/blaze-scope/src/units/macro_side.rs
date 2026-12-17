@@ -33,6 +33,7 @@ use blaze_expand::seen::SeenRoot;
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::{Lock, LockId};
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind, UnitRow};
@@ -315,7 +316,7 @@ fn side_toolchain<'a>(
         }
         keep.0[u] = true;
         if all[u].kind != ToolchainKind::ProcMacro {
-            todo.0.extend_from_iter(all[u].deps().map(|(_, d)| d as usize));
+            todo.0.extend_from_iter(all[u].deps().map(|(_, d)| idx(d)));
         }
     }
     let kept = |row: &UnitRow<'_>| row.kind == ToolchainKind::ProcMacro || (row.kind == ToolchainKind::Lib && !row.for_host);
@@ -349,9 +350,9 @@ fn side_toolchain<'a>(
         let mut deps = GuardedVec::new_in(alloc);
         if !proc_macro_kind {
             for (name, d) in row.deps() {
-                let to = at_of[d as usize];
+                let to = at_of[idx(d)];
                 if to == usize::MAX {
-                    let dep = &all[d as usize];
+                    let dep = &all[idx(d)];
                     return Err(UnitsError::DependencyNotKept {
                         krate: krate.lib,
                         kind: "lib",

@@ -341,6 +341,62 @@
         "crates/blaze-scope/src/units/macro_side.rs",
         "crates/blaze-scope/src/waits_on.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H356",
+      "severity": "P1",
+      "summary": "Replace production casts and migrate the module bitmap, aligned records, origin columns and impl chains to capability or arena storage.",
+      "mechanism": "Use blaze-own integer widening, checked module counts, explicit wire tags, range accessors and pointer addresses. VerificationWords frees its cap::Vec through a temporary handle to the original allocator. Branded FrameVecIdx and FrameStringIdx transfer initialized slices and text to the output bump without copies.",
+      "files": [
+        "crates/blaze-scope/src/asked.rs",
+        "crates/blaze-scope/src/attr_values.rs",
+        "crates/blaze-scope/src/blocks.rs",
+        "crates/blaze-scope/src/body_scope/impl_table.rs",
+        "crates/blaze-scope/src/body_scope/merged.rs",
+        "crates/blaze-scope/src/body_scope/view.rs",
+        "crates/blaze-scope/src/body_scope/world.rs",
+        "crates/blaze-scope/src/cell_key.rs",
+        "crates/blaze-scope/src/cells/agree.rs",
+        "crates/blaze-scope/src/cells/body.rs",
+        "crates/blaze-scope/src/cells/decide.rs",
+        "crates/blaze-scope/src/cells/edit.rs",
+        "crates/blaze-scope/src/cells/groups.rs",
+        "crates/blaze-scope/src/cells/lazy_deps.rs",
+        "crates/blaze-scope/src/cells/made.rs",
+        "crates/blaze-scope/src/cells/mod.rs",
+        "crates/blaze-scope/src/cells/switch.rs",
+        "crates/blaze-scope/src/cells/vis.rs",
+        "crates/blaze-scope/src/cells/write.rs",
+        "crates/blaze-scope/src/compact_index.rs",
+        "crates/blaze-scope/src/expanded_blocks.rs",
+        "crates/blaze-scope/src/expansion_origins.rs",
+        "crates/blaze-scope/src/expansion_records.rs",
+        "crates/blaze-scope/src/graph.rs",
+        "crates/blaze-scope/src/held_bodies_record.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/items_record/buckets.rs",
+        "crates/blaze-scope/src/items_record/grain.rs",
+        "crates/blaze-scope/src/items_record/members.rs",
+        "crates/blaze-scope/src/items_record/owners.rs",
+        "crates/blaze-scope/src/items_record/sans_io.rs",
+        "crates/blaze-scope/src/items_record/values.rs",
+        "crates/blaze-scope/src/main_call.rs",
+        "crates/blaze-scope/src/names/seam.rs",
+        "crates/blaze-scope/src/names_cells.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/nested_input.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/scope_record.rs",
+        "crates/blaze-scope/src/surface.rs",
+        "crates/blaze-scope/src/task/answer.rs",
+        "crates/blaze-scope/src/task/lower.rs",
+        "crates/blaze-scope/src/tests_record.rs",
+        "crates/blaze-scope/src/tree_record.rs",
+        "crates/blaze-scope/src/units.rs",
+        "crates/blaze-scope/src/units/macro_side.rs",
+        "crates/blaze-scope/src/waits_on.rs"
+      ]
     }
   ],
   "open": [
@@ -384,6 +440,7 @@
     "H259 reviewed dependency signatures, feature-gated code, the scanner adapter and tests against origin/main. No cross-crate mismatch was identified. The requested Stage-0 patterns are absent after the sweep. The only external frozen caller is blaze-cli/src/names.rs and its API is unchanged. Source inspection only, without compilation or test execution.",
     "H293 found hash-order exposure in item and generated-module enumeration, ancestry errors, record and public API validation, and test diagnostics. Visit affected entries by ItemKey, retain walk order for source modules, break cell digest ties by NameCell, and keep the least representative for multi-way key-prefix collisions. Added regression coverage for enumeration and collisions. Explicit bindings, named imports and glob edges already use ordered maps. Expanded exports and refused calls are sorted before publication.",
     "H293 replaced remaining array, grouping, repetition, sortedness, Result predicate, pointer address and ASCII trimming calls for Stage-0. Escaped C-string lexer fixtures preserve their source bytes. Static review only, without compilation or tests. The H259 frozen caller migration remains open.",
-    "H322 found zero get callers. Copies may encode concurrently. Neither encoder mutates source tables, invokes their allocator or exposes a source handle. ItemsPar receives Send tasks and a Sync callback. The source and test sweep was static only, without compilation or tests."
+    "H322 found zero get callers. Copies may encode concurrently. Neither encoder mutates source tables, invokes their allocator or exposes a source handle. ItemsPar receives Send tasks and a Sync callback. The source and test sweep was static only, without compilation or tests.",
+    "H356 found no remaining production casts. Test casts remain. The public compress_chunk result and the reusable buffer passed to ZstdEncoder::compress_into still require blaze_own::Vec. The decoder also returns that type. The reusable buffer avoids retaining a fresh compressed allocation per record in bump storage. Reviewed callers and teardown by source inspection only, without compilation or tests."
   ]
 }

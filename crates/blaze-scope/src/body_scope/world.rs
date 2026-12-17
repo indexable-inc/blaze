@@ -10,6 +10,7 @@
 #![blaze::sans_io]
 
 use blaze_id::{CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::Alloc;
 use blaze_surface::{CrateRootBuilder, ItemKind, ModuleInfo, Namespace, ScopeBuilder};
 
@@ -116,7 +117,7 @@ impl HeadNames for BodyWorld<'_, '_> {
                 },
                 At::File(_) => self.krate.outline_at(*at)?.1,
             };
-            return Some(outline.items().get(it.item.0 as usize)?.detail.kind());
+            return Some(outline.items().get(it.item.at())?.detail.kind());
         }
         OwnNames(self.krate).item_kind(key)
     }
@@ -172,7 +173,7 @@ impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRea
     fn textual_prefix(self, len: u32, name: &'s str) -> Option<Option<(ItemKey, blaze_surface::MacroShapes)>> {
         match self {
             RecordBodyScopeRead::Built(s) => {
-                let prefix = s.textual.get(..len as usize)?;
+                let prefix = s.textual.get(..idx(len))?;
                 Some(prefix.iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes)))
             }
             RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'a> as crate::names::ScopeRead<'a, &'s str>>::textual_prefix(v, len, name),

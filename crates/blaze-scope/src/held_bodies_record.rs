@@ -275,8 +275,8 @@ pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Allo
 /// Computes the byte offset of `sub` inside `whole` using pointer arithmetic, verifying that
 /// `sub` is a sub-slice of `whole`.
 fn subslice_span(whole: &str, sub: &str) -> Option<(u32, u32)> {
-    let base = whole.as_ptr() as usize;
-    let ptr = sub.as_ptr() as usize;
+    let base = whole.as_ptr().addr();
+    let ptr = sub.as_ptr().addr();
     let start = ptr.checked_sub(base)?;
     let end = start.checked_add(sub.len())?;
     if end > whole.len() {

@@ -51,6 +51,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::AtomicU64;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::{Alloc, Arena, Bump};
 use blaze_own::cap::Vec;
 use blaze_surface::{
@@ -507,7 +508,7 @@ pub(crate) fn peek_reaches(bytes: &[u8]) -> Result<(CrateItemKey, &[[u8; KEY]]),
         return Err(RecordRead::NotThisRecord);
     }
     let field = field_of(REACHES);
-    let (count, at) = (le32(bytes, field) as usize, le32(bytes, field + 4) as usize);
+    let (count, at) = (idx(le32(bytes, field)), idx(le32(bytes, field + 4)));
     let keys = count.checked_mul(KEY).and_then(|len| bytes.get(at..at.checked_add(len)?)).ok_or(RecordRead::Past { table: "reaches", at: field })?;
     Ok((CrateItemKey(key_at(bytes, 8).0), blaze_own::pod::must_cast_slice(keys)))
 }
@@ -518,8 +519,8 @@ pub(crate) fn peek_name(bytes: &[u8]) -> Option<(CrateItemKey, &str)> {
     if !is_this(bytes) {
         return None;
     }
-    let strings = le32(bytes, field_of(STRINGS) + 4) as usize;
-    let (at, len) = (le32(bytes, NAME_AT) as usize, le32(bytes, NAME_AT + 4) as usize);
+    let strings = idx(le32(bytes, field_of(STRINGS) + 4));
+    let (at, len) = (idx(le32(bytes, NAME_AT)), idx(le32(bytes, NAME_AT + 4)));
     let start = strings.checked_add(at)?;
     let name = core::str::from_utf8(bytes.get(start..start.checked_add(len)?)?).ok()?;
     Some((CrateItemKey(key_at(bytes, 8).0), name))
@@ -588,7 +589,7 @@ impl Head {
         let mut end = HEADER;
         for (i, &(table, width)) in SECTIONS.iter().enumerate() {
             let field = field_of(i);
-            let (count, at) = (le32(bytes, field) as usize, le32(bytes, field + 4) as usize);
+            let (count, at) = (idx(le32(bytes, field)), idx(le32(bytes, field + 4)));
             if crate::names_record::padded_end(end) != Some(at) {
                 // The section before ends elsewhere: its count (or this offset) is not the
                 // writer's. Named by the section whose rows end there, at its count's field.
@@ -608,7 +609,7 @@ impl Head {
         if errored && sections[DECLARATIONS].0 != 0 {
             return Err(RecordRead::BadByte { at: field_of(DECLARATIONS), what: "declarations in an error record" });
         }
-        let name = (le32(bytes, NAME_AT) as usize, le32(bytes, NAME_AT + 4) as usize);
+        let name = (idx(le32(bytes, NAME_AT)), idx(le32(bytes, NAME_AT + 4)));
         if name.0.checked_add(name.1).map_or(true, |e| e > sections[STRINGS].0) {
             return Err(RecordRead::Past { table: "crate name", at: NAME_AT });
         }
@@ -685,7 +686,7 @@ fn check<'a>(bytes: &'a [u8], holds: Holds) -> Result<Verified<'a>, RecordRead> 
     for i in 0..modules {
         let row = modules_at + i * MODULE_ROW;
         let module = key_at(bytes, row);
-        let (at, len) = (le32(bytes, row + 32) as usize, le32(bytes, row + 36) as usize);
+        let (at, len) = (idx(le32(bytes, row + 32)), idx(le32(bytes, row + 36)));
         if at != scope_end {
             return Err(RecordRead::Misplaced { table: "module scope", at: row + 32 });
         }
@@ -709,13 +710,13 @@ fn check<'a>(bytes: &'a [u8], holds: Holds) -> Result<Verified<'a>, RecordRead> 
         if stored_bloom != want_bloom {
             return Err(RecordRead::BadByte { at: row + 48, what: "module export bloom" });
         }
-        let (first, n) = (le32(bytes, row + 40), le32(bytes, row + 44) as usize);
+        let (first, n) = (le32(bytes, row + 40), idx(le32(bytes, row + 44)));
         if first == NONE {
             if n != 0 {
                 return Err(RecordRead::BadByte { at: row + 44, what: "chain length of a module with no chain" });
             }
         } else {
-            if first as usize != chain_end {
+            if idx(first) != chain_end {
                 return Err(RecordRead::Misplaced { table: "chain keys", at: row + 40 });
             }
             chain_end = chain_end.checked_add(n).filter(|e| *e <= chain_keys).ok_or(RecordRead::Past { table: "chain keys", at: row + 44 })?;
@@ -733,14 +734,14 @@ fn check<'a>(bytes: &'a [u8], holds: Holds) -> Result<Verified<'a>, RecordRead> 
     let mut variant_end = 0usize;
     for i in 0..enums {
         let row = enums_at + i * ENUM_ROW;
-        let (first, count) = (le32(bytes, row + 32) as usize, le32(bytes, row + 36) as usize);
+        let (first, count) = (idx(le32(bytes, row + 32)), idx(le32(bytes, row + 36)));
         if first != variant_end {
             return Err(RecordRead::Misplaced { table: "variant rows", at: row + 32 });
         }
         variant_end = first.checked_add(count).filter(|e| *e <= variants).ok_or(RecordRead::Past { table: "variant rows", at: row + 36 })?;
         for k in first..variant_end {
             let v = variants_at + k * VARIANT_ROW;
-            text("variant name", v + 32, le32(bytes, v + 32) as usize, le32(bytes, v + 36) as usize)?;
+            text("variant name", v + 32, idx(le32(bytes, v + 32)), idx(le32(bytes, v + 36)))?;
             flag(bytes, v + 40, "variant record flag")?;
             zeros(bytes, v + 41..v + VARIANT_ROW, "variant row pad")?;
         }
@@ -752,7 +753,7 @@ fn check<'a>(bytes: &'a [u8], holds: Holds) -> Result<Verified<'a>, RecordRead> 
     let (macros, macros_at) = head.sections[MACROS];
     for i in 0..macros {
         let row = macros_at + i * MACRO_ROW;
-        text("macro name", row + 64, le32(bytes, row + 64) as usize, le32(bytes, row + 68) as usize)?;
+        text("macro name", row + 64, idx(le32(bytes, row + 64)), idx(le32(bytes, row + 68)))?;
         flag(bytes, row + 88, "macro export flag")?;
         flag(bytes, row + 89, "macro local-inner flag")?;
         let extra = bytes[row + 91];
@@ -777,7 +778,7 @@ fn check<'a>(bytes: &'a [u8], holds: Holds) -> Result<Verified<'a>, RecordRead> 
             _ => return Err(RecordRead::BadByte { at: row + 90, what: "macro body tag" }),
         };
         for (used, field) in [(uses_a, row + 72), (uses_b, row + 80)] {
-            let (at, len) = (le32(bytes, field) as usize, le32(bytes, field + 4) as usize);
+            let (at, len) = (idx(le32(bytes, field)), idx(le32(bytes, field + 4)));
             if used {
                 text("macro text", field, at, len)?;
             } else if (at, len) != (0, 0) {
@@ -836,7 +837,7 @@ impl<'a, const WORDS: usize> ModuleBitmap<'a, WORDS> {
     /// Creates a fresh zeroed verification bitmap bound to `bytes` (touches 0 bytes of `bytes`).
     pub fn for_bytes(bytes: &'a [u8]) -> Self {
         Self {
-            addr: bytes.as_ptr() as usize,
+            addr: bytes.as_ptr().addr(),
             len: bytes.len(),
             words: [const { AtomicU64::new(0) }; WORDS],
             _bytes: PhantomData,
@@ -844,7 +845,7 @@ impl<'a, const WORDS: usize> ModuleBitmap<'a, WORDS> {
     }
 
     fn slice_for(&self, bytes: &[u8]) -> &[AtomicU64] {
-        if bytes.as_ptr() as usize == self.addr && bytes.len() == self.len {
+        if bytes.as_ptr().addr() == self.addr && bytes.len() == self.len {
             &self.words
         } else {
             &[]
@@ -948,20 +949,20 @@ impl CheckedHead {
     /// slice identity `(addr, len)`.
     pub fn check(bytes: &[u8]) -> Result<CheckedHead, RecordRead> {
         let head = check(bytes, Holds::Exports)?.head;
-        Ok(CheckedHead { head, addr: bytes.as_ptr() as usize, len: bytes.len(), full: true })
+        Ok(CheckedHead { head, addr: bytes.as_ptr().addr(), len: bytes.len(), full: true })
     }
 
     /// Checks only the header, section bounds, and crate name UTF-8 in O(1) (rule 74), deferring
     /// per-module `ScopeView::read` checks until accessed.
     pub fn check_header(bytes: &[u8]) -> Result<CheckedHead, RecordRead> {
         let head = check_header_only(bytes)?.head;
-        Ok(CheckedHead { head, addr: bytes.as_ptr() as usize, len: bytes.len(), full: false })
+        Ok(CheckedHead { head, addr: bytes.as_ptr().addr(), len: bytes.len(), full: false })
     }
 
     /// Recheck the current borrow. A buffer can be modified or replaced at the same address
     /// between calls, so the cached address and length alone cannot justify unchecked reads.
     pub fn rebind<'a>(self, bytes: &'a [u8]) -> Option<Verified<'a>> {
-        if bytes.as_ptr() as usize != self.addr || bytes.len() != self.len {
+        if bytes.as_ptr().addr() != self.addr || bytes.len() != self.len {
             return None;
         }
         let proof = if self.full { Verified::check(bytes) } else { Verified::check_header(bytes) }.ok()?;
@@ -1065,10 +1066,10 @@ impl<'a> DepRecord<'a> {
     fn view(&self, module: ItemKey, exports_only: bool) -> Option<ScopeView<'a>> {
         let bytes: &'a [u8] = self.bytes;
         let (count, at) = self.head.sections[MODULES];
-        let idx = find_row(bytes, at, MODULE_ROW, count, module)?;
-        let row = at + idx * MODULE_ROW;
-        let rel = le32(bytes, row + 32) as usize;
-        let len = le32(bytes, row + 36) as usize;
+        let index = find_row(bytes, at, MODULE_ROW, count, module)?;
+        let row = at + index * MODULE_ROW;
+        let rel = idx(le32(bytes, row + 32));
+        let len = idx(le32(bytes, row + 36));
         if rel.checked_add(len).map_or(true, |end| end > self.head.sections[BLOB].0) {
             return None;
         }
@@ -1079,7 +1080,7 @@ impl<'a> DepRecord<'a> {
         let reopen = || unsafe { ScopeView::trusted(part) };
         match self.mode {
             CheckMode::Full(_) => Some(reopen()),
-            CheckMode::Lazy(words) => verify_module(words, idx, || {
+            CheckMode::Lazy(words) => verify_module(words, index, || {
                 ScopeView::read(part).ok().filter(|view| {
                     view.module() == module && (!exports_only || (view.textual().next().is_none() && view.marks().next().is_none()))
                 })
@@ -1137,7 +1138,7 @@ impl<'a> DepRecord<'a> {
     pub fn variants(&self, owner: ItemKey) -> Option<Variants<'a>> {
         let bytes: &'a [u8] = self.bytes;
         let row = self.row(ENUMS, owner)?;
-        let (first, count) = (le32(bytes, row + 32) as usize, le32(bytes, row + 36) as usize);
+        let (first, count) = (idx(le32(bytes, row + 32)), idx(le32(bytes, row + 36)));
         let end_variants = first.checked_add(count)?;
         if end_variants > self.head.sections[VARIANTS].0 {
             return None;
@@ -1148,8 +1149,8 @@ impl<'a> DepRecord<'a> {
             for k in 0..count {
                 let v = rows_at.checked_add(k.checked_mul(VARIANT_ROW)?)?;
                 flag(bytes, v + 40, "variant record flag").ok()?;
-                let at = le32(bytes, v + 32) as usize;
-                let len = le32(bytes, v + 36) as usize;
+                let at = idx(le32(bytes, v + 32));
+                let len = idx(le32(bytes, v + 36));
                 if at.checked_add(len).map_or(true, |end| end > strings_len) {
                     return None;
                 }
@@ -1176,7 +1177,7 @@ impl<'a> DepRecord<'a> {
 
     fn macro_at(&self, row: usize) -> Option<MacroSrc<'a>> {
         let bytes: &'a [u8] = self.bytes;
-        let range = |field: usize| self.checked_text(le32(bytes, field) as usize, le32(bytes, field + 4) as usize);
+        let range = |field: usize| self.checked_text(idx(le32(bytes, field)), idx(le32(bytes, field + 4)));
         let extra = bytes[row + 91];
         let body = match bytes[row + 90] {
             0 => MacroBody::Rules(range(row + 72)?),

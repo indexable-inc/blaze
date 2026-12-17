@@ -4,7 +4,8 @@
 
 #![blaze::sans_io]
 
-use blaze_own::Alloc;
+use blaze_own::blaze_int::idx;
+use blaze_own::{Alloc, Int};
 
 use crate::GuardedVec;
 
@@ -82,7 +83,7 @@ fn range(h: u64, n: u32) -> u32 {
 #[inline]
 fn slot(h: u64, pilot: u32, n: u32) -> usize {
     let salt = (u64::from(pilot) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    range(mix(h ^ salt), n) as usize
+    idx(range(mix(h ^ salt), n))
 }
 
 // A byte usually suffices. Near full occupancy even a singleton can need thousands
@@ -165,10 +166,10 @@ fn place(
 
     let mut free = 0;
     for bucket in buckets.iter() {
-        let start = bucket.start as usize;
-        let group = members.get(start..start.checked_add(bucket.len as usize)?)?;
+        let start = idx(bucket.start);
+        let group = members.get(start..start.checked_add(idx(bucket.len))?)?;
         let first = group.first()?;
-        let pilot = pilots.get_mut(first.bucket as usize)?;
+        let pilot = pilots.get_mut(idx(first.bucket))?;
         // A singleton can use the first remaining slot directly after the byte trials.
         // Larger buckets try further deterministic seeds, then rebuild with a new hash.
         let limit = if group.len() == 1 { 256 } else { 1 << 16 };
@@ -239,12 +240,12 @@ impl<'a> CompactSymbolIndex<'a> {
     }
 
     pub fn try_build(entries: &[CompactSymbolEntry], scratch: Alloc<'_>, out: Alloc<'a>) -> Result<Self, IndexError> {
-        if entries.len() > DIRECT as usize {
+        if entries.len() > idx(DIRECT) {
             return Err(IndexError::TooManyEntries);
         }
         let mut order = GuardedVec::with_capacity_in(entries.len(), scratch);
         let len = u32::try_from(entries.len()).map_err(|_| IndexError::TooManyEntries)?;
-        let entry_at = |i: u32| entries.get(i as usize);
+        let entry_at = |i: u32| entries.get(idx(i));
         order.extend(0..len);
         order.sort_unstable_by_key(|&i| (entry_at(i).map(CompactSymbolEntry::key), i));
         order.dedup_by_key(|i| entry_at(*i).map(CompactSymbolEntry::key));
@@ -261,8 +262,8 @@ impl<'a> CompactSymbolIndex<'a> {
             }
         }
 
-        let bucket_count = u32::try_from((n as u64 * 5 + 15) / 16).map_err(|_| IndexError::TooManyEntries)?;
-        let count = bucket_count as usize;
+        let bucket_count = u32::try_from((n.widen_to::<u64>() * 5 + 15) / 16).map_err(|_| IndexError::TooManyEntries)?;
+        let count = idx(bucket_count);
         let mut members = GuardedVec::with_capacity_in(n, scratch);
         let mut buckets = GuardedVec::with_capacity_in(count, scratch);
         let mut pilots = GuardedVec::with_capacity_in(count, scratch);
@@ -335,7 +336,7 @@ impl<'a> CompactSymbolIndex<'a> {
             let group = b >> GROUP_BITS;
             // The prefix counts earlier groups. Exclude b itself from the local rank.
             let before = self.pilots.get(group * GROUP..b)?.iter().filter(|&&p| p == ESCAPE).count();
-            let prefix = *self.prefixes.get(group)? as usize;
+            let prefix = idx(*self.prefixes.get(group)?);
             self.seeds.get(prefix.checked_add(before)?).copied()
         } else {
             Some(u32::from(byte))
@@ -347,10 +348,10 @@ impl<'a> CompactSymbolIndex<'a> {
             return None;
         }
         let h = hash(parent_mod, name_sym, ns, self.seed);
-        let b = range(h, u32::try_from(self.pilots.len()).ok()?) as usize;
+        let b = idx(range(h, u32::try_from(self.pilots.len()).ok()?));
         let pilot = self.pilot(b)?;
         let at = if pilot & DIRECT != 0 {
-            (pilot & !DIRECT) as usize
+            idx(pilot & !DIRECT)
         } else {
             slot(h, pilot, u32::try_from(self.len()).ok()?)
         };
@@ -379,7 +380,7 @@ impl<'a> CompactSymbolIndex<'a> {
     /// and scan only for this reverse query, avoiding a second id table.
     pub fn row(&self, item_id: u32) -> Option<ItemIndexRow> {
         let at = match self.dense_base {
-            Some(base) => item_id.checked_sub(base)? as usize,
+            Some(base) => idx(item_id.checked_sub(base)?),
             None => self.item_ids.iter().position(|&id| id == item_id)?,
         };
         self.rows.get(at).copied()
@@ -390,7 +391,7 @@ impl<'a> CompactSymbolIndex<'a> {
         let at = self.candidate(parent_mod, name_sym, ns)?;
         let id = *self.item_ids.get(at)?;
         let row = match self.dense_base {
-            Some(base) => id.checked_sub(base)? as usize,
+            Some(base) => idx(id.checked_sub(base)?),
             None => at,
         };
         Some((id, *self.rows.get(row)?))

@@ -85,7 +85,7 @@ pub fn impl_rows_digest(body: &BodyScope<'_>, rows: &[ImplRow]) -> ContentId {
                 h.update(&[1]).update(&count(b.len())).update(b);
             }
             Filing::Not(why) => {
-                h.update(&[0, why as u8]);
+                h.update(&[0, why.byte()]);
             }
         }
         // `body.impls` is sorted by `key` (`BodyScope::impls`); binary search avoids O(I^2) scan.

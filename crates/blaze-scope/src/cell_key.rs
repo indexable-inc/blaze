@@ -17,7 +17,8 @@ use core::hash::Hasher as _;
 use blaze_hash::{FixedHasher, FixedState, Map, MapOpts};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Domain, Hasher};
-use blaze_own::Alloc;
+use blaze_own::blaze_int::idx;
+use blaze_own::{Alloc, Int};
 use blaze_surface::Namespace;
 
 use crate::guarded::GuardedVec;
@@ -60,7 +61,7 @@ pub(crate) fn tagged_digest(domain: &Domain, tag: u8, prefix: &[u8], payload: &[
 /// The key of the cell `(ns, name)`: the one function every names kind and the drive's `part`
 /// use.
 pub fn cell_key(ns: Namespace, name: &str) -> CellKey {
-    let id = tagged_digest(&CELL, ns as u8, &(name.len() as u64).to_le_bytes(), name.as_bytes());
+    let id = tagged_digest(&CELL, ns.byte(), &name.len().widen_to::<u64>().to_le_bytes(), name.as_bytes());
     let mut out = [0u8; 16];
     out.copy_from_slice(&id.0[..16]);
     CellKey(out)
@@ -137,8 +138,8 @@ impl<'a> BindingKeys<'a> {
         let mut at = self.heads.get(&print).copied();
         let mut last: Option<u32> = None;
         while let Some(i) = at {
-            let row = &self.rows[i as usize];
-            let (s, e) = (row.at as usize, row.at as usize + row.len as usize);
+            let row = &self.rows[idx(i)];
+            let (s, e) = (idx(row.at), idx(row.at) + idx(row.len));
             if row.module == module && row.ns == ns && &self.names[s..e] == name.as_bytes() {
                 return BindingKey { key: row.key, fresh: false };
             }
@@ -156,7 +157,7 @@ impl<'a> BindingKeys<'a> {
         self.names.extend_from_slice(name.as_bytes());
         self.rows.push(BindingRow { module, ns, at: start, len, key, next: None });
         match last {
-            Some(prev) => self.rows[prev as usize].next = Some(slot),
+            Some(prev) => self.rows[idx(prev)].next = Some(slot),
             None => {
                 self.heads.insert(print, slot);
             }
@@ -190,7 +191,7 @@ impl<'a> BindingKeys<'a> {
 fn fingerprint(module: ItemKey, ns: Namespace, name: &str) -> u64 {
     let mut h = FixedHasher::default();
     h.write(&module.0.0);
-    h.write_u8(ns as u8);
+    h.write_u8(ns.byte());
     h.write(name.as_bytes());
     h.finish()
 }
@@ -353,6 +354,16 @@ pub enum Section {
     Expansions = 3,
 }
 
+impl Section {
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            Section::Names => 1,
+            Section::Items => 2,
+            Section::Expansions => 3,
+        }
+    }
+}
+
 impl NameCell {
     /// The cell's key: the first 16 bytes of BLAKE3 in [`KEY_DOMAIN`] over a tag, the key it is
     /// about, and for a binding its name's [`cell_key`].
@@ -365,7 +376,7 @@ impl NameCell {
             NameCell::Item { key } => tagged_digest(&KEYS, 5, &[], &key.0.0),
             NameCell::Members { owner } => tagged_digest(&KEYS, 6, &[], &owner.0.0),
             NameCell::Expansion { call } => tagged_digest(&KEYS, 7, &[], &call.0.0),
-            NameCell::Whole { krate, section } => tagged_digest(&KEYS, 8, &[section as u8], &krate),
+            NameCell::Whole { krate, section } => tagged_digest(&KEYS, 8, &[section.byte()], &krate),
             NameCell::MemberOf { member } => tagged_digest(&KEYS, 9, &[], &member.0.0),
             NameCell::VariantOf { variant } => tagged_digest(&KEYS, 10, &[], &variant.0.0),
             NameCell::Beginning { first } => tagged_digest(&KEYS, 11, &[], &first),

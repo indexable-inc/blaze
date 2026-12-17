@@ -25,8 +25,9 @@ use blaze_hash::HashMap;
 use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::Hasher;
+use blaze_own::blaze_int::idx as wide;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Bump, Int};
 use blaze_surface::{
     AttrKind, BuiltinAttr, BuiltinDerive, CallRole, CallShape, ChildModDecl, CrateRootBuilder, CrateRootHead, DeclaredItem,
     DeclsBuilder, Def, DefKind, Dep, Edition, ExternCrateDecl, ExternTarget, Item, ItemDetail, ItemIndex, ItemKind,
@@ -357,7 +358,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
     /// digests whichever constructor made them.
     pub fn digest(&self) -> ContentId {
         let mut hasher = Hasher::new(CFG_DOMAIN);
-        hasher.update(&(self.atoms.len() as u64).to_le_bytes());
+        hasher.update(&self.atoms.len().widen_to::<u64>().to_le_bytes());
         for (name, value) in self.atoms.iter() {
             hasher.part(name.as_bytes());
             match value {
@@ -3545,7 +3546,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
     /// extern block's).
     fn item(&mut self, idx: ItemIndex, item: &Item) -> bool {
         let text = self.text;
-        let Some(whole) = text.get(item.range.start as usize..item.range.end as usize) else {
+        let Some(whole) = text.get(item.range.to_usize()) else {
             self.note(LowerNoteKind::ItemNotRead, item.range.start, "item outside fragment text");
             return false;
         };
@@ -3637,7 +3638,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // (attr-order-1): the derives before the next name, the names up to the next derive, the
         // keep call; the keep call's own fragment (`kept`) goes on from there, and once every
         // name is answered the item is lowered here with the derives written after the last.
-        let answered = self.kept.map_or(0, |n| n as usize);
+        let answered = self.kept.map_or(0, wide);
         if answered > attrs.others.len() {
             self.note(LowerNoteKind::ItemNotRead, at, "kept attribute count exceeds item attributes");
             return false;
@@ -4053,7 +4054,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         let written_by = parent.is_none().then_some(self.owner);
         let mut members = GuardedVec::new_in(self.alloc);
         for (idx, item) in outline.children(parent) {
-            let Some(whole) = text.get(item.range.start as usize..item.range.end as usize) else {
+            let Some(whole) = text.get(item.range.to_usize()) else {
                 self.note(LowerNoteKind::ItemNotRead, item.range.start, "member outside fragment text");
                 continue;
             };

@@ -19,6 +19,7 @@
 
 use blaze_expand::origin_column::{ColumnError, InputShape, OriginColumn, OriginsRef, TextMark, input_places};
 use blaze_id::{ContentId, ItemKey};
+use blaze_own::blaze_int::idx;
 use blaze_own::{Alloc, Bump};
 use blaze_own::cap::Vec;
 use crate::guarded::{GuardedVec, guard};
@@ -42,7 +43,7 @@ pub struct CallInText {
 /// Where `part` (a slice of `text`) starts in `text`; `None` when it is not a slice of it. Safe
 /// address arithmetic only: both are borrowed `str`s, compared as addresses, never read through.
 pub fn offset_in(text: &str, part: &str) -> Option<u32> {
-    let (base, at) = (text.as_ptr() as usize, part.as_ptr() as usize);
+    let (base, at) = (text.as_ptr().addr(), part.as_ptr().addr());
     let offset = at.checked_sub(base)?;
     if offset.checked_add(part.len())? > text.len() {
         return None;
@@ -129,7 +130,7 @@ pub fn write_bytes<'a>(
         let capacity = column.rows().len().checked_mul(blaze_expand::origin_column::ROW)
             .and_then(|rows| rows.checked_add(column_at))
             .and_then(|len| len.checked_add(8))
-            .filter(|&len| len <= isize::MAX as usize)
+            .filter(|&len| len <= (usize::MAX >> 1))
             .ok_or(OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: column.rows().len() } })?;
         let mut out = guard(Vec::with_capacity(capacity), alloc);
         out.0.extend_from_slice(&tag.to_le_bytes());
@@ -228,8 +229,8 @@ pub fn column_of<'a>(
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut roots = roots.iter().peekable();
     for (place, &(start, end, token)) in places.iter().enumerate() {
-        let (token, start, end) = (token as usize, start as usize, end as usize);
-        let root = roots.next_if(|(at, _)| *at as usize == place).map(|(_, krate)| *krate);
+        let (token, start, end) = (idx(token), idx(start), idx(end));
+        let root = roots.next_if(|(at, _)| idx(*at) == place).map(|(_, krate)| *krate);
         let origin = origins.get(token).and_then(|origin| origin.token_origin())
             .ok_or(OriginsError::Places { call, tokens: count(origins.len()), places: count(places.len()) })?;
         // Paired `$` + `crate` takes the context of the keyword.
@@ -237,7 +238,7 @@ pub fn column_of<'a>(
         let ctx = stream.tokens().get(last)
             .ok_or(OriginsError::Places { call, tokens: count(stream.len()), places: count(places.len()) })?.ctx;
         let mark = if let Some(index) = ctx.node() {
-            let slot = marks.get_mut(index as usize)
+            let slot = marks.get_mut(idx(index))
                 .ok_or(OriginsError::Places { call, tokens: count(stream.len()), places: count(places.len()) })?;
             if slot.is_none() {
                 *slot = stream.text_mark_of(ctx, this);
@@ -317,7 +318,7 @@ fn call_len(bytes: &[u8]) -> Result<usize, OriginsError> {
         return Err(OriginsError::Short { len: bytes.len(), want: FIXED });
     }
     // The path's length is the sixth word after the 40 bytes of tag, file and calling call.
-    let path_len = u32_at(bytes, 40 + 4 * 5) as usize;
+    let path_len = idx(u32_at(bytes, 40 + 4 * 5));
     let column_at = path_len.checked_add(FIXED + 3)
         .ok_or(OriginsError::Short { len: bytes.len(), want: usize::MAX })? & !3;
     if bytes.len() < column_at {
@@ -389,7 +390,7 @@ impl<'s> CallView<'s> {
             1 => true,
             w => return Err(OriginsError::Head { what: "implicit flag", word: w }),
         };
-        let name_end = FIXED + word(5) as usize;
+        let name_end = FIXED + idx(word(5));
         let macro_name = core::str::from_utf8(&bytes[FIXED..name_end]).map_err(|_| OriginsError::Head { what: "macro path (not UTF-8)", word: word(5) })?;
         Ok(CallView { text, item: ItemIndex(word(0)), input_start: word(1), input_len: word(2), shape, implicit, macro_name })
     }
