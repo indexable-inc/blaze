@@ -344,10 +344,10 @@ fn every_rules_file_has_a_test() -> TestResult {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(rules_dir())? {
         let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "astlog")
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            found.push(stem.to_owned());
+        if path.extension().is_some_and(|e| e == "astlog") {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                found.push(stem.to_owned());
+            }
         }
     }
     found.sort();

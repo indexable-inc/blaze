@@ -70,7 +70,13 @@ pub fn load_home_pkg_index_bytes<'f>(
             return None;
         }
     };
-    let leaf = Path::new(PKG_INDEX_NAME).expect("fixed package index filename");
+    let leaf = match Path::new(PKG_INDEX_NAME) {
+        Ok(path) => path,
+        Err(err) => {
+            bstd::error::ignored(err, Ignore::PkgIndexIo);
+            return None;
+        }
+    };
     let len = match blaze_dir.stat(cx, &leaf) {
         Ok(Some(meta)) if !meta.dir => match usize::try_from(meta.len) {
             Ok(len) if len <= MAX_INDEX_BYTES => len,

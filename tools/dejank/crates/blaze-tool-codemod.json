@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-codemod",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -23,6 +23,17 @@
       "files": [
         "crates/blaze-tool-codemod/src/codemod_command.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Replace unchecked path slicing and expand finite-enum CLI error match",
+      "mechanism": "Replaced unchecked path slicing with checked prefix removal in resolve_target_scope and explicitly matched every CliError variant in run.",
+      "files": [
+        "crates/blaze-tool-codemod/src/codemod_command.rs",
+        "crates/blaze-tool-codemod/src/main.rs"
+      ]
     }
   ],
   "open": [],
@@ -33,6 +44,7 @@
   },
   "conclusions": [
     "All H41 P1 target, walk, UTF-8, atomic-write, and help issues fixed (#3924).",
-    "Absolute file/directory detection and trailing-slash file-target rejection closed in H91 (#3948); zero open P0/P1 findings."
+    "Absolute file/directory detection and trailing-slash file-target rejection closed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit closed remaining unchecked slicing and finite-enum wildcard matching (#4048)."
   ]
 }

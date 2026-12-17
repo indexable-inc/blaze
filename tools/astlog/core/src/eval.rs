@@ -66,18 +66,20 @@ impl<'a> TreeFacts<'a> {
     /// above `node` (comments and `@...` attributes) is searched. Bounded to that block, not the
     /// whole file.
     fn attached_has_descendant(&self, node: NodeRef, kind: &str, text: &str) -> bool {
-        let file = &self.corpus.files[node.file];
-        let Some(parent) = file.nodes[node.node].parent else {
+        let Some((file, current, _)) = self.corpus.lookup(node) else {
             return false;
         };
-        let node_kind = file.nodes[node.node].kind;
+        let Some(parent) = current.parent else {
+            return false;
+        };
+        let node_kind = current.kind;
         // Preorder node table: a node's preceding siblings have lower indices, and everything
         // between `parent` and `node` is inside `parent`. Walk backward, considering only direct
         // children of `parent`.
-        let mut index = node.node;
-        while index > parent {
-            index -= 1;
-            let info = &file.nodes[index];
+        for (index, info) in file.nodes.iter().enumerate().take(node.node).rev() {
+            if index < parent {
+                break;
+            }
             if info.parent != Some(parent) {
                 continue; // a descendant of an earlier sibling, skip
             }
@@ -97,18 +99,16 @@ impl<'a> TreeFacts<'a> {
     /// `root`'s subtree: in the preorder node table the strict descendants are the contiguous
     /// nodes after `root` whose start is within `root`'s byte span.
     fn has_descendant(&self, root: NodeRef, kind: &str, text: &str) -> bool {
-        let file = &self.corpus.files[root.file];
-        let root_end = file.nodes[root.node].end;
-        let mut index = root.node + 1;
-        while index < file.nodes.len() {
-            let info = &file.nodes[index];
-            if info.start >= root_end {
+        let Some((file, current, _)) = self.corpus.lookup(root) else {
+            return false;
+        };
+        for info in file.nodes.iter().skip(root.node + 1) {
+            if info.start >= current.end {
                 break; // past root's subtree
             }
-            if info.kind == kind && &file.text[info.start..info.end] == text {
+            if info.kind == kind && file.text.get(info.start..info.end) == Some(text) {
                 return true;
             }
-            index += 1;
         }
         false
     }
@@ -164,7 +164,8 @@ impl Facts for TreeFacts<'_> {
     }
 
     fn parent(&self, node: NodeRef) -> Option<NodeRef> {
-        self.corpus.node_info(node).parent.map(|parent| NodeRef { file: node.file, node: parent })
+        let parent = self.corpus.lookup(node)?.1.parent?;
+        (parent < node.node).then_some(NodeRef { file: node.file, node: parent })
     }
 
     fn kind(&self, node: NodeRef) -> Cow<'_, str> {
@@ -176,12 +177,12 @@ impl Facts for TreeFacts<'_> {
     }
 
     fn span(&self, node: NodeRef) -> Option<(usize, Range<usize>)> {
-        let info = self.corpus.node_info(node);
+        let (_, info, _) = self.corpus.lookup(node)?;
         Some((node.file, info.start..info.end))
     }
 
     fn path(&self, file: usize) -> Cow<'_, str> {
-        self.corpus.files[file].path.to_string_lossy()
+        self.corpus.files.get(file).map_or(Cow::Borrowed(""), |f| f.path.to_string_lossy())
     }
 }
 
@@ -193,12 +194,33 @@ fn materialize(
     line: usize,
     remaining: usize,
 ) -> Result<Vec<Row<NodeRef>>, Error> {
-    if has_predicate(&m.query) {
-        return Err(SourceError::PredicateUnsupported { line }).map_err(Into::into);
-    }
+    let depth = query_depth(&m.query, line)?;
     let language = m.lang.to_tree_sitter();
-    let query = tree_sitter::Query::new(&language, &m.query)
-        .map_err(|source| SourceError::Query { line, source })?;
+    let compile = || tree_sitter::Query::new(&language, &m.query);
+    let compiled = if depth <= 512 {
+        compile()
+    } else {
+        // Allow deep queries without relying on the caller's stack size.
+        let stack = depth.checked_mul(4096).and_then(|n| n.checked_add(2 * 1024 * 1024))
+            .ok_or_else(|| Error::Dsl {
+                line,
+                message: "tree-sitter query stack too large".to_owned(),
+            })?;
+        std::thread::scope(|scope| {
+            let parser = std::thread::Builder::new()
+                .stack_size(stack)
+                .spawn_scoped(scope, compile)
+                .map_err(|source| Error::Dsl {
+                    line,
+                    message: format!("cannot start tree-sitter query parser: {source}"),
+                })?;
+            parser.join().map_err(|_| Error::Dsl {
+                line,
+                message: "tree-sitter query parser failed".to_owned(),
+            })
+        })?
+    };
+    let query = compiled.map_err(|source| SourceError::Query { line, source })?;
     let names = query.capture_names();
     let mut rows = Vec::new();
     for (file_index, file) in corpus.files.iter().enumerate() {
@@ -227,7 +249,10 @@ fn materialize(
                     });
                 };
                 // A quantified capture contributes its first node per match.
-                if row[column].is_some() {
+                let slot = row.get_mut(column).ok_or_else(|| Error::Internal {
+                    what: format!("missing capture column {column} at rules:{line}"),
+                })?;
+                if slot.is_some() {
                     continue;
                 }
                 let node = file.node_index(capture.node.id()).ok_or_else(|| {
@@ -235,7 +260,7 @@ fn materialize(
                         what: format!("query capture `{name}` missing from the node table"),
                     }
                 })?;
-                row[column] = Some(Value::Node(NodeRef { file: file_index, node }));
+                *slot = Some(Value::Node(NodeRef { file: file_index, node }));
             }
             let row = row
                 .into_iter()
@@ -266,27 +291,71 @@ fn materialize(
     Ok(rows)
 }
 
-/// Detect `#` predicate syntax outside string literals and `;` comments (tree-sitter query
-/// comments run to end of line).
-fn has_predicate(query: &str) -> bool {
+/// Tree-sitter takes a u32 length and recursively parses groups, alternatives
+/// and field prefixes, even in queries it will ultimately reject.
+fn query_depth(query: &str, line: usize) -> Result<usize, Error> {
+    if u32::try_from(query.len()).is_err() {
+        return Err(Error::Dsl { line, message: "tree-sitter query too long".to_owned() });
+    }
+    // QueryStep.depth is u16 with its maximum reserved for PATTERN_DONE_MARKER.
+    let max_depth = usize::from(u16::MAX) - 1;
+    let mut parents = Vec::new();
+    let mut depth = 0usize;
+    let mut deepest = 0usize;
+    let mut base = 0usize;
+    let mut previous = None;
+    let mut field_target = false;
     let mut in_string = false;
     let mut chars = query.chars();
     while let Some(c) = chars.next() {
-        match c {
-            '"' => in_string = !in_string,
-            '\\' if in_string => {
+        if in_string {
+            if c == '\\' {
                 chars.next();
+            } else if c == '"' {
+                in_string = false;
             }
-            ';' if !in_string => {
+            continue;
+        }
+        match c {
+            ';' => {
                 for c in chars.by_ref() {
                     if c == '\n' {
                         break;
                     }
                 }
+                continue;
             }
-            '#' if !in_string => return true,
+            '#' => return Err(SourceError::PredicateUnsupported { line }.into()),
+            // A legacy dot predicate emits no step, so it cannot be the
+            // target of a field. The native parser assumes a step exists.
+            '.' if field_target => return Err(SourceError::PredicateUnsupported { line }.into()),
+            '(' | '[' => {
+                parents.push(base);
+                depth += 1;
+                base = depth;
+            }
+            ')' | ']' => {
+                base = parents.pop().unwrap_or(0);
+                depth = base;
+            }
+            ':' => depth += 1,
+            '"' => {
+                in_string = true;
+                depth = base;
+            }
+            '_' if previous == Some(':') => depth = base,
+            c if c.is_whitespace() => continue,
             _ => {}
         }
+        deepest = deepest.max(depth);
+        if depth > max_depth {
+            return Err(Error::Dsl {
+                line,
+                message: format!("tree-sitter query nesting exceeds {max_depth}"),
+            });
+        }
+        field_target = c == '(' && previous == Some(':');
+        previous = Some(c);
     }
-    false
+    Ok(deepest)
 }

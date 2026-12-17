@@ -109,9 +109,9 @@ fn parent_dir(exe_path: &str, sep: char) -> Option<&str> {
     let trimmed = exe_path.trim_end_matches(['/', sep]);
     let idx = trimmed.rfind(['/', sep])?;
     if idx == 0 {
-        Some(&trimmed[..1])
+        trimmed.get(..1)
     } else {
-        Some(&trimmed[..idx])
+        trimmed.get(..idx)
     }
 }
 
@@ -153,11 +153,11 @@ pub fn candidate_paths<'a>(
     let beside = [binary_name];
     let under_blaze = ["bin", binary_name];
     let under_user = [blaze_paths::ROOT, "bin", binary_name];
-    let local = exe_path.and_then(|path| parent_dir(path, sep)).map(|dir| (dir, &beside[..]));
+    let local = exe_path.and_then(|path| parent_dir(path, sep)).map(|dir| (dir, beside.as_slice()));
     let home = blaze_home_dir
         .filter(|dir| !dir.is_empty())
-        .map(|dir| (dir, &under_blaze[..]))
-        .or_else(|| user_home_dir.filter(|dir| !dir.is_empty()).map(|dir| (dir, &under_user[..])));
+        .map(|dir| (dir, under_blaze.as_slice()))
+        .or_else(|| user_home_dir.filter(|dir| !dir.is_empty()).map(|dir| (dir, under_user.as_slice())));
 
     // A semicolon inside a quoted Windows directory is part of its name.
     let mut quoted = false;
@@ -180,7 +180,7 @@ pub fn candidate_paths<'a>(
             (!inner.contains('"')).then_some(inner)
         })
         .filter(|dir| !dir.is_empty())
-        .map(|dir| (dir, &beside[..]));
+        .map(|dir| (dir, beside.as_slice()));
     with alloc = alloc {
         let mut paths: Scratch<'a, Guarded<'a, String>> = Scratch::with_capacity(2);
         for (dir, parts) in [local, home].into_iter().flatten() {

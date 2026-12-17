@@ -233,7 +233,7 @@ pub fn score_path_against_query(rel_path: &str, query: &Query<'_>, allow_fuzzy: 
     // `"this is cool"` matching `ThisIsCool.rs`, `this_is_cool.rs`, `THIS_IS_COOL.rs`, `this-is-cool.rs`).
     for phrase in query.phrases.iter() {
         if path_matches_phrase(rel_bytes, phrase.as_bytes(), case_sensitive) {
-            summary.phrase_hits += 1;
+            summary.phrase_hits = summary.phrase_hits.saturating_add(1);
         }
     }
 
@@ -301,7 +301,7 @@ fn score_path_cross_script(rel_path: &str, query: &Query<'_>, term_count: usize)
 
     for phrase in query.phrases.iter() {
         if path_matches_phrase(rel_path.as_bytes(), phrase.as_bytes(), query.case_sensitive) {
-            summary.phrase_hits += 1;
+            summary.phrase_hits = summary.phrase_hits.saturating_add(1);
         }
     }
 
@@ -354,44 +354,7 @@ fn has_term_in_path_simd(
     term: &crate::query::QueryTerm<'_>,
     case_sensitive: bool,
 ) -> bool {
-    if !case_sensitive && term.is_compound_ident && find_token_sequence_span(haystack, term.bytes_raw()).is_some() {
-        return true;
-    }
-    let needle = if case_sensitive { term.bytes_raw() } else { term.bytes_lower() };
-    let nlen = needle.len();
-    if nlen == 0 || haystack.len() < nlen {
-        return false;
-    }
-    let anchor_idx = term.anchor_idx.min(nlen - 1);
-    let anchor_exact = needle[anchor_idx];
-    let same_case = case_sensitive || term.anchor_lo == term.anchor_hi;
-    let mut search_from = anchor_idx;
-    let max_anchor_pos = haystack.len() - (nlen - anchor_idx);
-    while search_from <= max_anchor_pos {
-        let slice = &haystack[search_from..=max_anchor_pos];
-        let rel = if case_sensitive {
-            blaze_memchr::memchr(anchor_exact, slice)
-        } else if same_case {
-            blaze_memchr::memchr(term.anchor_lo, slice)
-        } else {
-            blaze_memchr::memchr2(term.anchor_lo, term.anchor_hi, slice)
-        };
-        let Some(rel_pos) = rel else {
-            return false;
-        };
-        let anchor_pos = search_from + rel_pos;
-        let start = anchor_pos - anchor_idx;
-        let matched = if case_sensitive {
-            &haystack[start..start + nlen] == needle
-        } else {
-            haystack[start..start + nlen].eq_ignore_ascii_case(needle)
-        };
-        if matched {
-            return true;
-        }
-        search_from = anchor_pos + 1;
-    }
-    false
+    crate::simd_scan::has_term_simd(haystack, term, case_sensitive)
 }
 
 /// One raw candidate collected by a worker thread before corpus-wide IDF scoring.
@@ -457,14 +420,16 @@ impl Default for CorpusStats {
 
 impl CorpusStats {
     pub fn merge(&mut self, other: &CorpusStats) {
-        self.total_dirs_scanned += other.total_dirs_scanned;
-        self.total_files_scanned += other.total_files_scanned;
-        self.total_files_read += other.total_files_read;
-        self.total_bytes_read += other.total_bytes_read;
-        self.total_doc_len_sum += other.total_doc_len_sum;
-        for i in 0..MAX_TERMS {
-            self.df_exact[i] += other.df_exact[i];
-            self.df_any[i] += other.df_any[i];
+        self.total_dirs_scanned = self.total_dirs_scanned.saturating_add(other.total_dirs_scanned);
+        self.total_files_scanned = self.total_files_scanned.saturating_add(other.total_files_scanned);
+        self.total_files_read = self.total_files_read.saturating_add(other.total_files_read);
+        self.total_bytes_read = self.total_bytes_read.saturating_add(other.total_bytes_read);
+        self.total_doc_len_sum = self.total_doc_len_sum.saturating_add(other.total_doc_len_sum);
+        for (sum, &count) in self.df_exact.iter_mut().zip(&other.df_exact) {
+            *sum = sum.saturating_add(count);
+        }
+        for (sum, &count) in self.df_any.iter_mut().zip(&other.df_any) {
+            *sum = sum.saturating_add(count);
         }
         if self.hit_limit.is_none() {
             self.hit_limit = other.hit_limit;
@@ -623,7 +588,7 @@ pub fn rank_and_diversify_with_signals<'a>(
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
 ) -> SearchOutcome<'a> {
-    let total_docs = (stats.total_files_scanned + stats.total_dirs_scanned).max(1) as f32;
+    let total_docs = (stats.total_files_scanned.saturating_add(stats.total_dirs_scanned)).max(1) as f32;
     let avg_dl = if stats.total_files_read > 0 {
         (stats.total_doc_len_sum as f32 / stats.total_files_read as f32).max(20.0)
     } else {
@@ -636,11 +601,11 @@ pub fn rank_and_diversify_with_signals<'a>(
     let term_count = query.terms.len().min(MAX_TERMS);
     let mut idf_exact = [1.0f32; MAX_TERMS];
     let mut idf_any = [1.0f32; MAX_TERMS];
-    for i in 0..term_count {
-        let de = stats.df_exact[i] as f32;
-        let da = stats.df_any[i] as f32;
-        idf_exact[i] = bm25_idf(total_docs, de);
-        idf_any[i] = bm25_idf(total_docs, da);
+    for (idf, &df) in idf_exact.iter_mut().zip(&stats.df_exact).take(term_count) {
+        *idf = bm25_idf(total_docs, df as f32);
+    }
+    for (idf, &df) in idf_any.iter_mut().zip(&stats.df_any).take(term_count) {
+        *idf = bm25_idf(total_docs, df as f32);
     }
 
     let sig_clauses = query.significant_clause_count().max(1) as f32;
@@ -760,7 +725,6 @@ pub fn fuse_branches_rrf<'a>(
     let mut index_by_key: Map<OwnString<SharedAlloc<'a>>, usize, FixedState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
     let mut fused: OwnVec<RankedHit<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let mut raw_lexical_best: OwnVec<f32, SharedAlloc<'a>> = OwnVec::new_in(alloc);
 
     for (branch_weight, outcome) in branch_results.iter() {
         let w = if branch_weight.is_finite() && *branch_weight > 0.0 { *branch_weight } else { 1.0 };
@@ -773,11 +737,10 @@ pub fn fuse_branches_rrf<'a>(
             let _ = key.try_push(':');
             let _ = key.try_push_str(hit.rel_path.as_str());
 
-            if let Some(&idx) = index_by_key.get(&key) {
-                let slot = &mut fused.as_mut_slice()[idx];
+            if let Some(slot) = index_by_key.get(&key).and_then(|&idx| fused.as_mut_slice().get_mut(idx)) {
                 slot.breakdown.rrf += rrf_contrib;
-                if hit.breakdown.lexical > raw_lexical_best.as_slice()[idx] {
-                    raw_lexical_best.as_mut_slice()[idx] = hit.breakdown.lexical;
+                if hit.breakdown.lexical > slot.breakdown.lexical {
+                    slot.breakdown.lexical = hit.breakdown.lexical;
                 }
                 if slot.script == ScriptKind::Other && hit.script != ScriptKind::Other {
                     slot.script = hit.script;
@@ -803,17 +766,17 @@ pub fn fuse_branches_rrf<'a>(
                 let idx = fused.len();
                 let mut cloned = clone_hit(hit, alloc);
                 cloned.breakdown.rrf = rrf_contrib;
-                let _ = raw_lexical_best.try_push(hit.breakdown.lexical);
-                let _ = fused.try_push(cloned);
-                let _ = index_by_key.insert(key, idx);
+                if fused.try_push(cloned).is_ok() {
+                    let _ = index_by_key.insert(key, idx);
+                }
             }
         }
     }
 
     // Recompute compressed lexical tie-breaker + behavioral signals across all fused candidates so
     // RRF genuinely governs cross-language fusion regardless of per-branch BM25 scale differences!
-    for (idx, hit) in fused.as_mut_slice().iter_mut().enumerate() {
-        let best_lex = raw_lexical_best.as_slice()[idx];
+    for hit in fused.as_mut_slice().iter_mut() {
+        let best_lex = hit.breakdown.lexical;
         let lexical_norm = if best_lex > 0.0 { 0.5 * ln_f32(1.0 + best_lex) } else { 0.0 };
         let doc_id = doc_id_for_rel_path(signals.root_prefix, hit.rel_path.as_str());
         let (frecency, navboost_vote) = compute_behavioral_signals(signals, doc_id, now_ms);
@@ -914,8 +877,7 @@ fn apply_graph_authority<'a>(
         Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
 
     let has_cochange = !signals.cochange_groups.is_empty();
-    for (i, hit) in scored.iter().take(n).enumerate() {
-        let idx = i as u32;
+    for (idx, hit) in (0u32..).zip(scored.iter().take(n)) {
         if hit.kind == EntryKind::Dir {
             let mut k = OwnString::new_in(alloc);
             let _ = k.try_push_str(hit.rel_path.as_str());
@@ -928,14 +890,14 @@ fn apply_graph_authority<'a>(
     }
 
     // 1. Directory & project-hub edges (`EdgeKind::Parent` + sibling hub links).
-    for (i, hit) in scored.iter().take(n).enumerate() {
-        let src = DocId(i as u32);
+    for (idx, hit) in (0u32..).zip(scored.iter().take(n)) {
+        let src = DocId(idx);
         let (parent, _) = split_path(hit.rel_path.as_str());
         if !parent.is_empty() {
             let mut pk = OwnString::new_in(alloc);
             let _ = pk.try_push_str(parent);
             if let Some(&dir_idx) = dir_to_idx.get(&pk) {
-                if dir_idx != i as u32 {
+                if dir_idx != idx {
                     graph.add_edge(Edge {
                         src,
                         dst: DocId(dir_idx),
@@ -945,7 +907,7 @@ fn apply_graph_authority<'a>(
                 }
             }
             if let Some(&hub_idx) = parent_hub.get(&pk) {
-                if hub_idx != i as u32 {
+                if hub_idx != idx {
                     graph.add_edge(Edge {
                         src,
                         dst: DocId(hub_idx),
@@ -960,14 +922,14 @@ fn apply_graph_authority<'a>(
                     });
                 }
             } else {
-                let _ = parent_hub.insert(pk, i as u32);
+                let _ = parent_hub.insert(pk, idx);
             }
         }
         if !hit.project_bucket.is_empty() && hit.project_bucket.as_str() != "." {
             let mut pb = OwnString::new_in(alloc);
             let _ = pb.try_push_str(hit.project_bucket.as_str());
             if let Some(&proj_idx) = dir_to_idx.get(&pb) {
-                if proj_idx != i as u32 {
+                if proj_idx != idx {
                     graph.add_edge(Edge {
                         src,
                         dst: DocId(proj_idx),
@@ -1001,8 +963,8 @@ fn apply_graph_authority<'a>(
     }
 
     let pr = graph.compute_pagerank(n, 0.85, 20, 1e-4);
-    for (i, hit) in scored.iter_mut().take(n).enumerate() {
-        let auth = authority_boost(pr.as_slice()[i]) * AUTHORITY_SCALE;
+    for (hit, &rank) in scored.iter_mut().take(n).zip(pr.as_slice()) {
+        let auth = authority_boost(rank) * AUTHORITY_SCALE;
         hit.breakdown.authority = auth;
         let total = combine_signal_total(
             hit.breakdown.lexical,
@@ -1068,7 +1030,7 @@ fn diversify_ranked_hits<'a>(
         }
         let mut sk = OwnString::new_in(alloc);
         let _ = sk.try_push_str(hit.canonical_stem.as_str());
-        let _ = dir_stem_counts.insert(sk, sc + 1);
+        let _ = dir_stem_counts.insert(sk, sc.saturating_add(1));
         let _ = top_dirs.try_push(clone_hit(hit, alloc));
     }
 
@@ -1110,8 +1072,8 @@ fn diversify_ranked_hits<'a>(
             if sc >= stem_cap {
                 increment_map(&mut stem_omitted, hit.canonical_stem.as_str(), alloc);
                 if let Some(&first_i) = stem_first_idx.get(&hit.canonical_stem) {
-                    if first_i < top_results.len() {
-                        top_results.as_mut_slice()[first_i].folded_similar += 1;
+                    if let Some(first) = top_results.as_mut_slice().get_mut(first_i) {
+                        first.folded_similar = first.folded_similar.saturating_add(1);
                     }
                 }
                 let _ = deferred_indices.try_push(idx);
@@ -1224,13 +1186,13 @@ fn score_one(
         // prefix hits use lower `idf_any`!).
         let mut idf_sum = 0.0f32;
         let mut idf_cnt = 0u32;
-        for i in 0..term_count {
+        for (i, (&exact, &any)) in idf_exact.iter().zip(idf_any).take(term_count).enumerate() {
             let bit = 1u64 << i;
             if (pm.exact_term_mask & bit) != 0 {
-                idf_sum += idf_exact[i];
+                idf_sum += exact;
                 idf_cnt += 1;
             } else if (pm.non_exact_term_mask & bit) != 0 {
-                idf_sum += idf_any[i] * 0.65;
+                idf_sum += any * 0.65;
                 idf_cnt += 1;
             }
         }
@@ -1277,17 +1239,20 @@ fn score_one(
         let b = 0.75f32;
         let dl_norm = 1.0 - b + b * (c.doc_len_approx as f32 / avg_dl);
 
-        for (i, hits) in c.term_hits.iter().take(term_count).enumerate() {
+        for ((hits, term), (&exact, &any)) in c.term_hits.iter()
+            .zip(query.terms.iter())
+            .zip(idf_exact.iter().zip(idf_any))
+        {
             if hits.total() == 0 {
                 continue;
             }
-            let stop_scale = (if query.terms[i].is_stopword { 0.25 } else { 1.0 }) * query.terms[i].boost;
+            let stop_scale = (if term.is_stopword { 0.25 } else { 1.0 }) * term.boost;
             let tf = hits.weighted_tf();
             let idf = if hits.exact_word > 0 {
                 any_content_exact = true;
-                idf_exact[i]
+                exact
             } else {
-                idf_any[i] * 0.65
+                any * 0.65
             };
             let bm25 = idf * (tf * (k1 + 1.0)) / (tf + k1 * dl_norm);
             content_score += bm25 * stop_scale;
@@ -1402,7 +1367,7 @@ fn increment_map<'a>(
     let mut probe = OwnString::new_in(alloc);
     let _ = probe.try_push_str(key);
     if let Some(v) = map.get_mut(&probe) {
-        *v += 1;
+        *v = v.saturating_add(1);
     } else {
         let _ = map.insert(probe, 1);
     }

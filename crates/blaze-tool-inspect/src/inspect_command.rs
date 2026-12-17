@@ -48,11 +48,7 @@ fn split_target<'a>(raw: &'a str, lines_flag: Option<LineRange>) -> Result<(&'a 
         return Ok((path, InspectTarget::Item(item)));
     }
     // Check trailing `:start-end` / `:42` (only after the last `/`, so drive letters/paths aren't split).
-    let last_slash = raw.rfind('/').map_or(0, |i| i + 1);
-    if let Some(rel_colon) = raw[last_slash..].rfind(':') {
-        let colon = last_slash + rel_colon;
-        let path = &raw[..colon];
-        let spec = &raw[colon + 1..];
+    if let Some((path, spec)) = raw.rsplit_once(':').filter(|(_, spec)| !spec.contains('/')) {
         if let Some(range) = LineRange::parse(spec) {
             if lines_flag.is_some_and(|lines| lines != range) {
                 return Err(CliError::Usage("blaze inspect: path slice conflicts with --lines"));
@@ -242,7 +238,10 @@ fn load_workspace_context<'f>(
         let mut buf = Bytes::new_in(frame, "inspect context");
         while buf.as_slice().len() <= len {
             let offset = buf.as_slice().len();
-            let read = file.read_at(cx, offset as u64, len + 1 - offset, &mut buf)?;
+            let file_offset = u64::try_from(offset).map_err(|_| CliError::Text {
+                what: "inspect context read offset exceeds u64",
+            })?;
+            let read = file.read_at(cx, file_offset, len + 1 - offset, &mut buf)?;
             if read == 0 {
                 break;
             }

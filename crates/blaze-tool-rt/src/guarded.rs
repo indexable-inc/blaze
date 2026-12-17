@@ -208,9 +208,16 @@ pub fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
 
 /// Keep the first row of each run of equal keys. Skip writes until the first duplicate.
 pub fn dedup_sorted_by_key<T, K: PartialEq>(rows: &mut Vec<T>, key: impl Fn(&T) -> K) {
-    let mut kept = 0;
-    for read in 0..rows.len() {
-        if kept == 0 || key(&rows[kept - 1]) != key(&rows[read]) {
+    if rows.is_empty() {
+        return;
+    }
+    let mut kept = 1;
+    for read in 1..rows.len() {
+        let slice = rows.as_slice();
+        let Some((previous, current)) = slice.get(kept - 1).zip(slice.get(read)) else {
+            return;
+        };
+        if key(previous) != key(current) {
             if read != kept {
                 rows.swap(kept, read);
             }

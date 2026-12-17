@@ -214,7 +214,8 @@ fn encode_json<'a>(value: &Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<blaze_o
     let mut escaped = blaze_own::String::with_capacity_in(json.len(), alloc);
     for ch in json.chars() {
         if matches!(ch, '\u{2500}'..='\u{257f}') {
-            write!(escaped, "\\u{:04x}", u32::from(ch)).expect("writing to a string");
+            write!(escaped, "\\u{:04x}", u32::from(ch))
+                .map_err(|_| CliError::Text { what: "blaze size: could not escape JSON" })?;
         } else {
             escaped.push(ch);
         }
@@ -335,36 +336,36 @@ fn render_diff_json<'a>(diff: &SizeDiff<'_, '_>, alloc: Alloc<'a>) -> Result<bla
 
 const HUMAN_SYMBOL_LIMIT: usize = 25;
 
-fn write_name(out: &mut impl core::fmt::Write, section: &str, name: &str) {
+fn write_name(out: &mut impl core::fmt::Write, section: &str, name: &str) -> core::fmt::Result {
     if !section.is_empty() {
-        write!(out, "{}  ", section.escape_debug()).expect("writing to a string");
+        write!(out, "{}  ", section.escape_debug())?;
     }
-    writeln!(out, "{}", name.escape_debug()).expect("writing to a string");
+    writeln!(out, "{}", name.escape_debug())
 }
 
-fn render_size_human<'a>(report: &SizeReport, caps: Caps, alloc: Alloc<'a>) -> Guarded<'a, String> {
+fn render_size_human<'a>(report: &SizeReport, caps: Caps, alloc: Alloc<'a>) -> Result<Guarded<'a, String>, core::fmt::Error> {
     let mut out = guard(String::new(), alloc);
     let heading = format_scratch(alloc, format_args!("{}  {}", report.format.label(), fmt_bytes(report.total)));
     if caps.form == Form::Frames {
         with alloc = alloc { frame::message(&mut out.0, blaze_report::Severity::Note, heading.as_str(), &[], caps); }
     } else {
-        writeln!(out, "{}", heading.as_str()).expect("writing to a string");
+        writeln!(out, "{}", heading.as_str())?;
     }
     for (title, rows, limit) in [
         ("Sections", report.sections.as_slice(), usize::MAX),
         ("Top symbols", report.symbols.as_slice(), HUMAN_SYMBOL_LIMIT),
     ] {
-        writeln!(out, "\n{title}\n{:>12} {:>8}  Name", "Size", "% of file").expect("writing to a string");
+        writeln!(out, "\n{title}\n{:>12} {:>8}  Name", "Size", "% of file")?;
         for row in rows.iter().take(limit) {
             let percent = row.bytes as f64 * 100.0 / report.total as f64;
-            write!(out, "{:>12} {:>7.2}%  ", fmt_bytes(row.bytes), percent).expect("writing to a string");
-            write_name(&mut out, row.section.as_str(), row.name.as_str());
+            write!(out, "{:>12} {:>7.2}%  ", fmt_bytes(row.bytes), percent)?;
+            write_name(&mut out, row.section.as_str(), row.name.as_str())?;
         }
         if rows.len() > limit {
-            writeln!(out, "  {} more symbols", rows.len() - limit).expect("writing to a string");
+            writeln!(out, "  {} more symbols", rows.len() - limit)?;
         }
     }
-    out
+    Ok(out)
 }
 
 fn delta_column(row: &Delta<'_>, theme: &Theme, out: &mut Guarded<'_, String>) {
@@ -379,7 +380,7 @@ fn delta_column(row: &Delta<'_>, theme: &Theme, out: &mut Guarded<'_, String>) {
     with alloc = alloc { out.0.push_str(&theme.paint(token, field.as_str())); }
 }
 
-fn render_diff_human<'a>(diff: &SizeDiff<'_, '_>, caps: Caps, alloc: Alloc<'a>) -> Guarded<'a, String> {
+fn render_diff_human<'a>(diff: &SizeDiff<'_, '_>, caps: Caps, alloc: Alloc<'a>) -> Result<Guarded<'a, String>, core::fmt::Error> {
     let theme = Theme {
         depth: match caps.colour {
             Colour::None => Depth::None,
@@ -393,18 +394,18 @@ fn render_diff_human<'a>(diff: &SizeDiff<'_, '_>, caps: Caps, alloc: Alloc<'a>) 
     let mut out = format_scratch(alloc, format_args!("Total delta (B) "));
     delta_column(&diff.total, &theme, &mut out);
     if let Some(percent) = diff.percent() {
-        write!(out, "  ({percent:+.2}%)").expect("writing to a string");
+        write!(out, "  ({percent:+.2}%)")?;
     }
     with alloc = alloc { out.0.push('\n'); }
     for (title, rows) in [("Sections", diff.sections.as_slice()), ("Changed symbols", diff.symbols.as_slice())] {
-        writeln!(out, "\n{title}\n{:>22}  {:<9}  Name", "Delta (B)", "Status").expect("writing to a string");
+        writeln!(out, "\n{title}\n{:>22}  {:<9}  Name", "Delta (B)", "Status")?;
         for row in rows {
             delta_column(row, &theme, &mut out);
-            write!(out, "  {:<9}  ", row.status()).expect("writing to a string");
-            write_name(&mut out, row.section, row.name);
+            write!(out, "  {:<9}  ", row.status())?;
+            write_name(&mut out, row.section, row.name)?;
         }
     }
-    out
+    Ok(out)
 }
 
 fn file_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<ReadWrite>, Path), CliError> {
@@ -434,7 +435,8 @@ fn file_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<R
     let Some(relative) = absolute else {
         return Ok((fs.root(), Path::new(normalized.as_str())?));
     };
-    let root = &raw[..raw.len() - relative.len()];
+    let root = raw.strip_suffix(relative)
+        .ok_or(CliError::Usage("blaze size: invalid absolute path prefix"))?;
     let Some((folder, leaf)) = normalized.as_str().rsplit_once('/') else {
         return Err(CliError::Usage("blaze size: absolute paths must name a file below a directory"));
     };
@@ -523,7 +525,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, h
             human_text = match &change {
                 Some(change) => render_diff_human(change, caps, alloc),
                 None => render_size_human(&report.0, caps, alloc),
-            };
+            }.map_err(|_| CliError::Text { what: "blaze size: could not format report" })?;
             human_text.as_str()
         }
     };

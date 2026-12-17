@@ -1328,7 +1328,7 @@ fn eval_phrase_leaf(
                     && (find_token_sequence_span(hay, raw_lower.as_bytes()).is_some()
                         || phrase_words_within_slop(hay, words, 0)))
         } else {
-            phrase_words_within_slop(hay, words, max_slop as usize)
+            phrase_words_within_slop(hay, words, usize::from(max_slop))
         }
     };
     match field {
@@ -1433,7 +1433,8 @@ fn eval_range_leaf(rf: RangeFilter, ctx: &DocEvalContext<'_, '_>) -> bool {
         RangeFilter::Duration(r) => {
             ctx.video
                 .and_then(|v| v.duration_secs)
-                .is_some_and(|secs| r.matches(secs.max(0.0) as u64))
+                .is_some_and(|secs| (0.0..18_446_744_073_709_551_616.0).contains(&secs)
+                    && r.matches(secs as u64))
         }
         RangeFilter::Resolution(r) => {
             let h = ctx.video.and_then(|v| v.height).or_else(|| ctx.image.map(|i| i.height));
@@ -1576,32 +1577,14 @@ pub fn extract_source_line<'a>(
     if line_no == 0 || bytes.is_empty() {
         return out;
     }
-    let mut cur_line = 1u32;
-    let mut start = 0usize;
-    if line_no > 1 {
-        let mut found = false;
-        for nl in blaze_memchr::memchr_iter(b'\n', bytes) {
-            cur_line += 1;
-            if cur_line == line_no {
-                start = nl + 1;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return out;
-        }
-    }
-    let rest = bytes.get(start..).unwrap_or(&[]);
-    let end = blaze_memchr::memchr(b'\n', rest).unwrap_or(rest.len());
-    let mut line = &rest[..end];
-    if line.last() == Some(&b'\r') {
-        line = &line[..line.len() - 1];
-    }
-    let trimmed = core::str::from_utf8(line).unwrap_or("").trim();
+    let Ok(index) = usize::try_from(line_no - 1) else { return out };
+    let Some(line) = bytes.split(|&b| b == b'\n').nth(index) else { return out };
+    let Ok(text) = core::str::from_utf8(line) else { return out };
+    let trimmed = text.trim();
+    let limit = if trimmed.len() > 160 { 157 } else { 160 };
     let mut taken = 0usize;
     for ch in trimmed.chars() {
-        if taken + ch.len_utf8() > 160 {
+        if taken + ch.len_utf8() > limit {
             let _ = out.try_push_str("...");
             break;
         }
@@ -1644,13 +1627,8 @@ fn match_text_bytes(
         return true;
     }
     let needle = lower.as_bytes();
-    let max_d = fuzzy_max_dist.min(2) as usize;
-    let mut scanned = 0usize;
-    for span in TokenIter::new(haystack) {
-        scanned += 1;
-        if scanned > MAX_PROX_WORDS {
-            break;
-        }
+    let max_d = usize::from(fuzzy_max_dist.min(2));
+    for span in TokenIter::new(haystack).take(MAX_PROX_WORDS) {
         let tok = span.slice(haystack);
         if tok.len().abs_diff(needle.len()) <= max_d && levenshtein_ascii_ci(tok, needle, max_d) <= max_d {
             return true;
@@ -1661,40 +1639,33 @@ fn match_text_bytes(
 
 /// Bounded Myers/Wagner-Fischer Levenshtein distance (case-insensitive ASCII, early-exits > `max_dist`).
 fn levenshtein_ascii_ci(a: &[u8], b: &[u8], max_dist: usize) -> usize {
-    if a.len() > 64 || b.len() > 64 {
-        return max_dist + 1;
+    let miss = max_dist.saturating_add(1);
+    if a.len() > 64 || b.len() > 64 || a.len().abs_diff(b.len()) > max_dist {
+        return miss;
     }
-    let m = a.len();
-    let n = b.len();
-    if m.abs_diff(n) > max_dist {
-        return max_dist + 1;
+    // Keep the preceding row in place, saving the old diagonal before each write.
+    let mut row = [0u8; 64];
+    for (cell, index) in row.iter_mut().zip(1u8..) {
+        *cell = index;
     }
-    let mut prev = [0u8; 65];
-    let mut curr = [0u8; 65];
-    for j in 0..=n {
-        prev[j] = j as u8;
-    }
-    for i in 1..=m {
-        curr[0] = i as u8;
-        let mut row_min = curr[0] as usize;
-        let ca = fold_ascii(a[i - 1]);
-        for j in 1..=n {
-            let cost = u8::from(ca != fold_ascii(b[j - 1]));
-            let del = prev[j].saturating_add(1);
-            let ins = curr[j - 1].saturating_add(1);
-            let sub = prev[j - 1].saturating_add(cost);
-            let v = del.min(ins).min(sub);
-            curr[j] = v;
-            if (v as usize) < row_min {
-                row_min = v as usize;
-            }
+    let mut last = b.len();
+    for (&byte, index) in a.iter().zip(1u8..) {
+        let mut diagonal = index - 1;
+        let mut left = index;
+        let mut row_min = index;
+        for (cell, &other) in row.iter_mut().zip(b) {
+            let cost = u8::from(fold_ascii(byte) != fold_ascii(other));
+            left = left.min(*cell).saturating_add(1).min(diagonal.saturating_add(cost));
+            diagonal = *cell;
+            *cell = left;
+            row_min = row_min.min(left);
         }
-        if row_min > max_dist {
-            return max_dist + 1;
+        if usize::from(row_min) > max_dist {
+            return miss;
         }
-        prev[..=n].copy_from_slice(&curr[..=n]);
+        last = usize::from(left);
     }
-    prev[n] as usize
+    last
 }
 
 /// Checks if all phrase `words` appear in `haystack` within `max_slop` intervening words (in order).
@@ -1704,287 +1675,243 @@ fn phrase_words_within_slop(
     max_slop: usize,
 ) -> bool {
     let mut flat: [&[u8]; 16] = [&[]; 16];
-    let mut k = 0usize;
-    for w in words.iter() {
-        let wb = w.as_bytes();
-        let mut pushed_any = false;
-        for sp in TokenIter::new(wb) {
-            if k >= flat.len() {
-                break;
-            }
-            flat[k] = sp.slice(wb);
-            k += 1;
-            pushed_any = true;
+    let mut count = 0;
+    for word in words {
+        let bytes = word.as_bytes();
+        let mut tokens = TokenIter::new(bytes).peekable();
+        if tokens.peek().is_none() && !bytes.is_empty() {
+            let Some(slot) = flat.get_mut(count) else { return false };
+            *slot = bytes;
+            count += 1;
         }
-        if !pushed_any && !wb.is_empty() && k < flat.len() {
-            flat[k] = wb;
-            k += 1;
+        for span in tokens {
+            let Some(slot) = flat.get_mut(count) else { return false };
+            *slot = span.slice(bytes);
+            count += 1;
         }
     }
-    if k == 0 {
-        return true;
+    let Some(phrase) = flat.get(..count) else { return false };
+    match phrase {
+        [] => return true,
+        [word] => return contains_ignore_ascii_case(haystack, word),
+        [_, _, ..] => {}
     }
-    if k == 1 {
-        return contains_ignore_ascii_case(haystack, flat[0]);
-    }
-    // Track the latest token index where prefix `0..=k` was matched cleanly (up to 16 phrase tokens).
-    let mut best_pos = [usize::MAX; 16];
-    let mut tok_idx = 0usize;
-
-    for span in TokenIter::new(haystack) {
-        if tok_idx >= MAX_PROX_WORDS {
-            break;
-        }
-        let tok = span.slice(haystack);
-        // Update backwards so one token doesn't advance two slots at once.
-        let mut wi = k;
-        while wi > 0 {
-            wi -= 1;
-            let wanted = flat[wi];
-            let matched = eq_ignore_ascii_case(tok, wanted)
-                || (wanted.len() >= 3 && contains_ignore_ascii_case(tok, wanted));
-            if matched {
-                if wi == 0 {
-                    best_pos[0] = tok_idx;
-                } else {
-                    let prev = best_pos[wi - 1];
-                    if prev != usize::MAX && tok_idx > prev && (tok_idx - prev - 1) <= max_slop {
-                        best_pos[wi] = tok_idx;
-                        if wi == k - 1 {
-                            return true;
-                        }
-                    }
+    // Carry the old prefix position forward so a token cannot satisfy two words.
+    let mut positions = [None; 16];
+    for (index, span) in TokenIter::new(haystack).take(MAX_PROX_WORDS).enumerate() {
+        let token = span.slice(haystack);
+        let mut preceding = None;
+        for (i, (&wanted, slot)) in phrase.iter().zip(&mut positions).enumerate() {
+            let adjacent = i == 0 || preceding.is_some_and(|prev: usize| {
+                index.checked_sub(prev).is_some_and(|distance| distance > 0 && distance - 1 <= max_slop)
+            });
+            preceding = *slot;
+            if adjacent && (eq_ignore_ascii_case(token, wanted)
+                || (wanted.len() >= 3 && contains_ignore_ascii_case(token, wanted)))
+            {
+                if i + 1 == count {
+                    return true;
                 }
+                *slot = Some(index);
             }
         }
-        tok_idx += 1;
     }
     false
 }
 
 /// Bounded pure `#![no_std]` regex matcher over line-split UTF-8/byte text.
+/// A match attempt fails closed above 128 simultaneous backtracking choices.
 /// Supports `.`, `*`, `+`, `?`, `^`, `$`, `\d`, `\w`, `\s`, escaped literals, `[abc]`/`[^a-z]`, and `|`.
 pub fn regex_matches_any_line(pattern: &str, haystack: &[u8], case_insensitive: bool) -> bool {
     if pattern.is_empty() {
         return true;
     }
-    // Handle top-level `|` alternation cleanly.
-    let mut start = 0usize;
-    let pbytes = pattern.as_bytes();
-    let mut in_class = false;
-    let mut escaped = false;
-    for (i, &b) in pbytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-        } else if b == b'[' {
-            in_class = true;
-        } else if b == b']' {
-            in_class = false;
-        } else if b == b'|' && !in_class {
-            if regex_branch_matches_lines(&pbytes[start..i], haystack, case_insensitive) {
+    // Parse whole atoms so escaped pipes and pipes in classes such as []|]
+    // are never mistaken for branch separators.
+    let mut branch = pattern.as_bytes();
+    let mut cursor = branch;
+    let mut classes_exhausted = false;
+    while let Some((&byte, tail)) = cursor.split_first() {
+        if byte == b'|' {
+            let Some(len) = branch.len().checked_sub(cursor.len()) else { return false };
+            let Some(prefix) = branch.get(..len) else { return false };
+            if regex_branch_matches_lines(prefix, haystack, case_insensitive) {
                 return true;
             }
-            start = i + 1;
+            branch = tail;
+            cursor = tail;
+        } else if byte == b'\\' || (byte == b'[' && !classes_exhausted) {
+            let Some((atom, rest)) = parse_regex_atom(cursor) else { return false };
+            // An unmatched opener already scanned to the end for a closing bracket.
+            if byte == b'[' && matches!(atom, AtomKind::Lit(b'[')) {
+                classes_exhausted = true;
+            }
+            cursor = rest;
+        } else {
+            cursor = tail;
         }
     }
-    regex_branch_matches_lines(&pbytes[start..], haystack, case_insensitive)
+    regex_branch_matches_lines(branch, haystack, case_insensitive)
+}
+
+#[test]
+fn regex_alternation_respects_class_and_escape_boundaries() {
+    assert!(regex_matches_any_line(r"^[]|]+x$|^a\|b$", b"]|x", false));
+    assert!(regex_matches_any_line(r"^[]|]+x$|^a\|b$", b"a|b", false));
+    assert!(!regex_matches_any_line(r"^[]|]+x$|^a\|b$", b"a", false));
 }
 
 fn regex_branch_matches_lines(pat: &[u8], haystack: &[u8], ci: bool) -> bool {
     let mut steps = 0usize;
-    let mut line_start = 0usize;
-    while line_start <= haystack.len() {
-        let rest = &haystack[line_start..];
-        let nl = blaze_memchr::memchr(b'\n', rest);
-        let line = match nl {
-            Some(pos) => &rest[..pos],
-            None => rest,
-        };
-        if regex_match_line(pat, line, ci, &mut steps) {
+    let mut choices: [(&[u8], &[u8], usize); 128] = [(&[], &[], 0); 128];
+    for line in haystack.split(|&b| b == b'\n') {
+        if regex_match_line(pat, line, ci, &mut steps, &mut choices) {
             return true;
         }
         if steps >= MAX_REGEX_STEPS {
-            return false;
-        }
-        match nl {
-            Some(pos) => line_start += pos + 1,
-            None => break,
+            break;
         }
     }
     false
 }
 
-fn regex_match_line(pat: &[u8], line: &[u8], ci: bool, steps: &mut usize) -> bool {
-    if pat.first() == Some(&b'^') {
-        return regex_here(&pat[1..], line, ci, steps);
+fn regex_match_line<'a>(
+    pat: &'a [u8],
+    mut line: &'a [u8],
+    ci: bool,
+    steps: &mut usize,
+    choices: &mut [(&'a [u8], &'a [u8], usize)],
+) -> bool {
+    if let Some(anchored) = pat.strip_prefix(b"^") {
+        return regex_here(anchored, line, ci, steps, choices);
     }
-    for i in 0..=line.len() {
+    while *steps < MAX_REGEX_STEPS {
+        if regex_here(pat, line, ci, steps, choices) {
+            return true;
+        }
+        let Some((_, tail)) = line.split_first() else { break };
+        line = tail;
+    }
+    false
+}
+
+fn regex_here<'a>(
+    mut pat: &'a [u8],
+    mut text: &'a [u8],
+    ci: bool,
+    steps: &mut usize,
+    choices: &mut [(&'a [u8], &'a [u8], usize)],
+) -> bool {
+    // Each live choice stores the remaining pattern, longest allowed suffix
+    // and next greedy candidate. Literal runs consume no backtracking space.
+    let mut depth = 0usize;
+    while *steps < MAX_REGEX_STEPS {
+        *steps += 1;
         if *steps >= MAX_REGEX_STEPS {
             return false;
         }
-        if regex_here(pat, &line[i..], ci, steps) {
+        if pat.is_empty() || (pat == b"$" && text.is_empty()) {
             return true;
+        }
+        if pat != b"$" {
+            let Some((atom, tail)) = parse_regex_atom(pat) else { return false };
+            let (rest, min, max) = match tail {
+                [b'*', rest @ ..] => (rest, 0, text.len()),
+                [b'+', rest @ ..] => (rest, 1, text.len()),
+                [b'?', rest @ ..] => (rest, 0, 1),
+                rest => (rest, 1, 1),
+            };
+            let matched = text.iter().take(max).take_while(|&&b| atom_matches(atom, b, ci)).count();
+            if matched >= min {
+                if matched > min {
+                    let Some(slot) = choices.get_mut(depth) else { return false };
+                    let Some(base) = text.get(min..) else { return false };
+                    *slot = (rest, base, matched - min);
+                    depth += 1;
+                }
+                let Some(next) = text.get(matched..) else { return false };
+                text = next;
+                pat = rest;
+                continue;
+            }
+        }
+        let Some(index) = depth.checked_sub(1) else { return false };
+        let Some((rest, base, remaining)) = choices.get_mut(index) else { return false };
+        let Some(candidate) = remaining.checked_sub(1) else { return false };
+        *remaining = candidate;
+        let Some(next) = (*base).get(*remaining..) else { return false };
+        text = next;
+        pat = *rest;
+        if *remaining == 0 {
+            depth = index;
         }
     }
     false
 }
 
-fn regex_here(pat: &[u8], text: &[u8], ci: bool, steps: &mut usize) -> bool {
-    *steps += 1;
-    if *steps >= MAX_REGEX_STEPS {
-        return false;
-    }
-    if pat.is_empty() {
-        return true;
-    }
-    if pat == b"$" {
-        return text.is_empty();
-    }
-    let (atom_len, atom_kind) = parse_regex_atom(pat);
-    let after_atom = &pat[atom_len..];
-    match after_atom.first() {
-        Some(&b'*') => {
-            let rest_pat = &after_atom[1..];
-            // Greedy-with-bounded-backtrack: try matching 0..=max atoms.
-            let mut max_n = 0usize;
-            while max_n < text.len() && atom_matches(atom_kind, pat, text[max_n], ci) {
-                max_n += 1;
-            }
-            let mut n = max_n;
-            loop {
-                if regex_here(rest_pat, &text[n..], ci, steps) {
-                    return true;
-                }
-                if n == 0 || *steps >= MAX_REGEX_STEPS {
-                    return false;
-                }
-                n -= 1;
-            }
-        }
-        Some(&b'+') => {
-            let rest_pat = &after_atom[1..];
-            let mut max_n = 0usize;
-            while max_n < text.len() && atom_matches(atom_kind, pat, text[max_n], ci) {
-                max_n += 1;
-            }
-            let mut n = max_n;
-            while n >= 1 {
-                if regex_here(rest_pat, &text[n..], ci, steps) {
-                    return true;
-                }
-                if *steps >= MAX_REGEX_STEPS {
-                    return false;
-                }
-                n -= 1;
-            }
-            false
-        }
-        Some(&b'?') => {
-            let rest_pat = &after_atom[1..];
-            if !text.is_empty() && atom_matches(atom_kind, pat, text[0], ci) {
-                if regex_here(rest_pat, &text[1..], ci, steps) {
-                    return true;
-                }
-            }
-            regex_here(rest_pat, text, ci, steps)
-        }
-        Some(_) | None => {
-            if !text.is_empty() && atom_matches(atom_kind, pat, text[0], ci) {
-                regex_here(after_atom, &text[1..], ci, steps)
-            } else {
-                false
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
-enum AtomKind {
+enum AtomKind<'a> {
     Any,
     Lit(u8),
     Digit,
     Word,
     Space,
-    Class(usize), // closing `]` index in `pat`
+    Class(&'a [u8]),
 }
 
-fn parse_regex_atom(pat: &[u8]) -> (usize, AtomKind) {
-    match pat[0] {
-        b'.' => (1, AtomKind::Any),
-        b'\\' if pat.len() >= 2 => match pat[1] {
-            b'd' => (2, AtomKind::Digit),
-            b'w' => (2, AtomKind::Word),
-            b's' => (2, AtomKind::Space),
-            other => (2, AtomKind::Lit(other)),
-        },
-        b'[' => {
-            let mut i = 1usize;
-            if i < pat.len() && pat[i] == b'^' {
-                i += 1;
-            }
-            if i < pat.len() && pat[i] == b']' {
-                i += 1;
-            }
-            while i < pat.len() && pat[i] != b']' {
-                i += 1;
-            }
-            if i < pat.len() {
-                (i + 1, AtomKind::Class(i))
-            } else {
-                (1, AtomKind::Lit(b'['))
-            }
+fn parse_regex_atom(pat: &[u8]) -> Option<(AtomKind<'_>, &[u8])> {
+    let (&byte, tail) = pat.split_first()?;
+    match (byte, tail) {
+        (b'.', _) => Some((AtomKind::Any, tail)),
+        (b'\\', [escaped, rest @ ..]) => {
+            let atom = match *escaped {
+                b'd' => AtomKind::Digit,
+                b'w' => AtomKind::Word,
+                b's' => AtomKind::Space,
+                other => AtomKind::Lit(other),
+            };
+            Some((atom, rest))
         }
-        other => (1, AtomKind::Lit(other)),
+        (b'[', _) => {
+            let body = tail.strip_prefix(b"^").unwrap_or(tail);
+            let scan = body.strip_prefix(b"]").unwrap_or(body);
+            if let Some(end) = scan.iter().position(|&b| b == b']') {
+                let rest = scan.get(end..)?.strip_prefix(b"]")?;
+                let class = tail.get(..tail.len().checked_sub(rest.len())?.checked_sub(1)?)?;
+                return Some((AtomKind::Class(class), rest));
+            }
+            Some((AtomKind::Lit(byte), tail))
+        }
+        (other, _) => Some((AtomKind::Lit(other), tail)),
     }
 }
 
-fn atom_matches(kind: AtomKind, pat: &[u8], ch: u8, ci: bool) -> bool {
+fn atom_matches(kind: AtomKind<'_>, ch: u8, ci: bool) -> bool {
+    let fold = |b| if ci { fold_ascii(b) } else { b };
     match kind {
         AtomKind::Any => ch != b'\n' && ch != b'\r',
-        AtomKind::Lit(b) => {
-            if ci {
-                fold_ascii(ch) == fold_ascii(b)
-            } else {
-                ch == b
-            }
-        }
+        AtomKind::Lit(b) => fold(ch) == fold(b),
         AtomKind::Digit => ch.is_ascii_digit(),
         AtomKind::Word => ch.is_ascii_alphanumeric() || ch == b'_',
         AtomKind::Space => ch.is_ascii_whitespace(),
-        AtomKind::Class(end) => {
-            let mut body = &pat[1..end];
-            let neg = if body.first() == Some(&b'^') {
-                body = &body[1..];
-                true
-            } else {
-                false
-            };
-            let target = if ci { fold_ascii(ch) } else { ch };
-            let mut matched = false;
-            let mut i = 0usize;
-            while i < body.len() {
-                if i + 2 < body.len() && body[i + 1] == b'-' {
-                    let lo = if ci { fold_ascii(body[i]) } else { body[i] };
-                    let hi = if ci { fold_ascii(body[i + 2]) } else { body[i + 2] };
-                    if target >= lo && target <= hi {
-                        matched = true;
-                        break;
+        AtomKind::Class(class) => {
+            let negated = class.strip_prefix(b"^");
+            let mut body = negated.unwrap_or(class);
+            let target = fold(ch);
+            while let Some((&lo, rest)) = body.split_first() {
+                if let [b'-', hi, tail @ ..] = rest {
+                    if (fold(lo)..=fold(*hi)).contains(&target) {
+                        return negated.is_none();
                     }
-                    i += 3;
+                    body = tail;
                 } else {
-                    let b = if ci { fold_ascii(body[i]) } else { body[i] };
-                    if target == b {
-                        matched = true;
-                        break;
+                    if target == fold(lo) {
+                        return negated.is_none();
                     }
-                    i += 1;
+                    body = rest;
                 }
             }
-            if neg { !matched } else { matched }
+            negated.is_some()
         }
     }
 }

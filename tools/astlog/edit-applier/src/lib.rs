@@ -9,8 +9,7 @@
 //!
 //! Edits are keyed by `file`, an index into the `files`/`paths` slice the caller
 //! passes, so the caller owns the file numbering. Callers must sort edits before
-//! [`check_overlaps`] (apply is order-independent within a file because it
-//! splices right-to-left).
+//! [`check_overlaps`]. [`apply`] sorts each file's edits internally.
 
 #![forbid(unsafe_code)]
 
@@ -97,10 +96,9 @@ pub fn check_overlaps(paths: &[PathBuf], edits: &[Edit]) -> Result<(), OverlapEr
 
 /// Apply edits, returning only the files that changed.
 ///
-/// `files` is `(path, contents)` indexed by [`Edit::file`]. Within each file the
-/// edits are spliced right-to-left so earlier offsets stay valid as later ranges
-/// are replaced; the caller is responsible for non-overlap (see
-/// [`check_overlaps`]). Edits of one range keep the order given: of two
+/// `files` is `(path, contents)` indexed by [`Edit::file`]. A file is omitted
+/// if its edits overlap, have invalid UTF-8 byte ranges, or the result cannot
+/// fit in a string. Edits of one range keep the order given: of two
 /// insertions at one offset, the one given first comes first in the text.
 #[must_use]
 pub fn apply(files: &[Source], edits: &[Edit]) -> Vec<FileRewrite> {
@@ -118,14 +116,28 @@ pub fn apply(files: &[Source], edits: &[Edit]) -> Vec<FileRewrite> {
         .iter()
         .zip(by_file)
         .filter(|(_, edits)| !edits.is_empty())
-        .map(|((path, text), mut file_edits)| {
+        .filter_map(|((path, text), mut file_edits)| {
             // Stable and by place alone: their text never decides the order.
             file_edits.sort_by_key(|edit| (edit.start, edit.end));
-            let mut content = text.clone();
-            for edit in file_edits.into_iter().rev() {
-                content.replace_range(edit.start..edit.end, &edit.replacement);
+            // Read only from the original. A reversed gap signals an overlap.
+            let mut content = String::new();
+            let mut cursor = 0;
+            for edit in file_edits {
+                let gap = text.get(cursor..edit.start)?;
+                text.get(edit.start..edit.end)?;
+                if content.try_reserve(gap.len().checked_add(edit.replacement.len())?).is_err() {
+                    return None;
+                }
+                content.push_str(gap);
+                content.push_str(&edit.replacement);
+                cursor = edit.end;
             }
-            FileRewrite { path: path.clone(), content }
+            let rest = text.get(cursor..)?;
+            if content.try_reserve(rest.len()).is_err() {
+                return None;
+            }
+            content.push_str(rest);
+            Some(FileRewrite { path: path.clone(), content })
         })
         .collect()
 }

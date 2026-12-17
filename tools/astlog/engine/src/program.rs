@@ -402,7 +402,8 @@ impl<L: Language> Program<L> {
     /// # Errors
     ///
     /// [`Error::UnstratifiableProgram`] if a relation depends on itself through a negation or a
-    /// count, naming the relations on that cycle.
+    /// count, naming the relations on that cycle. An unchecked dependency can also produce
+    /// [`Error::UnknownRelation`] or [`Error::Dsl`] on level overflow.
     pub fn strata(&self) -> Result<Vec<Vec<usize>>, LError<L>> {
         let edges = self.edges();
         // Relax stratum levels: a positive edge a->b needs level(a) >= level(b); a negative edge
@@ -410,12 +411,23 @@ impl<L: Language> Program<L> {
         // if anything still changes after one pass per relation the program is unstratifiable.
         let mut level: HashMap<&str, usize, Global> =
             self.rules.iter().map(|r| (r.name.as_str(), 0)).collect();
-        let passes = level.len() + 1;
+        let passes = level.len();
+        let unknown = |head: &str, name: &str| Error::<L::Error>::UnknownRelation {
+            name: name.to_owned(),
+            line: self.rules.iter().find(|r| r.name == head).map_or(0, |r| r.line),
+        };
         for pass in 0..=passes {
             let mut grew: Option<&str> = None;
             for &(a, b, negative) in &edges {
-                let need = level[b] + usize::from(negative);
-                if level[a] < need {
+                let need = level
+                    .get(b)
+                    .ok_or_else(|| unknown(a, b))?
+                    .checked_add(usize::from(negative))
+                    .ok_or_else(|| Error::Dsl {
+                        line: self.rules.iter().find(|r| r.name == a).map_or(0, |r| r.line),
+                        message: format!("stratum overflow for `{a}`"),
+                    })?;
+                if *level.get(a).ok_or_else(|| unknown(a, a))? < need {
                     level.insert(a, need);
                     grew = Some(a);
                 }
@@ -431,9 +443,14 @@ impl<L: Language> Program<L> {
             }
         }
         let max_level = level.values().copied().max().unwrap_or(0);
-        let mut strata = vec![Vec::new(); max_level + 1];
+        // After convergence every stratum is bounded by the number of relations.
+        let mut strata = (0..=max_level).map(|_| Vec::new()).collect::<Vec<_>>();
         for (index, rule) in self.rules.iter().enumerate() {
-            strata[level[rule.name.as_str()]].push(index);
+            let group = level
+                .get(rule.name.as_str())
+                .and_then(|&n| strata.get_mut(n))
+                .ok_or_else(|| unknown(&rule.name, &rule.name))?;
+            group.push(index);
         }
         Ok(strata)
     }
@@ -586,11 +603,14 @@ fn check_builtin<S: core::error::Error + 'static>(app: &AppAtom, arity: usize) -
         check_arity(app, arity, true)?;
     }
     if app.name == "case" {
-        return match &app.args[1] {
+        let Some(style_arg) = app.args.get(1) else {
+            return dsl("case requires a style".to_owned());
+        };
+        return match style_arg {
             Term::Text(style) if CASES.contains(&style.as_str()) => Ok(()),
-            other => dsl(format!(
+            Term::Text(_) | Term::Var(_) | Term::Int(_) => dsl(format!(
                 "case style `{}` is none of {}: write one as a string literal",
-                term_display(other),
+                term_display(style_arg),
                 CASES.iter().map(|it| format!("\"{it}\"")).collect::<Vec<_>>().join(", ")
             )),
         };
@@ -602,8 +622,12 @@ fn check_builtin<S: core::error::Error + 'static>(app: &AppAtom, arity: usize) -
         return dsl(format!("{} pattern must be a string literal", app.name));
     };
     if app.name == "text-capture" {
-        let groups = regex.captures_len() - 1;
-        let vars = app.args.len() - 2;
+        let Some(groups) = regex.captures_len().checked_sub(1) else {
+            return dsl("missing whole-match capture".to_owned());
+        };
+        let Some(vars) = app.args.len().checked_sub(2) else {
+            return dsl("text-capture requires text and a pattern".to_owned());
+        };
         if groups != vars {
             return dsl(format!(
                 "text-capture pattern `{pattern}` has {groups} capture groups, but {vars} \
@@ -622,6 +646,12 @@ fn check_builtin<S: core::error::Error + 'static>(app: &AppAtom, arity: usize) -
     Ok(())
 }
 
+/// Split off the ASCII name shared by replacement groups and dollar templates.
+fn split_name(text: &str) -> Option<(&str, &str)> {
+    let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(text.len());
+    Some((text.get(..end)?, text.get(end..)?))
+}
+
 /// Every `$` of a `text-replace` replacement names a group of `regex`, or is `$$`.
 ///
 /// The `regex` crate reads `$name` as the longest run of letters, digits and `_`, and writes
@@ -632,26 +662,26 @@ fn check_replacement(regex: &regex::Regex, replacement: &str) -> Result<(), Stri
         Ok(index) => index < regex.captures_len(),
         Err(_) => regex.capture_names().flatten().any(|it| it == name),
     };
-    let groups = regex.captures_len() - 1;
+    let groups = regex.captures_len().checked_sub(1)
+        .ok_or_else(|| "missing whole-match capture".to_owned())?;
     let mut rest = replacement;
-    while let Some(at) = rest.find('$') {
-        rest = &rest[at + 1..];
+    while let Some((_, tail)) = rest.split_once('$') {
+        rest = tail;
         if let Some(after) = rest.strip_prefix('$') {
             rest = after;
             continue;
         }
         let (name, after, braced) = match rest.strip_prefix('{') {
             Some(inner) => {
-                let Some(end) = inner.find('}') else {
+                let Some((name, tail)) = inner.split_once('}') else {
                     return Err("`${` has no closing `}`".to_owned());
                 };
-                (&inner[..end], &inner[end + 1..], true)
+                (name, tail, true)
             }
             None => {
-                let end = rest
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(rest.len());
-                (&rest[..end], &rest[end..], false)
+                let (name, tail) = split_name(rest)
+                    .ok_or_else(|| "invalid group name boundary".to_owned())?;
+                (name, tail, false)
             }
         };
         if name.is_empty() {
@@ -660,7 +690,10 @@ fn check_replacement(regex: &regex::Regex, replacement: &str) -> Result<(), Stri
         if !named(name) {
             let hint = match name.find(|c: char| !c.is_ascii_digit()) {
                 Some(cut) if !braced && cut > 0 => {
-                    format!(": for group {} followed by `{}`, write `${{{}}}`", &name[..cut], &name[cut..], &name[..cut])
+                    let (Some(group), Some(suffix)) = (name.get(..cut), name.get(cut..)) else {
+                        return Err("invalid group name boundary".to_owned());
+                    };
+                    format!(": for group {group} followed by `{suffix}`, write `${{{group}}}`")
                 }
                 Some(_) | None => String::new(),
             };
@@ -709,12 +742,17 @@ pub(crate) fn check_modes<A, S: core::error::Error + 'static>(
         Term::Var(var) => bound.contains(var.as_str()),
         Term::Text(_) | Term::Int(_) => true,
     };
-    for (at, atom) in body.iter().enumerate() {
+    let mut atoms = body.iter();
+    while let Some(atom) = atoms.next() {
         match atom {
             BodyAtom::App(app) => {
                 if let Some((_, needs)) = builtin(&app.name) {
                     for &need in needs {
-                        if let Term::Var(var) = &app.args[need] {
+                        let term = app.args.get(need).ok_or_else(|| Error::Dsl {
+                            line: app.line,
+                            message: format!("{} missing required column {need}", app.name),
+                        })?;
+                        if let Term::Var(var) = term {
                             if !bound.contains(var.as_str()) {
                                 return Err(Error::UnboundBuiltinArg {
                                     line: app.line,
@@ -728,25 +766,29 @@ pub(crate) fn check_modes<A, S: core::error::Error + 'static>(
                 bound.extend(vars(&app.args));
             }
             BodyAtom::Source(source) => {
-                let ok = match source.needs {
-                    Needs::Nothing => true,
-                    Needs::All(cols) => cols.iter().all(|&c| is_bound(&bound, &source.args[c])),
-                    Needs::Any(cols) => cols.iter().any(|&c| is_bound(&bound, &source.args[c])),
+                let cols: &[usize] = match source.needs {
+                    Needs::All(cols) | Needs::Any(cols) => cols,
+                    Needs::Nothing => &[],
                 };
+                let any = matches!(source.needs, Needs::Any(_));
+                let mut ok = !any;
+                for &c in cols {
+                    let term = source.args.get(c).ok_or_else(|| Error::Dsl {
+                        line: source.line,
+                        message: format!("{} missing required column {c}", source.name),
+                    })?;
+                    if any {
+                        ok |= is_bound(&bound, term);
+                    } else {
+                        ok &= is_bound(&bound, term);
+                    }
+                }
                 if !ok {
-                    let cols = match source.needs {
-                        Needs::All(cols) | Needs::Any(cols) => cols,
-                        Needs::Nothing => &[],
-                    };
                     let arg = cols
                         .iter()
-                        .map(|&c| term_display(&source.args[c]))
+                        .filter_map(|&c| source.args.get(c).map(term_display))
                         .collect::<Vec<_>>()
-                        .join(if matches!(source.needs, Needs::Any(_)) {
-                            "` or `"
-                        } else {
-                            "`, `"
-                        });
+                        .join(if any { "` or `" } else { "`, `" });
                     return Err(Error::UnboundSourceArg {
                         line: source.line,
                         name: source.name.clone(),
@@ -773,7 +815,7 @@ pub(crate) fn check_modes<A, S: core::error::Error + 'static>(
                 // Unbound inner variables are local to the count; one mentioned again after it
                 // would read as a join with nothing it can join.
                 for var in vars(&count.inner.args) {
-                    if !bound.contains(var) && mentioned(&body[at + 1..], var) {
+                    if !bound.contains(var) && mentioned(atoms.as_slice(), var) {
                         return Err(Error::Dsl {
                             line: count.line,
                             message: format!(
@@ -880,8 +922,8 @@ fn parse_rule<L: Language>(items: &[Sexpr], line: usize) -> Result<Rule<L::Atom>
         .iter()
         .map(|arg| match arg {
             Sexpr::Atom { text, .. } if parse_int(text).is_none() => Ok(text.clone()),
-            other => Err(Error::Dsl {
-                line: other.line(),
+            Sexpr::Atom { .. } | Sexpr::Str { .. } | Sexpr::List { .. } => Err(Error::Dsl {
+                line: arg.line(),
                 message: "rule head arguments must be variables".to_owned(),
             }),
         })
@@ -898,13 +940,13 @@ fn parse_rewrite<L: Language>(
     };
     // The trailing forms that are actions; everything before them is the body.
     let mut actions = Vec::new();
-    let mut body_end = rest.len();
-    while let Some(form) = body_end.checked_sub(1).map(|at| &rest[at]) {
+    let mut body = rest;
+    while let Some((form, before)) = body.split_last() {
         let Some(action) = parse_action::<L>(form)? else {
             break;
         };
         actions.push(action);
-        body_end -= 1;
+        body = before;
     }
     if actions.is_empty() {
         return Err(Error::Dsl {
@@ -916,7 +958,7 @@ fn parse_rewrite<L: Language>(
         });
     }
     actions.reverse();
-    Ok(Rewrite { name: name.clone(), body: parse_body::<L>(&rest[..body_end])?, actions, line })
+    Ok(Rewrite { name: name.clone(), body: parse_body::<L>(body)?, actions, line })
 }
 
 fn parse_action<L: Language>(form: &Sexpr) -> Result<Option<Action<L::Action>>, LError<L>> {
@@ -1144,37 +1186,37 @@ fn parse_braces<S: core::error::Error + 'static>(
     Ok(Template { segments, line })
 }
 
+fn split_ident(text: &str) -> Option<(&str, &str)> {
+    if !text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        return None;
+    }
+    split_name(text)
+}
+
 /// `$name`, `${name}` and `$$$name` splice `name`; `$$` is a literal `$`.
 fn parse_dollar<S: core::error::Error + 'static>(
     template: &str,
     line: usize,
 ) -> Result<Template, Error<S>> {
-    // A variable name starts with a letter or `_`, so `$5` is no variable.
-    let ident = |rest: &str| {
-        if !rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-            return 0;
-        }
-        rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len())
-    };
     let mut segments = Vec::new();
     let mut lit = String::new();
     let mut rest = template;
-    while let Some(at) = rest.find('$') {
-        lit.push_str(&rest[..at]);
-        rest = &rest[at + 1..];
+    while let Some((prefix, tail)) = rest.split_once('$') {
+        lit.push_str(prefix);
+        rest = tail;
         let (var, after) = if let Some(braced) = rest.strip_prefix('{') {
-            let Some(end) = braced.find('}') else {
+            let Some(pair) = braced.split_once('}') else {
                 return Err(Error::Dsl { line, message: "unclosed `${` in template".to_owned() });
             };
-            (&braced[..end], &braced[end + 1..])
-        } else if let Some(run) = rest.strip_prefix("$$").filter(|run| ident(run) > 0) {
-            (&run[..ident(run)], &run[ident(run)..])
+            pair
+        } else if let Some(pair) = rest.strip_prefix("$$").and_then(split_ident) {
+            pair
         } else if let Some(after) = rest.strip_prefix('$') {
             lit.push('$');
             rest = after;
             continue;
-        } else if ident(rest) > 0 {
-            (&rest[..ident(rest)], &rest[ident(rest)..])
+        } else if let Some(pair) = split_ident(rest) {
+            pair
         } else {
             return Err(Error::Dsl {
                 line,

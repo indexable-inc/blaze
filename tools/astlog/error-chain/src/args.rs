@@ -42,11 +42,14 @@ impl Args {
             let arg = arg.into_string().map_err(|arg| ArgError::NotUnicode { at: at + 1, arg })?;
             items.push(Some(arg));
         }
-        let flags_end = items.iter().position(|it| it.as_deref() == Some("--"));
-        let flags_end = flags_end.map_or(items.len(), |at| {
-            items[at] = None;
-            at
-        });
+        let mut flags_end = items.len();
+        for (at, item) in items.iter_mut().enumerate() {
+            if item.as_deref() == Some("--") {
+                *item = None;
+                flags_end = at;
+                break;
+            }
+        }
         Ok(Self { items, flags_end })
     }
 
@@ -62,7 +65,7 @@ impl Args {
     /// [`ArgError::Repeated`] when given twice, [`ArgError::UnexpectedValue`] for `--json=x`.
     pub fn switch(&mut self, names: &[&str]) -> Result<bool, ArgError> {
         let mut found = false;
-        for item in &mut self.items[..self.flags_end] {
+        for item in self.items.iter_mut().take(self.flags_end) {
             let Some(arg) = item.as_deref() else { continue };
             let flag = arg.split_once('=').map_or(arg, |(flag, _)| flag);
             if !names.contains(&flag) {
@@ -88,10 +91,11 @@ impl Args {
     /// [`ArgError::Repeated`] when given twice.
     pub fn value(&mut self, name: &str) -> Result<Option<String>, ArgError> {
         let mut found = None;
-        for at in 0..self.flags_end {
-            let Some(arg) = self.items[at].as_deref() else { continue };
+        let mut items = self.items.iter_mut().take(self.flags_end);
+        while let Some(item) = items.next() {
+            let Some(arg) = item.as_deref() else { continue };
             let value = if arg == name {
-                let next = self.items[at + 1..self.flags_end].first_mut().and_then(Option::take);
+                let next = items.next().and_then(Option::take);
                 match next {
                     Some(value) if !is_flag(&value) => value,
                     Some(_) | None => return Err(ArgError::MissingValue { flag: name.to_owned() }),
@@ -105,7 +109,7 @@ impl Args {
                 return Err(ArgError::Repeated { flag: name.to_owned() });
             }
             found = Some(value);
-            self.items[at] = None;
+            *item = None;
         }
         Ok(found)
     }

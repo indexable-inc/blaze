@@ -196,13 +196,14 @@ pub fn classify_file(basename: &str) -> FileClass {
     };
 
     let mut lower_buf = [0u8; 12];
-    if ext.len() > lower_buf.len() {
+    let Some(lower) = lower_buf.get_mut(..ext.len()) else {
         return FileClass::OtherText;
-    }
-    for (dst, &src) in lower_buf.iter_mut().zip(ext.as_bytes().iter()) {
-        *dst = crate::tokenize::fold_ascii(src);
-    }
-    let ext_l = core::str::from_utf8(&lower_buf[..ext.len()]).unwrap_or("");
+    };
+    lower.copy_from_slice(ext.as_bytes());
+    lower.make_ascii_lowercase();
+    let Ok(ext_l) = core::str::from_utf8(lower) else {
+        return FileClass::OtherText;
+    };
 
     match ext_l {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "icns" | "tiff" | "tif"

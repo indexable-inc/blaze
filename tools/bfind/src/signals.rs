@@ -25,7 +25,7 @@ pub fn doc_id_for_path(path: &str) -> DocId {
     DocId(raw)
 }
 
-/// Deterministic [`DocId`] for `rel_path` under `root_prefix` (zero heap allocation for paths <= 4 KiB).
+/// Deterministic [`DocId`] for `rel_path` under `root_prefix` (streaming, zero heap allocation).
 ///
 /// When `root_prefix` is empty, hashes `rel_path` directly (ideal for sans-IO unit tests).
 /// When `root_prefix` is non-empty (e.g. `/Volumes/Projects`), hashes `"{root_prefix}/{rel_path}"`
@@ -40,21 +40,11 @@ pub fn doc_id_for_rel_path(root_prefix: &str, rel_path: &str) -> DocId {
         return doc_id_for_path(root);
     }
 
-    let need = root.len() + 1 + rp.len();
-    if need <= 4096 {
-        let mut buf = [0u8; 4096];
-        buf[..root.len()].copy_from_slice(root.as_bytes());
-        buf[root.len()] = b'/';
-        buf[root.len() + 1..need].copy_from_slice(rp.as_bytes());
-        let digest = blaze_blake3::hash(&buf[..need]);
-        let raw = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
-        return DocId(raw);
-    }
-
-    // Streaming BLAKE3 hash for > 4 KiB paths (still zero heap allocation!).
     let mut hasher = blaze_blake3::Hasher::new();
     hasher.update(root.as_bytes());
-    hasher.update(b"/");
+    if root != "/" {
+        hasher.update(b"/");
+    }
     hasher.update(rp.as_bytes());
     let digest = hasher.finalize();
     let raw = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);

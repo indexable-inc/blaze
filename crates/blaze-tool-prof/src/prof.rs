@@ -167,10 +167,17 @@ fn exchange_frame<'f>(
     loop {
         let ask = match decode_frame_prefix(buf.as_slice()) {
             Ok((payload, _rest)) => return decode_response_in(payload, frame).map_err(prof_error),
-            Err(RpcError::TruncatedHeader) => 4 - buf.len(),
-            Err(RpcError::TruncatedPayload { have, need }) => (need - have).min(RECV_CHUNK),
-            Err(why) => return Err(prof_error(why)),
-        };
+            Err(RpcError::TruncatedHeader) => 4usize.checked_sub(buf.len()),
+            Err(RpcError::TruncatedPayload { have, need }) => need.checked_sub(have),
+            Err(why @ (RpcError::EmptyFrame
+                | RpcError::FrameTooLarge { .. }
+                | RpcError::Cbor(_)
+                | RpcError::UnsupportedVersion { .. }
+                | RpcError::InvalidValue { .. })) => return Err(prof_error(why)),
+        }
+        .filter(|&remaining| remaining > 0)
+        .ok_or_else(|| prof_err("blaze prof: inconsistent RPC frame length"))?
+        .min(RECV_CHUNK);
         match conn.recv(cx, ask, &mut buf) {
             Ok(0) => return Err(prof_err("blaze prof: peer closed connection mid-frame")),
             Ok(_) => {}
@@ -274,8 +281,10 @@ pub(crate) fn command(
     if parsed.flag("sampler") && parsed.flag("no-sampler") {
         return Err(CliError::Usage("blaze prof: choose either --sampler or --no-sampler"));
     }
-    let action = pos.first().copied().unwrap_or("ls");
-    let rest = if pos.len() > 1 { &pos[1..] } else { &[] };
+    let (action, rest) = match pos.split_first() {
+        Some((&action, rest)) => (action, rest),
+        None => ("ls", pos),
+    };
     let sampler = if parsed.flag("sampler") {
         Some(true)
     } else if parsed.flag("no-sampler") {

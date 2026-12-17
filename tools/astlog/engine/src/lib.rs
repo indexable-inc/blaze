@@ -29,7 +29,7 @@ mod naive;
 mod tests;
 
 use alloc::alloc::Global;
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, format, string::String, sync::Arc, vec::Vec};
 
 pub use crate::error::*;
 pub use crate::eval::{
@@ -74,7 +74,8 @@ type Ran<'p, F> = (
 /// # Errors
 ///
 /// A source's failure, a builtin given the wrong kind of value, a rewrite target bound to
-/// something other than a node, or a run past [`MAX_ROWS`] rows.
+/// something other than a node, a run past [`MAX_ROWS`] rows, or a rewrite whose output
+/// cannot fit in memory.
 pub fn run<'p, F: Facts>(program: &'p Program<F::Lang>, facts: &'p F) -> Result<Ran<'p, F>, FError<F>> {
     run_with(program, facts, Limits::DEFAULT)
 }
@@ -94,6 +95,10 @@ pub fn run_with<'p, F: Facts>(
     let mut planned = Vec::new();
     for rewrite in &program.rewrites {
         for binding in evaluator.bindings(&rewrite.body, rewrite.line)? {
+            planned.try_reserve(rewrite.actions.len()).map_err(|error| Error::Dsl {
+                line: rewrite.line,
+                message: format!("cannot reserve space for rewrite actions: {error}"),
+            })?;
             for action in &rewrite.actions {
                 planned.push(plan(facts, rewrite, action, &binding)?);
             }
@@ -150,7 +155,8 @@ fn plan<'p, F: Facts>(
 ///
 /// # Errors
 ///
-/// [`Error::TemplateVar`] for a variable the binding lacks.
+/// [`Error::TemplateVar`] for a variable the binding lacks, or [`Error::Dsl`] if the rendered
+/// text cannot fit in memory.
 pub fn render<F: Facts>(
     facts: &F,
     template: &Template,
@@ -158,15 +164,20 @@ pub fn render<F: Facts>(
 ) -> Result<String, FError<F>> {
     let mut out = String::new();
     for segment in &template.segments {
-        match segment {
-            Segment::Lit(lit) => out.push_str(lit),
+        let text = match segment {
+            Segment::Lit(lit) => Cow::Borrowed(lit.as_str()),
             Segment::Var(var) => {
                 let value = binding.get(var).ok_or_else(|| {
                     Error::TemplateVar { var: var.clone(), line: template.line }
                 })?;
-                out.push_str(&facts.value_text(value));
+                facts.value_text(value)
             }
-        }
+        };
+        out.try_reserve(text.len()).map_err(|error| Error::Dsl {
+            line: template.line,
+            message: format!("cannot reserve space for rendered text: {error}"),
+        })?;
+        out.push_str(&text);
     }
     Ok(out)
 }

@@ -370,10 +370,10 @@ impl CliPipelineHost<'_> {
         // Keep machine output clean and preserve arguments after the passthrough marker.
         let mut final_argv: Scratch<'_, &str> = Scratch::with_capacity(argv_owned.len().saturating_add(2));
         let insert_at = argv_owned.iter().position(|w| w.as_ref() == "--").unwrap_or(argv_owned.len());
-        final_argv.extend_from_iter(argv_owned[..insert_at].iter().map(|w| w.as_ref()));
+        final_argv.extend_from_iter(argv_owned.iter().take(insert_at).map(|w| w.as_ref()));
         final_argv.push("--color");
         final_argv.push("never");
-        final_argv.extend_from_iter(argv_owned[insert_at..].iter().map(|w| w.as_ref()));
+        final_argv.extend_from_iter(argv_owned.iter().skip(insert_at).map(|w| w.as_ref()));
 
         let started = self.phases.now();
         let sub_args = final_argv.as_slice().get(1..).unwrap_or(&[]);
@@ -840,8 +840,9 @@ fn read_conn_line<'f>(cx: &Cx, conn: &Conn, frame: &'f Frame) -> Result<Option<B
     let mut checked = 0;
     let max_with_nl = MAX_SESSION_FRAME_BYTES + 1;
     loop {
-        if let Some(offset) = buf.as_slice()[checked..].iter().position(|&b| b == b'\n') {
-            let pos = checked + offset;
+        if let Some(pos) = buf.as_slice().iter().enumerate().skip(checked)
+            .find_map(|(i, &b)| (b == b'\n').then_some(i))
+        {
             if pos > MAX_SESSION_FRAME_BYTES {
                 return Err(CliError::Text { what: "REPL session frame exceeded MAX_SESSION_FRAME_BYTES" });
             }
@@ -1774,7 +1775,8 @@ fn run_interactive_repl(
             }
             let command = start == 0 && line.trim_start().starts_with(':')
                 && !line.trim_start().starts_with("::");
-            if !command && balance.needs_more(&line[start..]) {
+            let added = line.get(start..).ok_or(CliError::Text { what: "invalid REPL line boundary" })?;
+            if !command && balance.needs_more(added) {
                 continue;
             }
             let trimmed = line.trim();

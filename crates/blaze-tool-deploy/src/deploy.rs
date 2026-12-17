@@ -680,9 +680,9 @@ impl<'a> DeploySnapshot<'a> {
 
         files.sort_unstable_by(|a, b| a.path.0.as_str().as_bytes().cmp(b.path.0.as_str().as_bytes()));
 
-        for pair in files.as_slice().windows(2) {
-            if pair[0].path.0.as_str() == pair[1].path.0.as_str() {
-                return Err(DeployError::DuplicatePath { path: owned_heap(pair[0].path.0.as_str()) });
+        for (left, right) in files.iter().zip(files.iter().skip(1)) {
+            if left.path.0.as_str() == right.path.0.as_str() {
+                return Err(DeployError::DuplicatePath { path: owned_heap(left.path.0.as_str()) });
             }
         }
 
@@ -853,6 +853,13 @@ fn copy_bytes<'a>(bytes: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
     copy
 }
 
+fn digest_text(hex: &[u8; 64], endpoint: DeployEndpoint) -> Result<&str, DeployError> {
+    core::str::from_utf8(hex).map_err(|err| DeployError::Protocol {
+        endpoint,
+        detail: std::format!("invalid UTF-8 in encoded digest: {err}"),
+    })
+}
+
 /// Encodes Step 1 (`POST /_deploy/negotiate`) JSON payload deterministically:
 /// `{"app":"<app>","files":[{"path":"...","blake3":"...","size":N},...]}`.
 pub(crate) fn encode_negotiate_request_in<'a>(
@@ -873,7 +880,7 @@ pub(crate) fn encode_negotiate_request_in<'a>(
     w.event(&Event::StartList).map_err(map_err)?;
     for file in snapshot.files.iter() {
         let hex_arr = file.digest.to_hex_array();
-        let hex_str = core::str::from_utf8(&hex_arr).expect("hex digits are ASCII");
+        let hex_str = digest_text(&hex_arr, DeployEndpoint::Negotiate)?;
         w.event(&Event::StartMap).map_err(map_err)?;
         w.event(&Event::Key(JsonStr::plain("path"))).map_err(map_err)?;
         w.event(&Event::Text(JsonStr::plain(file.path.0.as_str()))).map_err(map_err)?;
@@ -910,7 +917,7 @@ pub(crate) fn encode_upload_request_in<'a>(
     w.event(&Event::StartList).map_err(map_err)?;
     for file in blobs {
         let hex_arr = file.digest.to_hex_array();
-        let hex_str = core::str::from_utf8(&hex_arr).expect("hex digits are ASCII");
+        let hex_str = digest_text(&hex_arr, DeployEndpoint::Upload)?;
         let encoded = bstd::base64::STANDARD.encode_in(file.bytes.as_slice(), alloc);
         w.event(&Event::StartMap).map_err(map_err)?;
         w.event(&Event::Key(JsonStr::plain("blake3"))).map_err(map_err)?;
@@ -943,7 +950,7 @@ pub(crate) fn encode_build_request_in<'a>(
         detail: std::format!("failed to encode build JSON: {err:?}"),
     };
     let manifest_hex_arr: [u8; 64] = blaze_hex::encode_array(&snapshot.manifest_digest.0);
-    let manifest_hex = core::str::from_utf8(&manifest_hex_arr).expect("hex digits are ASCII");
+    let manifest_hex = digest_text(&manifest_hex_arr, DeployEndpoint::Build)?;
 
     w.event(&Event::StartMap).map_err(map_err)?;
     w.event(&Event::Key(JsonStr::plain("app"))).map_err(map_err)?;
@@ -956,7 +963,7 @@ pub(crate) fn encode_build_request_in<'a>(
     w.event(&Event::StartList).map_err(map_err)?;
     for file in snapshot.files.iter() {
         let hex_arr = file.digest.to_hex_array();
-        let hex_str = core::str::from_utf8(&hex_arr).expect("hex digits are ASCII");
+        let hex_str = digest_text(&hex_arr, DeployEndpoint::Build)?;
         w.event(&Event::StartMap).map_err(map_err)?;
         w.event(&Event::Key(JsonStr::plain("path"))).map_err(map_err)?;
         w.event(&Event::Text(JsonStr::plain(file.path.0.as_str()))).map_err(map_err)?;
@@ -2262,7 +2269,10 @@ impl<'a, 'data> DeployTransport<'a, 'data> {
             DeployTransport::BlazeHttp { handle, shared, server, token, next_key } => {
                 let url_str = server.path_url_in(path_and_query, alloc);
                 let key = *next_key;
-                *next_key = next_key.wrapping_add(1);
+                *next_key = key.checked_add(1).ok_or_else(|| DeployError::Protocol {
+                    endpoint,
+                    detail: owned_heap("deploy HTTP request key exhausted"),
+                })?;
                 let (to, answers) = blaze_core::chan::unbounded::<(u64, Fetched<'static>)>();
                 let header_cap = 1 + usize::from(content_type.is_some()) + usize::from(token.is_some());
                 let mut req_headers = OwnVec::with_capacity_in(header_cap, *shared);

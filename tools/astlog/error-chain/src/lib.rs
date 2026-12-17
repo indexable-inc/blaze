@@ -1,7 +1,8 @@
 //! Operator-facing rendering for a Rust error and its source chain, and the command-line reader
 //! ([`args`]) whose refusals it renders: the two ends of a command the person runs.
 #![forbid(unsafe_code)]
-#![expect(clippy::print_stderr, reason = "`main` prints the error chain on stderr for CLIs")]
+
+use std::io::Write;
 
 pub mod args;
 
@@ -28,7 +29,8 @@ where
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{prefix}: {}", format(&error));
+            // Even when stderr is closed, preserve the command's failure status.
+            let _diagnostic = writeln!(std::io::stderr().lock(), "{prefix}: {}", format(&error));
             std::process::ExitCode::FAILURE
         }
     }

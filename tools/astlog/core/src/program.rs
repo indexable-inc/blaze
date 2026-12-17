@@ -120,29 +120,29 @@ fn resolve_lang(name: &str, line: usize) -> Result<Lang, Error> {
 /// is validated for real by `tree_sitter::Query::new` at evaluation setup.
 fn capture_names(query: &str) -> Vec<&str> {
     let mut names = Vec::new();
-    let mut rest = query;
     let mut in_string = false;
-    let mut chars = rest.char_indices();
-    while let Some((at, c)) = chars.next() {
+    let mut chars = query.chars();
+    while let Some(c) = chars.next() {
         match c {
             '"' => in_string = !in_string,
             '\\' if in_string => {
                 chars.next();
             }
             ';' if !in_string => {
-                for (_, c) in chars.by_ref() {
+                for c in chars.by_ref() {
                     if c == '\n' {
                         break;
                     }
                 }
             }
             '@' if !in_string => {
-                rest = &query[at + 1..];
-                let end = rest
-                    .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
-                    .unwrap_or(rest.len());
-                if end > 0 {
-                    names.push(&rest[..end]);
+                let rest = chars.as_str();
+                if let Some(name) = rest
+                    .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+                    .next()
+                    .filter(|name| !name.is_empty())
+                {
+                    names.push(name);
                 }
             }
             _ => {}

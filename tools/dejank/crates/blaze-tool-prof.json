@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-prof",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -23,6 +23,16 @@
       "files": [
         "crates/blaze-tool-prof/src/prof.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Check frame length arithmetic, expand RpcError matches, and replace positional slicing",
+      "mechanism": "Checked length subtraction and explicitly matched every RpcError variant in exchange_frame, and replaced positional slicing with split_first in command.",
+      "files": [
+        "crates/blaze-tool-prof/src/prof.rs"
+      ]
     }
   ],
   "open": [],
@@ -33,6 +43,7 @@
   },
   "conclusions": [
     "Trace/PID validation, RPC bounds, and deterministic snapshot selection hardened in H41 (#3924).",
-    "Shared RPC framing, typed error preservation, and flag conflict checks closed in H91 (#3948); zero open P0/P1 findings."
+    "Shared RPC framing, typed error preservation, and flag conflict checks closed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit closed arithmetic/slicing and finite-enum wildcard issues (#4048)."
   ]
 }

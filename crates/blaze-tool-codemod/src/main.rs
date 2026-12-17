@@ -99,8 +99,18 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     let norm_args = Args::from_list(arg_list);
 
     match codemod_command::command(cx, &norm_args, &fs, &out, heap) {
+        Ok(status) => Ok(status),
         Err(CliError::Interrupted(by)) => Ok(Status(128 + by.number())),
-        other => other.map_err(Error::from),
+        Err(
+            err @ (CliError::Usage(_)
+            | CliError::UsageText(_)
+            | CliError::Missing(_)
+            | CliError::Path(_)
+            | CliError::Fs(_)
+            | CliError::Out(_)
+            | CliError::Text { .. }
+            | CliError::Signals(_)),
+        ) => Err(Error::from(err)),
     }
 }
 

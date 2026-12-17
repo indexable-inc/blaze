@@ -61,7 +61,7 @@ pub(crate) fn findings(
     corpus: &Corpus,
     db: &Database,
 ) -> Result<Vec<Finding>, Error> {
-    let suppressions = Suppressions::collect(corpus);
+    let suppressions = Suppressions::collect(corpus)?;
     let mut findings = Vec::new();
     for_each_candidate(program, corpus, db, |candidate| {
         if suppressions
@@ -90,7 +90,7 @@ pub(crate) fn suppressed(
     corpus: &Corpus,
     db: &Database,
 ) -> Result<Vec<SuppressedFinding>, Error> {
-    let suppressions = Suppressions::collect(corpus);
+    let suppressions = Suppressions::collect(corpus)?;
     let mut suppressed = Vec::new();
     for_each_candidate(program, corpus, db, |candidate| {
         if let Some(source) = suppressions.source(
@@ -149,7 +149,9 @@ fn for_each_candidate(
                 .ok_or_else(|| {
                     Error::LintNoNode { rule: lint.relation.clone(), line: lint.line }
                 })?;
-            let info = corpus.node_info(node);
+            let (file, info, text) = corpus.lookup(node).ok_or_else(|| Error::Internal {
+                what: format!("invalid node {node:?} for lint `{}`", lint.relation),
+            })?;
             let start = corpus.position(node.file, info.start);
             let end = corpus.position(node.file, info.end);
             sink(Candidate {
@@ -157,12 +159,12 @@ fn for_each_candidate(
                     rule: lint.relation.clone(),
                     severity: lint.severity,
                     message: render_message(lint, &relation.columns, row, corpus)?,
-                    file: corpus.files[node.file].path.clone(),
+                    file: file.path.clone(),
                     line: start.line,
                     column: start.column,
                     end_line: end.line,
                     end_column: end.column,
-                    text: one_line(corpus.node_text(node)),
+                    text: one_line(text),
                 },
                 file_index: node.file,
             })?;
@@ -193,7 +195,10 @@ fn render_message(
                         ),
                     }
                 })?;
-                message.push_str(&one_line(&corpus.value_text(&row[index])));
+                let value = row.get(index).ok_or_else(|| Error::Internal {
+                    what: format!("lint `{}` row lacks column `{var}`", lint.relation),
+                })?;
+                message.push_str(&one_line(&corpus.value_text(value)));
             }
         }
     }
@@ -233,7 +238,7 @@ struct Suppressions {
 }
 
 impl Suppressions {
-    fn collect(corpus: &Corpus) -> Self {
+    fn collect(corpus: &Corpus) -> Result<Self, Error> {
         let by_file = corpus
             .files
             .iter()
@@ -244,7 +249,9 @@ impl Suppressions {
                     if !info.kind.contains("comment") {
                         continue;
                     }
-                    let text = &file.text[info.start..info.end];
+                    let text = file.text.get(info.start..info.end).ok_or_else(|| Error::Internal {
+                        what: format!("invalid comment span in {}", file.path.display()),
+                    })?;
                     let Some(directive) = parse_directive(text) else {
                         continue;
                     };
@@ -270,16 +277,16 @@ impl Suppressions {
                         }
                     }
                 }
-                lines
+                Ok(lines)
             })
-            .collect();
-        Self { by_file }
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(Self { by_file })
     }
 
     /// The comment suppressing `rule` on `line` of `file`, if any. A bare
     /// `astlog-ignore` (the `all` directive) takes precedence over a named one.
     fn source(&self, file: usize, line: usize, rule: &str) -> Option<&Source> {
-        let entry = self.by_file[file].get(&line)?;
+        let entry = self.by_file.get(file)?.get(&line)?;
         entry.all.as_ref().or_else(|| entry.rules.get(rule))
     }
 }
@@ -295,8 +302,8 @@ enum Directive {
 /// character outside `[A-Za-z0-9_-]` so block-comment terminators never leak
 /// into a name.
 fn parse_directive(comment: &str) -> Option<Directive> {
-    let at = comment.find("astlog-ignore")?;
-    let rest = comment[at + "astlog-ignore".len()..].trim_start();
+    let (_, rest) = comment.split_once("astlog-ignore")?;
+    let rest = rest.trim_start();
     let Some(names) = rest.strip_prefix(':') else {
         return Some(Directive::All);
     };

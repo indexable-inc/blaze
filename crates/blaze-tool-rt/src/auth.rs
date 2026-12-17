@@ -23,10 +23,6 @@ use bstd::{
 pub const BLAZE_CODE_DB_URL_VAR: &str = "BLAZE_CODE_DB_URL";
 pub const BLAZE_TOKEN_VAR: &str = "BLAZE_TOKEN";
 pub const REDACTED: &str = "[REDACTED]";
-const MODE_0600: FileMode = match FileMode::new(0o600) {
-    Ok(mode) => mode,
-    Err(_) => panic!("0600 is a valid file mode"),
-};
 const MAX_AUTH_JSON_BYTES: usize = 6 * (MAX_URL_BYTES + MAX_OIDC_JWT_BYTES) + 256;
 
 pub struct RedactedToken(FixedString<MAX_OIDC_JWT_BYTES>);
@@ -291,6 +287,7 @@ pub fn save_auth_json(
     let nonce = rng.next_u64();
     let tmp_name = bstd::mem::format_in!(frame, ".auth.{nonce:016x}.tmp");
     let tmp_path = Path::new(tmp_name.as_str()).map_err(|_| AuthError::Write)?;
+    let owner_only = FileMode::new(0o600).map_err(|_| AuthError::Write)?;
     // Reserve the name before changing permissions. Dir::create truncates an existing
     // entry, which may belong to another writer even in a private home.
     if !home.publish_if_absent(cx, &tmp_path, Content::bytes(&[]), Durable::No)
@@ -300,7 +297,7 @@ pub fn save_auth_json(
     }
     let result = (|| {
         if AuthModePolicy::for_host() == AuthModePolicy::Posix0600 {
-            home.set_mode_synced(cx, &tmp_path, MODE_0600)?;
+            home.set_mode_synced(cx, &tmp_path, owner_only)?;
         }
         let file = home.open(cx, &tmp_path)?;
         if let Err(error) = file.write_at_synced(cx, 0, json.as_str().as_bytes()) {

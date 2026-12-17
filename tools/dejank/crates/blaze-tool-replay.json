@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-replay",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -23,6 +23,16 @@
       "files": [
         "crates/blaze-tool-replay/src/replay_command.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Bounds-check trace header slices, read lengths, and offset addition",
+      "mechanism": "Hardened read_trace to validate header slices, read lengths, and checked offset addition on untrusted trace inputs.",
+      "files": [
+        "crates/blaze-tool-replay/src/replay_command.rs"
+      ]
     }
   ],
   "open": [],
@@ -33,6 +43,7 @@
   },
   "conclusions": [
     "Trace allocation bounds, header/EOF framing, and range checks hardened in H41 (#3924).",
-    "Version handling and inspection-only flag validation closed in H91 (#3948); zero open P0/P1 findings."
+    "Version handling and inspection-only flag validation closed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened untrusted trace decoding (#4048)."
   ]
 }

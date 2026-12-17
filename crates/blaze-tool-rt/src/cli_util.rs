@@ -77,13 +77,14 @@ pub fn choice(word: &str) -> Result<Choice, &'static str> {
 pub fn format_usage_text(display: &dyn fmt::Display) -> FixedString<160> {
     let head = TextHead::<160>::shown(&display);
     let mut out = FixedString::new();
+    // TextHead bounds each write and FixedString retains any refusal.
     if head.is_cut() {
         // Earlier writes may already have filled all 160 bytes.
         let prefix = TextHead::<157>::of(head.kept());
-        out.try_push_str(prefix.kept()).expect("157-byte prefix fits");
-        out.try_push_str("...").expect("reserved ellipsis fits");
+        let _ = out.try_push_str(prefix.kept());
+        let _ = out.try_push_str("...");
     } else {
-        out.try_push_str(head.kept()).expect("160-byte head fits");
+        let _ = out.try_push_str(head.kept());
     }
     out
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-inspect",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -23,6 +23,16 @@
       "files": [
         "crates/blaze-tool-inspect/src/inspect_command.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Remove UTF-8 byte slicing in target splitting and check file-offset conversion",
+      "mechanism": "Replaced raw UTF-8 byte slicing in split_target with checked boundary parsing and checked file-offset conversion in load_workspace_context.",
+      "files": [
+        "crates/blaze-tool-inspect/src/inspect_command.rs"
+      ]
     }
   ],
   "open": [],
@@ -33,6 +43,7 @@
   },
   "conclusions": [
     "Bounded reads, error propagation, and UTF-8 safety landed in H41 (#3924).",
-    "Selector validation and nested/sibling module resolution fixed in H91 (#3948); zero open P0/P1 findings."
+    "Selector validation and nested/sibling module resolution fixed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit closed UTF-8 slicing and offset conversion risks (#4048)."
   ]
 }

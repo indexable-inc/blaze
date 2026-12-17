@@ -10,8 +10,8 @@
 //! - **Flat arenas (zero per-entry heap allocs)**: directories, files, and project buckets are
 //!   stored in contiguous little-endian tables + UTF-8 byte arenas sorted lexicographically by
 //!   `rel_path`, enabling < 10 ms in-memory path scoring across 500,000+ entries.
-//! - **L1-resident 40-symbol ASCII trigram inverted index**: indexes lowercase 3-grams over
-//!   `[a-z0-9_.-/]` (`40^3 = 64,000` dense IDs -> 8 KiB L1-cache deduplication bitset, zero
+//! - **L1-resident 37-symbol ASCII trigram inverted index**: indexes lowercase 3-grams over
+//!   `[a-z0-9_]` (`37^3 = 50,653` dense IDs -> 8 KiB L1-cache deduplication bitset, zero
 //!   hash-table overhead) stored on disk with packed `u32` keys `(b0 << 16) | (b1 << 8) | b2`
 //!   and delta-varint-encoded sorted `u32` file IDs. Files with `> 8,192` distinct trigrams go
 //!   into the `always_scan` overflow list so minified blobs never bloat the index.
@@ -32,8 +32,8 @@ use crate::tokenize::TokenIter;
 /// File magic for `bfind` persistent trigram + directory index.
 pub const INDEX_MAGIC: [u8; 4] = *b"BFX1";
 
-/// Current binary schema version (v3 adds per-1-MiB-chunk Merkle digest table for on-demand verification).
-pub const INDEX_VERSION: u32 = 3;
+/// Current binary schema version (v4 indexes folded trigrams for decomposed Unicode).
+pub const INDEX_VERSION: u32 = 4;
 
 /// Maximum distinct trigrams indexed per file; files exceeding this go into `always_scan`.
 pub const MAX_TRIGRAMS_PER_FILE: usize = 8_192;
@@ -100,10 +100,13 @@ pub const fn pack_trigram(b0: u8, b1: u8, b2: u8) -> u32 {
     ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32)
 }
 
-/// Converts a dense trigram ID (`0..64,000`) into its packed ASCII `u32` wire key.
+/// Converts a dense trigram ID (`0..50,653`) into its packed ASCII `u32` wire key.
 #[inline(always)]
 pub const fn dense_to_packed(dense: u16) -> u32 {
     let d = dense as usize;
+    if d >= TRIGRAM_SPACE {
+        return u32::MAX; // Outside the 24-bit packed key domain.
+    }
     let s0 = d / (TRIGRAM_ALPHABET_LEN * TRIGRAM_ALPHABET_LEN);
     let rem = d % (TRIGRAM_ALPHABET_LEN * TRIGRAM_ALPHABET_LEN);
     let s1 = rem / TRIGRAM_ALPHABET_LEN;
@@ -147,8 +150,8 @@ pub fn combine_chunk_hashes(chunk_hashes: &[[u8; 32]]) -> [u8; 32] {
     if chunk_hashes.is_empty() {
         return blaze_blake3::hash(&[]);
     }
-    if chunk_hashes.len() == 1 {
-        return chunk_hashes[0];
+    if let [only] = chunk_hashes {
+        return *only;
     }
     let mut root = blaze_blake3::Hasher::new();
     for h in chunk_hashes.iter() {
@@ -171,7 +174,7 @@ pub fn combine_chunk_table_bytes(chunk_table: &[u8]) -> [u8; 32] {
     blaze_blake3::hash(chunk_table)
 }
 
-/// Verified Merkle table metadata decoded from the `BFX1` v3 footer + verified chunk 0.
+/// Verified Merkle table metadata decoded from the `BFX1` v4 footer + verified chunk 0.
 #[derive(Clone, Copy, Debug)]
 pub struct MerklePrefixInfo<'buf> {
     pub payload_end: usize,
@@ -189,7 +192,7 @@ pub fn inspect_merkle_prefix(bytes: &[u8]) -> Result<MerklePrefixInfo<'_>, Index
         return Err(IndexError::Truncated);
     }
 
-    let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    let magic = *bytes.first_chunk::<4>().ok_or(IndexError::Truncated)?;
     if magic != INDEX_MAGIC {
         return Err(IndexError::BadMagic(magic));
     }
@@ -204,7 +207,7 @@ pub fn inspect_merkle_prefix(bytes: &[u8]) -> Result<MerklePrefixInfo<'_>, Index
 
     let footer_start = bytes.len() - FOOTER_LEN;
     let footer_chunk_count = read_u32_le(bytes, footer_start)? as usize;
-    let root_digest = &bytes[bytes.len() - CHECKSUM_LEN..];
+    let root_digest = bytes.last_chunk::<CHECKSUM_LEN>().ok_or(IndexError::Truncated)?;
 
     let chunk_table_len = footer_chunk_count
         .checked_mul(CHECKSUM_LEN)
@@ -218,18 +221,14 @@ pub fn inspect_merkle_prefix(bytes: &[u8]) -> Result<MerklePrefixInfo<'_>, Index
         return Err(IndexError::ChecksumMismatch);
     }
 
-    let chunk_table = &bytes[payload_end..footer_start];
+    let chunk_table = bytes.get(payload_end..footer_start).ok_or(IndexError::Truncated)?;
     let computed_root = combine_chunk_table_bytes(chunk_table);
-    if computed_root.as_slice() != root_digest {
+    if &computed_root != root_digest {
         return Err(IndexError::ChecksumMismatch);
     }
 
     // Verify chunk 0 BEFORE trusting any header field!
-    let c0_end = payload_end.min(CHECKSUM_CHUNK_SIZE);
-    let c0_hash = blaze_blake3::hash(&bytes[..c0_end]);
-    if c0_hash.as_slice() != &chunk_table[..CHECKSUM_LEN] {
-        return Err(IndexError::ChecksumMismatch);
-    }
+    verify_chunk_raw(bytes.get(..payload_end).ok_or(IndexError::Truncated)?, chunk_table, 0)?;
 
     // Now header fields in chunk 0 are 100% cryptographically verified.
     let hdr_chunk_count = read_u32_le(bytes, 84)? as usize;
@@ -252,6 +251,9 @@ pub fn inspect_merkle_prefix(bytes: &[u8]) -> Result<MerklePrefixInfo<'_>, Index
     let postings_bytes_len =
         usize::try_from(read_u64_le(bytes, 128)?).map_err(|_| IndexError::CorruptLayout("postings_bytes_len"))?;
 
+    if trigram_count > TRIGRAM_SPACE || always_scan_count > file_count {
+        return Err(IndexError::CorruptLayout("invalid table counts"));
+    }
     let mut meta_end = HEADER_LEN;
     let sections = [
         bucket_count.checked_mul(BUCKET_ENTRY_LEN),
@@ -469,16 +471,16 @@ impl TrigramExtractor {
                     let mask = 1u64 << (id & 63);
                     if (self.bitset[word] & mask) == 0 {
                         if out.len() - start_len >= MAX_TRIGRAMS_PER_FILE {
-                            self.clear_bits(&out.as_slice()[start_len..]);
+                            self.clear_bits(out.as_slice(), start_len);
+                            out.truncate(start_len);
+                            return ExtractOutcome::Overflow;
+                        }
+                        if out.try_push(id).is_err() {
+                            self.clear_bits(out.as_slice(), start_len);
                             out.truncate(start_len);
                             return ExtractOutcome::Overflow;
                         }
                         self.bitset[word] |= mask;
-                        if out.try_push(id).is_err() {
-                            self.clear_bits(&out.as_slice()[start_len..]);
-                            out.truncate(start_len);
-                            return ExtractOutcome::Overflow;
-                        }
                     }
                 }
             } else {
@@ -490,10 +492,11 @@ impl TrigramExtractor {
         // also index the folded ASCII trigrams (`caf`, `afe`) using `blaze_search::normalize::for_each_token`
         // with zero heap allocations! Pure-ASCII files skip this completely.
         if !bytes.is_ascii() {
-            if let Ok(text) = core::str::from_utf8(bytes) {
+            // Match scan_cross_script_utf8 even when unrelated bytes are invalid UTF-8.
+            for part in bytes.utf8_chunks() {
                 let mut overflow = false;
-                for_each_token(text, |tok, _, _, _| {
-                    if overflow || !tok.is_ascii() || tok.len() < 3 {
+                for_each_token(part.valid(), |tok, _, _, _| {
+                    if overflow || tok.len() < 3 {
                         return;
                     }
                     let mut rlen = 0u32;
@@ -519,11 +522,11 @@ impl TrigramExtractor {
                                         overflow = true;
                                         return;
                                     }
-                                    self.bitset[word] |= mask;
                                     if out.try_push(id).is_err() {
                                         overflow = true;
                                         return;
                                     }
+                                    self.bitset[word] |= mask;
                                 }
                             }
                         } else {
@@ -532,20 +535,20 @@ impl TrigramExtractor {
                     }
                 });
                 if overflow {
-                    self.clear_bits(&out.as_slice()[start_len..]);
+                    self.clear_bits(out.as_slice(), start_len);
                     out.truncate(start_len);
                     return ExtractOutcome::Overflow;
                 }
             }
         }
 
-        self.clear_bits(&out.as_slice()[start_len..]);
+        self.clear_bits(out.as_slice(), start_len);
         ExtractOutcome::Indexed(out.len() - start_len)
     }
 
     #[inline]
-    fn clear_bits(&mut self, ids: &[u16]) {
-        for &id in ids {
+    fn clear_bits(&mut self, ids: &[u16], start: usize) {
+        for &id in ids.iter().skip(start) {
             self.bitset[(id >> 6) as usize] &= !(1u64 << (id & 63));
         }
     }
@@ -589,9 +592,10 @@ fn push_slice_trigrams(bytes: &[u8], out: &mut OwnVec<u32, SharedAlloc<'_>>) {
         return;
     }
     for win in bytes.windows(3) {
-        let s0 = BYTE_TO_SYM[win[0] as usize];
-        let s1 = BYTE_TO_SYM[win[1] as usize];
-        let s2 = BYTE_TO_SYM[win[2] as usize];
+        let &[b0, b1, b2] = win else { return };
+        let s0 = BYTE_TO_SYM[b0 as usize];
+        let s1 = BYTE_TO_SYM[b1 as usize];
+        let s2 = BYTE_TO_SYM[b2 as usize];
         if s0 < SYM_NONE && s1 < SYM_NONE && s2 < SYM_NONE {
             let packed = pack_trigram(
                 SYM_TO_BYTE[s0 as usize],
@@ -637,19 +641,17 @@ pub struct IndexView<'buf> {
 }
 
 impl<'buf> IndexView<'buf> {
-    /// Opens and FULLY verifies a `BFX1` v3 index buffer ONCE (magic, version, Merkle root over
+    /// Opens and FULLY verifies a `BFX1` v4 index buffer ONCE (magic, version, Merkle root over
     /// chunk table, EVERY 1-MiB chunk digest, optional root hash, section bounds, and UTF-8 arenas).
     pub fn open(
         bytes: &'buf [u8],
         expected_root_hash: Option<[u8; 32]>,
     ) -> Result<Self, IndexError> {
         let info = inspect_merkle_prefix(bytes)?;
-        let view = Self::open_after_prefix(bytes, info, expected_root_hash, 1, false)?;
-        view.verify_all_chunks()?;
-        Ok(Self { fully_verified: true, ..view })
+        Self::open_after_prefix(bytes, info, expected_root_hash, 1, true)
     }
 
-    /// Opens a `BFX1` v3 index buffer with on-demand per-1-MiB-chunk Merkle verification:
+    /// Opens a `BFX1` v4 index buffer with on-demand per-1-MiB-chunk Merkle verification:
     /// verifies the Merkle root over the chunk table + chunks `0..meta_chunks` (header, buckets,
     /// dirs, files, always_scan, trigram_table) ONCE on open, deferring untouched posting chunks
     /// to [`Self::lookup_trigram_verified`] / [`Self::verify_posting_range`].
@@ -661,7 +663,7 @@ impl<'buf> IndexView<'buf> {
         Self::open_after_prefix(bytes, info, expected_root_hash, 1, false)
     }
 
-    /// Opens a `BFX1` v3 index buffer after a parallel driver has already called
+    /// Opens a `BFX1` v4 index buffer after a parallel driver has already called
     /// [`inspect_merkle_prefix`] and verified chunks `1..preverified_prefix_chunks` in parallel
     /// against `info.chunk_table`. Any remaining unverified metadata chunks (or all chunks if
     /// `fully_verified == true`) are verified before returning.
@@ -672,19 +674,17 @@ impl<'buf> IndexView<'buf> {
         preverified_prefix_chunks: usize,
         fully_verified: bool,
     ) -> Result<Self, IndexError> {
-        let view = Self::open_after_prefix(
-            bytes,
-            info,
-            expected_root_hash,
-            preverified_prefix_chunks.max(1),
-            fully_verified,
-        )?;
-        if fully_verified && preverified_prefix_chunks < info.chunk_count {
-            for c in preverified_prefix_chunks..info.chunk_count {
-                view.verify_chunk(c)?;
-            }
+        let checked = inspect_merkle_prefix(bytes)?;
+        if !core::ptr::eq(info.chunk_table, checked.chunk_table)
+            || info.payload_end != checked.payload_end
+            || info.chunk_count != checked.chunk_count
+            || info.meta_end != checked.meta_end
+            || info.meta_chunks != checked.meta_chunks
+            || preverified_prefix_chunks > checked.chunk_count
+        {
+            return Err(IndexError::CorruptLayout("preverified prefix mismatch"));
         }
-        Ok(view)
+        Self::open_after_prefix(bytes, checked, expected_root_hash, preverified_prefix_chunks, fully_verified)
     }
 
     fn open_after_prefix(
@@ -703,7 +703,8 @@ impl<'buf> IndexView<'buf> {
         // Verify any metadata chunks not already verified in parallel by the caller BEFORE reading
         // bucket/dir/file/trigram sections (chunk 0 is already verified by `inspect_merkle_prefix`).
         let verify_start = preverified_prefix_chunks.max(1);
-        for c in verify_start..info.meta_chunks {
+        let verify_end = if fully_verified { info.chunk_count } else { info.meta_chunks };
+        for c in verify_start..verify_end {
             verify_chunk_raw(raw_payload, info.chunk_table, c)?;
         }
 
@@ -713,7 +714,10 @@ impl<'buf> IndexView<'buf> {
         let max_file_size = read_u64_le(bytes, 16)?;
         let built_at_secs = read_u64_le(bytes, 24)?;
         let mut root_hash = [0u8; 32];
-        root_hash.copy_from_slice(&bytes[32..64]);
+        root_hash.copy_from_slice(bytes.get(32..64).ok_or(IndexError::Truncated)?);
+        if config_flags & !(CFG_FLAG_INCLUDE_HIDDEN | CFG_FLAG_NO_IGNORE) != 0 || read_u32_le(bytes, 140)? != 0 {
+            return Err(IndexError::CorruptLayout("unknown header flags"));
+        }
 
         if let Some(exp) = expected_root_hash {
             if root_hash != exp {
@@ -797,7 +801,7 @@ impl<'buf> IndexView<'buf> {
         let dir_path_str = core::str::from_utf8(dir_path_bytes).map_err(|_| IndexError::InvalidUtf8("dir_paths"))?;
         let file_path_str = core::str::from_utf8(file_path_bytes).map_err(|_| IndexError::InvalidUtf8("file_paths"))?;
 
-        Ok(Self {
+        let view = Self {
             header: IndexHeader {
                 version,
                 config: IndexConfig::from_parts(config_flags, max_depth, max_file_size),
@@ -816,7 +820,7 @@ impl<'buf> IndexView<'buf> {
             chunk_count: info.chunk_count,
             postings_file_offset,
             meta_verified_chunks: info.meta_chunks.max(preverified_prefix_chunks).min(info.chunk_count),
-            fully_verified: fully_verified || info.meta_chunks >= info.chunk_count,
+            fully_verified: fully_verified || info.meta_chunks.max(preverified_prefix_chunks) == info.chunk_count,
             bucket_entries,
             bucket_str,
             dir_entries,
@@ -826,7 +830,120 @@ impl<'buf> IndexView<'buf> {
             always_scan_bytes,
             trigram_table,
             postings_bytes,
-        })
+        };
+        view.validate_metadata()?;
+        Ok(view)
+    }
+
+    fn validate_metadata(&self) -> Result<(), IndexError> {
+        let mut end = 0usize;
+        for rec in self.bucket_entries.chunks_exact(BUCKET_ENTRY_LEN) {
+            if read_u32_le(rec, 0)? as usize != end {
+                return Err(IndexError::CorruptLayout("bucket offset"));
+            }
+            end = end.checked_add(read_u32_le(rec, 4)? as usize)
+                .ok_or(IndexError::CorruptLayout("bucket length"))?;
+            if !self.bucket_str.is_char_boundary(end) {
+                return Err(IndexError::CorruptLayout("bucket boundary"));
+            }
+        }
+        if end != self.bucket_str.len() {
+            return Err(IndexError::CorruptLayout("bucket arena length"));
+        }
+
+        let mut always = self.always_scan_ids();
+        let mut indexed = 0u64;
+        let mut doc_sum = 0u64;
+        for (entries, width, paths) in [
+            (self.dir_entries, DIR_ENTRY_LEN, self.dir_path_str),
+            (self.file_entries, FILE_ENTRY_LEN, self.file_path_str),
+        ] {
+            let mut offset = 0usize;
+            let mut previous = None;
+            for (id, rec) in entries.chunks_exact(width).enumerate() {
+                if read_u32_le(rec, 0)? as usize != offset || read_u32_le(rec, 8)? >= self.header.bucket_count {
+                    return Err(IndexError::CorruptLayout("path offset or bucket id"));
+                }
+                let len = (read_u32_le(rec, 4)? & 0xffff) as usize;
+                let next = offset.checked_add(len).ok_or(IndexError::CorruptLayout("path length"))?;
+                let path = paths.get(offset..next).ok_or(IndexError::CorruptLayout("path boundary"))?;
+                if previous.is_some_and(|p: &str| p >= path) {
+                    return Err(IndexError::CorruptLayout("path order"));
+                }
+                previous = Some(path);
+                offset = next;
+
+                let flags = read_u32_le(rec, 12)?;
+                if width == DIR_ENTRY_LEN {
+                    if flags & !DIR_FLAG_PROJECT_ROOT != 0 {
+                        return Err(IndexError::CorruptLayout("directory flags"));
+                    }
+                } else {
+                    if FileClass::from_u8(flags as u8).is_none()
+                        || flags >> 8 & !u32::from(FILE_FLAG_ALWAYS_SCAN | FILE_FLAG_CONTENT_INDEXED) != 0
+                    {
+                        return Err(IndexError::CorruptLayout("file class or flags"));
+                    }
+                    let flags = (flags >> 8) as u8;
+                    if flags & FILE_FLAG_CONTENT_INDEXED != 0 {
+                        indexed += 1;
+                        doc_sum += u64::from(read_u32_le(rec, 16)?);
+                    }
+                    if flags & FILE_FLAG_ALWAYS_SCAN != 0
+                        && (flags & FILE_FLAG_CONTENT_INDEXED == 0 || always.next().map(|v| v as usize) != Some(id))
+                    {
+                        return Err(IndexError::CorruptLayout("always_scan id"));
+                    }
+                }
+            }
+            if offset != paths.len() {
+                return Err(IndexError::CorruptLayout("path arena length"));
+            }
+        }
+        if always.next().is_some() || indexed != self.header.total_files_indexed || doc_sum != self.header.total_doc_len_sum {
+            return Err(IndexError::CorruptLayout("file totals"));
+        }
+
+        let mut previous = None;
+        let mut offset = 0usize;
+        for rec in self.trigram_table.chunks_exact(TRIGRAM_ENTRY_LEN) {
+            let key = read_u32_le(rec, 0)?;
+            let df = read_u32_le(rec, 4)?;
+            let start = usize::try_from(read_u64_le(rec, 8)?)
+                .map_err(|_| IndexError::CorruptLayout("posting offset"))?;
+            let len = read_u32_le(rec, 16)? as usize;
+            if packed_to_dense(key).map(dense_to_packed) != Some(key) || previous.is_some_and(|p| p >= key) {
+                return Err(IndexError::CorruptLayout("trigram key or order"));
+            }
+            previous = Some(key);
+            if df == 0 || u64::from(df) > indexed || df as usize > len
+                || len > (df as usize).saturating_mul(5) || start != offset
+            {
+                return Err(IndexError::CorruptLayout("posting count or offset"));
+            }
+            offset = start.checked_add(len).ok_or(IndexError::CorruptLayout("posting length"))?;
+            let encoded = self.postings_bytes.get(start..offset).ok_or(IndexError::CorruptLayout("posting span"))?;
+            if self.fully_verified {
+                self.validate_postings(encoded, df)?;
+            }
+        }
+        if offset != self.postings_bytes.len() {
+            return Err(IndexError::CorruptLayout("posting arena length"));
+        }
+        Ok(())
+    }
+
+    fn validate_postings(&self, encoded: &'buf [u8], df: u32) -> Result<(), IndexError> {
+        let mut iter = Self::decode_postings(encoded, df);
+        for id in iter.by_ref() {
+            if id >= self.header.file_count {
+                return Err(IndexError::CorruptLayout("posting file id"));
+            }
+        }
+        if iter.remaining != 0 || iter.pos != encoded.len() {
+            return Err(IndexError::CorruptLayout("invalid posting encoding"));
+        }
+        Ok(())
     }
 
     /// Total number of 1-MiB Merkle chunks covering this index's payload.
@@ -865,6 +982,10 @@ impl<'buf> IndexView<'buf> {
         for c in self.meta_verified_chunks..self.chunk_count {
             self.verify_chunk(c)?;
         }
+        for i in 0..self.trigram_count() {
+            let (_, df, encoded) = self.trigram_entry(i).ok_or(IndexError::CorruptLayout("trigram span"))?;
+            self.validate_postings(encoded, df)?;
+        }
         Ok(())
     }
 
@@ -877,9 +998,6 @@ impl<'buf> IndexView<'buf> {
         posting_len: usize,
         verified_bitset: &mut [u64],
     ) -> Result<usize, IndexError> {
-        if self.fully_verified || posting_len == 0 {
-            return Ok(0);
-        }
         let abs_start = self
             .postings_file_offset
             .checked_add(posting_off)
@@ -889,6 +1007,9 @@ impl<'buf> IndexView<'buf> {
             .ok_or(IndexError::CorruptLayout("posting_end overflow"))?;
         if abs_end > self.raw_payload.len() {
             return Err(IndexError::CorruptLayout("posting slice out of bounds"));
+        }
+        if self.fully_verified || posting_len == 0 {
+            return Ok(0);
         }
         let first_chunk = abs_start / CHECKSUM_CHUNK_SIZE;
         let last_chunk = (abs_end - 1) / CHECKSUM_CHUNK_SIZE;
@@ -941,20 +1062,20 @@ impl<'buf> IndexView<'buf> {
     /// Resolves a deduplicated project bucket string by ID.
     #[inline]
     pub fn bucket(&self, bucket_id: u32) -> &'buf str {
-        let base = (bucket_id as usize).saturating_mul(BUCKET_ENTRY_LEN);
-        let Some(rec) = self.bucket_entries.get(base..base.saturating_add(BUCKET_ENTRY_LEN)) else {
+        let Some(rec) = self.bucket_entries.chunks_exact(BUCKET_ENTRY_LEN).nth(bucket_id as usize) else {
             return "";
         };
-        let off = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
-        let len = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
-        self.bucket_str.get(off..off.saturating_add(len)).unwrap_or("")
+        let (Ok(off), Ok(len)) = (read_u32_le(rec, 0), read_u32_le(rec, 4)) else {
+            return "";
+        };
+        self.bucket_str.get(off as usize..).and_then(|tail| tail.get(..len as usize)).unwrap_or("")
     }
 
     /// Returns the `idx`-th directory record (`0..dir_count()`).
     #[inline]
     pub fn dir(&self, idx: usize) -> Option<DirRecord<'buf>> {
         let base = idx.checked_mul(DIR_ENTRY_LEN)?;
-        let rec = self.dir_entries.get(base..base.checked_add(DIR_ENTRY_LEN)?)?;
+        let rec = self.dir_entries.get(base..)?.first_chunk::<DIR_ENTRY_LEN>()?;
         let path_off = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
         let path_len = u16::from_le_bytes([rec[4], rec[5]]) as usize;
         let depth = u16::from_le_bytes([rec[6], rec[7]]);
@@ -977,7 +1098,7 @@ impl<'buf> IndexView<'buf> {
     #[inline]
     pub fn file_rel_path_and_depth(&self, file_id: u32) -> Option<(&'buf str, u16)> {
         let base = (file_id as usize).checked_mul(FILE_ENTRY_LEN)?;
-        let rec = self.file_entries.get(base..base.checked_add(8)?)?;
+        let rec = self.file_entries.get(base..)?.first_chunk::<8>()?;
         let path_off = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
         let path_len = u16::from_le_bytes([rec[4], rec[5]]) as usize;
         let depth = u16::from_le_bytes([rec[6], rec[7]]);
@@ -989,7 +1110,7 @@ impl<'buf> IndexView<'buf> {
     #[inline]
     pub fn file_depth_and_class(&self, file_id: u32) -> (u16, FileClass) {
         let base = (file_id as usize).saturating_mul(FILE_ENTRY_LEN);
-        match self.file_entries.get(base..base.saturating_add(13)) {
+        match self.file_entries.get(base..).and_then(|tail| tail.first_chunk::<13>()) {
             Some(rec) => (
                 u16::from_le_bytes([rec[6], rec[7]]),
                 FileClass::from_u8(rec[12]).unwrap_or(FileClass::OtherText),
@@ -1002,12 +1123,12 @@ impl<'buf> IndexView<'buf> {
     #[inline]
     pub fn file(&self, file_id: u32) -> Option<FileRecord<'buf>> {
         let base = (file_id as usize).checked_mul(FILE_ENTRY_LEN)?;
-        let rec = self.file_entries.get(base..base.checked_add(FILE_ENTRY_LEN)?)?;
+        let rec = self.file_entries.get(base..)?.first_chunk::<FILE_ENTRY_LEN>()?;
         let path_off = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
         let path_len = u16::from_le_bytes([rec[4], rec[5]]) as usize;
         let depth = u16::from_le_bytes([rec[6], rec[7]]);
         let bucket_id = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
-        let file_class = FileClass::from_u8(rec[12]).unwrap_or(FileClass::OtherText);
+        let file_class = FileClass::from_u8(rec[12])?;
         let flags = rec[13];
         let doc_len_approx = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]);
         let size = u64::from_le_bytes([
@@ -1062,44 +1183,31 @@ impl<'buf> IndexView<'buf> {
     pub fn always_scan_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.always_scan_bytes
             .chunks_exact(ALWAYS_SCAN_ENTRY_LEN)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .filter_map(|c| c.first_chunk::<4>().copied().map(u32::from_le_bytes))
     }
 
     /// Returns the `idx`-th trigram table entry `(packed_trigram, df, encoded_postings)`.
     #[inline]
     pub fn trigram_entry(&self, idx: usize) -> Option<(u32, u32, &'buf [u8])> {
         let base = idx.checked_mul(TRIGRAM_ENTRY_LEN)?;
-        let rec = self.trigram_table.get(base..base.checked_add(TRIGRAM_ENTRY_LEN)?)?;
+        let rec = self.trigram_table.get(base..)?.first_chunk::<TRIGRAM_ENTRY_LEN>()?;
         let trigram = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
         let df = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
         let off = u64::from_le_bytes([
             rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
         ]);
         let len = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]) as usize;
-        let off_usize = usize::try_from(off).ok()?;
+        let Ok(off_usize) = usize::try_from(off) else { return None };
         let slice = self.postings_bytes.get(off_usize..off_usize.checked_add(len)?)?;
         Some((trigram, df, slice))
     }
 
     /// O(log T) binary search for a packed `u32` trigram key; returns `(df, encoded_postings)`.
     pub fn lookup_trigram(&self, packed_trigram: u32) -> Option<(u32, &'buf [u8])> {
-        let mut lo = 0usize;
-        let mut hi = self.trigram_count();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let base = mid * TRIGRAM_ENTRY_LEN;
-            let rec = self.trigram_table.get(base..base + 4)?;
-            let key = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-            match key.cmp(&packed_trigram) {
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
-                core::cmp::Ordering::Equal => {
-                    let (_, df, slice) = self.trigram_entry(mid)?;
-                    return Some((df, slice));
-                }
-            }
-        }
-        None
+        let Ok(Some((df, offset, len))) = self.lookup_trigram_posting_span(packed_trigram) else {
+            return None;
+        };
+        Some((df, self.postings_bytes.get(offset..)?.get(..len)?))
     }
 
     /// O(log T) binary search for `packed_trigram` that cryptographically verifies EVERY 1-MiB
@@ -1110,36 +1218,16 @@ impl<'buf> IndexView<'buf> {
         packed_trigram: u32,
         verified_bitset: &mut [u64],
     ) -> Result<(Option<(u32, &'buf [u8])>, usize), IndexError> {
-        let mut lo = 0usize;
-        let mut hi = self.trigram_count();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let base = mid * TRIGRAM_ENTRY_LEN;
-            let Some(rec) = self.trigram_table.get(base..base + TRIGRAM_ENTRY_LEN) else {
-                return Err(IndexError::CorruptLayout("trigram_table out of bounds"));
-            };
-            let key = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-            match key.cmp(&packed_trigram) {
-                core::cmp::Ordering::Less => lo = mid + 1,
-                core::cmp::Ordering::Greater => hi = mid,
-                core::cmp::Ordering::Equal => {
-                    let df = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
-                    let off = u64::from_le_bytes([
-                        rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
-                    ]);
-                    let len = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]) as usize;
-                    let off_usize = usize::try_from(off)
-                        .map_err(|_| IndexError::CorruptLayout("posting_off overflow"))?;
-                    let newly = self.verify_posting_range(off_usize, len, verified_bitset)?;
-                    let slice = self
-                        .postings_bytes
-                        .get(off_usize..off_usize.checked_add(len).ok_or(IndexError::CorruptLayout("posting_end"))?)
-                        .ok_or(IndexError::CorruptLayout("posting slice out of bounds"))?;
-                    return Ok((Some((df, slice)), newly));
-                }
-            }
+        let Some((df, offset, len)) = self.lookup_trigram_posting_span(packed_trigram)? else {
+            return Ok((None, 0));
+        };
+        let newly = self.verify_posting_range(offset, len, verified_bitset)?;
+        let slice = self.postings_bytes.get(offset..).and_then(|tail| tail.get(..len))
+            .ok_or(IndexError::CorruptLayout("posting slice out of bounds"))?;
+        if !self.fully_verified {
+            self.validate_postings(slice, df)?;
         }
-        Ok((None, 0))
+        Ok((Some((df, slice)), newly))
     }
 
     /// Iterates decoded `u32` file IDs from a delta-varint posting slice.
@@ -1173,18 +1261,23 @@ impl<'buf> Iterator for PostingIter<'buf> {
         if self.remaining == 0 || self.pos >= self.bytes.len() {
             return None;
         }
+        // Leave the cursor exhausted on any malformed delta. A nonzero
+        // remaining count distinguishes failure from a complete list.
+        let mut pos = self.pos;
+        self.pos = self.bytes.len();
         let mut val = 0u32;
-        let mut shift = 0u32;
-        loop {
-            let b = *self.bytes.get(self.pos)?;
-            self.pos += 1;
-            val |= ((b & 0x7F) as u32) << shift;
-            if (b & 0x80) == 0 {
-                break;
-            }
-            shift += 7;
-            if shift >= 35 {
+        for shift in [0, 7, 14, 21, 28] {
+            let b = *self.bytes.get(pos)?;
+            pos += 1;
+            if shift == 28 && b > 0x0f {
                 return None;
+            }
+            val |= u32::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                if shift > 0 && b == 0 {
+                    return None;
+                }
+                break;
             }
         }
         let id = if self.first {
@@ -1193,6 +1286,7 @@ impl<'buf> Iterator for PostingIter<'buf> {
         } else {
             self.prev.checked_add(val)?.checked_add(1)?
         };
+        self.pos = pos;
         self.prev = id;
         self.remaining -= 1;
         Some(id)
@@ -1201,7 +1295,7 @@ impl<'buf> Iterator for PostingIter<'buf> {
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         let r = self.remaining as usize;
-        (r, Some(r))
+        (0, Some(r.min(self.bytes.len() - self.pos)))
     }
 }
 
@@ -1251,20 +1345,27 @@ pub fn collect_query_posting_chunks<'a>(
     for term in query.terms.iter().take(term_count) {
         let trigrams = extract_query_term_trigrams(term, query.case_sensitive, alloc);
         for &tri in trigrams.iter() {
-            if let Some((off, len)) = view.lookup_trigram_posting_span(tri) {
-                if len == 0 {
-                    continue;
-                }
-                let Some(abs_start) = view.postings_file_offset.checked_add(off) else { continue };
-                let Some(abs_end) = abs_start.checked_add(len) else { continue };
-                if abs_end > view.raw_payload.len() {
-                    continue;
-                }
-                let first_c = abs_start / CHECKSUM_CHUNK_SIZE;
-                let last_c = (abs_end - 1) / CHECKSUM_CHUNK_SIZE;
-                for c in first_c..=last_c {
-                    if c >= view.meta_verified_chunks {
-                        let _ = chunks.try_push(c);
+            // This is only a prefetch hint. If incomplete, leave verification to
+            // lookup_trigram_verified, which can report the underlying error.
+            let (off, len) = match view.lookup_trigram_posting_span(tri) {
+                Ok(Some((_, off, len))) => (off, len),
+                Ok(None) => continue,
+                Err(_) => return OwnVec::new_in(alloc),
+            };
+            let Some(start) = view.postings_file_offset.checked_add(off) else {
+                return OwnVec::new_in(alloc);
+            };
+            let Some(end) = start.checked_add(len) else {
+                return OwnVec::new_in(alloc);
+            };
+            if end > view.raw_payload.len() {
+                return OwnVec::new_in(alloc);
+            }
+            if len > 0 {
+                let first = (start / CHECKSUM_CHUNK_SIZE).max(view.meta_verified_chunks);
+                for chunk in first..end.div_ceil(CHECKSUM_CHUNK_SIZE) {
+                    if chunks.try_push(chunk).is_err() {
+                        return OwnVec::new_in(alloc);
                     }
                 }
             }
@@ -1276,29 +1377,31 @@ pub fn collect_query_posting_chunks<'a>(
 }
 
 impl<'buf> IndexView<'buf> {
-    /// Looks up ONLY `(posting_off, posting_len)` in the already-verified `trigram_table` without
-    /// touching `postings_bytes`.
-    fn lookup_trigram_posting_span(&self, packed_trigram: u32) -> Option<(usize, usize)> {
+    /// Returns (df, offset, length) using only verified metadata.
+    fn lookup_trigram_posting_span(&self, packed_trigram: u32) -> Result<Option<(u32, usize, usize)>, IndexError> {
         let mut lo = 0usize;
         let mut hi = self.trigram_count();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let base = mid * TRIGRAM_ENTRY_LEN;
-            let rec = self.trigram_table.get(base..base + TRIGRAM_ENTRY_LEN)?;
-            let key = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-            match key.cmp(&packed_trigram) {
+            let base = mid.checked_mul(TRIGRAM_ENTRY_LEN)
+                .ok_or(IndexError::CorruptLayout("trigram entry offset"))?;
+            let rec = self.trigram_table.get(base..)
+                .and_then(|tail| tail.get(..TRIGRAM_ENTRY_LEN))
+                .ok_or(IndexError::CorruptLayout("trigram_table out of bounds"))?;
+            match read_u32_le(rec, 0)?.cmp(&packed_trigram) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => {
-                    let off = u64::from_le_bytes([
-                        rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
-                    ]);
-                    let len = u32::from_le_bytes([rec[16], rec[17], rec[18], rec[19]]) as usize;
-                    return Some((usize::try_from(off).ok()?, len));
+                    let df = read_u32_le(rec, 4)?;
+                    let offset = usize::try_from(read_u64_le(rec, 8)?)
+                        .map_err(|_| IndexError::CorruptLayout("posting_off overflow"))?;
+                    let len = usize::try_from(read_u32_le(rec, 16)?)
+                        .map_err(|_| IndexError::CorruptLayout("posting_len overflow"))?;
+                    return Ok(Some((df, offset, len)));
                 }
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -1314,7 +1417,9 @@ pub fn query_candidates<'a>(
     priority_file_ids: &[u32],
     alloc: SharedAlloc<'a>,
 ) -> Result<CandidatePlan<'a>, IndexError> {
-    let mut verified_bitset = OwnVec::from_elem_in(0u64, view.chunk_count().div_ceil(64).max(1), alloc);
+    let words = view.chunk_count().div_ceil(64).max(1);
+    let mut verified_bitset = OwnVec::try_with_capacity_in(words, alloc).map_err(|_| IndexError::AllocFailed)?;
+    verified_bitset.resize(words, 0u64);
     query_candidates_with_verified(
         view,
         query,
@@ -1347,33 +1452,28 @@ pub fn query_candidates_with_verified<'a>(
         });
     }
 
-    let clause_count = (query.clause_count as usize).min(MAX_TERMS);
+    let clause_count = usize::from(query.clause_count).clamp(1, MAX_TERMS);
     let has_significant = query.terms.iter().any(|t| !t.is_stopword);
-    let term_count = query.terms.len().min(MAX_TERMS);
 
     // Track per-clause significance and accumulated sorted candidate IDs.
-    let mut clause_sig = OwnVec::from_elem_in(false, clause_count.max(1), alloc);
-    let mut clause_sets: OwnVec<ClauseSet<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let _ = clause_sets.try_reserve(clause_count.max(1));
-    for _ in 0..clause_count.max(1) {
-        let _ = clause_sets.try_push(ClauseSet::List(OwnVec::new_in(alloc)));
-    }
+    let mut clause_sets = OwnVec::try_with_capacity_in(clause_count, alloc).map_err(|_| IndexError::AllocFailed)?;
+    clause_sets.resize_with(clause_count, || (false, ClauseSet::List(OwnVec::new_in(alloc))));
 
     let mut scratch_union: OwnVec<u32, SharedAlloc<'a>> = OwnVec::new_in(alloc);
 
-    for (ti, term) in query.terms.iter().take(term_count).enumerate() {
-        let cid = (term.clause_id as usize).min(clause_sets.len() - 1);
-        if !term.is_stopword {
-            clause_sig.as_mut_slice()[cid] = true;
-        }
+    for (term, term_df) in query.terms.iter().zip(term_df_upper.iter_mut()) {
+        let cid = usize::from(term.clause_id).min(clause_count - 1);
+        let (significant, clause) = clause_sets.as_mut_slice().get_mut(cid)
+            .ok_or(IndexError::CorruptLayout("missing candidate clause"))?;
+        *significant |= !term.is_stopword;
 
         let trigrams = extract_query_term_trigrams(term, query.case_sensitive, alloc);
         if trigrams.is_empty() {
-            term_df_upper[ti] = view.header.total_files_indexed;
+            *term_df = view.header.total_files_indexed;
             // Short stopwords (`"an"`, `"of"`, `"to"`) must not force a 500k full scan when
             // significant terms exist (and `max_candidates < usize::MAX`).
             if !term.is_stopword || !has_significant || max_candidates == usize::MAX {
-                clause_sets.as_mut_slice()[cid] = ClauseSet::AllIndexed;
+                *clause = ClauseSet::AllIndexed;
             }
             continue;
         }
@@ -1383,120 +1483,87 @@ pub fn query_candidates_with_verified<'a>(
         // guaranteed to survive so we scan all indexed files; otherwise at least one query trigram
         // MUST appear in any match, so the UNION of all present query-trigram posting lists is
         // 100% recall-safe without false negatives!
-        if term.fuzzy_max_dist > 0 {
-            let max_disrupted = (term.fuzzy_max_dist as usize).saturating_mul(3);
+        let fuzzy = term.fuzzy_max_dist > 0;
+        if fuzzy {
+            let max_disrupted = usize::from(term.fuzzy_max_dist) * 3;
             if term.is_non_ascii || trigrams.len() <= max_disrupted {
-                term_df_upper[ti] = view.header.total_files_indexed;
-                clause_sets.as_mut_slice()[cid] = ClauseSet::AllIndexed;
+                *term_df = view.header.total_files_indexed;
+                *clause = ClauseSet::AllIndexed;
                 continue;
             }
-            let mut acc: OwnVec<u32, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-            for &tri in trigrams.iter() {
-                let (found, newly) = view.lookup_trigram_verified(tri, verified_bitset)?;
-                chunks_verified_on_demand += newly;
-                if let Some((df, slice)) = found {
-                    if df > 0 {
-                        let mut post = OwnVec::new_in(alloc);
-                        let _ = post.try_reserve(df as usize);
-                        for id in IndexView::decode_postings(slice, df) {
-                            let _ = post.try_push(id);
-                        }
-                        if acc.is_empty() {
-                            acc = post;
-                        } else {
-                            union_sorted_into(acc.as_slice(), post.as_slice(), &mut scratch_union);
-                            core::mem::swap(&mut acc, &mut scratch_union);
-                        }
-                    }
-                }
-            }
-            term_df_upper[ti] = acc.len() as u64;
-            if !acc.is_empty() {
-                match &mut clause_sets.as_mut_slice()[cid] {
-                    ClauseSet::AllIndexed => {}
-                    ClauseSet::List(existing) => {
-                        if existing.is_empty() {
-                            *existing = acc;
-                        } else {
-                            union_sorted_into(existing.as_slice(), acc.as_slice(), &mut scratch_union);
-                            core::mem::swap(existing, &mut scratch_union);
-                        }
-                    }
-                }
-            }
-            continue;
         }
 
-        // Look up every trigram's posting list (verifying touched 1-MiB chunks on demand!).
         let mut postings: OwnVec<(u32, &[u8]), SharedAlloc<'a>> = OwnVec::new_in(alloc);
-        let mut missing = false;
         for &tri in trigrams.iter() {
             let (found, newly) = view.lookup_trigram_verified(tri, verified_bitset)?;
-            chunks_verified_on_demand += newly;
+            chunks_verified_on_demand = chunks_verified_on_demand.checked_add(newly)
+                .ok_or(IndexError::CorruptLayout("verified chunk count overflow"))?;
             match found {
                 Some((df, slice)) if df > 0 => {
-                    let _ = postings.try_push((df, slice));
+                    postings.try_push((df, slice)).map_err(|_| IndexError::AllocFailed)?;
                 }
                 Some(_) | None => {
-                    missing = true;
-                    break;
+                    if !fuzzy {
+                        postings.clear();
+                        break;
+                    }
                 }
             }
         }
-        if missing || postings.is_empty() {
-            term_df_upper[ti] = 0;
+
+        // Intersect rarest first for exact matches. Fuzzy matches need a union.
+        if !fuzzy {
+            postings.as_mut_slice().sort_unstable_by_key(|&(df, _)| df);
+        }
+        let Some((&(first_df, first_slice), rest)) = postings.as_slice().split_first() else {
             continue;
-        }
-
-        // Intersect rarest trigram first!
-        postings.as_mut_slice().sort_unstable_by_key(|&(df, _)| df);
-        let (first_df, first_slice) = postings[0];
-        let mut acc = OwnVec::new_in(alloc);
-        let _ = acc.try_reserve(first_df as usize);
+        };
+        let count = usize::try_from(first_df).map_err(|_| IndexError::CorruptLayout("posting count"))?;
+        let mut acc = OwnVec::try_with_capacity_in(count, alloc).map_err(|_| IndexError::AllocFailed)?;
         for id in IndexView::decode_postings(first_slice, first_df) {
-            let _ = acc.try_push(id);
+            acc.try_push(id).map_err(|_| IndexError::AllocFailed)?;
         }
-        for &(df, slice) in postings.as_slice().iter().skip(1) {
-            if acc.is_empty() {
+        for &(df, slice) in rest {
+            let ids = IndexView::decode_postings(slice, df);
+            if fuzzy {
+                union_sorted_into(acc.as_slice(), ids, &mut scratch_union)?;
+                core::mem::swap(&mut acc, &mut scratch_union);
+            } else if acc.is_empty() {
                 break;
+            } else {
+                intersect_sorted_in_place(&mut acc, ids);
             }
-            intersect_sorted_in_place(&mut acc, IndexView::decode_postings(slice, df));
         }
 
-        term_df_upper[ti] = acc.len() as u64;
-
+        *term_df = u64::try_from(acc.len()).map_err(|_| IndexError::CorruptLayout("candidate count"))?;
         if acc.is_empty() {
             continue;
         }
-
-        match &mut clause_sets.as_mut_slice()[cid] {
-            ClauseSet::AllIndexed => {}
-            ClauseSet::List(existing) => {
-                if existing.is_empty() {
-                    *existing = acc;
-                } else {
-                    union_sorted_into(existing.as_slice(), acc.as_slice(), &mut scratch_union);
-                    core::mem::swap(existing, &mut scratch_union);
-                }
+        if let ClauseSet::List(existing) = clause {
+            if existing.is_empty() {
+                *existing = acc;
+            } else {
+                union_sorted_into(existing.as_slice(), acc.iter().copied(), &mut scratch_union)?;
+                core::mem::swap(existing, &mut scratch_union);
             }
         }
     }
 
     // Check if any active clause requires scanning all indexed files.
-    let any_all_indexed = clause_sets
-        .iter()
-        .enumerate()
-        .any(|(cid, set)| matches!(set, ClauseSet::AllIndexed) && (clause_sig[cid] || !has_significant || max_candidates == usize::MAX));
+    let any_all_indexed = clause_sets.iter().any(|(sig, set)| {
+        matches!(set, ClauseSet::AllIndexed) && (*sig || !has_significant || max_candidates == usize::MAX)
+    });
 
     if any_all_indexed {
         let mut all_ids = OwnVec::new_in(alloc);
-        let cap = (view.header.total_files_indexed as usize)
+        let cap = usize::try_from(view.header.total_files_indexed)
+            .map_err(|_| IndexError::CorruptLayout("total_files_indexed"))?
             .saturating_add(view.always_scan_count())
             .min(view.file_count());
-        let _ = all_ids.try_reserve(cap);
+        all_ids.try_reserve(cap).map_err(|_| IndexError::AllocFailed)?;
         for rec in view.files() {
             if rec.content_indexed || rec.always_scan {
-                let _ = all_ids.try_push(rec.file_id);
+                all_ids.try_push(rec.file_id).map_err(|_| IndexError::AllocFailed)?;
             }
         }
         if all_ids.len() <= max_candidates {
@@ -1508,7 +1575,7 @@ pub fn query_candidates_with_verified<'a>(
                 chunks_verified_on_demand,
             });
         }
-        let trimmed = trim_all_indexed_by_priority(view, &all_ids, max_candidates, priority_file_ids, alloc);
+        let trimmed = trim_all_indexed_by_priority(view, &all_ids, max_candidates, priority_file_ids, alloc)?;
         return Ok(CandidatePlan {
             file_ids: trimmed,
             full_scan_required: true,
@@ -1527,14 +1594,16 @@ pub fn query_candidates_with_verified<'a>(
         clause_df: u32,
     }
 
+    // The streams borrow this storage and must be dropped first.
+    let mut always_vec = OwnVec::new_in(alloc);
     let mut streams: OwnVec<MergeStream<'_>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
     let mut upper_bound_total = 0usize;
-    let mut sig_stream_count = 0usize;
+    let mut sig_stream_count = 0u64;
 
-    for (cid, set) in clause_sets.iter().enumerate() {
+    for (sig, set) in clause_sets.iter() {
         if let ClauseSet::List(list) = set {
             if !list.is_empty() {
-                let is_sig = clause_sig[cid] || !has_significant;
+                let is_sig = *sig || !has_significant;
                 // Skip pure stopword-only clauses when budget-capped and significant clauses exist,
                 // EXCEPT when a quoted phrase is active (e.g. `"this is cool"`) so finite phrase
                 // stopword posting lists (`this`) still prioritize multi-term phrase candidates!
@@ -1545,38 +1614,32 @@ pub fn query_candidates_with_verified<'a>(
                     sig_stream_count += 1;
                 }
                 upper_bound_total = upper_bound_total.saturating_add(list.len());
-                let _ = streams.try_push(MergeStream {
+                streams.try_push(MergeStream {
                     ids: list.as_slice(),
                     pos: 0,
                     is_sig,
                     is_always: false,
-                    clause_df: list.len().min(u32::MAX as usize) as u32,
-                });
+                    clause_df: u32::try_from(list.len()).map_err(|_| IndexError::CorruptLayout("clause file count"))?,
+                }).map_err(|_| IndexError::AllocFailed)?;
             }
         }
     }
 
     let include_always_stream =
         view.always_scan_count() > 0 && (max_candidates == usize::MAX || upper_bound_total < max_candidates);
-    let always_vec: OwnVec<u32, SharedAlloc<'a>> = if include_always_stream {
-        let mut v = OwnVec::new_in(alloc);
-        let _ = v.try_reserve(view.always_scan_count());
-        for id in view.always_scan_ids() {
-            let _ = v.try_push(id);
-        }
-        v
-    } else {
-        OwnVec::new_in(alloc)
-    };
     if include_always_stream {
+        always_vec.try_reserve(view.always_scan_count()).map_err(|_| IndexError::AllocFailed)?;
+        for id in view.always_scan_ids() {
+            always_vec.try_push(id).map_err(|_| IndexError::AllocFailed)?;
+        }
         upper_bound_total = upper_bound_total.saturating_add(always_vec.len());
-        let _ = streams.try_push(MergeStream {
+        streams.try_push(MergeStream {
             ids: always_vec.as_slice(),
             pos: 0,
             is_sig: false,
             is_always: true,
             clause_df: u32::MAX,
-        });
+        }).map_err(|_| IndexError::AllocFailed)?;
     }
 
     if streams.is_empty() {
@@ -1592,7 +1655,7 @@ pub fn query_candidates_with_verified<'a>(
     // Fast path: if total postings across all streams <= max_candidates, simple sorted dedup merge!
     if upper_bound_total <= max_candidates {
         let mut merged = OwnVec::new_in(alloc);
-        let _ = merged.try_reserve(upper_bound_total);
+        merged.try_reserve(upper_bound_total).map_err(|_| IndexError::AllocFailed)?;
         loop {
             let mut min_id = u32::MAX;
             for st in streams.iter() {
@@ -1610,7 +1673,7 @@ pub fn query_candidates_with_verified<'a>(
                     st.pos += 1;
                 }
             }
-            let _ = merged.try_push(min_id);
+            merged.try_push(min_id).map_err(|_| IndexError::AllocFailed)?;
         }
         return Ok(CandidatePlan {
             file_ids: merged,
@@ -1623,7 +1686,7 @@ pub fn query_candidates_with_verified<'a>(
 
     // Budgeted tiered k-way merge: score every unique candidate by quorum + rarity + priority!
     let mut scored: OwnVec<(u64, u32), SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let _ = scored.try_reserve(upper_bound_total.min(view.file_count()));
+    scored.try_reserve(upper_bound_total.min(view.file_count())).map_err(|_| IndexError::AllocFailed)?;
     let mut prio_pos = 0usize;
     let mut full_quorum_count = 0usize;
     let mut multi_clause_count = 0usize;
@@ -1664,7 +1727,7 @@ pub fn query_candidates_with_verified<'a>(
             }
         }
 
-        while prio_pos < priority_file_ids.len() && priority_file_ids[prio_pos] < min_id {
+        while priority_file_ids.get(prio_pos).is_some_and(|&id| id < min_id) {
             prio_pos += 1;
         }
         let is_priority = priority_file_ids.get(prio_pos) == Some(&min_id);
@@ -1672,7 +1735,7 @@ pub fn query_candidates_with_verified<'a>(
             priority_count += 1;
         }
         if sig_stream_count >= 2 {
-            if (sig_hits as usize) >= sig_stream_count {
+            if sig_hits >= sig_stream_count {
                 full_quorum_count += 1;
             }
             if sig_hits >= 2 {
@@ -1681,19 +1744,19 @@ pub fn query_candidates_with_verified<'a>(
         }
 
         let (depth, fc) = view.file_depth_and_class(min_id);
-        let depth_score = 63u64.saturating_sub(depth.min(63) as u64);
-        let class_score = file_class_priority(fc) as u64;
+        let depth_score = 63u64.saturating_sub(u64::from(depth.min(63)));
+        let class_score = u64::from(file_class_priority(fc));
 
-        let inv_df = (u32::MAX - min_df) as u64;
+        let inv_df = u64::from(u32::MAX - min_df);
         let key: u64 = (sig_hits.min(255) << 56)
-            | ((is_priority as u64) << 55)
+            | (u64::from(is_priority) << 55)
             | (inv_df << 23)
             | (any_hits.min(255) << 15)
             | (depth_score << 9)
             | (class_score << 1)
-            | (is_always as u64);
+            | u64::from(is_always);
 
-        let _ = scored.try_push((key, min_id));
+        scored.try_push((key, min_id)).map_err(|_| IndexError::AllocFailed)?;
     }
 
     // Smart multi-term candidate capping: when a multi-term query already has strong exact
@@ -1726,9 +1789,9 @@ pub fn query_candidates_with_verified<'a>(
     }
 
     let mut file_ids = OwnVec::new_in(alloc);
-    let _ = file_ids.try_reserve(scored.len());
+    file_ids.try_reserve(scored.len()).map_err(|_| IndexError::AllocFailed)?;
     for &(_, id) in scored.iter() {
-        let _ = file_ids.try_push(id);
+        file_ids.try_push(id).map_err(|_| IndexError::AllocFailed)?;
     }
     file_ids.as_mut_slice().sort_unstable();
 
@@ -1747,24 +1810,24 @@ fn trim_all_indexed_by_priority<'a>(
     max_candidates: usize,
     priority_file_ids: &[u32],
     alloc: SharedAlloc<'a>,
-) -> OwnVec<u32, SharedAlloc<'a>> {
+) -> Result<OwnVec<u32, SharedAlloc<'a>>, IndexError> {
     let mut scored: OwnVec<(u64, u32), SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let _ = scored.try_reserve(all_ids.len());
+    scored.try_reserve(all_ids.len()).map_err(|_| IndexError::AllocFailed)?;
     let mut prio_pos = 0usize;
     for &id in all_ids {
-        while prio_pos < priority_file_ids.len() && priority_file_ids[prio_pos] < id {
+        while priority_file_ids.get(prio_pos).is_some_and(|&priority| priority < id) {
             prio_pos += 1;
         }
         let is_priority = priority_file_ids.get(prio_pos) == Some(&id);
         let key = match view.file(id) {
             Some(rec) => {
-                let d = 63u64.saturating_sub(rec.depth.min(63) as u64);
-                let c = file_class_priority(rec.file_class) as u64;
-                ((is_priority as u64) << 63) | (c << 56) | (d << 48) | (rec.mtime_secs & 0xFFFF_FFFF_FFFF)
+                let d = 63u64.saturating_sub(u64::from(rec.depth.min(63)));
+                let c = u64::from(file_class_priority(rec.file_class));
+                (u64::from(is_priority) << 63) | (c << 56) | (d << 48) | (rec.mtime_secs & 0xFFFF_FFFF_FFFF)
             }
             None => 0,
         };
-        let _ = scored.try_push((key, id));
+        scored.try_push((key, id)).map_err(|_| IndexError::AllocFailed)?;
     }
     if scored.len() > max_candidates {
         scored
@@ -1773,12 +1836,12 @@ fn trim_all_indexed_by_priority<'a>(
         scored.truncate(max_candidates);
     }
     let mut out = OwnVec::new_in(alloc);
-    let _ = out.try_reserve(scored.len());
+    out.try_reserve(scored.len()).map_err(|_| IndexError::AllocFailed)?;
     for &(_, id) in scored.iter() {
-        let _ = out.try_push(id);
+        out.try_push(id).map_err(|_| IndexError::AllocFailed)?;
     }
     out.as_mut_slice().sort_unstable();
-    out
+    Ok(out)
 }
 
 #[inline]
@@ -1798,59 +1861,37 @@ fn intersect_sorted_in_place<I: Iterator<Item = u32>>(
     acc: &mut OwnVec<u32, SharedAlloc<'_>>,
     mut rhs: I,
 ) {
-    let mut write_idx = 0usize;
-    let mut read_idx = 0usize;
-    let mut cur_r = rhs.next();
-    let len = acc.len();
-    let slice = acc.as_mut_slice();
-
-    while read_idx < len {
-        let Some(r) = cur_r else {
-            break;
-        };
-        let l = slice[read_idx];
-        match l.cmp(&r) {
-            core::cmp::Ordering::Less => read_idx += 1,
-            core::cmp::Ordering::Greater => cur_r = rhs.next(),
-            core::cmp::Ordering::Equal => {
-                slice[write_idx] = l;
-                write_idx += 1;
-                read_idx += 1;
-                cur_r = rhs.next();
-            }
+    let mut current = rhs.next();
+    acc.retain(|&left| {
+        while current.is_some_and(|right| right < left) {
+            current = rhs.next();
         }
-    }
-    acc.truncate(write_idx);
+        current == Some(left)
+    });
 }
 
-/// Computes sorted deduplicated union of two sorted slices into `out`.
-fn union_sorted_into(a: &[u32], b: &[u32], out: &mut OwnVec<u32, SharedAlloc<'_>>) {
+/// Computes the union of two strictly increasing streams into `out`.
+fn union_sorted_into(
+    a: &[u32],
+    b: impl Iterator<Item = u32>,
+    out: &mut OwnVec<u32, SharedAlloc<'_>>,
+) -> Result<(), IndexError> {
     out.clear();
-    let _ = out.try_reserve(a.len() + b.len());
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            core::cmp::Ordering::Less => {
-                let _ = out.try_push(a[i]);
-                i += 1;
-            }
-            core::cmp::Ordering::Greater => {
-                let _ = out.try_push(b[j]);
-                j += 1;
-            }
-            core::cmp::Ordering::Equal => {
-                let _ = out.try_push(a[i]);
-                i += 1;
-                j += 1;
+    let capacity = a.len().checked_add(b.size_hint().0).ok_or(IndexError::AllocFailed)?;
+    out.try_reserve(capacity).map_err(|_| IndexError::AllocFailed)?;
+    let mut lhs = a.iter().copied().peekable();
+    for right in b {
+        while let Some(left) = lhs.next_if(|&left| left <= right) {
+            if left < right {
+                out.try_push(left).map_err(|_| IndexError::AllocFailed)?;
             }
         }
+        out.try_push(right).map_err(|_| IndexError::AllocFailed)?;
     }
-    for &x in &a[i..] {
-        let _ = out.try_push(x);
+    for left in lhs {
+        out.try_push(left).map_err(|_| IndexError::AllocFailed)?;
     }
-    for &x in &b[j..] {
-        let _ = out.try_push(x);
-    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1892,6 +1933,24 @@ struct PendingFile<'a> {
     tri_len: usize,
 }
 
+impl PendingFile<'_> {
+    fn trigrams<'p>(&self, pool: &'p [u16]) -> Result<&'p [u16], IndexError> {
+        pool.get(self.tri_start..)
+            .and_then(|tail| tail.get(..self.tri_len))
+            .ok_or(IndexError::CorruptLayout("file trigram range"))
+    }
+}
+
+fn index_buffer<'a, T: Copy>(
+    value: T,
+    len: usize,
+    alloc: SharedAlloc<'a>,
+) -> Result<OwnVec<T, SharedAlloc<'a>>, IndexError> {
+    let mut buf = OwnVec::try_with_capacity_in(len, alloc).map_err(|_| IndexError::AllocFailed)?;
+    buf.resize(len, value);
+    Ok(buf)
+}
+
 /// Builds a deterministic `BFX1` binary index in two linear L2-resident passes (zero intermediate CSR!).
 pub struct IndexBuilder<'a> {
     root_hash: [u8; 32],
@@ -1900,6 +1959,8 @@ pub struct IndexBuilder<'a> {
     dirs: OwnVec<DirInput<'a>, SharedAlloc<'a>>,
     files: OwnVec<PendingFile<'a>, SharedAlloc<'a>>,
     trigram_pool: OwnVec<u16, SharedAlloc<'a>>,
+    // Infallible add methods defer allocation errors until finish.
+    error: Option<IndexError>,
     alloc: SharedAlloc<'a>,
 }
 
@@ -1917,6 +1978,7 @@ impl<'a> IndexBuilder<'a> {
             dirs: OwnVec::new_in(alloc),
             files: OwnVec::new_in(alloc),
             trigram_pool: OwnVec::new_in(alloc),
+            error: None,
             alloc,
         }
     }
@@ -1936,16 +1998,20 @@ impl<'a> IndexBuilder<'a> {
         dir_mtime_secs: u64,
     ) {
         let mut rp = OwnString::new_in(self.alloc);
-        let _ = rp.try_push_str(rel_path);
         let mut pb = OwnString::new_in(self.alloc);
-        let _ = pb.try_push_str(project_bucket);
-        let _ = self.dirs.try_push(DirInput {
+        if rp.try_push_str(rel_path).is_err() || pb.try_push_str(project_bucket).is_err() {
+            self.error = Some(IndexError::AllocFailed);
+            return;
+        }
+        if self.dirs.try_push(DirInput {
             rel_path: rp,
             project_bucket: pb,
             depth,
             is_project_root,
             dir_mtime_secs,
-        });
+        }).is_err() {
+            self.error = Some(IndexError::AllocFailed);
+        }
     }
 
     /// Adds a file and extracts trigrams directly from `content` (convenient for tests & single-threaded callers).
@@ -1958,7 +2024,7 @@ impl<'a> IndexBuilder<'a> {
         let tri_start = self.trigram_pool.len();
         let (doc_len_approx, always_scan, content_indexed) = match content {
             Some(bytes) if !bytes.is_empty() && !file.file_class.skip_content_scan() && !is_likely_binary(bytes) => {
-                let dl = ((bytes.len() / 5).max(1)).min(u32::MAX as usize) as u32;
+                let dl = u32::try_from((bytes.len() / 5).max(1)).unwrap_or(u32::MAX);
                 match extractor.extract_into(bytes, &mut self.trigram_pool) {
                     ExtractOutcome::Indexed(_) => (dl, false, true),
                     ExtractOutcome::Overflow => (dl, true, true),
@@ -1979,8 +2045,9 @@ impl<'a> IndexBuilder<'a> {
         trigrams: &[u16],
     ) {
         let tri_start = self.trigram_pool.len();
-        if !trigrams.is_empty() {
-            let _ = self.trigram_pool.try_extend_from_slice(trigrams);
+        if self.trigram_pool.try_extend_from_slice(trigrams).is_err() {
+            self.error = Some(IndexError::AllocFailed);
+            return;
         }
         self.push_pending_file(file, doc_len_approx, always_scan, content_indexed, tri_start);
     }
@@ -1994,10 +2061,12 @@ impl<'a> IndexBuilder<'a> {
         tri_start: usize,
     ) {
         let mut rp = OwnString::new_in(self.alloc);
-        let _ = rp.try_push_str(file.rel_path);
         let mut pb = OwnString::new_in(self.alloc);
-        let _ = pb.try_push_str(file.project_bucket);
-        let _ = self.files.try_push(PendingFile {
+        if rp.try_push_str(file.rel_path).is_err() || pb.try_push_str(file.project_bucket).is_err() {
+            self.error = Some(IndexError::AllocFailed);
+            return;
+        }
+        if self.files.try_push(PendingFile {
             rel_path: rp,
             project_bucket: pb,
             depth: file.depth,
@@ -2009,11 +2078,16 @@ impl<'a> IndexBuilder<'a> {
             content_indexed,
             tri_start,
             tri_len: self.trigram_pool.len() - tri_start,
-        });
+        }).is_err() {
+            self.error = Some(IndexError::AllocFailed);
+        }
     }
 
     /// Sorts all tables deterministically and serializes the complete checksummed `BFX1` bytes.
     pub fn finish_to_bytes(mut self) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
         let alloc = self.alloc;
 
         // 1. Sort dirs & files deterministically by `rel_path` bytes (deduplicating accidental duplicates).
@@ -2030,18 +2104,19 @@ impl<'a> IndexBuilder<'a> {
             .dedup_by(|a, b| a.rel_path.as_bytes() == b.rel_path.as_bytes());
 
         // 2. Intern project buckets in deterministic sorted order.
-        let mut buckets = BucketTable::new(alloc);
+        u32::try_from(self.files.len()).map_err(|_| IndexError::CorruptLayout("file_count"))?;
+        let mut buckets = BucketTable::new(alloc)?;
         for d in self.dirs.iter() {
-            buckets.intern(d.project_bucket.as_str());
+            buckets.intern(d.project_bucket.as_str())?;
         }
         for f in self.files.iter() {
-            buckets.intern(f.project_bucket.as_str());
+            buckets.intern(f.project_bucket.as_str())?;
         }
 
         // 3. Pass 1 (L2-resident): compute exact `df` and exact delta-varint byte length per dense trigram!
-        let mut df = OwnVec::from_elem_in(0u32, TRIGRAM_SPACE, alloc);
-        let mut last_id = OwnVec::from_elem_in(0u32, TRIGRAM_SPACE, alloc);
-        let mut byte_len = OwnVec::from_elem_in(0u32, TRIGRAM_SPACE, alloc);
+        let mut df = index_buffer(0u32, TRIGRAM_SPACE, alloc)?;
+        let mut last_id = index_buffer(0u32, TRIGRAM_SPACE, alloc)?;
+        let mut byte_len = index_buffer(0u32, TRIGRAM_SPACE, alloc)?;
 
         let mut always_scan_ids = OwnVec::new_in(alloc);
         let mut total_doc_len_sum = 0u64;
@@ -2059,25 +2134,31 @@ impl<'a> IndexBuilder<'a> {
                 total_doc_len_sum += f.doc_len_approx as u64;
             }
             if f.always_scan {
-                let _ = always_scan_ids.try_push(fid);
+                always_scan_ids.try_push(fid).map_err(|_| IndexError::AllocFailed)?;
             }
-            for &tid in &pool[f.tri_start..f.tri_start + f.tri_len] {
-                let idx = tid as usize;
-                let count = df_s[idx];
-                let delta = if count == 0 { fid } else { fid - last_s[idx] - 1 };
-                blen_s[idx] = blen_s[idx]
+            for &tid in f.trigrams(pool)? {
+                let idx = usize::from(tid);
+                let invalid = IndexError::CorruptLayout("invalid dense trigram");
+                let count = df_s.get_mut(idx).ok_or(invalid)?;
+                let last = last_s.get_mut(idx).ok_or(invalid)?;
+                let len = blen_s.get_mut(idx).ok_or(invalid)?;
+                if *count != 0 && *last == fid {
+                    return Err(IndexError::CorruptLayout("duplicate file trigram"));
+                }
+                let delta = if *count == 0 { fid } else { fid - *last - 1 };
+                *len = len
                     .checked_add(varint_len_u32(delta))
                     .ok_or(IndexError::CorruptLayout("posting list byte len overflow"))?;
-                last_s[idx] = fid;
-                df_s[idx] = count + 1;
+                *last = fid;
+                *count += 1;
             }
         }
 
         // 4. Compute exact posting offsets & trigram table (already strictly sorted by packed key!).
         let mut trigram_count = 0u32;
         let mut postings_total = 0u64;
-        let mut posting_off = OwnVec::from_elem_in(0u64, TRIGRAM_SPACE, alloc);
-        let mut cursor = OwnVec::from_elem_in(0usize, TRIGRAM_SPACE, alloc);
+        let mut posting_off = index_buffer(0u64, TRIGRAM_SPACE, alloc)?;
+        let mut cursor = index_buffer(0usize, TRIGRAM_SPACE, alloc)?;
 
         for (dense, ((&d, &bl), (poff, cur))) in df
             .iter()
@@ -2100,8 +2181,8 @@ impl<'a> IndexBuilder<'a> {
         // 5. Pass 2: scatter delta-varint postings directly into one exact-sized flat buffer!
         let postings_total_usize =
             usize::try_from(postings_total).map_err(|_| IndexError::CorruptLayout("postings size overflow"))?;
-        let mut postings_bytes = OwnVec::from_elem_in(0u8, postings_total_usize, alloc);
-        let mut seen_count = OwnVec::from_elem_in(0u32, TRIGRAM_SPACE, alloc);
+        let mut postings_bytes = index_buffer(0u8, postings_total_usize, alloc)?;
+        let mut seen_count = index_buffer(0u32, TRIGRAM_SPACE, alloc)?;
         last_id.as_mut_slice().fill(0);
 
         let pbytes = postings_bytes.as_mut_slice();
@@ -2110,20 +2191,24 @@ impl<'a> IndexBuilder<'a> {
         let cur_s = cursor.as_mut_slice();
 
         for (fid_usize, f) in self.files.iter().enumerate() {
-            let fid = fid_usize as u32;
-            for &tid in &pool[f.tri_start..f.tri_start + f.tri_len] {
-                let idx = tid as usize;
-                let count = seen_s[idx];
-                let delta = if count == 0 { fid } else { fid - last_s[idx] - 1 };
-                cur_s[idx] += write_varint_u32_into(delta, &mut pbytes[cur_s[idx]..]);
-                last_s[idx] = fid;
-                seen_s[idx] = count + 1;
+            let fid = u32::try_from(fid_usize).map_err(|_| IndexError::CorruptLayout("file_count"))?;
+            for &tid in f.trigrams(pool)? {
+                let idx = usize::from(tid);
+                let invalid = IndexError::CorruptLayout("invalid dense trigram");
+                let count = seen_s.get_mut(idx).ok_or(invalid)?;
+                let last = last_s.get_mut(idx).ok_or(invalid)?;
+                let cur = cur_s.get_mut(idx).ok_or(invalid)?;
+                let delta = if *count == 0 { fid } else { fid - *last - 1 };
+                let dst = pbytes.get_mut(*cur..).ok_or(IndexError::CorruptLayout("posting cursor"))?;
+                *cur += write_varint_u32_into(delta, dst)?;
+                *last = fid;
+                *count += 1;
             }
         }
 
         // 6. Serialize all sections into one contiguous buffer + trailing BLAKE3 checksum.
         let mut trigram_entries = OwnVec::new_in(alloc);
-        let _ = trigram_entries.try_reserve(trigram_count as usize);
+        trigram_entries.try_reserve(trigram_count as usize).map_err(|_| IndexError::AllocFailed)?;
         for (dense, ((&d, &poff), &bl)) in df
             .iter()
             .zip(posting_off.iter())
@@ -2131,12 +2216,13 @@ impl<'a> IndexBuilder<'a> {
             .enumerate()
         {
             if d > 0 {
-                let _ = trigram_entries.try_push(TrigramWireEntry {
-                    trigram: dense_to_packed(dense as u16),
+                let tid = u16::try_from(dense).map_err(|_| IndexError::CorruptLayout("invalid dense trigram"))?;
+                trigram_entries.try_push(TrigramWireEntry {
+                    trigram: dense_to_packed(tid),
                     df: d,
                     posting_off: poff,
                     posting_len: bl,
-                });
+                }).map_err(|_| IndexError::AllocFailed)?;
             }
         }
 
@@ -2203,6 +2289,7 @@ pub fn update_index_incremental<'a>(
     changed_files: OwnVec<ChangedFileInput<'a>, SharedAlloc<'a>>,
     alloc: SharedAlloc<'a>,
 ) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
+    old_view.verify_all_chunks()?;
     // 1. Sort & deduplicate new directories deterministically.
     new_dirs
         .as_mut_slice()
@@ -2229,9 +2316,11 @@ pub fn update_index_incremental<'a>(
     }
 
     let mut merged: OwnVec<MergedFile<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let _ = merged.try_reserve(kept_files.len() + changed_files.len());
+    let count = kept_files.len().checked_add(changed_files.len())
+        .ok_or(IndexError::CorruptLayout("merged file count"))?;
+    merged.try_reserve(count).map_err(|_| IndexError::AllocFailed)?;
     for kf in kept_files.into_iter() {
-        let _ = merged.try_push(MergedFile {
+        merged.try_push(MergedFile {
             rel_path: kf.rel_path,
             project_bucket: kf.project_bucket,
             depth: kf.depth,
@@ -2242,10 +2331,10 @@ pub fn update_index_incremental<'a>(
             always_scan: kf.always_scan,
             content_indexed: kf.content_indexed,
             kind: MergeFileKind::Kept { old_file_id: kf.old_file_id },
-        });
+        }).map_err(|_| IndexError::AllocFailed)?;
     }
     for cf in changed_files.into_iter() {
-        let _ = merged.try_push(MergedFile {
+        merged.try_push(MergedFile {
             rel_path: cf.rel_path,
             project_bucket: cf.project_bucket,
             depth: cf.depth,
@@ -2256,50 +2345,59 @@ pub fn update_index_incremental<'a>(
             always_scan: cf.always_scan,
             content_indexed: cf.content_indexed,
             kind: MergeFileKind::Changed { trigrams: cf.trigrams },
-        });
+        }).map_err(|_| IndexError::AllocFailed)?;
     }
     merged
         .as_mut_slice()
         .sort_unstable_by(|a, b| a.rel_path.as_bytes().cmp(b.rel_path.as_bytes()));
     merged.dedup_by(|a, b| a.rel_path.as_bytes() == b.rel_path.as_bytes());
 
-    let mut old_to_new = OwnVec::from_elem_in(u32::MAX, old_view.file_count(), alloc);
+    u32::try_from(merged.len()).map_err(|_| IndexError::CorruptLayout("file_count"))?;
+    let mut old_to_new = index_buffer(u32::MAX, old_view.file_count(), alloc)?;
+    let mut previous_kept = None;
     let mut changed_pairs: OwnVec<(u32, u32), SharedAlloc<'a>> = OwnVec::new_in(alloc); // (packed_trigram, new_fid)
     let mut always_scan_ids = OwnVec::new_in(alloc);
     let mut total_doc_len_sum = 0u64;
     let mut total_files_indexed = 0u64;
-    let mut buckets = BucketTable::new(alloc);
+    let mut buckets = BucketTable::new(alloc)?;
     for d in new_dirs.iter() {
-        buckets.intern(d.project_bucket.as_str());
+        buckets.intern(d.project_bucket.as_str())?;
     }
 
     let mut pending_files: OwnVec<PendingFile<'a>, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let _ = pending_files.try_reserve(merged.len());
+    pending_files.try_reserve(merged.len()).map_err(|_| IndexError::AllocFailed)?;
 
     for (new_fid_usize, f) in merged.into_iter().enumerate() {
         let new_fid =
             u32::try_from(new_fid_usize).map_err(|_| IndexError::CorruptLayout("file_count > u32::MAX"))?;
-        buckets.intern(f.project_bucket.as_str());
+        buckets.intern(f.project_bucket.as_str())?;
         if f.content_indexed {
             total_files_indexed += 1;
             total_doc_len_sum += f.doc_len_approx as u64;
         }
         if f.always_scan {
-            let _ = always_scan_ids.try_push(new_fid);
+            always_scan_ids.try_push(new_fid).map_err(|_| IndexError::AllocFailed)?;
         }
         match f.kind {
             MergeFileKind::Kept { old_file_id } => {
-                if let Some(slot) = old_to_new.as_mut_slice().get_mut(old_file_id as usize) {
-                    *slot = new_fid;
+                if previous_kept.is_some_and(|prev| prev >= old_file_id) {
+                    return Err(IndexError::CorruptLayout("kept file IDs not strictly increasing"));
                 }
+                previous_kept = Some(old_file_id);
+                *old_to_new.as_mut_slice().get_mut(old_file_id as usize)
+                    .ok_or(IndexError::CorruptLayout("invalid kept file ID"))? = new_fid;
             }
             MergeFileKind::Changed { trigrams } => {
                 for &dense in trigrams.iter() {
-                    let _ = changed_pairs.try_push((dense_to_packed(dense), new_fid));
+                    if usize::from(dense) >= TRIGRAM_SPACE {
+                        return Err(IndexError::CorruptLayout("invalid dense trigram"));
+                    }
+                    changed_pairs.try_push((dense_to_packed(dense), new_fid))
+                        .map_err(|_| IndexError::AllocFailed)?;
                 }
             }
         }
-        let _ = pending_files.try_push(PendingFile {
+        pending_files.try_push(PendingFile {
             rel_path: f.rel_path,
             project_bucket: f.project_bucket,
             depth: f.depth,
@@ -2311,7 +2409,7 @@ pub fn update_index_incremental<'a>(
             content_indexed: f.content_indexed,
             tri_start: 0,
             tri_len: 0,
-        });
+        }).map_err(|_| IndexError::AllocFailed)?;
     }
 
     // Sort changed `(packed_trigram, new_fid)` pairs so 2-way merge streams in exact wire order!
@@ -2320,9 +2418,9 @@ pub fn update_index_incremental<'a>(
 
     // 3. Single-pass 2-way merge over `old_view`'s sorted trigram table + `changed_pairs`!
     let mut trigram_entries: OwnVec<TrigramWireEntry, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let _ = trigram_entries.try_reserve(old_view.trigram_count());
+    trigram_entries.try_reserve(old_view.trigram_count()).map_err(|_| IndexError::AllocFailed)?;
     let mut postings_bytes: OwnVec<u8, SharedAlloc<'a>> = OwnVec::new_in(alloc);
-    let _ = postings_bytes.try_reserve(old_view.postings_bytes.len());
+    postings_bytes.try_reserve(old_view.postings_bytes.len()).map_err(|_| IndexError::AllocFailed)?;
 
     let o2n = old_to_new.as_slice();
     let cpairs = changed_pairs.as_slice();
@@ -2332,7 +2430,7 @@ pub fn update_index_incremental<'a>(
 
     while oi < old_tcount || ci < cpairs.len() {
         let old_key = if oi < old_tcount {
-            old_view.trigram_entry(oi).map(|(k, _, _)| k).unwrap_or(u32::MAX)
+            old_view.trigram_entry(oi).ok_or(IndexError::CorruptLayout("old trigram entry"))?.0
         } else {
             u32::MAX
         };
@@ -2342,20 +2440,21 @@ pub fn update_index_incremental<'a>(
             break;
         }
 
-        let start_off = postings_bytes.len() as u64;
+        let start_off = postings_bytes.len();
         let mut df = 0u32;
         let mut prev_written = 0u32;
         let mut has_prev = false;
 
         let mut emit = |fid: u32, pbuf: &mut OwnVec<u8, SharedAlloc<'a>>| {
             if has_prev && fid == prev_written {
-                return;
+                return Ok(());
             }
             let delta = if !has_prev { fid } else { fid - prev_written - 1 };
-            push_varint_u32(delta, pbuf);
+            push_varint_u32(delta, pbuf)?;
             prev_written = fid;
             has_prev = true;
             df += 1;
+            Ok::<(), IndexError>(())
         };
 
         let mut old_iter_opt = if old_key == key {
@@ -2368,11 +2467,11 @@ pub fn update_index_incremental<'a>(
 
         let chg_start = ci;
         if chg_key == key {
-            while ci < cpairs.len() && cpairs[ci].0 == key {
+            while cpairs.get(ci).is_some_and(|pair| pair.0 == key) {
                 ci += 1;
             }
         }
-        let chg_slice = &cpairs[chg_start..ci];
+        let chg_slice = cpairs.get(chg_start..ci).ok_or(IndexError::CorruptLayout("changed postings"))?;
 
         // 2-way merge remapped old postings (strictly monotonic!) with `chg_slice`.
         let mut next_old = old_iter_opt.as_mut().and_then(|it| next_mapped_id(it, o2n));
@@ -2382,22 +2481,22 @@ pub fn update_index_incremental<'a>(
             match (next_old, chg_slice.get(cpos).map(|&(_, id)| id)) {
                 (Some(oid), Some(cid)) => {
                     if oid <= cid {
-                        emit(oid, &mut postings_bytes);
+                        emit(oid, &mut postings_bytes)?;
                         next_old = old_iter_opt.as_mut().and_then(|it| next_mapped_id(it, o2n));
                         if oid == cid {
                             cpos += 1;
                         }
                     } else {
-                        emit(cid, &mut postings_bytes);
+                        emit(cid, &mut postings_bytes)?;
                         cpos += 1;
                     }
                 }
                 (Some(oid), None) => {
-                    emit(oid, &mut postings_bytes);
+                    emit(oid, &mut postings_bytes)?;
                     next_old = old_iter_opt.as_mut().and_then(|it| next_mapped_id(it, o2n));
                 }
                 (None, Some(cid)) => {
-                    emit(cid, &mut postings_bytes);
+                    emit(cid, &mut postings_bytes)?;
                     cpos += 1;
                 }
                 (None, None) => break,
@@ -2405,13 +2504,14 @@ pub fn update_index_incremental<'a>(
         }
 
         if df > 0 {
-            let len = (postings_bytes.len() as u64 - start_off) as u32;
-            let _ = trigram_entries.try_push(TrigramWireEntry {
+            let len = u32::try_from(postings_bytes.len() - start_off)
+                .map_err(|_| IndexError::CorruptLayout("posting list byte len overflow"))?;
+            trigram_entries.try_push(TrigramWireEntry {
                 trigram: key,
                 df,
-                posting_off: start_off,
+                posting_off: start_off as u64,
                 posting_len: len,
-            });
+            }).map_err(|_| IndexError::AllocFailed)?;
         }
     }
 
@@ -2457,34 +2557,38 @@ struct BucketTable<'a> {
 }
 
 impl<'a> BucketTable<'a> {
-    fn new(alloc: SharedAlloc<'a>) -> Self {
-        Self {
-            map: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) }),
+    fn new(alloc: SharedAlloc<'a>) -> Result<Self, IndexError> {
+        Ok(Self {
+            map: Map::try_new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) })
+                .map_err(|_| IndexError::AllocFailed)?,
             offsets: OwnVec::new_in(alloc),
             bytes: OwnVec::new_in(alloc),
             alloc,
-        }
+        })
     }
 
-    fn intern(&mut self, s: &str) -> u32 {
+    fn intern(&mut self, s: &str) -> Result<(), IndexError> {
         let mut probe = OwnString::new_in(self.alloc);
-        let _ = probe.try_push_str(s);
-        if let Some(&id) = self.map.get(&probe) {
-            return id;
+        probe.try_push_str(s).map_err(|_| IndexError::AllocFailed)?;
+        if self.map.get(&probe).is_some() {
+            return Ok(());
         }
-        let id = self.offsets.len() as u32;
-        let off = self.bytes.len() as u32;
-        let len = s.len() as u32;
-        let _ = self.bytes.try_extend_from_slice(s.as_bytes());
-        let _ = self.offsets.try_push((off, len));
+        let invalid = IndexError::CorruptLayout("bucket arena exceeds 4 GiB");
+        let id = u32::try_from(self.offsets.len()).map_err(|_| IndexError::CorruptLayout("bucket_count"))?;
+        let off = u32::try_from(self.bytes.len()).map_err(|_| invalid)?;
+        let len = u32::try_from(s.len()).map_err(|_| invalid)?;
+        off.checked_add(len).ok_or(invalid)?;
+        self.bytes.try_extend_from_slice(s.as_bytes()).map_err(|_| IndexError::AllocFailed)?;
+        self.offsets.try_push((off, len)).map_err(|_| IndexError::AllocFailed)?;
+        self.map.try_reserve(1).map_err(|_| IndexError::AllocFailed)?;
         let _ = self.map.insert(probe, id);
-        id
+        Ok(())
     }
 
-    fn lookup(&self, s: &str) -> u32 {
+    fn lookup(&self, s: &str) -> Result<u32, IndexError> {
         let mut probe = OwnString::new_in(self.alloc);
-        let _ = probe.try_push_str(s);
-        self.map.get(&probe).copied().unwrap_or(0)
+        probe.try_push_str(s).map_err(|_| IndexError::AllocFailed)?;
+        self.map.get(&probe).copied().ok_or(IndexError::CorruptLayout("unknown bucket"))
     }
 }
 
@@ -2514,8 +2618,9 @@ fn serialize_bfx1<'a>(
     inp: SerializeInputs<'_, 'a>,
     alloc: SharedAlloc<'a>,
 ) -> Result<(OwnVec<u8, SharedAlloc<'a>>, IndexHeader), IndexError> {
-    let dir_path_bytes_len: usize = inp.dirs.iter().map(|d| d.rel_path.len()).sum();
-    let file_path_bytes_len: usize = inp.files.iter().map(|f| f.rel_path.len()).sum();
+    let overflow = IndexError::CorruptLayout("index size overflow");
+    let dir_path_bytes_len = inp.dirs.iter().try_fold(0usize, |n, d| n.checked_add(d.rel_path.len())).ok_or(overflow)?;
+    let file_path_bytes_len = inp.files.iter().try_fold(0usize, |n, f| n.checked_add(f.rel_path.len())).ok_or(overflow)?;
     if u32::try_from(dir_path_bytes_len).is_err() || u32::try_from(file_path_bytes_len).is_err() {
         return Err(IndexError::CorruptLayout("path arena exceeds 4 GiB"));
     }
@@ -2527,76 +2632,85 @@ fn serialize_bfx1<'a>(
     let always_scan_count =
         u32::try_from(inp.always_scan_ids.len()).map_err(|_| IndexError::CorruptLayout("always_scan_count"))?;
 
-    let payload_size = HEADER_LEN
-        + inp.buckets.offsets.len() * BUCKET_ENTRY_LEN
-        + inp.buckets.bytes.len()
-        + inp.dirs.len() * DIR_ENTRY_LEN
-        + dir_path_bytes_len
-        + inp.files.len() * FILE_ENTRY_LEN
-        + file_path_bytes_len
-        + inp.always_scan_ids.len() * ALWAYS_SCAN_ENTRY_LEN
-        + inp.trigram_entries.len() * TRIGRAM_ENTRY_LEN
-        + inp.postings_bytes.len();
+    let mut payload_size = HEADER_LEN;
+    for (count, width) in [
+        (inp.buckets.offsets.len(), BUCKET_ENTRY_LEN),
+        (inp.buckets.bytes.len(), 1),
+        (inp.dirs.len(), DIR_ENTRY_LEN),
+        (dir_path_bytes_len, 1),
+        (inp.files.len(), FILE_ENTRY_LEN),
+        (file_path_bytes_len, 1),
+        (inp.always_scan_ids.len(), ALWAYS_SCAN_ENTRY_LEN),
+        (inp.trigram_entries.len(), TRIGRAM_ENTRY_LEN),
+        (inp.postings_bytes.len(), 1),
+    ] {
+        let section_size = count.checked_mul(width).ok_or(overflow)?;
+        payload_size = payload_size.checked_add(section_size).ok_or(overflow)?;
+    }
     let chunk_count = payload_size.div_ceil(CHECKSUM_CHUNK_SIZE);
     let chunk_count_u32 = u32::try_from(chunk_count).map_err(|_| IndexError::CorruptLayout("chunk_count"))?;
-    let total_size = payload_size + chunk_count * CHECKSUM_LEN + FOOTER_LEN;
+    let table_size = chunk_count.checked_mul(CHECKSUM_LEN).ok_or(overflow)?;
+    let total_size = payload_size.checked_add(table_size)
+        .and_then(|size| size.checked_add(FOOTER_LEN)).ok_or(overflow)?;
 
     let mut out = OwnVec::try_with_capacity_in(total_size, alloc).map_err(|_| IndexError::AllocFailed)?;
 
     // Header (144 bytes)
-    let _ = out.try_extend_from_slice(&INDEX_MAGIC);
-    push_u32(&mut out, INDEX_VERSION);
-    push_u32(&mut out, inp.config.to_flags());
-    push_u32(&mut out, inp.config.max_depth);
-    push_u64(&mut out, inp.config.max_file_size);
-    push_u64(&mut out, inp.built_at_secs);
-    let _ = out.try_extend_from_slice(&inp.root_hash);
-    push_u32(&mut out, bucket_count);
-    push_u32(&mut out, dir_count);
-    push_u32(&mut out, file_count);
-    push_u32(&mut out, trigram_count);
-    push_u32(&mut out, always_scan_count);
-    push_u32(&mut out, chunk_count_u32);
-    push_u64(&mut out, inp.total_doc_len_sum);
-    push_u64(&mut out, inp.total_files_indexed);
-    push_u64(&mut out, inp.buckets.bytes.len() as u64);
-    push_u64(&mut out, dir_path_bytes_len as u64);
-    push_u64(&mut out, file_path_bytes_len as u64);
-    push_u64(&mut out, inp.postings_bytes.len() as u64);
-    push_u32(&mut out, CHECKSUM_CHUNK_SIZE as u32);
-    push_u32(&mut out, 0);
-    debug_assert_eq!(out.len(), HEADER_LEN);
+    out.try_extend_from_slice(&INDEX_MAGIC).map_err(|_| IndexError::AllocFailed)?;
+    push_u32(&mut out, INDEX_VERSION)?;
+    push_u32(&mut out, inp.config.to_flags())?;
+    push_u32(&mut out, inp.config.max_depth)?;
+    push_u64(&mut out, inp.config.max_file_size)?;
+    push_u64(&mut out, inp.built_at_secs)?;
+    out.try_extend_from_slice(&inp.root_hash).map_err(|_| IndexError::AllocFailed)?;
+    push_u32(&mut out, bucket_count)?;
+    push_u32(&mut out, dir_count)?;
+    push_u32(&mut out, file_count)?;
+    push_u32(&mut out, trigram_count)?;
+    push_u32(&mut out, always_scan_count)?;
+    push_u32(&mut out, chunk_count_u32)?;
+    push_u64(&mut out, inp.total_doc_len_sum)?;
+    push_u64(&mut out, inp.total_files_indexed)?;
+    push_u64(&mut out, inp.buckets.bytes.len() as u64)?;
+    push_u64(&mut out, dir_path_bytes_len as u64)?;
+    push_u64(&mut out, file_path_bytes_len as u64)?;
+    push_u64(&mut out, inp.postings_bytes.len() as u64)?;
+    push_u32(&mut out, u32::try_from(CHECKSUM_CHUNK_SIZE).map_err(|_| overflow)?)?;
+    push_u32(&mut out, 0)?;
+    if out.len() != HEADER_LEN {
+        return Err(IndexError::CorruptLayout("header size mismatch"));
+    }
 
     // 1. Buckets
     for &(off, len) in inp.buckets.offsets.iter() {
-        push_u32(&mut out, off);
-        push_u32(&mut out, len);
+        push_u32(&mut out, off)?;
+        push_u32(&mut out, len)?;
     }
-    let _ = out.try_extend_from_slice(inp.buckets.bytes.as_slice());
+    out.try_extend_from_slice(inp.buckets.bytes.as_slice()).map_err(|_| IndexError::AllocFailed)?;
 
     // 2. Dirs
     let mut dir_off = 0u32;
     for d in inp.dirs.iter() {
         let plen = u16::try_from(d.rel_path.len()).map_err(|_| IndexError::CorruptLayout("dir path > 64 KiB"))?;
-        let bid = inp.buckets.lookup(d.project_bucket.as_str());
+        let bid = inp.buckets.lookup(d.project_bucket.as_str())?;
         let flags = if d.is_project_root { DIR_FLAG_PROJECT_ROOT } else { 0 };
-        push_u32(&mut out, dir_off);
-        push_u16(&mut out, plen);
-        push_u16(&mut out, d.depth);
-        push_u32(&mut out, bid);
-        push_u32(&mut out, flags);
-        push_u64(&mut out, d.dir_mtime_secs);
-        dir_off += plen as u32;
+        push_u32(&mut out, dir_off)?;
+        push_u16(&mut out, plen)?;
+        push_u16(&mut out, d.depth)?;
+        push_u32(&mut out, bid)?;
+        push_u32(&mut out, flags)?;
+        push_u64(&mut out, d.dir_mtime_secs)?;
+        dir_off = dir_off.checked_add(u32::from(plen)).ok_or(overflow)?;
     }
     for d in inp.dirs.iter() {
-        let _ = out.try_extend_from_slice(d.rel_path.as_bytes());
+        out.try_extend_from_slice(d.rel_path.as_bytes()).map_err(|_| IndexError::AllocFailed)?;
     }
 
     // 3. Files
     let mut file_off = 0u32;
     for f in inp.files.iter() {
         let plen = u16::try_from(f.rel_path.len()).map_err(|_| IndexError::CorruptLayout("file path > 64 KiB"))?;
-        let bid = inp.buckets.lookup(f.project_bucket.as_str());
+        let bid = inp.buckets.lookup(f.project_bucket.as_str())?;
         let mut flags = 0u8;
         if f.always_scan {
             flags |= FILE_FLAG_ALWAYS_SCAN;
@@ -2604,50 +2718,53 @@ fn serialize_bfx1<'a>(
         if f.content_indexed {
             flags |= FILE_FLAG_CONTENT_INDEXED;
         }
-        push_u32(&mut out, file_off);
-        push_u16(&mut out, plen);
-        push_u16(&mut out, f.depth);
-        push_u32(&mut out, bid);
-        let _ = out.try_push(f.file_class.to_u8());
-        let _ = out.try_push(flags);
-        push_u16(&mut out, 0);
-        push_u32(&mut out, f.doc_len_approx);
-        push_u64(&mut out, f.size);
-        push_u64(&mut out, f.mtime_secs);
-        file_off += plen as u32;
+        push_u32(&mut out, file_off)?;
+        push_u16(&mut out, plen)?;
+        push_u16(&mut out, f.depth)?;
+        push_u32(&mut out, bid)?;
+        out.try_push(f.file_class.to_u8()).map_err(|_| IndexError::AllocFailed)?;
+        out.try_push(flags).map_err(|_| IndexError::AllocFailed)?;
+        push_u16(&mut out, 0)?;
+        push_u32(&mut out, f.doc_len_approx)?;
+        push_u64(&mut out, f.size)?;
+        push_u64(&mut out, f.mtime_secs)?;
+        file_off = file_off.checked_add(u32::from(plen)).ok_or(overflow)?;
     }
     for f in inp.files.iter() {
-        let _ = out.try_extend_from_slice(f.rel_path.as_bytes());
+        out.try_extend_from_slice(f.rel_path.as_bytes()).map_err(|_| IndexError::AllocFailed)?;
     }
 
     // 4. Always-scan IDs
     for &id in inp.always_scan_ids.iter() {
-        push_u32(&mut out, id);
+        push_u32(&mut out, id)?;
     }
 
     // 5. Trigram table + delta-varint postings
     for te in inp.trigram_entries.iter() {
-        push_u32(&mut out, te.trigram);
-        push_u32(&mut out, te.df);
-        push_u64(&mut out, te.posting_off);
-        push_u32(&mut out, te.posting_len);
+        push_u32(&mut out, te.trigram)?;
+        push_u32(&mut out, te.df)?;
+        push_u64(&mut out, te.posting_off)?;
+        push_u32(&mut out, te.posting_len)?;
     }
-    let _ = out.try_extend_from_slice(inp.postings_bytes);
+    out.try_extend_from_slice(inp.postings_bytes).map_err(|_| IndexError::AllocFailed)?;
 
     // 6. Per-1-MiB-chunk Merkle digest table + footer (`chunk_count: u32` + 32-byte Merkle root)
-    let payload_end = out.len();
-    debug_assert_eq!(payload_end, payload_size);
-    let mut chunk_table_buf = OwnVec::try_with_capacity_in(chunk_count * CHECKSUM_LEN, alloc)
+    if out.len() != payload_size {
+        return Err(IndexError::CorruptLayout("payload size mismatch"));
+    }
+    let mut chunk_table_buf = OwnVec::try_with_capacity_in(table_size, alloc)
         .map_err(|_| IndexError::AllocFailed)?;
-    for chunk in out.as_slice()[..payload_end].chunks(CHECKSUM_CHUNK_SIZE) {
+    for chunk in out.as_slice().chunks(CHECKSUM_CHUNK_SIZE) {
         let h = blaze_blake3::hash(chunk);
-        let _ = chunk_table_buf.try_extend_from_slice(&h);
+        chunk_table_buf.try_extend_from_slice(&h).map_err(|_| IndexError::AllocFailed)?;
     }
     let root_digest = combine_chunk_table_bytes(chunk_table_buf.as_slice());
-    let _ = out.try_extend_from_slice(chunk_table_buf.as_slice());
-    push_u32(&mut out, chunk_count_u32);
-    let _ = out.try_extend_from_slice(&root_digest);
-    debug_assert_eq!(out.len(), total_size);
+    out.try_extend_from_slice(chunk_table_buf.as_slice()).map_err(|_| IndexError::AllocFailed)?;
+    push_u32(&mut out, chunk_count_u32)?;
+    out.try_extend_from_slice(&root_digest).map_err(|_| IndexError::AllocFailed)?;
+    if out.len() != total_size {
+        return Err(IndexError::CorruptLayout("index size mismatch"));
+    }
 
     let header = IndexHeader {
         version: INDEX_VERSION,
@@ -2667,18 +2784,18 @@ fn serialize_bfx1<'a>(
 }
 
 #[inline(always)]
-fn push_u16(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u16) {
-    let _ = out.try_extend_from_slice(&v.to_le_bytes());
+fn push_u16(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u16) -> Result<(), IndexError> {
+    out.try_extend_from_slice(&v.to_le_bytes()).map_err(|_| IndexError::AllocFailed)
 }
 
 #[inline(always)]
-fn push_u32(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u32) {
-    let _ = out.try_extend_from_slice(&v.to_le_bytes());
+fn push_u32(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u32) -> Result<(), IndexError> {
+    out.try_extend_from_slice(&v.to_le_bytes()).map_err(|_| IndexError::AllocFailed)
 }
 
 #[inline(always)]
-fn push_u64(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u64) {
-    let _ = out.try_extend_from_slice(&v.to_le_bytes());
+fn push_u64(out: &mut OwnVec<u8, SharedAlloc<'_>>, v: u64) -> Result<(), IndexError> {
+    out.try_extend_from_slice(&v.to_le_bytes()).map_err(|_| IndexError::AllocFailed)
 }
 
 #[inline(always)]
@@ -2697,44 +2814,41 @@ const fn varint_len_u32(v: u32) -> u32 {
 }
 
 #[inline(always)]
-fn write_varint_u32_into(mut v: u32, dst: &mut [u8]) -> usize {
+fn write_varint_u32_into(mut v: u32, dst: &mut [u8]) -> Result<usize, IndexError> {
     let mut written = 0usize;
     for slot in dst.iter_mut() {
         if v < 0x80 {
-            *slot = v as u8;
-            return written + 1;
+            *slot = v.to_le_bytes()[0];
+            return Ok(written + 1);
         }
-        *slot = ((v & 0x7F) as u8) | 0x80;
+        *slot = v.to_le_bytes()[0] | 0x80;
         v >>= 7;
         written += 1;
     }
-    written
+    Err(IndexError::CorruptLayout("short posting buffer"))
 }
 
 #[inline(always)]
-fn push_varint_u32(mut v: u32, out: &mut OwnVec<u8, SharedAlloc<'_>>) {
-    loop {
-        if v < 0x80 {
-            let _ = out.try_push(v as u8);
-            return;
-        }
-        let _ = out.try_push(((v & 0x7F) as u8) | 0x80);
-        v >>= 7;
-    }
+fn push_varint_u32(v: u32, out: &mut OwnVec<u8, SharedAlloc<'_>>) -> Result<(), IndexError> {
+    let mut buf = [0u8; 5];
+    let n = write_varint_u32_into(v, &mut buf)?;
+    let encoded = buf.get(..n).ok_or(IndexError::CorruptLayout("varint length"))?;
+    out.try_extend_from_slice(encoded).map_err(|_| IndexError::AllocFailed)
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, IndexError> {
-    let s = bytes.get(off..off + 4).ok_or(IndexError::Truncated)?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    let word = bytes.get(off..).and_then(|s| s.first_chunk::<4>()).ok_or(IndexError::Truncated)?;
+    Ok(u32::from_le_bytes(*word))
 }
 
 #[inline]
 fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, IndexError> {
-    let s = bytes.get(off..off + 8).ok_or(IndexError::Truncated)?;
-    Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    let word = bytes.get(off..).and_then(|s| s.first_chunk::<8>()).ok_or(IndexError::Truncated)?;
+    Ok(u64::from_le_bytes(*word))
 }
 
+/// Verify one payload chunk against its entry in an authenticated digest table.
 #[inline]
 fn verify_chunk_raw(raw_payload: &[u8], chunk_table: &[u8], chunk_idx: usize) -> Result<(), IndexError> {
     let start = chunk_idx
@@ -2744,10 +2858,11 @@ fn verify_chunk_raw(raw_payload: &[u8], chunk_table: &[u8], chunk_idx: usize) ->
         return Err(IndexError::CorruptLayout("chunk offset out of bounds"));
     }
     let end = start.saturating_add(CHECKSUM_CHUNK_SIZE).min(raw_payload.len());
-    let expected = chunk_table
-        .get(chunk_idx * CHECKSUM_LEN..(chunk_idx + 1) * CHECKSUM_LEN)
+    let expected = chunk_idx.checked_mul(CHECKSUM_LEN)
+        .and_then(|off| chunk_table.get(off..))
+        .and_then(|tail| tail.get(..CHECKSUM_LEN))
         .ok_or(IndexError::CorruptLayout("chunk_table out of bounds"))?;
-    let actual = blaze_blake3::hash(&raw_payload[start..end]);
+    let actual = blaze_blake3::hash(raw_payload.get(start..end).ok_or(IndexError::Truncated)?);
     if actual.as_slice() != expected {
         return Err(IndexError::ChecksumMismatch);
     }
@@ -2766,7 +2881,7 @@ fn take_section<'buf>(
     if end > payload_end {
         return Err(IndexError::CorruptLayout(name));
     }
-    let slice = &bytes[*cursor..end];
+    let slice = bytes.get(*cursor..end).ok_or(IndexError::Truncated)?;
     *cursor = end;
     Ok(slice)
 }
@@ -2797,21 +2912,16 @@ pub struct RefreshLockPayload {
 pub fn format_refresh_lock_payload(pid: u32, created_at_secs: u64) -> [u8; REFRESH_LOCK_PAYLOAD_LEN] {
     let mut buf = [b' '; REFRESH_LOCK_PAYLOAD_LEN];
     buf[REFRESH_LOCK_PAYLOAD_LEN - 1] = b'\n';
-    let mut pos = 0usize;
-    let push_bytes = |dst: &mut [u8; REFRESH_LOCK_PAYLOAD_LEN], pos: &mut usize, src: &[u8]| {
-        let avail = (REFRESH_LOCK_PAYLOAD_LEN - 1).saturating_sub(*pos);
-        let n = src.len().min(avail);
-        dst[*pos..*pos + n].copy_from_slice(&src[..n]);
-        *pos += n;
-    };
-    let mut num_buf = [0u8; 24];
-    push_bytes(&mut buf, &mut pos, b"pid=");
-    let pid_bytes = write_u64_ascii(pid as u64, &mut num_buf);
-    push_bytes(&mut buf, &mut pos, pid_bytes);
-    push_bytes(&mut buf, &mut pos, b"\ncreated_at=");
-    let ts_bytes = write_u64_ascii(created_at_secs, &mut num_buf);
-    push_bytes(&mut buf, &mut pos, ts_bytes);
-    push_bytes(&mut buf, &mut pos, b"\n");
+    let mut pid_buf = [0u8; 24];
+    let mut ts_buf = [0u8; 24];
+    let payload = b"pid=".iter()
+        .chain(write_u64_ascii(u64::from(pid), &mut pid_buf))
+        .chain(b"\ncreated_at=")
+        .chain(write_u64_ascii(created_at_secs, &mut ts_buf))
+        .chain(b"\n");
+    for (slot, &byte) in buf.iter_mut().zip(payload) {
+        *slot = byte;
+    }
     buf
 }
 
@@ -2864,15 +2974,14 @@ pub fn is_refresh_lock_stale(
 }
 
 fn write_u64_ascii(mut v: u64, scratch: &mut [u8; 24]) -> &[u8] {
-    if v == 0 {
-        scratch[23] = b'0';
-        return &scratch[23..24];
-    }
-    let mut i = 24usize;
-    while v > 0 && i > 0 {
-        i -= 1;
-        scratch[i] = b'0' + (v % 10) as u8;
+    let mut start = scratch.len();
+    for digit in scratch.iter_mut().rev() {
+        start -= 1;
+        *digit = b'0' + (v % 10).to_le_bytes()[0];
         v /= 10;
+        if v == 0 {
+            break;
+        }
     }
-    &scratch[i..24]
+    scratch.get(start..).unwrap_or_default()
 }

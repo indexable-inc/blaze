@@ -82,11 +82,14 @@ fn read_trace<T>(
         let mut filled = 0usize;
         while filled < HEADER_LEN {
             let offset = u64::try_from(filled).map_err(|_| too_large())?;
-            let read = file.read_into(&mut header[filled..], offset).wait(cx)?;
+            let invalid_read = || CliError::Text { what: "blaze replay: invalid trace header read length" };
+            let tail = header.get_mut(filled..).ok_or_else(invalid_read)?;
+            let read = file.read_into(tail, offset).wait(cx)?;
             if read == 0 {
                 return Err(CliError::Text { what: "blaze replay: short read of trace header" });
             }
-            filled += read;
+            filled = filled.checked_add(read).filter(|&end| end <= HEADER_LEN)
+                .ok_or_else(invalid_read)?;
         }
         LogHeader::decode(&header)
             .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
