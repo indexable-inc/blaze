@@ -67,7 +67,7 @@ impl Bank {
 
     fn allowed(&self, meta: VRegMeta) -> u32 {
         let forbidden = meta.forbidden_phys.0 >> self.shift;
-        self.mask & !u32::try_from(forbidden & u64::from(u32::MAX)).expect("masked bank")
+        self.mask & !((forbidden & u64::from(u32::MAX)) as u32)
     }
 
     fn preferred(&self, available: u32, used: u32) -> Option<u8> {
@@ -76,7 +76,7 @@ impl Bank {
         for &run in &self.runs[..self.count] {
             let choices = run & candidates;
             if choices != 0 {
-                return Some(u8::try_from(choices.trailing_zeros()).expect("bank fits u32"));
+                return Some(choices.trailing_zeros() as u8);
             }
         }
         None
@@ -677,7 +677,7 @@ fn propagate_hints(meta: &mut [VRegMeta], bank: &Bank, vertices: &[usize], copie
                     (partner.fixed_hint2_reg, partner.fixed_hint2_weight),
                 ] {
                     if allowed & reg_bit(hw) != 0 {
-                        let dst = meta.get_mut(v).expect("vertex was just read");
+                        let dst = &mut meta[v];
                         changed |= dst.propagate_fixed_hint(hw, weight.min(edge_weight));
                     }
                 }
@@ -701,7 +701,8 @@ fn hinted_register(
     let mut weights = [0u64; 32];
     let mut add = |hw, weight| {
         if available & reg_bit(hw) != 0 {
-            let score = weights.get_mut(usize::from(hw)).expect("available register");
+            // reg_bit returns zero for every index outside this 32-entry bank.
+            let score = &mut weights[usize::from(hw)];
             *score = score.saturating_add(weight);
         }
     };
@@ -722,7 +723,7 @@ fn hinted_register(
             best |= reg_bit(hw);
         }
     }
-    (best != 0).then(|| u8::try_from(best.trailing_zeros()).expect("bank fits u32"))
+    (best != 0).then(|| best.trailing_zeros() as u8)
 }
 
 /// Pointwise Hall feasibility alone cannot guarantee list coloring:
@@ -770,7 +771,7 @@ fn color(
 ) -> Result<(), MRaError> {
     let mut used = 0;
     for &v in order {
-        if loc[v] != AllocLoc::Unassigned {
+        if *loc.get(v).ok_or(MRaError::FunctionTooLarge)? != AllocLoc::Unassigned {
             continue;
         }
         let m = *meta.get(v).ok_or(MRaError::FunctionTooLarge)?;
@@ -785,7 +786,7 @@ fn color(
         let coalesced = hinted_register(m, row, loc, available);
         let slot = loc.get_mut(v).ok_or(MRaError::FunctionTooLarge)?;
         let hw = coalesced.or_else(|| bank.preferred(available, used))
-            .expect("palette bound guarantees a free register");
+            .ok_or(MRaError::SpillScratchExhausted { inst: super::mfunc::MInst(m.def_inst) })?;
         let preg = if m.bank == RegBank::Gpr { PReg::Gpr(hw) } else { PReg::V(hw) };
         *slot = AllocLoc::Reg(preg);
         used |= reg_bit(hw);

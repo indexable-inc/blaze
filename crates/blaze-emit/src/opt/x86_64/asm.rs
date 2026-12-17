@@ -301,15 +301,17 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
 /// Placeholder `p`'s register name under template modifier `modifier` (0 for none).
 fn render(p: Placed, modifier: u32) -> Result<&'static str, &'static str> {
     let class = p.class.ok_or("a placeholder naming an explicit-register operand of an x86-64 `asm!`")?;
-    let bits = match (class, char::from_u32(modifier)) {
-        (Class::Byte, Some('\0')) => 8,
-        (Class::Byte, _) => return Err("a template modifier on a `reg_byte` operand of an x86-64 `asm!`"),
-        (_, Some('\0' | 'r')) => 64,
-        (_, Some('e')) => 32,
-        (_, Some('x')) => 16,
-        (_, Some('l')) => 8,
-        (_, Some('h')) => return Err("the `h` template modifier (a high-byte register) in an x86-64 `asm!`"),
-        _ => return Err("a template modifier the x86-64 `reg` class has not (`r`, `e`, `x`, `l`)"),
+    let bits = match class {
+        Class::Byte if modifier == 0 => 8,
+        Class::Byte => return Err("a template modifier on a `reg_byte` operand of an x86-64 `asm!`"),
+        Class::Reg | Class::Abcd => match char::from_u32(modifier) {
+            Some('\0' | 'r') => 64,
+            Some('e') => 32,
+            Some('x') => 16,
+            Some('l') => 8,
+            Some('h') => return Err("the `h` template modifier (a high-byte register) in an x86-64 `asm!`"),
+            Some(_) | None => return Err("a template modifier the x86-64 `reg` class has not (`r`, `e`, `x`, `l`)"),
+        },
     };
     assemble::name(p.reg, bits).ok_or("an x86-64 register with no name at its width")
 }

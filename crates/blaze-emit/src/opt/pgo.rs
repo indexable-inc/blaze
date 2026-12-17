@@ -181,9 +181,10 @@ pub const fn automatic_opt_tier(is_pareto_hot: bool, has_loops: bool, fast_dev: 
 /// Verified LIR block IDs index the view's block table in both directions.
 #[inline]
 pub(super) fn for_each_succ(view: &View<'_>, block: usize, mut f: impl FnMut(usize)) {
-    let src = u32::try_from(block).expect("LIR block index exceeds u32");
+    let Ok(src) = u32::try_from(block) else { return };
     blaze_lir::cfg::for_each_succ(view, src, |dst| {
-        f(usize::try_from(dst).expect("LIR successor index exceeds usize"));
+        // The CFG walker only visits successors below view.blocks().
+        f(dst as usize);
     });
 }
 

@@ -277,12 +277,14 @@ impl SpillEmitter for Snippet<'_> {
         self.push(op, flags, NO_VFLAG, NO_VFLAG, NO_NOTE);
     }
 
-    fn record_load(&mut self, _off: u32) {
+    fn record_load(&mut self, _off: u32) -> Result<(), MRaError> {
         self.reloads = self.reloads.saturating_add(1);
+        Ok(())
     }
 
-    fn record_store(&mut self, _off: u32) {
+    fn record_store(&mut self, _off: u32) -> Result<(), MRaError> {
         self.spills = self.spills.saturating_add(1);
+        Ok(())
     }
 }
 
@@ -488,8 +490,7 @@ impl<'s> FastBlockState<'s> {
             self.free_reg(bit);
             self.bind_reg(v, nb);
             slice_set(&mut self.reg_stamp, usize::from(nb), old_stamp);
-            post.emit_reg_copy(old_preg, preg_from_bit(nb));
-            return Ok(());
+            return post.emit_reg_copy(post.inst, old_preg, preg_from_bit(nb));
         }
 
         // Spill `v` and emit reload into `old_preg` after the current instruction.
@@ -1459,7 +1460,7 @@ fn allocate_fast<'a>(
                 let (mut uses, mut defs) = explicit_phys_masks(op, &func.copy_pairs);
                 if is_call_op(op, func.flags[orig]) {
                     uses |= call_impl_phys_uses;
-                    defs |= call_clobbers_bound.of(u32_of(orig).ok_or(MRaError::FunctionTooLarge)?).clobbered.0
+                    defs |= call_clobbers_bound.checked(u32_of(orig).ok_or(MRaError::FunctionTooLarge)?, blk)?.clobbered.0
                         | (1u64 << 30);
                 } else if matches!(op, MOp::Ret) {
                     uses |= ret_impl_phys_uses;
@@ -1479,7 +1480,7 @@ fn allocate_fast<'a>(
                 let flags = func.flags[orig];
                 let call = is_call_op(&op, flags);
                 let clobber = if call {
-                    call_clobbers_bound.of(inst.0).clobbered.0 | (1u64 << 30)
+                    call_clobbers_bound.checked(inst.0, blk)?.clobbered.0 | (1u64 << 30)
                 } else {
                     0
                 };
@@ -1656,7 +1657,7 @@ fn allocate_fast<'a>(
             // -----------------------------------------------------------------
             if is_call_op(&op, fl) {
                 let orig_u32 = u32_of(orig).ok_or(MRaError::FunctionTooLarge)?;
-                let clob = call_clobbers_bound.of(orig_u32).clobbered.0 | (1u64 << 30);
+                let clob = call_clobbers_bound.checked(orig_u32, blk)?.clobbered.0 | (1u64 << 30);
                 // Any `Vec128` live across a call also cannot stay in `V8..=V15` (AAPCS64 only
                 // preserves the low 64 bits `D8..=D15`).
                 let mut vec128_evict = 0u64;
@@ -1800,7 +1801,7 @@ fn allocate_fast<'a>(
                             idx_d > 0,
                             inst,
                         )?;
-                        post_evict.emit_reg_copy(preg_from_bit(cur), tmp_p);
+                        post_evict.emit_reg_copy(inst, preg_from_bit(cur), tmp_p)?;
                         post_evict.protected |= preg_mask(tmp_p);
                         if sp_off != NONE_U32 {
                             st.mark_spill_written(vd);
@@ -2372,19 +2373,13 @@ impl ForwardBlock<'_, '_, '_> {
         }
 
         let mut next_def = defs.iter();
-        row.op = remap_op_regs(row.op, |r| match r {
-            MReg::P(_) => r,
-            MReg::V(v) => {
-                let i = reads.iter().position(|&read| read == v.0).expect("exact machine use visitor");
-                MReg::P(preg_from_bit(read_regs[i]))
-            }
-        }, |r, _| match r {
-            MReg::P(_) => r,
-            MReg::V(_) => {
-                let &(_, _, bit) = next_def.next().expect("exact machine def visitor");
-                MReg::P(preg_from_bit(bit))
-            }
-        });
+        row.op = super::assign_virtuals(row.op, |v| {
+            let i = reads.iter().position(|&read| read == v.0)?;
+            Some(preg_from_bit(read_regs[i]))
+        }, |v| {
+            let &(id, _, bit) = next_def.next()?;
+            (id == v.0).then(|| preg_from_bit(bit))
+        })?;
         if row.note == NO_NOTE
             && !row.flags.contains(MInstFlags::PINNED)
             && is_redundant_self_move(row.op)

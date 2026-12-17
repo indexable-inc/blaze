@@ -8,10 +8,11 @@ use blaze_tier::{TierError, TierName};
 use super::{SfiEmitConfig, mfunc::{EncodedMFunc, MBlock, MEncodeError, MOp}};
 use crate::{aarch64_spectre::SpectreMitigationMode, enc};
 
+#[derive(Clone, Copy)]
 pub(super) struct Metering {
-    pub policy: SfiVerifyPolicy,
-    pub entry_words: usize,
-    pub bounds_trap: Option<MBlock>,
+    pub(super) policy: SfiVerifyPolicy,
+    pub(super) entry_words: usize,
+    pub(super) bounds_trap: Option<MBlock>,
 }
 
 pub(super) fn verify_policy(config: SfiEmitConfig) -> Result<SfiVerifyPolicy, TierError> {
@@ -53,17 +54,22 @@ fn branch_target(word: u32, at: usize, len: usize, width: u32, shift: u32) -> Op
 }
 
 fn patch_branch(word: u32, from: usize, to: usize, width: u32, shift: u32) -> Result<u32, MEncodeError> {
-    let delta = i64::try_from(to).unwrap() - i64::try_from(from).unwrap();
+    let delta = i64::try_from(to).map_err(|_| MEncodeError::CodeTooLarge)?
+        - i64::try_from(from).map_err(|_| MEncodeError::CodeTooLarge)?;
     let limit = 1i64 << (width - 1);
     if !(-limit..limit).contains(&delta) {
         return Err(refuse(from, "metered SFI branch out of range"));
     }
     let mask = (1 << width) - 1;
-    Ok((word & !(mask << shift)) | ((i32::try_from(delta).unwrap().cast_unsigned() & mask) << shift))
+    let signed = i32::try_from(delta).map_err(|_| MEncodeError::CodeTooLarge)?;
+    Ok((word & !(mask << shift)) | ((signed.cast_unsigned() & mask) << shift))
 }
 
 fn refuse(at: usize, what: &'static str) -> MEncodeError {
-    MEncodeError::SfiMetering { word: u32::try_from(at).unwrap_or(u32::MAX), what }
+    match u32::try_from(at) {
+        Ok(word) => MEncodeError::SfiMetering { word, what },
+        Err(_) => MEncodeError::CodeTooLarge,
+    }
 }
 
 pub(super) fn insert<'a>(
@@ -78,9 +84,18 @@ pub(super) fn insert<'a>(
     if entry >= old.len() || !encoded.reloc_byte_offs.is_empty() || !encoded.table_adr_word_idxs.is_empty() {
         return Err(refuse(entry, "metered SFI requires an entry payload and local direct transfers"));
     }
-    let bounds = metering.bounds_trap.map(|block| {
-        usize::try_from(encoded.block_word_off[usize::try_from(block.0).unwrap()]).unwrap()
-    });
+    let index = |value: u32| usize::try_from(value).map_err(|_| MEncodeError::CodeTooLarge);
+    let bounds = if let Some(block) = metering.bounds_trap {
+        let &offset = encoded.block_word_off.get(index(block.0)?)
+            .ok_or_else(|| refuse(entry, "missing metered SFI bounds trap block"))?;
+        let at = index(offset)?;
+        if at >= old.len() {
+            return Err(refuse(at, "metered SFI bounds trap outside function"));
+        }
+        Some(at)
+    } else {
+        None
+    };
 
     let mut starts = Vec::with_capacity_in(old.len(), alloc);
     starts.resize(old.len(), false);
@@ -115,10 +130,11 @@ pub(super) fn insert<'a>(
     flags.resize(old.len(), (false, false));
     for (op, &offset) in ops.iter().zip(inst_word_off) {
         if op.reads_flags() || op.writes_flags() {
-            if let Some(slot) = flags.get_mut(usize::try_from(offset).unwrap()) {
-                slot.0 |= op.reads_flags();
-                slot.1 |= op.writes_flags();
-            }
+            let at = index(offset)?;
+            let slot = flags.get_mut(at)
+                .ok_or_else(|| refuse(at, "metered SFI flag access outside function"))?;
+            slot.0 |= op.reads_flags();
+            slot.1 |= op.writes_flags();
         }
     }
     let mut flags_defined = false;
@@ -146,7 +162,8 @@ pub(super) fn insert<'a>(
             let mut cost = end - if at == entry { 0 } else { at };
             while cost != 0 {
                 let part = cost.min(4095);
-                words.push(enc::subs_imm(fuel, fuel, u32::try_from(part).unwrap(), false));
+                let imm = u32::try_from(part).map_err(|_| MEncodeError::CodeTooLarge)?;
+                words.push(enc::subs_imm(fuel, fuel, imm, false));
                 guards.push(words.len());
                 words.push(enc::b_cond(enc::Cond::Lo, 0));
                 cost -= part;
@@ -162,7 +179,8 @@ pub(super) fn insert<'a>(
     }
     for (at, &word) in old.iter().enumerate() {
         if let Some((width, shift)) = branch_field(word) {
-            let target = branch_target(word, at, old.len(), width, shift).unwrap();
+            let target = branch_target(word, at, old.len(), width, shift)
+                .ok_or_else(|| refuse(at, "metered SFI branch leaves the function"))?;
             let from = payload[at];
             words[from] = patch_branch(word, from, targets[target], width, shift)?;
         }
@@ -171,8 +189,14 @@ pub(super) fn insert<'a>(
         .map_err(|error| refuse(error.word_index(), error.reason()))?;
 
     let byte_offset = |old: u32| {
-        u32::try_from(payload[usize::try_from(old / 4).unwrap()]).ok()
-            .and_then(|word| word.checked_mul(4)).ok_or(MEncodeError::CodeTooLarge)
+        let at = index(old / 4)?;
+        if old & 3 != 0 {
+            return Err(refuse(at, "misaligned metered SFI note"));
+        }
+        let &word = payload.get(at)
+            .ok_or_else(|| refuse(at, "metered SFI note outside function"))?;
+        u32::try_from(word).map_err(|_| MEncodeError::CodeTooLarge)?
+            .checked_mul(4).ok_or(MEncodeError::CodeTooLarge)
     };
     for site in &mut encoded.trap_byte_offs {
         site.byte_off = byte_offset(site.byte_off)?;
@@ -181,9 +205,14 @@ pub(super) fn insert<'a>(
         site.byte_off = byte_offset(site.byte_off)?;
     }
     for offset in &mut encoded.block_word_off {
-        if let Some(&target) = targets.get(usize::try_from(*offset).unwrap()) {
-            *offset = u32::try_from(target).map_err(|_| MEncodeError::CodeTooLarge)?;
-        }
+        let at = index(*offset)?;
+        // An empty final block can point just past the original payload.
+        let target = if at == old.len() {
+            trap
+        } else {
+            *targets.get(at).ok_or_else(|| refuse(at, "metered SFI block outside function"))?
+        };
+        *offset = u32::try_from(target).map_err(|_| MEncodeError::CodeTooLarge)?;
     }
     encoded.words = words;
     Ok(())

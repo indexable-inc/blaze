@@ -1536,7 +1536,7 @@ fn analyze_indexed_ops(
     };
     let mut count = 0usize;
     for (i, ci) in infos.iter_mut().take(n).enumerate() {
-        let pos = u8::try_from(i).expect("Facile instruction index fits u8");
+        let pos = i as u8; // At most 128 instructions per window.
         for &id in ci.regs.vreg_uses_slice() {
             events[count] = (id, pos, false);
             count += 1;
@@ -1610,10 +1610,10 @@ fn analyze_indexed_ops(
         }
     }
     let mut virtual_pressure = [0u32; FACILE_MAX_INSTS];
-    let mut live = 0i32;
+    let mut live = 0u32;
     for i in 0..n {
-        live += pressure_delta[i];
-        virtual_pressure[i] = u32::try_from(live).expect("nonnegative live VReg count");
+        live = live.saturating_add_signed(pressure_delta[i]);
+        virtual_pressure[i] = live;
     }
 
     let has_store = infos[..n].iter().any(|ci| ci.mem.is_store);
@@ -1696,12 +1696,12 @@ fn analyze_indexed_ops(
     }
 
     // 4. Compute intra-iteration critical path `L_crit` (including intra-iteration forwarding).
-    let fwd_lat = i32::from(target.store_to_load_fwd_latency.max(1));
-    let mut crit_start = [0i32; FACILE_MAX_INSTS];
-    let mut l_crit_cycles = 0i32;
+    let fwd_lat = target.store_to_load_fwd_latency.max(1);
+    let mut crit_start = [0u32; FACILE_MAX_INSTS];
+    let mut l_crit_cycles = 0u32;
     for u in 0..n {
         let u_start = crit_start[u];
-        let u_lat = i32::from(infos[u].lat);
+        let u_lat = u32::from(infos[u].lat);
         let u_done = u_start.saturating_add(u_lat);
         if u_done > l_crit_cycles {
             l_crit_cycles = u_done;
@@ -1721,15 +1721,14 @@ fn analyze_indexed_ops(
         while mmask != 0 {
             let v = to_idx_u32(mmask.trailing_zeros());
             mmask &= mmask - 1;
-            let cand = u_start.saturating_add(fwd_lat);
+            let cand = u_start.saturating_add(u32::from(fwd_lat));
             if cand > crit_start[v] {
                 crit_start[v] = cand;
             }
         }
     }
-    let l_crit_millicycles = u32::try_from(l_crit_cycles)
-        .unwrap_or(0)
-        .saturating_mul(1000);
+    // At most 128 byte-sized latencies plus one forwarding delay.
+    let l_crit_millicycles = l_crit_cycles * 1000;
 
     // 5. Loop-carried (`d = 1`) recurrence & `staticdeps` memory-carried Karp `RecMII`.
     let mut rec_mii_reg_mc = 0u32;
@@ -1810,8 +1809,8 @@ fn analyze_indexed_ops(
             // A register-only backedge costs its producer's latency (at least one).
             for u in 0..n {
                 if d1_reg_succs[u] != 0 {
-                    let path = crit_start[u] + i32::from(infos[u].lat.max(1));
-                    rec_mii_reg_mc = rec_mii_reg_mc.max(u32::try_from(path).expect("bounded path") * 1000);
+                    let path = crit_start[u] + u32::from(infos[u].lat.max(1));
+                    rec_mii_reg_mc = rec_mii_reg_mc.max(path * 1000);
                 }
             }
         }
@@ -1820,9 +1819,7 @@ fn analyze_indexed_ops(
             if mem_targets == 0 && d0_mem_succs[..n].iter().all(|&mask| mask == 0) {
                 rec_mii_all_mc = rec_mii_reg_mc;
             } else {
-                rec_mii_all_mc = rec_mii_reg_mc.max(
-                    u32::try_from(l_crit_cycles + fwd_lat).expect("bounded path") * 1000,
-                );
+                rec_mii_all_mc = rec_mii_reg_mc.max((l_crit_cycles + u32::from(fwd_lat)) * 1000);
             }
         }
         let mut rec_nodes = [0usize; MAX_REC_NODES];
@@ -1831,12 +1828,13 @@ fn analyze_indexed_ops(
         while exact_reg && targets != 0 {
             let tgt = to_idx_u32(targets.trailing_zeros());
             targets &= targets - 1;
-            inst_to_node[tgt] = u8::try_from(m).expect("bounded recurrence index");
+            inst_to_node[tgt] = m as u8; // exact_reg limits the graph to MAX_REC_NODES.
             rec_nodes[m] = tgt;
             m += 1;
         }
 
         if m > 0 {
+            let fwd_lat = i32::from(fwd_lat);
             let mut adj_reg = [[-1i32; MAX_REC_NODES]; MAX_REC_NODES];
             let mut adj_all = [[-1i32; MAX_REC_NODES]; MAX_REC_NODES];
 

@@ -4,7 +4,7 @@ use core::ops::Range;
 
 use blaze_own::{Alloc, Vec};
 
-use super::edge_csel::{copy_inst, explicit_phys_masks, raw_cfg_or_layout_dependent, retarget};
+use super::edge_csel::{explicit_phys_masks, raw_cfg_or_layout_dependent, retarget};
 use super::mfunc::{
     AddrMode, MBlock, MFunc, MInstFlags, MNoteKind, MOp, MReg, MemSize, NO_NOTE, NO_VFLAG, PReg,
     a64_abi,
@@ -248,14 +248,6 @@ struct BlockState {
     preheader: Option<MBlock>,
 }
 
-fn block_state(blocks: &[BlockState], block: MBlock) -> &BlockState {
-    blocks.get(index(block)).expect("CFG block must have state")
-}
-
-fn block_state_mut(blocks: &mut [BlockState], block: MBlock) -> &mut BlockState {
-    blocks.get_mut(index(block)).expect("CFG block must have state")
-}
-
 // Every deferred definition must dominate every exit from entry. Its source
 // survives the verified prologue (only SP and FP are written there).
 #[derive(Default)]
@@ -401,11 +393,23 @@ fn clean_inst(func: &MFunc<'_>, i: usize, saved: u64, entry: Option<&mut EntryCo
 }
 
 pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWrapStats {
+    try_shrink_wrap(func, alloc).unwrap_or_default()
+}
+
+fn try_shrink_wrap<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> Option<ShrinkWrapStats> {
     let mut stats = ShrinkWrapStats::default();
-    let Some(&entry) = func.block_order.first() else { return stats };
+    let &entry = func.block_order.first()?;
+    let n_blocks = func.block_insts.len();
     if func.is_ssa || func.ops.is_empty()
+        || func.block_align16.len() != n_blocks
+        || func.flags.len() != func.ops.len()
+        || func.note_idx.len() != func.ops.len()
+        || func.vflag_def.len() != func.ops.len()
+        || func.vflag_use.len() != func.ops.len()
+        || func.block_order.iter().any(|&block| index(block) >= n_blocks)
         || func.ops.iter().zip(func.flags.iter()).any(|(op, flags)| {
-            matches!(op, MOp::Br { .. }) && !flags.contains(MInstFlags::CALL)
+            op.branch_target().is_some_and(|target| index(target) >= n_blocks)
+                || matches!(op, MOp::Br { .. }) && !flags.contains(MInstFlags::CALL)
                 || matches!(*op, MOp::RawWord { word, .. } if raw_cfg_or_layout_dependent(word)
                     || flags.contains(MInstFlags::CALL))
         })
@@ -413,31 +417,31 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
         || func.notes.iter().any(|note| matches!(note.kind,
             MNoteKind::JumpTableAnchor { .. } | MNoteKind::Unwind { .. }))
     {
-        return stats;
+        return None;
     }
     func.rebuild_cfg(alloc);
     if !func.block_preds(entry).is_empty() {
-        return stats;
+        return None;
     }
-    let Some((save, restore, saved)) = prologue(func, entry, alloc) else { return stats };
-    let n_blocks = func.block_insts.len();
+    let (save, restore, saved) = prologue(func, entry, alloc)?;
     let mut blocks = Vec::with_capacity_in(n_blocks, alloc);
     blocks.resize(n_blocks, BlockState::default());
     let mut reachable = Vec::with_capacity_in(n_blocks, alloc);
     reachable.push(entry);
     let mut copies = EntryCopies::default();
-    block_state_mut(&mut blocks, entry).reachable = true;
+    blocks.get_mut(index(entry))?.reachable = true;
     let mut cursor = 0;
     while let Some(&block) = reachable.get(cursor) {
         cursor += 1;
         for &succ in func.block_succs(block) {
-            let state = block_state_mut(&mut blocks, succ);
+            let state = blocks.get_mut(index(succ))?;
             if !state.reachable {
                 state.reachable = true;
                 reachable.push(succ);
             }
         }
         let range = func.block_inst_range(block);
+        func.ops.get(range.clone())?;
         let body_start = if block == entry { save.end } else { range.start };
         let last = range.end.checked_sub(1).filter(|&i| i >= body_start);
         let exit = last
@@ -446,17 +450,17 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
         let ret = exit == Some(&MOp::Ret);
         let mut skip = range.end..range.end;
         if exit.is_some() {
-            let Some(start) = (range.end - 1).checked_sub(restore.len()) else { return stats };
+            let start = (range.end - 1).checked_sub(restore.len())?;
             if start < body_start
                 || restore.iter().enumerate().any(|(i, &op)| pinned_op(func, start + i) != Some(op))
             {
-                return stats;
+                return None;
             }
             if ret {
                 skip = start..range.end - 1;
             }
         }
-        let state = block_state_mut(&mut blocks, block);
+        let state = blocks.get_mut(index(block))?;
         state.pending_preds = func.block_preds(block).len();
         state.early_ret = ret;
         let mut before_branch = block == entry;
@@ -469,8 +473,8 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
             clean
         });
     }
-    if !block_state(&blocks, entry).clean {
-        return stats;
+    if !blocks.get(index(entry))?.clean {
+        return None;
     }
 
     // Kahn readiness includes every predecessor so no external edge can enter a clean block.
@@ -480,11 +484,11 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
     cursor = 0;
     while let Some(&block) = clean.get(cursor) {
         cursor += 1;
-        if block_state(&blocks, block).early_ret {
+        if blocks.get(index(block))?.early_ret {
             early.push(block);
         }
         for &succ in func.block_succs(block) {
-            let state = block_state_mut(&mut blocks, succ);
+            let state = blocks.get_mut(index(succ))?;
             state.pending_preds = state.pending_preds.saturating_sub(1);
             if state.pending_preds == 0 && state.clean {
                 clean.push(succ);
@@ -492,23 +496,23 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
         }
     }
     if early.is_empty() {
-        return stats;
+        return None;
     }
     if clean.len() == reachable.len() {
         stats.frameless_leaf_fns = stats.frameless_leaf_fns.saturating_add(1);
         for &block in clean.iter() {
-            block_state_mut(&mut blocks, block).prefix = true;
+            blocks.get_mut(index(block))?.prefix = true;
         }
     } else {
         stats.shrink_wrapped_fns = stats.shrink_wrapped_fns.saturating_add(1);
         for &block in early.iter() {
-            block_state_mut(&mut blocks, block).prefix = true;
+            blocks.get_mut(index(block))?.prefix = true;
         }
         // Every predecessor of an early return is in the Kahn prefix. Walking backwards
         // identifies the smallest prefix that still contains all paths to those returns.
         while let Some(block) = early.pop() {
             for &pred in func.block_preds(block) {
-                let state = block_state_mut(&mut blocks, pred);
+                let state = blocks.get_mut(index(pred))?;
                 if !state.prefix {
                     state.prefix = true;
                     early.push(pred);
@@ -518,28 +522,41 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
     }
 
     let mut direct_saves = 0usize;
-    let mut preheader_count = 0usize;
+    let mut preheader_targets = early;
+    preheader_targets.clear();
     for &block in reachable.iter() {
-        if block_state(&blocks, block).prefix {
+        if blocks.get(index(block))?.prefix {
             continue;
         }
-        let mut preds = func.block_preds(block).iter().map(|&p| block_state(&blocks, p).prefix);
-        if preds.clone().any(|p| p) {
-            if preds.all(|p| p) {
-                block_state_mut(&mut blocks, block).direct_save = true;
+        let preds = func.block_preds(block);
+        let mut from_prefix = 0;
+        for &pred in preds {
+            if blocks.get(index(pred))?.prefix {
+                from_prefix += 1;
+            }
+        }
+        if from_prefix != 0 {
+            if from_prefix == preds.len() {
+                blocks.get_mut(index(block))?.direct_save = true;
                 direct_saves = direct_saves.saturating_add(1);
             } else {
-                preheader_count = preheader_count.saturating_add(1);
+                preheader_targets.push(block);
             }
         }
     }
 
     let prologue_insts = || save.clone().chain(copies.insts().iter().copied());
+    let preheader_count = preheader_targets.len();
     let extra_insts = direct_saves
         .saturating_add(preheader_count)
         .saturating_mul(save.len().saturating_add(copies.len))
         .saturating_add(preheader_count)
         .saturating_add(func.block_order.len());
+    if u32::try_from(n_blocks.checked_add(preheader_count)?).is_err()
+        || u32::try_from(func.ops.len().checked_add(extra_insts)?).is_err()
+    {
+        return None;
+    }
     let mut rebuilt = MFunc::with_rebuild_capacity(func, false, extra_insts, preheader_count, alloc);
     rebuilt.notes.extend_from_slice(&func.notes);
     rebuilt.vreg_class.extend_from_slice(&func.vreg_class);
@@ -547,26 +564,17 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
     for &align in func.block_align16.iter() {
         rebuilt.new_block(align);
     }
-    let mut preheaders = Vec::with_capacity_in(preheader_count, alloc);
-    for &block in reachable.iter() {
-        let state = *block_state(&blocks, block);
-        if state.prefix || state.direct_save {
-            continue;
-        }
-        if func.block_preds(block).iter().any(|&p| block_state(&blocks, p).prefix) {
-            let preheader = rebuilt.new_block(false);
-            block_state_mut(&mut blocks, block).preheader = Some(preheader);
-            preheaders.push((preheader, block));
-            stats.preheaders_inserted = stats.preheaders_inserted.saturating_add(1);
-        }
+    for &block in preheader_targets.iter() {
+        blocks.get_mut(index(block))?.preheader = Some(rebuilt.new_block(false));
+        stats.preheaders_inserted = stats.preheaders_inserted.saturating_add(1);
     }
     let mut active = EntryCopies::default();
     for (pos, &block) in func.block_order.iter().enumerate() {
-        let state = *block_state(&blocks, block);
+        let state = *blocks.get(index(block))?;
         rebuilt.begin_block(block);
         if state.direct_save {
             for i in prologue_insts() {
-                copy_inst(func, &mut rebuilt, i);
+                rebuilt.copy_inst_from(func, i)?;
             }
         }
         let range = func.block_inst_range(block);
@@ -584,14 +592,14 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
             {
                 continue;
             }
-            let Some(mut op) = func.ops.get(i).copied() else { return ShrinkWrapStats::default() };
+            let mut op = *func.ops.get(i)?;
             let mut changed = false;
             falls_through &= !op.is_unconditional_terminator();
             if state.prefix {
                 if block == entry && copies.insts().get(active.len) == Some(&i) {
                     // Reads before this definition still see the caller's register.
                     if !active.defer(func, i) {
-                        return ShrinkWrapStats::default();
+                        return None;
                     }
                     continue;
                 }
@@ -602,7 +610,7 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
                             || func.note_idx[i] != NO_NOTE
                             || !active.rewrite(func, &mut op, clobbered)
                         {
-                            return ShrinkWrapStats::default();
+                            return None;
                         }
                         if matches!(op, MOp::Mov { dst, src, wide: true } if dst == src)
                             && func.flags[i].is_empty()
@@ -617,41 +625,42 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
                     // the source, e.g. add x0, x19, x1. No successor needs it.
                     clobbered |= defs & active.srcs;
                     if clobbered != 0 && !terminal {
-                        return ShrinkWrapStats::default();
+                        return None;
                     }
                 }
                 if let Some(preheader) =
-                    op.branch_target().and_then(|b| block_state(&blocks, b).preheader)
+                    op.branch_target().and_then(|b| blocks.get(index(b))?.preheader)
                 {
                     op = retarget(op, preheader);
                     changed = true;
                 }
             }
-            copy_inst(func, &mut rebuilt, i);
+            rebuilt.copy_inst_from(func, i)?;
             if changed {
-                *rebuilt.ops.last_mut().expect("copied instruction") = op;
+                *rebuilt.ops.last_mut()? = op;
             }
         }
         if state.prefix && falls_through {
             if let Some(target) =
-                func.block_order.get(pos + 1).and_then(|&b| block_state(&blocks, b).preheader)
+                func.block_order.get(pos + 1).and_then(|&b| blocks.get(index(b))?.preheader)
             {
-                rebuilt.push_inst(MOp::B { target }, BRANCH);
+                rebuilt.try_push_inst(MOp::B { target }, BRANCH)?;
             }
         }
         rebuilt.end_block(block);
     }
-    for (preheader, target) in preheaders {
+    for target in preheader_targets {
+        let preheader = blocks.get(index(target))?.preheader?;
         rebuilt.begin_block(preheader);
         for i in prologue_insts() {
-            copy_inst(func, &mut rebuilt, i);
+            rebuilt.copy_inst_from(func, i)?;
         }
-        rebuilt.push_inst(MOp::B { target }, BRANCH);
+        rebuilt.try_push_inst(MOp::B { target }, BRANCH)?;
         rebuilt.end_block(preheader);
     }
     rebuilt.rebuild_cfg(alloc);
     *func = rebuilt;
-    stats
+    Some(stats)
 }
 
 #[cfg(test)]

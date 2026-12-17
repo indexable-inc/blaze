@@ -232,7 +232,7 @@ pub(super) fn assemble(text: &[u8]) -> Result<Instruction<'_>, (&'static str, &[
                     Some((b'b' | b'f', digits)) if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => {
                         return Ok(Instruction::Branch { word, field, target: token });
                     }
-                    _ => return Err(("expected a decimal local label followed by `b` or `f`", token)),
+                    Some(_) | None => return Err(("expected a decimal local label followed by `b` or `f`", token)),
                 }
             }
             Fit::No => {}
@@ -242,7 +242,7 @@ pub(super) fn assemble(text: &[u8]) -> Result<Instruction<'_>, (&'static str, &[
         }
     }
     match (known, bad) {
-        (false, _) => Err(("a mnemonic the baseline tier's assembler has no row for", mnemonic)),
+        (false, Some(_) | None) => Err(("a mnemonic the baseline tier's assembler has no row for", mnemonic)),
         (true, Some(bad)) => Err(bad),
         (true, None) => Err(("operands no form of the mnemonic in the assembler's table takes", text)),
     }
@@ -299,10 +299,10 @@ fn arg(t: &[u8]) -> Arg {
         return gpr;
     }
     if let Some(dot) = t.iter().position(|&b| b == b'.') {
-        return match (reg_number(&t[..dot]), arrangement(&t[dot + 1..])) {
-            (Some((b'v', reg)), Some(arr)) => Arg::Vec { reg, arr },
-            _ => Arg::Other,
+        let (Some((b'v', reg)), Some(arr)) = (reg_number(&t[..dot]), arrangement(&t[dot + 1..])) else {
+            return Arg::Other;
         };
+        return Arg::Vec { reg, arr };
     }
     if let Some((letter, reg)) = reg_number(t) {
         let width = match letter {
@@ -478,10 +478,8 @@ fn sysreg(t: &[u8]) -> Result<(SysReg, bool), &'static str> {
 
 fn generic_sysreg(t: &[u8]) -> Option<SysReg> {
     fn after(t: &[u8], letter: u8) -> Option<&[u8]> {
-        match t.split_first() {
-            Some((&c, rest)) if c.to_ascii_lowercase() == letter => Some(rest),
-            _ => None,
-        }
+        let (&c, rest) = t.split_first()?;
+        (c.to_ascii_lowercase() == letter).then_some(rest)
     }
     fn small(t: &[u8], most: u32) -> Option<u32> {
         let v = match t {
@@ -516,20 +514,22 @@ fn imm_bits(v: i128, wide: bool) -> Option<u64> {
 
 // The rows' encoders: each takes its shape or answers `No`.
 
-fn branch(ops: &Ops<'_>) -> Fit {
-    match *ops.args() {
-        [Arg::Sym(sym)] => Fit::SymCall { sym, link: false },
-        [_] => Fit::Branch { word: enc::b(0), field: Field::Imm26, target: 0 },
-        _ => Fit::No,
+fn branch_target(ops: &Ops<'_>, link: bool) -> Fit {
+    let [target] = *ops.args() else { return Fit::No };
+    match target {
+        Arg::Sym(sym) => Fit::SymCall { sym, link },
+        Arg::Gpr { .. } | Arg::Addr { .. } | Arg::Fp { .. } | Arg::Vec { .. } | Arg::Imm(_) | Arg::Name | Arg::Other => {
+            Fit::Branch { word: if link { enc::bl(0) } else { enc::b(0) }, field: Field::Imm26, target: 0 }
+        }
     }
 }
 
+fn branch(ops: &Ops<'_>) -> Fit {
+    branch_target(ops, false)
+}
+
 fn bl_call(ops: &Ops<'_>) -> Fit {
-    match *ops.args() {
-        [Arg::Sym(sym)] => Fit::SymCall { sym, link: true },
-        [_] => Fit::Branch { word: enc::bl(0), field: Field::Imm26, target: 0 },
-        _ => Fit::No,
-    }
+    branch_target(ops, true)
 }
 
 fn blr_reg(ops: &Ops<'_>) -> Fit {
@@ -601,8 +601,24 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
             }
         }
     }
-    match (a, b) {
-        (Arg::Gpr { reg: r1, wide: true, sp: false }, Arg::Gpr { reg: r2, wide: true, sp: false }) => {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PairKind { X, W, Q, D, S }
+    fn pair_reg(arg: Arg) -> Option<(PairKind, Reg)> {
+        match arg {
+            Arg::Gpr { reg, wide, sp: false } => Some((if wide { PairKind::X } else { PairKind::W }, reg)),
+            Arg::Fp { reg, width: FpWidth::Q } => Some((PairKind::Q, reg)),
+            Arg::Fp { reg, width: FpWidth::D } => Some((PairKind::D, reg)),
+            Arg::Fp { reg, width: FpWidth::S } => Some((PairKind::S, reg)),
+            Arg::Fp { width: FpWidth::B | FpWidth::H, .. } | Arg::Gpr { sp: true, .. }
+            | Arg::Addr { .. } | Arg::Vec { .. } | Arg::Imm(_) | Arg::Sym(_) | Arg::Name | Arg::Other => None,
+        }
+    }
+    let (Some((kind, r1)), Some((other, r2))) = (pair_reg(a), pair_reg(b)) else { return Fit::No };
+    if kind != other {
+        return Fit::No;
+    }
+    match kind {
+        PairKind::X => {
             if let Mode::Pre(base, ..) | Mode::Post(base, ..) = mode {
                 if base != enc::SP && (base == r1 || base == r2) {
                     return Fit::Bad { why: "pair writeback overlaps a data register", at: 2 };
@@ -624,7 +640,7 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
                 (true, Mode::Post(..)) => enc::ldp_post(r1, r2, base, off),
             })
         }
-        (Arg::Gpr { reg: r1, wide: false, sp: false }, Arg::Gpr { reg: r2, wide: false, sp: false }) => {
+        PairKind::W => {
             let Mode::Off(base, off, at) = mode else { return Fit::No };
             let Some(units) = pair_imm7(off, 4) else {
                 return Fit::Bad { why: "a `w` pair offset outside -256..=252 or not 4-aligned", at };
@@ -632,7 +648,7 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
             let off = units * 4;
             Fit::Word(if load { enc::ldp_w_off(r1, r2, base, off) } else { enc::stp_w_off(r1, r2, base, off) })
         }
-        (Arg::Fp { reg: r1, width: FpWidth::Q }, Arg::Fp { reg: r2, width: FpWidth::Q }) => {
+        PairKind::Q => {
             let (base, off, at) = match mode {
                 Mode::Off(b, o, at) | Mode::Pre(b, o, at) | Mode::Post(b, o, at) => (b, o, at),
             };
@@ -648,7 +664,7 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
                 (true, Mode::Post(..)) => enc::ldp_q_post(r1, r2, base, imm7),
             })
         }
-        (Arg::Fp { reg: r1, width: FpWidth::D }, Arg::Fp { reg: r2, width: FpWidth::D }) => {
+        PairKind::D => {
             let (base, off, at) = match mode {
                 Mode::Off(b, o, at) | Mode::Pre(b, o, at) | Mode::Post(b, o, at) => (b, o, at),
             };
@@ -665,7 +681,7 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
                 (true, Mode::Post(..)) => enc::ldp_post_d(r1, r2, base, off),
             })
         }
-        (Arg::Fp { reg: r1, width: FpWidth::S }, Arg::Fp { reg: r2, width: FpWidth::S }) => {
+        PairKind::S => {
             let Mode::Off(base, off, at) = mode else { return Fit::No };
             let Some(units) = pair_imm7(off, 4) else {
                 return Fit::Bad { why: "an `s` pair offset outside -256..=252 or not 4-aligned", at };
@@ -673,7 +689,6 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
             let off = units * 4;
             Fit::Word(if load { enc::ldp_s_off(r1, r2, base, off) } else { enc::stp_s_off(r1, r2, base, off) })
         }
-        _ => Fit::No,
     }
 }
 
@@ -1059,12 +1074,16 @@ fn fsqrt(ops: &Ops<'_>) -> Fit {
 
 fn fcvt(ops: &Ops<'_>) -> Fit {
     let [Arg::Fp { reg: rd, width: to }, Arg::Fp { reg: rn, width: from }] = *ops.args() else { return Fit::No };
-    match (to.ftype(), from.ftype()) {
-        _ if to == from => Fit::Bad { why: "an `fcvt` between two registers of one width", at: 1 },
-        (Some(to), Some(from)) => Fit::Word(enc::fcvt_between(from, to, rd, rn)),
-        (None, _) => Fit::Bad { why: "a floating-point width outside `h`, `s`, `d`", at: 0 },
-        (_, None) => Fit::Bad { why: "a floating-point width outside `h`, `s`, `d`", at: 1 },
+    if to == from {
+        return Fit::Bad { why: "an `fcvt` between two registers of one width", at: 1 };
     }
+    let Some(to) = to.ftype() else {
+        return Fit::Bad { why: "a floating-point width outside `h`, `s`, `d`", at: 0 };
+    };
+    let Some(from) = from.ftype() else {
+        return Fit::Bad { why: "a floating-point width outside `h`, `s`, `d`", at: 1 };
+    };
+    Fit::Word(enc::fcvt_between(from, to, rd, rn))
 }
 
 /// `crc32{c}{b,h,w}` takes three `w` registers, `crc32{c}x` a `w`, a `w` and an `x`.

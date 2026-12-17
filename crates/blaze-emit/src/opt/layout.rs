@@ -1126,11 +1126,11 @@ fn collect_block_edge_probs<'a>(
             hot += 1;
         }
         let slot = at_usize(edge_slot, dst);
-        if slot == usize::MAX {
+        if let Some((_, count)) = out.get_mut(slot).filter(|entry| entry.0 == dst) {
+            *count += 1;
+        } else {
             set_at(edge_slot, dst, out.len());
             out.push((dst, 1));
-        } else {
-            out.get_mut(slot).expect("edge slot belongs to this block").1 += 1;
         }
     });
 

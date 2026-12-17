@@ -217,7 +217,7 @@ fn direct_vector_kind(ty: Ty) -> Option<SplatKind> {
     } else if is_scalar_fp(lane) {
         Some(SplatKind::Float { elem_size: if lane == Ty::F64 { 3 } else { 2 } })
     } else if is_scalar_int_or_ptr(lane) {
-        Some(SplatKind::Int { elem_size: u8_of(int_bits(lane).trailing_zeros() - 3)? })
+        Some(SplatKind::Int { elem_size: u8_of(int_bits(lane).trailing_zeros().checked_sub(3)?)? })
     } else {
         None
     }
@@ -237,14 +237,18 @@ fn canonical_mask_lane(mfunc: &mut MFunc<'_>, src: MReg, elem_size: u8) -> MReg 
 
 // Every byte of a predicate lane is identical. Replicate its first byte
 // when changing between packed arithmetic and full-width predicate lanes.
-fn resize_mask(mfunc: &mut MFunc<'_>, src: MReg, lanes: u32, from_size: u8, to_size: u8) -> MReg {
-    if from_size == to_size {
-        return src;
+fn resize_mask(mfunc: &mut MFunc<'_>, src: MReg, lanes: u32, from_size: u8, to_size: u8) -> Option<MReg> {
+    if lanes == 0 || from_size > 4 || to_size > 4 || lanes > (16 >> from_size.max(to_size)) {
+        return None;
     }
+    if from_size == to_size {
+        return Some(src);
+    }
+    // Both byte offsets are below 16 by the checked vector widths above.
     let mut indices = [0xff; 16];
-    for lane in 0..to_idx(lanes) {
-        indices[lane << to_size..(lane + 1) << to_size]
-            .fill(u8::try_from(lane << from_size).expect("mask fits Q"));
+    for lane in 0..lanes {
+        indices[to_idx(lane << to_size)..to_idx((lane + 1) << to_size)]
+            .fill(u8_of(lane << from_size)?);
     }
     let idx = materialize_vec16_bytes_raw(mfunc, indices);
     let dst = MReg::V(mfunc.alloc_vreg(VRegClass::Vec128));
@@ -252,7 +256,7 @@ fn resize_mask(mfunc: &mut MFunc<'_>, src: MReg, lanes: u32, from_size: u8, to_s
         MOp::VecAlu { op: VecAluOp::Tbl1, dst, rn: src, rm: Some(MReg::V(idx)), elem_size: 0 },
         MInstFlags::NONE,
     );
-    dst
+    Some(dst)
 }
 
 /// Shared operation admission for direct selection.
@@ -681,6 +685,7 @@ enum DeferredRecipe {
 
 #[derive(Clone, Copy)]
 struct DeferredDef {
+    class: VRegClass,
     anchor: MInst,
     block: MBlock,
     recipe: DeferredRecipe,
@@ -911,7 +916,10 @@ impl<'a> DirectFastIselSink<'a> {
     }
 
     fn alloc_res_vreg(&mut self, val: Value, ty: Ty) -> Option<VReg> {
-        let cls = direct_value_class(ty)?;
+        Some(self.alloc_result_class(val, direct_value_class(ty)?))
+    }
+
+    fn alloc_result_class(&mut self, val: Value, cls: VRegClass) -> VReg {
         if cls.is_fp_or_vec() {
             self.uses_fp = true;
         }
@@ -919,27 +927,33 @@ impl<'a> DirectFastIselSink<'a> {
         if let Some(slot) = self.vals.get_mut(val.index()) {
             slot.vreg = v.0;
         }
-        Some(v)
+        v
     }
 
-    fn bind_alias(&mut self, val: Value, reg: MReg, ty: Ty) -> Option<()> {
-        let cls = direct_value_class(ty)?;
+    fn bind_alias(&mut self, op: Op, val: Value, reg: MReg, ty: Ty) {
+        let Some(cls) = direct_value_class(ty) else {
+            self.fail_unsupported(op, val, "invalid alias result type");
+            return;
+        };
+        let mut vector_move = cls == VRegClass::Vec128;
         if let MReg::V(v) = reg {
-            let src_cls = self.mfunc.vreg_class[to_idx(v.0)];
+            let Some(&src_cls) = self.mfunc.vreg_class.get(to_idx(v.0)) else {
+                self.fail_unsupported(op, val, "invalid alias source register");
+                return;
+            };
             if (src_cls.is_gpr() && cls.is_gpr()) || src_cls == cls {
                 self.vals[val.index()].vreg = v.0;
-                return Some(());
+                return;
             }
+            vector_move |= src_cls == VRegClass::Vec128;
         }
-        let dst = self.alloc_res_vreg(val, ty)?;
-        if cls == VRegClass::Vec128 || matches!(reg, MReg::V(v) if self.mfunc.vreg_class[to_idx(v.0)] == VRegClass::Vec128) {
+        let dst = self.alloc_result_class(val, cls);
+        if vector_move {
             self.mfunc.push_inst(
                 MOp::VecAlu { op: VecAluOp::Mov, dst: MReg::V(dst), rn: reg, rm: None, elem_size: 0 },
                 MInstFlags::NONE,
             );
-            return Some(());
-        }
-        if cls.is_gpr() {
+        } else if cls.is_gpr() {
             self.mfunc.push_inst(
                 MOp::Mov { dst: MReg::V(dst), src: reg, wide: cls == VRegClass::Gpr64 },
                 MInstFlags::NONE,
@@ -957,7 +971,6 @@ impl<'a> DirectFastIselSink<'a> {
                 MInstFlags::NONE,
             );
         }
-        Some(())
     }
 
     fn get_const_u64(&self, val: Value) -> Option<u64> {
@@ -1014,7 +1027,7 @@ impl<'a> DirectFastIselSink<'a> {
         (materialize(lo), materialize(hi))
     }
 
-    fn lower_bitcast(&mut self, val: Value, a: Value, dst: Ty, transfer: BitcastMove) {
+    fn lower_bitcast(&mut self, val: Value, op: Op, a: Value, dst: Ty, transfer: BitcastMove) {
         if self.vals[a.index()].ty == Ty::I128 && dst == Ty::I128 {
             self.vals[val.index()] = self.vals[a.index()];
             return;
@@ -1023,17 +1036,23 @@ impl<'a> DirectFastIselSink<'a> {
         self.uses_fp |= dst.is_vector() || is_scalar_fp(dst) || transfer != BitcastMove::Alias;
         match transfer {
             BitcastMove::Alias => {
-                self.bind_alias(val, rn, dst);
+                self.bind_alias(op, val, rn, dst);
             }
-            BitcastMove::Scalar(op) => {
-                let result = self.alloc_res_vreg(val, dst).expect("bitcast storage");
+            BitcastMove::Scalar(fp) => {
+                let Some(result) = self.alloc_res_vreg(val, dst) else {
+                    self.fail_unsupported(op, val, "invalid bitcast storage");
+                    return;
+                };
                 self.mfunc.push_inst(
-                    MOp::FpAlu { op, dst: MReg::V(result), rn, rm: None, ra: None, double: dst.bits(64) == 64 },
+                    MOp::FpAlu { op: fp, dst: MReg::V(result), rn, rm: None, ra: None, double: dst.bits(64) == 64 },
                     MInstFlags::NONE,
                 );
             }
             BitcastMove::Vector { from_gpr, elem_size } => {
-                let result = self.alloc_res_vreg(val, dst).expect("bitcast storage");
+                let Some(result) = self.alloc_res_vreg(val, dst) else {
+                    self.fail_unsupported(op, val, "invalid bitcast storage");
+                    return;
+                };
                 let kind = SplatKind::Int { elem_size };
                 if from_gpr {
                     emit_vec_splat_raw(&mut self.mfunc, result, rn, kind);
@@ -1051,7 +1070,7 @@ impl<'a> DirectFastIselSink<'a> {
             return;
         };
         if let ConversionAction::Bitcast(transfer) = plan.action {
-            self.lower_bitcast(val, a, ty, transfer);
+            self.lower_bitcast(val, op, a, ty, transfer);
             return;
         }
         let (src, dst) = (src_ty.lane(), ty.lane());
@@ -1068,27 +1087,38 @@ impl<'a> DirectFastIselSink<'a> {
             let pair = self.get_i128_pair(a, true);
             self.has_calls = true;
             let call_mode = self.opts.call_mode;
-            let result = self.mfunc.alloc_vreg(vreg_class_for_ty(dst).expect("float lane"));
+            let Some(class) = vreg_class_for_ty(dst) else {
+                self.fail_unsupported(op, val, "invalid float lane");
+                return;
+            };
+            let result = self.mfunc.alloc_vreg(class);
             super::misel::emit_i128_to_fp_raw(
                 &mut self.mfunc,
                 |mf| { emit_direct_call_site_raw(mf, call_mode, target, CallClobbers::C_ABI_ARM64); },
                 result, pair, double,
             );
             if ty.is_vector() {
-                let vec_dst = self.alloc_res_vreg(val, ty).expect("vector result");
+                let Some(vec_dst) = self.alloc_res_vreg(val, ty) else {
+                    self.fail_unsupported(op, val, "invalid vector result");
+                    return;
+                };
                 self.mfunc.push_inst(
                     MOp::VecAlu { op: VecAluOp::Mov, dst: MReg::V(vec_dst), rn: MReg::V(result), rm: None, elem_size: 0 },
                     MInstFlags::NONE,
                 );
             } else {
-                self.bind_alias(val, MReg::V(result), ty);
+                self.bind_alias(op, val, MReg::V(result), ty);
             }
             return;
         }
         if matches!(plan.action, ConversionAction::Extend { to: 128, .. } | ConversionAction::FloatToI128 { .. }) {
             let mut ar = self.get_val(a, false);
             if let Some(kind) = direct_vector_kind(src_ty) {
-                let lane = self.mfunc.alloc_vreg(vreg_class_for_ty(src).expect("input lane"));
+                let Some(class) = vreg_class_for_ty(src) else {
+                    self.fail_unsupported(op, val, "invalid input lane");
+                    return;
+                };
+                let lane = self.mfunc.alloc_vreg(class);
                 emit_vec_extract_raw(&mut self.mfunc, lane, ar, kind, 0);
                 ar = MReg::V(lane);
             }
@@ -1118,14 +1148,20 @@ impl<'a> DirectFastIselSink<'a> {
                     double,
                 );
             } else {
-                let lo = emit_conversion_lane(&mut self.mfunc, &mut self.next_vflag, plan, src, dst, ar);
+                let Some(lo) = emit_conversion_lane(&mut self.mfunc, &mut self.next_vflag, plan, src, dst, ar) else {
+                    self.fail_unsupported(op, val, "invalid lane conversion");
+                    return;
+                };
                 let signed = matches!(plan.action, ConversionAction::Extend { signed: true, .. });
                 let hi = extension_high_word(&mut self.mfunc, lo, signed);
                 self.bind_i128_pair(val, lo, hi);
             }
             if ty.is_vector() {
                 let pair = self.get_i128_pair(val, true);
-                let result = self.alloc_res_vreg(val, ty).expect("wide vector");
+                let Some(result) = self.alloc_res_vreg(val, ty) else {
+                    self.fail_unsupported(op, val, "invalid wide vector");
+                    return;
+                };
                 super::misel::emit_i128_pack_raw(&mut self.mfunc, result, pair);
             }
             return;
@@ -1139,31 +1175,57 @@ impl<'a> DirectFastIselSink<'a> {
                 }
             }
             let input = if src == Ty::I128 { self.get_i128_pair(a, false).0 } else { self.get_val(a, false) };
-            let result = emit_conversion_lane(&mut self.mfunc, &mut self.next_vflag, plan, src, dst, input);
-            self.bind_alias(val, result, ty);
+            let Some(result) = emit_conversion_lane(&mut self.mfunc, &mut self.next_vflag, plan, src, dst, input) else {
+                self.fail_unsupported(op, val, "invalid lane conversion");
+                return;
+            };
+            self.bind_alias(op, val, result, ty);
             self.vals[val.index()].index_uxtw = zero_extend && src == Ty::I32 && dst == Ty::I64;
             return;
         }
         let source = self.get_val(a, false);
-        let from = direct_vector_kind(src_ty).expect("admitted source");
-        let to = direct_vector_kind(ty).expect("admitted result");
+        let Some(from) = direct_vector_kind(src_ty) else {
+            self.fail_unsupported(op, val, "invalid conversion source vector");
+            return;
+        };
+        let Some(to) = direct_vector_kind(ty) else {
+            self.fail_unsupported(op, val, "invalid conversion result vector");
+            return;
+        };
         if let (ConversionShape::Mask { from: x, to: y }, ConversionAction::Extend { signed: true, .. }) =
             (plan.shape, plan.action)
         {
-            let mask = resize_mask(&mut self.mfunc, source, ty.lanes(), x, y);
-            self.bind_alias(val, mask, ty);
+            let Some(mask) = resize_mask(&mut self.mfunc, source, ty.lanes(), x, y) else {
+                self.fail_unsupported(op, val, "invalid mask dimensions");
+                return;
+            };
+            self.bind_alias(op, val, mask, ty);
             return;
         }
-        let result = self.alloc_res_vreg(val, ty).expect("vector result");
-        for lane in 0..u8_of(ty.lanes()).expect("fixed NEON lanes") {
+        let Some(result) = self.alloc_res_vreg(val, ty) else {
+            self.fail_unsupported(op, val, "invalid vector result");
+            return;
+        };
+        let Some(lane_count) = u8_of(ty.lanes()) else {
+            self.fail_unsupported(op, val, "invalid fixed NEON lanes");
+            return;
+        };
+        for lane in 0..lane_count {
             let input = if src == Ty::I128 {
                 self.get_i128_pair(a, false).0
             } else {
-                let tmp = self.mfunc.alloc_vreg(vreg_class_for_ty(src).expect("scalar lane"));
+                let Some(class) = vreg_class_for_ty(src) else {
+                    self.fail_unsupported(op, val, "invalid scalar lane");
+                    return;
+                };
+                let tmp = self.mfunc.alloc_vreg(class);
                 emit_vec_extract_raw(&mut self.mfunc, tmp, source, from, lane);
                 MReg::V(tmp)
             };
-            let mut value = emit_conversion_lane(&mut self.mfunc, &mut self.next_vflag, plan, src, dst, input);
+            let Some(mut value) = emit_conversion_lane(&mut self.mfunc, &mut self.next_vflag, plan, src, dst, input) else {
+                self.fail_unsupported(op, val, "invalid lane conversion");
+                return;
+            };
             let (insert, elem_size) = match to {
                 SplatKind::Int { elem_size } => {
                     if dst == Ty::I1 {
@@ -1172,7 +1234,10 @@ impl<'a> DirectFastIselSink<'a> {
                     (VecAluOp::InsGpr { lane }, elem_size)
                 }
                 SplatKind::Float { elem_size } => (VecAluOp::InsElem0 { lane }, elem_size),
-                SplatKind::Identity128 => unreachable!("wide result handled above"),
+                SplatKind::Identity128 => {
+                    self.fail_unsupported(op, val, "unexpected wide conversion result");
+                    return;
+                }
             };
             if lane == 0 {
                 emit_vec_splat_raw(&mut self.mfunc, result, value, to);
@@ -1200,7 +1265,9 @@ impl<'a> DirectFastIselSink<'a> {
         };
         let dst = self.alloc_i128_pair(val);
         self.uses_fp |= op == Op::Popcnt;
-        emit_i128_alu_raw(&mut self.mfunc, &mut self.next_vflag, dst, op, ar, br, const_k);
+        if let Err(what) = emit_i128_alu_raw(&mut self.mfunc, &mut self.next_vflag, dst, op, ar, br, const_k) {
+            self.fail_unsupported(op, val, what);
+        }
     }
 
     fn bind_folded_const(&mut self, val: Value, bits: u64) {
@@ -1225,10 +1292,24 @@ impl<'a> DirectFastIselSink<'a> {
         true
     }
 
-    fn defer_def(&mut self, val: Value, recipe: DeferredRecipe) {
-        let index = u32_of(self.deferred_defs.len()).unwrap_or(NONE_U32);
-        let anchor = MInst(u32_of(self.mfunc.ops.len()).unwrap_or(NONE_U32));
-        self.deferred_defs.push(DeferredDef { anchor, block: self.cur_mblk, recipe, dst: None });
+    fn defer_def(&mut self, val: Value, op: Op, recipe: DeferredRecipe) {
+        let Some(class) = direct_value_class(self.vals[val.index()].ty) else {
+            self.fail_unsupported(op, val, "invalid deferred register type");
+            return;
+        };
+        let Some(index) = u32_of(self.deferred_defs.len()).filter(|&i| i != NONE_U32) else {
+            self.fail(DirectIselError::Tier(TierError::TooLarge {
+                tier: TierName::Optimizer, what: "deferred definition index",
+            }));
+            return;
+        };
+        let Some(anchor) = u32_of(self.mfunc.ops.len()).filter(|&i| i != NONE_U32).map(MInst) else {
+            self.fail(DirectIselError::Tier(TierError::TooLarge {
+                tier: TierName::Optimizer, what: "deferred instruction anchor",
+            }));
+            return;
+        };
+        self.deferred_defs.push(DeferredDef { class, anchor, block: self.cur_mblk, recipe, dst: None });
         self.vals[val.index()].deferred = index;
     }
 
@@ -1293,12 +1374,9 @@ impl<'a> DirectFastIselSink<'a> {
             return MReg::V(dst);
         }
         if entry.deferred != NONE_U32 {
-            let dst = if let Some(dst) = self.alloc_res_vreg(val, entry.ty) {
-                dst
-            } else {
-                unreachable!("deferred definitions have scalar register types");
-            };
-            self.deferred_defs[to_idx(entry.deferred)].dst = Some(dst);
+            let index = to_idx(entry.deferred);
+            let dst = self.alloc_result_class(val, self.deferred_defs[index].class);
+            self.deferred_defs[index].dst = Some(dst);
             return MReg::V(dst);
         }
         if entry.const_kind == CONST_INT {
@@ -1329,13 +1407,20 @@ impl<'a> DirectFastIselSink<'a> {
         }
     }
 
+    const COPY_LIMIT: DirectIselError = DirectIselError::Tier(TierError::TooLarge {
+        tier: TierName::Optimizer, what: "parallel copy table or group too large",
+    });
+
     fn flush_entry_params(&mut self) {
         if !self.entry_params_pending {
             return;
         }
         self.entry_params_pending = false;
-        if !self.entry_reg_copies.is_empty() {
-            self.mfunc.push_parallel_copy(&self.entry_reg_copies, MInstFlags::NONE);
+        if !self.entry_reg_copies.is_empty()
+            && self.mfunc.try_push_parallel_copy(&self.entry_reg_copies, MInstFlags::NONE).is_none()
+        {
+            self.fail(Self::COPY_LIMIT);
+            return;
         }
         for i in 0..self.entry_post_narrow.len() {
             let (dst_v, raw_v, bits) = self.entry_post_narrow[i];
@@ -1592,7 +1677,10 @@ impl<'a> DirectFastIselSink<'a> {
             self.split_fallthrough();
         }
         let needs_mask = bits < 32 && signed;
-        let dst = self.alloc_res_vreg(val, res_ty).expect("admitted scalar result");
+        let Some(dst) = self.alloc_res_vreg(val, res_ty) else {
+            self.fail_unsupported(op, val, "invalid scalar result");
+            return;
+        };
         let quot = if !is_rem && !needs_mask { dst } else { self.mfunc.alloc_vreg(cls) };
         let div_op = if signed {
             MOp::Sdiv { dst: MReg::V(quot), rn: ar, rm: br, wide }
@@ -1659,19 +1747,27 @@ impl<'a> DirectFastIselSink<'a> {
         } else {
             x
         };
-        let result = expand_small_powi(exponent, x, one, |op, rn, rm| {
-            let dst = MReg::V(self.mfunc.alloc_vreg(class));
-            let op = if op == Op::Fmul { FpAluOp::Mul } else {
-                assert_eq!(op, Op::Fdiv);
+        let result = expand_small_powi(exponent, Ok(x), Ok(one), |op, rn, rm| {
+            let (rn, rm) = (rn?, rm?);
+            let op = if op == Op::Fmul {
+                FpAluOp::Mul
+            } else if op == Op::Fdiv {
                 FpAluOp::Div
+            } else {
+                return Err("unexpected operation in integer power expansion");
             };
+            let dst = MReg::V(self.mfunc.alloc_vreg(class));
             self.mfunc.push_inst(
                 MOp::FpAlu { op, dst, rn, rm: Some(rm), ra: None, double },
                 MInstFlags::NONE,
             );
-            dst
+            Ok(dst)
         });
-        self.bind_alias(val, result, ty)
+        match result {
+            Ok(reg) => self.bind_alias(Op::Call, val, reg, ty),
+            Err(what) => self.fail_unsupported(Op::Call, val, what),
+        }
+        Some(())
     }
 
     // LIR keeps narrow integers zero-extended internally, even for signed ABI lanes.
@@ -1681,7 +1777,6 @@ impl<'a> DirectFastIselSink<'a> {
         emit_abi_value_raw(&mut self.mfunc, src, param)
     }
 
-    #[expect(clippy::too_many_arguments, reason = "direct call lowering over raw extra operand slice")]
     fn lower_call_direct(
         &mut self,
         val: Value,
@@ -1831,7 +1926,10 @@ impl<'a> DirectFastIselSink<'a> {
                     arg_pairs.push((MReg::vec(v), sr));
                 }
                 AbiLoc::Stack { off, access } => {
-                    let size = mem_size_for_ty(access).expect("ABI stack access width");
+                    let Some(size) = mem_size_for_ty(access) else {
+                        self.fail_unsupported(op, val, "invalid ABI stack access width");
+                        return;
+                    };
                     if size.is_fp_or_vec() {
                         self.uses_fp = true;
                     }
@@ -1865,8 +1963,11 @@ impl<'a> DirectFastIselSink<'a> {
             if let Some(target) = indirect_reg {
                 arg_pairs.push((MReg::p(PReg::X9), target));
             }
-            if !arg_pairs.is_empty() {
-                self.mfunc.push_parallel_copy(&arg_pairs, MInstFlags::NONE);
+            if !arg_pairs.is_empty()
+                && self.mfunc.try_push_parallel_copy(&arg_pairs, MInstFlags::NONE).is_none()
+            {
+                self.fail(Self::COPY_LIMIT);
+                return;
             }
             let clob = if direct_target.is_some() {
                 lookup_lir_call_clobbers(self.opts.call_clobbers, val.0)
@@ -1876,8 +1977,11 @@ impl<'a> DirectFastIselSink<'a> {
             emit_tail_call_site_raw(&mut self.mfunc, self.opts.call_mode, direct_target, clob);
             return;
         }
-        if !arg_pairs.is_empty() {
-            self.mfunc.push_parallel_copy(&arg_pairs, MInstFlags::NONE);
+        if !arg_pairs.is_empty()
+            && self.mfunc.try_push_parallel_copy(&arg_pairs, MInstFlags::NONE).is_none()
+        {
+            self.fail(Self::COPY_LIMIT);
+            return;
         }
 
         self.has_calls = true;
@@ -1903,10 +2007,12 @@ impl<'a> DirectFastIselSink<'a> {
             let rty = Ty(sig.rets[0].ty);
             if rty == Ty::I128 {
                 let (lo, hi) = self.alloc_i128_pair(val);
-                self.mfunc.push_parallel_copy(
+                if self.mfunc.try_push_parallel_copy(
                     &[(MReg::V(lo), MReg::gpr(0)), (MReg::V(hi), MReg::gpr(1))],
                     MInstFlags::NONE,
-                );
+                ).is_none() {
+                    self.fail(Self::COPY_LIMIT);
+                }
                 return;
             }
             let Some(dst) = self.alloc_res_vreg(val, rty) else {
@@ -1914,7 +2020,9 @@ impl<'a> DirectFastIselSink<'a> {
                 return;
             };
             if rty.is_vector() {
-                self.mfunc.push_parallel_copy(&[(MReg::V(dst), MReg::vec(0))], MInstFlags::NONE);
+                if self.mfunc.try_push_parallel_copy(&[(MReg::V(dst), MReg::vec(0))], MInstFlags::NONE).is_none() {
+                    self.fail(Self::COPY_LIMIT);
+                }
             } else if is_scalar_fp(rty) {
                 self.uses_fp = true;
                 self.mfunc.push_inst(
@@ -1980,8 +2088,11 @@ impl<'a> DirectFastIselSink<'a> {
                     gr += 1;
                 }
             }
-            if !ret_copies.is_empty() {
-                self.mfunc.push_parallel_copy(&ret_copies, MInstFlags::NONE);
+            if !ret_copies.is_empty()
+                && self.mfunc.try_push_parallel_copy(&ret_copies, MInstFlags::NONE).is_none()
+            {
+                self.fail(Self::COPY_LIMIT);
+                return;
             }
             for &(dst, raw, bits) in narrow_rets.iter() {
                 if bits == 32 {
@@ -2017,7 +2128,10 @@ impl<'a> DirectFastIselSink<'a> {
             (MReg::p(PReg::X1), r1),
             (MReg::p(PReg::X2), r2),
         ];
-        self.mfunc.push_parallel_copy(&pairs, MInstFlags::NONE);
+        if self.mfunc.try_push_parallel_copy(&pairs, MInstFlags::NONE).is_none() {
+            self.fail(Self::COPY_LIMIT);
+            return false;
+        }
         self.has_calls = true;
         emit_direct_call_site_raw(&mut self.mfunc, self.opts.call_mode, target_id, CallClobbers::C_ABI_ARM64);
         true
@@ -2036,7 +2150,7 @@ impl<'a> DirectFastIselSink<'a> {
     }
 
     /// Resolve recipes in machine order so every escaped value is defined at its original anchor.
-    fn resolve_deferred_defs(&mut self) -> u32 {
+    fn resolve_deferred_defs(&mut self) -> Result<u32, DirectIselError> {
         if self.deferred_defs.iter().all(|fix| fix.dst.is_none())
             && self.slot_mem_fixups.iter().all(|fix| {
                 fits_base_off_checked(self.stack_recipe_off(fix.slot, fix.disp), fix.size).is_some()
@@ -2044,11 +2158,15 @@ impl<'a> DirectFastIselSink<'a> {
         {
             for fix in self.slot_mem_fixups.iter() {
                 let off = self.stack_recipe_off(fix.slot, fix.disp);
-                let off = i32::try_from(off).expect("encodable stack memory displacement");
+                let off = fits_base_off_checked(off, fix.size).ok_or(DirectIselError::Tier(TierError::TooLarge {
+                    tier: TierName::Optimizer, what: "stack memory displacement",
+                }))?;
                 let addr = AddrMode::BaseOff { base: MReg::SP, off };
-                Self::patch_mem_addr(&mut self.mfunc.ops[to_idx(fix.inst.0)], addr);
+                Self::patch_mem_addr(self.mfunc.ops.get_mut(to_idx(fix.inst.0)), addr, fix.inst)?;
             }
-            return u32_of(self.slot_mem_fixups.len()).unwrap_or(u32::MAX);
+            return u32_of(self.slot_mem_fixups.len()).ok_or(DirectIselError::Tier(TierError::TooLarge {
+                tier: TierName::Optimizer, what: "stack memory fixup count",
+            }));
         }
         let extra_insts = self
             .deferred_defs
@@ -2068,7 +2186,9 @@ impl<'a> DirectFastIselSink<'a> {
         for &blk in self.mfunc.block_order.iter() {
             rebuilt.begin_block(blk);
             for i in self.mfunc.block_inst_range(blk) {
-                let mi = u32_of(i).unwrap_or(NONE_U32);
+                let mi = u32_of(i).filter(|&id| id != NONE_U32).ok_or(DirectIselError::Tier(TierError::TooLarge {
+                    tier: TierName::Optimizer, what: "deferred instruction index",
+                }))?;
                 // Unreachable blocks leave gaps in the original instruction numbering.
                 while defs.peek().is_some_and(|fix| fix.anchor.0 < mi) {
                     defs.next();
@@ -2076,8 +2196,7 @@ impl<'a> DirectFastIselSink<'a> {
                 while accesses.peek().is_some_and(|fix| fix.inst.0 < mi) {
                     accesses.next();
                 }
-                while defs.peek().is_some_and(|fix| fix.anchor.0 == mi) {
-                    let fix = defs.next().expect("peeked definition");
+                while let Some(fix) = defs.next_if(|fix| fix.anchor.0 == mi) {
                     if let Some(dst) = fix.dst.filter(|_| fix.block == blk) {
                         let dst_reg = MReg::V(dst);
                         match fix.recipe {
@@ -2112,7 +2231,7 @@ impl<'a> DirectFastIselSink<'a> {
                 if let Some(fix) = accesses.next_if(|fix| fix.inst.0 == mi) {
                     let off = self.stack_recipe_off(fix.slot, fix.disp);
                     let addr = emit_addr_base_off_raw(&mut rebuilt, MReg::SP, off, fix.size);
-                    Self::patch_mem_addr(&mut op, addr);
+                    Self::patch_mem_addr(Some(&mut op), addr, fix.inst)?;
                     patched += 1;
                 }
                 let new_mi = rebuilt.push_inst(op, self.mfunc.flags[i]);
@@ -2127,14 +2246,17 @@ impl<'a> DirectFastIselSink<'a> {
             rebuilt.end_block(blk);
         }
         self.mfunc = rebuilt;
-        patched
+        Ok(patched)
     }
 
-    fn patch_mem_addr(op: &mut MOp, addr: AddrMode) {
-        let (MOp::Ldr { addr: operand, .. } | MOp::Str { addr: operand, .. }) = op else {
-            unreachable!("slot memory fixup is anchored to a load or store");
+    fn patch_mem_addr(op: Option<&mut MOp>, addr: AddrMode, inst: MInst) -> Result<(), DirectIselError> {
+        let Some(MOp::Ldr { addr: operand, .. } | MOp::Str { addr: operand, .. }) = op else {
+            return Err(DirectIselError::UnsupportedOp {
+                op: Op::SlotAddr, inst: inst.0, what: "invalid stack memory fixup target",
+            });
         };
         *operand = addr;
+        Ok(())
     }
 
     fn check_operands_and_record_slots(
@@ -2329,7 +2451,7 @@ impl<'a> DirectFastIselSink<'a> {
             let split = self.deferred_splits[i];
             self.mfunc.begin_block(split.split_blk);
             let pairs = &self.deferred_split_pairs[start..split.pairs_end];
-            self.mfunc.push_parallel_copy(pairs, MInstFlags::NONE);
+            self.mfunc.try_push_parallel_copy(pairs, MInstFlags::NONE).ok_or(Self::COPY_LIMIT)?;
             start = split.pairs_end;
             self.mfunc.push_inst(MOp::B { target: split.target }, MInstFlags::TERMINATOR);
             self.mfunc.end_block(split.split_blk);
@@ -2551,7 +2673,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         _loc: u32,
         tables: &LirTablesView<'_>,
     ) {
-        debug_assert_eq!(val.index(), self.vals.len());
+        if val.index() != self.vals.len() {
+            self.fail_unsupported(op, val, "non-sequential direct value index");
+            return;
+        }
         self.vals.push(ValEntry::empty(ty));
         self.lir_ops_streamed = self.lir_ops_streamed.saturating_add(1);
 
@@ -2570,6 +2695,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
         if op != Op::Param {
             self.flush_entry_params();
+            if self.error.is_some() {
+                return;
+            }
         }
 
         if ty == Ty::I128 && matches!(
@@ -2593,19 +2721,30 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 rn = quiet_numeric_operand(&mut self.mfunc, rn, ty);
                 rm = rm.map(|src| quiet_numeric_operand(&mut self.mfunc, src, ty));
             }
-            let dst = self.alloc_res_vreg(val, ty).expect("supported vector ALU result");
+            let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                self.fail_unsupported(op, val, "invalid vector ALU result");
+                return;
+            };
             if vec_op == VecAluOp::Fmla {
                 let acc = self.get_val(Value(extra[2]), false);
-                emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Mov, 0, acc, None, None);
+                if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Mov, 0, acc, None, None) {
+                    self.fail_unsupported(op, val, what);
+                    return;
+                }
             }
-            emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, rn, rm, None);
+            if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, rn, rm, None) {
+                self.fail_unsupported(op, val, what);
+            }
             return;
         }
 
         if is_direct_vec64_alu(op, ty) {
             let a = self.get_val(Value(extra[0]), false);
             let b = self.get_val(Value(extra[1]), false);
-            let dst = self.alloc_res_vreg(val, ty).expect("supported 64-bit lane ALU result");
+            let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                self.fail_unsupported(op, val, "invalid 64-bit lane ALU result");
+                return;
+            };
             if op == Op::Mul {
                 emit_vec_mul64_raw(&mut self.mfunc, dst, a, b, false);
             } else {
@@ -2672,7 +2811,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                             self.entry_reg_copies.push((MReg::V(dst_v), MReg::vec(v)));
                         }
                         AbiLoc::Stack { off, access } => {
-                            let size = mem_size_for_ty(access).expect("ABI stack access width");
+                            let Some(size) = mem_size_for_ty(access) else {
+                                self.fail_unsupported(op, val, "invalid ABI stack access width");
+                                return;
+                            };
                             let bits = if size.is_fp_or_vec() { 64 } else { int_bits(ty) };
                             self.entry_stack_loads.push((dst_v, off, size, bits));
                         }
@@ -2773,21 +2915,30 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Splat | Op::Insert => {
-                let kind = direct_vector_kind(ty).expect("admitted vector lanes");
+                let Some(kind) = direct_vector_kind(ty) else {
+                    self.fail_unsupported(op, val, "invalid vector lanes");
+                    return;
+                };
                 let value = Value(if op == Op::Splat { data } else { extra[1] });
                 let mut source = self.get_val(value, matches!(kind, SplatKind::Int { .. }));
                 if ty.lane() == Ty::I1 {
-                    let SplatKind::Int { elem_size } = kind else { unreachable!("integer mask") };
+                    let SplatKind::Int { elem_size } = kind else {
+                        self.fail_unsupported(op, val, "invalid integer mask");
+                        return;
+                    };
                     source = canonical_mask_lane(&mut self.mfunc, source, elem_size);
                 }
                 if matches!(kind, SplatKind::Identity128) {
-                    self.bind_alias(val, source, ty);
+                    self.bind_alias(op, val, source, ty);
                 } else if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     if op == Op::Splat {
                         emit_vec_splat_raw(&mut self.mfunc, dst, source, kind);
                     } else {
                         let vector = self.get_val(Value(extra[0]), false);
-                        let lane = u8_of(extra[2]).expect("admitted lane");
+                        let Some(lane) = u8_of(extra[2]) else {
+                            self.fail_unsupported(op, val, "invalid lane");
+                            return;
+                        };
                         emit_vec_insert_raw(&mut self.mfunc, dst, vector, source, kind, lane);
                     }
                 }
@@ -2795,14 +2946,23 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
             Op::Extract => {
                 let source = Value(extra[0]);
-                let kind = direct_vector_kind(self.vals[source.index()].ty).expect("admitted extract lanes");
+                let Some(kind) = direct_vector_kind(self.vals[source.index()].ty) else {
+                    self.fail_unsupported(op, val, "invalid extract lanes");
+                    return;
+                };
                 let source = self.get_val(source, false);
                 if matches!(kind, SplatKind::Identity128) {
-                    self.bind_alias(val, source, ty);
+                    self.bind_alias(op, val, source, ty);
                 } else if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    let lane = u8_of(extra[1]).expect("admitted lane");
+                    let Some(lane) = u8_of(extra[1]) else {
+                        self.fail_unsupported(op, val, "invalid lane");
+                        return;
+                    };
                     if ty == Ty::I1 {
-                        let SplatKind::Int { elem_size } = kind else { unreachable!("integer mask") };
+                        let SplatKind::Int { elem_size } = kind else {
+                            self.fail_unsupported(op, val, "invalid integer mask");
+                            return;
+                        };
                         let cls = if elem_size == 3 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
                         let raw = self.mfunc.alloc_vreg(cls);
                         emit_vec_extract_raw(&mut self.mfunc, raw, source, kind, lane);
@@ -2816,8 +2976,13 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::Swizzle => {
                 let rn = self.get_val(Value(extra[0]), false);
                 let rm = self.get_val(Value(extra[1]), false);
-                let dst = self.alloc_res_vreg(val, ty).expect("admitted byte swizzle");
-                emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Tbl1, 0, rn, Some(rm), None);
+                let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                    self.fail_unsupported(op, val, "invalid byte swizzle");
+                    return;
+                };
+                if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Tbl1, 0, rn, Some(rm), None) {
+                    self.fail_unsupported(op, val, what);
+                }
             }
 
             Op::Shuffle => {
@@ -2837,16 +3002,20 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let result = emit_vec_shuffle_raw(
                     &mut self.mfunc, ar, br, to_idx(capacity), &indices[..to_idx(ty.lanes())], materialize_vec16_bytes_raw,
                 );
-                self.bind_alias(val, result, ty);
+                self.bind_alias(op, val, result, ty);
             }
 
             Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
             | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax => {
-                let DirectOpRule::IntReduce(binary) = direct_op_rule(op) else { unreachable!("integer reduction") };
+                let DirectOpRule::IntReduce(binary) = direct_op_rule(op) else {
+                    self.fail_unsupported(op, val, "invalid integer reduction");
+                    return;
+                };
                 let src = Value(data);
                 let vec_ty = self.vals[src.index()].ty;
                 let Some(kind @ SplatKind::Int { elem_size }) = direct_vector_kind(vec_ty) else {
-                    unreachable!("admitted integer lanes")
+                    self.fail_unsupported(op, val, "invalid integer reduction lanes");
+                    return;
                 };
                 let mut acc = self.get_val(src, false);
                 // Each step folds the upper half of the live lanes onto the lower half.
@@ -2854,13 +3023,22 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let alu = direct_vec_alu(binary, vec_ty);
                 while lanes > 1 {
                     lanes /= 2;
-                    let imm4 = u8_of(lanes << elem_size).expect("half vector fits EXT");
+                    let Some(imm4) = u8_of(lanes << elem_size) else {
+                        self.fail_unsupported(op, val, "reduction offset exceeds EXT immediate");
+                        return;
+                    };
                     let shifted = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                    emit_vec_alu_raw(&mut self.mfunc, shifted, op, VecAluOp::Ext { imm4 }, 0, acc, Some(acc), None);
+                    if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, shifted, op, VecAluOp::Ext { imm4 }, 0, acc, Some(acc), None) {
+                        self.fail_unsupported(op, val, what);
+                        return;
+                    }
                     let next = self.mfunc.alloc_vreg(VRegClass::Vec128);
                     let rhs = MReg::V(shifted);
                     if let Some((vec_op, size)) = alu {
-                        emit_vec_alu_raw(&mut self.mfunc, next, binary, vec_op, size, acc, Some(rhs), None);
+                        if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, next, binary, vec_op, size, acc, Some(rhs), None) {
+                            self.fail_unsupported(op, val, what);
+                            return;
+                        }
                     } else if binary == Op::Mul {
                         emit_vec_mul64_raw(&mut self.mfunc, next, acc, rhs, false);
                     } else {
@@ -2868,17 +3046,29 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                     acc = MReg::V(next);
                 }
-                let dst = self.alloc_res_vreg(val, ty).expect("integer reduction result");
+                let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                    self.fail_unsupported(op, val, "invalid integer reduction result");
+                    return;
+                };
                 emit_vec_extract_raw(&mut self.mfunc, dst, acc, kind, 0);
             }
 
             Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax => {
-                let DirectOpRule::FloatReduce(fp) = direct_op_rule(op) else { unreachable!("float reduction") };
+                let DirectOpRule::FloatReduce(fp) = direct_op_rule(op) else {
+                    self.fail_unsupported(op, val, "invalid float reduction");
+                    return;
+                };
                 let ordered = matches!(op, Op::ReduceFadd | Op::ReduceFmul);
                 let src = Value(if ordered { extra[1] } else { data });
                 let vec_ty = self.vals[src.index()].ty;
-                let kind = direct_vector_kind(vec_ty).expect("admitted float lanes");
-                let cls = direct_value_class(ty).expect("scalar float result");
+                let Some(kind) = direct_vector_kind(vec_ty) else {
+                    self.fail_unsupported(op, val, "invalid float lanes");
+                    return;
+                };
+                let Some(cls) = direct_value_class(ty) else {
+                    self.fail_unsupported(op, val, "invalid scalar float result");
+                    return;
+                };
                 let vector = self.get_val(src, false);
                 let vector = if !ordered && vec_ty.lanes() > 1 {
                     quiet_numeric_operand(&mut self.mfunc, vector, vec_ty)
@@ -2889,7 +3079,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 // Preserve source order even when reassociation would be permitted.
                 for lane in 0..vec_ty.lanes() {
                     let value = self.mfunc.alloc_vreg(cls);
-                    emit_vec_extract_raw(&mut self.mfunc, value, vector, kind, u8_of(lane).expect("float lane"));
+                    let Some(lane) = u8_of(lane) else {
+                        self.fail_unsupported(op, val, "invalid float lane");
+                        return;
+                    };
+                    emit_vec_extract_raw(&mut self.mfunc, value, vector, kind, lane);
                     acc = Some(if let Some(rn) = acc {
                         let dst = MReg::V(self.mfunc.alloc_vreg(cls));
                         self.mfunc.push_inst(MOp::FpAlu {
@@ -2900,22 +3094,36 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         MReg::V(value)
                     });
                 }
-                self.bind_alias(val, acc.expect("non-empty vector"), ty);
+                let Some(reduced) = acc else {
+                    self.fail_unsupported(op, val, "empty floating-point reduction");
+                    return;
+                };
+                self.bind_alias(op, val, reduced, ty);
             }
 
             Op::Bitmask => {
                 let source = Value(data);
                 let src = self.vals[source.index()].ty;
-                let elem_size = direct_mask_size(src).expect("admitted mask lanes");
+                let Some(elem_size) = direct_mask_size(src) else {
+                    self.fail_unsupported(op, val, "invalid mask lanes");
+                    return;
+                };
                 let mask = self.get_val(source, false);
                 let dst = if ty == Ty::I128 { self.mfunc.alloc_vreg(VRegClass::Gpr64) }
-                    else { self.alloc_res_vreg(val, ty).expect("integer bitmask result") };
+                    else {
+                        let Some(result) = self.alloc_res_vreg(val, ty) else {
+                            self.fail_unsupported(op, val, "invalid integer bitmask result");
+                            return;
+                        };
+                        result
+                    };
                 if src.lanes() == 1 {
                     let raw = self.mfunc.alloc_vreg(VRegClass::Gpr64);
                     emit_vec_extract_raw(&mut self.mfunc, raw, mask, SplatKind::Int { elem_size }, 0);
                     emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), MReg::V(raw), 1);
-                } else {
-                    emit_vec_bitmask_raw(&mut self.mfunc, dst, mask, elem_size);
+                } else if let Err(what) = emit_vec_bitmask_raw(&mut self.mfunc, dst, mask, elem_size) {
+                    self.fail_unsupported(op, val, what);
+                    return;
                 }
                 if ty == Ty::I128 {
                     self.bind_i128_pair(val, MReg::V(dst), MReg::XZR);
@@ -2959,17 +3167,17 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     return;
                 }
                 let ar = self.get_val(Value(data), false);
-                self.bind_alias(val, ar, ty);
+                self.bind_alias(op, val, ar, ty);
             }
 
             Op::PtrWithAddr => {
                 let addr = Value(extra.get(1).copied().unwrap_or(0));
                 let ar = self.get_val(addr, false);
-                self.bind_alias(val, ar, ty);
+                self.bind_alias(op, val, ar, ty);
             }
 
             Op::SlotAddr => {
-                self.defer_def(val, DeferredRecipe::Address(AddressRecipe::Slot {
+                self.defer_def(val, op, DeferredRecipe::Address(AddressRecipe::Slot {
                     slot: SlotId(data),
                     disp: 0,
                 }));
@@ -2993,7 +3201,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         }
                     };
                     if let Some(recipe) = recipe {
-                        self.defer_def(val, DeferredRecipe::Address(recipe));
+                        self.defer_def(val, op, DeferredRecipe::Address(recipe));
                     } else {
                         let base = self.get_val(p, false);
                         if let Some(dst) = self.alloc_res_vreg(val, Ty::PTR) {
@@ -3003,7 +3211,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 } else if by_bits == 64 {
                     let base = self.get_val(p, false);
                     let idx = self.scaled_index(by);
-                    self.defer_def(val, DeferredRecipe::Address(AddressRecipe::BaseIdx { base, idx }));
+                    self.defer_def(val, op, DeferredRecipe::Address(AddressRecipe::BaseIdx { base, idx }));
                 } else {
                     let base = self.get_val(p, false);
                     let offset = self.get_val(by, by_bits == 32);
@@ -3041,13 +3249,16 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let b_const = self.get_const_u64(b);
                 if b_const.is_some_and(|c| (c & bit_mask(bits)) == 0) {
                     let ar = self.get_val(a, false);
-                    self.bind_alias(val, ar, ty);
+                    self.bind_alias(op, val, ar, ty);
                     self.folded_imms += 1;
                     return;
                 }
                 let ar = self.get_val(a, b_const.is_none());
                 let br = if b_const.is_some() { MReg::XZR } else { self.get_val(b, true) };
-                let dst = self.alloc_res_vreg(val, ty).expect("admitted scalar result");
+                let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                    self.fail_unsupported(op, val, "invalid scalar result");
+                    return;
+                };
                 // If RHS constant does not encode as `imm12` / negated `imm12`, materialize it once.
                 let need_rhs_reg = b_const.is_some_and(|c| {
                     let m = c & bit_mask(bits);
@@ -3086,7 +3297,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     if c.is_power_of_two() {
                         let ar = self.get_val(a, true);
                         if c == 1 {
-                            self.bind_alias(val, ar, ty);
+                            self.bind_alias(op, val, ar, ty);
                         } else if let Some(dst) = self.alloc_res_vreg(val, ty) {
                             emit_scalar_shift_const_raw(&mut self.mfunc, dst, Op::Shl, ar, c.trailing_zeros(), bits);
                         }
@@ -3102,7 +3313,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem if ty == Ty::I128 => {
-                let target = match self.targets.intern_c_name(super::misel::i128_div_rem_name(op)) {
+                let Some(name) = super::misel::i128_div_rem_name(op) else {
+                    self.fail_unsupported(op, val, "invalid i128 division operation");
+                    return;
+                };
+                let target = match self.targets.intern_c_name(name) {
                     Ok(target) => target,
                     Err(error) => {
                         self.fail(DirectIselError::Tier(error));
@@ -3163,7 +3378,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                     if (op == Op::And && m == bit_mask(bits)) || (op != Op::And && m == 0) {
                         let ar = self.get_val(a, false);
-                        self.bind_alias(val, ar, ty);
+                        self.bind_alias(op, val, ar, ty);
                         self.folded_imms += 1;
                         return;
                     }
@@ -3192,7 +3407,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let bits = int_bits(ty);
                 if bits == 1 {
                     let ar = self.get_val(a, false);
-                    self.bind_alias(val, ar, ty);
+                    self.bind_alias(op, val, ar, ty);
                     return;
                 }
                 if let Some(c) = self.get_const_u64(b) {
@@ -3200,14 +3415,14 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     self.folded_imms += 1;
                     if amt == 0 {
                         let ar = self.get_val(a, false);
-                        self.bind_alias(val, ar, ty);
+                        self.bind_alias(op, val, ar, ty);
                         return;
                     }
                     if op == Op::Shl && ty == Ty::I64 && amt <= 4 {
                         let uxtw = self.vals[a.index()].index_uxtw;
                         let reg = self.get_val(a, false);
                         let idx = ScaledIndex { reg, shift: u8_of(amt).unwrap_or(0), uxtw };
-                        self.defer_def(val, DeferredRecipe::Shift(idx));
+                        self.defer_def(val, op, DeferredRecipe::Shift(idx));
                         return;
                     }
                     let ar = self.get_val(a, true);
@@ -3229,7 +3444,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let bits = int_bits(ty);
                 if bits == 1 {
                     let ar = self.get_val(a, false);
-                    self.bind_alias(val, ar, ty);
+                    self.bind_alias(op, val, ar, ty);
                     return;
                 }
                 if let Some(c) = self.get_const_u64(b) {
@@ -3238,7 +3453,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     let rotr_k = if op == Op::Rotr { raw_k } else { (bits - raw_k) & (bits - 1) };
                     if rotr_k == 0 {
                         let ar = self.get_val(a, false);
-                        self.bind_alias(val, ar, ty);
+                        self.bind_alias(op, val, ar, ty);
                         return;
                     }
                     let ar = self.get_val(a, true);
@@ -3258,7 +3473,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let bits = int_bits(ty);
                 if (op == Op::Bswap && bits <= 8) || (op == Op::Bitrev && bits == 1) {
                     let ar = self.get_val(Value(data), false);
-                    self.bind_alias(val, ar, ty);
+                    self.bind_alias(op, val, ar, ty);
                     return;
                 }
                 if op == Op::Popcnt {
@@ -3309,7 +3524,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let a = self.get_i128_pair(Value(extra[0]), true);
                 let b = self.get_i128_pair(Value(extra[1]), true);
                 let dst = self.alloc_i128_pair(val);
-                super::misel::emit_i128_sat_raw(&mut self.mfunc, &mut self.next_vflag, dst, op, a, b);
+                if let Err(what) = super::misel::emit_i128_sat_raw(&mut self.mfunc, &mut self.next_vflag, dst, op, a, b) {
+                    self.fail_unsupported(op, val, what);
+                }
             }
 
             Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
@@ -3355,9 +3572,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     let (lo, hi) = self.alloc_i128_pair(val);
                     let flag = self.mfunc.alloc_vreg(VRegClass::Gpr32);
                     self.vals[val.index()].vreg = flag.0;
-                    super::misel::emit_i128_overflow_raw(
+                    if let Err(what) = super::misel::emit_i128_overflow_raw(
                         &mut self.mfunc, &mut self.next_vflag, (lo, hi, flag), op, a, b,
-                    );
+                    ) {
+                        self.fail_unsupported(op, val, what);
+                    }
                     return;
                 }
                 let w = int_bits(op_ty);
@@ -3394,11 +3613,16 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let rhs = self.get_val(Value(extra[1]), false);
                 let Some(dst) = self.alloc_res_vreg(val, ty) else { return };
                 if let Some(SplatKind::Float { elem_size }) = direct_vector_kind(ty) {
-                    debug_assert_eq!(op, Op::Fcopysign);
+                    if op != Op::Fcopysign {
+                        self.fail_unsupported(op, val, "unsupported vector floating-point operation");
+                        return;
+                    }
                     let sign = if double { 1u64 << 63 } else { 1u64 << 31 };
                     let bits = emit_materialize_int_const(&mut self.mfunc, sign, double);
                     emit_vec_splat_raw(&mut self.mfunc, dst, MReg::V(bits), SplatKind::Int { elem_size });
-                    emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Bsl, 0, rhs, Some(lhs), None);
+                    if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Bsl, 0, rhs, Some(lhs), None) {
+                        self.fail_unsupported(op, val, what);
+                    }
                     return;
                 }
                 let (fp_op, src) = if op == Op::Frem {
@@ -3409,10 +3633,13 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                             return;
                         }
                     };
-                    self.mfunc.push_parallel_copy(
+                    if self.mfunc.try_push_parallel_copy(
                         &[(MReg::vec(0), lhs), (MReg::vec(1), rhs)],
                         MInstFlags::NONE,
-                    );
+                    ).is_none() {
+                        self.fail(Self::COPY_LIMIT);
+                        return;
+                    }
                     self.has_calls = true;
                     emit_direct_call_site_raw(&mut self.mfunc, self.opts.call_mode, target, CallClobbers::C_ABI_ARM64);
                     (FpAluOp::Mov, MReg::vec(0))
@@ -3471,18 +3698,29 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             | Op::Fma
             | Op::Fmuladd => {
                 let DirectOpRule::FloatAlu(fp_op) = direct_op_rule(op) else {
-                    unreachable!("float operation mapped by admission")
+                    self.fail_unsupported(op, val, "missing floating-point operation mapping");
+                    return;
                 };
                 let double = ty.lane() == Ty::F64;
-                let dst = self.alloc_res_vreg(val, ty).expect("admitted float result");
+                let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                    self.fail_unsupported(op, val, "invalid float result");
+                    return;
+                };
                 let unary = matches!(op, Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
                     | Op::Ftrunc | Op::Nearest | Op::Fround);
                 let rn = self.get_val(Value(if unary { data } else { extra[0] }), false);
                 if let Some(kind) = direct_vector_kind(ty) {
                     // Only rounding operations lack a native VecAluOp.
-                    debug_assert!(unary);
+                    if !unary {
+                        self.fail_unsupported(op, val, "unsupported vector rounding operation");
+                        return;
+                    }
                     let class = if double { VRegClass::Fp64 } else { VRegClass::Fp32 };
-                    for lane in 0..u8_of(ty.lanes()).expect("fixed SIMD width") {
+                    let Some(lane_count) = u8_of(ty.lanes()) else {
+                        self.fail_unsupported(op, val, "invalid fixed SIMD width");
+                        return;
+                    };
+                    for lane in 0..lane_count {
                         let input = self.mfunc.alloc_vreg(class);
                         emit_vec_extract_raw(&mut self.mfunc, input, rn, kind, lane);
                         let result = MReg::V(self.mfunc.alloc_vreg(class));
@@ -3491,7 +3729,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                             MInstFlags::NONE,
                         );
                         let element = if lane == 0 { VecAluOp::DupElem0 } else { VecAluOp::InsElem0 { lane } };
-                        emit_vec_alu_raw(&mut self.mfunc, dst, op, element, if double { 3 } else { 2 }, result, None, None);
+                        if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, element, if double { 3 } else { 2 }, result, None, None) {
+                            self.fail_unsupported(op, val, what);
+                            return;
+                        }
                     }
                     return;
                 }
@@ -3510,7 +3751,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Icmp => {
-                let mut cond = IntCond::from_word(extra[0]).expect("admitted icmp condition");
+                let Some(mut cond) = IntCond::from_word(extra[0]) else {
+                    self.fail_unsupported(op, val, "invalid icmp condition");
+                    return;
+                };
                 let mut a = Value(extra[1]);
                 let mut b = Value(extra[2]);
                 let op_ty = self.vals[a.index()].ty;
@@ -3519,9 +3763,15 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     let br = self.get_val(b, false);
                     let dst = self.mfunc.alloc_vreg(VRegClass::Vec128);
                     emit_vec_icmp_raw(&mut self.mfunc, dst, cond, ar, br, elem_size);
-                    let mask_size = direct_mask_size(ty).expect("admitted icmp mask");
-                    let mask = resize_mask(&mut self.mfunc, MReg::V(dst), ty.lanes(), elem_size, mask_size);
-                    self.bind_alias(val, mask, ty).expect("supported vector mask result");
+                    let Some(mask_size) = direct_mask_size(ty) else {
+                        self.fail_unsupported(op, val, "invalid icmp mask");
+                        return;
+                    };
+                    let Some(mask) = resize_mask(&mut self.mfunc, MReg::V(dst), ty.lanes(), elem_size, mask_size) else {
+                        self.fail_unsupported(op, val, "invalid mask dimensions");
+                        return;
+                    };
+                    self.bind_alias(op, val, mask, ty);
                     return;
                 }
                 if op_ty == Ty::I128 {
@@ -3533,7 +3783,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                     return;
                 }
-                debug_assert!(is_scalar_int_or_ptr(op_ty));
+                if !is_scalar_int_or_ptr(op_ty) {
+                    self.fail_unsupported(op, val, "invalid integer comparison operand");
+                    return;
+                }
                 let bits = int_bits(op_ty);
                 if self.get_const_u64(a).is_some() && self.get_const_u64(b).is_none() {
                     core::mem::swap(&mut a, &mut b);
@@ -3562,17 +3815,30 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
             Op::Fcmp => {
                 self.uses_fp = true;
-                let fc = FloatCond::from_word(extra[0]).expect("admitted fcmp condition");
+                let Some(fc) = FloatCond::from_word(extra[0]) else {
+                    self.fail_unsupported(op, val, "invalid fcmp condition");
+                    return;
+                };
                 let a = Value(extra[1]);
                 let op_ty = self.vals[a.index()].ty;
                 let double = op_ty.lane() == Ty::F64;
                 let ar = self.get_val(a, false);
                 let br = self.get_val(Value(extra[2]), false);
-                let dst = self.alloc_res_vreg(val, ty).expect("admitted fcmp result");
+                let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                    self.fail_unsupported(op, val, "invalid fcmp result");
+                    return;
+                };
                 if let Some(kind) = direct_vector_kind(op_ty) {
-                    let elem_size = direct_mask_size(ty).expect("admitted fcmp mask");
+                    let Some(elem_size) = direct_mask_size(ty) else {
+                        self.fail_unsupported(op, val, "invalid fcmp mask");
+                        return;
+                    };
                     let class = if double { VRegClass::Fp64 } else { VRegClass::Fp32 };
-                    for lane in 0..u8_of(ty.lanes()).expect("fixed SIMD width") {
+                    let Some(lane_count) = u8_of(ty.lanes()) else {
+                        self.fail_unsupported(op, val, "invalid fixed SIMD width");
+                        return;
+                    };
+                    for lane in 0..lane_count {
                         let lhs = self.mfunc.alloc_vreg(class);
                         let rhs = self.mfunc.alloc_vreg(class);
                         emit_vec_extract_raw(&mut self.mfunc, lhs, ar, kind, lane);
@@ -3581,7 +3847,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         self.emit_fcmp_bool(bit, fc, MReg::V(lhs), MReg::V(rhs), double);
                         let mask = canonical_mask_lane(&mut self.mfunc, MReg::V(bit), elem_size);
                         let vec_op = if lane == 0 { VecAluOp::DupGen } else { VecAluOp::InsGpr { lane } };
-                        emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, mask, None, None);
+                        if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, mask, None, None) {
+                            self.fail_unsupported(op, val, what);
+                            return;
+                        }
                     }
                 } else {
                     self.emit_fcmp_bool(dst, fc, ar, br, double);
@@ -3593,7 +3862,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let t = Value(extra[1]);
                 let f = Value(extra[2]);
                 if let Some(mask_size) = direct_mask_size(self.vals[c.index()].ty) {
-                    let kind = direct_vector_kind(ty).expect("admitted vector select");
+                    let Some(kind) = direct_vector_kind(ty) else {
+                        self.fail_unsupported(op, val, "invalid vector select");
+                        return;
+                    };
                     let elem_size = match kind {
                         SplatKind::Int { elem_size } | SplatKind::Float { elem_size } => elem_size,
                         SplatKind::Identity128 => 4,
@@ -3601,10 +3873,21 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     let cr = self.get_val(c, false);
                     let tr = self.get_val(t, false);
                     let fr = self.get_val(f, false);
-                    let mask = resize_mask(&mut self.mfunc, cr, ty.lanes(), mask_size, elem_size);
-                    let dst = self.alloc_res_vreg(val, ty).expect("vector select result");
-                    emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Mov, 0, mask, None, None);
-                    emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Bsl, 0, tr, Some(fr), None);
+                    let Some(mask) = resize_mask(&mut self.mfunc, cr, ty.lanes(), mask_size, elem_size) else {
+                        self.fail_unsupported(op, val, "invalid mask dimensions");
+                        return;
+                    };
+                    let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                        self.fail_unsupported(op, val, "invalid vector select result");
+                        return;
+                    };
+                    if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Mov, 0, mask, None, None) {
+                        self.fail_unsupported(op, val, what);
+                        return;
+                    }
+                    if let Err(what) = emit_vec_alu_raw(&mut self.mfunc, dst, op, VecAluOp::Bsl, 0, tr, Some(fr), None) {
+                        self.fail_unsupported(op, val, what);
+                    }
                     return;
                 }
                 if ty.is_vector() || (ty == Ty::I128
@@ -3617,7 +3900,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     let (_, vf) = self.push_flag_writer(
                         MOp::CmpImm { rn: cr, imm12: 0, shift12: false, wide: false }, MInstFlags::NONE,
                     );
-                    let dst = self.alloc_res_vreg(val, ty).expect("supported Q128 select result");
+                    let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                        self.fail_unsupported(op, val, "invalid Q128 select result");
+                        return;
+                    };
                     emit_q128_select_raw(&mut self.mfunc, dst, tr, fr, vf, MCond::Ne);
                     return;
                 }
@@ -3637,7 +3923,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                     return;
                 }
-                debug_assert!(is_supported_scalar(ty));
+                if !is_supported_scalar(ty) {
+                    self.fail_unsupported(op, val, "invalid scalar select type");
+                    return;
+                }
                 let cr = self.get_val(c, false);
                 let tr = self.get_val(t, !is_scalar_fp(ty));
                 let fr = self.get_val(f, !is_scalar_fp(ty));
@@ -3671,8 +3960,14 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::Load => {
                 let ptr = Value(extra.first().copied().unwrap_or(0));
                 let off = extra.get(1).copied().unwrap_or(0).cast_signed();
-                let mem_ty = direct_mem_ty(ty).expect("admitted load");
-                let size = mem_size_for_ty(mem_ty).expect("admitted load width");
+                let Some(mem_ty) = direct_mem_ty(ty) else {
+                    self.fail_unsupported(op, val, "invalid load");
+                    return;
+                };
+                let Some(size) = mem_size_for_ty(mem_ty) else {
+                    self.fail_unsupported(op, val, "invalid load width");
+                    return;
+                };
                 let (addr, slot) = self.memory_addr(ptr, i64::from(off), size);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     if let Some((slot, disp)) = slot {
@@ -3705,8 +4000,14 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                     return;
                 }
-                let mem_ty = direct_mem_ty(val_ty).expect("admitted store");
-                let size = mem_size_for_ty(mem_ty).expect("admitted store width");
+                let Some(mem_ty) = direct_mem_ty(val_ty) else {
+                    self.fail_unsupported(op, val, "invalid store");
+                    return;
+                };
+                let Some(size) = mem_size_for_ty(mem_ty) else {
+                    self.fail_unsupported(op, val, "invalid store width");
+                    return;
+                };
                 let vr = self.get_val(v, is_scalar_int_or_ptr(val_ty));
                 let vr = if mem_ty == val_ty {
                     vr
@@ -3754,8 +4055,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         let src_r = self.get_val(src_v, false);
                         if op == Op::Memcpy {
                             emit_const_memcpy_inline_raw(&mut self.mfunc, dst_r, src_r, n);
-                        } else {
-                            emit_const_memmove_inline_raw(&mut self.mfunc, dst_r, src_r, n);
+                        } else if let Err(what) = emit_const_memmove_inline_raw(&mut self.mfunc, dst_r, src_r, n) {
+                            self.fail_unsupported(op, val, what);
                         }
                     }
                 } else {
@@ -3775,7 +4076,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let a_v = Value(extra.first().copied().unwrap_or(0));
                 let b_v = Value(extra.get(1).copied().unwrap_or(0));
                 let len_v = Value(extra.get(2).copied().unwrap_or(0));
-                let dst = self.alloc_res_vreg(val, ty).expect("admitted scalar result");
+                let Some(dst) = self.alloc_res_vreg(val, ty) else {
+                    self.fail_unsupported(op, val, "invalid scalar result");
+                    return;
+                };
                 if self.get_const_u64(len_v) == Some(0) {
                     self.mfunc.push_inst(
                         MOp::MovImm { dst: MReg::V(dst), imm: 0, wide: false },
@@ -3790,7 +4094,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::AtomicLoad => {
-                let size = mem_size_for_ty(ty).expect("admitted atomic width");
+                let Some(size) = mem_size_for_ty(ty) else {
+                    self.fail_unsupported(op, val, "invalid atomic width");
+                    return;
+                };
                 let ptr_r = self.get_val(Value(data), false);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     emit_atomic_load_raw(&mut self.mfunc, dst, ptr_r, size, int_bits(ty), flags);
@@ -3801,15 +4108,24 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let v = Value(extra.first().copied().unwrap_or(0));
                 let ptr = Value(extra.get(1).copied().unwrap_or(0));
                 let val_ty = self.vals.get(v.index()).map_or(Ty::NONE, |e| e.ty);
-                let size = mem_size_for_ty(val_ty).expect("admitted atomic width");
+                let Some(size) = mem_size_for_ty(val_ty) else {
+                    self.fail_unsupported(op, val, "invalid atomic width");
+                    return;
+                };
                 let val_r = self.get_val(v, true);
                 let ptr_r = self.get_val(ptr, false);
                 emit_atomic_store_raw(&mut self.mfunc, val_r, ptr_r, size, int_bits(val_ty), flags);
             }
 
             Op::AtomicRmw => {
-                let size = mem_size_for_ty(ty).expect("admitted atomic width");
-                let kind = AtomicRmw::from_word(extra[0]).expect("admitted atomic operation");
+                let Some(size) = mem_size_for_ty(ty) else {
+                    self.fail_unsupported(op, val, "invalid atomic width");
+                    return;
+                };
+                let Some(kind) = AtomicRmw::from_word(extra[0]) else {
+                    self.fail_unsupported(op, val, "invalid atomic operation");
+                    return;
+                };
                 let ptr = Value(extra.get(1).copied().unwrap_or(0));
                 let v = Value(extra.get(2).copied().unwrap_or(0));
                 let ptr_r = self.get_val(ptr, false);
@@ -3838,7 +4154,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let exp = Value(extra.get(1).copied().unwrap_or(0));
                 let new_v = Value(extra.get(2).copied().unwrap_or(0));
                 let val_ty = self.vals.get(exp.index()).map_or(Ty::NONE, |e| e.ty);
-                let size = mem_size_for_ty(val_ty).expect("admitted atomic width");
+                let Some(size) = mem_size_for_ty(val_ty) else {
+                    self.fail_unsupported(op, val, "invalid atomic width");
+                    return;
+                };
                 let vbits = int_bits(val_ty);
                 let old_cls = if vbits == 64 { VRegClass::Gpr64 } else { VRegClass::Gpr32 };
                 let (old_v, ok_v) = self.alloc_pair_results(val, old_cls, VRegClass::Gpr32);
@@ -3977,7 +4296,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     match field {
                         0 => self.vals[val.index()].i128_pair = entry.i128_pair,
                         1 => {
-                            self.bind_alias(val, MReg::V(VReg(entry.vreg)), ty);
+                            self.bind_alias(op, val, MReg::V(VReg(entry.vreg)), ty);
                         }
                         _ => self.fail_unsupported(op, val, "project field out of bounds"),
                     }
@@ -3992,7 +4311,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     self.fail_unsupported(op, val, "project field out of bounds");
                     return;
                 };
-                self.bind_alias(val, MReg::V(v), ty);
+                self.bind_alias(op, val, MReg::V(v), ty);
             }
 
             Op::Jump => {
@@ -4003,8 +4322,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 if !self.collect_edge_copies(target_blk, arg_words, op, val, &mut pairs) {
                     return;
                 }
-                if !pairs.is_empty() {
-                    self.mfunc.push_parallel_copy(&pairs, MInstFlags::NONE);
+                if !pairs.is_empty()
+                    && self.mfunc.try_push_parallel_copy(&pairs, MInstFlags::NONE).is_none()
+                {
+                    self.fail(Self::COPY_LIMIT);
+                    return;
                 }
                 let target_mblk = self.block_mblocks.get(target_blk.index()).copied().unwrap_or(MBlock(0));
                 self.mfunc.push_inst(MOp::B { target: target_mblk }, MInstFlags::TERMINATOR);
@@ -4125,8 +4447,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 if !self.collect_edge_copies(def_blk, def_args, op, val, &mut pairs) {
                     return;
                 }
-                if !pairs.is_empty() {
-                    self.mfunc.push_parallel_copy(&pairs, MInstFlags::NONE);
+                if !pairs.is_empty()
+                    && self.mfunc.try_push_parallel_copy(&pairs, MInstFlags::NONE).is_none()
+                {
+                    self.fail(Self::COPY_LIMIT);
+                    return;
                 }
                 let def_mblk = self.block_mblocks.get(def_blk.index()).copied().unwrap_or(MBlock(0));
                 self.mfunc.push_inst(MOp::B { target: def_mblk }, MInstFlags::TERMINATOR);
@@ -4166,8 +4491,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         gr += 1;
                     }
                 }
-                if !pairs.is_empty() {
-                    self.mfunc.push_parallel_copy(&pairs, MInstFlags::NONE);
+                if !pairs.is_empty()
+                    && self.mfunc.try_push_parallel_copy(&pairs, MInstFlags::NONE).is_none()
+                {
+                    self.fail(Self::COPY_LIMIT);
+                    return;
                 }
                 self.mfunc.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
             }
@@ -4179,7 +4507,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     return;
                 };
                 self.trap_kinds.push((TrapKind::Intrinsic, trap_idx, Held::Unknown));
-                let imm = u16_of(BRK_UNREACHABLE).expect("unreachable code fits BRK imm16");
+                let Some(imm) = u16_of(BRK_UNREACHABLE) else {
+                    self.fail_unsupported(op, val, "unreachable code exceeds BRK imm16");
+                    return;
+                };
                 let brk = self.mfunc.push_inst(
                     MOp::Brk { imm },
                     MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP).union(MInstFlags::COLD),
@@ -4188,7 +4519,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Trap => {
-                let imm = u16_of(data).expect("admitted trap code fits BRK imm16");
+                let Some(imm) = u16_of(data) else {
+                    self.fail_unsupported(op, val, "trap code exceeds BRK imm16");
+                    return;
+                };
                 self.mfunc.push_inst(
                     MOp::Brk { imm },
                     MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP).union(MInstFlags::COLD),
@@ -4267,7 +4601,7 @@ impl<'a> DirectFastIselSink<'a> {
                 tier: TierName::Optimizer,
                 what: "aligned outgoing argument area",
             }))?;
-        let slot_fixups_patched = self.resolve_deferred_defs();
+        let slot_fixups_patched = self.resolve_deferred_defs()?;
         self.mfunc.rebuild_cfg(self.alloc);
 
         let spill_base_off = match self
@@ -4309,10 +4643,10 @@ impl<'a> DirectFastIselSink<'a> {
             DirectRaMode::LegacyFast => {
                 allocate_mfunc_fast_with_traffic(&mut self.mfunc, mra_opts, self.alloc)
             }
-            mode => allocate_mfunc_tpde_forward(
+            DirectRaMode::TpdeRefcount | DirectRaMode::TpdeNoLastUseFree => allocate_mfunc_tpde_forward(
                 &mut self.mfunc,
                 mra_opts,
-                mode == DirectRaMode::TpdeRefcount,
+                self.opts.ra_mode == DirectRaMode::TpdeRefcount,
                 self.alloc,
             ),
         };

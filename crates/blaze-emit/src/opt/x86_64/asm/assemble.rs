@@ -57,6 +57,20 @@ enum MemSize {
     Xmmword,
 }
 
+/// Number of bytes for a scalar move with a matching or implicit size prefix.
+fn mov_bytes(bits: u32, size: Option<MemSize>) -> Option<u8> {
+    match size {
+        None => match bits {
+            64 => Some(8),
+            32 => Some(4),
+            _ => None,
+        },
+        Some(MemSize::Qword) => (bits == 64).then_some(8),
+        Some(MemSize::Dword) => (bits == 32).then_some(4),
+        Some(MemSize::Word | MemSize::Xmmword) => None,
+    }
+}
+
 /// A parsed Intel memory operand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MemOp {
@@ -135,7 +149,7 @@ fn parse_int(token: &[u8]) -> Option<i128> {
     let (neg, rest) = match token.first() {
         Some(&b'-') => (true, token.get(1..)?),
         Some(&b'+') => (false, token.get(1..)?),
-        _ => (false, token),
+        Some(_) | None => (false, token),
     };
     if rest.is_empty() {
         return None;
@@ -385,7 +399,7 @@ pub(super) fn assemble<'b, 'a, S: ByteSink>(
                 statement(&stmt[..len], &mut st)?;
                 len = 0;
             }
-            _ => push(&mut stmt, &mut len, byte)?,
+            (_, Some(_) | None) => push(&mut stmt, &mut len, byte)?,
         }
         i += 1;
     }
@@ -601,7 +615,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
         }
         if rest.contains(&b'[') {
             match parse_mem(rest)? {
-                MemOp::BaseDisp { base, disp, size } if size.is_none() || size == Some(MemSize::Qword) => {
+                MemOp::BaseDisp { base, disp, size: None | Some(MemSize::Qword) } => {
                     if is_call {
                         x64::call_mem_disp(st.code, base, disp);
                     } else {
@@ -609,7 +623,9 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
                     }
                     return Ok(());
                 }
-                _ => return Err("an indirect `call`/`jmp` memory operand other than `qword ptr [base + disp]`"),
+                MemOp::FsZero | MemOp::BaseDisp { size: Some(MemSize::Word | MemSize::Dword | MemSize::Xmmword), .. } => {
+                    return Err("an indirect `call`/`jmp` memory operand other than `qword ptr [base + disp]`");
+                }
             }
         }
         if let Some(g) = gpr(rest) {
@@ -633,11 +649,8 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
             let src = gpr_32_64(b)?;
             match parse_mem(a)? {
                 MemOp::BaseDisp { base, disp, size } => {
-                    let bytes = match (src.bits, size) {
-                        (64, None | Some(MemSize::Qword)) => 8,
-                        (32, None | Some(MemSize::Dword)) => 4,
-                        _ => return Err("a `mov` store whose memory size does not match its source register"),
-                    };
+                    let bytes = mov_bytes(src.bits, size)
+                        .ok_or("a `mov` store whose memory size does not match its source register")?;
                     x64::store_disp(st.code, bytes, src.reg, base, disp);
                     return Ok(());
                 }
@@ -655,11 +668,8 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
                     return Ok(());
                 }
                 MemOp::BaseDisp { base, disp, size } => {
-                    let bytes = match (dst.bits, size) {
-                        (64, None | Some(MemSize::Qword)) => 8,
-                        (32, None | Some(MemSize::Dword)) => 4,
-                        _ => return Err("a `mov` load whose memory size does not match its destination register"),
-                    };
+                    let bytes = mov_bytes(dst.bits, size)
+                        .ok_or("a `mov` load whose memory size does not match its destination register")?;
                     x64::load_disp(st.code, bytes, dst.reg, base, disp);
                     return Ok(());
                 }
@@ -708,7 +718,9 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
                 x64::lea_base_disp(st.code, dst.bits == 64, dst.reg, base, disp);
                 return Ok(());
             }
-            _ => return Err("a `lea` source operand other than `[base (+|-) disp]` in an x86-64 `asm!` template"),
+            MemOp::FsZero | MemOp::BaseDisp { size: Some(_), .. } => {
+                return Err("a `lea` source operand other than `[base (+|-) disp]` in an x86-64 `asm!` template");
+            }
         }
     }
 
@@ -762,7 +774,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
         if a.contains(&b'[') {
             let src = xmm(b).ok_or("a `movups`/`movdqu` store source that is not an `xmm0`..`xmm15` register")?;
             match parse_mem(a)? {
-                MemOp::BaseDisp { base, disp, size } if size.is_none() || size == Some(MemSize::Xmmword) => {
+                MemOp::BaseDisp { base, disp, size: None | Some(MemSize::Xmmword) } => {
                     if is_ups {
                         x64::movups_store(st.code, src, base, disp);
                     } else {
@@ -770,12 +782,14 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
                     }
                     return Ok(());
                 }
-                _ => return Err("a `movups`/`movdqu` store memory operand other than `[xmmword ptr] [base + disp]`"),
+                MemOp::FsZero | MemOp::BaseDisp { size: Some(MemSize::Word | MemSize::Dword | MemSize::Qword), .. } => {
+                    return Err("a `movups`/`movdqu` store memory operand other than `[xmmword ptr] [base + disp]`");
+                }
             }
         }
         let dst = xmm(a).ok_or("a `movups`/`movdqu` load destination that is not an `xmm0`..`xmm15` register")?;
         match parse_mem(b)? {
-            MemOp::BaseDisp { base, disp, size } if size.is_none() || size == Some(MemSize::Xmmword) => {
+            MemOp::BaseDisp { base, disp, size: None | Some(MemSize::Xmmword) } => {
                 if is_ups {
                     x64::movups_load(st.code, dst, base, disp);
                 } else {
@@ -783,7 +797,9 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
                 }
                 return Ok(());
             }
-            _ => return Err("a `movups`/`movdqu` load memory operand other than `[xmmword ptr] [base + disp]`"),
+            MemOp::FsZero | MemOp::BaseDisp { size: Some(MemSize::Word | MemSize::Dword | MemSize::Qword), .. } => {
+                return Err("a `movups`/`movdqu` load memory operand other than `[xmmword ptr] [base + disp]`");
+            }
         }
     }
 

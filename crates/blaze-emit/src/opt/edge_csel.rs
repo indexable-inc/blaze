@@ -40,10 +40,6 @@ pub(super) fn retarget(mut op: MOp, to: MBlock) -> MOp {
     op
 }
 
-pub(super) fn copy_inst(src: &MFunc<'_>, dst: &mut MFunc<'_>, i: usize) {
-    let _ = dst.copy_inst_from(src, i);
-}
-
 fn flags(func: &MFunc<'_>, i: usize) -> MInstFlags {
     func.flags.get(i).copied().unwrap_or(MInstFlags::NONE)
 }
@@ -361,7 +357,7 @@ fn diamond(func: &MFunc<'_>, br: &Branch) -> Option<Replacement> {
     Some(Replacement::Select { ops, join: a.join, removed })
 }
 
-fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, alloc: Alloc<'a>) {
+fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, alloc: Alloc<'a>) -> Option<()> {
     let mut out = MFunc::with_rebuild_capacity(func, false, 8, 0, alloc);
     for &align in &func.block_align16 {
         out.new_block(align);
@@ -384,41 +380,42 @@ fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, all
         let range = func.block_inst_range(block);
         if block == br.block {
             for i in range.start..br.inst {
-                copy_inst(func, &mut out, i);
+                out.copy_inst_from(func, i)?;
             }
             let use_flag = func.vflag_use.get(br.inst).copied().unwrap_or(NO_VFLAG);
             match replacement {
                 Replacement::Hoist { edge, taken, other, .. } => {
                     for mov in edge.moves() {
-                        copy_inst(func, &mut out, mov.inst);
+                        out.copy_inst_from(func, mov.inst)?;
                     }
                     if taken != other {
-                        let inst = out.push_inst(retarget(br.op, *taken), flags(func, br.inst));
+                        let inst = out.try_push_inst(retarget(br.op, *taken), flags(func, br.inst))?;
                         out.set_vflag_use(inst, use_flag);
                     }
                     if Some(*other) != next || (taken != other && br.has_b) {
-                        out.push_inst(MOp::B { target: *other }, MInstFlags::TERMINATOR);
+                        out.try_push_inst(MOp::B { target: *other }, MInstFlags::TERMINATOR)?;
                     }
                 }
                 Replacement::Select { ops, join, .. } => {
                     for &op in ops.iter().flatten() {
-                        let inst = out.push_inst(op, MInstFlags::NONE);
+                        let inst = out.try_push_inst(op, MInstFlags::NONE)?;
                         out.set_vflag_use(inst, use_flag);
                     }
                     if Some(*join) != next {
-                        out.push_inst(MOp::B { target: *join }, MInstFlags::TERMINATOR);
+                        out.try_push_inst(MOp::B { target: *join }, MInstFlags::TERMINATOR)?;
                     }
                 }
             }
         } else {
             for i in range {
-                copy_inst(func, &mut out, i);
+                out.copy_inst_from(func, i)?;
             }
         }
         out.end_block(block);
     }
     out.rebuild_cfg(alloc);
     *func = out;
+    Some(())
 }
 
 // Layout rewrites and shrink wrapping also need to guard implicit register
@@ -498,6 +495,9 @@ pub fn optimize_edge_csel_post_ra<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) ->
             })
         };
         let Some((br, replacement)) = find(false).or_else(|| find(true)) else { break };
+        if rewrite(func, &br, &replacement, alloc).is_none() {
+            break;
+        }
         match &replacement {
             Replacement::Hoist { edge, .. } => {
                 stats.moves_hoisted += u32::try_from(edge.moves().count()).unwrap_or(0);
@@ -509,7 +509,6 @@ pub fn optimize_edge_csel_post_ra<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) ->
                     u32::try_from(removed.iter().flatten().count()).unwrap_or(0);
             }
         }
-        rewrite(func, &br, &replacement, alloc);
     }
     stats
 }
