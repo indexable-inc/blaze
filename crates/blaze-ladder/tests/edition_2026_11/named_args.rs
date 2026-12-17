@@ -8,6 +8,8 @@ const BLAZE: &str = BlazeEdition::Blaze2026_11.manifest();
 const ITEMS: &str = r#"
 fn foo(offset: i32, len: i32) -> i32 { if offset == 1 && len == 2 { 12 } else { 0 } }
 fn digits(a: i32, b: i32) -> i32 { if a == 1 && b == 2 { 12 } else { 0 } }
+fn skip(_offset: i32, len: i32) -> i32 { len }
+fn ignore(_: i32, len: i32) -> i32 { len }
 fn select<T, U>(offset: T, len: U) -> T { offset }
 fn different(offset: i32, enabled: bool) -> i32 { if enabled { offset } else { 0 } }
 struct Slice;
@@ -44,8 +46,12 @@ fn caller() -> i32 {{ {body} }}
 
 #[test]
 fn adjacent_positional_arguments_use_resolved_types() {
-    for body in ["foo(1, 2)", "let s = Slice; s.slice(1, 2)", "digits(1, 2)", "select(1, 2)"] {
+    for body in ["foo(1, 2)", "let s = Slice; s.slice(1, 2)", "select(1, 2)"] {
         call(BLAZE, body, Some((DiagCode::AdjacentSameTypePositionalArgs, "same type")));
+        call("2024", body, None);
+    }
+    for body in ["digits(1, 2)", "skip(1, 2)", "ignore(1, 2)"] {
+        call(BLAZE, body, None);
         call("2024", body, None);
     }
     for body in [

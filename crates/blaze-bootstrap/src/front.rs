@@ -64,7 +64,8 @@ use blaze_zir::body::scope_origin::{CallAt, ScopeOrigin};
 use blaze_zir::nested::Nested;
 use blaze_zir::body::view::{BodyRange, head};
 use blaze_zir::body::{
-    Cfg, CfgAnswer, ItemContext, ValueName, ValueNames, ZirBodyView, lower_anon_const_expanding_with_marks,
+    Cfg, CfgAnswer, ItemContext, ValueName, ValueNames, ZirBodyView,
+    lower_anon_const_expanding_with_marks_and_extensions,
     lower_body_expanding_in_context_with_extensions,
     lower_body_expanding_marked_in_context_with_extensions,
     lower_signature_in_context_with_extensions_and_scratch,
@@ -1301,6 +1302,7 @@ fn const_param_ty_at(params: &ConstParamIndex<'_>, item: ItemKey, index: u32) ->
 struct HeadLowerCtx<'w, 'n> {
     marks: Option<TextMarks<'n>>,
     names: &'n Names<'n>,
+    crate_extensions: &'w [edition::Extensions],
     items: &'w Map<ItemKey, IndexedItem<'n>, FixedState, Alloc<'n>>,
     core_lang_items: &'w Map<LangItem, ItemKey, FixedState, Alloc<'n>>,
     buckets: &'w ImplBuckets<'n>,
@@ -1322,6 +1324,7 @@ macro_rules! head_ctx {
         HeadLowerCtx {
             marks: $marks,
             names: $world.names,
+            crate_extensions: $world.crate_extensions.as_slice(),
             items: &$world.items,
             core_lang_items: &$world.core_lang_items,
             buckets: &$world.buckets,
@@ -1351,6 +1354,10 @@ impl HeadLowerCtx<'_, '_> {
 }
 
 impl<'n> LowerContext<'n> for HeadLowerCtx<'_, 'n> {
+    fn crate_extensions(&self) -> &[edition::Extensions] {
+        self.crate_extensions
+    }
+
     fn block_shadows_type(&self, _owner: ItemKey, _scope: ScopeId, _name: &str) -> bool {
         // Item parameters are closer than any block surrounding the declaration.
         false
@@ -1465,6 +1472,10 @@ impl BootstrapWorld<'_, '_> {
 }
 
 impl<'n> LowerContext<'n> for BootstrapWorld<'_, 'n> {
+    fn crate_extensions(&self) -> &[edition::Extensions] {
+        self.crate_extensions.as_slice()
+    }
+
     fn block_shadows_type(&self, owner: ItemKey, scope: ScopeId, name: &str) -> bool {
         self.block_shadows_type_in(owner, scope, name, self.alloc)
     }
@@ -2658,17 +2669,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
     }
 
     fn item_extensions(&self, info: IndexedItem<'n>) -> Result<edition::Extensions, BootstrapError<'n>> {
-        let defaults = *self.crate_extensions.get(info.krate).ok_or_else(|| BootstrapError::Front(fmt_msg(
+        self.extensions_for(info.krate, Some(self.item_owner(info)?)).ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing language extensions for crate {}", info.krate), self.alloc,
-        )))?;
-        let c = self.names.krate(info.krate);
-        let owner = info.container.and_then(|key| self.items.get(&key)).unwrap_or(&info);
-        let path = match self.names.place(owner.scope_key).map(|p| p.at) {
-            Some(At::File(file)) => c.files.get(crate::index(file)).map(|f| f.path),
-            Some(At::Expansion(call)) => c.tables.calls.get(&call).map(|src| src.written),
-            None => None,
-        };
-        Ok(path.map_or(defaults, |p| edition::default_extensions_for_path(p, defaults)))
+        )))
     }
 
     /// Parse heads and bodies with the same grammar and cfg. Signature ZIR keeps
@@ -3190,7 +3193,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         self.advance_lowering_revision()?;
         self.anon_consts.insert(tc_key, (owner, source));
         let mut attrs = TypeAttrs::default();
-        attrs.0 |= TypeAttrs::CONST_BODY;
+        attrs.0 |= TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER;
         self.item_attrs.insert(tc_key, attrs);
         let mut sig = LoweredFnSig::value(output, true, self.alloc);
         sig.parent_count = parent_count;
@@ -4446,7 +4449,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut cp = Buffer::with_capacity_in(scope.const_params.len(), self.alloc);
         cp.extend_from_slice(&scope.const_params);
         let mut attrs = TypeAttrs::default();
-        attrs.0 |= TypeAttrs::CONST_BODY;
+        attrs.0 |= TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER;
         let flags = *view.head.get(head::FLAGS).ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("missing constant flags for {tc_key:?}"), self.alloc,
         )))?;
@@ -4509,7 +4512,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         self.defer_signature_const(tc_key, &scope)?;
         let mut attrs = TypeAttrs::default();
         if has_body {
-            attrs.0 |= TypeAttrs::CONST_BODY;
+            attrs.0 |= TypeAttrs::CONST_BODY | TypeAttrs::CONST_INITIALIZER;
         }
         self.item_attrs.insert(tc_key, attrs);
         self.statics.insert(tc_key, StaticItem {
@@ -5566,8 +5569,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             let context = self.item_context(info);
             let extensions = self.item_extensions(info)?;
             let lowered = match anon_range {
-                Some(range) => lower_anon_const_expanding_with_marks(
-                    text, range, self.item_marks(info)?, edition, &mut cfg, &mut values, &mut expand, self.alloc,
+                Some(range) => lower_anon_const_expanding_with_marks_and_extensions(
+                    text, range, self.item_marks(info)?, edition, extensions,
+                    &mut cfg, &mut values, &mut expand, self.alloc,
                 ),
                 None => match self.item_marks(info)? {
                     Some(marks) => lower_body_expanding_marked_in_context_with_extensions(

@@ -200,7 +200,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4218,
       "lane": "H308",
       "severity": "P1",
       "summary": "Andrew's 6 Safe-by-Default / zero-prod-panic compliance, determinism, and Stage-0 trap audit across all 240 blaze-ladder production files and 347 test files.",
@@ -210,7 +210,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4265,
       "lane": "H386",
       "severity": "P1",
       "summary": "Made Rows insertion fallible, removed Rows indexing, and made Texts::row and FrontEnd::{function,sig,code_of} optional across eager and lazy implementations and callers. Migrated internal stored vectors to guarded cap::Vec and removed legacy vector names.",
@@ -333,7 +333,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4299,
       "lane": "H432",
       "severity": "P1",
       "summary": "Fixed three stale #4265 callers, enforced the calling crate’s macro policy for named body and signature macros, and removed unambiguous casts and trivial harness macros.",
@@ -526,7 +526,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4338,
       "lane": "H467",
       "severity": "P1",
       "summary": "Report forbidden item macro expansions in linked crates for main, test and explicit roots. Exercise blaze-2026.11 through ladder and remove host numeric casts and macro definitions.",
@@ -582,7 +582,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4386,
       "lane": "H524",
       "severity": "P1",
       "summary": "Close both unmarked-body effect fast paths for blaze-2026.11+, cover language item identity in ladder, and complete the LLM-first host cleanup across src, tests and examples.",
@@ -1032,7 +1032,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4419,
       "lane": "H554",
       "severity": "P1",
       "summary": "Supply real function and initializer facts to type checking and both constant evaluators.",
@@ -1107,6 +1107,7 @@
     "H467 lowers comptime fn Pair to ZIR and explicitly binds its struct_from fields to consteval arguments. Required<Input> and KeyOf<Pair> aliases go through the resolver. Both tests publish nominal ADTs and on AArch64 macOS/Linux JIT a checked width<T> with those substitutions. Automatic user-defined type-function application in ladder source is still unavailable. Static review only, no compilation or execution.",
     "H467 host numeric as / macro_rules!: src 83/2 to 0/0, tests 19/11 to 0/0, examples 24/0 to 0/0. H432 counted all numeric targets in src (104 to 21), including preserved pointer conversions at src/trap.rs:882, src/tls_index/tests.rs:119,126, src/stub.rs:329 (3),348, src/run/export_lto.rs:2527 (2), src/front2/rows.rs:518,519,528,533,534,546,548 and src/front2/buckets/records.rs:3896 (2),3951,3952,3953. Comments and fixture strings excluded.",
     "H524 enforces pure defaults for unmarked blaze-2026.11+ bodies, adds witness-chain and LangTwice regressions, and clears all six host cleanup categories while preserving compiler fixtures. Static review only. No local builds or tests ran.",
-    "H528 separates allocator capabilities from intrinsic effects until the solver boundary and shares Summary::unseen for witness indexing. Diagnostics render using clauses and slash rows. Production EffectFinding releases the witness chain after formatting. Updated shim and callback tests. Static review only."
+    "H528 separates allocator capabilities from intrinsic effects until the solver boundary and shares Summary::unseen for witness indexing. Diagnostics render using clauses and slash rows. Production EffectFinding releases the witness chain after formatting. Updated shim and callback tests. Static review only.",
+    "H563d extends H533 parameter names with H551 positional opt-outs in BZHD v72 and inline specializations. Added round-trip and digest regressions. Static review only."
   ]
 }

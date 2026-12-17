@@ -642,6 +642,7 @@ const SCRIPT_FILES: &[&str] = &[
     "crates/blaze-cli/src/native_module_compile.rs",
     "crates/blaze-cli/src/sdk.rs",
     "crates/blaze-cli-source/src/sdk.rs",
+    "crates/blaze-driver/src/edition.rs",
 ];
 
 pub const SPECS: &[StageSpec] = &[
@@ -657,6 +658,8 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli-inputs/src/graph_payload.rs",
             "crates/blaze-cli/src/fetch.rs",
             "crates/blaze-cli/src/engine_plan_cfg.rs",
+            "crates/blaze-driver/src/edition.rs",
+            "crates/blaze-driver/src/plan_cfg.rs",
             "crates/blaze-cli/src/engine_script_reads.rs",
             "crates/blaze-cli/src/test_args.rs",
             "crates/blaze-cli/src/test_drive.rs",
@@ -702,6 +705,7 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/engine_outlines.rs",
             "crates/blaze-cli/src/sweep.rs",
             "crates/blaze-cli/src/multi_target.rs",
+            "crates/blaze-driver/src/edition.rs",
         ],
     },
     StageSpec {
@@ -713,6 +717,7 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/engine_lints.rs",
             "crates/blaze-cli/src/lints.rs",
             "crates/blaze-cli-lint/src/lints.rs",
+            "crates/blaze-driver/src/edition.rs",
         ],
     },
     // The narrow native_links::scope_table root is reflected in producers.rs.
@@ -733,6 +738,7 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/engine_names.rs",
             "crates/blaze-cli/src/engine_scope_reads.rs",
             "crates/blaze-cli/src/run_names.rs",
+            "crates/blaze-driver/src/edition.rs",
         ],
     },
     StageSpec {
@@ -820,6 +826,7 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli-source/src/sdk.rs",
             "crates/blaze-cli/src/build/link.rs",
             "crates/blaze-cli/src/build/assemble.rs",
+            "crates/blaze-driver/src/edition.rs",
         ],
     },
     StageSpec {
@@ -838,6 +845,9 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/front_load.rs",
             "crates/blaze-cli/src/engine_bodies.rs",
             "crates/blaze-cli/src/sweep.rs",
+            "crates/blaze-driver/src/edition.rs",
+            "crates/blaze-driver/src/plan_cfg.rs",
+            "crates/blaze-driver/src/diag_witness.rs",
         ],
     },
     StageSpec {

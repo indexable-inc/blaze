@@ -256,7 +256,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// verify capabilities without interning types. Open rows retain their fixed effects.
 /// 71: the function prefix also carries the declared effect row, so BZHV can
 /// verify legacy packed capabilities alongside explicit using parameters.
-pub const VERSION: u32 = 71;
+/// 72: preserve positional opt-outs alongside input names for named argument checks.
+pub const VERSION: u32 = 72;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1438,6 +1439,12 @@ fn encode_into_scratch<'b>(
                     o.name(name);
                     Ok(())
                 })?;
+            }
+            if head.positional_opt_out.len() != head.inputs.len() {
+                return Err(E::Shape { what: "a fn's positional opt-out count" });
+            }
+            for &flag in &head.positional_opt_out {
+                o.flag(flag);
             }
             o.ty(head.output)?;
             o.flag(head.has_body);
@@ -3947,6 +3954,10 @@ impl<'r> In<'r, '_, '_, '_> {
         for _ in &inputs {
             input_names.push_in(self.opt("a fn's input name", |r| r.name("an input name"))?);
         }
+        let mut positional_opt_out = OwnedVec::with_capacity_in(inputs.len(), self.alloc);
+        for _ in &inputs {
+            positional_opt_out.push_in(self.flag("a fn's positional opt-out")?);
+        }
         let output = self.ty("a fn's output")?;
         let has_body = self.flag("a fn's body flag")?;
         let c_variadic = self.flag("a fn's C-variadic flag")?;
@@ -4028,6 +4039,7 @@ impl<'r> In<'r, '_, '_, '_> {
             legacy_const_generics,
             inputs,
             input_names,
+            positional_opt_out,
             output,
             using_params,
             explicit_empty_using,
@@ -4507,6 +4519,7 @@ fn same_parts(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Result<(
             require(h1.header == h2.header, "a fn's header")?;
             require(h1.inputs[..] == h2.inputs[..], "a fn's inputs")?;
             require(h1.input_names.as_slice() == h2.input_names.as_slice(), "a fn's input names")?;
+            require(h1.positional_opt_out.as_slice() == h2.positional_opt_out.as_slice(), "a fn's positional opt-outs")?;
             require(h1.output == h2.output, "a fn's output")?;
             require(h1.has_body == h2.has_body, "a fn's body flag")?;
             require(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag")?;
@@ -7337,7 +7350,10 @@ mod region_tests {
             effect_type_params,
             legacy_const_generics: OwnedVec::new_in(a()),
             inputs: OwnedVec::from_slice_in(&[t.r, t.s, t.f, t.f, t.s], a()),
-            input_names: OwnedVec::from_slice_in(&[None, None, Some(Name::of("a")), Some(Name::of("b")), Some(Name::of("fs"))], a()),
+            input_names: OwnedVec::from_slice_in(&[
+                Some(Name::of("_x")), Some(Name::of("_f")), Some(Name::of("a")), Some(Name::of("b")), Some(Name::of("fs")),
+            ], a()),
+            positional_opt_out: OwnedVec::from_slice_in(&[true, true, false, false, false], a()),
             output: t.s,
             using_params: OwnedVec::from_slice_in(&[
                 tc::UsingParam { name: Name::of("fs"), mutbl: tc::Mutbl::Not, param_index: 4 },
@@ -7376,6 +7392,7 @@ mod region_tests {
         let caps = crate::must_some(view.fn_facts(), "extended function facts").fn_using_caps();
         assert_eq!(caps, ConstUsingCaps::FS.union(ConstUsingCaps::NET));
         assert_eq!(back.front_function().fn_using_caps(), caps);
+        assert_eq!(back.positional_opt_out.as_slice(), head.positional_opt_out.as_slice());
         assert_eq!(back.effects, head.effects);
         assert_eq!(back.open_effect_base, head.open_effect_base);
         assert_eq!(back.linear_type_params, 0b01);
@@ -7534,6 +7551,7 @@ mod region_tests {
             legacy_const_generics: OwnedVec::new_in(a()),
             inputs: OwnedVec::from_slice_in(&[t.r], a()),
             input_names: OwnedVec::from_slice_in(&[Some(Name::of("p"))], a()),
+            positional_opt_out: OwnedVec::from_slice_in(&[false], a()),
             output: t.s,
             using_params: OwnedVec::new_in(a()),
             explicit_empty_using: false,
@@ -7564,6 +7582,9 @@ mod region_tests {
             crate::must_ok(reader_digest(item, t.tys.view(), a()), "parameter name digest")
         };
         let original = digest(&head);
+        head.positional_opt_out = OwnedVec::from_slice_in(&[true], a());
+        assert_ne!(digest(&head), original);
+        head.positional_opt_out = OwnedVec::from_slice_in(&[false], a());
         head.text = "fn pair( p: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { p }";
         assert_eq!(digest(&head), original);
         head.text = "fn pair( q: (u32 in r1, u32 in r2)) -> (u32 in r1, u32 in r2) { q }";

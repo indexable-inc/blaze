@@ -811,6 +811,10 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     fn fn_param_names(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
         Ok(self.store.fns.get(&item).map(|head| head.front_function().fn_param_names()))
     }
+
+    fn fn_param_positional_opt_out(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[bool]>> {
+        Ok(self.store.fns.get(&item).map(|head| head.positional_opt_out.as_slice()))
+    }
     fn fn_effect_row(&self, _: Seal, item: ItemKey) -> Fetch<Option<blaze_ty::effect_ty::EffectRow>> {
         let Some(head) = self.store.fns.get(&item) else { return Ok(None) };
         // Typeck selects the call policy from the body edition. The bound

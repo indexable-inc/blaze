@@ -3816,6 +3816,7 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                 legacy_const_generics: OwnedVec::with_capacity_in(orig_head.legacy_const_generics.len(), head_alloc),
                 inputs: OwnedVec::with_capacity_in(orig_head.inputs.len(), head_alloc),
                 input_names: OwnedVec::from_slice_in(&orig_head.input_names, head_alloc),
+                positional_opt_out: OwnedVec::from_slice_in(&orig_head.positional_opt_out, head_alloc),
                 output: orig_head.output,
                 using_params: OwnedVec::with_capacity_in(orig_head.using_params.len(), head_alloc),
                 explicit_empty_using: orig_head.explicit_empty_using,
@@ -4422,7 +4423,7 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         return Ok(lib);
     }
     let (lib, text, text_prefix, container, self_param, header, c_variadic, qualifiers, cost,
-        effects, open_effect_base, module, raw_inputs, input_names, using_params, explicit_empty_using,
+        effects, open_effect_base, module, raw_inputs, input_names, positional_opt_out, using_params, explicit_empty_using,
         fn_ptr_effects, raw_output, raw_self) = {
         let Some(orig) = r.store.fns.get(&orig_key) else {
             return Err(CheckFail::InlineFor {
@@ -4449,6 +4450,7 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
             orig.module,
             raw_inputs,
             OwnedVec::from_slice_in(&orig.input_names, alloc),
+            OwnedVec::from_slice_in(&orig.positional_opt_out, alloc),
             OwnedVec::from_slice_in(&orig.using_params, alloc),
             orig.explicit_empty_using,
             OwnedVec::from_slice_in(&orig.fn_ptr_effects, alloc),
@@ -4482,6 +4484,7 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         legacy_const_generics: OwnedVec::new_in(alloc),
         inputs: OwnedVec::with_capacity_in(raw_inputs.len(), alloc),
         input_names,
+        positional_opt_out,
         output: raw_output,
         using_params,
         explicit_empty_using,

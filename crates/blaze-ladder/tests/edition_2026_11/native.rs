@@ -36,7 +36,7 @@ const BSTD: &str = "#![no_std]
     }
     pub mod cx { pub struct Cx; }
     pub mod fmt { pub fn println() {} pub fn print() {} pub fn format() {} }
-    pub mod safety { pub struct SafeRelPath; pub struct SafeUrl; }
+    pub mod safety { pub struct RelPath; pub struct Url; }
 ";
 
 struct Sources;
@@ -184,6 +184,8 @@ fn forced_prelude_resolves_unqualified_types_and_functions_to_bstd() {
     for (ns, module, name) in [
         (Namespace::Types, "cap", "Vec"),
         (Namespace::Types, "cap", "Soa"),
+        (Namespace::Types, "safety", "RelPath"),
+        (Namespace::Types, "safety", "Url"),
         (Namespace::Values, "fmt", "println"),
         (Namespace::Values, "fmt", "format"),
     ] {
