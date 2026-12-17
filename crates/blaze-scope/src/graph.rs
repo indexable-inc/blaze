@@ -468,7 +468,7 @@ impl<'a, N: Name> CrateGraph<'a, N> {
 /// driver that resolves one crate at a time (blaze-cli names/scope.rs) gives each crate the
 /// sysroot crates by this one rule.
 pub fn sysroot_before(built_from: u8, bit: usize) -> bool {
-    (bit as u32) < built_from.trailing_zeros()
+    bit < built_from.trailing_zeros() as usize
 }
 
 /// The module of Rust's standard prelude of `edition`, under `prelude`.
@@ -525,6 +525,12 @@ mod tests {
 
     fn a() -> Alloc<'static> {
         Alloc::global()
+    }
+
+    #[test]
+    fn sysroot_bit_does_not_wrap_to_zero() {
+        assert!(sysroot_before(0, 0));
+        assert!(!sysroot_before(0, (u32::MAX as usize).saturating_add(1)));
     }
 
     /// A Rust 2024 library's implicit crates and prelude.

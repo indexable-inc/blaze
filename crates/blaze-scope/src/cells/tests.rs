@@ -33,6 +33,24 @@ fn cells_of(w: &World, root: ItemKey, plant: CellPlant) -> Cells<'static, N> {
 }
 
 #[test]
+fn macro_use_cannot_flatten_its_own_module() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    w.module_with(root, "child", V::Pub, true, false);
+    let decls = w.decls.get_mut(&root).expect("root declarations");
+    decls.0.mods[0].module = root;
+    let loaded = Cells::load(&w, root, Alloc::global());
+    assert!(matches!(loaded, Err(super::CellError::Facts { module, .. }) if module == root));
+}
+
+#[test]
+fn edit_limits_saturate_at_the_platform_bound() {
+    assert_eq!(super::most_entries(1, 2), 28);
+    assert_eq!(super::most_entries(usize::MAX, 1), usize::MAX);
+    assert_eq!(super::most_entries(0, usize::MAX / 2), usize::MAX);
+}
+
+#[test]
 fn ancestry_jumps_preserve_every_depth_and_exclude_siblings() {
     let mut w = World::new();
     let root = w.root(1, Edition::E2021);

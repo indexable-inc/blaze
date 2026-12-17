@@ -72,6 +72,11 @@ impl<'d> Prepares<'d> {
     /// An empty set, itself kept in `alloc` beside what it holds (it lives as long as they do,
     /// and every user borrows it for that long).
     pub fn new_in(alloc: Bump<'d>) -> &'d Prepares<'d> {
+        Self::new_unique_in(alloc)
+    }
+
+    /// Preserve the arena's exclusive access until the owner publishes the cache.
+    pub(crate) fn new_unique_in(alloc: Bump<'d>) -> &'d mut Prepares<'d> {
         let a = alloc.alloc();
         alloc.alloc_val(Prepares {
             alloc,
@@ -176,8 +181,9 @@ mod tests {
     use crate::tests::SyncFrame;
 
     struct SyncPrepares<'a>(&'a Prepares<'a>);
-    // SAFETY: `Prepares` is backed by thread-safe `SyncFrame` and all internal tables
-    // are guarded by `ReadLock`.
+    // SAFETY: only the test below constructs this wrapper, with a mutex-backed
+    // SyncFrame outliving the scoped workers. They access only the two locked
+    // classification maps, whose results are copied values without arena handles.
     unsafe impl Sync for SyncPrepares<'_> {}
 
     #[test]

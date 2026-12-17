@@ -378,8 +378,15 @@ fn u32_of(n: usize, what: &'static str) -> Result<u32, ItemsRecordError> {
     u32::try_from(n).map_err(|_| ItemsRecordError::TooBig { what })
 }
 
-fn pad(out: &mut RecordBytes<'_>) {
-    out.resize(out.len().next_multiple_of(ALIGN), 0);
+fn aligned_len(len: usize) -> Result<usize, ItemsRecordError> {
+    len.checked_next_multiple_of(ALIGN)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(ItemsRecordError::TooBig { what: "aligned items section" })
+}
+
+fn pad(out: &mut RecordBytes<'_>) -> Result<(), ItemsRecordError> {
+    out.resize(aligned_len(out.len())?, 0);
+    Ok(())
 }
 
 fn put32(out: &mut RecordBytes<'_>, n: u32) {
@@ -398,7 +405,11 @@ fn lifetimes_field(item: ItemKey, detail: ItemDetail, text: &str, edition: Editi
             let n = blaze_zir::declared_lifetimes(text, edition).map_err(|why| ItemsRecordError::Generics { item, why })?;
             n.checked_add(1).ok_or(ItemsRecordError::Generics { item, why: blaze_zir::GenericsError::TooMany })
         }
-        _ => Ok(0),
+        ItemDetail::Fn { .. } | ItemDetail::Impl | ItemDetail::Const { .. } | ItemDetail::Static { .. }
+        | ItemDetail::Mod { .. } | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
+        | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef
+        | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
+        | ItemDetail::Error | ItemDetail::Unhandled { .. } => Ok(0),
     }
 }
 
@@ -814,7 +825,9 @@ impl<'b, 's> Strings<'b, 's> {
             return Ok(());
         }
         let at = (u32_of(self.total_bytes, "items strings")?, u32_of(s.len(), "a string")?);
-        self.total_bytes = self.total_bytes.saturating_add(s.len());
+        self.total_bytes = self.total_bytes.checked_add(s.len())
+            .filter(|&n| n <= isize::MAX as usize && u32::try_from(n).is_ok())
+            .ok_or(ItemsRecordError::TooBig { what: "items strings" })?;
         self.seen.insert(s, at);
         Ok(())
     }
@@ -837,6 +850,9 @@ impl<'b, 's> Strings<'b, 's> {
             return Ok(*at);
         }
         let at = (u32_of(self.bytes.len(), "items strings")?, u32_of(s.len(), "a string")?);
+        if at.0.checked_add(at.1).is_none_or(|end| end as usize > isize::MAX as usize) {
+            return Err(ItemsRecordError::TooBig { what: "items strings" });
+        }
         self.bytes.extend_from_slice(s.as_bytes());
         self.total_bytes = self.bytes.len();
         self.seen.insert(s, at);
@@ -937,7 +953,7 @@ fn read_foreign_block<'t>(text: &'t str, outline: &blaze_zir::file_items::Outlin
     }
     match written.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
         Some(abi) if !abi.contains(['"', '\\']) => Ok((abi, wasm_import)),
-        _ => Err(ItemsRecordError::ForeignAbi { item }),
+        Some(_) | None => Err(ItemsRecordError::ForeignAbi { item }),
     }
 }
 
@@ -1273,7 +1289,7 @@ fn root_of_path(marks: Option<crate::crate_roots::TextMarks<'_>>, path: &str, he
     let mark = marks.mark_of(first).map_err(|miss| ItemsRecordError::RootMark { impl_, miss })?;
     Ok(match crate::crate_roots::root_by_mark(first, mark) {
         crate::crate_roots::Root::Crate(k) if k != here => Some(k),
-        _ => None,
+        crate::crate_roots::Root::Crate(_) | crate::crate_roots::Root::Here | crate::crate_roots::Root::NotARoot => None,
     })
 }
 
@@ -1366,7 +1382,7 @@ fn self_head<'t>(ty: &'t str, params: &[&str]) -> (SelfHead, Option<&'t str>) {
                 (SelfHead::Tuple(if trailing { commas } else { commas.saturating_add(1) }), None)
             }
         }
-        _ => {
+        Some(_) | None => {
             let (path, _) = path_and_bare(ty);
             if !plain_path(path) || matches!(path, "dyn" | "impl" | "fn" | "unsafe" | "extern" | "for" | "Self") {
                 (SelfHead::Other, None)
@@ -1603,7 +1619,8 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     dedup_sorted(&mut modules.0);
     let modules = modules.0.as_slice();
     let module_at = |m: ItemKey| -> Result<u32, ItemsRecordError> {
-        modules.binary_search(&m).map(|i| i as u32).map_err(|_| ItemsRecordError::NotListed { module: m })
+        let i = modules.binary_search(&m).map_err(|_| ItemsRecordError::NotListed { module: m })?;
+        u32_of(i, "module index")
     };
     u32_of(modules.len(), "a crate's modules")?;
 
@@ -1614,7 +1631,9 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let items = items.0.as_slice();
     let owners = sorted_keys(tables.members.keys().copied());
     let owners = owners.0.as_slice();
-    let total_members: usize = tables.members.values().map(|list| list.len()).sum();
+    let total_members = tables.members.values().try_fold(0usize, |n, list| n.checked_add(list.len()))
+        .ok_or(ItemsRecordError::TooBig { what: "members" })?;
+    u32_of(total_members, "members")?;
     let mut langs = guard(Vec::with_capacity(tables.langs.len()), alloc);
     langs.0.extend_from_iter(tables.langs.iter().map(|l| (l.name, l.key)));
     langs.0.sort_unstable_by(|a, b| (a.0.as_bytes(), a.1).cmp(&(b.0.as_bytes(), b.1)));
@@ -1711,7 +1730,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     // Files, by index; expansions that made a text, by call key. A file row keeps its
     // surface digest and paths. Its whole digest and length are supplied by FileItems when
     // a reader asks for the file.
-    let mut file_rows = RecordBytes::with_capacity_in(names.files.len().saturating_mul(FILE_ROW).next_multiple_of(ALIGN), alloc);
+    let mut file_rows = RecordBytes::with_capacity_in(aligned_len(names.files.len().saturating_mul(FILE_ROW))?, alloc);
     for f in names.files.iter() {
         let (path, shown) = (strings.put(f.package.as_str())?, strings.put(f.shown)?);
         file_rows.extend_from_slice(&f.outline.surface().0);
@@ -1719,7 +1738,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             put32(&mut file_rows, n);
         }
     }
-    let mut expansion_rows = RecordBytes::with_capacity_in(calls.len().saturating_mul(EXPANSION_ROW).next_multiple_of(ALIGN), alloc);
+    let mut expansion_rows = RecordBytes::with_capacity_in(aligned_len(calls.len().saturating_mul(EXPANSION_ROW))?, alloc);
     for (call, made) in calls.iter() {
         expansion_rows.extend_from_slice(&call.0.0);
         expansion_rows.extend_from_slice(&made.id.0);
@@ -1741,7 +1760,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let place = |at: Option<At>, part: &str| -> (u32, u32, u32) {
         match at {
             Some(At::File(file)) => (file, 0, 0),
-            _ => at.and_then(text_of).and_then(|(code, base)| span_in(base, part).map(|(start, len)| (code, start, len))).unwrap_or((NONE, 0, 0)),
+            Some(At::Expansion(_)) | None => at.and_then(text_of).and_then(|(code, base)| span_in(base, part).map(|(start, len)| (code, start, len))).unwrap_or((NONE, 0, 0)),
         }
     };
 
@@ -1751,7 +1770,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let intervals = intervals.0.as_slice();
     let module_sans_io = sans_io::ModuleSansIoCache::new(names, modules, sans_io_files, intervals);
 
-    let mut module_rows = RecordBytes::with_capacity_in(modules.len().saturating_mul(MODULE_ROW).next_multiple_of(ALIGN), alloc);
+    let mut module_rows = RecordBytes::with_capacity_in(aligned_len(modules.len().saturating_mul(MODULE_ROW))?, alloc);
     for (ordinal, m) in modules.iter().enumerate() {
         let walked = names.tree.by_key.get(m).map(|i| &names.tree.modules[*i]);
         let made = names.made.get(m);
@@ -1805,11 +1824,11 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         0
     } else {
         let id_cols = usize::from(has_trait_roots).saturating_add(usize::from(has_self_roots));
-        (9 * 4usize)
+        aligned_len((9 * 4usize)
             .saturating_add(impls.len().saturating_mul(KEY_TAIL))
             .saturating_add(cols::int_col_bound(impls.len()).saturating_mul(7))
             .saturating_add(cols::id_col_bound(impls.len()).saturating_mul(id_cols))
-            .next_multiple_of(ALIGN)
+        )?
     };
     let mut impl_rows = RecordBytes::with_capacity_in(impl_rows_cap, alloc);
     let mut impl_row_of = guard(Map::with_capacity(impls.len()), alloc);
@@ -1860,11 +1879,11 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         } else {
             names.files.len().saturating_add(1).saturating_add(items.len()).saturating_mul(4)
         };
-        (13 * 4usize)
+        aligned_len((13 * 4usize)
             .saturating_add(items.len().saturating_mul(KEY_TAIL))
             .saturating_add(cols::int_col_bound(items.len()).saturating_mul(12))
             .saturating_add(csr_bytes)
-            .next_multiple_of(ALIGN)
+        )?
     };
     let mut item_rows = RecordBytes::with_capacity_in(item_rows_cap, alloc);
     let mut expansion_items = 0usize;
@@ -1971,11 +1990,14 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             // The header's place in the same text; `NONE` for no impl (or a header out of it).
             let header = match (it.impl_header, at) {
                 (Some(_), At::File(_)) => (0, 0),
-                (Some(h), _) if code != NONE => span_in(row.whole, h).unwrap_or((NONE, 0)),
-                _ => (NONE, 0),
+                (Some(h), At::Expansion(_)) if code != NONE => span_in(row.whole, h).unwrap_or((NONE, 0)),
+                (Some(_), At::Expansion(_)) | (None, _) => (NONE, 0),
             };
             let name_len = u16::try_from(name.1).map_err(|_| ItemsRecordError::TooBig { what: "an item's name" })?;
-            let lifetimes = row.lifetimes.take().expect("item task completed")?;
+            let Some(lifetimes) = row.lifetimes.take() else {
+                return Err(ItemsRecordError::NoOutline { item: *key });
+            };
+            let lifetimes = lifetimes?;
             debug_assert_eq!(key.0.0[..8], names.key.prefix());
             item_rows.extend_from_slice(&key.0.0[8..]);
             buf.0.push((
@@ -2051,14 +2073,14 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     }
 
     // Each trait's and impl's members, in declaration order (columnar, single-allocation SoA buffer).
-    let mut owner_rows = RecordBytes::with_capacity_in(owners.len().saturating_mul(OWNER_ROW).next_multiple_of(ALIGN), alloc);
+    let mut owner_rows = RecordBytes::with_capacity_in(aligned_len(owners.len().saturating_mul(OWNER_ROW))?, alloc);
     let member_rows_cap = if total_members == 0 {
         0
     } else {
-        (6 * 4usize)
+        aligned_len((6 * 4usize)
             .saturating_add(total_members.saturating_mul(KEY_TAIL))
             .saturating_add(cols::int_col_bound(total_members).saturating_mul(6))
-            .next_multiple_of(ALIGN)
+        )?
     };
     let mut member_rows = RecordBytes::with_capacity_in(member_rows_cap, alloc);
     let member_dir_at = member_rows.len();
@@ -2140,7 +2162,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     drop(member_buf);
 
     // Lang items by (name, key).
-    let mut lang_rows = RecordBytes::with_capacity_in(langs.len().saturating_mul(LANG_ROW).next_multiple_of(ALIGN), alloc);
+    let mut lang_rows = RecordBytes::with_capacity_in(aligned_len(langs.len().saturating_mul(LANG_ROW))?, alloc);
     for (name, key) in langs.iter() {
         let name = strings.put(*name)?;
         lang_rows.extend_from_slice(&key.0.0);
@@ -2159,7 +2181,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         (None, Some(c)) => c.as_slice(),
         (None, None) => &[],
     };
-    let mut macro_rows = RecordBytes::with_capacity_in(macros.len().saturating_mul(MACRO_ROW).next_multiple_of(ALIGN), alloc);
+    let mut macro_rows = RecordBytes::with_capacity_in(aligned_len(macros.len().saturating_mul(MACRO_ROW))?, alloc);
     for key in macros.iter() {
         let m = &tables.macros[key];
         let at = tables.texts.get(key).map(|t| t.1);
@@ -2205,14 +2227,14 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         macro_rows.extend_from_slice(&[kind, flags, sub, effect_byte]);
         let outline = match at {
             Some(At::File(_)) => tables.texts[key].0.item.0,
-            _ => 0,
+            Some(At::Expansion(_)) | None => 0,
         };
         put32(&mut macro_rows, outline);
         macro_rows.extend_from_slice(&m.dollar_crate.map_or([0u8; 32], |k| k.0.0));
     }
 
     // The cfg atoms, in `Cfg::atoms`' own (sorted) order.
-    let mut atom_rows = RecordBytes::with_capacity_in(atoms.len().saturating_mul(ATOM_ROW).next_multiple_of(ALIGN), alloc);
+    let mut atom_rows = RecordBytes::with_capacity_in(aligned_len(atoms.len().saturating_mul(ATOM_ROW))?, alloc);
     for (name, value) in atoms.iter() {
         let name = strings.put(*name)?;
         let value = match value {
@@ -2230,7 +2252,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     let mut offsets = [0usize; TABLES + 1];
     let mut at = HEADER.checked_add(code_len).ok_or(ItemsRecordError::TooBig { what: "code inventory" })?;
     for (i, s) in sections.iter_mut().enumerate() {
-        pad(s);
+        pad(s)?;
         offsets[i] = at;
         at = at.checked_add(s.len()).ok_or(ItemsRecordError::TooBig { what: "items offsets" })?;
     }
@@ -2257,7 +2279,9 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         0
     };
     let owners_cap = ALIGN.saturating_add(owned.0.len().saturating_mul(owners::OWNED_ROW));
-    let total_variants: usize = tables.enums.values().map(|v| v.len()).sum();
+    let total_variants = tables.enums.values().try_fold(0usize, |n, v| n.checked_add(v.len()))
+        .ok_or(ItemsRecordError::TooBig { what: "variants" })?;
+    u32_of(total_variants, "variants")?;
     let variants_cap = variants::encoded_len_bound(total_variants);
     let filed_impls = impls.iter().filter(|i| matches!(i.filing, buckets::Filing::At(_))).count();
     let unfiled_impls = impls.len().saturating_sub(filed_impls);
@@ -2270,6 +2294,9 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         .saturating_add(variants_cap)
         .saturating_add(buckets_cap)
         .saturating_add(values_cap);
+    if out_cap > isize::MAX as usize {
+        return Err(ItemsRecordError::TooBig { what: "items record" });
+    }
     let mut out = RecordBytes::with_capacity_in(out_cap, alloc);
     out.extend_from_slice(&MAGIC);
     put32(&mut out, VERSION);
@@ -2300,7 +2327,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         grain::append(&mut out, names, items)?;
     }
     owners::append(&mut out, owned.0.as_mut_slice())?;
-    variants::append(&mut out, &tables.enums)?;
+    variants::append(&mut out, &tables.enums, total_variants)?;
     // In the impl table's order: row `i`'s filing at index `i`.
     let mut filings = guard(Vec::with_capacity(impls.len()), alloc);
     filings.0.extend_from_iter(impls.iter().map(|i| i.filing));
@@ -2451,7 +2478,9 @@ fn key_at(bytes: &[u8], at: usize) -> ItemKey {
 /// The standard-library coherence opt-in is a property of the crate root's attributes.
 pub fn root_may_write_incoherent(names: &CrateNames<'_>) -> bool {
     names.crate_root.0.features.contains(&"rustc_attrs") || names.files.first().is_none_or(|file| {
-        file.outline.file_attrs().iter().any(|attr| crate::task::strip_attr(attr.range.of(file.text)) == "rustc_coherence_is_core")
+        file.outline.file_attrs().iter().any(|attr| {
+            attr.range.get(file.text).is_some_and(|text| crate::task::strip_attr(text) == "rustc_coherence_is_core")
+        })
     })
 }
 
@@ -2600,7 +2629,8 @@ fn check_solved_text(source: &SourceFile<'_>) -> Result<(), blaze_surface::Build
         item_attrs |= item.attrs.start != item.attrs.end;
         if let Some(name) = item.name {
             if item.checked_in_file(name).and_then(|range| range.get(source.text)).is_none() {
-                return Err(BuildError::PastItem { index: at as u32 });
+                let index = u32::try_from(at).map_err(|_| BuildError::TooLarge { table: "FileItems items" })?;
+                return Err(BuildError::PastItem { index });
             }
             count(name.len())?;
         }
@@ -2609,7 +2639,10 @@ fn check_solved_text(source: &SourceFile<'_>) -> Result<(), blaze_surface::Build
         for (at, attr) in attrs.iter().enumerate() {
             if matches!(attr.kind, AttrKind::Cfg | AttrKind::CfgAttr) {
                 if attr.range.checked_shifted(base).and_then(|range| range.get(source.text)).is_none() {
-                    return Err(BuildError::BadIndex { table: "FileItems attrs", index: start + at as u32 });
+                    let too_large = || BuildError::TooLarge { table: "FileItems attrs" };
+                    let offset = u32::try_from(at).map_err(|_| too_large())?;
+                    let index = start.checked_add(offset).ok_or_else(too_large)?;
+                    return Err(BuildError::BadIndex { table: "FileItems attrs", index });
                 }
                 count(attr.range.len())?;
             }
@@ -3163,7 +3196,7 @@ impl<'a> VerifiedItems<'a> {
         let strings_len = f(F_STRINGS_LEN);
         let within = |what: &'static str, at: usize, len: Option<usize>| match len.and_then(|len| at.checked_add(len)) {
             Some(end) if end <= bytes.len() => Ok(()),
-            _ => Err(ItemsRecordError::Short { what, at }),
+            Some(_) | None => Err(ItemsRecordError::Short { what, at }),
         };
         for i in 0..TABLES {
             if offsets[i] < HEADER || !offsets[i].is_multiple_of(ALIGN) || offsets[i] > offsets[i + 1] {
@@ -3742,8 +3775,8 @@ impl<'a> ItemsRecord<'a> {
         let source = self.source.as_ref().ok_or_else(gone)?;
         let current = source(index, row.path, row.surface, self.edition(), self.std_is().blaze_edition())?.ok_or_else(gone)?;
         let mut decoded = self.decoded.get();
-        decoded.texts += 1;
-        decoded.text_bytes += current.text.len();
+        decoded.texts = decoded.texts.saturating_add(1);
+        decoded.text_bytes = decoded.text_bytes.saturating_add(current.text.len());
         self.decoded.set(decoded);
         self.check_file(index, row.surface, current.surface)?;
         Ok(Snapshot::Record(current))
@@ -3797,9 +3830,9 @@ impl<'a> ItemsRecord<'a> {
         let mut texts = GuardedVec::with_capacity_in(files.len(), self.alloc);
         texts.extend(files.iter().map(|file| file.text.as_bytes()));
         let digests = with alloc = self.alloc { FileItemsId::of_each(&texts) };
-        for (index, (&source, digest)) in files.iter().zip(digests).enumerate() {
-            let saw = id_at(self.bytes, self.row(T_FILES, index));
-            let index = index as u32;
+        // The zipped prefix is bounded by the record's u32 file count.
+        for ((&source, digest), index) in files.iter().zip(digests).zip(0u32..) {
+            let saw = id_at(self.bytes, self.row(T_FILES, index as usize));
             let result = check_solved_text(source)
                 .map_err(|why| ItemsRecordError::FileItemsBuild { file: index, why })
                 .and_then(|()| {
@@ -3858,8 +3891,8 @@ impl<'a> ItemsRecord<'a> {
         }
         let on_hash = || {
             let mut d = self.decoded.get();
-            d.texts += 1;
-            d.text_bytes += text.len();
+            d.texts = d.texts.saturating_add(1);
+            d.text_bytes = d.text_bytes.saturating_add(text.len());
             self.decoded.set(d);
         };
         #[cfg(feature = "parallel")]
@@ -4017,7 +4050,8 @@ impl<'a> ItemsRecord<'a> {
                 self.file_entry(file, identity.outline, |current, entry| {
                     let header = if header_start == NONE { None } else {
                         let start = current.outer_end(entry).min(entry.signature.end);
-                        let header = entry.text(current.text(), blaze_surface::Range::new(start, entry.signature.end)).trim();
+                        let header = entry.checked_in_file(blaze_surface::Range::new(start, entry.signature.end))?
+                            .get(current.text())?.trim();
                         let (start, len) = span_in(current.text(), header)?;
                         Some(TextSpan { at, start, len })
                     };
@@ -4105,7 +4139,7 @@ impl<'a> ItemsRecord<'a> {
             let mid = lo + (hi - lo) / 2;
             match self.lang_at(mid)? {
                 Some((n, _)) if n.as_bytes() < name.as_bytes() => lo = mid + 1,
-                _ => hi = mid,
+                Some(_) | None => hi = mid,
             }
         }
         Ok(self.lang_at(lo)?.filter(|(n, _)| *n == name).map(|(_, k)| k))
@@ -4151,16 +4185,17 @@ impl<'a> ItemsRecord<'a> {
                         let (start, len) = span_in(current.text(), part)?;
                         Some(TextSpan { at, start, len })
                     };
-                    let body = span(crate::task::inside(item.text(current.text(), range)))?;
+                    let body = span(crate::task::inside(item.checked_in_file(range)?.get(current.text())?))?;
                     let params = if flags & HAS_PARAMS != 0 {
                         let start = item.name?.end;
-                        let between = item.text(current.text(), blaze_surface::Range::new(start, range.start)).trim();
+                        let between = item.checked_in_file(blaze_surface::Range::new(start, range.start))?
+                            .get(current.text())?.trim();
                         Some(span(crate::task::inside(between))?)
                     } else { None };
                     Some((Some(body), params))
                 })?.ok_or_else(|| ItemsRecordError::NoPlace { key: def })?
             }
-            _ => (
+            Some(At::Expansion(_)) | None => (
                 self.span(code, le32(b, r + 48), le32(b, r + 52))?,
                 if flags & HAS_PARAMS != 0 { self.span(code, second_at, second_len)? } else { None },
             ),
@@ -4242,7 +4277,7 @@ impl<'a> ItemsRecord<'a> {
             || (flags & MADE != 0 && flags & LISTED == 0)
             || (flags & MOD_ANON_BLOCK != 0 && (flags & MADE == 0 || parent == NONE || parent as usize == i))
         {
-            return Err(ItemsRecordError::Byte { what: "anonymous module flags", byte: flags as u8 });
+            return Err(ItemsRecordError::Byte { what: "anonymous module flags", byte: u8::try_from(flags).unwrap_or(u8::MAX) });
         }
         Ok(Some(ModuleRow {
             key: key_at(b, r),
@@ -4325,7 +4360,7 @@ pub trait LoadItems<'a>: 'a {
 /// changed are typed errors.
 pub struct RecordItems<'a, L> {
     crates: crate::names_record::RecordCrates<'a>,
-    open: GuardedVec<'a, OnceCell<Option<ItemsRecord<'a>>>>,
+    open: GuardedVec<'a, OnceCell<Option<Result<ItemsRecord<'a>, ItemsRecordError>>>>,
     load: ARc<'a, L>,
     alloc: Alloc<'a>,
     bump: Bump<'a>,
@@ -4346,11 +4381,18 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
         self.crates.crate_of(key)
     }
 
-    /// The crate's record, opened on first ask. A record that does not open is a writer's bug
-    /// (its bytes were verified when fetched): it fails this command, naming the crate.
+    /// The crate's record, opened on first ask. This optional view returns `None`
+    /// for unreadable records. Fallible queries retain the cached opening error.
     pub fn record(&self, krate: usize) -> Option<&ItemsRecord<'a>> {
-        self.open
-            .get(krate)?
+        match self.checked_record(krate) {
+            Ok(record) => record,
+            Err(_) => None,
+        }
+    }
+
+    fn checked_record(&self, krate: usize) -> Result<Option<&ItemsRecord<'a>>, ItemsRecordError> {
+        let Some(slot) = self.open.get(krate) else { return Ok(None) };
+        slot
             .get_or_init(|| {
                 let verified = self.load.load_verified(krate);
                 let bytes = if verified.is_some() { None } else { Some(self.load.load(krate)?) };
@@ -4362,43 +4404,48 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
                 let record = if let Some(proof) = verified {
                     ItemsRecord::from_verified_with_files(proof, alloc, source)
                 } else {
-                    ItemsRecord::open_with_files(bytes?, alloc, source)
-                        .unwrap_or_else(|e| panic!("the items record of crate {expected:?} did not open: {e:?}"))
+                    match ItemsRecord::open_with_files(bytes?, alloc, source) {
+                        Ok(record) => record,
+                        Err(error) => return Some(Err(error)),
+                    }
                 };
-                (record.key() == expected).then_some(record)
+                (record.key() == expected).then_some(Ok(record))
             })
             .as_ref()
+            .map(|answer| answer.as_ref().map_err(Clone::clone))
+            .transpose()
     }
 
     /// What was decoded so far, summed over the crates opened.
     pub fn decoded(&self) -> ItemsDecoded {
         let mut sum = ItemsDecoded::default();
-        for r in self.open.iter().filter_map(|c| c.get()).flatten() {
+        for answer in self.open.iter().filter_map(|c| c.get()).flatten() {
+            let Ok(r) = answer else { continue };
             let d = r.decoded();
-            sum.crates += d.crates;
-            sum.bytes += d.bytes;
-            sum.texts += d.texts;
-            sum.text_bytes += d.text_bytes;
-            sum.string_checks += d.string_checks;
+            sum.crates = sum.crates.saturating_add(d.crates);
+            sum.bytes = sum.bytes.saturating_add(d.bytes);
+            sum.texts = sum.texts.saturating_add(d.texts);
+            sum.text_bytes = sum.text_bytes.saturating_add(d.text_bytes);
+            sum.string_checks = sum.string_checks.saturating_add(d.string_checks);
         }
         sum
     }
 
-    fn of(&self, key: ItemKey) -> Option<(usize, &ItemsRecord<'a>)> {
-        let krate = self.crate_of(key)?;
-        Some((krate, self.record(krate)?))
+    fn of(&self, key: ItemKey) -> Result<Option<(usize, &ItemsRecord<'a>)>, ItemsRecordError> {
+        let Some(krate) = self.crate_of(key) else { return Ok(None) };
+        Ok(self.checked_record(krate)?.map(|record| (krate, record)))
     }
 
     /// The item `key` (questions 7 to 12): [`ItemsRecord::item`] of its crate.
     pub fn item(&self, key: ItemKey) -> Result<Option<ItemRow<'a>>, ItemsRecordError> {
-        match self.of(key) {
+        match self.of(key)? {
             Some((_, r)) => r.item(key),
             None => Ok(None),
         }
     }
 
     pub fn identity(&self, key: ItemKey) -> Result<Option<ItemIdentity<'a>>, ItemsRecordError> {
-        match self.of(key) {
+        match self.of(key)? {
             Some((_, record)) => record.identity(key),
             None => Ok(None),
         }
@@ -4406,7 +4453,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
 
     /// [`ItemsRecord::declared_lifetimes`] in the crate that holds `key` (D155).
     pub fn declared_lifetimes(&self, key: ItemKey) -> Result<Option<u16>, ItemsRecordError> {
-        match self.of(key) {
+        match self.of(key)? {
             Some((_, record)) => record.declared_lifetimes(key),
             None => Ok(None),
         }
@@ -4414,7 +4461,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
 
     /// [`ItemsRecord::assoc_lifetimes`] in the crate that holds the trait `owner` (D155).
     pub fn assoc_lifetimes(&self, owner: ItemKey, named: impl Fn(&str) -> bool) -> Result<Option<u16>, ItemsRecordError> {
-        match self.of(owner) {
+        match self.of(owner)? {
             Some((_, record)) => record.assoc_lifetimes(owner, named),
             None => Ok(None),
         }
@@ -4432,13 +4479,13 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
     /// The stretch `span` of a text of crate `krate`, the text asked of the loader and checked
     /// against the record's digest once.
     pub fn text(&self, krate: usize, span: TextSpan) -> Result<&'a str, ItemsRecordError> {
-        let record = self.record(krate).ok_or(ItemsRecordError::Short { what: "a crate with an items record", at: krate })?;
+        let record = self.checked_record(krate)?.ok_or(ItemsRecordError::Short { what: "a crate with an items record", at: krate })?;
         record.slice(span, &|which| self.read(krate, which))
     }
 
     /// The whole text `at` of crate `krate` (question 19: a row of the front end's text table).
     pub fn whole(&self, krate: usize, at: At) -> Result<&'a str, ItemsRecordError> {
-        let record = self.record(krate).ok_or(ItemsRecordError::Short { what: "a crate with an items record", at: krate })?;
+        let record = self.checked_record(krate)?.ok_or(ItemsRecordError::Short { what: "a crate with an items record", at: krate })?;
         record.whole(at, &|which| self.read(krate, which))
     }
 
@@ -4452,14 +4499,14 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
     /// An item's whole text (question 7): `Names::item_text(key).text`. `Ok(None)` for no such
     /// item; an item the record has no place for is [`ItemsRecordError::NoPlace`].
     pub fn item_text(&self, key: ItemKey) -> Result<Option<&'a str>, ItemsRecordError> {
-        let Some((krate, record)) = self.of(key) else { return Ok(None) };
+        let Some((krate, record)) = self.of(key)? else { return Ok(None) };
         let Some(row) = record.item(key)? else { return Ok(None) };
         self.text(krate, row.text.ok_or(ItemsRecordError::NoPlace { key })?).map(Some)
     }
 
     /// A trait's or an impl's members (question 13): `Names::members`, read in place.
     pub fn members(&self, owner: ItemKey) -> Result<Option<Members<'_, 'a>>, ItemsRecordError> {
-        match self.of(owner) {
+        match self.of(owner)? {
             Some((_, r)) => r.members(owner),
             None => Ok(None),
         }
@@ -4473,7 +4520,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
 
     /// The macro definition `def` (question 21): `Names::macro_src`.
     pub fn macro_src(&self, def: ItemKey) -> Result<Option<MacroSrc<'a>>, ItemsRecordError> {
-        match self.of(def) {
+        match self.of(def)? {
             Some((krate, r)) => r.macro_src(def, &|which| self.read(krate, which)),
             None => Ok(None),
         }
@@ -4481,7 +4528,7 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
 
     /// The module `key` (question 20).
     pub fn module(&self, key: ItemKey) -> Result<Option<ModuleRow<'a>>, ItemsRecordError> {
-        match self.of(key) {
+        match self.of(key)? {
             Some((_, r)) => r.module(key),
             None => Ok(None),
         }
@@ -4497,6 +4544,29 @@ mod twins {
     use blaze_sim::{Broke, Config};
 
     use super::FileItemsId;
+
+    #[test]
+    fn rejects_unrepresentable_section_padding() {
+        assert_eq!(super::aligned_len(super::ALIGN - 1).expect("fits"), super::ALIGN);
+        assert!(matches!(super::aligned_len(usize::MAX), Err(super::ItemsRecordError::TooBig { .. })));
+        assert!(matches!(super::aligned_len(isize::MAX as usize), Err(super::ItemsRecordError::TooBig { .. })));
+    }
+
+    #[test]
+    fn malformed_record_preserves_the_open_error() {
+        struct Truncated;
+        impl<'a> super::LoadItems<'a> for Truncated {
+            fn load(&self, _: usize) -> Option<&'a [u8]> { Some(&[]) }
+            fn file(&self, _: usize, _: super::PackagePath<'_>) -> Option<&'a str> { None }
+            fn expansion(&self, _: usize, _: ItemKey) -> Option<&'a str> { None }
+        }
+        let id = ContentId::of("blaze-scope malformed items test", b"crate");
+        let items = super::RecordItems::new(&[blaze_id::CrateItemKey(id)], Truncated, crate::tests::SyncFrame::leaked());
+        assert!(items.record(0).is_none());
+        assert!(matches!(items.item(ItemKey(id)), Err(super::ItemsRecordError::Unaligned | super::ItemsRecordError::NotThisRecord)));
+        assert!(items.file_now(0, 0).is_err());
+        assert_eq!(items.decoded().crates, 0);
+    }
 
     #[test]
     fn linkage_uses_active_meta_items() {

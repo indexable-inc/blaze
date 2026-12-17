@@ -348,7 +348,7 @@ pub(crate) fn scope_in<'b>(members: &[ItemKey], b: &'b [u8], member: ItemKey) ->
             let len = take(b, &mut at, 8)?;
             let len = u64::from_le_bytes([len[0], len[1], len[2], len[3], len[4], len[5], len[6], len[7]]);
             let len = usize::try_from(len).map_err(|_| RecordError::Short { at })?;
-            let pad = at.next_multiple_of(SCOPE_ALIGN) - at;
+            let pad = (SCOPE_ALIGN - at % SCOPE_ALIGN) % SCOPE_ALIGN;
             if take(b, &mut at, pad)?.iter().any(|&byte| byte != 0) {
                 return Err(RecordError::Layout { at: at - pad });
             }
@@ -737,7 +737,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 rows.extend(r.rows.iter().filter(|(t, _)| !inside(*t)).map(|(_, row)| *row));
                 for &t in r.texts.iter() {
                     if !inside(t) {
-                        let seen = self.textual_digest(t, &frags_of, &expansion_of, &mut textual, done);
+                        let seen = self.textual_digest(t, &frags_of, &expansion_of, &mut textual, done)?;
                         rows.push(GroupRead::Textual { module: self.modules[t as usize].key, seen });
                     }
                 }
@@ -759,7 +759,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 let m = local[i as usize];
                 defines.push((globs_cell(key), self.globs_digest(m)));
                 // Each member's textual sequence: what a `macro_rules!` lookup walking its text reads.
-                let d = self.textual_digest(m, &frags_of, &expansion_of, &mut textual, done);
+                let d = self.textual_digest(m, &frags_of, &expansion_of, &mut textual, done)?;
                 defines.push((textual_cell(key), d));
             }
             calls.sort_unstable();
@@ -834,9 +834,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         expansion_of: &HashMap<FragId, ItemKey, Alloc<'a>>,
         memo: &mut HashMap<ModId, ContentId, Alloc<'a>>,
         done: &HashMap<ItemKey, Resolved<'o, N>, Alloc<'o>>,
-    ) -> ContentId {
+    ) -> Result<ContentId, GroupsError> {
         if let Some(&d) = memo.get(&m) {
-            return d;
+            return Ok(d);
         }
         struct Frame<'a> {
             cur: ModId,
@@ -905,7 +905,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         Slot::Rules(name, def, export) => {
                             b.push(1);
                             let name = name.as_ref().as_bytes();
-                            b.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                            let len = u32::try_from(name.len()).map_err(|_| GroupsError::Layout { what: "macro name length" })?;
+                            b.extend_from_slice(&len.to_le_bytes());
                             b.extend_from_slice(name);
                             b.extend_from_slice(&def.key.0.0);
                             b.push(u8::from(export));
@@ -936,7 +937,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let d = ContentId::of(TEXTUAL_DOMAIN, &b);
             memo.insert(frame.cur, d);
         }
-        memo.get(&m).copied().unwrap_or(ABSENT)
+        Ok(memo.get(&m).copied().unwrap_or(ABSENT))
     }
 }
 
@@ -956,7 +957,7 @@ fn record<'a, N: crate::Name>(members: &[ItemKey], own: &[ContentId], rows: &[Gr
     let mut b: GuardedVec<'a, u8> = GuardedVec::new_in(alloc);
     b.extend_from_slice(&MAGIC);
     b.extend_from_slice(&FORM.to_le_bytes());
-    if members.len() != own.len() || members.windows(2).any(|pair| pair[0] >= pair[1]) {
+    if members.is_empty() || members.len() != own.len() || members.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(GroupsError::Layout { what: "expected sorted unique members and one own digest per member" });
     }
     let member_count = u32::try_from(members.len()).map_err(|_| GroupsError::Layout { what: "too many members" })?;
@@ -999,7 +1000,9 @@ fn record<'a, N: crate::Name>(members: &[ItemKey], own: &[ContentId], rows: &[Gr
         let scope = resolved.scope.0.write(alloc).map_err(|error| GroupsError::Scope { module: *k, error })?;
         b.extend_from_slice(&(scope.len() as u64).to_le_bytes());
         // Each scope at a 16-byte offset: read in place from a record held aligned.
-        b.resize(b.len().next_multiple_of(SCOPE_ALIGN), 0);
+        let pad = (SCOPE_ALIGN - b.len() % SCOPE_ALIGN) % SCOPE_ALIGN;
+        let aligned = b.len().checked_add(pad).ok_or(GroupsError::Layout { what: "scope padding overflow" })?;
+        b.resize(aligned, 0);
         b.extend_from_slice(&scope);
     }
     Ok(b)

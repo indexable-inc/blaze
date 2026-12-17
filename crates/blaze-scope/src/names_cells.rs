@@ -190,7 +190,7 @@ pub fn module_head(text: &str) -> &str {
     let b = text.as_bytes();
     let mut i = 0;
     // Depth of `[` inside an attribute: a `{` or `;` there is the attribute's, not the head's.
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     while i < b.len() {
         match b[i] {
             b'/' if b.get(i + 1) == Some(&b'/') => {
@@ -199,7 +199,7 @@ pub fn module_head(text: &str) -> &str {
                 }
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                let mut nest = 1u32;
+                let mut nest = 1usize;
                 i += 2;
                 while i < b.len() && nest > 0 {
                     if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
@@ -225,6 +225,9 @@ pub fn module_head(text: &str) -> &str {
                     j += 1;
                     while j < b.len() && !(b[j] == b'"' && b.len() - j > hashes && b[j + 1..=j + hashes].iter().all(|c| *c == b'#')) {
                         j += 1;
+                    }
+                    if j == b.len() {
+                        return text;
                     }
                     i = j + hashes;
                 }
@@ -891,11 +894,20 @@ where
 /// every owner's members, every expansion); each of `wholes` is a [`NameCell::Whole`] over
 /// those bytes.
 pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, ReadText<'_, 'a>)>, wholes: &[(Section, &[u8])], alloc: Alloc<'b>) -> Result<GuardedVec<'b, u8>, CellsError> {
+    // The estimate can overcount shared keys. Bound the reservation, leaving
+    // the actual row count to encode_rows.
     let est = wholes.len()
-        + record.modules().len() * 4
-        + record.enums().len()
-        + 1
-        + items.map_or(0, |(it, _)| it.items() * 3 + it.modules() * 2 + it.expansions() + it.owned_members() + it.variant_rows());
+        .saturating_add(record.modules().len().saturating_mul(4))
+        .saturating_add(record.enums().len())
+        .saturating_add(1)
+        .saturating_add(items.map_or(0, |(it, _)| {
+            it.items().saturating_mul(3)
+                .saturating_add(it.modules().saturating_mul(2))
+                .saturating_add(it.expansions())
+                .saturating_add(it.owned_members())
+                .saturating_add(it.variant_rows())
+        }))
+        .min(MAX_ROWS);
     let mut rows = GuardedVec::with_capacity_in(est, alloc);
     let krate = record.key().prefix();
     for (section, bytes) in wholes {
@@ -1694,7 +1706,7 @@ fn interface_table_inner<'a, 'b>(
     cell_table: Option<&[u8]>,
 ) -> Result<GuardedVec<'b, u8>, CellsError> using alloc: Alloc<'b> {
     let krate = record.key().prefix();
-    let est = record.modules().len().saturating_mul(3).saturating_add(1);
+    let est = record.modules().len().saturating_mul(3).saturating_add(1).min(MAX_ROWS);
     let mut rows = GuardedVec::with_capacity_in(est, alloc);
     let meta = crate_meta_digest_inner(record, items, cell_table)?;
     rows.push((InterfaceCell::CrateMeta { krate }.key(), cell_digest(meta)));

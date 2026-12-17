@@ -406,7 +406,11 @@ pub(super) fn filing<H: HeadNames>(
                         None => return Filing::Not(NotFiled::SelfKindNotHeld),
                         Some(ItemKind::Struct | ItemKind::Enum | ItemKind::Union) => Head::Named(r.def.key),
                         Some(ItemKind::TypeAlias) => return Filing::Not(NotFiled::SelfAlias),
-                        Some(_) => Head::Any,
+                        Some(ItemKind::Function | ItemKind::Trait | ItemKind::Impl | ItemKind::Const
+                            | ItemKind::Static | ItemKind::Module | ItemKind::MacroRules | ItemKind::Use
+                            | ItemKind::ExternCrate | ItemKind::Variant | ItemKind::Field | ItemKind::Macro2
+                            | ItemKind::TraitAlias | ItemKind::ExternBlock | ItemKind::MacroCall
+                            | ItemKind::Error | ItemKind::Unhandled) => Head::Any,
                     },
                     DefKind::Module | DefKind::Trait | DefKind::Macro(_) => Head::Any,
                 },
@@ -554,7 +558,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing]) -> Result<()
         let at = 8 + 4 * field;
         out[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the bucket table")?;
     if !filed.is_empty() {
         let dir_at = out.len();
@@ -582,7 +586,7 @@ pub(super) fn append(out: &mut RecordBytes<'_>, filings: &[Filing]) -> Result<()
     }
     set(out, F_BUCKETS_COUNT, u32_of(filed.len(), "the bucket table's rows")?);
     set(out, F_BUCKETS_AT, at);
-    pad(out);
+    pad(out)?;
     let at = u32_of(out.len(), "the unfiled list")?;
     for (row, why) in not.iter() {
         put32(out, *row);

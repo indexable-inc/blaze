@@ -66,7 +66,12 @@ pub(super) fn project<'a, 'b>(
                             }
                         }
                         ItemKind::Variant => unraw(child.text(whole, child.name.ok_or(missing)?)),
-                        _ => continue,
+                        ItemKind::Function | ItemKind::Struct | ItemKind::Union | ItemKind::Enum
+                        | ItemKind::Trait | ItemKind::Impl | ItemKind::Const | ItemKind::Static
+                        | ItemKind::TypeAlias | ItemKind::TraitAlias | ItemKind::Module
+                        | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall
+                        | ItemKind::Use | ItemKind::ExternCrate | ItemKind::ExternBlock
+                        | ItemKind::Error | ItemKind::Unhandled => continue,
                     };
                     // A variant's fields and discriminant are part of its public shape.
                     members.0.push(MemberView { kind: member_kind, name, signature: child.range.of(whole).trim(), provided: false });
@@ -89,7 +94,9 @@ pub(super) fn project<'a, 'b>(
                     header = shape.0.as_str();
                 }
             }
-            _ => continue,
+            ItemKind::Trait | ItemKind::Impl | ItemKind::Module | ItemKind::Field | ItemKind::Variant
+            | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall | ItemKind::Use
+            | ItemKind::ExternCrate | ItemKind::ExternBlock | ItemKind::Error | ItemKind::Unhandled => continue,
         }
         let row = Declaration {
             kind, self_key: Some(key), trait_key: None, header,

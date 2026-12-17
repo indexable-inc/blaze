@@ -89,7 +89,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
             return w;
         }
         // Each pass marks at least one more or ends; there are no more marks than errors.
-        let most = names.done.values().map(|r| r.scope.0.errors.len()).sum::<usize>() + 1;
+        let most = names.done.values().fold(1usize, |n, r| n.saturating_add(r.scope.0.errors.len()));
         for _ in 0..most {
             let mut grew = false;
             for (&module, r) in names.done.iter() {
@@ -295,7 +295,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
 fn keep_least<'s, K: Eq + core::hash::Hash>(marks: &mut HashMap<K, &'s str, Alloc<'_>>, key: K, krate: &'s str) -> bool {
     match marks.get(&key) {
         Some(kept) if *kept <= krate => false,
-        _ => {
+        Some(_) | None => {
             marks.insert(key, krate);
             true
         }

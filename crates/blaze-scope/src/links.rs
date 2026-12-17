@@ -72,7 +72,8 @@ impl ModuleRecords<'_> {
     /// Every byte of the module's records: what the names at module grain cost.
     pub fn bytes(&self) -> usize {
         let opt = |b: &Option<RecordBytes<'_>>| b.as_ref().map_or(0, |b| b.len());
-        self.outline.len() + opt(&self.made) + self.imports.len() + opt(&self.textual) + opt(&self.exported)
+        self.outline.len().saturating_add(opt(&self.made)).saturating_add(self.imports.len())
+            .saturating_add(opt(&self.textual)).saturating_add(opt(&self.exported))
     }
 }
 
@@ -454,7 +455,7 @@ pub fn lookup_textual<'b>(tables: &dyn LinkTables<'b>, module: ItemKey, name: &s
                 log.push(CellRead { module: m, record: Record::Links(Table::Textual), cell: at, seen: view.part(at.0) });
                 r = row.ok_or(LookupError::Refused { module: m, why: TableRefused { what: "a textual row cut by a child's `mod` line with no cut row" } })?;
             }
-            _ => {}
+            Some(_) | None => {}
         }
         let TargetView::Def(def) = r.to else { return Err(LookupError::Refused { module: m, why: TableRefused { what: "a textual row that is no definition" } }) };
         return Ok(TextualHop::Found(def, r.expansion));

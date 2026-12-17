@@ -338,7 +338,7 @@ fn walk<N: Name, W: World<N>>(
                 // still shadows the built-in (Reference, "Preludes": prelude names may be shadowed).
                 match builtin_type_in(name.as_ref(), head.arbitrary_ints) {
                     Some(builtin) if last == 0 && ns == Namespace::Types && def.kind == DefKind::Module => builtin,
-                    _ => def,
+                    Some(_) | None => def,
                 }
             }
             Some(m) => match name.as_ref() {
@@ -377,7 +377,7 @@ fn walk<N: Name, W: World<N>>(
                 });
             }
             // An associated item (`Trait::method`, `Type::new`) is the type checker's.
-            _ => return Ok(here),
+            DefKind::Trait | DefKind::Macro(_) | DefKind::Other => return Ok(here),
         };
     }
     Err(fail(last, Why::NotFound))

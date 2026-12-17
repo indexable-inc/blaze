@@ -75,9 +75,9 @@ impl<'a> PackagePath<'a> {
             } else {
                 0
             };
-            let up = dir.len() - common + extra_up;
+            let up = (dir.len() - common).saturating_add(extra_up);
             let rest = &file[common..];
-            let len = (up * 3 + rest.iter().map(|s| s.len() + 1).sum::<usize>()).saturating_sub(1);
+            let len = rest.iter().fold(up.saturating_mul(3), |n, s| n.saturating_add(s.len()).saturating_add(1)).saturating_sub(1);
             let bump = alloc;
             with alloc = bump.alloc() {
                 let mut out = guard(String::with_capacity(len), alloc);

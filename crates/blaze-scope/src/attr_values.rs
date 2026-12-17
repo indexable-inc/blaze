@@ -626,7 +626,7 @@ fn one_call(stream: &TokenStream<'_>) -> Option<CallAt> {
         match (stream.dollar_crate_len(i), tokens.get(i).map(|t| t.kind)) {
             (Some(n), _) => i += n,
             (None, Some(TokenKind::Ident { .. })) => i += 1,
-            _ => return None,
+            (None, Some(TokenKind::Punct { .. } | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_)) | None) => return None,
         }
         if is_colons(stream, i) {
             i += 2;
@@ -639,9 +639,8 @@ fn one_call(stream: &TokenStream<'_>) -> Option<CallAt> {
         return None;
     }
     let open = i + 1;
-    match tokens.get(open).map(|t| t.kind) {
-        Some(TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Brace)) => {}
-        _ => return None,
+    if !crate::nested_input::visible_open(stream, open) {
+        return None;
     }
     let close = stream.close_of(open)?;
     (close + 1 == hi).then_some(CallAt { path, open, close })
@@ -707,7 +706,14 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 kind: LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_),
                 ..
             } => Err(self.refused(ValueWhy::Suffixed)),
-            _ => Err(self.refused(ValueWhy::NotAString)),
+            TokenKind::Literal {
+                kind: LitKind::Byte | LitKind::Char | LitKind::Integer | LitKind::Float | LitKind::ByteStr
+                    | LitKind::ByteStrRaw(_) | LitKind::CStr | LitKind::CStrRaw(_) | LitKind::Err,
+                ..
+            }
+            | TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
+                Err(self.refused(ValueWhy::NotAString))
+            }
         }
     }
 
@@ -770,7 +776,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
             }
             let own = self.world.own;
             let (kind, skip) = to_fn_macro_path_head(abs, &segments, first, own.key);
-            let written = Written { kind, segments: &segments[skip..] };
+            let written = Written { kind, segments: segments.get(skip..).ok_or_else(|| self.refused(ValueWhy::NotACall { mac }))? };
             let module = self.world.module;
             let resolved = crate::names::path(&self.world, module, Namespace::Macros, written, alloc).map_err(|why| self.refused(ValueWhy::NotFound { mac, why }))?;
             let Some(def) = resolved.whole(written.segments.len()) else {
@@ -812,16 +818,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                     // Each call in the input, expanded at the site in written order (and its
                     // result while it is one call), then the builtin entered again with them.
                     if let Some(first_inner) = nested.first() {
-                        if first_inner.kind != NestedKind::FnLike {
-                            return Err(self.refused(ValueWhy::NotACall { mac }));
-                        }
-                        let (start, end) = (first_inner.path.start as usize, first_inner.args.end as usize);
-                        let one = args.copy_in(start..end, alloc).map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
-                        let next_at = CallAt {
-                            path: (0, first_inner.path.end as usize - start),
-                            open: first_inner.args.start as usize - start,
-                            close: end - 1 - start,
-                        };
+                        let (one, next_at) = self.nested_call(&args, first_inner, mac)?;
                         let answers = GuardedVec::with_capacity_in(nested.len(), alloc);
                         stack.push(Frame {
                             mac,
@@ -869,22 +866,9 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 top.answers.push(tokens);
                 top.next_idx += 1;
                 if let Some(inner) = top.nested.get(top.next_idx) {
-                    if inner.kind != NestedKind::FnLike {
-                        let mac = top.mac;
-                        return Err(self.refused(ValueWhy::NotACall { mac }));
-                    }
-                    let start = usize::try_from(inner.path.start).unwrap_or(0);
-                    let end = usize::try_from(inner.args.end).unwrap_or(0);
-                    let path_end = usize::try_from(inner.path.end).unwrap_or(0);
-                    let args_start = usize::try_from(inner.args.start).unwrap_or(0);
-                    let mac = top.mac;
-                    let one = top.args.copy_in(start..end, alloc).map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
+                    let (one, next_at) = self.nested_call(&top.args, inner, top.mac)?;
                     cur_owned = Some(one);
-                    cur_at = CallAt {
-                        path: (0, path_end - start),
-                        open: args_start - start,
-                        close: end - 1 - start,
-                    };
+                    cur_at = next_at;
                     cur_depth = top.depth + 1;
                     top.reduce_depth = top.depth + 2;
                     break;
@@ -906,6 +890,25 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
                 finished_mac = mac;
             }
         }
+    }
+
+    /// Check the enclosing token range before copying by index or rebasing the nested call.
+    fn nested_call(
+        &self, args: &TokenStream<'a>, inner: &blaze_expand::NestedCall, mac: &'a str,
+    ) -> Result<(TokenStream<'a>, CallAt), ValueRefused<'a>> {
+        if inner.kind != NestedKind::FnLike {
+            return Err(self.refused(ValueWhy::NotACall { mac }));
+        }
+        let path = inner.path.to_usize();
+        let group = inner.args.to_usize();
+        if path.start >= path.end || path.end > group.start || group.end > args.len()
+            || group.end.saturating_sub(group.start) < 2 {
+            return Err(self.refused(ValueWhy::Nested(NestedInputError::TooLarge)));
+        }
+        let one = args.copy_in(path.start..group.end, self.alloc())
+            .map_err(|error| self.refused(ValueWhy::Stream { mac, error }))?;
+        let at = CallAt { path: (0, path.end - path.start), open: group.start - path.start, close: group.end - 1 - path.start };
+        Ok((one, at))
     }
 
     /// `read` noted once, in the order first read.

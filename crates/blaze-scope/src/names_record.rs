@@ -156,7 +156,7 @@ where
     expansion.refused()?;
     let src = names.tables.calls.get(&call);
     let (path, shape, implicit) = src.map_or(("", CallShape::FnLike, false), |s| (s.name, s.kind, s.implicit));
-    let file = src.and_then(|s| names.files.get(s.loc.file as usize)).map_or("", |f| f.shown);
+    let file = src.and_then(|s| usize::try_from(s.loc.file).ok()).and_then(|idx| names.files.get(idx)).map_or("", |f| f.shown);
     let on = src.and_then(|s| s.on).unwrap_or("");
     let why = match expansion.refused_by() {
         Some((ExpandNote::Failed { failed, .. }, _)) => CallRefusal::Failed(failed),
@@ -201,14 +201,17 @@ fn failed_section<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<Record
     let calls = calls.0.as_slice();
     // The section's bytes stay a `RecordBytes` (blaze-surface's record buffer, on the arena's
     // `Alloc`): `pad` and the record writers take that type (unmanaged-conversion.md step 9).
+    let too_big = || NamesRecordError::TooBig { what: "failed calls" };
+    let texts_at = record_end(ALIGN, calls.len(), FAILED_ROW).ok_or_else(too_big)?;
     let mut texts = RecordBytes::new_in(arena.alloc());
     for &(_, path, _, _, file, on, _, _) in calls.iter() {
-        texts.extend_from_slice(path.as_bytes());
-        texts.extend_from_slice(file.as_bytes());
-        texts.extend_from_slice(on.as_bytes());
+        for text in [path, file, on] {
+            record_end(texts.len(), text.len(), 1).ok_or_else(too_big)?;
+            texts.extend_from_slice(text.as_bytes());
+        }
     }
-    pad(&mut texts);
-    let records_at = ALIGN + calls.len() * FAILED_ROW + texts.len();
+    pad(&mut texts)?;
+    let records_at = record_end(texts_at, texts.len(), 1).ok_or_else(too_big)?;
     let mut out = RecordBytes::new_in(arena.alloc());
     out.extend_from_slice(&u32_of(calls.len(), "failed calls")?.to_le_bytes());
     out.resize(ALIGN, 0);
@@ -225,12 +228,12 @@ fn failed_section<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<Record
         out.extend_from_slice(&u32_of(file.len(), "a failed call's file")?.to_le_bytes());
         out.extend_from_slice(&u32_of(on.len(), "a failed derive's item name")?.to_le_bytes());
         text_at += path.len() + file.len() + on.len();
-        record_at = (record_at + record.len()).next_multiple_of(ALIGN);
+        record_at = aligned_end(record_at, record.len(), 1)?;
     }
     out.extend_from_slice(&texts);
     for (_, _, _, _, _, _, _, record) in calls.iter() {
         out.extend_from_slice(record);
-        pad(&mut out);
+        pad(&mut out)?;
     }
     Ok(out)
 }
@@ -245,8 +248,22 @@ fn u32_of(n: usize, what: &'static str) -> Result<u32, NamesRecordError> {
     u32::try_from(n).map_err(|_| NamesRecordError::TooBig { what })
 }
 
-fn pad(out: &mut RecordBytes<'_>) {
-    out.resize(out.len().next_multiple_of(ALIGN), 0);
+/// A section end must fit both the encoded offset and a byte allocation.
+pub(crate) fn record_end(at: usize, count: usize, width: usize) -> Option<usize> {
+    let end = at.checked_add(count.checked_mul(width)?)?;
+    (u32::try_from(end).is_ok() && isize::try_from(end).is_ok()).then_some(end)
+}
+
+fn aligned_end(at: usize, count: usize, width: usize) -> Result<usize, NamesRecordError> {
+    record_end(at, count, width)
+        .and_then(|end| end.checked_next_multiple_of(ALIGN))
+        .and_then(|end| record_end(end, 0, 1))
+        .ok_or(NamesRecordError::TooBig { what: "names offsets" })
+}
+
+fn pad(out: &mut RecordBytes<'_>) -> Result<(), NamesRecordError> {
+    out.resize(aligned_end(0, out.len(), 1)?, 0);
+    Ok(())
 }
 
 /// The planted bugs of the record's oracle (tests/names_record.rs), applied by the encoder to
@@ -310,12 +327,15 @@ pub fn encode<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordByte
 }
 
 fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes<'b>, NamesRecordError> using alloc: Alloc<'_> {
-    let mut modules = guard(Vec::with_capacity(names.chains.len() + names.done.len()), alloc);
+    let too_big = || NamesRecordError::TooBig { what: "names offsets" };
+    let capacity = names.chains.len().checked_add(names.done.len()).ok_or_else(too_big)?;
+    let mut modules = guard(Vec::with_capacity(capacity), alloc);
     modules.0.extend_from_iter(names.chains.keys().copied());
     modules.0.extend_from_iter(names.done.keys().copied());
     modules.0.sort_unstable();
     dedup_sorted(&mut modules.0);
     let modules = modules.0.as_slice();
+    let chains_at = record_end(HEADER, modules.len(), ROW).ok_or_else(too_big)?;
 
     // Longest first, tie-broken by module key. Chains run from self to root, so an
     // ancestor's chain is a suffix, uniquely identified by its first module. A proper
@@ -340,6 +360,8 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
     let mut chain_keys = 0usize;
     for &(idx, slice) in chain_order.iter() {
         if module_chain_at.0[idx] == NONE {
+            let next = chain_keys.checked_add(slice.len()).ok_or_else(too_big)?;
+            record_end(chains_at, next, KEY).ok_or_else(too_big)?;
             module_chain_at.0[idx] = u32_of(chain_keys, "names chains")?;
             emitted.0.push(slice);
             for (off, ancestor) in slice.iter().enumerate().skip(1) {
@@ -350,12 +372,13 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
                     module_chain_at.0[parent] = u32_of(chain_keys + off, "names chains")?;
                 }
             }
-            chain_keys += slice.len();
+            chain_keys = next;
         }
     }
     // The record's sections are `RecordBytes` on the arena's `Alloc` (`pad`, `write_into` and
     // the crate root's writer take that type: unmanaged-conversion.md step 9).
-    let mut chains = RecordBytes::with_capacity_in(chain_keys.saturating_mul(KEY), arena.alloc());
+    let enums_at = record_end(chains_at, chain_keys, KEY).ok_or_else(too_big)?;
+    let mut chains = RecordBytes::with_capacity_in(enums_at - chains_at, arena.alloc());
     for slice in emitted.0.iter() {
         for k in slice.iter() {
             chains.extend_from_slice(&k.0.0);
@@ -374,9 +397,12 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
             total_variant_name_bytes = total_variant_name_bytes.saturating_add(v.name.len());
         }
     }
-    let mut enum_rows = RecordBytes::with_capacity_in(owners.len().saturating_mul(ENUM_ROW).next_multiple_of(ALIGN), arena.alloc());
-    let mut variant_rows = RecordBytes::with_capacity_in(total_variants.saturating_mul(VARIANT_ROW), arena.alloc());
-    let mut strings = RecordBytes::with_capacity_in(total_variant_name_bytes.next_multiple_of(ALIGN), arena.alloc());
+    let variants_at = aligned_end(enums_at, owners.len(), ENUM_ROW)?;
+    let strings_at = record_end(variants_at, total_variants, VARIANT_ROW).ok_or_else(too_big)?;
+    let root_at = aligned_end(strings_at, total_variant_name_bytes, 1)?;
+    let mut enum_rows = RecordBytes::with_capacity_in(variants_at - enums_at, arena.alloc());
+    let mut variant_rows = RecordBytes::with_capacity_in(strings_at - variants_at, arena.alloc());
+    let mut strings = RecordBytes::with_capacity_in(root_at - strings_at, arena.alloc());
     let mut variants = 0usize;
     for owner in owners.iter() {
         let list = &names.tables.enums[owner];
@@ -392,8 +418,8 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
         }
         variants += list.len();
     }
-    pad(&mut enum_rows);
-    pad(&mut strings);
+    pad(&mut enum_rows)?;
+    pad(&mut strings)?;
     let root = names.crate_root.0.write(arena.alloc()).map_err(NamesRecordError::Write)?;
     let failed = failed_section(arena, names)?;
 
@@ -401,15 +427,9 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
     // `ScopeBuilder::encoded_len()`, then stream every module scope directly into `out` reusing a
     // single `scope_buf` (1× peak memory instead of retaining all scopes + separate `blob` + `out`).
     let rows_at = HEADER;
-    let rows_len = modules.len().saturating_mul(ROW);
-    let chains_at = rows_at + rows_len;
-    let enums_at = chains_at + chains.len();
-    let variants_at = enums_at + enum_rows.len();
-    let strings_at = variants_at + variant_rows.len();
-    let root_at = strings_at + strings.len();
-    let blob_at = (root_at + root.len()).next_multiple_of(ALIGN);
+    let blob_at = aligned_end(root_at, root.len(), 1)?;
 
-    let mut blob_cap = 0usize;
+    let mut failed_start = blob_at;
     let mut max_scope_len = 0usize;
     for m in modules.iter() {
         if let Some(done) = names.done.get(m) {
@@ -418,22 +438,19 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
             #[cfg(test)]
             let scope_len = scope_len.saturating_add(32);
             max_scope_len = max_scope_len.max(scope_len);
-            blob_cap = blob_cap.saturating_add(scope_len.next_multiple_of(ALIGN));
+            failed_start = aligned_end(failed_start, scope_len, 1)?;
         }
     }
 
-    let out_cap = blob_at
-        .saturating_add(blob_cap)
-        .saturating_add(ALIGN)
-        .saturating_add(failed.len());
+    let out_cap = failed_start.checked_add(failed.len()).filter(|&n| isize::try_from(n).is_ok()).ok_or_else(too_big)?;
     let mut out = RecordBytes::with_capacity_in(out_cap, arena.alloc());
-    out.resize(HEADER + rows_len, 0);
+    out.resize(chains_at, 0);
     out.extend_from_slice(&chains);
     out.extend_from_slice(&enum_rows);
     out.extend_from_slice(&variant_rows);
     out.extend_from_slice(&strings);
     out.extend_from_slice(&root);
-    pad(&mut out);
+    pad(&mut out)?;
     debug_assert_eq!(out.len(), blob_at);
 
     let mut scope_buf = RecordBytes::with_capacity_in(max_scope_len, arena.alloc());
@@ -450,7 +467,7 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
                 #[cfg(not(test))]
                 let written = done.scope.0.write_into(&mut scope_buf, &mut out, arena.alloc());
                 let written = written.map_err(NamesRecordError::Write)?;
-                pad(&mut out);
+                pad(&mut out)?;
                 (u32_of(off, "names blob")?, u32_of(written, "a module scope")?)
             }
             None => (NONE, 0u32),
@@ -483,7 +500,7 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
         }
     }
     let blob_len = out.len().saturating_sub(blob_at);
-    pad(&mut out);
+    pad(&mut out)?;
     let failed_at = out.len();
     out.extend_from_slice(&failed);
 
@@ -624,7 +641,7 @@ impl Head {
         };
         let within = |what: &'static str, at: usize, count: usize, width: usize| match count.checked_mul(width).and_then(|len| at.checked_add(len)) {
             Some(end) if end <= bytes.len() => Ok(()),
-            _ => Err(NamesRecordError::Short { what, at }),
+            Some(_) | None => Err(NamesRecordError::Short { what, at }),
         };
         within("module rows", HEADER, head.modules, ROW)?;
         within("chain keys", head.chains_at, head.chain_keys, KEY)?;
@@ -790,7 +807,9 @@ impl<'m> Verified<'m> {
         'm: 's,
     {
         let CheckMode::Lazy(_) = self.mode else { return self };
-        // SAFETY: only NamesRecord::scope writes these bits, after checking the row.
+        // SAFETY: for_record checks the still-borrowed allocation, length and key.
+        // BZNM's distinct magic fixes the layout. Only scope_at publishes these
+        // private bits after checking the exact module row and its textual marks.
         let words = unsafe { cache.for_record(self.bytes, self.head.key) };
         let Some(words) = words else { return self };
         Verified { bytes: self.bytes, head: self.head, mode: CheckMode::Lazy(words) }
@@ -894,7 +913,7 @@ impl<'m> Verified<'m> {
                 (_, Some(_), Some(_)) => {
                     core::str::from_utf8(record).map_err(|_| NamesRecordError::FailedWords { call })?;
                 }
-                _ => return Err(NamesRecordError::FailedFlags { call }),
+                (_, None, _) | (_, Some(_), None) => return Err(NamesRecordError::FailedFlags { call }),
             }
         }
         Ok(Verified { bytes, head, mode: CheckMode::Full })
@@ -1192,19 +1211,27 @@ impl<'m> Variants<'m> {
         self.count == 0
     }
 
-    fn name_bytes(&self, row: usize) -> &'m [u8] {
+    fn rows(&self) -> &'m [[u8; VARIANT_ROW]] {
         let bytes: &'m [u8] = self.bytes;
-        let start = self.strings_at + le32(bytes, row + 32) as usize;
-        &bytes[start..start + le32(bytes, row + 36) as usize]
+        bytes[self.rows_at..self.rows_at + self.count * VARIANT_ROW].as_chunks::<VARIANT_ROW>().0
+    }
+
+    fn name_bytes(&self, row: &[u8; VARIANT_ROW]) -> &'m [u8] {
+        let bytes: &'m [u8] = self.bytes;
+        let start = self.strings_at + le32(row, 32) as usize;
+        &bytes[start..start + le32(row, 36) as usize]
     }
 
     /// Variant `i` of `0..len()`.
     pub(crate) fn at(&self, i: usize) -> Variant<&'m str> {
-        let row = self.rows_at + i * VARIANT_ROW;
-        // SAFETY: `Verified::check` ran `str::from_utf8` on exactly this range of the same
-        // immutable `'m` record, and it returned `Ok`.
+        // Bound the index to the verified run even if a future internal caller
+        // passes an index outside it. An adjacent row may be unverified.
+        let row = &self.rows()[i];
+        // SAFETY: Full and lazy readers (including the caller of trusted)
+        // checked every row in this run, including this exact name range,
+        // with from_utf8 on the same immutable record.
         let name = unsafe { core::str::from_utf8_unchecked(self.name_bytes(row)) };
-        Variant { name, key: key_at(self.bytes, row), record: self.bytes[row + 40] != 0 }
+        Variant { name, key: key_at(row, 0), record: row[40] != 0 }
     }
 
     /// Variant `i`.
@@ -1220,9 +1247,9 @@ impl<'m> Variants<'m> {
 
     /// The variant named `name`, comparing the bytes in place.
     pub fn find(&self, name: &str) -> Option<VariantHit> {
-        (0..self.count).map(|i| self.rows_at + i * VARIANT_ROW).find(|row| self.name_bytes(*row) == name.as_bytes()).map(|row| VariantHit {
-            key: key_at(self.bytes, row),
-            record: self.bytes[row + 40] != 0,
+        self.rows().iter().find(|row| self.name_bytes(row) == name.as_bytes()).map(|row| VariantHit {
+            key: key_at(row, 0),
+            record: row[40] != 0,
         })
     }
 }
@@ -1311,23 +1338,40 @@ impl<'a, L: LoadNames<'a>> RecordNames<'a, L> {
         self.crates.crate_of(key)
     }
 
-    /// The crate's record, checked the first time asked. A record that does not check is a
-    /// writer's bug (its bytes were verified when fetched): it fails this command, naming the
-    /// crate.
+    /// The crate's record, or None when missing or keyed to another crate.
+    /// A failed validation aborts lookup. Use [`Self::try_record`] to handle it.
     pub fn record(&self, krate: usize) -> Option<NamesRecord<'a>> {
         self.cached(krate).copied()
     }
 
+    /// A failed validation leaves the slot empty so a corrected load can succeed.
+    pub fn try_record(&self, krate: usize) -> Result<Option<NamesRecord<'a>>, NamesRecordError> {
+        Ok(self.try_cached(krate)?.copied())
+    }
+
     fn cached(&self, krate: usize) -> Option<&NamesRecord<'a>> {
-        self.records.0.get(krate)?.get_or_init(|| {
-            let expected = self.crates.key(krate);
-            let proof = match self.load.load_verified(krate) {
-                Some(proof) => proof,
-                None => Verified::check(self.load.load(krate)?)
-                    .unwrap_or_else(|e| panic!("the names record of crate {expected:?} does not check: {e:?}")),
-            };
-            (proof.key() == expected).then(|| NamesRecord::open(proof))
-        }).as_ref()
+        match self.try_cached(krate) {
+            Ok(record) => record,
+            Err(error) => panic!("the names record of crate {:?} does not check: {error:?}", self.crates.key(krate)),
+        }
+    }
+
+    fn try_cached(&self, krate: usize) -> Result<Option<&NamesRecord<'a>>, NamesRecordError> {
+        let Some(slot) = self.records.0.get(krate) else { return Ok(None) };
+        if let Some(record) = slot.get() {
+            return Ok(record.as_ref());
+        }
+        let proof = match self.load.load_verified(krate) {
+            Some(proof) => proof,
+            None => {
+                let Some(bytes) = self.load.load(krate) else { return Ok(slot.get_or_init(|| None).as_ref()) };
+                Verified::check(bytes)?
+            }
+        };
+        if proof.key() != self.crates.key(krate) {
+            return Ok(None);
+        }
+        Ok(slot.get_or_init(|| Some(NamesRecord::open(proof))).as_ref())
     }
 
     /// What was opened so far, summed over the crates.
@@ -1335,7 +1379,7 @@ impl<'a, L: LoadNames<'a>> RecordNames<'a, L> {
         let mut sum = Decoded::default();
         for record in self.records.0.iter().filter_map(|c| c.get()).flatten() {
             sum.crates += 1;
-            sum.bytes += record.bytes.len();
+            sum.bytes = sum.bytes.saturating_add(record.bytes.len());
         }
         sum
     }
@@ -1444,6 +1488,15 @@ mod sizing_tests {
     use crate::task::Serial;
 
     #[test]
+    fn section_sizes_reject_overflow_before_allocation() {
+        assert_eq!(record_end(HEADER, 2, ROW), Some(HEADER + 2 * ROW));
+        assert_eq!(record_end(1, usize::MAX, 1), None);
+        assert_eq!(record_end(0, usize::MAX, ROW), None);
+        assert_eq!(aligned_end(HEADER, 1, ENUM_ROW).unwrap(), HEADER + 48);
+        assert!(aligned_end(0, u32::MAX as usize, 1).is_err());
+    }
+
+    #[test]
     fn module_proofs_are_single_flight_and_local_to_the_record_and_row() {
         let words = [AtomicU64::new(0), AtomicU64::new(0)];
         assert_eq!(verify_module(&words, 0, || Some(1), || 2), Some(1));
@@ -1521,6 +1574,9 @@ mod sizing_tests {
         assert!(World::<&str>::root(&world, other).is_none());
         let wrong = RecordNames::new(&[other], OneRecord(record), bump.alloc());
         assert!(wrong.record(0).is_none());
+        let corrupt = RecordNames::new(&[head.key], OneRecord(&record[..4]), bump.alloc());
+        assert!(matches!(corrupt.try_record(0), Err(NamesRecordError::NotThisRecord)));
+        assert_eq!(corrupt.decoded(), Decoded::default());
         let ambiguous = RecordNames::new(&[head.key, other, head.key], OneRecord(record), bump.alloc());
         assert_eq!(ambiguous.crate_of(head.root_module), None);
     }

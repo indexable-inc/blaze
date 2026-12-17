@@ -55,20 +55,20 @@ pub struct Agreed {
 
 impl Agreed {
     pub fn unfollowed_total(&self) -> u64 {
-        self.unfollowed.iter().sum()
+        self.unfollowed.iter().copied().fold(0u64, u64::saturating_add)
     }
 
     /// Another crate's totals added.
     pub fn add(&mut self, other: &Agreed) {
-        self.modules += other.modules;
-        self.names += other.names;
-        self.agreed += other.agreed;
+        self.modules = self.modules.saturating_add(other.modules);
+        self.names = self.names.saturating_add(other.names);
+        self.agreed = self.agreed.saturating_add(other.agreed);
         for (a, b) in self.unfollowed.iter_mut().zip(other.unfollowed.iter()) {
-            *a += b;
+            *a = a.saturating_add(*b);
         }
-        self.capped += other.capped;
-        self.old_bytes += other.old_bytes;
-        self.new_bytes += other.new_bytes;
+        self.capped = self.capped.saturating_add(other.capped);
+        self.old_bytes = self.old_bytes.saturating_add(other.old_bytes);
+        self.new_bytes = self.new_bytes.saturating_add(other.new_bytes);
     }
 }
 
@@ -445,7 +445,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     Some(b) => Answer::of_passed(Passed { def: b.def, vis: b.vis, state: b.state }),
                     None => match published.get(&name) {
                         Some(&def) if key == root_key && ns == Namespace::Macros => Answer::Found { def, vis: Visibility::Public, ambiguous: false },
-                        _ => {
+                        Some(_) | None => {
                             let mut sources = OldScopes { cells: self, chains: &chains, old: &old, ns, name };
                             match through_in(&mut sources, Def::module(key), &mut scratch) {
                                 Ok(Some(p)) => Answer::of_passed(p),
@@ -521,11 +521,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 totals.unfollowed[why.index()] += 1;
                 return Ok(());
             }
-            _ if new == old => {
-                totals.agreed += 1;
-                return Ok(());
-            }
-            _ => {}
+            Answer::Found { .. } | Answer::Absent | Answer::Outside | Answer::Unbounded | Answer::Unfollowed(_) => {}
+        }
+        if new == old {
+            totals.agreed += 1;
+            return Ok(());
         }
         let mut path: GuardedVec<'o, N> = GuardedVec::new_in(report);
         let mut at = self.by_key.get(&module).copied();

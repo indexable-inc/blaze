@@ -93,7 +93,10 @@ impl<'w, N: Name> ScopeRead<'w, N> for &'w ScopeBuilder<N> {
     fn refused(self) -> Option<(ItemKey, RefusedWhy)> {
         self.errors.iter().find_map(|e| match e {
             ScopeError::Refused { call, why, .. } => Some((*call, *why)),
-            _ => None,
+            ScopeError::Import { .. } | ScopeError::Macro { .. } | ScopeError::ExternCrate { .. }
+            | ScopeError::RestrictedNotAncestor { .. } | ScopeError::Duplicate { .. }
+            | ScopeError::WiderReexport { .. } | ScopeError::Ambiguous { .. }
+            | ScopeError::Inconsistent { .. } | ScopeError::RecursionLimit { .. } => None,
         })
     }
 

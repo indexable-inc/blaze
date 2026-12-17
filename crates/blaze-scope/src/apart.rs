@@ -190,7 +190,8 @@ impl<'a> Apart<'a> {
         }
         let alloc = self.alloc.alloc();
         let graph = graph_of(crates, self.sysroot, alloc)?;
-        let id = CrateId(self.apart as u32);
+        let id = CrateId(u32::try_from(self.apart)
+            .map_err(|_| NamesError::Graph(crate::graph::GraphError::TooMany { crates: crates.len() }))?);
         let done = {
             let built = Built { crates: &self.finished, by_prefix: &self.by_prefix, asked: None };
             resolve_one::<S, P>(&graph, &input, id, self.apart, &built, sources, par, self.prepares, &KeptExpansions::none(alloc), self.alloc)?
@@ -199,7 +200,7 @@ impl<'a> Apart<'a> {
         let mut all = GuardedVec::with_capacity_in(crates.len(), alloc);
         for (at, c) in self.whole.iter().enumerate() {
             match c {
-                _ if at == self.apart => all.push(done),
+                None if at == self.apart => all.push(done),
                 Some(c) => all.push(*c),
                 None => return Err(ApartError::Names(NamesError::NotResolved { krate: crates[at].name })),
             }

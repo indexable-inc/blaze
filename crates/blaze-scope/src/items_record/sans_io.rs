@@ -63,7 +63,7 @@ fn set_coverage(
             intervals.push((start, target - 1));
             *open = None;
         }
-        _ => {}
+        (None, false) | (Some(_), true) => {}
     }
 }
 
@@ -98,7 +98,7 @@ impl AttrBrackets<'_> {
                     self.opens.0.push(i);
                 }
                 b']' => {
-                    let start = self.opens.0.pop().expect("an open attribute bracket");
+                    let start = self.opens.0.pop()?;
                     self.ends.0.insert(start, Some(i));
                     if self.opens.0.is_empty() {
                         return Some(i);

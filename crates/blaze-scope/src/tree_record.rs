@@ -97,7 +97,7 @@ pub struct TreeRecord<'r> {
 /// Why a tree record was not written or read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TreeRecordError {
-    /// A list or a text longer than a `u32` counts.
+    /// A list or text too large to encode or allocate.
     TooLong { what: &'static str },
     /// The bytes ended early.
     Short(cursor::Error),
@@ -162,6 +162,24 @@ fn count(r: &mut Reader<'_>) -> Result<usize, TreeRecordError> {
     Ok(r.u32().map_err(TreeRecordError::Short)? as usize)
 }
 
+/// Reject impossible counts before allocating. The in-memory row can be
+/// larger than its wire form, so even a plausible count needs a layout check.
+fn table<'a, T>(
+    r: &mut Reader<'_>,
+    min_bytes: usize,
+    what: &'static str,
+    alloc: Alloc<'a>,
+) -> Result<(usize, GuardedVec<'a, T>), TreeRecordError> {
+    let n = count(r)?;
+    let bytes = n.checked_mul(min_bytes).ok_or(TreeRecordError::Malformed { what })?;
+    if bytes > r.left() {
+        return Err(TreeRecordError::Malformed { what });
+    }
+    let rows = with alloc = alloc { blaze_own::cap::Vec::<T>::try_with_capacity(n) }
+        .map_err(|_| TreeRecordError::TooLong { what })?;
+    Ok((n, GuardedVec::from_guard(crate::guarded::guard(rows, alloc))))
+}
+
 fn text<'r>(r: &mut Reader<'r>) -> Result<&'r str, TreeRecordError> {
     r.str_u32().map_err(TreeRecordError::Short)
 }
@@ -181,8 +199,10 @@ impl<'r> TreeRecord<'r> {
             out.str(t, "tool")?;
         }
         out.u32(self.crate_root.len(), "crate root")?;
-        let pad = out.bytes.len().next_multiple_of(ALIGN) - out.bytes.len();
-        out.bytes.resize(out.bytes.len() + pad, 0);
+        let aligned = out.bytes.len().checked_next_multiple_of(ALIGN)
+            .filter(|&at| at <= isize::MAX as usize - self.crate_root.len())
+            .ok_or(TreeRecordError::TooLong { what: "aligned crate root" })?;
+        out.bytes.resize(aligned, 0);
         out.bytes.extend_from_slice(self.crate_root);
         out.u32(self.modules.len(), "modules")?;
         for m in self.modules.iter() {
@@ -246,23 +266,22 @@ impl<'r> TreeRecord<'r> {
         }
         let (no_std, no_core, arbitrary_ints) = (flag(&mut r)?, flag(&mut r)?, flag(&mut r)?);
         let recursion_limit = u32::from_le_bytes(*r.array::<4>().map_err(TreeRecordError::Short)?);
-        let n = count(&mut r)?;
-        let mut tools = GuardedVec::with_capacity_in(n.min(bytes.len()), alloc);
+        let (n, mut tools) = table(&mut r, 4, "tools", alloc)?;
         for _ in 0..n {
             tools.push(text(&mut r)?);
         }
         let len = count(&mut r)?;
-        let pad = r.at().next_multiple_of(ALIGN) - r.at();
+        let pad = r.at().checked_next_multiple_of(ALIGN)
+            .ok_or(TreeRecordError::Malformed { what: "crate root alignment" })? - r.at();
         if r.take(pad).map_err(TreeRecordError::Short)?.iter().any(|&b| b != 0) {
             return Err(TreeRecordError::Malformed { what: "crate root alignment pad" });
         }
         let crate_root = r.take(len).map_err(TreeRecordError::Short)?;
-        let n = count(&mut r)?;
+        // Key, four words, three flags, five text lengths, four flags and two counts.
+        let (n, mut modules) = table::<TreeModule<'r>>(&mut r, 32 + 16 + 3 + 20 + 4 + 8, "modules", alloc)?;
         if n == 0 {
             return Err(TreeRecordError::Malformed { what: "missing root module" });
         }
-        // Each module takes more than 32 bytes: a count past that is a short record, not memory.
-        let mut modules: GuardedVec<'r, TreeModule<'r>> = GuardedVec::with_capacity_in(n.min(bytes.len() / 32), alloc);
         for at in 0..n {
             let module = key(&mut r)?;
             let parent = opt(&mut r)?;
@@ -284,13 +303,11 @@ impl<'r> TreeRecord<'r> {
             }
             let has_file_attrs = flag(&mut r)?;
             let (cfg_ok, nip, mu) = (flag(&mut r)?, flag(&mut r)?, flag(&mut r)?);
-            let n = count(&mut r)?;
-            let mut lines = GuardedVec::with_capacity_in(n.min(bytes.len() / 33), alloc);
+            let (n, mut lines) = table(&mut r, 33, "module lines", alloc)?;
             for _ in 0..n {
                 lines.push((key(&mut r)?, flag(&mut r)?));
             }
-            let n = count(&mut r)?;
-            let mut rows = GuardedVec::with_capacity_in(n.min(bytes.len() / 11), alloc);
+            let (n, mut rows) = table(&mut r, 12, "walk rows", alloc)?;
             for _ in 0..n {
                 let name = text(&mut r)?;
                 let (inline, no_implicit_prelude, row_macro_use, has_path) = (flag(&mut r)?, flag(&mut r)?, flag(&mut r)?, flag(&mut r)?);
@@ -315,9 +332,7 @@ impl<'r> TreeRecord<'r> {
                 macros,
             });
         }
-        let n = count(&mut r)?;
-        // Each enum takes more than 32 bytes, each variant more than 32 too.
-        let mut enums: GuardedVec<'r, TreeEnum<'r>> = GuardedVec::with_capacity_in(n.min(bytes.len() / 32), alloc);
+        let (n, mut enums) = table::<TreeEnum<'r>>(&mut r, 40, "enums", alloc)?;
         for _ in 0..n {
             let enum_key = key(&mut r)?;
             if enums.last().is_some_and(|e: &TreeEnum<'r>| e.key >= enum_key) {
@@ -327,8 +342,7 @@ impl<'r> TreeRecord<'r> {
             if module as usize >= modules.len() {
                 return Err(TreeRecordError::Malformed { what: "enum module" });
             }
-            let v = count(&mut r)?;
-            let mut variants = GuardedVec::with_capacity_in(v.min(bytes.len() / 32), alloc);
+            let (v, mut variants) = table(&mut r, 37, "variants", alloc)?;
             for _ in 0..v {
                 let variant = key(&mut r)?;
                 let record = flag(&mut r)?;
@@ -354,8 +368,10 @@ mod tests {
             modules: GuardedVec::new_in(alloc), enums: GuardedVec::new_in(alloc), tools: GuardedVec::new_in(alloc),
             no_std: false, no_core: false, arbitrary_ints: false, recursion_limit: 128, crate_root: &[],
         };
-        let bytes = empty.write(alloc).expect("encode malformed input");
+        let mut bytes = empty.write(alloc).expect("encode malformed input");
         assert_eq!(TreeRecord::read(&bytes, alloc), Err(TreeRecordError::Malformed { what: "missing root module" }));
+        bytes[15..19].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(TreeRecord::read(&bytes, alloc), Err(TreeRecordError::Malformed { what: "tools" }));
     }
 
     #[test]

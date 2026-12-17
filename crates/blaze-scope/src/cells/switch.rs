@@ -153,7 +153,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         loop {
             let seen = discovered.len();
             made(&mut discovered);
-            let extra = c.unloaded(&mut discovered[seen..]);
+            let extra = c.unloaded(discovered.get_mut(seen..).ok_or(Unwritten::Rounds)?);
             if extra.is_empty() {
                 break;
             }
@@ -287,9 +287,9 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
     });
     match (mode, result) {
         (crate::task::Scratch::Reset, Some(res)) => res,
-        (_, None | Some(Err(_))) => solve_in(out_alloc),
-        (_, Some(Ok(Solved { final_macro_use: None, .. }))) => solve_in(out_alloc),
-        (_, Some(Ok(Solved { final_macro_use: Some(macro_use), .. }))) => {
+        (crate::task::Scratch::Reset, None) | (crate::task::Scratch::Kept, None | Some(Err(_))) => solve_in(out_alloc),
+        (crate::task::Scratch::Kept, Some(Ok(Solved { final_macro_use: None, .. }))) => solve_in(out_alloc),
+        (crate::task::Scratch::Kept, Some(Ok(Solved { final_macro_use: Some(macro_use), .. }))) => {
             macro_use.drop_with_each(out_alloc, out_alloc);
             solve_in(out_alloc)
         }

@@ -41,7 +41,7 @@ use crate::guarded::GuardedVec;
 use blaze_own::{Alloc, Arena, Bump};
 use blaze_surface::{Edition, ScopeBuilder, ScopeView};
 
-use super::edit::{MemberRefusal, Members, OneGroup, OneGroupRefusal, Solved};
+use super::edit::{MemberRefusal, MemberRefusalOf, Members, OneGroup, OneGroupRefusal, Solved};
 use super::groups::{NameGroup, RecordError};
 use super::lazy::{DemandError, Demanded, DemandedOpts, demand};
 use crate::crate_scope::Dep;
@@ -309,15 +309,21 @@ impl core::fmt::Display for OnDemandCounts<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let mut first = true;
         for k in 0..self.names.len() {
-            if self.walks[k] == 0 && self.one_group_solves[k] == 0 && self.tree_reads[k] == 0 {
+            let (Some(walks), Some(solves), Some(reads), Some(bytes), Some(voided)) = (
+                self.walks.get(k), self.one_group_solves.get(k), self.tree_reads.get(k),
+                self.tree_read_bytes.get(k), self.voided.get(k),
+            ) else {
+                return write!(f, "incomplete counters for crate {}", self.names[k]);
+            };
+            if *walks == 0 && *solves == 0 && *reads == 0 {
                 continue;
             }
             if !first {
                 f.write_str("; ")?;
             }
             first = false;
-            let mb = self.tree_read_bytes[k] as f64 / 1e6;
-            write!(f, "{}: {} one-group ({} voided), {} walk(s), {} tree reads of {mb:.1} MB", self.names[k], self.one_group_solves[k], self.voided[k], self.walks[k], self.tree_reads[k])?;
+            let mb = *bytes as f64 / 1e6;
+            write!(f, "{}: {solves} one-group ({voided} voided), {walks} walk(s), {reads} tree reads of {mb:.1} MB", self.names[k])?;
         }
         Ok(())
     }
@@ -352,7 +358,7 @@ impl Par for OnDemandPar<'_> {
 
     fn tree_record_read(&self, bytes: usize) {
         let (n, b) = self.tree_reads.get();
-        self.tree_reads.set((n + 1, b + bytes));
+        self.tree_reads.set((n.saturating_add(1), b.saturating_add(bytes)));
     }
 }
 
@@ -422,7 +428,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
             counts.walks[k] += again.get();
             let (n, b) = tree_reads.get();
             counts.tree_reads[k] += n;
-            counts.tree_read_bytes[k] += b;
+            counts.tree_read_bytes[k] = counts.tree_read_bytes[k].saturating_add(b);
             if !wants.is_empty() {
                 counts.voided[k] += 1;
             }
@@ -434,7 +440,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
     fn take_tree(&self, k: usize, h: &mut Held<'a>, tree: &'a [u8]) -> Result<(), NamesError<'a>> {
         let mut counts = self.counts.borrow_mut();
         counts.tree_reads[k] += 1;
-        counts.tree_read_bytes[k] += tree.len();
+        counts.tree_read_bytes[k] = counts.tree_read_bytes[k].saturating_add(tree.len());
         drop(counts);
         h.take_tree(tree, self.bump)
     }
@@ -542,16 +548,20 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
 fn demand_module(e: &DemandError<OneGroupRefusal<Refused<'_>>>) -> Option<ItemKey> {
     match e {
         DemandError::Depth { module, .. } | DemandError::Recorded { module } | DemandError::NotCovered { module } | DemandError::Recut { module } => Some(*module),
-        DemandError::Solver(OneGroupRefusal::Crate(Refused::Names(NamesError::Cells { error: super::switch::Unwritten::Member(r), .. }))) => r.module(),
-        _ => None,
+        DemandError::Solver(r) => r.member_refusal().and_then(|m| m.module()),
+        DemandError::Solves { .. } => None,
     }
 }
 
 /// The second item a demand's error names (a glob's source), if it names one.
 fn demand_source(e: &DemandError<OneGroupRefusal<Refused<'_>>>) -> Option<ItemKey> {
     match e {
-        DemandError::Solver(OneGroupRefusal::Crate(Refused::Names(NamesError::Cells { error: super::switch::Unwritten::Member(MemberRefusal::GlobSource { source, .. }), .. }))) => Some(*source),
-        _ => None,
+        DemandError::Solver(r) => {
+            let MemberRefusal::GlobSource { source, .. } = r.member_refusal()? else { return None };
+            Some(source)
+        }
+        DemandError::Depth { .. } | DemandError::Recorded { .. } | DemandError::NotCovered { .. }
+        | DemandError::Recut { .. } | DemandError::Solves { .. } => None,
     }
 }
 
