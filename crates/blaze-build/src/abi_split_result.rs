@@ -21,6 +21,7 @@ use blaze_lir::func::SlotKind;
 use blaze_lir::{BlockKind, Builder, Flags, IntCond, Op, Ty, Value};
 use blaze_typeck::{AdtKind, CtorKind, Name, PNode, PTy, Variant};
 
+use crate::abi::air_column_start;
 use crate::layout::{Fields, LayoutArch, LayoutCx, Layouts, Prim, TagEncoding, Tail, Variants};
 use crate::{Abi, BuildError, Instance, MONO_OUTLINE_ITEM};
 
@@ -102,9 +103,9 @@ fn hot_field<A: Allocator + Copy>(
     if field.size == 0 {
         return Ok(true);
     }
-    if at + field.size > 16 {
+    let Some(end) = at.checked_add(field.size).filter(|&end| end <= 16) else {
         return Ok(false);
-    }
+    };
     let node = cx.ground.view().node(ty)
         .map_err(|_| BuildError::Malformed { what: "a split payload outside the ground table" })?;
     let pointer = matches!(node, PNode::Ref(..) | PNode::Ptr(..) | PNode::FnPtr(..) | PNode::OutRef(_));
@@ -116,7 +117,10 @@ fn hot_field<A: Allocator + Copy>(
         if let Fields::Array { elem, stride, count } = field.fields {
             let element = layouts.get(elem).ty;
             for i in 0..count {
-                if !hot_field(layouts, cx, element, at + i * stride, initialized, lanes)? {
+                let Some(offset) = i.checked_mul(stride).and_then(|n| at.checked_add(n)) else {
+                    return Ok(false);
+                };
+                if !hot_field(layouts, cx, element, offset, initialized, lanes)? {
                     return Ok(false);
                 }
             }
@@ -135,9 +139,11 @@ fn hot_field<A: Allocator + Copy>(
         }
         for (i, &child) in children.iter().enumerate() {
             let i = i as u32;
-            let Some(offset) = layouts.field_offset(id, i) else { return Ok(false) };
+            let Some(offset) = layouts.field_offset(id, i).and_then(|n| at.checked_add(n)) else {
+                return Ok(false);
+            };
             if layouts.field_bit_layout(id, i).is_some()
-                || !hot_field(layouts, cx, child, at + offset, initialized, lanes)?
+                || !hot_field(layouts, cx, child, offset, initialized, lanes)?
             {
                 return Ok(false);
             }
@@ -145,7 +151,7 @@ fn hot_field<A: Allocator + Copy>(
         return Ok(true);
     }
     *initialized |= (((1u32 << field.size) - 1) << at) as u16;
-    for lane in at / 8..(at + field.size).div_ceil(8) {
+    for lane in at / 8..end.div_ceil(8) {
         let ptr = pointer && (lane == at / 8 || field.pair.is_some_and(|(_, m)| m.prim == Prim::Ptr));
         let ty = if ptr { Ty::PTR } else { Ty::I64 };
         let slot = &mut lanes[lane as usize];
@@ -196,6 +202,7 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
             Prim::Int { .. } | Prim::F16 | Prim::F32 | Prim::F64 | Prim::F128 => return Ok(None),
         };
         let malformed = || BuildError::Malformed { what: "invalid split enum layout" };
+        let tag_offset = i32::try_from(tag_offset).map_err(|_| malformed())?;
         let mut types = Vec::new_in(layouts.alloc());
         layouts.field_types(result, cx, &mut types).map_err(crate::shims::layout_error)?;
         let mut arms = Vec::with_capacity_in(adt.variants.len(), layouts.alloc());
@@ -217,7 +224,7 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
                 return Ok(None);
             }
             let coldness = cold_variants(adt.variants, i);
-            let fields = types.get(def.fields.range()).ok_or_else(malformed)?;
+            let fields = crate::checked_lookup::list(&types, def.fields).ok_or_else(malformed)?;
             let mut start = row.size;
             let mut end = 0u64;
             let mut align = 0;
@@ -228,12 +235,13 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
                 let offset = layouts.field_offset(variant, n as u32).ok_or_else(malformed)?;
                 let field = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
                 let field = layouts.get(field);
-                if field.tail != Tail::Sized || field.uninhabited || offset + field.size > row.size {
+                let field_end = offset.checked_add(field.size).ok_or_else(malformed)?;
+                if field.tail != Tail::Sized || field.uninhabited || field_end > row.size {
                     return Ok(None);
                 }
                 if field.size != 0 {
                     start = start.min(offset);
-                    end = end.max(offset + field.size);
+                    end = end.max(field_end);
                     align = align.max(field.align);
                 }
             }
@@ -276,15 +284,15 @@ impl<A: Allocator + Copy> SplitColdVariantPlan<A> {
             Param::of(lanes[1].unwrap_or(Ty::I64))];
         let Some(return_count) = target.return_count(max_hot) else { return Ok(None) };
         Ok(Some(SplitColdVariantPlan {
-            arms, tag_offset: tag_offset as i32, tag_ty, returns, return_count, cold_size, cold_align,
+            arms, tag_offset, tag_ty, returns, return_count, cold_size, cold_align,
         }))
     }
 }
 
 impl Arm {
-    fn chunks(self, returns: &[Param]) -> impl Iterator<Item = (usize, i32, Ty, u128)> {
+    fn chunks(self, returns: &[Param; 3]) -> impl Iterator<Item = (usize, i32, Ty, u128)> {
         let mut mask = u32::from(self.initialized);
-        let lanes = [returns.get(1).map(|p| p.ty), returns.get(2).map(|p| p.ty)];
+        let lanes = [returns[1].ty, returns[2].ty];
         core::iter::from_fn(move || {
             if mask == 0 {
                 return None;
@@ -293,11 +301,11 @@ impl Arm {
             let lane = (at / 8) as usize;
             let available = (mask >> at).trailing_ones().min(8 - at % 8);
             let (width, ty) = match available {
-                0 => unreachable!("empty hot chunk"),
-                1 => (1, Ty::I8),
+                // The first set bit of a nonzero mask always contributes a byte.
+                0..=1 => (1, Ty::I8),
                 2..=3 => (2, Ty::I16),
                 4..=7 => (4, Ty::I32),
-                8.. => (8, lanes[lane].expect("missing payload lane")),
+                8.. => (8, lanes[lane]),
             };
             mask &= !(((1u32 << width) - 1) << at);
             Some((lane + 1, (self.payload.offset + at) as i32, ty, u128::from(at % 8) * 8))
@@ -354,17 +362,17 @@ impl<P: Allocator> SplitColdVariantPlan<P> {
         for (i, &arm) in self.arms.iter().enumerate() {
             let kind = if arm.coldness == VariantColdness::Hot { BlockKind::Normal } else { BlockKind::Cold };
             let target = b.create_block(kind);
-            if i + 1 == self.arms.len() {
+            let Some(bits) = arm.bits.filter(|_| i + 1 < self.arms.len()) else {
                 b.jump((target, &[]));
                 b.begin(target);
                 emit(b, arm);
                 break;
-            }
+            };
             let next = b.create_block(BlockKind::Normal);
             let expected = if wire {
                 b.iconst(self.returns[0].ty, u128::from(arm.index))
             } else {
-                self.physical(b, arm.bits.expect("untagged carrier must be last"))
+                self.physical(b, bits)
             };
             let hit = b.icmp(IntCond::Eq, tag, expected);
             b.br(Flags::NONE, hit, (target, &[]), (next, &[]));
@@ -392,7 +400,7 @@ impl<P: Allocator> SplitColdVariantPlan<P> {
                 arm.copy(b, dst, src);
             }
             if !split {
-                for (_, offset, ty, _) in arm.chunks(self.returns()) {
+                for (_, offset, ty, _) in arm.chunks(&self.returns) {
                     let part = b.load(ty, Flags::NONE, result, offset, mem);
                     b.store(Flags::NONE, part, out, offset, mem);
                 }
@@ -407,7 +415,7 @@ impl<P: Allocator> SplitColdVariantPlan<P> {
             for (i, lane) in self.returns().iter().enumerate().skip(1) {
                 values[i] = if lane.ty == Ty::PTR { b.null() } else { b.iconst(Ty::I64, 0) };
             }
-            for (lane, offset, ty, shift) in arm.chunks(self.returns()) {
+            for (lane, offset, ty, shift) in arm.chunks(&self.returns) {
                 let part = b.load(ty, Flags::NONE, result, offset, mem);
                 values[lane] = merge_chunk(b, values[lane], part, ty, shift);
             }
@@ -426,7 +434,7 @@ impl<P: Allocator> SplitColdVariantPlan<P> {
                 let dst = arm.addr(b, dest);
                 arm.copy(b, dst, cold_out_ptr);
             }
-            for (lane, offset, ty, shift) in arm.chunks(self.returns()) {
+            for (lane, offset, ty, shift) in arm.chunks(&self.returns) {
                 let mut part = values[lane];
                 if shift != 0 {
                     let count = b.iconst(Ty::I64, shift);
@@ -572,7 +580,7 @@ impl<P: Allocator> Transport<P> {
                 }
                 IntrinsicValue::At(addr) => {
                     let mut word = if lane.ty == Ty::PTR { b.null() } else { b.iconst(Ty::I64, 0) };
-                    for (_, offset, ty, shift) in arm.chunks(self.plan.returns()) {
+                    for (_, offset, ty, shift) in arm.chunks(&self.plan.returns) {
                         let at = offset - arm.payload.offset as i32;
                         let part = b.load(ty, Flags::NONE, addr, at, MemAttrs::default());
                         word = merge_chunk(b, word, part, ty, shift);
@@ -637,11 +645,14 @@ fn malformed() -> BuildError {
 fn extend_types<P: Allocator>(
     view: LoweringView<'_>, tys: &mut PortableTys, plan: SplitColdVariantPlan<P>, boundary: Boundary,
 ) -> Result<Transport<P>, BuildError> using alloc: Alloc<'_> {
+    air_column_start(view.tys.list_words().len(), 0)?;
+    let types = air_column_start(view.tys.len(), 4)?;
+    let operation = CalleeId(air_column_start(view.callees.len(), 1)?);
     for &word in view.tys.list_words() {
         tys.push_list(&[AirTy(word)]);
     }
-    for i in 0..view.tys.len() {
-        let ty = view.tys.get(AirTy(i as u32)).ok_or_else(malformed)?;
+    for i in 0..types {
+        let ty = view.tys.get(AirTy(i)).ok_or_else(malformed)?;
         if let PortableTy::ConstValue { ty, bits } = ty {
             tys.push_const(ty, view.tys.const_bits(bits).ok_or_else(malformed)?);
         } else {
@@ -658,7 +669,7 @@ fn extend_types<P: Allocator>(
         tys.push(PortableTy::U32)
     };
     let unit = tys.push(PortableTy::Unit);
-    Ok(Transport { plan, pointer, wire, unit, operation: CalleeId(view.callees.len() as u32), boundary })
+    Ok(Transport { plan, pointer, wire, unit, operation, boundary })
 }
 
 pub(crate) fn lower<R, P: Allocator>(
@@ -669,6 +680,10 @@ pub(crate) fn lower<R, P: Allocator>(
         return Err(BuildError::UnsupportedSig { what: "Stage B split transport requires at most two registers" });
     }
     let view = body.view();
+    let call = matches!(boundary, Boundary::Call { .. });
+    let original_locals = air_column_start(view.locals.len(), if call { 4 } else { 2 })?;
+    let original_places = air_column_start(view.places.len(), if call { 5 } else { 3 })?;
+    let original_operands = air_column_start(view.operands.len(), 2)?;
     let mut tys = crate::guarded::guard(PortableTys::new(), scratch);
     let transport = with alloc = scratch { extend_types(view, &mut tys.0, plan, boundary) }?;
     let Transport { pointer, wire, operation, .. } = transport;
@@ -692,13 +707,13 @@ pub(crate) fn lower<R, P: Allocator>(
     {
         // Local 0 remains the ABI return. Insert cold_out_ptr at 1 and move
         // the source result to the end, after all original parameters.
-        let end = Local(view.locals.len() as u32 + 1);
+        let end = Local(original_locals + 1);
         let shift = |id: Local| if id.0 == 0 { end } else { Local(id.0 + 1) };
         locals.push(local(return_ty, LocalKind::Return));
         locals.push(local(pointer, LocalKind::Param(0)));
         for mut row in view.locals[1..].iter().copied() {
             if let LocalKind::Param(n) = row.kind {
-                row.kind = LocalKind::Param(n + 1);
+                row.kind = LocalKind::Param(n.checked_add(1).ok_or_else(malformed)?);
             }
             if let LocalKind::DropFlag(id) = row.kind {
                 row.kind = LocalKind::DropFlag(shift(id));
@@ -716,12 +731,12 @@ pub(crate) fn lower<R, P: Allocator>(
                 *id = shift(*id);
             }
         }
-        let src = PlaceId(places.len() as u32);
+        let src = PlaceId(original_places);
         places.push(root(end, ty));
-        let out = PlaceId(places.len() as u32);
+        let out = PlaceId(original_places + 1);
         places.push(root(Local(1), pointer));
         places.push(root(Local(0), return_ty));
-        let start = operands.len() as u32;
+        let start = original_operands;
         operands.extend_from_slice(&[Operand::Copy(src), Operand::Copy(out)]);
         for row in &mut statements {
             if let StmtKind::StorageLive(id) | StmtKind::StorageDead(id)
@@ -758,7 +773,9 @@ pub(crate) fn lower<R, P: Allocator>(
         }
     }
     if let Boundary::Call { statement } = boundary {
-        let row = &mut statements[statement as usize];
+        let call = Block(air_column_start(blocks.len(), 2)?);
+        let call_stmt = air_column_start(statements.len(), 2)?;
+        let row = statements.get_mut(statement as usize).ok_or_else(malformed)?;
         let StmtKind::CallPoly {
             callee, witness_args, using_args, args, dest: Some(dest), next: Some(next), unwind,
         } = row.kind else { return Err(malformed()) };
@@ -766,24 +783,23 @@ pub(crate) fn lower<R, P: Allocator>(
         if places[dest.index()].ty != result_ty {
             return Err(malformed());
         }
-        let out = PlaceId(places.len() as u32);
-        places.push(root(Local(locals.len() as u32), pointer));
+        let out = PlaceId(original_places + 3);
+        places.push(root(Local(original_locals + 2), pointer));
         locals.push(local(pointer, LocalKind::Temp(0)));
-        let reply = PlaceId(places.len() as u32);
-        places.push(root(Local(locals.len() as u32), wire));
+        let reply = PlaceId(original_places + 4);
+        places.push(root(Local(original_locals + 3), wire));
         locals.push(local(wire, LocalKind::Temp(0)));
         flag_alias = Some((reply, dest));
-        let call = Block(blocks.len() as u32);
         let unpack = Block(call.0 + 1);
         row.kind = StmtKind::Intrinsic {
             callee: operation, args: Range::EMPTY, dest: Some(out), next: Some(call),
             unwind: Unwind::Unreachable,
         };
-        let start = operands.len() as u32;
+        let start = air_column_start(operands.len(), args.range().len() + 4)?;
         operands.push(Operand::Copy(out));
         operands.extend_from_slice(&view.operands[args.range()]);
-        let args = Range { start, end: operands.len() as u32 };
-        let start = statements.len() as u32;
+        let args = Range { start, end: start + 1 + args.len() };
+        let start = call_stmt;
         statements.push(Statement {
             span, kind: StmtKind::CallPoly {
                 callee, witness_args, using_args, args, dest: Some(reply), next: Some(unpack), unwind,
@@ -791,7 +807,7 @@ pub(crate) fn lower<R, P: Allocator>(
         });
         // Aggregate operands in Stage B are addresses. The last operand
         // supplies the destination address without reading its contents.
-        let from = operands.len() as u32;
+        let from = args.end;
         operands.extend_from_slice(&[Operand::Copy(reply), Operand::Copy(out), Operand::Copy(dest)]);
         statements.push(Statement {
             span, kind: StmtKind::Intrinsic {

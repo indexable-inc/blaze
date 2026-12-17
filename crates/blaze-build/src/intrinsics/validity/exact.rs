@@ -51,9 +51,8 @@
 //! assertion "does not guarantee to ever panic").
 
 use core::alloc::Allocator;
-use core::ops::Range;
 
-use blaze_typeck::{Adt, AdtKind, PNode, PTy};
+use blaze_typeck::{Adt, AdtKind, List, PNode, PTy};
 
 use super::Check;
 use crate::layout::{Fields, Layout, LayoutCx, LayoutError, Layouts, Refusal, Tail, Variants};
@@ -94,7 +93,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
         let l = *layouts.get(id);
         let refuse = |why| LayoutError { ty: t, why };
         // `None`: every type it holds by value; `Some(r)`: those of `field_types`'s `r` only.
-        let held: Option<Range<usize>> = match node_of(t, cx)? {
+        let held: Option<List> = match node_of(t, cx)? {
             PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Never | PNode::FnDef(..) | PNode::FnPtr(..) => {
                 if l.uninhabited || !scalars_hold(check, &l) {
                     return Ok(false);
@@ -148,7 +147,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                         };
                         // No variant: an empty enum, or a direct tag no discriminant equals.
                         let Some(variant) = v.and_then(|v| adt.variants.get(v as usize)) else { return Ok(false) };
-                        Some(variant.fields.range())
+                        Some(variant.fields)
                     }
                 }
             }
@@ -168,9 +167,8 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
                         Variants::Single { index } => Some(index),
                         Variants::Multiple { tag, .. } => layouts.variant_of_tag(id, check.fill(tag.prim.bits())),
                     };
-                    let Some(v) = v.and_then(|v| usize::try_from(v).ok()) else { return Ok(false) };
-                    let Some(end) = v.checked_add(1) else { return Ok(false) };
-                    Some(v..end)
+                    let Some(start) = v else { return Ok(false) };
+                    Some(List { start, len: 1 })
                 }
             }
             PNode::Future(..) | PNode::Coroutine { .. } => {
@@ -189,7 +187,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
         layouts.field_types(t, cx, &mut parts)?;
         let fields = match held {
             None => &parts[..],
-            Some(r) => parts.get(r).ok_or(refuse(Refusal::Malformed("a variant's fields past their column")))?,
+            Some(r) => crate::checked_lookup::list(&parts, r).ok_or(refuse(Refusal::Malformed("a variant's fields past their column")))?,
         };
         todo.extend_from_slice(fields);
     }
@@ -293,7 +291,7 @@ fn inhabited<A: Allocator + Clone>(ty: PTy, layouts: &mut Layouts<A>, cx: &mut L
             Form::AnyVariant(adt) => {
                 let mut any = false;
                 for v in adt.variants {
-                    let fs = parts.get(v.fields.range()).ok_or(LayoutError { ty: t, why: Refusal::Malformed("a variant's fields past their column") })?;
+                    let fs = crate::checked_lookup::list(&parts, v.fields).ok_or(LayoutError { ty: t, why: Refusal::Malformed("a variant's fields past their column") })?;
                     any |= all_yes(fs);
                 }
                 any

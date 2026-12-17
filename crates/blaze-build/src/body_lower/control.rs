@@ -10,8 +10,10 @@ use blaze_typeck::{
     PatId, Stmt, StmtId, UintTy,
 };
 
-use super::{BindingTy, Lower, NonParamLocalKind, Target, ix, malformed};
-use crate::BuildError;
+use super::{
+    BindingTy, BuildError, IndexSlots, Lower, NonParamLocalKind, Target, ix, list_range, malformed, missing_record,
+    visit_extended_place, visit_extended_temps,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BindPhase {
@@ -24,10 +26,16 @@ enum BindPhase {
 // An or-pattern, its selected alternative, and the number of alternatives.
 type Choice = (PatId, usize, usize);
 
+enum PatternChildren {
+    All,
+    Selected(PatId),
+    Skip,
+}
+
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     pub(super) fn unit(&mut self, place: PlaceId, span: Span) -> Result<(), BuildError>
 using alloc: Alloc<'a> {
-        let ty = self.air.0.places[place.index()].ty;
+        let ty = self.place_row(place)?.ty;
         if !matches!(self.node(ty)?, PNode::Tuple(fields) if fields.len == 0) {
             return Err(malformed("an AIR unit expression whose destination is not unit"));
         }
@@ -69,11 +77,10 @@ using alloc: Alloc<'a> {
         } else {
             None
         };
-        let start = stmts.start as usize;
         let list = self
             .body
             .stmt_lists
-            .get(start..start + stmts.len as usize)
+            .get(list_range(stmts)?)
             .ok_or(malformed("a block's statement list"))?;
         let suffix = self.outlined_suffix(expr);
         let limit = suffix.map_or(list.len(), |(split, _)| split);
@@ -83,12 +90,15 @@ using alloc: Alloc<'a> {
             self.statement(stmt, expr)?;
             if self.body.super_lets.binary_search(&stmt).is_ok() {
                 // The enclosing expression's temporary scope now owns these entries.
-                let count = self.live.len() - first;
-                for live in &mut self.live[first..] {
+                let promoted = self.live.get_mut(first..).ok_or(malformed("a super let scope"))?;
+                let count = promoted.len();
+                for live in promoted {
                     live.super_block = Some(expr);
                 }
-                self.live[mark..].rotate_right(count);
-                for live in &mut self.live[mark..] {
+                let scope = self.live.get_mut(mark..).filter(|scope| scope.len() >= count)
+                    .ok_or(malformed("a super let enclosing scope"))?;
+                scope.rotate_right(count);
+                for live in scope {
                     live.cleanup = None;
                 }
                 mark += count;
@@ -116,7 +126,7 @@ using alloc: Alloc<'a> {
             self.run_defers(defer_mark, span)?;
             if keep_tail {
                 self.drop_range(mark, before_tail, span)?;
-                self.remove_live_range(mark, before_tail);
+                self.remove_live_range(mark, before_tail)?;
             } else {
                 self.finish_initializer(mark, self.live.len(), span)?;
             }
@@ -129,7 +139,7 @@ using alloc: Alloc<'a> {
         self.defers.truncate(defer_mark);
         if let Some(exit) = exit {
             self.targets.pop();
-            if self.has_jump(exit) {
+            if self.has_jump(exit)? {
                 self.begin(exit)?;
             }
         }
@@ -176,12 +186,13 @@ using alloc: Alloc<'a> {
         use super::DropAction;
 
         self.schedule(place, true, span)?;
-        let live = self.live.last_mut().ok_or(malformed("a missing scheduled binding"))?;
+        let live = self.live.last().ok_or(malformed("a missing scheduled binding"))?;
         let DropAction::Context { binding, .. } = live.drop else { return Ok(()) };
         let adts = self.adts;
         let Some(names) = adts.type_names() else { return Ok(()) };
-        let row = self.air.0.places[place.index()];
-        let LocalKind::Var(source) = self.air.0.locals[row.local.index()].kind else {
+        let row = self.place_row(place)?;
+        let local = self.air.0.locals.get(row.local.index()).ok_or(malformed("a contextual drop local"))?;
+        let LocalKind::Var(source) = local.kind else {
             return Err(malformed("a contextual drop without a variable"));
         };
         let pat = PatId(source);
@@ -198,8 +209,9 @@ using alloc: Alloc<'a> {
         };
         // The symbolic walk rejects every nominal field and generic parameter,
         // including ones nested inside tuples, records and arrays.
-        let value = self.ground_types[row.ty.index()];
-        let context = self.ground_types[self.air.0.locals[binding.index()].ty.index()];
+        let value = self.ground_row(row.ty)?;
+        let context = self.air.0.locals.get(binding.index()).ok_or(malformed("a drop context binding"))?;
+        let context = self.ground_row(context.ty)?;
         let backing = self.backing;
         let ground = &mut *self.subst.ground;
         let plan = plan_drop_with(
@@ -218,6 +230,7 @@ using alloc: Alloc<'a> {
             },
         );
         if plan == DropWithPlan::ElidedBumpNoDrop {
+            let live = self.live.last_mut().ok_or(malformed("a missing scheduled binding"))?;
             live.drop = DropAction::None;
         }
         Ok(())
@@ -250,8 +263,11 @@ using alloc: Alloc<'a> {
                         self.live.truncate(mark);
                         self.defers.truncate(defers);
                     } else {
-                        self.live[mark - 1..].rotate_left(1);
-                        self.finish_initializer(mark - 1, self.live.len() - 1, span)?;
+                        let start = mark.checked_sub(1).ok_or(malformed("an unscheduled let binding"))?;
+                        let scope = self.live.get_mut(start..).filter(|scope| !scope.is_empty())
+                            .ok_or(malformed("a missing let initializer scope"))?;
+                        scope.rotate_left(1);
+                        self.finish_initializer(start, self.live.len() - 1, span)?;
                     }
                 }
                 self.active_extended = outer;
@@ -283,6 +299,9 @@ using alloc: Alloc<'a> {
             self.emit(StmtKind::Goto(matched), span)?;
             self.begin(failure)?;
             self.exit_scope(mark, defers, span)?;
+            if mark > self.live.len() || defers > self.defers.len() {
+                return Err(malformed("a let-else scope outside its enclosing block"));
+            }
             let success_locals = self.live.split_off(mark);
             let success_defers = self.defers.split_off(defers);
             self.discard(otherwise)?;
@@ -310,54 +329,20 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
-    fn pattern_extends_temps(&self, pat: PatId) -> Result<bool, BuildError> {
-        match self.pat(pat)? {
-            Pat::Bind { ann, sub, .. } => {
-                if ann.by_ref.is_some() {
-                    return Ok(true);
-                }
-                sub.map_or(Ok(false), |sub| self.pattern_extends_temps(sub))
-            }
-            Pat::Tuple { elems, .. }
-            | Pat::TupleStruct { elems, .. }
-            | Pat::Slice { elems, .. }
-            | Pat::Or { alts: elems } => {
-                let pats = self
-                    .body
-                    .pat_lists
-                    .get(elems.range())
-                    .ok_or(malformed("an extending pattern list"))?;
-                for &pat in pats {
-                    if self.pattern_extends_temps(pat)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                let fields = self
-                    .body
-                    .field_pats
-                    .get(fields.range())
-                    .ok_or(malformed("an extending field pattern list"))?;
-                for field in fields {
-                    if self.pattern_extends_temps(field.pat)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            // A reference pattern does not extend its initializer. In
+    fn pattern_extends_temps(&self, root: PatId) -> Result<bool, BuildError> {
+        let mut extends = false;
+        self.walk_pattern(root, |_, form| {
+            // Reference patterns do not extend their initializer. In
             // `let &ref x = &temp()`, the initializer's borrow does that.
-            Pat::Ref { .. }
-            | Pat::Missing
-            | Pat::Wild
-            | Pat::Lit(_)
-            | Pat::NegLit(_)
-            | Pat::Path(_)
-            | Pat::Range { .. }
-            | Pat::Regex { .. } => Ok(false),
-        }
+            if matches!(form, Pat::Ref { .. }) {
+                return Ok(PatternChildren::Skip);
+            }
+            if let Pat::Bind { ann, .. } = form {
+                extends |= ann.by_ref.is_some();
+            }
+            Ok(PatternChildren::All)
+        })?;
+        Ok(extends)
     }
 
     fn extended_temps(&self, expr: ExprId, extend_place: bool) -> Result<Vec<ExprId, A>, BuildError> {
@@ -367,10 +352,10 @@ using alloc: Alloc<'a> {
             false
         };
         if extend_place {
-            crate::mono_outline::visit_extended_place(self.body, expr, &mut visit)
+            visit_extended_place(self.body, expr, &mut visit)
                 .ok_or(malformed("an extending place expression"))?;
         }
-        crate::mono_outline::visit_extended_temps(self.body, self.checked, expr, &mut visit)
+        visit_extended_temps(self.body, self.checked, expr, &mut visit)
             .ok_or(malformed("an extending expression"))?;
         Ok(extended)
     }
@@ -384,32 +369,42 @@ using alloc: Alloc<'a> {
         let extended = &self.active_extended;
         if extended.is_empty() {
             self.drop_range(start, end, span)?;
-            self.remove_live_range(start, end);
+            self.remove_live_range(start, end)?;
             return Ok(());
         }
-        let is_extended = |entry: &super::Live| {
+        let is_extended = |entry: &super::Live| -> Result<bool, BuildError> {
             // A `super let` binding promoted out of an extending block (e.g. `core::pin::pin!`)
             // survives with the enclosing `let` scope; one inside a call argument does not.
             if entry.super_block.is_some_and(|block| extended.contains(&block)) {
-                return true;
+                return Ok(true);
             }
-            let local = self.air.0.places[entry.place.index()].local;
-            matches!(self.air.0.locals[local.index()].kind,
-                LocalKind::Temp(expr) if extended.contains(&ExprId(expr)))
+            let local = self.place_row(entry.place)?.local;
+            let row = self.air.0.locals.get(local.index()).ok_or(malformed("an AIR temporary local"))?;
+            Ok(matches!(row.kind, LocalKind::Temp(expr) if extended.contains(&ExprId(expr))))
         };
         // Keep both groups in evaluation order. Only the borrowed places
         // survive the statement; sibling operands still clean up here.
         let mut entries = Vec::new_in(self.backing);
-        let temps = &self.live[start..end];
-        entries.extend(temps.iter().filter(|entry| is_extended(entry)).copied());
+        let temps = self.live.get(start..end).ok_or(malformed("an initializer scope"))?;
+        for entry in temps {
+            if is_extended(entry)? {
+                entries.push(*entry);
+            }
+        }
         let first_short = start + entries.len();
-        entries.extend(temps.iter().filter(|entry| !is_extended(entry)).copied());
-        self.live[start..end].copy_from_slice(&entries);
-        for entry in &mut self.live[start..] {
+        for entry in temps {
+            if !is_extended(entry)? {
+                entries.push(*entry);
+            }
+        }
+        let scope = self.live.get_mut(start..).ok_or(malformed("an initializer scope"))?;
+        scope.get_mut(..entries.len()).ok_or(malformed("an initializer temporary list"))?
+            .copy_from_slice(&entries);
+        for entry in scope {
             entry.cleanup = None;
         }
         self.drop_range(first_short, end, span)?;
-        self.remove_live_range(first_short, end);
+        self.remove_live_range(first_short, end)?;
         Ok(())
     }
 
@@ -425,7 +420,7 @@ using alloc: Alloc<'a> {
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         self.run_defers(defers, span)?;
         self.finish_initializer(mark, self.live.len(), span)?;
-        joined.extend_from_slice(&self.live[mark..]);
+        joined.extend_from_slice(self.live.get(mark..).ok_or(malformed("an AIR branch scope"))?);
         Ok(())
     }
 
@@ -537,7 +532,7 @@ using alloc: Alloc<'a> {
         }
         self.live.truncate(mark);
         self.defers.truncate(defers);
-        if self.has_jump(join) {
+        if self.has_jump(join)? {
             self.begin(join)?;
             self.live.extend(joined);
         }
@@ -567,7 +562,7 @@ using alloc: Alloc<'a> {
         self.live.truncate(mark);
         self.defers.truncate(defers);
         self.begin(short)?;
-        let ty = self.air.0.places[dest.index()].ty;
+        let ty = self.place_row(dest)?.ty;
         let value = self.constant(ty, ConstKind::Scalar { bits: u128::from(or) })?;
         self.assign(dest, Value::Use(value), span)?;
         self.emit(StmtKind::Goto(joined), span)?;
@@ -603,14 +598,14 @@ using alloc: Alloc<'a> {
         self.live.truncate(mark);
         self.defers.truncate(defers);
         self.targets.pop();
-        if self.has_jump(exit) {
+        if self.has_jump(exit)? {
             self.begin(exit)?;
         }
         Ok(())
     }
 
-    pub(super) fn has_jump(&self, block: Block) -> bool {
-        self.blocks[block.index()].incoming_goto
+    pub(super) fn has_jump(&self, block: Block) -> Result<bool, BuildError> {
+        Ok(self.blocks.get(block.index()).ok_or(malformed("an AIR jump block"))?.incoming_goto)
     }
 
     pub(super) fn lower_break(
@@ -665,11 +660,10 @@ using alloc: Alloc<'a> {
         let outer = self.live.len();
         let outer_defers = self.defers.len();
         let scrutinee = self.place_base(scrutinee)?;
-        let start = arms.start as usize;
         let arms = self
             .body
             .arms
-            .get(start..start + arms.len as usize)
+            .get(list_range(arms)?)
             .ok_or(malformed("AIR match arms"))?;
         let join = self.block(BlockKind::Normal)?;
         let mut joined = Vec::new_in(self.backing);
@@ -724,13 +718,13 @@ using alloc: Alloc<'a> {
             }
         }
         self.emit(StmtKind::Unreachable, span)?;
-        if self.has_jump(join) {
+        if self.has_jump(join)? {
             self.begin(join)?;
             let after_scrutinee = self.live.len();
             self.live.extend(joined);
             self.run_defers(outer_defers, span)?;
             self.drop_range(outer, after_scrutinee, span)?;
-            self.remove_live_range(outer, after_scrutinee);
+            self.remove_live_range(outer, after_scrutinee)?;
         } else {
             self.live.truncate(outer);
         }
@@ -738,23 +732,65 @@ using alloc: Alloc<'a> {
         Ok(())
     }
 
-    fn pattern_work(
-        &self, pat: PatId, work: &mut Vec<PatId, A>,
+    fn walk_pattern(
+        &self, root: PatId, mut visit: impl FnMut(PatId, Pat) -> Result<PatternChildren, BuildError>,
     ) -> Result<(), BuildError> {
-        match self.pat(pat)? {
-            Pat::Bind { sub, .. } => work.extend(sub),
-            Pat::Ref { inner, .. } => work.push(inner),
-            Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. }
-            | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => {
-                let pats = self.body.pat_lists.get(elems.range()).ok_or(malformed("an AIR pattern list"))?;
-                work.extend(pats.iter().rev().copied());
+        enum Work {
+            Enter(PatId),
+            Exit(usize),
+        }
+        // Each checked row enters once, so there are at most body.pats.len()
+        // visits. Keep the index sparse for small patterns in large bodies.
+        let mut slots = IndexSlots::new_in(self.backing);
+        let mut visited: Vec<(PatId, bool), A> = Vec::new_in(self.backing);
+        let mut work = Vec::new_in(self.backing);
+        work.push(Work::Enter(root));
+        while let Some(step) = work.pop() {
+            let pat = match step {
+                Work::Enter(pat) => pat,
+                Work::Exit(i) => {
+                    visited.get_mut(i).ok_or(malformed("an AIR pattern visit"))?.1 = false;
+                    continue;
+                }
+            };
+            let form = self.pat(pat)?;
+            let hash = u64::from(pat.0);
+            if let Some(i) = slots.find_by(&visited, hash, |row| row.0 == pat) {
+                if visited.get(i).ok_or(malformed("an AIR pattern visit"))?.1 {
+                    return Err(malformed("a cycle in an AIR pattern"));
+                }
+                // A completed subtree can be shared by multiple parents.
+                continue;
             }
-            Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                let fields = self.body.field_pats.get(fields.range()).ok_or(malformed("an AIR field pattern list"))?;
-                work.extend(fields.iter().rev().map(|field| field.pat));
+            let i = visited.len();
+            visited.push((pat, true));
+            slots.record_push(&visited, i, hash, |&(id, _)| u64::from(id.0));
+            work.push(Work::Exit(i));
+            match visit(pat, form)? {
+                PatternChildren::Skip => continue,
+                PatternChildren::Selected(child) => {
+                    work.push(Work::Enter(child));
+                    continue;
+                }
+                PatternChildren::All => {}
             }
-            Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_)
-            | Pat::Range { .. } | Pat::Regex { .. } => {}
+            match form {
+                Pat::Bind { sub, .. } => work.extend(sub.map(Work::Enter)),
+                Pat::Ref { inner, .. } => work.push(Work::Enter(inner)),
+                Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. }
+                | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => {
+                    let pats = self.body.pat_lists.get(list_range(elems)?)
+                        .ok_or(malformed("an AIR pattern list"))?;
+                    work.extend(pats.iter().rev().copied().map(Work::Enter));
+                }
+                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                    let fields = self.body.field_pats.get(list_range(fields)?)
+                        .ok_or(malformed("an AIR field pattern list"))?;
+                    work.extend(fields.iter().rev().map(|field| Work::Enter(field.pat)));
+                }
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_)
+                | Pat::Range { .. } | Pat::Regex { .. } => {}
+            }
         }
         Ok(())
     }
@@ -765,26 +801,23 @@ using alloc: Alloc<'a> {
         };
         let i = choice.iter().find(|row| row.0 == pat)
             .map(|row| row.1).ok_or(malformed("an unselected AIR or-pattern"))?;
-        self.body.pat_lists.get(alts.range()).and_then(|alts| alts.get(i)).copied()
+        self.body.pat_lists.get(list_range(alts)?).and_then(|alts| alts.get(i)).copied()
             .ok_or(malformed("an AIR or-pattern alternative"))
     }
 
     fn complete_choices(&self, root: PatId, choice: &mut Vec<Choice, A>) -> Result<(), BuildError> {
-        let mut work = Vec::new_in(self.backing);
-        work.push(root);
         let mut seen = 0;
-        while let Some(pat) = work.pop() {
-            if let Pat::Or { alts } = self.pat(pat)? {
+        self.walk_pattern(root, |pat, form| {
+            if let Pat::Or { alts } = form {
                 if seen == choice.len() {
-                    choice.push((pat, 0, alts.len as usize));
+                    let count = usize::try_from(alts.len).map_err(|_| malformed("an AIR or-pattern count"))?;
+                    choice.push((pat, 0, count));
                 }
                 seen += 1;
-                work.push(self.chosen_pattern(pat, choice)?);
-            } else {
-                self.pattern_work(pat, &mut work)?;
+                return Ok(PatternChildren::Selected(self.chosen_pattern(pat, choice)?));
             }
-        }
-        Ok(())
+            Ok(PatternChildren::All)
+        })
     }
 
     fn advance_choices(
@@ -816,20 +849,16 @@ using alloc: Alloc<'a> {
         &self, root: PatId, choice: Option<&[Choice]>,
     ) -> Result<Vec<(Name, PatId), A>, BuildError> {
         let mut bindings = Vec::new_in(self.backing);
-        let mut work = Vec::new_in(self.backing);
-        work.push(root);
-        while let Some(pat) = work.pop() {
-            let form = self.pat(pat)?;
+        self.walk_pattern(root, |pat, form| {
             if let Pat::Bind { name, .. } = form {
                 bindings.push((name, pat));
             } else if matches!(form, Pat::Or { .. }) {
                 if let Some(choice) = choice {
-                    work.push(self.chosen_pattern(pat, choice)?);
-                    continue;
+                    return Ok(PatternChildren::Selected(self.chosen_pattern(pat, choice)?));
                 }
             }
-            self.pattern_work(pat, &mut work)?;
-        }
+            Ok(PatternChildren::All)
+        })?;
         Ok(bindings)
     }
 
@@ -887,7 +916,7 @@ using alloc: Alloc<'a> {
     {
         let bindings = self.pattern_bindings(pat, None)?;
         for (i, &(name, pat)) in bindings.iter().enumerate() {
-            if let Some(&(_, first)) = bindings[..i].iter().find(|row| row.0 == name) {
+            if let Some(&(_, first)) = bindings.iter().take(i).find(|row| row.0 == name) {
                 self.bind(pat, self.binding(first)?)?;
                 continue;
             }
@@ -911,7 +940,7 @@ using alloc: Alloc<'a> {
             | Pat::Record { .. }
             | Pat::Slice { .. }
             | Pat::Range { .. } => true,
-            Pat::Path(_) if matches!(self.pat_def(pat), Some(Def::Const(_))) => {
+            Pat::Path(_) if matches!(self.pat_def(pat)?, Some(Def::Const(_))) => {
                 let ty = self.pattern_type(pat)?.air_ty();
                 !matches!(self.node(ty)?, PNode::Ref(..))
             }
@@ -929,7 +958,7 @@ using alloc: Alloc<'a> {
         }
         let matched = self.pattern_type(pat)?.air_ty();
         loop {
-            let ty = self.air.0.places[source.index()].ty;
+            let ty = self.place_row(source)?.ty;
             if ty == matched {
                 return Ok(source);
             }
@@ -943,7 +972,7 @@ using alloc: Alloc<'a> {
 
     pub(super) fn pattern_pointee(&self, ty: AirTy) -> Result<Option<blaze_typeck::PTy>, BuildError> {
         let types = self.subst.ground.view();
-        let mut ty = self.ground_types[ty.index()];
+        let mut ty = self.ground_row(ty)?;
         loop {
             let node = types.node(ty).map_err(|_| malformed("an AIR pattern source type"))?;
             if let PNode::Pat(base, _) = node {
@@ -988,11 +1017,10 @@ using alloc: Alloc<'a> {
             Pat::Bind { ann, sub, .. } => {
                 let binding_ty = self.binding_type(pat)?;
                 let ty = binding_ty.air_ty();
-                let src_ty = self.air.0.places[source.index()].ty;
+                let src_ty = self.place_row(source)?.ty;
                 let by_ref = ann.by_ref.or(if ty != src_ty {
                     if let PNode::Ref(mutbl, inner) = self.node(ty)? {
-                        let src = self.ground_types.get(src_ty.index()).ok_or(malformed("an AIR binding source type"))?;
-                        (inner == *src).then_some(mutbl)
+                        (inner == self.ground_row(src_ty)?).then_some(mutbl)
                     } else {
                         None
                     }
@@ -1003,7 +1031,7 @@ using alloc: Alloc<'a> {
                     // The guard sees the matched place through a shared loan. A failing
                     // guard never moves the place or gives the arm a value to drop.
                     (BindPhase::Guard, None) => {
-                        let source_ty = self.ground_types[src_ty.index()];
+                        let source_ty = self.ground_row(src_ty)?;
                         let ref_ty = self.new_type(PNode::Ref(Mutbl::Not, source_ty))?;
                         let reference = self.local(ref_ty, NonParamLocalKind::Temp(pat.0), false)?;
                         self.schedule(reference, true, span)?;
@@ -1013,7 +1041,9 @@ using alloc: Alloc<'a> {
                         source
                     }
                     (BindPhase::Commit, Some(_)) => source,
-                    (_, mode) => {
+                    (BindPhase::Immediate | BindPhase::Existing, None | Some(_))
+                    | (BindPhase::Guard, Some(_))
+                    | (BindPhase::Commit, None) => {
                         let dest = if phase == BindPhase::Existing {
                             self.binding(pat)?
                         } else {
@@ -1021,7 +1051,7 @@ using alloc: Alloc<'a> {
                             self.schedule_binding(dest, span)?;
                             dest
                         };
-                        if let Some(mutbl) = mode {
+                        if let Some(mutbl) = by_ref {
                             let wide = if mutbl == Mutbl::Not {
                                 self.transparent_wide_source(source)?
                             } else {
@@ -1038,7 +1068,7 @@ using alloc: Alloc<'a> {
                             self.assign(dest, Value::Use(self.consume(source)?), span)?;
                         }
                         self.bind(pat, dest)?;
-                        if mode.is_some() { source } else { dest }
+                        if by_ref.is_some() { source } else { dest }
                     }
                 };
                 if let Some(sub) = sub {
@@ -1068,29 +1098,29 @@ using alloc: Alloc<'a> {
         }
     }
 
-    fn transparent_wide_source(&self, mut source: PlaceId) -> Result<Option<PlaceId>, BuildError> {
-        let row = self.air.0.places[source.index()];
+    fn transparent_wide_source(&self, source: PlaceId) -> Result<Option<PlaceId>, BuildError> {
+        let mut row = self.place_row(source)?;
         if !matches!(self.node(row.ty)?, PNode::Slice(_) | PNode::Str | PNode::Dynamic(_)) {
             return Ok(None);
         }
         // Transparent, zero-offset tail fields preserve both words of a shared reference.
-        while let Some(parent) = self.air.0.places[source.index()].parent {
-            let row = self.air.0.places[source.index()];
-            let parent_ty = self.air.0.places[parent.index()].ty;
-            let edge = (row.projection, self.node(parent_ty)?);
+        while let Some(parent) = row.parent {
+            let parent_row = self.place_row(parent)?;
+            let edge = (row.projection, self.node(parent_row.ty)?);
             if matches!(edge, (Some(Proj::Deref), PNode::Ref(Mutbl::Not, _))) {
                 return Ok(Some(parent));
             }
             if let (Some(Proj::Field(index)), PNode::Adt(item, _)) = edge {
                 let repr = self.adts.facts().repr(item)
-                    .map_err(|missing| BuildError::MissingRecord { item: missing.item })?;
+                    .map_err(missing_record)?;
                 let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+                let end = index.checked_add(1).ok_or(malformed("an AIR tail field index"))?;
                 if !repr.transparent || adt.kind != AdtKind::Struct
-                    || adt.variants.first().is_none_or(|variant| index + 1 != variant.fields.len)
+                    || adt.variants.first().is_none_or(|variant| end != variant.fields.len)
                 {
                     return Ok(None);
                 }
-                source = parent;
+                row = parent_row;
             } else {
                 return Ok(None);
             }
@@ -1103,14 +1133,20 @@ using alloc: Alloc<'a> {
         self.check_type(ty).map(BindingTy::from_checked)
     }
 
-    fn pat_def(&self, pat: PatId) -> Option<Def> {
+    fn pat_def(&self, pat: PatId) -> Result<Option<Def>, BuildError> {
         let rows = self.checked.pat_defs.column::<0>();
         let row = rows.partition_point(|&p| p < pat);
-        (rows.get(row) == Some(&pat)).then(|| self.checked.pat_defs.column::<1>()[row])
+        if rows.get(row) != Some(&pat) {
+            return Ok(None);
+        }
+        let def = self.checked.pat_defs.column::<1>().get(row).copied()
+            .ok_or(malformed("an AIR pattern definition without a value"))?;
+        Ok(Some(def))
     }
 
-    fn ctor(&self, pat: PatId) -> Option<(blaze_typeck::ItemKey, u32)> {
-        match self.pat_def(pat)? {
+    fn ctor(&self, pat: PatId) -> Result<Option<(blaze_typeck::ItemKey, u32)>, BuildError> {
+        let Some(def) = self.pat_def(pat)? else { return Ok(None) };
+        Ok(match def {
             Def::Adt(adt) => Some((adt, 0)),
             Def::Ctor { adt, variant, .. } => Some((adt, variant)),
             Def::Fn(_)
@@ -1121,7 +1157,7 @@ using alloc: Alloc<'a> {
             | Def::Prim(_)
             | Def::SelfTy
             | Def::Alias(_) => None,
-        }
+        })
     }
 
     fn test_pattern(
@@ -1182,7 +1218,7 @@ using alloc: Alloc<'a> {
                 }
             }
             Pat::Or { alts } if choice.is_empty() => {
-                let alts = self.body.pat_lists.get(alts.range()).filter(|alts| !alts.is_empty())
+                let alts = self.body.pat_lists.get(list_range(alts)?).filter(|alts| !alts.is_empty())
                     .ok_or(malformed("an AIR or-pattern list"))?;
                 let done = self.block(BlockKind::Normal)?;
                 for (i, &alt) in alts.iter().enumerate() {
@@ -1199,9 +1235,9 @@ using alloc: Alloc<'a> {
                 let selected = self.chosen_pattern(pat, choice)?;
                 self.test_pattern(selected, source, fail, expr, choice)?;
             }
-            Pat::Path(_) if matches!(self.pat_def(pat), Some(Def::Const(_))) => {
+            Pat::Path(_) if matches!(self.pat_def(pat)?, Some(Def::Const(_))) => {
                 let rhs = self.pattern_const(pat, source)?;
-                let ty = self.operand_type(rhs);
+                let ty = self.operand_type(rhs)?;
                 if !self.adts.symbolic_air() && matches!(self.node(ty)?, PNode::Float(_)) {
                     self.reject_nan_pattern(pat, ty)?;
                 }
@@ -1210,15 +1246,15 @@ using alloc: Alloc<'a> {
                 self.compare_pattern_places(pat, source, rhs_place, fail, expr, 0)?;
             }
             Pat::Path(_) | Pat::Struct { .. } | Pat::TupleStruct { .. } => {
-                let (item, variant) = self.ctor(pat).ok_or(BuildError::UnsupportedPat {
+                let (item, variant) = self.ctor(pat)?.ok_or(BuildError::UnsupportedPat {
                     pat,
                     what: "an unresolved constructor pattern in AIR",
                 })?;
                 let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
                 if adt.kind == AdtKind::Enum {
-                    let discr = self.variant_discriminant(item, variant)?;
+                    let discr = self.variant_discriminant(item, variant, adt.variants.len())?;
                     let tag = self.enum_discriminant(expr, source, item)?;
-                    let ty = self.operand_type(tag);
+                    let ty = self.operand_type(tag)?;
                     let bits = self.constant(ty, ConstKind::Scalar { bits: discr })?;
                     let cond = self.test_value(expr, BinOp::Eq, tag, bits)?;
                     self.test_switch(cond, 0, fail, span)?;
@@ -1236,7 +1272,8 @@ using alloc: Alloc<'a> {
                 let len_ty = self.new_type(PNode::Uint(blaze_typeck::UintTy::Usize))?;
                 let len = self.temp(len_ty, expr)?;
                 self.assign(len, Value::Len(source), span)?;
-                let count = elems.len - u32::from(rest.is_some());
+                let count = elems.len.checked_sub(u32::from(rest.is_some()))
+                    .ok_or(malformed("a rest pattern in an empty slice pattern"))?;
                 let count = self.constant(len_ty, ConstKind::Scalar { bits: u128::from(count) })?;
                 let op = if rest.is_some() { BinOp::Ge } else { BinOp::Eq };
                 let cond = self.test_value(expr, op, Operand::Copy(len), count)?;
@@ -1257,7 +1294,7 @@ using alloc: Alloc<'a> {
         lit: Lit,
     ) -> Result<Operand, BuildError>
 using alloc: Alloc<'a> {
-        let ty = self.air.0.places[source.index()].ty;
+        let ty = self.place_row(source)?.ty;
         let neg = matches!(self.pat(pat)?, Pat::NegLit(_));
         let owner = self.body.owner;
         let missing = BuildError::NoPatValue { pat };
@@ -1292,10 +1329,10 @@ using alloc: Alloc<'a> {
 
     fn pattern_const(&mut self, pat: PatId, source: PlaceId) -> Result<Operand, BuildError>
 using alloc: Alloc<'a> {
-        let Some(Def::Const(key)) = self.pat_def(pat) else {
+        let Some(Def::Const(key)) = self.pat_def(pat)? else {
             return Err(malformed("an AIR pattern constant without a definition"));
         };
-        let ty = self.air.0.places[source.index()].ty;
+        let ty = self.place_row(source)?.ty;
         let args = self.ground_args(self.checked.pat_const_args_of(pat).unwrap_or(List::EMPTY))?;
         let kind = ConstKind::Item {
             item: self.item(key, ref_kind::CONST)?,
@@ -1305,7 +1342,7 @@ using alloc: Alloc<'a> {
     }
 
     fn reject_nan_pattern(&mut self, pat: PatId, ty: AirTy) -> Result<(), BuildError> {
-        let Some(Def::Const(item)) = self.pat_def(pat) else {
+        let Some(Def::Const(item)) = self.pat_def(pat)? else {
             return Err(malformed("an AIR float pattern without its constant"));
         };
         let args = self.ground_args(self.checked.pat_const_args_of(pat).unwrap_or(List::EMPTY))?;
@@ -1325,7 +1362,8 @@ using alloc: Alloc<'a> {
         let bytes = record.alloc(0).and_then(|row| row.bytes.get(..width / 8))
             .ok_or(malformed("an AIR float pattern constant without its bytes"))?;
         let mut word = [0; 16];
-        word[..bytes.len()].copy_from_slice(bytes);
+        word.get_mut(..bytes.len()).ok_or(malformed("an oversized AIR float pattern"))?
+            .copy_from_slice(bytes);
         let magnitude = u128::from_le_bytes(word) & ((1u128 << (width - 1)) - 1);
         let infinity = ((1u128 << (width - fraction - 1)) - 1) << fraction;
         if magnitude > infinity {
@@ -1339,7 +1377,7 @@ using alloc: Alloc<'a> {
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let adts = self.adts;
         let bytes = adts.str_pat(self.body.owner, self.body.source_pat(pat)).ok_or(BuildError::NoPatValue { pat })?;
-        let ty = self.air.0.places[source.index()].ty;
+        let ty = self.place_row(source)?.ty;
         let ty = if let Some(inner) = self.pattern_pointee(ty)? {
             let inner = self.air_type(inner)?;
             source = self.project(source, Proj::Deref, inner)?;
@@ -1359,7 +1397,7 @@ using alloc: Alloc<'a> {
         let span = self.pat_span(pat);
         let length = self.pattern_len(source, expr, span)?;
         let expected = self.constant(
-            self.operand_type(length), ConstKind::Scalar { bits: bytes.len() as u128 },
+            self.operand_type(length)?, ConstKind::Scalar { bits: bytes.len() as u128 },
         )?;
         let matches = self.test_value(expr, BinOp::Eq, length, expected)?;
         self.test_switch(matches, 0, fail, span)?;
@@ -1388,7 +1426,7 @@ using alloc: Alloc<'a> {
         if depth == 128 {
             return Err(BuildError::UnsupportedPat { pat, what: "a constant pattern whose comparison exceeds 128 structural levels" });
         }
-        let ty = self.air.0.places[lhs.index()].ty;
+        let ty = self.place_row(lhs)?.ty;
         let span = self.pat_span(pat);
         match self.node(ty)? {
             PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Pat(..) => {
@@ -1426,15 +1464,14 @@ using alloc: Alloc<'a> {
                         let cond = self.test_value(expr, BinOp::Eq, left_tag, right_tag)?;
                         self.test_switch(cond, 0, fail, span)?;
                         let done = self.block(BlockKind::Normal)?;
-                        let missing = |m: crate::layout::Missing| BuildError::MissingRecord { item: m.item };
-                        let repr = self.adts.facts().repr(item).map_err(missing)?;
+                        let repr = self.adts.facts().repr(item).map_err(missing_record)?;
                         let mut prev = None;
                         for (i, variant) in adt.variants.iter().enumerate() {
                             let i = ix(i)?;
-                            let written = self.adts.facts().discriminant(item, i).map_err(missing)?;
+                            let written = self.adts.facts().discriminant(item, i).map_err(missing_record)?;
                             let discr = repr.next_discriminant(prev, written).map_err(malformed)?;
                             prev = Some(discr);
-                            let bits = self.constant(self.operand_type(left_tag), ConstKind::Scalar { bits: discr.cast_unsigned() })?;
+                            let bits = self.constant(self.operand_type(left_tag)?, ConstKind::Scalar { bits: discr.cast_unsigned() })?;
                             let next = self.block(BlockKind::Normal)?;
                             let cond = self.test_value(expr, BinOp::Eq, left_tag, bits)?;
                             self.test_switch(cond, 0, next, span)?;
@@ -1479,7 +1516,7 @@ using alloc: Alloc<'a> {
         let right_count = self.pattern_len(rhs, expr, span)?;
         let same = self.test_value(expr, BinOp::Eq, count, right_count)?;
         self.test_switch(same, 0, fail, span)?;
-        let usize_ty = self.operand_type(count);
+        let usize_ty = self.operand_type(count)?;
         let index = self.local(usize_ty, NonParamLocalKind::Temp(expr.0), true)?;
         let zero = self.constant(usize_ty, ConstKind::Scalar { bits: 0 })?;
         self.assign(index, Value::Use(zero), span)?;
@@ -1490,7 +1527,7 @@ using alloc: Alloc<'a> {
         let at = Operand::Copy(index);
         let more = self.test_value(expr, BinOp::Lt, at, count)?;
         self.test_switch(more, 0, done, span)?;
-        let proj = Proj::Index(self.air.0.places[index.index()].local);
+        let proj = Proj::Index(self.place_row(index)?.local);
         let lhs = self.project(lhs, proj, item)?;
         let rhs = self.project(rhs, proj, item)?;
         self.compare_pattern_places(pat, lhs, rhs, fail, expr, depth)?;
@@ -1506,7 +1543,7 @@ using alloc: Alloc<'a> {
         source: PlaceId,
     ) -> Result<blaze_own::Vec<(PatId, PlaceId), A>, BuildError>
 using alloc: Alloc<'a> {
-        let ty = self.air.0.places[source.index()].ty;
+        let ty = self.place_row(source)?.ty;
         let mut out = blaze_own::Vec::new_in(self.backing);
         match self.pat(pat)? {
             Pat::Ref { inner, .. } => {
@@ -1522,7 +1559,7 @@ using alloc: Alloc<'a> {
                     (fields.len, 0)
                 } else if let PNode::Adt(item, _) = node {
                     let (_, variant) =
-                        self.ctor(pat).ok_or(malformed("a tuple constructor pattern"))?;
+                        self.ctor(pat)?.ok_or(malformed("a tuple constructor pattern"))?;
                     let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
                     (
                         adt.variants
@@ -1536,16 +1573,20 @@ using alloc: Alloc<'a> {
                     return Err(malformed("a tuple pattern's aggregate type"));
                 };
                 let src = self.variant_place(source, variant)?;
-                let start = elems.start as usize;
                 let pats = self
                     .body
                     .pat_lists
-                    .get(start..start + elems.len as usize)
+                    .get(list_range(elems)?)
                     .ok_or(malformed("a tuple pattern list"))?;
+                let skipped = count.checked_sub(elems.len)
+                    .ok_or(malformed("a tuple pattern with too many fields"))?;
+                if rest.is_some_and(|rest| rest > elems.len) {
+                    return Err(malformed("a rest outside its tuple pattern"));
+                }
                 for (i, &child) in pats.iter().enumerate() {
                     let i = ix(i)?;
-                    let index =
-                        if rest.is_some_and(|rest| i >= rest) { count - elems.len + i } else { i };
+                    // i < elems.len, so the shifted index is strictly below count.
+                    let index = if rest.is_some_and(|rest| i >= rest) { skipped + i } else { i };
                     let ty = self.field_type(ty, variant, index)?;
                     out.push((child, self.project(src, Proj::Field(index), ty)?));
                 }
@@ -1564,7 +1605,7 @@ using alloc: Alloc<'a> {
                     (0, copied)
                 } else if let PNode::Adt(item, _) = node {
                     let (_, variant) =
-                        self.ctor(pat).ok_or(malformed("a brace pattern constructor"))?;
+                        self.ctor(pat)?.ok_or(malformed("a brace pattern constructor"))?;
                     let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
                     let range = adt
                         .variants
@@ -1583,11 +1624,10 @@ using alloc: Alloc<'a> {
                     return Err(malformed("a brace pattern of non-aggregate type"));
                 };
                 let src = self.variant_place(source, variant)?;
-                let start = fields.start as usize;
                 let fields = self
                     .body
                     .field_pats
-                    .get(start..start + fields.len as usize)
+                    .get(list_range(fields)?)
                     .ok_or(malformed("brace pattern fields"))?;
                 for field in fields {
                     let index = names
@@ -1605,12 +1645,14 @@ using alloc: Alloc<'a> {
                 } else {
                     return Err(malformed("an AIR slice pattern of non-slice type"));
                 };
-                let start = elems.start as usize;
                 let pats = self
                     .body
                     .pat_lists
-                    .get(start..start + elems.len as usize)
+                    .get(list_range(elems)?)
                     .ok_or(malformed("slice pattern elements"))?;
+                if rest.is_some_and(|rest| rest >= elems.len) {
+                    return Err(malformed("a rest outside its slice pattern"));
+                }
                 let min_length = elems.len - u32::from(rest.is_some());
                 for (j, &child) in pats.iter().enumerate() {
                     let j = ix(j)?;

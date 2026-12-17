@@ -11,6 +11,7 @@
 
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
+#![forbid(unsafe_code)]
 
 use core::{alloc::Allocator, fmt};
 
@@ -219,10 +220,14 @@ pub fn analyze_in<A: Allocator + Clone>(
         path.clear();
         let mut current = (i, row);
         let direct = loop {
+            // Both the seed and by_thread entries use waits.enumerate() indices.
+            // The first pass inserted one visit per row, even for duplicate marks.
             let visit = &mut visits[current.0];
             match *visit {
                 Visit::Finished(direct) => break direct,
                 Visit::Walking(start) => {
+                    // Only this walk has Walking entries. Each recorded the length
+                    // immediately before pushing its row, and the path only grows.
                     let members = &path[start..];
                     if members.iter().all(|(_, member)| member.deadline_ns.is_none())
                         && members.iter().any(|(_, member)| old(member))

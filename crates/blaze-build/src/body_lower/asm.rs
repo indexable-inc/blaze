@@ -7,8 +7,7 @@ use blaze_lir::func::{AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, RefKin
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::{AsmKind, AsmPiece, AsmReg, Def, Expr, ExprId, List, PNode, UnOp};
 
-use super::{Lower, ix, malformed};
-use crate::{BuildError, Instance};
+use super::{BuildError, Instance, Lower, ix, malformed};
 
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     pub(super) fn inline_asm(
@@ -28,22 +27,22 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let pieces = self
             .body
             .asm_pieces
-            .get(pieces.range())
+            .get(super::list_range(pieces)?)
             .ok_or(malformed("AIR assembly template pieces"))?;
         let operands = self
             .body
             .asm_operands
-            .get(operands.range())
+            .get(super::list_range(operands)?)
             .ok_or(malformed("AIR assembly operands"))?;
         let clobbers = self
             .body
             .asm_clobbers
-            .get(clobbers.range())
+            .get(super::list_range(clobbers)?)
             .ok_or(malformed("AIR assembly clobber list"))?;
         let text = self.body.asm_text.as_bytes();
         let text_range = |first: u32, len: u32| {
             let first = first as usize;
-            text.get(first..first + len as usize).ok_or(malformed("AIR assembly text range"))
+            text.get(first..).and_then(|tail| tail.get(..len as usize)).ok_or(malformed("AIR assembly text range"))
         };
         let options = u32::from(options);
         let mark = self.expr_scratch.operands.len();
@@ -180,19 +179,19 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     /// Keep a projected output's address components at the time its operand is evaluated.
     fn asm_output_place(&mut self, place: PlaceId, expr: ExprId) -> Result<PlaceId, BuildError>
     using alloc: Alloc<'a> {
-        let row = self.air.0.places[place.index()];
+        let row = self.place_row(place)?;
         let (Some(parent), Some(projection)) = (row.parent, row.projection) else {
             return Ok(place);
         };
         if matches!(projection, Proj::DerefBox) {
-            let pointee = self.ground_types[row.ty.index()];
+            let pointee = self.ground_row(row.ty)?;
             let ptr = self.new_type(PNode::Ptr(blaze_typeck::Mutbl::Mut, pointee))?;
             let saved = self.temp(ptr, expr)?;
             self.assign(saved, Value::RawAddress { place, mutable: true }, self.span(expr))?;
             return self.project(saved, Proj::Deref, row.ty);
         }
         let snapshot = |this: &mut Self, source: PlaceId| {
-            let ty = this.air.0.places[source.index()].ty;
+            let ty = this.place_row(source)?.ty;
             let saved = this.temp(ty, expr)?;
             this.assign(saved, Value::Use(Operand::Copy(source)), this.span(expr))?;
             Ok::<_, BuildError>(saved)
@@ -206,9 +205,10 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             Proj::Index(index) => {
                 let source = self.root_place(index)?;
                 let saved = snapshot(self, source)?;
-                Proj::Index(self.air.0.places[saved.index()].local)
+                Proj::Index(self.place_row(saved)?.local)
             }
-            other => other,
+            Proj::Field(_) | Proj::Fields(_) | Proj::Deref | Proj::DerefBox
+            | Proj::ConstIndex { .. } | Proj::Subslice { .. } | Proj::Downcast(_) => projection,
         };
         self.project(parent, projection, row.ty)
     }

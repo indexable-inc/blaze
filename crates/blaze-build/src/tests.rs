@@ -3773,6 +3773,7 @@ type PlacedFns<A> = blaze_own::Vec<(ItemKey, Option<List>, blaze_launch_rt::exec
 
 /// [`run_native_with`], placing the vtables each fn names from `tables`.
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "invoke the mapped no-argument entry with its integer return ABI")]
 fn run_native_vt(host: &[(ItemKey, u64)], fns: &[(ItemKey, Option<List>, &Built<Global>)], tables: Option<&mut Tables<'_>>) -> u64 {
     let placed = place_native_vt(host, fns, tables, Global);
     let (_, _, entry) = placed.last().expect("one fn to run");
@@ -4293,6 +4294,7 @@ std::thread_local! {
 
 /// `<G as Drop>::drop(&mut self)` on the host: logs `self.x` (G's only field, at offset 0).
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "read the live G passed by drop glue")]
 extern "C" fn host_g_drop(g: *mut i32) {
     // SAFETY: the emitted glue passes the address of a live `G`, whose `x: i32` is at 0.
     let x = unsafe { *g };
@@ -4301,6 +4303,7 @@ extern "C" fn host_g_drop(g: *mut i32) {
 
 /// `<R as Drop>::drop(&mut self)` on the host: logs `*self.r` (R's only field, `&i32`).
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "follow the live reference passed by drop glue")]
 extern "C" fn host_r_drop(r: *mut *const i32) {
     // SAFETY: the emitted glue passes the address of a live `R`, whose `r: &i32` is at 0 and
     // points to a local of `main`, alive until `main` returns.

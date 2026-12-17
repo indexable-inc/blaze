@@ -73,7 +73,7 @@ fn check(bytes: &[u8], most: u32) -> Result<(), PathError> {
     if bytes.is_empty() {
         return Ok(());
     }
-    if bytes[0] == b'/' {
+    if bytes.first() == Some(&b'/') {
         return Err(PathError::Absolute);
     }
     for segment in bytes.split(|b| *b == b'/') {

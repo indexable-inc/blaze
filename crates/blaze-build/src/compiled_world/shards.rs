@@ -160,7 +160,7 @@ fn decode_header(body: &[u8], tag: [u8; 8]) -> Result<ItemShardHeader, ShardErro
         delta_table_off,
         payload_off,
         total_bytes,
-        content_hash: body[32..HEADER].try_into().expect("32 checksum bytes"),
+        content_hash: *body[32..].first_chunk::<32>().ok_or(ShardError::HeaderBounds)?,
     })
 }
 
@@ -300,10 +300,11 @@ impl<'a> ItemShardView<'a> {
         payload: &[u8],
         alloc: A,
     ) -> Result<ItemShardBuf<A>, ShardError> {
-        let mut items = Vec::with_capacity_in(self.header.item_count as usize, alloc);
+        let mut items = Vec::new_in(alloc);
+        items.try_reserve_exact(self.header.item_count as usize).map_err(|_| ShardError::Overflow)?;
         let mut found = false;
         for i in 0..self.header.item_count {
-            let mut item = self.item(i).expect("validated shard row");
+            let mut item = self.item(i).ok_or(ShardError::PayloadBounds)?;
             if item.key == key {
                 found = true;
                 item = ShardItem { key, content_hash, payload };
@@ -456,13 +457,18 @@ impl<A: Allocator + Copy> ShardSet<A> {
         if !count.is_power_of_two() {
             return Err(ShardError::InvalidPartition { index: 0, count });
         }
-        let mut views = Vec::with_capacity_in(shards.len(), alloc);
+        // A directory of decoded rows can exceed host capacity even when the
+        // input slice of frame references fits.
+        let mut views = Vec::new_in(alloc);
+        views.try_reserve_exact(shards.len()).map_err(|_| ShardError::Overflow)?;
         for &bytes in shards {
             views.push(ItemShardView::from_bytes(bytes)?);
         }
         views.sort_unstable_by_key(|view| view.header.shard_index);
-        let mut shards = Vec::with_capacity_in(views.len(), alloc);
-        let mut indices = Vec::with_capacity_in(views.len(), alloc);
+        let mut shards = Vec::new_in(alloc);
+        let mut indices = Vec::new_in(alloc);
+        shards.try_reserve_exact(views.len()).map_err(|_| ShardError::Overflow)?;
+        indices.try_reserve_exact(views.len()).map_err(|_| ShardError::Overflow)?;
         for view in views {
             let header = view.header;
             // Validated rows hash to their shard, so unique slots also
@@ -472,7 +478,7 @@ impl<A: Allocator + Copy> ShardSet<A> {
             }
             let mut index = ShardIndex::empty_in(count, header.item_count as usize, alloc)?;
             for i in 0..header.item_count {
-                let item = view.item(i).expect("validated shard row");
+                let item = view.item(i).ok_or(ShardError::PayloadBounds)?;
                 index.insert(item.key, item.content_hash)?;
             }
             indices.push(index);
@@ -508,12 +514,20 @@ impl<A: Allocator + Copy> ShardSet<A> {
             return Err(ShardError::DuplicateItem(pair[0].key));
         }
 
-        let mut edits = Vec::new_in(alloc);
+        let edit_count = plan.added_items.len()
+            .checked_add(plan.changed_items.len())
+            .and_then(|n| n.checked_add(plan.removed_items.len()))
+            .ok_or(ShardError::Overflow)?;
+        if plan.dirty_shards.len() > edit_count || plan.dirty_shards.len() > self.shards.len() {
+            return Err(ShardError::InvalidDelta);
+        }
         for keys in [&plan.added_items, &plan.changed_items, &plan.removed_items] {
             if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
                 return Err(ShardError::InvalidDelta);
             }
         }
+        let mut edits = Vec::new_in(alloc);
+        edits.try_reserve_exact(edit_count).map_err(|_| ShardError::Overflow)?;
         let upsert = |key| {
             supplied
                 .binary_search_by_key(&key, |item| item.key)
@@ -537,22 +551,32 @@ impl<A: Allocator + Copy> ShardSet<A> {
             return Err(ShardError::InvalidDelta);
         }
 
-        let mut staged = Vec::with_capacity_in(plan.dirty_shards.len(), alloc);
+        let mut staged = Vec::new_in(alloc);
+        staged.try_reserve_exact(plan.dirty_shards.len()).map_err(|_| ShardError::Overflow)?;
         for group in edits.chunk_by(|a, b| a.0 == b.0) {
             let id = group[0].0;
             if plan.dirty_shards.get(staged.len()) != Some(&id) {
                 return Err(ShardError::InvalidDelta);
             }
             let view = self.shards[id.0 as usize].view();
-            let mut items = Vec::with_capacity_in(view.header.item_count as usize, alloc);
-            let mut old = (0..view.header.item_count)
-                .map(|i| view.item(i).expect("validated shard row"))
-                .peekable();
+            let mut items = Vec::new_in(alloc);
+            let added = group.iter().filter(|entry| matches!(entry.2, ShardEdit::Add(_))).count();
+            let size = (view.header.item_count as usize)
+                .checked_add(added).ok_or(ShardError::Overflow)?;
+            items.try_reserve_exact(size).map_err(|_| ShardError::Overflow)?;
+            let mut rows = (0..view.header.item_count)
+                .map(|i| view.item(i).ok_or(ShardError::PayloadBounds));
+            let mut old = rows.next().transpose()?;
             for &(_, key, edit) in group {
-                while let Some(item) = old.next_if(|item| item.key < key) {
+                while let Some(item) = old.filter(|item| item.key < key) {
                     items.push(item);
+                    old = rows.next().transpose()?;
                 }
-                match (edit, old.next_if(|item| item.key == key)) {
+                let prior = old.filter(|item| item.key == key);
+                if prior.is_some() {
+                    old = rows.next().transpose()?;
+                }
+                match (edit, prior) {
                     (ShardEdit::Add(item), None) => items.push(item),
                     (ShardEdit::Change(item), Some(prev)) => {
                         if prev.content_hash == item.content_hash {
@@ -568,6 +592,9 @@ impl<A: Allocator + Copy> ShardSet<A> {
                 }
             }
             items.extend(old);
+            for row in rows {
+                items.push(row?);
+            }
             let index = ShardIndex::from_items_in(count, &items, alloc)?;
             let shard = encode_shard(id.0, count, &items, TAG, &[], alloc)?;
             staged.push((id, index, shard));
@@ -785,7 +812,7 @@ impl ToolchainShard {
         for &(id, generation, image) in rows {
             bytes.extend_from_slice(&id.0);
             bytes.extend_from_slice(&generation.0);
-            let len = u32::try_from(image.len()).expect("checked image length");
+            let len = u32::try_from(image.len()).map_err(|_| ShardError::Overflow)?;
             bytes.extend_from_slice(&len.to_le_bytes());
             bytes.extend_from_slice(image);
         }
@@ -805,8 +832,9 @@ impl ToolchainShard {
         while !tail.is_empty() {
             let (header, rest) =
                 tail.split_first_chunk::<{ Self::ROW_HEADER }>().ok_or(ShardError::HeaderBounds)?;
-            let id = ContentId(header[..32].try_into().expect("fixed identity"));
-            let generation = ContentId(header[32..64].try_into().expect("fixed generation"));
+            let (id, rest_header) = header.split_first_chunk::<32>().ok_or(ShardError::HeaderBounds)?;
+            let id = ContentId(*id);
+            let generation = ContentId(*rest_header.first_chunk::<32>().ok_or(ShardError::HeaderBounds)?);
             if rows.last().is_some_and(|(old, _, _)| *old >= id) {
                 return Err(ShardError::UnsortedKeys);
             }
@@ -815,6 +843,7 @@ impl ToolchainShard {
                 return Err(ShardError::PayloadBounds);
             }
             let start = bytes.len() - rest.len();
+            rows.try_reserve(1).map_err(|_| ShardError::Overflow)?;
             rows.push((id, generation, start..start + len));
             tail = &rest[len..];
         }
@@ -905,14 +934,12 @@ impl<'a> ShardImportTable<'a> {
     }
 
     pub fn get(&self, index: usize) -> Option<ShardImportEntry> {
-        if index >= self.len() {
-            return None;
-        }
-        let start = index * IMPORT_STRIDE;
-        let row = &self.bytes[start..start + IMPORT_STRIDE];
+        let start = index.checked_mul(IMPORT_STRIDE)?;
+        let row = self.bytes.get(start..)?.first_chunk::<IMPORT_STRIDE>()?;
+        let (source, rest) = row.split_first_chunk::<32>()?;
         Some(ShardImportEntry {
-            source_shard: row[..32].try_into().expect("32 shard bytes"),
-            item_key: u128::from_le_bytes(row[32..48].try_into().expect("16 key bytes")),
+            source_shard: *source,
+            item_key: u128::from_le_bytes(*rest.first_chunk::<16>()?),
             local_slot: word(row, 48),
             kind: u16::from_le_bytes([row[52], row[53]]),
             flags: u16::from_le_bytes([row[54], row[55]]),

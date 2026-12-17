@@ -606,11 +606,12 @@ pub(super) fn mark_array_ty<A: Allocator>(bits: &mut blaze_own::Vec<u64, A>, ty:
 }
 
 impl<A: Allocator + Copy> DirectHints<'_, A> {
-    fn collect(air: &StageInput<'_>, alloc: A) -> Self {
+    fn collect(air: &StageInput<'_>, alloc: A) -> Result<Self, BuildError> {
         let mut ground_to_air = PtyMap::new_in(alloc);
         // Insert in reverse so the first AIR index wins for duplicate ground types.
         for (idx, &ty) in air.ground_types.iter().enumerate().rev() {
-            ground_to_air.set(ty, AirTy(idx as u32));
+            let index = u32::try_from(idx).map_err(|_| BuildError::Malformed { what: "an AIR type index past u32" })?;
+            ground_to_air.set(ty, AirTy(index));
         }
         let mut array_literal_tys = blaze_own::Vec::new_in(alloc);
         let view = air.body.view();
@@ -622,12 +623,12 @@ impl<A: Allocator + Copy> DirectHints<'_, A> {
                 mark_array_ty(&mut array_literal_tys, ty);
             }
         }
-        Self {
+        Ok(Self {
             hints: LoweringHints::default(),
             ground_to_air,
             array_literal_tys,
             drop_answers: PtyMap::new_in(alloc),
-        }
+        })
     }
 }
 
@@ -727,7 +728,10 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             .filter(|c| c.plan.do_machine.is_none())
             .map(|c| Local(c.plan.state_param + 1));
         let DirectHints { hints, ground_to_air, array_literal_tys, drop_answers } =
-            direct.unwrap_or_else(|| DirectHints::collect(air, alloc));
+            match direct {
+                Some(hints) => hints,
+                None => DirectHints::collect(air, alloc)?,
+            };
         let drops = drop_lower::analyze_with_coroutine(
             body,
             air.ground_types,
@@ -798,7 +802,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let mut selected = None;
         if let Some(entry) = self.entry {
             if entry.item == crate::MONO_OUTLINE_ITEM {
-                selected = Some((entry, view.locals[0].ty, Boundary::Entry));
+                let local = view.locals.first().ok_or(BuildError::Malformed { what: "an outline without a return local" })?;
+                selected = Some((entry, local.ty, Boundary::Entry));
             }
         }
         for index in 0..view.stmt_len() {
@@ -818,7 +823,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             if selected.is_some() {
                 return Err(BuildError::Malformed { what: "multiple value-producing outline boundaries" });
             }
-            selected = Some((instance, view.places[dest.index()].ty, Boundary::Call { statement: index as u32 }));
+            let place = view.places.get(dest.index()).ok_or(BuildError::Malformed { what: "an invalid outline destination" })?;
+            let statement = u32::try_from(index).map_err(|_| BuildError::Malformed { what: "an outline statement past u32" })?;
+            selected = Some((instance, place.ty, Boundary::Call { statement }));
         }
         let Some((instance, ty, boundary)) = selected else { return Ok(None) };
         let result = self.ground_ty(ty).ok_or(BuildError::Malformed {
@@ -872,6 +879,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 Some(Boundary::Call { statement: original }) if statement as usize == view.stmt_len() => original,
                 Some(Boundary::Call { .. } | Boundary::Entry) | None => statement,
             };
+            if source as usize >= view.stmt_len() {
+                return Err(BuildError::Malformed { what: "a caller location outside the statement table" });
+            }
             let row = view.statement_at(source as usize);
             let site = match row.kind {
                 StmtKind::DropPlace { .. } => {
@@ -943,7 +953,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn storage(&self, id: LayoutId, ty: AirTy) -> Result<TypeLayout<'static>, StageBError> {
-        let row = self.layouts.get(id);
+        let row = self.layouts.try_get(id).ok_or(StageBError::Layout { ty })?;
         let portable = self.body.tys().get(ty).ok_or(StageBError::Layout { ty })?;
         let (kind, stride) = match row.tail {
             Tail::Slice { stride } => {
@@ -1036,30 +1046,38 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         })
     }
 
-    fn reference(&mut self, instance: Instance) -> u32 {
+    fn reference(&mut self, instance: Instance) -> Result<u32, BuildError> {
         let hash = crate::instance::hash_instance(instance);
-        if let Some(index) = self.ref_slots.find_by(&self.refs, hash, |&row| row == instance) {
-            return index as u32;
+        let existing = self.ref_slots.find_by(&self.refs, hash, |&row| row == instance);
+        let reference = existing.unwrap_or(self.refs.len());
+        let place = u32::try_from(reference).map_err(|_| BuildError::Malformed {
+            what: "an AIR function reference past u32",
+        })?;
+        if existing.is_some() {
+            return Ok(place);
         }
-        let reference = self.refs.len();
         self.refs.push(instance);
         self.ref_tracks_caller.push(None);
         self.ref_slots.record_push(&self.refs, reference, hash, |&row| {
             crate::instance::hash_instance(row)
         });
-        reference as u32
+        Ok(place)
     }
 
     // Resolving a trait method can run selection. Share only the ABI bit:
     // each tracked call still gets its own source location.
     fn reference_tracks_caller(&mut self, reference: u32) -> Result<bool, BuildError> {
         let index = reference as usize;
-        if let Some(tracked) = self.ref_tracks_caller[index] {
+        let slot = self.ref_tracks_caller.get_mut(index).ok_or(BuildError::Malformed {
+            what: "a caller tracking index past the reference table",
+        })?;
+        if let Some(tracked) = *slot {
             return Ok(tracked);
         }
-        let caps = self.adts.using_caps(self.refs[index], self.layout_cx.ground)?;
+        let instance = *self.refs.get(index).ok_or(BuildError::Malformed { what: "an invalid AIR function reference" })?;
+        let caps = self.adts.using_caps(instance, self.layout_cx.ground)?;
         if let UsingCapQuery::Known(list) = caps {
-            self.ref_tracks_caller[index] = Some(list.tracks_caller());
+            *slot = Some(list.tracks_caller());
         }
         Ok(caps.tracks_caller())
     }
@@ -1249,8 +1267,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                             continue;
                         }
                         let missing = || BuildError::Malformed { what: "an AIR unsizing without a struct field offset" };
-                        let source_offset = self.layouts.field_offset(source_id, n as u32).ok_or_else(missing)?;
-                        let dest_offset = self.layouts.field_offset(dest_id, n as u32).ok_or_else(missing)?;
+                        let field = u32::try_from(n).map_err(|_| missing())?;
+                        let source_offset = self.layouts.field_offset(source_id, field).ok_or_else(missing)?;
+                        let dest_offset = self.layouts.field_offset(dest_id, field).ok_or_else(missing)?;
                         if source == dest {
                             self.unsize_copies.push(UnsizeCopy {
                                 source: source_pointer + source_offset,
@@ -1429,8 +1448,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             copied = with alloc = cx.scratch { guard(CapVec::from_slice(args), cx.scratch) };
             copied.0.as_slice()
         };
+        let index = u32::try_from(index).map_err(|_| Refusal::TooLarge)?;
         ground(types, field, args, cx.ground, cx.scratch, facts).map_err(|error| match named {
-            Some((adt, name)) => Refusal::FieldGround { adt, field: index as u32, name, error },
+            Some((adt, name)) => Refusal::FieldGround { adt, field: index, name, error },
             None => Refusal::Ground(error),
         })
     }
@@ -1471,7 +1491,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             self.field_types.get(first..end).ok_or(StageBError::Layout { ty: owner })?;
         self.fields.reserve(field_types.len());
         for (index, &ty) in field_types.iter().enumerate() {
-            let field = self.field_row(id, index as u32, ty, owner)?;
+            let index = u32::try_from(index).map_err(|_| StageBError::Layout { ty: owner })?;
+            let field = self.field_row(id, index, ty, owner)?;
             self.fields.push(field);
         }
         Ok(())
@@ -1482,7 +1503,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let instance = Instance { item, args };
         // The synthesized drop glue calls any tracked destructor with its own
         // definition site. Its own entry signature is always untracked.
-        let reference = self.reference(instance);
+        let reference = self.reference(instance)?;
         let tracks_caller = name != "drop_in_place" && self.reference_tracks_caller(reference)?;
         Ok(DropTarget { reference, conv: Conv::C, tracks_caller })
     }
@@ -1636,10 +1657,10 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                 let elem = call.shape.elem();
                 let op = call.func.op();
                 let emit = |builder: &mut Builder<B, S>, values: &[Ssa]| match values {
-                    &[a] => builder.unary(op, Flags::NONE, a),
-                    &[a, b] => builder.binary(op, Flags::NONE, a, b),
-                    &[a, b, c] => builder.ternary(op, Flags::NONE, a, b, c),
-                    &[] | &[_, _, _, _, ..] => unreachable!("float intrinsic arity checked"),
+                    &[a] => Ok(builder.unary(op, Flags::NONE, a)),
+                    &[a, b] => Ok(builder.binary(op, Flags::NONE, a, b)),
+                    &[a, b, c] => Ok(builder.ternary(op, Flags::NONE, a, b, c)),
+                    &[] | &[_, _, _, _, ..] => Err(refuse("unsupported float intrinsic arity")),
                 };
                 let mut operands = [Ssa(0); 3];
                 if let Some(lanes) = call.shape.lanes() {
@@ -1655,7 +1676,7 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                         for (&(addr, align), value) in addresses[..args.len()].iter().zip(&mut operands) {
                             *value = builder.load(elem, Flags::NONE, addr, offset, MemAttrs::aligned(align.min(stride.trailing_zeros() as u8)));
                         }
-                        let value = emit(builder, &operands[..args.len()]);
+                        let value = emit(builder, &operands[..args.len()])?;
                         builder.store(Flags::NONE, value, dest, offset, MemAttrs::aligned(align.min(stride.trailing_zeros() as u8)));
                     }
                     IntrinsicValue::At(dest)
@@ -1666,7 +1687,7 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                             return Err(refuse("a target float intrinsic operand type"));
                         }
                     }
-                    IntrinsicValue::Scalar(emit(builder, &operands[..args.len()]))
+                    IntrinsicValue::Scalar(emit(builder, &operands[..args.len()])?)
                 }
             }
             Target::Neon(call) => {
@@ -1807,7 +1828,8 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     fn callee_abi(&mut self, callee: CalleeId, conv: Conv) -> Result<CallAbi, StageBError> {
         let answer = match self.callees.get(callee.index()).copied() {
             Some(CalleeTarget::Direct(instance)) => self.item_abi(instance.item),
-            Some(CalleeTarget::Indirect) => match self.body.view().callees[callee.index()] {
+            Some(CalleeTarget::Indirect) => match self.body.view().callees.get(callee.index()).copied()
+                .ok_or(StageBError::Witness { callee })? {
                 Callee::Value(value) => self.pointer_abi(value),
                 Callee::FnItem { .. } | Callee::Method { .. } | Callee::Intrinsic { .. }
                 | Callee::WitnessMethod { .. } => Ok(CallAbi::rust(conv)),
@@ -1846,6 +1868,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             Pass::Wide { metadata } => CallPass::Wide(metadata),
             Pass::Ref => CallPass::Indirect,
             Pass::Memory { size, align } => CallPass::Memory { size, align },
+            Pass::Words { size } if size == 0 || size > 16 => return Err(error()),
             Pass::Words { size } if size <= 8 => CallPass::Word(size as u8),
             Pass::Words { size } => CallPass::Pair {
                 first: Ty::I64, second: Ty::I64, second_offset: 8, last_bytes: Some((size - 8) as u8),
@@ -1886,13 +1909,14 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn call_tracks_caller(&mut self, callee: CalleeId) -> Result<bool, StageBError> {
-        let CalleeTarget::Direct(instance) = self.callees[callee.index()] else { return Ok(false); };
+        let target = self.callees.get(callee.index()).copied().ok_or(StageBError::Witness { callee })?;
+        let CalleeTarget::Direct(instance) = target else { return Ok(false); };
         if self.adts.lang_fn("drop_in_place") == Some(instance.item) {
             return Ok(false);
         }
         let hash = crate::instance::hash_instance(instance);
         let tracked = match self.ref_slots.find_by(&self.refs, hash, |&row| row == instance) {
-            Some(index) => self.reference_tracks_caller(index as u32),
+            Some(index) => self.reference_tracks_caller(u32::try_from(index).map_err(|_| StageBError::Witness { callee })?),
             // Dynamic dispatch uses a vtable slot, with no function reference.
             None => self.adts.using_caps(instance, self.layout_cx.ground).map(UsingCapQuery::tracks_caller),
         };
@@ -1943,7 +1967,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     return Err(BuildError::Malformed { what: "a function pointer coercion without a function or closure" });
                 }
             };
-            Ok(self.reference(instance))
+            self.reference(instance)
         })();
         result.map_err(|error| {
             self.failure = Some(error);
@@ -2114,7 +2138,11 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     let Some(CalleeTarget::Direct(instance)) = self.callees.get(place).copied() else {
                         return Err(unsupported("inline assembly function symbol"));
                     };
-                    builder.reference(RefKind::Func, self.reference(instance)).0
+                    let reference = self.reference(instance).map_err(|error| {
+                        self.failure = Some(error);
+                        unsupported("inline assembly function reference")
+                    })?;
+                    builder.reference(RefKind::Func, reference).0
                 }
                 Some(RefKind::Static) => {
                     return Err(unsupported("inline assembly `sym` targeting a static"));
@@ -2176,7 +2204,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         }
         let refuse = |operation| StageBError::Unsupported { statement: request.statement, operation };
         let body = self.body;
-        let Callee::Intrinsic { item, args } = body.view().callees[request.callee.index()] else {
+        let Some(Callee::Intrinsic { item, args }) = body.view().callees.get(request.callee.index()).copied() else {
             return Err(refuse("an AIR intrinsic call without an intrinsic callee"));
         };
         let item = *self.air_refs.get(item.index()).ok_or_else(|| refuse("an AIR intrinsic without an item"))?;
@@ -2673,7 +2701,13 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     }
                 }
                 WitnessPlan::Monomorphic {
-                    reference: self.reference(instance),
+                    reference: match self.reference(instance) {
+                        Ok(reference) => reference,
+                        Err(error) => {
+                            self.failure = Some(error);
+                            return WitnessPlan::Unavailable;
+                        }
+                    },
                     pass_witnesses: false,
                     conv: Conv::C,
                 }
@@ -2803,7 +2837,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     if abi.c_abi || abi.variadic.is_some() {
                         return Err(BuildError::UnsupportedSig { what: "a non-Rust DropWith implementation" });
                     }
-                    let reference = self.reference(instance);
+                    let reference = self.reference(instance)?;
                     let tracks_caller = self.reference_tracks_caller(reference)?;
                     Ok(DropTarget { reference, conv: abi.conv, tracks_caller })
                 });
@@ -2846,7 +2880,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     BuildError::Malformed { what: "the shallow Box drop argument table is full" }
                 })?;
                 let instance = Instance { item, args };
-                let reference = self.reference(instance);
+                let reference = self.reference(instance)?;
                 let tracks_caller = self.reference_tracks_caller(reference)?;
                 let target = DropTarget { reference, conv: Conv::C, tracks_caller };
                 self.box_drop_calls.push(BoxDropCall { offset: 0, target });
@@ -2859,7 +2893,8 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 if !self.ground_needs_drop(field)? {
                     continue;
                 }
-                let offset = self.layouts.field_offset(id, index as u32).ok_or(
+                let index = u32::try_from(index).map_err(|_| BuildError::Malformed { what: "a Box field index past u32" })?;
+                let offset = self.layouts.field_offset(id, index).ok_or(
                     BuildError::Malformed { what: "a shallow Box drop field without an offset" }
                 )?;
                 let target = self.drop_in_place_target(field)?;
@@ -2876,7 +2911,11 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
 
     fn assert_target(&mut self, statement: u32) -> Result<DropTarget, StageBError> {
         let bad = StageBError::Unsupported { statement, operation: "AIR assertion panic target" };
-        let StmtKind::Assert { kind, .. } = self.body.view().statement_at(statement as usize).kind
+        let view = self.body.view();
+        if statement as usize >= view.stmt_len() {
+            return Err(bad);
+        }
+        let StmtKind::Assert { kind, .. } = view.statement_at(statement as usize).kind
         else {
             return Err(bad);
         };

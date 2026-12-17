@@ -37,6 +37,7 @@ use crate::{Built, Subst};
 
 /// `fn mk_as() -> Box<[A]>`: the box is two words (data, length), an aggregate, returned
 /// through the result pointer, the first argument (lib.rs, "Rust ABI").
+#[expect(unsafe_code, reason = "allocate and initialize the tracked slice fixture")]
 extern "C" fn host_mk_as(out: *mut [u64; 2]) {
     let layout = std::alloc::Layout::from_size_align(24, 8).expect("a layout");
     // SAFETY: the layout is of nonzero size.
@@ -54,6 +55,7 @@ extern "C" fn host_mk_as(out: *mut [u64; 2]) {
 }
 
 /// `fn mk_s() -> Box<str>`: "abc" in one 8-byte host allocation, length 3.
+#[expect(unsafe_code, reason = "write the slice pointer and length to the return slot")]
 extern "C" fn host_mk_s(out: *mut [u64; 2]) {
     let data = super::host_alloc(u64::from_le_bytes(*b"abc\0\0\0\0\0"));
     // SAFETY: `out` is the caller's result slot of two words.

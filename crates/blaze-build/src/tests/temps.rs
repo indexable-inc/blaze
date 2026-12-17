@@ -60,6 +60,7 @@ fn borrowed_array_survives_the_initializer_branch() {
 }
 
 /// `peek(&G) -> i32` on the host: reads `x`.
+#[expect(unsafe_code, reason = "inspect the temporary through its live reference")]
 extern "C" fn host_peek(g: *const i32) -> i32 {
     // SAFETY: the built code passes the address of a live `G`, whose `x: i32` is at 0.
     unsafe { *g }

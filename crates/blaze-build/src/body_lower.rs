@@ -13,8 +13,29 @@ use blaze_typeck::{
     BodyView, CaptureKind, Checked, Expr, ExprId, FnSig, ItemKey, List, Mutbl, PNode, PTy, Pat, PatId,
 };
 
+// Stage A host boundary. Keep build-owned inputs here so the lowering modules
+// only depend on their parent and the external AIR, type and allocator APIs.
+use crate::{
+    Abi, Adts, AsyncItems, BecomeRefusal, BuildError, FmtPiece, FnTrait, Intrinsic, Panic, Subst,
+    WitnessBuiltin, exec_body, exec_mode,
+};
+use crate::body_layout::{cached_drop_answer, mark_array_ty};
+use crate::checked_lookup::{Adjustments, adjustments, expr_def};
+use crate::coroutine_state::StatePlant;
+use crate::drop_facts::needs_drop;
 use crate::guarded::{Guarded, guard};
-use crate::{Adts, BuildError, FnTrait, Instance, Subst, ground, ground_own};
+use crate::instance::{
+    IndexSlots, Instance, MonoOutlineTarget, PtyMap, closure_method_instance, ground, ground_own,
+    hash_item_key, mono_outline_instance,
+};
+use crate::intrinsics::{Which, simd::SimdOp};
+use crate::layout::{IntRepr, LayoutCx, Layouts, Missing, PTR_BYTES};
+use crate::mono_outline::{
+    MonoOutlinePlan, MonoRegionKind, OutlineOpts, outline_available, plan_mono_outlines,
+    visit_extended_place, visit_extended_temps,
+};
+use crate::shims::{layout_error, needs_drop_error};
+use crate::using_cap::{UsingCapList, UsingCapQuery};
 
 mod asm;
 mod closure;
@@ -49,7 +70,7 @@ pub struct LoweredAir<A: Allocator> {
     /// The callable instance, when its entry ABI is described by an instance.
     pub entry: Option<Instance>,
     /// Hidden capability operands appended to the ordinary AIR entry parameters.
-    pub using_caps: crate::UsingCapList,
+    pub using_caps: UsingCapList,
     /// One ground type in `Subst::ground` per portable AIR type.
     pub ground_types: Vec<PTy, A>,
     /// One identity per AIR reference directory row.
@@ -96,12 +117,12 @@ pub(crate) struct DirectAirLowering<A: Allocator> {
     pub(crate) builder: AirBodyBuilder,
     pub(crate) stmt_order: Option<Vec<u32, A>>,
     pub(crate) facts: LowerFacts<A>,
-    pub(crate) air_types: crate::instance::PtyMap<AirTy, A>,
-    pub(crate) drop_answers: crate::instance::PtyMap<bool, A>,
+    pub(crate) air_types: PtyMap<AirTy, A>,
+    pub(crate) drop_answers: PtyMap<bool, A>,
     pub(crate) array_tys: Vec<u64, A>,
     pub(crate) owner: ItemKey,
     pub(crate) entry: Option<Instance>,
-    pub(crate) using_caps: crate::UsingCapList,
+    pub(crate) using_caps: UsingCapList,
     pub(crate) ground_types: Vec<PTy, A>,
     pub(crate) refs: Vec<ItemKey, A>,
     pub(crate) callees: Vec<CalleeTarget, A>,
@@ -128,26 +149,36 @@ impl<A: Allocator> DirectAirLowering<A> {
         self.builder.as_lowering(self.stmt_order.as_deref())
     }
 
-    pub(crate) fn into_owned(mut self, alloc: Alloc<'_>) -> Result<LoweredAir<A>, BuildError> {
+    pub(crate) fn into_owned(self, alloc: Alloc<'_>) -> Result<LoweredAir<A>, BuildError> {
         #[cfg(test)]
         crate::lowering_counts::materialize();
+        let mut builder = guard(self.builder, alloc);
         if let Some(mut order) = self.stmt_order {
+            if order.len() != builder.0.statements.len() {
+                return Err(malformed("an AIR statement order with the wrong length"));
+            }
             // For each permutation cycle, move the next physical row into
             // the current logical position and mark that position complete.
             for start in 0..order.len() {
                 let mut at = start;
-                while order[at] as usize != start {
-                    let next = order[at] as usize;
-                    self.builder.statements.swap(at, next);
+                loop {
+                    let slot = order.get_mut(at).ok_or(malformed("an AIR statement order index"))?;
+                    let next = core::mem::replace(slot, ix(at)?) as usize;
+                    if next == start {
+                        break;
+                    }
+                    if next >= order.len() || next == at {
+                        return Err(malformed("an invalid AIR statement permutation"));
+                    }
+                    builder.0.statements.swap(at, next);
                     #[cfg(test)]
                     crate::lowering_counts::copy_rows(2);
-                    order[at] = at as u32;
                     at = next;
                 }
-                order[at] = at as u32;
             }
         }
-        let mut air = guard(self.builder.finish(), alloc);
+        let (builder, _) = LinearGuard::dismiss(builder);
+        let mut air = guard(builder.finish(), alloc);
         air.0.check().map_err(BuildError::AirBody)?;
         let (body, _) = LinearGuard::dismiss(air);
         Ok(LoweredAir {
@@ -171,7 +202,7 @@ pub fn lower_checked_to_air<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<LoweredAir<A>, BuildError> {
-    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    let exec = exec_body(body, checked, subst.scratch)?;
     let erased = Erased::new(&alloc);
     lower_checked_direct(
         &exec, sig, subst, adts, alloc, LowerEntry::Owned { source_entry: true },
@@ -195,7 +226,7 @@ pub(crate) fn lower_checked_direct<A: Allocator + Copy>(
 ) -> Result<DirectAirLowering<A>, BuildError> {
     let body = &exec.body();
     let checked = exec.checked();
-    crate::exec_mode(sig.fn_mode)?;
+    exec_mode(sig.fn_mode)?;
     let generics = sig.parent_count.checked_add(sig.own_count);
     let (source_entry, wrong_args) = match entry {
         LowerEntry::Build => {
@@ -214,7 +245,7 @@ pub(crate) fn lower_checked_direct<A: Allocator + Copy>(
     let input_count = sig.call_inputs().count();
     if wrong_args
         || sig.c_variadic != variadic.is_some()
-        || input_count + usize::from(variadic.is_some()) != body.params.len()
+        || input_count.checked_add(usize::from(variadic.is_some())) != Some(body.params.len())
         || variadic.is_some_and(|fixed| fixed as usize != input_count)
     {
         return Err(malformed("checked AIR function parameter count"));
@@ -243,8 +274,8 @@ pub fn lower_closure_to_air<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<LoweredAir<A>, BuildError> {
     let erased = Erased::new(&alloc);
-    crate::exec_mode(adts.fn_sig_meta(body.owner).fn_mode)?;
-    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    exec_mode(adts.fn_sig_meta(body.owner).fn_mode)?;
+    let exec = exec_body(body, checked, subst.scratch)?;
     let closure = exec.expr(closure).ok_or(malformed("a verification closure reached AIR"))?;
     lower_closure_direct(&exec, closure, which, subst, adts, alloc)?.into_owned(erased.handle())
 }
@@ -290,8 +321,8 @@ pub(super) struct CoroLower {
     pub(super) cx: PlaceId,
     pub(super) result: PlaceId,
     pub(super) poll_ty: AirTy,
-    pub(super) items: crate::AsyncItems,
-    pub(super) plant: crate::coroutine_state::StatePlant,
+    pub(super) items: AsyncItems,
+    pub(super) plant: StatePlant,
 }
 
 #[expect(clippy::too_many_arguments, reason = "explicit coroutine lowering inputs avoid ambient state")]
@@ -300,8 +331,8 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
     expr: ExprId,
     root: ExprId,
     output: PTy,
-    items: crate::AsyncItems,
-    plant: crate::coroutine_state::StatePlant,
+    items: AsyncItems,
+    plant: StatePlant,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     backing: A,
@@ -318,17 +349,17 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         cx.begin(entry)?;
         let unit = cx.new_type(PNode::Tuple(List::EMPTY))?;
         cx.local(unit, NonParamLocalKind::Return, true)?;
-        let unit_ground = cx.ground_types[unit.index()];
+        let unit_ground = cx.ground_row(unit)?;
         let cx_pointer = cx.new_type(PNode::Ptr(Mutbl::Mut, unit_ground))?;
 
         let mut stored = Vec::new_in(backing);
         let mut referents = Vec::new_in(backing);
-        for field in checked.env_fields_by::<crate::layout::BuildEnv>(expr) {
+        for field in checked.env_fields_by::<blaze_typeck::Places>(expr) {
             let ty =
                 field.place_ty(checked).ok_or(malformed("a coroutine's captured place type"))?;
             let referent = cx.check_type(ty)?;
             let wrapped = cx.capture_type(field, referent)?;
-            stored.push(cx.ground_types[wrapped.index()]);
+            stored.push(cx.ground_row(wrapped)?);
             referents.push((field, wrapped, referent));
         }
         let env_list = cx
@@ -337,18 +368,18 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             .intern_list(&stored)
             .map_err(|_| malformed("a coroutine environment type list"))?;
         let env_ty = cx.new_type(PNode::Tuple(env_list))?;
-        let env_ground = cx.ground_types[env_ty.index()];
+        let env_ground = cx.ground_row(env_ty)?;
         let state_pointer = cx.new_type(PNode::Ptr(Mutbl::Mut, env_ground))?;
 
         let output = cx.check_type(output)?;
-        let output_ground = cx.ground_types[output.index()];
+        let output_ground = cx.ground_row(output)?;
         let args = cx
             .subst
             .ground
             .intern_list(&[output_ground])
             .map_err(|_| malformed("a coroutine's Poll argument list"))?;
         let poll = cx.new_type(PNode::Adt(items.poll, args))?;
-        let poll_ground = cx.ground_types[poll.index()];
+        let poll_ground = cx.ground_row(poll)?;
         let result_ptr = cx.new_type(PNode::Ptr(Mutbl::Mut, poll_ground))?;
         let result = cx.declare_param(AbiParamTy::from_synthetic(result_ptr), 0, false)?;
         let state = cx.declare_param(AbiParamTy::from_synthetic(state_pointer), 1, false)?;
@@ -438,8 +469,7 @@ mod local_gate {
     use blaze_typeck::typed_body::{AirBodyBuilder, AirTy, Local, LocalDecl, LocalKind, Place, PlaceId};
     use blaze_own::{Alloc, Vec};
 
-    use super::{NonParamLocalKind, ix};
-    use crate::BuildError;
+    use super::{BuildError, NonParamLocalKind, ix};
 
     /// Wire/caller ABI type of an AIR entry parameter (from `FnSig`, a closure's checked `FnPtr`
     /// signature, a synthetic receiver/coroutine ABI, or a C-variadic `...` slot).
@@ -611,17 +641,17 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     facts: LowerFacts<A>,
     first_suspend_block: u32,
     first_do_block: u32,
-    drop_answers: crate::instance::PtyMap<bool, A>,
+    drop_answers: PtyMap<bool, A>,
     array_tys: Vec<u64, A>,
     expr_scratch: expr::ExprScratch<A>,
     type_children: Vec<AirTy, A>,
     pending_types: Vec<types::PendingType, A>,
     ground_types: Vec<PTy, A>,
-    air_types: crate::instance::PtyMap<AirTy, A>,
+    air_types: PtyMap<AirTy, A>,
     refs: Vec<ItemKey, A>,
-    ref_slots: crate::instance::IndexSlots<A>,
+    ref_slots: IndexSlots<A>,
     proj_places: Vec<PlaceId, A>,
-    proj_slots: crate::instance::IndexSlots<A>,
+    proj_slots: IndexSlots<A>,
     field_expanded_words: Vec<u64, A>,
     callees: Vec<CalleeTarget, A>,
     bindings: Vec<Option<PlaceId>, A>,
@@ -633,8 +663,8 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     defers: Vec<ExprId, A>,
     in_defer: bool,
     targets: Vec<Target, A>,
-    using_caps: crate::UsingCapList,
-    outline_plan: crate::MonoOutlinePlan<A>,
+    using_caps: UsingCapList,
+    outline_plan: MonoOutlinePlan<A>,
     resume: Option<Block>,
     ret: Option<PlaceId>,
     ready: Option<(PlaceId, AirTy, u32)>,
@@ -647,8 +677,18 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     backing: A,
 }
 
+fn missing_record(missing: Missing) -> BuildError {
+    BuildError::MissingRecord { item: missing.item }
+}
+
 fn malformed(what: &'static str) -> BuildError {
     BuildError::Malformed { what }
+}
+
+fn list_range(list: List) -> Result<core::ops::Range<usize>, BuildError> {
+    let end = list.start.checked_add(list.len).ok_or(malformed("a typed-body list past u32"))?;
+    let index = |n: u32| usize::try_from(n).map_err(|_| malformed("a typed-body list past usize"));
+    Ok(index(list.start)?..index(end)?)
 }
 
 fn ix(len: usize) -> Result<u32, BuildError> {
@@ -718,17 +758,17 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 first_do_span: None,
                 root_places: Vec::new_in(backing),
             },
-            drop_answers: crate::instance::PtyMap::new_in(backing),
+            drop_answers: PtyMap::new_in(backing),
             array_tys: Vec::new_in(backing),
             expr_scratch: expr::ExprScratch::new(backing),
             type_children: Vec::new_in(backing),
             pending_types: Vec::new_in(backing),
             ground_types: Vec::new_in(backing),
-            air_types: crate::instance::PtyMap::new_in(backing),
+            air_types: PtyMap::new_in(backing),
             refs: Vec::new_in(backing),
-            ref_slots: crate::instance::IndexSlots::new_in(backing),
+            ref_slots: IndexSlots::new_in(backing),
             proj_places: Vec::new_in(backing),
-            proj_slots: crate::instance::IndexSlots::new_in(backing),
+            proj_slots: IndexSlots::new_in(backing),
             field_expanded_words: Vec::new_in(backing),
             callees: Vec::new_in(backing),
             bindings,
@@ -739,8 +779,8 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             defers: Vec::new_in(backing),
             in_defer: false,
             targets: Vec::new_in(backing),
-            using_caps: crate::UsingCapList::EMPTY,
-            outline_plan: crate::MonoOutlinePlan::empty_in(backing),
+            using_caps: UsingCapList::EMPTY,
+            outline_plan: MonoOutlinePlan::empty_in(backing),
             resume: None,
             ret: None,
             ready: None,
@@ -765,7 +805,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         let block = self.block(BlockKind::Normal)?;
         self.begin(block)?;
         let callee = self.direct_callee(item, List::EMPTY, false)?;
-        let unwind = if self.adts.panic() == crate::Panic::Unwind {
+        let unwind = if self.adts.panic() == Panic::Unwind {
             Unwind::Continue
         } else {
             Unwind::Unreachable
@@ -791,14 +831,14 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         sig: &FnSig<'_>,
     ) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
-        self.using_caps = crate::UsingCapList::from_sig(sig);
+        self.using_caps = UsingCapList::from_sig(sig);
         let entry = self.block(BlockKind::Normal)?;
         self.begin(entry)?;
         let output = self.sig_type(sig, sig.output)?;
         let ret = self.local(output, NonParamLocalKind::Return, true)?;
         self.ret = Some(ret);
         let naked = self.adts.fn_attrs(self.body.owner).0 & blaze_lir::func::FnAttrs::NAKED != 0;
-        let spread = if self.adts.abi(self.body.owner) == Some(crate::Abi::RustCall) {
+        let spread = if self.adts.abi(self.body.owner) == Some(Abi::RustCall) {
             Some(sig.explicit_input_count().checked_sub(1)
                 .ok_or(malformed("a rust-call entry without a tuple parameter"))?)
         } else {
@@ -806,7 +846,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         };
         let mut parameters = Vec::with_capacity_in(self.body.params.len(), self.backing);
         let mut tuple = None;
-        let mut param = 0;
+        let mut param = 0u32;
         for (i, ty) in sig.call_inputs().enumerate() {
             let param_ty = self.sig_param_type(sig, ty)?;
             if spread == Some(i) {
@@ -818,10 +858,11 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 let bad_tuple = |_| malformed("a rust-call entry tuple outside the ground table");
                 let count = self.subst.ground.view().list(fields).map_err(bad_tuple)?.len();
                 for index in 0..count {
-                    let field = self.subst.ground.view().list(fields).map_err(bad_tuple)?[index];
+                    let field = *self.subst.ground.view().list(fields).map_err(bad_tuple)?
+                        .get(index).ok_or(malformed("a rust-call tuple field"))?;
                     let field_ty = AbiParamTy::from_sig(self.air_type(field)?);
                     let place = self.declare_param(field_ty, param, false)?;
-                    param += 1;
+                    param = param.checked_add(1).ok_or(malformed("an AIR parameter index past u32"))?;
                     if !naked {
                         let value = self.consume(place)?;
                         self.expr_scratch.operands.push(value);
@@ -833,7 +874,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 parameters.push(None);
             } else {
                 parameters.push(Some(self.declare_param(param_ty, param, true)?));
-                param += 1;
+                param = param.checked_add(1).ok_or(malformed("an AIR parameter index past u32"))?;
             }
         }
         if let Some(&pat) = self.body.params.get(parameters.len()) {
@@ -847,14 +888,15 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         if let Some((index, ty, operands)) = tuple {
             let place = self.local(ty, NonParamLocalKind::Temp(self.body.root.0), true)?;
             let value = Value::Aggregate { kind: AggregateKind::Tuple, ty, operands };
-            self.assign(place, value, self.pat_span(self.body.params[index]))?;
-            parameters[index] = Some(place);
+            let pat = *self.body.params.get(index).ok_or(malformed("a missing rust-call tuple pattern"))?;
+            self.assign(place, value, self.pat_span(pat))?;
+            *parameters.get_mut(index).ok_or(malformed("a rust-call tuple parameter"))? = Some(place);
         }
         for (i, &pat) in self.body.params.iter().enumerate() {
-            let place = parameters[i].ok_or(malformed("a source parameter without an AIR place"))?;
+            let place = parameters.get(i).copied().flatten().ok_or(malformed("a source parameter without an AIR place"))?;
             self.schedule(place, false, self.pat_span(pat))?;
             if matches!(self.pat(pat)?, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none())
-                && self.binding_type(pat)?.air_ty() == self.air.0.places[place.index()].ty
+                && self.binding_type(pat)?.air_ty() == self.place_row(place)?.ty
             {
                 self.bind(pat, place)?;
             } else {
@@ -922,10 +964,16 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                         self.air.0.loans.get_mut(loan).ok_or(malformed("an AIR loan declaration"))?.statement = end;
                     }
                 }
-                end += 1;
+                end = end.checked_add(1).ok_or(malformed("an AIR statement count past u32"))?;
+                if end as usize > self.stmt_next.len() {
+                    return Err(malformed("a cycle in AIR statement links"));
+                }
                 at = *self.stmt_next.get(pos).ok_or(malformed("an AIR statement link"))?;
             }
             self.air.0.blocks.push(BlockDecl { stmts: Range { start, end }, kind: block.kind });
+        }
+        if end as usize != self.stmt_next.len() {
+            return Err(malformed("unlinked AIR statements"));
         }
         self.air.0.origins = ix(self.air.0.loans.len())?;
         let (builder, _) = LinearGuard::dismiss(self.air);
@@ -945,18 +993,20 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         })
     }
 
-    fn record_statement(&mut self, block: Block, stmt: StmtKind, span: Span) {
+    fn record_statement(&mut self, block: Block, stmt: StmtKind, span: Span) -> Result<(), BuildError> {
         let blocks = &mut self.blocks;
+        let invalid = || malformed("an AIR control-flow target outside the block table");
         match stmt {
             StmtKind::Goto(next) => {
-                blocks[next.index()].incoming = true;
-                blocks[next.index()].incoming_goto = true;
+                let target = blocks.get_mut(next.index()).ok_or_else(invalid)?;
+                target.incoming = true;
+                target.incoming_goto = true;
             }
-            StmtKind::Defer(next) => blocks[next.index()].incoming = true,
+            StmtKind::Defer(next) => blocks.get_mut(next.index()).ok_or_else(invalid)?.incoming = true,
             StmtKind::SwitchInt { cases, otherwise, .. } => {
-                blocks[otherwise.index()].incoming = true;
-                for case in &self.air.0.cases[cases.range()] {
-                    blocks[case.target.index()].incoming = true;
+                blocks.get_mut(otherwise.index()).ok_or_else(invalid)?.incoming = true;
+                for case in self.air.0.cases.get(cases.range()).ok_or(malformed("AIR switch cases"))? {
+                    blocks.get_mut(case.target.index()).ok_or_else(invalid)?.incoming = true;
                 }
             }
             StmtKind::Suspend { .. } | StmtKind::Cancelled => {
@@ -968,8 +1018,8 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                     self.facts.first_suspend_span = Some(span);
                 }
                 if let StmtKind::Suspend { kind, resume, drop } = stmt {
-                    blocks[resume.index()].incoming = true;
-                    blocks[drop.index()].incoming = true;
+                    blocks.get_mut(resume.index()).ok_or_else(invalid)?.incoming = true;
+                    blocks.get_mut(drop.index()).ok_or_else(invalid)?.incoming = true;
                     if matches!(kind, SuspendKind::Do { .. }) && block.0 < self.first_do_block {
                         self.first_do_block = block.0;
                         self.facts.first_do_span = Some(span);
@@ -981,24 +1031,24 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             | StmtKind::Assert { next, unwind, .. }
             | StmtKind::RefineCheck { next, unwind, .. } => {
                 self.facts.has_drop |= matches!(stmt, StmtKind::DropPlace { .. } | StmtKind::DropWith { .. });
-                blocks[next.index()].incoming = true;
+                blocks.get_mut(next.index()).ok_or_else(invalid)?.incoming = true;
                 if let Unwind::Cleanup(target) = unwind {
-                    blocks[target.index()].incoming = true;
+                    blocks.get_mut(target.index()).ok_or_else(invalid)?.incoming = true;
                 }
             }
             StmtKind::CallPoly { next, unwind, .. }
             | StmtKind::Intrinsic { next, unwind, .. }
             | StmtKind::InlineAsm { next, unwind, .. } => {
                 if let Some(target) = next {
-                    blocks[target.index()].incoming = true;
+                    blocks.get_mut(target.index()).ok_or_else(invalid)?.incoming = true;
                 }
                 if let Unwind::Cleanup(target) = unwind {
-                    blocks[target.index()].incoming = true;
+                    blocks.get_mut(target.index()).ok_or_else(invalid)?.incoming = true;
                 }
             }
             StmtKind::Assign { value, .. } => {
                 if let Value::Aggregate { kind: AggregateKind::Array, ty, .. } = value {
-                    crate::body_layout::mark_array_ty(&mut self.array_tys, ty);
+                    mark_array_ty(&mut self.array_tys, ty);
                 }
             }
             StmtKind::Nop
@@ -1020,6 +1070,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             | StmtKind::Deinit(_)
             | StmtKind::TailCall { .. } => {}
         }
+        Ok(())
     }
 
     fn sig_type(&mut self, sig: &FnSig<'_>, ty: PTy) -> Result<AirTy, BuildError>
@@ -1063,11 +1114,19 @@ using alloc: Alloc<'a> {
         )
     }
 
+    fn place_row(&self, place: PlaceId) -> Result<Place, BuildError> {
+        self.air.0.places.get(place.index()).copied().ok_or(malformed("an AIR place index"))
+    }
+
+    fn ground_row(&self, ty: AirTy) -> Result<PTy, BuildError> {
+        self.ground_types.get(ty.index()).copied().ok_or(malformed("an AIR ground type index"))
+    }
+
     fn node(&self, ty: AirTy) -> Result<PNode, BuildError> {
         self.subst
             .ground
             .view()
-            .node(self.ground_types[ty.index()])
+            .node(self.ground_row(ty)?)
             .map_err(|_| malformed("a type absent from the ground table"))
     }
 
@@ -1186,7 +1245,7 @@ using alloc: Alloc<'a> {
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
         // Partial drops need all fields of the product or selected enum variant.
         if matches!(projection, Proj::Field(_)) && !self.has_field_child(base) {
-            let base_row = self.air.0.places[base.index()];
+            let base_row = self.place_row(base)?;
             let base_ty = base_row.ty;
             let variant = if let Some(Proj::Downcast(variant)) = base_row.projection {
                 Some(variant)
@@ -1247,6 +1306,8 @@ using alloc: Alloc<'a> {
         projection: Proj,
         ty: AirTy,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        // Only IDs freshly appended to the append-only places column enter
+        // proj_places. The table callbacks never index with a source body ID.
         let hash = hash_proj_key(base, projection);
         {
             let places = &self.air.0.places;
@@ -1257,7 +1318,7 @@ using alloc: Alloc<'a> {
                 return Ok(self.proj_places[i]);
             }
         }
-        let local = self.air.0.places[base.index()].local;
+        let local = self.place_row(base)?.local;
         let place = PlaceId(ix(self.air.0.places.len())?);
         self.air.0.places.push(Place {
             local,
@@ -1282,23 +1343,23 @@ using alloc: Alloc<'a> {
     }
 
     fn place_needs_drop(&mut self, place: PlaceId) -> Result<bool, BuildError> {
-        let air_ty = self.air.0.places[place.index()].ty;
+        let air_ty = self.place_row(place)?.ty;
         if self.adts.symbolic_air() {
             place::symbolic_needs_drop(
                 self.subst.ground.view(),
-                self.ground_types[air_ty.index()],
+                self.ground_row(air_ty)?,
                 self.backing,
             )
         } else {
-            self.concrete_needs_drop(self.ground_types[air_ty.index()])
+            self.concrete_needs_drop(self.ground_row(air_ty)?)
         }
     }
 
     fn concrete_needs_drop(&mut self, ty: PTy) -> Result<bool, BuildError> {
         let adts = self.adts;
         let subst = &mut *self.subst;
-        crate::body_layout::cached_drop_answer(&mut self.drop_answers, ty, || {
-            crate::drop_facts::needs_drop(
+        cached_drop_answer(&mut self.drop_answers, ty, || {
+            needs_drop(
                 ty,
                 subst.ground,
                 adts.facts(),
@@ -1306,14 +1367,14 @@ using alloc: Alloc<'a> {
                 &mut |ty, ground| adts.drop_impl(ty, ground),
                 subst.scratch,
             )
-            .map_err(crate::shims::needs_drop_error)
+            .map_err(needs_drop_error)
         })
     }
 
     fn schedule(&mut self, place: PlaceId, storage: bool, span: Span) -> Result<(), BuildError> {
-        let local = self.air.0.places[place.index()].local;
+        let local = self.place_row(place)?.local;
         let needs_drop = self.place_needs_drop(place)?;
-        let kind = self.air.0.locals[local.index()].kind;
+        let kind = self.air.0.locals.get(local.index()).ok_or(malformed("an AIR local index"))?.kind;
         let context = if let LocalKind::Var(pat) = kind {
             self.checked
                 .local_region_owners
@@ -1325,10 +1386,10 @@ using alloc: Alloc<'a> {
             None
         };
         let drop = if let Some(context) = context {
-            let binding = self.air.0.places[context.index()].local;
-            self.air.0.locals[local.index()].drop_context =
+            let binding = self.place_row(context)?.local;
+            self.air.0.locals.get_mut(local.index()).ok_or(malformed("an AIR drop local"))?.drop_context =
                 Some(DropContext { binding, slot: binding.0 });
-            self.air.0.locals[binding.index()].region_alloc = true;
+            self.air.0.locals.get_mut(binding.index()).ok_or(malformed("an AIR region binding"))?.region_alloc = true;
             DropAction::Context { binding, needs_drop }
         } else if needs_drop {
             DropAction::Ordinary
@@ -1368,7 +1429,8 @@ using alloc: Alloc<'a> {
     }
 
     fn begin(&mut self, block: Block) -> Result<(), BuildError> {
-        if self.current.is_some() || self.blocks[block.index()].first.is_some() {
+        let pending = self.blocks.get(block.index()).ok_or(malformed("an AIR block index"))?;
+        if self.current.is_some() || pending.first.is_some() {
             return Err(malformed("an AIR block begun before its predecessor ended"));
         }
         self.current = Some(block);
@@ -1381,15 +1443,15 @@ using alloc: Alloc<'a> {
         if at == NO_STMT {
             return Err(malformed("an AIR statement column past u32"));
         }
-        self.record_statement(block, kind, span);
+        self.record_statement(block, kind, span)?;
         let arena = self.air.1;
         with alloc = arena {
             self.air.0.statements.push(Statement { kind, span });
         }
         self.stmt_next.push(NO_STMT);
-        let pending = &mut self.blocks[block.index()];
+        let pending = self.blocks.get_mut(block.index()).ok_or(malformed("an AIR block index"))?;
         if let Some(last) = pending.last {
-            self.stmt_next[last as usize] = at;
+            *self.stmt_next.get_mut(last as usize).ok_or(malformed("an AIR statement predecessor"))? = at;
         } else {
             pending.first = Some(at);
         }
@@ -1452,7 +1514,7 @@ using alloc: Alloc<'a> {
         }
         self.in_defer = true;
         for i in (defer_mark..self.defers.len()).rev() {
-            let cleanup = self.defers[i];
+            let cleanup = *self.defers.get(i).ok_or(malformed("an AIR defer entry"))?;
             let local_mark = self.live.len();
             self.discard(cleanup)?;
             if self.current.is_none() {
@@ -1473,7 +1535,7 @@ using alloc: Alloc<'a> {
 
     fn drop_range(&mut self, start: usize, end: usize, span: Span) -> Result<(), BuildError> {
         for i in (start..end).rev() {
-            let live = self.live[i];
+            let live = *self.live.get(i).ok_or(malformed("an AIR live entry"))?;
             if live.drop != DropAction::None {
                 let next = self.block(BlockKind::Normal)?;
                 // Later entries in this range have already been dropped. The
@@ -1487,18 +1549,22 @@ using alloc: Alloc<'a> {
                 self.begin(next)?;
             }
             if live.storage {
-                let local = self.air.0.places[live.place.index()].local;
+                let local = self.place_row(live.place)?.local;
                 self.emit(StmtKind::StorageDead(local), span)?;
             }
         }
         Ok(())
     }
 
-    fn remove_live_range(&mut self, start: usize, end: usize) {
+    fn remove_live_range(&mut self, start: usize, end: usize) -> Result<(), BuildError> {
+        if start > end || end > self.live.len() {
+            return Err(malformed("an AIR live range"));
+        }
         drop(self.live.drain(start..end));
         for entry in &mut self.live[start..] {
             entry.cleanup = None;
         }
+        Ok(())
     }
 
     fn unwind(&mut self, limit: usize, span: Span) -> Result<Unwind, BuildError> {
@@ -1506,7 +1572,7 @@ using alloc: Alloc<'a> {
     }
 
     fn unwind_ranges(&mut self, prefix: usize, suffix: usize, span: Span) -> Result<Unwind, BuildError> {
-        if self.adts.panic() == crate::Panic::Abort {
+        if self.adts.panic() == Panic::Abort {
             return Ok(Unwind::Unreachable);
         }
         if !self.defers.is_empty() {
@@ -1515,7 +1581,7 @@ using alloc: Alloc<'a> {
         let current = self.current.take();
         let mut head = None;
         for i in (0..prefix).chain(suffix..self.live.len()) {
-            let live = self.live[i];
+            let live = *self.live.get(i).ok_or(malformed("an AIR live entry"))?;
             if live.drop == DropAction::None {
                 continue;
             }
@@ -1538,7 +1604,7 @@ using alloc: Alloc<'a> {
                 .ok_or(malformed("an AIR cleanup without a drop action"))?;
             self.emit(statement, span)?;
             if i < prefix {
-                self.live[i].cleanup = Some(block);
+                self.live.get_mut(i).ok_or(malformed("an AIR cleanup entry"))?.cleanup = Some(block);
             }
             head = Some(block);
         }

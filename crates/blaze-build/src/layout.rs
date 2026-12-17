@@ -1267,7 +1267,9 @@ fn struct_tail_may_unsize<'a>(adt: &Adt<'a>, facts: &'a dyn LayoutFacts) -> Resu
         return Ok(false);
     }
     let [variant] = adt.variants else { return Ok(false) };
-    let Some(last) = adt.fields.get(variant.fields.range()).and_then(|fs| fs.last()) else {
+    let fields = crate::checked_lookup::list(adt.fields, variant.fields)
+        .ok_or(Refusal::Malformed("a struct's fields past their column"))?;
+    let Some(last) = fields.last() else {
         return Ok(false);
     };
     ty_may_unsize(last.ty, adt.types, facts)
@@ -1301,7 +1303,9 @@ fn ty_may_unsize<'a>(mut ty: PTy, mut tys: blaze_typeck::PTys<'a>, facts: &'a dy
                     return Ok(false);
                 }
                 let [v] = inner.variants else { return Ok(false) };
-                let Some(last) = inner.fields.get(v.fields.range()).and_then(|fs| fs.last()) else {
+                let fields = crate::checked_lookup::list(inner.fields, v.fields)
+                    .ok_or(Refusal::Malformed("a struct's fields past their column"))?;
+                let Some(last) = fields.last() else {
                     return Ok(false);
                 };
                 let field = inner.types.node(last.ty).map_err(|_| Refusal::Malformed("a struct's last field type past its definition's table"))?;
@@ -1447,6 +1451,14 @@ struct LayoutMark {
     variant_rows: usize,
     discrs: usize,
     dyn_inner: usize,
+}
+
+// The exclusive end must fit too, since layout readers slice by first..first+len.
+fn column_span(first: usize, len: usize) -> Result<(u32, u32), Refusal> {
+    let first = u32::try_from(first).map_err(|_| Refusal::TooLarge)?;
+    let len = u32::try_from(len).map_err(|_| Refusal::TooLarge)?;
+    first.checked_add(len).ok_or(Refusal::TooLarge)?;
+    Ok((first, len))
 }
 
 fn align_up(at: u64, align: u8) -> Result<u64, Refusal> {
@@ -1666,7 +1678,8 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// The discriminant of variant `v`, carrying raw bits for `repr(u128)`.
     pub fn discriminant(&self, id: LayoutId, v: u32) -> Option<i128> {
         let (first, len) = self.rows.get(id.0 as usize)?.discrs;
-        (v < len).then(|| self.discrs[(first + v) as usize])
+        if v >= len { return None; }
+        self.discrs.get(first.checked_add(v)? as usize).copied()
     }
 
     /// What to store to make variant `v`; `None` when nothing is stored (one variant, or the
@@ -1842,6 +1855,9 @@ impl<A: Allocator + Clone> Layouts<A> {
 
     /// The layout of ground type `ty`, the types it holds by value first, by a work stack.
     pub fn of(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<LayoutId, LayoutError> {
+        if !self.ptr_bytes.is_power_of_two() || self.ptr_bytes > 16 {
+            return Err(LayoutError { ty, why: Refusal::Malformed("invalid target pointer width") });
+        }
         if let Some(id) = self.done(ty) {
             return Ok(id);
         }
@@ -2084,7 +2100,8 @@ impl<A: Allocator + Clone> Layouts<A> {
                     return Err(Refusal::Malformed("an ADT type whose argument count is not its generic count"));
                 }
                 for (i, f) in adt.fields.iter().enumerate() {
-                    let named = |error| Refusal::FieldGround { adt: key, field: i as u32, name: f.name, error };
+                    let field = u32::try_from(i).map_err(|_| Refusal::TooLarge)?;
+                    let named = |error| Refusal::FieldGround { adt: key, field, name: f.name, error };
                     out(ground(adt.types, f.ty, &args.0, cx.ground, cx.scratch, cx.facts).map_err(named)?);
                 }
             }
@@ -2178,7 +2195,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             // pointer's address, for a wide one) valid only in the node's one canonical range;
             // so an enclosing enum finds the niche (`Option<NonZero<u32>>` is 4 bytes).
             PNode::Pat(_, l) => {
-                let base = *self.get(self.done(parts[0]).ok_or(Refusal::Malformed("a pattern type's base not laid out"))?);
+                let base = *self.get(parts.first().and_then(|&part| self.done(part)).ok_or(Refusal::Malformed("a pattern type's base not laid out"))?);
                 let view = cx.ground.view();
                 let values = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
                 let bits = |v: PTy| {
@@ -2231,7 +2248,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                         Tail::Dyn => Scalar { prim: Prim::Ptr, valid: WrappingRange::full(ptr_bits) },
                         Tail::Slice { .. } | Tail::Sized => Scalar::full(Prim::Int { bytes: ptr_bytes_u8, signed: false }),
                     };
-                    let first = self.offsets.len() as u32;
+                    let (first, _) = column_span(self.offsets.len(), 2)?;
                     self.offsets.extend_from_slice(&[0, ptr_bytes]);
                     Layout {
                         ty: t,
@@ -2256,7 +2273,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             PNode::Str | PNode::Slice(_) => {
                 let (stride, align, elem) = if let PNode::Slice(_) = node {
-                    let e = self.done(parts[0]).ok_or(Refusal::Malformed("an element not laid out"))?;
+                    let e = parts.first().and_then(|&part| self.done(part)).ok_or(Refusal::Malformed("an element not laid out"))?;
                     let el = self.get(e);
                     if el.tail != Tail::Sized {
                         return Err(Refusal::Malformed("a slice of an unsized element"));
@@ -2285,7 +2302,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             PNode::Array(_, n) => {
                 let n = cx.ground.view().value_u64(n).ok_or(Refusal::Malformed("an array length that is not a value"))?;
-                let e = self.done(parts[0]).ok_or(Refusal::Malformed("an element not laid out"))?;
+                let e = parts.first().and_then(|&part| self.done(part)).ok_or(Refusal::Malformed("an element not laid out"))?;
                 let el = *self.get(e);
                 if el.tail != Tail::Sized {
                     return Err(Refusal::Malformed("an array of an unsized element"));
@@ -2365,7 +2382,13 @@ impl<A: Allocator + Clone> Layouts<A> {
                     return Err(Refusal::Malformed("a coroutine's state smaller than its upvars"));
                 }
                 let mut row = self.struct_row(t, u);
-                row.size = u64::from(state.size);
+                let size = u64::from(state.size);
+                let tag = crate::coroutine_niche::tag_prim(state.tag_ty)
+                    .map_err(|refused| Refusal::Malformed(refused.what()))?;
+                if align_up(size, state.align)? != size || u64::from(state.tag_offset) + tag.size() > size {
+                    return Err(Refusal::Malformed("a misaligned coroutine state or out-of-bounds tag"));
+                }
+                row.size = size;
                 row.align = state.align;
                 row.scalar = None;
                 row.pair = None;
@@ -2393,7 +2416,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 fn_ptr: false,
                 scalar: None,
                 pair: None,
-                fields: Fields::Struct { first: self.offsets.len() as u32, len: 0 },
+                fields: Fields::Struct { first: u32::try_from(self.offsets.len()).map_err(|_| Refusal::TooLarge)?, len: 0 },
                 variants: Variants::Single { index: 0 },
                 niche: None,
                 discrs: (0, 0),
@@ -2468,7 +2491,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     let args = with alloc = cx.scratch {
                         guard(CapVec::from_slice(args), cx.scratch)
                     };
-                    let field = adt.fields.len() as u32 - 1;
+                    let field = u32::try_from(adt.fields.len() - 1).map_err(|_| Refusal::TooLarge)?;
                     let named = |error| Refusal::FieldGround { adt: key, field, name: last.name, error };
                     p = ground(adt.types, last.ty, &args.0, cx.ground, cx.scratch, cx.facts).map_err(named)?;
                 }
@@ -2489,6 +2512,7 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// least `min_align`, with `attrs`' packing and alignment. A sized result's size is rounded
     /// up to the alignment; an unsized one's is its tail's offset, unrounded.
     fn univariant(&mut self, parts: &[PTy], order: Order, attrs: ReprAttrs, start: u64, min_align: u8, fix_last: bool, scratch: Alloc<'_>) -> Result<Uni, Refusal> {
+        let (first, len) = column_span(self.offsets.len(), parts.len())?;
         let mut ids: Vec<LayoutId, Alloc<'_>> = Vec::with_capacity_in(parts.len(), scratch);
         for &p in parts {
             ids.push(self.done(p).ok_or(Refusal::Malformed("a field not laid out"))?);
@@ -2505,7 +2529,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         // The placement order: an unsized or potentially-unsized tail stays last so structural
         // unsizing (`&S<SizedTail> -> &S<UnsizedTail>`) preserves all prefix field offsets.
         let mut place: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(ids.len(), scratch);
-        place.extend(0..ids.len() as u32);
+        place.extend(0..len);
         let sortable = match ids.last() {
             Some(last) if fix_last || self.get(*last).tail != Tail::Sized => ids.len() - 1,
             Some(_) | None => ids.len(),
@@ -2520,8 +2544,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             Order::Decreasing => place[..sortable].sort_by_key(|&i| core::cmp::Reverse(field_align(self.get(ids[i as usize])))),
             Order::Increasing => place[..sortable].sort_by_key(|&i| field_align(self.get(ids[i as usize]))),
         }
-        let first = self.offsets.len() as u32;
-        self.offsets.resize(self.offsets.len() + ids.len(), 0);
+        self.offsets.resize((first + len) as usize, 0);
         let mut at = start;
         let mut align = min_align;
         let mut niche = None;
@@ -2572,7 +2595,13 @@ impl<A: Allocator + Clone> Layouts<A> {
         // prefix here first would answer 24, not 16, for `{ u64, u8, [u8] }` of length 3. The
         // tail's own row has size 0, so `at` is its offset, or, for a struct ending in an unsized
         // struct, that struct's offset plus its own tail's start.
-        let size = if tail == Tail::Sized { align_up(at, align)? } else { at };
+        let size = if tail == Tail::Sized {
+            align_up(at, align)?
+        } else {
+            // Validate the exponent even though the unsized prefix must stay unrounded.
+            align_up(0, align)?;
+            at
+        };
         // A newtype (one field of the whole size at offset 0, the rest zero-sized) carries its
         // field's scalar or pair.
         let mut scalar = None;
@@ -2581,7 +2610,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let mut fn_ptr = false;
         let big: Vec<u32, Alloc<'_>> = {
             let mut v = Vec::new_in(scratch);
-            v.extend((0..ids.len() as u32).filter(|&i| !self.get(ids[i as usize]).is_zst()));
+            v.extend((0..len).filter(|&i| !self.get(ids[i as usize]).is_zst()));
             v
         };
         if let [only] = big[..] {
@@ -2593,7 +2622,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 fn_ptr = l.fn_ptr;
             }
         }
-        Ok(Uni { call_ty: None, niche_scalar: false, thin_data_ptr, fn_ptr, first, len: ids.len() as u32, size, align, tail, uninhabited, niche, scalar, pair })
+        Ok(Uni { call_ty: None, niche_scalar: false, thin_data_ptr, fn_ptr, first, len, size, align, tail, uninhabited, niche, scalar, pair })
     }
 
     fn adt(&mut self, t: PTy, key: ItemKey, cx: &mut LayoutCx<'_, '_>, parts: &[PTy]) -> Result<LayoutId, Refusal> {
@@ -2607,7 +2636,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         match adt.kind {
             AdtKind::Struct => {
                 let [variant] = adt.variants else { return Err(Refusal::Malformed("a struct without exactly one variant")) };
-                let fields = parts.get(variant.fields.range()).ok_or(Refusal::Malformed("a struct's fields past their column"))?;
+                let fields = crate::checked_lookup::list(parts, variant.fields).ok_or(Refusal::Malformed("a struct's fields past their column"))?;
                 let fix_last = struct_tail_may_unsize(&adt, facts)?;
                 let bit_packed = !attrs.transparent
                     && (attrs.packed == Some(0) || attrs.wire_version.is_some())
@@ -2688,7 +2717,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     fn_ptr: false,
                     scalar: None,
                     pair: None,
-                    fields: Fields::Union { count: ids.len() as u32 },
+                    fields: Fields::Union { count: u32::try_from(ids.len()).map_err(|_| Refusal::TooLarge)? },
                     variants: Variants::Single { index: 0 },
                     niche: None,
                     discrs: (0, 0),
@@ -2701,8 +2730,8 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// Exact LSB-first bit-packed struct layout for `#[repr(packed)]` / `#[repr(wire)]` structs
     /// carrying arbitrary bit-width integer fields (`u1`..`u127` / `i1`..`i127`).
     fn bit_packed_struct(&mut self, parts: &[PTy], attrs: ReprAttrs, cx: &LayoutCx<'_, '_>) -> Result<Uni, Refusal> {
-        let first = self.offsets.len() as u32;
-        self.offsets.resize(self.offsets.len() + parts.len(), 0);
+        let (first, len) = column_span(self.offsets.len(), parts.len())?;
+        self.offsets.resize((first + len) as usize, 0);
         let ptr_bits = self.ptr_bytes * 8;
         let view = cx.ground.view();
         let mut bit_cursor: u32 = 0;
@@ -2759,7 +2788,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             thin_data_ptr: false,
             fn_ptr: false,
             first,
-            len: parts.len() as u32,
+            len,
             size,
             align,
             tail: Tail::Sized,
@@ -2784,8 +2813,8 @@ impl<A: Allocator + Clone> Layouts<A> {
                 inner = Some(l);
             }
         }
-        let first = self.offsets.len() as u32;
-        self.offsets.resize(self.offsets.len() + fields.len(), 0);
+        let (first, len) = column_span(self.offsets.len(), fields.len())?;
+        self.offsets.resize((first + len) as usize, 0);
         // A wrapper of a struct ending in a trait object is one more level of it (`dyn_chain`).
         if inner.is_some_and(|l| l.tail == Tail::Dyn && !matches!(l.fields, Fields::Struct { len: 0, .. })) {
             let &last = fields.last().ok_or(Refusal::Malformed("a transparent dyn wrapper without a field"))?;
@@ -2805,7 +2834,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 thin_data_ptr: l.thin_data_ptr,
                 fn_ptr: l.fn_ptr,
                 first,
-                len: fields.len() as u32,
+                len,
                 size: l.size,
                 align: l.align,
                 tail: l.tail,
@@ -2814,7 +2843,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 scalar: l.scalar,
                 pair: l.pair,
             },
-            None => Uni { call_ty: None, niche_scalar: false, thin_data_ptr: false, fn_ptr: false, first, len: fields.len() as u32, size: 0, align, tail: Tail::Sized, uninhabited: false, niche: None, scalar: None, pair: None },
+            None => Uni { call_ty: None, niche_scalar: false, thin_data_ptr: false, fn_ptr: false, first, len, size: 0, align, tail: Tail::Sized, uninhabited: false, niche: None, scalar: None, pair: None },
         })
     }
 
@@ -2846,10 +2875,8 @@ impl<A: Allocator + Clone> Layouts<A> {
         mut next: impl FnMut(u32) -> Result<i128, Refusal>,
         build: impl FnOnce(&mut Self, (u32, u32)) -> Result<LayoutId, Refusal>,
     ) -> Result<LayoutId, Refusal> {
-        let count = u32::try_from(len).map_err(|_| Refusal::TooLarge)?;
         let mark = self.mark();
-        let discr_first = u32::try_from(mark.discrs).map_err(|_| Refusal::TooLarge)?;
-        discr_first.checked_add(count).ok_or(Refusal::TooLarge)?;
+        let (discr_first, count) = column_span(mark.discrs, len)?;
         let result = (|| {
             for v in 0..count {
                 self.discrs.push(next(v)?);
@@ -2879,7 +2906,11 @@ impl<A: Allocator + Clone> Layouts<A> {
     fn enum_layout(&mut self, t: PTy, adt: &Adt<'_>, attrs: ReprAttrs, parts: &[PTy], scratch: Alloc<'_>, discrs: (u32, u32)) -> Result<LayoutId, Refusal> {
         let n = adt.variants.len();
         let discr_first = discrs.0;
-        let fields_of = |v: usize| parts.get(adt.variants[v].fields.range()).ok_or(Refusal::Malformed("a variant's fields past their column"));
+        let fields_of = |v: usize| {
+            let variant = adt.variants.get(v).ok_or(Refusal::Malformed("a variant past its column"))?;
+            crate::checked_lookup::list(parts, variant.fields)
+                .ok_or(Refusal::Malformed("a variant's fields past their column"))
+        };
 
         if attrs.transparent {
             if n != 1 {
@@ -3060,7 +3091,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 return Ok(tagged);
             }
             layouts.rollback(mark);
-            let first = layouts.variant_rows.len() as u32;
+            let (first, count) = column_span(layouts.variant_rows.len(), n)?;
             for v in 0..n {
                 let u = layouts.univariant(fields_of(v)?, Order::Decreasing, attrs, 0, 0, false, scratch)?;
                 let mut row = layouts.struct_row(t, u);
@@ -3086,7 +3117,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 scalar: Some(tag),
                 pair: None,
                 fields: Fields::Struct { first: 0, len: 0 },
-                variants: Variants::Multiple { tag, tag_offset: 0, encoding: TagEncoding::TbiTopByte, first, count: n as u32 },
+                variants: Variants::Multiple { tag, tag_offset: 0, encoding: TagEncoding::TbiTopByte, first, count },
                 niche: Niche::of(0, tag),
                 discrs,
             })
@@ -3162,7 +3193,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             })?;
             variant_ids.push(id);
         }
-        let variants_first = self.variant_rows.len() as u32;
+        let (variants_first, count) = column_span(self.variant_rows.len(), n)?;
         self.variant_rows.extend_from_slice(&variant_ids);
         // The untagged variant's scalar or pair, with the niche's values counted valid, when it
         // is the whole enum: the same size and alignment, every other variant zero-sized. Only
@@ -3202,7 +3233,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 tag_offset: niche.offset,
                 encoding: TagEncoding::Niche { untagged: largest as u32, first: first_v as u32, last: last_v as u32, start },
                 first: variants_first,
-                count: n as u32,
+                count,
             },
             niche: enum_niche,
             discrs,
@@ -3261,7 +3292,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             align = align.max(raise);
         }
         let size = align_up(size, align)?;
-        let first = self.variant_rows.len() as u32;
+        let (first, count) = column_span(self.variant_rows.len(), n)?;
         let mut ids: Vec<LayoutId, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
         for (v, u) in unis.iter().enumerate() {
             let id = self.push(Layout {
@@ -3298,7 +3329,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             scalar,
             pair: None,
             fields: Fields::Struct { first: 0, len: 0 },
-            variants: Variants::Multiple { tag, tag_offset, encoding: TagEncoding::Direct, first, count: n as u32 },
+            variants: Variants::Multiple { tag, tag_offset, encoding: TagEncoding::Direct, first, count },
             niche: Niche::of(tag_offset, tag),
             discrs,
         })

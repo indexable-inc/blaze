@@ -73,6 +73,8 @@ pub(crate) enum Plant {
 
 #[cfg(target_os = "macos")]
 mod macos_clock {
+    #![forbid(unsafe_code)]
+
     use core::sync::atomic::{AtomicU64, Ordering};
 
     /// Mach's timebase, cached once: `(numer << 32) | denom`, 0 until read.
@@ -84,16 +86,17 @@ mod macos_clock {
             let [a, b, c, d, e, f, g, h] = known.to_be_bytes();
             return (u32::from_be_bytes([a, b, c, d]), u32::from_be_bytes([e, f, g, h]));
         }
-        let tb = blaze_sys::macos_proc::mach_timebase()
-            .expect("blaze-lock: mach_timebase_info failed (rule no-fallback)");
-        assert!(tb.numer != 0 && tb.denom != 0, "blaze-lock: mach_timebase_info returned zero term");
+        let tb = match blaze_sys::macos_proc::mach_timebase() {
+            Ok(tb) => tb,
+            Err(err) => super::word_failure("mach_timebase_info", err),
+        };
+        // mach_timebase rejects either zero term before returning Ok.
         TIMEBASE.store((u64::from(tb.numer) << 32) | u64::from(tb.denom), Ordering::Relaxed);
         (tb.numer, tb.denom)
     }
 
     pub(super) fn now_ticks() -> u64 {
-        // SAFETY: `mach_absolute_time` reads the commpage monotonic counter with no memory args.
-        unsafe { blaze_sys::macos::cold::mach_absolute_time() }
+        blaze_sys::macos_kernel::MachTime::now().0
     }
 
     pub(super) fn now_ns() -> u64 {
@@ -113,6 +116,8 @@ mod macos_clock {
 
 #[cfg(target_os = "windows")]
 mod windows_clock {
+    #![forbid(unsafe_code)]
+
     use core::sync::atomic::{AtomicU64, Ordering};
 
     /// Cached `QueryPerformanceFrequency` ticks per second (constant after boot), 0 until read.
@@ -123,8 +128,10 @@ mod windows_clock {
         if known != 0 {
             return known;
         }
-        let raw = blaze_sys::windows::system::query_performance_frequency()
-            .expect("blaze-lock: QueryPerformanceFrequency failed (rule no-fallback)");
+        let raw = match blaze_sys::windows::system::query_performance_frequency() {
+            Ok(raw) => raw,
+            Err(err) => panic!("blaze-lock: QueryPerformanceFrequency failed with Windows error {}", err.code()),
+        };
         assert!(raw > 0, "blaze-lock: QueryPerformanceFrequency returned non-positive frequency");
         let freq = raw.unsigned_abs();
         FREQ.store(freq, Ordering::Relaxed);
@@ -133,9 +140,11 @@ mod windows_clock {
 
     pub(super) fn now_ns() -> u64 {
         let freq = frequency();
-        let raw = blaze_sys::windows::system::query_performance_counter()
-            .expect("blaze-lock: QueryPerformanceCounter failed (rule no-fallback)");
-        let ticks = u64::try_from(raw).expect("blaze-lock: negative QueryPerformanceCounter");
+        let ticks = match blaze_sys::windows::system::query_performance_counter() {
+            Ok(raw) if raw >= 0 => raw.unsigned_abs(),
+            Ok(raw) => panic!("blaze-lock: negative QueryPerformanceCounter {raw}"),
+            Err(err) => panic!("blaze-lock: QueryPerformanceCounter failed with Windows error {}", err.code()),
+        };
         let ns = u128::from(ticks) * 1_000_000_000u128 / u128::from(freq);
         u64::try_from(ns).unwrap_or(u64::MAX)
     }
@@ -143,10 +152,14 @@ mod windows_clock {
 
 #[cfg(target_os = "linux")]
 fn monotonic_time() -> Duration {
-    blaze_sys::linux::clock_gettime(blaze_sys::linux::ClockId::Monotonic)
-        .expect("blaze-lock: clock_gettime(CLOCK_MONOTONIC) failed")
-        .to_duration()
-        .expect("blaze-lock: invalid CLOCK_MONOTONIC timespec")
+    let stamp = match blaze_sys::linux::clock_gettime(blaze_sys::linux::ClockId::Monotonic) {
+        Ok(stamp) => stamp,
+        Err(err) => word_failure("clock_gettime(CLOCK_MONOTONIC)", err),
+    };
+    match stamp.to_duration() {
+        Some(time) => time,
+        None => panic!("blaze-lock: invalid CLOCK_MONOTONIC timespec {stamp:?}"),
+    }
 }
 
 /// Monotonic nanoseconds from an unspecified origin: read only on contended slow paths and
@@ -181,7 +194,7 @@ pub struct Word {
     model: (blaze_check::sync::Mutex<()>, blaze_check::sync::Condvar),
 }
 
-#[cfg(all(not(blaze_check), any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cold]
 fn word_failure(operation: &str, err: blaze_sys::Errno) -> ! {
     panic!("blaze-lock: {operation} failed with errno {}", err.raw())
@@ -231,10 +244,10 @@ impl Word {
 
         use blaze_sys::{
             Errno,
-            macos::cold::{os_sync_wait_on_address, os_sync_wait_on_address_with_deadline},
+            macos::cold::os_sync_wait_on_address,
+            macos_kernel::{Calls, MachTime, Public},
         };
 
-        const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
         const PRIVATE: u32 = 0;
         const WORD: usize = core::mem::size_of::<u32>();
 
@@ -242,28 +255,21 @@ impl Word {
         let value = u64::from(expected);
         let deadline = within.map(macos_clock::deadline_ticks);
         loop {
-            let got = match deadline {
-                Some(at) => {
-                    // SAFETY: `self.value` is alive and 4-byte aligned for the call; the kernel
-                    // compares and blocks until a wake of the address, a signal or `at`.
-                    unsafe {
-                        os_sync_wait_on_address_with_deadline(
-                            addr,
-                            value,
-                            WORD,
-                            PRIVATE,
-                            OS_CLOCK_MACH_ABSOLUTE_TIME,
-                            at,
-                        )
+            let err = match deadline {
+                Some(at) => match Public.wait(&self.value, expected, MachTime(at)) {
+                    Ok(()) => return false,
+                    Err(err) => err,
+                },
+                None => {
+                    // SAFETY: as_ptr preserves the aligned AtomicU32 address.
+                    // &self keeps all four bytes live until the synchronous
+                    // compare-and-wait returns. The OS retains no pointer.
+                    if unsafe { os_sync_wait_on_address(addr, value, WORD, PRIVATE) } >= 0 {
+                        return false;
                     }
+                    blaze_sys::posix::signal::errno()
                 }
-                // SAFETY: as above, with no deadline.
-                None => unsafe { os_sync_wait_on_address(addr, value, WORD, PRIVATE) },
             };
-            if got >= 0 {
-                return false;
-            }
-            let err = blaze_sys::posix::signal::errno();
             if err == Errno::TimedOut {
                 return true;
             }
@@ -277,20 +283,22 @@ impl Word {
     pub fn wake(&self, all: bool) {
         use core::ffi::c_void;
 
-        use blaze_sys::macos::cold::{os_sync_wake_by_address_all, os_sync_wake_by_address_any};
+        use blaze_sys::macos::cold::os_sync_wake_by_address_all;
+        use blaze_sys::macos_kernel::{Calls, Public};
 
         const PRIVATE: u32 = 0;
         const WORD: usize = core::mem::size_of::<u32>();
 
-        let addr = self.value.as_ptr().cast::<c_void>();
-        // `ENOENT` (no sleeper) is not an error of a wake.
-        // SAFETY: wakes waiters on a live aligned word of this process; kernel reads no memory.
-        let got = unsafe {
-            match all {
-                true => os_sync_wake_by_address_all(addr, WORD, PRIVATE),
-                false => os_sync_wake_by_address_any(addr, WORD, PRIVATE),
+        if !all {
+            if let Err(err) = Public.wake(&self.value) {
+                word_failure("os_sync_wake_by_address_any", err);
             }
-        };
+            return;
+        }
+        let addr = self.value.as_ptr().cast::<c_void>();
+        // SAFETY: &self keeps the same aligned four-byte atomic used by wait
+        // alive throughout this private wake. The OS uses only its address.
+        let got = unsafe { os_sync_wake_by_address_all(addr, WORD, PRIVATE) };
         if got < 0 {
             let err = blaze_sys::posix::signal::errno();
             if err != blaze_sys::Errno::NoEnt {
@@ -512,8 +520,9 @@ impl RawMutex {
     /// The calling thread holds it (a `lock`, `try_lock` or `lock_within` that took it, not
     /// yet let go).
     #[inline]
+    // SAFETY: the caller relinquishes its sole hold after ending all data borrows.
     pub(crate) unsafe fn unlock(&self) {
-        // SAFETY: the caller's.
+        // SAFETY: forward that hold exactly once with normal wake behavior.
         unsafe { self.unlock_with(Plant::None) };
     }
 
@@ -523,6 +532,8 @@ impl RawMutex {
     ///
     /// As [`RawMutex::unlock`].
     #[inline]
+    // SAFETY: only the current holder can publish FREE. Release orders its
+    // data accesses before the next successful Acquire, even if wake fails.
     pub(crate) unsafe fn unlock_with(&self, plant: Plant) {
         #[cfg(test)]
         let wakes = plant != Plant::ReleaseUnwoken;
@@ -543,10 +554,8 @@ pub struct Mutex<T: ?Sized> {
     data: UnsafeCell<T>,
 }
 
-// SAFETY: the lock hands its value to one thread at a time, as std's `Mutex`: sending the lock
-// sends the value, and sharing it lets each thread in turn reach the value mutably.
-unsafe impl<T: ?Sized + Send> Send for Mutex<T> {}
-// SAFETY: as above.
+// SAFETY: the only safe path from &Mutex to T acquires FREE exclusively.
+// Release unlock orders access between successive holders, so T need only be Send.
 unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 
 /// The hold of a [`Mutex`], let go when it drops.
@@ -557,7 +566,8 @@ pub struct MutexGuard<'a, T: ?Sized> {
     _thread: core::marker::PhantomData<*const ()>,
 }
 
-// SAFETY: a shared guard gives `&T` only.
+// SAFETY: sharing a guard gives only &T (T: Sync). Unlocking for a
+// condition wait and obtaining &mut T both require exclusive guard access.
 unsafe impl<T: ?Sized + Sync> Sync for MutexGuard<'_, T> {}
 
 impl<T> Mutex<T> {
@@ -606,7 +616,8 @@ impl<T: ?Sized> Mutex<T> {
 impl<T: ?Sized> Drop for MutexGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: this guard is the hold its thread took.
+        // SAFETY: the non-Send guard owns one acquisition. Drop has exclusive
+        // access, so all guard-derived references have expired.
         unsafe { self.lock.raw.unlock() };
     }
 }
@@ -643,7 +654,8 @@ impl<T: ?Sized> Deref for MutexGuard<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
-        // SAFETY: the guard holds the lock, so no other thread reaches the value.
+        // SAFETY: the guard owns the Acquire hold. Borrowing it prevents
+        // mutable access and temporary unlock for this shared borrow's lifetime.
         unsafe { &*self.lock.data.get() }
     }
 }
@@ -651,7 +663,8 @@ impl<T: ?Sized> Deref for MutexGuard<'_, T> {
 impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: as above, and `&mut self` is the one reference through this guard.
+        // SAFETY: the exclusive guard borrow excludes other guard reborrows,
+        // and the held word excludes other guards on this UnsafeCell.
         unsafe { &mut *self.lock.data.get() }
     }
 }
@@ -847,7 +860,14 @@ impl RawRwLock {
             if remaining == Some(Duration::ZERO) {
                 return false;
             }
-            assert!(state & MASK != MAX_READERS, "a read lock with {MAX_READERS} readers");
+            if state == MAX_READERS {
+                // The next count is the writer sentinel. Wait on the exact
+                // full count without gating later reads behind a missing writer.
+                // wakes: the first unlock_read from capacity, even if a writer joined.
+                self.state.wait(MAX_READERS, remaining);
+                state = self.spin_read();
+                continue;
+            }
             // Say a reader waits before sleeping, so a writer's release wakes it.
             if !has_readers_waiting(state) {
                 if let Err(now) = self.state.value.compare_exchange(
@@ -872,10 +892,15 @@ impl RawRwLock {
     ///
     /// The calling thread holds a read of it.
     #[inline]
+    // SAFETY: the caller owns one counted read and has ended its borrows.
+    // The Release decrement joins the RMW sequence acquired by the next writer.
     pub(crate) unsafe fn unlock_read(&self) {
-        let state = self.state.value.fetch_sub(READ_LOCKED, Ordering::Release) - READ_LOCKED;
-        // A reader waits on a read-locked lock only behind a waiting writer, so the last
-        // reader out wakes the writer.
+        let previous = self.state.value.fetch_sub(READ_LOCKED, Ordering::Release);
+        if previous & MASK == MAX_READERS {
+            self.state.wake(true);
+        }
+        let state = previous - READ_LOCKED;
+        // The last reader out wakes a queued writer.
         if is_unlocked(state) && has_writers_waiting(state) {
             self.wake_writer_or_readers(state, Plant::None);
         }
@@ -980,8 +1005,9 @@ impl RawRwLock {
     ///
     /// The calling thread holds the write of it.
     #[inline]
+    // SAFETY: the caller ends all borrows under its exclusive WRITE_LOCKED hold.
     pub(crate) unsafe fn unlock_write(&self) {
-        // SAFETY: the caller's.
+        // SAFETY: forward the sole write hold once, retaining all wakes.
         unsafe { self.unlock_write_with(Plant::None) };
     }
 
@@ -991,6 +1017,8 @@ impl RawRwLock {
     ///
     /// As [`RawRwLock::unlock_write`].
     #[inline]
+    // SAFETY: only the exclusive writer subtracts WRITE_LOCKED. Release
+    // publishes its writes to the next Acquire through any intervening flag RMWs.
     pub(crate) unsafe fn unlock_write_with(&self, plant: Plant) {
         let state = self.state.value.fetch_sub(WRITE_LOCKED, Ordering::Release) - WRITE_LOCKED;
         debug_assert!(is_unlocked(state), "a write let go with readers counted");
@@ -1049,10 +1077,8 @@ pub(crate) struct RwLock<T: ?Sized> {
     data: UnsafeCell<T>,
 }
 
-// SAFETY: as std's `RwLock`: readers share `&T` across threads (`T: Sync`), a writer reaches
-// the value mutably from any thread (`T: Send`).
-unsafe impl<T: ?Sized + Send> Send for RwLock<T> {}
-// SAFETY: as above.
+// SAFETY: counted readers may share &T (Sync). WRITE_LOCKED excludes all
+// other guards and Acquire/Release transfers exclusive access across threads (Send).
 unsafe impl<T: ?Sized + Send + Sync> Sync for RwLock<T> {}
 
 /// A shared read of a [`RwLock`].
@@ -1069,9 +1095,9 @@ pub(crate) struct RwLockWriteGuard<'a, T: ?Sized> {
     _thread: core::marker::PhantomData<*const ()>,
 }
 
-// SAFETY: a shared guard gives `&T` only.
+// SAFETY: shared read guards expose only &T, which T: Sync permits.
 unsafe impl<T: ?Sized + Sync> Sync for RwLockReadGuard<'_, T> {}
-// SAFETY: as above.
+// SAFETY: &WriteGuard exposes only &T (T: Sync). Mutation requires &mut guard.
 unsafe impl<T: ?Sized + Sync> Sync for RwLockWriteGuard<'_, T> {}
 
 impl<T> RwLock<T> {
@@ -1137,7 +1163,8 @@ impl<T: ?Sized> RwLock<T> {
 impl<T: ?Sized> Drop for RwLockReadGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: this guard is a read its thread took.
+        // SAFETY: this non-Send guard owns exactly one reader count and
+        // exclusive drop ends all shared borrows derived from it.
         unsafe { self.lock.raw.unlock_read() };
     }
 }
@@ -1145,7 +1172,8 @@ impl<T: ?Sized> Drop for RwLockReadGuard<'_, T> {
 impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: this guard is the write its thread took.
+        // SAFETY: this non-Send guard owns WRITE_LOCKED. Exclusive drop
+        // ends all reborrows before publishing the unlocked state.
         unsafe { self.lock.raw.unlock_write() };
     }
 }
@@ -1154,7 +1182,8 @@ impl<T: ?Sized> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
-        // SAFETY: a read is held, so no writer reaches the value.
+        // SAFETY: this guard's counted Acquire read excludes writers until
+        // drop, which the returned borrow prevents.
         unsafe { &*self.lock.data.get() }
     }
 }
@@ -1163,7 +1192,8 @@ impl<T: ?Sized> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
-        // SAFETY: the write is held, so no other thread reaches the value.
+        // SAFETY: WRITE_LOCKED excludes all other guards. This shared
+        // borrow of the guard prevents a mutable reborrow or release.
         unsafe { &*self.lock.data.get() }
     }
 }
@@ -1171,7 +1201,8 @@ impl<T: ?Sized> Deref for RwLockWriteGuard<'_, T> {
 impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: as above, and `&mut self` is the one reference through this guard.
+        // SAFETY: WRITE_LOCKED excludes other guards, and &mut self excludes
+        // even shared reborrows of this guard's UnsafeCell contents.
         unsafe { &mut *self.lock.data.get() }
     }
 }

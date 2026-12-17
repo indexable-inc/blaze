@@ -190,6 +190,7 @@ fn contains_instruction(code: &[u8], mask: u32, bits: u32) -> bool {
 }
 
 #[test]
+#[expect(unsafe_code, reason = "invoke mapped tagged-pointer fixtures with their declared ABIs")]
 fn tbi_aarch64_native_construct_match_deref_and_compare() {
     let (wide, narrow, other) = (0x1234_5678_89ab_cdefu64, 0x1122_3344u32, 0x5566_7788u32);
     for (left, right, empty) in [("Ok", "Err", false), ("A", "B", true)] {

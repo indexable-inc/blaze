@@ -22,7 +22,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 use blaze_unit_graph::Sysroot;
 
-use crate::record::{Role, ToolchainView, UnitKind};
+use crate::record::{Role, ToolchainView};
 
 /// The triple the macro side is cut and read for: proc macros and build scripts run as
 /// `wasm32-wasip1` modules (blaze-proc-macro `module.rs`, `script.rs`).
@@ -222,27 +222,7 @@ pub fn side_sysroot<'t, S: Side>(view: &ToolchainView<'_>, asked: SideTriple<'t,
     let Some(units) = view.units(triple) else {
         return Err(SideError::NoTarget { side: S::NAME, triple });
     };
-    let mut seen = [false; 5];
-    for unit in units {
-        if unit.kind != UnitKind::Lib || unit.for_host {
-            continue;
-        }
-        let slot = match view.krate(unit.krate).role {
-            Role::Core => 0,
-            Role::Alloc => 1,
-            Role::Std => 2,
-            Role::ProcMacro => 3,
-            Role::Bstd => 4,
-            Role::Library | Role::Blaze | Role::Registry => continue,
-        };
-        seen[slot] = true;
-    }
-    const ROLES: [Role; 5] = [Role::Core, Role::Alloc, Role::Std, Role::ProcMacro, Role::Bstd];
-    if let Some(at) = seen.iter().position(|found| !found) {
-        return Err(SideError::MissingRole { side: S::NAME, triple, role: ROLES[at] });
-    }
-    // Every role was seen above, so the shared finder finds all five.
-    let units = crate::sysroot(view, triple, false).expect("each of the five roles was found just above");
+    let units = crate::find_sysroot(view, units, false).map_err(|role| SideError::MissingRole { side: S::NAME, triple, role })?;
     Ok(SideSysroot { units, side: PhantomData })
 }
 

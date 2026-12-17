@@ -2,6 +2,12 @@
 
 use blaze_typeck::{AdjustKind, Checked, Def, ExprId, PTy};
 
+/// Check the exclusive end in the source table’s u32 index space before slicing.
+pub(crate) fn list<T>(rows: &[T], span: blaze_typeck::List) -> Option<&[T]> {
+    let end = span.start.checked_add(span.len)?;
+    rows.get(span.start as usize..end as usize)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Adjustments<'a> {
     kinds: &'a [AdjustKind],

@@ -357,8 +357,14 @@ const FEATURES: usize = 4;
 const CFGS: usize = 5;
 const STRINGS: usize = 6;
 
+// Only fixed offsets in the header or in rows whose full widths validate_body
+// has checked. Keep wire indices in their original type until indexing.
+fn field32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four-byte manifest field"))
+}
+
 fn le32(bytes: &[u8], at: usize) -> usize {
-    usize::try_from(u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))).expect("u32 field fits usize")
+    usize::try_from(field32(bytes, at)).expect("validate_body requires usize to hold u32::MAX")
 }
 
 impl<'b> ToolchainView<'b> {
@@ -375,9 +381,10 @@ impl<'b> ToolchainView<'b> {
         if bytes.len() < HEADER + FOOTER {
             return Err(form("no header"));
         }
-        if &bytes[..8] != MAGIC {
-            if bytes[..6] == MAGIC[..6] {
-                return Err(RecordRefused::OldForm { found: bytes[..8].try_into().expect("8 bytes") });
+        let magic = bytes.first_chunk::<8>().ok_or(form("no header"))?;
+        if magic != MAGIC {
+            if magic[..6] == MAGIC[..6] {
+                return Err(RecordRefused::OldForm { found: *magic });
             }
             return Err(form("no header"));
         }
@@ -394,10 +401,12 @@ impl<'b> ToolchainView<'b> {
 
     fn validate_body(bytes: &'b [u8]) -> Result<Self, RecordRefused> {
         let form = |why| RecordRefused::Form { why };
+        let no_value = usize::try_from(NO_VALUE).map_err(|_| RecordRefused::TooLarge)?;
+        let header = bytes.first_chunk::<HEADER>().ok_or(form("no header"))?;
         let body = bytes.len();
         let mut counts = [0usize; 7];
         for (k, count) in counts.iter_mut().enumerate() {
-            *count = le32(bytes, 8 + k * 4);
+            *count = le32(header, 8 + k * 4);
         }
         let sizes = [CRATE, TARGET, UNIT, DEP, FEATURE, CFG, 1];
         let mut at = [0usize; 7];
@@ -438,7 +447,6 @@ impl<'b> ToolchainView<'b> {
                 take(base + i * size + offset)?;
             }
         }
-        let no_value = usize::try_from(NO_VALUE).map_err(|_| RecordRefused::TooLarge)?;
         for i in 0..cfgs {
             let row = cfgs_at + i * CFG;
             take(row)?;
@@ -565,7 +573,7 @@ impl<'b> ToolchainView<'b> {
     /// missing value is not written as exactly `(u32::MAX, 0)`.
     fn cfg_row(&self, row: usize) -> Option<(&'b str, Option<&'b str>)> {
         let name = self.text(row)?;
-        if le32(self.bytes, row + 8) == usize::try_from(NO_VALUE).expect("u32 sentinel fits usize") {
+        if field32(self.bytes, row + 8) == NO_VALUE {
             return (le32(self.bytes, row + 12) == 0).then_some((name, None));
         }
         Some((name, Some(self.text(row + 8)?)))
@@ -607,11 +615,11 @@ impl<'b> ToolchainView<'b> {
     }
 
     pub fn crate_count(&self) -> u32 {
-        u32::try_from(self.counts[CRATES]).expect("crate count is a u32 field")
+        field32(self.bytes, 8)
     }
 
     pub fn crates(&self) -> impl Iterator<Item = CrateRow<'b>> + '_ {
-        (0..self.counts[CRATES]).map(|c| self.krate(u32::try_from(c).expect("crate index is below a u32 count")))
+        (0..self.crate_count()).map(|c| self.krate(c))
     }
 
     /// The crate at `index`, which must be below [`ToolchainView::crate_count`].
@@ -655,7 +663,7 @@ impl<'b> ToolchainView<'b> {
             let b = view.bytes;
             UnitRow {
                 view,
-                krate: u32::try_from(le32(b, unit)).expect("crate index is a u32 field"),
+                krate: field32(b, unit),
                 kind: UnitKind::of(b[unit + 4]).expect("checked at open"),
                 for_host: b[unit + 5] == 1,
                 sysroot: ImplicitSysroot::of(b[unit + 6]).expect("checked at open"),
@@ -680,7 +688,7 @@ impl<'b> UnitRow<'b> {
         let view = self.view;
         (first..first + n).map(move |d| {
             let row = view.at[DEPS] + d * DEP;
-            (view.text_checked(row), u32::try_from(le32(view.bytes, row + 8)).expect("dependency index is a u32 field"))
+            (view.text_checked(row), field32(view.bytes, row + 8))
         })
     }
 }

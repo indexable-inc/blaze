@@ -105,7 +105,7 @@ impl<'g> Mounts<'g> {
         push_segments(path, out).map_err(Unmounted::Path)?;
         let mut best: Option<(usize, RootId)> = None;
         for mount in self.mounts {
-            let inner = &mount.spelling[1..];
+            let inner = mount.spelling.strip_prefix(b"/").ok_or(Unmounted::Outside)?;
             let covers = inner.is_empty()
                 || out.as_slice() == inner
                 || (out.starts_with(inner) && out.get(inner.len()) == Some(&b'/'));
@@ -125,7 +125,7 @@ impl<'g> Mounts<'g> {
 }
 
 fn distinct(mounts: &[Mount<'_>]) -> Result<(), MountsError> {
-    if mounts.windows(2).all(|pair| pair[0].spelling < pair[1].spelling) {
+    if mounts.iter().zip(mounts.iter().skip(1)).all(|(left, right)| left.spelling < right.spelling) {
         return Ok(());
     }
     if mounts.len() <= 16 {
@@ -152,11 +152,13 @@ fn indexed_distinct(mounts: &[Mount<'_>]) -> Result<(), MountsError> {
         for (slot, index) in indices.iter_mut().zip(0u8..=u8::MAX) {
             *slot = index;
         }
+        // Only the first chunk.len() indices were initialized. Sorting permutes
+        // those same indices, so every lookup below stays within this chunk.
         let spelling = |index: u8| chunk[usize::from(index)].spelling;
         indices.sort_unstable_by(|&a, &b| spelling(a).cmp(spelling(b)).then(a.cmp(&b)));
-        for pair in indices.windows(2) {
-            if spelling(pair[0]) == spelling(pair[1]) {
-                let candidate = (base + usize::from(pair[1]), base + usize::from(pair[0]));
+        for (&left, &right) in indices.iter().zip(indices.iter().skip(1)) {
+            if spelling(left) == spelling(right) {
+                let candidate = (base + usize::from(right), base + usize::from(left));
                 if earliest.is_none_or(|best| candidate < best) {
                     earliest = Some(candidate);
                 }

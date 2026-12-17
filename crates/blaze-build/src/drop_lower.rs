@@ -316,17 +316,13 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
         ranges.resize(flow.places.len(), Range::EMPTY);
         let mut pending = Vec::new_in(alloc);
         // A preorder puts a place's own flag first and keeps its subtree contiguous.
-        let root_count = view.locals.len() + usize::from(env_local.is_some());
-        for idx in 0..root_count {
-            let root_place = if idx < view.locals.len() {
-                flow.local_place(FlowLocal(idx as u32))
-            } else {
-                env_local.expect("checked root_count")
-            };
+        let locals = u32::try_from(view.locals.len()).map_err(|_| error("drop local count exceeds u32"))?;
+        let roots = (0..locals).map(|idx| flow.local_place(FlowLocal(idx)));
+        for root_place in roots.chain(env_local) {
             pending.push((root_place, false));
             while let Some((path, exiting)) = pending.pop() {
                 let range = &mut ranges[path.index()];
-                let cursor = analysis.flags.len() as u32;
+                let cursor = u32::try_from(analysis.flags.len()).map_err(|_| error("drop flag count exceeds u32"))?;
                 if exiting {
                     range.end = cursor;
                 } else {
@@ -567,12 +563,12 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                 let variants = &self.variants[range.range()];
                 let mut arms = Vec::new_in(alloc);
                 let mut branch = Vec::new_in(alloc);
-                for (index, variant) in variants.iter().enumerate() {
+                for (index, variant) in (0..range.len()).zip(variants) {
                     if !variant.inhabited || variant.fields == 0 {
                         continue;
                     }
                     let downcast = children.iter().find_map(|&(_, child, original)| {
-                        (self.flow.place(child).proj == Some(FlowProj::Downcast(index as u32)))
+                        (self.flow.place(child).proj == Some(FlowProj::Downcast(index)))
                             .then_some((child, original))
                     });
                     if let Some((downcast, original)) = downcast {
@@ -588,14 +584,14 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                             }
                         } else {
                             self.collect_children(
-                            DropField { place: original, flagged: variant_kind == DropKind::Flag },
-                            Some(index as u32),
-                            variant_kind != DropKind::Nothing,
-                            core::iter::repeat_n(None, variant.fields),
-                            &mut branch,
-                            analysis,
-                            alloc,
-                            Self::field_index,
+                                DropField { place: original, flagged: variant_kind == DropKind::Flag },
+                                Some(index),
+                                variant_kind != DropKind::Nothing,
+                                core::iter::repeat_n(None, variant.fields),
+                                &mut branch,
+                                analysis,
+                                alloc,
+                                Self::field_index,
                             )?;
                         }
                     } else {
@@ -680,6 +676,8 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
     ) -> Result<(), &'static str> {
         let children = children_of(self.children, self.places[owner.place.index()]);
         let mut fields = Vec::new_in(alloc);
+        u32::try_from(types.len()).map_err(|_| "partial drop field count exceeds u32")?;
+        fields.try_reserve_exact(types.len()).map_err(|_| "cannot allocate partial drop field table")?;
         fields.resize(types.len(), None);
         for &(_, child, original) in children {
             if let Some(field) = self.flow.place(child).proj.and_then(&index) {

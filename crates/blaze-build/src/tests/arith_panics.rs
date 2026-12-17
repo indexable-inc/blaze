@@ -348,6 +348,7 @@ fn checked_of(w: &World, view: &BodyView<'_>) -> Result<Checked<'static>, String
     Ok(c)
 }
 
+#[expect(unsafe_code, reason = "declare the POSIX child process and pipe interfaces")]
 unsafe extern "C" {
     fn fork() -> i32;
     fn _exit(status: i32) -> !;
@@ -368,6 +369,7 @@ macro_rules! host_panics {
     ($($name:ident = $at:expr,)+) => {
         $(
             /// An entry point on the host: ends the child with its own status.
+            #[expect(unsafe_code, reason = "exit the forked test child with its panic status")]
             extern "C" fn $name() {
                 // SAFETY: only ever called in the forked child (`run`), which has nothing to flush.
                 unsafe { _exit(PANICKED + $at) }
@@ -393,6 +395,7 @@ struct Setting {
 }
 
 /// Builds `main` and runs it in a forked child: how it ended.
+#[expect(unsafe_code, reason = "execute the mapped arithmetic fixture in a child and collect its result via pipe")]
 fn run(w: &World, form: Form, t: Int, a: u128, b: u128, s: Setting) -> Result<End, String> {
     let Setting { checks, planted, pad } = s;
     let (mb, root, lits) = main_body(form, t, a, b, pad);

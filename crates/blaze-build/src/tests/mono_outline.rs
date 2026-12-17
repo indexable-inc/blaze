@@ -115,12 +115,14 @@ fn tracked_generic_outline_forwards_the_inherited_location() {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "read the tag at the fixture address")]
 extern "C" fn host_extract_tag(ptr: *const i32) -> i32 {
     // SAFETY: test-only host fn reading the `i32` field at offset 0 of `WrapA`/`WrapB`/`WrapC`.
     unsafe { *ptr }
 }
 
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "read the live A wrapper passed to drop glue")]
 extern "C" fn host_wrap_a_drop(ptr: *mut i32) {
     // SAFETY: test-only host drop logging `1000 + x` for WrapA.
     let x = unsafe { *ptr };
@@ -128,6 +130,7 @@ extern "C" fn host_wrap_a_drop(ptr: *mut i32) {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "read the live B wrapper passed to drop glue")]
 extern "C" fn host_wrap_b_drop(ptr: *mut i32) {
     // SAFETY: test-only host drop logging `2000 + x` for WrapB.
     let x = unsafe { *ptr };
@@ -135,6 +138,7 @@ extern "C" fn host_wrap_b_drop(ptr: *mut i32) {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[expect(unsafe_code, reason = "read the live C wrapper passed to drop glue")]
 extern "C" fn host_wrap_c_drop(ptr: *mut i32) {
     // SAFETY: test-only host drop logging `3000 + x` for WrapC.
     let x = unsafe { *ptr };

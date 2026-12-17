@@ -7,6 +7,7 @@ use super::*;
 
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(target_os = "linux", link(name = "m"))]
+#[expect(unsafe_code, reason = "declare the math and compiler runtime ABIs for native relocations")]
 unsafe extern "C" {
     fn fmod(a: f64, b: f64) -> f64;
     fn fmodf(a: f32, b: f32) -> f32;
@@ -29,6 +30,7 @@ unsafe extern "C" {
 #[cfg(target_arch = "aarch64")]
 pub(super) fn routine_at(routine: blaze_emit::Routine) -> u64 {
     use blaze_emit::Routine as R;
+    #[expect(unsafe_code, reason = "declare libc memory routine addresses for native relocations")]
     unsafe extern "C" {
         fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
         fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;

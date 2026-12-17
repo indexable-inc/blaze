@@ -262,7 +262,9 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
                 let Some(id) = local_identities.get(i).copied().flatten() else {
                     continue;
                 };
-                let pty = direct.air.ground_types[local.ty.index()];
+                let pty = *direct.air.ground_types.get(local.ty.index()).ok_or(BuildError::Malformed {
+                    what: "a coroutine local without a ground type",
+                })?;
                 let lid = layouts.of(pty, &mut cx).map_err(crate::shims::layout_error)?;
                 let layout = layouts.get(lid);
                 let Ok(size) = u32::try_from(layout.size) else {
@@ -286,26 +288,31 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
                                 .get(Identity::Temp(e, role))
                                 .filter(|&row| fits(row, &used_offsets))
                         }),
-                    other => plan.names.get(other).filter(|&row| fits(row, &used_offsets)),
+                    Identity::Return | Identity::Arg(_) | Identity::Binding(_)
+                    | Identity::Temp(_, Role::Borrow | Role::Result | Role::Awaitee | Role::Pin) => {
+                        plan.names.get(id).filter(|&row| fits(row, &used_offsets))
+                    }
                 };
                 if let Some(row) = matched {
                     if size > 0 {
                         local_offsets[i] = Some(row.offset);
                         used_offsets.push(row.offset);
                     }
-                    if let Some(root) = root_places[i] {
-                        flag_offsets[root.index()] = row.flag;
-                        rest_bases[root.index()] = row.rest;
+                    let bad = || BuildError::Malformed { what: "a coroutine root outside the place table" };
+                    if let Some(root) = *root_places.get(i).ok_or_else(bad)? {
+                        *flag_offsets.get_mut(root.index()).ok_or_else(bad)? = row.flag;
+                        *rest_bases.get_mut(root.index()).ok_or_else(bad)? = row.rest;
                     }
                 }
             }
             for &(place, id) in upvar_identities.iter() {
                 if let Some(row) = plan.names.get(id) {
+                    let bad = || BuildError::Malformed { what: "a coroutine upvar outside the place table" };
                     if let Some(flag) = row.flag {
-                        flag_offsets[place.index()] = Some(flag);
+                        *flag_offsets.get_mut(place.index()).ok_or_else(bad)? = Some(flag);
                     }
                     if let Some(rest) = row.rest {
-                        rest_bases[place.index()] = Some(rest);
+                        *rest_bases.get_mut(place.index()).ok_or_else(bad)? = Some(rest);
                     }
                 }
             }

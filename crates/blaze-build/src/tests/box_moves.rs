@@ -43,6 +43,7 @@ thread_local! {
 
 /// `mk(x)`: a `Box<G>` is a one-field struct, an aggregate, returned through the result
 /// pointer, the first argument (lib.rs, "Rust ABI").
+#[expect(unsafe_code, reason = "initialize the box slot with a pointer into test storage")]
 extern "C" fn host_mk(out: *mut *mut i32, x: i32) {
     CELLS.with(|c| {
         let p = c.get().cast::<i32>();
@@ -58,6 +59,7 @@ extern "C" fn host_mk(out: *mut *mut i32, x: i32) {
 /// `mk_p(a, c)`: `P { a: G { x: a }, c: G { x: c } }` in cells 2 and 3 (`P`'s fields in
 /// declaration order at 0 and 4: two `i32`-sized structs, `repr(Rust)` may reorder; the
 /// test reads which is which from the log, each `G` logging its own `x`).
+#[expect(unsafe_code, reason = "initialize the pair box in test storage")]
 extern "C" fn host_mk_p(out: *mut *mut i32, a: i32, c: i32) {
     CELLS.with(|cells| {
         // SAFETY: cells 2 and 3 of this thread's array; `out` as `host_mk`'s.
@@ -407,6 +409,7 @@ fn a_field_moved_out_of_a_temporary_or_nested_box_drops_the_rest_then_frees() {
 
     // (d) Nested `Box<Box<P>>`: both local `(**bb).a` and temporary `(**mk_bp(5, 6)).a`.
     // Cell 4 holds a pointer to cell 2 (`P { a: 5, c: 6 }`).
+    #[expect(unsafe_code, reason = "initialize the nested box pointers in test storage")]
     extern "C" fn host_mk_bp(out: *mut *mut *mut i32, a: i32, c: i32) {
         CELLS.with(|cells| unsafe {
             let p = cells.get().cast::<i32>().add(2);

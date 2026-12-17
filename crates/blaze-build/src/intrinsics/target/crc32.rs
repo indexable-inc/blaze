@@ -191,6 +191,7 @@ mod tests {
                 let want = u64::from(ref_crc(crc as u32, data, bits, poly));
                 assert_eq!(got, want, "{name}({crc:#x}, {data:#x})");
                 #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+                #[expect(unsafe_code, reason = "compare with hardware CRC intrinsics on CRC-enabled AArch64")]
                 unsafe {
                     let crc32 = crc as u32;
                     let hw = match f {

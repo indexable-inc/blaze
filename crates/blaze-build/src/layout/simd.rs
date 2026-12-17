@@ -89,7 +89,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             return Err(Refusal::Unsupported("a `repr(simd)` type with another `repr` hint"));
         }
         let [variant] = adt.variants else { return Err(Refusal::Malformed("a struct without exactly one variant")) };
-        let fields = parts.get(variant.fields.range()).ok_or(Refusal::Malformed("a struct's fields past their column"))?;
+        let fields = crate::checked_lookup::list(parts, variant.fields).ok_or(Refusal::Malformed("a struct's fields past their column"))?;
         let field = match fields {
             [one] => *one,
             [] => return Err(Refusal::Malformed("a `repr(simd)` type without a field")),

@@ -168,10 +168,11 @@ pub fn needs_drop<'g, E>(
                     return Err(NeedsDropError::Malformed { what: "an ADT type whose argument count is not its ADT's generic count" });
                 }
                 for variant in adt.variants {
-                    let fields = adt.fields.get(variant.fields.range()).ok_or(NeedsDropError::Malformed { what: "an ADT's fields past their column" })?;
-                    for (i, f) in fields.iter().enumerate() {
+                    let fields = crate::checked_lookup::list(adt.fields, variant.fields)
+                        .ok_or(NeedsDropError::Malformed { what: "an ADT's fields past their column" })?;
+                    for (index, f) in (variant.fields.start..=u32::MAX).zip(fields) {
                         let ft = ground(adt.types, f.ty, &args, ground_tys, scratch, facts)
-                            .map_err(|error| NeedsDropError::Ground(error.in_field(k, variant.fields.start + i as u32)))?;
+                            .map_err(|error| NeedsDropError::Ground(error.in_field(k, index)))?;
                         todo.push(ft);
                     }
                 }

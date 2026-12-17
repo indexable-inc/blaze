@@ -4,10 +4,10 @@ use blaze_typeck::typed_body::{Range, StmtKind};
 use blaze_typeck::{ExprId, PNode, PTy, PTys};
 
 use super::{
-    Alloc, Allocator, BuildError, FnSig, Instance, Lower, Operand, PlaceId, malformed,
+    Alloc, Allocator, BuildError, FnSig, Instance, Lower, MonoOutlineTarget, MonoRegionKind, Operand,
+    OutlineOpts, PlaceId, UsingCapList, UsingCapQuery, malformed, mono_outline_instance,
+    outline_available, plan_mono_outlines,
 };
-use crate::mono_outline::{MonoRegionKind, OutlineOpts, outline_available, plan_mono_outlines};
-use crate::{MonoOutlineTarget, UsingCapList, UsingCapQuery, mono_outline_instance};
 
 /// Mono-outlining only applies to concrete monomorphizations, never to symbolic
 /// AIR lowering (such as effect checking in `front2/project.rs`), where outlining

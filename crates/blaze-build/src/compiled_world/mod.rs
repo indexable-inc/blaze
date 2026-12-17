@@ -178,7 +178,7 @@ fn open_frame(bytes: &[u8], tag: [u8; 8]) -> WorldResult<&[u8]> {
         return Err(WorldFormatError::Invalid("BZEX01 store bundle contract"));
     }
     let entry = manifest.entries().next().ok_or(WorldFormatError::Invalid("missing extent"))?;
-    let payload = &bytes[header.prefix_len..];
+    let payload = bytes.get(header.prefix_len..).ok_or(WorldFormatError::Invalid("frame length"))?;
     if !entry.startup
         || entry.extent.kind != ExtentKind::ReadOnly
         || entry.extent.alignment != STORE_EXTENT_ALIGNMENT

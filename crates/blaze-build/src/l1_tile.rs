@@ -35,15 +35,16 @@ impl Slab {
         if end > self.layout.size() {
             return None;
         }
+        // Offset the original pointer within the checked range, preserving provenance
+        // without borrowing a slice spanning previously granted blocks.
+        let ptr = NonNull::new(self.base.as_ptr().wrapping_add(start))?;
         self.used.set(end);
-        // SAFETY: start < end <= slab size. Offset the original allocation pointer
-        // without ever borrowing a slice spanning previously granted blocks.
-        let ptr = unsafe { self.base.add(start) };
         Some(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
 }
 
 impl Drop for Slab {
+    #[expect(unsafe_code, reason = "return the owned slab to its original allocator")]
     fn drop(&mut self) {
         // SAFETY: the sole owner releases the original allocation with its exact layout.
         // A published slab drops only on exclusive reset or arena destruction.
@@ -77,7 +78,7 @@ impl L1TileArena {
 
     #[cold]
     fn spill(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let mut slabs = self.overflow.borrow_mut();
+        let mut slabs = self.overflow.try_borrow_mut().map_err(|_| AllocError)?;
         if let Some(block) = slabs.as_slice().last().and_then(|slab| slab.take(layout)) {
             return Ok(block);
         }
@@ -114,13 +115,16 @@ impl Drop for L1TileArena {
 }
 
 // SAFETY: repr(C), with Header::of::<Self>() permanently at offset zero.
+#[expect(unsafe_code, reason = "certify the allocator header at offset zero")]
 unsafe impl Headed for L1TileArena {}
 
 // SAFETY: slabs own all handed-out blocks until reset or drop, both exclusive.
+#[expect(unsafe_code, reason = "certify the lifetime of bump allocations")]
 unsafe impl BumpAlloc for L1TileArena {}
 
 // SAFETY: each slab grants only disjoint, aligned ranges and stays at a stable address.
 // Individual frees do nothing. Default grow and shrink allocate a fresh range and copy.
+#[expect(unsafe_code, reason = "implement the slab allocator contract")]
 unsafe impl Allocator for L1TileArena {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -133,6 +137,7 @@ unsafe impl Allocator for L1TileArena {
         }
     }
 
+    #[expect(unsafe_code, reason = "Allocator requires a deallocation method")]
     unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {}
 }
 
@@ -164,6 +169,7 @@ mod tests {
         assert_eq!(first.cast::<u8>().addr().get() % 4096, 0);
         // SAFETY: allocate_zeroed granted this whole block, initialized and exclusive.
         // Keep it borrowed through metadata growth, ending the borrow before reset.
+        #[expect(unsafe_code, reason = "borrow the exclusive initialized allocation before arena reset")]
         let bytes = unsafe { &mut *first.as_ptr() };
         assert!(bytes.iter().all(|&byte| byte == 0));
         bytes[0] = 1;

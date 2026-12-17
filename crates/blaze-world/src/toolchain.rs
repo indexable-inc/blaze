@@ -12,7 +12,8 @@ use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::{Alloc, Bump};
 use blaze_scope::units::{toolchain_edition, toolchain_unit_hasher};
 use blaze_surface::Edition;
-use blaze_toolchain::{Role, Shelf, ToolchainId, ToolchainView, UnitKind};
+use blaze_toolchain::record::RecordRefused;
+use blaze_toolchain::{Role, Shelf, ToolchainId, UnitKind};
 use blaze_unit_graph::Implicit;
 
 use crate::{WorldError, join};
@@ -177,7 +178,9 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         shelf: &mut S, id: ToolchainId, triple: &'w str, needs: Needs, load_packs: bool, std_backtrace: bool, bump: Bump<'w>,
     ) -> Result<Toolchain<'w, B>, WorldError<'w>> using alloc: Alloc<'w> {
         let manifest = blaze_toolchain::shelf::open_manifest(shelf, id).map_err(WorldError::Toolchain)?;
-        let view = ToolchainView::open(manifest.as_ref(), id).expect("open_manifest checked it");
+        let location = shelf.at();
+        let too_large = || crate::manifest_error(id, location, RecordRefused::TooLarge);
+        let view = crate::manifest_view(manifest.as_ref(), id, &*shelf)?;
         let sys = blaze_toolchain::sysroot(&view, triple, false).ok_or(WorldError::NoTarget { triple })?;
         let mut all = GuardedVec::new();
         all.extend_from_iter(view.units(triple).ok_or(WorldError::NoTarget { triple })?);
@@ -187,34 +190,35 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         // core and alloc; std for the program's own need. Every other toolchain crate comes in
         // by an edge: a row's deps hold the sysroot crates its root names (the cutter's
         // implied edges), so std is opened iff a crate of the closure names it.
-        todo.extend_from_iter([sys.core.0 as usize, sys.alloc.0 as usize]);
+        todo.extend_from_iter([sys.core.0, sys.alloc.0]);
         if needs.std {
-            todo.push(sys.std.0 as usize);
+            todo.push(sys.std.0);
         }
         if needs.bstd {
-            todo.push(sys.bstd.0 as usize);
+            todo.push(sys.bstd.0);
         }
         if needs.proc_macro {
-            todo.push(sys.proc_macro.0 as usize);
+            todo.push(sys.proc_macro.0);
         }
         if needs.test {
             let test = blaze_toolchain::test_unit(&view, triple, false)
                 .ok_or(WorldError::NoToolchainCrate { role: "test" })?;
-            todo.push(usize::try_from(test.0).map_err(|_| WorldError::NoToolchainCrate { role: "test" })?);
+            todo.push(test.0);
         }
-        while let Some(u) = todo.pop() {
+        while let Some(index) = todo.pop() {
+            let u = crate::index(index);
             let keep = keep_unit.get_mut(u).ok_or(WorldError::NoTarget { triple })?;
             if core::mem::replace(keep, true) {
                 continue;
             }
             let unit = all.get(u).ok_or(WorldError::NoTarget { triple })?;
             if unit.kind != UnitKind::ProcMacro {
-                let drop_bt_deps = !std_backtrace && u == sys.std.0 as usize;
+                let drop_bt_deps = !std_backtrace && index == sys.std.0;
                 todo.extend_from_iter(
                     unit
                         .deps()
                         .filter(|(dep_name, _)| !drop_bt_deps || !STD_BACKTRACE_DEPS.contains(dep_name))
-                        .map(|(_, d)| d as usize),
+                        .map(|(_, d)| d),
                 );
             }
         }
@@ -256,7 +260,8 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             let index = crates.len();
             base.truncate(0);
             base.push_str("/");
-            crate::push_u32(&mut base, index as u32 + 1);
+            let directory = u32::try_from(index).map_err(|_| too_large())?.checked_add(1).ok_or_else(too_large)?;
+            crate::push_u32(&mut base, directory);
             base.push_str("/");
             // Some rows already include the package directory. Match a whole
             // component so e.g. `src_alt` does not stand in for `src`.
@@ -296,6 +301,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 .part(krate.name.as_bytes())
                 .part(krate.version.as_bytes())
                 .part(krate.lib.as_bytes())
+                // Both discriminants are #[repr(u8)] in the manifest schema.
                 .update(&[krate.role as u8, row.sysroot as u8, u8::from(row.for_host), u8::from(strip_bt)])
                 .part(pack_root.as_bytes());
             hash_cfg(&mut cfg, |bytes| {
@@ -306,7 +312,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 deps.extend_from_iter(
                     row.deps()
                         .filter(|(n, _)| !strip_bt || !STD_BACKTRACE_DEPS.contains(n))
-                        .map(|(n, d)| (&*bump.alloc_str(n), d as usize)),
+                        .map(|(n, d)| (&*bump.alloc_str(n), crate::index(d))),
                 );
             }
             raw_deps.push(bump.alloc_slice_copy(&deps));
@@ -314,7 +320,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             crates.push(ToolchainCrate {
                 name,
                 version: bump.alloc_str(krate.version),
-                unit: u as u32,
+                unit: u32::try_from(u).map_err(|_| too_large())?,
                 key: CrateItemKey(key.finish()),
                 edition,
                 implicit,
@@ -338,6 +344,8 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                     .ok_or(WorldError::ToolchainDependencyNotKept { krate: c.name, dep: dep.0 })?;
             }
         }
+        // Each non-sentinel entry of `at` came from a push to both crates and raw_deps.
+        // The walk below indexes only those remapped rows or roots in 0..crates.len().
         // Close each unit's own key over its dependencies by extern name and key.
         // A suspended frame remembers the next edge. Even a reverse-ordered chain
         // visits each dependency once, and only an edge into this path is a cycle.
@@ -375,7 +383,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 bytes.clear();
                 bytes.extend_from_slice(&crates[c].key.0.0);
                 for &(name, d) in deps.iter() {
-                    bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                    bytes.extend_from_slice(&u64::try_from(name.len()).map_err(|_| too_large())?.to_le_bytes());
                     bytes.extend_from_slice(name.as_bytes());
                     bytes.extend_from_slice(&crates[d].global_shard_seed().0);
                 }

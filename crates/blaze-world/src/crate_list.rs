@@ -295,7 +295,7 @@ impl<'w> CrateGraph<'w> for World<'w> {
         self.crates[at].input.deps.iter().map(|(_, dep)| *dep)
     }
     fn sysroot(&self) -> [Option<usize>; 5] {
-        self.sysroot.all().map(|id| id.map(|id| id.0 as usize))
+        self.sysroot.all().map(|id| id.map(|id| crate::index(id.0)))
     }
 }
 
@@ -371,7 +371,10 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
         if at < n { u32_of(at, "crate row") } else { Err(ListError::Form { what, at }) }
     };
     let mut heap: GuardedVec<'_, u8> = GuardedVec::new();
-    let mut rows: GuardedVec<'_, u8> = GuardedVec::with_capacity(n * ROW);
+    let table_bytes = |count: usize, width: usize| {
+        count.checked_mul(width).filter(|&n| isize::try_from(n).is_ok()).ok_or(ListError::TooLarge { what: "table size" })
+    };
+    let mut rows: GuardedVec<'_, u8> = GuardedVec::with_capacity(table_bytes(n, ROW)?);
     let mut deps: GuardedVec<'_, u8> = GuardedVec::new();
     let mut d = 0usize;
     for at in 0..n {
@@ -387,10 +390,7 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
             deps.extend_from_slice(&row_of(*dep, "a dependency names no crate")?.to_le_bytes());
             d += 1;
         }
-        rows.push(match c.side {
-            Side::Target => 0,
-            Side::Macro => 1,
-        });
+        rows.push(side_byte(c.side));
         let mut flags = 0;
         if c.proc_macro {
             flags |= PROC_MACRO;
@@ -472,7 +472,7 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
     if packs.len() != origins.len() {
         return Err(ListError::Origins { packs: packs.len(), origins: origins.len() });
     }
-    let mut trees: GuardedVec<'_, u8> = GuardedVec::with_capacity(packs.len() * TREE);
+    let mut trees: GuardedVec<'_, u8> = GuardedVec::with_capacity(table_bytes(packs.len(), TREE)?);
     for (pack, origin) in packs.iter().zip(origins.iter()) {
         let (kind, name) = match origin {
             PackOrigin::Shelf { digest } => (SHELF, *digest),
@@ -483,15 +483,15 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
         trees.extend_from_slice(&pack.tree().0);
     }
     let corrected_files = world.texts.corrected();
-    let mut corrected: GuardedVec<'_, u8> = GuardedVec::with_capacity(corrected_files.len() * CORRECTED);
+    let mut corrected: GuardedVec<'_, u8> = GuardedVec::with_capacity(table_bytes(corrected_files.len(), CORRECTED)?);
     for (tree, path, text_of) in corrected_files.iter() {
         corrected.extend_from_slice(&tree.to_le_bytes());
         corrected.extend_from_slice(&text(path, &mut heap)?);
         corrected.extend_from_slice(&text(text_of, &mut heap)?);
     }
-    let mut by_key: GuardedVec<'_, u8> = GuardedVec::with_capacity(n * 4);
+    let mut by_key: GuardedVec<'_, u8> = GuardedVec::with_capacity(table_bytes(n, 4)?);
     for at in order.iter() {
-        by_key.extend_from_slice(&(*at as u32).to_le_bytes());
+        by_key.extend_from_slice(&u32_of(*at, "by-key row")?.to_le_bytes());
     }
     // The modules, by (subject, row): a module two crates' packages share is two entries.
     let mut found: GuardedVec<'_, (usize, Module<'_>)> = GuardedVec::new();
@@ -504,7 +504,7 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
         }
     }
     found.sort_unstable_by(|a, b| (a.1.subject, a.0).cmp(&(b.1.subject, b.0)));
-    let mut modules: GuardedVec<'_, u8> = GuardedVec::with_capacity(found.len() * MODULE);
+    let mut modules: GuardedVec<'_, u8> = GuardedVec::with_capacity(table_bytes(found.len(), MODULE)?);
     let mut module_index: GuardedVec<'_, u32> = GuardedVec::new();
     if !found.is_empty() {
         module_index.extend_from_iter((0..n).map(|_| NONE));
@@ -556,8 +556,13 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
     if unsorted {
         return Err(ListError::Form { what: "the macros are not strictly by subject", at: 0 });
     }
-    let tables = by_key.len() + modules.len() + module_index.len() * 4 + runs.len() + producers.len() + macros.len();
-    let mut out = GuardedVec::with_capacity(HEADER_LEN + rows.len() + deps.len() + trees.len() + corrected.len() + tables + heap.len());
+    let sizes = [
+        rows.len(), deps.len(), trees.len(), corrected.len(), by_key.len(), modules.len(),
+        table_bytes(module_index.len(), 4)?, runs.len(), producers.len(), macros.len(), heap.len(),
+    ];
+    let total = sizes.into_iter().try_fold(HEADER_LEN, usize::checked_add)
+        .filter(|&n| isize::try_from(n).is_ok()).ok_or(ListError::TooLarge { what: "record size" })?;
+    let mut out = GuardedVec::with_capacity(total);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&[0, 0]);
@@ -596,7 +601,7 @@ fn encode_tables<'a>(world: &World<'_>, facts: &dyn ListFacts) -> Result<Guarded
     Ok(out)
 }
 
-fn side_byte(side: Side) -> u8 {
+pub(super) fn side_byte(side: Side) -> u8 {
     match side {
         Side::Target => 0,
         Side::Macro => 1,
@@ -619,6 +624,8 @@ pub struct TreeRow {
 fn text(s: &str, heap: &mut GuardedVec<'_, u8>) -> Result<[u8; 8], ListError> {
     let off = u32_of(heap.len(), "string heap")?;
     let len = u32_of(s.len(), "string length")?;
+    let end = off.checked_add(len).ok_or(ListError::TooLarge { what: "string heap" })?;
+    isize::try_from(end).map_err(|_| ListError::TooLarge { what: "string heap" })?;
     heap.extend_from_slice(s.as_bytes());
     let mut b = [0; 8];
     b[..4].copy_from_slice(&off.to_le_bytes());
@@ -677,15 +684,15 @@ impl<'b> CrateList<'b> {
         if bytes.len() < HEADER_LEN {
             return Err(form("shorter than its header", 0));
         }
-        let n = le32(bytes, 8) as usize;
-        let d = le32(bytes, 12) as usize;
-        let h = le32(bytes, 16) as usize;
-        let t = le32(bytes, 40) as usize;
-        let c = le32(bytes, 44) as usize;
-        let m = le32(bytes, 48) as usize;
-        let u = le32(bytes, 52) as usize;
-        let q = le32(bytes, 56) as usize;
-        let p = le32(bytes, 60) as usize;
+        let n = crate::index(le32(bytes, 8));
+        let d = crate::index(le32(bytes, 12));
+        let h = crate::index(le32(bytes, 16));
+        let t = crate::index(le32(bytes, 40));
+        let c = crate::index(le32(bytes, 44));
+        let m = crate::index(le32(bytes, 48));
+        let u = crate::index(le32(bytes, 52));
+        let q = crate::index(le32(bytes, 56));
+        let p = crate::index(le32(bytes, 60));
         let after = |start: usize, count: usize, size: usize, at: usize| {
             count.checked_mul(size).and_then(|len| start.checked_add(len)).ok_or(form("a table's length overflows", at))
         };
@@ -706,7 +713,7 @@ impl<'b> CrateList<'b> {
         let mut sysroot = [NONE; 5];
         for (i, s) in sysroot.iter_mut().enumerate() {
             *s = le32(bytes, 20 + 4 * i);
-            if *s != NONE && *s as usize >= n {
+            if *s != NONE && crate::index(*s) >= n {
                 return Err(form("a sysroot row past the rows", 20 + 4 * i));
             }
         }
@@ -726,7 +733,7 @@ impl<'b> CrateList<'b> {
             sysroot,
         };
         let text_ok = |b: &[u8], at: usize| {
-            let (off, len) = (le32(b, at) as usize, le32(b, at + 4) as usize);
+            let (off, len) = (crate::index(le32(b, at)), crate::index(le32(b, at + 4)));
             off.checked_add(len).is_some_and(|end| end <= heap.len() && heap.is_char_boundary(off) && heap.is_char_boundary(end))
         };
         // Each edge belongs to exactly one row. Checking ranges separately would
@@ -739,7 +746,7 @@ impl<'b> CrateList<'b> {
                     return Err(form("a row's string is outside the heap", HEADER_LEN + r * ROW + at));
                 }
             }
-            let (start, count) = (le32(row, 56) as usize, le32(row, 60) as usize);
+            let (start, count) = (crate::index(le32(row, 56)), crate::index(le32(row, 60)));
             if start != dep_end || count > d - dep_end {
                 return Err(form("dependencies do not partition the table", HEADER_LEN + r * ROW + 56));
             }
@@ -784,11 +791,11 @@ impl<'b> CrateList<'b> {
         }
         // The by-key table: every entry a row, strictly by key, so each row once (n entries).
         for e in 0..n {
-            let r = le32(list.by_key, e * 4) as usize;
+            let r = crate::index(le32(list.by_key, e * 4));
             if r >= n {
                 return Err(form("the by-key table names no row", corrected_end + e * 4));
             }
-            if e > 0 && list.row(le32(list.by_key, (e - 1) * 4) as usize)[..32] >= list.row(r)[..32] {
+            if e > 0 && list.row(crate::index(le32(list.by_key, (e - 1) * 4)))[..32] >= list.row(r)[..32] {
                 return Err(form("the by-key table is not strictly by key", corrected_end + e * 4));
             }
         }
@@ -821,7 +828,7 @@ impl<'b> CrateList<'b> {
         let mut producer_end = 0;
         for e in 0..u {
             let run = &list.runs[e * RUN..(e + 1) * RUN];
-            let (start, count) = (le32(run, 56) as usize, le32(run, 60) as usize);
+            let (start, count) = (crate::index(le32(run, 56)), crate::index(le32(run, 60)));
             if run[36] > 1 || run[37..40] != [0, 0, 0] || !text_ok(run, 40) || !text_ok(run, 48) || start != producer_end || count > q - producer_end {
                 return Err(form("a run names no side, no string or producers outside the table", index_end + e * RUN));
             }
@@ -840,7 +847,7 @@ impl<'b> CrateList<'b> {
         }
         for e in 0..d {
             let dep = &list.deps[e * DEP..(e + 1) * DEP];
-            if !text_ok(dep, 0) || le32(dep, 8) as usize >= n {
+            if !text_ok(dep, 0) || crate::index(le32(dep, 8)) >= n {
                 return Err(form("a dependency names no row or no string", rows_end + e * DEP));
             }
         }
@@ -855,7 +862,7 @@ impl<'b> CrateList<'b> {
         }
         for e in 0..c {
             let file = &list.corrected[e * CORRECTED..(e + 1) * CORRECTED];
-            let tree = le32(file, 0) as usize;
+            let tree = crate::index(le32(file, 0));
             if tree == 0 || tree > t {
                 return Err(form("a corrected file names no tree of the table", trees_end + e * CORRECTED));
             }
@@ -900,7 +907,7 @@ impl<'b> CrateList<'b> {
     }
 
     fn text(&self, b: &[u8], at: usize) -> &'b str {
-        let (off, len) = (le32(b, at) as usize, le32(b, at + 4) as usize);
+        let (off, len) = (crate::index(le32(b, at)), crate::index(le32(b, at + 4)));
         &self.heap[off..off + len]
     }
 
@@ -909,7 +916,7 @@ impl<'b> CrateList<'b> {
         let (mut lo, mut hi) = (0, self.n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let r = le32(self.by_key, mid * 4) as usize;
+            let r = crate::index(le32(self.by_key, mid * 4));
             match self.row(r)[..32].cmp(&key.0.0[..]) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
@@ -934,7 +941,7 @@ impl<'b> CrateList<'b> {
 
     fn module_at(&self, e: usize) -> ModuleRow<'b> {
         let module = &self.modules[e * MODULE..(e + 1) * MODULE];
-        ModuleRow { row: le32(module, 0) as usize, ran_as: module[4], subject: subject_of(&module[8..40]), root: self.text(module, 40) }
+        ModuleRow { row: crate::index(le32(module, 0)), ran_as: module[4], subject: subject_of(&module[8..40]), root: self.text(module, 40) }
     }
     /// Every build-script module, by (subject, row).
     pub fn modules(&self) -> impl Iterator<Item = ModuleRow<'b>> + '_ {
@@ -960,7 +967,7 @@ impl<'b> CrateList<'b> {
 
     fn run_at(&self, e: usize) -> RunRow<'b> {
         let run = &self.runs[e * RUN..(e + 1) * RUN];
-        let (start, count) = (le32(run, 56) as usize, le32(run, 60) as usize);
+        let (start, count) = (crate::index(le32(run, 56)), crate::index(le32(run, 60)));
         RunRow {
             subject: subject_of(run),
             unit: le32(run, 32),
@@ -1006,10 +1013,10 @@ impl<'b> CrateList<'b> {
     /// Each dependency: the name it calls it, and its row.
     pub fn deps_named(&self, r: usize) -> impl Iterator<Item = (&'b str, usize)> + '_ {
         let row = self.row(r);
-        let (start, count) = (le32(row, 56) as usize, le32(row, 60) as usize);
+        let (start, count) = (crate::index(le32(row, 56)), crate::index(le32(row, 60)));
         (start..start + count).map(move |e| {
             let dep = &self.deps[e * DEP..(e + 1) * DEP];
-            (self.text(dep, 0), le32(dep, 8) as usize)
+            (self.text(dep, 0), crate::index(le32(dep, 8)))
         })
     }
     /// The name of its `Script` part (kind byte, subject), when it has one.
@@ -1093,7 +1100,7 @@ impl<'b> CrateGraph<'b> for CrateList<'b> {
         self.deps_named(at).map(|(_, row)| row)
     }
     fn sysroot(&self) -> [Option<usize>; 5] {
-        self.sysroot.map(|r| (r != NONE).then_some(r as usize))
+        self.sysroot.map(|r| (r != NONE).then_some(crate::index(r)))
     }
 }
 
@@ -1264,8 +1271,14 @@ pub fn each_difference<'a>(world: &'a World<'_>, list: &CrateList<'a>, packs: Pa
         let mut deps = list.deps_named(r);
         for (name, dep) in c.input.deps.iter() {
             match deps.next() {
-                Some((n, row)) if n == *name && list.key(row) == world.crates[*dep].input.key => {}
-                Some((n, row)) if n == *name => differ(here, Fact::DepKey, Shown::Id(list.key(row).0.0), Shown::Id(world.crates[*dep].input.key.0.0)),
+                Some((n, row)) if n == *name => {
+                    let key = list.key(row);
+                    match world.crates.get(*dep) {
+                        Some(c) if c.input.key == key => {}
+                        Some(c) => differ(here, Fact::DepKey, Shown::Id(key.0.0), Shown::Id(c.input.key.0.0)),
+                        None => differ(here, Fact::DepKey, Shown::Id(key.0.0), Shown::At(*dep)),
+                    }
+                }
                 Some((n, _)) => differ(here, Fact::DepName, Shown::Text(n), Shown::Text(*name)),
                 None => differ(here, Fact::Dep, Shown::None, Shown::Text(*name)),
             }
@@ -1276,11 +1289,10 @@ pub fn each_difference<'a>(world: &'a World<'_>, list: &CrateList<'a>, packs: Pa
     }
     let rows = list.sysroot();
     for (i, id) in CrateGraph::sysroot(world).iter().enumerate() {
-        let want = id.map(|at| world.crates[at].input.key);
-        let listed = rows[i].map(|r| list.key(r));
+        let listed = rows[i].map_or(Shown::None, |r| Shown::Id(list.key(r).0.0));
+        let want = id.map_or(Shown::None, |at| world.crates.get(at).map_or(Shown::At(at), |c| Shown::Id(c.input.key.0.0)));
         if want != listed {
-            let shown = |key: Option<CrateItemKey>| key.map_or(Shown::None, |key| Shown::Id(key.0.0));
-            differ(None, Fact::Sysroot, shown(listed), shown(want));
+            differ(None, Fact::Sysroot, listed, want);
         }
     }
     if packs == Packs::Compared {

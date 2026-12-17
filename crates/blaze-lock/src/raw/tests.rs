@@ -6,12 +6,25 @@
 
 #[cfg(not(blaze_check))]
 mod threads {
+    #![forbid(unsafe_code)]
+
     use std::{borrow::ToOwned, format, sync::Arc, thread, vec::Vec};
 
     use super::super::{Cond, Mutex, RwLock};
 
     const THREADS: usize = 8;
     const EACH: usize = 10_000;
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn reader_capacity_times_out_without_installing_a_writer_or_wait_bit() {
+        use super::super::{MAX_READERS, Ordering, RawRwLock};
+
+        let lock = RawRwLock::new();
+        lock.state.value.store(MAX_READERS, Ordering::Relaxed);
+        assert!(!lock.read_within(core::time::Duration::from_millis(1)));
+        assert_eq!(lock.state.value.load(Ordering::Relaxed), MAX_READERS);
+    }
 
     #[test]
     #[cfg(panic = "unwind")]
@@ -231,7 +244,8 @@ mod checked {
                     }
                     cell::write(byte.as_ptr(), 1);
                     done.fetch_add(1, Ordering::Relaxed);
-                    // SAFETY: taken above.
+                    // SAFETY: try_lock succeeded or the unbounded slow path
+                    // acquired the mutex. This is its only release after the write.
                     unsafe { lock.unlock_with(plant) };
                 }
             };
@@ -271,7 +285,8 @@ mod checked {
                     thread::spawn(move || {
                         lock.read();
                         cell::read(bytes.as_ptr(), 2);
-                        // SAFETY: read above.
+                        // SAFETY: this thread returns the one count acquired by
+                        // read after the tracked access ended.
                         unsafe { lock.unlock_read() };
                         done.fetch_add(1, Ordering::Relaxed);
                     })
@@ -279,7 +294,8 @@ mod checked {
                 .collect();
             lock.write();
             cell::write(bytes.as_ptr(), 2);
-            // SAFETY: written above.
+            // SAFETY: write acquired exclusive ownership and the tracked
+            // write has ended. The plant changes only the wake.
             unsafe { lock.unlock_write_with(plant) };
             for reader in readers {
                 reader.join().unwrap();
@@ -313,7 +329,8 @@ mod checked {
                 thread::spawn(move || {
                     lock.write();
                     cell::write(bytes.as_ptr(), 1);
-                    // SAFETY: written above.
+                    // SAFETY: this thread's write acquired the sole writer
+                    // hold and its tracked byte access has ended.
                     unsafe { lock.unlock_write() };
                 })
             };
@@ -322,13 +339,15 @@ mod checked {
                 thread::spawn(move || {
                     lock.read();
                     cell::read(bytes.as_ptr(), 1);
-                    // SAFETY: read above.
+                    // SAFETY: read acquired one count on this thread. Its
+                    // tracked byte access ended before returning the count.
                     unsafe { lock.unlock_read() };
                 })
             };
             lock.write();
             cell::write(bytes.as_ptr(), 1);
-            // SAFETY: written above.
+            // SAFETY: the model's main thread acquired the exclusive hold
+            // with write and completed its tracked access before release.
             unsafe { lock.unlock_write() };
             other.join().unwrap();
             reader.join().unwrap();

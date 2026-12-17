@@ -14,7 +14,7 @@ use blaze_typeck::{
 };
 
 use super::{Adjustments, Lower, ix, malformed};
-use crate::{BuildError, FmtPiece};
+use super::super::{Abi, BuildError, FmtPiece, list_range};
 
 /// A literal piece's longest length in the one-byte form.
 const SHORT_MAX: usize = 0x7F;
@@ -42,7 +42,7 @@ const fn argument_new_name(t: FmtTrait) -> &'static str {
 /// Appends literal `text` to template `out` in the pinned encoding (module doc), split into
 /// pieces of at most `u16::MAX` bytes at char boundaries. An empty text adds nothing (a zero
 /// length byte would end the template).
-fn encode_text(text: &str, out: &mut CapVec<u8>) using alloc: Alloc<'_> {
+fn encode_text(text: &str, out: &mut CapVec<u8>) -> Result<(), BuildError> using alloc: Alloc<'_> {
     let mut rest = text;
     while !rest.is_empty() {
         let mut cut = rest.len().min(PIECE_MAX);
@@ -51,14 +51,16 @@ fn encode_text(text: &str, out: &mut CapVec<u8>) using alloc: Alloc<'_> {
         }
         let (piece, tail) = rest.split_at(cut);
         if piece.len() <= SHORT_MAX {
-            out.push(piece.len() as u8);
+            out.push(u8::try_from(piece.len()).map_err(|_| malformed("a short format piece length"))?);
         } else {
             out.push(0x80);
-            out.extend_from_slice(&(piece.len() as u16).to_le_bytes());
+            let len = u16::try_from(piece.len()).map_err(|_| malformed("a long format piece length"))?;
+            out.extend_from_slice(&len.to_le_bytes());
         }
         out.extend_from_slice(piece.as_bytes());
         rest = tail;
     }
+    Ok(())
 }
 
 /// `FormattingOptions::flags`' bits (library/core/src/fmt/mod.rs `mod flags`; module doc).
@@ -135,10 +137,10 @@ fn parse_spec(spec: &str) -> Result<Options, SpecError> {
     let (first, second) = (chars.next(), chars.next());
     if let (Some(fill), Some(align)) = (first, second.and_then(align_of)) {
         flags = (flags & !(FILL_BITS | ALIGN_BITS)) | fill as u32 | align;
-        rest = &rest[fill.len_utf8() + 1..];
+        rest = chars.as_str();
     } else if let Some(align) = first.and_then(align_of) {
         flags = (flags & !ALIGN_BITS) | align;
-        rest = &rest[1..];
+        rest = rest.get(1..).ok_or(SpecError::Type)?;
     }
     if let Some(r) = rest.strip_prefix('+') {
         flags |= SIGN_PLUS;
@@ -221,7 +223,7 @@ fn count(s: &str, too_big: SpecError) -> Result<(Option<Count>, &str), SpecError
 /// argument writes the index of that argument's `rt::Argument` in the `args` array, the next
 /// of `next_count` (one per count, in template order), with its "indirect" bit (4 for the
 /// width, 5 for the precision).
-fn encode_placeholder(o: Options, next_count: &mut u16, out: &mut CapVec<u8>)
+fn encode_placeholder(o: Options, next_count: &mut u16, out: &mut CapVec<u8>) -> Result<(), BuildError>
 using alloc: Alloc<'_> {
     let has_flags = o.flags != DEFAULT_FLAGS;
     let indirect = |c: Option<Count>| u8::from(c == Some(Count::Arg));
@@ -240,12 +242,13 @@ using alloc: Alloc<'_> {
             Count::Is(n) => n,
             Count::Arg => {
                 let at = *next_count;
-                *next_count += 1;
+                *next_count = at.checked_add(1).ok_or(malformed("a format count index past u16"))?;
                 at
             }
         };
         out.extend_from_slice(&field.to_le_bytes());
     }
+    Ok(())
 }
 
 /// How many of `o`'s width and precision are read from an argument.
@@ -276,8 +279,8 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         args: List,
         uses: List,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
-        let uses = self.body.fmt_uses.get(uses.range()).ok_or(malformed("format argument uses"))?;
-        let args = self.body.expr_lists.get(args.range()).ok_or(malformed("format arguments"))?;
+        let uses = self.body.fmt_uses.get(list_range(uses)?).ok_or(malformed("format argument uses"))?;
+        let args = self.body.expr_lists.get(list_range(args)?).ok_or(malformed("format arguments"))?;
         let symbolic = self.adts.symbolic_air();
         let template = if symbolic {
             None
@@ -322,7 +325,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             return self.assign(dest, Value::FormatArgs { template: expr.0, args }, self.span(expr));
         };
 
-        let ty = self.air.0.places[dest.index()].ty;
+        let ty = self.place_row(dest)?.ty;
         let (template_index, args_index) = self.format_field_indices(ty)?;
         let template_field = self.format_pointer_field(ty, template_index)?;
         let args_field = self.format_pointer_field(ty, args_index)?;
@@ -355,11 +358,12 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let mismatch = || malformed("a format template whose placeholders and counts differ from its uses");
         let start = ix(self.air.0.data.len())?;
         let mut remaining = uses;
-        let mut next_count = uses.iter().filter(|use_| use_.trait_ != FmtTrait::Count).count() as u16;
+        let values = uses.iter().filter(|use_| use_.trait_ != FmtTrait::Count).count();
+        let mut next_count = u16::try_from(values).map_err(|_| mismatch())?;
         for piece in pieces {
             match *piece {
                 FmtPiece::Text(text) if uses.is_empty() => self.air.0.data.extend_from_slice(text.as_bytes()),
-                FmtPiece::Text(text) => encode_text(text, &mut self.air.0.data),
+                FmtPiece::Text(text) => encode_text(text, &mut self.air.0.data)?,
                 FmtPiece::Arg { spec } => {
                     let options = parse_spec(spec).map_err(|why| self.unsupported(expr, why.what()))?;
                     let (counts, rest) = remaining.split_at_checked(counts_of(options)).ok_or_else(mismatch)?;
@@ -368,7 +372,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                         return Err(mismatch());
                     }
                     remaining = rest;
-                    encode_placeholder(options, &mut next_count, &mut self.air.0.data);
+                    encode_placeholder(options, &mut next_count, &mut self.air.0.data)?;
                 }
             }
         }
@@ -392,7 +396,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         } else {
             arg.value
         };
-        let PNode::Ref(Mutbl::Not, pointee) = self.node(self.operand_type(value))? else {
+        let PNode::Ref(Mutbl::Not, pointee) = self.node(self.operand_type(value)?)? else {
             return Err(malformed("a format argument without its shared borrow"));
         };
         Ok((value, pointee))
@@ -425,10 +429,10 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let len = ix(uses.len())?;
         let word = self.new_type(PNode::Uint(UintTy::Usize))?;
         let len_ty = self.new_type(PNode::ConstValue {
-            ty: self.ground_types[word.index()],
+            ty: self.ground_row(word)?,
             bits: u128::from(len),
         })?;
-        let array_ty = self.new_type(PNode::Array(args_field.pointee, self.ground_types[len_ty.index()]))?;
+        let array_ty = self.new_type(PNode::Array(args_field.pointee, self.ground_row(len_ty)?))?;
         let array = self.temp(array_ty, expr)?;
         let in_order = uses.iter().filter(|u| u.trait_ != FmtTrait::Count)
             .chain(uses.iter().filter(|u| u.trait_ == FmtTrait::Count));
@@ -438,7 +442,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             let name = argument_new_name(use_.trait_);
             let item = self.adts.fmt_argument_new(use_.trait_)
                 .ok_or(BuildError::NoLangFn { expr: Some(expr), name })?;
-            if self.adts.abi(item).ok_or(BuildError::NoAbi { item })? != crate::Abi::Rust {
+            if self.adts.abi(item).ok_or(BuildError::NoAbi { item })? != Abi::Rust {
                 return Err(self.unsupported(expr, "a format argument constructor outside the Rust ABI"));
             }
             let args = if use_.trait_ == FmtTrait::Count {
@@ -466,7 +470,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let [variant] = row.variants else {
             return Err(invalid());
         };
-        let fields = row.fields.get(variant.fields.range()).ok_or_else(invalid)?;
+        let fields = row.fields.get(list_range(variant.fields)?).ok_or_else(invalid)?;
         let [a, b] = fields else {
             return Err(invalid());
         };
@@ -492,11 +496,11 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         } else {
             ty
         };
-        let node = match self.node(pointer)? {
-            PNode::Pat(base, _) => self.subst.ground.view().node(base)
-                .map_err(|_| malformed("a format field's refined pointer type"))?,
-            node => node,
-        };
+        let mut node = self.node(pointer)?;
+        if let PNode::Pat(base, _) = node {
+            node = self.subst.ground.view().node(base)
+                .map_err(|_| malformed("a format field's refined pointer type"))?;
+        }
         let PNode::Ptr(_, pointee) = node else {
             return Err(malformed("a format field without its raw pointer type"));
         };

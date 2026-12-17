@@ -57,6 +57,7 @@ std::thread_local! {
 
 /// `mk_s()`: `S { a: 7, b: 40, c: 2 }` through the result pointer, each field at the offset
 /// the builder's layout gives it ([`S_AT`]).
+#[expect(unsafe_code, reason = "write the closure fixture into the return slot")]
 extern "C" fn host_mk_s(out: *mut u8) {
     let [a, b, c] = S_AT.with(core::cell::Cell::get);
     // SAFETY: `out` is the caller's result slot of one `S` (16 bytes), and each offset is one
@@ -69,6 +70,7 @@ extern "C" fn host_mk_s(out: *mut u8) {
 }
 
 /// `D`'s `Drop::drop(&mut self)` on the host: counts one drop.
+#[expect(unsafe_code, reason = "inspect the live capture passed to drop glue")]
 extern "C" fn host_drop_d(p: *const u64) {
     // SAFETY: the glue passes the D's address, a live u64 (its `x`).
     assert_eq!(unsafe { p.read() }, 5, "a drop of a value that is not a live D");
@@ -77,6 +79,7 @@ extern "C" fn host_drop_d(p: *const u64) {
 
 /// `mk_d()`: a one-field struct is an aggregate, returned through the result pointer (lib.rs,
 /// "Rust ABI").
+#[expect(unsafe_code, reason = "initialize the capture in the return slot")]
 extern "C" fn host_mk_d(out: *mut u64) {
     // SAFETY: `out` is the caller's result slot of one D.
     unsafe { out.write(5) };

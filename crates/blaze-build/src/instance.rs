@@ -647,9 +647,10 @@ pub struct WitnessBodyTarget {
 }
 
 impl WitnessBodyTarget {
+    /// A malformed count exposes no bounds. Witness construction rejects empty lists.
     #[inline]
     pub fn bounds(&self) -> &[crate::vtable::PolyWitnessBound] {
-        &self.bounds[..usize::from(self.bound_count)]
+        self.bounds.get(..usize::from(self.bound_count)).unwrap_or(&[])
     }
 }
 
@@ -1149,7 +1150,7 @@ impl<A: Allocator> IndexSlots<A> {
                 0 => return None,
                 n => {
                     let idx = n as usize - 1;
-                    if matches(&items[idx]) {
+                    if matches(items.get(idx)?) {
                         return Some(idx);
                     }
                     at = (at + 1) & mask;

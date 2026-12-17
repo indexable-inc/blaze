@@ -2,14 +2,16 @@
 //! including absence and failed reads. Different files may be read concurrently.
 
 use std::{
+    alloc::Global,
     boxed::Box as StdBox,
     collections::BTreeMap,
     io::{Error, ErrorKind},
     path::{Component, Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::OnceLock,
 };
 
 use blaze_core::lock::Lock;
+use blaze_own::SharedSegs;
 use blaze_own::found::{Found, Unread};
 
 use crate::Tree;
@@ -20,7 +22,8 @@ type Slot = OnceLock<Found<StdBox<[u8]>, Failed>>;
 pub struct Checkout {
     root: PathBuf,
     /// Append-only. The lock protects the index, never a disk read.
-    held: Lock<BTreeMap<StdBox<str>, Arc<Slot>>>,
+    held: Lock<BTreeMap<StdBox<str>, usize>>,
+    slots: SharedSegs<Slot, Global>,
 }
 
 struct Failed {
@@ -33,15 +36,15 @@ impl Checkout {
         Checkout {
             root,
             held: Lock::new("world.checkout.files", BTreeMap::new()),
+            slots: SharedSegs::new_in(Global),
         }
     }
 
     /// How many files were read, and their bytes.
     pub fn read_so_far(&self) -> (usize, usize) {
-        let held = self.held.lock();
         let mut count = 0;
         let mut total = 0;
-        for slot in held.values() {
+        for slot in (0..self.slots.len()).filter_map(|at| self.slots.get(at)) {
             if let Some(Found::Known(bytes)) = slot.get() {
                 count += 1;
                 total += bytes.len();
@@ -50,16 +53,30 @@ impl Checkout {
         (count, total)
     }
 
-    fn slot(&self, path: &str) -> &Slot {
+    // Only indices move when the map rebalances. SharedSegs owns the slots for
+    // the checkout's lifetime, independently of the guard and later appends.
+    fn slot(&self, path: &str) -> Result<&Slot, Unread<'_>> {
         let mut held = self.held.lock();
-        let slot = match held.get(path) {
-            Some(slot) => slot,
-            None => held.entry(StdBox::from(path)).or_insert_with(|| Arc::new(OnceLock::new())),
+        let at = match held.get(path) {
+            Some(&at) => at,
+            None => {
+                // The index lock serializes all appenders. Publish before indexing.
+                let mut writer = self.slots.appender().ok_or(Unread {
+                    path: "checkout index",
+                    why: &"concurrent slot appender under the index lock",
+                })?;
+                let at = writer.try_push(OnceLock::new()).map_err(|error| {
+                    let why = match error.why {
+                        blaze_own::AllocFailure::CapacityOverflow { .. } => &"file slot capacity overflow",
+                        blaze_own::AllocFailure::Refused { .. } => &"file slot allocation refused",
+                    };
+                    Unread { path: "checkout index", why }
+                })?;
+                held.insert(StdBox::from(path), at);
+                at
+            }
         };
-        // SAFETY: the index never removes or replaces an Arc. Its allocation therefore
-        // lives as long as self even when the tree rebalances. Only shared access to the
-        // OnceLock escapes the guard, and the OnceLock synchronizes publication.
-        unsafe { &*Arc::as_ptr(slot) }
+        self.slots.get(at).ok_or(Unread { path: "checkout index", why: &"unpublished file slot" })
     }
 }
 
@@ -75,7 +92,11 @@ impl Tree for Checkout {
         if path.contains('\\') {
             return Found::Absent;
         }
-        let answer = self.slot(path).get_or_init(|| {
+        let slot = match self.slot(path) {
+            Ok(slot) => slot,
+            Err(why) => return Found::Unknown(why),
+        };
+        let answer = slot.get_or_init(|| {
             let full = self.root.join(path);
             match std::fs::read(&full) {
                 Ok(bytes) => Found::Known(bytes.into_boxed_slice()),
@@ -109,6 +130,10 @@ mod tests {
         assert!(matches!(checkout.source(file.to_str().expect("temp path")), Found::Absent));
         let first = checkout.source("lib.rs").known().unwrap().unwrap();
         std::fs::write(&file, b"changed").expect("replace file");
+        // Keep the borrowed bytes alive across both map splits and slot growth.
+        for i in 0..64 {
+            assert!(matches!(checkout.source(&std::format!("missing-{i}")), Found::Absent));
+        }
         assert_eq!(checkout.source("lib.rs").known().unwrap(), Some(first));
         assert_eq!(first, b"first");
         assert_eq!(checkout.read_so_far(), (1, 5));

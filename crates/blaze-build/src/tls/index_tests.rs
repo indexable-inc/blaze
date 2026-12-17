@@ -46,6 +46,7 @@ const SC_THREAD_DESTRUCTOR_ITERATIONS: i32 = 73;
 
 type Destructor = unsafe extern "C" fn(*mut u8);
 
+#[expect(unsafe_code, reason = "declare the host thread and allocation APIs used by emitted TLS code")]
 unsafe extern "C" {
     fn pthread_key_create(key: *mut usize, destructor: Option<Destructor>) -> i32;
     fn pthread_getspecific(key: usize) -> *mut u8;
@@ -78,12 +79,14 @@ static FREES: AtomicU64 = AtomicU64::new(0);
 /// `ENDER_SETS` when the first free came (`u64::MAX` until then).
 static SETS_AT_FIRST_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
 
+#[expect(unsafe_code, reason = "forward the destructor key and table to pthreads")]
 extern "C" fn counting_set(key: usize, value: *const u8) -> i32 {
     ENDER_SETS.fetch_add(1, Ordering::SeqCst);
     // SAFETY: forwarded unchanged from the ender, which passes its key and table.
     unsafe { pthread_setspecific(key, value) }
 }
 
+#[expect(unsafe_code, reason = "release the allocation passed by the TLS destructor")]
 extern "C" fn counting_free(p: *mut u8) {
     let sets = ENDER_SETS.load(Ordering::SeqCst);
     let _ = SETS_AT_FIRST_FREE.compare_exchange(u64::MAX, sets, Ordering::SeqCst, Ordering::SeqCst);
@@ -182,6 +185,7 @@ fn placed_access(func: &Func<Global>, desc: u64, getter_at: u64) -> usize {
 
 /// A leaked descriptor of `cap` rows, its key made with `ender_at` as the destructor and its
 /// root in this host's form. Its address (the rows follow the 40-byte descriptor).
+#[expect(unsafe_code, reason = "register the mapped TLS destructor with pthreads")]
 fn descriptor(cap: u64, ender_at: u64) -> u64 {
     let words = (DESC_BYTES + ROW_BYTES * cap as usize) / 8;
     let mem: &'static mut [u64] = Box::leak(vec![0u64; words].into_boxed_slice());
@@ -214,6 +218,7 @@ std::thread_local! {
 /// Linux: this executable's own thread-local `ROOT`, at one offset from `tpidr_el0` on every
 /// thread (the test binary is the executable, as the launcher is), with the flag set.
 #[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "read the AArch64 thread pointer")]
 fn root(_key: u64) -> u64 {
     let tp: u64;
     // SAFETY: reading `tpidr_el0` has no effect; user code may read it.
@@ -223,6 +228,7 @@ fn root(_key: u64) -> u64 {
 }
 
 /// The 8-byte word at `desc + off`.
+#[expect(unsafe_code, reason = "write a word into the allocated TLS descriptor")]
 fn write(desc: u64, off: i32, value: u64) {
     // SAFETY: `desc` is a leaked, 8-aligned descriptor with its rows; `off` is inside it.
     // Written by the thread that is the control thread for the test, before any access that
@@ -232,6 +238,7 @@ fn write(desc: u64, off: i32, value: u64) {
 
 /// Row `index` of the descriptor at `desc`, then `count = index + 1` (as a later placement
 /// does: the row before the count).
+#[expect(unsafe_code, reason = "copy the fixture row into the descriptor table")]
 fn place_row(desc: u64, index: u64, row: [u8; 32]) {
     let rows = desc + DESC_BYTES as u64;
     // SAFETY: row `index` < cap is inside the leaked descriptor.
@@ -246,6 +253,7 @@ fn place_row(desc: u64, index: u64, row: [u8; 32]) {
 /// "index 1 placed after thread A's first touch: A reads 7"
 /// "the ender frees on round 4"
 #[test]
+#[expect(unsafe_code, reason = "query the host destructor limit and invoke mapped TLS code")]
 fn a_thread_local_first_touched_after_another_was_placed() {
     // SAFETY: `sysconf` reads a constant of the system.
     let rounds = unsafe { sysconf(SC_THREAD_DESTRUCTOR_ITERATIONS) };
@@ -342,6 +350,7 @@ fn mark_byte(index: u64) -> u8 {
 /// and checks the oracle: a first touch gives an aligned copy holding the row's initial bytes
 /// then zeros, disjoint from every other copy; a later touch gives the same address, holding
 /// what the thread wrote.
+#[expect(unsafe_code, reason = "inspect the live thread-local storage returned by the fixture")]
 fn run_case(steps: &[Step], desc: u64, touch: extern "C" fn(u64) -> u64) -> Result<(), Broke> {
     write(desc, DESC_COUNT, 0);
     let steps = steps.to_vec();
@@ -410,6 +419,7 @@ fn run_case(steps: &[Step], desc: u64, touch: extern "C" fn(u64) -> u64) -> Resu
 
 /// The planted bug: D2's getter, but growth makes a NEW zeroed table without the old slots, so a
 /// thread's earlier copies are forgotten once an index past the table is touched.
+#[expect(unsafe_code, reason = "exercise the planted TLS getter with raw descriptor and pthread storage")]
 extern "C" fn planted_getter(desc: *const u8, index: u64, root_at: *mut *mut u8) -> *mut u8 {
     let desc = desc as u64;
     // SAFETY (each read below): `desc` is the test's leaked descriptor, its words and rows set
@@ -460,6 +470,7 @@ extern "C" fn planted_getter(desc: *const u8, index: u64, root_at: *mut *mut u8)
 }
 
 /// The search's world: one descriptor and one `touch` placed against `getter_at`.
+#[expect(unsafe_code, reason = "convert the mapped entry to the fixture ABI")]
 fn world(getter_at: u64) -> (u64, extern "C" fn(u64) -> u64) {
     let ender_at = placed_ender(|p| libc_symbol(ENDER_IMPORTS[p as usize]));
     let desc = descriptor(PROPERTY_CAP, ender_at);

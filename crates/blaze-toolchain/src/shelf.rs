@@ -162,7 +162,7 @@ fn read_sized<S: Shelf>(shelf: &mut S, digest: &[u8; 32], expected: Option<u64>,
         return Err(Why::Size { found: size, expected: most });
     }
     let bytes = shelf.read(name.as_str(), size).map_err(|said| Why::Read { step: ReadStep::Read, said: SaidHead::shown(&said) })?;
-    let read = u64::try_from(bytes.as_ref().len()).expect("read length fits u64");
+    let read = u64::try_from(bytes.as_ref().len()).map_err(|why| Why::Read { step: ReadStep::Read, said: SaidHead::shown(&why) })?;
     if read != size {
         return Err(Why::Size { found: read, expected: size });
     }
@@ -195,7 +195,7 @@ pub fn open_pack<S: Shelf>(shelf: &mut S, id: ToolchainId, krate: &CrateRow<'_>)
     if crate::record::source_pack_kind(krate.pack_kind) != Some(pack.kind()) {
         return Err(error(shelf, Why::Pack(PackRefused::NotTheSource)));
     }
-    let footer: [u8; 32] = held[held.len() - 32..].try_into().expect("an opened pack ends in its 32-byte footer");
+    let &footer = held.last_chunk::<32>().ok_or_else(|| error(shelf, Why::Pack(PackRefused::Form { why: "missing pack footer" })))?;
     if footer != krate.pack {
         return Err(error(shelf, Why::Digest { found: footer }));
     }
@@ -204,7 +204,6 @@ pub fn open_pack<S: Shelf>(shelf: &mut S, id: ToolchainId, krate: &CrateRow<'_>)
 
 /// The BLAKE3 a pack is named by: its footer, which `PackView::open` checks is its bytes'.
 pub fn pack_digest(pack: &[u8]) -> Option<[u8; 32]> {
-    let at = pack.len().checked_sub(32)?;
-    let footer: [u8; 32] = pack[at..].try_into().expect("checked 32-byte footer");
-    (Blake3::of(&pack[..at]).0 == footer).then_some(footer)
+    let (body, &footer) = pack.split_last_chunk::<32>()?;
+    (Blake3::of(body).0 == footer).then_some(footer)
 }
