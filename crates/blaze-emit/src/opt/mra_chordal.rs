@@ -1222,7 +1222,7 @@ mod tests {
                         busy[point + 1] |= u64::from(defs_gpr);
                     }
                     if matches!(op, MOp::Ret) {
-                        returns.push((point, u64::from(f.ret_live_gprs) & 0xff));
+                        returns.push((point, f.ret_live_phys()));
                     }
                     if f.flags[inst].contains(MInstFlags::CALL) || matches!(op, MOp::Bl | MOp::Blr { .. } | MOp::BExt) {
                         busy[point + 1] |= calls[inst].ok_or("missing clobbers")?.clobbered.0 | (1 << 30);

@@ -102,6 +102,16 @@ pub(crate) fn emit_record_up_to<'a>(
     emit_record_sourced(func, names, routines, isa, inline_most, &[], alloc)
 }
 
+/// Both emission paths use the Reference tier's AArch64 encoder.
+pub(crate) fn check_arch(arch: crate::Arch) -> Result<(), EmitError> {
+    let why = match arch {
+        crate::Arch::Arm64 => return Ok(()),
+        crate::Arch::X86_64 => "the Reference tier emits AArch64 only; use Optimizer (bzcode10) for x86-64",
+        crate::Arch::Nvptx64 | crate::Arch::Amdgpu => "the Reference tier emits AArch64 only and cannot emit GPU code",
+    };
+    Err(EmitError::Record { why })
+}
+
 /// [`emit_record_up_to`] with the build's `traps`: each becomes the trap row of its
 /// `unreachable`'s `brk` (blaze-code record.rs `TrapRow`); an `unreachable` no source names
 /// gets no row.
@@ -114,18 +124,7 @@ pub(crate) fn emit_record_sourced<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, u32, Called), RecordEmitError> {
-    // The Reference tier emits AArch64 bzcode10 only; x86-64 emits bzcode10 via Optimizer.
-    match isa.arch {
-        blaze_tier::Arch::Arm64 => {}
-        blaze_tier::Arch::X86_64 => {
-            let why = "the Reference tier emits AArch64 only; use Optimizer (bzcode10) for x86-64";
-            return Err(RecordEmitError::Emit(EmitError::Record { why }));
-        }
-        blaze_tier::Arch::Nvptx64 | blaze_tier::Arch::Amdgpu => {
-            let why = "the Reference tier emits AArch64 only and cannot emit GPU code";
-            return Err(RecordEmitError::Emit(EmitError::Record { why }));
-        }
-    }
+    check_arch(isa.arch).map_err(RecordEmitError::Emit)?;
     // Below the entry the pass reads the view; the proof was the entry's to take (D163).
     let func = func.view();
     // The Reference tier takes no vector, `f16` or `f128` arithmetic (INTRINSICS.md 3.2): a

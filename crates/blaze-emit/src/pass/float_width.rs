@@ -250,6 +250,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             (FloatWidth::Half, MoveOp::Freeze) => {
                 let a = o.value();
                 self.ld(X9, a);
+                self.narrow(X9, 16);
                 self.st(X9, inst);
             }
             (FloatWidth::Half, MoveOp::Fconst) => {

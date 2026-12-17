@@ -1077,11 +1077,13 @@ fn allocate_fast<'a>(
     let mut has_calls = false;
     let mut explicit_phys = 0u64;
     let mut transitive_call_clobbers = RegSet::EMPTY;
-    let mut written_phys: u64 = 0;
+    // Entry arguments can reach a call without any explicit physical write.
+    // The fast scan conservatively reserves the same argument set at every call.
+    let mut written_phys = func.entry_live_phys & ALL_CALL_ARG_PHYS_MASK;
 
-    // A declared GPR result can pass through from entry without a physical def.
+    // A declared result can pass through from entry without a physical def.
     // Only call arguments and undeclared FP results depend on written_phys.
-    let ret_gpr_live = u64::from(func.ret_live_gprs) & 0xff;
+    let declared_returns = func.ret_live_phys();
     let mut p_live_in = Vec::new_in(alloc);
     let mut p_live_out = Vec::new_in(alloc);
     let mut p_def = Vec::new_in(alloc);
@@ -1187,7 +1189,7 @@ fn allocate_fast<'a>(
                 implicit |= ALL_CALL_ARG_PHYS_MASK & !defined;
                 defined |= clob.clobbered.0 | (1u64 << 30);
             } else if matches!(*op, MOp::Ret) {
-                exposed |= ret_gpr_live & !defined;
+                exposed |= declared_returns & !defined;
                 implicit |= RET_FP_PHYS_MASK & !defined;
             }
             defined |= op_pd;
@@ -1204,7 +1206,7 @@ fn allocate_fast<'a>(
     }
 
     let call_impl_phys_uses = written_phys & ALL_CALL_ARG_PHYS_MASK;
-    let ret_impl_phys_uses = ret_gpr_live | (written_phys & RET_FP_PHYS_MASK);
+    let ret_impl_phys_uses = declared_returns | (written_phys & RET_FP_PHYS_MASK);
     let has_external_use = !upward_uses.is_empty();
     if multi_block {
         for b in 0..n_blocks {
@@ -2608,15 +2610,19 @@ mod tests {
     }
 
     #[test]
-    fn fast_and_tpde_preserve_incoming_return_gpr() {
+    fn fast_and_tpde_preserve_incoming_returns_and_call_arguments() {
+        use super::super::tests::{
+            check_call_passthrough, check_fp_return_passthrough, check_return_passthrough,
+        };
+
         let alloc = test_alloc();
-        super::super::tests::check_return_passthrough(|f, opts| {
-            allocate_mfunc_fast(f, opts, alloc).unwrap()
-        });
-        for free_on_last_use in [false, true] {
-            super::super::tests::check_return_passthrough(|f, opts| {
-                allocate_mfunc_tpde_forward(f, opts, free_on_last_use, alloc).unwrap().0
-            });
+        for forward in [None, Some(false), Some(true)] {
+            let allocate = |f: &mut MFunc<'static>, opts: MRaOpts<'_>| {
+                super::allocate_fast(f, opts, forward, alloc).unwrap().0
+            };
+            check_return_passthrough(allocate);
+            check_fp_return_passthrough(allocate);
+            check_call_passthrough(allocate);
         }
     }
 
@@ -2681,12 +2687,7 @@ mod tests {
     /// Deep-clones an SSA `MFunc` so identical inputs can be fed to both `allocate_mfunc_fast`
     /// and full coalescing `allocate_mfunc` for bit-identical execution & compile-time comparison.
     fn clone_mfunc(src: &MFunc<'static>, alloc: Alloc<'static>) -> MFunc<'static> {
-        let mut dst = MFunc::new(MFuncOpts {
-            os: src.os,
-            is_ssa: src.is_ssa,
-            ret_live_gprs: src.ret_live_gprs,
-            alloc,
-        });
+        let mut dst = MFunc::with_rebuild_capacity(src, src.is_ssa, 0, 0, alloc);
         for &cls in src.vreg_class.iter() {
             dst.alloc_vreg(cls);
         }

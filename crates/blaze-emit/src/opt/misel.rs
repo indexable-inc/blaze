@@ -12784,7 +12784,7 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
-    let mfunc = MFunc::with_full_capacity(
+    let mut mfunc = MFunc::with_full_capacity(
         MFuncOpts {
             os: opts.machine.os,
             is_ssa: true,
@@ -12797,6 +12797,7 @@ fn select_mfunc_ssa<'a>(
         n_insts.saturating_add(n_blocks),
         n_blocks.saturating_mul(2),
     );
+    mfunc.ret_live_fps = ret_fp_mask;
 
     // Identify unwind landing blocks and all blocks reachable from `Cleanup | Terminate` via
     // ordinary edges (`is_cleanup`: calls inside cleanup code get NO unwind row).
@@ -14464,6 +14465,7 @@ fn lower_sfi_mfunc<'a>(
             let Some(&op) = func.ops.get(i) else {
                 continue;
             };
+            let prev_op = if i > range.start { func.ops.get(i - 1).copied() } else { None };
             let next_op = if i + 1 < range.end { func.ops.get(i + 1).copied() } else { None };
             let fl = at(&func.flags, i, MInstFlags::NONE);
             let note = at(&func.note_idx, i, NO_NOTE);
@@ -14594,6 +14596,20 @@ fn lower_sfi_mfunc<'a>(
                     if is_sp_stack_addr(addr, size) || is_hostcall_ldr(op, next_op) {
                         op
                     } else {
+                        if matches!(op, MOp::Ldr { signed: true, .. }) {
+                            return Err(refuse(None, "SFI tenant signed loads are not supported"));
+                        }
+                        match size {
+                            MemSize::X64 => {}
+                            MemSize::B8 | MemSize::H16 | MemSize::W32 => {
+                                if sfi.uses_slh_mem_guard() {
+                                    return Err(refuse(None, "SFI SLH requires 64-bit tenant accesses"));
+                                }
+                            }
+                            MemSize::S32 | MemSize::D64 | MemSize::Q128 => {
+                                return Err(refuse(None, "SFI tenant FP and vector accesses are not supported"));
+                            }
+                        }
                         let store = matches!(op, MOp::Str { .. });
                         let scratch = if (store && sfi_mreg_uses_preg(reg, PReg::X17))
                             || sfi_addr_uses_preg(addr, PReg::X17)
@@ -14603,18 +14619,10 @@ fn lower_sfi_mfunc<'a>(
                             PReg::X17
                         };
                         let safe_addr = emit_sfi_tenant_addr(&mut framed, &mut active_blk, sfi, addr, scratch, trap_blk);
-                        let eff_size = match sfi.spectre_mode {
-                            crate::aarch64_spectre::SpectreMitigationMode::Uxtw4GiB
-                            | crate::aarch64_spectre::SpectreMitigationMode::AndMaskPht => match size {
-                                MemSize::B8 | MemSize::H16 | MemSize::W32 | MemSize::X64 => size,
-                                MemSize::S32 | MemSize::D64 | MemSize::Q128 => MemSize::X64,
-                            },
-                            crate::aarch64_spectre::SpectreMitigationMode::CselSlh => MemSize::X64,
-                        };
                         if store {
-                            MOp::Str { src: reg, addr: safe_addr, size: eff_size }
+                            MOp::Str { src: reg, addr: safe_addr, size }
                         } else {
-                            MOp::Ldr { dst: reg, addr: safe_addr, size: eff_size, signed: false }
+                            MOp::Ldr { dst: reg, addr: safe_addr, size, signed: false }
                         }
                     }
                 }
@@ -14637,19 +14645,34 @@ fn lower_sfi_mfunc<'a>(
                         MOp::Cbnz { rt: tmp, target: eff_target, wide: true }
                     }
                 }
+                // Both halves of the hostcall must be adjacent in the same block.
+                MOp::Blr { target: MReg::P(PReg::X16) }
+                    if prev_op.is_some_and(|prev| is_hostcall_ldr(prev, Some(op))) => op,
+                MOp::Blr { .. } | MOp::Br { .. } | MOp::Bl | MOp::BExt => {
+                    return Err(refuse(None, "SFI only permits hostcall trampolines for external control flow"));
+                }
+                MOp::Adrp { .. } | MOp::AdrTable { .. } => {
+                    return Err(refuse(None, "SFI address materialization is not supported"));
+                }
+                MOp::Ldp { base: MReg::SP, size: MemSize::X64, .. }
+                | MOp::Stp { base: MReg::SP, size: MemSize::X64, .. } => op,
+                MOp::Ldp { .. } | MOp::Stp { .. } => {
+                    return Err(refuse(None, "SFI only permits 64-bit integer stack pairs"));
+                }
+                MOp::Ldar { .. } | MOp::Ldxr { .. } | MOp::Stlr { .. }
+                | MOp::Stxr { .. } | MOp::LseRmw { .. } | MOp::LseCas { .. } => {
+                    return Err(refuse(None, "SFI unguarded atomic accesses are not supported"));
+                }
                 // Instructions passed through unchanged by the SFI normalization step.
                 MOp::MovSp { .. } | MOp::Mvn { .. } | MOp::Sbfm { .. } | MOp::Rbit { .. }
                 | MOp::Clz { .. } | MOp::Rev { .. } | MOp::CcmpImm { .. } | MOp::AddLo12 { .. }
-                | MOp::Blr { .. } | MOp::Br { .. } | MOp::Prfm { .. } | MOp::Ldar { .. }
-                | MOp::Ldxr { .. } | MOp::Stlr { .. } | MOp::Crc32 { .. } | MOp::LseRmw { .. }
-                | MOp::Stxr { .. } | MOp::LseCas { .. } | MOp::Sha256H { .. } | MOp::Sha256H2 { .. }
+                | MOp::Prfm { .. } | MOp::Crc32 { .. } | MOp::Sha256H { .. } | MOp::Sha256H2 { .. }
                 | MOp::Sha256Su1 { .. } | MOp::Sha256Su0 { .. } | MOp::Bfxil { .. } | MOp::AddExt { .. }
                 | MOp::SubExt { .. } | MOp::Extr { .. } | MOp::Umulh { .. } | MOp::Smulh { .. }
                 | MOp::CarryAddSub { .. } | MOp::Umin { .. } | MOp::Umax { .. } | MOp::Smin { .. }
                 | MOp::Smax { .. } | MOp::CcmpReg { .. } | MOp::FpCmp { .. } | MOp::Fcsel { .. }
-                | MOp::Msub { .. } | MOp::Ldp { .. } | MOp::Stp { .. } | MOp::FpAlu { .. }
-                | MOp::VecAlu { .. } | MOp::ParallelCopy { .. } | MOp::Adrp { .. } | MOp::AdrTable { .. }
-                | MOp::Bl | MOp::BExt | MOp::Brk { .. } | MOp::Udf | MOp::Nop | MOp::RawWord { .. } => op,
+                | MOp::Msub { .. } | MOp::FpAlu { .. } | MOp::VecAlu { .. } | MOp::ParallelCopy { .. }
+                | MOp::Brk { .. } | MOp::Udf | MOp::Nop | MOp::RawWord { .. } => op,
             };
             let mi = framed.push_inst(replacement, fl);
             if note != NO_NOTE {
@@ -16913,6 +16936,7 @@ mod tests {
                 .expect("select return");
             assert_eq!((sel.ret_gpr_mask, sel.ret_fp_mask), (gprs, fps), "{ty:?}");
             assert_eq!(sel.mfunc.ret_live_gprs, 0xfff8_0000u32 | gprs, "{ty:?}");
+            assert_eq!(sel.mfunc.ret_live_fps, fps, "{ty:?}");
             let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
                 .expect("emit return");
             assert!(!emitted.code.is_empty());
@@ -20580,6 +20604,41 @@ mod tests {
             let _ = emit_mfunc_ssa_a64(verified, &NoNames, opts, alloc).unwrap_or_else(|e| {
                 panic!("fast_mode={fast_mode}: unreachable block with Op::Param must not fail mra: {e}")
             });
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "sfi")]
+    fn sfi_refuses_indirect_calls_unguarded_atomics_and_widened_stores() {
+        let alloc = test_alloc();
+        for (op, reason) in [
+            (Op::CallIndirect, "SFI only permits hostcall trampolines for external control flow"),
+            (Op::AtomicLoad, "SFI unguarded atomic accesses are not supported"),
+            (Op::Store, "SFI SLH requires 64-bit tenant accesses"),
+        ] {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let callee = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let ptr = b.param(Ty::PTR);
+            let result = if op == Op::CallIndirect {
+                b.call_indirect(Flags::NONE, ptr, callee, &[])
+            } else if op == Op::AtomicLoad {
+                b.atomic_load(Ty::I64, Flags::NONE.with_ordering(Ordering::Acquire), ptr, MemAttrs::aligned(3))
+            } else {
+                let byte = b.iconst(Ty::I8, 42);
+                b.store(Flags::NONE, byte, ptr, 0, MemAttrs::aligned(0));
+                b.iconst(Ty::I64, 0)
+            };
+            b.ret(&[result]);
+            let func = b.finish_checked().expect("SFI refusal fixture builds");
+            let verified = verify(func.view()).expect("SFI refusal fixture verifies");
+            let emitted = crate::emit_sota_sfi_a64(
+                verified, &NoNames, MAC_ARM64, crate::SfiEmitConfig::slh(), alloc,
+            );
+            assert!(matches!(emitted, Err(TierError::Refused { what, .. }) if what == reason), "{op:?}");
         }
     }
 
