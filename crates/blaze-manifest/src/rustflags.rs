@@ -128,7 +128,14 @@ impl<'a> RustflagsConfig<'a> {
                     let key = table.key();
                     let value = value_of(file, key, flags, alloc)?;
                     match self.tables.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
-                        Ok(at) => merge_into(&mut self.tables[at].1, value, key, alloc)?,
+                        Ok(at) => {
+                            let (_, old) = self.tables.get_mut(at).ok_or_else(|| RustflagsError::NotFlags {
+                                file: String::from_str_in(file, alloc),
+                                key: String::from_str_in(key, alloc),
+                                at: flags.span().start,
+                            })?;
+                            merge_into(old, value, key, alloc)?;
+                        }
                         Err(at) => self.tables.insert_shift(at, (String::from_str_in(key, alloc), value)),
                     }
                 }
@@ -331,12 +338,11 @@ fn pick<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &str, t
 fn split<'a>(from: FlagsFrom, flags: &[Text<'_>], alloc: Alloc<'a>) -> Result<(Vec<Text<'a>, Alloc<'a>>, Vec<(Text<'a>, Option<Text<'a>>), Alloc<'a>>), RustflagsError<'a>> {
     let mut other = Vec::new_in(alloc);
     let mut cfg = Vec::new_in(alloc);
-    let mut at = 0;
-    while at < flags.len() {
-        let flag = flags[at].as_str();
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        let flag = flag.as_str();
         let spec = if flag == "--cfg" {
-            at += 1;
-            match flags.get(at) {
+            match flags.next() {
                 Some(spec) => Some(spec.as_str()),
                 None => return Err(RustflagsError::DanglingCfg { from }),
             }
@@ -347,7 +353,6 @@ fn split<'a>(from: FlagsFrom, flags: &[Text<'_>], alloc: Alloc<'a>) -> Result<(V
             Some(spec) => cfg.push(cfg_spec(spec, alloc).map_err(|error| RustflagsError::CfgSpec { from, spec: String::from_str_in(spec, alloc), error })?),
             None => other.push(String::from_str_in(flag, alloc)),
         }
-        at += 1;
     }
     Ok((other, cfg))
 }

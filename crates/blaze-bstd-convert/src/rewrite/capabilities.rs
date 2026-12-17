@@ -10,7 +10,7 @@ use alloc::{
 };
 
 use syntax::{
-    AstNode, Edition, SourceFile, SyntaxKind,
+    AstNode, SyntaxKind,
     ast::{self, HasArgList, HasGenericParams, HasName, HasVisibility},
 };
 
@@ -139,12 +139,10 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
         let summary_idx = &wf.summary_idx;
         let crate_ident = &wf.crate_ident;
         let src = &wf.src;
-        let parse = SourceFile::parse(src, Edition::CURRENT);
-        if !parse.errors_with_bodies().is_empty() {
+        let Some(root) = super::parsed_source(src) else {
             file_imports.push(BTreeMap::new());
             continue;
-        }
-        let root = parse.tree();
+        };
         for module in root.syntax().descendants().filter_map(ast::Module::cast) {
             if let Some(name) = module.name() {
                 modules.insert((*summary_idx, name.text().to_string()));
@@ -262,23 +260,29 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                 name.as_str()
             };
             if let Some(&Some(target)) = free_fn_idx.get(&(f.summary_idx, leaf)) {
-                callers[target].push(idx);
+                let Some(edges) = callers.get_mut(target) else { return 0 };
+                edges.push(idx);
             }
         }
         for (krate, name) in &f.cross_crate_callees {
             if let Some(&Some(target)) = ws_pub_fn_idx.get(&(krate.as_str(), name.as_str())) {
-                callers[target].push(idx);
+                let Some(edges) = callers.get_mut(target) else { return 0 };
+                edges.push(idx);
             }
         }
         for name in &f.method_callees {
             if let Some(&Some(target)) = method_idx.get(&(f.summary_idx, name.as_str())) {
-                callers[target].push(idx);
+                let Some(edges) = callers.get_mut(target) else { return 0 };
+                edges.push(idx);
             }
         }
     }
     while let Some((idx, cap)) = work.pop() {
-        if !fns[idx].already_has.contains(&cap) && needed_per_fn[idx].insert(cap) {
-            work.extend(callers[idx].iter().map(|&caller| (caller, cap)));
+        let (Some(f), Some(needed), Some(edges)) =
+            (fns.get(idx), needed_per_fn.get_mut(idx), callers.get(idx))
+        else { return 0 };
+        if !f.already_has.contains(&cap) && needed.insert(cap) {
+            work.extend(edges.iter().map(|&caller| (caller, cap)));
         }
     }
 
@@ -318,11 +322,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
         let summary_idx = &wf.summary_idx;
         let crate_ident = &wf.crate_ident;
         let src = &mut wf.src;
-        let parse = SourceFile::parse(src, Edition::CURRENT);
-        let root = parse.tree();
-        if !parse.errors_with_bodies().is_empty() {
-            continue;
-        }
+        let Some(root) = super::parsed_source(src) else { continue };
         let mut edits: Vec<SpanEdit> = Vec::new();
         let shadowed = shadowed_names(&root);
 
@@ -440,7 +440,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                     };
                     edits.push(SpanEdit { start: ins_pos, end: ins_pos, replacement: text });
                     if is_cross_crate {
-                        cross_crate_rewrites += 1;
+                        cross_crate_rewrites = cross_crate_rewrites.saturating_add(1);
                     }
                 }
             } else if node.kind() == SyntaxKind::METHOD_CALL_EXPR {
@@ -471,13 +471,13 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
         if !edits.is_empty() {
             let count = edits.len();
             let Some(rewritten) = try_apply_span_edits(src, edits) else { return 0 };
-            staged.push((file_idx, count, rewritten));
+            staged.push((src, *summary_idx, count, rewritten));
         }
     }
 
-    for (idx, count, rewritten) in staged {
-        files[idx].src = rewritten;
-        on_crate_edit(files[idx].summary_idx, count);
+    for (slot, summary_idx, count, rewritten) in staged {
+        *slot = rewritten;
+        on_crate_edit(summary_idx, count);
     }
     cross_crate_rewrites
 }

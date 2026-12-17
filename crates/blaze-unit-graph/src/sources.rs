@@ -35,7 +35,7 @@ use core::fmt;
 use blaze_pack::{Cut, Mode, PackRefused, PackView, SourceId, plan};
 use blaze_ids::git_oid::Oid;
 use blaze_manifest::layout::{Entry, Layout, LayoutError, Member, Need, Pass as LayoutPass, Units};
-use blaze_manifest::lock::{Lock, LockId, LockSource};
+use blaze_manifest::lock::{Lock, LockId, LockPackage, LockSource};
 use blaze_own::cap::String as CapString;
 use blaze_own::{Alloc, BTreeMap, DropWith, LinearGuard, String};
 
@@ -181,6 +181,10 @@ impl fmt::Display for SourceError<'_> {
 impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
     /// The sources of `lock`'s packages in `records`, each record opened with `open`.
     pub fn new(lock: &'l Lock<'a>, records: R, open: Open<'b>, alloc: Alloc<'a>) -> Result<StoreSources<'l, 'b, 'a, R>, SourceError<'a>> {
+        // The fetch planner counts packages and assigns lock IDs in u32.
+        if u32::try_from(lock.packages.len()).is_err() {
+            return Err(SourceError::Plan { why: own("too many packages for the fetch plan", alloc) });
+        }
         let plan = plan::plan(lock, alloc).map_err(|why| {
             // Lock resolution supports both widths. The pack store's Oid is still
             // 20 bytes: never alias a SHA-256 checkout to its SHA-1-sized prefix.
@@ -195,15 +199,21 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
         place.resize(lock.packages.len(), Where::Path);
         let mut git: Scratch<'a, (Oid, u32)> = scratch(alloc);
         for (at, unit) in plan.units.iter().enumerate() {
+            let at = u32::try_from(at).map_err(|_| SourceError::Plan { why: own("too many fetch units", alloc) })?;
             match unit {
-                plan::Unit::Crate { package, .. } => place[package.index()] = Where::Unit(crate::low_u32(at)),
-                plan::Unit::Git { commit, .. } => git.push((*commit, crate::low_u32(at))),
+                plan::Unit::Crate { package, .. } => {
+                    let slot = place.as_mut_slice().get_mut(package.index()).ok_or_else(|| SourceError::Plan {
+                        why: blaze_own::format_in!(alloc, "fetch unit {at} references invalid lock ID {}", package.0),
+                    })?;
+                    *slot = Where::Unit(at);
+                }
+                plan::Unit::Git { commit, .. } => git.push((*commit, at)),
             }
         }
         git.as_mut_slice().sort_unstable();
         // The plan emits skips in lock order, including distinct sources of the same name.
-        let mut skipped = 0;
-        for (id, p) in lock.packages.iter().enumerate() {
+        let mut skipped = 0u32;
+        for (slot, p) in place.iter_mut().zip(lock.packages.iter()) {
             if let LockSource::Git { url, commit, .. } = &p.source {
                 // Only planned repositories may share a commit's record. An HTTP
                 // skip can carry the very same OID as a planned HTTPS package.
@@ -214,11 +224,15 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
                     let i = git.as_slice().binary_search_by_key(&oid, |pair| pair.0).map_err(|_| SourceError::Plan {
                         why: blaze_own::format_in!(alloc, "{}: fetch plan omitted Git commit {commit}", p.name),
                     })?;
-                    place[id] = Where::Unit(git[i].1);
+                    let (_, at) = git.get(i).ok_or_else(|| SourceError::Plan {
+                        why: blaze_own::format_in!(alloc, "{}: invalid plan index for Git commit {commit}", p.name),
+                    })?;
+                    *slot = Where::Unit(*at);
                 }
             }
-            if !matches!(p.source, LockSource::Path) && matches!(place[id], Where::Path) {
-                place[id] = Where::Skipped(crate::low_u32(skipped));
+            if !matches!(p.source, LockSource::Path) && matches!(*slot, Where::Path) {
+                *slot = Where::Skipped(skipped);
+                // One skip at most per package, bounded by the checked lock count.
                 skipped += 1;
             }
         }
@@ -250,9 +264,9 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
     /// Every non-empty located package directory discovered so far (git workspace subdirectories),
     /// as `(LockId, &str)`.
     pub fn located_git_dirs(&self) -> impl Iterator<Item = (LockId, &str)> {
-        self.dirs.iter().enumerate().filter_map(|(i, dir)| {
-            let id = u32::try_from(i).ok().map(LockId)?;
-            dir.as_deref().filter(|d| !d.is_empty()).map(|d| (id, d))
+        // Construction checked the package count before allocating dirs.
+        self.dirs.iter().zip(0..u32::MAX).filter_map(|(dir, i)| {
+            dir.as_deref().filter(|d| !d.is_empty()).map(|d| (LockId(i), d))
         })
     }
 
@@ -274,7 +288,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
     /// found it). What a runner serves as the package's sources.
     pub fn files(&mut self, id: LockId) -> Result<(PackView<'b>, Text<'a>), SourceError<'a>> {
         let StoreSources { lock, plan, place, records, open, views, dirs, commits, alloc, .. } = self;
-        let (at, view) = open_view_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), *alloc, id)?;
+        let (at, view, p) = open_view_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), *alloc, id)?;
         // Fast path: directory already located (by an earlier `package`/`files` call or seeded
         // from the unit-graph discovery session) — skip re-parsing `Cargo.toml` and `Layout`.
         if let Some(Some(dir)) = dirs.get(id.index()) {
@@ -283,14 +297,13 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
         // Fast path for crates.io archives: a `.crate` pack always has its package at `""`.
         // Verify `Cargo.toml` exists in the pack index without re-running full manifest layout.
         if matches!(plan.units.get(at), Some(plan::Unit::Crate { .. })) {
-            let p = lock.package(id);
             if view.find_entry("Cargo.toml").is_some() {
                 if let Some(slot) = dirs.as_mut_slice().get_mut(id.index()) {
                     *slot = Some(Text::new_in(*alloc));
                 }
                 return Ok((view, Text::new_in(*alloc)));
             }
-            return Err(SourceError::NoManifest { package: own(p.name.as_str(), *alloc), version: version_text(lock, id, *alloc) });
+            return Err(SourceError::NoManifest { package: own(p.name.as_str(), *alloc), version: version_text(p, *alloc) });
         }
         locate_inner(lock, plan, place.as_slice(), records, *open, views.as_mut_slice(), dirs.as_mut_slice(), commits.as_mut_slice(), *alloc, id).map(|(view, _, dir)| (view, dir))
     }
@@ -307,10 +320,12 @@ fn open_view_inner<'l, 'b, 'a, R: Records<'b>>(
     views: &mut [Option<PackView<'b>>],
     alloc: Alloc<'a>,
     id: LockId,
-) -> Result<(usize, PackView<'b>), SourceError<'a>> {
-    let p = lock.package(id);
-    let version = version_text(lock, id, alloc);
-    let at = match place.get(id.index()).copied().unwrap_or(Where::Path) {
+) -> Result<(usize, PackView<'b>, &'l LockPackage<'a>), SourceError<'a>> {
+    let (p, location) = lock.packages.get(id.index()).zip(place.get(id.index())).ok_or_else(|| SourceError::Plan {
+        why: blaze_own::format_in!(alloc, "invalid lock ID {}", id.0),
+    })?;
+    let version = version_text(p, alloc);
+    let at = match *location {
         Where::Path => return Err(SourceError::PathNotLaidOut { package: own(p.name.as_str(), alloc), version }),
         Where::Skipped(at) => {
             let why = match plan.skipped.get(usize::try_from(at).unwrap_or(usize::MAX)) {
@@ -344,7 +359,7 @@ fn open_view_inner<'l, 'b, 'a, R: Records<'b>>(
             view
         }
     };
-    Ok((at, view))
+    Ok((at, view, p))
 }
 
 /// Package `id`'s record, its facts and its directory in the record: the one lookup
@@ -362,10 +377,9 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
     alloc: Alloc<'a>,
     id: LockId,
 ) -> Result<(PackView<'b>, Package<'a>, Text<'a>), SourceError<'a>> {
-    let (at, view) = open_view_inner(lock, plan, place, records, open, views, alloc, id)?;
-    let p = lock.package(id);
+    let (at, view, p) = open_view_inner(lock, plan, place, records, open, views, alloc, id)?;
     let name = p.name.as_str();
-    let version = version_text(lock, id, alloc);
+    let version = version_text(p, alloc);
     match plan.units.get(at) {
         Some(plan::Unit::Crate { .. }) => {
             let units = lay_out(&view, "", name, &version, alloc)?;
@@ -383,7 +397,10 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
             let at = commits.binary_search_by_key(commit, |c| c.commit).map_err(|_| SourceError::Plan {
                 why: blaze_own::format_in!(alloc, "{name}: source index omitted Git commit {commit}"),
             })?;
-            let (package, dir) = git_package(&mut commits[at], &view, name, &version, alloc)?;
+            let state = commits.get_mut(at).ok_or_else(|| SourceError::Plan {
+                why: blaze_own::format_in!(alloc, "{name}: invalid source index for Git commit {commit}"),
+            })?;
+            let (package, dir) = git_package(state, &view, name, &version, alloc)?;
             if let Some(slot) = dirs.get_mut(id.index()) {
                 *slot = Some(own(dir.as_str(), alloc));
             }
@@ -414,7 +431,10 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
         let entries = with alloc = alloc { scan(view, name, version) }?;
         c.scan = Some(entries);
     }
-    let scanned = c.scan.as_ref().expect("commit manifest scan completed").as_slice();
+    let invalid_scan = || SourceError::Plan {
+        why: blaze_own::format_in!(alloc, "{name} {version}: inconsistent Git manifest index"),
+    };
+    let scanned = c.scan.as_ref().ok_or_else(invalid_scan)?.as_slice();
     let index = c.by_name.entry(own(name, alloc)).or_insert_with(|| NestedVersions {
         next: scanned.partition_point(|(n, _)| n.as_str() < name),
         positions: BTreeMap::new_in(alloc),
@@ -443,16 +463,17 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
         }
         index.next += 1;
     }
+    let directory = |at: usize| scanned.get(at).map(|(_, dir)| dir).ok_or_else(invalid_scan);
     let first = match index.positions.get(version.as_str()) {
         Some(&(first, Some(second))) => {
             return Err(SourceError::TwoInCommit {
-                package: own(name, alloc), version: version.clone(), first: scanned[first].1.clone(), second: scanned[second].1.clone(),
+                package: own(name, alloc), version: version.clone(), first: directory(first)?.clone(), second: directory(second)?.clone(),
             });
         }
         Some(&(first, None)) => first,
         None => return Err(SourceError::NoManifest { package: own(name, alloc), version: version.clone() }),
     };
-    let member = c.nested.get(scanned[first].1.as_str()).expect("indexed directory has a laid-out member");
+    let member = c.nested.get(directory(first)?.as_str()).ok_or_else(invalid_scan)?;
     Ok((Package::from_member(member, alloc), member.dir.clone()))
 }
 
@@ -557,8 +578,8 @@ fn listing<'v, 'a>(view: &PackView<'v>, dir: &str) -> Result<Option<Scratch<'a, 
     for at in lo..view.len() {
         let entry = view.entry(at);
         let Some(rest) = entry.path.strip_prefix(prefix.as_str()) else { break };
-        let (name, is_dir) = match rest.find('/') {
-            Some(cut) => (&rest[..cut], true),
+        let (name, is_dir) = match rest.split_once('/') {
+            Some((name, _)) => (name, true),
             None => (rest, entry.mode == Mode::Submodule),
         };
         if entries.as_slice().last().is_some_and(|e| e.name == name) {
@@ -576,9 +597,9 @@ fn own<'a>(s: &str, alloc: Alloc<'a>) -> Text<'a> {
     String::from_str_in(s, alloc)
 }
 
-fn version_text<'a>(lock: &Lock<'_>, id: LockId, alloc: Alloc<'a>) -> Text<'a> {
+fn version_text<'a>(package: &LockPackage<'_>, alloc: Alloc<'a>) -> Text<'a> {
     let mut v = String::new_in(alloc);
-    let _ = core::fmt::Write::write_fmt(&mut v, format_args!("{}", lock.package(id).version));
+    let _ = core::fmt::Write::write_fmt(&mut v, format_args!("{}", package.version));
     v
 }
 

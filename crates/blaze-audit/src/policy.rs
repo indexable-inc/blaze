@@ -98,8 +98,9 @@ impl Settings {
                         settings.accept.push(accept(at, item)?);
                     }
                     settings.accept.sort_by(|a, b| a.id.cmp(&b.id));
-                    if let Some(pair) = settings.accept.windows(2).find(|it| it[0].id == it[1].id) {
-                        return Err(refuse(key, &format!("accepts `{}` twice: one acceptance, one reason", pair[0].id)));
+                    let mut adjacent = settings.accept.iter().zip(settings.accept.iter().skip(1));
+                    if let Some((first, _)) = adjacent.find(|(a, b)| a.id == b.id) {
+                        return Err(refuse(key, &format!("accepts `{}` twice: one acceptance, one reason", first.id)));
                     }
                 }
                 other => {

@@ -207,7 +207,7 @@ pub fn render_questions_markdown(questions: &[Question]) -> String {
                 let _ = writeln!(out, "- {item}");
             }
             if q.affected.len() > 8 {
-                let _ = writeln!(out, "- ... and {} more", q.affected.len() - 8);
+                let _ = writeln!(out, "- ... and {} more", q.affected.len().saturating_sub(8));
             }
             out.push('\n');
         }
@@ -319,38 +319,43 @@ pub fn render_conversion_markdown(res: &ConversionResult) -> String {
 /// Serialize [`WorkspaceAnalysis`] summary to strict JSON via `blaze-json`, the document's tree
 /// built in `alloc` (scratch: nothing made in it outlives the call).
 pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> Result<String, crate::ConvertError> {
+    let count = |value: usize| {
+        u64::try_from(value).map(Int::from_u64).map_err(|_| crate::ConvertError::JsonWrite {
+            detail: format!("count {value} exceeds u64"),
+        })
+    };
     let mut root = Map::new_in(alloc);
     root.insert(
         OwnString::from_str_in("crates", alloc),
-        Value::Int(Int::from_u64(analysis.crates.len() as u64)),
+        Value::Int(count(analysis.crates.len())?),
     );
     root.insert(
         OwnString::from_str_in("rs_files", alloc),
-        Value::Int(Int::from_u64(analysis.total_rs_files as u64)),
+        Value::Int(count(analysis.total_rs_files)?),
     );
     root.insert(
         OwnString::from_str_in("functions", alloc),
-        Value::Int(Int::from_u64(analysis.total_functions as u64)),
+        Value::Int(count(analysis.total_functions)?),
     );
     root.insert(
         OwnString::from_str_in("effect_sites", alloc),
-        Value::Int(Int::from_u64(analysis.total_effect_sites as u64)),
+        Value::Int(count(analysis.total_effect_sites)?),
     );
     root.insert(
         OwnString::from_str_in("sm_fn_candidates", alloc),
-        Value::Int(Int::from_u64(analysis.total_sm_fn_candidates as u64)),
+        Value::Int(count(analysis.total_sm_fn_candidates)?),
     );
     root.insert(
         OwnString::from_str_in("sm_struct_candidates", alloc),
-        Value::Int(Int::from_u64(analysis.total_sm_struct_candidates as u64)),
+        Value::Int(count(analysis.total_sm_struct_candidates)?),
     );
     root.insert(
         OwnString::from_str_in("proc_macro_crates", alloc),
-        Value::Int(Int::from_u64(analysis.total_proc_macro_crates as u64)),
+        Value::Int(count(analysis.total_proc_macro_crates)?),
     );
     root.insert(
         OwnString::from_str_in("c_interop_crates", alloc),
-        Value::Int(Int::from_u64(analysis.total_c_interop_crates as u64)),
+        Value::Int(count(analysis.total_c_interop_crates)?),
     );
 
     let mut deps_arr = OwnVec::new_in(alloc);
@@ -362,7 +367,7 @@ pub fn render_analysis_json(analysis: &WorkspaceAnalysis, alloc: Alloc<'_>) -> R
         );
         entry.insert(
             OwnString::from_str_in("users", alloc),
-            Value::Int(Int::from_u64(users.len() as u64)),
+            Value::Int(count(users.len())?),
         );
         let disp = lookup_crate(pkg)
             .map(|m| disposition_label(m.disposition))

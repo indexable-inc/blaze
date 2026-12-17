@@ -30,7 +30,7 @@ pub(crate) enum Side {
 }
 
 impl Side {
-    const fn discriminant(self) -> u32 {
+    const fn discriminant(self) -> usize {
         match self {
             Self::Target => 0,
             Self::Host => 1,
@@ -73,14 +73,14 @@ impl<'s> V<'s> {
 #[derive(Clone, Copy)]
 enum Work<'s> {
     /// Walk the node's always-on dependencies.
-    Visit(u32),
+    Visit(Node),
     /// Apply a value on the node; `by` is the package that asked (for errors).
-    Value(u32, V<'s>, &'s str),
+    Value(Node, V<'s>, &'s str),
     /// Turn on the dependency entry `dep` of the node: its default and listed features, and
     /// walk it.
-    Edge(u32, u32),
+    Edge(Node, usize),
     /// Feature `feature` of the package the node's entry `dep` names.
-    DepFeat(u32, u32, &'s str),
+    DepFeat(Node, usize, &'s str),
 }
 
 // One cleanup grant for the entire column. Each package/node keeps just a compact row.
@@ -127,16 +127,21 @@ fn get(bits: &[u64], at: usize) -> bool {
     bits.get(at / 64).is_some_and(|w| w & (1u64 << (at % 64)) != 0)
 }
 
-fn node(id: LockId, side: Side) -> u32 {
-    id.0 * 2 + side.discriminant()
+#[derive(Clone, Copy)]
+struct Node {
+    id: LockId,
+    side: Side,
 }
 
-fn node_id(node: u32) -> LockId {
-    LockId(node / 2)
+impl Node {
+    // Seeds and lock edges have been bounds checked, and fixpoint checks twice the lock length.
+    fn index(self) -> usize {
+        self.id.index() * 2 + self.side.discriminant()
+    }
 }
 
-fn node_side(node: u32) -> Side {
-    if node % 2 == 0 { Side::Target } else { Side::Host }
+fn node(id: LockId, side: Side) -> Node {
+    Node { id, side }
 }
 
 fn own<'a>(s: &str, alloc: Alloc<'a>) -> Text<'a> {
@@ -188,18 +193,21 @@ fn prepare_git<'a>(url: &mut Text<'a>, alloc: Alloc<'a>) -> bool {
     let fold_oid = kind == "rev" && is_git_oid(value);
     if canonical_base.as_str() == base {
         if fold_oid {
-            let start = url.len() - value.len();
-            url.as_mut_str()[start..].make_ascii_lowercase();
+            let Some(start) = url.len().checked_sub(value.len()) else { return false };
+            let Some(oid) = url.as_mut_str().get_mut(start..) else { return false };
+            oid.make_ascii_lowercase();
         }
         return true;
     }
-    let mut rebuilt = String::with_capacity_in(canonical_base.len() + 1 + query.len(), alloc);
+    let Some(len) = canonical_base.len().checked_add(1).and_then(|n| n.checked_add(query.len())) else { return false };
+    let Ok(mut rebuilt) = String::try_with_capacity_in(len, alloc) else { return false };
     rebuilt.push_str(canonical_base.as_str());
     rebuilt.push('?');
     rebuilt.push_str(query);
     if fold_oid {
-        let start = rebuilt.len() - value.len();
-        rebuilt.as_mut_str()[start..].make_ascii_lowercase();
+        let Some(start) = rebuilt.len().checked_sub(value.len()) else { return false };
+        let Some(oid) = rebuilt.as_mut_str().get_mut(start..) else { return false };
+        oid.make_ascii_lowercase();
     }
     *url = rebuilt;
     true
@@ -284,7 +292,8 @@ fn required<'a>(lock: &Lock<'a>, ids: &[LockId], req: &blaze_semver::VersionReq<
     // Only a comparator naming a prerelease can admit that numeric core.
     for c in req.comparators.iter() {
         if !c.pre.is_empty() {
-            let bound = (c.major, c.minor.expect("prerelease minor"), c.patch.expect("prerelease patch"));
+            let (Some(minor), Some(patch)) = (c.minor, c.patch) else { return CachedLock::InvalidRequirement };
+            let bound = (c.major, minor, patch);
             let group = matching(&ids[split..], |id| core(id).cmp(&bound));
             let (first, second) = interval(group);
             if let Some(id) = first {
@@ -461,7 +470,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// `for_host_units` pass over the same lock.
     pub fn move_packages_into(&mut self, dst: &mut Resolution<'_, 'a>) -> Result<(), UnitError<'a>> {
         for (idx, slot) in self.answers.iter_mut().enumerate() {
-            let Ok(id) = u32::try_from(idx) else { continue };
+            let id = u32::try_from(idx).map_err(|_| UnitError::RootUnanswered { root: LockId(u32::MAX) })?;
             match blaze_own::replace_linear(slot, Answer::Pending) {
                 Answer::Pending => {}
                 Answer::Unavailable => dst.package(LockId(id), None)?,
@@ -489,6 +498,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// The answer to [`crate::Need`] `id`: its facts, or `None` when its manifest is not
     /// available.
     pub fn package(&mut self, id: LockId, package: Option<Package<'a>>) -> Result<(), UnitError<'a>> {
+        if id.index() >= self.answers.len() {
+            return Err(UnitError::RootUnanswered { root: id });
+        }
         let Some(package) = package else {
             self.answers[id.index()] = Answer::Unavailable;
             return Ok(());
@@ -497,6 +509,17 @@ impl<'l, 'a> Resolution<'l, 'a> {
     }
 
     fn record_package(&mut self, id: LockId, mut package: Package<'a>) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
+        // Per-package caches and node bitsets use compact, u32-sized rows.
+        let me = self.lock.package(id);
+        if u32::try_from(package.deps.len()).is_err() || u32::try_from(package.features.len()).is_err()
+            || u32::try_from(me.deps.len()).is_err() {
+            return Err(UnitError::RootUnanswered { root: id });
+        }
+        for &child in me.deps.iter() {
+            if child.index() >= self.answers.len() {
+                return Err(UnitError::RootUnanswered { root: child });
+            }
+        }
         let mut holds = LinearGuard::new(CompactVec::with_capacity(package.deps.len()), move |v: CompactVec<(bool, bool)>| v.drop_with(alloc));
         for dep in package.deps.iter_mut() {
             if let DepSource::Git { url } = &mut dep.source {
@@ -521,7 +544,6 @@ impl<'l, 'a> Resolution<'l, 'a> {
             };
             holds.push(pair);
         }
-        let me = self.lock.package(id);
         let mut cached = LinearGuard::new(CompactVec::with_capacity(package.deps.len()), move |v: CompactVec<CachedLock>| v.drop_with(alloc));
         // A single parent-local order supports name, source kind, normalized git
         // URL and semver interval queries. Keep the original lock row untouched.
@@ -573,7 +595,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
 
     /// The graph, or the packages whose facts it lacks.
     pub fn pass(&self) -> Result<Pass<'a>, UnitError<'a>> {
-        self.run(&mut |n| n - 1)
+        self.run(&mut |n| n.saturating_sub(1))
     }
 
     /// [`Resolution::pass`] taking the work in the order `pick` chooses (it is handed the
@@ -727,12 +749,16 @@ impl<'l, 'a> Resolution<'l, 'a> {
             CachedLock::Found(child) => return Ok(child),
             CachedLock::Missing => return Err(UnitError::NotLocked { package: package.name.clone(), dep: dep.key.clone() }),
             CachedLock::InvalidRequirement => {
-                let DepSource::Registry { req: Some(req) } = &dep.source else { unreachable!("only a registry requirement is parsed") };
+                let DepSource::Registry { req: Some(req) } = &dep.source else {
+                    return Err(UnitError::NotLocked { package: package.name.clone(), dep: dep.key.clone() });
+                };
                 return Err(UnitError::Requirement { package: package.name.clone(), dep: dep.key.clone(), req: req.clone() });
             }
             CachedLock::Ambiguous => {}
             CachedLock::PatchedGit => {
-                let DepSource::Git { url } = &dep.source else { unreachable!("only git replacements need narrowing") };
+                let DepSource::Git { url } = &dep.source else {
+                    return Err(UnitError::NotLocked { package: package.name.clone(), dep: dep.key.clone() });
+                };
                 let key = (id, dep.package.as_str(), git_key(url).1);
                 let hits = matching(st.patches.as_slice(), |&(parent, name, source, _)| (parent, name, source).cmp(&key));
                 if let [(_, _, _, child)] = hits {
@@ -759,12 +785,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
     }
 
     fn fixpoint<'s>(&'s self, pick: &mut dyn FnMut(usize) -> usize) -> Result<State<'s, 'a>, UnitError<'a>> using alloc: Alloc<'a> {
-        let nodes = self.lock.packages.len() * 2;
+        let nodes = self.lock.packages.len().checked_mul(2).ok_or(UnitError::RootUnanswered { root: LockId(u32::MAX) })?;
         // Patch provenance lives in answers, which can arrive after the parent.
         // Snapshot it once per pass, deduplicating equivalent URLs per child.
         let mut patches = scratch(alloc);
         for (index, paths) in self.patch_paths.0.iter().enumerate() {
-            let parent = LockId(crate::low_u32(index));
+            let parent = LockId(u32::try_from(index).map_err(|_| UnitError::RootUnanswered { root: LockId(u32::MAX) })?);
             for &child in paths.as_slice() {
                 if let Answer::Read(answer) = &self.answers[child.index()] {
                     let name = self.lock.package(child).name.as_str();
@@ -789,7 +815,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         st.visited.resize(nodes, false);
         self.seed(&mut st)?;
         while !st.work.is_empty() {
-            let at = pick(st.work.len());
+            let at = pick(st.work.len()).min(st.work.len().saturating_sub(1));
             let work = st.work.remove_swap(at);
             self.step(&mut st, work)?;
         }
@@ -802,6 +828,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
             Mode::Workspace(ask) => ask,
             Mode::HostUnits(host_roots) => {
                 for root in host_roots.iter() {
+                    if root.package.index() >= self.answers.len() {
+                        return Err(UnitError::RootUnanswered { root: root.package });
+                    }
                     if self.facts(root.package, &mut st.needs).is_none() {
                         continue;
                     }
@@ -820,9 +849,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
         };
         let mut roots: Scratch<'_, (LockId, &'s Package<'a>)> = scratch_capacity(ask.roots.len(), alloc);
         for &root in ask.roots.iter() {
-            match &self.answers[root.index()] {
-                Answer::Read(package) => roots.push((root, package)),
-                Answer::Pending | Answer::Unavailable => return Err(UnitError::RootUnanswered { root }),
+            match self.answers.get(root.index()) {
+                Some(Answer::Read(package)) => roots.push((root, package)),
+                Some(Answer::Pending | Answer::Unavailable) | None => return Err(UnitError::RootUnanswered { root }),
             }
         }
         // A proc-macro root is built for the host, and its other targets for the target: its
@@ -873,17 +902,17 @@ impl<'l, 'a> Resolution<'l, 'a> {
     fn step<'s>(&'s self, st: &mut State<'s, 'a>, work: Work<'s>) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
         match work {
             Work::Visit(n) => {
-                let index = usize::try_from(n).expect("node index fits in usize");
+                let index = n.index();
                 if st.visited[index] {
                     return Ok(());
                 }
-                let id = node_id(n);
+                let id = n.id;
                 let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
                 st.visited[index] = true;
                 // Resolver 1 has one feature set. A script seed alone must not walk
                 // normal dependencies. Replay its features once the host library is reached.
-                if !self.decouple() && node_side(n) == Side::Host {
-                    let script = &st.feats.0[index - 1];
+                if !self.decouple() && n.side == Side::Host {
+                    let script = &st.feats.0[node(id, Side::Target).index()];
                     if !script.is_empty() {
                         for (f, def) in package.features.iter().enumerate() {
                             if get(script, f) {
@@ -893,22 +922,21 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     }
                 }
                 for (e, dep) in package.deps.iter().enumerate() {
-                    if !dep.optional && self.passes(id, package, node_side(n), e) {
-                        st.work.push(Work::Edge(n, crate::low_u32(e)));
+                    if !dep.optional && self.passes(id, package, n.side, e) {
+                        st.work.push(Work::Edge(n, e));
                     }
                 }
             }
             Work::Edge(n, e) => {
-                let id = node_id(n);
+                let id = n.id;
                 let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
-                let e = usize::try_from(e).expect("dependency index fits in usize");
                 let dep = &package.deps[e];
                 if dep.artifact.is_some() {
                     return Ok(());
                 }
                 let child_id = self.locked(st, id, package, e)?;
                 let Some(child) = self.facts(child_id, &mut st.needs) else { return Ok(()) };
-                let cn = node(child_id, self.fside(self.child_side(node_side(n), dep.kind, child)));
+                let cn = node(child_id, self.fside(self.child_side(n.side, dep.kind, child)));
                 if dep.default_features && child.feature("default").is_some() {
                     st.work.push(Work::Value(cn, V::Feature("default"), &package.name));
                 }
@@ -918,16 +946,15 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 st.work.push(Work::Visit(cn));
             }
             Work::DepFeat(n, e, feature) => {
-                let id = node_id(n);
+                let id = n.id;
                 let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
-                let e = usize::try_from(e).expect("dependency index fits in usize");
                 let dep = &package.deps[e];
                 if dep.artifact.is_some() {
                     return Ok(());
                 }
                 let child_id = self.locked(st, id, package, e)?;
                 let Some(child) = self.facts(child_id, &mut st.needs) else { return Ok(()) };
-                let cn = node(child_id, self.fside(self.child_side(node_side(n), dep.kind, child)));
+                let cn = node(child_id, self.fside(self.child_side(n.side, dep.kind, child)));
                 st.work.push(Work::Value(cn, V::parse(feature), &package.name));
             }
             Work::Value(n, value, by) => self.value(st, n, value, by)?,
@@ -935,11 +962,11 @@ impl<'l, 'a> Resolution<'l, 'a> {
         Ok(())
     }
 
-    fn value<'s>(&'s self, st: &mut State<'s, 'a>, n: u32, value: V<'s>, by: &'s str) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
-        let id = node_id(n);
+    fn value<'s>(&'s self, st: &mut State<'s, 'a>, n: Node, value: V<'s>, by: &'s str) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
+        let id = n.id;
         let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
-        let side = node_side(n);
-        let index = usize::try_from(n).expect("node index fits in usize");
+        let side = n.side;
+        let index = n.index();
         let no_dep = |name: &str| UnitError::NoSuchDependency { package: package.name.clone(), dep: own(name, self.alloc) };
         match value {
             V::Feature(name) => {
@@ -953,7 +980,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 };
                 if set(&mut st.feats.0[index], f) {
                     // The worklist may visit the host before this script feature arrives.
-                    if !self.decouple() && side == Side::Target && st.visited[index + 1] {
+                    if !self.decouple() && side == Side::Target && st.visited[node(id, Side::Host).index()] {
                         st.work.push(Work::Value(node(id, Side::Host), V::Feature(name), by));
                     }
                     for value in package.features[f].values.iter() {
@@ -976,10 +1003,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         continue;
                     }
                     let mut head = st.waiting.0[index].get(e).copied().unwrap_or(0);
-                    let e = crate::low_u32(e);
                     st.work.push(Work::Edge(n, e));
-                    while head != 0 {
-                        let (feature, previous) = st.deferred[head - 1];
+                    while let Some(at) = head.checked_sub(1) {
+                        let (feature, previous) = st.deferred[at];
                         st.work.push(Work::DepFeat(n, e, feature));
                         head = previous;
                     }
@@ -1009,7 +1035,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         }
                         activate = true;
                     }
-                    st.work.push(Work::DepFeat(n, crate::low_u32(e), feature));
+                    st.work.push(Work::DepFeat(n, e, feature));
                 }
                 if activate {
                     st.work.push(Work::Value(n, V::Dep(name), by));
@@ -1033,7 +1059,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// needed or unavailable. An integration test, example or bench builds with the
     /// dev-dependencies (rule 8), so its `dep/feature` may name one; a binary's may not.
     fn required_off<'s>(&'s self, st: &State<'s, 'a>, id: LockId, package: &Package<'a>, kind: LeftOutKind, name: &str, required: &[Text<'a>]) -> Result<Scratch<'a, Text<'a>>, UnitError<'a>> using alloc: Alloc<'a> {
-        let n = usize::try_from(node(id, Side::Target)).expect("node index fits in usize");
+        let n = node(id, Side::Target).index();
         let mut off: Scratch<'a, Text<'a>> = scratch(alloc);
         let asked_by = || {
             let mut by = String::new_in(self.alloc);
@@ -1079,7 +1105,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let Some(f) = child.feature(feature) else {
                     return Err(UnitError::NoSuchFeature { package: child.name.clone(), feature: own(feature, self.alloc), asked_by: asked_by() });
                 };
-                let cn = usize::try_from(node(child_id, self.fside(self.child_side(Side::Target, dep.kind, child)))).expect("node index fits in usize");
+                let cn = node(child_id, self.fside(self.child_side(Side::Target, dep.kind, child))).index();
                 on |= get(&st.feats.0[cn], f);
             }
             if !named {
@@ -1097,16 +1123,16 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let mut needs: Scratch<'a, LockId> = scratch(alloc);
         let mut unavailable: Scratch<'a, LockId> = scratch(alloc);
         let mut keys: Scratch<'a, Key> = scratch(alloc);
-        let mut index = LinearGuard::new(BTreeMap::new(), move |map: BTreeMap<Key, u32>| map.drop_with(alloc));
+        let mut index = LinearGuard::new(BTreeMap::new(), move |map: BTreeMap<Key, usize>| map.drop_with(alloc));
         let mut tmp: Scratch<'a, Tmp<'s, 'a>> = scratch(alloc);
         let mut left_out: Scratch<'a, LeftOut<'a>> = scratch(alloc);
         // Each unit is added as the target it compiles (finding 9): its key's kind is the
         // target's, and its crate name and root are made from it, never an empty text for a
         // kind its package lacks.
-        let add = |id: LockId, target: Target<'s, 'a>, platform: Side, fside: Side, keys: &mut Scratch<'a, Key>, index: &mut BTreeMap<Key, u32>, tmp: &mut Scratch<'a, Tmp<'s, 'a>>| -> u32 {
+        let add = |id: LockId, target: Target<'s, 'a>, platform: Side, fside: Side, keys: &mut Scratch<'a, Key>, index: &mut BTreeMap<Key, usize>, tmp: &mut Scratch<'a, Tmp<'s, 'a>>| -> usize {
             // A seeded script and the script of its host library are the same
             // resolver-1 unit. The reached host row includes both sets of features.
-            let fside = if !self.decouple() && target.kind() == Kind::BuildScript && st.visited[id.index() * 2 + 1] {
+            let fside = if !self.decouple() && target.kind() == Kind::BuildScript && st.visited[node(id, Side::Host).index()] {
                 Side::Host
             } else {
                 fside
@@ -1115,7 +1141,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             if let Some(&at) = index.get(&key) {
                 return at;
             }
-            let at = crate::low_u32(keys.len());
+            let at = keys.len();
             keys.push(key);
             with alloc = alloc { index.insert(key, at); }
             tmp.push(Tmp { target, deps: scratch(alloc), build_script: None });
@@ -1187,9 +1213,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     let mut skipped = |kind: LeftOutKind, name: &Text<'a>, off: Scratch<'a, Text<'a>>| {
                         left_out.push(LeftOut { package: root, package_name: package.name.clone(), kind, name: name.clone(), off });
                     };
-                    for i in 0..crate::low_u32(package.bins.len()) {
+                    for (i, bin) in package.bins.iter().enumerate() {
                         // Its test unit goes with it.
-                        let bin = &package.bins[UnitId(i).index()];
                         let off = self.required_off(st, root, package, LeftOutKind::Bin, bin.name.as_str(), bin.required_features.as_slice())?;
                         if !off.is_empty() {
                             skipped(LeftOutKind::Bin, &bin.name, off);
@@ -1216,7 +1241,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                                 skipped(kind, &extra.name, off);
                                 continue;
                             }
-                            add(root, Target::Extra(crate::low_u32(i), extra), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp);
+                            add(root, Target::Extra(i, extra), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp);
                         }
                     }
                 }
@@ -1228,12 +1253,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let mut next = 0usize;
         while next < keys.len() {
             let key = keys[next];
-            let at = UnitId(crate::low_u32(next)).index();
+            let at = next;
             next += 1;
             let id = LockId(key.id);
-            let Answer::Read(package) = &self.answers[id.index()] else { continue };
-            let n = usize::try_from(node(id, key.fside)).expect("node index fits in usize");
-            let mut deps: Scratch<'a, (Text<'a>, u32)> = scratch(alloc);
+            let Answer::Read(package) = &self.answers[id.index()] else { return Err(UnitError::RootUnanswered { root: id }) };
+            let n = node(id, key.fside).index();
+            let mut deps: Scratch<'a, (Text<'a>, usize)> = scratch(alloc);
             for (e, dep) in package.deps.iter().enumerate() {
                 let wanted = match key.kind {
                     Kind::BuildScript => dep.kind == DepKind::Build,
@@ -1299,7 +1324,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             }
             let build_script = match (key.kind != Kind::BuildScript, &package.build) {
                 (true, Some(script)) => Some(add(id, Target::BuildScript(script), Side::Host, key.fside, &mut keys, &mut index, &mut tmp)),
-                (false, _) | (true, None) => None,
+                (false, Some(_) | None) | (true, None) => None,
             };
             tmp[at].deps = deps;
             tmp[at].build_script = build_script;
@@ -1313,31 +1338,32 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
         // The order: by package (name, version, source), then kind, then configuration; ids
         // are positions in it, so the bytes do not depend on the lock's order or the walk's.
-        let mut order: Scratch<'a, u32> = scratch_capacity(keys.len(), alloc);
-        for i in 0..crate::low_u32(keys.len()) {
+        let count = u32::try_from(keys.len()).map_err(|_| UnitError::RootUnanswered { root: LockId(u32::MAX) })?;
+        let mut order: Scratch<'a, usize> = scratch_capacity(keys.len(), alloc);
+        for i in 0..keys.len() {
             order.push(i);
         }
         let sort_key = |k: &Key| {
             let p = self.lock.package(LockId(k.id));
             (p.name.as_str(), &p.version, p.source_text.as_str(), k.kind, k.idx, k.platform, k.fside, k.id)
         };
-        order.as_mut_slice().sort_unstable_by(|a, b| sort_key(&keys[UnitId(*a).index()]).cmp(&sort_key(&keys[UnitId(*b).index()])));
+        order.as_mut_slice().sort_unstable_by(|a, b| sort_key(&keys[*a]).cmp(&sort_key(&keys[*b])));
         let mut new_id: Scratch<'a, u32> = scratch_capacity(keys.len(), alloc);
         new_id.resize(keys.len(), 0);
-        for (pos, &old) in order.iter().enumerate() {
-            new_id[UnitId(old).index()] = u32::try_from(pos).expect("unit index fits in u32");
+        for (pos, &old) in (0..count).zip(order.iter()) {
+            new_id[old] = pos;
         }
         let mut units: Scratch<'a, Unit<'a>> = scratch_capacity(keys.len(), alloc);
         for &old in order.iter() {
-            let old = UnitId(old).index();
             let key = keys[old];
             let id = LockId(key.id);
-            let Answer::Read(package) = &self.answers[id.index()] else { continue };
+            let Answer::Read(package) = &self.answers[id.index()] else { return Err(UnitError::RootUnanswered { root: id }) };
             let t = &tmp[old];
-            units.push(self.unit(st, key, package, t, new_id.as_slice()));
+            units.push(self.unit(st, key, package, t, new_id.as_slice())?);
         }
-        if let Some(id) = crate::cycle(units.as_slice(), alloc) {
-            return Err(UnitError::Cycle { package: units[id.index()].name.clone() });
+        if let Some(id) = crate::cycle(units.as_slice(), alloc).map_err(|_| UnitError::RootUnanswered { root: LockId(u32::MAX) })? {
+            let unit = units.get(id.index()).ok_or(UnitError::RootUnanswered { root: LockId(id.0) })?;
+            return Err(UnitError::Cycle { package: unit.name.clone() });
         }
         // Each package of a unit with its metadata, once, by id (`UnitGraph::meta`).
         let mut ids: Scratch<'a, LockId> = scratch_capacity(units.len(), alloc);
@@ -1353,10 +1379,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
         Ok(Pass::Done(UnitGraph { units, resolver: self.resolver, meta, left_out }))
     }
 
-    fn unit(&self, st: &State<'_, 'a>, key: Key, package: &Package<'a>, t: &Tmp<'_, 'a>, new_id: &[u32]) -> Unit<'a> {
+    fn unit(&self, st: &State<'_, 'a>, key: Key, package: &Package<'a>, t: &Tmp<'_, 'a>, new_id: &[u32]) -> Result<Unit<'a>, UnitError<'a>> {
         let alloc = self.alloc;
         let id = LockId(key.id);
-        let n = usize::try_from(node(id, key.fside)).expect("node index fits in usize");
+        let n = node(id, key.fside).index();
         let mut features = scratch(alloc);
         for (f, def) in package.features.iter().enumerate() {
             if get(&st.feats.0[n], f) {
@@ -1379,16 +1405,18 @@ impl<'l, 'a> Resolution<'l, 'a> {
         };
         // `test` by the kind: the library's and a binary's test units, and a harnessed
         // integration test or bench (the one rule, also the record's).
-        let cfg = unit_cfg(desc, features.as_slice(), has_test_cfg(&kind), ignores_profile_panic(&kind), key.kind == Kind::ProcMacro, alloc);
+        let cfg = unit_cfg(desc, features.as_slice(), has_test_cfg(&kind), ignores_profile_panic(&kind), key.kind == Kind::ProcMacro, alloc)
+            .map_err(|_| UnitError::RootUnanswered { root: id })?;
+        let remap = |at: usize| new_id.get(at).copied().map(UnitId).ok_or(UnitError::RootUnanswered { root: id });
         let mut deps = scratch_capacity(t.deps.len(), alloc);
         for (name, cu) in t.deps.iter() {
-            deps.push(UnitDep { name: name.clone(), unit: UnitId(new_id[UnitId(*cu).index()]) });
+            deps.push(UnitDep { name: name.clone(), unit: remap(*cu)? });
         }
         // Equal extern names must tie-break on final IDs. Temporary IDs reflect discovery order.
         deps.as_mut_slice().sort_unstable_by(|a, b| (a.name.as_str(), a.unit).cmp(&(b.name.as_str(), b.unit)));
         deps.dedup();
         let locked = self.lock.package(id);
-        Unit {
+        Ok(Unit {
             package: id,
             name: package.name.clone(),
             version: {
@@ -1409,9 +1437,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
             features,
             cfg,
             deps,
-            build_script: t.build_script.map(|b| UnitId(new_id[UnitId(b).index()])),
+            build_script: t.build_script.map(remap).transpose()?,
             links: package.links.clone(),
-        }
+        })
     }
 }
 
@@ -1449,33 +1477,36 @@ enum Kind {
 /// profile's). Seen 2026-11-21: a `[profile.dev] panic = "abort"` workspace's lib-test unit cut
 /// its `#[cfg(panic = "unwind")]` tests and `blaze test` ran 0 (blaze-cli test_command_runs.rs
 /// `runs_both_workspace_packages`).
-pub(crate) fn unit_cfg<'a>(desc: &TargetDesc<'a>, features: &[Text<'a>], test: bool, unwinds: bool, proc_macro: bool, alloc: Alloc<'a>) -> Scratch<'a, CfgAtom<'a>> {
-    let mut cfg = scratch_capacity(desc.cfg.len() + features.len() + 4, alloc);
+pub(crate) fn unit_cfg<'a>(desc: &TargetDesc<'a>, features: &[Text<'a>], test: bool, unwinds: bool, proc_macro: bool, alloc: Alloc<'a>) -> Result<Scratch<'a, CfgAtom<'a>>, blaze_own::AllocFailure> {
+    let capacity = desc.cfg.len().checked_add(features.len()).and_then(|n| n.checked_add(4))
+        .ok_or(blaze_own::AllocFailure::CapacityOverflow { what: "unit cfg", len: desc.cfg.len(), additional: features.len().saturating_add(4) })?;
+    let mut cfg = crate::try_scratch_capacity(capacity, alloc)?;
+    let text = |s: &str| String::try_from_str_in(s, alloc);
     for atom in desc.cfg.iter() {
         if unwinds && atom.name.as_str() == PANIC_KEY {
             continue;
         }
         cfg.push(CfgAtom {
-            name: own(atom.name.as_str(), alloc),
-            value: atom.value.as_deref().map(|v| own(v, alloc)),
+            name: text(atom.name.as_str())?,
+            value: atom.value.as_deref().map(text).transpose()?,
         });
     }
     if unwinds {
-        cfg.push(CfgAtom::pair(PANIC_KEY, "unwind", alloc));
+        cfg.push(CfgAtom { name: text(PANIC_KEY)?, value: Some(text("unwind")?) });
     }
     for feature in features.iter() {
-        cfg.push(CfgAtom { name: own("feature", alloc), value: Some(own(feature.as_str(), alloc)) });
+        cfg.push(CfgAtom { name: text("feature")?, value: Some(text(feature.as_str())?) });
     }
-    cfg.push(CfgAtom::flag("debug_assertions", alloc));
+    cfg.push(CfgAtom { name: text("debug_assertions")?, value: None });
     if test {
-        cfg.push(CfgAtom::flag("test", alloc));
+        cfg.push(CfgAtom { name: text("test")?, value: None });
     }
     if proc_macro {
-        cfg.push(CfgAtom::flag("proc_macro", alloc));
+        cfg.push(CfgAtom { name: text("proc_macro")?, value: None });
     }
     cfg.as_mut_slice().sort_unstable();
     cfg.dedup();
-    cfg
+    Ok(cfg)
 }
 
 /// The cfg key of the panic strategy (the Reference, conditional compilation, `panic`;
@@ -1495,13 +1526,13 @@ pub fn ignores_profile_panic(kind: &UnitKind<'_>) -> bool {
 struct Key {
     id: u32,
     kind: Kind,
-    idx: u32,
+    idx: usize,
     platform: Side,
     fside: Side,
 }
 
 impl Key {
-    fn new(id: LockId, kind: Kind, idx: u32, platform: Side, fside: Side) -> Key {
+    fn new(id: LockId, kind: Kind, idx: usize, platform: Side, fside: Side) -> Key {
         Key { id: id.0, kind, idx, platform, fside }
     }
 }
@@ -1515,13 +1546,13 @@ enum Target<'s, 'a> {
     ProcMacro(&'s Lib<'a>),
     /// The library's test harness.
     TestLib(&'s Lib<'a>),
-    Bin(u32, &'s Bin<'a>),
+    Bin(usize, &'s Bin<'a>),
     /// A binary's test harness.
-    TestBin(u32, &'s Bin<'a>),
+    TestBin(usize, &'s Bin<'a>),
     /// The build script's root.
     BuildScript(&'s Text<'a>),
     /// An integration test, example or bench.
-    Extra(u32, &'s Extra<'a>),
+    Extra(usize, &'s Extra<'a>),
 }
 
 impl Target<'_, '_> {
@@ -1538,7 +1569,7 @@ impl Target<'_, '_> {
     }
 
     /// Its place among the package's binaries or extras; 0 for the one library and script.
-    fn idx(self) -> u32 {
+    fn idx(self) -> usize {
         match self {
             Target::Bin(i, _) | Target::TestBin(i, _) | Target::Extra(i, _) => i,
             Target::Lib(_) | Target::ProcMacro(_) | Target::TestLib(_) | Target::BuildScript(_) => 0,
@@ -1548,8 +1579,8 @@ impl Target<'_, '_> {
 
 struct Tmp<'s, 'a> {
     target: Target<'s, 'a>,
-    deps: Scratch<'a, (Text<'a>, u32)>,
-    build_script: Option<u32>,
+    deps: Scratch<'a, (Text<'a>, usize)>,
+    build_script: Option<usize>,
 }
 
 #[test]

@@ -374,8 +374,8 @@ impl<'a> FromValue<Alloc<'a>> for Archive<'a> {
         c.fields(|f| {
             let name = f.cursor("name")?;
             let name_text = name.text()?;
-            if name_text.is_empty() || name_text.contains('/') || name_text.contains('\\') || name_text.starts_with('.') {
-                return Err(name.invalid("archive name", &Says("a file name: not empty, no `/` or `\\`, not starting with `.`")));
+            if relative_path(name_text).is_err() || name_text.contains('/') || name_text.starts_with('.') {
+                return Err(name.invalid("archive name", &Says("one relative file name not starting with `.`")));
             }
             let size: u64 = f.take("size")?;
             if size == 0 {
@@ -387,8 +387,8 @@ impl<'a> FromValue<Alloc<'a>> for Archive<'a> {
                 None => None,
                 Some(top) => {
                     let text = top.text()?;
-                    if text.is_empty() || text.contains('/') || text == "." || text == ".." {
-                        return Err(top.invalid("top folder", &Says("one folder name, no `/`, not `.` or `..`")));
+                    if relative_path(text).is_err() || text.contains('/') {
+                        return Err(top.invalid("top folder", &Says("one relative folder name")));
                     }
                     Some(String::from_str_in(text, alloc))
                 }
@@ -416,8 +416,9 @@ fn hex32(text: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut out = [0u8; 32];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
-        out[i] = digit(pair[0])? << 4 | digit(pair[1])?;
+    let mut digits = bytes.iter().copied();
+    for octet in &mut out {
+        *octet = digit(digits.next()?)? << 4 | digit(digits.next()?)?;
     }
     Some(out)
 }
@@ -604,9 +605,9 @@ fn read_c_unit<'a>(
         let mut names = Vec::with_capacity_in(defines.len(), alloc);
         names.extend(defines.iter().enumerate().map(|(index, define)| (define.name.as_str(), index)));
         names.sort_unstable();
-        for pair in names.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                return Err(c.field(DEFINES)?.index(pair[1].1)?.invalid("C definition", &Says("name already defined")));
+        for (left, right) in names.iter().zip(names.iter().skip(1)) {
+            if left.0 == right.0 {
+                return Err(c.field(DEFINES)?.index(right.1)?.invalid("C definition", &Says("name already defined")));
             }
         }
     }
@@ -623,7 +624,10 @@ fn read_c_unit<'a>(
     };
     let dialect = match c.field_opt(DIALECT)? {
         None => None,
-        Some(dialect) => Some(CDialect::ALL[dialect.one_of(&CDialect::ALL.map(CDialect::as_str))?]),
+        Some(dialect) => {
+            let index = dialect.one_of(&CDialect::ALL.map(CDialect::as_str))?;
+            Some(*CDialect::ALL.get(index).ok_or_else(|| dialect.invalid("C dialect", &Says("unknown dialect")))?)
+        }
     };
     Ok(NativeCUnit { name: String::from_str_in(name, alloc), sources, include_dirs, defines, link_libs, safety, dialect })
 }

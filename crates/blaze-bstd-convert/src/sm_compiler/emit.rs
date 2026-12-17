@@ -19,8 +19,18 @@ fn alloc_type(ty: &str, mode: SmAllocMode) -> String {
     if mode == SmAllocMode::PlainAlloc {
         return ty.to_owned();
     }
-    let t = ty.trim();
-    match t {
+    let mut t = ty.trim();
+    let mut out = String::new();
+    let mut suffix = String::new();
+    while t != "Vec<u8>" && t != "Vec<String>" {
+        let Some(inner) = t.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) else {
+            break;
+        };
+        out.push_str("bstd::vec::Vec<");
+        suffix.push_str(", bstd::mem::Alloc<'a>>");
+        t = inner.trim();
+    }
+    let inner = match t {
         "String" => "bstd::mem::String<bstd::mem::Alloc<'a>>".to_owned(),
         "Vec<u8>" => "bstd::vec::Vec<u8, bstd::mem::Alloc<'a>>".to_owned(),
         "Vec<String>" => "bstd::vec::Vec<bstd::mem::String<bstd::mem::Alloc<'a>>, bstd::mem::Alloc<'a>>".to_owned(),
@@ -32,14 +42,11 @@ fn alloc_type(ty: &str, mode: SmAllocMode) -> String {
         "Result<u64, String>" => "Result<u64, bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
         "Result<usize, String>" => "Result<usize, bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
         "Result<(i32, Vec<u8>), String>" => "Result<(i32, bstd::vec::Vec<u8, bstd::mem::Alloc<'a>>), bstd::mem::String<bstd::mem::Alloc<'a>>>".to_owned(),
-        _ => {
-            if let Some(inner) = t.strip_prefix("Vec<").and_then(|s| s.strip_suffix('>')) {
-                format!("bstd::vec::Vec<{}, bstd::mem::Alloc<'a>>", alloc_type(inner, mode))
-            } else {
-                t.to_owned()
-            }
-        }
-    }
+        _ => t.to_owned(),
+    };
+    out.push_str(&inner);
+    out.push_str(&suffix);
+    out
 }
 
 pub(super) fn emit_sans_io_machine(
@@ -48,13 +55,29 @@ pub(super) fn emit_sans_io_machine(
     effect_kinds: &BTreeSet<EffectKind>,
     alloc_mode: SmAllocMode,
     loops: &BTreeSet<BlockId>,
-) -> String {
+) -> Option<String> {
     let vis = if cfg.is_pub { "pub " } else { "" };
     let p = &cfg.pascal_name;
+    // The machine identifier occurs throughout all three generated modules.
+    if p.len().saturating_mul(64) > crate::MAX_SOURCE_BYTES {
+        return None;
+    }
     let lt = if alloc_mode == SmAllocMode::BstdExplicitAlloc { "<'a>" } else { "" };
     let str_ty = alloc_type("String", alloc_mode);
     let bytes_ty = alloc_type("Vec<u8>", alloc_mode);
     let ret_ty = alloc_type(&cfg.return_type, alloc_mode);
+    // Clock readings and sleep carry no allocator. Line output carries
+    // allocated text in the request, but only a unit acknowledgment.
+    let effect_lt = if effect_kinds.iter().any(|kind| !matches!(
+        kind, EffectKind::ReadClock | EffectKind::ReadWallClock | EffectKind::Sleep
+            | EffectKind::Random | EffectKind::ReadArgs | EffectKind::SpawnThread | EffectKind::NetRead
+    )) { lt } else { "" };
+    let event_lt = if effect_kinds.iter().any(|kind| kind.event_payload_type().contains("String")) {
+        lt
+    } else {
+        ""
+    };
+    let step_lt = if !effect_lt.is_empty() || ret_ty.contains("'a") { lt } else { "" };
     let mut out = String::new();
 
     let _ = writeln!(
@@ -76,7 +99,7 @@ pub(super) fn emit_sans_io_machine(
 
     // 1. Effect enum.
     let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]");
-    let _ = writeln!(out, "{vis}enum {p}Effect{lt} {{");
+    let _ = writeln!(out, "{vis}enum {p}Effect{effect_lt} {{");
     for kind in effect_kinds {
         match kind {
             EffectKind::ReadFileString
@@ -135,7 +158,7 @@ pub(super) fn emit_sans_io_machine(
 
     // 2. Event enum.
     let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]");
-    let _ = writeln!(out, "{vis}enum {p}Event{lt} {{");
+    let _ = writeln!(out, "{vis}enum {p}Event{event_lt} {{");
     let _ = writeln!(out, "    Start,");
     for kind in effect_kinds {
         let payload = kind.event_payload_type();
@@ -150,8 +173,8 @@ pub(super) fn emit_sans_io_machine(
 
     // 3. Step enum.
     let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq, Eq)]");
-    let _ = writeln!(out, "{vis}enum {p}Step{lt} {{");
-    let _ = writeln!(out, "    Need({p}Effect{lt}),");
+    let _ = writeln!(out, "{vis}enum {p}Step{step_lt} {{");
+    let _ = writeln!(out, "    Need({p}Effect{effect_lt}),");
     let _ = writeln!(out, "    Done({ret_ty}),");
     let _ = writeln!(out, "}}\n");
 
@@ -171,22 +194,17 @@ pub(super) fn emit_sans_io_machine(
 
     for bb in &cfg.blocks {
         if let Terminator::Suspend { suspend_index, effect, .. } = &bb.term {
-            let saved = liveness
-                .saved_at_suspend
-                .get(suspend_index)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let saved = liveness.saved_at_suspend.get(suspend_index)?;
             let vname = format!("Wait{}{suspend_index}", effect.kind.variant_stem());
             if saved.is_empty() {
                 let _ = writeln!(out, "    {vname},");
             } else {
                 let _ = write!(out, "    {vname} {{ ");
                 for var in saved {
-                    let raw_ty = cfg
-                        .local_types
-                        .get(var)
-                        .map(String::as_str)
-                        .expect("saved types verified before emission");
+                    if !crate::source_fits(&out) {
+                        return None;
+                    }
+                    let raw_ty = cfg.local_types.get(var)?;
                     let mapped = alloc_type(raw_ty, alloc_mode);
                     let _ = write!(out, "{var}: {mapped}, ");
                 }
@@ -253,7 +271,7 @@ pub(super) fn emit_sans_io_machine(
     let _ = writeln!(out, "        matches!(self.state, {done_pat})");
     let _ = writeln!(out, "    }}\n");
 
-    let _ = writeln!(out, "    {vis}fn step(&mut self, event: {p}Event{lt}) -> {p}Step{lt} {{");
+    let _ = writeln!(out, "    {vis}fn step(&mut self, event: {p}Event{event_lt}) -> {p}Step{step_lt} {{");
     if alloc_mode == SmAllocMode::BstdExplicitAlloc {
         let _ = writeln!(out, "        let alloc = self.alloc;");
     }
@@ -274,8 +292,7 @@ pub(super) fn emit_sans_io_machine(
         }
         let _ = writeln!(out, "}}, {p}Event::Start) => {{");
     }
-    let mut visited = BTreeSet::new();
-    emit_block_transition(&mut out, cfg, liveness, cfg.entry, 4, &mut visited, alloc_mode, loops);
+    emit_block_transition(&mut out, cfg, liveness, cfg.entry, alloc_mode, loops)?;
     let _ = writeln!(out, "            }}");
 
     // One arm per suspension state!
@@ -290,11 +307,7 @@ pub(super) fn emit_sans_io_machine(
             ..
         } = &bb.term
         {
-            let saved = liveness
-                .saved_at_suspend
-                .get(suspend_index)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let saved = liveness.saved_at_suspend.get(suspend_index)?;
             let vname = format!("Wait{}{suspend_index}", effect.kind.variant_stem());
             let ev_name = format!("{}Done", effect.kind.variant_stem());
             let payload_is_unit = effect.kind.event_payload_type() == "()";
@@ -358,7 +371,7 @@ pub(super) fn emit_sans_io_machine(
                         let _ = writeln!(out, "                let _ = __res.unwrap_or_default();");
                     }
                     (Some(_) | None, UnwrapMode::TryPropagate) => {
-                        unreachable!("non-Result propagation refused before emission")
+                        return None;
                     }
                     (None, UnwrapMode::Raw) => {
                         let _ = writeln!(out, "                let _ = __res;");
@@ -366,8 +379,7 @@ pub(super) fn emit_sans_io_machine(
                 }
             }
 
-            let mut arm_visited = BTreeSet::new();
-            emit_block_transition(&mut out, cfg, liveness, *resume, 4, &mut arm_visited, alloc_mode, loops);
+            emit_block_transition(&mut out, cfg, liveness, *resume, alloc_mode, loops)?;
             let _ = writeln!(out, "            }}");
         }
     }
@@ -380,21 +392,25 @@ pub(super) fn emit_sans_io_machine(
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
 
-    out
+    crate::source_fits(&out).then_some(out)
 }
 
 // Parse a statement in block context. Only complete, unqualified expressions
 // own replacements. Macro token trees, comments and literals are opaque.
-fn explicit_alloc_stmt(code: &str) -> String {
+fn explicit_alloc_stmt(code: &str) -> Option<String> {
     let prefix = "fn __stmt(){";
+    let len = prefix.len().checked_add(code.len())?.checked_add(2)?;
+    if len > crate::MAX_SOURCE_BYTES {
+        return None;
+    }
     let text = format!("{prefix}{code}\n}}");
     let parse = SourceFile::parse(&text, Edition::CURRENT);
     let mut edits = Vec::new();
-    for node in parse.tree().syntax().descendants() {
+    for node in parse.syntax_node().descendants() {
         let range = node.text_range();
         let start = usize::from(range.start());
         let end = usize::from(range.end());
-        let original = &text[start..end];
+        let original = text.get(start..end)?;
         let (len, replacement) = if node.kind() == SyntaxKind::MACRO_CALL && original.starts_with("format!(") {
             ("format!(".len(), "bstd::mem::format_in!(alloc, ")
         } else if node.kind() == SyntaxKind::CALL_EXPR && original == "Vec::new()" {
@@ -404,10 +420,12 @@ fn explicit_alloc_stmt(code: &str) -> String {
         } else {
             continue;
         };
-        let offset = start - prefix.len();
-        edits.push(crate::rewrite::SpanEdit { start: offset, end: offset + len, replacement: replacement.to_owned() });
+        let offset = start.checked_sub(prefix.len())?;
+        let edit_end = offset.checked_add(len)?;
+        code.get(offset..edit_end)?;
+        edits.push(crate::rewrite::SpanEdit { start: offset, end: edit_end, replacement: replacement.to_owned() });
     }
-    crate::rewrite::apply_span_edits(code, edits)
+    Some(crate::rewrite::apply_span_edits(code, edits))
 }
 
 /// Emit the synchronous body of basic block `bb_id` up to its next suspension or return.
@@ -418,102 +436,116 @@ fn emit_block_transition(
     cfg: &SmCfg,
     liveness: &LivenessInfo,
     bb_id: BlockId,
-    indent: usize,
-    active_loops: &mut BTreeSet<BlockId>,
     alloc_mode: SmAllocMode,
     loops: &BTreeSet<BlockId>,
-) {
-    let pad = " ".repeat(indent * 4);
-    let p = &cfg.pascal_name;
-
-    // Back-edge to an enclosing synchronous loop header -> emit `continue 'bb_<id>;`!
-    if active_loops.contains(&bb_id) {
-        let _ = writeln!(out, "{pad}continue 'bb_{};", bb_id.0);
-        return;
+) -> Option<()> {
+    enum Action {
+        Block(BlockId, usize),
+        Line(String),
+        EndLoop(BlockId, String),
     }
 
-    let is_loop = loops.contains(&bb_id);
-    let inner_indent = if is_loop {
-        active_loops.insert(bb_id);
-        let _ = writeln!(out, "{pad}'bb_{}: loop {{", bb_id.0);
-        indent + 1
-    } else {
-        indent
-    };
-    let ipad = " ".repeat(inner_indent * 4);
-
-    let bb = &cfg.blocks[bb_id.0];
-    for stmt in &bb.stmts {
-        let code = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-            explicit_alloc_stmt(&stmt.code)
-        } else {
-            stmt.code.clone()
+    let mut active_loops = BTreeSet::new();
+    let mut pending = alloc::vec![Action::Block(bb_id, 4)];
+    while let Some(action) = pending.pop() {
+        if !crate::source_fits(out) {
+            return None;
+        }
+        let (bb_id, indent) = match action {
+            Action::Block(id, indent) => (id, indent),
+            Action::Line(line) => {
+                let _ = writeln!(out, "{line}");
+                continue;
+            }
+            Action::EndLoop(id, pad) => {
+                active_loops.remove(&id);
+                let _ = writeln!(out, "{pad}}}");
+                continue;
+            }
         };
-        let _ = writeln!(out, "{ipad}{code}");
-    }
+        let pad = " ".repeat(indent.checked_mul(4)?);
+        let p = &cfg.pascal_name;
 
-    let done_val = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-        format!("{p}State::Done(core::marker::PhantomData)")
-    } else {
-        format!("{p}State::Done")
-    };
+        // Back-edge to an enclosing synchronous loop header -> emit `continue 'bb_<id>;`!
+        if active_loops.contains(&bb_id) {
+            let _ = writeln!(out, "{pad}continue 'bb_{};", bb_id.0);
+            continue;
+        }
 
-    match &bb.term {
-        Terminator::Suspend { suspend_index, effect, .. } => {
-            let saved = liveness
-                .saved_at_suspend
-                .get(suspend_index)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let vname = format!("Wait{}{suspend_index}", effect.kind.variant_stem());
-            let eff_expr = format_effect_ctor(p, effect, &cfg.local_types, alloc_mode);
-            let _ = writeln!(out, "{ipad}let __effect = {eff_expr};");
-            if saved.is_empty() {
-                let _ = writeln!(out, "{ipad}self.state = {p}State::{vname};");
+        let is_loop = loops.contains(&bb_id);
+        let inner_indent = if is_loop {
+            active_loops.insert(bb_id);
+            let _ = writeln!(out, "{pad}'bb_{}: loop {{", bb_id.0);
+            pending.push(Action::EndLoop(bb_id, pad));
+            indent.checked_add(1)?
+        } else {
+            indent
+        };
+        let ipad = " ".repeat(inner_indent.checked_mul(4)?);
+
+        let bb = cfg.blocks.get(bb_id.0)?;
+        for stmt in &bb.stmts {
+            if !crate::source_fits(out) {
+                return None;
+            }
+            let code = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+                explicit_alloc_stmt(&stmt.code)?
             } else {
-                let _ = write!(out, "{ipad}self.state = {p}State::{vname} {{ ");
-                for var in saved {
-                    let _ = write!(out, "{var}, ");
-                }
-                let _ = writeln!(out, "}};");
-            }
-            let _ = writeln!(out, "{ipad}return {p}Step::Need(__effect);");
+                stmt.code.clone()
+            };
+            let _ = writeln!(out, "{ipad}{code}");
         }
-        Terminator::Branch { cond, then_bb, else_bb } => {
-            let _ = writeln!(out, "{ipad}if {cond} {{");
-            emit_block_transition(out, cfg, liveness, *then_bb, inner_indent + 1, active_loops, alloc_mode, loops);
-            let _ = writeln!(out, "{ipad}}} else {{");
-            emit_block_transition(out, cfg, liveness, *else_bb, inner_indent + 1, active_loops, alloc_mode, loops);
-            let _ = writeln!(out, "{ipad}}}");
-        }
-        Terminator::Match { scrutinee, arms } => {
-            let _ = writeln!(out, "{ipad}match {scrutinee} {{");
-            for (pat, arm_bb) in arms {
-                let _ = writeln!(out, "{ipad}    {pat} => {{");
-                emit_block_transition(out, cfg, liveness, *arm_bb, inner_indent + 2, active_loops, alloc_mode, loops);
-                let _ = writeln!(out, "{ipad}    }}");
-            }
-            let _ = writeln!(out, "{ipad}}}");
-        }
-        Terminator::Goto(target) => {
-            emit_block_transition(out, cfg, liveness, *target, inner_indent, active_loops, alloc_mode, loops);
-        }
-        Terminator::Return(expr) => {
-            let _ = writeln!(out, "{ipad}self.state = {done_val};");
-            let _ = writeln!(out, "{ipad}return {p}Step::Done({expr});");
-        }
-        Terminator::Open => {
-            unreachable!(
-                "invariant emitted-blocks-terminated: {}'s block {} has no terminator, and compile_fn_with_context refuses every reached one",
-                cfg.fn_name, bb_id.0
-            );
-        }
-    }
 
-    if is_loop {
-        active_loops.remove(&bb_id);
-        let _ = writeln!(out, "{pad}}}");
+        let done_val = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
+            format!("{p}State::Done(core::marker::PhantomData)")
+        } else {
+            format!("{p}State::Done")
+        };
+
+        match &bb.term {
+            Terminator::Suspend { suspend_index, effect, .. } => {
+                let saved = liveness.saved_at_suspend.get(suspend_index)?;
+                let vname = format!("Wait{}{suspend_index}", effect.kind.variant_stem());
+                let eff_expr = format_effect_ctor(p, effect, &cfg.local_types, alloc_mode);
+                let _ = writeln!(out, "{ipad}let __effect = {eff_expr};");
+                if saved.is_empty() {
+                    let _ = writeln!(out, "{ipad}self.state = {p}State::{vname};");
+                } else {
+                    let _ = write!(out, "{ipad}self.state = {p}State::{vname} {{ ");
+                    for var in saved {
+                        let _ = write!(out, "{var}, ");
+                    }
+                    let _ = writeln!(out, "}};");
+                }
+                let _ = writeln!(out, "{ipad}return {p}Step::Need(__effect);");
+            }
+            Terminator::Branch { cond, then_bb, else_bb } => {
+                let _ = writeln!(out, "{ipad}if {cond} {{");
+                let child = inner_indent.checked_add(1)?;
+                pending.push(Action::Line(format!("{ipad}}}")));
+                pending.push(Action::Block(*else_bb, child));
+                pending.push(Action::Line(format!("{ipad}}} else {{")));
+                pending.push(Action::Block(*then_bb, child));
+            }
+            Terminator::Match { scrutinee, arms } => {
+                let _ = writeln!(out, "{ipad}match {scrutinee} {{");
+                let child = inner_indent.checked_add(2)?;
+                pending.push(Action::Line(format!("{ipad}}}")));
+                for (pat, arm_bb) in arms.iter().rev() {
+                    pending.push(Action::Line(format!("{ipad}    }}")));
+                    pending.push(Action::Block(*arm_bb, child));
+                    pending.push(Action::Line(format!("{ipad}    {pat} => {{")));
+                }
+            }
+            Terminator::Goto(target) => pending.push(Action::Block(*target, inner_indent)),
+            Terminator::Return(expr) => {
+                let _ = writeln!(out, "{ipad}self.state = {done_val};");
+                let _ = writeln!(out, "{ipad}return {p}Step::Done({expr});");
+            }
+            Terminator::Open => return None,
+        }
     }
+    Some(())
 }
 
 fn format_path_arg(arg: &str, local_types: &BTreeMap<String, String>, alloc_mode: SmAllocMode) -> String {
@@ -779,15 +811,16 @@ pub(super) fn emit_bstd_driver(
                 );
             }
             EffectKind::ReadClock => {
+                let fail = failed("clock reading exceeds u64 nanoseconds");
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::ReadClock => {p}Event::ReadClockDone(clock.now().since_start().as_nanos() as u64),"
+                    "                    {p}Effect::ReadClock => match u64::try_from(clock.now().since_start().as_nanos()) {{ Ok(ns) => {p}Event::ReadClockDone(ns), Err(e) => {{ {fail} }} }},"
                 );
             }
             EffectKind::ReadWallClock => {
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::ReadWallClock => {p}Event::ReadWallClockDone(clock.wall(cx).expect(\"read wall clock\").as_ns()),"
+                    "                    {p}Effect::ReadWallClock => {p}Event::ReadWallClockDone(clock.wall().as_ns()),"
                 );
             }
             EffectKind::Sleep => {
@@ -944,7 +977,7 @@ pub(super) fn emit_sim_test(
 }
 
 fn to_snake_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
+    let mut out = String::with_capacity(s.len());
     for (idx, c) in s.chars().enumerate() {
         if c.is_ascii_uppercase() {
             if idx > 0 {

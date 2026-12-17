@@ -401,7 +401,9 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
             let dir = rest.rsplit_once('/').map_or("", |(dir, _)| dir);
             if let Some(owner) = owners.get(dir) {
                 if let Some(index) = owner {
-                    crate_rs_files[*index].push(path.clone());
+                    if let Some(files) = crate_rs_files.get_mut(*index) {
+                        files.push(path.clone());
+                    }
                 }
                 break;
             }
@@ -424,7 +426,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
     let mut total_c_interop_crates = 0usize;
     let mut total_newtype_candidates = 0usize;
 
-    for (idx, (name, dir, manifest_path, is_proc_macro, raw_deps)) in crate_manifests.into_iter().enumerate() {
+    for ((name, dir, manifest_path, is_proc_macro, raw_deps), rs_files) in crate_manifests.into_iter().zip(crate_rs_files) {
         let mut deps = Vec::with_capacity(raw_deps.len());
         let mut c_interop = CInteropInfo::default();
         for (pkg, section, has_path_or_ws) in raw_deps {
@@ -447,10 +449,9 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
             deps.push(DepEdge { package: pkg, section, is_workspace_internal: is_internal, disposition, target });
         }
 
-        let rs_files = core::mem::take(&mut crate_rs_files[idx]);
-        total_rs_files += rs_files.len();
+        total_rs_files = total_rs_files.saturating_add(rs_files.len());
         if is_proc_macro {
-            total_proc_macro_crates += 1;
+            total_proc_macro_crates = total_proc_macro_crates.saturating_add(1);
         }
 
         let mut std_modules: BTreeMap<String, usize> = BTreeMap::new();
@@ -469,9 +470,34 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
 
         for rs_path in &rs_files {
             if let Some(src) = snapshot.files.get(rs_path) {
+                if !crate::source_fits(src) {
+                    walls.push(Wall {
+                        file: rs_path.clone(), line: 1, kind: WallKind::ParseError,
+                        detail: "Rust source exceeds 64 MiB".to_owned(),
+                    });
+                    continue;
+                }
                 let lines = LineIndex::new(src);
                 let parse = SourceFile::parse(src, Edition::CURRENT);
-                let root = parse.tree();
+                let errors = parse.errors_with_bodies();
+                if !errors.is_empty() {
+                    for err in errors {
+                        walls.push(Wall {
+                            file: rs_path.clone(),
+                            line: lines.at(err.range().start().into()),
+                            kind: WallKind::ParseError,
+                            detail: err.to_string(),
+                        });
+                    }
+                    continue;
+                }
+                let Some(root) = SourceFile::cast(parse.syntax_node()) else {
+                    walls.push(Wall {
+                        file: rs_path.clone(), line: 1, kind: WallKind::ParseError,
+                        detail: "missing source file root".to_owned(),
+                    });
+                    continue;
+                };
                 let build_script = rs_path.rsplit_once('/').map_or("", |(parent, _)| parent) == dir
                     && rs_path.rsplit('/').next() == Some("build.rs");
                 if build_script {
@@ -486,7 +512,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
                 }
                 analyze_rs_file(
                     rs_path,
-                    &parse,
+                    &root,
                     &lines,
                     &mut std_modules,
                     &mut core_only_std_sites,
@@ -518,7 +544,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
         let mut define_names = BTreeSet::new();
         c_interop.defines.retain(|(name, _)| define_names.insert(name.clone()));
         let c_interop = if c_interop.is_present() {
-            total_c_interop_crates += 1;
+            total_c_interop_crates = total_c_interop_crates.saturating_add(1);
             Some(c_interop)
         } else {
             None
@@ -527,15 +553,15 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
         // Propagate effects transitively across the crate's intra-crate call graph.
         propagate_transitive_effects(&mut functions);
 
-        total_functions += functions.len();
+        total_functions = total_functions.saturating_add(functions.len());
         for f in &functions {
-            total_effect_sites += f.direct_effects.len();
+            total_effect_sites = total_effect_sites.saturating_add(f.direct_effects.len());
             if f.is_sm_candidate() {
-                total_sm_fn_candidates += 1;
+                total_sm_fn_candidates = total_sm_fn_candidates.saturating_add(1);
             }
         }
-        total_sm_struct_candidates += struct_sm_candidates.len();
-        total_newtype_candidates += newtype_candidates.len();
+        total_sm_struct_candidates = total_sm_struct_candidates.saturating_add(struct_sm_candidates.len());
+        total_newtype_candidates = total_newtype_candidates.saturating_add(newtype_candidates.len());
 
         crates.push(CrateAnalysis {
             name,
@@ -651,7 +677,7 @@ impl LineIndex {
 /// Compute 1-based line number from byte offset.
 pub fn line_of_offset(src: &str, offset: usize) -> usize {
     let clamped = offset.min(src.len());
-    src.as_bytes()[..clamped].iter().copied().filter(|&b| b == b'\n').count() + 1
+    src.bytes().take(clamped).filter(|&b| b == b'\n').count() + 1
 }
 
 #[expect(
@@ -660,7 +686,7 @@ pub fn line_of_offset(src: &str, offset: usize) -> usize {
 )]
 fn analyze_rs_file(
     file_path: &str,
-    parse: &syntax::Parse<SourceFile>,
+    root: &SourceFile,
     lines: &LineIndex,
     std_modules: &mut BTreeMap<String, usize>,
     core_only_std_sites: &mut usize,
@@ -675,16 +701,6 @@ fn analyze_rs_file(
     builtin_derives_used: &mut BTreeMap<String, usize>,
     walls: &mut Vec<Wall>,
 ) {
-    for err in parse.errors() {
-        let offset: usize = err.range().start().into();
-        walls.push(Wall {
-            file: file_path.to_owned(),
-            line: lines.at(offset),
-            kind: WallKind::ParseError,
-            detail: err.to_string(),
-        });
-    }
-    let root = parse.tree();
     let root_node = root.syntax();
 
     // Scan all nodes once for paths, macros, structs, functions, statics, extern blocks, derives.
@@ -699,15 +715,16 @@ fn analyze_rs_file(
             if let Some(rest) = compact.strip_prefix("std::").or_else(|| compact.strip_prefix("::std::")) {
                 let mod_name = rest.split("::").next().unwrap_or("");
                 if !mod_name.is_empty() {
-                    *std_modules.entry(mod_name.to_owned()).or_default() += 1;
+                    let count = std_modules.entry(mod_name.to_owned()).or_default();
+                    *count = count.saturating_add(1);
                     if is_std_core_leaf(mod_name, rest) {
-                        *core_only_std_sites += 1;
+                        *core_only_std_sites = core_only_std_sites.saturating_add(1);
                     } else {
-                        *bstd_std_sites += 1;
+                        *bstd_std_sites = bstd_std_sites.saturating_add(1);
                     }
                 }
             } else if compact.starts_with("alloc::") {
-                *bstd_std_sites += 1;
+                *bstd_std_sites = bstd_std_sites.saturating_add(1);
             }
 
             // Count prelude allocation / collection / lock sites.
@@ -715,14 +732,14 @@ fn analyze_rs_file(
             match head {
                 "Vec" | "Vec::new" | "Vec::with_capacity" | "String" | "String::new" | "String::from"
                 | "Box" | "Box::new" | "Arc" | "Arc::new" | "Rc" | "Rc::new" => {
-                    *alloc_sites += 1;
+                    *alloc_sites = alloc_sites.saturating_add(1);
                 }
                 "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "FxHashMap" | "FxHashSet"
                 | "IndexMap" | "IndexSet" => {
-                    *map_sites += 1;
+                    *map_sites = map_sites.saturating_add(1);
                 }
                 "Mutex" | "RwLock" | "Condvar" | "OnceLock" | "LazyLock" => {
-                    *lock_sites += 1;
+                    *lock_sites = lock_sites.saturating_add(1);
                 }
                 _ => {}
             }
@@ -732,13 +749,13 @@ fn analyze_rs_file(
                 let leaf = mname.rsplit("::").next().unwrap_or(&mname).trim();
                 match leaf {
                     "format" | "vec" => {
-                        *alloc_sites += 1;
+                        *alloc_sites = alloc_sites.saturating_add(1);
                         if leaf == "format" {
-                            *fmt_macro_sites += 1;
+                            *fmt_macro_sites = fmt_macro_sites.saturating_add(1);
                         }
                     }
                     "println" | "eprintln" | "print" | "eprint" | "write" | "writeln" => {
-                        *fmt_macro_sites += 1;
+                        *fmt_macro_sites = fmt_macro_sites.saturating_add(1);
                     }
                     "thread_local" => {
                         let off: usize = mc.syntax().text_range().start().into();
@@ -775,7 +792,8 @@ fn analyze_rs_file(
                         "Component",
                     ] {
                         if names.contains(derive_name) {
-                            *builtin_derives_used.entry(derive_name.to_owned()).or_default() += 1;
+                            let count = builtin_derives_used.entry(derive_name.to_owned()).or_default();
+                            *count = count.saturating_add(1);
                         }
                     }
                 }
@@ -1000,7 +1018,7 @@ fn analyze_fn(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<FnAn
                         callee_txt.as_str(),
                         "Vec::new" | "Vec::with_capacity" | "String::new" | "String::from" | "Box::new" | "Arc::new"
                     ) {
-                        alloc_sites += 1;
+                        alloc_sites = alloc_sites.saturating_add(1);
                     }
                 }
             }
@@ -1030,7 +1048,7 @@ fn analyze_fn(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<FnAn
                         snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
                     });
                 } else if matches!(mname.as_str(), "to_string" | "to_owned" | "to_vec") {
-                    alloc_sites += 1;
+                    alloc_sites = alloc_sites.saturating_add(1);
                 }
             }
         } else if node.kind() == SyntaxKind::MACRO_CALL {
@@ -1045,7 +1063,7 @@ fn analyze_fn(file_path: &str, lines: &LineIndex, func: &ast::Fn) -> Option<FnAn
                         snippet: truncate_snippet(&mc.syntax().text().to_string(), 96),
                     });
                 } else if matches!(leaf, "format" | "vec") {
-                    alloc_sites += 1;
+                    alloc_sites = alloc_sites.saturating_add(1);
                 }
             }
         } else if node.kind() == SyntaxKind::AWAIT_EXPR {
@@ -1098,8 +1116,10 @@ fn propagate_transitive_effects(functions: &mut [FnAnalysis]) {
         if seen.insert((name, effect)) {
             if let Some(indices) = callers.get(name) {
                 for &index in indices {
-                    if effects[index].insert(effect) {
-                        pending.push((functions[index].name.as_str(), effect));
+                    if let Some((set, caller)) = effects.get_mut(index).zip(functions.get(index)) {
+                        if set.insert(effect) {
+                            pending.push((caller.name.as_str(), effect));
+                        }
                     }
                 }
             }
@@ -1111,15 +1131,13 @@ fn propagate_transitive_effects(functions: &mut [FnAnalysis]) {
 }
 
 fn truncate_snippet(s: &str, max_len: usize) -> String {
-    let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.len() <= max_len {
         one_line
     } else {
-        let mut end = max_len.saturating_sub(3);
-        while end > 0 && !one_line.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &one_line[..end])
+        one_line.truncate(one_line.floor_char_boundary(max_len.saturating_sub(3)));
+        one_line.push_str("...");
+        one_line
     }
 }
 

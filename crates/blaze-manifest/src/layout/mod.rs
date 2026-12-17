@@ -93,7 +93,8 @@ impl Span {
     }
 
     pub fn range(self) -> core::ops::Range<usize> {
-        self.start as usize..self.end as usize
+        let offset = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        offset(self.start)..offset(self.end)
     }
 }
 
@@ -551,7 +552,11 @@ impl<'a> Layout<'a> {
         if self.by_path.contains_key(path) {
             return Ok(());
         }
-        let id = ManifestId(u32::try_from(self.manifests.len()).unwrap_or(u32::MAX));
+        let id = ManifestId(u32::try_from(self.manifests.len()).map_err(|_| LayoutError::Expected {
+            at: Span::new(ManifestId(u32::MAX), 0, 0),
+            key: "workspace",
+            kind: "small enough for every manifest to have a distinct 32-bit ID",
+        })?);
         let answer = match text {
             Some(text) => Answer::Read(raw::read(text, id, path, self.alloc)?),
             None => Answer::Missing,
@@ -571,10 +576,17 @@ impl<'a> Layout<'a> {
                 out.push((String::from_str_in(entry.name, self.alloc), entry.is_dir));
             }
             // glob reads a directory's entries in name order; so do members and binaries here.
-            out.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+            out.sort_unstable();
+            // Repeated entries must not multiply the frontier at every glob component.
+            out.dedup();
             out
         });
         self.listings.insert(String::from_str_in(dir, self.alloc), entries);
+    }
+
+    fn answer(&self, id: ManifestId) -> Option<&Answer<'a>> {
+        let Ok(at) = usize::try_from(id.0) else { return None };
+        self.manifests.get(at).map(|entry| &entry.1)
     }
 
     /// Everything the answers so far decide: the layout, or every request the reader can see
@@ -589,7 +601,7 @@ impl<'a> Layout<'a> {
         let units = p.run()?;
         match (units, p.needs.is_empty()) {
             (Some(units), true) => Ok(Pass::Done(units)),
-            (_, _) => Ok(Pass::Need(p.needs)),
+            (None, _) | (Some(_), false) => Ok(Pass::Need(p.needs)),
         }
     }
 }
@@ -684,11 +696,11 @@ impl<'a> TargetIndex<'a> {
     }
 
     fn first(&self, name: &str) -> Option<&Text<'a>> {
-        self.by_name.get(name).map(|&at| &self.inferred[at].1)
+        self.inferred.get(*self.by_name.get(name)?).map(|entry| &entry.1)
     }
 
     fn conflict(&self, name: &str) -> Option<&(Text<'a>, Text<'a>, Text<'a>)> {
-        self.by_conflict.get(name).map(|&at| &self.ambiguous[at])
+        self.ambiguous.get(*self.by_conflict.get(name)?)
     }
 
     fn collision(&mut self, name: Text<'a>, first: Text<'a>, second: Text<'a>) {
@@ -721,9 +733,9 @@ impl<'l, 'a> Passing<'l, 'a> {
     fn look(&mut self, manifest: &str) -> Look<'l, 'a> {
         let layout = self.layout;
         match layout.by_path.get(manifest) {
-            Some(&id) => match &layout.manifests[id as usize].1 {
-                Answer::Missing => Look::Missing,
-                Answer::Read(raw) => Look::Read(ManifestId(id), raw),
+            Some(&id) => match layout.answer(ManifestId(id)) {
+                Some(Answer::Missing) | None => Look::Missing,
+                Some(Answer::Read(raw)) => Look::Read(ManifestId(id), raw),
             },
             None => {
                 if !self.pending_manifests.contains_key(manifest) {
@@ -883,9 +895,9 @@ impl<'l, 'a> Passing<'l, 'a> {
                 return Err(LayoutError::DuplicateName { first, second: member.package.span });
             }
         }
-        let root_raw = match &self.layout.manifests[root_id.0 as usize].1 {
-            Answer::Read(raw) => Some(raw),
-            Answer::Missing => None,
+        let root_raw = match self.layout.answer(root_id) {
+            Some(Answer::Read(raw)) => raw,
+            Some(Answer::Missing) | None => return Err(self.missing(&self.manifest_of(&root_dir))),
         };
         // Non-member path packages: `[patch.*]` entries in the root manifest, excluded path
         // dependencies of workspace members, and their transitive normal/build path dependencies.
@@ -904,23 +916,21 @@ impl<'l, 'a> Passing<'l, 'a> {
             // (`optional = false`); transitive path deps of `[patch]` entries are `optional = true`
             // so an unused patch with an absent transitive path dependency does not break layout.
             let mut visit: Vec<(Text<'a>, bool), Alloc<'a>> = Vec::new_in(alloc);
-            if let Some(root_raw) = root_raw {
-                for (source_key, patch) in root_raw.patches.iter() {
-                    if let Some(path) = &patch.path {
-                        if let Some(joined) = join(&root_dir, path, alloc) {
-                            let entry = patch_sources.entry(joined.clone_in(alloc)).or_insert_with(|| Vec::new_in(alloc));
-                            entry.push((source_key, patch));
-                            visit.push((joined, false));
-                        } else {
-                            let package = patch.package.as_ref().unwrap_or(&patch.key);
-                            outside_patches.push(OutsidePatch {
-                                source: source_key.clone_in(alloc),
-                                key: patch.key.clone_in(alloc),
-                                package: package.clone_in(alloc),
-                                path: path.clone_in(alloc),
-                                span: patch.span,
-                            });
-                        }
+            for (source_key, patch) in root_raw.patches.iter() {
+                if let Some(path) = &patch.path {
+                    if let Some(joined) = join(&root_dir, path, alloc) {
+                        let entry = patch_sources.entry(joined.clone_in(alloc)).or_insert_with(|| Vec::new_in(alloc));
+                        entry.push((source_key, patch));
+                        visit.push((joined, false));
+                    } else {
+                        let package = patch.package.as_ref().unwrap_or(&patch.key);
+                        outside_patches.push(OutsidePatch {
+                            source: source_key.clone_in(alloc),
+                            key: patch.key.clone_in(alloc),
+                            package: package.clone_in(alloc),
+                            path: path.clone_in(alloc),
+                            span: patch.span,
+                        });
                     }
                 }
             }
@@ -1004,7 +1014,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         }
         for pkg in out.iter_mut().chain(path_packages.iter_mut()) {
             if let Some(sources) = patch_sources.get(pkg.dir.as_str()) {
-                let local = locals.get(pkg.dir.as_str()).expect("every discovered package is indexed");
+                let local = locals.get(pkg.dir.as_str()).ok_or_else(|| LayoutError::NotAPackage { manifest: self.manifest_of(&pkg.dir) })?;
                 for &(src, patch) in sources.iter() {
                     // Aliases from one source are adjacent. Validate every declaration before deduplicating.
                     local.validate(patch, alloc)?;
@@ -1023,7 +1033,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         for (path, _) in self.layout.manifests.iter() {
             manifests.push(path.clone_in(alloc));
         }
-        let root_package = root_raw.and_then(|raw| raw.package.as_ref());
+        let root_package = root_raw.package.as_ref();
         let resolver = match (root_ws.and_then(|ws| ws.resolver.as_ref()), root_package.and_then(|p| p.resolver.as_ref())) {
             (Some(written), _) | (None, Some(written)) => Some((written.0.clone_in(alloc), written.1)),
             (None, None) => None,
@@ -1152,6 +1162,9 @@ impl<'l, 'a> Passing<'l, 'a> {
                     Some(Some(entries)) => {
                         for (name, is_dir) in entries {
                             if *is_dir && component.matches(name) {
+                                if matches!(name.as_str(), "" | "." | "..") || name.contains('/') {
+                                    return Err(LayoutError::Expected { at: span, key: "workspace.members", kind: "matched by single directory names" });
+                                }
                                 match join(dir, name, alloc) {
                                     Some(joined) => next.push(joined),
                                     None => return Err(LayoutError::OutsideAnchor { at: span }),
@@ -1257,15 +1270,15 @@ impl<'l, 'a> Passing<'l, 'a> {
                 return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
             }
         }
-        let local = locals.get(found.dir.as_str()).expect("every discovered package is indexed");
+        let local = locals.get(found.dir.as_str()).ok_or_else(|| LayoutError::NotAPackage { manifest: self.manifest_of(&found.dir) })?;
         let version = local.version.map(|v| v.clone_in(alloc));
         // The metadata, as cargo's normalization makes it (meta.rs).
         let mut values: [Text<'a>; 8] = core::array::from_fn(|_| String::new_in(alloc));
-        for (at, raw) in package.meta.iter().enumerate() {
-            values[at] = match raw {
+        for (at, ((raw, value), key)) in package.meta.iter().zip(values.iter_mut()).zip(META_KEYS).enumerate() {
+            *value = match raw {
                 RawMeta::Written(value) => value.clone_in(alloc),
-                RawMeta::Inherited(span) => match ws.and_then(|ws| ws.meta[at].as_ref()) {
-                    None => return Err(LayoutError::NotInherited { at: *span, key: META_KEYS[at] }),
+                RawMeta::Inherited(span) => match ws.and_then(|ws| ws.meta.get(at)).and_then(Option::as_ref) {
+                    None => return Err(LayoutError::NotInherited { at: *span, key }),
                     // A path the root states is the root's: made relative to this package's
                     // directory (cargo's `resolve_relative_path`).
                     Some(value) if (at == meta::README || at == meta::LICENSE_FILE) && !value.is_empty() => {
@@ -1838,7 +1851,7 @@ fn parent(dir: &str) -> Option<&str> {
     if dir.is_empty() {
         return None;
     }
-    Some(&dir[..dir.rfind('/').unwrap_or(0)])
+    Some(dir.rsplit_once('/').map_or("", |(up, _)| up))
 }
 
 /// Whether `path` is `dir` or under it.

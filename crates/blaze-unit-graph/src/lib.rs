@@ -138,7 +138,7 @@ use core::fmt;
 
 use blaze_manifest::lock::LockId;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, String};
+use blaze_own::{Alloc, DropWith, String, replace_linear};
 use edition::PackageEdition;
 
 /// A package's `CARGO_PKG_*` metadata and `-Z bindeps` artifact specs: their home is blaze-manifest's layout.
@@ -160,24 +160,30 @@ pub type Text<'a> = String<Alloc<'a>>;
 /// The grant travels with the column across returns and partial passes. A stored
 /// fn(T) cleanup would make borrowed graph data invariant in its lifetime.
 pub struct Scratch<'a, T> {
-    values: Option<CapVec<T>>,
+    values: CapVec<T>,
     alloc: Alloc<'a>,
 }
 
 impl<T> Drop for Scratch<'_, T> {
     fn drop(&mut self) {
-        blaze_own::take_option(&mut self.values).drop_with(self.alloc);
+        replace_linear(&mut self.values, CapVec::new()).drop_with(self.alloc);
     }
 }
 
 /// Start an empty graph column bound to its teardown grant.
 pub fn scratch<'a, T>(alloc: Alloc<'a>) -> Scratch<'a, T> {
-    Scratch { values: Some(CapVec::new()), alloc }
+    Scratch { values: CapVec::new(), alloc }
 }
 
 fn scratch_capacity<'a, T>(capacity: usize, alloc: Alloc<'a>) -> Scratch<'a, T> {
     with alloc = alloc {
-        Scratch { values: Some(CapVec::with_capacity(capacity)), alloc }
+        Scratch { values: CapVec::with_capacity(capacity), alloc }
+    }
+}
+
+fn try_scratch_capacity<'a, T>(capacity: usize, alloc: Alloc<'a>) -> Result<Scratch<'a, T>, blaze_own::AllocFailure> {
+    with alloc = alloc {
+        Ok(Scratch { values: CapVec::try_with_capacity(capacity)?, alloc })
     }
 }
 
@@ -194,11 +200,11 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     fn values_mut(&mut self) -> &mut CapVec<T> {
-        self.values.as_mut().expect("a live graph column")
+        &mut self.values
     }
 
     pub fn as_slice(&self) -> &[T] {
-        self.values.as_ref().expect("a live graph column").as_slice()
+        self.values.as_slice()
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [T] {
@@ -228,12 +234,12 @@ impl<'a, T> Scratch<'a, T> {
     /// Hand the column's allocation to a consumer that owns its allocator handle.
     #[expect(unsafe_code, reason = "transfer the CapVec buffer to Vec with its original grant")]
     pub fn into_vec(mut self) -> blaze_own::Vec<T, Alloc<'a>> {
-        let values = blaze_own::take_option(&mut self.values).expect("a live graph column");
+        let values = replace_linear(&mut self.values, CapVec::new());
         let (ptr, len, cap) = values.into_raw_parts();
         // SAFETY: Scratch allocates and grows only with self.alloc, using the same
         // Layout::array::<T>(cap) as RawBuf. Both use aligned dangling pointers
         // for zero capacity and ZSTs (RawBuf normalizes ZST capacity to usize::MAX).
-        // Taking values leaves Drop with None. into_raw_parts transfers the sole
+        // Replacement leaves Drop an empty vector. into_raw_parts transfers the sole
         // buffer and its initialized 0..len prefix (len <= cap) without freeing either.
         unsafe { blaze_own::Vec::from_raw_parts_in(ptr, len, cap, self.alloc) }
     }
@@ -285,12 +291,17 @@ impl<'a, T> Scratch<'a, T> {
 
     fn dedup_by(&mut self, mut same: impl FnMut(&T, &T) -> bool) {
         let values = self.as_mut_slice();
-        let mut kept = 0;
+        let mut kept = 0usize;
         for i in 0..values.len() {
-            if kept == 0 || !same(&values[i], &values[kept - 1]) {
-                values.swap(kept, i);
-                kept += 1;
+            let previous = values.get(..kept).and_then(|prefix| prefix.last());
+            if let Some((current, last)) = values.get(i).zip(previous) {
+                if same(current, last) {
+                    continue;
+                }
             }
+            // At most one value kept per prior iteration, so kept <= i < len.
+            values.swap(kept, i);
+            kept += 1;
         }
         self.values_mut().truncate(kept);
     }
@@ -333,10 +344,10 @@ impl<T: PartialEq> PartialEq for Scratch<'_, T> {
 
 impl<T: Eq> Eq for Scratch<'_, T> {}
 
-/// Retain the low 32 bits when putting an index or count in a u32 field.
+/// Index into the small test fixture world.
+#[cfg(test)]
 fn low_u32(value: usize) -> u32 {
-    let bytes = value.to_le_bytes();
-    u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)))
+    u32::try_from(value).expect("fixture index fits in u32")
 }
 
 /// A unit: its position in [`UnitGraph::units`].
@@ -345,7 +356,8 @@ pub struct UnitId(pub u32);
 
 impl UnitId {
     pub fn index(self) -> usize {
-        usize::try_from(self.0).expect("unit ID fits in usize")
+        // An unrepresentable ID must stay outside every valid slice.
+        usize::try_from(self.0).unwrap_or(usize::MAX)
     }
 }
 
@@ -506,7 +518,10 @@ impl fmt::Display for LeftOut<'_> {
 impl<'a> UnitGraph<'a> {
     /// The metadata of `package`, when the graph knows it ([`UnitGraph::meta`]).
     pub fn meta_of(&self, package: LockId) -> Option<&PackageMeta<'a>> {
-        self.meta.as_slice().binary_search_by(|(id, _)| id.cmp(&package)).ok().map(|at| &self.meta[at].1)
+        let Ok(at) = self.meta.as_slice().binary_search_by(|(id, _)| id.cmp(&package)) else {
+            return None;
+        };
+        self.meta.get(at).map(|(_, meta)| meta)
     }
 
     /// The feature namespace side of a host-executed unit (`BuildScript` or `ProcMacro`) in this
@@ -525,48 +540,52 @@ impl<'a> UnitGraph<'a> {
 
 /// Walk resolved units, not packages. A test can depend on a helper that uses the
 /// plain library. Only an edge back into the current unit path closes a cycle.
-pub(crate) fn cycle(units: &[Unit<'_>], alloc: Alloc<'_>) -> Option<UnitId> {
+/// Also reject dangling edges, returning the offending child ID for either error.
+pub(crate) fn cycle(units: &[Unit<'_>], alloc: Alloc<'_>) -> Result<Option<UnitId>, blaze_own::AllocFailure> {
+    use core::cell::Cell;
+
     #[derive(Clone, Copy)]
     enum Visit {
         Unseen,
         Active,
         Done,
     }
-    let mut visits = scratch_capacity(units.len(), alloc);
-    visits.resize(units.len(), Visit::Unseen);
+    let mut visits = try_scratch_capacity(units.len(), alloc)?;
+    with alloc = alloc {
+        visits.values_mut().try_resize(units.len(), Cell::new(Visit::Unseen))?;
+    }
     let mut stack = scratch(alloc);
-    for root in 0..units.len() {
-        if matches!(visits[root], Visit::Done) {
+    for (unit, root) in units.iter().zip(visits.iter()) {
+        if matches!(root.get(), Visit::Done) {
             continue;
         }
-        visits[root] = Visit::Active;
-        stack.push((root, 0usize));
-        while !stack.is_empty() {
-            let top = stack.len() - 1;
-            let (id, next) = stack[top];
-            let unit = &units[id];
-            let edge = if next == unit.deps.len() {
-                unit.build_script
-            } else {
-                unit.deps.get(next).map(|dep| dep.unit)
-            };
+        root.set(Visit::Active);
+        with alloc = alloc {
+            stack.values_mut().try_push((root, unit.deps.iter(), unit.build_script)).map_err(|refused| refused.why)?;
+        }
+        while let Some((visit, deps, script)) = stack.as_mut_slice().last_mut() {
+            let edge = deps.next().map(|dep| dep.unit).or_else(|| script.take());
             let Some(child) = edge else {
-                visits[id] = Visit::Done;
-                stack.remove_swap(top);
+                visit.set(Visit::Done);
+                let _ = stack.values_mut().pop();
                 continue;
             };
-            stack[top].1 += 1;
-            match visits[child.index()] {
-                Visit::Active => return Some(child),
+            let Some((unit, state)) = units.get(child.index()).zip(visits.get(child.index())) else {
+                return Ok(Some(child));
+            };
+            match state.get() {
+                Visit::Active => return Ok(Some(child)),
                 Visit::Done => {}
                 Visit::Unseen => {
-                    visits[child.index()] = Visit::Active;
-                    stack.push((child.index(), 0));
+                    state.set(Visit::Active);
+                    with alloc = alloc {
+                        stack.values_mut().try_push((state, unit.deps.iter(), unit.build_script)).map_err(|refused| refused.why)?;
+                    }
                 }
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Why no graph: each names the package and what of it.

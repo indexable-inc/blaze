@@ -28,9 +28,24 @@ pub struct LivenessInfo {
 /// (`AVAIL_IN`/`AVAIL_OUT`), so `saved(S) = LIVE_IN(resume(S)) ∩ AVAIL_OUT(S)`:
 /// - dead variables are pruned immediately, and
 /// - variables declared only in later/disjoint blocks can NEVER leak into earlier states!
+/// Invalid edges or excessive dataflow storage yield no block facts. Emission
+/// uses the checked entry point below so it can never consume that result.
 pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
+    try_compute_liveness(cfg).unwrap_or_else(|| LivenessInfo {
+        live_in: Vec::new(),
+        live_out: Vec::new(),
+        avail_in: Vec::new(),
+        avail_out: Vec::new(),
+        saved_at_suspend: BTreeMap::new(),
+        total_locals: 0,
+        max_live_at_suspend: 0,
+    })
+}
+
+pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
     type NameSet<'a> = BTreeSet<&'a str>;
     let n = cfg.blocks.len();
+    cfg.blocks.get(cfg.entry.0)?;
     let mut all_locals: NameSet<'_> = cfg
         .local_types
         .keys()
@@ -48,85 +63,97 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
         }
     }
 
+    // Each of four result tables can own every local name in every block.
+    // Bound both tree entries and cloned bytes before building the dense sets.
+    let row_bytes = all_locals.iter().try_fold(core::mem::size_of::<NameSet<'_>>(), |size, name| {
+        size.checked_add(name.len())?.checked_add(64)
+    })?;
+    if n.checked_mul(row_bytes)? > 32 * 1024 * 1024 {
+        return None;
+    }
+
     let mut block_uses = vec![NameSet::new(); n];
     let mut block_defs = vec![NameSet::new(); n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut resume_bound: BTreeMap<usize, &str> = BTreeMap::new();
 
     for (idx, bb) in cfg.blocks.iter().enumerate() {
+        if bb.id.0 != idx {
+            return None;
+        }
         let mut defined_so_far = NameSet::new();
         for stmt in &bb.stmts {
             let rhs = match stmt.code.split_once('=') {
                 Some((_, r)) if stmt.defined_var.is_some() => r,
                 Some(_) | None => stmt.code.as_str(),
             };
-            for ident in scan_identifiers(rhs) {
+            for ident in scan_identifiers(rhs)? {
                 if let Some(&loc) = all_locals.get(ident.as_str()) {
                     if !defined_so_far.contains(loc) {
-                        block_uses[idx].insert(loc);
+                        block_uses.get_mut(idx)?.insert(loc);
                     }
                 }
             }
             if let Some(v) = &stmt.defined_var {
                 defined_so_far.insert(v.as_str());
-                block_defs[idx].insert(v.as_str());
+                block_defs.get_mut(idx)?.insert(v.as_str());
             }
         }
 
         match &bb.term {
             Terminator::Suspend { effect, bind, resume, .. } => {
-                preds[resume.0].push(idx);
+                preds.get_mut(resume.0)?.push(idx);
                 if let Some(b) = bind {
                     resume_bound.insert(resume.0, b.as_str());
                 }
                 for arg in &effect.args {
-                    for ident in scan_identifiers(arg) {
+                    for ident in scan_identifiers(arg)? {
                         if let Some(&loc) = all_locals.get(ident.as_str()) {
                             if !defined_so_far.contains(loc) {
-                                block_uses[idx].insert(loc);
+                                block_uses.get_mut(idx)?.insert(loc);
                             }
                         }
                     }
                 }
             }
             Terminator::Branch { cond, then_bb, else_bb } => {
-                preds[then_bb.0].push(idx);
-                preds[else_bb.0].push(idx);
-                for ident in scan_identifiers(cond) {
+                preds.get_mut(then_bb.0)?.push(idx);
+                preds.get_mut(else_bb.0)?.push(idx);
+                for ident in scan_identifiers(cond)? {
                     if let Some(&loc) = all_locals.get(ident.as_str()) {
                         if !defined_so_far.contains(loc) {
-                            block_uses[idx].insert(loc);
+                            block_uses.get_mut(idx)?.insert(loc);
                         }
                     }
                 }
             }
             Terminator::Match { scrutinee, arms } => {
                 for (pattern_and_guard, target) in arms {
-                    preds[target.0].push(idx);
-                    for ident in scan_identifiers(pattern_and_guard) {
+                    preds.get_mut(target.0)?.push(idx);
+                    for ident in scan_identifiers(pattern_and_guard)? {
                         if let Some(&loc) = all_locals.get(ident.as_str()) {
                             if !defined_so_far.contains(loc) {
-                                block_uses[idx].insert(loc);
+                                block_uses.get_mut(idx)?.insert(loc);
                             }
                         }
                     }
                 }
-                for ident in scan_identifiers(scrutinee) {
+                for ident in scan_identifiers(scrutinee)? {
                     if let Some(&loc) = all_locals.get(ident.as_str()) {
                         if !defined_so_far.contains(loc) {
-                            block_uses[idx].insert(loc);
+                            block_uses.get_mut(idx)?.insert(loc);
                         }
                     }
                 }
             }
             Terminator::Goto(target) => {
-                preds[target.0].push(idx);
+                preds.get_mut(target.0)?.push(idx);
             }
             Terminator::Return(expr) => {
-                for ident in scan_identifiers(expr) {
+                for ident in scan_identifiers(expr)? {
                     if let Some(&loc) = all_locals.get(ident.as_str()) {
                         if !defined_so_far.contains(loc) {
-                            block_uses[idx].insert(loc);
+                            block_uses.get_mut(idx)?.insert(loc);
                         }
                     }
                 }
@@ -139,7 +166,7 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
     let entry_params: NameSet<'_> = cfg.params.iter().map(|(p, _)| p.as_str()).collect();
     let mut avail_in: Vec<NameSet<'_>> = (0..n).map(|_| all_locals.iter().copied().collect()).collect();
     let mut avail_out: Vec<NameSet<'_>> = (0..n).map(|_| all_locals.iter().copied().collect()).collect();
-    avail_in[cfg.entry.0] = entry_params;
+    *avail_in.get_mut(cfg.entry.0)? = entry_params;
 
     // Availability descends from the finite universe, liveness ascends from
     // empty. Only convergence certifies either result, even for long back edges.
@@ -147,27 +174,28 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
         let mut changed = false;
         for idx in 0..n {
             if idx != cfg.entry.0 {
-                let mut new_in = if preds[idx].is_empty() {
-                    NameSet::new()
-                } else {
-                    let mut acc: NameSet<'_> = avail_out[preds[idx][0]].iter().copied().collect();
-                    for &p in &preds[idx][1..] {
-                        acc.retain(|v| avail_out[p].contains(v));
+                let mut new_in = if let Some((&first, rest)) = preds.get(idx)?.split_first() {
+                    let mut acc = avail_out.get(first)?.clone();
+                    for &p in rest {
+                        let available = avail_out.get(p)?;
+                        acc.retain(|v| available.contains(v));
                     }
                     acc
+                } else {
+                    NameSet::new()
                 };
                 if let Some(&b) = resume_bound.get(&idx) {
                     new_in.insert(b);
                 }
-                if new_in != avail_in[idx] {
-                    avail_in[idx] = new_in;
+                if &new_in != avail_in.get(idx)? {
+                    *avail_in.get_mut(idx)? = new_in;
                     changed = true;
                 }
             }
-            let mut new_out: NameSet<'_> = avail_in[idx].iter().copied().collect();
-            new_out.extend(block_defs[idx].iter().copied());
-            if new_out != avail_out[idx] {
-                avail_out[idx] = new_out;
+            let mut new_out: NameSet<'_> = avail_in.get(idx)?.iter().copied().collect();
+            new_out.extend(block_defs.get(idx)?.iter().copied());
+            if &new_out != avail_out.get(idx)? {
+                *avail_out.get_mut(idx)? = new_out;
                 changed = true;
             }
         }
@@ -184,32 +212,32 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
         let mut changed = false;
         for idx in (0..n).rev() {
             let mut out = NameSet::new();
-            match &cfg.blocks[idx].term {
+            match &cfg.blocks.get(idx)?.term {
                 Terminator::Suspend { resume, bind, .. } => {
-                    for &v in &live_in[resume.0] {
+                    for &v in live_in.get(resume.0)? {
                         if bind.as_deref() != Some(v) {
                             out.insert(v);
                         }
                     }
                 }
                 Terminator::Branch { then_bb, else_bb, .. } => {
-                    out.extend(live_in[then_bb.0].iter().copied());
-                    out.extend(live_in[else_bb.0].iter().copied());
+                    out.extend(live_in.get(then_bb.0)?.iter().copied());
+                    out.extend(live_in.get(else_bb.0)?.iter().copied());
                 }
                 Terminator::Match { arms, .. } => {
                     for (_, target) in arms {
-                        out.extend(live_in[target.0].iter().copied());
+                        out.extend(live_in.get(target.0)?.iter().copied());
                     }
                 }
                 Terminator::Goto(target) => {
-                    out.extend(live_in[target.0].iter().copied());
+                    out.extend(live_in.get(target.0)?.iter().copied());
                 }
                 Terminator::Return(_) | Terminator::Open => {}
             }
 
-            let mut inp: BTreeSet<&str> = block_uses[idx].iter().copied().collect();
+            let mut inp: BTreeSet<&str> = block_uses.get(idx)?.iter().copied().collect();
             for &v in &out {
-                if !block_defs[idx].contains(v) {
+                if !block_defs.get(idx)?.contains(v) {
                     inp.insert(v);
                 }
             }
@@ -217,9 +245,9 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
                 inp.remove(bound);
             }
 
-            if out != live_out[idx] || inp != live_in[idx] {
-                live_out[idx] = out;
-                live_in[idx] = inp;
+            if &out != live_out.get(idx)? || &inp != live_in.get(idx)? {
+                *live_out.get_mut(idx)? = out;
+                *live_in.get_mut(idx)? = inp;
                 changed = true;
             }
         }
@@ -233,22 +261,29 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
     let mut max_live = 0usize;
     for (idx, bb) in cfg.blocks.iter().enumerate() {
         if let Terminator::Suspend { suspend_index, bind, resume, .. } = &bb.term {
-            let mut vars: Vec<String> = live_in[resume.0]
+            let available = avail_out.get(idx)?;
+            let mut vars: Vec<String> = live_in.get(resume.0)?
                 .iter()
-                .filter(|&&v| bind.as_deref() != Some(v) && avail_out[idx].contains(v))
+                .filter(|&&v| bind.as_deref() != Some(v) && available.contains(v))
                 .map(|&v| v.to_owned())
                 .collect();
             vars.sort();
             max_live = max_live.max(vars.len());
-            saved_at_suspend.insert(*suspend_index, vars);
+            if *suspend_index >= cfg.suspend_count || saved_at_suspend.insert(*suspend_index, vars).is_some() {
+                return None;
+            }
         }
+    }
+
+    if saved_at_suspend.len() != cfg.suspend_count {
+        return None;
     }
 
     let own_sets = |sets: Vec<BTreeSet<&str>>| -> Vec<BTreeSet<String>> {
         sets.into_iter().map(|s| s.into_iter().map(str::to_owned).collect()).collect()
     };
 
-    LivenessInfo {
+    Some(LivenessInfo {
         live_in: own_sets(live_in),
         live_out: own_sets(live_out),
         avail_in: own_sets(avail_in),
@@ -256,10 +291,13 @@ pub fn compute_liveness(cfg: &SmCfg) -> LivenessInfo {
         saved_at_suspend,
         total_locals: all_locals.len(),
         max_live_at_suspend: max_live,
-    }
+    })
 }
 
-fn scan_identifiers(code: &str) -> Vec<String> {
+fn scan_identifiers(code: &str) -> Option<Vec<String>> {
+    if !crate::source_fits(code) {
+        return None;
+    }
     let lex = LexedStr::new(Edition::CURRENT, code);
     let mut out = Vec::new();
     let mut dot = false;
@@ -293,8 +331,8 @@ fn scan_identifiers(code: &str) -> Vec<String> {
                             chars.next();
                         }
                         let end = chars.peek().map_or(text.len(), |(i, _)| *i);
-                        if first || text[end..].starts_with('$') {
-                            out.push(text[start..end].to_owned());
+                        if first || text.get(end..)?.starts_with('$') {
+                            out.push(text.get(start..end)?.to_owned());
                         }
                     }
                     first = false;
@@ -303,5 +341,5 @@ fn scan_identifiers(code: &str) -> Vec<String> {
         }
         dot = text == "." && !dot;
     }
-    out
+    Some(out)
 }

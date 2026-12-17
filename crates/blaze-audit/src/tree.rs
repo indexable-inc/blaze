@@ -108,14 +108,16 @@ fn bad_target(target: &str) -> bool {
 /// Expand a link before consuming the suffix that follows it, especially a subsequent
 /// `..`. The listing guarantees no link can occur in the original link's parent path.
 fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool {
-    if path.starts_with('/') || bad_target(target) {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') || bad_target(target) {
         return true;
     }
     let mut resolved = String::new();
     let mut offsets = Vec::new_in(Global);
     let mut parents = path.split('/').filter(|s| !s.is_empty() && *s != ".").peekable();
     while let Some(part) = parents.next() {
-        if part == ".." || excluded_component(part, resolved.is_empty()) {
+        if part == ".." || excluded_component(part, resolved.is_empty())
+            || matches!(part.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+        {
             return true;
         }
         if parents.peek().is_some() {
@@ -156,7 +158,8 @@ fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool {
                         }
                         hops += 1;
                         resolved.truncate(offset);
-                        pending.push(links[index].1.split('/'));
+                        let Some((_, next)) = links.get(index) else { return true };
+                        pending.push(next.split('/'));
                     }
                     Err(_) => offsets.push(offset),
                 }
@@ -181,7 +184,8 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
     let mut entries: Vec<Entry, Global> = Vec::with_capacity_in(files.len(), Global);
     let mut links = Vec::new_in(Global);
     for file in files.iter().filter(|it| !skipped(it.path)) {
-        bytes = bytes.saturating_add(file.bytes.len() as u64);
+        let len = u64::try_from(file.bytes.len()).map_err(|_| TreeRefused::TooBig { bytes: u64::MAX })?;
+        bytes = bytes.saturating_add(len);
         if bytes > MOST_BYTES {
             return Err(TreeRefused::TooBig { bytes });
         }
@@ -199,7 +203,7 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
             path: file.path.to_owned(),
             kind: file.kind,
             blake3: Blake3::of(file.bytes),
-            len: file.bytes.len() as u64,
+            len,
         });
     }
     let listed = listing(&mut entries).map_err(|it| TreeRefused::Listing(it.to_string()))?;

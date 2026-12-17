@@ -15,10 +15,12 @@ pub(super) fn open_block_reached(cfg: &SmCfg) -> Option<BlockId> {
         }
     }
     while let Some(id) = todo.pop() {
-        if core::mem::replace(&mut seen[id.0], true) {
+        let Some(mark) = seen.get_mut(id.0) else { return Some(id) };
+        if core::mem::replace(mark, true) {
             continue;
         }
-        match &cfg.blocks[id.0].term {
+        let Some(bb) = cfg.blocks.get(id.0) else { return Some(id) };
+        match &bb.term {
             Terminator::Open => return Some(id),
             Terminator::Branch { then_bb, else_bb, .. } => todo.extend([*then_bb, *else_bb]),
             Terminator::Match { arms, .. } => todo.extend(arms.iter().map(|(_, bb)| *bb)),
@@ -49,13 +51,16 @@ pub(super) fn emission_plan(cfg: &SmCfg) -> Option<BTreeSet<BlockId>> {
         } else if !active.insert(id) {
             loops.insert(id);
         } else {
-            copies[id.0] += 1;
-            if copies[id.0] > 32 || active.len() > 128 {
+            let count = copies.get_mut(id.0)?;
+            *count = count.checked_add(1)?;
+            if *count > 32 || active.len() > 128 {
                 return None;
             }
             pending.push((id, true));
-            push_sync_succs(&cfg.blocks[id.0].term, &mut next);
-            pending.extend(next.drain(..).map(|to| (to, false)));
+            push_sync_succs(&cfg.blocks.get(id.0)?.term, &mut next);
+            while let Some(to) = next.pop() {
+                pending.push((to, false));
+            }
         }
     }
     Some(loops)

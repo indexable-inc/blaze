@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufRead, Write as _};
+use std::io::{self, BufRead, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use syntax::{AstNode, ast::{self, HasName}};
@@ -35,52 +35,62 @@ USAGE:
   blaze-bstd-convert verify      <converted-dir>
 ";
 
-#[expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "thin CLI driver prints reports and diagnostics to stdout/stderr"
-)]
-fn main() -> ExitCode {
-    let mut args = Vec::new();
-    for arg in std::env::args_os().skip(1) {
-        let Ok(arg) = arg.into_string() else {
-            eprintln!("error: arguments must be UTF-8");
-            return ExitCode::FAILURE;
-        };
-        args.push(arg);
-    }
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
+macro_rules! outputln {
+    ($($arg:tt)*) => {
+        writeln!(io::stdout(), $($arg)*).map_err(|e| format!("write stdout: {e}"))?
+    };
+}
 
-    // The program's entry takes the process heap once (D102) and hands its handle down: the
-    // scratch every manifest and JSON document is parsed and written in.
-    let heap = blaze_own::Heap::process();
-    match run(&args, heap.alloc()) {
+macro_rules! output {
+    ($($arg:tt)*) => {
+        write!(io::stdout(), $($arg)*).map_err(|e| format!("write stdout: {e}"))?
+    };
+}
+
+fn main() -> ExitCode {
+    match execute().and_then(|()| io::stdout().flush().map_err(|e| format!("flush stdout: {e}"))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err}");
+            let _ = writeln!(io::stderr(), "error: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
-#[expect(
-    clippy::print_stdout,
-    reason = "thin CLI driver writes command output to stdout"
-)]
+fn execute() -> Result<(), String> {
+    let mut args = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        let Ok(arg) = arg.into_string() else {
+            return Err("arguments must be UTF-8".to_owned());
+        };
+        args.push(arg);
+    }
+    if matches!(args.first().map(String::as_str), None | Some("-h" | "--help" | "help")) {
+        output!("{USAGE}");
+        return Ok(());
+    }
+
+    // The program's entry takes the process heap once (D102) and hands its handle down: the
+    // scratch every manifest and JSON document is parsed and written in.
+    let heap = blaze_own::Heap::process();
+    run(&args, heap.alloc())
+}
+
 fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
-    match args[0].as_str() {
+    let command = args.first().ok_or("missing command")?.as_str();
+    if matches!(command, "analyze" | "questions" | "ask" | "lift" | "verify" | "convert") {
+        validate_args(command, args)?;
+    }
+    match command {
         "analyze" => {
             let root = args.get(1).ok_or_else(|| "analyze requires <workspace-dir>".to_owned())?;
             let json = args.iter().any(|a| a == "--json");
             let snap = load_analysis_inputs(Path::new(root), alloc)?;
             let analysis = analyze_workspace(&snap, alloc);
             if json {
-                println!("{}", render_analysis_json(&analysis, alloc).map_err(|e| e.to_string())?);
+                outputln!("{}", render_analysis_json(&analysis, alloc).map_err(|e| e.to_string())?);
             } else {
-                print!("{}", render_analysis_markdown(&analysis));
+                output!("{}", render_analysis_markdown(&analysis));
             }
             Ok(())
         }
@@ -94,9 +104,9 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
                 let defaults = Decisions::from_recommended(&questions);
                 let json = defaults.to_json(alloc).map_err(|e| e.to_string())?;
                 write_new(Path::new(path), &json)?;
-                println!("Wrote recommended decisions template ({} questions) to {path}", questions.len());
+                outputln!("Wrote recommended decisions template ({} questions) to {path}", questions.len());
             } else {
-                print!("{}", render_questions_markdown(&questions));
+                output!("{}", render_questions_markdown(&questions));
             }
             Ok(())
         }
@@ -110,7 +120,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let decisions = run_interactive_qa(&questions)?;
             let json = decisions.to_json(alloc).map_err(|e| e.to_string())?;
             write_new(Path::new(out_path), &json)?;
-            println!("\nSaved {} answers to {out_path}.", decisions.answers.len());
+            outputln!("\nSaved {} answers to {out_path}.", decisions.answers.len());
             Ok(())
         }
         "lift" => {
@@ -122,15 +132,15 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             } else {
                 SmAllocMode::BstdExplicitAlloc
             };
-            let src = fs::read_to_string(file).map_err(|e| format!("read {file}: {e}"))?;
+            let src = read_text(Path::new(file), MAX_SOURCE_BYTES)?;
             let machines =
                 compile_file_functions_opts(&src, only_fn, None, mode).map_err(|refusal| format!("lift {file}: {refusal}"))?;
             if machines.is_empty() {
                 return Err(format!("no effectful / IO functions found in {file}"));
             }
             for sm in &machines {
-                println!("// ==========================================================================");
-                println!(
+                outputln!("// ==========================================================================");
+                outputln!(
                     "// Function `{}` -> `{}` ({} states, max {} live vars saved / {} total locals)",
                     sm.fn_name,
                     sm.machine_name,
@@ -138,10 +148,10 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
                     sm.liveness.max_live_at_suspend,
                     sm.liveness.total_locals
                 );
-                println!("// ==========================================================================\n");
-                println!("{}", sm.sans_io_code);
-                println!("{}", sm.bstd_driver_code);
-                println!("{}", sm.sim_test_code);
+                outputln!("// ==========================================================================\n");
+                outputln!("{}", sm.sans_io_code);
+                outputln!("{}", sm.bstd_driver_code);
+                outputln!("{}", sm.sim_test_code);
             }
             Ok(())
         }
@@ -154,13 +164,18 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             if let Some(bad) = args.iter().find(|a| a.starts_with("--") && *a != "--write") {
                 return Err(format!("unknown no-std-core option {bad}"));
             }
-            let write = args.iter().any(|a| a == "--write");
-            let dirs: Vec<&str> = args[1..]
+            let mut writes = args.iter().filter(|a| *a == "--write");
+            let write = writes.next().is_some();
+            if writes.next().is_some() {
+                return Err("duplicate option --write".to_owned());
+            }
+            let dirs: Vec<&str> = args
                 .iter()
+                .skip(1)
                 .filter(|a| !a.starts_with("--"))
                 .map(String::as_str)
                 .collect();
-            if dirs.is_empty() {
+            if dirs.is_empty() || dirs.iter().any(|dir| dir.is_empty()) {
                 return Err("no-std-core requires at least one <crate-dir>".to_owned());
             }
             for dir in dirs {
@@ -169,7 +184,6 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             Ok(())
         }
         "convert" => {
-            validate_convert_args(args)?;
             let root = args.get(1).filter(|dir| !dir.is_empty() && !dir.starts_with("--"))
                 .ok_or_else(|| "convert requires <workspace-dir>".to_owned())?;
             let out_dir = flag_value(args, "--out")
@@ -187,7 +201,7 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
             let questions = build_questions(&analysis);
 
             let mut decisions = if let Some(dpath) = decisions_path {
-                let text = fs::read_to_string(dpath).map_err(|e| format!("read {dpath}: {e}"))?;
+                let text = read_text(Path::new(dpath), blaze_json::Limits::SHIPPED.most_bytes)?;
                 Decisions::from_json(&text, alloc).map_err(|e| e.to_string())?
             } else if use_defaults {
                 Decisions::from_recommended(&questions)
@@ -216,29 +230,34 @@ fn run(args: &[String], alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
 
             let result = convert_workspace(&snap, &analysis, &decisions, filter.as_ref(), alloc);
             write_output_dir(Path::new(out_dir), &result.files, filter.as_ref(), &analysis)?;
-            print!("{}", render_conversion_markdown(&result));
-            println!("\nConverted Rust sources and Cargo.toml files written to `{out_dir}`. Assets and other files are excluded.");
+            output!("{}", render_conversion_markdown(&result));
+            outputln!("\nConverted Rust sources and Cargo.toml files written to `{out_dir}`. Assets and other files are excluded.");
             Ok(())
         }
         other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
     }
 }
 
-fn validate_convert_args(args: &[String]) -> Result<(), String> {
+fn validate_args(command: &str, args: &[String]) -> Result<(), String> {
+    if args.get(1).is_some_and(|v| v.is_empty() || v.starts_with("--")) {
+        return Err(format!("{command} requires an input path"));
+    }
     let mut seen = BTreeSet::new();
     let mut iter = args.iter().skip(2);
     while let Some(arg) = iter.next() {
         if arg != "--crate" && !seen.insert(arg.as_str()) {
             return Err(format!("duplicate option {arg}"));
         }
-        match arg.as_str() {
-            "--defaults" => {}
-            "--out" | "--decisions" | "--bstd-path" | "--crate" => {
+        match (command, arg.as_str()) {
+            ("convert", "--defaults") | ("analyze", "--json") | ("questions", "--md")
+            | ("lift", "--plain-alloc") => {}
+            ("convert", "--out" | "--decisions" | "--bstd-path" | "--crate")
+            | ("ask" | "questions", "--out") | ("lift", "--fn") => {
                 if !iter.next().is_some_and(|v| !v.is_empty() && !v.starts_with("--")) {
                     return Err(format!("{arg} requires a value"));
                 }
             }
-            other => return Err(format!("unknown convert option {other}")),
+            _ => return Err(format!("unknown {command} option {arg}")),
         }
     }
     if seen.contains("--decisions") && seen.contains("--defaults") {
@@ -248,39 +267,40 @@ fn validate_convert_args(args: &[String]) -> Result<(), String> {
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
+    args.iter().zip(args.iter().skip(1)).find_map(|(k, v)| (k == flag).then_some(v.as_str()))
 }
 
 fn repeated_flag_values(args: &[String], flag: &str) -> Vec<String> {
-    args.windows(2)
-        .filter(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    args.iter().zip(args.iter().skip(1))
+        .filter(|(k, _)| *k == flag)
+        .map(|(_, v)| v.clone())
         .collect()
 }
 
-#[expect(
-    clippy::print_stdout,
-    reason = "interactive Q&A prompts the user on stdout"
-)]
 fn run_interactive_qa(questions: &[blaze_bstd_convert::Question]) -> Result<Decisions, String> {
     let stdin = io::stdin();
-    let mut lines = stdin.lock().lines();
+    let mut lines = stdin.lock();
     let mut answers = BTreeMap::new();
 
-    println!("Interactive `blaze-bstd-convert` Q&A ({} decisions). Press Enter for recommended.\n", questions.len());
+    outputln!("Interactive `blaze-bstd-convert` Q&A ({} decisions). Press Enter for recommended.\n", questions.len());
     for (idx, q) in questions.iter().enumerate() {
-        println!("[{}/{}] {} ({})", idx + 1, questions.len(), q.id, q.category.as_str());
-        println!("  {}", q.prompt);
+        outputln!("[{}/{}] {} ({})", idx + 1, questions.len(), q.id, q.category.as_str());
+        outputln!("  {}", q.prompt);
         for (oi, opt) in q.options.iter().enumerate() {
             let rec = if opt.recommended { " [default]" } else { "" };
-            println!("    {}) {}{} — {}", oi + 1, opt.label, rec, opt.impact);
+            outputln!("    {}) {}{} — {}", oi + 1, opt.label, rec, opt.impact);
         }
-        print!("  Choice [1-{} / Enter for default]: ", q.options.len());
+        output!("  Choice [1-{} / Enter for default]: ", q.options.len());
         io::stdout().flush().map_err(|e| format!("prompt {}: {e}", q.id))?;
-        let input = lines.next().ok_or_else(|| format!("EOF answering {}", q.id))?
+        let mut input = String::new();
+        let n = (&mut lines).take(4097).read_line(&mut input)
             .map_err(|e| format!("read answer for {}: {e}", q.id))?;
+        if n == 0 {
+            return Err(format!("EOF answering {}", q.id));
+        }
+        if n > 4096 {
+            return Err(format!("answer for {} exceeds 4096 bytes", q.id));
+        }
         let line = input.trim().to_owned();
         let chosen = if line.is_empty() {
             q.default_key().to_owned()
@@ -294,7 +314,7 @@ fn run_interactive_qa(questions: &[blaze_bstd_convert::Question]) -> Result<Deci
         } else {
             return Err(format!("invalid choice {line} for {}", q.id));
         };
-        println!("  -> selected `{chosen}`\n");
+        outputln!("  -> selected `{chosen}`\n");
         answers.insert(q.id.clone(), chosen);
     }
 
@@ -309,8 +329,8 @@ fn load_analysis_inputs(root: &Path, alloc: blaze_own::Alloc<'_>) -> Result<Work
         if path == "Cargo.toml" || path.ends_with("/Cargo.toml") {
             let valid = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, alloc, |doc| {
                 match doc.root().get("package") {
-                    Some(package) => package.get("name").and_then(|name| name.as_str()).is_some(),
-                    None => doc.root().get("workspace").is_some(),
+                    Some(package) => package.get("name").and_then(|name| name.as_str()).is_some_and(|s| !s.trim().is_empty()),
+                    None => doc.root().get("workspace").is_some_and(|w| w.is_table()),
                 }
             }).map_err(|error| format!("parse {path}: {error:?}"))?;
             if !valid {
@@ -319,6 +339,20 @@ fn load_analysis_inputs(root: &Path, alloc: blaze_own::Alloc<'_>) -> Result<Work
         }
     }
     Ok(snapshot)
+}
+
+const MAX_SOURCE_BYTES: usize = 64 << 20;
+
+// Bound the read itself, even for sparse files or inputs that grow after open.
+fn read_text(path: &Path, limit: usize) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let max_read = u64::try_from(limit).map_err(|e| format!("invalid byte limit: {e}"))?.saturating_add(1);
+    let mut text = String::new();
+    file.take(max_read).read_to_string(&mut text).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if text.len() > limit {
+        return Err(format!("{} exceeds {limit} bytes", path.display()));
+    }
+    Ok(text)
 }
 
 fn load_workspace(root: &Path) -> Result<WorkspaceSnapshot, String> {
@@ -331,10 +365,7 @@ fn load_workspace(root: &Path) -> Result<WorkspaceSnapshot, String> {
     const MAX_DIRS: usize = 50_000;
 
     while let Some(dir) = stack.pop() {
-        visited += 1;
-        if visited > MAX_DIRS {
-            return Err(format!("exceeded {MAX_DIRS} directories walking {}", root.display()));
-        }
+        visited = visited.saturating_add(1);
         let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
         let under_src = dir.strip_prefix(root).map_err(|e| format!("relative path {dir:?}: {e}"))?
             .iter().any(|part| part == "src");
@@ -357,9 +388,13 @@ fn load_workspace(root: &Path) -> Result<WorkspaceSnapshot, String> {
                 return Err(format!("cannot snapshot symlink {}", path.display()));
             }
             if ftype.is_dir() {
+                if visited.saturating_add(stack.len()) >= MAX_DIRS {
+                    return Err(format!("exceeded {MAX_DIRS} directories walking {}", root.display()));
+                }
                 stack.push(path);
             } else if ftype.is_file() && (name_str == "Cargo.toml" || name_str.ends_with(".rs")) {
-                let text = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+                let limit = if name_str == "Cargo.toml" { blaze_toml::Limits::CARGO.most_bytes } else { MAX_SOURCE_BYTES };
+                let text = read_text(&path, limit)?;
                 let rel = path.strip_prefix(root).map_err(|e| format!("relative path {path:?}: {e}"))?;
                 let key = rel.to_str().ok_or_else(|| format!("non-UTF-8 path: {path:?}"))?.replace('\\', "/");
                 if files.insert(key, text).is_some() {
@@ -412,6 +447,10 @@ fn write_output_dir(
         }
     }
     // Never traverse an existing output subtree, including symlinked directories.
+    // create_dir_all may recurse once per missing ancestor.
+    if out_dir.components().count() > 256 {
+        return Err(format!("output directory too deeply nested: {}", out_dir.display()));
+    }
     fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     let meta = fs::symlink_metadata(out_dir).map_err(|e| format!("stat {}: {e}", out_dir.display()))?;
     let mut entries = fs::read_dir(out_dir).map_err(|e| format!("read {}: {e}", out_dir.display()))?;
@@ -421,7 +460,7 @@ fn write_output_dir(
 
     for (rel, content) in files {
         let path = Path::new(rel);
-        if path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        if path.components().count() > 256 || path.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
             return Err(format!("invalid workspace output path {rel:?}"));
         }
         if let Some(selected) = only_crates {
@@ -439,10 +478,6 @@ fn write_output_dir(
     Ok(())
 }
 
-#[expect(
-    clippy::print_stdout,
-    reason = "no-std-core subcommand prints per-crate conversion summary"
-)]
 fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
     let src_dir = crate_dir.join("src");
     if !src_dir.is_dir() {
@@ -454,10 +489,13 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
     }
     let toml = snap.files.get("Cargo.toml").ok_or_else(|| format!("missing {}/Cargo.toml", crate_dir.display()))?;
     let is_proc_macro = blaze_toml::Document::with_parsed(toml, blaze_toml::Limits::CARGO, alloc, |doc| {
-        if doc.root().get("package").is_none() {
-            return Err("missing package");
+        if !doc.root().get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).is_some_and(|s| !s.trim().is_empty()) {
+            return Err("missing package name");
         }
         let lib = doc.root().get("lib");
+        if lib.as_ref().is_some_and(|lib| !lib.is_table()) {
+            return Err("invalid lib table");
+        }
         if let Some(path) = lib.as_ref().and_then(|lib| lib.get("path")) {
             if path.as_str() != Some("src/lib.rs") {
                 return Err("unsupported lib.path");
@@ -480,7 +518,7 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
         }
         require_valid_source(rel, content)?;
         let (new_src, edits, rem_std, needs_alloc) = blaze_bstd_convert::rewrite::rewrite_rust_no_std_core(content);
-        total_edits += edits;
+        total_edits = total_edits.checked_add(edits).ok_or("too many source edits")?;
         if rem_std {
             any_remaining_std = true;
         }
@@ -511,7 +549,7 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
     if write {
         let library = rewritten_files.get("src/lib.rs").or_else(|| snap.files.get("src/lib.rs"))
             .ok_or_else(|| format!("{}: missing src/lib.rs", crate_dir.display()))?;
-        if any_remaining_std || !has_no_std_header(&syntax::SourceFile::parse(library, syntax::Edition::CURRENT).tree()) {
+        if any_remaining_std || !has_no_std_header(&require_valid_source("src/lib.rs", library)?) {
             return Err(format!("{}: incomplete no_std library conversion, no files written", crate_dir.display()));
         }
         let mut planned = Vec::new();
@@ -519,7 +557,7 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
             require_valid_source(rel, content)?;
             let dest = crate_dir.join(rel);
             let meta = fs::symlink_metadata(&dest).map_err(|e| format!("stat {}: {e}", dest.display()))?;
-            let current = fs::read_to_string(&dest).map_err(|e| format!("read {}: {e}", dest.display()))?;
+            let current = read_text(&dest, MAX_SOURCE_BYTES)?;
             if !meta.is_file() || meta.permissions().readonly() || snap.files.get(rel) != Some(&current) {
                 return Err(format!("source changed or unwritable: {}", dest.display()));
             }
@@ -537,7 +575,7 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
         }
     }
 
-    println!(
+    outputln!(
         "{}: {} AST edits across {} files | remaining_std={} | needs_alloc={} | graduated_no_std={} ({})",
         crate_dir.display(),
         total_edits,
@@ -550,12 +588,15 @@ fn convert_crate_dir_no_std_core(crate_dir: &Path, write: bool, alloc: blaze_own
     Ok(())
 }
 
-fn require_valid_source(path: &str, content: &str) -> Result<(), String> {
+fn require_valid_source(path: &str, content: &str) -> Result<syntax::SourceFile, String> {
+    if content.len() > MAX_SOURCE_BYTES {
+        return Err(format!("{path} exceeds {MAX_SOURCE_BYTES} bytes"));
+    }
     let parsed = syntax::SourceFile::parse(content, syntax::Edition::CURRENT);
     if let Some(error) = parsed.errors_with_bodies().first() {
         return Err(format!("parse {path}: {error}"));
     }
-    Ok(())
+    syntax::SourceFile::cast(parsed.syntax_node()).ok_or_else(|| format!("invalid syntax root in {path}"))
 }
 
 fn has_no_std_header(file: &syntax::SourceFile) -> bool {
@@ -566,10 +607,6 @@ fn has_no_std_header(file: &syntax::SourceFile) -> bool {
     })
 }
 
-#[expect(
-    clippy::print_stdout,
-    reason = "verify subcommand prints structured verification summary to stdout"
-)]
 fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<'_>) -> Result<(), String> {
     let mut rs_total = 0usize;
     let mut rs_parse_errors = 0usize;
@@ -592,43 +629,42 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
         } else if rel.ends_with(".rs") {
             rs_total += 1;
             let parsed = syntax::SourceFile::parse(content, syntax::Edition::CURRENT);
+            let tree = syntax::SourceFile::cast(parsed.syntax_node())
+                .ok_or_else(|| format!("invalid syntax root in {rel}"))?;
             let errors = parsed.errors_with_bodies();
-            let errs = errors.len();
-            if errs > 0 {
+            if let Some(first) = errors.first() {
                 rs_parse_errors += 1;
                 if rs_error_samples.len() < 10 && !rel.ends_with("/sans_io_machines.rs") {
-                    let first = &errors[0];
                     let off: usize = first.range().start().into();
                     let line = blaze_bstd_convert::analyze::line_of_offset(content, off);
                     let snippet = content.lines().nth(line.saturating_sub(1)).unwrap_or("").trim();
                     rs_error_samples.push(format!("{rel}:{line}: {first} | `{snippet}`"));
                 }
             }
-            if (rel == "src/lib.rs" || rel.ends_with("/src/lib.rs")) && has_no_std_header(&parsed.tree()) {
+            if (rel == "src/lib.rs" || rel.ends_with("/src/lib.rs")) && has_no_std_header(&tree) {
                 no_std_crates += 1;
             }
             if rel.ends_with("/sans_io_machines.rs") {
                 sm_files += 1;
-                if errs > 0 {
+                if let Some(first) = errors.first() {
                     sm_parse_errors += 1;
                     if sm_error_samples.len() < 10 {
-                        let first = &errors[0];
                         let off: usize = first.range().start().into();
                         let line = blaze_bstd_convert::analyze::line_of_offset(content, off);
                         let snippet = content.lines().nth(line.saturating_sub(1)).unwrap_or("").trim();
                         sm_error_samples.push(format!("{rel}:{line}: {first} | `{snippet}`"));
                     }
                 }
-                if parsed.tree().syntax().descendants().filter_map(ast::MacroCall::cast)
+                if tree.syntax().descendants().filter_map(ast::MacroCall::cast)
                     .any(|call| call.syntax().text().to_string().starts_with("unreachable!(\"bounded CFG")) {
                     sm_bounded_unreachables += 1;
                 }
                 let mut seen = BTreeSet::new();
-                for item in parsed.tree().syntax().children().filter_map(ast::Struct::cast) {
+                for item in tree.syntax().children().filter_map(ast::Struct::cast) {
                     if let Some(ident) = item.name() {
                         let name = ident.text().to_string();
                         if name.ends_with("Machine") && !seen.insert(name) {
-                            sm_duplicate_names += 1;
+                            sm_duplicate_names = sm_duplicate_names.checked_add(1).ok_or("too many duplicate machine names")?;
                         }
                     }
                 }
@@ -636,21 +672,21 @@ fn verify_converted_workspace(snap: &WorkspaceSnapshot, alloc: blaze_own::Alloc<
         }
     }
 
-    println!("# blaze-bstd-convert Verification Report\n");
-    println!("- **Cargo.toml files parsed cleanly**: {} / {toml_total} ({toml_errors} errors)", toml_total - toml_errors);
-    println!("- **Rust `.rs` files parsed cleanly**: {} / {rs_total} ({rs_parse_errors} files with syntax errors)", rs_total - rs_parse_errors);
-    println!("- **Generated `sans_io_machines.rs` files**: {sm_files} ({sm_parse_errors} parse errors, {sm_duplicate_names} duplicate machine names, {sm_bounded_unreachables} depth-limit hits)");
-    println!("- **Crates graduated to `no_std`**: {no_std_crates}");
+    outputln!("# blaze-bstd-convert Verification Report\n");
+    outputln!("- **Cargo.toml files parsed cleanly**: {} / {toml_total} ({toml_errors} errors)", toml_total.saturating_sub(toml_errors));
+    outputln!("- **Rust `.rs` files parsed cleanly**: {} / {rs_total} ({rs_parse_errors} files with syntax errors)", rs_total.saturating_sub(rs_parse_errors));
+    outputln!("- **Generated `sans_io_machines.rs` files**: {sm_files} ({sm_parse_errors} parse errors, {sm_duplicate_names} duplicate machine names, {sm_bounded_unreachables} depth-limit hits)");
+    outputln!("- **Crates graduated to `no_std`**: {no_std_crates}");
     if !sm_error_samples.is_empty() {
-        println!("\nSample `sans_io_machines.rs` parse errors:");
+        outputln!("\nSample `sans_io_machines.rs` parse errors:");
         for s in &sm_error_samples {
-            println!("  - {s}");
+            outputln!("  - {s}");
         }
     }
     if !rs_error_samples.is_empty() {
-        println!("\nSample rewritten `.rs` parse errors:");
+        outputln!("\nSample rewritten `.rs` parse errors:");
         for s in &rs_error_samples {
-            println!("  - {s}");
+            outputln!("  - {s}");
         }
     }
     if toml_total == 0 || rs_total == 0 || toml_errors > 0 || rs_parse_errors > 0

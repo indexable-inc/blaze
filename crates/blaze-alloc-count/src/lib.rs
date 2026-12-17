@@ -18,10 +18,11 @@
 //! Counts are per thread, so tests running in parallel don't see each other's allocations.
 //! Work a closure hands to other threads is not counted; measure on the thread that does it.
 //!
-//! With `BLAZE_ALLOC_TRACE=1`, each allocation records its size and shares the backtrace
+//! With `BLAZE_ALLOC_TRACE=1`, each allocation attempts to record its size and share the backtrace
 //! of its innermost measurement. Capture happens at measurement entry because allocating
-//! code may already hold std's nonrecursive backtrace lock. A test that checks a
-//! [`measure`]'s count itself gets them too: a panic on a thread prints the traces of that
+//! code may already hold std's nonrecursive backtrace lock. Trace storage is best effort
+//! during thread teardown and allocation failure. Counts are independent of trace storage.
+//! A test that checks a [`measure`]'s count itself gets them too. A panic prints the traces of that
 //! thread's last measurement after the panic message, so a budget assertion right after its
 //! measurement shows which measurement sites counted the allocations.
 //!
@@ -92,7 +93,8 @@ impl Measurement {
 // On normal return and unwind, charge the enclosing measurement for this scope.
 struct RestoreMeasurement {
     outer: Option<Measurement>,
-    site: Option<Rc<Backtrace>>,
+    // Only restore SITE if setup actually replaced its value.
+    site: Option<Option<Rc<Backtrace>>>,
 }
 
 impl Drop for RestoreMeasurement {
@@ -106,7 +108,13 @@ impl Drop for RestoreMeasurement {
                 }
                 active.set(self.outer);
             });
-            let _ = SITE.try_with(|site| drop(site.replace(self.site.take())));
+            if let Some(previous) = self.site.take() {
+                let _ = SITE.try_with(|site| {
+                    if let Ok(mut slot) = site.try_borrow_mut() {
+                        *slot = previous;
+                    }
+                });
+            }
         });
     }
 }
@@ -131,15 +139,32 @@ fn install_panic_hook() {
             // now only clones the measurement site, even under std's backtrace lock.
             previous(info);
             if let Some(report) = panic_report() {
-                own(|| eprintln!("{report}"));
+                own(|| {
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr(), "{report}");
+                });
             }
         }));
     });
 }
 
 fn write_traces(out: &mut String, traces: &[(usize, Rc<Backtrace>)]) {
+    // Repeatedly rendering the same backtrace can exceed String's capacity
+    // even when every trace entry fit. Keep the prefix on allocation failure.
+    struct Report<'a>(&'a mut String);
+    impl core::fmt::Write for Report<'_> {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            self.0.try_reserve(text.len()).map_err(|_| core::fmt::Error)?;
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+    let mut report = Report(out);
     for (n, (size, trace)) in traces.iter().enumerate() {
-        let _ = write!(out, "\nallocation {} ({size} bytes):\nmeasurement site:\n{trace}", n + 1);
+        let index = n.saturating_add(1);
+        if write!(report, "\nallocation {index} ({size} bytes):\nmeasurement site:\n{trace}").is_err() {
+            break;
+        }
     }
 }
 
@@ -211,8 +236,18 @@ fn record(size: usize) {
         // OWN is live (checked above) and has no destructor.
         own(|| {
             let captured = std::panic::catch_unwind(|| {
-                let trace = SITE.with(|site| site.borrow().clone().expect("active trace site"));
-                TRACES.with(|traces| traces.borrow_mut().push((size, trace)));
+                let Ok(Some(trace)) = SITE.try_with(|site| {
+                    let Ok(slot) = site.try_borrow() else { return None };
+                    slot.as_ref().map(Rc::clone)
+                }) else { return };
+                let _ = TRACES.try_with(|traces| {
+                    let Ok(mut traces) = traces.try_borrow_mut() else { return };
+                    // A failed trace allocation must not prevent System from
+                    // handling the original request, including returning null.
+                    if traces.try_reserve(1).is_ok() {
+                        traces.push((size, trace));
+                    }
+                });
             });
             // GlobalAlloc forbids unwinding. Abort before dropping an unknown
             // panic payload, which could itself panic.
@@ -272,33 +307,34 @@ fn measure_traced<R>(f: impl FnOnce() -> R) -> (R, Used, usize) {
     let setup = own(|| ACTIVE.try_with(|active| {
         // During thread teardown we can still count without either trace local.
         let start = TRACES.try_with(|traces| {
-            let mut traces = traces.borrow_mut();
+            let Ok(mut traces) = traces.try_borrow_mut() else { return None };
             // An outermost measurement drops the traces the last one kept.
             if active.get().is_none() {
                 traces.clear();
             }
-            traces.len()
-        });
+            Some(traces.len())
+        }).unwrap_or(None);
         let enabled = *TRACE.get_or_init(|| {
             std::env::var_os("BLAZE_ALLOC_TRACE").is_some_and(|v| v == "1")
         }) || forced();
-        let tracing = enabled && start.is_ok();
+        let tracing = enabled && start.is_some();
         let site = SITE.try_with(|slot| {
             let current = tracing.then(|| {
                 install_panic_hook_once(&PANIC_HOOK, install_panic_hook);
                 Rc::new(Backtrace::force_capture())
             });
-            slot.replace(current)
-        });
-        let current = Measurement { used: Used::default(), tracing: tracing && site.is_ok() };
+            let Ok(mut slot) = slot.try_borrow_mut() else { return None };
+            Some(core::mem::replace(&mut *slot, current))
+        }).unwrap_or(None);
+        let current = Measurement { used: Used::default(), tracing: tracing && site.is_some() };
         let outer = active.replace(Some(current));
-        (RestoreMeasurement { outer, site: site.unwrap_or(None) }, start.unwrap_or(0))
+        (RestoreMeasurement { outer, site }, start.unwrap_or(0))
     }));
     let Ok((_restore, start)) = setup else {
         return (f(), Used::default(), 0);
     };
     let result = f();
-    let used = ACTIVE.try_with(|active| active.get().expect("measurement still active").used)
+    let used = ACTIVE.try_with(|active| active.get().map(|current| current.used).unwrap_or_default())
         .unwrap_or_default();
     (result, used, start)
 }
@@ -307,12 +343,12 @@ fn measure_traced<R>(f: impl FnOnce() -> R) -> (R, Used, usize) {
 fn traces_since(start: usize) -> String {
     own(|| {
         TRACES.try_with(|traces| {
-            let traces = traces.borrow();
-            if traces.len() <= start {
+            let Ok(traces) = traces.try_borrow() else { return String::new() };
+            let Some(recent) = traces.get(start..).filter(|slice| !slice.is_empty()) else {
                 return "\n(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)".to_owned();
-            }
+            };
             let mut out = String::new();
-            write_traces(&mut out, &traces[start..]);
+            write_traces(&mut out, recent);
             out
         }).unwrap_or_default()
     })
@@ -332,7 +368,11 @@ pub fn assert_at_most<R>(max: u64, what: &str, f: impl FnOnce() -> R) -> R {
     if used.allocations > max {
         let traces = traces_since(start);
         // The message carries them, so the panic hook does not print them again.
-        let _ = own(|| TRACES.try_with(|t| t.borrow_mut().truncate(start)));
+        let _ = own(|| TRACES.try_with(|t| {
+            if let Ok(mut traces) = t.try_borrow_mut() {
+                traces.truncate(start);
+            }
+        }));
         panic!(
             "{what}: {} allocations ({} bytes), budget {max}{traces}",
             used.allocations, used.bytes
