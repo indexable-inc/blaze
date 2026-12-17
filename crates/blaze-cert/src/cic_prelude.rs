@@ -4498,28 +4498,28 @@ mod tests {
         let w0 = prelude.mk_word_lit(&mut env, 0);
 
         let and_6_3 = prelude.mk_app2(&mut env, prelude.word_and, w6, w3);
-        assert!(env.is_def_eq(and_6_3, w2).unwrap());
+        assert!(env.is_def_eq(and_6_3, w2).expect("check definitional equality"));
 
         let or_6_3 = prelude.mk_app2(&mut env, prelude.word_or, w6, w3);
-        assert!(env.is_def_eq(or_6_3, w7).unwrap());
+        assert!(env.is_def_eq(or_6_3, w7).expect("check definitional equality"));
 
         let xor_6_3 = prelude.mk_app2(&mut env, prelude.word_xor, w6, w3);
-        assert!(env.is_def_eq(xor_6_3, w5).unwrap());
+        assert!(env.is_def_eq(xor_6_3, w5).expect("check definitional equality"));
 
         let div_7_2 = prelude.mk_app2(&mut env, prelude.word_div, w7, w2);
-        assert!(env.is_def_eq(div_7_2, w3).unwrap());
+        assert!(env.is_def_eq(div_7_2, w3).expect("check definitional equality"));
 
         let rem_7_2 = prelude.mk_app2(&mut env, prelude.word_rem, w7, w2);
-        assert!(env.is_def_eq(rem_7_2, w1).unwrap());
+        assert!(env.is_def_eq(rem_7_2, w1).expect("check definitional equality"));
 
         let div_7_0 = prelude.mk_app2(&mut env, prelude.word_div, w7, w0);
-        assert!(env.is_def_eq(div_7_0, w0).unwrap());
+        assert!(env.is_def_eq(div_7_0, w0).expect("check definitional equality"));
 
         let shl_3_1 = prelude.mk_app2(&mut env, prelude.word_shl, w3, w1);
-        assert!(env.is_def_eq(shl_3_1, w6).unwrap());
+        assert!(env.is_def_eq(shl_3_1, w6).expect("check definitional equality"));
 
         let shr_6_1 = prelude.mk_app2(&mut env, prelude.word_shr, w6, w1);
-        assert!(env.is_def_eq(shr_6_1, w3).unwrap());
+        assert!(env.is_def_eq(shr_6_1, w3).expect("check definitional equality"));
 
         // Check `Pred.NonZero` and `Pred.InRange` on concrete words.
         let one_lvl = env.mk_level_nat(1);
@@ -4528,15 +4528,15 @@ mod tests {
         let refl_true = prelude.mk_eq_refl(&mut env, one_lvl, bool_c, bt);
         let pred_nz_c = env.mk_const(prelude.pred_non_zero, &[]);
         let nz_5 = env.mk_app(pred_nz_c, w5);
-        let refl_ty = env.infer_type(refl_true).unwrap();
-        assert!(env.is_def_eq(refl_ty, nz_5).unwrap());
+        let refl_ty = env.infer_type(refl_true).expect("infer fixture type");
+        assert!(env.is_def_eq(refl_ty, nz_5).expect("check definitional equality"));
 
         // Check `Outcome.Refines (Outcome.ok 5) Outcome.ub ≡ True`.
         let ok5 = prelude.mk_outcome_ok(&mut env, w5);
         let ub = env.mk_const(prelude.outcome_ub, &[]);
         let ref_ok_ub = prelude.mk_outcome_refines(&mut env, ok5, ub);
         let true_c = env.mk_const(prelude.prop_true, &[]);
-        assert!(env.is_def_eq(ref_ok_ub, true_c).unwrap());
+        assert!(env.is_def_eq(ref_ok_ub, true_c).expect("check definitional equality"));
     }
 
     #[test]

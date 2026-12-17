@@ -2,6 +2,7 @@
 //! via `blaze-sim` (pure Rust, zero `ring` dependency, runs under Miri too).
 
 use blaze_ed25519::verify;
+use blaze_int::Cast;
 use blaze_sim::{Config, Tape};
 
 /// Group order L of Ed25519, little-endian.
@@ -93,7 +94,7 @@ fn mutate(
             let mut carry = 0u16;
             for (s, l) in signature[32..].iter_mut().zip(L) {
                 let sum = u16::from(*s) + u16::from(l) + carry;
-                *s = sum as u8;
+                *s = Cast::<u16, u8>::truncate(sum);
                 carry = sum >> 8;
             }
             "S + L"

@@ -370,13 +370,22 @@ impl<'a> DropWith<Alloc<'a>> for CapViolation {
 
 /// Sealed proof token minted exclusively by [`verify_capability_sandbox`] upon verifying zero
 /// direct or transitive capability violations.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct CapSandboxProof {
     proof_digest: [u8; 32],
     verified_packages: u32,
     verified_use_sites: u32,
     workspace_caps: CapMask,
     _sealed: (),
+}
+
+impl PartialEq for CapSandboxProof {
+    fn eq(&self, other: &Self) -> bool {
+        (self.verified_packages == other.verified_packages)
+            & (self.verified_use_sites == other.verified_use_sites)
+            & (self.workspace_caps == other.workspace_caps)
+            & crate::signing::ct_eq_32(&self.proof_digest, &other.proof_digest)
+    }
 }
 
 impl CapSandboxProof {

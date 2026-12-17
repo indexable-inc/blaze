@@ -401,7 +401,7 @@ impl TypeBorrowCert {
 /// typing, move/drop liveness, and field-view aliasing verification all succeed.
 ///
 /// Private fields prevent forging outside this module.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Eq)]
 pub struct CertProofToken {
     digest: [u8; 32],
     body_blake3: [u8; 32],
@@ -409,6 +409,18 @@ pub struct CertProofToken {
     verified_loans: u32,
     verified_locals: u16,
     verified_regions: u16,
+}
+
+impl PartialEq for CertProofToken {
+    fn eq(&self, other: &Self) -> bool {
+        // Check both bindings in full even when the certificate digest differs.
+        crate::pcc::digests_equal_ct(&self.digest, &other.digest)
+            & crate::pcc::digests_equal_ct(&self.body_blake3, &other.body_blake3)
+            & (self.verified_steps == other.verified_steps)
+            & (self.verified_loans == other.verified_loans)
+            & (self.verified_locals == other.verified_locals)
+            & (self.verified_regions == other.verified_regions)
+    }
 }
 
 impl CertProofToken {
@@ -1537,6 +1549,27 @@ mod tests {
         assert_eq!(token.verified_steps(), 7);
         assert_eq!(token.verified_loans(), 2);
         assert_eq!(token.verified_locals(), 3);
+    }
+
+    #[test]
+    fn proof_token_equality_binds_both_digests_and_all_counts() {
+        let regions = standard_regions();
+        let cert = sealed_cert("empty", &regions, &[], &[], &[]);
+        let token = verify_type_borrow_cert(&cert).expect("empty body with valid regions");
+        assert_eq!(token, token);
+        for index in [0, 31] {
+            let mut changed = token;
+            changed.digest[index] ^= 1;
+            assert_ne!(changed, token);
+            changed.body_blake3[index] ^= 1;
+            assert_ne!(changed, token);
+            changed.digest[index] ^= 1;
+            assert_ne!(changed, token);
+        }
+        assert_ne!(CertProofToken { verified_steps: 1, ..token }, token);
+        assert_ne!(CertProofToken { verified_loans: 1, ..token }, token);
+        assert_ne!(CertProofToken { verified_locals: 1, ..token }, token);
+        assert_ne!(CertProofToken { verified_regions: 0, ..token }, token);
     }
 
     #[test]

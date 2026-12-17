@@ -205,6 +205,13 @@ fn the_base_point_has_order_l() {
 /// 255-bit value; and the sign-bit encodings of the two points with x = 0.
 #[test]
 fn every_noncanonical_encoding_is_refused() {
+    let check_both_roles = |bytes: &[u8; 32], why: Encoding| {
+        let vector = &RFC[0];
+        assert_eq!(verify(bytes, vector.message, &vector.signature), Err(Refused::KeyEncoding(why)));
+        let mut signature = vector.signature;
+        signature.split_at_mut(32).0.copy_from_slice(bytes);
+        assert_eq!(verify(&vector.public, vector.message, &signature), Err(Refused::REncoding(why)));
+    };
     let p: [u8; 32] = data::hex("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
     for y in 0u8..19 {
         for sign in [0u8, 0x80] {
@@ -212,6 +219,7 @@ fn every_noncanonical_encoding_is_refused() {
             bytes[0] += y;
             bytes[31] |= sign;
             assert_eq!(Point::decode(&bytes).map(|_| ()), Err(Encoding::YNotReduced), "p + {y}, sign {sign:#x}");
+            check_both_roles(&bytes, Encoding::YNotReduced);
         }
     }
     assert_eq!(Point::decode(&[0xff; 32]).map(|_| ()), Err(Encoding::YNotReduced));
@@ -219,5 +227,6 @@ fn every_noncanonical_encoding_is_refused() {
         let mut bytes = x_zero;
         bytes[31] |= 0x80;
         assert_eq!(Point::decode(&bytes).map(|_| ()), Err(Encoding::NegativeZero));
+        check_both_roles(&bytes, Encoding::NegativeZero);
     }
 }

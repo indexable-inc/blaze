@@ -152,7 +152,7 @@ impl Point {
     /// The point 32 bytes encode, by RFC 8032 section 5.1.3, refusing every encoding that is
     /// not the canonical one of its point: y must be below p, and x = 0 must have its sign
     /// bit clear. Every point has exactly one encoding this accepts.
-    pub(crate) const fn decode(bytes: &[u8; 32]) -> Result<Point, Encoding> {
+    pub(crate) fn decode(bytes: &[u8; 32]) -> Result<Point, Encoding> {
         let y = Fe::from_bytes(bytes);
         let mut low = *bytes;
         low[31] &= 0x7f;
@@ -163,7 +163,7 @@ impl Point {
     }
 
     /// Steps 2 to 4 of section 5.1.3, from a y already read.
-    pub(crate) const fn decode_y(y: Fe, x_odd: bool) -> Result<Point, Encoding> {
+    pub(crate) fn decode_y(y: Fe, x_odd: bool) -> Result<Point, Encoding> {
         // x^2 = u / v, u = y^2 - 1, v = d y^2 + 1; the candidate root is
         // x = u v^3 (u v^7)^((p - 5) / 8).
         let yy = y.square();
@@ -216,7 +216,7 @@ impl Point {
         if plant.has(Plant::IdentityByXOnly) {
             return self.x.is_zero();
         }
-        self.x.is_zero() && self.y.equals(&self.z)
+        self.x.is_zero() & self.y.equals(&self.z)
     }
 
     /// Whether two points are equal: X1 Z2 = X2 Z1 and Y1 Z2 = Y2 Z1, compared as values.
@@ -224,7 +224,7 @@ impl Point {
         if plant.has(Plant::EqualsByXOnly) {
             return self.x.mul(&other.z).equals(&other.x.mul(&self.z));
         }
-        self.x.mul(&other.z).equals(&other.x.mul(&self.z)) && self.y.mul(&other.z).equals(&other.y.mul(&self.z))
+        self.x.mul(&other.z).equals(&other.x.mul(&self.z)) & self.y.mul(&other.z).equals(&other.y.mul(&self.z))
     }
 
     /// [`Point::is_identity_planted`] with no plant: the tests' algebra.
@@ -240,7 +240,7 @@ impl Point {
     }
 
     /// Whether Z is zero: no point (every correct operation keeps Z nonzero).
-    pub(crate) const fn z_is_zero(&self) -> bool {
+    pub(crate) fn z_is_zero(&self) -> bool {
         self.z.is_zero()
     }
 

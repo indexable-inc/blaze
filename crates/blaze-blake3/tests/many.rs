@@ -16,6 +16,22 @@ use blaze_sim::{Config, Tape};
 /// The lengths each boundary of a block, a chunk and a few chunks sits at.
 const BOUNDARIES: &[usize] = &[0, 1, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 2048, 2049, 3073];
 
+#[test]
+fn mode_compares_every_key_byte_and_redacts_both_variants() {
+    let key = [0xa5; 32];
+    assert_eq!(Mode::Keyed(key), Mode::Keyed(key));
+    assert_eq!(Mode::DeriveKey(key), Mode::DeriveKey(key));
+    assert_ne!(Mode::Keyed(key), Mode::DeriveKey(key));
+    assert_eq!(format!("{:?}", Mode::Keyed(key)), "Keyed([redacted])");
+    assert_eq!(format!("{:?}", Mode::DeriveKey(key)), "DeriveKey([redacted])");
+    for index in 0..key.len() {
+        let mut changed = key;
+        changed[index] ^= 1;
+        assert_ne!(Mode::Keyed(key), Mode::Keyed(changed));
+        assert_ne!(Mode::DeriveKey(key), Mode::DeriveKey(changed));
+    }
+}
+
 /// One shot in `mode`: what every many-inputs path must equal.
 fn one_shot(mode: Mode, input: &[u8]) -> [u8; 32] {
     match mode {
@@ -29,12 +45,12 @@ fn one_shot(mode: Mode, input: &[u8]) -> [u8; 32] {
 /// chunks (to 300 bytes under Miri, which interprets every round).
 fn length(tape: &Tape) -> usize {
     match tape.below(3, "length kind") {
-        0 => BOUNDARIES[tape.below(BOUNDARIES.len() as u64, "boundary") as usize],
+        0 => BOUNDARIES[tape.index(BOUNDARIES.len(), "boundary")],
         1 => {
-            let at = BOUNDARIES[tape.below(BOUNDARIES.len() as u64, "near boundary") as usize];
-            (at + tape.range(0..5, "past it") as usize).saturating_sub(2)
+            let at = BOUNDARIES[tape.index(BOUNDARIES.len(), "near boundary")];
+            (at + tape.index(5, "past it")).saturating_sub(2)
         }
-        _ => tape.range(0..if cfg!(miri) { 301 } else { 3 * 1024 + 1 }, "any") as usize,
+        _ => tape.index(if cfg!(miri) { 301 } else { 3 * 1024 + 1 }, "any"),
     }
 }
 
@@ -51,7 +67,7 @@ fn mode(tape: &Tape) -> Mode {
 
 /// A batch the tape draws: mixed lengths, all one length, or all different lengths.
 fn inputs(tape: &Tape) -> Vec<Vec<u8>> {
-    let count = tape.range(0..if cfg!(miri) { 12 } else { 70 }, "inputs") as usize;
+    let count = tape.index(if cfg!(miri) { 12 } else { 70 }, "inputs");
     let lens: Vec<usize> = match tape.below(3, "batch shape") {
         0 => (0..count).map(|_| length(tape)).collect(),
         1 => vec![length(tape); count],
@@ -61,7 +77,7 @@ fn inputs(tape: &Tape) -> Vec<Vec<u8>> {
             (0..count)
                 .map(|_| {
                     let len = at;
-                    at += 1 + tape.range(0..if cfg!(miri) { 20 } else { 90 }, "step") as usize;
+                    at += 1 + tape.index(if cfg!(miri) { 20 } else { 90 }, "step");
                     len
                 })
                 .collect()
@@ -91,7 +107,7 @@ fn checked_agrees(tape: &Tape) {
 fn many_is_one_shot_at_every_boundary() {
     // Every boundary in one call first, in order and reversed, then the search.
     let datas: Vec<Vec<u8>> =
-        BOUNDARIES.iter().map(|&len| (0..len).map(|at| (at % 251) as u8).collect()).collect();
+        BOUNDARIES.iter().map(|&len| (0..len).map(|at| (at % 251).to_le_bytes()[0]).collect()).collect();
     for forward in [true, false] {
         let mut inputs: Vec<&[u8]> = datas.iter().map(Vec::as_slice).collect();
         if !forward {

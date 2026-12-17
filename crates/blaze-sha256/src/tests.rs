@@ -6,6 +6,17 @@ use blaze_sim::Config;
 use super::*;
 
 #[test]
+fn hmac_reduces_only_keys_longer_than_one_block() {
+    let key = [0u8; 65];
+    let message = [0x5a; 56];
+    // A 63-byte key gains a zero by padding. A 65-byte key is hashed first.
+    let full = hmac(&key[..64], &message);
+    assert_eq!(hmac(&key[..63], &message), full);
+    assert_ne!(hmac(&reference(&key[..64]), &message), full);
+    assert_eq!(hmac(&key, &message), hmac(&reference(&key), &message));
+}
+
+#[test]
 fn hmac_clears_chaining_words_and_buffered_bytes() {
     assert!(core::mem::needs_drop::<HmacSha256>());
     let mut mac = HmacSha256::new(&[0xa5; 65]);
@@ -73,7 +84,7 @@ impl Reference {
             if self.pending.len() < 64 {
                 return;
             }
-            let block: [u8; 64] = self.pending[..].try_into().unwrap();
+            let block: [u8; 64] = self.pending[..].try_into().expect("reference filled one SHA-256 block");
             self.compress(&block);
             self.pending.clear();
         }

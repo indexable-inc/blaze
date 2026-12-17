@@ -60,6 +60,39 @@ fn signing_scrubs_full_buffers_and_preserves_repeated_signatures() {
 }
 
 #[test]
+fn signing_key_debug_emits_only_the_redaction_marker() {
+    use core::fmt;
+
+    struct Expected(&'static str);
+    impl fmt::Write for Expected {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(text).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+
+    let key = Ed25519SigningKey::from_seed([0xa5; 32]);
+    let mut expected = Expected("Ed25519SigningKey(<redacted>)");
+    fmt::write(&mut expected, format_args!("{key:?}")).expect("unexpected signing key output");
+    assert!(expected.0.is_empty());
+}
+
+#[test]
+fn signer_equality_covers_both_halves_and_the_key() {
+    let key = Ed25519SigningKey::from_seed([0x31; 32]);
+    let signed = sign_release_payload(b"release", &key);
+    assert_eq!(signed, signed);
+    for index in 0..64 {
+        let mut changed = signed;
+        *changed.signature.get_mut(index).expect("signature byte") ^= 1;
+        assert_ne!(changed, signed);
+    }
+    let mut changed = signed;
+    *changed.signer_pubkey.last_mut().expect("public key byte") ^= 1;
+    assert_ne!(changed, signed);
+}
+
+#[test]
 fn key_comparisons_include_every_byte() {
     use crate::signing::{ct_eq_32, ct_is_zero_32};
     let zero = [0; 32];
@@ -1023,6 +1056,28 @@ fn tlog_threshold_2_of_3_passes_and_rejects_underquorum_duplicate_unknown_and_fo
 }
 
 #[test]
+fn tlog_rejects_a_changed_root_after_signing() {
+    with_arena(|arena| {
+        let cap: Alloc<'_> = arena.alloc();
+        with alloc = cap {
+            let key = Ed25519SigningKey::from_seed([0x73; 32]);
+            let policy = LinearGuard::new(
+                ThresholdPolicy::new(1, &[*key.public_key()]).expect("one signer"),
+                |p| p.drop_with(cap),
+            );
+            let root = crate::hash_leaf(b"release");
+            let mut head = LinearGuard::new(sign_tree_head(1, root, &[&key]), |s| s.drop_with(cap));
+            assert!(verify_signed_tree_head(&policy, &head).is_ok());
+            *head.root_hash.last_mut().expect("root byte") ^= 1;
+            assert!(matches!(
+                verify_signed_tree_head(&policy, &head),
+                Err(TlogError::Threshold(ThresholdError::InvalidSignature { .. }))
+            ));
+        }
+    });
+}
+
+#[test]
 fn tlog_inclusion_proof_verifies_all_sizes_and_rejects_tampered_proofs() {
     with_arena(|arena| {
         let cap: Alloc<'_> = arena.alloc();
@@ -1923,7 +1978,9 @@ fn hop_chain_verify_latest_hop_with_tlog_passes_and_rejects_tampering() {
                 build_inclusion_proof(&leaf_hashes, 2).expect("build inclusion proof"),
                 |p| p.drop_with(cap),
             );
+            assert_eq!(*bad_inclusion, *inclusion);
             bad_inclusion.hashes.as_mut_slice()[0][0] ^= 0xff;
+            assert_ne!(*bad_inclusion, *inclusion);
             assert!(matches!(
                 verify_latest_hop_with_tlog(&latest, &policy, &sth, &bad_inclusion),
                 Err(HopChainError::TlogFailed(TlogError::RootMismatch { .. }))
@@ -1947,7 +2004,7 @@ fn hop_chain_verify_latest_hop_with_tlog_passes_and_rejects_tampering() {
                 Err(HopChainError::ThresholdFailed {
                     hop_index: 2,
                     error: ThresholdError::InvalidSignature { signer_pubkey, .. },
-                }) if signer_pubkey == *k2.public_key()
+                }) if crate::signing::ct_eq_32(&signer_pubkey, k2.public_key())
             ));
 
             // 5. Historical hop rollback (hop 1 against tree_size 3) fails with NotLatestHop.

@@ -6,6 +6,17 @@ use alloc::{string::{String, ToString}, vec, vec::Vec};
 use super::*;
 
 #[test]
+fn hmac_reduces_only_keys_longer_than_one_block() {
+    let key = [0u8; 65];
+    let message = [0x5a; 56];
+    // A 63-byte key gains a zero by padding. A 65-byte key is hashed first.
+    let full = hmac(&key[..64], &message);
+    assert_eq!(hmac(&key[..63], &message), full);
+    assert_ne!(hmac(&reference(&key[..64]), &message), full);
+    assert_eq!(hmac(&key, &message), hmac(&reference(&key), &message));
+}
+
+#[test]
 fn hmac_clears_chaining_words_and_buffered_bytes() {
     assert!(core::mem::needs_drop::<HmacSha1>());
     let mut mac = HmacSha1::new(&[0xa5; 65]);

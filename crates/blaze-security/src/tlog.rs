@@ -39,11 +39,24 @@ pub const MAX_MERKLE_PROOF_HASHES: usize = 64;
 /// the starting subtree hash for non-power-of-two `old_size`).
 pub const MAX_CONSISTENCY_PROOF_HASHES: usize = 65;
 
+// Lengths are public. For matching lengths, compare every record even after a mismatch.
+fn eq_records<T>(a: &[T], b: &[T], equal: impl Fn(&T, &T) -> bool) -> bool {
+    (a.len() == b.len())
+        & a.iter().zip(b).fold(true, |same, (left, right)| same & equal(left, right))
+}
+
 /// One Ed25519 signature paired with its signer's 32-byte public key.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq)]
 pub struct SignerSignature {
     pub signer_pubkey: [u8; 32],
     pub signature: [u8; 64],
+}
+
+impl PartialEq for SignerSignature {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq_32(&self.signer_pubkey, &other.signer_pubkey)
+            & bstd::secret::ct_eq_bytes(&self.signature, &other.signature)
+    }
 }
 
 impl fmt::Debug for SignerSignature {
@@ -57,10 +70,17 @@ impl fmt::Debug for SignerSignature {
 /// M-of-N Ed25519 threshold signing policy requiring at least `threshold` distinct valid
 /// signatures from `authorized_keys`.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct ThresholdPolicy {
     pub threshold: u8,
     pub authorized_keys: Vec<[u8; 32]>,
+}
+
+impl PartialEq for ThresholdPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        (self.threshold == other.threshold)
+            & eq_records(self.authorized_keys.as_slice(), other.authorized_keys.as_slice(), ct_eq_32)
+    }
 }
 
 impl fmt::Debug for ThresholdPolicy {
@@ -96,12 +116,20 @@ impl ThresholdPolicy {
 
 /// Sealed proof token minted exclusively when a threshold M-of-N Ed25519 signature set passes
 /// full strict verification.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct ThresholdProof {
     threshold: u8,
     verified_signers: usize,
     message_digest: [u8; 32],
     _sealed: (),
+}
+
+impl PartialEq for ThresholdProof {
+    fn eq(&self, other: &Self) -> bool {
+        (self.threshold == other.threshold)
+            & (self.verified_signers == other.verified_signers)
+            & ct_eq_32(&self.message_digest, &other.message_digest)
+    }
 }
 
 impl ThresholdProof {
@@ -351,11 +379,19 @@ impl LogEntry {
 
 /// Signed checkpoint (Signed Tree Head) committing to a transparency log's size and Merkle root.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct SignedTreeHead {
     pub tree_size: u64,
     pub root_hash: [u8; 32],
     pub signatures: Vec<SignerSignature>,
+}
+
+impl PartialEq for SignedTreeHead {
+    fn eq(&self, other: &Self) -> bool {
+        (self.tree_size == other.tree_size)
+            & ct_eq_32(&self.root_hash, &other.root_hash)
+            & eq_records(self.signatures.as_slice(), other.signatures.as_slice(), PartialEq::eq)
+    }
 }
 
 impl fmt::Debug for SignedTreeHead {
@@ -379,9 +415,15 @@ impl<'a> DropWith<Alloc<'a>> for SignedTreeHead {
 
 /// RFC 6962 Merkle audit path proving a leaf is included in a tree root.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct InclusionProof {
     pub hashes: Vec<[u8; 32]>,
+}
+
+impl PartialEq for InclusionProof {
+    fn eq(&self, other: &Self) -> bool {
+        eq_records(self.hashes.as_slice(), other.hashes.as_slice(), ct_eq_32)
+    }
 }
 
 impl fmt::Debug for InclusionProof {
@@ -402,9 +444,15 @@ impl<'a> DropWith<Alloc<'a>> for InclusionProof {
 /// RFC 6962 Merkle consistency proof proving a newer tree head is an append-only extension of an
 /// earlier tree head.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct ConsistencyProof {
     pub hashes: Vec<[u8; 32]>,
+}
+
+impl PartialEq for ConsistencyProof {
+    fn eq(&self, other: &Self) -> bool {
+        eq_records(self.hashes.as_slice(), other.hashes.as_slice(), ct_eq_32)
+    }
 }
 
 impl fmt::Debug for ConsistencyProof {

@@ -11,9 +11,9 @@
 //! three weakly reduced elements. The value is canonical (below p) only in [`Fe::to_bytes`], so two elements are
 //! compared by their bytes ([`Fe::equals`]), never by their limbs.
 //!
-//! Every function is `const`, so the base point's table is computed by the compiler from the
-//! base point's coordinates (`point.rs`), not typed in. None is constant-time where it matters:
-//! verification handles only public values (the crate's doc).
+//! The arithmetic is `const` so the compiler can compute the base point's table from its
+//! coordinates (`point.rs`). Equality scans all 32 canonical bytes at runtime. Verification
+//! as a whole is variable-time and handles only public values (the crate's doc).
 
 use blaze_int::Cast;
 
@@ -36,8 +36,8 @@ const fn m(x: u64, y: u64) -> u128 {
     wide(x) * wide(y)
 }
 
-/// Whether two byte strings are equal (`==` on arrays is not `const`).
-pub(crate) const fn bytes_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+/// Keep the full difference observable before reducing it to a single equality bit.
+pub(crate) fn bytes_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut left: &[u8] = a;
     let mut right: &[u8] = b;
     let mut diff = 0u8;
@@ -46,7 +46,7 @@ pub(crate) const fn bytes_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
         left = xs;
         right = ys;
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 /// Limbs from five 128-bit sums: carries each into the next and the last, times 19, into the
@@ -228,12 +228,12 @@ impl Fe {
         self.to_bytes()[0] & 1 == 1
     }
 
-    pub(crate) const fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         bytes_eq(&self.to_bytes(), &[0; 32])
     }
 
     /// Equality of the values, by their canonical encodings.
-    pub(crate) const fn equals(&self, other: &Fe) -> bool {
+    pub(crate) fn equals(&self, other: &Fe) -> bool {
         bytes_eq(&self.to_bytes(), &other.to_bytes())
     }
 }

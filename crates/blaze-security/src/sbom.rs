@@ -137,12 +137,21 @@ impl<'a> DropWith<Alloc<'a>> for BuildSbomInput {
 /// Signed SBOM attestation envelope carrying canonical `BZSBM01` bytes, their BLAKE3 digest,
 /// the signer's Ed25519 public key, and the Ed25519 signature.
 #[blaze::linear]
-#[derive(PartialEq, Eq)]
+#[derive(Eq)]
 pub struct SignedSbomAttestation {
     pub canonical_bytes: Vec<u8>,
     pub canonical_digest: [u8; 32],
     pub signer_pubkey: [u8; 32],
     pub signature: [u8; 64],
+}
+
+impl PartialEq for SignedSbomAttestation {
+    fn eq(&self, other: &Self) -> bool {
+        bstd::secret::ct_eq_bytes(self.canonical_bytes.as_slice(), other.canonical_bytes.as_slice())
+            & ct_eq_32(&self.canonical_digest, &other.canonical_digest)
+            & ct_eq_32(&self.signer_pubkey, &other.signer_pubkey)
+            & bstd::secret::ct_eq_bytes(&self.signature, &other.signature)
+    }
 }
 
 impl fmt::Debug for SignedSbomAttestation {

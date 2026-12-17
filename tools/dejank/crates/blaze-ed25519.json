@@ -73,6 +73,21 @@
         "crates/blaze-ed25519/src/tests/algebra.rs",
         "crates/blaze-ed25519/src/tests/vectors.rs"
       ]
+    },
+    {
+      "lane": "H470",
+      "severity": "P1",
+      "summary": "Remove integration-test casts and evaluate both coordinates in the verification equality check",
+      "mechanism": "Replace casts in the RFC 8032 S + L mutation and SHA-512 oracle limb, root and length calculations. Replace the conditional dead_code allowance in tests/data/mod.rs with a documented expectation. Leave published.rs and all vector values unchanged. Apply black_box to the full XOR-OR byte difference and evaluate both coordinates and the Z guard without short-circuiting. Test exact public-key and R errors for all 38 unreduced y encodings and both signed-zero x encodings. Static review confirmed S < L, small-order rejection for A and R, prime-subgroup validation of A and the cofactorless equation. SHA-384/512 state has no Debug output and retains Drop scrubbing with black_box and compiler_fence. Horde static mode. No local builds or tests ran.",
+      "files": [
+        "crates/blaze-ed25519/src/field.rs",
+        "crates/blaze-ed25519/src/lib.rs",
+        "crates/blaze-ed25519/src/point.rs",
+        "crates/blaze-ed25519/src/tests/vectors.rs",
+        "crates/blaze-ed25519/tests/data/mod.rs",
+        "crates/blaze-ed25519/tests/rfc8032.rs",
+        "crates/blaze-ed25519/tests/sha512.rs"
+      ]
     }
   ],
   "open": [],
@@ -94,6 +109,7 @@
     "H350 static review found no production as casts. No stored-allocator vectors. Numeric casts occur only in the test suite. Field arithmetic, constant-time comparisons, SHA-512 cleanup and forbid(unsafe_code) are unchanged. No compilation or tests ran.",
     "H357 static review of 8 source files found no allow attributes, ignored results, production as casts or legacy containers. Reading fixed-size signature halves removed 2 conversions to Refused::Mismatch. No compilation or tests ran.",
     "H384 static review found that both production map_err calls retain typed decoding failures and both test mappings include diagnostics. No blaze-std dependency for Secret<N>. No builds or tests ran.",
-    "H430 static review: Remove test casts and std imports. No local compilation or tests ran in Horde mode."
+    "H430 static review: Remove test casts and std imports. No local compilation or tests ran in Horde mode.",
+    "H470 removed integration-test casts and hardened point equality. Strict decoding and subgroup checks remain intact. Overall verification is variable-time on public data. Horde static mode, no local build or test run."
   ]
 }

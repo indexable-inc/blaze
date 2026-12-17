@@ -60,7 +60,7 @@ pub const HOP_DIGEST_DOMAIN: &[u8] = b"blaze-bootstrap-hop-v1\0";
 pub const HOP_SIGN_DOMAIN: &[u8] = b"blaze-bootstrap-hop-sig-v1\0";
 
 /// One deterministic bootstrap hop linking a prior compiler seed to the next Blaze build fixpoint.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct BootstrapHop {
     /// `0` = genesis frozen `mblaze` DDC root; `k >= 1` = stepping-stone hop `k`.
     pub hop_index: u32,
@@ -77,6 +77,18 @@ pub struct BootstrapHop {
     pub stage2_eq_3_hash: [u8; 32],
     /// Canonical zero-padded UTF-8 release/hop label (e.g. `"0.20261210.1"`).
     pub version_tag: [u8; 32],
+}
+
+impl PartialEq for BootstrapHop {
+    fn eq(&self, other: &Self) -> bool {
+        (self.hop_index == other.hop_index)
+            & ct_eq_32(&self.prev_hop_hash, &other.prev_hop_hash)
+            & ct_eq_32(&self.compiler_hash, &other.compiler_hash)
+            & ct_eq_32(&self.source_tree_hash, &other.source_tree_hash)
+            & ct_eq_32(&self.output_seed_hash, &other.output_seed_hash)
+            & ct_eq_32(&self.stage2_eq_3_hash, &other.stage2_eq_3_hash)
+            & ct_eq_32(&self.version_tag, &other.version_tag)
+    }
 }
 
 impl BootstrapHop {
