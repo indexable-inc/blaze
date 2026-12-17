@@ -381,7 +381,7 @@ impl<'a> ValueWorld<'_, '_, 'a> {
 #[derive(Clone, Copy)]
 enum ValueScope<'w, 'a> {
     /// A module of the crate; `cut`: the site's module, its textual sequence cut at the item.
-    Own { scope: &'w ScopeBuilder<&'a str>, cut: Option<u32> },
+    Own { scope: &'w ScopeBuilder<'a, &'a str>, cut: Option<u32> },
     /// A module of a dependency: each name its whole answer there ([`Built::lookup`], its own
     /// binding then its globs), noted as a question of the read list.
     Dep { built: &'w Built<'w, 'a>, module: ItemKey, alloc: Alloc<'w> },
@@ -390,7 +390,7 @@ enum ValueScope<'w, 'a> {
 /// A crate's root as [`ValueWorld`] reads it.
 #[derive(Clone, Copy)]
 enum ValueRoot<'w, 'a> {
-    Own(&'w CrateRootBuilder<&'a str>),
+    Own(&'w CrateRootBuilder<'a, &'a str>),
     Dep { head: CrateRootHead },
 }
 
@@ -405,14 +405,14 @@ pub(crate) fn dep_lookup<'a>(built: &Built<'_, 'a>, module: ItemKey, ns: Namespa
 impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
     fn get(self, ns: Namespace, name: &'a str) -> Result<Option<Binding>, Why> {
         match self {
-            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::get(scope, ns, name),
+            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<'a, &'a str> as ScopeRead<'w, &'a str>>::get(scope, ns, name),
             ValueScope::Dep { built, module, alloc } => dep_lookup(built, module, ns, name, alloc),
         }
     }
 
     fn globs(self) -> Globs<'w> {
         match self {
-            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::globs(scope),
+            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<'a, &'a str> as ScopeRead<'w, &'a str>>::globs(scope),
             // A dependency's globs are in its lookup's answer.
             ValueScope::Dep { .. } => Globs::of(&[]),
         }
@@ -420,7 +420,7 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
 
     fn refused(self) -> Option<(ItemKey, RefusedWhy)> {
         match self {
-            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::refused(scope),
+            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<'a, &'a str> as ScopeRead<'w, &'a str>>::refused(scope),
             ValueScope::Dep { .. } => None,
         }
     }
@@ -432,7 +432,7 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
             (ValueScope::Own { scope, cut: Some(cut) }, None) => {
                 scope.textual_prefix(cut, name).flatten()
             }
-            (ValueScope::Own { scope, .. }, child) => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::textual(scope, child, name),
+            (ValueScope::Own { scope, .. }, child) => <&'w ScopeBuilder<'a, &'a str> as ScopeRead<'w, &'a str>>::textual(scope, child, name),
             // A walk never enters a dependency's textual scope.
             (ValueScope::Dep { .. }, _) => None,
         }
@@ -452,14 +452,14 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
 
     fn marked(self, child: ItemKey) -> bool {
         match self {
-            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::marked(scope, child),
+            ValueScope::Own { scope, .. } => <&'w ScopeBuilder<'a, &'a str> as ScopeRead<'w, &'a str>>::marked(scope, child),
             ValueScope::Dep { .. } => false,
         }
     }
 
     fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>)) {
         if let ValueScope::Own { scope, .. } = self {
-            <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::each_trait(scope, each);
+            <&'w ScopeBuilder<'a, &'a str> as ScopeRead<'w, &'a str>>::each_trait(scope, each);
         }
     }
 }
@@ -467,28 +467,28 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
 impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
     fn head(self) -> CrateRootHead {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::head(root),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'a, &'a str> as RootRead<&'a str>>::head(root),
             ValueRoot::Dep { head } => head,
         }
     }
 
     fn extern_crate(self, name: &'a str) -> Option<ItemKey> {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::extern_crate(root, name),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'a, &'a str> as RootRead<&'a str>>::extern_crate(root, name),
             ValueRoot::Dep { .. } => None,
         }
     }
 
     fn macro_use_len(self) -> usize {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::macro_use_len(root),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'a, &'a str> as RootRead<&'a str>>::macro_use_len(root),
             ValueRoot::Dep { .. } => 0,
         }
     }
 
     fn macro_use(self, i: usize, name: &'a str) -> Option<(ItemKey, bool)> {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::macro_use(root, i, name),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'a, &'a str> as RootRead<&'a str>>::macro_use(root, i, name),
             ValueRoot::Dep { .. } => None,
         }
     }
@@ -497,7 +497,7 @@ impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
     /// root bindings, read once by the fallible `in_source` step immediately after this.
     fn macro_export(self, name: &'a str) -> Option<(ItemKey, MacroShapes)> {
         match self {
-            ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::macro_export(root, name),
+            ValueRoot::Own(root) => <&'w CrateRootBuilder<'a, &'a str> as RootRead<&'a str>>::macro_export(root, name),
             ValueRoot::Dep { .. } => None,
         }
     }

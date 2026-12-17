@@ -240,7 +240,7 @@ fn open_opt<'h>(module: ItemKey, bytes: &'h Option<blaze_surface::RecordBytes<'_
 struct OldScopes<'h, 'a, N> {
     cells: &'h Cells<'a, N>,
     chains: &'h [&'h [ItemKey]],
-    old: &'h ABTreeMap<'a, ItemKey, Guarded<'a, ScopeBuilder<N>>>,
+    old: &'h ABTreeMap<'a, ItemKey, Guarded<'a, ScopeBuilder<'a, N>>>,
     ns: Namespace,
     name: N,
 }
@@ -546,8 +546,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// first; returns how many were left out past the caps.
     fn glob_names(
         &self,
-        scope: &ScopeBuilder<N>,
-        old: &ABTreeMap<'a, ItemKey, Guarded<'a, ScopeBuilder<N>>>,
+        scope: &ScopeBuilder<'_, N>,
+        old: &ABTreeMap<'a, ItemKey, Guarded<'a, ScopeBuilder<'a, N>>>,
         asked: &mut ABTreeSet<'a, (Namespace, N)>,
         alloc: Alloc<'a>,
     ) -> u64 {
@@ -587,7 +587,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
 /// The old textual answer: the last `macro_rules!` of `name` in the module's own sequence,
 /// else in each ancestor's sequence cut at the child's mark (write.rs's `textual` and `marks`).
-fn old_textual<N: crate::Name>(old: &ABTreeMap<'_, ItemKey, Guarded<'_, ScopeBuilder<N>>>, chain: &[ItemKey], name: N) -> Answer {
+fn old_textual<N: crate::Name>(old: &ABTreeMap<'_, ItemKey, Guarded<'_, ScopeBuilder<'_, N>>>, chain: &[ItemKey], name: N) -> Answer {
     for (i, &m) in chain.iter().enumerate() {
         let Some(s) = old.get(&m) else { continue };
         let s = &s.0;

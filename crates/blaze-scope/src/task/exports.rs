@@ -27,7 +27,7 @@ pub fn publish_expanded_exports<'a>(
     done: &mut HashMap<ItemKey, Resolved<'a, &'a str>, Alloc<'a>>,
     in_made: &[(&'a str, ItemKey, MacroShapes)],
     root: ItemKey,
-    crate_root: &mut CrateRootBuilder<&'a str>,
+    crate_root: &mut CrateRootBuilder<'a, &'a str>,
 ) -> GuardedVec<'a, &'a str> using alloc: Alloc<'a> {
     let mut storage = guard(Vec::<(&'a str, ItemKey, MacroShapes, u16)>::new(), alloc);
     let written = &mut storage.0;

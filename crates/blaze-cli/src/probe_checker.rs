@@ -1179,7 +1179,7 @@ fn probe_crate_key(c: &CompileProbe<'_, '_>, cfg: &[(&str, Option<&str>)]) -> Cr
     CrateItemKey(h.finish())
 }
 
-fn format_scope_path(path: &blaze_surface::Path<&str>) -> std::string::String {
+fn format_scope_path(path: &blaze_surface::Path<'_, &str>) -> std::string::String {
     let mut out = std::string::String::new();
     for (idx, seg) in path.segments.iter().enumerate() {
         if idx > 0 {

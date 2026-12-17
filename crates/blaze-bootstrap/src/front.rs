@@ -32,7 +32,7 @@ use blaze_export::DataWord;
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as ScopeItemKey};
 use blaze_lir::func::FnAttrs;
-use blaze_own::{Alloc, Bump, DropWith, LinearGuard};
+use blaze_own::{Alloc, Bump, DropWith};
 use blaze_own::cap::Vec;
 use crate::guarded::{Buffer, Text};
 use blaze_scope::body_macros::{Prepares, Scoped};
@@ -3235,8 +3235,6 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 )))?;
                 let path = blaze_scope::task::parse_path_marked(text, krate.key, &|_| mark, self.alloc)
                     .ok_or_else(invalid)?;
-                let alloc = self.alloc;
-                let path = LinearGuard::new(path, move |path| path.drop_with(alloc));
                 if path.segments.is_empty() {
                     match path.kind {
                         PathKind::Crate => krate.root,
@@ -3954,8 +3952,6 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 let krate = self.names.krate(info.krate);
                 let path = blaze_scope::task::parse_path_marked(text, krate.key, &|_| mark, self.alloc)
                     .ok_or_else(invalid)?;
-                let alloc = self.alloc;
-                let path = LinearGuard::new(path, move |path| path.drop_with(alloc));
                 let written = Written { kind: path.kind, segments: &path.segments };
                 let found = self.names.path(info.module, Namespace::Types, written, self.alloc)
                     .map_err(|_| invalid())?;

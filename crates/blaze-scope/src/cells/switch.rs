@@ -4,7 +4,6 @@ use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use crate::guarded::{Guarded, GuardedVec, guard};
 use blaze_own::{Alloc, Bump};
-use blaze_own::cap::Vec;
 
 use blaze_surface::{ScopeBuilder, ScopeView};
 
@@ -65,7 +64,7 @@ pub(crate) struct Solved<'a> {
     pub added_externs: GuardedVec<'a, (&'a str, ItemKey)>,
     /// Final `#[macro_use]` prelude in canonical expanded source order, when a macro-expanded
     /// crate-root `#[macro_use] extern crate` modified it.
-    pub final_macro_use: Option<Vec<blaze_surface::MacroUseCrate<&'a str>>>,
+    pub final_macro_use: Option<blaze_surface::MacroUsePrelude<'a, &'a str>>,
     /// D116's equality check of this crate, when the driver asked for it.
     pub decide: Option<super::DecideCheck<'a, &'a str>>,
     /// The crate's groups as the solve found them (groups.rs), written into records from the
@@ -201,7 +200,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
             // temporarily to the thread-safe `shared_alloc` ensures the ephemeral `seen`/`stack`
             // scratch inside `scope()` never touches the single-threaded `solver_alloc` frame.
             let saved_alloc = core::mem::replace(&mut c.alloc, shared_alloc);
-            let mut built_scopes: GuardedVec<'_, Option<(ItemKey, Guarded<'a, ScopeBuilder<&'a str>>, u32)>> =
+            let mut built_scopes: GuardedVec<'_, Option<(ItemKey, Guarded<'a, ScopeBuilder<'a, &'a str>>, u32)>> =
                 GuardedVec::with_capacity_in(keys.len(), solver_alloc);
             par.map(
                 keys.len(),
@@ -269,11 +268,13 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         if let Some(r) = c.member_refusal.take() {
             return Err(Unwritten::Member(r));
         }
-        let final_macro_use = c.outer.macro_use_changed.then(|| with alloc = out_alloc {
-            let mut list = Vec::<blaze_surface::MacroUseCrate<&'a str>>::with_capacity(c.macro_use.len());
+        let final_macro_use = c.outer.macro_use_changed.then(|| {
+            let mut list = blaze_surface::MacroUsePrelude::new(out_alloc);
             for slot in c.macro_use.iter() {
-                let only = slot.only.as_ref().map(|names| Vec::from_slice(names));
-                list.push(blaze_surface::MacroUseCrate { root: slot.root, only });
+                match &slot.only {
+                    Some(names) => list.push_only(slot.root, names.iter().copied()),
+                    None => list.push_all(slot.root),
+                }
             }
             list
         });
@@ -288,10 +289,9 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
     });
     match (mode, result) {
         (crate::task::Scratch::Reset, Some(res)) => res,
-        (crate::task::Scratch::Reset, None) | (crate::task::Scratch::Kept, None | Some(Err(_))) => solve_in(out_alloc),
-        (crate::task::Scratch::Kept, Some(Ok(Solved { final_macro_use: None, .. }))) => solve_in(out_alloc),
-        (crate::task::Scratch::Kept, Some(Ok(Solved { final_macro_use: Some(macro_use), .. }))) => {
-            macro_use.drop_with_each(out_alloc, out_alloc);
+        (crate::task::Scratch::Reset, None) | (crate::task::Scratch::Kept, None) => solve_in(out_alloc),
+        (crate::task::Scratch::Kept, Some(discarded)) => {
+            drop(discarded);
             solve_in(out_alloc)
         }
     }

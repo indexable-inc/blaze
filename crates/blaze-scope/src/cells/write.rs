@@ -20,7 +20,6 @@
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use blaze_own::{ABTreeMap, Alloc, blaze_int::idx};
-use blaze_own::cap::Vec;
 use blaze_surface::{AnonImport, Binding, GlobEdge, Path, ScopeBuilder, ScopeEntry, ScopeError, Site, TextualDef, TextualMark, Unresolved, UseSite};
 
 use super::{CellPlant, Cells, FragId, ItemId, ModId, NAMESPACES, Outcome, Slot, ns_at};
@@ -63,7 +62,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// Write directly into a fresh surface builder. Return the module and count of unknown named
     /// imports and globs, or `None` for a missing, foreign or unread module.
-    pub(super) fn written(&self, out: &mut ScopeBuilder<N>) -> Option<(ModId, u32)> using alloc: Alloc<'_> {
+    pub(super) fn written(&self, out: &mut ScopeBuilder<'_, N>) -> Option<(ModId, u32)> using alloc: Alloc<'_> {
         let &m = self.by_key.get(&out.module)?;
         let md = &self.modules[idx(m)];
         if md.foreign || md.unread || md.text == FragId::MAX {
@@ -221,13 +220,13 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// The whole scope of `module` as the record holds it, and how many of its imports and
     /// calls the core left outside what it follows or undecided (with one, the scope is not
     /// the answer); `None` for a key that is no module of this crate.
-    pub(crate) fn scope<'o>(&self, ix: &WriteIndex<'_, N>, module: ItemKey) -> Option<(Guarded<'o, ScopeBuilder<N>>, u32)> using alloc: Alloc<'o> {
+    pub(crate) fn scope<'o>(&self, ix: &WriteIndex<'_, N>, module: ItemKey) -> Option<(Guarded<'o, ScopeBuilder<'o, N>>, u32)> using alloc: Alloc<'o> {
         let mut storage = guard(ScopeBuilder::<N>::new(module), alloc);
         let out = &mut storage.0;
         let (m, mut unknown) = self.written(out)?;
         // The non-glob bindings met so far in tree order: a second target is `Duplicate`.
         let mut seen: ABTreeMap<'_, (Namespace, N), Def> = ABTreeMap::new_in(self.alloc);
-        let mut bind = |ns: Namespace, name: N, def: Def, scope: &mut ScopeBuilder<N>| {
+        let mut bind = |ns: Namespace, name: N, def: Def, scope: &mut ScopeBuilder<'_, N>| {
             let first = *seen.entry((ns, name)).or_insert(def);
             if first != def {
                 scope.errors.push(ScopeError::Duplicate { ns, name, first, second: def });
@@ -235,7 +234,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         };
         let path = |i: ItemId| {
             let it = &self.items[idx(i)];
-            Path { kind: it.kind, segments: Vec::from_slice(&it.segments) }
+            with alloc = alloc { Path::from_segments(it.kind, it.segments.iter().copied()) }
         };
         if let Some(rows) = ix.diagnostics.get(&m) {
             for &name in rows.bad_extern.iter() {

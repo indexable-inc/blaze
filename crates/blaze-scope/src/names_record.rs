@@ -297,7 +297,7 @@ pub(crate) mod plant {
 #[cfg(test)]
 fn write_planted<'a>(
     module: ItemKey,
-    scope: &ScopeBuilder<&str>,
+    scope: &ScopeBuilder<'_, &str>,
     done: &mut bool,
     scratch: &mut RecordBytes<'a>,
     out: &mut RecordBytes<'_>,

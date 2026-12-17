@@ -189,7 +189,7 @@ pub struct DepScope<'a> {
     pub proc_key: Option<CrateItemKey>,
     /// Every other crate its scopes name an item of, near or far, sorted.
     pub reaches: GuardedVec<'a, CrateItemKey>,
-    pub scopes: HashMap<ItemKey, Guarded<'a, ScopeBuilder<&'a str>>, Alloc<'a>>,
+    pub scopes: HashMap<ItemKey, Guarded<'a, ScopeBuilder<'a, &'a str>>, Alloc<'a>>,
     pub chains: HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>>,
     pub enums: HashMap<ItemKey, GuardedVec<'a, Variant<&'a str>>, Alloc<'a>>,
     pub macros: HashMap<ItemKey, MacroSrc<'a>, Alloc<'a>>,
@@ -856,7 +856,7 @@ impl<'b> ReachList<'b> {
         }
     }
 
-    fn add_scope(&mut self, scope: &ScopeBuilder<&str>, own: [u8; 8], built: &Built<'_, '_>) {
+    fn add_scope(&mut self, scope: &ScopeBuilder<'_, &str>, own: [u8; 8], built: &Built<'_, '_>) {
         for entry in scope.bindings.iter() {
             self.add(entry.binding.def.key, own, built);
         }
@@ -869,13 +869,13 @@ impl<'b> ReachList<'b> {
     }
 }
 
-fn clone_path_in<N: Copy>(p: &blaze_surface::Path<N>) -> blaze_surface::Path<N> using alloc: Alloc<'_> {
-    blaze_surface::Path { kind: p.kind, segments: Vec::from_slice(&p.segments) }
+fn clone_path_in<'alloc, N: Copy>(p: &blaze_surface::Path<'_, N>) -> blaze_surface::Path<'alloc, N> using alloc: Alloc<'alloc> {
+    blaze_surface::Path::from_segments(p.kind, p.segments.iter().copied())
 }
 
-fn clone_scope_error_in<N: Copy>(
-    err: &blaze_surface::ScopeError<N, blaze_surface::Path<N>>,
-) -> blaze_surface::ScopeError<N, blaze_surface::Path<N>> using alloc: Alloc<'_> {
+fn clone_scope_error_in<'alloc, N: Copy>(
+    err: &blaze_surface::ScopeError<N, blaze_surface::Path<'_, N>>,
+) -> blaze_surface::ScopeError<N, blaze_surface::Path<'alloc, N>> using alloc: Alloc<'alloc> {
     use blaze_surface::ScopeError;
     match *err {
         ScopeError::Import { site, ref path, segment, why } => ScopeError::Import { site, path: clone_path_in(path), segment, why },

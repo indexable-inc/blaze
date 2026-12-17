@@ -697,7 +697,7 @@ fn a_stalled_outside_call_is_marked_before_the_stall() {
     let mut w = World::new();
     let root = w.root(1, Edition::E2021);
     let other = w.root(5, Edition::E2021);
-    with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(other)); };
+    w.cr(root).macro_use.push_all(other);
     let m = w.module(root, "m", V::Pub);
     w.glob(m, "self::k", V::Priv);
     let call = w.call(m, "mx", crate::CallShape::FnLike);
@@ -1021,10 +1021,9 @@ fn a_path_into_a_dependency_reads_its_decided_names() {
     let b = w.module(root, "b", V::Pub);
     w.glob(b, "e::m", V::Pub);
     w.use_as(b, "self::T", "T2", V::Pub);
-    w.use_as(b, "x::m::S", "S3", V::Pub);
+    w.use_as(b, "m::S", "S3", V::Pub);
     let u = w.decls.get_mut(&b).and_then(|d| d.0.uses.last_mut()).expect("the use just written");
     u.path.kind = crate::PathKind::DollarCrate(crate::tests::crate_key(2));
-    u.path.segments.remove_shift(0);
     let ok = with_dep(&w, root, dep, CellPlant::None);
     assert_eq!(named_def(outcome(&ok, root, 0), Namespace::Types), Some(s));
     assert_eq!(outcome(&ok, root, 1), Outcome::Failed(Unresolved::Private));
@@ -1053,7 +1052,7 @@ fn the_macro_use_prelude_reads_the_dependencys_exports() {
     let mac = w.rules_with(dep, "mac", true);
     with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("mac", mac, crate::MacroShapes::FN_LIKE)); };
     w.dep(root, "e", dep);
-    with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
+    w.cr(root).macro_use.push_all(dep);
     let call = w.call(root, "mac", crate::CallShape::FnLike);
     let nope = w.call(root, "nope", crate::CallShape::FnLike);
     let isolated = w.module_with(root, "isolated", V::Priv, false, true);
@@ -1067,7 +1066,7 @@ fn the_macro_use_prelude_reads_the_dependencys_exports() {
     // Only the earlier dependency is held. The later one might shadow its macro.
     let later = w.root(3, Edition::E2021);
     w.dep(root, "later", later);
-    with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(later)); }
+    w.cr(root).macro_use.push_all(later);
     let partial = with_dep(&w, root, dep, CellPlant::None);
     assert_eq!(partial.call_outcome(call), Some(Outcome::Outside));
 }
@@ -1536,7 +1535,7 @@ fn u32_depth_does_not_saturate_at_u16_max() {
     with alloc = alloc {
         decls.0.calls.push(crate::MacroCallDecl {
             call: call_key,
-            path: crate::Path { kind: crate::PathKind::Plain, segments: blaze_own::cap::Vec::from_slice(&["m"]) },
+            path: crate::Path::from_segments(crate::PathKind::Plain, ["m"]),
             kind: crate::CallShape::FnLike,
             role: blaze_surface::CallRole::Call,
             item: None,
@@ -1956,7 +1955,7 @@ fn a_call_reads_only_its_own_sub_namespace() {
 /// The written scope of module `m` of the crate `root` is the root of, the core planted with
 /// `plant` and run forward or `backward` (items evaluated, and so calls expanded, from the last
 /// id first).
-fn written_scope(w: &World, root: ItemKey, m: ItemKey, plant: CellPlant, backward: bool) -> Guarded<'static, ScopeBuilder<N>> {
+fn written_scope(w: &World, root: ItemKey, m: ItemKey, plant: CellPlant, backward: bool) -> Guarded<'static, ScopeBuilder<'static, N>> {
     w.expanded.borrow_mut().clear();
     let mut c = Cells::load_planted(w, root, None, plant, Alloc::global()).expect("the load");
     c.backward = backward;
@@ -1971,7 +1970,7 @@ fn written_scope(w: &World, root: ItemKey, m: ItemKey, plant: CellPlant, backwar
 }
 
 /// The names of the `WiderReexport` errors among `errors`, in their order.
-fn wider_names(errors: &[blaze_surface::ScopeError<N, blaze_surface::Path<N>>]) -> Vec<N> {
+fn wider_names(errors: &[blaze_surface::ScopeError<N, blaze_surface::Path<'_, N>>]) -> Vec<N> {
     errors
         .iter()
         .filter_map(|e| match e {
@@ -2048,7 +2047,7 @@ fn macro_exports_are_in_text_order_whatever_the_expansion_order() {
     w.rules_with(c1, "p", true);
     let c2 = w.call(root, "x::m", crate::CallShape::FnLike);
     w.rules_with(c2, "q", true);
-    let names = |s: &Guarded<'static, ScopeBuilder<N>>| s.0.macro_exports.iter().map(|d| d.name).collect::<Vec<N>>();
+    let names = |s: &Guarded<'static, ScopeBuilder<'static, N>>| s.0.macro_exports.iter().map(|d| d.name).collect::<Vec<N>>();
     let fwd = written_scope(&w, root, root, CellPlant::None, false);
     let bwd = written_scope(&w, root, root, CellPlant::None, true);
     assert_eq!(names(&fwd), ["s", "sb", "p", "q"], "forward");
@@ -2083,7 +2082,7 @@ fn a_blocks_call_reads_its_modules_named_import_before_the_prelude() {
         with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("format", format, crate::MacroShapes::FN_LIKE)); };
         with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("other", other, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "e", dep);
-        with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
+        w.cr(root).macro_use.push_all(dep);
         if renamed {
             w.use_as(root, "e::other", "format", V::Priv);
         }
@@ -2197,7 +2196,7 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE)); };
         with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "e", dep);
-        with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
+        w.cr(root).macro_use.push_all(dep);
         w.use_as(root, "e::pretty_assert_eq", "assert_eq", V::Priv);
 
         let unrelated = w.module(root, "unrelated", V::Pub);
@@ -2223,7 +2222,7 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE)); };
         with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "e", dep);
-        with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
+        w.cr(root).macro_use.push_all(dep);
         w.use_as(root, "e::pretty_assert_eq", "assert_eq", V::Priv);
         w.item(root, "MyEnum", Namespace::Types, crate::DefKind::Enum, V::Pub);
 
@@ -2246,7 +2245,7 @@ fn a_blocks_call_with_unrelated_glob_reads_its_modules_named_import_before_the_p
         with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("assert_eq", std_assert, crate::MacroShapes::FN_LIKE)); };
         with alloc = Alloc::global() { w.cr(dep).macro_exports.push(("pretty_assert_eq", pretty_assert, crate::MacroShapes::FN_LIKE)); };
         w.dep(root, "e", dep);
-        with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep)); };
+        w.cr(root).macro_use.push_all(dep);
 
         let bar = w.module(root, "bar", V::Pub);
         w.use_as(bar, "e::pretty_assert_eq", "assert_eq", V::Pub);
@@ -2303,7 +2302,7 @@ fn macro2_at_dep_root_is_excluded_from_macro_use_prelude() {
 
     w.dep(root, "other", other);
     w.dep(root, "std_like", std_like);
-    with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(std_like)); };
+    w.cr(root).macro_use.push_all(std_like);
     w.cr(root).head.prelude = Some(std_prelude);
 
     let parent = w.module(root, "parent", V::Priv);
@@ -2594,7 +2593,7 @@ fn macro_expanded_macro_use_outer_shadowing_order_and_allowlist_forward_and_back
         w.dep(root, "dep1", dep1);
         w.dep(root, "dep2", dep2);
         // Root-text `#[macro_use] extern crate dep2;` is preloaded in `CrateRoot` AND present in root decls after `emit_dep1!`.
-        with alloc = Alloc::global() { w.cr(root).macro_use.push(crate::MacroUseCrate::all(dep2)); };
+        w.cr(root).macro_use.push_all(dep2);
 
         w.rules(root, "emit_dep1");
         let emit1 = w.call(root, "emit_dep1", crate::CallShape::FnLike);

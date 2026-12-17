@@ -157,7 +157,7 @@ pub(crate) struct Encoded<'b> {
 }
 
 type Halves<'b> = (Option<Encoded<'b>>, Option<Encoded<'b>>);
-type Builder<'s> = &'s ScopeBuilder<&'s str>;
+type Builder<'s> = &'s ScopeBuilder<'s, &'s str>;
 
 pub(crate) fn parallel_encoding<'b>(opts: &ResolveOpts<'b>, modules: usize) -> Option<Bump<'b>> {
     opts.parallel_bump.filter(|_| cfg!(feature = "parallel") && opts.par_workers > 1 && modules >= 16)
@@ -1249,7 +1249,7 @@ impl<'a> ExportsScope<'a> {
 /// A finished scope as a read finds it: a working form's (a module of this fill, a crate held
 /// whole, the decoded control form) or a dependency's exports record's, read in place.
 pub enum ScopeOf<'h, N> {
-    Built(&'h ScopeBuilder<N>),
+    Built(&'h ScopeBuilder<'h, N>),
     Exports(ExportsScope<'h>),
 }
 

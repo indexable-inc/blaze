@@ -30,7 +30,7 @@ use crate::kind::{
     WrittenVisTag, check_byte_enum,
 };
 use crate::path::{
-    ExternTarget, MacroUse, MacroUseTag, NameListView, Path, PathRow, PathTable, PathView, Paths,
+    ExternTarget, MacroUse, MacroUseTag, NameList, NameListView, Path, PathRow, PathTable, PathView, Paths,
     Rename, RenameTag, UseForm,
 };
 
@@ -131,49 +131,36 @@ unsafe impl<N: Portable> Portable for ModuleInfo<N> {}
 /// [`DeclsBuilder::write`] writes it as a [`ModuleDecls`] record and [`DeclsBuilder::from`]
 /// reads it back, equal.
 ///
-/// Use one live allocator for growth and teardown of all fields, including
-/// visibility paths, use paths, macro calls and extern macro allowlists.
+/// Grow and release the outer columns with one allocator. Paths and
+/// macro allowlists retain their own grants when moved into a declaration.
 #[blaze::linear]
 #[derive(PartialEq, Debug)]
-pub struct DeclsBuilder<N> {
-    pub items: Vec<DeclaredItem<N, Path<N>>>,
-    pub mods: Vec<ChildModDecl<N, Path<N>>>,
-    pub uses: Vec<UseDecl<N, Path<N>>>,
-    pub extern_crates: Vec<ExternCrateDecl<N, Path<N>, Vec<N>>>,
+pub struct DeclsBuilder<'alloc, N> {
+    pub items: Vec<DeclaredItem<N, Path<'alloc, N>>>,
+    pub mods: Vec<ChildModDecl<N, Path<'alloc, N>>>,
+    pub uses: Vec<UseDecl<N, Path<'alloc, N>>>,
+    pub extern_crates: Vec<ExternCrateDecl<N, Path<'alloc, N>, NameList<'alloc, N>>>,
     pub macro_rules: Vec<MacroRulesDecl<N>>,
-    pub calls: Vec<MacroCallDecl<Path<N>>>,
+    pub calls: Vec<MacroCallDecl<Path<'alloc, N>>>,
 }
 
-impl<N> DropWith<Alloc<'_>> for DeclsBuilder<N> {
+impl<N> DropWith<Alloc<'_>> for DeclsBuilder<'_, N> {
     fn drop_with(self, alloc: Alloc<'_>) {
-        let release_vis = |vis: WrittenVis<Path<N>>| {
-            if let Some(path) = vis.split().1 {
-                path.drop_with(alloc);
-            }
-        };
-        self.items.drop_with_fn(alloc, |item| release_vis(item.vis));
-        self.mods.drop_with_fn(alloc, |child| release_vis(child.vis));
-        self.uses.drop_with_fn(alloc, |leaf| {
-            leaf.path.drop_with(alloc);
-            release_vis(leaf.vis);
-        });
-        self.extern_crates.drop_with_fn(alloc, |decl| {
-            release_vis(decl.vis);
-            if let MacroUse::Only(names) = decl.macro_use {
-                names.drop_with(alloc);
-            }
-        });
+        self.items.drop_with(alloc);
+        self.mods.drop_with(alloc);
+        self.uses.drop_with(alloc);
+        self.extern_crates.drop_with(alloc);
         self.macro_rules.drop_with(alloc);
-        self.calls.drop_with_fn(alloc, |call| call.path.drop_with(alloc));
+        self.calls.drop_with(alloc);
     }
 }
 
 /// What a macro call's expansion adds to its module: the same shape as the module's own text.
-pub type ExpandedDecls<N> = DeclsBuilder<N>;
+pub type ExpandedDecls<'alloc, N> = DeclsBuilder<'alloc, N>;
 
-impl<N> DeclsBuilder<N> {
+impl<N> DeclsBuilder<'_, N> {
     /// Nothing declared.
-    pub fn new() -> DeclsBuilder<N> {
+    pub fn new() -> Self {
         DeclsBuilder {
             items: Vec::new(),
             mods: Vec::new(),
@@ -432,7 +419,7 @@ pub(crate) const NO_TEXT: Text = Text { at: 0, len: 0 };
 /// A written visibility as a row holds it: its byte and its path's row, [`NONE`] for none.
 pub(crate) fn vis_row<'id, N: AsRef<str>>(
     cx: &BrandedAlloc<'id, Alloc<'_>>,
-    vis: &WrittenVis<Path<N>>,
+    vis: &WrittenVis<Path<'_, N>>,
     paths: &mut PathTable<'id>,
     strings: &mut Strings<'_>,
     table: &'static str,
@@ -477,7 +464,7 @@ fn text_or_none<N: AsRef<str>>(name: Option<&N>, strings: &mut Strings<'_>) -> R
     }
 }
 
-impl<N: AsRef<str>> DeclsBuilder<N> {
+impl<N: AsRef<str>> DeclsBuilder<'_, N> {
     /// The [`ModuleDecls`] record of `module`, whose place is `info`, in `alloc`.
     pub fn write<'b>(
         &self,
@@ -608,10 +595,10 @@ impl<N: AsRef<str>> DeclsBuilder<N> {
     }
 }
 
-impl<'a> DeclsBuilder<&'a str> {
+impl<'alloc, 'a> DeclsBuilder<'alloc, &'a str> {
     /// The working form of a [`ModuleDecls`] record, its names borrowed from the record, in
     /// `alloc`: equal to the builder that wrote it.
-    pub fn from(view: &ModuleDeclsView<'a>) -> DeclsBuilder<&'a str> using alloc: Alloc<'_> {
+    pub fn from(view: &ModuleDeclsView<'a>) -> Self using alloc: Alloc<'alloc> {
         let path = |p: PathView<'a>| with alloc = alloc { p.to_path() };
         let mut out = LinearGuard::new(DeclsBuilder::new(), |builder| builder.drop_with(alloc));
         out.items.extend_from_iter(view.items().map(|it| DeclaredItem { name: it.name, ns: it.ns, def: it.def, vis: it.vis.map(path) }));
@@ -627,11 +614,7 @@ impl<'a> DeclsBuilder<&'a str> {
             target: ec.target,
             rename: ec.rename,
             vis: ec.vis.map(path),
-            macro_use: ec.macro_use.map(|list| with alloc = alloc {
-                let mut names = LinearGuard::new(Vec::new(), |names: Vec<&'a str>| names.drop_with(alloc));
-                names.extend_from_iter(list.iter());
-                LinearGuard::dismiss(names)
-            }),
+            macro_use: ec.macro_use.map(|list| NameList::from_iter_in(list.iter(), alloc)),
             pos: ec.pos,
         }));
         out.macro_rules.extend_from_iter(view.macro_rules());

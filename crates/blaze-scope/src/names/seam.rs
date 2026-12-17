@@ -82,7 +82,7 @@ pub fn variant_in<N: Name>(variants: &[Variant<N>], name: N) -> Option<VariantHi
     variants.iter().find(|v| v.name.as_ref() == name.as_ref()).map(|v| VariantHit { key: v.key, record: v.record })
 }
 
-impl<'w, N: Name> ScopeRead<'w, N> for &'w ScopeBuilder<N> {
+impl<'w, N: Name> ScopeRead<'w, N> for &'w ScopeBuilder<'_, N> {
     fn get(self, ns: Namespace, name: N) -> Result<Option<Binding>, super::Why> {
         Ok(ScopeBuilder::get(self, ns, name).copied())
     }
@@ -171,7 +171,7 @@ impl<'w, N: Name> ScopeRead<'w, N> for ScopeView<'w> {
     }
 }
 
-impl<'w, N: Name> RootRead<N> for &'w CrateRootBuilder<N> {
+impl<'w, N: Name> RootRead<N> for &'w CrateRootBuilder<'_, N> {
     fn head(self) -> CrateRootHead {
         self.head
     }

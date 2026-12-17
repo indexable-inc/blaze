@@ -9,10 +9,10 @@ use std::vec::Vec;
 use std::{format, vec};
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{Alloc, Bump, Erased, cap::Vec as CapVec};
+use blaze_own::{Alloc, Bump, Erased};
 use crate::guarded::{Guarded, guard};
 use blaze_sim::Tape;
-use blaze_surface::SurfaceError;
+use blaze_surface::{NameList, SurfaceError};
 
 use crate::{
     CallShape, ChildModDecl, CrateRootBuilder, CrateRootHead, DeclaredItem, DeclsBuilder,
@@ -162,7 +162,7 @@ fn expansion_roots(krate: &crate::resolve::CrateNames<'_>) -> Vec<CrateItemKey> 
 }
 
 /// A scope error as the machine makes it in the tests.
-pub(crate) type Error = ScopeError<N, Path<N>>;
+pub(crate) type Error = ScopeError<N, Path<'static, N>>;
 
 /// A visibility as a test writes it.
 #[derive(Clone, Copy, Debug)]
@@ -175,7 +175,7 @@ pub(crate) enum V {
 }
 
 impl V {
-    fn decl(self) -> WrittenVis<Path<N>> {
+    fn decl(self) -> WrittenVis<Path<'static, N>> {
         match self {
             V::Priv => WrittenVis::Private,
             V::Pub => WrittenVis::Pub,
@@ -187,35 +187,25 @@ impl V {
 }
 
 /// `a::b`, `crate::a`, `self::a`, `super::super::a`, `::a`, as a path.
-pub(crate) fn path(text: &'static str) -> Path<N> {
-    let (abs, rest) = match text.strip_prefix("::") {
-        Some(rest) => (true, rest),
-        None => (false, text),
+pub(crate) fn path(text: &'static str) -> Path<'static, N> {
+    let mut segments = text.split("::").filter(|s| !s.is_empty()).peekable();
+    let kind = if text.starts_with("::") {
+        PathKind::Abs
+    } else if segments.next_if_eq(&"crate").is_some() {
+        PathKind::Crate
+    } else if segments.next_if_eq(&"self").is_some() {
+        PathKind::SelfMod
+    } else if segments.next_if_eq(&"super").is_some() {
+        let mut depth = 1u8;
+        while segments.next_if_eq(&"super").is_some() {
+            assert!(depth < u8::MAX, "a test path of few supers");
+            depth += 1;
+        }
+        PathKind::Super(depth)
+    } else {
+        PathKind::Plain
     };
-    let mut segments = CapVec::new();
-    with alloc = Alloc::global() { segments.extend_from_iter(rest.split("::").filter(|s| !s.is_empty())); }
-    if abs {
-        return Path { kind: PathKind::Abs, segments };
-    }
-    let kind = match segments.first().copied() {
-        Some("crate") => {
-            segments.remove_shift(0);
-            PathKind::Crate
-        }
-        Some("self") => {
-            segments.remove_shift(0);
-            PathKind::SelfMod
-        }
-        Some("super") => {
-            let n = segments.iter().take_while(|s| **s == "super").count();
-            let len = segments.len();
-            segments.copy_within(n.., 0);
-            segments.truncate(len - n);
-            PathKind::Super(u8::try_from(n).expect("a test path of few supers"))
-        }
-        Some(_) | None => PathKind::Plain,
-    };
-    Path { kind, segments }
+    with alloc = Alloc::global() { Path::from_segments(kind, segments) }
 }
 
 /// The records of a few crates, written by the tests.
@@ -223,8 +213,8 @@ pub(crate) struct World {
     pub(crate) modules: BTreeMap<ItemKey, ModuleInfo<N>>,
     blocks: BTreeSet<ItemKey>,
     /// The module text of each module, and the expansion of each call.
-    pub(crate) decls: BTreeMap<ItemKey, Guarded<'static, DeclsBuilder<N>>>,
-    pub(crate) roots: BTreeMap<CrateItemKey, Guarded<'static, CrateRootBuilder<N>>>,
+    pub(crate) decls: BTreeMap<ItemKey, Guarded<'static, DeclsBuilder<'static, N>>>,
+    pub(crate) roots: BTreeMap<CrateItemKey, Guarded<'static, CrateRootBuilder<'static, N>>>,
     /// Each call's module.
     pub(crate) owner: BTreeMap<ItemKey, ItemKey>,
     pub(crate) pos: BTreeMap<ItemKey, u32>,
@@ -277,7 +267,7 @@ impl World {
         at.crate_prefix()[0]
     }
 
-    fn d(&mut self, at: ItemKey) -> &mut DeclsBuilder<N> {
+    fn d(&mut self, at: ItemKey) -> &mut DeclsBuilder<'static, N> {
         &mut self.decls.get_mut(&at).expect("a test writes into a module or a call it made").0
     }
 
@@ -304,7 +294,7 @@ impl World {
             recursion_limit: u32::from(crate::RECURSION_LIMIT),
             prelude: None,
         };
-        let mut cr = guard(CrateRootBuilder::new(head), Alloc::global());
+        let mut cr = guard(CrateRootBuilder::new(head, Alloc::global()), Alloc::global());
         // Built-in attributes only: `derive` and `test` are the prelude's attribute macros
         // (blaze_surface::builtin_attrs), never in the built-in attribute scope.
         with alloc = Alloc::global() { cr.0.builtin_attrs.extend_from_slice(&["inline"]); }
@@ -313,7 +303,7 @@ impl World {
     }
 
     /// The crate-root record of the crate `root` is the root of.
-    pub(crate) fn cr(&mut self, root: ItemKey) -> &mut CrateRootBuilder<N> {
+    pub(crate) fn cr(&mut self, root: ItemKey) -> &mut CrateRootBuilder<'static, N> {
         let krate = self.modules[&root].krate;
         &mut self.roots.get_mut(&krate).expect("a crate made by `root`").0
     }
@@ -401,7 +391,7 @@ impl World {
     pub(crate) fn extern_crate_macro_use_only(&mut self, at: ItemKey, target: ExternTarget<N>, rename: Rename<N>, vis: V, names: &[N]) {
         let pos = self.next_pos(at);
         with alloc = Alloc::global() {
-            let list = CapVec::from_slice(names);
+            let list = NameList::from_iter_in(names.iter().copied(), Alloc::global());
             self.d(at).extern_crates.push(ExternCrateDecl { target, rename, vis: vis.decl(), macro_use: crate::MacroUse::Only(list), pos });
         }
     }
@@ -460,7 +450,7 @@ impl ScopeFacts for World {
         self.modules.get(&module).copied().ok_or(SurfaceError::NoRecord { fact: "ModuleDecls", item: module })
     }
 
-    fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<N>) -> R) -> Result<R, SurfaceError> {
+    fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<'_, N>) -> R) -> Result<R, SurfaceError> {
         let missing = SurfaceError::NoRecord { fact: "ModuleDecls", item: module };
         if self.owner.contains_key(&module) {
             return Err(missing);
@@ -468,11 +458,11 @@ impl ScopeFacts for World {
         self.decls.get(&module).map(|d| f(&d.0)).ok_or(missing)
     }
 
-    fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<N>) -> R) -> Result<R, SurfaceError> {
+    fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<'_, N>) -> R) -> Result<R, SurfaceError> {
         self.roots.get(&krate).map(|root| f(&root.0)).ok_or(SurfaceError::NoCrateRecord { fact: "CrateRoot", krate })
     }
 
-    fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&DeclsBuilder<N>>) -> R) -> Result<R, SurfaceError> {
+    fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&DeclsBuilder<'_, N>>) -> R) -> Result<R, SurfaceError> {
         if !self.expanded.borrow().contains(&call) {
             return Ok(f(None));
         }
@@ -515,7 +505,7 @@ pub(crate) struct Solved {
 }
 
 impl Solved {
-    pub(crate) fn scope(&self, m: ItemKey) -> &ScopeBuilder<N> {
+    pub(crate) fn scope(&self, m: ItemKey) -> &ScopeBuilder<'static, N> {
         &self.by[&m].scope.0
     }
 
@@ -585,9 +575,9 @@ pub(crate) fn same(a: &Result<Solved, String>, b: &Result<Solved, String>) -> Re
 }
 
 /// The first parts of two scopes that differ, each on its own line.
-fn scope_diff(a: &ScopeBuilder<N>, b: &ScopeBuilder<N>) -> String {
+fn scope_diff(a: &ScopeBuilder<'_, N>, b: &ScopeBuilder<'_, N>) -> String {
     let mut out = String::new();
-    let only = |x: &ScopeBuilder<N>, y: &ScopeBuilder<N>| -> Vec<String> {
+    let only = |x: &ScopeBuilder<'_, N>, y: &ScopeBuilder<'_, N>| -> Vec<String> {
         let mut v: Vec<String> =
             x.bindings.iter().filter(|e| !y.bindings.contains(e)).map(|e| format!("{} {:?}: {:?}", e.name, e.ns, e.binding)).collect();
         v.extend(x.errors.iter().filter(|e| !y.errors.contains(e)).map(|e| format!("error {e:?}")));

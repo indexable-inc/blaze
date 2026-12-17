@@ -7,7 +7,7 @@ use crate::guarded::Guarded;
 /// A module's finished scope.
 #[derive(Debug)]
 pub struct Resolved<'a, N> {
-    pub scope: Guarded<'a, ScopeBuilder<N>>,
+    pub scope: Guarded<'a, ScopeBuilder<'a, N>>,
 }
 
 impl<N: PartialEq> PartialEq for Resolved<'_, N> {

@@ -254,8 +254,8 @@ fn resolve<'a>(
         let column = marks?;
         column.mark_at(crate::expansion_origins::offset_in(column.text, segment)?)
     };
-    let parsed = guard(parse_path_marked(path, names.key, &mark, alloc)?, alloc);
-    let written = Written { kind: parsed.0.kind, segments: &parsed.0.segments };
+    let parsed = parse_path_marked(path, names.key, &mark, alloc)?;
+    let written = Written { kind: parsed.kind, segments: &parsed.segments };
     let len = written.segments.len();
     Some(crate::attr_values::type_path(names, built, module, written, alloc).map(|hit| (hit, len)))
 }

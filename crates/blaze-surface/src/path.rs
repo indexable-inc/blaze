@@ -156,29 +156,68 @@ impl PathKind {
     }
 }
 
-/// A path as written: how it begins and its segments. `N` is a segment's name: `&str` read
-/// from a record, an interned symbol or a test's `&'static str` in a working form.
-/// Grow and release `segments` with its original allocator, including when
-/// transferring this path to a builder.
-#[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
-pub struct Path<N> {
-    pub kind: PathKind,
-    pub segments: Vec<N>,
+/// A path's segments or an extern crate's selective macro imports. Lists can
+/// move between builders, so each retains the grant that owns its storage.
+pub struct NameList<'alloc, N> {
+    names: Vec<N>,
+    alloc: Alloc<'alloc>,
 }
 
-impl<N> DropWith<Alloc<'_>> for Path<N> {
-    fn drop_with(self, alloc: Alloc<'_>) {
-        self.segments.drop_with(alloc);
+impl<'alloc, N> NameList<'alloc, N> {
+    pub fn from_iter_in(names: impl IntoIterator<Item = N>, alloc: Alloc<'alloc>) -> Self {
+        let mut list = Self { names: Vec::new(), alloc };
+        with alloc = alloc { list.names.extend_from_iter(names); }
+        list
+    }
+
+    pub fn as_slice(&self) -> &[N] {
+        self.names.as_slice()
+    }
+
+    pub fn push(&mut self, name: N) {
+        with alloc = self.alloc { self.names.push(name); }
     }
 }
 
-impl<N> Path<N> {
-    /// Collect the segments directly into the working path's public column.
-    pub(crate) fn from_segments(kind: PathKind, segments: impl IntoIterator<Item = N>) -> Self using alloc: Alloc<'_> {
-        let mut names = LinearGuard::new(Vec::new(), |names: Vec<N>| names.drop_with(alloc));
-        names.extend_from_iter(segments);
-        Path { kind, segments: LinearGuard::dismiss(names) }
+impl<N> Drop for NameList<'_, N> {
+    fn drop(&mut self) {
+        with alloc = self.alloc { self.names.clear_and_free(); }
+    }
+}
+
+impl<N> core::ops::Deref for NameList<'_, N> {
+    type Target = [N];
+
+    fn deref(&self) -> &[N] {
+        self.as_slice()
+    }
+}
+
+impl<N: PartialEq> PartialEq for NameList<'_, N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<N: Eq> Eq for NameList<'_, N> {}
+
+impl<N: fmt::Debug> fmt::Debug for NameList<'_, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+/// A path as written: how it begins and its segments. `N` is a segment's name: `&str` read
+/// from a record, an interned symbol or a test's `&'static str` in a working form.
+#[derive(PartialEq, Eq, Debug)]
+pub struct Path<'alloc, N> {
+    pub kind: PathKind,
+    pub segments: NameList<'alloc, N>,
+}
+
+impl<'alloc, N> Path<'alloc, N> {
+    pub fn from_segments(kind: PathKind, segments: impl IntoIterator<Item = N>) -> Self using alloc: Alloc<'alloc> {
+        Path { kind, segments: NameList::from_iter_in(segments, alloc) }
     }
 }
 
@@ -506,7 +545,7 @@ impl<'id> PathTable<'id> {
     pub(crate) fn push<N: AsRef<str>>(
         &mut self,
         cx: &BrandedAlloc<'id, Alloc<'_>>,
-        path: &Path<N>,
+        path: &Path<'_, N>,
         strings: &mut Strings<'_>,
         table: &'static str,
     ) -> Result<u32, BuildError> {
@@ -525,7 +564,7 @@ impl<'id> PathTable<'id> {
     pub(crate) fn push_opt<N: AsRef<str>>(
         &mut self,
         cx: &BrandedAlloc<'id, Alloc<'_>>,
-        path: Option<&Path<N>>,
+        path: Option<&Path<'_, N>>,
         strings: &mut Strings<'_>,
         table: &'static str,
     ) -> Result<u32, BuildError> {
@@ -631,7 +670,7 @@ impl<'a> PathView<'a> {
     }
 
     /// The path as a working form, its segments borrowed from the record, in `alloc`.
-    pub fn to_path(&self) -> Path<&'a str> using alloc: Alloc<'_> {
+    pub fn to_path<'alloc>(&self) -> Path<'alloc, &'a str> using alloc: Alloc<'alloc> {
         Path::from_segments(self.kind, self.segments())
     }
 }

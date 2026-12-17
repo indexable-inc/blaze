@@ -8,7 +8,6 @@ use std::format;
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::{Alloc, DropWith, LinearGuard};
-use blaze_own::cap::Vec;
 
 use crate::scratch::ScratchVec;
 use blaze_sim::{Broke, Config, Tape};
@@ -18,8 +17,7 @@ use crate::{
     AmbiguityKind, AnonImport, Binding, BindingState, BuildError, CallRole, CallShape, ChildModDecl,
     CrateRootBuilder, CrateRootHead, CrateRootView, DeclaredItem, DeclsBuilder, Def, DefKind, Dep,
     Edition, ExternCrateDecl, ExternTarget, MacroCallDecl, MacroRulesDecl, MacroShapes, MacroUse,
-    MacroUseCrate, ModuleDeclsView,
-    ModuleInfo, Origin, Path, PathKind, Rename, ScopeBuilder, ScopeEntry, ScopeError, ScopeView,
+    ModuleDeclsView, ModuleInfo, NameList, Origin, Path, PathKind, Rename, ScopeBuilder, ScopeEntry, ScopeError, ScopeView,
     Site, TextualDef, TextualMark, Unresolved, UseDecl, UseForm, UseSite, Visibility, WrittenVis,
 };
 
@@ -143,7 +141,7 @@ fn the_oracle_catches_an_unsorted_scope() {
 }
 
 /// A drawn path of every kind.
-fn path(tape: &Tape) -> Path<&'static str> using alloc: Alloc<'_> {
+fn path<'alloc>(tape: &Tape) -> Path<'alloc, &'static str> using alloc: Alloc<'alloc> {
     let kind = match tape.below(6, "path kind") {
         0 => PathKind::Plain,
         1 => PathKind::Crate,
@@ -165,7 +163,7 @@ fn site(tape: &Tape) -> UseSite {
 
 /// A drawn scope with every list filled: bindings, an error of each shape, textual
 /// definitions, marks, traits and expanded `#[macro_export]`s.
-fn full_scope(tape: &Tape) -> ScopeBuilder<&'static str> using alloc: Alloc<'_> {
+fn full_scope<'alloc>(tape: &Tape) -> ScopeBuilder<'alloc, &'static str> using alloc: Alloc<'alloc> {
     let mut out = LinearGuard::new(ScopeBuilder::new(key(200)), |builder| builder.drop_with(alloc));
     out.bindings.extend_from_slice(&bindings(tape));
     for _ in 0..tape.below(6, "errors") {
@@ -292,9 +290,8 @@ fn module_decls_round_trip_in_source_order() {
                 0 => MacroUse::None,
                 1 => MacroUse::All,
                 2.. => {
-                    let mut names = LinearGuard::new(Vec::new(), |names: Vec<&'static str>| names.drop_with(heap));
-                    names.extend_from_iter((0..tape.below(3, "macro_use_names")).map(|_| name(tape)));
-                    MacroUse::Only(LinearGuard::dismiss(names))
+                    let names = (0..tape.below(3, "macro_use_names")).map(|_| name(tape));
+                    MacroUse::Only(NameList::from_iter_in(names, heap))
                 }
             };
             decls.extern_crates.push(ExternCrateDecl { target, rename: rename(tape), vis: written(tape), macro_use, pos: 15 });
@@ -330,6 +327,40 @@ fn module_decls_round_trip_in_source_order() {
 }
 
 #[test]
+fn moved_names_keep_their_allocator_across_declarations_and_errors() {
+    let heap = blaze_own::testing::heap().alloc();
+    let names = blaze_own::Erased::new(blaze_own::testing::Counting::new(heap));
+    let path = || with alloc = names.handle() { Path::from_segments(PathKind::Crate, ["m"]) };
+    with alloc = heap {
+        let mut scope = LinearGuard::new(ScopeBuilder::new(key(1)), |scope| scope.drop_with(heap));
+        {
+            let mut decls = LinearGuard::new(DeclsBuilder::new(), |decls| decls.drop_with(heap));
+            decls.items.push(DeclaredItem {
+                name: "m", ns: crate::Namespace::Types, def: Def::module(key(2)), vis: WrittenVis::In(path()),
+            });
+            decls.mods.push(ChildModDecl {
+                name: "m", module: key(2), vis: WrittenVis::In(path()), macro_use: false, pos: 0,
+            });
+            decls.uses.push(UseDecl { path: path(), leaf: UseForm::Glob, vis: WrittenVis::In(path()), pos: 1 });
+            decls.extern_crates.push(ExternCrateDecl {
+                target: ExternTarget::Dep("dep"), rename: Rename::Same, vis: WrittenVis::In(path()),
+                macro_use: MacroUse::Only(NameList::from_iter_in(["mac"], names.handle())), pos: 2,
+            });
+            decls.calls.push(MacroCallDecl {
+                call: key(3), path: path(), kind: CallShape::FnLike, pos: 3, item: None, role: CallRole::Call,
+            });
+            let Some(call) = decls.calls.last_mut() else { panic!("missing macro call") };
+            let mut moved = core::mem::replace(&mut call.path, path());
+            moved.segments.push("mac");
+            scope.errors.push(ScopeError::RestrictedNotAncestor { path: moved });
+            assert_eq!(names.inner().live(), 8);
+        }
+        assert_eq!(names.inner().live(), 1);
+    }
+    assert_eq!(names.inner().check(), Ok(()));
+}
+
+#[test]
 fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() -> Result<(), BuildError> {
     let heap = blaze_own::testing::heap().alloc();
     let head = CrateRootHead {
@@ -346,7 +377,7 @@ fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() -> Result
     let core = Dep { name: "core", krate: CrateItemKey(ContentId([7; 32])), root: key(7) };
     let alloc_dep = Dep { name: "alloc", krate: CrateItemKey(ContentId([8; 32])), root: key(8) };
     let build = |deps: [Dep<&'static str>; 2]| with alloc = heap {
-        let mut out = LinearGuard::new(CrateRootBuilder::new(head), move |root| root.drop_with(heap));
+        let mut out = LinearGuard::new(CrateRootBuilder::new(head, heap), move |root| root.drop_with(heap));
         for dep in deps {
             out.extern_prelude.push((dep.name, dep.root));
             out.deps.push(dep);
@@ -354,8 +385,9 @@ fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() -> Result
         out.extern_prelude.push(("me", key(200)));
         out.tools.extend_from_slice(&["blaze", "blaze"]);
         out.features.extend_from_slice(&["never_type", "default_field_values", "never_type"]);
-        out.macro_use.push(MacroUseCrate::all(key(7)));
-        out.macro_use.push(MacroUseCrate::only(key(8), ["b", "a", "b"]));
+        out.macro_use.push_all(key(7));
+        out.macro_use.push_only(key(8), ["b", "a", "b"]);
+        out.macro_use.push_only(key(9), []);
         out.macro_exports.push(("m", key(30), MacroShapes::ATTR.with(CallShape::FnLike)));
         out
     };
@@ -368,17 +400,37 @@ fn a_crate_root_reads_back_sorted_and_refuses_two_crates_of_one_name() -> Result
         assert!(view.externs().eq([("alloc", key(8)), ("core", key(7)), ("me", key(200))]));
         assert_eq!((view.extern_crate("core"), view.extern_crate("std")), (Some(key(7)), None));
         assert_eq!(view.dep("alloc"), Some(alloc_dep));
-        assert!(view.tools().eq(["blaze"]) && view.macro_use().eq([key(7), key(8)]));
+        assert!(view.tools().eq(["blaze"]) && view.macro_use().eq([key(7), key(8), key(9)]));
         assert_eq!(view.macro_use_at(0, "anything"), Some((key(7), true)));
         assert_eq!(view.macro_use_at(1, "a"), Some((key(8), true)));
         assert_eq!(view.macro_use_at(1, "c"), Some((key(8), false)));
+        assert_eq!(view.macro_use_at(2, "a"), Some((key(9), false)));
         // The root's `#![feature(..)]` names, sorted and once each, found by name.
         assert!(view.features().eq(["default_field_values", "never_type"]));
         assert!(view.has_feature("default_field_values") && !view.has_feature("let_chains"));
         let back = LinearGuard::new(CrateRootBuilder::from(&view), |builder| builder.drop_with(heap));
         assert_eq!(back.write(heap)?, bytes, "the decoded root writes other bytes");
 
-        let mut twice = LinearGuard::new(CrateRootBuilder::new(head), |root| root.drop_with(heap));
+        // Replace a live prelude with one from a different allocator. The
+        // root's ordinary columns still belong to the heap.
+        let first = blaze_own::Erased::new(blaze_own::testing::Counting::new(heap));
+        let second = blaze_own::Erased::new(blaze_own::testing::Counting::new(heap));
+        {
+            let mut root = LinearGuard::new(CrateRootBuilder::new(head, first.handle()), |root| root.drop_with(heap));
+            root.features.push("never_type");
+            root.macro_use.push_only(key(7), ["a"]);
+            assert_eq!(first.inner().live(), 2);
+            root.macro_use = crate::MacroUsePrelude::new(second.handle());
+            assert_eq!(first.inner().check(), Ok(()));
+            root.macro_use.push_only(key(8), ["b", "c"]);
+            root.macro_use.push_only(key(9), ["d"]);
+            assert_eq!(second.inner().live(), 2);
+            assert_eq!(root.macro_use.get(1).map(|entry| entry.allows("d")), Some(true));
+            assert_eq!(root.macro_use.get(1).map(|entry| entry.allows("c")), Some(false));
+        }
+        assert_eq!(second.inner().check(), Ok(()));
+
+        let mut twice = LinearGuard::new(CrateRootBuilder::new(head, heap), |root| root.drop_with(heap));
         twice.extern_prelude.extend_from_slice(&[("core", key(7)), ("core", key(8))]);
         assert!(matches!(twice.write(heap).err(), Some(BuildError::Twice { .. })));
     }

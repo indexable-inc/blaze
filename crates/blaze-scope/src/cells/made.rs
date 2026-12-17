@@ -43,7 +43,7 @@ pub(crate) struct Tables<'n, 'o> {
 /// it, at its place in the sequence), a mark row a `mod` child, and a cut row
 /// ([`textual_cut_key`]) for each child and each name defined both before and after the child's
 /// `mod` line: the last definition before it, which the child sees.
-fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<N>) -> Option<Guarded<'o, LinksBuilder<'n>>> using alloc: Alloc<'o> {
+fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<'_, N>) -> Option<Guarded<'o, LinksBuilder<'n>>> using alloc: Alloc<'o> {
     if scope.textual.is_empty() {
         return None;
     }

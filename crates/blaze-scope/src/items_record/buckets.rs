@@ -302,15 +302,15 @@ impl<'n, 'a> OwnNames<'n, 'a> {
 
 impl<'n, 'a> World<&'a str> for OwnNames<'n, 'a> {
     type Scope<'w>
-        = &'w ScopeBuilder<&'a str>
+        = &'w ScopeBuilder<'a, &'a str>
     where
         Self: 'w;
     type Root<'w>
-        = &'w CrateRootBuilder<&'a str>
+        = &'w CrateRootBuilder<'a, &'a str>
     where
         Self: 'w;
 
-    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<&'a str>> {
+    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<'a, &'a str>> {
         self.0.done.get(&module).map(|r| &r.scope.0)
     }
 
@@ -318,11 +318,11 @@ impl<'n, 'a> World<&'a str> for OwnNames<'n, 'a> {
         self.0.chains.get(&module).map(|c| c.as_slice())
     }
 
-    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<'a, &'a str>> {
         self.own(key).then_some(&self.0.crate_root.0)
     }
 
-    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<'a, &'a str>> {
         (krate == self.0.key).then_some(&self.0.crate_root.0)
     }
 
@@ -362,8 +362,7 @@ impl HeadNames for OwnNames<'_, '_> {
 /// when an expansion wrote `crate` for another crate's `$crate` (the impl row's root,
 /// token-mark-2 R2), never read as `krate`'s.
 fn walked<H: HeadNames>(heads: &H, krate: CrateItemKey, module: ItemKey, text: &str, root: Option<CrateItemKey>, alloc: Alloc<'_>) -> Option<(Result<Resolved, PathError>, usize)> {
-    let mut parsed = guard(parse_path(text, krate, alloc)?, alloc);
-    let path = &mut parsed.0;
+    let mut path = parse_path(text, krate, alloc)?;
     // A root is kept only for a first segment `crate`/`$crate` (items_record.rs `root_of_path`,
     // by `root_by_mark`), which `parse_path` reads as one of these two kinds.
     if let (Some(k), PathKind::Crate | PathKind::DollarCrate(_)) = (root, path.kind) {

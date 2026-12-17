@@ -175,7 +175,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
 
     /// The failed crate `error`, a scope error of `module`, waits on; `None`: the error stands
     /// as the resolver gave it.
-    pub fn waits_on(&self, module: ItemKey, error: &ScopeError<&'a str, Path<&'a str>>) -> Option<&'c str> {
+    pub fn waits_on(&self, module: ItemKey, error: &ScopeError<&'a str, Path<'_, &'a str>>) -> Option<&'c str> {
         match error {
             ScopeError::Import { path, segment, why, .. } => self.cause(module, path, idx(*segment), *why),
             ScopeError::Macro { call, path, segment, why } => {
@@ -208,7 +208,7 @@ impl<'c, 'a: 'c> WaitsOn<'c, 'a> {
 
     /// Why `path`, written in `module`, failing at `segment` for `why`, is unknown: the failed
     /// crate the scope it looked in waits on.
-    fn cause(&self, module: ItemKey, path: &Path<&'a str>, segment: usize, why: Unresolved) -> Option<&'c str> {
+    fn cause(&self, module: ItemKey, path: &Path<'_, &'a str>, segment: usize, why: Unresolved) -> Option<&'c str> {
         if why != Unresolved::NotFound {
             return None;
         }
@@ -316,15 +316,15 @@ impl OneCrate<'_, '_> {
 
 impl<'c, 'a: 'c> World<&'a str> for OneCrate<'c, 'a> {
     type Scope<'w>
-        = &'w ScopeBuilder<&'a str>
+        = &'w ScopeBuilder<'a, &'a str>
     where
         Self: 'w;
     type Root<'w>
-        = &'w CrateRootBuilder<&'a str>
+        = &'w CrateRootBuilder<'a, &'a str>
     where
         Self: 'w;
 
-    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<&'a str>> {
+    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<'a, &'a str>> {
         self.0.done.get(&module).map(|r| &r.scope.0)
     }
 
@@ -332,11 +332,11 @@ impl<'c, 'a: 'c> World<&'a str> for OneCrate<'c, 'a> {
         self.0.chains.get(&module).map(|c| c.as_slice())
     }
 
-    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<'a, &'a str>> {
         self.own(key).then_some(&self.0.crate_root.0)
     }
 
-    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<'a, &'a str>> {
         (krate.prefix() == self.0.key.prefix()).then_some(&self.0.crate_root.0)
     }
 

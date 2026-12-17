@@ -321,11 +321,13 @@ fn dollar_crate_in_a_copied_field_names_the_defining_crate() {
         let (_, tuple) = item.split_once('(').expect("L's tuple fields");
         let (ty, _) = tuple.split_once(')').expect("L's one field type");
         let mark = |word| marks.and_then(|m| m.mark_of(word).expect("field token in the block text"));
-        let ty = crate::guarded::guard(crate::task::parse_path_marked(ty, caller, &mark, alloc).expect("a field type path"), alloc);
-        let written = Written { kind: ty.0.kind, segments: &ty.0.segments };
+        let Some(ty) = crate::task::parse_path_marked(ty, caller, &mark, alloc) else {
+            panic!("a field type path");
+        };
+        let written = Written { kind: ty.kind, segments: &ty.segments };
         path(world, module, Namespace::Types, written, alloc)
             .expect("resolve the field type")
-            .whole(ty.0.segments.len())
+            .whole(ty.segments.len())
             .expect("the complete type path")
             .key
     }
