@@ -82,11 +82,21 @@ pub trait SearchKey: Copy + Ord {
     const MAX: Self;
 }
 
-macro_rules! search_keys {
-    ($($t:ty),*) => { $( impl SearchKey for $t { const MAX: Self = <$t>::MAX; } )* };
+impl SearchKey for u32 {
+    const MAX: Self = u32::MAX;
 }
 
-search_keys!(u32, u64, i32, i64);
+impl SearchKey for u64 {
+    const MAX: Self = u64::MAX;
+}
+
+impl SearchKey for i32 {
+    const MAX: Self = i32::MAX;
+}
+
+impl SearchKey for i64 {
+    const MAX: Self = i64::MAX;
+}
 
 /// One node: 16 keys, aligned so a node of 4-byte keys is one line.
 #[derive(Clone, Copy)]

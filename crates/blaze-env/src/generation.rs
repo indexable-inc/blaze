@@ -252,7 +252,7 @@ pub fn diff_home_specs<'a>(
         target_dotfiles_hash: next.dotfiles_hash(),
         blaze_version: next.blaze_version,
         packages,
-        vars: arena.try_put_slice(next.vars.as_slice()).map_err(|_| EnvError::AllocFailed)?,
+        vars: arena.try_put_slice(next.vars.as_slice())?,
     });
     let prev_dots = prev.map(|h| h.dotfiles.as_slice()).unwrap_or(&[]);
     let prev_svcs = prev.map(|h| h.services.as_slice()).unwrap_or(&[]);
@@ -298,7 +298,7 @@ pub fn diff_system_specs<'a>(
                 with alloc = arena.alloc() { packages.append(pkg) }?;
             }
         }
-        vars = arena.try_put_slice(home.vars.as_slice()).map_err(|_| EnvError::AllocFailed)?;
+        vars = arena.try_put_slice(home.vars.as_slice())?;
     }
     let mut plan = SwitchPlan::new(SwitchIdentity {
         layer: LayerKind::System,

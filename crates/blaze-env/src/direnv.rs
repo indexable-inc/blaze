@@ -95,12 +95,11 @@ fn join_store_bin<'a>(
     let mut out = LinearGuard::new(String::new(), String::drop_in_bump);
     let base = blaze_home.trim_end_matches('/');
     with alloc = arena.alloc() {
-        out.try_push_str(base).map_err(|_| EnvError::AllocFailed)?;
-        out.try_push('/').map_err(|_| EnvError::AllocFailed)?;
-        out.try_push_str(store_rel_path.trim_start_matches('/'))
-            .map_err(|_| EnvError::AllocFailed)?;
+        out.try_push_str(base)?;
+        out.try_push('/')?;
+        out.try_push_str(store_rel_path.trim_start_matches('/'))?;
     }
-    arena.try_put_str(out.as_str()).map_err(|_| EnvError::AllocFailed)
+    arena.try_put_str(out.as_str()).map_err(EnvError::from)
 }
 
 /// Computes the exact minimal `export` / `unset` + O(1) `PATH` delta transitioning from

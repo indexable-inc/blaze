@@ -75,6 +75,20 @@
         "crates/blaze-site-gen/src/main.rs",
         "crates/blaze-site-gen/src/pages/docs.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Use bstd link, path and snippet validation and handle formatting results.",
+      "mechanism": "Use SafeUrl for links and SafeRelPath for generated filenames, rejecting reserved device names and trailing dots. Limit snippets to 600 bytes with truncate_utf8. Use format_into for string output and propagate CLI summary formatting errors. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-site-gen/src/href.rs",
+        "crates/blaze-site-gen/src/html.rs",
+        "crates/blaze-site-gen/src/main.rs",
+        "crates/blaze-site-gen/src/pages/docs.rs",
+        "crates/blaze-site-gen/src/pages/home.rs",
+        "crates/blaze-site-gen/src/pages/mod.rs"
+      ]
     }
   ],
   "open": [

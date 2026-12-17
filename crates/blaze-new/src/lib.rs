@@ -1583,9 +1583,13 @@ mod tests {
     }
 
     #[test]
-    fn new_scaffolds_bl_and_init_preserves_existing_rs_and_rejects_dual() {
+    fn new_scaffolds_bl_and_init_preserves_existing_rs_and_rejects_dual() -> std::io::Result<()> {
         let base = std::env::temp_dir().join(format!("blaze-new-bl-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        if let Err(error) = std::fs::remove_dir_all(&base) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
         std::fs::create_dir_all(&base).expect("mkdir base");
 
         let no_check = |_: &Path| None;
@@ -1709,6 +1713,6 @@ mod tests {
             assert!(super::has_repository(&parent, super::VersionControl::Git).is_err());
         }
 
-        let _ = std::fs::remove_dir_all(&base);
+        std::fs::remove_dir_all(&base)
     }
 }

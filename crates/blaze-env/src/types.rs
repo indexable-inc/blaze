@@ -859,6 +859,12 @@ pub enum EnvError {
     AllocFailed,
 }
 
+impl From<blaze_own::AllocFailure> for EnvError {
+    fn from(_: blaze_own::AllocFailure) -> Self {
+        Self::AllocFailed
+    }
+}
+
 impl Show for EnvError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {

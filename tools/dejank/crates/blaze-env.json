@@ -67,6 +67,21 @@
         "crates/blaze-env/src/direnv.rs",
         "crates/blaze-env/src/generation.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Consolidate allocation error conversions and improve oracle diagnostics.",
+      "mechanism": "Use EnvError conversions for allocation failures and include underlying errors in simulation failure messages. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-env/src/direnv.rs",
+        "crates/blaze-env/src/dsl/parse.rs",
+        "crates/blaze-env/src/generation.rs",
+        "crates/blaze-env/src/lib.rs",
+        "crates/blaze-env/src/lock.rs",
+        "crates/blaze-env/src/tests.rs",
+        "crates/blaze-env/src/types.rs"
+      ]
     }
   ],
   "open": [],

@@ -78,6 +78,12 @@ impl From<AllocFailure> for EgglogError {
     }
 }
 
+impl EgglogError {
+    pub(crate) fn refused<T>(refused: blaze_own::Refused<T>) -> Self {
+        Self::from(refused.why)
+    }
+}
+
 /// Canonical e-node keyed by representative [`EClassId`]s inside the hashcons table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CanonicalENode {
@@ -269,20 +275,20 @@ impl EGraph {
         self.use_next.try_reserve(args.len())?;
         self.hashcons.try_reserve(1)?;
         self.concrete.try_reserve(1)?;
-        self.concrete.try_insert(key, node_id).map_err(|_| EgglogError::AllocFailed)?;
-        self.class_size.try_push(1).map_err(|_| EgglogError::AllocFailed)?;
+        self.concrete.try_insert(key, node_id).map_err(EgglogError::refused)?;
+        self.class_size.try_push(1).map_err(EgglogError::refused)?;
         self.nodes
             .try_push(ConcreteNode { op, arity, args: concrete_args, hash: term_hash })
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
         self.uf_parent
             .try_push(node_id)
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
         self.proof_parent
             .try_push(None)
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
         self.use_head
             .try_push(SENTINEL)
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
 
         // Register parent-use links on each child's canonical class for O(|affected|) rebuild.
         for &class in canon_args.iter().take(args.len()) {
@@ -292,10 +298,10 @@ impl EGraph {
                 .ok_or(EgglogError::InvalidNode(class))?;
             self.use_node
                 .try_push(node_id)
-                .map_err(|_| EgglogError::AllocFailed)?;
+                .map_err(EgglogError::refused)?;
             self.use_next
                 .try_push(*head)
-                .map_err(|_| EgglogError::AllocFailed)?;
+                .map_err(EgglogError::refused)?;
             *head = edge_id;
         }
 
@@ -310,7 +316,7 @@ impl EGraph {
         } else {
             self.hashcons
                 .try_insert(canon, node_id)
-                .map_err(|_| EgglogError::AllocFailed)?;
+                .map_err(EgglogError::refused)?;
         }
 
         Ok(node_id)
@@ -388,7 +394,7 @@ impl EGraph {
             let link = self.use_next.as_mut_slice().get_mut(c_idx).ok_or(EgglogError::NotProvable)?;
             self.rebuild_worklist
                 .try_push(parent_node)
-                .map_err(|_| EgglogError::AllocFailed)?;
+                .map_err(EgglogError::refused)?;
             // Splice edge onto `ra`'s use list.
             let next = core::mem::replace(link, *ra_head);
             *ra_head = cursor;
@@ -456,7 +462,7 @@ impl EGraph {
             } else {
                 self.hashcons
                     .try_insert(canon, node_id)
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
             }
             let _ = self.rebuild_worklist.pop();
         }
@@ -486,7 +492,7 @@ impl EGraph {
         for node in self.nodes.as_slice() {
             terms
                 .try_push(EqTermNode { op: node.op, arity: node.arity, args: node.args })
-                .map_err(|_| EgglogError::AllocFailed)?;
+                .map_err(EgglogError::refused)?;
         }
 
         let mut steps = LinearGuard::new(CompactVec::<EqStep>::new(), |v| v.drop_with(alloc));
@@ -518,7 +524,7 @@ impl EGraph {
             let idx = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
             steps
                 .try_push(EqStep::Refl { term: from })
-                .map_err(|_| EgglogError::AllocFailed)?;
+                .map_err(EgglogError::refused)?;
             return Ok(idx);
         }
 
@@ -536,7 +542,7 @@ impl EGraph {
             }
             path_a
                 .try_push((cur, edge))
-                .map_err(|_| EgglogError::AllocFailed)?;
+                .map_err(EgglogError::refused)?;
             cur = edge.parent;
         }
         let root_a = cur;
@@ -554,7 +560,7 @@ impl EGraph {
             }
             path_b
                 .try_push((cur, edge))
-                .map_err(|_| EgglogError::AllocFailed)?;
+                .map_err(EgglogError::refused)?;
             cur = edge.parent;
         }
         if cur != root_a {
@@ -590,7 +596,7 @@ impl EGraph {
                 let idx = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                 steps
                     .try_push(EqStep::Refl { term: from })
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
                 Ok(idx)
             }
         }
@@ -610,14 +616,14 @@ impl EGraph {
                 let ax_step = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                 steps
                     .try_push(EqStep::Axiom { rule_id, lhs, rhs })
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
                 if lhs == want_lhs && rhs == want_rhs {
                     Ok(ax_step)
                 } else {
                     let sym = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                     steps
                         .try_push(EqStep::Sym { step: ax_step })
-                        .map_err(|_| EgglogError::AllocFailed)?;
+                        .map_err(EgglogError::refused)?;
                     Ok(sym)
                 }
             }
@@ -642,7 +648,7 @@ impl EGraph {
                         Some(step) => step,
                         None => {
                             let step = self.emit_eq_path(pair.0, pair.1, next_depth, steps, memo)?;
-                            memo.try_insert(pair, step).map_err(|_| EgglogError::AllocFailed)?;
+                            memo.try_insert(pair, step).map_err(EgglogError::refused)?;
                             step
                         }
                     };
@@ -657,7 +663,7 @@ impl EGraph {
                             arg_steps,
                         },
                     )
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
                 Ok(cong_step)
             }
         }
@@ -674,7 +680,7 @@ impl EGraph {
                 let idx = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                 steps
                     .try_push(EqStep::Trans { left: prev, right: next })
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
                 Ok(idx)
             }
         }
@@ -882,8 +888,8 @@ impl EgglogEngine {
             return Err(EgglogError::NotProvable);
         }
         self.rules.try_reserve(1)?;
-        self.rule_ids.try_insert(rule.id, ()).map_err(|_| EgglogError::AllocFailed)?;
-        self.rules.try_push(rule).map_err(|_| EgglogError::AllocFailed)?;
+        self.rule_ids.try_insert(rule.id, ()).map_err(EgglogError::refused)?;
+        self.rules.try_push(rule).map_err(EgglogError::refused)?;
         self.delta_start = 0;
         Ok(())
     }
@@ -899,7 +905,7 @@ impl EgglogEngine {
         {
             return Err(EgglogError::NotProvable);
         }
-        self.eq_rules.try_push(rule).map_err(|_| EgglogError::AllocFailed)?;
+        self.eq_rules.try_push(rule).map_err(EgglogError::refused)?;
         self.delta_start = 0;
         Ok(())
     }
@@ -915,7 +921,7 @@ impl EgglogEngine {
         let ax = self.egraph.union_axiom(lhs, rhs, rule_id)?;
         self.axioms
             .try_push(ax)
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
         Ok(ax)
     }
 
@@ -957,21 +963,21 @@ impl EgglogEngine {
         self.col_next_3.try_reserve(1)?;
         self.facts
             .try_push(fact)
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
         self.derivs
             .try_push(deriv)
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
         self.fact_map
             .try_insert(fact, id)
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
 
         let prev_rel = self.rel_head.get(&fact.rel).copied().unwrap_or(SENTINEL);
         self.rel_next
             .try_push(prev_rel)
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
         self.rel_head
             .try_insert(fact.rel, id)
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
 
         // Update column hash indices for all active columns (`0..arity`).
         let mut nexts = [SENTINEL; MAX_ARITY];
@@ -983,13 +989,13 @@ impl EgglogEngine {
             let count = count.checked_add(1).ok_or(EgglogError::AllocFailed)?;
             self.col_head
                 .try_insert(key, (id, count))
-                .map_err(|_| EgglogError::AllocFailed)?;
+                .map_err(EgglogError::refused)?;
         }
         let [next_0, next_1, next_2, next_3] = nexts;
-        self.col_next_0.try_push(next_0).map_err(|_| EgglogError::AllocFailed)?;
-        self.col_next_1.try_push(next_1).map_err(|_| EgglogError::AllocFailed)?;
-        self.col_next_2.try_push(next_2).map_err(|_| EgglogError::AllocFailed)?;
-        self.col_next_3.try_push(next_3).map_err(|_| EgglogError::AllocFailed)?;
+        self.col_next_0.try_push(next_0).map_err(EgglogError::refused)?;
+        self.col_next_1.try_push(next_1).map_err(EgglogError::refused)?;
+        self.col_next_2.try_push(next_2).map_err(EgglogError::refused)?;
+        self.col_next_3.try_push(next_3).map_err(EgglogError::refused)?;
 
         Ok(true)
     }
@@ -1061,11 +1067,11 @@ impl EgglogEngine {
                 let prev = delta_rel_head.get(&rel).copied().unwrap_or(SENTINEL);
                 delta_rel_next
                     .try_push(prev)
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
                 let pos_u32 = u32::try_from(pos).map_err(|_| EgglogError::AllocFailed)?;
                 delta_rel_head
                     .try_insert(rel, pos_u32)
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
             }
 
             // Collect newly derived facts & equality merges before mutating indices.
@@ -1230,7 +1236,7 @@ impl EgglogEngine {
                         },
                     ),
                 )
-                .map_err(|_| EgglogError::AllocFailed)?;
+                .map_err(EgglogError::refused)?;
             }
             return Ok(());
         }
@@ -1301,7 +1307,7 @@ impl EgglogEngine {
             };
             if !self.egraph.are_equal(l, r) {
                 out.try_push((l, r, rule.id))
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
             }
             return Ok(());
         }
@@ -1397,7 +1403,7 @@ impl EgglogEngine {
         let mut stack = LinearGuard::new(CompactVec::<(u32, bool)>::new(), |v| v.drop_with(alloc));
         stack
             .try_push((root_fid, false))
-            .map_err(|_| EgglogError::AllocFailed)?;
+            .map_err(EgglogError::refused)?;
 
         while let Some((fid, expanded)) = stack.pop() {
             if emitted.contains_key(&fid) {
@@ -1408,13 +1414,13 @@ impl EgglogEngine {
             if !expanded {
                 stack
                     .try_push((fid, true))
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
                 if let FactDeriv::Derived { premise_len, premises, .. } = deriv {
                     for &p in premises.iter().take(usize::from(premise_len)).rev() {
                         if !emitted.contains_key(&p) {
                             stack
                                 .try_push((p, false))
-                                .map_err(|_| EgglogError::AllocFailed)?;
+                                .map_err(EgglogError::refused)?;
                         }
                     }
                 }
@@ -1435,10 +1441,10 @@ impl EgglogEngine {
                 let step_idx = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                 steps
                     .try_push(ProofStep { fact, derivation: step_deriv })
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
                 emitted
                     .try_insert(fid, step_idx)
-                    .map_err(|_| EgglogError::AllocFailed)?;
+                    .map_err(EgglogError::refused)?;
             }
         }
 

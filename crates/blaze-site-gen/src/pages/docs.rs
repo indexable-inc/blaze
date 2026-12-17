@@ -3,10 +3,9 @@
 //! Queries `SiteWorld` (`blaze-ecs` `Parent` hierarchy, `DependsOn`, `Cites`, `Status`, `NavGroup`)
 //! directly — zero external Flecs WASM runtime!
 
-use core::fmt::Write as _;
-
 use blaze_ecs::Entity;
 use blaze_own::cap::Vec;
+use blaze_own::text::format_into;
 use blaze_own::{Alloc, DropWith as _, LinearGuard, String as OwnString};
 
 use crate::highlight::highlight_into;
@@ -82,7 +81,7 @@ pub(crate) fn render_doc_page<'a>(
     write_escaped(&mut doc.buf, title);
     doc.raw("</span></div>\n<h1>");
     if let Some(num) = rfc_num {
-        let _ = write!(doc.buf, "RFC {num:04}: ");
+        format_into(&mut doc.buf, format_args!("RFC {num:04}: "));
     }
     write_escaped(&mut doc.buf, title);
     doc.raw("</h1>\n");
@@ -179,7 +178,7 @@ fn render_sidebar<'a>(
                         if rfc_ent == current {
                             out.push_str(" aria-current=\"page\"");
                         }
-                        let _ = write!(out, "><span class=\"num\">{num:04}</span><span class=\"label\">");
+                        format_into(out, format_args!("><span class=\"num\">{num:04}</span><span class=\"label\">"));
                         write_escaped(out, rfc_title);
                         out.push_str("</span></a>");
                     }
@@ -346,7 +345,7 @@ fn append_block_citations<'a>(
                     if let Some((num, _)) = cites.cite(entry.key) {
                         out.push_str("<sup class=\"cite\"><a href=\"#ref-");
                         write_escaped(out, entry.key);
-                        let _ = write!(out, "\">[{num}]</a></sup>");
+                        format_into(out, format_args!("\">[{num}]</a></sup>"));
                     }
                 }
                 Ok(None) => {}
@@ -483,7 +482,7 @@ fn render_block<'a>(
             for (idx, &kid) in kids.iter().enumerate() {
                 if let Some(Block::Pick { label: p_label, picked }) = sw.world.get::<Block>(kid)? {
                     let checked = *picked || (idx == 0 && !has_selection);
-                    let _ = write!(out, "<label><input type=\"radio\" name=\"pick-{group_id}\"{} /><span>", if checked { " checked" } else { "" });
+                    format_into(out, format_args!("<label><input type=\"radio\" name=\"pick-{group_id}\"{} /><span>", if checked { " checked" } else { "" }));
                     write_escaped(out, p_label);
                     out.push_str("</span></label>");
                 }
@@ -504,7 +503,7 @@ fn render_block<'a>(
             out.push_str("<ul class=\"rfc-index\">\n");
             for &(num, rfc_ent, rfc_title, rfc_url) in rfcs.as_slice() {
                 let rfc_desc = sw.world.get::<Description>(rfc_ent)?.map(|d| d.text).unwrap_or("");
-                let _ = write!(out, "<li><span class=\"num\">{num:04}</span><a href=\"");
+                format_into(out, format_args!("<li><span class=\"num\">{num:04}</span><a href=\""));
                 write_href(out, served, rfc_url);
                 out.push_str("\"><strong>");
                 write_escaped(out, rfc_title);

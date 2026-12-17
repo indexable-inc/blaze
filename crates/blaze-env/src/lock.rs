@@ -135,9 +135,7 @@ impl<'a> ArenaGuard<'a, LockedPkg<'a>> {
     /// Reserve the known package count before the host verifies individual artifacts.
     pub fn try_reserve_exact(&mut self, arena: &Arena<'a>, additional: usize) -> Result<(), EnvError> {
         with alloc = arena.alloc() {
-            self.rows
-                .try_reserve_exact(additional)
-                .map_err(|_| EnvError::AllocFailed)
+            self.rows.try_reserve_exact(additional).map_err(EnvError::from)
         }
     }
 
@@ -397,9 +395,9 @@ fn unescape_field<'a>(raw: &'a str, line: u32, arena: Arena<'a>) -> Result<&'a s
         } else {
             next
         };
-        with alloc = arena.alloc() { out.try_push(ch) }.map_err(|_| EnvError::AllocFailed)?;
+        with alloc = arena.alloc() { out.try_push(ch) }?;
     }
-    arena.try_put_str(out.as_str()).map_err(|_| EnvError::AllocFailed)
+    arena.try_put_str(out.as_str()).map_err(EnvError::from)
 }
 
 /// Encodes a [`VerifiedEnvLock`] into canonical `BLZENV01` UTF-8 text with its trailing integrity seal.

@@ -62,6 +62,15 @@
         "crates/blaze-html/src/render.rs",
         "crates/blaze-html/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Use cap::String for simulated HTML input.",
+      "mechanism": "Replace UnmanagedStringIdx with a guarded string that grows and drops through the test allocator. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-html/src/tests.rs"
+      ]
     }
   ],
   "open": [

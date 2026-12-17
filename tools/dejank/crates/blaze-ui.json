@@ -119,6 +119,15 @@
         "crates/blaze-ui/src/virtual_list.rs",
         "crates/blaze-ui/src/workbench.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Read glyph table words with slice patterns.",
+      "mechanism": "Keep checked byte offsets and InvalidGlyphTable errors while decoding the four-byte word directly. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-ui/src/slug.rs"
+      ]
     }
   ],
   "open": [

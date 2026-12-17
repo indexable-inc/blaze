@@ -47,6 +47,16 @@
       "files": [
         "crates/blaze-tts/src/gpu_vocoder.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Read WAV and vocoder values from fixed-size byte arrays.",
+      "mechanism": "Decode WAV header fields and FP32 weight chunks directly without redundant slice conversions. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-tts/src/gpu_vocoder.rs",
+        "crates/blaze-tts/src/wav.rs"
+      ]
     }
   ],
   "open": [

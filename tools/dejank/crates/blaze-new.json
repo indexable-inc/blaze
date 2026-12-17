@@ -33,6 +33,15 @@
         "crates/blaze-new/src/lib.rs"
       ],
       "pr": 4078
+    },
+    {
+      "lane": "H382",
+      "severity": "P3",
+      "summary": "Report scaffold test cleanup failures.",
+      "mechanism": "Permit a missing test directory at setup and require successful cleanup at teardown. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-new/src/lib.rs"
+      ]
     }
   ],
   "open": [

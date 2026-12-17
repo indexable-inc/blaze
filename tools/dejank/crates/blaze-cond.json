@@ -57,6 +57,15 @@
         "crates/blaze-cond/src/portable.rs",
         "crates/blaze-cond/src/space.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Read portable words and keys with slice patterns.",
+      "mechanism": "Use fixed-size slices directly and keep the existing truncated-record errors. blaze-std is a dev dependency only. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-cond/src/portable.rs"
+      ]
     }
   ],
   "open": [

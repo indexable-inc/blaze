@@ -286,21 +286,13 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
     }
 
     const fn with_seed(keys: &'static [&'static str], seed: u64) -> Option<Self> {
-        // Const evaluation cannot use `?` to propagate a failed lookup.
-        macro_rules! read {
-            ($items:expr, $index:expr) => {
-                match element($items, $index) {
-                    Some(&value) => value,
-                    None => return None,
-                }
-            };
-        }
         let n = keys.len();
         let mut hashes = [0u64; SLOTS];
         let mut sizes = [0u16; BUCKETS];
         let mut i = 0;
         while i < n {
-            let h = Self::key_hash(read!(keys, i).as_bytes(), seed);
+            let Some(&key) = element(keys, i) else { return None };
+            let h = Self::key_hash(key.as_bytes(), seed);
             let Some(hash) = element_mut(&mut hashes, i) else { return None };
             *hash = h;
             let Some(size) = element_mut(&mut sizes, bucket(h, BUCKETS)) else { return None };
@@ -315,7 +307,7 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
         while b < BUCKETS {
             let Some(start) = element_mut(&mut starts, b) else { return None };
             *start = at;
-            let size = read!(&sizes, b);
+            let Some(&size) = element(&sizes, b) else { return None };
             at += size;
             if size > largest {
                 largest = size;
@@ -330,9 +322,11 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
         let mut filled = [0u16; BUCKETS];
         let mut index = 0u16;
         while index < at {
-            let b = bucket(read!(&hashes, position(index)), BUCKETS);
+            let Some(&hash) = element(&hashes, position(index)) else { return None };
+            let b = bucket(hash, BUCKETS);
             let Some(count) = element_mut(&mut filled, b) else { return None };
-            let offset = read!(&starts, b) + *count;
+            let Some(&start) = element(&starts, b) else { return None };
+            let offset = start + *count;
             let Some(member) = element_mut(&mut members, position(offset)) else { return None };
             *member = index;
             *count += 1;
@@ -341,17 +335,25 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
         // Two keys of one hash are in one bucket, and no pilot parts them.
         b = 0;
         while b < BUCKETS {
-            let start = position(read!(&starts, b));
-            let size = position(read!(&sizes, b));
+            let Some(&start) = element(&starts, b) else { return None };
+            let Some(&size) = element(&sizes, b) else { return None };
+            let start = position(start);
+            let size = position(size);
             let mut x = 0;
             while x < size {
-                let p = position(read!(&members, start + x));
+                let Some(&p) = element(&members, start + x) else { return None };
+                let p = position(p);
+                let Some(&left_hash) = element(&hashes, p) else { return None };
                 let mut y = x + 1;
                 while y < size {
-                    let q = position(read!(&members, start + y));
-                    if read!(&hashes, p) == read!(&hashes, q) {
-                        let left = read!(keys, p).as_bytes();
-                        let right = read!(keys, q).as_bytes();
+                    let Some(&q) = element(&members, start + y) else { return None };
+                    let q = position(q);
+                    let Some(&right_hash) = element(&hashes, q) else { return None };
+                    if left_hash == right_hash {
+                        let Some(&left) = element(keys, p) else { return None };
+                        let Some(&right) = element(keys, q) else { return None };
+                        let left = left.as_bytes();
+                        let right = right.as_bytes();
                         assert!(!bytes_eq(left, right), "a key of the perfect hash is named twice");
                         assert!(
                             !BY_NAME || name_hash(left) != name_hash(right),
@@ -371,8 +373,10 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
         while size > 0 {
             b = 0;
             while b < BUCKETS {
-                if position(read!(&sizes, b)) == size {
-                    let start = position(read!(&starts, b));
+                let Some(&bucket_size) = element(&sizes, b) else { return None };
+                if position(bucket_size) == size {
+                    let Some(&start) = element(&starts, b) else { return None };
+                    let start = position(start);
                     let mut pilot = 0u16;
                     let mut placed = false;
                     while !placed {
@@ -383,12 +387,15 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
                         let mut free = true;
                         let mut x = 0;
                         while free && x < size {
-                            let member = position(read!(&members, start + x));
-                            let s = slot(read!(&hashes, member), pilot, SLOTS);
-                            free = read!(&slots, s) == EMPTY;
+                            let Some(&member) = element(&members, start + x) else { return None };
+                            let Some(&hash) = element(&hashes, position(member)) else { return None };
+                            let s = slot(hash, pilot, SLOTS);
+                            let Some(&entry) = element(&slots, s) else { return None };
+                            free = entry == EMPTY;
                             let mut y = 0;
                             while free && y < x {
-                                free = read!(&taken, y) != s;
+                                let Some(&previous) = element(&taken, y) else { return None };
+                                free = previous != s;
                                 y += 1;
                             }
                             let Some(target) = element_mut(&mut taken, x) else { return None };
@@ -398,9 +405,10 @@ impl<const SLOTS: usize, const BUCKETS: usize, const BY_NAME: bool> Phf<SLOTS, B
                         if free {
                             x = 0;
                             while x < size {
-                                let s = read!(&taken, x);
+                                let Some(&s) = element(&taken, x) else { return None };
                                 let Some(target) = element_mut(&mut slots, s) else { return None };
-                                *target = read!(&members, start + x);
+                                let Some(&member) = element(&members, start + x) else { return None };
+                                *target = member;
                                 x += 1;
                             }
                             let Some(target) = element_mut(&mut pilots, b) else { return None };

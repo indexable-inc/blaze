@@ -41,6 +41,7 @@
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no remaining production `as` casts. Board slots and task tops and GateSet needs use cap::Vec with owner Drop cleanup through the original allocator. The public AskError::Cycle payload and its builders retain blaze_own::Vec.",
-    "Asker<'t, A, F> retains blaze_own::Vec<Frame<'t, A, F>, A> to preserve dropck for borrowed frames. A custom Drop would require 't and F to remain live through destruction. #![forbid(unsafe_code)] rules out the unsafe impl needed for #[may_dangle], and blaze_own provides no safe cap::Vec owner with that guarantee."
+    "Asker<'t, A, F> retains blaze_own::Vec<Frame<'t, A, F>, A> to preserve dropck for borrowed frames. A custom Drop would require 't and F to remain live through destruction. #![forbid(unsafe_code)] rules out the unsafe impl needed for #[may_dangle], and blaze_own provides no safe cap::Vec owner with that guarantee.",
+    "H382 static review only. No source changes, compilation or tests. Kept checked integer conversions and fallible reservations. ClaimError::Memory records both slot and task counts."
   ]
 }

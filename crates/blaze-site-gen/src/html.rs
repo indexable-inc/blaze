@@ -3,9 +3,9 @@
 //! Escapes all text and attribute values by construction and supports Blaze doc inline syntax:
 //! `` `code` ``, `**strong**`, `*emphasis*`, `[label](url)`, `[[ref_key]]`, and `[label][ref_key]`.
 
-use core::fmt::Write as _;
-
+use blaze_own::text::format_into;
 use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use bstd::safety::SafeRelPath;
 
 use crate::schema::{RefEntry, Served};
 
@@ -54,9 +54,8 @@ pub fn write_xml_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
 
 /// Generated names are plain path segments, never percent-encoded URL syntax.
 pub(crate) fn site_file(path: &str) -> bool {
-    path.split('/').all(|part| {
-        !part.is_empty() && part != "." && part != ".."
-            && part.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+    SafeRelPath::parse(path).is_ok_and(|file| {
+        file.as_str().chars().all(|c| c.is_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~'))
     })
 }
 
@@ -77,7 +76,7 @@ fn generated_names_and_mounts_use_canonical_segments() {
     assert!(site_file("rfcs/linear-types.html"));
     assert_eq!(mount_path("/blaze/"), Some("/blaze"));
     assert_eq!(mount_path("/"), Some(""));
-    for bad in ["", "../a", "a/../b", "/a", "a//b", "a/.", "%2e%2e", "C:/x", "a\\b", "a\0b"] {
+    for bad in ["", "../a", "a/../b", "/a", "a//b", "a/.", "%2e%2e", "C:/x", "a\\b", "a\0b", "aux.txt", "a/b."] {
         assert!(!site_file(bad));
     }
     for bad in ["//", "/../x", "/a//b", "/x%2fy", "/x,y"] {
@@ -297,7 +296,7 @@ fn render_inline_at<'a>(
                     out.push_str("</a><sup class=\"cite\"><a href=\"#ref-");
                     write_escaped(out, entry.key);
                     out.push_str("\">[");
-                    let _ = write!(out, "{num}");
+                    format_into(out, format_args!("{num}"));
                     out.push_str("]</a></sup>");
                 } else {
                     write_escaped(out, key);
@@ -334,7 +333,7 @@ fn render_inline_at<'a>(
                             out.push_str("</a><sup class=\"cite\"><a href=\"#ref-");
                             write_escaped(out, entry.key);
                             out.push_str("\">[");
-                            let _ = write!(out, "{num}");
+                            format_into(out, format_args!("{num}"));
                             out.push_str("]</a></sup>");
                         } else {
                             render_inline_at(label, served, cites, out, depth + 1);

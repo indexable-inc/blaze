@@ -94,6 +94,16 @@
         "crates/blaze-site/src/selshape.rs",
         "crates/blaze-site/src/site.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Remove try_write! and unify numeric list parsing.",
+      "mechanism": "Pass format_args! directly to the fallible HTML writer and share read_number_list across numeric inputs. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-site/src/html.rs",
+        "crates/blaze-site/src/model.rs"
+      ]
     }
   ],
   "open": [

@@ -1,42 +1,12 @@
-//! Dependency-free link policy for site rendering and navigation.
+//! Site rendering substitutes a local fragment for rejected links.
 
-/// Accept local references and explicit web, email and phone links. Reject ambiguous
-/// whitespace, controls and backslashes before a browser can normalize them.
+use bstd::safety::SafeUrl;
+
 pub(crate) fn safe_href(href: &str) -> &str {
-    if href.starts_with("//") || href.trim() != href
-        || href.chars().any(|ch| ch.is_control() || ch == '\\')
-        || href.as_bytes().windows(3).any(|s| matches!(s,
-            [b'%', b'0' | b'1', b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F']
-            | [b'%', b'7', b'f' | b'F'] | [b'%', b'5', b'c' | b'C']))
-    {
-        return "#";
+    match SafeUrl::parse(href) {
+        Ok(link) => link.as_str(),
+        Err(_) => "#",
     }
-    // Input is a URL, not HTML. Preserve ordinary query separators but refuse
-    // numeric references (even without a semicolon) and named entities.
-    for tail in href.split('&').skip(1) {
-        if tail.starts_with('#')
-            || tail.split_once(';').is_some_and(|(name, _)| {
-                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
-        {
-            return "#";
-        }
-    }
-    // Only a colon before the first path, query or fragment delimiter denotes a scheme.
-    if let Some((scheme, rest)) = href.split_once(':') {
-        if !scheme.contains(['/', '?', '#']) {
-            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-                let Some(web) = rest.strip_prefix("//") else { return "#" };
-                let authority = web.split(['/', '?', '#']).next().unwrap_or("");
-                if authority.is_empty() || authority.chars().any(char::is_whitespace) {
-                    return "#";
-                }
-            } else if !scheme.eq_ignore_ascii_case("mailto") && !scheme.eq_ignore_ascii_case("tel") {
-                return "#";
-            }
-        }
-    }
-    href
 }
 
 #[cfg(test)]

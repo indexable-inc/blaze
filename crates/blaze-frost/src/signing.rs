@@ -165,10 +165,9 @@ pub fn commit(
     key_package: &KeyPackage,
     entropy: &[u8; 64],
 ) -> Result<(SigningNonces, SigningCommitments), FrostError> {
-    let hiding_bytes = entropy.get(..32).ok_or(FrostError::InvalidEntropy)?;
-    let binding_bytes = entropy.get(32..).ok_or(FrostError::InvalidEntropy)?;
-    let rand_d: &[u8; 32] = hiding_bytes.try_into().map_err(|_| FrostError::InvalidEntropy)?;
-    let rand_e: &[u8; 32] = binding_bytes.try_into().map_err(|_| FrostError::InvalidEntropy)?;
+    let (hiding_bytes, binding_bytes) = entropy.split_at(32);
+    let Ok(rand_d) = <&[u8; 32]>::try_from(hiding_bytes) else { return Err(FrostError::InvalidEntropy) };
+    let Ok(rand_e) = <&[u8; 32]>::try_from(binding_bytes) else { return Err(FrostError::InvalidEntropy) };
     if ct_bytes_eq(rand_d, rand_e) {
         return Err(FrostError::InvalidEntropy);
     }

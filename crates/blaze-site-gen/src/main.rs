@@ -30,6 +30,7 @@ const STATIC_WALK_LIMITS: WalkLimits = WalkLimits {
 
 #[derive(Debug)]
 enum GenCliError {
+    Format(fmt::Error),
     Path(PathError),
     Fs(FsError),
     Walk(WalkError<core::convert::Infallible>),
@@ -42,6 +43,7 @@ enum GenCliError {
 impl fmt::Display for GenCliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            GenCliError::Format(e) => write!(f, "formatting site summary: {e}"),
             GenCliError::Path(e) => write!(f, "{e}"),
             GenCliError::Fs(e) => write!(f, "{e}"),
             GenCliError::Walk(e) => write!(f, "{e}"),
@@ -251,13 +253,13 @@ fn main(
     }
 
     let mut summary = OwnString::with_capacity_in(128, alloc);
-    let _ = writeln!(
+    writeln!(
         summary,
         "blaze-site-gen: wrote {} generated files and copied {} static assets into {}",
         generated.len(),
         copied,
         out_dir
-    );
+    ).map_err(GenCliError::Format)?;
     out.write_all(cx, summary.as_bytes()).map_err(GenCliError::from)?;
     Ok(Status::OK)
 }

@@ -52,6 +52,7 @@
     "H221 static audit. Reclamped Normal cursors after external edits and replacement. Corrected visual object scope, counted arrows, linewise paste separators, word and sentence counts, and UTF-8 indentation endpoints. Reviewed empty buffers, EOF, delimiter and paragraph traversal, resolver span validation, count saturation and bounded dot replay.",
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
-    "H349 static review found no production as casts or stored-allocator vectors. VimStorage already guards cap::Vec key buffers and history slots with LinearGuard, releasing nested undo and redo snapshots through drop_with_alloc_elems."
+    "H349 static review found no production as casts or stored-allocator vectors. VimStorage already guards cap::Vec key buffers and history slots with LinearGuard, releasing nested undo and redo snapshots through drop_with_alloc_elems.",
+    "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found."
   ]
 }

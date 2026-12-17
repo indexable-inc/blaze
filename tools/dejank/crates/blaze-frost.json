@@ -62,6 +62,15 @@
         "crates/blaze-frost/src/keys.rs",
         "crates/blaze-frost/src/signing.rs"
       ]
+    },
+    {
+      "lane": "H382",
+      "severity": "P2",
+      "summary": "Read both entropy halves directly.",
+      "mechanism": "Split the fixed 64-byte input at 32 and convert each half to a borrowed array and preserve the check for equal nonce seeds. Static review only. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-frost/src/signing.rs"
+      ]
     }
   ],
   "open": [
