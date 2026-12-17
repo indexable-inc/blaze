@@ -483,7 +483,8 @@ fn frame_pixels(width: u32, height: u32, most: u64) -> Result<usize, PictureErro
     Ok(pixels as usize)
 }
 
-/// What a render did, in work units.
+/// What a render did, in work units. SDF point and box counters saturate
+/// because the product of the frame and per-ray step budgets can exceed u64.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct PictureStats {
     pub rays: u64,
@@ -831,7 +832,7 @@ fn refine_hit(
     let target_w = (eps * 1e-2).max(LEAST_STEP);
 
     for _ in 0..6 {
-        stats.points += 1;
+        stats.points = stats.points.saturating_add(1);
         let fa = eval_point(t, o + d * lo, sc);
         if !fa.is_finite() || fa <= target_f {
             return Refine::Hit(lo);
@@ -870,7 +871,7 @@ fn refine_hit(
         if !(mid > lo && mid < hi) {
             return Refine::Hit(lo);
         }
-        stats.boxes += 1;
+        stats.boxes = stats.boxes.saturating_add(1);
         let (iv, _) = eval_box(t, &segment(o, d, lo, mid), sc);
         if iv.lo() > 0.0 {
             let s2 = safe_step(iv.lo(), o_mag, mid);
@@ -919,7 +920,7 @@ fn trace_from(
         steps += 1;
 
         if try_sphere {
-            stats.points += 1;
+            stats.points = stats.points.saturating_add(1);
             let d_at = eval_point(t, o + d * at, sc);
             let eps = cam.tolerance_at(at, fraction);
             let surface_tol = (eps * 1e-4).max(LEAST_STEP);
@@ -953,7 +954,7 @@ fn trace_from(
             // No float between: the segment is a point the walk cannot pass.
             break Some(at);
         }
-        stats.boxes += 1;
+        stats.boxes = stats.boxes.saturating_add(1);
         let (iv, _) = eval_box(t, &segment(o, d, at, end), sc);
         if iv.lo() > 0.0 {
             if point_step {
@@ -974,7 +975,7 @@ fn trace_from(
         }
         let eps = cam.tolerance_at(end, fraction);
         if point_step {
-            stats.points += 1;
+            stats.points = stats.points.saturating_add(1);
             if eval_point(t, o + d * end, sc) < 0.0 || end - at <= eps {
                 break Some(at);
             }
@@ -1108,7 +1109,7 @@ fn trace_packet(
             zs[j] = zs[0];
         }
 
-        stats.points += active_n as u64;
+        stats.points = stats.points.saturating_add(active_n as u64);
         let _ = eval_points(
             t,
             Points { x: &xs[..eval_n], y: &ys[..eval_n], z: &zs[..eval_n] },
@@ -1407,7 +1408,7 @@ fn render_fine_tile(
         return Ok(());
     };
 
-    stats.boxes += 1;
+    stats.boxes = stats.boxes.saturating_add(1);
     let (iv, choices) = eval_box(parent_tape, &tile_box, sc);
     if iv.lo() > 0.0 {
         stats.tiles_culled += 1;
@@ -1509,7 +1510,7 @@ fn render_core<'a>(
                 continue;
             };
 
-            stats.boxes += 1;
+            stats.boxes = stats.boxes.saturating_add(1);
             let (iv, choices) = eval_box(t, &macro_box, &mut sc);
             if iv.lo() > 0.0 {
                 stats.tiles_culled += fine_x * fine_y;

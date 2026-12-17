@@ -312,7 +312,7 @@ fn collect_principal_face_up_axes(
     clusters.try_reserve_exact(MAX_CLUSTERS)?;
 
     for t in 0..view.triangle_count() {
-        let [p0, p1, p2] = view.corners(blaze_cad_mesh::TriId(t)).map(crate::dfm::mesh_point);
+        let [p0, p1, p2] = crate::dfm::mesh_corners(view, t)?;
         let cr = (p1 - p0).cross(p2 - p0);
         let len = cr.length();
         if !(len > 1e-12 && len.is_finite()) {

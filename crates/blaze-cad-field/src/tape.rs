@@ -1097,10 +1097,10 @@ pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite:
     let mut stack = with alloc = alloc { crate::work_vec::<(u32, bool)>(0) };
     with alloc = alloc { stack.push((root, false)) };
     while let Some((i, ready)) = stack.pop() {
-        if map[i as usize] != NONE {
+        if *map.get(i as usize).ok_or(CompileError::StorageOverflow)? != NONE {
             continue;
         }
-        let ins = src.instrs[i as usize];
+        let ins = *src.instrs.get(i as usize).ok_or(CompileError::StorageOverflow)?;
         let rw = rewrite(i, &ins);
         let (deps, nd) = match rw {
             Rw::Keep => (ins.args, ins.op.arity()),
@@ -1109,16 +1109,20 @@ pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite:
         };
         if !ready {
             with alloc = alloc { stack.push((i, true)) };
-            for k in (0..nd).rev() {
-                if map[deps[k] as usize] == NONE {
-                    with alloc = alloc { stack.push((deps[k], false)) };
+            for &dep in deps.iter().take(nd).rev() {
+                // Both retained operands and aliases must precede this instruction.
+                if dep >= i {
+                    return Err(CompileError::StorageOverflow);
+                }
+                if *map.get(dep as usize).ok_or(CompileError::StorageOverflow)? == NONE {
+                    with alloc = alloc { stack.push((dep, false)) };
                 }
             }
             continue;
         }
-        let m = |v: u32| map[v as usize];
+        let m = |v: u32| map.get(v as usize).copied().filter(|&id| id != NONE).ok_or(CompileError::StorageOverflow);
         let v = match rw {
-            Rw::Alias(j) => m(j),
+            Rw::Alias(j) => m(j)?,
             Rw::Row(k) => {
                 let x = out.push(Instr { op: Op::X, args: [0; 4], extra: 0 })?;
                 let y = out.push(Instr { op: Op::Y, args: [0; 4], extra: 0 })?;
@@ -1127,15 +1131,18 @@ pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite:
             }
             Rw::Keep => {
                 let mut args = [0u32; 4];
-                for (a, s) in args.iter_mut().zip(ins.args[..ins.op.arity()].iter()) {
-                    *a = m(*s);
+                for (a, s) in args.iter_mut().zip(ins.args.iter().take(ins.op.arity())) {
+                    *a = m(*s)?;
                 }
                 let extra = if ins.op.pool() > 0 {
                     let e = ins.extra as usize;
-                    out.group(&src.pool[e..e + ins.op.pool()])?
+                    let constants = src.pool.get(e..).and_then(|tail| tail.get(..ins.op.pool()))
+                        .ok_or(CompileError::StorageOverflow)?;
+                    out.group(constants)?
                 } else if ins.op.table() {
-                    let t = src.tables[ins.extra as usize];
-                    let rows = &src.data[t.start as usize..(t.start + t.len) as usize];
+                    let t = src.tables.get(ins.extra as usize).ok_or(CompileError::StorageOverflow)?;
+                    let rows = src.data.get(t.start as usize..).and_then(|tail| tail.get(..t.len as usize))
+                        .ok_or(CompileError::StorageOverflow)?;
                     out.table(t.kind, u64::from(ins.extra), t.head, rows)?
                 } else {
                     0
@@ -1143,9 +1150,9 @@ pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite:
                 out.push(Instr { op: ins.op, args, extra })?
             }
         };
-        map[i as usize] = v;
+        *map.get_mut(i as usize).ok_or(CompileError::StorageOverflow)? = v;
     }
-    Ok(map[root as usize])
+    map.get(root as usize).copied().filter(|&id| id != NONE).ok_or(CompileError::StorageOverflow)
 }
 
 /// Emits `src` from `root` with `rewrite`, then once more plainly when a fold may have orphaned

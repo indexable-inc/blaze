@@ -182,16 +182,19 @@ impl Show for LintReport {
 
 /// Inspects a part's unplaced root node (peeling any `Placed`/`Scale` wrappers down the graph)
 /// to see whether it is a bare unbeveled `Shape::Box { round: 0, .. }`.
-fn is_raw_unbeveled_box<P: Planted<CadPlant>>(g: &Graph<'_, P>, mut id: NodeId) -> bool {
+fn is_raw_unbeveled_box<P: Planted<CadPlant>>(g: &Graph<'_, P>, mut id: NodeId) -> Result<bool, ModelError> {
     loop {
-        match *g.node(id) {
-            Node::Primitive { shape: Shape::Box { round: 0, .. }, .. } => return true,
+        let node = g.get_node(id).ok_or(ModelError::Argument {
+            function: "lint_model", arg: "part.solid", accepted: "a valid node in this graph",
+        })?;
+        match *node {
+            Node::Primitive { shape: Shape::Box { round: 0, .. }, .. } => return Ok(true),
             Node::Placed { inner, .. } | Node::Scale { inner, .. } => id = inner,
             Node::Primitive { .. } | Node::Empty | Node::Extrude { .. } | Node::Revolve { .. }
             | Node::Loft { .. } | Node::GuidedLoft { .. } | Node::Affine { .. } | Node::MirrorFold { .. }
             | Node::Repeat { .. } | Node::Boolean { .. } | Node::VariableBoolean { .. } | Node::Grow { .. }
             | Node::Erode { .. } | Node::VariableOffset { .. } | Node::Shell { .. } | Node::Twist { .. }
-            | Node::Bend { .. } | Node::Taper { .. } | Node::Detail { .. } | Node::Redistance { .. } => return false,
+            | Node::Bend { .. } | Node::Taper { .. } | Node::Detail { .. } | Node::Redistance { .. } => return Ok(false),
         }
     }
 }
@@ -391,7 +394,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         };
 
         // 1. RawUnbeveledBox
-        if o.flag_raw_boxes && !plant.has(LintPlant::SkipRawUnbeveledBox) && is_raw_unbeveled_box(g, part.solid.id()) {
+        if o.flag_raw_boxes && !plant.has(LintPlant::SkipRawUnbeveledBox) && is_raw_unbeveled_box(g, part.solid.id())? {
             report.push(LintFinding {
                 kind: LintKind::RawUnbeveledBox,
                 part: part.name,

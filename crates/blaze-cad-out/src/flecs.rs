@@ -193,7 +193,8 @@ fn write_prefab<'a>(
                 w.s("cad.MaterialBinding: { role: ");
                 w.quoted(mat.name);
                 w.s(", slot: ");
-                w.u(mi as u64);
+                let slot = u32::try_from(mi).map_err(|_| FlecsError::IndexOverflow)?;
+                w.u(u64::from(slot));
                 w.s(", cc0_pack: ");
                 w.quoted(mat.cc0_pack.unwrap_or(""));
                 w.s(", base_r: ");

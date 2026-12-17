@@ -21,7 +21,6 @@ use blaze_units::{Area, Length, Volume};
 
 use crate::check::Verified;
 use crate::geom::{Aabb, D3, M3, add, cross, distance, dot, length, length_up, scale, sub, tri_normal, unit, wide};
-use crate::ids::TriId;
 use crate::mesh::MeshView;
 use crate::vecs::{Dsu, Half, V, at, edge_runs, filled, halves, len32, spots};
 use crate::weld::least_first;
@@ -48,8 +47,7 @@ pub fn surface_bounds(view: &MeshView<'_>) -> Aabb {
 /// The surface's area, summed in triangle order.
 pub fn area(view: &MeshView<'_>) -> f64 {
     let mut total = 0.0;
-    for t in 0..view.triangle_count() {
-        let c = view.corners(TriId(t));
+    for c in view.iter_corners() {
         total += length(tri_normal(wide(c[0]), wide(c[1]), wide(c[2]))) * 0.5;
     }
     total
@@ -112,8 +110,7 @@ pub fn mass_properties(mesh: &Verified<'_>) -> MassProps {
     let mut volume = 0.0f64;
     let mut first = [0.0f64; 3];
     let mut c = [[0.0f64; 3]; 3];
-    for t in 0..view.triangle_count() {
-        let p = view.corners(TriId(t));
+    for p in view.iter_corners() {
         let (a, b, cc) = (sub(wide(p[0]), o), sub(wide(p[1]), o), sub(wide(p[2]), o));
         let det = dot(a, cross(b, cc));
         let s = add(add(a, b), cc);

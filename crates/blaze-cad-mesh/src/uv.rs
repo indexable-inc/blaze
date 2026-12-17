@@ -199,8 +199,7 @@ pub fn unwrap_uvs_planted<'a>(
     // 1. Per-triangle geometric unit normals, areas, and deterministic edge->triangle adjacency.
     let mut tri_unit_n: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), s)?;
     let mut tri_area: V<'_, f64> = Vec::try_with_capacity_in(tris.len(), s)?;
-    for t in 0..tri_count {
-        let c = view.corners(TriId(t));
+    for (t, c) in (0..tri_count).zip(view.iter_corners()) {
         let n_raw = tri_normal(wide(c[0]), wide(c[1]), wide(c[2]));
         let len = length(n_raw);
         if len > 0.0 && len.is_finite() {

@@ -195,12 +195,10 @@ pub fn obj<'a>(parts: &[ObjPart<'_>], opts: ObjOpts<'a, '_>) -> Result<Vec<u8, A
             out.str("vn ").float(nx).byte(b' ').float(ny).byte(b' ').float(nz).byte(b'\n');
         }
 
-        let roles = view.roles();
         let mut active_role: Option<MaterialRole> = None;
 
-        for (ti, &tri) in view.triangles().iter().enumerate() {
+        for (&tri, &role) in view.triangles().iter().zip(view.roles()) {
             if emit_roles {
-                let role = roles[ti];
                 if active_role != Some(role) {
                     active_role = Some(role);
                     out.str("usemtl ");

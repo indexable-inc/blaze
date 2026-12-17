@@ -231,8 +231,10 @@ fn eval_face_single(
                 let d = unit(dir).ok_or(PolyError::InvalidParameter)?;
                 mesh.face_normal(f).is_some_and(|n| dot(n, d) >= tol_cos)
             }
-            FaceSelector::Tag(tag) => mesh.face_meta(f).tag == tag,
-            FaceSelector::Lineage(lin) => mesh.face_meta(f).lineage == lin,
+            FaceSelector::Tag(tag) => mesh.face_metas().get(idx(f)).ok_or(PolyError::InvalidParameter)?.tag == tag,
+            FaceSelector::Lineage(lin) => {
+                mesh.face_metas().get(idx(f)).ok_or(PolyError::InvalidParameter)?.lineage == lin
+            }
             FaceSelector::MaxZ => bounds.at_max(mesh.face_centroid(f)[2]),
             FaceSelector::MinZ => bounds.at_min(mesh.face_centroid(f)[2]),
             FaceSelector::CoordGt { axis, val } => {
@@ -256,8 +258,10 @@ fn eval_edge_single(
     bounds: FaceZBounds,
     selector: &EdgeSelector<'_>,
 ) -> Result<bool, PolyError> {
-    let pe = adj.edge(e);
-    let edge_dir = unit(sub(mesh.vertex(pe.v1), mesh.vertex(pe.v0)));
+    let pe = adj.edges().get(idx(e)).ok_or(PolyError::InvalidParameter)?;
+    let a = *mesh.vertices().get(idx(pe.v0)).ok_or(PolyError::InvalidVertexIndex)?;
+    let b = *mesh.vertices().get(idx(pe.v1)).ok_or(PolyError::InvalidVertexIndex)?;
+    let edge_dir = unit(sub(b, a));
     let halves = adj.edge_halves(e);
     let mut remaining = MAX_SELECTOR_STEPS;
     evaluate(selector, &mut remaining, |sel, remaining| {

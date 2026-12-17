@@ -538,17 +538,10 @@ fn sd_text_2d(text: &str, height_m: f64, stroke_m: f64, tracking: f64, p: Vec2) 
 
     // Pass 2: evaluate per line with per-line horizontal centering and fast AABB rejection.
     let mut best_d2 = f64::INFINITY;
-    let mut line_idx = 0usize;
-    let mut bytes_processed = 0usize;
-    let bytes = text.as_bytes();
-    while bytes_processed <= bytes.len() && line_idx < line_count {
-        let rest = &text[bytes_processed..];
-        let nl_off = rest.find('\n');
-        let line = match nl_off {
-            Some(off) => &rest[..off],
-            None => rest,
-        };
-        let char_count = line.chars().count().min(MAX_TEXT_CHARS);
+    let mut remaining = seen;
+    for (line_idx, line) in text.split('\n').take(line_count).enumerate() {
+        let char_count = line.chars().take(remaining).count();
+        remaining = remaining.saturating_sub(char_count + 1);
         let base_y = top_baseline_y - (line_idx as f64) * line_step;
 
         // Vertical culling against this line's band.
@@ -563,10 +556,7 @@ fn sd_text_2d(text: &str, height_m: f64, stroke_m: f64, tracking: f64, p: Vec2) 
             let line_w = glyph_w + (char_count - 1) as f64 * advance;
             let x_start = -0.5 * line_w;
             let mut ci = 0usize;
-            for ch in line.chars() {
-                if ci >= MAX_TEXT_CHARS {
-                    break;
-                }
+            for ch in line.chars().take(char_count) {
                 let segs = glyph_segments(ch);
                 if !segs.is_empty() {
                     let gx0 = x_start + (ci as f64) * advance;
@@ -599,12 +589,6 @@ fn sd_text_2d(text: &str, height_m: f64, stroke_m: f64, tracking: f64, p: Vec2) 
                 }
                 ci += 1;
             }
-        }
-
-        line_idx += 1;
-        match nl_off {
-            Some(off) => bytes_processed += off + 1,
-            None => break,
         }
     }
 
@@ -1557,28 +1541,32 @@ pub fn evaluate_decal_with_footprint(
 }
 
 /// Characteristic physical stroke width of `decal` (used for automatic mesh/texel sizing).
+/// Widths above the representable range saturate at the largest nanometre count.
 pub fn decal_stroke_width(decal: &Decal<'_>) -> Length {
-    match decal.shape {
+    let nm = match decal.shape {
         DecalShape::Text { height, stroke_width, .. } => {
             if stroke_width > Length::ZERO {
-                stroke_width
+                return stroke_width;
             } else {
-                Length::m((height.as_m().abs() * 0.12).max(1e-4))
+                return Length::m((height.as_m().abs() * 0.12).max(1e-4));
             }
         }
         DecalShape::SvgPath { scale, filled, stroke_width, .. } => {
             if !filled && stroke_width > Length::ZERO {
-                stroke_width
+                return stroke_width;
             } else {
-                Length::m(scale.as_m().abs().max(5e-4))
+                scale.as_nm().unsigned_abs().max(500_000)
             }
         }
-        DecalShape::Stripe { width, length, .. } => width.abs().min(length.abs()),
-        DecalShape::Chevron { thickness, .. } => thickness.abs(),
-        DecalShape::Ring { outer_radius, inner_radius } => (outer_radius.abs() - inner_radius.abs()).abs(),
-        DecalShape::Rect { width, height, .. } => width.abs().min(height.abs()),
-        DecalShape::Circle { radius } => radius.abs() * 2.0,
-    }
+        DecalShape::Stripe { width, length, .. } => width.as_nm().unsigned_abs().min(length.as_nm().unsigned_abs()),
+        DecalShape::Chevron { thickness, .. } => thickness.as_nm().unsigned_abs(),
+        DecalShape::Ring { outer_radius, inner_radius } => {
+            outer_radius.as_nm().unsigned_abs().abs_diff(inner_radius.as_nm().unsigned_abs())
+        }
+        DecalShape::Rect { width, height, .. } => width.as_nm().unsigned_abs().min(height.as_nm().unsigned_abs()),
+        DecalShape::Circle { radius } => radius.as_nm().unsigned_abs().saturating_mul(2),
+    };
+    Length::nm(nm.min(i64::MAX as u64) as i64)
 }
 
 /// Conservative world-space AABB enclosing a decal's footprint on its [`AttachmentFrame`].
@@ -2256,12 +2244,19 @@ fn dilate_gutter(
     if passes == 0 {
         return Ok(());
     }
-    let s = size as usize;
-    let total_px = s * s;
+    let invalid = ModelError::Argument {
+        function: "bake_surface_maps", arg: "gutter", accepted: "square coverage and matching RGBA buffers",
+    };
+    let s = usize::try_from(size).map_err(|_| invalid)?;
+    let total_px = s.checked_mul(s).ok_or(invalid)?;
+    let bytes = total_px.checked_mul(4).ok_or(invalid)?;
+    if covered.len() != total_px || base_rgba.len() != bytes || mr_rgba.len() != bytes || norm_rgba.len() != bytes {
+        return Err(invalid);
+    }
     let mut next_cov = filled_u8(total_px, scratch, "bake gutter coverage")?;
-    let mut next_base = filled_u8(total_px * 4, scratch, "bake gutter base")?;
-    let mut next_mr = filled_u8(total_px * 4, scratch, "bake gutter metallic-roughness")?;
-    let mut next_norm = filled_u8(total_px * 4, scratch, "bake gutter normal")?;
+    let mut next_base = filled_u8(bytes, scratch, "bake gutter base")?;
+    let mut next_mr = filled_u8(bytes, scratch, "bake gutter metallic-roughness")?;
+    let mut next_norm = filled_u8(bytes, scratch, "bake gutter normal")?;
 
     const DIRS_4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
     const DIRS_8: [(isize, isize); 4] = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
@@ -2508,9 +2503,9 @@ pub fn bake_surface_maps<'a>(
 
         // Last matching FinishAssignment for this role wins (painter's order).
         let end = finish_order.partition_point(|&(key, _)| key <= role.0);
-        let finish_opt = finish_order[..end].last()
+        let finish_opt = end.checked_sub(1).and_then(|i| finish_order.get(i))
             .filter(|entry| entry.0 == role.0)
-            .map(|entry| &finishes[entry.1]);
+            .and_then(|entry| finishes.get(entry.1));
         let mesh_tri_curv = if finish_opt.is_some_and(|fa| fa.wear.is_some()) && hi_res_tape.is_none() {
             estimate_mesh_tri_curvature(p0, p1, p2, n0, n1, n2)
         } else {

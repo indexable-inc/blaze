@@ -532,6 +532,10 @@ impl PreparedMeshSceneRef<'_> {
         let y1 = y_end.min(view.height).max(y0);
         let pixels = u64::from(y1 - y0) * u64::from(view.width);
         let most = out_hdr.len().min(out_gbuf.len()).min(out_depth.len()) as u64;
+        let most = match alpha.as_ref() {
+            Some(bytes) => most.min(bytes.len() as u64),
+            None => most,
+        };
         if pixels > most {
             return Err(PictureError::TooManyPixels { pixels, most });
         }
@@ -599,7 +603,7 @@ impl PreparedMeshSceneRef<'_> {
                         dir = (p_focus - origin).normalized().unwrap_or(dir);
                     }
 
-                    stats.rays += 1;
+                    stats.rays = stats.rays.saturating_add(1);
                     let (col, t, gp, has_surface) = if let Some(hit) = self.bvh.trace(origin, dir, f64::INFINITY, &mut stats) {
                         stats.hits += 1;
                         let frame = hit.frame(&self.bvh.tris[hit.tri_idx as usize], origin + dir * hit.t, dir, params.normal_source);
@@ -816,7 +820,7 @@ pub fn render_mesh_scene_planted<'a>(
             for (si, &(ox, oy)) in offsets.iter().enumerate() {
                 let (sx, sy) = (f64::from(x) + ox, f64::from(y) + oy);
                 let (origin, dir) = cam.ray_at(sx, sy);
-                stats.rays += 1;
+                stats.rays = stats.rays.saturating_add(1);
                 let sample = if let Some(hit) = bvh.trace(origin, dir, f64::INFINITY, &mut stats) {
                     stats.hits += 1;
                     any_hit = true;
@@ -1470,7 +1474,7 @@ impl MeshBvhRef<'_> {
         }
         let mut stack = [0u32; 64];
         let mut sp = 0usize;
-        stats.boxes += 1;
+        stats.boxes = stats.boxes.saturating_add(1);
         if slab(&self.nodes[0].bounds, origin, dir).is_none_or(|(t0, _)| t0 > best_t) {
             return None;
         }
@@ -1489,7 +1493,7 @@ impl MeshBvhRef<'_> {
                     if query == RayQuery::Opaque && tri.transmission > 0.35 {
                         continue;
                     }
-                    stats.points += 1;
+                    stats.points = stats.points.saturating_add(1);
                     if let Some((t, u, v)) = intersect_tri(origin, dir, tri, best_t) {
                         best_t = t;
                         best = Some(MeshHit { t, u, v, tri_idx: idx as u32 });
@@ -1501,7 +1505,7 @@ impl MeshBvhRef<'_> {
             } else {
                 let l = node.first as usize;
                 let r = l + 1;
-                stats.boxes += 2;
+                stats.boxes = stats.boxes.saturating_add(2);
                 let hl = slab(&self.nodes[l].bounds, origin, dir).filter(|&(t0, _)| t0 <= best_t);
                 let hr = slab(&self.nodes[r].bounds, origin, dir).filter(|&(t0, _)| t0 <= best_t);
                 if let (RayQuery::Closest, Some((tl, _)), Some((tr, _))) = (query, hl, hr) {
@@ -1947,7 +1951,7 @@ fn eval_bvh_gi(
             continue;
         }
         weight_sum += 1.0;
-        stats.rays += 1;
+        stats.rays = stats.rays.saturating_add(1);
         if let Some(hit) = bvh.trace(origin, wi, max_t, stats) {
             let tri = &bvh.tris[hit.tri_idx as usize];
             if tri.transmission > 0.35 {
@@ -2226,7 +2230,7 @@ fn shade_pbr_miss_hdr(
                     let u2 = hash2(seed, 89, 0x8c3a);
                     let r_dir = sample_ggx_vndf(v, n, t_ax, b_ax, (ground_rough * 0.62).clamp(0.04, 0.45), 0.0, u1, u2);
                     if r_dir.z > 0.01 {
-                        stats.rays += 1;
+                        stats.rays = stats.rays.saturating_add(1);
                         if let Some(rhit) = bvh.trace(p + world_up * bias, r_dir, ctx.scene_diag * 3.0, stats) {
                             let rtri = &bvh.tris[rhit.tri_idx as usize];
                             let rp = p + world_up * bias + r_dir * rhit.t;
@@ -2527,7 +2531,7 @@ fn shade_mesh_pbr_hdr(
                 sample_ggx_vndf(view_v, n, t_vec, b_vec, eff_r * 0.72, surf.anisotropy, u1, u2)
             };
             if r_dir.dot(ng) > 0.02 {
-                stats.rays += 1;
+                stats.rays = stats.rays.saturating_add(1);
                 if let Some(rhit) = bvh.trace(p + ng * bias, r_dir, ctx.scene_diag * 3.0, stats) {
                     let rtri = &bvh.tris[rhit.tri_idx as usize];
                     let rp = p + ng * bias + r_dir * rhit.t;
@@ -2554,7 +2558,7 @@ fn shade_mesh_pbr_hdr(
             let mut behind_opt: Option<[f64; 3]> = None;
             // Allow stepping across up to 2 transmissive glass boundaries (entry -> exit face of solid pane!)
             for _step in 0..3 {
-                stats.rays += 1;
+                stats.rays = stats.rays.saturating_add(1);
                 if let Some(thit) = bvh.trace(t_origin, ray_dir, ctx.scene_diag * 3.0, stats) {
                     let ttri = &bvh.tris[thit.tri_idx as usize];
                     let tp = t_origin + ray_dir * thit.t;

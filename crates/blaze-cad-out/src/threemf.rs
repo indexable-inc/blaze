@@ -244,12 +244,18 @@ fn build_model_xml<'s>(
         1
     };
 
+    let object_id = |pi: usize| -> Result<u32, ThreeMfError> {
+        let limit = ThreeMfError::TooManyParts {
+            parts: parts.len(),
+            most: if has_colors { u32::MAX - 1 } else { u32::MAX },
+        };
+        let offset = u32::try_from(pi).map_err(|_| limit)?;
+        first_object_id.checked_add(offset).ok_or(limit)
+    };
+
     // Emit each part as a mesh `<object>`.
     for (pi, part) in parts.iter().enumerate() {
-        let obj_id = first_object_id.checked_add(u32::try_from(pi).map_err(|_| ThreeMfError::TooManyParts {
-            parts: parts.len(),
-            most: u32::MAX,
-        })?).ok_or(ThreeMfError::TooManyParts { parts: parts.len(), most: u32::MAX })?;
+        let obj_id = object_id(pi)?;
 
         out.str("    <object id=\"").int(obj_id).str("\" type=\"model\"");
         if !part.name.is_empty() {
@@ -284,8 +290,7 @@ fn build_model_xml<'s>(
         }
         out.str("        </vertices>\n        <triangles>\n");
 
-        let roles = view.roles();
-        for (ti, &vertices) in view.triangles().iter().enumerate() {
+        for (&vertices, role) in view.triangles().iter().zip(view.roles()) {
             let tri = vertices.map(|v| spots.of_vertex[idx(v)]);
             out.str("          <triangle v1=\"")
                 .int(tri[0])
@@ -294,7 +299,7 @@ fn build_model_xml<'s>(
                 .str("\" v3=\"")
                 .int(tri[2])
                 .byte(b'"');
-            let role_idx = idx(roles[ti].0);
+            let role_idx = idx(role.0);
             if let Some(&rgba) = part.role_colors.get(role_idx) {
                 out.str(" pid=\"1\" p1=\"").int(color_index(rgba)).byte(b'"');
             }
@@ -307,7 +312,7 @@ fn build_model_xml<'s>(
     out.str("  </resources>\n  <build>\n");
 
     for (pi, part) in parts.iter().enumerate() {
-        let obj_id = first_object_id + u32::try_from(pi).unwrap_or(0);
+        let obj_id = object_id(pi)?;
         out.str("    <item objectid=\"").int(obj_id).byte(b'"');
         if let Some(m) = part.transform {
             for r in 0..3 {

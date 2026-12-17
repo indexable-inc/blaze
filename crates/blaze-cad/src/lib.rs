@@ -621,6 +621,9 @@ pub mod prelude {
 }
 
 /// Lengths in millimetres from three numbers: the commonest spelling of a size.
+///
+/// # Panics
+/// As with [`Length::mm`], each input must be finite and fit the nanometre grid.
 pub fn mm3(x: f64, y: f64, z: f64) -> [Length; 3] {
     [Length::mm(x), Length::mm(y), Length::mm(z)]
 }

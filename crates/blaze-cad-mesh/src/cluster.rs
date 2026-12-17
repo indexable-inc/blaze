@@ -109,8 +109,7 @@ pub fn clusters_planted<'a>(
     let mut adj = adjacency(tris, n, s)?;
     let mut ends = crate::vecs::copied(&adj.start[1..], s)?;
     let mut centroid: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), s)?;
-    for t in 0..view.triangle_count() {
-        let c = view.corners(TriId(t));
+    for c in view.iter_corners() {
         push(&mut centroid, scale(add(add(wide(c[0]), wide(c[1])), wide(c[2])), 1.0 / 3.0))?;
     }
     let mut placed = filled(tris.len(), false, s)?;
@@ -255,7 +254,7 @@ fn sphere(view: &MeshView<'_>, vertices: &[u32]) -> (P3, f32) {
 /// The normal cone (module documentation).
 fn cone(view: &MeshView<'_>, sources: &[TriId]) -> (P3, f32) {
     let normal = |t: TriId| {
-        let c = view.corners(t);
+        let c = view.get_corners(t)?;
         unit(tri_normal(wide(c[0]), wide(c[1]), wide(c[2])))
     };
     let mut sum = [0.0f64; 3];

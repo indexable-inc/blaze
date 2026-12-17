@@ -101,11 +101,12 @@ impl<'a> Scratch<'a> {
     }
 }
 
-/// Ensures `v` holds at least `n` initialized slots without clearing or zero-filling
+/// Ensures `v` holds the addressable slots without clearing or zero-filling
 /// existing capacity on repeated calls: SSA tapes write every live register before reading it.
 #[inline]
 fn ensure<T: Copy>(v: &mut Vec<T>, n: u32, zero: T) using alloc: Alloc<'_> {
-    let need = n as usize;
+    // Register addresses are u16. Never resize from a larger, malformed count.
+    let need = n.min(u32::from(u16::MAX) + 1) as usize;
     if v.len() < need {
         v.resize(need, zero);
     }
@@ -155,22 +156,66 @@ pub(crate) fn pure<R: Real>(op: Op, a: R, b: R, c: R, d: R, k: f64, recip: bool)
         Op::PowConst => blaze_math::pow(a, R::splat(k)),
         Op::Select => R::select(a.lt(b), c, d),
         Op::X | Op::Y | Op::Z | Op::Const | Op::Row | Op::BoxBound | Op::Path2 | Op::Grid3 => {
-            unreachable!("{} is not a pure op", op.name())
+            R::splat(f64::NAN)
         }
     }
 }
 
-/// The rows of a table.
-fn rows<'t>(t: &'t Tape<'_>, i: u32) -> (&'t Table, &'t [f64]) {
-    let tb = &t.buffers.tables[i as usize];
-    (tb, &t.buffers.data[tb.start as usize..(tb.start + tb.len) as usize])
+/// Resolve all register addresses and the exact constant window before writing.
+/// A malformed instruction invalidates the whole sample, even in an unused branch.
+#[inline]
+fn operands<'t, 'r, T: Copy>(
+    t: &'t Tape<'_>, ri: &tape::RInstr, regs: &'r mut [T],
+) -> Option<([T; 4], &'t [f64], &'r mut T)> {
+    let regs = regs.get_mut(..t.regs as usize)?;
+    let [a, b, c, d] = ri.args;
+    let args = [*regs.get(a as usize)?, *regs.get(b as usize)?, *regs.get(c as usize)?, *regs.get(d as usize)?];
+    let width = ri.op.pool();
+    let start = if width == 0 { 0 } else { ri.extra as usize };
+    let constants = t.buffers.pool.get(start..)?.get(..width)?;
+    Some((args, constants, regs.get_mut(ri.out as usize)?))
+}
+
+#[inline]
+fn output<T: Copy>(t: &Tape<'_>, regs: &[T]) -> Option<T> {
+    if t.buffers.prog.is_empty() || t.buffers.prog.len() != t.buffers.instrs.len() {
+        return None;
+    }
+    regs.get(..t.regs as usize)?.get(t.out as usize).copied()
+}
+
+fn rows<'t>(t: &'t Tape<'_>, ri: &tape::RInstr) -> Option<(&'t Table, &'t [f64])> {
+    let tb = t.buffers.tables.get(ri.extra as usize)?;
+    let data = t.buffers.data.get(tb.start as usize..)?.get(..tb.len as usize)?;
+    let valid = match tb.kind {
+        tape::TableKind::Path2 => ri.op == Op::Path2 && !data.is_empty() && data.len() % crate::profile::SEG_WIDTH == 0,
+        tape::TableKind::Grid3 => ri.op == Op::Grid3,
+    };
+    if valid { Some((tb, data)) } else { None }
+}
+
+fn grid_dims(h: &[f64; 8], len: usize) -> Option<[usize; 3]> {
+    let n = [h[5] as usize, h[6] as usize, h[7] as usize];
+    for a in 0..3 {
+        if n[a] < 2 || n[a] > u32::MAX as usize || n[a] as f64 != h[a + 5]
+            || !crate::graph::grid_axis_valid(h[a], h[3], h[a + 5])
+        {
+            return None;
+        }
+    }
+    if n[0].checked_mul(n[1])?.checked_mul(n[2])? != len {
+        return None;
+    }
+    Some(n)
 }
 
 /// The grid field of table head `h` and values `v` at `p`, and its gradient: trilinear inside
 /// the grid's box; outside, at distance `e` from it, `max(v(q) - e, e)` with `q` the nearest
 /// point of the box (both are at most the distance to a solid inside the box).
 pub(crate) fn grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
-    let n = [h[5] as usize, h[6] as usize, h[7] as usize];
+    let Some(n) = grid_dims(h, v.len()) else {
+        return (f64::NAN, [f64::NAN; 3]);
+    };
     let step = h[3];
     let axes: [(f64, usize, f64); 3] = core::array::from_fn(|a| {
         let top = h[a] + (n[a] - 1) as f64 * step;
@@ -239,41 +284,44 @@ fn grid_distance(d: [f64; 3]) -> f64 {
 #[inline]
 fn run<R: Real>(t: &Tape<'_>, regs: &mut [R], x: R, y: R, z: R, recip: bool, seen: &mut impl FnMut(usize, R)) -> R {
     for (j, ri) in t.buffers.prog.iter().enumerate() {
-        let [a, b, c, d] = ri.args.map(|r| regs[r as usize]);
-        let e = ri.extra as usize;
+        let Some(([a, b, c, d], k, dst)) = operands(t, ri, regs) else {
+            return R::splat(f64::NAN);
+        };
         let v = match ri.op {
             Op::X => x,
             Op::Y => y,
             Op::Z => z,
-            Op::Const => R::splat(t.buffers.pool[e]),
+            Op::Const => R::splat(k[0]),
             Op::Row => {
-                let k = &t.buffers.pool[e..e + 4];
                 ((R::splat(k[0]) * a + R::splat(k[1]) * b) + R::splat(k[2]) * c) + R::splat(k[3])
             }
             Op::BoxBound => {
-                let k = &t.buffers.pool[e..e + 6];
                 let bx = (a - R::splat(k[0])).abs() - R::splat(k[3]);
                 let by = (b - R::splat(k[1])).abs() - R::splat(k[4]);
                 let bz = (c - R::splat(k[2])).abs() - R::splat(k[5]);
                 max_r(max_r(bx, by), bz)
             }
             Op::Path2 => {
-                let (_, rows) = rows(t, ri.extra);
+                let Some((_, rows)) = rows(t, ri) else {
+                    return R::splat(f64::NAN);
+                };
                 R::map2(a, b, |u, v| path_field(rows, u, v).0)
             }
             Op::Grid3 => {
-                let (tb, vals) = rows(t, ri.extra);
+                let Some((tb, vals)) = rows(t, ri) else {
+                    return R::splat(f64::NAN);
+                };
                 R::map3(a, b, c, |u, v, w| grid_at(&tb.head, vals, [u, v, w]).0)
             }
-            Op::PowConst => pure(Op::PowConst, a, b, c, d, t.buffers.pool[e], recip),
+            Op::PowConst => pure(Op::PowConst, a, b, c, d, k[0], recip),
             Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos | Op::Round
             | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min | Op::Max | Op::Atan2
             | Op::Select => pure(ri.op, a, b, c, d, 0.0, recip),
         };
-        regs[ri.out as usize] = v;
+        *dst = v;
         seen(j, v);
     }
-    regs[t.out as usize]
+    output(t, regs).unwrap_or(R::splat(f64::NAN))
 }
 
 /// The field at one point. Use [`try_eval_point`] to reject non-finite samples.
@@ -440,13 +488,14 @@ pub(crate) fn eval_box_each<'s>(
     let (bx, by, bz) = (Interval::hull_of(b.lo.x, b.hi.x), Interval::hull_of(b.lo.y, b.hi.y), Interval::hull_of(b.lo.z, b.hi.z));
     let regs = &mut s.boxes;
     for (j, ri) in t.buffers.prog.iter().enumerate() {
-        let [a, bb, c, d] = ri.args.map(|r| regs[r as usize]);
-        let e = ri.extra as usize;
+        let Some(([a, bb, c, d], k, dst)) = operands(t, ri, regs) else {
+            return (Interval::ENTIRE, Choices::of(&[]));
+        };
         let v = match ri.op {
             Op::X => bx,
             Op::Y => by,
             Op::Z => bz,
-            Op::Const => Interval::point(t.buffers.pool[e]),
+            Op::Const => Interval::point(k[0]),
             Op::Neg => a.neg(),
             Op::Abs => a.abs(),
             Op::Sqrt => a.sqrt(),
@@ -499,33 +548,39 @@ pub(crate) fn eval_box_each<'s>(
                 Interval::select_lt(a, bb, c, d)
             }
             Op::Atan2 => a.atan2(bb),
-            Op::PowConst => a.pow_const(t.buffers.pool[e]),
+            Op::PowConst => a.pow_const(k[0]),
             Op::Row => {
-                let k = &t.buffers.pool[e..e + 4];
                 a.scale(k[0]).add(bb.scale(k[1])).add(c.scale(k[2])).shift(k[3])
             }
             Op::BoxBound => {
-                let k = &t.buffers.pool[e..e + 6];
                 let qx = a.shift(-k[0]).abs().shift(-k[3]);
                 let qy = bb.shift(-k[1]).abs().shift(-k[4]);
                 let qz = c.shift(-k[2]).abs().shift(-k[5]);
                 qx.max(qy).max(qz)
             }
             Op::Path2 => {
-                let (_, rows) = rows(t, ri.extra);
+                let Some((_, rows)) = rows(t, ri) else {
+                    return (Interval::ENTIRE, Choices::of(&[]));
+                };
                 path_box(rows, a, bb)
             }
             Op::Grid3 => {
-                let (tb, vals) = rows(t, ri.extra);
-                let sum = &t.buffers.grid_summaries[ri.extra as usize];
+                let Some((tb, vals)) = rows(t, ri) else {
+                    return (Interval::ENTIRE, Choices::of(&[]));
+                };
+                let Some(sum) = t.buffers.grid_summaries.get(ri.extra as usize) else {
+                    return (Interval::ENTIRE, Choices::of(&[]));
+                };
                 grid_box(&tb.head, vals, sum, &t.buffers.grid_blocks, [a, bb, c])
             }
         };
-        regs[ri.out as usize] = v;
+        *dst = v;
         seen(j, v);
     }
-    let out = regs[t.out as usize];
-    (out, Choices { of: &s.choices })
+    match output(t, regs) {
+        Some(out) => (out, Choices { of: &s.choices }),
+        None => (Interval::ENTIRE, Choices::of(&[])),
+    }
 }
 
 fn finite(i: Interval) -> bool {
@@ -554,7 +609,9 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
     if !p.iter().all(|i| finite(*i)) {
         return Interval::ENTIRE;
     }
-    let n = [h[5] as usize, h[6] as usize, h[7] as usize];
+    let Some(n) = grid_dims(h, vals.len()) else {
+        return Interval::ENTIRE;
+    };
     let step = h[3];
     let axes: [(usize, usize, f64, f64); 3] = core::array::from_fn(|a| {
         let top = h[a] + (n[a] - 1) as f64 * step;
@@ -573,6 +630,9 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
     let e_lo = grid_distance(axes.map(|x| x.2));
     let e_hi = grid_distance(axes.map(|x| x.3));
     if !e_hi.is_finite() || !e_lo.is_finite() {
+        return Interval::ENTIRE;
+    }
+    if (0..3).any(|a| lo_i[a] > hi_i[a] || hi_i[a] >= n[a]) {
         return Interval::ENTIRE;
     }
     let vox_count = (hi_i[0] - lo_i[0] + 1)
@@ -595,30 +655,27 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
         let b1_count = (b1_hi[0] - b1_lo[0] + 1)
             .saturating_mul(b1_hi[1] - b1_lo[1] + 1)
             .saturating_mul(b1_hi[2] - b1_lo[2] + 1);
-        if b1_count <= 256 {
-            let bd = [sum.b1_dims[0] as usize, sum.b1_dims[1] as usize];
-            let base = sum.b1_start as usize;
-            for bk in b1_lo[2]..=b1_hi[2] {
-                for bj in b1_lo[1]..=b1_hi[1] {
-                    let row = base + bd[0] * (bj + bd[1] * bk);
-                    for &[lo, hi] in &blocks[row + b1_lo[0]..=row + b1_hi[0]] {
-                        vmin = vmin.min(lo);
-                        vmax = vmax.max(hi);
-                    }
-                }
-            }
+        let (edge, start, dims, first, last) = if b1_count <= 256 {
+            (GRID_BLOCK, sum.b1_start, sum.b1_dims, b1_lo, b1_hi)
         } else {
-            let b2_lo = [lo_i[0] / GRID_SUPER, lo_i[1] / GRID_SUPER, lo_i[2] / GRID_SUPER];
-            let b2_hi = [hi_i[0] / GRID_SUPER, hi_i[1] / GRID_SUPER, hi_i[2] / GRID_SUPER];
-            let sd = [sum.b2_dims[0] as usize, sum.b2_dims[1] as usize];
-            let base = sum.b2_start as usize;
-            for sk in b2_lo[2]..=b2_hi[2] {
-                for sj in b2_lo[1]..=b2_hi[1] {
-                    let row = base + sd[0] * (sj + sd[1] * sk);
-                    for &[lo, hi] in &blocks[row + b2_lo[0]..=row + b2_hi[0]] {
-                        vmin = vmin.min(lo);
-                        vmax = vmax.max(hi);
-                    }
+            (GRID_SUPER, sum.b2_start, sum.b2_dims, lo_i.map(|i| i / GRID_SUPER), hi_i.map(|i| i / GRID_SUPER))
+        };
+        // Each axis is bounded by its validated voxel dimension, so the
+        // product and every row offset fit in the original voxel count.
+        let shape = n.map(|size| size.div_ceil(edge));
+        if shape != dims.map(|size| size as usize) {
+            return Interval::ENTIRE;
+        }
+        let count = shape[0] * shape[1] * shape[2];
+        let Some(level) = blocks.get(start as usize..).and_then(|tail| tail.get(..count)) else {
+            return Interval::ENTIRE;
+        };
+        for k in first[2]..=last[2] {
+            for j in first[1]..=last[1] {
+                let row = shape[0] * (j + shape[1] * k);
+                for &[lo, hi] in &level[row + first[0]..=row + last[0]] {
+                    vmin = vmin.min(lo);
+                    vmax = vmax.max(hi);
                 }
             }
         }
@@ -748,13 +805,14 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
     let one = R::splat(1.0);
     let z4 = [zero; 4];
     for ri in t.buffers.prog.iter() {
-        let [a, b, c, d] = ri.args.map(|r| regs[r as usize]);
-        let e = ri.extra as usize;
+        let Some(([a, b, c, d], k, dst)) = operands(t, ri, regs) else {
+            return [R::splat(f64::NAN); 4];
+        };
         let mut g = match ri.op {
             Op::X => [x, one, zero, zero],
             Op::Y => [y, zero, one, zero],
             Op::Z => [z, zero, zero, one],
-            Op::Const => [R::splat(t.buffers.pool[e]), zero, zero, zero],
+            Op::Const => [R::splat(k[0]), zero, zero, zero],
             Op::Neg => lin_r(-one, a, zero, z4),
             Op::Abs => {
                 let sgn = if unsigned_abs { one } else { R::select(a[0].lt(zero), -one, one) };
@@ -794,19 +852,17 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
                 select4(m, [zero, diff(1), diff(2), diff(3)], z4)
             }
             Op::PowConst => {
-                let k = t.buffers.pool[e];
+                let k = k[0];
                 let pos = zero.lt(a[0]);
                 let safe_a = R::select(pos, a[0], one);
                 let dp = R::select(pos, R::splat(k) * blaze_math::pow(safe_a, R::splat(k - 1.0)), zero);
                 lin_r(dp, a, zero, z4)
             }
             Op::Row => {
-                let k = &t.buffers.pool[e..e + 4];
                 let ab = lin_r(R::splat(k[0]), a, R::splat(k[1]), b);
                 lin_r(one, ab, R::splat(k[2]), c)
             }
             Op::BoxBound => {
-                let k = &t.buffers.pool[e..e + 6];
                 let mut best = [R::splat(f64::NEG_INFINITY), zero, zero, zero];
                 for (q, (ci, hi)) in core::iter::zip([a, b, c], [(k[0], k[3]), (k[1], k[4]), (k[2], k[5])]) {
                     let diff = q[0] - R::splat(ci);
@@ -820,14 +876,18 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
                 best
             }
             Op::Path2 => {
-                let (_, rows) = rows(t, ri.extra);
+                let Some((_, rows)) = rows(t, ri) else {
+                    return [R::splat(f64::NAN); 4];
+                };
                 let (val, gx, gy) = R::map2_grad(a[0], b[0], |u, v| path_field(rows, u, v));
                 let mut out = lin_r(gx, a, gy, b);
                 out[0] = val;
                 out
             }
             Op::Grid3 => {
-                let (tb, vals) = rows(t, ri.extra);
+                let Some((tb, vals)) = rows(t, ri) else {
+                    return [R::splat(f64::NAN); 4];
+                };
                 let (val, gg) = R::map3_grad(a[0], b[0], c[0], |u, v, w| grid_at(&tb.head, vals, [u, v, w]));
                 let ab = lin_r(gg[0], a, gg[1], b);
                 let mut out = lin_r(one, ab, gg[2], c);
@@ -839,16 +899,15 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
         g[0] = match ri.op {
             Op::X | Op::Y | Op::Z | Op::Const | Op::Min | Op::Max | Op::Select | Op::BoxBound | Op::Path2 | Op::Grid3 => g[0],
             Op::Row => {
-                let k = &t.buffers.pool[e..e + 4];
                 ((R::splat(k[0]) * a[0] + R::splat(k[1]) * b[0]) + R::splat(k[2]) * c[0]) + R::splat(k[3])
             }
-            Op::PowConst => pure(ri.op, a[0], b[0], c[0], d[0], t.buffers.pool[e], recip),
+            Op::PowConst => pure(ri.op, a[0], b[0], c[0], d[0], k[0], recip),
             Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos | Op::Round
             | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Atan2 => pure(ri.op, a[0], b[0], c[0], d[0], 0.0, recip),
         };
-        regs[ri.out as usize] = g;
+        *dst = g;
     }
-    regs[t.out as usize]
+    output(t, regs).unwrap_or([R::splat(f64::NAN); 4])
 }
 
 /// The field and its gradient at `p`. Use [`try_eval_grad`] to reject non-finite samples.

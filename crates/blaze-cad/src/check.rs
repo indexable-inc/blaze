@@ -526,7 +526,7 @@ struct Probe<'a, 't, 's> {
 impl Probe<'_, '_, '_> {
     /// The field at `p`, outside any sample's budget (a cell's centre test).
     fn point(&mut self, p: Vec3) -> f64 {
-        self.points += 1;
+        self.points = self.points.saturating_add(1);
         eval_point(self.t, p, self.sc)
     }
 
@@ -546,7 +546,7 @@ impl Probe<'_, '_, '_> {
             return None;
         }
         self.used += 1;
-        self.points += 1;
+        self.points = self.points.saturating_add(1);
         let (v, g) = eval_grad(self.t, p, self.sc);
         v.is_finite().then_some((v, g))
     }
@@ -815,11 +815,12 @@ fn walk_surface<'s, W>(
             frames.pop();
         }
         let Some((c, center_tested)) = stack.pop() else { break };
-        boxes += 1;
-        if boxes > most_boxes {
+        if boxes >= most_boxes {
+            let boxes = boxes.saturating_add(1);
             let verdict = Verdict::Unknown(Unsettled::Budget { boxes });
             return Ok(Checked { verdict, key, boxes, samples, points });
         }
+        boxes += 1;
         let side = c.longest_side();
         let sampling = side <= leaf;
         if sampling {
@@ -833,7 +834,7 @@ fn walk_surface<'s, W>(
         // `|f| <= distance` at every level: a centre farther from zero than the half diagonal
         // has no boundary point in its cell.
         if !center_tested {
-            points += 1;
+            points = points.saturating_add(1);
             let value = eval_point(cur_tape, c.center(), sc);
             if value.is_finite() && value.abs() > reach / 2.0 {
                 continue;
@@ -858,7 +859,7 @@ fn walk_surface<'s, W>(
                 let (kids, n) = split(&c);
                 if most_boxes - boxes >= n as u64 {
                     batch_eval_centers(child_tape, &kids[..n], &mut vals, sc)?;
-                    points += n as u64;
+                    points = points.saturating_add(n as u64);
                     for i in 0..n {
                         let k = kids[i];
                         let k_sampling = k.longest_side() <= leaf;
@@ -1057,11 +1058,11 @@ pub(crate) fn visit_parts(
     visit: &mut impl FnMut(usize, &mut f64) -> Result<(), ModelError>,
 ) -> Result<(), ModelError> {
     let gap = |slice: &[PartNode]| slice.get(slice.len() / 2).map_or(f64::INFINITY, |n| query.gap(&n.subtree));
-    if nodes.is_empty() || gap(nodes) > *radius {
+    let (left, rest) = nodes.split_at(nodes.len() / 2);
+    let Some((root, right)) = rest.split_first() else { return Ok(()) };
+    if query.gap(&root.subtree) > *radius {
         return Ok(());
     }
-    let (left, rest) = nodes.split_at(nodes.len() / 2);
-    let (root, right) = (&rest[0], &rest[1..]);
     let (near, far) = if gap(left) <= gap(right) { (left, right) } else { (right, left) };
     visit_parts(near, query, radius, visit)?;
     if query.gap(&root.bounds) <= *radius {
@@ -1236,10 +1237,11 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
             frames.pop();
         }
         let Some(c) = stack.pop() else { break };
-        boxes += 1;
-        if boxes > o.most_boxes {
+        if boxes >= o.most_boxes {
+            let boxes = boxes.saturating_add(1);
             return Ok(Checked { verdict: Verdict::Unknown(Unsettled::Budget { boxes }), key, boxes, samples: 0, points });
         }
+        boxes += 1;
         let cur_tape = active_tape(&t, &frames);
         let side = c.longest_side();
         let (f, choices) = eval_box(cur_tape, &c, &mut sc);
@@ -1377,10 +1379,11 @@ fn min_along(
         if node.lb >= ub {
             break;
         }
-        *boxes += 1;
-        if *boxes > most_boxes {
+        if *boxes >= most_boxes {
+            *boxes = (*boxes).saturating_add(1);
             return Ok(MinExtent::Budget);
         }
+        *boxes += 1;
         let c = node.b.center();
         *points += 1;
         let value = eval_point(t, c, sc);

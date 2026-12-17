@@ -1533,7 +1533,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             )?
         } else {
             decimate(
-                Source::Verified(m.verified()),
+                Source::Verified(crate::export::verified_meshed(m)?),
                 DecimateOpts { target, cos_crease, zones: &part_zones[fs..fe], limits: MeshLimits::SHIPPED, alloc: s, scratch: s },
             )?
         };
@@ -1772,7 +1772,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             None => BudgetStatus::Unbounded,
             Some(cap) => {
                 if written_tris <= cap {
-                    if d.error_bound <= part_tols[i] + Length::nm(1) {
+                    if d.error_bound.as_nm() <= part_tols[i].as_nm().saturating_add(1) {
                         BudgetStatus::WithinBudget
                     } else {
                         BudgetStatus::AtBudget
@@ -1796,6 +1796,9 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
             let padded = Length::nm(err_budget.as_nm().checked_add(Length::mm(1.0).as_nm())
                 .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
+            if tol <= Length::ZERO || i128::from(tol.as_nm()) * 5 > i128::from(i64::MAX) * 2 {
+                return Err(ModelError::Mesh(blaze_cad_mesh::MeshError::OutOfRange));
+            }
             let default_pos_tol = (tol * 2.5).max(padded).max(Length::mm(2.0));
             let hole_tolerance = fp.hole_tolerance.unwrap_or(default_pos_tol);
             let surface_tolerance = fp.surface_tolerance.unwrap_or(default_pos_tol);
@@ -1805,7 +1808,13 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             let max_normal_error = fp.max_normal_error.unwrap_or_else(|| o.preset.default_max_normal_error());
             // Scale minimum hole subdivision feature to the part's grid/extent so meter-scale
             // parts settle cleanly while still resolving every opening/feature.
-            let min_hole_feature = fp.min_hole_feature.unwrap_or_else(|| (part_grids[i].feature * 0.5).max(tol * 6.0).max(Length::mm(4.0)));
+            let min_hole_feature = match fp.min_hole_feature {
+                Some(feature) => feature,
+                None => {
+                    let scaled = tol.as_nm().checked_mul(6).ok_or(blaze_cad_mesh::MeshError::OutOfRange)?;
+                    (part_grids[i].feature * 0.5).max(Length::nm(scaled)).max(Length::mm(4.0))
+                }
+            };
             let tol_m = tol.as_m();
             let min_bevel_area_m2 = Some((tol_m * 4.0) * (tol_m * 4.0));
             let rep = check_mesh_fidelity_report(
@@ -1918,7 +1927,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let (hs, he) = hull_ranges[i];
         let (ss, se) = sock_ranges[i];
         let mass = if let Some(d) = o.density {
-            let mp = crate::part::checked_mass_properties(&m.verified(), d)?;
+            let mp = crate::part::checked_mass_properties(&crate::export::verified_meshed(m)?, d)?;
             Some(MassFacts {
                 mass: mp.mass.as_kg(),
                 centre: [mp.centre[0].as_m(), mp.centre[1].as_m(), mp.centre[2].as_m()],

@@ -288,6 +288,9 @@ fn write_step<'a>(shapes: &[StepNamedShape<'_>], opts: &StepOpts<'a, '_, '_>) ->
 
     w.out.str("ENDSEC;\nEND-ISO-10303-21;\n");
     let bytes = w.out.finish().map_err(StepError::Alloc)?;
+    if w.next_id == u64::MAX {
+        return Err(StepError::CountOverflow);
+    }
     let len_u64 = bytes.len().widen_to::<u64>();
     if len_u64 > opts.max_bytes {
         return Err(StepError::TooLarge { bytes: len_u64, most: opts.max_bytes });
@@ -312,12 +315,6 @@ impl StepWriter<'_> {
         Ok(())
     }
 
-    fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
     fn emit_line(&mut self, body: &str) -> u64 {
         self.emit_with(|out| {
             out.str(body);
@@ -325,7 +322,9 @@ impl StepWriter<'_> {
     }
 
     fn emit_with(&mut self, f: impl FnOnce(&mut Bytes<'_>)) -> u64 {
-        let id = self.alloc_id();
+        // Reserve MAX as a sticky exhaustion marker, checked before publishing.
+        let id = self.next_id;
+        self.next_id = id.saturating_add(1);
         self.out.byte(b'#').int(id).byte(b'=');
         f(&mut self.out);
         self.out.str(";\n");
@@ -868,18 +867,10 @@ fn emit_verified_mesh(
         }
     }
     edges_key.sort_unstable();
-    // Deduplicate in place.
-    let mut unique_len = 0usize;
-    for i in 0..edges_key.len() {
-        if unique_len == 0 || edges_key[i] != edges_key[unique_len - 1] {
-            edges_key[unique_len] = edges_key[i];
-            unique_len += 1;
-        }
-    }
-    edges_key.truncate(unique_len);
+    edges_key.dedup();
 
     // 3. Emit one LINE + EDGE_CURVE per unique undirected edge.
-    let mut edge_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(unique_len, scratch)?;
+    let mut edge_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(edges_key.len(), scratch)?;
     for &e in edges_key.iter() {
         let p0 = point(e.lo);
         let p1 = point(e.hi);
@@ -918,8 +909,12 @@ fn emit_verified_mesh(
             oes[k] = w.emit_oriented_edge(edge_ids[pos], sense);
         }
         let face = w.emit_face_from_edges(plane, &oes);
-        let shell = components.as_ref().map_or(0, |c| idx(c.of_triangle[idx(t)]));
-        shells[shell].try_push(face).map_err(|r| r.why)?;
+        let shell = match &components {
+            Some(c) => idx(*c.of_triangle.get(idx(t)).ok_or(StepError::CountOverflow)?),
+            None => 0,
+        };
+        let faces = shells.get_mut(shell).ok_or(StepError::CountOverflow)?;
+        faces.try_push(face).map_err(|r| r.why)?;
     }
 
     for faces in shells.iter() {

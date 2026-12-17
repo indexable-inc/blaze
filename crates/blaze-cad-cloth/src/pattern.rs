@@ -381,10 +381,11 @@ impl<'a> PanelSpec<'a> {
         for side in [Side::Bottom, Side::Right, Side::Top, Side::Left] {
             let mut offset = 0u32;
             for e in self.side_edges(side) {
+                let end = offset.checked_add(e.segments)?;
                 if e.name == name {
                     return Some((side, offset, e));
                 }
-                offset = offset.checked_add(e.segments)?;
+                offset = end;
             }
         }
         None
@@ -393,10 +394,13 @@ impl<'a> PanelSpec<'a> {
     /// Walk subedges once, recording a shared endpoint only on the preceding edge.
     pub(crate) fn sample_side<'s>(&self, side: Side, alloc: Alloc<'s>) -> Result<Vec<Vec2, Alloc<'s>>, AllocFailure> {
         let mut points = Vec::new_in(alloc);
-        let count = self.side_segments(side) as usize;
-        points.try_reserve_exact(count.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
-            what: "panel side", len: count, additional: 1,
-        })?)?;
+        // Count the endpoint in the same u32 domain as grid vertices. A saturated
+        // segment total cannot represent a full side, even on a 64-bit host.
+        let count = self.side_segments(side);
+        let vertices = count.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
+            what: "panel side", len: count as usize, additional: 1,
+        })?;
+        points.try_reserve_exact(vertices as usize)?;
         for edge in self.side_edges(side) {
             let first = if points.is_empty() { 0 } else { 1 };
             for k in first..=edge.segments {

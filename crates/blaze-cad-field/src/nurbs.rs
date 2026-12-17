@@ -114,7 +114,8 @@ fn bishop_frames<'a>(
         }
     }
     let cap = usize::try_from(samples).map_err(|_| bad("samples", Value::Count(u64::from(samples)), "fits in usize"))?;
-    let mut out = Vec::with_capacity_in(cap, alloc);
+    let mut out = Vec::try_with_capacity_in(cap, alloc)
+        .map_err(|_| bad("samples", Value::Count(u64::from(samples)), "enough memory for the sweep frames"))?;
     let denom = f64::from(samples - 1);
     let (mut p, first) = sample(0, denom)?;
     let mut t = first.ok_or_else(|| bad("control_points", Value::Count(0), "non-degenerate curve tangent"))?;
@@ -270,7 +271,8 @@ pub fn clamped_uniform_knots<'a>(
     let interior = u32::try_from(num_ctrl - degree).map_err(|_| {
         bad("num_ctrl", Value::Count(u64::try_from(num_ctrl).unwrap_or(u64::MAX)), "span count fits in u32")
     })?;
-    let mut knots: Vec<f64, Alloc<'a>> = Vec::with_capacity_in(m, alloc);
+    let mut knots: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(m, alloc)
+        .map_err(|_| bad("num_ctrl", Value::Count(u64::try_from(num_ctrl).unwrap_or(u64::MAX)), "enough memory for the knot vector"))?;
     for _ in 0..=degree {
         knots.push(0.0);
     }
@@ -502,7 +504,8 @@ impl<'s> NurbsCurve3<'s> {
             return Err(bad("value_axis", Value::Count(ax), "0 (X) or 1 (Y)"));
         }
         let cap = usize::try_from(samples).map_err(|_| bad("samples", Value::Count(u64::from(samples)), "fits in usize"))?;
-        let mut out: Vec<RailPoint, Alloc<'a>> = Vec::with_capacity_in(cap, alloc);
+        let mut out: Vec<RailPoint, Alloc<'a>> = Vec::try_with_capacity_in(cap, alloc)
+            .map_err(|_| bad("samples", Value::Count(u64::from(samples)), "enough memory for the guide rail"))?;
         let denom = f64::from(samples - 1);
         let mut prev_z = i64::MIN;
         for k in 0..samples {

@@ -246,6 +246,13 @@ pub struct MeshStats {
     pub triangles: u32,
 }
 
+fn count_evals(count: &mut u64, work: &mut u64, n: u64, instrs: u64) -> Result<(), MeshError> {
+    let cost = n.checked_mul(instrs).ok_or(MeshError::OutOfRange)?;
+    *work = (*work).checked_add(cost).ok_or(MeshError::OutOfRange)?;
+    *count = (*count).checked_add(n).ok_or(MeshError::OutOfRange)?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum MeshError {
     /// A tolerance below 16 nm (a leaf must hold an eighth of itself in whole nanometres).
@@ -736,9 +743,8 @@ fn contour<'a>(
             if stats.boxes >= o.most_cells {
                 return Err(MeshError::TooManyCells { most: o.most_cells });
             }
-            stats.boxes += 1;
             let cur = if tidx == 0 { t } else { &tapes[tidx - 1] };
-            stats.work += cur.len() as u64;
+            count_evals(&mut stats.boxes, &mut stats.work, 1, cur.len() as u64)?;
             let (iv, ch_e) = eval_box(cur, &cell_box(c, sh, 0), &mut sc);
             if spans_zero(iv) {
                 let sites_total = ch_e.as_slice().len();
@@ -749,8 +755,7 @@ fn contour<'a>(
                         if stats.boxes >= o.most_cells {
                             return Err(MeshError::TooManyCells { most: o.most_cells });
                         }
-                        stats.boxes += 1;
-                        stats.work += cur.len() as u64;
+                        count_evals(&mut stats.boxes, &mut stats.work, 1, cur.len() as u64)?;
                         let (_, ch_g) = eval_box(cur, &cell_box(c, piece, leaf_nm), &mut sc);
                         if ch_g.decided() == 0 {
                             tidx
@@ -766,14 +771,13 @@ fn contour<'a>(
                     }
                     push(&mut kept_pieces, (c, piece_tidx))?;
                 } else {
-                    let next_tidx = if cur.len() >= SIMPLIFY_MIN_OPS && sites_total > 0 && ch_e.decided() * 4 >= sites_total {
+                    let next_tidx = if cur.len() >= SIMPLIFY_MIN_OPS && sites_total > 0 && ch_e.decided().saturating_mul(4) >= sites_total {
                         if stats.boxes >= o.most_cells {
                             return Err(MeshError::TooManyCells { most: o.most_cells });
                         }
-                        stats.boxes += 1;
-                        stats.work += cur.len() as u64;
+                        count_evals(&mut stats.boxes, &mut stats.work, 1, cur.len() as u64)?;
                         let (_, ch_g) = eval_box(cur, &cell_box(c, sh, leaf_nm), &mut sc);
-                        if ch_g.decided() * 4 >= sites_total {
+                        if ch_g.decided().saturating_mul(4) >= sites_total {
                             let sub = simplify(cur, ch_g, s).map_err(MeshError::Compile)?;
                             push(&mut tapes, sub)?;
                             tapes.len()
@@ -957,7 +961,7 @@ fn contour<'a>(
             }
         }
         ps.local_splits.sort_unstable();
-        stats.leaves += stopped.len() as u64;
+        stats.leaves = stats.leaves.checked_add(stopped.len() as u64).ok_or(MeshError::OutOfRange)?;
         let start = soup.len();
         let tidx = region_tidx[n];
         let rt = if tidx == 0 { t } else { &tapes[tidx - 1] };
@@ -1083,8 +1087,7 @@ fn piece_tree(
         if stats.boxes >= most_cells {
             return Err(MeshError::TooManyCells { most: most_cells });
         }
-        stats.boxes += 1;
-        stats.work += instrs;
+        count_evals(&mut stats.boxes, &mut stats.work, 1, instrs)?;
         let cbox = cell_box(c.i, c.shift, 0);
         let (iv, _) = eval_box(r, &cbox, sc);
         if !spans_zero(iv) {
@@ -1156,8 +1159,7 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
     }
     let mut v = [0.0f64; 32];
     eval_simd(r, &xs, &ys, &zs, &mut v, None, sc)?;
-    stats.points += 27;
-    stats.work += 27 * instrs;
+    count_evals(&mut stats.points, &mut stats.work, 27, instrs)?;
     let sign = |n: usize| inside(v[n]);
 
     // Nothing at the samples: the cell stops (and is contoured, should finer neighbours see more).
@@ -1288,6 +1290,14 @@ fn eval_simd(
     sc: &mut Scratch<'_>,
 ) -> Result<(), MeshError> {
     let n = vals.len();
+    if xs.len() < n || ys.len() < n || zs.len() < n {
+        return Err(MeshError::OutOfRange);
+    }
+    if let Some(g) = grads.as_deref() {
+        if g.len() < n {
+            return Err(MeshError::OutOfRange);
+        }
+    }
     let n8 = n & !7;
     if n8 > 0 {
         let pts = Points { x: &xs[..n8], y: &ys[..n8], z: &zs[..n8] };
@@ -1470,8 +1480,7 @@ fn resolve_crossings_stack(
             break;
         }
         eval_simd(r, &xs[..na], &ys[..na], &zs[..na], &mut out[..na], None, sc)?;
-        stats.points += na as u64;
-        stats.work += na as u64 * instrs;
+        count_evals(&mut stats.points, &mut stats.work, na as u64, instrs)?;
         let mut ns = 0usize;
         for k in 0..na {
             let i = active[k];
@@ -1486,8 +1495,7 @@ fn resolve_crossings_stack(
         }
         if ns > 0 {
             eval_simd(r, &xs[..ns], &ys[..ns], &zs[..ns], &mut out[..ns], None, sc)?;
-            stats.points += ns as u64;
-            stats.work += ns as u64 * instrs;
+            count_evals(&mut stats.points, &mut stats.work, ns as u64, instrs)?;
             for k in 0..ns {
                 let st = &mut states[squeeze[k]];
                 st.update(out[k]);
@@ -1504,8 +1512,7 @@ fn resolve_crossings_stack(
     }
     let mut grads = [Vec3::ZERO; 12];
     eval_simd(r, &xs[..n], &ys[..n], &zs[..n], &mut out[..n], Some(&mut grads[..n]), sc)?;
-    stats.grads += n as u64;
-    stats.work += n as u64 * instrs;
+    count_evals(&mut stats.grads, &mut stats.work, n as u64, instrs)?;
     for i in 0..n {
         let gr = grads[i];
         nrm[i] = unit([gr.x, gr.y, gr.z]);
@@ -1554,8 +1561,7 @@ fn resolve_crossings_batch(
             push(&mut ps.out, 0.0)?;
         }
         eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, None, sc)?;
-        stats.points += ps.c_active.len() as u64;
-        stats.work += ps.c_active.len() as u64 * instrs;
+        count_evals(&mut stats.points, &mut stats.work, ps.c_active.len() as u64, instrs)?;
         ps.c_squeeze.clear();
         ps.xs.clear();
         ps.ys.clear();
@@ -1572,8 +1578,7 @@ fn resolve_crossings_batch(
         if !ps.c_squeeze.is_empty() {
             ps.out.truncate(ps.c_squeeze.len());
             eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, None, sc)?;
-            stats.points += ps.c_squeeze.len() as u64;
-            stats.work += ps.c_squeeze.len() as u64 * instrs;
+            count_evals(&mut stats.points, &mut stats.work, ps.c_squeeze.len() as u64, instrs)?;
             for (k, &i) in ps.c_squeeze.iter().enumerate() {
                 let st = &mut ps.c_states[i];
                 st.update(ps.out[k]);
@@ -1604,8 +1609,7 @@ fn resolve_crossings_batch(
         push(&mut ps.grads, Vec3::ZERO)?;
     }
     eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, Some(&mut ps.grads), sc)?;
-    stats.grads += n as u64;
-    stats.work += n as u64 * instrs;
+    count_evals(&mut stats.grads, &mut stats.work, n as u64, instrs)?;
     for i in 0..n {
         let gr = ps.grads[i];
         push(&mut ps.cross, (ps.positions[i], unit([gr.x, gr.y, gr.z])))?;
@@ -1696,8 +1700,7 @@ fn settle(r: &Tape<'_>, x: D3, lo: D3, hi: D3, sc: &mut Scratch<'_>, stats: &mut
     if !v.is_finite() || !gr.x.is_finite() || !gr.y.is_finite() || !gr.z.is_finite() {
         return Err(MeshError::OutOfRange);
     }
-    stats.grads += 1;
-    stats.work += instrs;
+    count_evals(&mut stats.grads, &mut stats.work, 1, instrs)?;
     for _ in 0..2 {
         let gg = gr.x * gr.x + gr.y * gr.y + gr.z * gr.z;
         if !(gg > 0.0 && gg.is_finite() && v.is_finite()) {
@@ -1708,8 +1711,7 @@ fn settle(r: &Tape<'_>, x: D3, lo: D3, hi: D3, sc: &mut Scratch<'_>, stats: &mut
         if !w.is_finite() || !g2.x.is_finite() || !g2.y.is_finite() || !g2.z.is_finite() {
             return Err(MeshError::OutOfRange);
         }
-        stats.grads += 1;
-        stats.work += instrs;
+        count_evals(&mut stats.grads, &mut stats.work, 1, instrs)?;
         if !(w.abs() < v.abs()) {
             break;
         }
@@ -1852,8 +1854,7 @@ fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>)
     p[a] = x;
     p[b] = y;
     let fv = eval_point(r, Vec3::new(p[0], p[1], p[2]), sc);
-    stats.points += 1;
-    stats.work += r.len() as u64;
+    count_evals(&mut stats.points, &mut stats.work, 1, r.len() as u64)?;
     if !fv.is_finite() {
         return Err(MeshError::OutOfRange);
     }
@@ -2023,8 +2024,7 @@ fn piece_triangles(
         eval_simd(r, &cxs[..len], &cys[..len], &czs[..len], &mut ps.vals[off..off + len], None, sc)?;
         off += len;
     }
-    stats.points += n_pts as u64;
-    stats.work += n_pts as u64 * instrs;
+    count_evals(&mut stats.points, &mut stats.work, n_pts as u64, instrs)?;
     ps.wv.clear();
     ps.wv.try_reserve(ps.walk.len())?;
     for p in ps.walk.iter() {
@@ -2178,8 +2178,7 @@ fn piece_triangles(
             push(&mut ps.grads, Vec3::ZERO)?;
         }
         eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out, Some(&mut ps.grads), sc)?;
-        stats.grads += nj as u64;
-        stats.work += nj as u64 * instrs;
+        count_evals(&mut stats.grads, &mut stats.work, nj as u64, instrs)?;
         for (i, job) in ps.jobs.iter_mut().enumerate() {
             job.v = ps.out[i];
             job.gr = ps.grads[i];
@@ -2216,8 +2215,7 @@ fn piece_triangles(
                 break;
             }
             eval_simd(r, &ps.xs, &ps.ys, &ps.zs, &mut ps.out[..na], Some(&mut ps.grads[..na]), sc)?;
-            stats.grads += na as u64;
-            stats.work += na as u64 * instrs;
+            count_evals(&mut stats.grads, &mut stats.work, na as u64, instrs)?;
             for (k, &ji) in ps.c_active.iter().enumerate() {
                 let job = &mut ps.jobs[ji];
                 let w = ps.out[k];

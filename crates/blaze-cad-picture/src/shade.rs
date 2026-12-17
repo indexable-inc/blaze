@@ -236,7 +236,7 @@ pub(crate) fn compute_ao(
     for i in 1..=steps {
         let frac = f64::from(i) / n_steps;
         let h = (max_dist * frac).max(eps * 2.0 * f64::from(i));
-        stats.points += 1;
+        stats.points = stats.points.saturating_add(1);
         let d = eval_point(full_tape, p + n * h, sc);
         let deficit = ((h - d) / h).clamp(0.0, 1.0);
         occ += weight * deficit;
@@ -287,7 +287,7 @@ pub(crate) fn compute_shadow(
         if t_s >= t_max {
             break;
         }
-        stats.points += 1;
+        stats.points = stats.points.saturating_add(1);
         let h = eval_point(full_tape, p_start + light_dir * t_s, sc);
         if h <= 0.0 {
             res = 0.0;

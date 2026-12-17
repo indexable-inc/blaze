@@ -209,8 +209,14 @@ impl<'a> MeshView<'a> {
     #[inline]
     pub fn get_corners(&self, t: TriId) -> Option<[P3; 3]> {
         let [a, b, c] = self.get_tri(t)?;
-        let p = self.columns.positions;
-        Some([p[a.index()], p[b.index()], p[c.index()]])
+        Some([self.get_position(a)?, self.get_position(b)?, self.get_position(c)?])
+    }
+
+    /// Visit only stored triangles, whose indices were checked against these positions by `new`.
+    #[inline]
+    pub(crate) fn iter_corners(&self) -> impl Iterator<Item = [P3; 3]> + 'a {
+        let positions = self.columns.positions;
+        self.columns.triangles.iter().map(move |&tri| tri.map(|v| positions[blaze_int::idx(v)]))
     }
 
     /// Triangle `t`'s corner positions. Panics for an out-of-range id. Use
