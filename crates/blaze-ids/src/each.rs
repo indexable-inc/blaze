@@ -71,7 +71,10 @@ fn each_under(key: &ContextKey, inputs: &[&[u8]], out: &mut [ContentId]) -> Resu
     hashed_many(inputs);
     let mut digests = [[0u8; 32]; BATCH];
     for (inputs, out) in inputs.chunks(BATCH).zip(out.chunks_mut(BATCH)) {
-        let digests = &mut digests[..inputs.len()];
+        let digests = digests.get_mut(..inputs.len()).ok_or(CountMismatch {
+            inputs: inputs.len(),
+            digests: BATCH,
+        })?;
         blaze_blake3::derive_key_many(key, inputs, digests);
         for (slot, digest) in out.iter_mut().zip(digests.iter()) {
             *slot = ContentId(*digest);

@@ -133,6 +133,11 @@ impl ContentId {
         many::of_many_into::<b3::Many, A, B>(&context_key(domain), inputs, out, scratch)
     }
 
+    fn first_word(&self) -> u64 {
+        let [a, b, c, d, e, f, g, h, ..] = self.0;
+        u64::from_le_bytes([a, b, c, d, e, f, g, h])
+    }
+
     /// The first 128 bits, as a result's fingerprint.
     pub fn fingerprint(&self) -> Fingerprint {
         let mut low = [0; 16];
@@ -180,10 +185,7 @@ pub fn index_key<'a>(
         hasher.update(&(value.len() as u64).to_le_bytes()).update(value);
     }
     let id = hasher.finish();
-    let word = |at: usize| {
-        u64::from_le_bytes(id.0[at..at + 8].try_into().expect("8 bytes of a content ID"))
-    };
-    blaze_hash::SipKey::new(word(0), word(8))
+    blaze_hash::SipKey::new(id.first_word(), probe_hash(&id))
 }
 
 /// A hash domain whose BLAKE3 context key is derived once, on first use: what a domain hashed
@@ -449,8 +451,11 @@ pub trait Interner<T>: Sync {
     /// The index of the value whose content ID is `id`, interning `value` if it has none.
     /// `value` must be what `id` is the content ID of. It may run and its value be dropped
     /// when another worker interns `id` at the same time.
+    /// `Sharded` panics if it needs another block and the `u32` index space is exhausted.
     fn intern(&self, id: ContentId, value: impl FnOnce() -> T) -> Idx<T>;
+    /// Panics in `Sharded` if the slot is uninitialized. Use an index from this interner.
     fn get(&self, idx: Idx<T>) -> &T;
+    /// Panics in `Sharded` if the slot is uninitialized. Use an index from this interner.
     fn content(&self, idx: Idx<T>) -> ContentId;
     fn find(&self, id: &ContentId) -> Option<Idx<T>>;
     fn len(&self) -> usize;
@@ -505,7 +510,7 @@ impl Shards {
         pub const PER_WORKER: usize = 4;
 
     /// `workers` (the scheduler's worker count) rounded up to a power of two, times
-    /// [`Shards::PER_WORKER`]: at least 4.
+    /// [`Shards::PER_WORKER`]: at least 4. Panics if the count cannot fit in a `u32`.
     pub const fn for_workers(workers: NonZeroUsize) -> Shards {
         // 2^31 is the largest power of two representable by a u32.
         assert!(workers.get() <= (1usize << 31) / Self::PER_WORKER, "a shard count below 2^32");
@@ -601,13 +606,12 @@ impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
 
     fn slot(&self, raw: u32) -> Option<&(ContentId, T)> {
         let (chunk, at) = chunk_of(raw);
-        self.slots[chunk].get()?.get(at)?.get()
+        self.slots.get(chunk)?.get()?.get(at)?.get()
     }
 
     fn shard(&self, id: &ContentId) -> &Shard<A> {
-        let mut word = [0; 4];
-        word.copy_from_slice(&id.0[..4]);
-        &self.shards[u32::from_le_bytes(word) as usize & self.mask]
+        let [a, b, c, d, ..] = id.0;
+        &self.shards[u32::from_le_bytes([a, b, c, d]) as usize & self.mask]
     }
 
     /// The index of `id` in `shard`, taking no lock.

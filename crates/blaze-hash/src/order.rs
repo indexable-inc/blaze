@@ -33,7 +33,7 @@ use core::{alloc::Allocator, fmt, mem::DropGuard, ops::Index};
 
 use blaze_own::Vec;
 
-use crate::{Equivalent, KeyHash, raw::RawTable};
+use crate::{Equivalent, KeyHash, cap::u32_usize, raw::RawTable};
 
 /// One entry: the key's hash, kept so that the table is rebuilt and searched without the key.
 #[derive(Clone)]
@@ -57,8 +57,18 @@ pub struct OrderMap<K, V, S, A: Allocator + Clone> {
 #[inline]
 fn held(at: usize) -> u32 {
     match u32::try_from(at) {
+        Ok(u32::MAX) | Err(_) => panic!("an insertion-ordered table holds at most {} entries", u32::MAX),
         Ok(it) => it,
-        Err(_) => panic!("an insertion-ordered table holds at most {} entries", u32::MAX),
+    }
+}
+
+// Rehashing and insertion must return the original hash or the inserted value.
+// Only an internal table/vector mismatch can leave a published index out of bounds.
+#[inline]
+fn linked<T>(entry: Option<T>) -> T {
+    match entry {
+        Some(entry) => entry,
+        None => panic!("OrderMap index outside its entries"),
     }
 }
 
@@ -175,7 +185,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     pub fn reserve(&mut self, additional: usize) {
         let OrderMap { entries, table, .. } = self;
         entries.reserve(additional);
-        table.reserve(additional, |&at| entries[at as usize].hash);
+        table.reserve(additional, |&at| linked(entries.get(u32_usize(at))).hash);
     }
 
     /// The entry at `index` in insertion order.
@@ -234,38 +244,33 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
 
     /// Removes the entry inserted last of those held: no entry's index changes.
     pub fn pop(&mut self) -> Option<(K, V)> {
+        let at = self.entries.len().checked_sub(1)?;
+        self.unlink(at)?;
         let last = self.entries.pop()?;
-        let at = held(self.entries.len());
-        self.unlink(last.hash, at);
         Some((last.key, last.value))
     }
 
     /// Removes the entry at `index` by moving the last entry into its place: O(1), and the
     /// last entry's index becomes `index`.
     pub fn swap_remove_index(&mut self, index: usize) -> Option<(K, V)> {
-        if index >= self.entries.len() {
-            return None;
+        // Locate both slots before changing either structure. Removing a raw slot
+        // only changes its tag, so the surviving slot stays in place.
+        let last = self.entries.len().checked_sub(1)?;
+        if index >= last {
+            return if index == last { self.pop() } else { None };
         }
-        self.unlink(self.entries[index].hash, held(index));
+        let was = held(last);
+        let slot = self.table.find(self.entries.last()?.hash, |&at| at == was)?;
+        self.unlink(index)?;
         let removed = self.entries.remove_swap(index);
-        // The entry that was last is at `index` now, unless the removed one was the last.
-        if let Some(moved) = self.entries.get(index) {
-            let was = held(self.entries.len());
-            match self.table.find(moved.hash, |&at| at == was) {
-                Some(slot) => *self.table.get_mut(slot) = held(index),
-                None => unreachable!("every entry's index is in the table"),
-            }
-        }
+        *self.table.get_mut(slot) = held(index);
         Some((removed.key, removed.value))
     }
 
     /// Removes the entry at `index` and moves every later entry one index down: O(n), and the
     /// order of the entries left is as it was.
     pub fn shift_remove_index(&mut self, index: usize) -> Option<(K, V)> {
-        if index >= self.entries.len() {
-            return None;
-        }
-        self.unlink(self.entries[index].hash, held(index));
+        self.unlink(index)?;
         let removed = self.entries.remove_shift(index);
         let from = held(index);
         for at in self.table.iter_mut() {
@@ -288,14 +293,13 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
         map.entries.retain_mut(|it| keep(&it.key, &mut it.value));
     }
 
-    /// Takes the index `at` of an entry with `hash` out of the table.
-    fn unlink(&mut self, hash: u64, at: u32) {
-        match self.table.find(hash, |&it| it == at) {
-            Some(slot) => {
-                self.table.remove(slot);
-            }
-            None => unreachable!("every entry's index is in the table"),
-        }
+    /// Take an entry's index out of the table only if both structures hold it.
+    fn unlink(&mut self, index: usize) -> Option<()> {
+        let hash = self.entries.get(index)?.hash;
+        let at = held(index);
+        let slot = self.table.find(hash, |&it| it == at)?;
+        self.table.remove(slot);
+        Some(())
     }
 
     /// The table made again from the entries, after their indices changed.
@@ -303,7 +307,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
         let OrderMap { entries, table, .. } = self;
         table.clear();
         for (at, entry) in entries.iter().enumerate() {
-            table.insert_unique(entry.hash, held(at), |&it| entries[it as usize].hash);
+            table.insert_unique(entry.hash, held(at), |&it| linked(entries.get(u32_usize(it))).hash);
         }
     }
 }
@@ -320,8 +324,10 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
         // Named, as `S` is `KeyHash` of both `K` and `Q` here.
         let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
         let entries = &self.entries;
-        let slot = self.table.find(hash, |&at| key.equivalent(&entries[at as usize].key));
-        (hash, slot.map(|slot| *self.table.get(slot) as usize))
+        let slot = self.table.find(hash, |&at| {
+            entries.get(u32_usize(at)).is_some_and(|entry| key.equivalent(&entry.key))
+        });
+        (hash, slot.map(|slot| u32_usize(*self.table.get(slot))))
     }
 
     /// `value` under `key`, at the end when the key is new; a key already held keeps its
@@ -335,7 +341,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     pub fn insert_full(&mut self, key: K, value: V) -> (usize, Option<V>) {
         let (hash, at) = self.find(&key);
         match at {
-            Some(at) => (at, Some(core::mem::replace(&mut self.entries[at].value, value))),
+            Some(at) => (at, Some(core::mem::replace(&mut linked(self.entries.get_mut(at)).value, value))),
             None => (self.push(hash, key, value), None),
         }
     }
@@ -348,16 +354,17 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
             Some(at) => at,
             None => self.push(hash, key, make()),
         };
-        (at, &mut self.entries[at].value)
+        (at, &mut linked(self.entries.get_mut(at)).value)
     }
 
     /// A new entry at the end: its index.
     fn push(&mut self, hash: u64, key: K, value: V) -> usize {
         let OrderMap { entries, table, .. } = self;
         let at = entries.len();
+        let index = held(at);
         // A refused vector growth must not leave a published index past the end.
         entries.reserve(1);
-        table.insert_unique(hash, held(at), |&it| entries[it as usize].hash);
+        table.insert_unique(hash, index, |&it| linked(entries.get(u32_usize(it))).hash);
         entries.push(Slot { hash, key, value });
         at
     }
@@ -367,7 +374,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        self.find(key).1.map(|at| &self.entries[at].value)
+        self.get_index(self.find(key).1?).map(|(_, value)| value)
     }
 
     #[inline]
@@ -375,7 +382,8 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     where
         S: KeyHash<Q>,
     {
-        self.find(key).1.map(|at| &mut self.entries[at].value)
+        let at = self.find(key).1?;
+        self.get_index_mut(at).map(|(_, value)| value)
     }
 
     /// The entry of `key` with its index.
@@ -385,7 +393,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
         S: KeyHash<Q>,
     {
         let at = self.find(key).1?;
-        let entry = &self.entries[at];
+        let entry = self.entries.get(at)?;
         Some((at, &entry.key, &entry.value))
     }
 

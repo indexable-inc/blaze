@@ -85,7 +85,8 @@ const _: () = {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn timer_create_thread_cpu(signal: u32, tid: i32, value: usize) -> Result<TimerId, Errno> {
-    let event = SigEvent { value, signo: signal as i32, notify: SIGEV_THREAD_ID, tid, pad: [0; 11] };
+    let signo = i32::try_from(signal).map_err(|_| Errno::Inval)?;
+    let event = SigEvent { value, signo, notify: SIGEV_THREAD_ID, tid, pad: [0; 11] };
     let mut id: i32 = 0;
     // SAFETY: `event` is a live `sigevent` the kernel reads; `id` a live `timer_t` it writes.
     raw::check(unsafe {
@@ -395,26 +396,44 @@ fn mapping_of(address: u64) -> Result<Option<(u64, u64)>, SampleError> {
     let mut buf = [0u8; 4096];
     // Phase 0: the start's hex; 1: the end's; 2: the first permission; 3: the rest of the line.
     let (mut start, mut end, mut phase, mut readable) = (0u64, 0u64, 0u8, false);
+    let mut has_digit = false;
+    let invalid = SampleError::Call { call: "parse /proc/self/maps", errno: Errno::Inval };
     loop {
         let n = match super::read(file.fd(), &mut buf) {
             Ok(n) => n,
             Err(errno) => return Err(SampleError::Call { call: "read /proc/self/maps", errno }),
         };
         if n == 0 {
+            if phase != 0 || has_digit {
+                return Err(invalid);
+            }
             return Ok(None);
         }
-        for &byte in &buf[..n.min(buf.len())] {
+        let bytes = buf.get(..n).ok_or(SampleError::Call { call: "read /proc/self/maps", errno: Errno::Overflow })?;
+        for &byte in bytes {
             match (phase, byte) {
-                (_, b'\n') => {
+                (3, b'\n') => {
                     if readable && start <= address && address < end {
                         return Ok(Some((start, end)));
                     }
                     (start, end, phase, readable) = (0, 0, 0, false);
+                    has_digit = false;
                 }
-                (0, b'-') => phase = 1,
-                (0, _) => start = start.wrapping_shl(4) | hex(byte),
-                (1, b' ') => phase = 2,
-                (1, _) => end = end.wrapping_shl(4) | hex(byte),
+                (_, b'\n') => return Err(invalid),
+                (0, b'-') if has_digit => {
+                    phase = 1;
+                    has_digit = false;
+                }
+                (1, b' ') if has_digit && start < end => phase = 2,
+                (0 | 1, _) => {
+                    let digit = hex(byte).ok_or(invalid)?;
+                    let field = if phase == 0 { &mut start } else { &mut end };
+                    *field = field.checked_mul(16).ok_or(SampleError::Call {
+                        call: "parse /proc/self/maps",
+                        errno: Errno::Overflow,
+                    })? | digit;
+                    has_digit = true;
+                }
                 (2, _) => {
                     readable = byte == b'r';
                     phase = 3;
@@ -425,11 +444,11 @@ fn mapping_of(address: u64) -> Result<Option<(u64, u64)>, SampleError> {
     }
 }
 
-const fn hex(byte: u8) -> u64 {
+const fn hex(byte: u8) -> Option<u64> {
     match byte {
-        b'0'..=b'9' => (byte - b'0') as u64,
-        b'a'..=b'f' => (byte - b'a' + 10) as u64,
-        _ => 0,
+        b'0'..=b'9' => Some((byte - b'0') as u64),
+        b'a'..=b'f' => Some((byte - b'a' + 10) as u64),
+        _ => None,
     }
 }
 

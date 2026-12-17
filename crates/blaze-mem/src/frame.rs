@@ -56,7 +56,7 @@ use blaze_own::{Arena, Headed, Header};
 
 use crate::{
     MemError, Region, Tag,
-    align::{align_up, checked_align_up},
+    align::checked_align_up,
     chunks::{self, CHUNK, Chunk},
     error::fail,
     tag,
@@ -150,9 +150,9 @@ impl ShelfSize {
         ShelfSize { chunks: half, spans: half }
     }
 
-    /// The most a shelf of this size keeps committed.
+    /// The most a shelf of this size keeps committed, saturating at `usize::MAX`.
     pub const fn bytes(self) -> usize {
-        self.chunks * CHUNK + self.spans * SPAN_WARM
+        self.chunks.saturating_mul(CHUNK).saturating_add(self.spans.saturating_mul(SPAN_WARM))
     }
 }
 
@@ -193,7 +193,7 @@ struct Block {
 
 const HEADER: usize = mem::size_of::<Block>();
 
-const _: () = assert!(HEADER.is_multiple_of(64) && HEADER <= 256);
+const _: () = assert!(HEADER % 64 == 0 && HEADER <= 256);
 
 // Every `*mut Block` a frame or a shelf holds points at a header written when the block was
 // taken, at the start of memory committed for it and owned by that holder alone, until the
@@ -539,7 +539,9 @@ impl Frame {
             return (frame, None);
         }
         let cursor = outer.cursor.get();
-        let start = align_up(cursor.addr(), 64);
+        let Some(start) = checked_align_up(cursor.addr(), 64) else {
+            return (frame, None);
+        };
         let end = outer.end.get();
         if end.saturating_sub(start) < LEND_AT {
             return (frame, None);
@@ -630,7 +632,11 @@ impl Frame {
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         if layout.size() == 0 {
             // No storage or alignment padding is needed, even in a frame with no budget.
-            let align = NonZeroUsize::new(layout.align()).expect("a Layout alignment is never zero");
+            let align = NonZeroUsize::new(layout.align()).ok_or(MemError::TooLarge {
+                tag: self.tag(),
+                what: "a frame allocation's alignment",
+                wanted: layout.align(),
+            })?;
             return Ok(NonNull::without_provenance(align));
         }
         let cursor = self.cursor.get();
@@ -791,9 +797,11 @@ impl Frame {
         let span = header_mut(block).span.take();
         let before = span.as_deref().map_or(0, Region::committed);
         let mut guard = Restore { frame: self, block, span, before };
+        // A missing owner means this span is already lent or its header is corrupt.
+        let Some(region) = guard.span.as_deref_mut() else { crate::sync::abort() };
         self.end.set(self.cursor.get().addr());
         self.lent.set(true);
-        change(guard.span.as_deref_mut().expect("a span holds its region"))
+        change(region)
     }
 
     /// Commits the current span `block` up to address `end` and moves the bump's end there.
@@ -1080,9 +1088,12 @@ impl Frame {
         unsafe { str::from_utf8_unchecked_mut(bytes) }
     }
 
-    /// The point to roll back to.
+    /// The point to roll back to. Panics if the marker sequence is exhausted,
+    /// since reusing a sequence could validate a stale marker.
     pub fn mark(&self) -> Marker {
-        let seq = self.mark_seq.get().checked_add(1).expect("frame marker sequence exhausted");
+        let previous = self.mark_seq.get();
+        assert_ne!(previous, u64::MAX, "frame marker sequence exhausted");
+        let seq = previous + 1;
         self.mark_seq.set(seq);
         let used = self.used();
         // At offset zero the frame may have no backing yet, or lose it to trim.
@@ -1112,9 +1123,11 @@ impl Frame {
         assert_eq!(marker.base, self.mark_base(marker.used), "a marker of another frame");
         let valid = marker.reset_epoch == self.reset_epoch
             && marker.seq <= self.mark_seq.get()
-            && self.cuts[..self.cuts_len.get()].iter().all(|slot| {
-                let cut = slot.get();
-                marker.used <= cut.used || marker.seq > cut.seq
+            && self.cuts.get(..self.cuts_len.get()).is_some_and(|cuts| {
+                cuts.iter().all(|slot| {
+                    let cut = slot.get();
+                    marker.used <= cut.used || marker.seq > cut.seq
+                })
             });
         assert!(
             valid && self.roll_back(marker.used),
@@ -1203,9 +1216,11 @@ impl Frame {
     }
 
     /// Frees everything, keeping its blocks for the next task. Counts the task's peak to its
-    /// tag ([`tag::task_ended`]).
+    /// tag ([`tag::task_ended`]). Panics if the reset epoch is exhausted,
+    /// since reusing an epoch could validate a stale marker.
     pub fn reset(&mut self) {
-        self.reset_epoch = self.reset_epoch.checked_add(1).expect("frame reset epoch exhausted");
+        assert_ne!(self.reset_epoch, u64::MAX, "frame reset epoch exhausted");
+        self.reset_epoch += 1;
         self.cuts_len.set(0);
         let tag = self.tag.get();
         tag::task_ended(tag, self.peak(), self.copied());
@@ -1380,8 +1395,8 @@ fn span_reserve(need: usize) -> usize {
 /// Gives a span's region back to the kernel, its header with it.
 fn drop_span(block: *mut Block) {
     let head = header_mut(block);
-    let Some(region) = head.span.take() else { unreachable!("a span holds its region") };
     // The header is inside the region: nothing reads it once the region goes.
+    let Some(region) = head.span.take() else { crate::sync::abort() };
     drop(ManuallyDrop::into_inner(region));
 }
 
@@ -1466,7 +1481,7 @@ unsafe impl Allocator for Frame {
                     // Use the block's provenance, as in `extend_top`: the caller's pointer
                     // may only cover the old allocation.
                     let at = NonNull::new(self.cursor.get().with_addr(ptr.addr().get()))
-                        .expect("the caller supplied a non-null address");
+                        .ok_or(AllocError)?;
                     return Ok(NonNull::slice_from_raw_parts(at, new.size()));
                 }
             }
@@ -1476,8 +1491,8 @@ unsafe impl Allocator for Frame {
             // SAFETY: the caller says `ptr` is a live block of `old.size()` bytes; `to` is a fresh
             // block of at least as many, so the two do not overlap.
             unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), to.as_ptr(), old.size()) };
-            self.copies.set(self.copies.get() + 1);
-            self.copied.set(self.copied.get() + old.size() as u64);
+            self.copies.set(self.copies.get().saturating_add(1));
+            self.copied.set(self.copied.get().saturating_add(old.size() as u64));
             // The old block stays taken until a reset: counted, so a profile shows it.
             self.left_behind(old.size());
         }
@@ -1581,8 +1596,7 @@ impl ExtendTop for Frame {
         }
         // The cursor's pointer, so the block's provenance is the current block's, covering the
         // new bytes; `ptr`'s may be narrower (an arena nested in this frame's newest block).
-        let at = NonNull::new(self.cursor.get().with_addr(ptr.addr().get()))
-            .expect("the caller supplied a non-null address");
+        let at = NonNull::new(self.cursor.get().with_addr(ptr.addr().get())).ok_or(AllocError)?;
         Ok(Some(NonNull::slice_from_raw_parts(at, new.size())))
     }
 }

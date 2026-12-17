@@ -91,7 +91,7 @@ pub fn inotify_add_watch(inotify: Fd, path: Path<'_>, mask: InotifyMask) -> Resu
     let watch = raw::check(unsafe {
         raw::syscall3(nr::INOTIFY_ADD_WATCH, arg(inotify), path.as_ptr() as usize, mask.bits() as usize)
     })?;
-    Ok(Watch(watch as i32))
+    i32::try_from(watch).map(Watch).map_err(|_| Errno::Overflow)
 }
 
 /// `inotify_rm_watch`: the watch removed; an [`InotifyMask::IGNORED`] event follows.

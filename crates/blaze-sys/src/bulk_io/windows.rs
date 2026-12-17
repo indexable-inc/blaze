@@ -319,12 +319,18 @@ impl WindowsSliceWriter<'_> {
         let mut retries = 0;
         let mut transferred = 0;
         while transferred < expected {
-            let remaining = &mut dst[transferred..];
+            let remaining = dst.get_mut(transferred..).ok_or(BulkError::InvalidArg {
+                op: BulkOp::ReadFixed,
+                what: "output read position exceeds buffer",
+            })?;
             let window = remaining.len().min(u32::MAX as usize);
             match io.read_at(offset + transferred as u64, remaining).map_err(WinError::to_errno) {
                 Ok(0) => return Err(BulkError::ShortIoExhausted {
                     op: BulkOp::ReadFixed, offset, transferred, expected,
                 }),
+                Ok(n) if n > window => {
+                    return Err(BulkError::Os { op: BulkOp::ReadFixed, errno: Errno::Overflow });
+                }
                 Ok(n) => {
                     transferred += n;
                     if n == window {

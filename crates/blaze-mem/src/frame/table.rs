@@ -214,12 +214,14 @@ impl<'f, T> FrameTable<'f, T> {
 
     /// The row `index` names.
     pub fn get(&self, index: u32) -> Option<&T> {
-        self.rows.get(index as usize)
+        let Ok(index) = usize::try_from(index) else { return None };
+        self.rows.get(index)
     }
 
     /// The row `index` names, to change.
     pub fn get_mut(&mut self, index: u32) -> Option<&mut T> {
-        self.rows.get_mut(index as usize)
+        let Ok(index) = usize::try_from(index) else { return None };
+        self.rows.get_mut(index)
     }
 }
 

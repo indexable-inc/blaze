@@ -73,7 +73,7 @@ pub fn waitpid(pid: i32, options: WaitOptions) -> Result<Option<(i32, i32)>, Err
     })?;
     Ok(match reaped {
         0 => None,
-        reaped => Some((reaped as i32, status)),
+        reaped => Some((i32::try_from(reaped).map_err(|_| Errno::Overflow)?, status)),
     })
 }
 
@@ -101,7 +101,7 @@ pub unsafe fn fork() -> Result<Cloned, Errno> {
     let pid = raw::check(unsafe { raw::syscall5(nr::CLONE, SIGCHLD, 0, 0, 0, 0) })?;
     Ok(match pid {
         0 => Cloned::Child,
-        pid => Cloned::Parent(pid as i32),
+        pid => Cloned::Parent(i32::try_from(pid).map_err(|_| Errno::Overflow)?),
     })
 }
 
@@ -838,7 +838,9 @@ impl PriorityOf {
 pub fn getpriority(which: PriorityOf, who: u32) -> Result<i32, Errno> {
     // SAFETY: the call takes numbers and no memory.
     let said = raw::check(unsafe { raw::syscall2(nr::GETPRIORITY, which.raw(), who as usize) })?;
-    // 1 to 40: neither the cast nor the subtraction can wrap.
+    if !(1..=40).contains(&said) {
+        return Err(Errno::Overflow);
+    }
     Ok(20i32.wrapping_sub(said as i32))
 }
 
@@ -934,7 +936,8 @@ pub fn ioprio_get() -> Result<IoPriority, Errno> {
     let (which, who) = IOPRIO_WHO_THIS_THREAD;
     // SAFETY: the call takes numbers and no memory.
     let raw = raw::check(unsafe { raw::syscall2(nr::IOPRIO_GET, which, who) })?;
-    Ok(IoPriority::from_raw(raw as u32))
+    let word = u16::try_from(raw).map_err(|_| Errno::Overflow)?;
+    Ok(IoPriority::from_raw(u32::from(word)))
 }
 
 /// `ioprio_set(IOPRIO_WHO_PROCESS, 0, priority)`: the calling thread's I/O priority set.

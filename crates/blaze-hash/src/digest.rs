@@ -79,10 +79,10 @@ impl<K: DigestKey + ?Sized> KeyHash<K> for DigestState {
 #[inline(always)]
 pub const fn digest_word<const N: usize>(digest: &[u8; N]) -> u64 {
     const { assert!(N >= 8, "a digest's word is read from its first eight bytes") };
-    match digest.first_chunk::<8>() {
-        Some(word) => u64::from_le_bytes(*word),
-        None => unreachable!(),
-    }
+    // The const assertion proves all eight fixed offsets at instantiation.
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 
 /// `word` with `part`, a field of the key beside its digest, folded in by one 64 by 64-bit

@@ -14,13 +14,15 @@
 //! - [`DropWith<Bump<'_>>`] and [`DropWith<Arena<'_>>`] (drops live entries with zero `deallocate`
 //!   calls, eliding to **0 instructions** when `!needs_drop::<(K, V)>()`).
 
+#[cfg(target_pointer_width = "64")]
+use core::mem::size_of;
 use core::{
     alloc::{Allocator, Layout},
     cell::UnsafeCell,
     hint,
     iter::FusedIterator,
     marker::PhantomData,
-    mem::{self, DropGuard, size_of},
+    mem::{self, DropGuard},
     ptr::NonNull,
     slice,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -33,23 +35,35 @@ use blaze_own::{
 use blaze_swiss::{At, Ctrl, DEAD, EMPTY, find, find_or_vacant, live_tag, vacant};
 
 use crate::{
-    BuildKeyHasher, Equivalent, FixedState, KeyHash,
+    Equivalent, FixedState, KeyHash,
     raw::{self, Live, SLOTS, WHAT, fail},
 };
 
 type Word = Ctrl<SLOTS>;
 
 /// `SLOTS - 1` as `u32` (7 live/dead slots per 8-slot group).
-pub(crate) const GROUP_LIMIT_U32: u32 = 7;
+const GROUP_LIMIT_U32: u32 = 7;
+
+#[inline]
+pub(crate) fn group_limit(groups: u32) -> Result<u32, AllocFailure> {
+    groups.checked_mul(GROUP_LIMIT_U32).ok_or_else(|| AllocFailure::CapacityOverflow {
+        what: "blaze_hash compact table groups",
+        len: 0,
+        additional: u32_usize(groups),
+    })
+}
 
 /// Zero-cost lossless widening from `u32` to `usize` without an `as` cast.
 #[inline(always)]
 pub(crate) fn u32_usize(v: u32) -> usize {
-    usize::try_from(v).unwrap_or(0)
+    match usize::try_from(v) {
+        Ok(n) => n,
+        Err(_) => fail(AllocFailure::CapacityOverflow { what: WHAT, len: usize::MAX, additional: 1 }),
+    }
 }
 
 /// Zero-stored-allocator capability-threaded hash map of `K` to `V` hashed by `S` (`24 B` on
-/// 64-bit with a zero-sized hasher such as [`FixedState`] or [`BuildKeyHasher`]).
+/// 64-bit with a zero-sized hasher such as [`FixedState`] or [`crate::BuildKeyHasher`]).
 ///
 /// Mutating methods that may allocate or free declare `using alloc: Alloc<'_>`; tear down via
 /// [`Map::free`], [`Map::drop_in_bump`], or [`DropWith`].
@@ -82,7 +96,7 @@ const _: () = assert!(size_of::<Map<u64, u32>>() == 24);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Option<Map<u64, u32>>>() == 24);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Map<[u8; 32], u32, BuildKeyHasher>>() == 24);
+const _: () = assert!(size_of::<Map<[u8; 32], u32, crate::BuildKeyHasher>>() == 24);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<Set<u64>>() == 24);
 #[cfg(target_pointer_width = "64")]
@@ -100,7 +114,10 @@ pub(crate) unsafe fn slots_of<T>(ctrl: NonNull<u64>, groups: usize) -> NonNull<T
     if groups == 0 {
         return NonNull::dangling();
     }
-    let offset = (groups * size_of::<u64>()).next_multiple_of(mem::align_of::<T>());
+    let offset = match raw::layout::<T>(groups) {
+        Ok((_, offset)) => offset,
+        Err(err) => fail(err),
+    };
     // SAFETY: raw::layout checked the padded control span and aligned the slab for T.
     // For ZSTs the offset may point one past the allocation.
     unsafe { ctrl.cast::<u8>().add(offset).cast() }
@@ -287,7 +304,10 @@ macro_rules! compact_map_methods {
                 for group in 0..groups {
                     map.set_word(group, Ctrl::<SLOTS>(0));
                 }
-                map.growth_left = map.groups * crate::cap::GROUP_LIMIT_U32;
+                map.growth_left = match crate::cap::group_limit(map.groups) {
+                    Ok(room) => room,
+                    Err(err) => crate::raw::fail(err),
+                };
             });
             // SAFETY: the table owned exactly these live slots before resetting its count.
             unsafe { crate::cap::drop_live_entries::<K, V>(ctrl, groups, items) };
@@ -605,6 +625,9 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
     pub fn try_shrink_to(&mut self, min: usize) -> Result<(), AllocFailure>
     using alloc: Alloc<'_>
     {
+        if min >= raw::limit(self.groups_usize()) {
+            return Ok(());
+        }
         let target = min.max(self.len());
         let groups = raw::groups_for(target)?;
         if groups < self.groups_usize() {
@@ -652,9 +675,7 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
         let Ok(groups32) = u32::try_from(groups) else {
             return Err(overflow);
         };
-        let Some(room) = groups32.checked_mul(GROUP_LIMIT_U32) else {
-            return Err(overflow);
-        };
+        let growth_left = group_limit(groups32)?.checked_sub(self.items).ok_or(overflow)?;
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&alloc, groups)?;
         // SAFETY: this block was just allocated for these groups of pairs.
         debug_assert_eq!(slots, unsafe { crate::cap::slots_of::<(K, V)>(ctrl, groups) });
@@ -678,7 +699,7 @@ impl<K: Eq, V, S: KeyHash<K>> Map<K, V, S> {
         let old_groups = self.groups_usize();
         self.ctrl = ctrl;
         self.groups = groups32;
-        self.growth_left = room - self.items;
+        self.growth_left = growth_left;
         // SAFETY: every live value was bitwise-moved into the new slab above; free the old slab.
         unsafe { raw::deallocate::<(K, V), _>(old_ctrl, old_groups, &alloc) };
         Ok(())
@@ -1380,14 +1401,6 @@ struct OrderSlot<K, V> {
     value: V,
 }
 
-#[inline]
-fn order_held(at: usize) -> u32 {
-    match u32::try_from(at) {
-        Ok(v) => v,
-        Err(_) => panic!("blaze_hash::cap::OrderMap: exceeds u32::MAX entries"),
-    }
-}
-
 /// Zero-stored-allocator insertion-ordered hash map (**40 B** on 64-bit with a zero-sized hasher,
 /// `Option<Self>` = **40 B**).
 ///
@@ -1563,28 +1576,16 @@ impl<K, V, S> OrderMap<K, V, S> {
         let Ok(groups32) = u32::try_from(groups) else {
             return Err(overflow);
         };
-        let Some(room) = groups32.checked_mul(GROUP_LIMIT_U32) else {
-            return Err(overflow);
-        };
-        let (ctrl, slots) = raw::allocate::<u32, _>(&alloc, groups)?;
-        let entries = self.entries.as_slice();
-        // SAFETY: `self.idx_parts()` holds `idx_items` live `u32` indices into `entries`;
-        // fresh table has `limit(groups) >= capacity >= idx_items` and does not overlap.
-        let moved = unsafe {
-            raw::rehash(
-                self.idx_parts(),
-                u32_usize(self.idx_items),
-                raw::Parts { ctrl, slots, groups },
-                |&at: &u32| entries[u32_usize(at)].hash,
-            )
-        };
-        debug_assert_eq!(moved, u32_usize(self.idx_items));
+        let room = group_limit(groups32)?;
+        let (ctrl, _) = raw::allocate::<u32, _>(&alloc, groups)?;
         let old_ctrl = self.idx_ctrl;
         let old_groups = self.idx_groups_usize();
         self.idx_ctrl = ctrl;
         self.idx_groups = groups32;
-        self.idx_growth_left = room - self.idx_items;
-        // SAFETY: all `u32` indices moved into fresh table; free old slab.
+        self.idx_items = 0;
+        self.idx_growth_left = room;
+        self.link_entries();
+        // SAFETY: the new index was rebuilt from dense entries. The old slab owns only u32s.
         unsafe { raw::deallocate::<u32, _>(old_ctrl, old_groups, &alloc) };
         Ok(())
     }
@@ -1650,23 +1651,24 @@ impl<K, V, S> OrderMap<K, V, S> {
             self.set_idx_word(g, Ctrl::<SLOTS>(0));
         }
         self.idx_items = 0;
-        self.idx_growth_left = self.idx_groups * GROUP_LIMIT_U32;
+        self.idx_growth_left = match group_limit(self.idx_groups) {
+            Ok(room) => room,
+            Err(err) => fail(err),
+        };
     }
 
     fn relink(&mut self) {
         self.idx_clear();
-        let len = self.entries.len();
-        for at in 0..len {
-            let hash = self.entries[at].hash;
-            self.idx_insert_unique(hash, order_held(at));
-        }
+        self.link_entries();
     }
 
-    fn unlink(&mut self, hash: u64, at: u32) {
-        let Some(slot) = self.idx_find_slot(hash, |v| v == at) else {
-            unreachable!("cap::OrderMap: every live entry index must exist in index table");
-        };
-        self.idx_remove_slot(slot);
+    fn link_entries(&mut self) {
+        // Every insertion advances idx_items to the next dense position,
+        // already bounded by the checked u32 capacity of the empty index.
+        while let Some(entry) = self.entries.as_slice().get(u32_usize(self.idx_items)) {
+            let hash = entry.hash;
+            self.idx_insert_unique(hash, self.idx_items);
+        }
     }
 
     /// Removes every entry while keeping allocated memory.
@@ -1722,40 +1724,32 @@ impl<K, V, S> OrderMap<K, V, S> {
 
     /// Removes the last inserted entry in O(1); no other entry's index changes.
     pub fn pop(&mut self) -> Option<(K, V)> {
-        let last = self.entries.pop()?;
-        let at = order_held(self.entries.len());
-        self.unlink(last.hash, at);
-        Some((last.key, last.value))
+        self.swap_remove_index(self.len().checked_sub(1)?)
     }
 
     /// Removes the entry at `index` in O(1) by swapping the last entry into its slot.
     pub fn swap_remove_index(&mut self, index: usize) -> Option<(K, V)> {
-        if index >= self.entries.len() {
-            return None;
+        let entries = self.entries.as_slice();
+        let hash = entries.get(index)?.hash;
+        let slot = self.idx_find_slot(hash, |v| u32_usize(v) == index)?;
+        let last = self.idx_items.checked_sub(1)?;
+        // Resolve both positions before changing either table.
+        if index != u32_usize(last) {
+            let moved = self.idx_find_slot(entries.last()?.hash, |v| v == last)?;
+            self.idx_slot_set(moved, self.idx_slot_get(slot));
         }
-        let target_hash = self.entries[index].hash;
-        self.unlink(target_hash, order_held(index));
+        self.idx_remove_slot(slot);
         let removed = self.entries.remove_swap(index);
-        if let Some(moved) = self.entries.as_slice().get(index) {
-            let moved_hash = moved.hash;
-            let was = order_held(self.entries.len());
-            let Some(slot) = self.idx_find_slot(moved_hash, |v| v == was) else {
-                unreachable!("cap::OrderMap: moved entry index must exist in index table");
-            };
-            self.idx_slot_set(slot, order_held(index));
-        }
         Some((removed.key, removed.value))
     }
 
     /// Removes the entry at `index` in O(n), preserving insertion order of remaining entries.
     pub fn shift_remove_index(&mut self, index: usize) -> Option<(K, V)> {
-        if index >= self.entries.len() {
-            return None;
-        }
-        let target_hash = self.entries[index].hash;
-        self.unlink(target_hash, order_held(index));
+        let hash = self.entries.as_slice().get(index)?.hash;
+        let slot = self.idx_find_slot(hash, |v| u32_usize(v) == index)?;
+        let from = self.idx_slot_get(slot);
+        self.idx_remove_slot(slot);
         let removed = self.entries.remove_shift(index);
-        let from = order_held(index);
         let mut live = Live::over(self.idx_ctrl, self.idx_groups_usize(), u32_usize(self.idx_items));
         while let Some(slot) = live.next_in(self.idx_ctrl, self.idx_groups_usize()) {
             let cur = self.idx_slot_get(slot);
@@ -1850,7 +1844,9 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
         let hash = self.hasher.hash_for::<K>(key);
         let entries = self.entries.as_slice();
         let found = self
-            .idx_find_slot(hash, |at| key.equivalent(&entries[u32_usize(at)].key))
+            .idx_find_slot(hash, |at| {
+                entries.get(u32_usize(at)).is_some_and(|entry| key.equivalent(&entry.key))
+            })
             .map(|slot| u32_usize(self.idx_slot_get(slot)));
         (hash, found)
     }
@@ -1864,13 +1860,15 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
     {
         let (hash, at) = self.find_entry(&key);
         if let Some(at) = at {
-            return Ok((at, Some(blaze_own::replace_linear(&mut self.entries[at].value, value))));
+            if let Some(entry) = self.entries.as_mut_slice().get_mut(at) {
+                return Ok((at, Some(blaze_own::replace_linear(&mut entry.value, value))));
+            }
         }
         if let Err(why) = self.try_reserve(1) {
             return Err(Refused { value: (key, value), why });
         }
         let at = self.entries.len();
-        let at_u32 = order_held(at);
+        let at_u32 = self.idx_items;
         self.entries.push(OrderSlot { hash, key, value });
         self.idx_insert_unique(hash, at_u32);
         Ok((at, None))
@@ -1903,7 +1901,7 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        self.find_entry(key).1.map(|at| &self.entries[at].value)
+        self.get_full(key).map(|(_, _, value)| value)
     }
 
     #[inline]
@@ -1912,7 +1910,7 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
         S: KeyHash<Q>,
     {
         let at = self.find_entry(key).1?;
-        Some(&mut self.entries[at].value)
+        Some(&mut self.entries.as_mut_slice().get_mut(at)?.value)
     }
 
     #[inline]
@@ -1921,7 +1919,7 @@ impl<K: Eq, V, S: KeyHash<K>> OrderMap<K, V, S> {
         S: KeyHash<Q>,
     {
         let at = self.find_entry(key).1?;
-        let slot = &self.entries[at];
+        let slot = self.entries.as_slice().get(at)?;
         Some((at, &slot.key, &slot.value))
     }
 
@@ -2500,8 +2498,12 @@ pub mod shared {
 
         #[inline]
         fn shard_for_hash(&self, hash: u64) -> &Shard<K, V, S> {
+            // The high log2(SHARDS) bits fit in usize on every target.
             let idx = (hash >> (u64::BITS - SHARDS.trailing_zeros())) as usize;
-            &self.shard_slice()[idx]
+            match self.shard_slice().get(idx) {
+                Some(shard) => shard,
+                None => fail(AllocFailure::CapacityOverflow { what: WHAT, len: SHARDS, additional: 1 }),
+            }
         }
 
         /// Read one snapshot. Summing separately sampled shards can report zero
@@ -2587,7 +2589,10 @@ pub mod shared {
         }
         let _array = DropGuard::new(alloc, |alloc| {
             if let Some(a) = alloc {
-                let layout = shards_layout::<K, V, S>().expect("previously allocated shard array");
+                let layout = match shards_layout::<K, V, S>() {
+                    Ok(layout) => layout,
+                    Err(err) => fail(err),
+                };
                 // SAFETY: the caller transfers the full array allocated in a, even for a prefix.
                 unsafe { a.deallocate(shards.cast(), layout) };
             }

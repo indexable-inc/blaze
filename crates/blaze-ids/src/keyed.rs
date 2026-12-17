@@ -42,7 +42,7 @@ const ROOT: &str = "blaze v2 link keyed set 1";
 const EMPTY: Hash = [0; 32];
 
 /// The bits of a key.
-const BITS: usize = 256;
+const BITS: u16 = 256;
 
 fn leaf(key: &Hash, value: &Hash) -> Hash {
     let mut hasher = Hasher::new(LEAF);
@@ -57,22 +57,23 @@ fn node(left: &Hash, right: &Hash) -> Hash {
 }
 
 /// Bit `at` of `key`, the most significant of its first byte first.
-fn bit(key: &Hash, at: usize) -> bool {
-    key[at / 8] >> (7 - at % 8) & 1 == 1
+fn bit(key: &Hash, at: u16) -> bool {
+    // Only called for distinct keys sharing the first `at` bits, so at < BITS.
+    key[usize::from(at / 8)] >> (7 - at % 8) & 1 == 1
 }
 
 /// The least and the greatest key that share `key`'s first `depth` bits.
-fn bounds(key: &Hash, depth: usize) -> (Hash, Hash) {
+fn bounds(key: &Hash, depth: u16) -> (Hash, Hash) {
     let (mut low, mut high) = (*key, *key);
-    let (byte, rest) = (depth / 8, depth % 8);
-    if byte < 32 {
+    let (byte, rest) = (usize::from(depth / 8), depth % 8);
+    if let (Some([lo, lo_tail @ ..]), Some([hi, hi_tail @ ..])) =
+        (low.get_mut(byte..), high.get_mut(byte..))
+    {
         let after = 0xffu8 >> rest;
-        low[byte] &= !after;
-        high[byte] |= after;
-        for at in byte + 1..32 {
-            low[at] = 0;
-            high[at] = 0xff;
-        }
+        *lo &= !after;
+        *hi |= after;
+        lo_tail.fill(0);
+        hi_tail.fill(0xff);
     }
     (low, high)
 }
@@ -138,17 +139,18 @@ impl<A: Allocator + Clone> Keyed<A> {
 
     /// The hash of the subtree of `leaves` (sorted, sharing their first `depth` bits), its
     /// nodes kept.
-    fn build(&mut self, leaves: &[(Hash, Hash)], depth: usize) -> Hash {
+    fn build(&mut self, leaves: &[(Hash, Hash)], depth: u16) -> Hash {
         match leaves {
             [] => EMPTY,
             [(_, leaf)] => *leaf,
             [(first, _), ..] => {
                 let split = leaves.partition_point(|(key, _)| !bit(key, depth));
-                let left = self.build(&leaves[..split], depth + 1);
-                let right = self.build(&leaves[split..], depth + 1);
+                let (zeros, ones) = leaves.split_at(split);
+                let left = self.build(zeros, depth + 1);
+                let right = self.build(ones, depth + 1);
                 let hash = node(&left, &right);
-                self.hashed += 64;
-                self.nodes.insert((depth as u16, bounds(first, depth).0), hash);
+                self.hashed = self.hashed.saturating_add(64);
+                self.nodes.insert((depth, bounds(first, depth).0), hash);
                 hash
             }
         }
@@ -174,18 +176,18 @@ impl<A: Allocator + Clone> Keyed<A> {
         self.nodes.len()
     }
 
-    /// The bytes hashed since the set was made.
+    /// The bytes hashed since the set was made, saturating at `u64::MAX`.
     pub fn hashed(&self) -> u64 {
         self.hashed
     }
 
     /// The bytes the set holds: its entries and nodes.
     pub fn held(&self) -> u64 {
-        (self.entries.len() * 96 + self.nodes.len() * 66) as u64
+        self.entries.len() as u64 * 96 + self.nodes.len() as u64 * 66
     }
 
     /// What the subtree of the keys sharing `key`'s first `depth` bits holds.
-    fn under(&self, key: &Hash, depth: usize) -> Under {
+    fn under(&self, key: &Hash, depth: u16) -> Under {
         let (low, high) = bounds(key, depth);
         let mut found = self.entries.range(low..=high);
         match found.next() {
@@ -199,13 +201,13 @@ impl<A: Allocator + Clone> Keyed<A> {
 
     /// The hash of that subtree. A subtree of two entries with no node kept breaks the
     /// invariant and panics, naming it.
-    fn hash_under(&self, key: &Hash, depth: usize) -> Hash {
+    fn hash_under(&self, key: &Hash, depth: u16) -> Hash {
         match self.under(key, depth) {
             Under::Nothing => EMPTY,
             Under::One(leaf) => leaf,
             Under::Many => {
                 let low = bounds(key, depth).0;
-                match self.nodes.get(&(depth as u16, low)) {
+                match self.nodes.get(&(depth, low)) {
                     Some(hash) => *hash,
                     None => panic!(
                         "a keyed set holds two entries under the first {depth} bits of {low:02x?} and no node for them"
@@ -228,7 +230,7 @@ impl<A: Allocator + Clone> Keyed<A> {
         // A prefix that two entries shared before and one or none does now keeps no node.
         // Such prefixes are the ones just below the deepest, each longer than the last.
         for depth in deepest.map_or(0, |it| it + 1)..BITS {
-            if self.nodes.remove(&(depth as u16, bounds(key, depth).0)).is_none() {
+            if self.nodes.remove(&(depth, bounds(key, depth).0)).is_none() {
                 break;
             }
         }
@@ -238,8 +240,8 @@ impl<A: Allocator + Clone> Keyed<A> {
             // The half whose next bit is 0 holds `low`, the other `high`.
             let left = self.hash_under(&low, depth + 1);
             let right = self.hash_under(&high, depth + 1);
-            self.hashed += 64;
-            self.nodes.insert((depth as u16, low), node(&left, &right));
+            self.hashed = self.hashed.saturating_add(64);
+            self.nodes.insert((depth, low), node(&left, &right));
         }
     }
 
@@ -248,7 +250,7 @@ impl<A: Allocator + Clone> Keyed<A> {
         if self.entries.get(&key).is_some_and(|it| it.0 == value) {
             return false;
         }
-        self.hashed += 64;
+        self.hashed = self.hashed.saturating_add(64);
         self.entries.insert(key, (value, leaf(&key, &value)));
         self.refresh(&key);
         true

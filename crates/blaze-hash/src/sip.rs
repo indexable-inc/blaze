@@ -35,7 +35,6 @@ mod drawn;
 // SAFETY: libc declares getentropy(void *, size_t) returning int under the C ABI.
 // The caller supplies writable storage for at most 256 bytes.
 #[cfg(not(windows))]
-#[allow(blaze::sans_io_core, reason = "`SipKey::random`'s draw, kept until intern takes a handed key")]
 unsafe extern "C" {
     fn getentropy(buf: *mut u8, len: usize) -> i32;
 }
@@ -43,7 +42,6 @@ unsafe extern "C" {
 // SAFETY: bcryptprimitives.dll exports ProcessPrng(PBYTE, SIZE_T) returning
 // a 32-bit BOOL with the Windows system calling convention.
 #[cfg(windows)]
-#[allow(blaze::sans_io_core, reason = "`SipKey::random`'s draw, kept until intern takes a handed key")]
 #[link(name = "bcryptprimitives", kind = "raw-dylib")]
 unsafe extern "system" {
     fn ProcessPrng(pbdata: *mut u8, cbdata: usize) -> i32;
@@ -75,7 +73,6 @@ impl SipKey {
     /// Deprecated: take the key from bstd's `Io::sip_key` and hand it to [`SipKey::new`] (or
     /// [`LazyKey::get_or`]). Callers: intern/src/table.rs:48, and through [`LazyKey::get`]
     /// intern/src/intern.rs:62 and intern/src/intern_slice.rs:60.
-    #[allow(blaze::sans_io_core, reason = "the ambient draw kept until intern takes a handed key")]
     pub fn random() -> SipKey {
         let mut bytes = [0_u8; 16];
         #[cfg(not(windows))]
@@ -92,9 +89,11 @@ impl SipKey {
             let ok = unsafe { ProcessPrng(bytes.as_mut_ptr(), bytes.len()) };
             assert!(ok != 0, "ProcessPrng refused 16 bytes for a SipHash key ({ok})");
         }
-        let [low, high] = [&bytes[..8], &bytes[8..]]
-            .map(|half| u64::from_le_bytes(half.try_into().expect("eight bytes")));
-        SipKey::new(low, high)
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+        SipKey::new(
+            u64::from_le_bytes([a, b, c, d, e, f, g, h]),
+            u64::from_le_bytes([i, j, k, l, m, n, o, p]),
+        )
     }
 
     /// The key's two words, for a format that stores it.
@@ -175,7 +174,7 @@ impl SipHasher {
     #[inline(always)]
     fn short_write(&mut self, word: u64, size: usize) {
         debug_assert!((1..=8).contains(&size) && (size == 8 || word >> (8 * size) == 0));
-        self.length += size;
+        self.length = self.length.wrapping_add(size);
         self.tail |= word << (8 * self.ntail);
         let needed = 8 - self.ntail;
         if size < needed {
@@ -191,17 +190,18 @@ impl SipHasher {
 impl Hasher for SipHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        self.length += bytes.len();
+        self.length = self.length.wrapping_add(bytes.len());
         let mut rest = bytes;
         if self.ntail != 0 {
             let fill = (8 - self.ntail).min(rest.len());
-            self.tail |= load(&rest[..fill]) << (8 * self.ntail);
+            let (prefix, suffix) = rest.split_at(fill);
+            self.tail |= load(prefix) << (8 * self.ntail);
             if self.ntail + fill < 8 {
                 self.ntail += fill;
                 return;
             }
             compress::<1>(&mut self.v, self.tail);
-            rest = &rest[fill..];
+            rest = suffix;
         }
         while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
             compress::<1>(&mut self.v, u64::from_le_bytes(*chunk));
@@ -283,7 +283,9 @@ impl Hasher for SipHasher {
 fn load(bytes: &[u8]) -> u64 {
     debug_assert!(bytes.len() <= 8);
     let mut word = [0; 8];
-    word[..bytes.len()].copy_from_slice(bytes);
+    for (slot, byte) in word.iter_mut().zip(bytes) {
+        *slot = *byte;
+    }
     u64::from_le_bytes(word)
 }
 

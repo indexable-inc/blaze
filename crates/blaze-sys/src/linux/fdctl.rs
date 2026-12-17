@@ -52,7 +52,8 @@ fn fcntl_number(fd: Fd, command: c_int, value: usize) -> Result<usize, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn status_flags(fd: Fd) -> Result<OpenFlags, Errno> {
-    fcntl_number(fd, F_GETFL, 0).map(|flags| OpenFlags::from_bits(flags as u32))
+    let flags = fcntl_number(fd, F_GETFL, 0)?;
+    u32::try_from(flags).map(OpenFlags::from_bits).map_err(|_| Errno::Overflow)
 }
 
 /// `fcntl(F_SETFL)`: the descriptor's status flags set to `flags` (only `O_APPEND`,
@@ -155,7 +156,8 @@ pub fn dup(fd: Fd) -> Result<OwnedFd, Errno> {
 pub fn dup3(from: Fd, to: Fd, close_on_exec: bool) -> Result<Fd, Errno> {
     let flags = if close_on_exec { OpenFlags::CLOSE_ON_EXEC.bits() as usize } else { 0 };
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall3(nr::DUP3, arg(from), arg(to), flags) }).map(|to| Fd::new(to as i32))
+    let result = raw::check(unsafe { raw::syscall3(nr::DUP3, arg(from), arg(to), flags) })?;
+    i32::try_from(result).map(Fd::new).map_err(|_| Errno::Overflow)
 }
 
 /// `dup2`: the number `to` made a descriptor of `from`'s open file, closing what `to` was

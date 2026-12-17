@@ -58,10 +58,13 @@ impl Abandoned {
     /// flags a frame for interleaved bump-arena reallocation churn.
     pub const HIGH_WASTE_BPS: u32 = 2_500;
 
-    /// The sum of two counts.
+    /// The sum of two counts, saturating each counter at `u64::MAX`.
     #[must_use]
     pub const fn plus(self, other: Abandoned) -> Abandoned {
-        Abandoned { growths: self.growths + other.growths, bytes: self.bytes + other.bytes }
+        Abandoned {
+            growths: self.growths.saturating_add(other.growths),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
     }
 
     /// Fraction of `peak_bytes` abandoned by non-top growths/shrinks in basis points
@@ -165,8 +168,8 @@ impl Frame {
     #[inline]
     pub(super) fn left_behind(&self, bytes: usize) {
         if bytes != 0 {
-            self.abandons.set(self.abandons.get() + 1);
-            self.abandoned.set(self.abandoned.get() + bytes as u64);
+            self.abandons.set(self.abandons.get().saturating_add(1));
+            self.abandoned.set(self.abandoned.get().saturating_add(bytes as u64));
         }
     }
 

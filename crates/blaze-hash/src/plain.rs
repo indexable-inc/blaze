@@ -149,9 +149,9 @@ fn hash_bytes(bytes: &[u8], uniform: bool) -> u64 {
             return u64::from_le_bytes(*word);
         }
     }
-    if bytes.len() <= 8 {
-        let mut word = [0u8; 8];
-        word[..bytes.len()].copy_from_slice(bytes);
+    let mut word = [0u8; 8];
+    if let Some(prefix) = word.get_mut(..bytes.len()) {
+        prefix.copy_from_slice(bytes);
         return mix(u64::from_le_bytes(word));
     }
     let mut hasher = FixedHasher::default();

@@ -55,7 +55,11 @@ macro_rules! align_fns {
         #[inline(always)]
         pub const fn $padding(x: $t, align: $t) -> $t {
             assert!(align.is_power_of_two());
-            x.wrapping_neg() & (align - 1)
+            // Complementing the preceding offset gives the remaining bytes in its block.
+            match x.checked_sub(1) {
+                Some(previous) => !previous & (align - 1),
+                None => 0,
+            }
         }
 
         /// The smallest range of whole `align`-sized blocks that covers `range`: its start

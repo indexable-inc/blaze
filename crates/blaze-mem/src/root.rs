@@ -104,8 +104,11 @@ const _: () = assert!(GRAIN >= size_of::<usize>() && GRAIN.is_power_of_two());
 const _: () = assert!(class_size(SMALL_CLASSES) == SMALL_MAX + SMALL_MAX / STEPS);
 const _: () = assert!(LARGEST == 2 << TOP_SHIFT);
 
-/// The size of class `index`.
+/// The size of class `index`, or zero outside `0..CLASSES`.
 pub const fn class_size(index: usize) -> usize {
+    if index >= CLASSES {
+        return 0;
+    }
     if index < SMALL_CLASSES {
         return GRAIN * (index + 1);
     }
@@ -116,7 +119,7 @@ pub const fn class_size(index: usize) -> usize {
 }
 
 /// The alignment every block of class `index` has: the largest power of two dividing its size,
-/// at most [`MAX_ALIGN`].
+/// at most [`MAX_ALIGN`]. Zero outside `0..CLASSES`.
 pub const fn class_align(index: usize) -> usize {
     let size = class_size(index);
     let align = size & size.wrapping_neg();
@@ -630,8 +633,11 @@ impl LargeState {
 
     #[inline]
     fn node_ptr(&self, idx: u32) -> *mut ExtentNode {
-        debug_assert!(idx < self.node_cap);
-        let base = self.meta_base.expect("meta region initialized before any extent node exists");
+        // A missing table or a corrupt link cannot safely be dereferenced.
+        let Some(base) = self.meta_base else { crate::sync::abort() };
+        if idx >= self.node_cap {
+            crate::sync::abort();
+        }
         base.as_ptr().wrapping_add(idx as usize)
     }
 

@@ -108,8 +108,9 @@ impl SettingText {
     /// The first [`SettingText::KEPT`] bytes of `value`, and its length.
     pub fn of(value: &[u8]) -> SettingText {
         let mut bytes = [0u8; SettingText::KEPT];
-        let kept = value.len().min(SettingText::KEPT);
-        bytes[..kept].copy_from_slice(&value[..kept]);
+        for (dst, src) in bytes.iter_mut().zip(value) {
+            *dst = *src;
+        }
         SettingText { bytes, len: value.len() }
     }
 }
@@ -118,7 +119,7 @@ impl fmt::Display for SettingText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kept = self.len.min(SettingText::KEPT);
         f.write_str("\"")?;
-        for chunk in self.bytes[..kept].utf8_chunks() {
+        for chunk in self.bytes.get(..kept).ok_or(fmt::Error)?.utf8_chunks() {
             write!(f, "{}", chunk.valid().escape_debug())?;
             for byte in chunk.invalid() {
                 write!(f, "\\x{byte:02x}")?;
@@ -218,7 +219,8 @@ fn raw(code: SysCode) -> i32 {
 }
 #[cfg(windows)]
 fn raw(code: SysCode) -> i32 {
-    code as i32
+    // Preserve every WIN32_ERROR bit in the signed cross-platform error slot.
+    i32::from_ne_bytes(code.to_ne_bytes())
 }
 #[cfg(not(any(unix, windows)))]
 fn raw(code: SysCode) -> i32 {

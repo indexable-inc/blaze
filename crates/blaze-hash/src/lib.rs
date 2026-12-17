@@ -96,9 +96,8 @@
 // blaze's lints (`blaze::trust`) name their tool; inert under rustc.
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-// A core: tables and hashers over memory their caller hands in. The one read of the operating
-// system, `SipKey::random`'s `getentropy` (and `LazyKey::get` through it), is allowed at its
-// site until its callers (intern) take a key from bstd's `Io::sip_key` (batch P4-random).
+// Tables and hashers use caller-supplied memory. Only `SipKey::random`, also used by
+// `LazyKey::get`, draws entropy from the operating system.
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 #![deny(blaze::std_use)]

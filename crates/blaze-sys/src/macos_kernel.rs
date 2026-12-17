@@ -578,9 +578,14 @@ impl Calls for Kernel {
     #[blaze::noalloc(trusted = "libsystem_kernel open_nocancel C fn pointer")]
     #[blaze::nopanic(trusted = "libsystem_kernel open_nocancel C fn pointer")]
     fn open(&self, path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errno> {
+        let mode = if flags.bits() & OpenFlags::CREATE.bits() != 0 {
+            c_int::from(u16::try_from(mode).map_err(|_| Errno::Inval)?)
+        } else {
+            0
+        };
         // SAFETY: `path` is a live NUL-terminated string the call reads and does not keep; the
         // mode is a register argument the kernel reads only for `O_CREAT`.
-        let fd = int_said(unsafe { (self.open)(path.as_ptr().cast(), flags.bits() as c_int, mode as c_int) })?;
+        let fd = int_said(unsafe { (self.open)(path.as_ptr().cast(), flags.bits() as c_int, mode) })?;
         // SAFETY: the call returned a new descriptor to this call alone.
         Ok(unsafe { OwnedFd::from_raw(fd) })
     }
@@ -631,7 +636,10 @@ impl Calls for Kernel {
         let got = unsafe {
             (self.ulock_wait2)(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, word.as_ptr().cast(), u64::from(expected), left, 0)
         };
-        if got >= 0 { Ok(()) } else { Err(Errno::from_raw(got.unsigned_abs() as u16)) }
+        if got >= 0 {
+            return Ok(());
+        }
+        Err(Errno::from_raw(u16::try_from(got.unsigned_abs()).map_err(|_| Errno::Overflow)?))
     }
 
     #[blaze::noalloc(trusted = "libsystem_kernel __ulock_wake C fn pointer")]
@@ -639,13 +647,11 @@ impl Calls for Kernel {
     fn wake(&self, word: &AtomicU32) -> Result<bool, Errno> {
         // SAFETY: a wake of a live word's address; the kernel reads no memory of it.
         let got = unsafe { (self.ulock_wake)(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, word.as_ptr().cast(), 0) };
-        match got {
-            0.. => Ok(true),
-            _ => match Errno::from_raw(got.unsigned_abs() as u16) {
-                Errno::NoEnt => Ok(false),
-                other => Err(other),
-            },
+        if got >= 0 {
+            return Ok(true);
         }
+        let err = Errno::from_raw(u16::try_from(got.unsigned_abs()).map_err(|_| Errno::Overflow)?);
+        if err == Errno::NoEnt { Ok(false) } else { Err(err) }
     }
 }
 
@@ -718,7 +724,10 @@ unsafe fn trap(number: usize, a0: usize, a1: *const u8, a2: usize, a3: usize) ->
             options(nostack),
         );
     }
-    if failed != 0 { Err(Errno::from_raw(result as u16)) } else { Ok(result) }
+    if failed != 0 {
+        return Err(Errno::from_raw(u16::try_from(result).map_err(|_| Errno::Overflow)?));
+    }
+    Ok(result)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -741,7 +750,7 @@ impl Calls for Trap {
     fn getpid(&self) -> i32 {
         // SAFETY: `getpid` takes no arguments and cannot fail.
         match unsafe { trap(nr::GETPID, 0, core::ptr::null(), 0, 0) } {
-            Ok(pid) => pid as i32,
+            Ok(pid) => i32::try_from(pid).unwrap_or(-1),
             Err(_) => -1,
         }
     }

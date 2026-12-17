@@ -210,7 +210,12 @@ impl Arena {
             });
         }
         let header = Layout::new::<Large>();
-        let start = header.size().next_multiple_of(layout.align().max(header.align()));
+        let start = crate::align::checked_align_up(header.size(), layout.align().max(header.align()))
+            .ok_or(MemError::TooLarge {
+                tag: self.tag,
+                what: "an aligned arena header",
+                wanted: layout.align(),
+            })?;
         let bytes = start.checked_add(layout.size()).ok_or(MemError::TooLarge {
             tag: self.tag,
             what: "an arena allocation",
@@ -337,18 +342,21 @@ impl<'a> ArenaLocal<'a> {
     #[inline]
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         if layout.size() == 0 {
-            return Ok(NonNull::without_provenance(
-                layout.align().try_into().expect("nonzero alignment"),
-            ));
+            let align = core::num::NonZeroUsize::new(layout.align()).ok_or(MemError::TooLarge {
+                tag: self.arena.tag,
+                what: "an arena allocation's alignment",
+                wanted: layout.align(),
+            })?;
+            return Ok(NonNull::without_provenance(align));
         }
         if let Some(block) = NonNull::new(self.block.get()) {
             let used = self.used.get();
-            let at = block.as_ptr().wrapping_add(used).addr();
-            let padding = crate::align::padding_for(at, layout.align());
-            if padding <= BLOCK - used {
-                let from = used + padding;
-                if layout.size() <= BLOCK - from {
-                    self.used.set(from + layout.size());
+            let from = block.addr().get().checked_add(used)
+                .and_then(|at| crate::align::checked_align_up(at, layout.align()))
+                .and_then(|at| at.checked_sub(block.addr().get()));
+            if let Some(from) = from {
+                if let Some(end) = from.checked_add(layout.size()).filter(|&end| end <= BLOCK) {
+                    self.used.set(end);
                     return Ok(offset(block, from));
                 }
             }

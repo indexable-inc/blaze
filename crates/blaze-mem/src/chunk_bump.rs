@@ -33,7 +33,7 @@ use blaze_own::{Alloc, ExtendTop, Extension, Headed, Header};
 
 use crate::{
     Tag,
-    align::align_up,
+    align::checked_align_up,
     blocks::Kept,
     chunks::{self, CHUNK, Chunk},
 };
@@ -78,10 +78,9 @@ const fn is_oversized(layout: Layout) -> bool {
 }
 
 #[inline(always)]
-fn dangling_for(layout: Layout) -> NonNull<u8> {
-    NonNull::<u8>::without_provenance(
-        NonZeroUsize::new(layout.align()).expect("a Layout alignment is never zero"),
-    )
+fn dangling_for(layout: Layout) -> Result<NonNull<u8>, AllocError> {
+    let align = NonZeroUsize::new(layout.align()).ok_or(AllocError)?;
+    Ok(NonNull::without_provenance(align))
 }
 
 /// Intrusive 64-byte header at offset `0` of each 64 KiB sub-chunk.
@@ -218,7 +217,8 @@ impl ChunkBump {
     fn replace_oversized_bytes(&self, old: Layout, new_len: usize) {
         // Any fitting old layout selects the same class, even if its size differs
         // from the original request.
-        let held = Kept::held(old).expect("a live oversized block has a class");
+        // A live Kept block always has a class. Losing it after a resize cannot be undone.
+        let held = Kept::held(old).unwrap_or_else(|_| crate::sync::abort());
         self.live_bytes.set(self.live_bytes.get() - held + new_len);
     }
 
@@ -431,8 +431,8 @@ impl ChunkBump {
         // SAFETY: `sub_ptr` is the active `SubChunkHeader` exclusively owned by `self`.
         let sub = unsafe { sub_ptr.as_ref() };
         let cur = sub.cursor.get() as usize;
-        let start = align_up(cur, layout.align());
-        let end = start + layout.size();
+        let start = checked_align_up(cur, layout.align())?;
+        let end = start.checked_add(layout.size())?;
         if end > SUB_CHUNK {
             return None;
         }
@@ -461,7 +461,7 @@ impl ChunkBump {
         // Recover the provenance exposed in take_new_chunk, not the caller's
         // potentially narrower payload provenance. The live block pins the chunk.
         let raw = ptr::with_exposed_provenance_mut::<SubChunkHeader>(sub_addr);
-        let sub_ptr = NonNull::new(raw).expect("sub-chunk mapping must be non-null");
+        let sub_ptr = NonNull::new(raw).unwrap_or_else(|| crate::sync::abort());
         (sub_ptr, addr - sub_addr)
     }
 
@@ -539,7 +539,7 @@ unsafe impl Allocator for ChunkBump {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if layout.size() == 0 {
-            return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
+            return Ok(NonNull::slice_from_raw_parts(dangling_for(layout)?, 0));
         }
         if is_oversized(layout) {
             let block = Kept(self.tag).allocate(layout)?;
@@ -573,7 +573,7 @@ unsafe impl Allocator for ChunkBump {
     #[inline]
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if layout.size() == 0 {
-            return Ok(NonNull::slice_from_raw_parts(dangling_for(layout), 0));
+            return Ok(NonNull::slice_from_raw_parts(dangling_for(layout)?, 0));
         }
         if is_oversized(layout) {
             let block = Kept(self.tag).allocate_zeroed(layout)?;
@@ -710,9 +710,10 @@ unsafe impl Allocator for ChunkBump {
     ) -> Result<NonNull<[u8]>, AllocError> {
         debug_assert!(new.size() <= old.size());
         if new.size() == 0 {
+            let dangling = dangling_for(new)?;
             // SAFETY: caller hands back `ptr` of `old` to be replaced by a zero-size block.
             unsafe { self.deallocate(ptr, old) };
-            return Ok(NonNull::slice_from_raw_parts(dangling_for(new), 0));
+            return Ok(NonNull::slice_from_raw_parts(dangling, 0));
         }
         if is_oversized(old) && is_oversized(new) {
             // SAFETY: caller upholds `Allocator::shrink`'s contract; both layouts are oversized.

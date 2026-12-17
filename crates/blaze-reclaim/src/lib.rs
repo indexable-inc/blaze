@@ -146,7 +146,7 @@ fn claim() -> &'static Slot {
 
 /// The oldest epoch a thread in a task began at; `u64::MAX` when none is in a task.
 fn oldest() -> u64 {
-    SCANS.with(|scans| scans.set(scans.get() + 1));
+    SCANS.with(|scans| scans.set(scans.get().wrapping_add(1)));
     fence(Ordering::SeqCst);
     let mut oldest = u64::MAX;
     for block in blocks() {
@@ -190,7 +190,7 @@ thread_local! {
 /// [`Horizon::now`] and [`Limbo::collect`] that held anything): a scan reads a line per thread
 /// and per parked task, so a lock other threads wait on must not cover one (its holder takes
 /// a [`Horizon`] before it locks), and a debug build of a hot lock's holder checks the count
-/// did not move while it held it (hir-ty's solver cache table).
+/// did not move while it held it (hir-ty's solver cache table). The count wraps at `u64::MAX`.
 pub fn scans() -> u64 {
     SCANS.with(Cell::get)
 }
@@ -209,15 +209,21 @@ pub struct Guard {
 /// Out of line, as is the guard's drop: a guard is held across waits (a job's whole task), and
 /// a fiber that waits may resume on another thread, so the thread-local this reads must not be
 /// inlined into a caller that could keep its address across the wait (AGENTS.md rule 27).
+///
+/// # Panics
+///
+/// Panics if the nesting depth would exceed `usize::MAX`. Undercounting guards
+/// could release a slot while a protected borrow is still live.
 #[inline(never)]
 pub fn enter() -> Guard {
     LOCAL.with(|local| {
         let depth = local.depth.get();
-        if depth == 0 {
-            begin(local);
-        }
+        let slot = match local.slot.get() {
+            Some(slot) if depth != 0 => slot,
+            Some(_) | None => begin(local),
+        };
         local.depth.set(depth.checked_add(1).expect("reclaim guard depth exhausted"));
-        Guard { slot: local.slot.get().expect("a task has a slot"), _thread: PhantomData }
+        Guard { slot, _thread: PhantomData }
     })
 }
 
@@ -234,7 +240,7 @@ pub fn pinned<R>(f: impl FnOnce() -> R) -> R {
 /// The outermost [`enter`]: writes the thread's slot.
 #[cold]
 #[inline(never)]
-fn begin(local: &Local) {
+fn begin(local: &Local) -> &'static Slot {
     let slot = match local.slot.get() {
         Some(slot) => slot,
         None => {
@@ -250,6 +256,7 @@ fn begin(local: &Local) {
     // Against `Grace::start`'s fence: either the writer's scan sees this slot, or the loads this
     // task does next see what the writer unlinked.
     fence(Ordering::SeqCst);
+    slot
 }
 
 /// Moves the task this thread is in off it, for a job that parks on a fiber and resumes on
@@ -265,11 +272,12 @@ fn begin(local: &Local) {
 #[inline(never)]
 pub unsafe fn park() -> Option<NonZeroUsize> {
     LOCAL.with(|local| {
-        let depth = local.depth.replace(0);
+        let depth = local.depth.get();
         if depth == 0 {
             return None;
         }
-        let slot = local.slot.take().expect("a thread in a task has a slot");
+        let slot = local.slot.take()?;
+        local.depth.set(0);
         slot.parked.store(depth, Ordering::Relaxed);
         NonZeroUsize::new(ptr::from_ref(slot).expose_provenance())
     })
@@ -368,8 +376,10 @@ impl Drop for Guard {
 fn leave(local: &Local) {
     let depth = local.depth.get() - 1;
     local.depth.set(depth);
-    if depth == 0 {
-        let slot = local.slot.get().expect("a task has a slot");
+    if depth != 0 {
+        return;
+    }
+    if let Some(slot) = local.slot.get() {
         // Release: every read of the task happens before a writer that sees it out frees what
         // was read.
         slot.since.store(OUT, Ordering::Release);

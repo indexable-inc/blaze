@@ -82,6 +82,29 @@
         "crates/blaze-mem/src/sync.rs",
         "crates/blaze-mem/src/syscalls.rs"
       ]
+    },
+    {
+      "lane": "H186",
+      "severity": "P1",
+      "summary": "Exhaustive Stage-0, alignment-overflow, narrowing-cast, and panic-free production sweep across 15 files",
+      "mechanism": "Removed 1 Stage-0 nightly method (is_multiple_of), hardened 8 alignment arithmetic sites, eliminated 10 silent narrowing casts, and removed 39 panic/unchecked-indexing hazards across align, arena, blocks, chunk_bump, chunks, column, error, frame, frame/grow, frame/table, os, pool, region, root, and tag while preserving all public signatures, #![no_std] compatibility, and #4019 Miri/UB hardenings.",
+      "files": [
+        "crates/blaze-mem/src/align.rs",
+        "crates/blaze-mem/src/arena.rs",
+        "crates/blaze-mem/src/blocks.rs",
+        "crates/blaze-mem/src/chunk_bump.rs",
+        "crates/blaze-mem/src/chunks.rs",
+        "crates/blaze-mem/src/column.rs",
+        "crates/blaze-mem/src/error.rs",
+        "crates/blaze-mem/src/frame.rs",
+        "crates/blaze-mem/src/frame/grow.rs",
+        "crates/blaze-mem/src/frame/table.rs",
+        "crates/blaze-mem/src/os.rs",
+        "crates/blaze-mem/src/pool.rs",
+        "crates/blaze-mem/src/region.rs",
+        "crates/blaze-mem/src/root.rs",
+        "crates/blaze-mem/src/tag.rs"
+      ]
     }
   ],
   "open": [],
@@ -95,6 +118,7 @@
     "pool::Limbo::collect immediately returns reclaimed slots to Pool (verified on capacity-1 pool while Limbo stays live), and hold disarms Pooled before potentially committing push to preserve reader soundness (H74).",
     "Frame rollback markers track backing identity, reset epoch, marker sequence, and 16 inline cuts (including top-of-frame deallocate/shrink) with zero global heap allocation (H74).",
     "Cross-crate allocator seam verification (H74): Frame/ArenaLocal/Kept/Root alignment and ZST contracts, RegionVec commit-before-publish, and Revisions epoch-protected publication/teardown were source-verified clean.",
-    "Miri-grade unsafe audit (H135): 731 unsafe sites audited across 42 files, 108 net eliminated (731 -> 623), 72 retained sites hardened with concrete SAFETY proofs covering Stacked/Tree Borrows provenance, invariance, unwind cleanup, and OS mapping/decommit error paths."
+    "Miri-grade unsafe audit (H135): 731 unsafe sites audited across 42 files, 108 net eliminated (731 -> 623), 72 retained sites hardened with concrete SAFETY proofs covering Stacked/Tree Borrows provenance, invariance, unwind cleanup, and OS mapping/decommit error paths.",
+    "Stage-0, alignment, narrowing-cast, and panic-free sweep (H186): 15 files hardened (1 Stage-0 trap, 0 finite-enum wildcards, 8 alignment checks, 10 narrowing casts, 39 panic/indexing hazards eliminated); zero open P0/P1 defects."
   ]
 }

@@ -130,10 +130,13 @@ fn macos_power_source() -> Option<PowerSource> {
         if !copied {
             return None;
         }
-        match CStr::from_bytes_until_nul(&bytes).ok()?.to_bytes() {
-            b"AC Power" => Some(PowerSource::Ac),
-            b"Battery Power" => Some(PowerSource::Battery),
-            _ => None,
+        let name = CStr::from_bytes_until_nul(&bytes).ok()?.to_bytes();
+        if name == b"AC Power" {
+            Some(PowerSource::Ac)
+        } else if name == b"Battery Power" {
+            Some(PowerSource::Battery)
+        } else {
+            None
         }
     }
 }
@@ -154,7 +157,7 @@ fn linux_power_source() -> PowerSource {
             .ok()?;
         let result = read(fd.fd(), buf);
         let _ = close(fd);
-        let (bytes, _) = buf.split_at_checked(result.ok()?)?;
+        let bytes = buf.get(..result.ok()?)?;
         Some(bytes.trim_ascii())
     }
 
@@ -177,13 +180,7 @@ fn linux_power_source() -> PowerSource {
     }
     for path in [c"/sys/class/power_supply/BAT0/status", c"/sys/class/power_supply/BAT1/status"] {
         match probe(path, &mut buffer) {
-            Some(status)
-                if status
-                    .split_at_checked(b"Discharging".len())
-                    .is_some_and(|(head, _)| head == b"Discharging") =>
-            {
-                return PowerSource::Battery;
-            }
+            Some(status) if status.starts_with(b"Discharging") => return PowerSource::Battery,
             Some(b"Charging" | b"Full") => return PowerSource::Ac,
             Some(_) | None => {}
         }

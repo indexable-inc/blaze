@@ -69,7 +69,8 @@ pub fn getppid() -> i32 {
 #[blaze::nopanic]
 pub fn getpgid(pid: i32) -> Result<i32, Errno> {
     // SAFETY: the call takes a number and no memory.
-    raw::check(unsafe { raw::syscall1(nr::GETPGID, pid as isize as usize) }).map(|group| group as i32)
+    let group = raw::check(unsafe { raw::syscall1(nr::GETPGID, pid as isize as usize) })?;
+    i32::try_from(group).map_err(|_| Errno::Overflow)
 }
 
 /// `setpgid(pid, group)`: `pid` (0: this process) moved to the process group `group` (0: a new
@@ -93,7 +94,8 @@ pub fn setpgid(pid: i32, group: i32) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn setsid() -> Result<i32, Errno> {
     // SAFETY: the call takes nothing.
-    raw::check(unsafe { raw::syscall0(nr::SETSID) }).map(|session| session as i32)
+    let session = raw::check(unsafe { raw::syscall0(nr::SETSID) })?;
+    i32::try_from(session).map_err(|_| Errno::Overflow)
 }
 
 /// `getsid(pid)`: the session id of `pid` (0: this process). [`Errno::Srch`] where there is no
@@ -104,7 +106,8 @@ pub fn setsid() -> Result<i32, Errno> {
 #[blaze::nopanic]
 pub fn getsid(pid: crate::posix::types::pid_t) -> Result<crate::posix::types::pid_t, Errno> {
     // SAFETY: the call takes a number and no memory.
-    raw::check(unsafe { raw::syscall1(nr::GETSID, pid as isize as usize) }).map(|session| session as i32)
+    let session = raw::check(unsafe { raw::syscall1(nr::GETSID, pid as isize as usize) })?;
+    i32::try_from(session).map_err(|_| Errno::Overflow)
 }
 
 /// `getcpu`: the CPU number and NUMA node the calling thread is running on, as `(cpu, node)`.

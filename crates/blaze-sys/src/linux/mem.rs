@@ -388,7 +388,8 @@ impl Membarrier {
 #[blaze::nopanic]
 pub fn membarrier(command: Membarrier) -> Result<u32, Errno> {
     // SAFETY: the call takes three numbers and touches no memory of this process.
-    raw::check(unsafe { raw::syscall3(nr::MEMBARRIER, command.raw() as usize, 0, 0) }).map(|answer| answer as u32)
+    let answer = raw::check(unsafe { raw::syscall3(nr::MEMBARRIER, command.raw() as usize, 0, 0) })?;
+    u32::try_from(answer).map_err(|_| Errno::Overflow)
 }
 
 #[cfg(test)]

@@ -40,6 +40,7 @@ use blaze_swiss::{Ctrl, DEAD, EMPTY, find, find_or_vacant, live_tag, vacant};
 
 use crate::{
     Equivalent, FixedState, KeyHash,
+    cap::u32_usize,
     raw::{self, Live, SLOTS, WHAT, limit},
 };
 
@@ -117,7 +118,7 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
     /// The entries held.
     #[inline]
     pub fn len(&self) -> usize {
-        self.items as usize
+        u32_usize(self.items)
     }
 
     #[inline]
@@ -128,7 +129,7 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
     /// The entries it holds before it is made again.
     #[inline]
     pub fn capacity(&self) -> usize {
-        (self.items + self.growth_left) as usize
+        self.len() + u32_usize(self.growth_left)
     }
 
     #[inline]
@@ -168,7 +169,7 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         S: Clone,
     {
         let mut copy = FrameMap::with_hasher(self.hasher.clone());
-        let groups = self.groups as usize;
+        let groups = self.groups_usize();
         if groups == 0 {
             return Ok(copy);
         }
@@ -248,7 +249,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     /// Room for `additional` more entries without making the table again; a refusal leaves
     /// the map as it was.
     pub fn try_reserve(&mut self, arena: &Arena<'a>, additional: usize) -> Result<(), AllocFailure> {
-        match raw::growth_plan(self.len(), self.growth_left as usize, self.groups as usize, additional)? {
+        match raw::growth_plan(self.len(), u32_usize(self.growth_left), self.groups_usize(), additional)? {
             None => Ok(()),
             Some(capacity) => self.try_resize(arena, capacity),
         }
@@ -268,12 +269,19 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     #[cold]
     #[inline(never)]
     fn try_resize(&mut self, arena: &Arena<'a>, capacity: usize) -> Result<(), AllocFailure> {
-        debug_assert!(capacity > self.len());
-        let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: self.len(), additional: capacity - self.len() };
+        let overflow = AllocFailure::CapacityOverflow {
+            what: WHAT,
+            len: self.len(),
+            additional: capacity.saturating_sub(self.len()),
+        };
+        if capacity <= self.len() {
+            return Err(overflow);
+        }
         let groups = raw::groups_for(capacity)?;
         let (Ok(groups32), Ok(room)) = (u32::try_from(groups), u32::try_from(limit(groups))) else {
             return Err(overflow);
         };
+        let growth_left = room.checked_sub(self.items).ok_or(overflow)?;
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&arena.bump(), groups)?;
         // SAFETY: this block was just allocated for these groups of pairs.
         debug_assert_eq!(slots, unsafe { crate::cap::slots_of::<(K, V)>(ctrl, groups) });
@@ -286,7 +294,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         debug_assert_eq!(moved, self.len());
         self.ctrl = ctrl;
         self.groups = groups32;
-        self.growth_left = room - self.items;
+        self.growth_left = growth_left;
         Ok(())
     }
 
@@ -301,7 +309,7 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
             return Ok(Ok(index));
         }
         self.try_reserve(arena, 1)?;
-        Ok(Err(vacant(hash, self.groups as usize, |group| self.word(group))))
+        Ok(Err(vacant(hash, self.groups_usize(), |group| self.word(group))))
     }
 
     /// Maps `key` to `value`, giving back the value it had; a refused growth gives both back
@@ -522,7 +530,7 @@ impl<'m, 'a, K, V, S> FrameEntry<'m, 'a, K, V, S> {
                 change(entry.get_mut());
                 FrameEntry::Occupied(entry)
             }
-            vacant => vacant,
+            vacant @ FrameEntry::Vacant(_) => vacant,
         }
     }
 

@@ -308,18 +308,18 @@ pub fn parse_windows_notify_buffer(
         let Some(hdr) = buf.get(offset..end) else {
             break;
         };
-        let [n0, n1, n2, n3, a0, a1, a2, a3, l0, l1, l2, l3] = match hdr {
-            [n0, n1, n2, n3, a0, a1, a2, a3, l0, l1, l2, l3] => {
-                [*n0, *n1, *n2, *n3, *a0, *a1, *a2, *a3, *l0, *l1, *l2, *l3]
-            }
-            _ => break,
+        let &[n0, n1, n2, n3, a0, a1, a2, a3, l0, l1, l2, l3] = hdr else {
+            break;
         };
         let next_entry_offset = u32::from_le_bytes([n0, n1, n2, n3]);
         let action = u32::from_le_bytes([a0, a1, a2, a3]);
         let name_len = u32_to_usize(u32::from_le_bytes([l0, l1, l2, l3]));
 
         // Validate that the advertised UTF-16 file name fits within the remaining buffer.
-        if end.checked_add(name_len).is_none_or(|name_end| name_end > buf.len()) {
+        let Some(name_end) = end.checked_add(name_len) else {
+            break;
+        };
+        if name_len & 1 != 0 || name_end > buf.len() {
             break;
         }
 
@@ -333,13 +333,10 @@ pub fn parse_windows_notify_buffer(
             break;
         }
         let step = u32_to_usize(next_entry_offset);
-        if step < HEADER_BYTES {
-            break;
-        }
         let Some(next_off) = offset.checked_add(step) else {
             break;
         };
-        if next_off >= buf.len() {
+        if next_off < name_end || next_off >= buf.len() {
             break;
         }
         offset = next_off;
@@ -356,7 +353,7 @@ pub enum WhvMapRangeError {
     EmptyRange,
     /// `host_offset`, `guest_address`, or `size_in_bytes` is not 4 KiB page-aligned.
     Unaligned,
-    /// `host_offset + size_in_bytes` overflows or exceeds the backing `AnonymousPrivateGuestRam`.
+    /// Either range overflows or the host range exceeds the backing `AnonymousPrivateGuestRam`.
     OutOfBounds,
 }
 
@@ -385,7 +382,7 @@ pub const fn whpx_validate_gpa_mapping(
     let Some(end) = host_off_u64.checked_add(size_in_bytes) else {
         return Err(WhvMapRangeError::OutOfBounds);
     };
-    if end > ram_len_u64 {
+    if end > ram_len_u64 || guest_address.checked_add(size_in_bytes).is_none() {
         return Err(WhvMapRangeError::OutOfBounds);
     }
     Ok(())
@@ -583,10 +580,8 @@ fn pe_u8_at(bytes: &[u8], at: usize) -> Option<u8> {
 fn pe_le_u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     let end = at.checked_add(size_of::<u16>())?;
     let slice = bytes.get(at..end)?;
-    match slice {
-        [b0, b1] => Some(u16::from_le_bytes([*b0, *b1])),
-        _ => None,
-    }
+    let &[b0, b1] = slice else { return None };
+    Some(u16::from_le_bytes([b0, b1]))
 }
 
 #[blaze::noalloc]
@@ -594,10 +589,8 @@ fn pe_le_u16_at(bytes: &[u8], at: usize) -> Option<u16> {
 fn pe_le_u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     let end = at.checked_add(size_of::<u32>())?;
     let slice = bytes.get(at..end)?;
-    match slice {
-        [b0, b1, b2, b3] => Some(u32::from_le_bytes([*b0, *b1, *b2, *b3])),
-        _ => None,
-    }
+    let &[b0, b1, b2, b3] = slice else { return None };
+    Some(u32::from_le_bytes([b0, b1, b2, b3]))
 }
 
 #[blaze::noalloc]
@@ -605,12 +598,8 @@ fn pe_le_u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 fn pe_le_u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     let end = at.checked_add(size_of::<u64>())?;
     let slice = bytes.get(at..end)?;
-    match slice {
-        [b0, b1, b2, b3, b4, b5, b6, b7] => {
-            Some(u64::from_le_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7]))
-        }
-        _ => None,
-    }
+    let &[b0, b1, b2, b3, b4, b5, b6, b7] = slice else { return None };
+    Some(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
 }
 
 /// Validates the 64-byte DOS header (`MZ` magic and bounded `e_lfanew`) and returns `e_lfanew`.

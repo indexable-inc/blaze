@@ -288,16 +288,20 @@ impl WhpxVcpu<'_> {
                 // byte 16, with Gva, Gpa and Syndrome at offsets 40, 48 and 56.
                 // ARM64 AccessInfo is byte 29 of the context (Payload[4], byte 5).
                 // GvaValid is bit 0 of that byte in WinHvPlatformDefs.h.
-                let gva_valid = ctx.Payload[4] & (1_u64 << 40) != 0;
+                let [_, _, _, _, access, _, gva, gpa, syndrome, ..] = ctx.Payload;
+                let gva_valid = access & (1_u64 << 40) != 0;
                 HvExit::Exception {
-                    syndrome: ctx.Payload[8],
-                    virtual_address: if gva_valid { ctx.Payload[6] } else { 0 },
-                    physical_address: ctx.Payload[7],
+                    syndrome,
+                    virtual_address: if gva_valid { gva } else { 0 },
+                    physical_address: gpa,
                 }
             }
             // x64 has a 40-byte VP context and Gpa is 24 bytes into the union.
             #[cfg(target_arch = "x86_64")]
-            whpx::WHvRunVpExitReasonMemoryAccess => self.exception_exit(ctx.Payload[8])?,
+            whpx::WHvRunVpExitReasonMemoryAccess => {
+                let [_, _, _, _, _, _, _, _, gpa, ..] = ctx.Payload;
+                self.exception_exit(gpa)?
+            }
             whpx::WHvRunVpExitReasonCanceled => HvExit::Interrupted,
             whpx::WHvRunVpExitReasonUnrecoverableException => HvExit::Shutdown,
             other => HvExit::Unknown { code: other },
@@ -310,9 +314,10 @@ impl WhpxVcpu<'_> {
         let names = [WHV_ARM64_REG_ESR_EL1, WHV_ARM64_REG_FAR_EL1];
         let mut vals = [WHV_REGISTER_VALUE::default(); 2];
         self.vp.get_registers(&names, &mut vals).map_err(WhpxError::Whv)?;
+        let [esr, far] = vals;
         Ok(HvExit::Exception {
-            syndrome: read_reg64(vals[0]),
-            virtual_address: read_reg64(vals[1]),
+            syndrome: read_reg64(esr),
+            virtual_address: read_reg64(far),
             physical_address,
         })
     }
@@ -323,23 +328,9 @@ impl WhpxVcpu<'_> {
     pub fn read_regs(&self) -> Result<HvAarch64Regs, WhpxError> {
         let mut vals = [WHV_REGISTER_VALUE::default(); 39];
         self.vp.get_registers(&READ_REG_NAMES, &mut vals).map_err(WhpxError::Whv)?;
-        let mut regs = HvAarch64Regs::default();
-        let mut idx = 0usize;
-        while idx < 31 {
-            if let (Some(dst), Some(&src)) = (regs.x.get_mut(idx), vals.get(idx)) {
-                *dst = read_reg64(src);
-            }
-            idx = idx.wrapping_add(1);
-        }
-        regs.pc = read_reg64(vals[31]);
-        regs.pstate = read_reg64(vals[32]);
-        regs.sp_el0 = read_reg64(vals[33]);
-        regs.tpidr_el0 = read_reg64(vals[34]);
-        regs.elr_el1 = read_reg64(vals[35]);
-        regs.spsr_el1 = read_reg64(vals[36]);
-        regs.esr_el1 = read_reg64(vals[37]);
-        regs.far_el1 = read_reg64(vals[38]);
-        Ok(regs)
+        let [x @ .., pc, pstate, sp_el0, tpidr_el0, elr_el1, spsr_el1, esr_el1, far_el1] =
+            vals.map(read_reg64);
+        Ok(HvAarch64Regs { x, pc, pstate, sp_el0, tpidr_el0, elr_el1, spsr_el1, esr_el1, far_el1 })
     }
 
     /// Writes updated mutable EL0/EL1 execution registers in one batched `WHvSetVirtualProcessorRegisters` call.
@@ -347,19 +338,14 @@ impl WhpxVcpu<'_> {
     #[blaze::nopanic]
     pub fn write_regs(&mut self, regs: &HvAarch64Regs) -> Result<(), WhpxError> {
         let mut vals = [WHV_REGISTER_VALUE::default(); 37];
-        let mut idx = 0usize;
-        while idx < 31 {
-            if let (Some(dst), Some(&src)) = (vals.get_mut(idx), regs.x.get(idx)) {
-                *dst = reg64_value(src);
-            }
-            idx = idx.wrapping_add(1);
-        }
-        vals[31] = reg64_value(regs.pc);
-        vals[32] = reg64_value(regs.pstate);
-        vals[33] = reg64_value(regs.sp_el0);
-        vals[34] = reg64_value(regs.tpidr_el0);
-        vals[35] = reg64_value(regs.elr_el1);
-        vals[36] = reg64_value(regs.spsr_el1);
+        let [x @ .., pc, pstate, sp, tpidr, elr, spsr] = &mut vals;
+        *x = regs.x.map(reg64_value);
+        *pc = reg64_value(regs.pc);
+        *pstate = reg64_value(regs.pstate);
+        *sp = reg64_value(regs.sp_el0);
+        *tpidr = reg64_value(regs.tpidr_el0);
+        *elr = reg64_value(regs.elr_el1);
+        *spsr = reg64_value(regs.spsr_el1);
         self.vp.set_registers(&WRITE_REG_NAMES, &vals).map_err(WhpxError::Whv)
     }
 

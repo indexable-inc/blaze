@@ -129,7 +129,7 @@ impl ExtentRef {
 
     /// A slice range within a mapping of `limit` bytes, aligned to this extent.
     pub fn checked_range(&self, offset: u64, limit: u64) -> Option<core::ops::Range<usize>> {
-        if !self.alignment.is_power_of_two() || !offset.is_multiple_of(self.alignment) {
+        if !self.alignment.is_power_of_two() || offset % self.alignment != 0 {
             return None;
         }
         let end = offset.checked_add(self.len)?;
@@ -142,7 +142,7 @@ impl ExtentRef {
 
     /// Both the authenticated alignment and the physical placement must match.
     pub fn is_store_aligned(&self, offset: u64) -> bool {
-        self.alignment == STORE_EXTENT_ALIGNMENT && offset.is_multiple_of(STORE_EXTENT_ALIGNMENT)
+        self.alignment == STORE_EXTENT_ALIGNMENT && offset % STORE_EXTENT_ALIGNMENT == 0
     }
 }
 
@@ -236,12 +236,14 @@ impl ExtentEntry {
         if edge.len() != EXTENT_ENTRY_LEN {
             return Err(ManifestError::TableLength);
         }
-        let startup = match edge[0] {
+        let (tags, fields) = edge.split_first_chunk::<2>().ok_or(ManifestError::TableLength)?;
+        let [startup, kind] = *tags;
+        let startup = match startup {
             0 => false,
             1 => true,
             _ => return Err(ManifestError::Startup),
         };
-        let kind = match edge[1] {
+        let kind = match kind {
             1 => ExtentKind::Executable,
             2 => ExtentKind::ReadOnly,
             3 => ExtentKind::WritableInit,
@@ -251,12 +253,14 @@ impl ExtentEntry {
             7 => ExtentKind::Metadata,
             _ => return Err(ManifestError::Kind),
         };
-        let alignment = u64::from_le_bytes(edge[2..10].try_into().expect("eight alignment bytes"));
+        let (alignment, fields) = fields.split_first_chunk::<8>().ok_or(ManifestError::TableLength)?;
+        let alignment = u64::from_le_bytes(*alignment);
         if !alignment.is_power_of_two() {
             return Err(ManifestError::Alignment);
         }
-        let len = u64::from_le_bytes(edge[10..18].try_into().expect("eight length bytes"));
-        let id = ExtentId(edge[18..].try_into().expect("32 identity bytes"));
+        let (len, id) = fields.split_first_chunk::<8>().ok_or(ManifestError::TableLength)?;
+        let len = u64::from_le_bytes(*len);
+        let id = ExtentId(id.try_into().map_err(|_| ManifestError::TableLength)?);
         Ok(Self { extent: ExtentRef { id, kind, alignment, len }, startup })
     }
 }
@@ -275,16 +279,19 @@ pub struct ManifestHeader {
 impl ManifestHeader {
     pub fn parse(bytes: &[u8]) -> Result<Self, ManifestError> {
         let h = bytes.get(..MANIFEST_HEADER_LEN).ok_or(ManifestError::Truncated)?;
-        if h[..6] != MANIFEST_MAGIC {
+        let (magic, h) = h.split_first_chunk::<6>().ok_or(ManifestError::Truncated)?;
+        if *magic != MANIFEST_MAGIC {
             return Err(ManifestError::Magic);
         }
-        let mode = match h[6] {
+        let (tags, h) = h.split_first_chunk::<2>().ok_or(ManifestError::Truncated)?;
+        let [mode, role] = *tags;
+        let mode = match mode {
             1 => ExtentManifestMode::LocalStore,
             2 => ExtentManifestMode::InlineStream,
             3 => ExtentManifestMode::ProfileGraph,
             _ => return Err(ManifestError::Mode),
         };
-        let role = match h[7] {
+        let role = match role {
             1 => ManifestRole::BootImage,
             2 => ManifestRole::StoreBundle,
             3 => ManifestRole::Profile,
@@ -293,12 +300,15 @@ impl ManifestHeader {
         if (mode == ExtentManifestMode::ProfileGraph) != (role == ManifestRole::Profile) {
             return Err(ManifestError::Mode);
         }
-        if h[12..16] != [0; 4] {
+        let (count, h) = h.split_first_chunk::<4>().ok_or(ManifestError::Truncated)?;
+        let (reserved, h) = h.split_first_chunk::<4>().ok_or(ManifestError::Truncated)?;
+        if *reserved != [0; 4] {
             return Err(ManifestError::Reserved);
         }
-        let count = u32::from_le_bytes(h[8..12].try_into().expect("four count bytes"));
-        let contract_len = u64::from_le_bytes(h[16..24].try_into().expect("eight contract length bytes"));
-        let root = h[24..].try_into().expect("32 root bytes");
+        let count = u32::from_le_bytes(*count);
+        let (contract_len, root) = h.split_first_chunk::<8>().ok_or(ManifestError::Truncated)?;
+        let contract_len = u64::from_le_bytes(*contract_len);
+        let root = root.try_into().map_err(|_| ManifestError::Truncated)?;
         if contract_len > usize::MAX.widen_to::<u64>() {
             return Err(ManifestError::Overflow);
         }
@@ -359,9 +369,12 @@ impl<'a> UnifiedExtentManifest<'a> {
         if header.mode == ExtentManifestMode::LocalStore && prefix.len() != bytes.len() {
             return Err(ManifestError::TrailingBytes);
         }
-        // Header parsing already checked that the contract fits inside this prefix.
-        let (contract, table) = prefix[MANIFEST_HEADER_LEN..].split_at(header.contract_len.truncate_to::<usize>());
-        if Self::digest(&prefix[..24], contract, table)? != header.root {
+        let frame = prefix.get(..24).ok_or(ManifestError::Truncated)?;
+        let body = prefix.get(MANIFEST_HEADER_LEN..).ok_or(ManifestError::Truncated)?;
+        let len = usize::try_from(header.contract_len).map_err(|_| ManifestError::Overflow)?;
+        let contract = body.get(..len).ok_or(ManifestError::Truncated)?;
+        let table = body.get(len..).ok_or(ManifestError::Truncated)?;
+        if Self::digest(frame, contract, table)? != header.root {
             return Err(ManifestError::RootMismatch);
         }
         Ok(Self { header, contract, table })
@@ -371,7 +384,10 @@ impl<'a> UnifiedExtentManifest<'a> {
     pub fn entry(&self, index: u32) -> Option<ExtentEntry> {
         let start = index.widen_to::<usize>().checked_mul(EXTENT_ENTRY_LEN)?;
         let row = self.table.get(start..start.checked_add(EXTENT_ENTRY_LEN)?)?;
-        Some(ExtentEntry::decode(row).expect("validated immutable extent table"))
+        match ExtentEntry::decode(row) {
+            Ok(entry) => Some(entry),
+            Err(_) => None,
+        }
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = ExtentEntry> + 'a {

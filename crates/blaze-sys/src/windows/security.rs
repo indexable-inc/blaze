@@ -2,11 +2,6 @@
 //! descriptors, what the private-directory check and the home lookup read; and userenv's
 //! `GetUserProfileDirectoryW`.
 
-#![allow(
-    non_upper_case_globals,
-    reason = "Win32 spells some constants in camel case (`TokenUser`, `WinLocalSystemSid`)"
-)]
-
 use core::ffi::c_void;
 
 use super::{Bool, Handle, PWSTR, foundation::WIN32_ERROR};

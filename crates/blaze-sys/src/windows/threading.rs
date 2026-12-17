@@ -1,11 +1,6 @@
 //! `Win32::System::Threading` and `Win32::System::JobObjects`: processes and their start-up
 //! records, waits, fibers, thread-pool waits, NUMA, and the job objects a child runs in.
 
-#![allow(
-    non_upper_case_globals,
-    reason = "Win32 spells some constants in camel case (`JobObjectExtendedLimitInformation`)"
-)]
-
 use core::ffi::c_void;
 
 use super::{

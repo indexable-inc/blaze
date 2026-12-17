@@ -61,9 +61,10 @@ type Cv = [u32; 8];
 /// block zero. No concatenation or scratch buffer proportional to the input.
 #[inline]
 pub(crate) fn tree(context: Option<&ContextKey>, prefix: &[u8], bytes: &[u8]) -> Option<[u8; 32]> {
-    let len = prefix.len() + bytes.len();
+    let len = prefix.len().checked_add(bytes.len())?;
     // Only AVX2 benefits from this transposed tree. Decode the key only on that path.
     if !cfg!(all(not(mblaze), target_arch = "x86_64"))
+        || prefix.len() > BLOCK_LEN
         || len < LANES * CHUNK_LEN
         || !blaze_blake3::cpu::has(blaze_blake3::cpu::Feature::Avx2)
     {
@@ -73,8 +74,7 @@ pub(crate) fn tree(context: Option<&ContextKey>, prefix: &[u8], bytes: &[u8]) ->
         Some(key) => (blaze_blake3::words_of(key), blaze_blake3::DERIVE_KEY_MATERIAL),
         None => (blaze_blake3::IV, 0),
     };
-    debug_assert!(prefix.len() <= BLOCK_LEN);
-    let root = subtree::<LANES>(&key, flags, prefix, bytes, 0, ROOT);
+    let root = subtree::<LANES>(&key, flags, prefix, bytes, 0, ROOT)?;
     Some(bytes_of(&root))
 }
 
@@ -83,21 +83,24 @@ pub(crate) fn tree(context: Option<&ContextKey>, prefix: &[u8], bytes: &[u8]) ->
 /// of the chunk count, and only the rightmost tail can need the stream engine.
 pub(crate) fn subtree<const N: usize>(
     key: &Cv, flags: u32, prefix: &[u8], bytes: &[u8], counter: u64, root: u32,
-) -> Cv {
-    let len = prefix.len() + bytes.len();
+) -> Option<Cv> {
+    let len = prefix.len().checked_add(bytes.len())?;
     if len == N * CHUNK_LEN || len == 2 * N * CHUNK_LEN {
         return stripe::<N>(key, flags, prefix, bytes, counter, root);
     }
     if len < N * CHUNK_LEN {
-        debug_assert_eq!(root, 0);
+        if root != 0 {
+            return None;
+        }
         let mut tail = SubtreeHasher::new(key, flags, counter);
-        return tail.update(prefix).update(bytes).finalize_non_root();
+        return Some(tail.update(prefix).update(bytes).finalize_non_root());
     }
     let split = 1usize << (len - 1).ilog2();
-    let (left, right) = bytes.split_at(split - prefix.len());
-    let a = subtree::<N>(key, flags, prefix, left, counter, 0);
-    let b = subtree::<N>(key, flags, &[], right, counter + (split / CHUNK_LEN) as u64, 0);
-    parent(key, flags | root, a, b)
+    let offset = split.checked_sub(prefix.len())?;
+    let a = subtree::<N>(key, flags, prefix, bytes.get(..offset)?, counter, 0)?;
+    let next = counter.checked_add((split / CHUNK_LEN) as u64)?;
+    let b = subtree::<N>(key, flags, &[], bytes.get(offset..)?, next, 0)?;
+    Some(parent(key, flags | root, a, b))
 }
 
 fn parent(key: &Cv, flags: u32, left: Cv, right: Cv) -> Cv {
@@ -113,7 +116,7 @@ fn parent(key: &Cv, flags: u32, left: Cv, right: Cv) -> Cv {
 /// second holds chunk 2i+1. Their columns are already in parent message order.
 fn stripe<const N: usize>(
     key: &Cv, flags: u32, prefix: &[u8], bytes: &[u8], counter: u64, root: u32,
-) -> Cv {
+) -> Option<Cv> {
     let step = (prefix.len() + bytes.len()) / (N * CHUNK_LEN);
     let initial = broadcast::<N>(key);
     let chunks = |odd: usize| {
@@ -125,26 +128,23 @@ fn stripe<const N: usize>(
         let mut hi = [0u32; N];
         for lane in 0..N {
             let chunk = step * lane + odd;
-            let number = counter + chunk as u64;
+            let number = counter.checked_add(chunk as u64)?;
             lo[lane] = number as u32;
             hi[lane] = (number >> 32) as u32;
-            let end = (chunk + 1) * CHUNK_LEN - prefix.len();
+            let end = ((chunk + 1) * CHUNK_LEN).checked_sub(prefix.len())?;
             let begin = end.saturating_sub(CHUNK_LEN);
-            let Some(data) = bytes.get(begin..end) else {
-                panic!("incomplete BLAKE3 stripe at chunk {chunk}");
-            };
+            let data = bytes.get(begin..end)?;
             let trailing = if chunk == 0 && !prefix.is_empty() {
-                let (head, rest) = data.split_at(BLOCK_LEN - prefix.len());
+                let take = BLOCK_LEN.checked_sub(prefix.len())?;
+                let head = data.get(..take)?;
                 let mut first = [0u8; BLOCK_LEN];
                 for (dst, src) in first.iter_mut().zip(prefix.iter().chain(head)) {
                     *dst = *src;
                 }
                 rows[lane] = block_words(&first);
-                rest
+                data.get(take..)?
             } else {
-                let Some((head, rest)) = data.split_first_chunk::<BLOCK_LEN>() else {
-                    panic!("missing first block of BLAKE3 chunk {chunk}");
-                };
+                let (head, rest) = data.split_first_chunk::<BLOCK_LEN>()?;
                 rows[lane] = block_words(head);
                 rest
             };
@@ -161,11 +161,11 @@ fn stripe<const N: usize>(
             let end = if index + 1 == TRAILING { CHUNK_END } else { 0 };
             cv = compress(&cv, &columns(&rows), lo, hi, full, flags | end);
         }
-        cv
+        Some(cv)
     };
-    let mut cv = chunks(0);
+    let mut cv = chunks(0)?;
     if step == 2 {
-        let right = chunks(1);
+        let right = chunks(1)?;
         let message = [
             cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
             right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
@@ -180,7 +180,7 @@ fn stripe<const N: usize>(
             nodes[i] = parent(key, flags, nodes[2 * i], nodes[2 * i + 1]);
         }
     }
-    parent(key, flags | root, nodes[0], nodes[1])
+    Some(parent(key, flags | root, nodes[0], nodes[1]))
 }
 
 /// The first eight words of each compression. Only AVX2 uses a specialized kernel here.

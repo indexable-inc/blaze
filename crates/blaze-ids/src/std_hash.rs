@@ -14,9 +14,7 @@ impl Blake3 for Hasher {
     }
 
     fn first_word(&self) -> u64 {
-        let mut word = [0; 8];
-        word.copy_from_slice(&self.finish().0[..8]);
-        u64::from_le_bytes(word)
+        self.finish().first_word()
     }
 }
 

@@ -123,7 +123,7 @@ const RULE_NET_PORT: usize = 2;
 pub fn landlock_abi() -> Result<u32, Errno> {
     // SAFETY: a null attribute of size 0 with the version flag reads no memory.
     let abi = raw::check(unsafe { raw::syscall3(nr::LANDLOCK_CREATE_RULESET, 0, 0, CREATE_RULESET_VERSION) })?;
-    Ok(abi as u32)
+    u32::try_from(abi).map_err(|_| Errno::Overflow)
 }
 
 /// `landlock_create_ruleset`: a ruleset handling `attr`'s rights. [`Errno::Inval`] for a right

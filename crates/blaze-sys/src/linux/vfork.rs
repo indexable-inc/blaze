@@ -292,8 +292,11 @@ pub unsafe fn start_on_stack<T>(
     let base = stack.as_mut_ptr().cast::<u8>();
     // It grows down from its end, which both ABIs want on 16 bytes; `FRAME` bytes below that
     // end are the trampoline's words, and the child's `sp` is their start.
-    let top = base.wrapping_add(len).map_addr(|addr| addr & !15);
-    let sp = top.wrapping_sub(FRAME);
+    let end = base.addr().checked_add(len).ok_or(StartFailed::StackTooSmall { len })?;
+    let stack_size = len.checked_sub(end & 15)
+        .and_then(|aligned| aligned.checked_sub(FRAME))
+        .ok_or(StartFailed::StackTooSmall { len })?;
+    let sp = base.wrapping_add(stack_size);
     let launch_fn: unsafe extern "C" fn(*const u8) -> i32 = launch::<T>;
     // SAFETY: `len >= MIN_STACK` (far over `FRAME + 15`), so `sp .. top` is inside `stack`,
     // which this call borrows mutably; `sp` is 16-aligned, so the word at `sp` and the
@@ -315,7 +318,7 @@ pub unsafe fn start_on_stack<T>(
                 stack: base.expose_provenance() as u64,
                 // `sp >= base` (above): the kernel starts the child at `stack + stack_size`,
                 // which is `sp`.
-                stack_size: sp_addr.wrapping_sub(base.addr()) as u64,
+                stack_size: stack_size as u64,
                 ..CloneArgs::default()
             };
             // SAFETY: `args` is a live `clone_args` of the size passed (88 bytes, its fields
@@ -351,8 +354,8 @@ pub unsafe fn start_on_stack<T>(
         }
     };
     let restored = rt_sigprocmask(MaskHow::Set, before);
-    let pid = match raw::check(result) {
-        Ok(pid) => pid as i32,
+    let pid = match raw::check(result).and_then(|pid| i32::try_from(pid).map_err(|_| Errno::Overflow)) {
+        Ok(pid) => pid,
         // No child: the mask's restore matters alone, and its failure is the error to name.
         Err(errno) => return Err(restored.err().map_or(StartFailed::Clone(errno), StartFailed::Mask)),
     };

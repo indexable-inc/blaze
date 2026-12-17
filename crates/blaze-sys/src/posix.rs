@@ -44,5 +44,9 @@ pub mod types;
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn returned(code: core::ffi::c_int) -> Result<(), crate::Errno> {
-    if code == 0 { Ok(()) } else { Err(crate::Errno::from_raw(code as u16)) }
+    if code == 0 {
+        return Ok(());
+    }
+    let code = u16::try_from(code).map_err(|_| crate::Errno::Overflow)?;
+    Err(crate::Errno::from_raw(code))
 }

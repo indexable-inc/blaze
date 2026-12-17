@@ -3,11 +3,6 @@
 //! All imports use `#[link(name = "...", kind = "raw-dylib")]` (`kernel32`, `userenv`, `advapi32`).
 //! Zero ambient allocation, zero `core::fmt`, zero silent fallbacks (Rule 3, Rule 11, Rule 87).
 
-#![allow(
-    non_upper_case_globals,
-    reason = "Win32 spells Job Object info classes in camel case (`JobObjectBasicUIRestrictions`)"
-)]
-
 use core::ffi::c_void;
 
 use super::foundation::{

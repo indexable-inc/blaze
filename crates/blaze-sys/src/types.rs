@@ -72,12 +72,11 @@ impl<'a> Path<'a> {
         // SAFETY: `CStr` is `repr(transparent)` over `[c_char]`, and `c_char` is a byte: the
         // cast names the same bytes, as long, for as long as `path` is lent.
         let bytes: &'a [u8] = unsafe { &*(path as *const CStr as *const [u8]) };
-        match bytes {
-            // A `CStr`'s bytes end in its only NUL: the invariant.
-            [.., 0] => Path(bytes),
+        let [.., 0] = bytes else {
             // Never: a `CStr` always ends in its NUL. The empty path keeps the invariant.
-            _ => Path::EMPTY,
-        }
+            return Path::EMPTY;
+        };
+        Path(bytes)
     }
 
     /// `bytes` as a [`Path`] when non-empty, ending in a single NUL with no interior NULs.

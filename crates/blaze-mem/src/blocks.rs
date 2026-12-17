@@ -133,9 +133,9 @@ const _: () = assert!((CLASS_BYTES >> MIN_SHIFT) < crate::stack::NONE as usize);
 /// The size of class `index`: `STEPS + step` times `2^(shift - STEP_BITS)` for the class's
 /// doubling `shift` and its step within it.
 const fn class_size(index: usize) -> usize {
-    let shift = MIN_SHIFT + (index / STEPS) as u32;
+    let shift = MIN_SHIFT as usize + index / STEPS;
     let step = index % STEPS;
-    (STEPS + step) << (shift - STEP_BITS)
+    (STEPS + step) << (shift - STEP_BITS as usize)
 }
 
 /// The alignment every block of class `index` has: the largest power of two dividing its size,
@@ -308,7 +308,11 @@ impl Class {
             links: LinkTable::new(max, free)?,
             max,
             slot,
-            gather: (GATHER / size).max(1) as u32,
+            gather: u32::try_from((GATHER / size).max(1)).map_err(|_| MemError::TooLarge {
+                tag: free,
+                what: "a block class's gather count",
+                wanted: GATHER / size,
+            })?,
             at_once: size >= AT_ONCE,
             carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
@@ -385,9 +389,14 @@ impl Class {
     /// it onto the cold stack, counted.
     #[inline]
     fn give(&self, at: NonNull<u8>) -> bool {
-        let offset = at.addr().get() - self.region.base().addr().get();
-        debug_assert_eq!(offset % self.size, 0, "a block's start");
-        let index = (offset / self.size) as u32;
+        // Never publish a truncated or foreign index to the free stack.
+        let Some(offset) = at.addr().get().checked_sub(self.region.base().addr().get()) else {
+            crate::sync::abort();
+        };
+        let Ok(index) = u32::try_from(offset / self.size) else { crate::sync::abort() };
+        if index >= self.max || offset % self.size != 0 {
+            crate::sync::abort();
+        }
         if self.at_once {
             return self.give_cold(index, offset);
         }
@@ -458,9 +467,13 @@ impl Class {
             return;
         }
         let bytes = i64::from(blocks) * self.size as i64;
-        match usize::try_from(bytes) {
-            Ok(given) => tag::add(self.free, given),
-            Err(_) => tag::sub(self.free, bytes.unsigned_abs() as usize),
+        // A fold fits the class reservation. Never turn a credit into a debit
+        // on a failed conversion.
+        let Ok(magnitude) = usize::try_from(bytes.unsigned_abs()) else { crate::sync::abort() };
+        if bytes < 0 {
+            tag::sub(self.free, magnitude);
+        } else {
+            tag::add(self.free, magnitude);
         }
         match free {
             Free::Cold => {
@@ -727,21 +740,21 @@ pub struct ClassCounters {
 impl ClassCounters {
     /// Blocks held by their owners: carved, less those given back to the class.
     pub fn live(&self) -> u64 {
-        self.carved.saturating_sub(self.warm + self.cold)
+        self.carved.saturating_sub(self.free())
     }
 
     /// Blocks given back to the class, warm and cold.
     pub fn free(&self) -> u64 {
-        self.warm + self.cold
+        self.warm.saturating_add(self.cold)
     }
 
     fn add(&mut self, other: &ClassCounters) {
-        self.carved += other.carved;
-        self.warm += other.warm;
-        self.cold += other.cold;
-        self.committed += other.committed;
-        self.given_back += other.given_back;
-        self.trims += other.trims;
+        self.carved = self.carved.saturating_add(other.carved);
+        self.warm = self.warm.saturating_add(other.warm);
+        self.cold = self.cold.saturating_add(other.cold);
+        self.committed = self.committed.saturating_add(other.committed);
+        self.given_back = self.given_back.saturating_add(other.given_back);
+        self.trims = self.trims.saturating_add(other.trims);
     }
 }
 
@@ -843,7 +856,12 @@ fn class_of(bytes: usize, align: usize, tag: Tag) -> Result<usize, MemError> {
 }
 
 fn class(index: usize) -> Result<&'static Class, MemError> {
-    once_value(CLASS[index].get_or_try_init(|| Class::new(class_size(index), CLASS_BYTES, Some(index), Tag::Chunks)))
+    let slot = CLASS.get(index).ok_or(MemError::TooLarge {
+        tag: Tag::Chunks,
+        what: "a block class index",
+        wanted: index,
+    })?;
+    once_value(slot.get_or_try_init(|| Class::new(class_size(index), CLASS_BYTES, Some(index), Tag::Chunks)))
 }
 
 /// A block of at least `bytes`, aligned to `align` (a power of two up to [`MAX_ALIGN`]),
@@ -1040,7 +1058,8 @@ unsafe impl core::alloc::Allocator for Kept {
         if layout.size() == 0 {
             return;
         }
-        let class = self.class(layout).expect("a block's class, made when the block was taken");
+        // Only an initialized class can have issued a live block.
+        let Ok(class) = self.class(layout) else { crate::sync::abort() };
         // A resize caller still holds the old pointer until success. Once give can purge
         // or publish it, a panic (e.g. a stalled trim) must never unwind to that caller.
         let retiring = mem::DropGuard::new((), |()| crate::sync::abort());
@@ -1107,7 +1126,7 @@ impl Kept {
         if layout.size() == 0 {
             // A dangling pointer aligned to `layout`: the contract's zero-size block.
             let at = NonNull::<u8>::without_provenance(
-                core::num::NonZeroUsize::new(layout.align()).expect("an alignment is not zero"),
+                core::num::NonZeroUsize::new(layout.align()).ok_or(core::alloc::AllocError)?,
             );
             return Ok(NonNull::slice_from_raw_parts(at, 0));
         }

@@ -251,7 +251,7 @@ pub unsafe fn clone3_process(args: &CloneArgs) -> Result<Cloned, Errno> {
     })?;
     Ok(match pid {
         0 => Cloned::Child,
-        pid => Cloned::Parent(pid as i32),
+        pid => Cloned::Parent(i32::try_from(pid).map_err(|_| Errno::Overflow)?),
     })
 }
 
