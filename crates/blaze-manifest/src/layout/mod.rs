@@ -362,8 +362,8 @@ pub enum LayoutError<'a> {
     /// A `[[bin]]` with no `path` whose file is in none of the places cargo looks, or a `[lib]`
     /// with no `path` and no `src/lib.rs`/`src/lib.bl`, or a target with no name to take.
     NoTargetFile { at: Span },
-    /// Both `.bl` and `.rs` files exist for the same auto-discovered target (e.g. `src/lib.bl`
-    /// and `src/lib.rs`, or `src/main.bl` and `src/main.rs`).
+    /// Two files provide the same target (e.g. `src/lib.bl` and `src/lib.rs`, or
+    /// `src/bin/run.rs` and `src/bin/run/main.rs`).
     AmbiguousTarget { at: Span, first: Text<'a>, second: Text<'a> },
     /// Two members of one name.
     DuplicateName { first: Span, second: Span },
@@ -688,37 +688,34 @@ struct Found<'l, 'a> {
 struct LocalPackage<'l, 'a> {
     member: Option<usize>,
     name: &'l str,
-    version: Option<&'l Text<'a>>,
+    version: Option<&'l (Text<'a>, blaze_semver::Version<Alloc<'a>>)>,
+}
+
+fn invalid_version<'a>(at: Span, key: &'static str, error: blaze_semver::Error) -> LayoutError<'a> {
+    use blaze_semver::What;
+    let kind = match error.what {
+        What::End => "complete (the version ended early)",
+        What::LeadingZero => "free of leading zeros in version numbers",
+        What::Overflow => "within the 64-bit version number limit",
+        What::Unexpected(_) => "valid semver (unexpected character)",
+        What::EmptyIdentifier => "free of empty version identifiers",
+        What::TooManyComparators { .. } => "within the comparator count limit",
+        What::TooLong { .. } => "within the version text length limit",
+        What::WildcardNotAlone => "a single comparator when using `*`",
+        What::AfterWildcard => "free of numbers after a wildcard",
+        What::ExpectedComma(_) => "a comma-separated list of comparators",
+    };
+    LayoutError::Expected { at, key, kind }
 }
 
 impl<'l, 'a> LocalPackage<'l, 'a> {
-    fn validate(&self, dep: &RawDep<'a>, alloc: Alloc<'a>) -> Result<(), LayoutError<'a>> {
-        use blaze_semver::{Limits, Version, VersionReq, What};
+    fn validate(&self, dep: &RawDep<'a>) -> Result<(), LayoutError<'a>> {
         if self.name != dep.package.as_ref().unwrap_or(&dep.key).as_str() {
             return Err(LayoutError::Expected { at: dep.span, key: "package", kind: "the package at the dependency path" });
         }
-        if let Some(req) = &dep.version {
-            // Keep the CLI's exhaustive LayoutError match and the dependency's source span.
-            let invalid = |key: &'static str, error: blaze_semver::Error| LayoutError::Expected {
-                at: dep.span,
-                key,
-                kind: match error.what {
-                    What::End => "complete (the version ended early)",
-                    What::LeadingZero => "free of leading zeros in version numbers",
-                    What::Overflow => "within the 64-bit version number limit",
-                    What::Unexpected(_) => "valid semver (unexpected character)",
-                    What::EmptyIdentifier => "free of empty version identifiers",
-                    What::TooManyComparators { .. } => "within the comparator count limit",
-                    What::TooLong { .. } => "within the version text length limit",
-                    What::WildcardNotAlone => "a single comparator when using `*`",
-                    What::AfterWildcard => "free of numbers after a wildcard",
-                    What::ExpectedComma(_) => "a comma-separated list of comparators",
-                },
-            };
-            let req = VersionReq::parse_in(req, Limits::CARGO, alloc).map_err(|error| invalid("version", error))?;
-            let text = self.version.map_or("0.0.0", |v| v.as_str());
-            let version = Version::parse_in(text, Limits::CARGO, alloc).map_err(|error| invalid("path", error))?;
-            if !req.matches(&version) {
+        if let Some(req) = &dep.requirement {
+            let default = blaze_semver::Version::<Alloc<'a>>::new(0, 0, 0);
+            if !req.matches(self.version.map_or(&default, |(_, version)| version)) {
                 return Err(LayoutError::Expected { at: dep.span, key: "version", kind: "satisfied by the package at the dependency path" });
             }
         }
@@ -778,24 +775,51 @@ impl<'a, 'id> TargetIndex<'a, 'id> {
     }
 
     fn collision(&mut self, name: Text<'a>, first: Text<'a>, second: Text<'a>) {
-        if !self.by_conflict.contains_key(name.as_str()) {
-            self.by_conflict.insert(name.clone(), self.ambiguous.len());
-            self.ambiguous.push(&self.scratch, (name, first, second));
-        }
+        self.record(name.clone(), first);
+        self.record(name, second);
     }
 
     fn record(&mut self, name: Text<'a>, root: Text<'a>) {
         if let Some(existing) = self.first(name.as_str()) {
-            if edition::is_bl_file(existing.as_str()) || edition::is_bl_file(root.as_str()) {
+            if !self.by_conflict.contains_key(name.as_str()) {
                 let first = existing.clone();
-                self.collision(name, first, root);
-                return;
+                self.by_conflict.insert(name.clone(), self.ambiguous.len());
+                self.ambiguous.push(&self.scratch, (name.clone(), first, root.clone()));
             }
         } else {
             self.by_name.insert(name.clone(), self.inferred.len());
         }
-        // Two .rs roots can share a name. A written target may claim just one root.
         self.inferred.push(&self.scratch, (name, root));
+    }
+
+    // A renamed, written target can claim one of several candidates. Resolve
+    // discovery conflicts only among the remaining roots, preserving file order.
+    fn exclude_written<'p>(&mut self, dir: &str, paths: impl Iterator<Item = &'p str>) {
+        if self.ambiguous.is_empty() {
+            return;
+        }
+        let alloc = *self.scratch.alloc();
+        let mut roots = BTreeMap::new_in(alloc);
+        for path in paths.filter(|path| raw::file_path(path)) {
+            // Invalid paths are diagnosed when resolving the written table.
+            if let Some(root) = join(dir, path, alloc) {
+                roots.insert(root, ());
+            }
+        }
+        if roots.is_empty() {
+            return;
+        }
+        let mut rows = replace_linear(&mut self.inferred, BrandedVec::new());
+        self.by_name.clear();
+        let conflicts = core::mem::replace(&mut self.by_conflict, BTreeMap::new_in(alloc));
+        self.ambiguous.clear();
+        rows.as_mut_slice().reverse();
+        while let Some((name, root)) = rows.pop() {
+            if !conflicts.contains_key(name.as_str()) || !roots.contains_key(root.as_str()) {
+                self.record(name, root);
+            }
+        }
+        rows.free(&self.scratch);
     }
 }
 
@@ -1095,7 +1119,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                 let local = locals.get(pkg.dir.as_str()).ok_or_else(|| LayoutError::NotAPackage { manifest: self.manifest_of(&pkg.dir) })?;
                 for &(src, patch) in sources.iter() {
                     // Aliases from one source are adjacent. Validate every declaration before deduplicating.
-                    local.validate(patch, alloc)?;
+                    local.validate(patch)?;
                     if pkg.patched_from.last().map_or(true, |existing| existing.as_str() != src.as_str()) {
                         pkg.patched_from.push(src.clone_in(alloc));
                     }
@@ -1334,7 +1358,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             }
         }
         let local = locals.get(found.dir.as_str()).ok_or_else(|| LayoutError::NotAPackage { manifest: self.manifest_of(&found.dir) })?;
-        let version = local.version.map(|v| v.clone_in(alloc));
+        let version = local.version.map(|(text, _)| text.clone_in(alloc));
         // The metadata, as cargo's normalization makes it (meta.rs).
         let mut values: [Text<'a>; 8] = core::array::from_fn(|_| String::new_in(alloc));
         for (at, ((raw, value), key)) in package.meta.iter().zip(values.iter_mut()).zip(META_KEYS).enumerate() {
@@ -1387,12 +1411,18 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         {
             // A suppressed implicit name is unavailable unless explicitly declared.
             let mut available = BTreeMap::new_in(alloc);
+            let mut activations = BTreeMap::new_in(alloc);
             for feature in package.features.iter() {
                 available.insert(feature.name.as_str(), true);
                 for value in feature.enables.iter() {
                     if let Some(name) = value.strip_prefix("dep:") {
+                        activations.insert(name, ());
                         if !available.contains_key(name) {
                             available.insert(name, false);
+                        }
+                    } else if let Some((name, _)) = value.split_once('/') {
+                        if !name.ends_with('?') {
+                            activations.insert(name, ());
                         }
                     }
                 }
@@ -1401,11 +1431,20 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
             for dep in dependencies.iter().filter(|dep| dep.optional) {
                 if !available.contains_key(dep.name.as_str()) {
                     available.insert(dep.name.as_str(), true);
+                    activations.insert(dep.name.as_str(), ());
                     let mut enables = Vec::with_capacity_in(1, alloc);
                     let mut turn_on = String::from_str_in("dep:", alloc);
                     turn_on.push_str(&dep.name);
                     enables.push(turn_on);
                     features.push(Feature { name: dep.name.clone_in(alloc), enables, span: dep.span });
+                } else if !activations.contains_key(dep.name.as_str()) {
+                    // A same-named feature replaces the implicit one. Weak forwarding
+                    // alone can never turn the dependency on.
+                    return Err(LayoutError::Expected {
+                        at: dep.span,
+                        key: "optional",
+                        kind: "activated by a feature using dep:name or name/feature",
+                    });
                 }
             }
             // Resolve local names only after every declaration, including forward and
@@ -1460,19 +1499,30 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         let Some(src) = join(dir, "src", alloc) else {
             return Err(LayoutError::OutsideAnchor { at: package.span });
         };
+        // An explicitly rooted target hides its namesake. When discovery is
+        // disabled only a written table without a path still needs inference.
+        let infer_lib = package.lib.as_ref().map_or(package.autolib, |lib| lib.path.is_none());
+        let mut bins = BTreeMap::new_in(alloc);
+        for bin in package.bins.iter() {
+            if let Some(name) = &bin.name {
+                bins.insert(name.as_str(), bin.path.is_none());
+            }
+        }
+        let infer_bin = |name: &str| bins.get(name).copied().unwrap_or(package.autobins.unwrap_or(true));
         let mut pending = false;
         match self.list(&src) {
             None => pending = true,
             Some(Some(entries)) => {
                 if entries
                     .iter()
-                    .any(|(n, is_dir)| !*is_dir && (n.as_str() == "lib.bl" || n.as_str() == "main.bl"))
+                    .any(|(n, is_dir)| !*is_dir && (n.as_str() == "lib.bl" && infer_lib
+                        || n.as_str() == "main.bl" && infer_bin(package.name.as_str())))
                 {
                     return Ok(Some(true));
                 }
                 if entries.iter().any(|(n, is_dir)| *is_dir && n.as_str() == "bin") {
                     let bin = file(&src, "bin", alloc);
-                    match self.dir_has_bl(&bin) {
+                    match self.dir_has_bl(&bin, infer_bin) {
                         None => pending = true,
                         Some(true) => return Ok(Some(true)),
                         Some(false) => {}
@@ -1484,7 +1534,14 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         if check_extras {
             for kind in ExtraKind::ALL {
                 let base = file(dir, kind.dir(), alloc);
-                match self.dir_has_bl(&base) {
+                let auto = extra::auto_written(package, kind).unwrap_or(true);
+                let mut names = BTreeMap::new_in(alloc);
+                for target in package.extras.iter().filter(|target| target.kind == kind) {
+                    if let Some(name) = &target.name {
+                        names.insert(name.as_str(), target.path.is_none());
+                    }
+                }
+                match self.dir_has_bl(&base, |name| names.get(name).copied().unwrap_or(auto)) {
                     None => pending = true,
                     Some(true) => return Ok(Some(true)),
                     Some(false) => {}
@@ -1496,7 +1553,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
 
     /// Whether a target directory (`src/bin`, `tests`, `examples`, `benches`) contains any
     /// non-hidden `*.bl` file or `*/main.bl` entry; `None` while any listing is still pending.
-    fn dir_has_bl(&mut self, base: &str) -> Option<bool> {
+    fn dir_has_bl(&mut self, base: &str, infer: impl Fn(&str) -> bool) -> Option<bool> {
         let alloc = self.alloc();
         let entries = match self.list(base)? {
             None => return Some(false),
@@ -1508,9 +1565,12 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                 continue;
             }
             if !*is_dir {
-                if edition::is_bl_file(name) {
+                if name.strip_suffix(".bl").is_some_and(&infer) {
                     return Some(true);
                 }
+                continue;
+            }
+            if !infer(name) {
                 continue;
             }
             let sub = file(base, name, alloc);
@@ -1543,7 +1603,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         };
         let autobins = package.autobins.unwrap_or(!(edition.syntax == edition::Edition::Edition2015 && !package.bins.is_empty()));
         // The binaries found by their files: `src/main.{bl,rs}`, `src/bin/<name>.{bl,rs}`,
-        // `src/bin/<name>/main.{bl,rs}`, each (name, root). Dual `.bl` + `.rs` candidates for
+        // `src/bin/<name>/main.{bl,rs}`, each (name, root). Multiple candidates for
         // the same target are recorded in `ambiguous` and reported as an explicit error.
         let mut index = TargetIndex::new(self.scratch);
         match (has(src_entries, "main.bl", false), has(src_entries, "main.rs", false)) {
@@ -1658,6 +1718,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
         };
         let mut bins: Vec<Target<'a>, Alloc<'a>> = Vec::new_in(alloc);
         let mut names = BTreeMap::new_in(alloc);
+        index.exclude_written(dir, package.bins.iter().filter_map(|bin| bin.path.as_ref().map(|p| p.as_str())));
         for bin in package.bins.iter() {
             let target = self.bin(bin, dir, &index)?;
             if names.insert(target.name.clone_in(alloc), ()).is_some() {
@@ -1779,7 +1840,7 @@ impl<'l, 'a, 'id> Passing<'l, 'a, 'id> {
                 match join(base, path, alloc) {
                     Some(joined) => match locals.get(joined.as_str()) {
                         Some(local) => {
-                            local.validate(from, alloc)?;
+                            local.validate(from)?;
                             match local.member {
                                 Some(index) => Source::Member(index),
                                 None => Source::Path(joined),

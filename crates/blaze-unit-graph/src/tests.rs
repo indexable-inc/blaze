@@ -886,6 +886,67 @@ fn diamond_unifies() {
     assert_eq!(features_of(&ok(&world, &opts(Resolver::V2)), "d "), fixture(["d 1.0.0 lib target [one,two] -> ".own()]));
 }
 
+#[test]
+fn diamond_weak_activation_and_feature_cycles_are_order_independent() {
+    let mut world = [
+        pkg("app").member().dep(dep("left")).dep(dep("right")),
+        pkg("left").dep(dep("shared").features(&["enable"])),
+        pkg("right").dep(dep("shared").features(&["weak"])),
+        pkg("shared").dep(dep("foo").optional())
+            .feature("enable", &["dep:foo"])
+            .feature("weak", &["again", "foo?/simd"])
+            .feature("again", &["weak"]),
+        pkg("foo").feature("simd", &[]),
+    ];
+    let options = opts(Resolver::V2);
+    let first = solve(&world, &options).expect("resolve diamond");
+    let output = lines(&first);
+    assert_eq!(features_of(&output, "shared "), fixture(["shared 1.0.0 lib target [again,enable,weak] -> foo=foo".own()]));
+    assert_eq!(features_of(&output, "foo "), fixture(["foo 1.0.0 lib target [simd] -> ".own()]));
+    world[0].deps.as_mut_slice().reverse();
+    world[3].features.as_mut_slice().reverse();
+    let reversed = solve_by(&world, &options, &mut |_| 0).expect("reverse declarations and work order");
+    assert_eq!(first.units, reversed.units);
+    // Lock IDs are file positions. Compare resolved identities after changing those positions.
+    world.reverse();
+    assert_eq!(ok(&world, &options), output);
+}
+
+#[test]
+fn duplicate_lock_identity_and_conflicting_manifest_answers_are_rejected() {
+    let duplicate = lock_text(&[pkg("app").member(), pkg("app").member()]);
+    assert!(Lock::read(duplicate.as_bytes(), a()).is_err());
+    let text = lock_text(&[pkg("app").member()]);
+    let lock = Lock::read(text.as_bytes(), a()).expect("one lock slot");
+    let target = mac();
+    let id = LockId(0);
+    let ask = Ask { roots: fixture([id]), features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+    let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
+    let mut facts = pkg("app").feature("default", &["fast"]).feature("fast", &[]).facts();
+    facts.features.as_mut_slice().reverse();
+    res.member(id, facts).expect("directly supplied definitions in declaration order");
+    assert!(matches!(res.package(id, Some(pkg("other").facts())),
+        Err(UnitError::PackageMismatch { id: slot, locked, supplied })
+            if slot == id && locked.as_str() == "app" && supplied.as_str() == "other"));
+    let repeated = pkg("app").feature("fast", &[]).feature("fast", &["default"]).facts();
+    assert!(matches!(res.member(id, repeated), Err(UnitError::DuplicateFeature { feature, .. }) if feature.as_str() == "fast"));
+    for other in [pkg("app").member().version("2.0.0"), pkg("app")] {
+        let other_text = lock_text(&[other]);
+        let other_lock = Lock::read(other_text.as_bytes(), a()).expect("different version or source");
+        let mut dst = Resolution::new(&other_lock, &target, &target, &ask, Resolver::V2, a());
+        assert!(matches!(res.move_packages_into(&mut dst), Err(UnitError::IncompatibleLocks)));
+    }
+    // Failed replacements and transfers leave the previous answer intact.
+    let Pass::Done(graph) = res.pass().expect("previous answer") else { panic!("missing app") };
+    assert_eq!(lines(&graph), fixture(["app 1.0.0 lib target [default,fast] -> ".own()]));
+    let shifted = blaze_own::format_in!(a(), "# generated lock\n{}", text.as_str());
+    let same = Lock::read(shifted.as_bytes(), a()).expect("same table with a comment");
+    let mut dst = Resolution::new(&same, &target, &target, &ask, Resolver::V2, a());
+    res.move_packages_into(&mut dst).expect("package identity ignores source line numbers");
+    let Pass::Done(moved) = dst.pass().expect("transferred answer") else { panic!("missing transferred app") };
+    assert_eq!(graph.units, moved.units);
+}
+
 /// Rule 6 and 12: under resolver 1 a build-dependency's features reach the normal dependency
 /// of the same package; under 2 the host side keeps its own.
 #[test]
@@ -1057,6 +1118,25 @@ fn normal_and_build_edges_can_close_unit_cycles() {
     for resolver in [Resolver::V1, Resolver::V2] {
         assert!(matches!(solve(&normal, &opts(resolver)), Err(UnitError::Cycle { .. })));
         assert!(matches!(solve(&build, &opts(resolver)), Err(UnitError::Cycle { .. })));
+    }
+}
+
+#[test]
+fn self_cycles_and_cycles_reached_only_through_tests_are_refused() {
+    let direct = [pkg("app").member().dep(dep("app"))];
+    let script = [pkg("app").member().build().dep(dep("app").build())];
+    let via_dev = [
+        pkg("app").member().dep(dep("helper").dev()),
+        pkg("helper").dep(dep("other")),
+        pkg("other").dep(dep("helper")),
+    ];
+    for resolver in [Resolver::V1, Resolver::V2, Resolver::V3] {
+        let mut options = opts(resolver);
+        assert!(matches!(solve(&direct, &options), Err(UnitError::Cycle { .. })));
+        assert!(matches!(solve(&script, &options), Err(UnitError::Cycle { .. })));
+        assert_eq!(ok(&via_dev, &options), fixture(["app 1.0.0 lib target [] -> ".own()]));
+        options.tests = true;
+        assert!(matches!(solve(&via_dev, &options), Err(UnitError::Cycle { .. })));
     }
 }
 

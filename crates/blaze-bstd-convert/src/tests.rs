@@ -1232,7 +1232,7 @@ type VecLike = Vec<u8>;
 fn comments_and_strings_are_not_crate_attributes() {
     let attr = "#![cfg_attr(not(test), /*keep*/ no_std)]\n";
     let modern = crate::rewrite::insert_no_std_header(attr, false);
-    assert_eq!(modern.trim(), "#![no_std]\n#![forbid(unsafe_code)]");
+    assert_eq!(modern.trim(), "/*keep*/\n\n#![no_std]\n#![forbid(unsafe_code)]");
     let src = "//! #![no_std]\n#![doc = \"extern crate alloc;\"]\n/// attached\npub struct Item;";
     let output = crate::rewrite::insert_no_std_header(src, true);
     assert!(output.contains("#![no_std]\n#![forbid(unsafe_code)]\nextern crate alloc;\n/// attached"), "{output}");
@@ -1368,6 +1368,57 @@ fn analyze_idioms(src: &str) -> crate::WorkspaceAnalysis {
     let krate = analysis.crates.first().expect("idioms crate");
     assert!(krate.walls.is_empty(), "{:?}", krate.walls);
     analysis
+}
+
+#[test]
+fn scanner_treats_literals_and_comments_as_opaque_across_passes() {
+    let src = r###"fn inert() {
+    // std::fs::write( macro_rules! { UnmanagedVec
+    /* ] /* blaze_own::Vec<u8, A> */ HashMap::new() } */
+    let _ = r"std::fs::write( macro_rules! }";
+    let _ = r##""# /* Vec::new() blaze_own::Vec<u8, A> ["##;
+    let _ = br#"std::fs::write("x", b"") // )"#;
+    let _ = cr#"UnmanagedVec<u8> macro_rules! { HashMap"#;
+    let _ = "\"Vec::new(\\\" std::fs::write(";
+    let _ = ('}', '\'', '"', b'(');
+}
+"###;
+    let analysis = analyze_idioms(src);
+    let krate = analysis.crates.first().expect("inert crate");
+    assert!(krate.advisories.is_empty() && krate.std_modules.is_empty());
+    assert_eq!((krate.alloc_sites, krate.map_sites), (0, 0));
+    assert!(krate.functions.first().expect("inert function").direct_effects.is_empty());
+    let machines = with alloc = heap() { compile_file_functions(src, None) }.expect("valid source");
+    assert!(machines.is_empty());
+    assert_eq!(rewrite_rust_source(src, &[], AllocStrategy::ExplicitAllocHandle), (src.to_owned(), 0, false));
+    assert_eq!(crate::rewrite::rewrite_rust_no_std_core(src), (src.to_owned(), 0, false, false));
+}
+
+#[test]
+fn malformed_or_deep_files_are_refused_without_partial_edits() {
+    for tail in [
+        "fn truncated() {".to_owned(),
+        "fn mismatched() { (] }".to_owned(),
+        "}".to_owned(),
+        "const S: &str = r##\"Vec::new()\"#;".to_owned(),
+        "/* outer /* inner */ std::fs::write()".to_owned(),
+        format!("fn f() {{ {}0{} }}", "(".repeat(2048), ")".repeat(2048)),
+        format!("fn f() {{ {}0{} }}", "{".repeat(2048), "}".repeat(2048)),
+        format!("tokens! {{ {}x{} }}", "[".repeat(2048), "]".repeat(2048)),
+        format!("type T = {}u8{};", "Vec<".repeat(2048), ">".repeat(2048)),
+    ] {
+        let src = format!("use std::mem::swap;\n{tail}");
+        let mut snapshot = WorkspaceSnapshot::default();
+        snapshot.files.insert("Cargo.toml".to_owned(), "[package]\nname='deep'\n".to_owned());
+        snapshot.files.insert("src/lib.rs".to_owned(), src.clone());
+        let analysis = analyze_workspace(&snapshot, heap());
+        let krate = analysis.crates.first().expect("deep crate");
+        assert!(krate.walls.iter().any(|wall| wall.kind == crate::analyze::WallKind::ParseError && wall.line == 2));
+        let machines = with alloc = heap() { compile_file_functions(&src, None) };
+        assert!(machines.is_err());
+        assert_eq!(rewrite_rust_source(&src, &[], AllocStrategy::ExplicitAllocHandle), (src.clone(), 0, true));
+        assert_eq!(crate::rewrite::rewrite_rust_no_std_core(&src), (src, 0, true, false));
+    }
 }
 
 #[test]

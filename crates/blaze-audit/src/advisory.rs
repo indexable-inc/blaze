@@ -230,19 +230,22 @@ impl<'a, 'd, 't, 'id> Fields<'a, 'd, 't, 'id> {
     }
 
     fn list(&self, key: &str, out: &mut Vec<String>) -> Result<(), AdvisoryRefused> using alloc: Alloc<'_> {
-        match self.table.get(key) {
-            None => {}
-            Some(items) if items.is_array() => {
-                for item in items.children() {
-                    let text = item.as_str().ok_or_else(|| {
-                        self.bad(format!("has `{}.{key}` with an item that is not a string{}", self.part, place(&item)))
-                    })?;
-                    out.try_push(text.to_owned()).map_err(|e| AdvisoryRefused::Allocation(e.why))?;
-                }
-            }
-            Some(item) => {
-                return Err(self.bad(format!("has `{}.{key}`, which is not a list of strings{}", self.part, place(&item))));
-            }
+        if let Some(items) = self.table.get(key) {
+            self.read_list(items, out)?;
+        }
+        Ok(())
+    }
+
+    fn read_list(&self, items: Item<'d, 't, 'id>, out: &mut Vec<String>) -> Result<(), AdvisoryRefused> using alloc: Alloc<'_> {
+        let key = items.key();
+        if !items.is_array() {
+            return Err(self.bad(format!("has `{}.{key}`, which is not a list of strings{}", self.part, place(&items))));
+        }
+        for item in items.children() {
+            let text = item.as_str().ok_or_else(|| {
+                self.bad(format!("has `{}.{key}` with an item that is not a string{}", self.part, place(&item)))
+            })?;
+            out.try_push(text.to_owned()).map_err(|e| AdvisoryRefused::Allocation(e.why))?;
         }
         Ok(())
     }
@@ -255,6 +258,12 @@ fn reqs(file: &str, part: &str, ranges: &[String], mut out: Option<&mut Vec<Vers
             file: file.to_owned(),
             why: format!("has `{part}` range `{range}`, which is no semver requirement: {why}"),
         })?;
+        if !crate::version::has_matches(&req) {
+            return Err(AdvisoryRefused::Bad {
+                file: file.to_owned(),
+                why: format!("has `{part}` range `{range}`, which admits no version"),
+            });
+        }
         if let Some(ref mut parsed) = out {
             parsed.try_push(req).map_err(|e| AdvisoryRefused::Allocation(e.why))?;
         }
@@ -303,6 +312,9 @@ impl Advisory {
             return Err(AdvisoryRefused::TooBig { file: file.to_owned(), bytes: bytes.len() });
         }
         let text = core::str::from_utf8(bytes).map_err(|err| bad(format!("is not UTF-8: {err}")))?;
+        if text.contains('\0') {
+            return Err(bad("contains a NUL byte".to_owned()));
+        }
         let text = text.replace("\r\n", "\n");
         let rest = text.strip_prefix(FENCE).ok_or_else(|| bad("does not open with a ```toml fence".to_owned()))?;
         let no_end = || bad("has no end to its ```toml fence".to_owned());
@@ -338,6 +350,10 @@ impl Advisory {
                 return Err(bad(format!("is advisory `{id}` of `{package}`, which belongs at `{want}`")));
             }
             let date = head.date("date")?.ok_or_else(|| bad("has no `advisory.date`".to_owned()))?;
+            let withdrawn = head.date("withdrawn")?;
+            if withdrawn.is_some_and(|day| day < date) {
+                return Err(bad("has `advisory.withdrawn` before `advisory.date`".to_owned()));
+            }
             let informational = match head.text("informational")?.as_deref() {
                 None => None,
                 Some("unmaintained") => Some(Informational::Unmaintained),
@@ -362,7 +378,7 @@ impl Advisory {
                 cvss: None,
                 license: None,
                 source: None,
-                withdrawn: None,
+                withdrawn,
                 functions: Vec::new(),
                 arch: Vec::new(),
                 os: Vec::new(),
@@ -382,7 +398,7 @@ impl Advisory {
                     for function in found.table.children() {
                         let path = function.key();
                         let mut ranges = crate::scratch(grant);
-                        found.list(path, &mut ranges)?;
+                        found.read_list(function, &mut ranges)?;
                         reqs(file, &format!("affected.functions.{path}"), &ranges, None)?;
                         item.functions.try_reserve(1).map_err(AdvisoryRefused::Allocation)?;
                         item.functions.push((path.to_owned(), LinearGuard::dismiss(ranges)));
@@ -409,6 +425,9 @@ impl Advisory {
                 }
                 None => return Err(bad("has no `# Title` after its front matter".to_owned())),
             };
+            if title.is_empty() {
+                return Err(bad("has an empty advisory title".to_owned()));
+            }
             item.title = title;
             item.description = description;
             item.url = head.text("url")?;
@@ -420,7 +439,6 @@ impl Advisory {
             item.cvss = head.text("cvss")?;
             item.license = head.text("license")?;
             item.source = head.text("source")?;
-            item.withdrawn = head.date("withdrawn")?;
             Ok(guard)
         })
         .map_err(|why| {
@@ -555,7 +573,15 @@ impl Database {
                 why: "has an oversized path".to_owned(),
             });
         }
-        ours.sort_unstable();
+        // A duplicate path is ambiguous even if both byte slices are identical.
+        // Never compare or decode the file bodies to disambiguate directory entries.
+        ours.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        if let Some((entry, _)) = ours.iter().zip(ours.iter().skip(1)).find(|(a, b)| a.0 == b.0) {
+            return Err(AdvisoryRefused::Bad {
+                file: entry.0.to_owned(),
+                why: "appears more than once in the database".to_owned(),
+            });
+        }
         let rows = Vec::try_with_capacity(ours.len()).map_err(AdvisoryRefused::Allocation)?;
         let mut advisories = LinearGuard::new(rows, |v: Vec<Advisory>| {
             v.drop_with_alloc_elems(alloc);

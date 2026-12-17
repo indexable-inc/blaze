@@ -149,7 +149,7 @@ impl<'a> NativeInputs<'a> {
         for (name, _) in map.iter() {
             let item = table.get(name).unwrap_or(table);
             let input = cursor.field(name).map_err(|error| refuse(&item, error))?;
-            let read = read_input(name, &input).map_err(|error| refuse(&item, error))?;
+            let read = read_input(name, &input, item).map_err(|error| refuse(&item, error))?;
             // One variable is set by one input: two would make the script's view depend on
             // which was laid last.
             if let Some(first) = variables.insert(read.env.clone_in(alloc), name) {
@@ -221,13 +221,17 @@ impl fmt::Display for Says {
     }
 }
 
-fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>) -> Result<NativeInput<'a>, ShapeError<Alloc<'a>>> {
+fn read_input<'a>(name: &str, c: &Cursor<'_, '_, Alloc<'a>>, table: Item<'_, '_, '_>) -> Result<NativeInput<'a>, ShapeError<Alloc<'a>>> {
     let alloc = *c.alloc();
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         return Err(c.invalid("native input name", &Says("a name is lowercase ASCII letters, digits and `-`")));
     }
     c.fields(|f| {
         let pin = f.cursor("pin")?;
+        // A TOML date becomes text during lowering. Only a quoted string denotes a path.
+        if table.get("pin").is_some_and(|item| item.as_datetime().is_some()) {
+            return Err(pin.invalid("TOML string", &Says("found a datetime")));
+        }
         let pin_text = pin.text()?;
         if let Err(why) = relative_path(pin_text) {
             return Err(pin.invalid("workspace-relative path", &Says(why)));

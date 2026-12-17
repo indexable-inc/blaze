@@ -236,6 +236,9 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     /// Hand the column's allocation to a consumer that owns its allocator handle.
+    /// `blaze-cli/src/graph.rs::hand_graph` calls `bytes.into_vec().into_global()`
+    /// to verify heap provenance and transfer the record without copying it.
+    /// Returning a bare CapVec would lose the grant needed by that caller.
     #[expect(unsafe_code, reason = "transfer the CapVec buffer to Vec with its original grant")]
     pub fn into_vec(mut self) -> blaze_own::Vec<T, Alloc<'a>> {
         let values = replace_linear(&mut self.values, CapVec::new());
@@ -603,6 +606,12 @@ pub enum UnitError<'a> {
     Allocation(blaze_own::AllocFailure),
     /// A resolved unit depends on itself, directly or transitively.
     Cycle { package: Text<'a> },
+    /// A supplied manifest belongs to a different package than its lock slot.
+    PackageMismatch { id: LockId, locked: Text<'a>, supplied: Text<'a> },
+    /// Numeric package IDs cannot be transferred between incompatible locks.
+    IncompatibleLocks,
+    /// Two definitions would give the same feature name distinct activation bits.
+    DuplicateFeature { package: Text<'a>, feature: Text<'a> },
     /// A feature value names a feature the package lacks.
     NoSuchFeature { package: Text<'a>, feature: Text<'a>, asked_by: Text<'a> },
     /// A feature value names a dependency the package lacks.
@@ -636,6 +645,11 @@ impl fmt::Display for UnitError<'_> {
             UnitError::IndexOverflow(error) => write!(f, "unit graph index out of range: {error}"),
             UnitError::Allocation(error) => write!(f, "unit graph allocation failed: {error}"),
             UnitError::Cycle { package } => write!(f, "cyclic unit dependency involving package `{package}`"),
+            UnitError::PackageMismatch { id, locked, supplied } => {
+                write!(f, "lock entry {} names `{locked}`, but its manifest names `{supplied}`", id.0)
+            }
+            UnitError::IncompatibleLocks => f.write_str("cannot move package answers between different lock tables"),
+            UnitError::DuplicateFeature { package, feature } => write!(f, "package `{package}` defines feature `{feature}` twice"),
             UnitError::NoSuchFeature { package, feature, asked_by } => {
                 write!(f, "package `{package}` has no feature `{feature}` (asked by `{asked_by}`)")
             }

@@ -371,20 +371,16 @@ fn measure_traced<R>(f: impl FnOnce() -> R) -> (R, Used, usize) {
     (result, used, start)
 }
 
-/// Where each allocation traced since `start` came from, or how to see it.
-fn traces_since(start: usize) -> Report {
+/// Where each allocation traced since `start` came from, if any were saved.
+fn traces_since(start: usize) -> Option<Report> {
     own(|| {
         TRACES.try_with(|traces| {
-            let Ok(traces) = traces.try_borrow() else { return Report::default() };
+            let Ok(traces) = traces.try_borrow() else { return None };
+            let recent = traces.get(start..).filter(|slice| !slice.is_empty())?;
             let mut out = Report::default();
-            let Some(recent) = traces.get(start..).filter(|slice| !slice.is_empty()) else {
-                out.text = "\n(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)"
-                    .to_owned();
-                return out;
-            };
             write_traces(&mut out, recent);
-            out
-        }).unwrap_or_default()
+            Some(out)
+        }).unwrap_or(None)
     })
 }
 
@@ -407,6 +403,15 @@ pub fn assert_at_most<R>(max: u64, what: &str, f: impl FnOnce() -> R) -> R {
     let (result, used, start) = measure_traced(f);
     if used.allocations > max {
         let traces = traces_since(start);
+        // A failed trace reservation can leave the list empty. Avoid another
+        // allocation for the hint, and only suggest enabling tracing if off.
+        let details: &dyn fmt::Display = match &traces {
+            Some(report) => report,
+            None if forced() || TRACE.get() == Some(&true) => {
+                &"\n(allocation tracing enabled, but no measurement sites were saved)"
+            }
+            None => &"\n(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)",
+        };
         // The message carries them, so the panic hook does not print them again.
         own(|| {
             // After teardown the panic hook cannot see TRACES either.
@@ -417,7 +422,7 @@ pub fn assert_at_most<R>(max: u64, what: &str, f: impl FnOnce() -> R) -> R {
             }) else { return };
         });
         panic!(
-            "{what}: {} allocations ({} bytes), budget {max}{traces}",
+            "{what}: {} allocations ({} bytes), budget {max}{details}",
             used.allocations, used.bytes
         );
     }
@@ -500,6 +505,38 @@ mod tests {
             message.ends_with("(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn unavailable_measurement_site_keeps_counts_and_reports_missing_traces() {
+        FORCE_TRACE.with(|flag| flag.set(true));
+        let failed = SITE.with(|site| {
+            // Simulate a busy trace local without exhausting the allocator.
+            let _busy = site.borrow();
+            std::panic::catch_unwind(|| assert_at_most(0, "busy", || record(11)))
+        });
+        FORCE_TRACE.with(|flag| flag.set(false));
+        let message =
+            *failed.expect_err("over budget").downcast::<String>().expect("a formatted panic");
+        assert_eq!(
+            message,
+            "busy: 1 allocations (11 bytes), budget 0\n(allocation tracing enabled, but no measurement sites were saved)"
+        );
+    }
+
+    #[test]
+    fn nested_measurement_on_another_thread_has_independent_totals() {
+        let (child, parent) = measure(|| {
+            record(31);
+            std::thread::spawn(|| {
+                assert!(ACTIVE.with(|active| active.get().is_none()));
+                measure(|| record(usize::MAX)).1
+            }).join().expect("child measurement")
+        });
+        let size = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
+        assert_eq!(child, Used { allocations: 1, bytes: size, largest: size });
+        // The spawn itself may allocate, but no live layout can reach usize::MAX.
+        assert!(parent.largest >= 31 && parent.largest < size);
     }
 
     #[test]

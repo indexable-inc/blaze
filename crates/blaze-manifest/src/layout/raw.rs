@@ -5,6 +5,7 @@
 
 use blaze_own::cap::{BrandedVec, Vec as CapVec};
 use blaze_own::{Alloc, BTreeMap, BrandedAlloc, DropWith, LinearGuard, String, Vec, replace_linear, take_option};
+use blaze_semver::{Limits as VersionLimits, Version, VersionReq};
 use blaze_toml::{Document, Item, Kind, Limits, Origin};
 use edition::PackageEdition;
 
@@ -12,6 +13,7 @@ use super::meta::{AUTHORS, LICENSE_FILE, META_KEYS, README};
 use super::{DepKind, ExtraKind, Feature, LayoutError, ManifestId, Span, Text};
 
 type It<'d, 't, 'id> = Item<'d, 't, 'id>;
+type Release<'a> = (Text<'a>, Version<Alloc<'a>>);
 
 /// Keep partially parsed rows owned across every validation exit.
 fn pending_rows<'a, T>(alloc: Alloc<'a>) -> LinearGuard<CapVec<T>, impl FnOnce(CapVec<T>) + 'a> {
@@ -24,6 +26,13 @@ fn feature_name(name: &str) -> bool {
     let Some(first) = chars.next() else { return false };
     (first == '_' || first.is_ascii_digit() || blaze_unicode::is_xid_start(first))
         && chars.all(|ch| matches!(ch, '-' | '+' | '.') || blaze_unicode::is_xid_continue(ch))
+}
+
+/// A target name can become part of an inferred filename or output path.
+fn target_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 /// What a manifest's `[workspace]` says.
@@ -40,7 +49,7 @@ pub(super) struct RawWorkspace<'a> {
     /// Sorted by key once for every inherited edge.
     dependencies: CapVec<RawDep<'a>>,
     /// `workspace.package.version`.
-    pub version: Option<Text<'a>>,
+    pub version: Option<Release<'a>>,
     /// `workspace.package`'s metadata keys ([`META_KEYS`]' order), each in the form a crate
     /// reads it ([`Reader::meta_value`]); `None` where the root does not offer the key.
     pub meta: [Option<Text<'a>>; 8],
@@ -139,7 +148,7 @@ pub(super) enum RawBuild<'a> {
 /// A package's `version` as written.
 pub(super) enum RawVersion<'a> {
     Absent,
-    Written(Text<'a>),
+    Written(Release<'a>),
     /// `version.workspace = true`: the line that asks.
     Inherited(Span),
 }
@@ -351,6 +360,8 @@ pub(super) struct RawDep<'a> {
     pub target: Option<Text<'a>>,
     pub package: Option<Text<'a>>,
     pub version: Option<Text<'a>>,
+    /// A path dependency's parsed constraint, shared by all inheriting members.
+    pub requirement: Option<VersionReq<Alloc<'a>>>,
     pub path: Option<Text<'a>>,
     pub git: Option<(Text<'a>, GitRef<'a>)>,
     pub registry: Option<Text<'a>>,
@@ -587,7 +598,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             if let Some(item) = package.get("edition") {
                 workspace.edition = Some(self.edition_value(item)?.0);
             }
-            workspace.version = self.opt_text(package, "version")?;
+            workspace.version = package.get("version").map(|item| self.release(item, "workspace.package.version")).transpose()?;
             for (at, (slot, key)) in workspace.meta.iter_mut().zip(META_KEYS).enumerate() {
                 if let Some(item) = package.get(key) {
                     *slot = Some(self.meta_value(item, at, key, root)?);
@@ -658,16 +669,27 @@ impl<'s, 'a> Reader<'s, 'a> {
             return Ok(false);
         }
         match self.opt_bool(item, "workspace")? {
-            Some(true) => Ok(true),
-            None | Some(false) => Err(self.expected(item, key, "a value or `{ workspace = true }`")),
+            Some(true) if item.children().count() == 1 => Ok(true),
+            None | Some(_) => Err(self.expected(item, key, "a value or `{ workspace = true }`")),
         }
+    }
+
+    fn release(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<Release<'a>, LayoutError<'a>> {
+        let text = self.text(item, key)?;
+        let version = Version::parse_in(&text, VersionLimits::CARGO, self.alloc)
+            .map_err(|error| super::invalid_version(self.line(item), key, error))?;
+        Ok((text, version))
     }
 
     fn package(&self, root: It<'_, '_, '_>, package: It<'_, '_, '_>, dir: &str) -> Result<RawPackage<'a>, LayoutError<'a>> {
         self.table(package, "package")?;
         let span = self.line(package);
         let name = match package.get("name") {
-            Some(name) => self.text(name, "package.name")?,
+            Some(item) => {
+                let name = self.text(item, "package.name")?;
+                crate::names::package_name(&name).map_err(|_| self.expected(item, "package.name", "a valid package name"))?;
+                name
+            }
             None => return Err(LayoutError::NoPackageName { at: span }),
         };
         let edition = match package.get("edition") {
@@ -784,7 +806,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             None => RawVersion::Absent,
             Some(item) => match self.inherits(item, "package.version")? {
                 true => RawVersion::Inherited(self.line(item)),
-                false => RawVersion::Written(self.text(item, "package.version")?),
+                false => RawVersion::Written(self.release(item, "package.version")?),
             },
         };
         let mut meta: [RawMeta<'a>; 8] = core::array::from_fn(|_| RawMeta::Absent);
@@ -822,6 +844,15 @@ impl<'s, 'a> Reader<'s, 'a> {
         })
     }
 
+    fn target_name(&self, table: It<'_, '_, '_>) -> Result<Option<Text<'a>>, LayoutError<'a>> {
+        let Some(item) = table.get("name") else { return Ok(None) };
+        let name = self.text(item, "name")?;
+        if !target_name(&name) {
+            return Err(self.expected(item, "name", "a nonempty target name without path separators or whitespace"));
+        }
+        Ok(Some(name))
+    }
+
     /// A `[[test]]`, `[[example]]` or `[[bench]]` table: `name`, `path`, `harness`, `test` and
     /// `required-features` (the Cargo Book, "Cargo Targets", "Configuring a target").
     fn extra(&self, table: It<'_, '_, '_>, key: &'static str, kind: ExtraKind) -> Result<RawExtra<'a>, LayoutError<'a>> {
@@ -832,7 +863,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         };
         Ok(RawExtra {
             kind,
-            name: self.opt_text(table, "name")?,
+            name: self.target_name(table)?,
             path: self.opt_text(table, "path")?,
             harness: self.opt_bool(table, "harness")?,
             test: self.opt_bool(table, "test")?,
@@ -849,17 +880,21 @@ impl<'s, 'a> Reader<'s, 'a> {
         };
         // Cargo also recognizes a proc-macro library written with the crate type directly.
         let is_proc_macro = |kinds: It<'_, '_, '_>| {
-            kinds.kind() == Kind::Array && kinds.children().any(|kind| kind.as_str() == Some("proc-macro"))
+            if kinds.kind() != Kind::Array || kinds.children().any(|kind| kind.as_str().is_none()) {
+                return Err(self.expected(kinds, "crate-type", "an array of strings"));
+            }
+            Ok(kinds.children().any(|kind| kind.as_str() == Some("proc-macro")))
         };
-        let kinds = table.get("crate-type");
-        let shadowed_proc_macro = shadowed || key == "lib" && kinds.is_some() && table.get("crate_type").is_some_and(is_proc_macro);
-        let proc_macro = proc_macro || key == "lib" && kinds.or_else(|| table.get("crate_type")).is_some_and(is_proc_macro);
+        let kinds = table.get("crate-type").map(is_proc_macro).transpose()?;
+        let underscored = table.get("crate_type").map(is_proc_macro).transpose()?;
+        let shadowed_proc_macro = shadowed || key == "lib" && kinds.is_some() && underscored == Some(true);
+        let proc_macro = proc_macro || key == "lib" && kinds.or(underscored) == Some(true);
         let required_features = match table.get("required-features") {
             Some(item) => self.texts(item, "required-features")?,
             None => Vec::new_in(self.alloc),
         };
         Ok(RawTarget {
-            name: self.opt_text(table, "name")?,
+            name: self.target_name(table)?,
             path: self.opt_text(table, "path")?,
             proc_macro,
             shadowed_proc_macro,
@@ -923,12 +958,16 @@ impl<'s, 'a> Reader<'s, 'a> {
         kind: DepKind,
         target: Option<&Text<'a>>,
     ) -> Result<RawDep<'a>, LayoutError<'a>> {
+        if crate::names::package_name(dep.key()).is_err() {
+            return Err(self.expected(dep, key, "a valid dependency name"));
+        }
         let mut raw = RawDep {
             key: String::from_str_in(dep.key(), self.alloc),
             kind,
             target: target.cloned(),
             package: None,
             version: None,
+            requirement: None,
             path: None,
             git: None,
             registry: None,
@@ -942,17 +981,30 @@ impl<'s, 'a> Reader<'s, 'a> {
             artifact_target: None,
             span: self.line(dep),
         };
-        if let Some(version) = dep.as_str() {
-            raw.version = Some(String::from_str_in(version, self.alloc));
-            return Ok(raw);
-        }
-        if dep.kind() != Kind::Table {
+        let shorthand = dep.kind() == Kind::String;
+        if !shorthand && dep.kind() != Kind::Table {
             return Err(self.expected(dep, key, "a version string or a table"));
         }
+        let version = if shorthand { Some(dep) } else { dep.get("version") };
+        let requirement = if let Some(item) = version {
+            let text = self.text(item, "version")?;
+            let req = VersionReq::parse_in(&text, VersionLimits::CARGO, self.alloc)
+                .map_err(|error| super::invalid_version(self.line(item), "version", error))?;
+            raw.version = Some(text);
+            Some(req)
+        } else {
+            None
+        };
+        if shorthand {
+            return Ok(raw);
+        }
         raw.package = self.opt_text(dep, "package")?;
-        raw.version = self.opt_text(dep, "version")?;
+        if raw.package.as_ref().is_some_and(|name| crate::names::package_name(name).is_err()) {
+            return Err(self.expected(dep, "package", "a valid package name"));
+        }
         raw.path = self.opt_text(dep, "path")?;
         if let Some(path) = &raw.path {
+            raw.requirement = requirement;
             // Absolute Unix dependencies are retained as Source::Outside, never joined.
             let rel = path.strip_prefix('/').unwrap_or(path.as_str());
             if rel.is_empty() || !super::relative_path(rel) {
@@ -1030,6 +1082,9 @@ impl<'s, 'a> Reader<'s, 'a> {
         if raw.workspace && (raw.version.is_some() || raw.path.is_some() || raw.git.is_some() || raw.registry.is_some()) {
             return Err(self.expected(dep, key, "inherited without a local version or source"));
         }
+        if !raw.workspace && raw.version.is_none() && raw.path.is_none() && raw.git.is_none() {
+            return Err(self.expected(dep, key, "a version, path, git URL or inherited dependency"));
+        }
         Ok(raw)
     }
 
@@ -1100,7 +1155,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             "staticlib" => Ok(ArtifactKind::Staticlib),
             _ => {
                 if let Some(name) = text.strip_prefix("bin:") {
-                    if !name.is_empty() && !name.contains(':') && !name.bytes().any(|b| b.is_ascii_whitespace()) {
+                    if target_name(name) {
                         return Ok(ArtifactKind::BinName(String::from_str_in(name, self.alloc)));
                     }
                     return Err(self.expected(item, "artifact", "`\"bin:<name>\"` with a valid non-empty binary name"));
@@ -1108,5 +1163,92 @@ impl<'s, 'a> Reader<'s, 'a> {
                 Err(self.expected(item, "artifact", "one of `\"bin\"`, `\"bin:<name>\"`, `\"cdylib\"`, or `\"staticlib\"`"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::String};
+    use core::fmt::Write;
+
+    use super::{LayoutError, ManifestId, Raw, read};
+
+    fn parse(text: &str) -> Result<Raw<'static>, LayoutError<'static>> {
+        read(text, ManifestId(0), "Cargo.toml", blaze_own::testing::heap().alloc())
+    }
+
+    #[test]
+    fn malformed_or_truncated_manifests_are_not_partial_packages() {
+        for text in [
+            "[package",
+            "[package]\nname = 'unfinished",
+            "[package]\nname = \"bad\\q\"",
+            "[package]\nname = 'p'\nname = 'q'",
+            "[package]\nname = 'p'\n[features]\nx = []\nx = []",
+            "[package]\nname = 'p'\n[lib]\n[lib]",
+            "[package]\nname = 'p'\n[dependencies]\nx = { version = '1'",
+            "[package]\nname = 'p'\n[package.metadata]\nx = 9223372036854775808",
+        ] {
+            assert!(matches!(parse(text), Err(LayoutError::Toml { .. })), "{text}");
+        }
+        assert!(matches!(parse("[package]"), Err(LayoutError::NoPackageName { .. })));
+        for name in ["", "a/b", "9app", "a::"] {
+            assert!(matches!(parse(&format!("[package]\nname = '{name}'")), Err(LayoutError::Expected { key: "package.name", .. })));
+        }
+    }
+
+    #[test]
+    fn versions_are_validated_even_without_local_edges() {
+        for (header, field) in [("[package]\nname = 'p'", "package.version"), ("[workspace.package]", "workspace.package.version")] {
+            for bad in ["", "1.2", "01.2.3", "18446744073709551616.0.0", "1.2.3-01", "1.2.3+"] {
+                let text = format!("{header}\nversion = '{bad}'");
+                assert!(matches!(parse(&text), Err(LayoutError::Expected { key, .. }) if key == field), "{text}");
+            }
+            assert!(parse(&format!("{header}\nversion = '1.2.3-alpha.1+001'")).is_ok());
+        }
+        for bad in ["''", "'==1'", "{ version = '>=1, ' }", "{ version = '18446744073709551616' }"] {
+            let text = format!("[package]\nname = 'p'\n[dependencies]\nx = {bad}");
+            assert!(matches!(parse(&text), Err(LayoutError::Expected { key: "version", .. })), "{text}");
+        }
+    }
+
+    #[test]
+    fn reject_ambiguous_inheritance_and_malformed_targets_or_dependencies() {
+        for suffix in [
+            "edition = { workspace = true, value = '2024' }",
+            "version.workspace = false",
+            "[lib]\ncrate-type = 'proc-macro'",
+            "[lib]\ncrate_type = ['rlib', false]",
+            "[[bin]]\nname = '../other'",
+            "[[example]]\nname = \"bad\\u0000name\"",
+            "[dependencies]\n'bad/name' = '1'",
+            "[dependencies]\nx = { version = '1', package = '' }",
+            "[dependencies]\nx = {}",
+            "[dependencies]\nx = { version = '1', artifact = 'bin:../x' }",
+            "[dependencies]\nx = { workspace = true, version = '1' }",
+            "[dependencies]\nx = { path = \"a\\u0000b\" }",
+        ] {
+            let text = format!("[package]\nname = 'p'\n{suffix}");
+            assert!(matches!(parse(&text), Err(LayoutError::Expected { .. })), "{text}");
+        }
+    }
+
+    #[test]
+    fn wide_inline_dependencies_and_bounded_metadata_depth() {
+        let mut text = String::from("dependencies = {");
+        for i in 0..4096 {
+            if i != 0 {
+                text.push(',');
+            }
+            write!(text, " d{i} = '1'").unwrap();
+        }
+        text.push_str(" }\n[package]\nname = 'p'\n");
+        let package = parse(&text).unwrap().package.unwrap();
+        assert_eq!(package.dependencies.len(), 4096);
+        assert!(package.dependencies.iter().all(|dep| dep.span.start == 0));
+        text.push_str("[package.metadata]\nx = ");
+        text.push_str(&"[".repeat(4096));
+        text.push_str(&"]".repeat(4096));
+        assert!(matches!(parse(&text), Err(LayoutError::Toml { error, .. }) if matches!(error.what, blaze_toml::What::TooDeep { .. })));
     }
 }

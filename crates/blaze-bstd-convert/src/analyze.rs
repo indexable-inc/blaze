@@ -471,10 +471,10 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
 
         for rs_path in &rs_files {
             if let Some(src) = snapshot.files.get(rs_path) {
-                if !crate::source_fits(src) {
+                if let Some((offset, detail)) = crate::rust_source_issue(src) {
                     walls.push(Wall {
-                        file: rs_path.clone(), line: 1, kind: WallKind::ParseError,
-                        detail: "Rust source exceeds 64 MiB".to_owned(),
+                        file: rs_path.clone(), line: line_of_offset(src, offset),
+                        kind: WallKind::ParseError, detail,
                     });
                     continue;
                 }

@@ -305,6 +305,10 @@ fn scan_identifiers(code: &str, mut before_initializer: bool) -> Option<Vec<Stri
     let lex = LexedStr::new(Edition::CURRENT, code);
     let mut out = Vec::new();
     let mut dot = false;
+    let mut previous_ident = None;
+    let mut macro_bang = None;
+    let mut format_argument = false;
+    let mut macro_depth = 0usize;
     for i in 0..lex.len() {
         let kind = lex.kind(i);
         if kind.is_trivia() {
@@ -316,9 +320,23 @@ fn scan_identifiers(code: &str, mut before_initializer: bool) -> Option<Vec<Stri
             before_initializer = text != "=";
             continue;
         }
+        // A literal path or payload containing "{name}" does not read name.
+        // The lowered print effect uses format!; only its first argument
+        // may capture names. Stay conservative for unknown macro input.
+        let capture = format_argument || macro_depth != 0;
+        let opens = matches!(text, "(" | "[" | "{");
+        format_argument = (format_argument && text == "(")
+            || (opens && matches!(macro_bang, Some("format" | "format_args")));
+        if opens && (macro_depth != 0 || (macro_bang.is_some() && !format_argument)) {
+            macro_depth = macro_depth.checked_add(1)?;
+        } else if matches!(text, ")" | "]" | "}") && macro_depth != 0 {
+            macro_depth = macro_depth.checked_sub(1)?;
+        }
+        macro_bang = if text == "!" { previous_ident } else { None };
+        previous_ident = (kind == SyntaxKind::IDENT).then_some(text);
         if kind == SyntaxKind::IDENT && !dot {
             out.push(text.to_owned());
-        } else if kind == SyntaxKind::STRING {
+        } else if kind == SyntaxKind::STRING && capture {
             // Capture names and dynamic width/precision arguments inside a single
             // string token. Quotes inside raw strings cannot affect later tokens.
             let mut chars = text.char_indices().peekable();

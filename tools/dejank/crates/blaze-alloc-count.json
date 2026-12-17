@@ -52,6 +52,16 @@
       "summary": "Review allocation-budget API and trace storage for capability migration.",
       "mechanism": "Keep the externally used assert_at_most assertion and its panic contract. The existing measure API exposes counts to nonpanicking callers. The crate has no blaze-own or blaze-std dependency.",
       "files": []
+    },
+    {
+      "pr": null,
+      "lane": "H494",
+      "severity": "P2",
+      "summary": "Distinguish missing trace records from disabled tracing on budget failures.",
+      "mechanism": "Return the available report or use a static diagnostic without allocating a hint. Test a busy trace slot and independent totals across threads with a maximum-size request.",
+      "files": [
+        "crates/blaze-alloc-count/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -71,6 +81,7 @@
     "H341 static review. Trace storage uses std::vec::Vec and the crate has no blaze-own dependency. Request sizes already use u64::try_from with saturation. System receives pointers and layouts unchanged. Production already had zero as casts. No compilation or tests ran.",
     "H358 static review of one source file and 19 dependent crate manifests. Trace reports retain the rendered prefix and TryReserveError on reservation failure. Five TLS writes stop cleanly during teardown and the panic hook stops on stderr failure. Added a truncation diagnostic regression and checked the caught budget panic. Zero allow attributes, lossy map_err closures, ignored let-underscore results, macro_rules definitions or legacy vector names. Zero production as casts, unwrap/expect calls or unchecked indexes. Counting still forwards all four unsafe GlobalAlloc operations to System. Public APIs and the intentional assert_at_most panic are unchanged. No builds or tests ran.",
     "H398 static review. Workspace callers use assert_at_most for budget enforcement. No private production unwrap, expect or unchecked index required conversion. Preserved the standard trace vector and allocator forwarding. No source changes, builds or tests.",
-    "H440 static review. Counting forwards GlobalAlloc to Rust std::alloc::System under blaze::trust(unsafe). TLS, panic hooks, backtraces, environment access and stderr require the host standard library. Preserved assert_at_most and the allocator API. No numeric or pointer casts, macro_rules definitions, allow attributes or legacy vector names found."
+    "H440 static review. Counting forwards GlobalAlloc to Rust std::alloc::System under blaze::trust(unsafe). TLS, panic hooks, backtraces, environment access and stderr require the host standard library. Preserved assert_at_most and the allocator API. No numeric or pointer casts, macro_rules definitions, allow attributes or legacy vector names found.",
+    "H494 static review. Counters already saturate. Thread-local measurements and Once publication are unchanged. No builds or tests ran."
   ]
 }

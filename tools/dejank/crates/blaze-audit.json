@@ -114,6 +114,18 @@
         "crates/blaze-audit/src/lib.rs",
         "crates/blaze-audit/src/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H494",
+      "severity": "P2",
+      "summary": "Reject impossible version ranges and ambiguous or incomplete advisories.",
+      "mechanism": "Check range intersections with strict and prerelease bounds, advance exclusive fix endpoints with checked carry, reject duplicate paths, NULs, empty headings and withdrawals before publication. Read function entries directly. Test malformed TOML, index JSON, dates, IDs, overflow, metadata, duplicate IDs and large tables.",
+      "files": [
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/version.rs"
+      ]
     }
   ],
   "open": [],
@@ -134,6 +146,7 @@
     "H341 static review. Advisory, battery and report text lists now share one builder that collects directly into the allocator-owning Vec required by blaze_data::Value::List. No temporary cap::Vec is needed. Production already had zero as casts. No compilation or tests ran.",
     "H358 static review of 14 source files after #4193. Zero allow attributes, discarded map_err causes, ignored formatting results, macro_rules definitions or legacy vector names. No production as casts, unwrap/expect calls or unchecked indexing found. Public signatures unchanged. No external tests directory. No compilation or tests ran.",
     "H398 static review. Workspace searches found no external blaze-audit callers or integration tests. Public parsers, pin updates, source checks and audits now take allocation capabilities where needed. The index callback fills a caller-owned buffer. Ordinary vectors remain in test fixtures. No direct bootstrap compilation reference was found. No builds or tests ran.",
-    "H440 static review. Library and tests use no_std. No Rust std references, unsafe code, numeric or pointer casts, macro_rules definitions, allow attributes or legacy vector names found. Battery tests already import their alloc types and macros."
+    "H440 static review. Library and tests use no_std. No Rust std references, unsafe code, numeric or pointer casts, macro_rules definitions, allow attributes or legacy vector names found. Battery tests already import their alloc types and macros.",
+    "H494 static review. The advisory index remains sorted by package and ID. Existing blaze_own::String constructors serve data values, TOML output and a checksum fixture. No builds or tests ran."
   ]
 }

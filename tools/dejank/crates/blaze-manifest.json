@@ -154,6 +154,22 @@
         "crates/blaze-manifest/src/names.rs",
         "crates/blaze-manifest/src/rustflags_tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H494",
+      "severity": "P2",
+      "summary": "Validate package and dependency data during parsing and correct target discovery.",
+      "mechanism": "Validate names, versions, dependency sources, inheritance and crate types. Reuse parsed local versions and constraints. Reject malformed lock metadata and registry URLs, datetime pin paths and unreachable optional dependencies. Resolve target collisions after explicit roots and ignore disabled discovery during edition inference. Test malformed TOML, duplicate identities, cycles, sibling paths, feature forwarding, targets, wide tables and nesting.",
+      "files": [
+        "crates/blaze-manifest/src/layout/extra.rs",
+        "crates/blaze-manifest/src/layout/mod.rs",
+        "crates/blaze-manifest/src/layout/raw.rs",
+        "crates/blaze-manifest/src/layout/tests.rs",
+        "crates/blaze-manifest/src/lock.rs",
+        "crates/blaze-manifest/src/native.rs",
+        "crates/blaze-manifest/src/native/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -176,6 +192,7 @@
     "H341 static review. Scoped branded vectors now hold traversal scratch, patch buckets, target and duplicate discovery state, line offsets, native define names and rustflags selections. Removed copied patch and lock dependency lists. Public vectors, layout and raw data shared across calls, lock indexes, configuration and String::from_utf8 inputs retain allocator-owning Vec. Branded vectors cannot escape their scope and growing unbranded cap::Vec requires Blaze syntax. Production already had zero as casts. No compilation or tests ran.",
     "H358 static review of 17 source files after #4193. Removed seven map_err discards, four ignored directory lookup results and five test casts. Zero allow attributes, macro_rules definitions, legacy vector names, production casts, unwrap/expect calls or unchecked indexing. Lock::package still panics on an out-of-range ID by contract. Added two regression tests for error detail. No builds or tests ran.",
     "H398 static review. Bootstrap imports blaze-manifest. Kept public signatures, including Lock::package used by external callers. Public result vectors, nested feature and artifact arrays, patch records and UTF-8 conversion buffers still use allocator-owning vectors. Added counting allocator cases for replaced listings, lock refusal, flag order and partial parsing. No builds or tests ran.",
-    "H440 static review. The parser and in-memory tests use core and alloc. The lock reader regression test still needs Rust std filesystem, path and I/O APIs to scan workspace sources. Blaze supplies bstd to tests, so a package-wide edition flip remains blocked. Lock::package retains its invalid-ID panic contract. No numeric or pointer casts, macro_rules definitions, allow attributes or legacy vector names found."
+    "H440 static review. The parser and in-memory tests use core and alloc. The lock reader regression test still needs Rust std filesystem, path and I/O APIs to scan workspace sources. Blaze supplies bstd to tests, so a package-wide edition flip remains blocked. Lock::package retains its invalid-ID panic contract. No numeric or pointer casts, macro_rules definitions, allow attributes or legacy vector names found.",
+    "H494 static review. Path normalization keeps legitimate sibling references inside the anchor. Existing Lock::package retains its caller-side valid-ID requirement. No builds or tests ran."
   ]
 }
