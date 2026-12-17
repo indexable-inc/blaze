@@ -1283,6 +1283,23 @@ static void test_diagnostics_fuel_and_errors(void) {
     mb_arena_free_all(&arena);
 }
 
+static bool cval_bytes_eq(const MbConstVal *val, const char *expected) {
+    size_t len = strlen(expected);
+    size_t i;
+    if (val == NULL || val->kind != MB_CVAL_ARRAY || val->v.arr.len != len) {
+        return false;
+    }
+    for (i = 0u; i < len; ++i) {
+        uint64_t byte = 0u;
+        const MbConstVal *elem = &val->v.arr.elems[i];
+        if (elem->int_prim != MB_PRIM_U8 || !mb_cval_as_u64(elem, &byte) ||
+            byte != (uint64_t)(unsigned char)expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void test_const_text_views(void) {
     MbArena arena;
     MbConstEnv env;
@@ -1304,8 +1321,8 @@ static void test_const_text_views(void) {
     CHECK(mb_const_eval_expr(&env, trim, &out) && out.kind == MB_CVAL_STR &&
           mb_str_eq_cstr(out.v.str, "\v"), "trim_ascii preserves vertical tab");
     trim = ex_method(&arena, ex_method(&arena, text, "as_bytes", NULL, 0u), "trim_ascii_end", NULL, 0u);
-    CHECK(mb_const_eval_expr(&env, trim, &out) && out.kind == MB_CVAL_BYTES &&
-          mb_str_eq_cstr(out.v.str, "\f\v"), "byte trim_ascii_end preserves leading form feed");
+    CHECK(mb_const_eval_expr(&env, trim, &out) && cval_bytes_eq(&out, "\f\v"),
+          "byte trim_ascii_end preserves leading form feed");
     mb_const_env_free(&env);
     mb_arena_free_all(&arena);
 }
@@ -1326,13 +1343,11 @@ static void test_reverse_chunks(void) {
         out.v.st.is_tuple && out.v.st.field_count == 2u) {
         const MbConstVal *prefix = out.v.st.fields[0].val;
         const MbConstVal *chunks = out.v.st.fields[1].val;
-        CHECK(prefix->kind == MB_CVAL_BYTES && mb_str_eq_cstr(prefix->v.str, "a"),
+        CHECK(cval_bytes_eq(prefix, "a"),
               "as_rchunks leaves the short prefix at the front");
         CHECK(chunks->kind == MB_CVAL_ARRAY && chunks->v.arr.len == 2u &&
-              chunks->v.arr.elems[0].kind == MB_CVAL_BYTES &&
-              mb_str_eq_cstr(chunks->v.arr.elems[0].v.str, "bc") &&
-              chunks->v.arr.elems[1].kind == MB_CVAL_BYTES &&
-              mb_str_eq_cstr(chunks->v.arr.elems[1].v.str, "de"),
+              cval_bytes_eq(&chunks->v.arr.elems[0], "bc") &&
+              cval_bytes_eq(&chunks->v.arr.elems[1], "de"),
               "as_rchunks preserves the order of complete chunks");
     } else {
         CHECK(false, "as_rchunks produces a pair");

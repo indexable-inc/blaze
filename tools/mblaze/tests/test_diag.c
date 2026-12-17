@@ -291,8 +291,8 @@ static void test_pipe_and_guard_diagnostics(char *mblaze) {
     char out[16384];
     run_mblaze(mblaze, parse_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
     expect_occurrences(out, "\"stage\":\"parse\"", 5u);
-    expect_occurrences(out, "after expression", 1u);
-    expect_occurrences(out, "after match arm", 1u);
+    expect_occurrences(out, "\"msg\":\"expected ';' or '}' after expression", 1u);
+    expect_occurrences(out, "\"msg\":\"expected ',' or '}' after match arm", 1u);
     expect_occurrences(out, "\"msg\":\"pipe target accepts only one placeholder\"", 1u);
     expect_occurrences(out, "\"msg\":\"Stage 0 requires let to be the first and only binding in a match guard\"", 2u);
 }
