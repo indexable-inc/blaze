@@ -1,7 +1,7 @@
 //! Partition exporter storage before dispatch so workers own disjoint ranges.
 
 use blaze_bootstrap::guarded::Buffer;
-use blaze_export::{ExportRunner, SequentialExportRunner};
+use blaze_export::{ExportRunner, RunnerError, RunnerErrorKind, SequentialExportRunner};
 use blaze_own::HeapArena;
 
 pub struct BootstrapExportRunner {
@@ -56,11 +56,40 @@ impl ExportRunner for BootstrapExportRunner {
     ) where
         F: Fn(usize, &mut [T]) -> R + Sync,
     {
-        let parts = splits.len().saturating_sub(1);
+        if let Err(err) = self.try_map_splits_mut(buf, splits, results, f) {
+            // This trait entry has no error channel. Leave output untouched.
+            drop(super::super::write_err(&format!("blaze-bootstrap: invalid export splits ({err:?})\n")));
+        }
+    }
+
+    fn try_map_splits_mut<T: Send, R: Send, F>(
+        &self,
+        buf: &mut [T],
+        splits: &[usize],
+        results: &mut [Option<R>],
+        f: F,
+    ) -> Result<(), RunnerError>
+    where
+        F: Fn(usize, &mut [T]) -> R + Sync,
+    {
+        // Validate the partition before handing out any mutable slices.
+        // Each group and each part then consumes at most the remaining tail.
+        let invalid = RunnerError {
+            scope: "blaze-bootstrap", task: "export split offsets", kind: RunnerErrorKind::Failed,
+        };
+        if splits.first().copied() != Some(0) || splits.last().copied() != Some(buf.len()) {
+            return Err(invalid);
+        }
+        let mut previous = 0usize;
+        for &offset in splits {
+            if offset < previous { return Err(invalid); }
+            previous = offset;
+        }
+        let parts = splits.len() - 1;
         let count = self.jobs.min(parts);
         if count <= 1 {
             SequentialExportRunner.map_splits_mut(buf, splits, results, f);
-            return;
+            return Ok(());
         }
         let arena = HeapArena::with_chunk(0);
         let mut groups: Buffer<'_, Parts<'_, T, R>> = Buffer::with_capacity_in(count, arena.alloc());
@@ -90,6 +119,7 @@ impl ExportRunner for BootstrapExportRunner {
                 remaining = tail;
             }
         });
+        Ok(())
     }
 }
 

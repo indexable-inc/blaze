@@ -77,6 +77,12 @@ fn hash_name(h: &mut Hasher, names: &dyn Names, declares: &dyn Declares, outside
     }
 }
 
+#[derive(Debug)]
+pub enum CacheKeyError {
+    Position(SiteGap),
+    InvalidRefKind(u32),
+}
+
 /// Key the final post-inline body and all late-bound inputs to the record.
 pub fn compute_fn_cache_key<F>(
     compiler_codegen_version: &str,
@@ -88,7 +94,7 @@ pub fn compute_fn_cache_key<F>(
     traps: &[TrapSource],
     mut resolve_pos: F,
     scratch: Alloc<'_>,
-) -> Result<FnCacheKey, SiteGap>
+) -> Result<FnCacheKey, CacheKeyError>
 where
     F: FnMut(u128, u32) -> Result<(u32, u32), SiteGap>,
 {
@@ -122,7 +128,8 @@ where
     let view = verified.view();
     h.part(blaze_lir::persist::to_bytes_in(&view, scratch).as_slice());
     for rec in view.refs {
-        let outside = match RefKind::from_word(rec.kind).expect("verified LIR reference kind") {
+        let kind = RefKind::from_word(rec.kind).ok_or(CacheKeyError::InvalidRefKind(rec.kind))?;
+        let outside = match kind {
             RefKind::Func => Outside::Func(rec.place),
             RefKind::Static => Outside::Static(rec.place),
             RefKind::Vtable => Outside::Vtable(rec.place),
@@ -151,7 +158,7 @@ where
     // A moved caller can have identical item-relative LIR but different
     // line/column words in its final Location data, even without a trap.
     for pos in view.data_positions {
-        let (line, col) = resolve_pos(pos.item_key(), pos.site)?;
+        let (line, col) = resolve_pos(pos.item_key(), pos.site).map_err(CacheKeyError::Position)?;
         h.part(&line.to_le_bytes()).part(&col.to_le_bytes());
     }
     h.part(&(traps.len() as u64).to_le_bytes());
@@ -166,7 +173,7 @@ where
             h.part(&[0]);
         }
         if let Some((item, offset)) = trap.site {
-            let (line, col) = resolve_pos(item, offset)?;
+            let (line, col) = resolve_pos(item, offset).map_err(CacheKeyError::Position)?;
             h.part(&[1]).part(&item.to_le_bytes()).part(&offset.to_le_bytes())
                 .part(&line.to_le_bytes()).part(&col.to_le_bytes());
         } else {
@@ -176,19 +183,27 @@ where
     Ok(FnCacheKey(h.finish().0))
 }
 
+#[derive(Debug)]
+pub enum CacheFrameError {
+    RecordTooLarge(usize),
+    Allocation(blaze_own::AllocFailure),
+}
+
 pub fn encode_cache_entry<'a>(
     key: &FnCacheKey,
     record_bytes: &[u8],
     alloc: Alloc<'a>,
-) -> Buffer<'a, u8> {
-    let len = u32::try_from(record_bytes.len()).expect("bootstrap function record exceeds 4 GiB");
-    let mut frame = Buffer::with_capacity_in(HEADER + record_bytes.len(), alloc);
+) -> Result<Buffer<'a, u8>, CacheFrameError> {
+    let size = record_bytes.len();
+    let len = u32::try_from(size).map_err(|_| CacheFrameError::RecordTooLarge(size))?;
+    let capacity = HEADER.checked_add(size).ok_or(CacheFrameError::RecordTooLarge(size))?;
+    let mut frame = Buffer::try_with_capacity_in(capacity, alloc).map_err(CacheFrameError::Allocation)?;
     frame.extend_from_slice(&ENTRY_MAGIC);
     frame.extend_from_slice(&key.0);
     frame.extend_from_slice(&len.to_le_bytes());
     frame.extend_from_slice(&ContentId::of(ENTRY_DOMAIN, record_bytes).0[..16]);
     frame.extend_from_slice(record_bytes);
-    frame
+    Ok(frame)
 }
 
 /// Treat incomplete writes, mismatched keys and invalid inner records as misses.
@@ -288,7 +303,7 @@ mod tests {
         let mut record = Emitted::new_in(alloc);
         with alloc = alloc { record.code.push(0xc3); }
         let bytes = encoded(&seal_x86_64(record).unwrap(), alloc);
-        let frame = encode_cache_entry(&original, bytes.as_slice(), alloc);
+        let frame = encode_cache_entry(&original, bytes.as_slice(), alloc).unwrap();
         assert!(decode_cache_entry(&original, &frame, alloc).is_some());
         for changed in [
             key("blaze-bootstrap-codegen-v2", target, tier, symbol, b"a", 1, 1, trap),

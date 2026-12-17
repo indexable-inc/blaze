@@ -62,7 +62,7 @@ impl<'a> IndexedSource<'a> {
         for line in text.split('\n') {
             starts.push(start);
             let mut from = 0usize;
-            let mut chars = 0usize;
+            let mut chars = 0u32;
             while line.len() - from > COL_CHECKPOINT_STRIDE {
                 // Round down so the gap never exceeds the stride, even across UTF-8.
                 let mut next = from + COL_CHECKPOINT_STRIDE;
@@ -71,9 +71,10 @@ impl<'a> IndexedSource<'a> {
                 }
                 // Source sites address only the first u32::MAX bytes.
                 let Ok(byte) = u32::try_from(start + next) else { break };
-                chars += line[from..next].chars().count();
-                // chars <= next <= byte.
-                col_checkpoints.push((byte, chars as u32));
+                // chars <= next <= byte, whose conversion succeeded above.
+                let Ok(count) = u32::try_from(line[from..next].chars().count()) else { break };
+                chars += count;
+                col_checkpoints.push((byte, chars));
                 from = next;
             }
             start += line.len() + 1;
@@ -181,7 +182,7 @@ fn resolve_place<'a>(
 ) -> Option<Binding<'a>> {
     match foreign.binary_search_by_key(&place, |entry| entry.0) {
         Ok(i) => Some(Binding::Foreign(foreign[i].1)),
-        Err(i) => Some(Binding::Local(deps.get(place - i as u32)?)),
+        Err(i) => Some(Binding::Local(deps.get(place.checked_sub(u32::try_from(i).ok()?)?)?)),
     }
 }
 
@@ -251,8 +252,8 @@ struct BootstrapDeclares<'p, 'a> {
 }
 
 impl BootstrapDeclares<'_, '_> {
-    fn canonical(&self, i: usize) -> usize {
-        self.shapes.representative(i).expect("missing bootstrap shape row").0
+    fn canonical(&self, i: usize) -> Option<usize> {
+        Some(self.shapes.representative(i)?.0)
     }
 
     /// Finish the escape scan before interning even the first body. A later
@@ -277,7 +278,7 @@ impl BootstrapDeclares<'_, '_> {
         }
         for (i, f) in self.program.functions.iter().enumerate() {
             let body = f.func.view();
-            let deps = self.view.fn_emit_view(WorldFnId(i as u32))?.air_deps;
+            let deps = self.view.fn_emit_view(WorldFnId(u32::try_from(i).ok()?))?.air_deps;
             let mut mark = |reference: RefId| {
                 let rec = body.refs.get(reference.index())?;
                 if rec.kind == RefKind::Func as u32 {
@@ -315,10 +316,10 @@ impl BootstrapDeclares<'_, '_> {
             } else {
                 // No imports: place p resolves to air_deps[p]. Require the
                 // complete ordered bindings in addition to identical LIR.
-                let deps = self.view.fn_emit_view(WorldFnId(i as u32))?.air_deps;
+                let deps = self.view.fn_emit_view(WorldFnId(u32::try_from(i).ok()?))?.air_deps;
                 self.shapes.push_lowered(abi, f.func.verified(), deps, |first| {
-                    let row = self.view.fn_emit_view(WorldFnId(first as u32))?;
-                    Some((functions[first].func.verified(), row.air_deps))
+                    let row = self.view.fn_emit_view(WorldFnId(u32::try_from(first).ok()?))?;
+                    Some((functions.get(first)?.func.verified(), row.air_deps))
                 });
             }
         }
@@ -414,11 +415,11 @@ fn distinct_private_definitions_share_exact_lir_without_source_text() {
         descriptor: Symbol([11; 32]), getter: Symbol([12; 32]),
     };
     with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxX86_64).unwrap(); }
-    assert_eq!(runtime.canonical(0), 0);
-    assert_eq!(runtime.canonical(1), 1);
-    assert_eq!(runtime.canonical(2), 1);
+    assert_eq!(runtime.canonical(0), Some(0));
+    assert_eq!(runtime.canonical(1), Some(1));
+    assert_eq!(runtime.canonical(2), Some(1));
     for index in 3..9 {
-        assert_eq!(runtime.canonical(index), index);
+        assert_eq!(runtime.canonical(index), Some(index));
     }
     let stats = runtime.shapes.stats();
     assert_eq!((stats.nominal_instances, stats.canonical_shapes), (9, 8));
@@ -453,6 +454,9 @@ impl<'s, 'a> TrapSources<'s, 'a> {
         if traps.is_empty() && !view.ops.contains(&Op::Trap.to_byte()) {
             return Ok(None);
         }
+        if view.ops.len() != view.data.len() {
+            return Err(InlineError::Refused { inst: 0, what: "mismatched trap input columns" });
+        }
         let ops = scratch.alloc_slice_copy(view.ops);
         let data = scratch.alloc_slice_copy(view.data);
         let base = self.sources.len();
@@ -486,10 +490,14 @@ impl<'s, 'a> TrapSources<'s, 'a> {
     ) -> Result<Buffer<'s, TrapSource>, InlineError> {
         let mut traps = Buffer::new_in(alloc);
         if !self.origins.is_empty() {
+            if func.ops.len() != func.data.len() {
+                return Err(InlineError::Refused { inst: 0, what: "mismatched trap output columns" });
+            }
             // Walk the actual splice, never the sorted, deduplicated read list.
             // Unsourced and synthetic sinks still consume a layout ordinal.
             restore_traps(&mut func.ops, &mut func.data, &self.origins, |_, ordinal, index| {
                 if let Some(index) = index {
+                    // Every Unreachable origin stores the slot pushed by bind.
                     if let Some(source) = self.sources[index as usize] {
                         traps.push(TrapSource { ordinal, ..*source });
                     }
@@ -535,14 +543,14 @@ impl Bodies for InlineBodies<'_, '_, '_, '_> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
         let runtime = self.runtime;
         let id = runtime.function(from)?;
-        let caller = &runtime.program.functions[id.0 as usize];
-        let rec = caller.func.view().reference(reference);
+        let caller = runtime.program.functions.get(id.0 as usize)?;
+        let rec = caller.func.view().refs.get(reference.index())?;
         if rec.kind != RefKind::Func as u32 {
             return None;
         }
         let deps = runtime.view.fn_emit_view(id)?.air_deps;
         let Binding::Local(to) = resolve_place(caller.foreign, deps, rec.place)? else { return None };
-        let callee = &runtime.program.functions[runtime.canonical(to.0 as usize)];
+        let callee = runtime.program.functions.get(runtime.canonical(to.0 as usize)?)?;
         let view = callee.func.view();
         if !can_inline(view.head.attrs) || !self.policy.admits_body(view) {
             return None;
@@ -584,10 +592,10 @@ impl Names for BootstrapNames<'_, '_> {
             Ok(i) => {
                 let import = &self.imports[i];
                 let id = self.runtime.function(import.source_body)?;
-                let body = &program.functions[id.0 as usize];
+                let body = program.functions.get(id.0 as usize)?;
                 if import.source_ref == ImportedRef::DIRECT_BODY_REF {
-                    let index = self.runtime.canonical(id.0 as usize);
-                    return (kind == RefKind::Func).then_some(Named::Symbol(program.functions[index].symbol));
+                    let index = self.runtime.canonical(id.0 as usize)?;
+                    return (kind == RefKind::Func).then_some(Named::Symbol(program.functions.get(index)?.symbol));
                 }
                 let source = body.func.view().refs.get(import.source_ref.index())?;
                 if source.kind != import.rec.kind {
@@ -603,7 +611,7 @@ impl Names for BootstrapNames<'_, '_> {
             RefKind::Func => {
                 match resolve_place(body.foreign, deps, place)? {
                     Binding::Foreign(name) => Some(Named::C(name)),
-                    Binding::Local(id) => Some(Named::Symbol(program.functions[self.runtime.canonical(id.0 as usize)].symbol)),
+                    Binding::Local(id) => Some(Named::Symbol(program.functions.get(self.runtime.canonical(id.0 as usize)?)?.symbol)),
                 }
             }
             RefKind::Static => {
@@ -862,7 +870,7 @@ impl EmitWorker<'_, '_> {
         let mut arena = HeapArena::new();
         let mut i = self.start;
         while i < self.end {
-            if self.runtime.canonical(i) != i {
+            if self.runtime.canonical(i) != Some(i) {
                 self.records.push(None);
                 i += self.stride;
                 continue;
@@ -887,7 +895,8 @@ fn inline_mid<'s, 'a>(
     // for 128 instructions and scale discretionary work with the original root.
     let policy = InlinePolicy {
         cost_threshold: 64,
-        max_growth: 1024 + (compiled.func.view().len() / 2).min(3072) as u32,
+        max_growth: 1024 + u32::try_from((compiled.func.view().len() / 2).min(3072))
+            .map_err(|_| InlineError::Refused { inst: 0, what: "inline growth overflow" })?,
         ..InlinePolicy::default()
     };
     let bodies = InlineBodies {
@@ -1205,9 +1214,11 @@ fn emit_one<'a>(
     let scratch = arena.alloc();
     let view = runtime.view;
     let program = runtime.program;
-    let compiled = &program.functions[i];
+    let compiled = program.functions.get(i).ok_or_else(|| BootstrapError::Emit(fmt_msg(
+        format_args!("missing LIR function {i}"), alloc,
+    )))?;
     let display_name = compiled.display_name;
-    let row = view.fn_emit_view(WorldFnId(i as u32)).ok_or_else(|| BootstrapError::Emit(fmt_msg(
+    let row = u32::try_from(i).ok().and_then(|id| view.fn_emit_view(WorldFnId(id))).ok_or_else(|| BootstrapError::Emit(fmt_msg(
         format_args!("missing compiled function {i} for `{display_name}`"), alloc,
     )))?;
     let mut names = BootstrapNames {
@@ -1266,7 +1277,7 @@ fn encode_function<'s, 'a>(
             let key = compute_fn_cache_key(
                 COMPILER_CODEGEN_VERSION, target, tier, verified, names, declares, traps, &mut position, scratch,
             ).map_err(|err| BootstrapError::Record(fmt_msg(
-                format_args!("caller positions in `{display_name}`: {err:?}"), alloc,
+                format_args!("function cache key for `{display_name}`: {err:?}"), alloc,
             )))?;
             if let Some(hit) = cache.get(&key, alloc) {
                 // Sync covers the cache, not the allocator inside its result.
@@ -1435,7 +1446,7 @@ mod cache_tests {
 
         fn put(&self, key: &FnCacheKey, bytes: &[u8]) {
             let arena = HeapArena::new();
-            let frame = encode_cache_entry(key, bytes, arena.alloc());
+            let frame = encode_cache_entry(key, bytes, arena.alloc()).unwrap();
             let mut entry = self.0.try_lock().unwrap();
             let slot = entry.stats.stores as usize % 2;
             entry.frames[slot][..frame.len()].copy_from_slice(frame.as_slice());
@@ -1678,7 +1689,7 @@ mod cache_tests {
         let alloc = arena.alloc();
         let record = emit(2, None, alloc);
         let key = FnCacheKey([7; 32]);
-        let mut frame = encode_cache_entry(&key, record.as_slice(), alloc);
+        let mut frame = encode_cache_entry(&key, record.as_slice(), alloc).unwrap();
         assert_eq!(decode_cache_entry(&key, &frame, alloc).unwrap().as_slice(), record.as_slice());
         assert!(decode_cache_entry(&FnCacheKey([8; 32]), &frame, alloc).is_none());
         for end in 0..frame.len() {
@@ -1689,7 +1700,7 @@ mod cache_tests {
             assert!(decode_cache_entry(&key, &frame, alloc).is_none());
             frame[i] ^= 1;
         }
-        let invalid = encode_cache_entry(&key, b"invalid record", alloc);
+        let invalid = encode_cache_entry(&key, b"invalid record", alloc).unwrap();
         assert!(decode_cache_entry(&key, &invalid, alloc).is_none());
     }
 }
@@ -1742,7 +1753,9 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     // Inlining can read a later callee before its own emission turn. Check the
     // split AIR/LIR trap facts and symbol directory before exposing any body.
     for (i, f) in program.functions.iter().enumerate() {
-        let id = WorldFnId(i as u32);
+        let id = WorldFnId(u32::try_from(i).map_err(|_| BootstrapError::Emit(fmt_msg(
+            format_args!("function index {i} exceeds u32"), alloc,
+        )))?);
         let air = view.air_body(id).ok_or_else(|| BootstrapError::Emit(fmt_msg(
             format_args!("missing AIR row for `{}`", f.display_name), alloc,
         )))?;
@@ -1807,12 +1820,16 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         // Invert the stripe in original WorldFnId order. This also selects
         // exactly the first serial diagnostic when several bodies fail.
         for i in base..end {
-            if runtime.canonical(i) != i {
+            let canonical = runtime.canonical(i).ok_or_else(|| BootstrapError::Emit(fmt_msg(
+                format_args!("missing shape for function {i}"), alloc,
+            )))?;
+            if canonical != i {
                 continue;
             }
             let offset = i - base;
             let lane = &mut workers[offset % stride];
-            let result = lane.records[offset / stride].take().expect("missing emitted record");
+            let result = lane.records.get_mut(offset / stride).and_then(|slot| slot.take())
+                .ok_or_else(|| BootstrapError::Emit(fmt_msg(format_args!("missing emitted record {i}"), alloc)))?;
             encoded_records.push(result?);
             let compiled = &program.functions[i];
             symbol_names.push((compiled.symbol, compiled.display_name));
@@ -1875,7 +1892,9 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         });
         for (offset, slot) in checks.iter_mut().enumerate() {
             let idx = first + offset;
-            let record = slot.1.take().expect("missing record validation").map_err(|err| {
+            let record = slot.1.take().ok_or_else(|| BootstrapError::Record(fmt_msg(
+                format_args!("missing validation for record {idx}"), alloc,
+            )))?.map_err(|err| {
                 BootstrapError::Record(fmt_msg(
                     format_args!("read-back verification failed for record {idx}: {err}"),
                     alloc,
@@ -2016,17 +2035,20 @@ struct DataSymbol<'a> {
     writable: bool,
 }
 
-fn image_u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four-byte image field"))
+fn image_u32(bytes: &[u8], at: usize) -> Result<u32, &'static str> {
+    let field = bytes.get(at..).and_then(|tail| tail.get(..4)).ok_or("missing 32-bit image field")?;
+    Ok(u32::from_le_bytes(field.try_into().map_err(|_| "invalid 32-bit image field")?))
 }
 
-fn image_u64(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight-byte image field"))
+fn image_u64(bytes: &[u8], at: usize) -> Result<u64, &'static str> {
+    let field = bytes.get(at..).and_then(|tail| tail.get(..8)).ok_or("missing 64-bit image field")?;
+    Ok(u64::from_le_bytes(field.try_into().map_err(|_| "invalid 64-bit image field")?))
 }
 
 fn image_offset(bytes: &mut [u8], at: usize, value: usize) -> Result<(), &'static str> {
     let value = u32::try_from(value).map_err(|_| "native symbol table exceeds 32-bit offset range")?;
-    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    bytes.get_mut(at..).and_then(|tail| tail.get_mut(..4))
+        .ok_or("missing 32-bit image offset")?.copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
@@ -2039,12 +2061,15 @@ fn elf_section(
     kind: u32,
 ) -> Result<u16, &'static str> using alloc: Alloc<'_> {
     let at = headers.len();
+    if image.len() < names_at || name.len() >= isize::MAX as usize - image.len() {
+        return Err("invalid ELF section name range");
+    }
     headers.resize_with(at + 64, || 0);
     image_offset(headers, at, image.len() - names_at)?;
     headers[at + 4..at + 8].copy_from_slice(&kind.to_le_bytes());
     image.extend_from_slice(name);
     image.push(0);
-    Ok((at / 64) as u16)
+    u16::try_from(at / 64).map_err(|_| "ELF section index overflow")
 }
 
 /// Preserve the linker's non-allocated sections. Extend .shstrtab in place
@@ -2055,23 +2080,40 @@ fn elf_data_symbols(
     rows: &[DataSymbol<'_>],
     identity: &[u8; 16],
 ) -> Result<(), &'static str> using alloc: Alloc<'_> {
-    let phoff = image_u64(image, 32) as usize;
-    let phnum = u16::from_le_bytes([image[56], image[57]]) as usize;
-    let note = (0..phnum).map(|i| phoff + i * 56).find(|&at| image_u32(image, at) == 4)
+    if image.len() < 64 {
+        return Err("truncated ELF header");
+    }
+    let phoff = usize::try_from(image_u64(image, 32)?).map_err(|_| "ELF program offset overflow")?;
+    let phnum = usize::from(u16::from_le_bytes([image[56], image[57]]));
+    let programs = image.get(phoff..).and_then(|tail| tail.get(..phnum * 56))
+        .ok_or("truncated ELF program directory")?;
+    let note = programs.chunks_exact(56).find(|entry| entry.starts_with(&4u32.to_le_bytes()))
         .ok_or("missing ELF build-id PT_NOTE")?;
-    let id = image_u64(image, note + 8) as usize + 16;
-    image[id..id + 16].copy_from_slice(identity);
+    let note_at = usize::try_from(image_u64(note, 8)?).map_err(|_| "ELF note offset overflow")?;
+    if note_at < phoff + programs.len() || image_u64(note, 32)? != 32 {
+        return Err("invalid ELF build-id note range");
+    }
+    let header = image.get(note_at..).ok_or("missing ELF build-id note")?;
+    if image_u32(header, 0)? != 4 || image_u32(header, 4)? != 16 || image_u32(header, 8)? != 3
+        || !header[12..].starts_with(b"GNU\0")
+    {
+        return Err("invalid ELF GNU build-id note");
+    }
+    image.get_mut(note_at..).and_then(|tail| tail.get_mut(16..32))
+        .ok_or("truncated ELF build-id")?.copy_from_slice(identity);
 
-    let shoff = image_u64(image, 40) as usize;
+    let shoff = usize::try_from(image_u64(image, 40)?).map_err(|_| "ELF section offset overflow")?;
     let count = u16::from_le_bytes([image[60], image[61]]);
-    let names = usize::from(u16::from_le_bytes([image[62], image[63]])) * 64;
-    if count >= 0xff00 - 4 || shoff + usize::from(count) * 64 != image.len() {
+    let names_index = u16::from_le_bytes([image[62], image[63]]);
+    let names = usize::from(names_index) * 64;
+    if names_index >= count || count >= 0xff00 - 4 || shoff.checked_add(usize::from(count) * 64) != Some(image.len()) {
         return Err("unexpected ELF section directory");
     }
     let mut headers: Buffer<'_, u8> = Buffer::from_slice_in(&image[shoff..], alloc);
-    let names_at = image_u64(&headers, names + 24) as usize;
-    let names_end = names_at + image_u64(&headers, names + 32) as usize;
-    if names_end.next_multiple_of(8) != shoff {
+    let names_at = usize::try_from(image_u64(&headers, names + 24)?).map_err(|_| "ELF name offset overflow")?;
+    let size = usize::try_from(image_u64(&headers, names + 32)?).map_err(|_| "ELF name size overflow")?;
+    let names_end = names_at.checked_add(size).ok_or("ELF name range overflow")?;
+    if names_at < 64 || names_end.checked_next_multiple_of(8) != Some(shoff) {
         return Err("expected ELF .shstrtab immediately before section headers");
     }
     image.truncate(names_end);
@@ -2093,13 +2135,13 @@ fn elf_data_symbols(
             let mut end = 0u64;
             for row in rows.iter().filter(|row| usize::from(row.writable) == index) {
                 start = start.min(row.home);
-                end = end.max(row.home + row.size.max(1));
+                end = end.max(row.home.checked_add(row.size.max(1)).ok_or("ELF static end overflow")?);
             }
             if end > names_at as u64 {
                 return Err("exported static outside ELF file-backed data");
             }
             let at = usize::from(section) * 64;
-            headers[at + 8] = 2 | index as u8; // SHF_ALLOC, optional SHF_WRITE
+            headers[at + 8] = if index == 0 { 2 } else { 3 }; // SHF_ALLOC, optional SHF_WRITE
             headers[at + 16..at + 24].copy_from_slice(&start.to_le_bytes());
             headers[at + 24..at + 32].copy_from_slice(&start.to_le_bytes());
             headers[at + 32..at + 40].copy_from_slice(&(end - start).to_le_bytes());
@@ -2109,9 +2151,10 @@ fn elf_data_symbols(
 
     // Elf64_Sym[0] is the local, undefined symbol. All subsequent
     // STB_GLOBAL | STT_OBJECT entries refer to the physical data sections.
-    let sym_at = image.len().next_multiple_of(8);
-    let sym_size = (rows.len() + 1) * 24;
-    let str_at = sym_at + sym_size;
+    let sym_at = image.len().checked_next_multiple_of(8).ok_or("ELF symbol alignment overflow")?;
+    let sym_size = (rows.len() + 1).checked_mul(24).ok_or("ELF symbol table size overflow")?;
+    let str_at = sym_at.checked_add(sym_size).ok_or("ELF string offset overflow")?;
+    if str_at >= isize::MAX as usize { return Err("ELF symbol table too large"); }
     image.resize(str_at + 1, 0);
     for (i, row) in rows.iter().enumerate() {
         let at = sym_at + (i + 1) * 24;
@@ -2122,6 +2165,9 @@ fn elf_data_symbols(
         image[at + 6..at + 8].copy_from_slice(&section.to_le_bytes());
         image[at + 8..at + 16].copy_from_slice(&row.home.to_le_bytes());
         image[at + 16..at + 24].copy_from_slice(&row.size.to_le_bytes());
+        if row.name.len() >= isize::MAX as usize - image.len() {
+            return Err("native symbol name exceeds image capacity");
+        }
         image.extend_from_slice(row.name.as_bytes());
         image.push(0);
     }
@@ -2138,7 +2184,8 @@ fn elf_data_symbols(
         headers[at + 32..at + 40].copy_from_slice(&(size as u64).to_le_bytes());
         headers[at + 48] = align;
     }
-    let new_shoff = image.len().next_multiple_of(8);
+    let new_shoff = image.len().checked_next_multiple_of(8).ok_or("ELF section alignment overflow")?;
+    if new_shoff > isize::MAX as usize - headers.len() { return Err("ELF section directory too large"); }
     image.resize(new_shoff, 0);
     image[40..48].copy_from_slice(&(new_shoff as u64).to_le_bytes());
     image[60..62].copy_from_slice(&(symbols + 1).to_le_bytes());
@@ -2167,21 +2214,45 @@ fn macho_data_symbols<R: ExportRunner>(
     let mut sections: [Option<(u8, u64, u64)>; 2] = [None, None];
     let mut ordinal = 0u8;
     let mut cmd = 32usize;
-    for _ in 0..image_u32(image, 16) {
-        let kind = image_u32(image, cmd);
+    let commands_end = cmd.checked_add(image_u32(image, 20)? as usize)
+        .ok_or("Mach-O load command directory overflow")?;
+    if commands_end > image.len() {
+        return Err("truncated Mach-O load command directory");
+    }
+    for _ in 0..image_u32(image, 16)? {
+        if commands_end - cmd < 8 {
+            return Err("truncated Mach-O load command");
+        }
+        let kind = image_u32(image, cmd)?;
+        let size = image_u32(image, cmd + 4)? as usize;
+        let minimum = match kind {
+            0x19 => 72,
+            0x02 | 0x1b => 24,
+            0x0b => 80,
+            0x1d => 16,
+            _ => 8,
+        };
+        if size < minimum || size % 8 != 0 || size > commands_end - cmd {
+            return Err("invalid Mach-O load command length");
+        }
         if kind == 0x19 { // LC_SEGMENT_64
             let segment = &image[cmd + 8..cmd + 24];
             if segment.starts_with(b"__LINKEDIT\0") {
                 linkedit = Some(cmd);
             } else if segment.starts_with(b"__TEXT\0") {
-                text_len = Some(image_u64(image, cmd + 48));
+                text_len = Some(image_u64(image, cmd + 48)?);
             }
-            for i in 0..image_u32(image, cmd + 64) {
+            let count = image_u32(image, cmd + 64)? as usize;
+            if (size - 72) % 80 != 0 || count != (size - 72) / 80 {
+                return Err("truncated Mach-O section directory");
+            }
+            for i in 0..count {
                 ordinal = ordinal.checked_add(1).ok_or("too many Mach-O sections")?;
-                let at = cmd + 72 + i as usize * 80;
+                let at = cmd + 72 + i * 80;
                 let name = &image[at..at + 16];
-                let start = image_u64(image, at + 32);
-                let section = Some((ordinal, start, start + image_u64(image, at + 40)));
+                let start = image_u64(image, at + 32)?;
+                let end = start.checked_add(image_u64(image, at + 40)?).ok_or("Mach-O section overflow")?;
+                let section = Some((ordinal, start, end));
                 if segment.starts_with(b"__DATA_CONST\0") && name.starts_with(b"__const\0") {
                     sections[0] = section;
                 } else if segment.starts_with(b"__DATA\0") && name.starts_with(b"__data\0") {
@@ -2197,7 +2268,10 @@ fn macho_data_symbols<R: ExportRunner>(
         } else if kind == 0x1d {
             signature = Some(cmd);
         }
-        cmd += image_u32(image, cmd + 4) as usize;
+        cmd += size;
+    }
+    if cmd != commands_end {
+        return Err("inconsistent Mach-O load command count");
     }
     let sym = symtab.ok_or("missing Mach-O LC_SYMTAB")?;
     let dysym = dysymtab.ok_or("missing Mach-O LC_DYSYMTAB")?;
@@ -2205,22 +2279,28 @@ fn macho_data_symbols<R: ExportRunner>(
     let link = linkedit.ok_or("missing Mach-O __LINKEDIT")?;
     let text = text_len.ok_or("missing Mach-O __TEXT")?;
     let id = uuid.ok_or("missing Mach-O LC_UUID")?;
-    let start = image_u32(image, sym + 8) as usize;
-    let count = image_u32(image, sym + 12) as usize;
-    let strings = image_u32(image, sym + 16) as usize;
-    let strings_end = strings + image_u32(image, sym + 20) as usize;
-    let undef = image_u32(image, dysym + 24) as usize;
-    let indirect = image_u32(image, dysym + 56) as usize;
-    let indirect_count = image_u32(image, dysym + 60) as usize;
-    if image_u32(image, dysym + 20) != 0 || undef > count
-        || start + count * 16 != indirect || indirect + indirect_count * 4 != strings
-        || strings_end.next_multiple_of(16) != image_u32(image, sig + 8) as usize
+    let start = image_u32(image, sym + 8)? as usize;
+    let count = image_u32(image, sym + 12)? as usize;
+    let strings = image_u32(image, sym + 16)? as usize;
+    let strings_end = strings.checked_add(image_u32(image, sym + 20)? as usize)
+        .ok_or("Mach-O string table overflow")?;
+    let undef = image_u32(image, dysym + 24)? as usize;
+    let indirect = image_u32(image, dysym + 56)? as usize;
+    let indirect_count = image_u32(image, dysym + 60)? as usize;
+    if image_u32(image, dysym + 20)? != 0 || undef > count
+        || start < cmd || strings_end > image.len()
+        || count.checked_mul(16).and_then(|n| start.checked_add(n)) != Some(indirect)
+        || indirect_count.checked_mul(4).and_then(|n| indirect.checked_add(n)) != Some(strings)
+        || strings_end.checked_next_multiple_of(16) != Some(image_u32(image, sig + 8)? as usize)
     {
         return Err("unexpected Mach-O executable symbol table layout");
     }
 
     let insert = start + undef * 16;
-    let shift = rows.len() * 16;
+    let shift = rows.len().checked_mul(16).ok_or("Mach-O symbol table overflow")?;
+    if shift > isize::MAX as usize - strings_end {
+        return Err("Mach-O symbol table too large");
+    }
     let new_strings = strings + shift;
     image_offset(image, sym + 12, count + rows.len())?;
     image_offset(image, sym + 16, new_strings)?;
@@ -2231,17 +2311,21 @@ fn macho_data_symbols<R: ExportRunner>(
     image.as_mut_slice().copy_within(insert..strings_end, insert + shift);
     for i in 0..indirect_count {
         let at = indirect + shift + i * 4;
-        let old = image_u32(image, at);
+        let old = image_u32(image, at)?;
         // INDIRECT_SYMBOL_LOCAL and INDIRECT_SYMBOL_ABS are flags, not rows.
         if old & 0xc000_0000 == 0 && (old as usize) >= undef {
+            if old as usize >= count || old as usize + rows.len() >= 0x4000_0000 {
+                return Err("invalid Mach-O indirect symbol index");
+            }
             image_offset(image, at, old as usize + rows.len())?;
         }
     }
     for (i, row) in rows.iter().enumerate() {
         let (section, lo, hi) = sections[usize::from(row.writable)]
             .ok_or("missing Mach-O static data section")?;
-        let value = macho::BASE + row.home;
-        if value < lo || value + row.size.max(1) > hi {
+        let value = macho::BASE.checked_add(row.home).ok_or("Mach-O static address overflow")?;
+        let end = value.checked_add(row.size.max(1)).ok_or("Mach-O static end overflow")?;
+        if value < lo || end > hi {
             return Err("exported static outside its Mach-O section");
         }
         let at = insert + i * 16;
@@ -2249,21 +2333,28 @@ fn macho_data_symbols<R: ExportRunner>(
         image_offset(image, at, name_offset)?;
         image[at + 4..at + 8].copy_from_slice(&[0x0f, section, 0, 0]); // N_SECT | N_EXT
         image[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        if row.name.len() >= isize::MAX as usize - image.len() {
+            return Err("native symbol name exceeds image capacity");
+        }
         image.extend_from_slice(row.name.as_bytes());
         image.push(0);
     }
-    let end = image.len().next_multiple_of(8);
-    let limit = end.next_multiple_of(16);
-    image.resize(limit, 0);
+    let end = image.len().checked_next_multiple_of(8).ok_or("Mach-O string alignment overflow")?;
+    let limit = end.checked_next_multiple_of(16).ok_or("Mach-O signature alignment overflow")?;
     image_offset(image, sym + 20, end - new_strings)?;
     image_offset(image, sig + 8, limit)?;
+    if limit > isize::MAX as usize { return Err("Mach-O image too large"); }
+    image.resize(limit, 0);
     let signature_len = sign::len(identifier, limit as u64);
-    image_offset(image, sig + 12, signature_len as usize)?;
-    let link_size = limit as u64 + signature_len - image_u64(image, link + 40);
-    image[link + 32..link + 40].copy_from_slice(&link_size.next_multiple_of(macho::PAGE).to_le_bytes());
+    let size = usize::try_from(signature_len).map_err(|_| "Mach-O signature too large")?;
+    image_offset(image, sig + 12, size)?;
+    let signed = (limit as u64).checked_add(signature_len).ok_or("Mach-O signed size overflow")?;
+    let link_size = signed.checked_sub(image_u64(image, link + 40)?).ok_or("invalid __LINKEDIT offset")?;
+    let mapped = link_size.checked_next_multiple_of(macho::PAGE).ok_or("Mach-O segment alignment overflow")?;
+    image[link + 32..link + 40].copy_from_slice(&mapped.to_le_bytes());
     image[link + 48..link + 56].copy_from_slice(&link_size.to_le_bytes());
     image[id..id + 16].copy_from_slice(identity);
-    if !sign::sign_par(image, identifier, text, true, runner) {
+    if !sign::sign_par(image, identifier, text, true, runner).map_err(|_| "Mach-O signing worker failed")? {
         return Err("cannot sign Mach-O after adding data symbols");
     }
     Ok(())

@@ -35,7 +35,9 @@ pub fn bootstrap_crates<'a>(
             continue;
         }
         for dep in consumer.deps.iter() {
-            let producer = &graph.units[dep.unit.index()];
+            let producer = graph.units.get(dep.unit.index()).ok_or_else(|| BootstrapError::UnitGraph(fmt_msg(
+                format_args!("{}: invalid dependency u{}", consumer.name.as_str(), dep.unit.0), alloc,
+            )))?;
             // A binary's edge to its own library supplies no DEP_*.
             if producer.package == consumer.package {
                 continue;
@@ -53,6 +55,9 @@ pub fn bootstrap_crates<'a>(
     }
     let mut result = unit_crates(graph, lock, members, pinned, triple, alloc)
         .map_err(|err| BootstrapError::Units(fmt_msg(format_args!("{err}"), alloc)))?;
+    if result.toolchain > result.crates.len() {
+        return Err(BootstrapError::Units(fmt_msg(format_args!("invalid toolchain crate range"), alloc)));
+    }
     for c in &mut result.crates[..result.toolchain] {
         if let Origin::Toolchain { krate, .. } = c.origin {
             let row = pinned.krate(krate);
@@ -188,7 +193,7 @@ pub fn topo_sort<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Buffer<'a, UnitId>, BootstrapError<'a>> {
     let n = graph.units.len();
-    if n > u32::MAX as usize {
+    if u32::try_from(n).is_err() {
         return Err(BootstrapError::UnitGraph(fmt_msg(
             format_args!("unit count {n} exceeds the scheduler's u32 limit"),
             alloc,
@@ -199,13 +204,19 @@ pub fn topo_sort<'a>(
     let mut builder = DagBuilder::new_in(alloc);
     for i in 0..n {
         let node = builder.add_node(0);
-        assert!(node.0 as usize == i, "DAG node IDs must match unit ordinals");
+        if usize::try_from(node.0) != Ok(i) {
+            return Err(BootstrapError::UnitGraph(fmt_msg(
+                format_args!("scheduler assigned node {} to unit {i}", node.0), alloc,
+            )));
+        }
     }
     let refused = |err: SchedulerError| {
         BootstrapError::UnitGraph(fmt_msg(format_args!("unit scheduling: {err}"), alloc))
     };
     for (i, unit) in graph.units.iter().enumerate() {
-        let dependent = NodeId(i as u32);
+        let dependent = NodeId(u32::try_from(i).map_err(|_| BootstrapError::UnitGraph(fmt_msg(
+            format_args!("unit index {i} exceeds u32"), alloc,
+        )))?);
         for dep in unit.deps.iter() {
             builder.add_edge(NodeId(dep.unit.0), dependent).map_err(refused)?;
         }
@@ -279,8 +290,10 @@ fn cycle_error<'a>(graph: &UnitGraph<'_>) -> BootstrapError<'a> using alloc: All
             if !stuck.is_empty() {
                 stuck.push_str(", ");
             }
-            write!(stuck, "{} ({})", unit.crate_name.as_str(), unit.name.as_str())
-                .expect("formatting into Text cannot fail");
+            stuck.push_str(unit.crate_name.as_str());
+            stuck.push_str(" (");
+            stuck.push_str(unit.name.as_str());
+            stuck.push(')');
         }
     }
     BootstrapError::Cycle(fmt_msg(format_args!("cycle involving units: {stuck}"), alloc))
@@ -328,7 +341,9 @@ pub fn select_target_bin<'a>(
                 if i > 0 {
                     list.push_str(", ");
                 }
-                write!(list, "{pkg}:{name}").expect("formatting into Text cannot fail");
+                list.push_str(pkg);
+                list.push(':');
+                list.push_str(name);
             }
             Err(BootstrapError::NoBinary(fmt_msg(
                 format_args!("multiple binary targets match ({list}); pass -p <package> and/or --bin <name>"),
@@ -360,17 +375,22 @@ pub fn format_closure<'a>(
     selected_bin: Option<UnitId>,
     triple: &str,
     alloc: Alloc<'a>,
-) -> Text<'a> {
+) -> Result<Text<'a>, BootstrapError<'a>> {
     let mut out = Text::new_in(alloc);
+    let failed = |_: core::fmt::Error| BootstrapError::UnitGraph(fmt_msg(
+        format_args!("cannot format unit graph"), alloc,
+    ));
     writeln!(
         out,
         "blaze-bootstrap closure: {} units (target={triple}, resolver={:?})",
         topo.len(),
         graph.resolver
     )
-    .expect("formatting into Text cannot fail");
+    .map_err(failed)?;
     for (pos, &id) in topo.iter().enumerate() {
-        let unit = &graph.units[id.index()];
+        let unit = graph.units.get(id.index()).ok_or_else(|| BootstrapError::UnitGraph(fmt_msg(
+            format_args!("unknown closure unit u{}", id.0), alloc,
+        )))?;
         let marker = if selected_bin == Some(id) { "*" } else { " " };
         let side = if unit.for_host { "host" } else { "target" };
         let kind = unit_kind_label(unit);
@@ -382,21 +402,24 @@ pub fn format_closure<'a>(
             unit.version.as_str(),
             unit.crate_name.as_str(),
         )
-        .expect("formatting into Text cannot fail");
+        .map_err(failed)?;
         match unit.edition.blaze {
             Some(blaze) => out.push_str(blaze.manifest()),
-            None => write!(out, "{}", unit.edition.syntax).expect("formatting into Text cannot fail"),
+            None => write!(out, "{}", unit.edition.syntax).map_err(failed)?,
         }
-        write!(out, ", root={})", unit.root.as_str()).expect("formatting into Text cannot fail");
+        write!(out, ", root={})", unit.root.as_str()).map_err(failed)?;
         if let Some(script) = unit.build_script {
             let effective = if unit.for_host { crate::target::TargetSpec::host_default().triple() } else { triple };
-            let path = script_directory(unit, &graph.units[script.index()], lock, effective, alloc);
-            write!(out, " build-script={path}/output").expect("formatting into Text cannot fail");
+            let producer = graph.units.get(script.index()).ok_or_else(|| BootstrapError::UnitGraph(fmt_msg(
+                format_args!("unknown build script u{}", script.0), alloc,
+            )))?;
+            let path = script_directory(unit, producer, lock, effective, alloc)?;
+            write!(out, " build-script={path}/output").map_err(failed)?;
             // The closure probe precedes toolchain loading. A member macro's
             // dependency can also be instantiated on the WASI side.
             if unit.for_host {
-                let wasm = script_directory(unit, &graph.units[script.index()], lock, blaze_scope::units::MACRO_TARGET, alloc);
-                write!(out, " macro-build-script={wasm}/output").expect("formatting into Text cannot fail");
+                let wasm = script_directory(unit, producer, lock, blaze_scope::units::MACRO_TARGET, alloc)?;
+                write!(out, " macro-build-script={wasm}/output").map_err(failed)?;
             }
         }
         if !unit.deps.is_empty() {
@@ -406,13 +429,13 @@ pub fn format_closure<'a>(
                     out.push_str(", ");
                 }
                 write!(out, "{}=u{:03}", dep.name.as_str(), dep.unit.0)
-                    .expect("formatting into Text cannot fail");
+                    .map_err(failed)?;
             }
             out.push(']');
         }
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 /// Formats a missing-manifest list from `blaze_unit_graph::PartialGraph` for error reporting.
@@ -420,17 +443,22 @@ pub fn format_missing_packages<'a>(
     lock: &Lock<'_>,
     missing: &[LockId],
     alloc: Alloc<'a>,
-) -> Text<'a> {
+) -> Result<Text<'a>, BootstrapError<'a>> {
     let mut out = Text::new_in(alloc);
+    let failed = |_: core::fmt::Error| BootstrapError::UnitGraph(fmt_msg(
+        format_args!("cannot format unit graph"), alloc,
+    ));
     for (i, &id) in missing.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        let pkg = lock.package(id);
+        let pkg = lock.packages.get(id.index()).ok_or_else(|| BootstrapError::UnitGraph(fmt_msg(
+            format_args!("unknown lock package {}", id.index()), alloc,
+        )))?;
         write!(out, "{} {}", pkg.name.as_str(), pkg.version)
-            .expect("formatting into Text cannot fail");
+            .map_err(failed)?;
     }
-    out
+    Ok(out)
 }
 
 fn unit_kind_label(unit: &Unit<'_>) -> &'static str {
@@ -467,7 +495,7 @@ pub struct ExtraCrateEnvs<'a> {
 
 impl<'a> ExtraCrateEnvs<'a> {
     pub fn lookup(&self, krate: usize, name: &str) -> Option<&'a str> {
-        for &(key, value) in self.vars_of(krate).iter().rev() {
+        for &(key, value) in self.vars_of(krate)?.iter().rev() {
             if key == name {
                 return Some(value);
             }
@@ -475,8 +503,8 @@ impl<'a> ExtraCrateEnvs<'a> {
         None
     }
 
-    pub fn vars_of(&self, krate: usize) -> &[(&'a str, &'a str)] {
-        self.by_crate[krate]
+    pub fn vars_of(&self, krate: usize) -> Option<&'a [(&'a str, &'a str)]> {
+        self.by_crate.get(krate).copied()
     }
 }
 
@@ -484,16 +512,19 @@ impl<'a> ExtraCrateEnvs<'a> {
 /// Library and binaries share the same capture, independent of UnitId numbering.
 pub fn script_directory<'a>(
     unit: &Unit<'_>, script: &Unit<'_>, lock: &Lock<'_>, triple: &str, alloc: Alloc<'a>,
-) -> Text<'a> {
+) -> Result<Text<'a>, BootstrapError<'a>> {
+    let package = lock.packages.get(unit.package.index()).ok_or_else(|| BootstrapError::UnitGraph(fmt_msg(
+        format_args!("{}: invalid script package {}", unit.name.as_str(), unit.package.index()), alloc,
+    )))?;
     let mut key = blaze_ids::Hasher::new("blaze-bootstrap script locator 2");
     key.part(triple.as_bytes()).part(crate::target::TargetSpec::host_default().triple().as_bytes());
     key.part(&[u8::from(unit.for_host)]);
     key.part(unit.name.as_bytes()).part(unit.version.as_bytes());
-    key.part(lock.package(unit.package).source_text.as_bytes()).part(script.root.as_bytes());
+    key.part(package.source_text.as_bytes()).part(script.root.as_bytes());
     for feature in script.features.iter() {
         key.part(feature.as_bytes());
     }
-    fmt_msg(format_args!("build/{}", blaze_hex::Hex(&key.finish().0)), alloc)
+    Ok(fmt_msg(format_args!("build/{}", blaze_hex::Hex(&key.finish().0)), alloc))
 }
 
 /// Virtual child of each package, visible through scope's normal include resolver.
@@ -1119,7 +1150,7 @@ fn stage_crates<'a>(
     let mut indexed: StageMap<'a, &'a str, &'a str> = StageMap::new_in(bump);
     let mut inherited: StageMap<'a, &'a str, &'a str> = StageMap::new_in(bump);
     for (key, &local) in workspace.paths.iter() {
-        let name = workspace.packages[key];
+        let name = *workspace.packages.get(key).ok_or_else(|| invalid_manifest("Cargo.toml", bump))?;
         // Path::join preserves the workspace path verbatim, including a leading "./".
         if local.starts_with('/') || local.split('/').any(|part| part == "..") {
             return Err(invalid_manifest("Cargo.toml", bump));
@@ -1198,7 +1229,9 @@ pub fn compute_cli_stage_envs<'a>(
         let mut pending: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
         pending.extend_from_slice(spec.root_crates);
         while let Some(name) = pending.pop() {
-            let krate = &crates[name];
+            let krate = crates.get(name).ok_or_else(|| BootstrapError::Layout(fmt_msg(
+                format_args!("missing CLI stage dependency {name}"), bump.alloc(),
+            )))?;
             if closure.insert(name, krate.digest).is_none() {
                 for &(edge, _) in krate.edges {
                     pending.push(edge);
@@ -1209,16 +1242,20 @@ pub fn compute_cli_stage_envs<'a>(
             hash.part(b"crate").part(name.as_bytes()).part(&digest.0);
         }
         for &file in spec.cli_driver_files {
-            if !drivers.contains_key(file) {
+            let digest = if let Some(&stored) = drivers.get(file) {
+                stored
+            } else {
                 let mut driver = StageHasher::new();
                 let source = fs.read_file(file)?;
                 driver.part(b"blaze-cli driver source").part(&source);
-                drivers.insert(file, driver.finalize());
-            }
-            hash.part(b"driver").part(file.as_bytes()).part(&drivers[file].0);
+                let digest = driver.finalize();
+                drivers.insert(file, digest);
+                digest
+            };
+            hash.part(b"driver").part(file.as_bytes()).part(&digest.0);
         }
         let mut hex = [0u8; 64];
-        let value = blaze_hex::encode_into(&hash.finalize().0, &mut hex).expect("two digits per byte");
+        let value = blaze_hex::encode_array_str(&hash.finalize().0, &mut hex);
         vars.push((spec.env_var, bump.alloc_str(value)));
     }
     Ok(StageEnvTable { vars: vars.into_bump_slice() })
