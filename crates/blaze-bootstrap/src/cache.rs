@@ -130,6 +130,7 @@ where
             Os::MacOs => 0,
             Os::Linux => 1,
             Os::Device => 2,
+            Os::Windows => 3,
         }])
         .part(&machine.features.to_le_bytes())
         .part(&[match tier {

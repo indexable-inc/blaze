@@ -955,10 +955,7 @@ pub(crate) fn by_item_key<'s, 'b, V>(
     map: &'s HashMap<ItemKey, V, Alloc<'_>>,
     alloc: Alloc<'b>,
 ) -> GuardedVec<'b, (&'s ItemKey, &'s V)> {
-    let mut rows = GuardedVec::<(&ItemKey, &V)>::with_capacity_in(map.len(), alloc);
-    for row in map.iter() {
-        rows.push(row);
-    }
+    let mut rows = GuardedVec::from_iter_in(map.iter(), alloc);
     rows.sort_unstable_by_key(|&(key, _)| *key);
     rows
 }
@@ -1134,12 +1131,10 @@ impl<'a> CrateNames<'a> {
         // Bounded by expansion count + 1 so even a malformed cycle cannot loop forever (rule 18).
         for _ in 0..=self.expansions.len() {
             let (_, outline) = self.outline_at(at).ok_or("missing enclosing declaration outline")?;
-            let entry = usize::try_from(idx.0)
-                .ok()
-                .and_then(|i| outline.items().get(i))
-                .ok_or("missing enclosing declaration outline")?;
+            let entry = outline.items().get(idx.at()).ok_or("missing enclosing declaration outline")?;
             if let Some(parent) = entry.parent {
-                return Ok(matches!(outline.item(parent).detail, blaze_surface::ItemDetail::ExternBlock { .. }).then_some((at, parent)));
+                let block = outline.items().get(parent.at()).ok_or("missing enclosing declaration outline")?;
+                return Ok(matches!(block.detail, blaze_surface::ItemDetail::ExternBlock { .. }).then_some((at, parent)));
             }
             let At::Expansion(call) = at else {
                 return Ok(None);
@@ -1355,17 +1350,9 @@ impl<'a> Names<'a> {
         Some(Place { krate, at: *at, item: text.item })
     }
 
-    /// The text rows of `krate` in key order, including each item's source location.
-    pub fn item_rows(&self, krate: usize) -> GuardedVec<'a, (&ItemKey, &(ItemText<'a>, At))> {
-        match self.crates.get(krate) {
-            Some(c) => by_item_key(&c.tables.texts, self.alloc),
-            None => GuardedVec::<(&ItemKey, &(ItemText<'a>, At))>::new_in(self.alloc),
-        }
-    }
-
     /// Every item with text of `krate` in key order: its key, its module, its place.
     pub fn items(&self, krate: usize) -> impl Iterator<Item = (ItemKey, ItemKey, Place)> + '_ {
-        self.item_rows(krate).into_iter()
+        self.crates.get(krate).into_iter().flat_map(move |&c| by_item_key(&c.tables.texts, self.alloc))
             .map(move |(&key, (text, at))| (key, text.module, Place { krate, at: *at, item: text.item }))
     }
 
@@ -9080,7 +9067,10 @@ impl<'a, 'w> EagerDriver<'_, 'a, 'w> {
                 (None, _, _) | (Some(_), Some(_), _) | (Some(_), None, Some(_)) => None,
             };
             let which = name.and_then(BuiltinFn::of_library);
-            let is_shadowed = which.is_some() && name.map_or(false, self.shadowed);
+            let is_shadowed = match (which, name) {
+                (Some(_), Some(name)) => (self.shadowed)(name),
+                _ => false,
+            };
             let which = match (which, is_shadowed) {
                 (Some(which), false) => which,
                 (why_which, _) if self.opaque_template => {
