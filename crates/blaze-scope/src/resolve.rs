@@ -67,7 +67,7 @@ use crate::task::{
     CallSrc, Cfg, Files, Fragment, FragmentTokens, ImplSrc,
     ItemText, LangSrc, Loc, LowerCx, LowerNote, Lowered, MacroBody, MacroSrc, Member, ModMade, Par,
     PreludeImport, RootInput, RootNote, RootPlan, Tree, Variant, Where,
-    crate_root, crate_tools, file_attrs, file_enables_feature, lower, lower_in, walk,
+    crate_root, crate_tools, file_attrs, file_enables_feature, lower, lower_in, walk_with_dirs,
 };
 use crate::task::joined;
 use crate::task::ExpandPart;
@@ -86,6 +86,14 @@ use crate::prepares::{Kept, Prepares};
 /// Where a crate's texts come from: the caller reads them (from disk, the store, a test's
 /// table). Called from the fill's threads at once, for the files a macro's `mod x;` names.
 pub trait SourceTexts<'a> {
+    /// Optional inventory for a Blaze crate. Paths are relative to the directory
+    /// containing the root file, with one optional layout prefix `src/` (use
+    /// `src/src/x.rs` for a child under a literal `src` directory). Omit the root.
+    /// The resolver reads selected files through [`Self::source`] in its usual path space.
+    fn dir_modules(&self, _krate: usize, _root: &str) -> Result<Option<&'a [&'a str]>, Unread<'a>> {
+        Ok(None)
+    }
+
     /// A TABLE's text of the file at `path` (absolute, `/`-separated, without `.` or `..`) of
     /// the crate at `krate` (its index in the inputs), or `None` when the table has no such
     /// file: the form for a source that cannot fail to read (a test's table, the toolchain's
@@ -311,9 +319,16 @@ pub struct CrateInput<'a> {
     pub script: Option<OutputsRef<'a>>,
 }
 
-/// A file of a crate, read and outlined once.
+#[derive(Debug, Clone, Copy)]
+enum SourceKind {
+    Physical,
+    Directory,
+}
+
+/// A file of a crate or the empty outline of a directory-only module.
 #[derive(Debug)]
 pub struct SourceFile<'a> {
+    kind: SourceKind,
     /// Its path in the caller's path space (blaze-world's `/<tree>/...`): what the solve reads
     /// it by, never what a record holds.
     pub path: &'a str,
@@ -831,7 +846,11 @@ pub enum NamesError<'a> {
     /// A file of `krate` (its root, or one a `mod` names) could not be read: neither its text
     /// nor its absence is known ([`Found::Unknown`]), so no names are made from a guess.
     SourceUnread { krate: &'a str, error: Unread<'a> },
-    /// The walk kept finding files past [`MOST_WALKS`] passes.
+    /// Invalid or conflicting paths in the crate's source inventory.
+    DirModules { krate: &'a str, error: blaze_surface::DirModuleError<'a> },
+    /// Reachability depends on a cycle of implicit file claims.
+    ClaimCycle { krate: &'a str },
+    /// The walk kept finding files or changing claims past [`MOST_WALKS`] passes.
     WalkUnbounded { krate: &'a str },
     OutlineWorker { krate: &'a str, path: &'a str, why: &'a str },
     OutlineCount { krate: &'a str, files: usize, outlines: usize },
@@ -873,8 +892,10 @@ impl fmt::Display for NamesError<'_> {
             }
             NamesError::RootNotRead { krate, path } => write!(f, "crate `{krate}`: its root file {path} is not read"),
             NamesError::SourceUnread { krate, error } => write!(f, "crate `{krate}`: {error} (D193 point 5: an unread file is no absent one)"),
+            NamesError::DirModules { krate, error } => write!(f, "crate `{krate}`: directory modules: {error:?}"),
+            NamesError::ClaimCycle { krate } => write!(f, "crate `{krate}`: cyclic directory module path claims"),
             NamesError::WalkUnbounded { krate } => {
-                write!(f, "crate `{krate}`: the module walk found new files past {MOST_WALKS} passes")
+                write!(f, "crate `{krate}`: the module walk did not stabilize in {MOST_WALKS} passes")
             }
             NamesError::OutlineWorker { krate, path, why } => write!(f, "crate `{krate}`: outlining `{path}`: {why}"),
             NamesError::OutlineCount { krate, files, outlines } => write!(f, "crate `{krate}`: {files} module files yielded {outlines} outlines"),
@@ -1780,6 +1801,15 @@ fn variant_answer<'v>(variants: impl IntoIterator<Item = Variant<&'v str>>, ns: 
 /// ([`ReadTree::of`]) for every held body's solve to find the crate's files in place.
 type FileIndex<'a> = HashMap<&'a str, u32, Alloc<'a>>;
 
+impl<'a> SourceFile<'a> {
+    /// Directory outlines have IDs for lowering, but no physical lookup key.
+    fn index_physical(&self, index: &mut FileIndex<'a>, id: u32) {
+        if let SourceKind::Physical = self.kind {
+            index.insert(self.path, id);
+        }
+    }
+}
+
 /// A crate's files: a list by index and an index by path. A body solve's set starts from its
 /// finished crate's files read in place (`base`, indices `0..base.len()`, found through
 /// `base_index`, [`FileSet::over`]): a body copies none of them, and adds only a file one of
@@ -1809,7 +1839,7 @@ impl<'a> FileSet<'a> {
             .filter(|&i| i != u32::MAX)
             .ok_or(TreeRecordError::TooLong { what: "crate files" })?;
         self.files.push(file);
-        self.index.insert(file.path, at);
+        file.index_physical(&mut self.index, at);
         Ok(at)
     }
 
@@ -1858,6 +1888,7 @@ fn file_of<'a>(path: &'a str, text: &'a str, outlined: Outline<'a>, from: &str, 
     // With no package prefix the reader's spelling is already the diagnostic path.
     let shown = if from.trim_end_matches('/').is_empty() { path } else { package.as_str() };
     alloc.alloc_val(SourceFile {
+        kind: SourceKind::Physical,
         path, package, shown, contents, outline: outlined,
         #[cfg(feature = "records")]
         record_paths: None,
@@ -1926,7 +1957,7 @@ fn record_paths<'a>(files: &'a [&'a SourceFile<'a>], bump: Bump<'a>) -> Result<&
     // Standalone hosts built from CrateNames have no shared snapshot.
     let mut paths = FileIndex::with_capacity_in(files.len(), bump.alloc());
     for (file, i) in files.iter().zip(0u32..) {
-        paths.insert(file.path, i);
+        file.index_physical(&mut paths, i);
     }
     Ok(bump.alloc_val(paths))
 }
@@ -2078,13 +2109,21 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let cfg = Cfg::from_atoms(input.cfg, alloc).with_blaze_edition(input.implicit.std.blaze_edition());
     let mut notes: GuardedVec<'a, NamesNote<'a>> = GuardedVec::new_in(alloc);
 
+    // Rust 2024 and Blaze share syntax. Only the package's Blaze edition opts in.
+    let inventory = if input.implicit.std.blaze_edition().is_some_and(edition::BlazeEdition::allows_dir_modules) {
+        sources.dir_modules(index, input.root)
+            .map_err(|error| NamesError::SourceUnread { krate: input.name, error })?
+    } else {
+        None
+    };
     // A one-group solve handed the module tree record reads, outlines and lowers its members'
     // files alone (tree_record.rs); every other solve walks the files from the root.
     let held_tree = par.names_members().and_then(|m| m.tree.map(|b| (m, aligned(b, bump))));
     // A member that moved the tree (its walk rows, `mod` lines or exports are not the record's,
     // or it is in no row) makes the tree again from the files, as the record's inputs moved:
     // the solve's `tree_record` is then the new one.
-    let from_record = match held_tree {
+    // A record's written mod rows cannot attest that no new sibling appeared.
+    let from_record = match held_tree.filter(|_| inventory.is_none()) {
         Some((members, bytes)) => from_tree_record(graph, input, id, index, edition, &cfg, built, sources, par, members, bytes, &opts, &mut notes, bump)?,
         None => None,
     };
@@ -2093,7 +2132,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     }
     let prepared = match from_record {
         Some(prepared) => prepared,
-        None => walked_files(graph, input, id, index, edition, &cfg, built, sources, par, &opts, &mut notes, bump)?,
+        None => walked_files(graph, input, id, index, edition, &cfg, built, sources, inventory, par, &opts, &mut notes, bump)?,
     };
     let Prepared { set, tree, mut low, listed, root_attrs, root_bytes, record, cfg_version } = prepared;
     let root_key = tree.modules.first().ok_or(NamesError::TreeRecord {
@@ -2708,7 +2747,7 @@ impl<'a> ReadTree<'a> {
         let mut files: FileIndex<'a> = HashMap::new_in(alloc);
         u32::try_from(c.files.len()).map_err(|_| TreeRecordError::TooLong { what: "crate files" })?;
         for (f, i) in c.files.iter().zip(0u32..) {
-            files.insert(f.path, i);
+            f.index_physical(&mut files, i);
         }
         let files: &'a FileIndex<'a> = bump.alloc_val(files);
         Ok(ReadTree { names: c, record: TreeRecord::read(c.tree_record, alloc)?, files })
@@ -3489,6 +3528,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     cfg: &Cfg<'a, 'a>,
     built: &Built<'_, 'a>,
     sources: &S,
+    inventory: Option<&'a [&'a str]>,
     par: &P,
     opts: &ResolveOpts<'a>,
     notes: &mut GuardedVec<'a, NamesNote<'a>>,
@@ -3518,14 +3558,46 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     };
     let cfg = cfg_with_version.as_ref().unwrap_or(cfg);
     let root_dir = containing_dir(input.root);
+    let mut dirs = inventory.map(|paths| crate::dir_modules::DirWalk::new(root_dir, paths, bump));
     let mut tried = guard(Set::<&'a str>::new(), alloc);
     let mut walked = None;
     for _ in 0..MOST_WALKS {
         par.names_part(crate::task::NamesPart::Walk);
-        let tree = walk(&set, cfg, input.key, input.name, root_file, root_dir, edition, bump);
+        if let Some(dirs) = &mut dirs {
+            dirs.begin_walk();
+        }
+        let tree = walk_with_dirs(&set, cfg, input.key, input.name, root_file, root_dir, edition, bump, dirs.as_mut());
+        // A later module can reserve a sibling or ancestor's candidate. Rebuild
+        // those edges before probing any files from the provisional walk.
+        use crate::dir_modules::ClaimStatus;
+        let claims = dirs.as_mut().map(|dirs| dirs.stabilize());
+        if matches!(claims, Some(ClaimStatus::Changed)) {
+            continue;
+        }
         par.names_part(crate::task::NamesPart::Outline);
+        let previous_len = set.files.len();
         let read = with alloc = alloc {
             let mut read = guard(Vec::new(), alloc);
+            if let Some(dirs) = &mut dirs {
+                for (target, source) in dirs.pending.iter() {
+                    let path = keep(target, bump);
+                    if source.is_none() {
+                        let empty = outline_with_defaults("", edition, Bodies::Skipped, defaults, alloc);
+                        let directory = file_of(path, "", empty, input.shown_from, bump);
+                        directory.kind = SourceKind::Directory;
+                        let id = set.add(directory)
+                            .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
+                        dirs.synthetic.insert(path, id);
+                        continue;
+                    }
+                    if !tried.0.insert(path) {
+                        return Err(unread(Unread { path, why: &"inventory path already probed but absent" }));
+                    }
+                    let text = sources.source(index, path).known().map_err(unread)?
+                        .ok_or_else(|| unread(Unread { path, why: &"inventory file missing" }))?;
+                    read.0.push((path, text));
+                }
+            }
             for path in tree.missing.iter() {
                 if set.find(path).is_some() || tried.0.contains(path.as_str()) {
                     continue;
@@ -3540,6 +3612,14 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
         };
         let read = read.0.as_slice();
         if read.is_empty() {
+            if set.files.len() != previous_len {
+                continue;
+            }
+            // A still-unread module may break a provisional cycle by
+            // independently claiming one participant.
+            if matches!(claims, Some(ClaimStatus::Cycle)) {
+                return Err(NamesError::ClaimCycle { krate: input.name });
+            }
             walked = Some(tree);
             break;
         }
@@ -3554,6 +3634,9 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
         }
     }
     let tree = walked.ok_or(NamesError::WalkUnbounded { krate: input.name })?;
+    if let (Some(dirs), Some(paths)) = (&dirs, inventory) {
+        dirs.validate(paths).map_err(|error| NamesError::DirModules { krate: input.name, error })?;
+    }
 
     // Each walked module's own text, lowered.
     par.stage(crate::task::Stage::Lower);
@@ -3568,7 +3651,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let attrs = file_attrs(cfg, &root.outline, root.text, alloc);
     let recursion_limit = effective_recursion_limit(input.name, &attrs)?;
     let tools = crate_tools(&attrs, alloc);
-    let mut low = lower_modules(input.key, input.implicit, graph.sysroot().bstd == Some(id), edition, cfg, &tools, &set, &tree, listed, notes, par, opts, None, sources.attr_order(), bump)
+    let mut low = lower_modules(input.key, input.implicit, graph.sysroot().bstd == Some(id), edition, cfg, &tools, &set, &tree, dirs.as_ref(), listed, notes, par, opts, None, sources.attr_order(), bump)
         .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
     let root_attrs = RootAttrs {
         no_std: attrs.no_std,
@@ -3838,7 +3921,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
     };
     // The members' notes are kept only when the record holds: a tree made again notes its own.
     let mut own_notes = GuardedVec::<NamesNote<'a>>::new_in(alloc);
-    let mut low = lower_modules(input.key, input.implicit, graph.sysroot().bstd == Some(id), edition, cfg, &tools, &set, &tree, listed, &mut own_notes, par, opts, Some(at), sources.attr_order(), bump)
+    let mut low = lower_modules(input.key, input.implicit, graph.sysroot().bstd == Some(id), edition, cfg, &tools, &set, &tree, None, listed, &mut own_notes, par, opts, Some(at), sources.attr_order(), bump)
         .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
     // CrateRootView::read verified strict (name, key) order.
     let exports = GuardedVec::from_iter_in(stored_view.macro_exports(), alloc);
@@ -3848,7 +3931,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
     if !defining.is_empty() {
         // Their macro table rows alone: their scopes, notes and calls are their records'.
         let mut dropped = GuardedVec::<NamesNote<'a>>::new_in(alloc);
-        let outside = lower_modules(input.key, input.implicit, graph.sysroot().bstd == Some(id), edition, cfg, &tools, &set, &tree, listed, &mut dropped, par, opts, Some(defining), sources.attr_order(), bump)
+        let outside = lower_modules(input.key, input.implicit, graph.sysroot().bstd == Some(id), edition, cfg, &tools, &set, &tree, None, listed, &mut dropped, par, opts, Some(defining), sources.attr_order(), bump)
             .map_err(|error| NamesError::TreeRecord { krate: input.name, error })?;
         let found = with alloc = alloc {
             macros_by_module(&outside.tables.macros)
@@ -4049,6 +4132,7 @@ fn lower_modules<'a, P: Par>(
     tools: &[&'a str],
     set: &FileSet<'a>,
     tree: &Tree<'a, 'a>,
+    dirs: Option<&crate::dir_modules::DirWalk<'a, 'a>>,
     listed: Option<&'a [ProcExport<'a>]>,
     notes: &mut impl Extend<NamesNote<'a>>,
     par: &P,
@@ -4160,6 +4244,11 @@ fn lower_modules<'a, P: Par>(
         for (&i, part) in at.iter().zip(parts) {
             let mut part = part.ok_or(TreeRecordError::Malformed { what: "lowering batch index" })?;
             let m = tree.modules.get(i).ok_or(TreeRecordError::Malformed { what: "lowered module index" })?;
+            // Discovery is shared across the walk. Keep worker scratch local.
+            if let Some(children) = dirs.and_then(|d| d.children.get(&i)) {
+                part.lower_with_dir_modules(children.iter().copied(), |child| child)
+                    .map_err(|_| TreeRecordError::TooLong { what: "implicit child positions" })?;
+            }
             if is_bstd
                 && m.name.is_some_and(crate::graph::is_blaze_prelude)
                 && m.parent.and_then(|p| tree.modules.get(p)).is_some_and(|p| p.parent == Some(0) && p.name == Some("prelude"))

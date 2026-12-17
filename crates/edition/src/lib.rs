@@ -209,6 +209,13 @@ impl Edition {
         }
     }
 
+    /// Whether a directory inventory can supply child modules without explicit `mod` items.
+    pub fn allows_dir_modules(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
     /// Whether `pub fn` infers unambiguous field views, lifetimes and `Result<T, _>` error unions.
     pub const fn allows_pub_signature_inference(self) -> bool {
         match self {
@@ -608,6 +615,13 @@ impl BlazeEdition {
         }
     }
 
+    /// See [`Edition::allows_dir_modules`].
+    pub fn allows_dir_modules(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
     /// See [`Edition::allows_pub_signature_inference`].
     pub const fn allows_pub_signature_inference(self) -> bool {
         match self {
@@ -928,6 +942,14 @@ impl PackageEdition {
         match self.blaze {
             Some(blaze) => blaze.forces_witness_diagnostics(),
             None => self.syntax.forces_witness_diagnostics(),
+        }
+    }
+
+    /// See [`Edition::allows_dir_modules`].
+    pub fn allows_dir_modules(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_dir_modules(),
+            None => self.syntax.allows_dir_modules(),
         }
     }
 
@@ -1581,6 +1603,7 @@ mod blaze_edition_tests {
     #[test]
     fn only_blaze_editions_enable_language_capabilities() -> Result<(), NoEdition> {
         for syntax in Edition::iter() {
+            assert!(!syntax.allows_dir_modules(), "{syntax:?}");
             assert!(!syntax.allows_pub_signature_inference(), "{syntax:?}");
             assert!(!syntax.unifies_const_comptime_params(), "{syntax:?}");
             assert!(!syntax.allows_pattern_widening(), "{syntax:?}");
@@ -1591,6 +1614,7 @@ mod blaze_edition_tests {
             assert!(!syntax.unifies_callable_effects(), "{syntax:?}");
         }
         for blaze in BlazeEdition::ALL {
+            assert!(blaze.allows_dir_modules(), "{blaze:?}");
             assert!(blaze.allows_pub_signature_inference(), "{blaze:?}");
             assert!(blaze.unifies_const_comptime_params(), "{blaze:?}");
             assert!(blaze.allows_pattern_widening(), "{blaze:?}");
@@ -1603,6 +1627,7 @@ mod blaze_edition_tests {
         for manifest in ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"] {
             let package = PackageEdition::of_manifest(manifest)?;
             let enabled = package.is_blaze();
+            assert_eq!(package.allows_dir_modules(), enabled, "{package:?}");
             assert_eq!(package.allows_pub_signature_inference(), enabled, "{package:?}");
             assert_eq!(package.unifies_const_comptime_params(), enabled, "{package:?}");
             assert_eq!(package.allows_pattern_widening(), enabled, "{package:?}");

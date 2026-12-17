@@ -461,6 +461,7 @@ pub struct ScopeSummary {
 }
 
 /// Runs deterministic offline name resolution with caller-supplied file scheduling.
+/// Blaze crates also read the source provider's [directory inventory](SourceTexts::dir_modules).
 pub fn resolve_workspace<'a, S: SourceTexts<'a>, P: Par>(
     crates: &'a UnitCrates<'a>,
     sources: &S,

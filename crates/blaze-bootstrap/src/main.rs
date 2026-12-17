@@ -45,7 +45,7 @@ use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutP
 use blaze_manifest::lock::Lock;
 use blaze_own::blaze_int::idx as index;
 use blaze_own::{Alloc, Bump, DropWith, Heap, HeapArena, LinearGuard, cap};
-use blaze_pack::{PackView, SourceId};
+use blaze_pack::{Mode, PackView, SourceId};
 use blaze_scope::GuardedString;
 use blaze_scope::crate_env::CrateEnv;
 use blaze_scope::resolve::{Found, SourceTexts, Unread};
@@ -775,26 +775,7 @@ fn capture_tree<'a>(
         }
     }
     let excluded: &'a [&'a str] = bump.alloc_slice_copy(exclusions.as_slice());
-    let mut pending = LinearGuard::new(cap::Vec::<&'a str>::new(), |v| v.drop_in_bump());
-    with alloc = alloc { pending.push(""); }
-    let mut rows = LinearGuard::new(cap::Vec::<(&'a str, bool)>::new(), |v| v.drop_in_bump());
-    while let Some(dir) = pending.pop() {
-        for &(name, directory) in tree.list_dir(dir)? {
-            let path: &'a str = if dir.is_empty() { name } else { bump.alloc_str(&format!("{dir}/{name}")) };
-            if excluded.iter().any(|&output| path == output) {
-                continue;
-            }
-            // Creating parents of --out must not change the tree. Still walk
-            // them so every sibling of the executable contributes its bytes.
-            if !directory || !excluded.iter().any(|&output| overlaps_output(path, output)) {
-                with alloc = alloc { rows.push((path, directory)); }
-            }
-            if directory {
-                with alloc = alloc { pending.push(path); }
-            }
-        }
-    }
-    rows.sort_unstable();
+    let rows = tree_rows(tree, excluded)?;
     let mut key = Hasher::new("blaze-bootstrap capture tree 1");
     let mut files = LinearGuard::new(cap::Vec::<(&'a str, &'a [u8])>::new(), |v| v.drop_in_bump());
     for &(path, directory) in rows.iter() {
@@ -808,6 +789,34 @@ fn capture_tree<'a>(
         }
     }
     Ok((ScriptInputs { digest: key.finish(), excluded }, bump.alloc_slice_copy(files.as_slice())))
+}
+
+// Share the checked directory walk with source discovery, which needs only names.
+fn tree_rows<'a>(
+    tree: &StageWorkspace<'_, 'a>, excluded: &[&str],
+) -> Result<Buffer<'a, (&'a str, bool)>, BootstrapError<'a>> {
+    let bump = tree.bump;
+    let mut pending: Buffer<'a, &'a str> = Buffer::new_in(bump.alloc());
+    pending.push("");
+    let mut rows = Buffer::new_in(bump.alloc());
+    while let Some(dir) = pending.pop() {
+        for &(name, directory) in tree.list_dir(dir)? {
+            let path: &'a str = if dir.is_empty() { name } else { bump.alloc_str(&format!("{dir}/{name}")) };
+            if excluded.iter().any(|&output| path == output) {
+                continue;
+            }
+            // Creating parents of --out must not change the tree. Still walk
+            // them so every sibling of the executable contributes its bytes.
+            if !directory || !excluded.iter().any(|&output| overlaps_output(path, output)) {
+                rows.push((path, directory));
+            }
+            if directory {
+                pending.push(path);
+            }
+        }
+    }
+    rows.sort_unstable();
+    Ok(rows)
 }
 
 fn graph_unit<'g, 'a>(
@@ -972,6 +981,9 @@ fn require_stage_input(path: &Path, directory: bool) -> io::Result<()> {
     let kind = fs::symlink_metadata(path.components().as_path())?.file_type();
     if directory && !kind.is_dir() {
         return Err(io::Error::other("expected a directory, refusing links and special files"));
+    }
+    if !directory && kind.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
     }
     if !directory && !kind.is_file() {
         return Err(io::Error::other("expected a regular file, refusing links and special files"));
@@ -1590,9 +1602,24 @@ impl<'a> OfflineTexts<'a> {
         if !blaze_expand::is_root_relative(name) {
             return Found::Unknown(self.unread(path, String::from("invalid offline source path")));
         }
-        match stage_bytes(&dir.join(name)) {
+        let file = dir.join(name);
+        // A directory can supply children but has no module body. Only
+        // the non-following metadata probe can establish absence.
+        #[cfg(mblaze)]
+        match jit::stage_input(file.as_os_str()) {
+            Ok(jit::StageInput::Missing) | Ok(jit::StageInput::Directory) => return Found::Absent,
+            Ok(jit::StageInput::File) => {}
+            Err(why) => return Found::Unknown(self.unread(path, why)),
+        }
+        #[cfg(not(mblaze))]
+        if let Err(err) = require_stage_input(&file, false) {
+            if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory) {
+                return Found::Absent;
+            }
+            return Found::Unknown(self.unread(path, format!("{err}")));
+        }
+        match fs::read(&file) {
             Ok(bytes) => Found::Known(self.bump.alloc_slice_copy(&bytes)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Found::Absent,
             Err(err) => Found::Unknown(self.unread(path, format!("{err}"))),
         }
     }
@@ -1618,6 +1645,62 @@ impl<'a> OfflineTexts<'a> {
 }
 
 impl<'a> SourceTexts<'a> for OfflineTexts<'a> {
+    fn dir_modules(&self, krate: usize, root: &str) -> Result<Option<&'a [&'a str]>, Unread<'a>> {
+        let Some((mount, place)) = self.places.get(krate) else {
+            return Err(self.unread(root, format!("no offline source for crate {krate}")));
+        };
+        let Some(relative) = root.strip_prefix(mount.as_str()).filter(|p| blaze_expand::is_root_relative(p)) else {
+            return Err(self.unread(root, String::from("invalid offline crate root")));
+        };
+        let (parent, entry) = relative.rsplit_once('/').unwrap_or(("", relative));
+        let scratch = HeapArena::new();
+        let mut files: Buffer<'_, &'a str> = Buffer::new_in(scratch.alloc());
+        // Discovery strips one layout prefix. Preserve even a real nested src/ directory.
+        let mut add = |path: &str| {
+            if path != entry && path.ends_with(".rs") {
+                files.push(self.bump.alloc_str(&format!("src/{path}")));
+            }
+        };
+        match place {
+            SourcePlace::Disk(dir) => {
+                let folder = dir.join(parent);
+                let tree = StageWorkspace { root: &folder, bump: scratch.bump() };
+                let rows = tree_rows(&tree, &[]).map_err(|err| self.unread(root, format!("{err}")))?;
+                for &(path, directory) in rows.iter() {
+                    if !directory {
+                        add(path);
+                    }
+                }
+            }
+            SourcePlace::Pack(view, dir) => {
+                let prefix = if parent.is_empty() { dir.clone() } else { format!("{dir}{parent}/") };
+                // A git pack can hold many crates. Seek to this directory in the
+                // verified, path-ordered metadata without reading file bodies.
+                let row = |at: usize| view.try_entry(at)
+                    .map_err(|err| self.unread(root, format!("pack entry {at}: {err:?}")));
+                let mut low = 0;
+                let mut high = view.len();
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    if row(mid)?.path < prefix.as_str() {
+                        low = mid + 1;
+                    } else {
+                        high = mid;
+                    }
+                }
+                for at in low..view.len() {
+                    let entry = row(at)?;
+                    let Some(path) = entry.path.strip_prefix(prefix.as_str()) else { break };
+                    match entry.mode {
+                        Mode::File | Mode::Exec => add(path),
+                        Mode::Link | Mode::Submodule => {}
+                    }
+                }
+            }
+        }
+        Ok(Some(self.bump.alloc_slice_copy(files.as_slice())))
+    }
+
     // Captures were checked against this environment before insertion.
     // Keep build_script set so item OUT_DIR reads fail as BuildScriptOutputs.
     fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'a>> {
@@ -1758,6 +1841,59 @@ mod run_tests {
         fn drop(&mut self) {
             crate::must_ok(fs::remove_dir_all(&self.0), "remove the private JIT test workspace");
         }
+    }
+
+    #[test]
+    fn disk_and_pack_modules_follow_the_virtual_root() -> std::io::Result<()> {
+        use blaze_pack::pack::{Builder, Kind, Limits};
+        use blaze_pack::{Mode, PackView};
+        use super::{Buffer, Cell, Found, OfflineTexts, SourcePlace, SourceTexts};
+
+        let path = std::env::temp_dir().join(format!("bootstrap-modules-{}", std::process::id()));
+        fs::create_dir(&path)?;
+        let workspace = Workspace(path);
+        let arena = HeapArena::new();
+        let limits = Limits { most_files: 8, most_bytes: 1024, most_path: 128 };
+        let mut builder = crate::must_ok(Builder::new(Kind::Git, [7; 32], limits, 0, arena.alloc()), "builder");
+        fs::create_dir_all(workspace.0.join("pkg/src/sub"))?;
+        for file in [
+            "pkg/src/sub/leaf.rs", "pkg/src/lib.rs", "pkg/src/helper.rs", "pkg/src/notes.txt",
+            "before.rs", "pkg/src2.rs",
+        ] {
+            fs::write(workspace.0.join(file), "")?;
+            let mode = if file == "pkg/src/helper.rs" { Mode::Exec } else { Mode::File };
+            crate::must_ok(builder.file(file, mode, b""), "pack file");
+        }
+        crate::must_ok(builder.file("pkg/src/link.rs", Mode::Link, b"helper.rs"), "pack link");
+        crate::must_ok(builder.file("pkg/src/git.rs", Mode::Submodule, &[7; 20]), "pack submodule");
+        let pack = crate::must_ok(builder.finish(), "finish pack");
+        let view = crate::must_ok(PackView::open_verified(pack.as_slice()), "verify pack");
+        let mut places = Buffer::new_in(arena.alloc());
+        places.push((String::from("/w/"), SourcePlace::Disk(workspace.0.clone())));
+        places.push((String::from("/dep/"), SourcePlace::Pack(view, String::from("pkg/"))));
+        let texts = OfflineTexts {
+            places, generated: Buffer::new_in(arena.alloc()), envs: Buffer::new_in(arena.alloc()),
+            unread: Cell::new(None), bump: arena.bump(),
+        };
+        let files = crate::must_ok(texts.dir_modules(0, "/w/pkg/src/lib.rs"), "list sources");
+        assert_eq!(crate::must_some(files, "disk inventory"), &["src/helper.rs", "src/sub/leaf.rs"]);
+        assert_eq!(crate::must_ok(texts.dir_modules(1, "/dep/src/lib.rs"), "list pack"), files);
+        assert!(matches!(texts.source(0, "/w/pkg/src/sub"), Found::Absent));
+        assert!(matches!(texts.source(1, "/dep/src/sub"), Found::Absent));
+        assert!(matches!(texts.source(0, "/w/pkg/src/sub/leaf.rs"), Found::Known("")));
+        assert!(matches!(texts.source(0, "/w/pkg/src/missing.rs"), Found::Absent));
+        assert!(texts.check_reads().is_ok());
+        assert!(texts.dir_modules(0, "/w/missing/lib.rs").is_err());
+        assert!(texts.check_reads().is_err());
+        #[cfg(unix)]
+        {
+            texts.unread.set(None);
+            std::os::unix::fs::symlink("missing.rs", workspace.0.join("pkg/src/link.rs"))?;
+            let link = "/w/pkg/src/link.rs";
+            assert!(matches!(texts.source(0, link), Found::Unknown(err) if err.path == link));
+            assert!(matches!(texts.unread.get(), Some(err) if err.path == link));
+        }
+        Ok(())
     }
 
     #[test]

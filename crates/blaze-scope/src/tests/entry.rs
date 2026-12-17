@@ -10,8 +10,8 @@ use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
 use crate::graph::Sysroot;
 use crate::names::{Why, Written};
-use crate::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
-use crate::task::Serial;
+use crate::resolve::{CrateInput, Names, NamesError, SourceTexts, Unread, resolve_crates};
+use crate::task::{Serial, WalkNote};
 
 /// Each crate's files, by its index.
 pub(super) struct Texts(pub(super) &'static [&'static [(&'static str, &'static str)]]);
@@ -43,6 +43,635 @@ pub(super) fn input(name: &'static str, root: &'static str, deps: &'static [(&'s
 /// Crates resolved with no sysroot (each root `#![no_core]`), one thread.
 pub(super) fn resolved(crates: &[CrateInput<'static>], texts: &'static Texts) -> Names<'static> {
     resolve_crates(crates, Sysroot::default(), texts, &Serial, super::SyncFrame::leaked()).unwrap_or_else(|e| panic!("resolve_crates: {e}"))
+}
+
+struct Inventory {
+    texts: Texts,
+    paths: &'static [&'static str],
+}
+
+impl SourceTexts<'static> for Inventory {
+    fn read(&self, krate: usize, path: &str) -> Option<&'static str> {
+        self.texts.read(krate, path)
+    }
+
+    fn dir_modules(&self, krate: usize, root: &str) -> Result<Option<&'static [&'static str]>, Unread<'static>> {
+        assert_eq!((krate, root), (0, "/pkg/src/lib.rs"));
+        Ok(Some(self.paths))
+    }
+}
+
+impl Inventory {
+    fn try_resolve(&self, std: StdIs) -> Result<Names<'static>, NamesError<'static>> {
+        let krate = super::macro_edition::caller("/pkg/src/lib.rs", std);
+        resolve_crates(&[krate], Sysroot::default(), self, &Serial, super::SyncFrame::leaked())
+    }
+
+    fn resolve(&self, std: StdIs) -> Names<'static> {
+        match self.try_resolve(std) {
+            Ok(names) => names,
+            Err(error) => panic!("directory modules: {error}"),
+        }
+    }
+}
+
+const BLAZE: StdIs = StdIs::Bstd(edition::BlazeEdition::Blaze2026_11);
+const IMPORT: &str = "#![no_core]\nuse helper::answer;";
+const ANSWER: &str = "pub fn answer() {}";
+
+#[test]
+fn invalid_or_stale_inventories_fail_only_when_enabled() {
+    let mut inventory = Inventory {
+        texts: Texts(&[&[("/pkg/src/lib.rs", IMPORT)]]),
+        paths: &["src/helper.rs", "src/helper/mod.rs"],
+    };
+    assert!(inventory.try_resolve(StdIs::Rust).is_ok());
+    assert!(matches!(inventory.try_resolve(BLAZE), Err(NamesError::DirModules {
+        error: blaze_surface::DirModuleError::Duplicate { path: "helper", .. }, ..
+    })));
+    inventory.paths = &["src/helper.rs"];
+    assert!(matches!(inventory.try_resolve(BLAZE), Err(NamesError::SourceUnread {
+        error: Unread { path: "/pkg/src/helper.rs", .. }, ..
+    })));
+}
+
+#[test]
+fn directory_only_module_cannot_supply_an_explicit_source_file() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[path = \"sub\"] mod alias;"),
+            ("/pkg/src/sub/leaf.rs", ANSWER),
+        ]]),
+        paths: &["src/sub/leaf.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    assert!(names.krate(0).tree.notes.iter().any(|note| {
+        matches!(note, WalkNote::PathFileNotFound { path, .. } if path.as_str() == "/pkg/src/sub")
+    }));
+    assert_eq!(names.try_lookup(root, Namespace::Types, "alias"), Ok(None));
+    let Ok(Some(sub)) = names.try_lookup(root, Namespace::Types, "sub") else { panic!("missing sub") };
+    let leaf = Written { kind: PathKind::Plain, segments: &["leaf", "answer"] };
+    assert!(names.item_at(sub.def.key, Namespace::Values, leaf, names.alloc()).is_ok());
+}
+
+#[test]
+fn explicit_path_exempts_only_its_target_from_identifier_validation() {
+    let mut inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[path = \"legacy-name.rs\"] mod helper; use helper::answer;"),
+            ("/pkg/src/legacy-name.rs", ANSWER),
+            ("/pkg/src/bad-name.rs", ANSWER),
+        ]]),
+        paths: &["src/legacy-name.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    assert!(matches!(names.try_lookup(names.root(0), Namespace::Values, "answer"), Ok(Some(_))));
+    inventory.paths = &["src/legacy-name.rs", "src/bad-name.rs"];
+    assert!(matches!(inventory.try_resolve(BLAZE), Err(NamesError::DirModules {
+        error: blaze_surface::DirModuleError::InvalidIdentifier { file: "src/bad-name.rs", segment: "bad-name" }, ..
+    })));
+}
+
+#[test]
+fn explicit_path_reserves_the_file_even_when_cfg_disables_the_declaration() {
+    let enabled = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[path = \"alt.rs\"] mod helper;"),
+            ("/pkg/src/alt.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs"],
+    };
+    let disabled = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[cfg(any())] #[path = \"alt.rs\"] mod helper;"),
+            ("/pkg/src/alt.rs", ANSWER),
+        ]]),
+        paths: enabled.paths,
+    };
+    let nested = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[cfg_attr(all(), cfg(any()), path = \"alt.rs\")] mod helper;"),
+            ("/pkg/src/alt.rs", ANSWER),
+        ]]),
+        paths: enabled.paths,
+    };
+    let computed = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[cfg(any())] #[path = concat!(\"alt\", \".rs\")] mod helper;"),
+            ("/pkg/src/alt.rs", ANSWER),
+        ]]),
+        paths: enabled.paths,
+    };
+    for (inventory, active) in [(&enabled, true), (&disabled, false), (&nested, false), (&computed, false)] {
+        let names = inventory.resolve(BLAZE);
+        let root = names.root(0);
+        assert_eq!(names.try_lookup(root, Namespace::Types, "alt"), Ok(None));
+        assert_eq!(names.try_lookup(root, Namespace::Types, "helper").map(|binding| binding.is_some()), Ok(active));
+    }
+}
+
+#[test]
+fn suppressed_siblings_cannot_reserve_other_files_in_either_walk_order() {
+    const HIDE_B: &str = r#"#[cfg(any())] #[path = "b.rs"] mod b_alias;"#;
+    for texts in [
+        Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]"),
+            ("/pkg/src/a.rs", HIDE_B),
+            ("/pkg/src/b.rs", r#"#[cfg(any())] #[path = "c.rs"] mod c_alias;"#),
+            ("/pkg/src/c.rs", ANSWER),
+        ]]),
+        Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]"),
+            ("/pkg/src/a.rs", ANSWER),
+            ("/pkg/src/b.rs", r#"#[cfg(any())] #[path = "a.rs"] mod a_alias;"#),
+            ("/pkg/src/c.rs", HIDE_B),
+        ]]),
+    ] {
+        let inventory = Inventory { texts, paths: &["src/a.rs", "src/b.rs", "src/c.rs"] };
+        let names = inventory.resolve(BLAZE);
+        let root = names.root(0);
+        assert_eq!(names.try_lookup(root, Namespace::Types, "b"), Ok(None));
+        for name in ["a", "c"] {
+            assert!(matches!(names.try_lookup(root, Namespace::Types, name), Ok(Some(_))));
+        }
+    }
+}
+
+#[test]
+fn restored_file_parent_drops_claims_from_shadowed_directory_children() {
+    // a hides p.rs, so the walk queues a synthetic p alongside sub/deeper.
+    // Their children load together. The leaf releases p.rs just as c claims x.
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]"),
+            ("/pkg/src/a.rs", r#"#[cfg(any())] #[path = "p.rs"] mod hidden;"#),
+            ("/pkg/src/p.rs", "mod c {}"),
+            ("/pkg/src/p/c.rs", r#"#[cfg(any())] #[path = "../x.rs"] mod hidden;"#),
+            ("/pkg/src/sub/deeper/leaf.rs", r#"#[cfg(any())] #[path = "../../a.rs"] mod hidden;"#),
+            ("/pkg/src/x.rs", ANSWER),
+        ]]),
+        paths: &["src/a.rs", "src/p.rs", "src/p/c.rs", "src/sub/deeper/leaf.rs", "src/x.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    assert_eq!(names.try_lookup(root, Namespace::Types, "a"), Ok(None));
+    for name in ["p", "x"] {
+        assert!(matches!(names.try_lookup(root, Namespace::Types, name), Ok(Some(_))));
+    }
+}
+
+#[test]
+fn restored_file_parent_shadows_a_self_claiming_directory_child() {
+    // The leaf releases p.rs in the same walk that discovers the self-claim.
+    // Only the synthetic p exposes p/c.rs. The restored file defines c inline.
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]"),
+            ("/pkg/src/a.rs", r#"#[cfg(any())] #[path = "p.rs"] mod hidden;"#),
+            ("/pkg/src/p.rs", "mod c {}"),
+            ("/pkg/src/p/c.rs", r#"#[cfg(any())] #[path = "c.rs"] mod hidden;"#),
+            ("/pkg/src/sub/deeper/leaf.rs", r#"#[cfg(any())] #[path = "../../a.rs"] mod hidden;"#),
+            ("/pkg/src/x.rs", ANSWER),
+        ]]),
+        paths: &["src/a.rs", "src/p.rs", "src/p/c.rs", "src/sub/deeper/leaf.rs", "src/x.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    assert_eq!(names.try_lookup(root, Namespace::Types, "a"), Ok(None));
+    for name in ["p", "x"] {
+        assert!(matches!(names.try_lookup(root, Namespace::Types, name), Ok(Some(_))));
+    }
+}
+
+#[test]
+fn mutually_disabling_siblings_report_a_walk_cycle() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]"),
+            ("/pkg/src/a.rs", r#"#[cfg(any())] #[path = "b.rs"] mod b_alias;"#),
+            ("/pkg/src/b.rs", r#"#[cfg(any())] #[path = "a.rs"] mod a_alias;"#),
+        ]]),
+        paths: &["src/a.rs", "src/b.rs"],
+    };
+    assert!(matches!(inventory.try_resolve(BLAZE), Err(NamesError::ClaimCycle { .. })));
+}
+
+#[test]
+fn disabled_claim_cycle_through_a_later_descendant_reports_claim_cycle() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]"),
+            ("/pkg/src/a.rs", r#"#[cfg(any())] #[path = "b.rs"] mod b_alias;"#),
+            ("/pkg/src/b.rs", r#"#[cfg(any())] #[path = "sub/c.rs"] mod c_alias;"#),
+            ("/pkg/src/sub/c.rs", r#"#[cfg(any())] #[path = "../a.rs"] mod a_alias;"#),
+        ]]),
+        paths: &["src/a.rs", "src/b.rs", "src/sub/c.rs"],
+    };
+    assert!(matches!(inventory.try_resolve(BLAZE), Err(NamesError::ClaimCycle { .. })));
+}
+
+#[test]
+fn later_descendant_can_break_a_provisional_claim_cycle() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]"),
+            ("/pkg/src/a.rs", r#"#[cfg(any())] #[path = "b.rs"] mod b_alias;"#),
+            ("/pkg/src/b.rs", r#"#[cfg(any())] #[path = "a.rs"] mod a_alias;"#),
+            ("/pkg/src/sub/leaf.rs", r#"#[cfg(any())] #[path = "../a.rs"] mod hidden;"#),
+        ]]),
+        paths: &["src/a.rs", "src/b.rs", "src/sub/leaf.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    assert_eq!(names.try_lookup(root, Namespace::Types, "a"), Ok(None));
+    assert!(matches!(names.try_lookup(root, Namespace::Types, "b"), Ok(Some(_))));
+}
+
+#[test]
+fn nested_path_claims_apply_before_discovering_descendants() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[path = \"sub/legacy-name.rs\"] mod helper;"),
+            ("/pkg/src/sub/legacy-name.rs", ANSWER),
+            ("/pkg/src/child/mod.rs", "#[path = \"other-name.rs\"] mod local; use self::local::answer;"),
+            ("/pkg/src/child/other-name.rs", ANSWER),
+        ]]),
+        paths: &["src/sub/legacy-name.rs", "src/child/mod.rs", "src/child/other-name.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    assert_eq!(names.try_lookup(root, Namespace::Types, "sub"), Ok(None));
+    for name in ["helper", "child"] {
+        let Ok(Some(module)) = names.try_lookup(root, Namespace::Types, name) else { panic!("missing {name}") };
+        assert!(matches!(names.try_lookup(module.def.key, Namespace::Values, "answer"), Ok(Some(_))));
+    }
+}
+
+#[test]
+fn file_backed_child_claims_paths_relative_to_its_source_directory() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]"),
+            ("/pkg/src/child.rs", r#"
+                #[cfg_attr(all(), path = "./old-name.rs")] mod local;
+                #[cfg(any())] #[path = "dir/../alt.rs"] mod hidden;
+                use self::local::answer;
+            "#),
+            ("/pkg/src/old-name.rs", ANSWER),
+            ("/pkg/src/alt.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs", "src/child.rs", "src/old-name.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    assert_eq!(names.try_lookup(root, Namespace::Types, "alt"), Ok(None));
+    let Ok(Some(child)) = names.try_lookup(root, Namespace::Types, "child") else { panic!("missing child") };
+    assert!(matches!(names.try_lookup(child.def.key, Namespace::Values, "answer"), Ok(Some(_))));
+}
+
+#[test]
+fn outside_module_claims_a_path_back_inside_the_inventory() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[path = \"../outside/foo.rs\"] mod out;"),
+            ("/pkg/outside/foo.rs", r#"#[path = "../src/alt.rs"] mod alias;"#),
+            ("/pkg/src/alt.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    let Ok(Some(out)) = names.try_lookup(root, Namespace::Types, "out") else { panic!("missing out") };
+    let answer = Written { kind: PathKind::Plain, segments: &["alias", "answer"] };
+    assert!(names.item_at(out.def.key, Namespace::Values, answer, names.alloc()).is_ok());
+    assert_eq!(names.try_lookup(root, Namespace::Types, "alt"), Ok(None));
+}
+
+#[test]
+fn unmatched_parent_above_root_neither_loads_nor_claims_the_clamped_file() {
+    let enabled = Texts(&[&[
+        ("/pkg/src/lib.rs", r#"#![no_core]
+            #[path = "../../../pkg/src/alt.rs"] mod alias;"#),
+        ("/pkg/src/alt.rs", ANSWER),
+    ]]);
+    let disabled = Texts(&[&[
+        ("/pkg/src/lib.rs", r#"#![no_core]
+            #[cfg(any())] #[path = "../../../pkg/src/alt.rs"] mod alias;"#),
+        ("/pkg/src/alt.rs", ANSWER),
+    ]]);
+    for (texts, active) in [(enabled, true), (disabled, false)] {
+        let inventory = Inventory { texts, paths: &["src/alt.rs"] };
+        let names = inventory.resolve(BLAZE);
+        let root = names.root(0);
+        assert!(matches!(names.try_lookup(root, Namespace::Types, "alt"), Ok(Some(_))));
+        assert_eq!(names.try_lookup(root, Namespace::Types, "alias"), Ok(None));
+        assert_eq!(names.krate(0).tree.notes.iter().any(|note| {
+            matches!(note, WalkNote::PathFileNotFound { .. })
+        }), active);
+    }
+}
+
+#[test]
+fn inactive_drive_path_does_not_claim_a_local_file() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", r#"#![no_core]
+                #[cfg(any())] #[path = "C:/../alt.rs"] mod hidden;"#),
+            ("/pkg/src/alt.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    assert!(matches!(names.try_lookup(names.root(0), Namespace::Types, "alt"), Ok(Some(_))));
+}
+
+#[test]
+fn active_drive_path_reports_the_original_path_and_leaves_alt_implicit() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", r#"#![no_core]
+                #[path = "C:/../alt.rs"] mod alias;"#),
+            ("/pkg/src/alt.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    assert!(names.krate(0).tree.notes.iter().any(|note| {
+        matches!(note, WalkNote::PathFileNotFound { path, .. } if path.as_str() == "C:/../alt.rs")
+    }));
+    assert_eq!(names.try_lookup(root, Namespace::Types, "alias"), Ok(None));
+    let answer = Written { kind: PathKind::Plain, segments: &["alt", "answer"] };
+    assert!(names.item_at(root, Namespace::Values, answer, names.alloc()).is_ok());
+}
+
+#[test]
+fn absolute_inventory_path_exposes_only_the_alias() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", r#"#![no_core]
+                #[path = "/pkg/src/alt.rs"] mod alias;"#),
+            ("/pkg/src/alt.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    let answer = Written { kind: PathKind::Plain, segments: &["alias", "answer"] };
+    assert!(names.item_at(root, Namespace::Values, answer, names.alloc()).is_ok());
+    assert_eq!(names.try_lookup(root, Namespace::Types, "alt"), Ok(None));
+}
+
+#[test]
+fn escaped_inventory_path_exposes_only_the_alias() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", r#"#![no_core]
+                #[path = "\x61lt.rs"] mod alias;"#),
+            ("/pkg/src/alt.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    assert!(names.krate(0).tree.notes.is_empty());
+    let answer = Written { kind: PathKind::Plain, segments: &["alias", "answer"] };
+    assert!(names.item_at(root, Namespace::Values, answer, names.alloc()).is_ok());
+    assert_eq!(names.try_lookup(root, Namespace::Types, "alt"), Ok(None));
+}
+
+#[test]
+fn relocated_module_claims_both_ambiguous_child_files() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[path = \"alt.rs\"] mod alias;"),
+            ("/pkg/src/alt.rs", "mod child;"),
+            ("/pkg/src/child.bl", ANSWER),
+            ("/pkg/src/child.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs", "src/child.bl", "src/child.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    assert!(names.krate(0).tree.notes.iter().any(|note| {
+        matches!(note, WalkNote::AmbiguousFiles { name, first, second, .. }
+            if *name == "child" && first.as_str() == "/pkg/src/child.bl" && second.as_str() == "/pkg/src/child.rs")
+    }));
+    assert_eq!(names.try_lookup(names.root(0), Namespace::Types, "child"), Ok(None));
+}
+
+#[test]
+fn relocated_ambiguous_child_cannot_reappear_as_a_directory() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[path = \"alt.rs\"] mod alias;"),
+            ("/pkg/src/alt.rs", "mod child;"),
+            ("/pkg/src/child.rs", ANSWER),
+            ("/pkg/src/child/mod.rs", ANSWER),
+            ("/pkg/src/child/leaf.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs", "src/child.rs", "src/child/mod.rs", "src/child/leaf.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    assert!(names.krate(0).tree.notes.iter().any(|note| {
+        matches!(note, WalkNote::BothFiles { .. })
+    }));
+    assert_eq!(names.try_lookup(names.root(0), Namespace::Types, "child"), Ok(None));
+}
+
+#[test]
+fn plain_module_claims_precomposed_filename() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\nmod caf\u{00e9};"),
+            ("/pkg/src/caf\u{00e9}.rs", ANSWER),
+        ]]),
+        paths: &["src/caf\u{00e9}.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    assert!(names.krate(0).tree.notes.is_empty());
+    assert!(matches!(names.try_lookup(names.root(0), Namespace::Types, "caf\u{00e9}"), Ok(Some(_))));
+}
+
+#[test]
+fn relocated_kelvin_sign_reserves_ascii_directory() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[path = \"alt.rs\"] mod alias;"),
+            ("/pkg/src/alt.rs", "mod \u{212A};"),
+            ("/pkg/src/K/leaf.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs", "src/K/leaf.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    assert_eq!(names.try_lookup(names.root(0), Namespace::Types, "K"), Ok(None));
+}
+
+#[test]
+fn relocated_module_claims_its_plain_child() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[path = \"alt.rs\"] mod alias;"),
+            ("/pkg/src/alt.rs", "mod child;"),
+            ("/pkg/src/child.rs", ANSWER),
+            ("/pkg/src/child/leaf.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs", "src/child.rs", "src/child/leaf.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    let Ok(Some(alias)) = names.try_lookup(root, Namespace::Types, "alias") else { panic!("missing alias") };
+    let answer = Written { kind: PathKind::Plain, segments: &["child", "answer"] };
+    assert!(names.item_at(alias.def.key, Namespace::Values, answer, names.alloc()).is_ok());
+    assert_eq!(names.try_lookup(root, Namespace::Types, "child"), Ok(None));
+}
+
+#[test]
+fn relocated_module_claims_its_cfg_disabled_plain_child() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[path = \"alt.rs\"] mod alias;"),
+            ("/pkg/src/alt.rs", "#[cfg(any())] mod child;"),
+            ("/pkg/src/child.rs", ANSWER),
+            ("/pkg/src/child/leaf.rs", ANSWER),
+        ]]),
+        paths: &["src/alt.rs", "src/child.rs", "src/child/leaf.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    let Ok(Some(alias)) = names.try_lookup(root, Namespace::Types, "alias") else { panic!("missing alias") };
+    assert_eq!(names.try_lookup(alias.def.key, Namespace::Types, "child"), Ok(None));
+    assert_eq!(names.try_lookup(root, Namespace::Types, "child"), Ok(None));
+}
+
+#[test]
+fn duplicate_inline_modules_share_pending_files_and_directories() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\nmod a {} mod a {}"),
+            ("/pkg/src/a/leaf.rs", ANSWER),
+            ("/pkg/src/a/sub/leaf.rs", ANSWER),
+        ]]),
+        paths: &["src/a/leaf.rs", "src/a/sub/leaf.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    for path in ["/pkg/src/a/leaf.rs", "/pkg/src/a/sub", "/pkg/src/a/sub/leaf.rs"] {
+        assert_eq!(names.krate(0).files.iter().filter(|file| file.path == path).count(), 1, "{path}");
+    }
+}
+
+#[test]
+fn cfg_exclusions_do_not_publish_or_resurrect_directory_modules() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\n#[cfg(any())] mod written;"),
+            ("/pkg/src/disabled.rs", "#![cfg(any())]\npub fn answer() {}"),
+        ]]),
+        paths: &["src/written.rs", "src/disabled.rs", "src/disabled/leaf.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    for name in ["written", "disabled"] {
+        assert_eq!(names.try_lookup(names.root(0), Namespace::Types, name), Ok(None));
+    }
+    assert_eq!(names.krate(0).tree.modules.len(), 1);
+}
+
+#[test]
+fn helper_import_requires_a_blaze_inventory_or_an_explicit_declaration() {
+    static IMPLICIT: Inventory = Inventory {
+        texts: Texts(&[&[("/pkg/src/lib.rs", IMPORT), ("/pkg/src/helper.rs", ANSWER)]]),
+        paths: &["src/helper.rs"],
+    };
+    let explicit = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\nmod helper; use helper::answer;"),
+            ("/pkg/src/helper.rs", ANSWER),
+        ]]),
+        paths: IMPLICIT.paths,
+    };
+    for names in [
+        IMPLICIT.resolve(BLAZE),
+        IMPLICIT.resolve(StdIs::Bstd(edition::BlazeEdition::Blaze2027)),
+        explicit.resolve(StdIs::Rust),
+        explicit.resolve(BLAZE),
+    ] {
+        let root = names.root(0);
+        let Ok(Some(import)) = names.try_lookup(root, Namespace::Values, "answer") else {
+            panic!("missing import from helper.rs")
+        };
+        let qualified = Written { kind: PathKind::Plain, segments: &["helper", "answer"] };
+        assert_eq!(names.item_at(root, Namespace::Values, qualified, names.alloc()).map(|item| item.def), Ok(import.def));
+        assert_eq!(names.item_text(import.def.key).map(|item| item.text), Some(ANSWER));
+        assert!(names.krate(0).done.values().all(|done| done.scope.0.errors.is_empty()));
+    }
+    let no_inventory = resolved(&[super::macro_edition::caller("/pkg/src/lib.rs", BLAZE)], &IMPLICIT.texts);
+    for names in [IMPLICIT.resolve(StdIs::Rust), no_inventory] {
+        assert_eq!(names.try_lookup(names.root(0), Namespace::Types, "helper"), Ok(None));
+        assert_eq!(names.krate(0).files.len(), 1);
+    }
+}
+
+#[test]
+fn directory_only_and_file_backed_modules_own_their_children() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\nmod written;"),
+            ("/pkg/src/written.rs", "use self::leaf::answer;"),
+            ("/pkg/src/written/leaf.rs", ANSWER),
+            ("/pkg/src/sub/mod.rs", "use self::leaf::answer;"),
+            ("/pkg/src/sub/leaf.rs", ANSWER),
+            ("/pkg/src/virtual_parent/leaf.rs", ANSWER),
+        ]]),
+        paths: &[
+            "src/virtual_parent/leaf.rs", "src/sub/leaf.rs", "src/written/leaf.rs",
+            "src/sub/mod.rs", "src/written.rs",
+        ],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    assert_eq!(names.try_lookup(root, Namespace::Types, "leaf"), Ok(None));
+    for name in ["sub", "virtual_parent", "written"] {
+        let Ok(Some(parent)) = names.try_lookup(root, Namespace::Types, name) else { panic!("missing {name}") };
+        let Ok(Some(leaf)) = names.try_lookup(parent.def.key, Namespace::Types, "leaf") else { panic!("missing {name}::leaf") };
+        let Ok(Some(answer)) = names.try_lookup(leaf.def.key, Namespace::Values, "answer") else { panic!("missing answer") };
+        assert_eq!(names.module_of(answer.def.key), Some(leaf.def.key));
+        let imported = names.try_lookup(parent.def.key, Namespace::Values, "answer");
+        assert_eq!(imported.map(|binding| binding.map(|b| b.def)), Ok((name != "virtual_parent").then_some(answer.def)));
+    }
+}
+
+#[test]
+fn canonical_inline_parent_keeps_its_inventory_descendants() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\nmod \u{212A} {}"),
+            ("/pkg/src/K/leaf.rs", "pub fn answer() -> i32 { 42 }"),
+        ]]),
+        paths: &["src/K/leaf.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    // Implicit children are private, so resolve the full path from their parent.
+    let Ok(Some(parent)) = names.try_lookup(names.root(0), Namespace::Types, "\u{212A}") else {
+        panic!("missing written parent")
+    };
+    let answer = Written { kind: PathKind::Crate, segments: &["\u{212A}", "leaf", "answer"] };
+    assert!(names.item_at(parent.def.key, Namespace::Values, answer, names.alloc()).is_ok());
+}
+
+#[test]
+fn written_inline_module_shadows_its_inventory_file() {
+    let inventory = Inventory {
+        texts: Texts(&[&[
+            ("/pkg/src/lib.rs", "#![no_core]\nmod helper { pub fn written() {} } use helper::written;"),
+            ("/pkg/src/helper.rs", ANSWER),
+        ]]),
+        paths: &["src/helper.rs"],
+    };
+    let names = inventory.resolve(BLAZE);
+    let root = names.root(0);
+    let Ok(Some(helper)) = names.try_lookup(root, Namespace::Types, "helper") else { panic!("missing helper") };
+    assert_eq!(names.try_lookup(helper.def.key, Namespace::Values, "answer"), Ok(None));
+    assert!(matches!(names.try_lookup(root, Namespace::Values, "written"), Ok(Some(_))));
 }
 
 const DEP: &str = "#![no_core]

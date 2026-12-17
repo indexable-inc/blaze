@@ -14,8 +14,8 @@
 //! it), so the attribute holds `stringify ! (panic_const_div_by_zero)`: the fix is this reader,
 //! not the order.
 //!
-//! A quoted value is taken as before ([`super::lower::string_value`], borrowed from the text).
-//! A macro call is kept as an [`AttrCall`] by [`super::lower::Cfg::attr`] (which has no edition
+//! Quoted values borrow from the text except for paths that need unescaping.
+//! An escaped path or macro call is kept as an [`AttrCall`] by [`super::lower::Cfg::attr`] (which has no edition
 //! and no allocator) and read by [`read_call`] where the lowering has both: `stringify!` and
 //! `concat!` are evaluated by the expander's own code ([`blaze_expand::attr_literal`]); any
 //! other macro (`include_str!`, `env!`, one only name resolution can tell) is refused by name
@@ -33,9 +33,9 @@ use blaze_expand::{AttrLiteralError, attr_literal};
 use blaze_own::Bump;
 use blaze_surface::Edition;
 
-use super::lower::{head, skip_attr_trivia, string_value, unraw};
+use super::lower::{head, prelude_attr, skip_attr_trivia, string_value, unraw};
 
-/// An attribute whose value is a macro call, as written: `attr` is its name (`lang`), `expr`
+/// A deferred attribute value (macro call or escaped path). `attr` is its name (`lang`), `expr`
 /// the value (`stringify ! (panic_const_div_by_zero)`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AttrCall<'t> {
@@ -63,7 +63,7 @@ impl fmt::Display for AttrValueRefusal<'_> {
 }
 
 /// The string an attribute's content (`lang = "sized"`, `lang = stringify ! (x)`) holds:
-/// a quoted value read now (as [`string_value`] always read it), or a macro call kept for
+/// a borrowed literal body, or an escaped path or macro call kept for
 /// [`read_call`]. Neither for content without `=` or a value that is neither.
 pub fn attr_string<'t>(content: &'t str) -> (Option<&'t str>, Option<AttrCall<'t>>) {
     let content = unraw(skip_attr_trivia(content));
@@ -75,7 +75,15 @@ pub fn attr_string<'t>(content: &'t str) -> (Option<&'t str>, Option<AttrCall<'t
     if crate::attr_values::is_call(expr) {
         (None, Some(AttrCall { attr: attr.trim(), expr }))
     } else if blaze_expand::decode_name_value_str(rest, |_| {}) {
-        (string_value(expr), None)
+        let body = string_value(expr);
+        if prelude_attr(attr) == "path"
+            && body.is_some_and(|s| s.contains('\\'))
+            && skip_attr_trivia(expr).starts_with('"')
+        {
+            (None, Some(AttrCall { attr, expr }))
+        } else {
+            (body, None)
+        }
     } else {
         (None, None)
     }
