@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-env",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -23,6 +23,16 @@
       "files": [
         "crates/blaze-tool-env/src/lib.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Propagate EnvText allocation failures across all CLI and dry-run paths",
+      "mechanism": "Made EnvText::{new,put_str,as_str} propagate allocation failures instead of silently truncating or panicking, and updated artifact_bytes, local_artifact, run_update, run_env, run_home_action (including dry-run), and run_os to reject incomplete output.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -33,6 +43,7 @@
   },
   "conclusions": [
     "Synthetic artifact receipts were removed in H41 (#3924); H91 closed remaining full-digest store path, capability/platform binding, bounded read, stored-byte verification, and generation/unlock seam gaps (#3948).",
-    "Independent external SLSA cryptographic signature verification remains an upstream trusted-provenance capability outside local artifact digest verification; zero open P0/P1 in-crate defects."
+    "Independent external SLSA cryptographic signature verification remains an upstream trusted-provenance capability outside local artifact digest verification; zero open P0/P1 in-crate defects.",
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened EnvText allocation error propagation across all commands (#4048)."
   ]
 }

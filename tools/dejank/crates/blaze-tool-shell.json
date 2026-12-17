@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-shell",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -33,6 +33,7 @@
   },
   "conclusions": [
     "Shell escaping, cursor/Unicode bounds, cache validation, and TOML discovery hardened in H41 (#3924).",
-    "Guest passthrough completion and dash-prefixed path protection closed in H91 (#3948); zero open P0/P1 findings."
+    "Guest passthrough completion and dash-prefixed path protection closed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit confirmed all four source files already clean with zero findings (#4048)."
   ]
 }

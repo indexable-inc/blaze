@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-mcp",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -23,6 +23,16 @@
       "files": [
         "crates/blaze-tool-mcp/src/main.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Check bounded frame slices, header boundaries, capacity, and normalized CLI args",
+      "mechanism": "Hardened read_bounded_line to bounds-check frame slices, header boundaries, and remaining capacity, and checked normalized CLI arguments in run.",
+      "files": [
+        "crates/blaze-tool-mcp/src/main.rs"
+      ]
     }
   ],
   "open": [],
@@ -33,6 +43,7 @@
   },
   "conclusions": [
     "Zero BrandedAlloc::new or with_brand callers remain in blaze-tool-mcp (#3948).",
-    "Stdio framing, McpCore::step dispatch, help/version output, and RPC exit codes verified clean (#3924, #3948)."
+    "Stdio framing, McpCore::step dispatch, help/version output, and RPC exit codes verified clean (#3924, #3948).",
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened framing bounds and CLI argument access (#4048)."
   ]
 }

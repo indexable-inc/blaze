@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-query",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -26,6 +26,16 @@
         "crates/blaze-tool-query/src/query_command.rs",
         "crates/blaze-tool-query/src/tests/query_command_tests.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Eliminate wildcard matches in HTTP error formatting",
+      "mechanism": "Explicitly matched Some and None across all four HTTP error branches in format_http_error.",
+      "files": [
+        "crates/blaze-tool-query/src/query_command.rs"
+      ]
     }
   ],
   "open": [],
@@ -36,6 +46,7 @@
   },
   "conclusions": [
     "Auth logout, option ordering, response validation, and help/version behavior hardened in H41 (#3924).",
-    "Contradictory response format header rejection closed in H91 (#3948); zero open P0/P1 findings."
+    "Contradictory response format header rejection closed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit confirmed panic-free production code and exhaustive matches (#4048)."
   ]
 }

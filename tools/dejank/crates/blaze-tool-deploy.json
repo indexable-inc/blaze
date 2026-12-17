@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-deploy",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -24,6 +24,16 @@
         "crates/blaze-tool-deploy/src/deploy.rs",
         "crates/blaze-tool-deploy/src/main.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Eliminate adjacent indexing, UTF-8 expect panics, and request-key overflow",
+      "mechanism": "Removed adjacent indexing in DeploySnapshot::from_entries_in, replaced four UTF-8 expect calls with fallible digest_text across encode_{negotiate,upload,build}_request_in, and checked request-key overflow in DeployTransport::send.",
+      "files": [
+        "crates/blaze-tool-deploy/src/deploy.rs"
+      ]
     }
   ],
   "open": [],
@@ -34,6 +44,7 @@
   },
   "conclusions": [
     "Upload integrity, hash verification, bearer-token redaction, and linear planning hardened in H41 (#3924).",
-    "Shared exit handling, cancellation propagation, and flag validation closed in H91 (#3948); zero open P0/P1 findings."
+    "Shared exit handling, cancellation propagation, and flag validation closed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit closed unchecked indexing, UTF-8 expect calls, and request-key overflow (#4048)."
   ]
 }

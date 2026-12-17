@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-size",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -15,6 +15,17 @@
         "crates/blaze-tool-size/src/size_command/demangle.rs",
         "crates/blaze-tool-size/src/size_command/formats.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Propagate formatting errors, check UTF-8 path boundaries, and check punycode index conversions",
+      "mechanism": "Propagated formatting errors in encode_json, write_name, render_size_human, render_diff_human, and run; checked UTF-8 boundaries in file_location; checked punycode length and insertion-index conversions in demangle.rs.",
+      "files": [
+        "crates/blaze-tool-size/src/size_command.rs",
+        "crates/blaze-tool-size/src/size_command/demangle.rs"
+      ]
     }
   ],
   "open": [],
@@ -25,6 +36,7 @@
   },
   "conclusions": [
     "ELF/Mach-O/PE bounds, demangler safety, arithmetic checks, and baseline attribution hardened in H41 (#3924).",
-    "Wave-3 H91 cross-crate seam audit confirmed zero remaining P0/P1 or protocol/exit-code mismatches (#3948)."
+    "Wave-3 H91 cross-crate seam audit confirmed zero remaining P0/P1 or protocol/exit-code mismatches (#3948).",
+    "Wave-4 H176 production panic-free and Stage-0 audit closed formatting, UTF-8, and demangler conversion risks (#4048)."
   ]
 }

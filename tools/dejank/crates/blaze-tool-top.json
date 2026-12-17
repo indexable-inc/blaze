@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-top",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -25,6 +25,16 @@
         "crates/blaze-tool-top/src/live_slot.rs",
         "crates/blaze-tool-top/src/top_command.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Validate CPU sample bounds/counts and remove signed timeout casts",
+      "mechanism": "Validated CPU sample bounds and counts in FleetSampler::sample_host and removed signed timeout casts in run_interactive_tui.",
+      "files": [
+        "crates/blaze-tool-top/src/top_command.rs"
+      ]
     }
   ],
   "open": [],
@@ -35,6 +45,7 @@
   },
   "conclusions": [
     "Corrupt slot handling, linear PID lookup, clock/terminal bounds, and telemetry error propagation landed in H41 (#3924).",
-    "Serialized stale-slot cleanup, lock-file scan exclusion, process identity checks, and Ctrl-C exit 130 closed in H91 (#3948); zero open P0/P1 findings."
+    "Serialized stale-slot cleanup, lock-file scan exclusion, process identity checks, and Ctrl-C exit 130 closed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened host sampling and TUI timeout conversions (#4048)."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tool-rt",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3948,
+  "wave": 4,
+  "last_pr": 4048,
   "fixed": [
     {
       "pr": 3924,
@@ -34,6 +34,22 @@
         "crates/blaze-tool-rt/src/home.rs",
         "crates/blaze-tool-rt/src/monitor.rs"
       ]
+    },
+    {
+      "pr": 4048,
+      "lane": "H176",
+      "severity": "P1",
+      "summary": "Remove production panics and unchecked slicing across auth, CLI, env, dedup, monitor, pkg_index, and sibling helpers",
+      "mechanism": "Removed file-mode panic in save_auth_json, three formatting expects in format_usage_text, indexed env lookup in detect_caps, unchecked row indexing in dedup_sorted_by_key, buffer/path/UTF-8 bounds issues in monitor.rs, path failure panics in load_home_pkg_index_bytes, and unchecked slicing in sibling.rs.",
+      "files": [
+        "crates/blaze-tool-rt/src/auth.rs",
+        "crates/blaze-tool-rt/src/cli_util.rs",
+        "crates/blaze-tool-rt/src/entry.rs",
+        "crates/blaze-tool-rt/src/guarded.rs",
+        "crates/blaze-tool-rt/src/monitor.rs",
+        "crates/blaze-tool-rt/src/pkg_index.rs",
+        "crates/blaze-tool-rt/src/sibling.rs"
+      ]
     }
   ],
   "open": [],
@@ -44,6 +60,7 @@
   },
   "conclusions": [
     "Auth/endpoint security, confined I/O, linear sibling discovery, and bounded reads landed in H41 (#3924).",
-    "Env-file confinement, Unix path splitting, and canonical synchronized live-slot publication closed in H91 (#3948); zero open P0/P1 findings."
+    "Env-file confinement, Unix path splitting, and canonical synchronized live-slot publication closed in H91 (#3948); zero open P0/P1 findings.",
+    "Wave-4 H176 production panic-free and Stage-0 audit hardened shared tool runtime helpers (#4048)."
   ]
 }
