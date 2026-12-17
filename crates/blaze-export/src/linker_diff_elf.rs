@@ -317,7 +317,7 @@ fn relocs(
         let offset = get64(row, 0);
         // ELF64 little-endian r_info stores the kind followed by the symbol index.
         let kind = get32(row, 8);
-        let addend = get64(row, 16).cast_signed();
+        let addend = i64::from_le_bytes(get64(row, 16).to_le_bytes());
         let index = get32(row, 12);
         let name = if index == 0 { "" } else { sym_name(symbols.row(index)?, strings)? };
         budget.charge_relocation(name.len())?;
@@ -455,7 +455,7 @@ fn dynamic(
         let bytes = range(load, 0, size, "ELF dynamic relocations")?;
         // At most two dynamic tables. Prefix maxima handle overlapping
         // section ranges without a full scan for each relocation.
-        rela_ranges.as_mut_slice().sort_unstable_by_key(|&(first, _)| (first % RELA_SIZE, first));
+        rela_ranges.as_mut_slice().sort_unstable_by_key(|&(first, end)| (first % RELA_SIZE, first, end));
         for i in 1..rela_ranges.len() {
             if rela_ranges[i - 1].0 % RELA_SIZE == rela_ranges[i].0 % RELA_SIZE {
                 let end = rela_ranges[i - 1].1.max(rela_ranges[i].1);

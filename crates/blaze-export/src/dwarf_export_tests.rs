@@ -12,7 +12,7 @@ use crate::{Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, expo
 
 fn record<'a>(code: &[u8], platform: Platform, alloc: Alloc<'a>) -> RecordBytes<'a> {
     let mut emitted = Emitted::new_in(alloc);
-    emitted.code.extend_from_slice(code);
+    with alloc = alloc { emitted.code.extend_from_slice(code); }
     let sealed = if platform.is_x86_64() { seal_x86_64(emitted) } else { seal(emitted) }.unwrap();
     encoded(&sealed, alloc)
 }

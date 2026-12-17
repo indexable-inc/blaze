@@ -94,7 +94,7 @@ mod adapter {
         hash.len(data.words.len());
         for word in data.words {
             hash.word(u64::from(word.at));
-            hash.word(word.addend.cast_unsigned());
+            hash.word(u64::from_le_bytes(word.addend.to_le_bytes()));
             hash.word(u64::from(word.target.is_some()));
             if let Some(target) = word.target {
                 hash.target(target);
@@ -323,13 +323,13 @@ fn structure_hash(record: &RecordView<'_>, reloc_kind_tag: impl Fn(RelocKind) ->
         hash.word(u64::from(reloc.at));
         hash.word(u64::from(reloc.in_relro));
         hash.word(reloc_kind_tag(reloc.kind));
-        hash.word(reloc.addend.cast_unsigned());
+        hash.word(u64::from_le_bytes(reloc.addend.to_le_bytes()));
     }
     hash.len(record.words());
     for k in 0..record.words() {
         let word = record.word(k);
         hash.word(u64::from(word.at));
-        hash.word(word.addend.cast_unsigned());
+        hash.word(u64::from_le_bytes(word.addend.to_le_bytes()));
     }
     hash.len(record.polls());
     for k in 0..record.polls() {

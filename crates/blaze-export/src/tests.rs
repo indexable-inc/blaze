@@ -123,7 +123,7 @@ fn make_delta_fn(
         r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
         r.code.extend_from_slice(&LDR_X16.to_le_bytes());
         r.code.extend_from_slice(&BLR_X16.to_le_bytes());
-        let t = push_outside(&mut r, c_name, false);
+        let t = r.outside(c_name);
         r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: t, addend: 0 });
         r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t, addend: 0 });
     }
@@ -237,36 +237,24 @@ fn func(name: &str) -> Target {
     Target { space: Space::Func, symbol: sym(name) }
 }
 
-fn push_outside(r: &mut Emitted<'_>, name: &str, weak: bool) -> u32 {
-    let s = sym(name);
-    let idx = u32::try_from(r.targets.len()).unwrap();
-    r.targets.push(Target { space: if weak { Space::WeakOutside } else { Space::Outside }, symbol: s });
-    if !r.names.iter().any(|&(existing, _, _)| existing == s) {
-        let at = u32::try_from(r.text.len()).unwrap();
-        let len = u32::try_from(name.len()).unwrap();
-        r.text.extend_from_slice(name.as_bytes());
-        r.names.push((s, at, len));
-    }
-    idx
-}
-
 /// A sealed, encoded `bzcode10` record of `code` with GOT sites `(at, target)` and calls of C names.
 fn rec(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)]) -> RecordBytes<'static> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut r = Emitted::new_in(alloc);
-    for &inst in code {
-        r.code.extend_from_slice(&inst.to_le_bytes());
-    }
-    for &(at, target) in sites {
-        let index = u32::try_from(r.targets.len()).unwrap();
-        r.targets.push(target);
-        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
-        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
-    }
-    for &(at, name) in outside {
-        let index = push_outside(&mut r, name, false);
-        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
-        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+    with alloc = alloc {
+        for &inst in code {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        for &(at, target) in sites {
+            let index = r.target(target);
+            r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+            r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+        }
+        for &(at, name) in outside {
+            let index = r.outside(name);
+            r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+            r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+        }
     }
     declare(&mut r, &TestDeclares).unwrap();
     encoded(&seal(r).unwrap(), alloc)
@@ -1491,7 +1479,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
                 for inst in [ADRP_X0, LDR_X0] {
                     r.code.extend_from_slice(&inst.to_le_bytes());
                 }
-                let idx = push_outside(&mut r, name, false);
+                let idx = r.outside(name);
                 r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: idx, addend: 0 });
                 r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: idx, addend: 0 });
                 at += 8;
@@ -1500,7 +1488,7 @@ fn extern_weak_elf_macho_and_strong_overrides_weak() {
                 for inst in [ADRP_X0, LDR_X0] {
                     r.code.extend_from_slice(&inst.to_le_bytes());
                 }
-                let idx = push_outside(&mut r, name, true);
+                let idx = r.weak_outside(name);
                 r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: idx, addend: 0 });
                 r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: idx, addend: 0 });
                 at += 8;
@@ -1741,8 +1729,8 @@ fn unused_strong_outside_target_does_not_override_weak_import() {
             for &inst in code {
                 r.code.extend_from_slice(&inst.to_le_bytes());
             }
-            let weak_idx = push_outside(&mut r, "opt_sym", true);
-            let strong_idx = push_outside(&mut r, "opt_sym", false);
+            let weak_idx = r.weak_outside("opt_sym");
+            let strong_idx = r.outside("opt_sym");
             r.relocs.push(Reloc { at: 8, in_relro: false, kind: RelocKind::GotPage21, target: weak_idx, addend: 0 });
             r.relocs.push(Reloc { at: 12, in_relro: false, kind: RelocKind::GotPageOff12, target: weak_idx, addend: 0 });
             if use_strong {
@@ -1985,7 +1973,7 @@ fn make_synthetic_export_records(
         r.relocs.push(Reloc { at: call_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t_callee, addend: 0 });
         if i == 0 {
             let exit_at = u32::try_from(r.code.len()).unwrap();
-            let t_exit = push_outside(&mut r, "exit", false);
+            let t_exit = r.outside("exit");
             r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
             r.code.extend_from_slice(&LDR_X16.to_le_bytes());
             r.code.extend_from_slice(&BLR_X16.to_le_bytes());
@@ -2381,7 +2369,7 @@ fn make_synthetic_x86_64_records(
         if i == 0 {
             let exit_at = u32::try_from(r.code.len()).unwrap();
             r.code.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
-            let t_exit = push_outside(&mut r, "exit", false);
+            let t_exit = r.outside("exit");
             r.relocs.push(Reloc { at: exit_at + 1, in_relro: false, kind: RelocKind::Pc32, target: t_exit, addend: -4 });
         }
         // mov eax, imm32
@@ -5498,16 +5486,17 @@ fn elf_static_pie_x86_64_structural_and_encoding_verified() {
     let alloc = blaze_own::testing::heap().alloc();
     let make_x64_rec = |code: &[u8], relocs: &[(u32, RelocKind, Target, i64)]| -> RecordBytes<'static> {
         let mut r = Emitted::new_in(alloc);
-        r.code.extend_from_slice(code);
-        for &(at, kind, target, addend) in relocs {
-            let idx = u32::try_from(r.targets.len()).unwrap_or(u32::MAX);
-            r.targets.push(target);
-            r.relocs.push(Reloc { at, in_relro: false, kind, target: idx, addend });
+        with alloc = alloc {
+            r.code.extend_from_slice(code);
+            for &(at, kind, target, addend) in relocs {
+                let idx = r.target(target);
+                r.relocs.push(Reloc { at, in_relro: false, kind, target: idx, addend });
+            }
         }
         if let Err(err) = declare(&mut r, &TestDeclares) {
             panic!("declare x64 test record: {err}");
         }
-        let sealed = match seal(r) {
+        let sealed = match blaze_tier::record::seal_x86_64(r) {
             Ok(s) => s,
             Err(err) => panic!("seal x64 test record: {err}"),
         };
@@ -5626,10 +5615,10 @@ fn elf_static_pie_refusals_and_checker_controls() {
     assert!(msg_a64.as_str().contains("`exit`"), "refusal message must name `exit`: {}", msg_a64.as_str());
 
     // 2. x86-64 StaticPie refuses external `exit` loudly by name.
-    let x64_main = {
+    let x64_main = with alloc = alloc {
         let mut r = Emitted::new_in(alloc);
         r.code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0, 0xC3]); // call [rip + exit@GOTPCREL]; ret
-        let idx = push_outside(&mut r, "exit", false);
+        let idx = r.outside("exit");
         r.relocs.push(Reloc { at: 2, in_relro: false, kind: RelocKind::GotPc32, target: idx, addend: -4 });
         if let Err(err) = declare(&mut r, &TestDeclares) {
             panic!("declare x64 exit caller: {err}");

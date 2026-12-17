@@ -879,7 +879,8 @@ fn plan_overlay<'a>(
             }
         }
     }
-    veneer_targets.sort_unstable_by_key(|&(addr, _)| addr);
+    // Keep the lowest symbol as the diagnostic name for aliased targets.
+    veneer_targets.sort_unstable();
     crate::layout::dedup_by(&mut veneer_targets, |a, b| a.0 == b.0);
     let veneer_count = veneer_targets.len();
     let veneer_bytes = usize_to_u64(veneer_count).checked_mul(OVERLAY_VENEER_LEN)

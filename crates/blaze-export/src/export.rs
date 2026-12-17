@@ -206,14 +206,16 @@ fn sealed_positions_reuse_storage_and_resolve_each_adjacent_site_once() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut record = Emitted::new_in(alloc);
-    record.code.extend_from_slice(&[0x90, 0x90, 0x90, 0xb8, 0, 0, 0, 0, 0xc3]);
-    record.relro.resize(8, 0);
-    record.position_slots.push(PositionRow {
-        part: PositionPart::Code, at: 4, item: 17, site: 3, field: PositionField::Line,
-    });
-    record.position_slots.push(PositionRow {
-        part: PositionPart::Relro, at: 0, item: 17, site: 3, field: PositionField::Col,
-    });
+    with alloc = alloc {
+        record.code.extend_from_slice(&[0x90, 0x90, 0x90, 0xb8, 0, 0, 0, 0, 0xc3]);
+        record.relro.resize(8, 0);
+        record.position_slots.push(PositionRow {
+            part: PositionPart::Code, at: 4, item: 17, site: 3, field: PositionField::Line,
+        });
+        record.position_slots.push(PositionRow {
+            part: PositionPart::Relro, at: 0, item: 17, site: 3, field: PositionField::Col,
+        });
+    }
     let sealed = seal_x86_64(record).unwrap();
     let code = sealed.record().code.as_ptr();
     let mut calls = 0;
@@ -2312,7 +2314,7 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
         ));
     }
 
-    patches.sort_unstable_by_key(|p| p.file_offset);
+    patches.sort_unstable_by_key(|p| (p.file_offset, p.symbol));
     for win in patches.as_slice().windows(2) {
         if let [a, b] = *win {
             if a.file_offset == b.file_offset

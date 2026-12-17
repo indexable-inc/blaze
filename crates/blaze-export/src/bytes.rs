@@ -34,7 +34,7 @@ pub fn uleb(out: &mut Vec<u8>, value: u64) using alloc: Alloc<'_> {
 pub fn sleb(out: &mut Vec<u8>, value: i64) using alloc: Alloc<'_> {
     if let Ok(byte) = i8::try_from(value) {
         if (-64..64).contains(&byte) {
-            out.push(byte.cast_unsigned() & 0x7f);
+            out.push(byte.to_le_bytes()[0] & 0x7f);
             return;
         }
     }

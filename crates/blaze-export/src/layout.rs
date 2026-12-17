@@ -181,8 +181,8 @@ pub struct Import<'r> {
 /// reference to that symbol is weak (any strong reference overrides weak).
 pub(crate) fn dedup_imports(imports: &mut CapVec<Import<'_>>) {
     // `false < true`, so any strong import sorts before weak imports of the same symbol and is
-    // kept by `dedup_by`.
-    imports.sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol).then_with(|| a.weak.cmp(&b.weak)));
+    // kept by `dedup_by`. Break equal-strength ties by spelling across input records.
+    imports.sort_unstable_by(|a, b| (a.symbol, a.weak, a.name).cmp(&(b.symbol, b.weak, b.name)));
     dedup_by(imports, |later, kept| later.symbol == kept.symbol);
 }
 
@@ -526,7 +526,7 @@ fn x64_is_got_branch(code: &[u8], at: u32) -> bool {
 fn x64_disp32(pc: u64, to: u64, addend: i64, symbol: Symbol) -> Result<u32, ExportError> {
     let delta = i128::from(to) + i128::from(addend) - i128::from(pc);
     i32::try_from(delta)
-        .map(i32::cast_unsigned)
+        .map(|value| u32::from_le_bytes(value.to_le_bytes()))
         .map_err(|cause| ExportError::Displacement { cause, symbol, at: pc, what: "x86-64 pc32 (±2 GiB)" })
 }
 
@@ -566,7 +566,7 @@ fn branch(inst: u32, pc: u64, to: u64, symbol: Symbol) -> Result<u32, ExportErro
         return Err(ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "b/bl (128 MiB)" }));
     }
     let shifted = i32::try_from(delta >> 2)
-        .map(i32::cast_unsigned)
+        .map(|value| u32::from_le_bytes(value.to_le_bytes()))
         .map_err(|cause| ExportError::Displacement { cause, symbol, at: pc, what: "b/bl (128 MiB)" })?;
     Ok((inst & 0xFC00_0000) | (shifted & 0x03FF_FFFF))
 }
@@ -4671,8 +4671,9 @@ fn slot_address_counts(placed: &[Placed]) -> CapVec<(u64, u32)> using alloc: All
 fn mark_interior_incoming(laid: &Laid<'_, '_>, members: &[Member<'_>], paired: &mut [(SlotEntry, SlotMeta)]) {
     // Compact layouts can interleave folded aliases with distinct homes. Only a unique
     // slot can be patched, so marking one alias is sufficient for a shared address.
-    if !paired.is_sorted_by_key(|(entry, _)| entry.at) {
-        paired.sort_unstable_by_key(|(entry, _)| entry.at);
+    // The mark is serialized, so always select the greatest symbol at that address.
+    if !paired.is_sorted_by_key(|(entry, _)| (entry.at, entry.symbol)) {
+        paired.sort_unstable_by_key(|(entry, _)| (entry.at, entry.symbol));
     }
     for fixup in laid.fixups.iter() {
         if let FixTo::Rebase { target } = fixup.to {

@@ -297,7 +297,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         match f.to {
             FixTo::Rebase { address, high8 } => {
                 // RELATIVE's addend is the whole pointer, its tag included.
-                let addend = address.tagged(high8).cast_signed();
+                let addend = i64::from_le_bytes(address.tagged(high8).to_le_bytes());
                 relative.push(Rela { at: f.at, info: rel_relative, addend });
             }
             FixTo::DsoHandle => relative.push(Rela { at: f.at, info: rel_relative, addend: 0 }),
@@ -494,7 +494,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     let rela_size = n_rela.checked_mul(RELA).ok_or(SoError::TooLarge { what: ".rela.dyn entries", len: n_rela })?;
     let mut meta = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     for r in relative.iter().chain(other.iter()) {
-        meta.extend_from_slice(&elf::rela(r.at, r.info, r.addend.cast_unsigned()));
+        meta.extend_from_slice(&elf::rela(r.at, r.info, u64::from_le_bytes(r.addend.to_le_bytes())));
     }
     let rela_len = meta.len() as u64;
     bytes::pad(&mut meta, 8).ok_or(shape("ELF metadata alignment", meta.len() as u64))?;

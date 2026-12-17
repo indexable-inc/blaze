@@ -44,13 +44,10 @@ impl Trailer {
     }
 
     pub fn decode(bytes: &[u8; TRAILER_LEN]) -> Option<Self> {
-        let [magic, payload_offset, payload_len, digest_prefix] = bytes.as_chunks::<8>().0 else {
-            return None;
-        };
-        (*magic == MAGIC).then(|| Self {
-            payload_offset: u64::from_le_bytes(*payload_offset),
-            payload_len: u64::from_le_bytes(*payload_len),
-            digest_prefix: *digest_prefix,
+        bytes.starts_with(&MAGIC).then(|| Self {
+            payload_offset: bytes::get64(bytes, 8),
+            payload_len: bytes::get64(bytes, 16),
+            digest_prefix: bytes::get64(bytes, 24).to_le_bytes(),
         })
     }
 
@@ -78,7 +75,7 @@ impl Trailer {
 }
 
 fn digest_prefix(payload: &[u8]) -> [u8; 8] {
-    blaze_ids::b3::hash(payload).as_chunks::<8>().0[0]
+    bytes::get64(&blaze_ids::b3::hash(payload), 0).to_le_bytes()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -363,7 +360,8 @@ pub fn assemble(
         .ok_or(BundleError::TooLarge)?;
     let signed_len = isize::try_from(final_len)
         .map_err(|cause| BundleError::Integer { what: "executable length", cause })?;
-    let final_len = signed_len.cast_unsigned();
+    let final_len = usize::try_from(signed_len)
+        .map_err(|cause| BundleError::Integer { what: "executable length", cause })?;
     let payload_offset = usize::try_from(payload_offset)
         .map_err(|cause| BundleError::Integer { what: "payload offset", cause })?;
     let launcher = launcher.get(..payload_offset).ok_or(BundleError::Bounds)?;
@@ -551,9 +549,9 @@ mod tests {
             assert_eq!(&directory[at..at + sign::HASH], &sign::page_digest(page));
         }
 
-        file.push(0);
+        with alloc = alloc { file.push(0); }
         assert!(matches!(locate_bytes(&file, true), Err(LocateError::Format(BundleError::MachoSignature))));
-        file.pop();
+        assert_eq!(file.pop(), Some(0));
         bytes::set64(&mut file, trailer_at + 8, 1);
         assert!(matches!(locate_bytes(&file, true), Err(LocateError::Format(BundleError::Bounds))));
         bytes::set64(&mut file, trailer_at + 8, old_limit as u64);

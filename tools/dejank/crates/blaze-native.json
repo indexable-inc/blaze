@@ -122,6 +122,17 @@
         "crates/blaze-native/src/macho.rs",
         "tools/dejank/crates/blaze-native.json"
       ]
+    },
+    {
+      "lane": "H233",
+      "severity": "P1",
+      "summary": "Reject competing definitions of the native image descriptor. Review symbol resolution, layout, workspace signatures and Stage-0 compatibility.",
+      "mechanism": "Resolution reports Duplicate for a pulled definition of the platform descriptor. Layout version 9 invalidates cached images with conflicting exports. Added an ELF regression fixture.",
+      "files": [
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "tools/dejank/crates/blaze-native.json"
+      ]
     }
   ],
   "open": [],
@@ -142,6 +153,7 @@
     "H174 found no unsafe code. The crate already enforces no_std and forbid(unsafe_code). COFF remains an external re-export.",
     "H174 checked offset and size conversions, relocation and symbol lookups, descriptor mappings and image writes. Archive and descriptor boundary tests were added but not run in this lane.",
     "H174 static scans found no allow attributes, let-chains or precise captures in src. Existing public entry points remain available.",
-    "H208 verified forbid(unsafe_code), no unsafe code in src and no listed Stage-0 constructs. Reviewed all source files and allocation sites. Added descriptor, relocation and excessive alignment regressions. Static verification only. COFF is re-exported from blaze-coff outside this lane."
+    "H208 verified forbid(unsafe_code), no unsafe code in src and no listed Stage-0 constructs. Reviewed all source files and allocation sites. Added descriptor, relocation and excessive alignment regressions. Static verification only. COFF is re-exported from blaze-coff outside this lane.",
+    "H233 reviewed sorted resolver output, relocation checks and zero-filled padding. Static signature review and Stage-0 scans found no additional issues. No build, test or stage comparison ran."
   ]
 }

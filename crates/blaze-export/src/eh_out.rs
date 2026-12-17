@@ -1817,8 +1817,8 @@ pub fn eh_sections_with_par<R: ExportRunner>(
     for slot in covered_slots.iter().copied() {
         covered.push(slot.ok_or(ExportError::IncompleteWorker { what: "covered function" })??);
     }
-    if !covered.is_sorted_by_key(|c| c.at) {
-        covered.sort_unstable_by_key(|c| c.at);
+    if !covered.is_sorted_by_key(|c| (c.at, c.symbol)) {
+        covered.sort_unstable_by_key(|c| (c.at, c.symbol));
     }
     let at = table_end(laid.text_at, laid.text_len_bytes(), TABLES_ALIGN)?;
     within_room(laid, tables_par(&covered, personality_at, at, platform, outside, runner)?)
@@ -2005,7 +2005,7 @@ mod par_tests {
                         covered.push(Covered { symbol: p.symbol, at: p.at, unwind });
                     }
                 }
-                covered.sort_unstable_by_key(|c| c.at);
+                covered.sort_unstable_by_key(|c| (c.at, c.symbol));
                 let at = up(laid.text_end(), TABLES_ALIGN).unwrap();
                 let ref_eh = LinearGuard::new(tables(&covered, personality_at, at, platform, None).unwrap(), |v| v.free());
 
