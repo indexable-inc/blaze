@@ -3,7 +3,7 @@
   "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 3,
-  "last_pr": 3989,
+  "last_pr": 4319,
   "fixed": [
     {
       "pr": 3898,
@@ -103,6 +103,7 @@
       ]
     },
     {
+      "pr": 4050,
       "lane": "H190",
       "severity": "P1",
       "summary": "Bound shell buffers, rendering work and recursive copies.",
@@ -139,6 +140,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Close both PTY descriptors on exec without an inheritance race.",
@@ -148,6 +150,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Keep PTY child setup free of allocation and panic paths.",
@@ -157,6 +160,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Retain wait ownership through stops, interrupted waits and worker startup failures.",
@@ -170,6 +174,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Release pipe workers when capture ends early.",
@@ -179,6 +184,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Reject ambiguous captured environment entries.",
@@ -188,6 +194,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Keep generated paths, branch names and remote directory changes literal.",
@@ -199,6 +206,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Keep completion data and malformed abbreviations out of executable syntax.",
@@ -209,6 +217,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Preserve quoted paths and refuse incomplete native commands.",
@@ -221,6 +230,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Reject truncated terminal requests and ambiguous registry mutations.",
@@ -230,6 +240,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P2",
       "summary": "Keep terminal control payloads out of live and rendered output.",
@@ -240,6 +251,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P2",
       "summary": "Parse Git author fields without truncation or URL expansion.",
@@ -250,6 +262,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Prevent empty or reserved operands from targeting unintended directories.",
@@ -261,6 +274,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P1",
       "summary": "Honor pending cancellation without signalling a reused child PID.",
@@ -271,6 +285,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P2",
       "summary": "Preserve command history containing C0 controls.",
@@ -281,6 +296,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P2",
       "summary": "Restrict the native shell runtime to Linux and macOS.",
@@ -291,6 +307,7 @@
       ]
     },
     {
+      "pr": 4080,
       "lane": "H217",
       "severity": "P2",
       "summary": "Keep the streaming regression safe for arbitrary temporary directory names.",
@@ -300,6 +317,7 @@
       ]
     },
     {
+      "pr": 4100,
       "lane": "H244",
       "severity": "P1",
       "summary": "Align Git metadata parsing with the scoped allocator API and release temporary CLI values.",
@@ -311,6 +329,7 @@
       ]
     },
     {
+      "pr": 4100,
       "lane": "H244",
       "severity": "P1",
       "summary": "Replace unsupported Stage-0 methods in the shell and its inline tests.",
@@ -328,6 +347,7 @@
       ]
     },
     {
+      "pr": 4135,
       "lane": "H267",
       "severity": "P1",
       "summary": "Close stopped process groups and reap unresponsive PTY children.",
@@ -339,6 +359,7 @@
       ]
     },
     {
+      "pr": 4135,
       "lane": "H267",
       "severity": "P2",
       "summary": "Make completion, pane, agent and cache decisions reproducible.",
@@ -354,6 +375,7 @@
       ]
     },
     {
+      "pr": 4135,
       "lane": "H267",
       "severity": "P2",
       "summary": "Preserve working cache files and retry transient read and worker startup errors.",
@@ -366,6 +388,7 @@
       ]
     },
     {
+      "pr": 4175,
       "lane": "H335",
       "severity": "P2",
       "summary": "Remove production numeric, character and raw-pointer casts.",
@@ -390,6 +413,7 @@
       ]
     },
     {
+      "pr": 4195,
       "lane": "H342",
       "severity": "P2",
       "summary": "Preserve PTY and symbol parse diagnostics and remove temporary preview strings and inline test casts.",
@@ -405,6 +429,7 @@
       ]
     },
     {
+      "pr": 4223,
       "lane": "H361",
       "severity": "P2",
       "summary": "Replace ten shell macros and handle I/O and worker failures.",
@@ -427,6 +452,7 @@
       ]
     },
     {
+      "pr": 4242,
       "lane": "H392",
       "severity": "P2",
       "summary": "Keep PTY, rendering, terminal encoding and config parse failures distinguishable.",
@@ -443,6 +469,7 @@
       ]
     },
     {
+      "pr": 4277,
       "lane": "H413",
       "severity": "P2",
       "summary": "Select blaze-2026.11 for generated shell Rust cells.",
@@ -453,6 +480,7 @@
       ]
     },
     {
+      "pr": 4297,
       "lane": "H444",
       "severity": "P2",
       "summary": "Migrate host uses of blaze-sh Scoped to explicit borrows.",
@@ -472,6 +500,7 @@
       ]
     },
     {
+      "pr": 4319,
       "lane": "H465",
       "severity": "P2",
       "summary": "Keep shell input, terminal replies and configuration reloads consistent at malformed or changing boundaries.",
@@ -496,6 +525,7 @@
     "notes": "The desktop shell owns AppKit integration, PTYs, subprocess drivers, and terminal registry persistence."
   },
   "conclusions": [
+    "H491 static audit only, with no local builds or tests. edition_2026_11_ready=false. Agent discovery and editor completions use List::as_slice in three loops. List::iter was already inherent after #4322. No UserConfig changes were needed after #4298 and #4324. Checked flattened settings, Abbreviations::iter, RejectedValue::as_str, rule and completion lookups, parse errors and cache retry behavior. The shell remains on the Rust host edition.",
     "H40 static review covered all 16 shell files in #3898, including regression cases for inherited pipe descriptors, partial PTY writes, concurrent registry updates, and stale completion hints.",
     "H108 cross-crate seam audit verified blaze-shell <-> {blaze-tiling, blaze-cli-spec, blaze-sh, blaze-shell-config, blaze-sysmon} contracts with zero remaining findings (#3989).",
     "H190 bounded scans in agent, Git, prompt, zoxide, yazi, find, layout, editor, diagnostic, help and sysmon paths. No P0 or P1 findings remain.",

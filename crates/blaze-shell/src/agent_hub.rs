@@ -535,7 +535,7 @@ impl AgentHub {
             let mut groups: Vec<SshGroup> = Vec::new();
             let mut key_to_idx: HashMap<(String, String, u16), usize> = HashMap::new();
 
-            for h in cfg.list_hosts(128, alloc).iter() {
+            for h in cfg.list_hosts(128, alloc).as_slice() {
                 let alias = h.alias.as_str();
                 if alias.is_empty() {
                     continue;

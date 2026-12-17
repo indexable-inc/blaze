@@ -4704,7 +4704,7 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
                     loader.feed_files(&refs, depth);
                 }
                 blaze_ssh::LoadStep::Done(cfg) => {
-                    for h in cfg.list_hosts(128, alloc).iter() {
+                    for h in cfg.list_hosts(128, alloc).as_slice() {
                         let alias = h.alias.as_str().to_owned();
                         if !seen.insert(alias.clone()) {
                             continue;
@@ -4735,7 +4735,7 @@ fn collect_ssh_hosts(home: &str) -> Vec<(String, String, String)> {
     }
 
     if let Ok(kh_text) = read_text_limited(ssh_dir.join("known_hosts"), MAX_SSH_BYTES) {
-        for kh in blaze_ssh::parse_known_hosts(&kh_text, 128, alloc).iter() {
+        for kh in blaze_ssh::parse_known_hosts(&kh_text, 128, alloc).as_slice() {
             let host = kh.host.as_str().to_owned();
             if seen.insert(host.clone()) {
                 let detail = match kh.port {
