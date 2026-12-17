@@ -18,7 +18,7 @@ bin="$tools/$archive/bin"
 CC=$(cygpath -w "$bin/aarch64-w64-mingw32-clang.exe")
 export CC
 # Preserve cmd.exe switches instead of letting MSYS convert them to paths.
-MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c bootstrap.cmd --stage1
+MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c bootstrap.cmd --verify-stage0 --stage1
 
 out=target/bootstrap
 compiler="$out/stage1/blaze-bootstrap.exe"
