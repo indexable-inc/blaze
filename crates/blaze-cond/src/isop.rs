@@ -80,20 +80,19 @@ impl<'a> Cover<'a> {
 
     /// Cube `at`'s literals, `(variable, positive)`, in the space's order.
     pub fn cube(&self, at: usize) -> impl Iterator<Item = (Var, bool)> + '_ {
-        let mut next = self.cubes[at];
+        let mut next = self.cubes.get(at).copied().unwrap_or(NONE);
         core::iter::from_fn(move || {
             if next == NONE {
                 return None;
             }
-            let (lit, after) = self.lits[idx(next)];
+            let &(lit, after) = self.lits.get(idx(next))?;
             next = after;
             Some((Var::new((lit >> 1).narrow_or_stop::<u16>()), lit & 1 == 1))
         })
     }
 
-    fn pop(&mut self) -> Cond {
-        let Some(r) = self.results.pop() else { unreachable!("a cover's step leaves its result") };
-        r
+    fn pop(&mut self) -> Result<Cond, CondError> {
+        self.results.pop().ok_or(CondError::MalformedExpr { at: self.frames.len() })
     }
 
     fn prefix(&mut self, arena: Arena<'a>, cubes: core::ops::Range<u32>, x: u16, positive: bool) -> Result<(), CondError> {
@@ -121,6 +120,8 @@ impl<'a> Cover<'a> {
         self.lits.clear();
         self.frames.clear();
         self.results.clear();
+        bdd.check_edge(lower)?;
+        bdd.check_edge(upper)?;
         let mut steps = 0u32;
         spush(arena, &mut self.frames, Frame::Call { l: lower, u: upper })?;
         while let Some(frame) = self.frames.pop() {
@@ -150,14 +151,14 @@ impl<'a> Cover<'a> {
                     }
                 }
                 Frame::After0 { x, l0, l1, u0, u1, start } => {
-                    let r0 = self.pop();
+                    let r0 = self.pop()?;
                     let mid = self.cubes.len().narrow_or_stop::<u32>();
                     let b = bdd.and(arena,l1, u0.not())?;
                     spush(arena, &mut self.frames, Frame::After1 { x, l0, l1, u0, u1, start, mid, r0 })?;
                     spush(arena, &mut self.frames, Frame::Call { l: b, u: u1 })?;
                 }
                 Frame::After1 { x, l0, l1, u0, u1, start, mid, r0 } => {
-                    let r1 = self.pop();
+                    let r1 = self.pop()?;
                     let end1 = self.cubes.len().narrow_or_stop::<u32>();
                     let a = bdd.and(arena,l0, r0.not())?;
                     let b = bdd.and(arena,l1, r1.not())?;
@@ -167,7 +168,7 @@ impl<'a> Cover<'a> {
                     spush(arena, &mut self.frames, Frame::Call { l: ls, u: us })?;
                 }
                 Frame::After2 { x, start, mid, end1, r0, r1 } => {
-                    let rs = self.pop();
+                    let rs = self.pop()?;
                     self.prefix(arena, start..mid, x, false)?;
                     self.prefix(arena, mid..end1, x, true)?;
                     let xv = bdd.var(arena, Var::new(x))?;
@@ -177,7 +178,7 @@ impl<'a> Cover<'a> {
                 }
             }
         }
-        Ok(self.pop())
+        self.pop()
     }
 
     /// The cover in Rust's cfg syntax: `false`, `true`, a literal, `all(..)`, `any(..)`. A

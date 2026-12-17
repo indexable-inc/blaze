@@ -331,7 +331,7 @@ fn release_ok(url: &str) -> bool {
         return false;
     }
     for escape in rest.split('%').skip(1) {
-        if escape.len() < 2 || !escape.as_bytes()[..2].iter().all(u8::is_ascii_hexdigit) {
+        if !escape.as_bytes().get(..2).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) {
             return false;
         }
     }
@@ -356,7 +356,8 @@ fn release_ok(url: &str) -> bool {
         {
             return false;
         }
-        &server[host.len()..]
+        let Some(tail) = server.strip_prefix(host) else { return false };
+        tail
     };
     match tail.strip_prefix(':') {
         None => tail.is_empty(),
@@ -437,14 +438,14 @@ impl<'t, 'a> Parse<'t, 'a> {
                 None => Ok(None),
             };
         };
-        let Some(slot) = seen.keys.iter().position(|have| *have == key) else {
+        let Some((slot, known)) = seen.keys.iter().copied().enumerate().find(|(_, have)| *have == key) else {
             return Err(self.error(key, PinsWhy::UnknownKey));
         };
         if seen.bits & (1 << slot) != 0 {
             return Err(self.error(key, PinsWhy::TwoKeys));
         }
         seen.bits |= 1 << slot;
-        Ok(Some(seen.keys[slot]))
+        Ok(Some(known))
     }
 
     /// A string written without escapes.

@@ -141,7 +141,7 @@ pub struct StaticSearch<K: SearchKey, A: Allocator> {
 impl<K: SearchKey, A: Allocator> StaticSearch<K, A> {
     /// The set of `keys`, which must be strictly increasing; refused with nothing made.
     pub fn try_new_in(keys: &[K], alloc: A) -> Result<StaticSearch<K, A>, SearchError> {
-        if let Some(at) = keys.windows(2).position(|pair| pair[0] >= pair[1]) {
+        if let Some(at) = keys.iter().zip(keys.iter().skip(1)).position(|(a, b)| a >= b) {
             return Err(SearchError::Unsorted { at: at + 1 });
         }
         if !matches!(keys.len().narrow::<u32>(), Ok(len) if len < MOST) {
@@ -218,10 +218,13 @@ impl<K: SearchKey, A: Allocator> StaticSearch<K, A> {
         let left = plant::on(Plant::SearchChildLeft);
         let mut k = 0usize;
         for top in 0..self.depth {
-            let i = self.nodes[self.starts[top] + k].below(x);
+            // A caller-defined MAX or order may send the descent into padding.
+            let Some(node) = self.nodes.get(self.starts[top] + k) else { return self.len };
+            let i = node.below(x);
             k = k * FAN + if left && i > 0 { i - 1 } else { i };
         }
-        (k * B + self.nodes[self.leaves + k].below(x)).min(self.len)
+        let Some(leaf) = self.nodes.get(self.leaves + k) else { return self.len };
+        k.saturating_mul(B).saturating_add(leaf.below(x)).min(self.len)
     }
 
     /// The lower bounds of `N` probes at once, each as [`lower_bound`] gives it. The `N`
@@ -237,20 +240,24 @@ impl<K: SearchKey, A: Allocator> StaticSearch<K, A> {
             return k;
         }
         let left = plant::on(Plant::SearchChildLeft);
-        let base = self.nodes.as_ptr();
         for top in 0..self.depth {
             let next = if top + 1 < self.depth { self.starts[top + 1] } else { self.leaves };
             let start = self.starts[top];
-            for s in 0..N {
-                let i = self.nodes[start + k[s]].below(xs[s]);
-                k[s] = k[s] * FAN + if left && i > 0 { i - 1 } else { i };
-                // A hint, never a read: the node at `next + k[s]` is in `nodes` (the child of a
-                // node of this layer), and a prefetch of any address does not fault.
-                core::intrinsics::prefetch_read_data::<Node<K>, 3>(base.wrapping_add(next + k[s]));
+            for (block, &x) in k.iter_mut().zip(xs) {
+                if let Some(node) = self.nodes.get(start + *block) {
+                    let i = node.below(x);
+                    *block = *block * FAN + if left && i > 0 { i - 1 } else { i };
+                    if let Some(child) = self.nodes.get(next + *block) {
+                        core::intrinsics::prefetch_read_data::<Node<K>, 3>(child);
+                    }
+                }
             }
         }
-        for s in 0..N {
-            k[s] = (k[s] * B + self.nodes[self.leaves + k[s]].below(xs[s])).min(self.len);
+        for (block, &x) in k.iter_mut().zip(xs) {
+            *block = match self.nodes.get(self.leaves + *block) {
+                Some(leaf) => (*block).saturating_mul(B).saturating_add(leaf.below(x)).min(self.len),
+                None => self.len,
+            };
         }
         k
     }

@@ -356,11 +356,9 @@ fn emit_block_contents<'src>(
         items.push(child);
     }
 
-    let len = items.len();
-    let mut idx = 0usize;
-    while idx < len {
-        let item = items[idx];
-        let is_last = idx + 1 == len;
+    let mut statements = items.as_slice().iter().peekable();
+    while let Some(&item) = statements.next() {
+        let is_last = statements.peek().is_none();
         let kind = ctx.cst.kind(item);
 
         if is_last && is_expr_node(kind) {
@@ -413,7 +411,6 @@ fn emit_block_contents<'src>(
         } else if is_expr_node(kind) {
             emit_expr_into_target(ctx, item, out, indent, Target::Discard, depth + 1)?;
         }
-        idx += 1;
     }
 
     Ok(())
@@ -1162,8 +1159,7 @@ fn emit_variant_bindings<'src>(
                 sub_pats.push(child);
             }
         }
-        if sub_pats.len() == 1 {
-            let p = sub_pats[0];
+        if let &[p] = sub_pats.as_slice() {
             if ctx.cst.kind(p) != SyntaxKind::WILDCARD_PAT {
                 push_indent(out, indent);
                 out.push_str("const ");
@@ -1635,10 +1631,10 @@ fn emit_expr<'src>(
                     exprs.push(c);
                 }
             }
-            if exprs.len() >= 2 {
-                emit_expr(ctx, exprs[0], out, prelude, indent, depth + 1)?;
+            if let &[base, index, ..] = exprs.as_slice() {
+                emit_expr(ctx, base, out, prelude, indent, depth + 1)?;
                 out.push_str("[");
-                emit_expr(ctx, exprs[1], out, prelude, indent, depth + 1)?;
+                emit_expr(ctx, index, out, prelude, indent, depth + 1)?;
                 out.push_str("]");
             }
         }
@@ -1864,11 +1860,11 @@ fn emit_array_expr<'src>(
             elems.push(c);
         }
     }
-    if is_repeat && elems.len() == 2 {
+    if let (true, &[value, count]) = (is_repeat, elems.as_slice()) {
         let mut val_buf = scoped(String::new());
         let mut len_buf = scoped(String::new());
-        emit_expr(ctx, elems[0], &mut val_buf, prelude, indent, depth + 1)?;
-        emit_expr(ctx, elems[1], &mut len_buf, prelude, indent, depth + 1)?;
+        emit_expr(ctx, value, &mut val_buf, prelude, indent, depth + 1)?;
+        emit_expr(ctx, count, &mut len_buf, prelude, indent, depth + 1)?;
         out.push_str("Array.from({ length: ");
         out.push_str(len_buf.as_str());
         out.push_str(" }, () => ");
@@ -1987,7 +1983,10 @@ fn emit_record_expr<'src>(
 
     if first {
         // Empty `{}`: strip trailing space cleanly.
-        out.truncate(out.len() - 1);
+        if let Some(prefix) = out.as_str().strip_suffix(' ') {
+            let end = prefix.len();
+            out.truncate(end);
+        }
         out.push_str("}");
     } else {
         out.push_str(" }");
@@ -2138,11 +2137,11 @@ fn emit_call_expr<'src>(
                 return Ok(());
             }
             "Response::status" => {
-                if lowered_args.len() >= 2 {
+                if let [status, body, ..] = lowered_args.as_slice() {
                     out.push_str("new Response(");
-                    out.push_str(lowered_args[1].as_str());
+                    out.push_str(body.as_str());
                     out.push_str(", { status: ");
-                    out.push_str(lowered_args[0].as_str());
+                    out.push_str(status.as_str());
                     out.push_str(" })");
                 } else {
                     out.push_str("new Response(null, { status: ");
@@ -2228,9 +2227,9 @@ fn emit_call_expr<'src>(
                     out.push_str("{ tag: \"");
                     out.push_str(vinfo.variant_name);
                     out.push_str("\"");
-                    if lowered_args.len() == 1 {
+                    if let [value] = lowered_args.as_slice() {
                         out.push_str(", value: ");
-                        out.push_str(lowered_args[0].as_str());
+                        out.push_str(value.as_str());
                     } else {
                         for (i, a) in lowered_args.as_slice().iter().enumerate() {
                             out.push_str(", _");
@@ -2517,9 +2516,11 @@ fn emit_method_call_expr<'src>(
             out.push_str("__withHeader(");
             out.push_str(recv_buf.as_str());
             out.push_str(", ");
-            out.push_str(lowered_args[0].as_str());
+            out.push_str(lowered_args.as_slice().get(0)
+                .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?.as_str());
             out.push_str(", ");
-            out.push_str(lowered_args[1].as_str());
+            out.push_str(lowered_args.as_slice().get(1)
+                .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?.as_str());
             out.push_str(")");
             return Ok(());
         }
@@ -2528,7 +2529,8 @@ fn emit_method_call_expr<'src>(
             out.push_str("__opt(");
             out.push_str(recv_buf.as_str());
             out.push_str(".headers.get(");
-            out.push_str(lowered_args[0].as_str());
+            out.push_str(lowered_args.as_slice().get(0)
+                .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?.as_str());
             out.push_str("))");
             return Ok(());
         }
@@ -2562,7 +2564,8 @@ fn emit_method_call_expr<'src>(
             out.push_str("__opt(");
             out.push_str(recv_buf.as_str());
             out.push_str(".searchParams.get(");
-            out.push_str(lowered_args[0].as_str());
+            out.push_str(lowered_args.as_slice().get(0)
+                .ok_or(JsEmitError::ParseError { byte_offset: ctx.cst.start_byte(expr) })?.as_str());
             out.push_str("))");
             return Ok(());
         }
@@ -2802,7 +2805,9 @@ fn emit_format_template_literal<'src>(
     let mut parts = scoped(Vec::new());
     split_top_level_commas(raw, &mut parts, ctx.cst.start_byte(tt_node))?;
     let byte_offset = ctx.cst.start_byte(tt_node);
-    let fmt_str_raw = parts.first().ok_or(JsEmitError::ParseError { byte_offset })?.trim();
+    let (format, arguments) = parts.as_slice().split_first()
+        .ok_or(JsEmitError::ParseError { byte_offset })?;
+    let fmt_str_raw = format.trim();
     if !matches!(
         LexedStr::single_token(Edition::Edition2024, fmt_str_raw),
         Some((SyntaxKind::STRING, None))
@@ -2814,37 +2819,27 @@ fn emit_format_template_literal<'src>(
 
     // Lower positional arguments as JS expressions by parsing each arg slice with Blaze's parser!
     let mut lowered_args = argument_buffers();
-    lowered_args.reserve(parts.len() - 1);
-    let mut arg_idx = 1usize;
-    while arg_idx < parts.len() {
-        let arg_src = parts[arg_idx].trim();
+    lowered_args.reserve(arguments.len());
+    for argument in arguments {
+        let arg_src = argument.trim();
         if !arg_src.is_empty() {
             let lowered = lower_inline_expr_fragment(ctx, arg_src, prelude, indent, depth + 1)?;
             lowered_args.push(lowered);
         }
-        arg_idx += 1;
     }
 
     out.push_str("`");
-    let bytes = fmt_inner.as_bytes();
-    let mut i = 0usize;
-    let mut next_pos_arg = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'{' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+    let mut rest = fmt_inner;
+    let mut positional = lowered_args.as_slice().iter();
+    while let Some(ch) = rest.chars().next() {
+        rest = rest.strip_prefix(ch).ok_or(JsEmitError::ParseError { byte_offset })?;
+        if ch == '{' {
+            if let Some(tail) = rest.strip_prefix('{') {
                 out.push_str("{");
-                i += 2;
+                rest = tail;
                 continue;
             }
-            // Find matching `}`.
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() && bytes[end] != b'}' {
-                end += 1;
-            }
-            if end < bytes.len() {
-                let spec = &fmt_inner[start..end];
+            if let Some((spec, tail)) = rest.split_once('}') {
                 let name_part = match spec.split_once(':') {
                     Some((name, "")) => name.trim(),
                     Some(_) => return Err(JsEmitError::UnsupportedSyntax {
@@ -2855,9 +2850,8 @@ fn emit_format_template_literal<'src>(
                 };
                 out.push_str("${");
                 if name_part.is_empty() {
-                    if next_pos_arg < lowered_args.len() {
-                        out.push_str(lowered_args[next_pos_arg].as_str());
-                        next_pos_arg += 1;
+                    if let Some(arg) = positional.next() {
+                        out.push_str(arg.as_str());
                     } else {
                         return Err(JsEmitError::ParseError { byte_offset });
                     }
@@ -2873,33 +2867,22 @@ fn emit_format_template_literal<'src>(
                     });
                 }
                 out.push_str("}");
-                i = end + 1;
+                rest = tail;
                 continue;
             }
             return Err(JsEmitError::ParseError { byte_offset });
-        } else if b == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+        } else if ch == '}' {
+            rest = rest.strip_prefix('}').ok_or(JsEmitError::ParseError { byte_offset })?;
             out.push_str("}");
-            i += 2;
-            continue;
-        } else if b == b'}' {
-            return Err(JsEmitError::ParseError { byte_offset });
-        } else if b == b'`' {
+        } else if ch == '`' {
             out.push_str("\\`");
-            i += 1;
-            continue;
-        } else if b == b'$' {
+        } else if ch == '$' {
             out.push_str("\\$");
-            i += 1;
-            continue;
-        }
-        if let Some(ch) = fmt_inner[i..].chars().next() {
-            write_js_char(&mut TextSink(out, alloc), ch);
-            i += ch.len_utf8();
         } else {
-            break;
+            write_js_char(&mut TextSink(out, alloc), ch);
         }
     }
-    if next_pos_arg != lowered_args.len() {
+    if positional.next().is_some() {
         return Err(JsEmitError::ParseError { byte_offset });
     }
     out.push_str("`");
@@ -2993,7 +2976,7 @@ fn split_top_level_commas<'a>(
         }
         if kind == SyntaxKind::COMMA && depth == 0 {
             let first = start.take().ok_or(JsEmitError::ParseError { byte_offset })?;
-            out.push(&raw[first..end]);
+            out.push(raw.get(first..end).ok_or(JsEmitError::ParseError { byte_offset })?);
             continue;
         }
         let range = lexed.text_range(i);
@@ -3008,49 +2991,30 @@ fn split_top_level_commas<'a>(
         }
     }
     if let Some(first) = start {
-        out.push(&raw[first..end]);
+        out.push(raw.get(first..end).ok_or(JsEmitError::ParseError { byte_offset })?);
     }
     Ok(())
 }
 
 fn strip_outer_delims(s: &str) -> &str {
-    if s.len() >= 2 {
-        let b = s.as_bytes();
-        let first = b[0];
-        let last = b[b.len() - 1];
-        if (first == b'(' && last == b')')
-            || (first == b'[' && last == b']')
-            || (first == b'{' && last == b'}')
-        {
-            return &s[1..s.len() - 1];
+    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+        if let Some(inner) = s.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)) {
+            return inner;
         }
     }
     s
 }
 
 fn unquote_rust_string(s: &str) -> Option<&str> {
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        return Some(&s[1..s.len() - 1]);
+    if let Some(rest) = s.strip_prefix('"') {
+        return rest.strip_suffix('"');
     }
     // Raw string `r"..."` or `r#"..."#`.
-    if let Some(rest) = s.strip_prefix('r') {
-        let mut hashes = 0usize;
-        for b in rest.bytes() {
-            if b == b'#' {
-                hashes += 1;
-            } else {
-                break;
-            }
-        }
-        let after = &rest[hashes..];
-        if after.starts_with('"') && after.len() >= 2 + hashes {
-            let inner_end = after.len() - 1 - hashes;
-            if after.as_bytes()[inner_end] == b'"' {
-                return Some(&after[1..inner_end]);
-            }
-        }
+    let (hashes, rest) = s.strip_prefix('r')?.split_once('"')?;
+    if !hashes.bytes().all(|b| b == b'#') {
+        return None;
     }
-    None
+    rest.strip_suffix(hashes)?.strip_suffix('"')
 }
 
 fn decode_string(raw: &str, byte_offset: u32) -> Result<String, JsEmitError> using alloc: Alloc<'_> {
@@ -3140,7 +3104,7 @@ fn emit_number(
     // ES modules reject these spellings, even when the value is unambiguous.
     let (digits, radix) = if is_hex {
         out.push_str("0x");
-        (&number[2..], 16)
+        (number.get(2..).ok_or(unsupported)?, 16)
     } else if let Some(octal) = number.strip_prefix("0o") {
         out.push_str("0o");
         (octal, 8)
@@ -3157,7 +3121,7 @@ fn emit_number(
     for ch in digits.chars().filter(|&c| c != '_') {
         out.push(ch);
     }
-    let normalized = &out.as_str()[start..];
+    let normalized = out.as_str().get(start..).ok_or(unsupported)?;
     if float {
         // The lexer can include an arbitrary identifier suffix in a float token.
         if radix != 10 || !normalized.parse::<f64>().is_ok_and(|n| n.is_finite()) {

@@ -196,7 +196,7 @@ pub fn compute_shell_delta<'a>(
     prior.as_mut_slice().sort_unstable_by_key(|v| v.key);
     for &var in desired_vars.as_slice() {
         let prev_val = match prior.as_slice().binary_search_by_key(&var.key, |v| v.key) {
-            Ok(index) => Some(prior.as_slice()[index].value),
+            Ok(index) => prior.as_slice().get(index).map(|entry| entry.value),
             Err(_) => None,
         };
         if prev_val != Some(var.value) {

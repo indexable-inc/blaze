@@ -80,7 +80,8 @@ pub(crate) fn emit_dts<'src>(
         sink.put_str("export type ");
         write_js_ident(&mut sink, en.name);
         sink.put_str(" =\n");
-        let variants = &module.variants[en.variants_start..en.variants_end];
+        let variants = module.variants.as_slice().get(en.variants_start..en.variants_end)
+            .ok_or(JsEmitError::ParseError { byte_offset: 0 })?;
         for (idx, v) in variants.iter().enumerate() {
             sink.write_indent(1);
             sink.put_str("| { readonly tag: \"");

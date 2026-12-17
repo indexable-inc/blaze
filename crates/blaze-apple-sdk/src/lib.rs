@@ -130,18 +130,19 @@ impl Build {
     /// and digits; `None` for anything else.
     pub fn parse(text: &str) -> Option<Build> {
         let text = text.trim().as_bytes();
-        if text.is_empty() || text.len() > BUILD_MOST || !text.iter().all(u8::is_ascii_alphanumeric) {
+        let mut bytes = [0; BUILD_MOST];
+        let target = bytes.get_mut(..text.len())?;
+        if text.is_empty() || !text.iter().all(u8::is_ascii_alphanumeric) {
             return None;
         }
-        let mut bytes = [0; BUILD_MOST];
-        bytes[..text.len()].copy_from_slice(text);
+        target.copy_from_slice(text);
         Some(Build { bytes, len: u8::try_from(text.len()).ok()? })
     }
 }
 
 impl fmt::Display for Build {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for &byte in &self.bytes[..usize::from(self.len)] {
+        for &byte in self.bytes.iter().take(usize::from(self.len)) {
             fmt::Write::write_char(f, char::from(byte))?;
         }
         Ok(())
@@ -374,8 +375,9 @@ fn json_string<'a>(input: &mut &'a str) -> Option<&'a str> {
     while let Some((i, byte)) = bytes.next() {
         match byte {
             b'"' => {
-                *input = &text[i + 1..];
-                return Some(&text[..i]);
+                let (value, tail) = text.split_at_checked(i)?;
+                *input = tail.strip_prefix('"')?;
+                return Some(value);
             }
             b'\\' => match bytes.next()?.1 {
                 b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
@@ -397,7 +399,7 @@ fn json_string<'a>(input: &mut &'a str) -> Option<&'a str> {
 
 fn digits(input: &mut &str) -> Option<()> {
     let count = input.bytes().take_while(u8::is_ascii_digit).count();
-    *input = &input[count..];
+    *input = input.get(count..)?;
     (count != 0).then_some(())
 }
 

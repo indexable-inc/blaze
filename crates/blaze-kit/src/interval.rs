@@ -135,10 +135,12 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
             self.runs.try_insert(first, Run { start, end }).map_err(|refused| refused.why)?;
             return Ok(true);
         }
-        let (old_start, old_end) = (self.runs[first].start, self.runs[past - 1].end);
-        let merged = Run { start: start.min(old_start), end: end.max(old_end) };
-        let grew = past - first > 1 || merged != self.runs[first];
-        self.runs[first] = merged;
+        let Some(overlap) = self.runs.get_mut(first..past) else { return Ok(false) };
+        let Some((head, rest)) = overlap.split_first_mut() else { return Ok(false) };
+        let old_end = rest.last().map_or(head.end, |run| run.end);
+        let merged = Run { start: start.min(head.start), end: end.max(old_end) };
+        let grew = !rest.is_empty() || merged != *head;
+        *head = merged;
         self.runs.remove_range(first + 1..past);
         Ok(grew)
     }
@@ -176,12 +178,13 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
         if first >= past {
             return Ok(false);
         }
-        let head = self.runs[first];
-        let tail = self.runs[past - 1];
+        let Some(overlap) = self.runs.get(first..past) else { return Ok(false) };
+        let Some(&head) = overlap.first() else { return Ok(false) };
+        let Some(&tail) = overlap.last() else { return Ok(false) };
         let left = (head.start < start).then_some(Run { start: head.start, end: start });
         let right = (tail.end > end).then_some(Run { start: end, end: tail.end });
         match (left, right) {
-            (Some(left), Some(right)) if past - first == 1 => {
+            (Some(left), Some(right)) if overlap.len() == 1 => {
                 self.runs.try_insert(first + 1, right).map_err(|refused| refused.why)?;
                 self.runs[first] = left;
             }
@@ -200,14 +203,13 @@ impl<I: Id, A: Allocator> IntervalSet<I, A> {
     /// Adds every id of `other` in time linear in the two run counts.
     /// Returns whether any was new. A refusal leaves the set unchanged.
     pub fn try_union<B: Allocator>(&mut self, other: &IntervalSet<I, B>) -> Result<bool, AllocFailure> {
-        if other.runs.is_empty() {
+        let Some(&first) = other.runs.first() else {
             return Ok(false);
-        }
+        };
         if other.runs.len() == 1 {
-            let run = other.runs[0];
-            return self.try_insert_raw(run.start, run.end);
+            return self.try_insert_raw(first.start, first.end);
         }
-        if self.runs.last().is_none_or(|tail| tail.end < other.runs[0].start) {
+        if self.runs.last().is_none_or(|tail| tail.end < first.start) {
             self.runs.try_extend_from_slice(other.runs.as_slice())?;
             return Ok(true);
         }

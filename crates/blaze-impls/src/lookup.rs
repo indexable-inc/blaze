@@ -235,19 +235,14 @@ enum Reach<'g> {
 }
 
 impl<'g> Reach<'g> {
-    fn words(&self) -> usize {
-        match self {
-            Reach::Rows { closure, .. } | Reach::Inherent { closure, .. } => closure.len(),
-            Reach::Listed(_) => 0,
-        }
-    }
-
-    fn word(&self, graph: &CrateGraphView<'g>, w: usize) -> u64 {
+    // CrateGraphView validates equal row widths and zero padding at read time.
+    // A missing word therefore marks the end of the graph.
+    fn word(&self, graph: &CrateGraphView<'g>, w: usize) -> Option<u64> {
         match *self {
-            Reach::Listed(_) => 0,
-            Reach::Rows { closure, trait_row } => closure[w] & trait_row[w],
+            Reach::Listed(_) => None,
+            Reach::Rows { closure, trait_row } => Some(*closure.get(w)? & *trait_row.get(w)?),
             Reach::Inherent { closure, def, from, lang } => {
-                let (mut bits, mut kept) = (closure[w], 0u64);
+                let (mut bits, mut kept) = (*closure.get(w)?, 0u64);
                 while bits != 0 {
                     let bit = bits.trailing_zeros();
                     bits &= bits - 1;
@@ -259,7 +254,7 @@ impl<'g> Reach<'g> {
                         kept |= 1 << bit;
                     }
                 }
-                kept
+                Some(kept)
             }
         }
     }
@@ -472,13 +467,13 @@ impl<'g, 'c, C: ImplRecords> Candidates<'g, 'c, C> {
                 let bit = self.bits.trailing_zeros().widen_to::<usize>();
                 self.bits &= self.bits - 1;
                 let at = (self.word - 1) * 64 + bit;
-                let names_shape = self.first_in.is_none_or(|row| row[at / 64] & (1 << (at % 64)) != 0);
+                let names_shape = match self.first_in {
+                    Some(row) => *row.get(at / 64)? & (1 << bit) != 0,
+                    None => true,
+                };
                 return Some((at, graph.key(CrateIndex::of_bit(at)), names_shape));
             }
-            if self.word >= self.reach.words() {
-                return None;
-            }
-            self.bits = self.reach.word(&graph, self.word);
+            self.bits = self.reach.word(&graph, self.word)?;
             self.word += 1;
         }
     }

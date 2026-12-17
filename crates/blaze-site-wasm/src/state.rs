@@ -130,11 +130,11 @@ impl<'a> SiteClient<'a> {
                 ProjectRow { label: "ripgrep", cargo_ms: 1_180, blaze_ms: 62 },
             ];
             let mut rows = [Entity::NULL; 6];
-            for (idx, row) in specs.into_iter().enumerate() {
+            for (slot, row) in rows.iter_mut().zip(specs) {
                 let e = w.spawn()?;
                 w.set_parent(e, board)?;
                 w.set(e, row)?;
-                rows[idx] = e;
+                *slot = e;
             }
 
             Ok(Self {
@@ -200,13 +200,13 @@ impl<'a> SiteClient<'a> {
                     break;
                 }
                 if in_t {
-                    score += 8;
+                    score = score.saturating_add(8);
                 }
                 if in_h {
-                    score += 4;
+                    score = score.saturating_add(4);
                 }
                 if in_b {
-                    score += 1;
+                    score = score.saturating_add(1);
                 }
             }
             if matched_all {
@@ -219,7 +219,7 @@ impl<'a> SiteClient<'a> {
             return out.try_push_str("<li class=\"none\">No matching pages.</li>");
         }
         for &(_, doc_idx) in scored.as_slice().iter().take(12) {
-            let doc = &self.search_docs.as_slice()[doc_idx];
+            let Some(doc) = self.search_docs.as_slice().get(doc_idx) else { break };
             out.try_push_str("<li><a href=\"")?;
             push_html_esc(out, crate::href::safe_href(doc.url.as_str()))?;
             out.try_push_str("\"><span class=\"t\">")?;
@@ -229,12 +229,10 @@ impl<'a> SiteClient<'a> {
                 push_html_esc(out, doc.heading.as_str())?;
             }
             out.try_push_str("</span><span class=\"p\">")?;
-            let preview_len = doc.body.len().min(120);
-            let mut end = preview_len;
-            while end > 0 && !doc.body.as_str().is_char_boundary(end) {
-                end -= 1;
-            }
-            push_html_esc(out, &doc.body.as_str()[..end])?;
+            let body = doc.body.as_str();
+            let end = body.len().min(120);
+            let preview = (end.saturating_sub(3)..=end).rev().find_map(|i| body.get(..i));
+            push_html_esc(out, preview.unwrap_or(body))?;
             out.try_push_str("</span></a></li>")?;
         }
         Ok(())
@@ -284,13 +282,10 @@ impl<'a> SiteClient<'a> {
             EventKind::ToggleRun => {
                 next_ui.running = !cur_ui.running;
                 next_ui.need_start_stamp = next_ui.running;
-                let row = self
-                    .world
-                    .get::<ProjectRow>(self.rows[next_ui.selected_idx])
-                    .ok()
-                    .flatten()
-                    .copied();
-                if let Some(r) = row {
+                let Some(&ent) = self.rows.get(next_ui.selected_idx) else {
+                    return out.try_push(']');
+                };
+                if let Ok(Some(r)) = self.world.get::<ProjectRow>(ent) {
                     push_patch(
                         out,
                         "pick",
@@ -370,7 +365,11 @@ impl<'a> SiteClient<'a> {
             ui.need_start_stamp = false;
         }
         let elapsed = now_ms.saturating_sub(ui.run_start_ms);
-        let Ok(Some(&row)) = self.world.get::<ProjectRow>(self.rows[ui.selected_idx]) else {
+        let Some(&ent) = self.rows.get(ui.selected_idx) else {
+            out.try_push_str("[]")?;
+            return Ok(false);
+        };
+        let Ok(Some(&row)) = self.world.get::<ProjectRow>(ent) else {
             out.try_push_str("[]")?;
             return Ok(false);
         };

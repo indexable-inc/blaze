@@ -235,7 +235,10 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn add(self, rhs: $delta) -> $point {
-                self.checked_add(rhs).expect(::core::concat!(::core::stringify!($point), " + ", ::core::stringify!($delta), " overflowed"))
+                match self.checked_add(rhs) {
+                    ::core::option::Option::Some(value) => value,
+                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($point), " + ", ::core::stringify!($delta), " overflowed")),
+                }
             }
         }
 
@@ -252,7 +255,10 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn sub(self, rhs: $delta) -> $point {
-                self.checked_sub(rhs).expect(::core::concat!(::core::stringify!($point), " - ", ::core::stringify!($delta), " underflowed"))
+                match self.checked_sub(rhs) {
+                    ::core::option::Option::Some(value) => value,
+                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($point), " - ", ::core::stringify!($delta), " underflowed")),
+                }
             }
         }
 
@@ -269,7 +275,10 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn sub(self, earlier: $point) -> $delta {
-                self.checked_diff(earlier).expect(::core::concat!(::core::stringify!($point), " - ", ::core::stringify!($point), " underflowed"))
+                match self.checked_diff(earlier) {
+                    ::core::option::Option::Some(value) => value,
+                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($point), " - ", ::core::stringify!($point), " underflowed")),
+                }
             }
         }
 
@@ -278,7 +287,10 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn add(self, rhs: $delta) -> $delta {
-                self.checked_add(rhs).expect(::core::concat!(::core::stringify!($delta), " + ", ::core::stringify!($delta), " overflowed"))
+                match self.checked_add(rhs) {
+                    ::core::option::Option::Some(value) => value,
+                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($delta), " + ", ::core::stringify!($delta), " overflowed")),
+                }
             }
         }
 
@@ -295,7 +307,10 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn sub(self, rhs: $delta) -> $delta {
-                self.checked_sub(rhs).expect(::core::concat!(::core::stringify!($delta), " - ", ::core::stringify!($delta), " underflowed"))
+                match self.checked_sub(rhs) {
+                    ::core::option::Option::Some(value) => value,
+                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($delta), " - ", ::core::stringify!($delta), " underflowed")),
+                }
             }
         }
 
@@ -460,7 +475,10 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn add(self, rhs: Self) -> Self {
-                self.checked_add(rhs).expect(::core::concat!(::core::stringify!($name), " addition overflowed"))
+                match self.checked_add(rhs) {
+                    ::core::option::Option::Some(value) => value,
+                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($name), " addition overflowed")),
+                }
             }
         }
 
@@ -477,7 +495,10 @@ macro_rules! newtype {
             #[inline(always)]
             #[track_caller]
             fn sub(self, rhs: Self) -> Self {
-                self.checked_sub(rhs).expect(::core::concat!(::core::stringify!($name), " subtraction underflowed"))
+                match self.checked_sub(rhs) {
+                    ::core::option::Option::Some(value) => value,
+                    ::core::option::Option::None => ::core::panic!(::core::concat!(::core::stringify!($name), " subtraction underflowed")),
+                }
             }
         }
 

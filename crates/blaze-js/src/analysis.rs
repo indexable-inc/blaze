@@ -303,7 +303,7 @@ impl<'src> ModuleInfo<'src> {
     }
 
     pub(crate) fn find_fn(&self, name: &str) -> Option<&FnInfo<'src>> {
-        self.fn_index.get(name).map(|&idx| &self.functions[idx])
+        self.fn_index.get(name).and_then(|&idx| self.functions.as_slice().get(idx))
     }
 
     pub(crate) fn find_variant(
@@ -311,7 +311,8 @@ impl<'src> ModuleInfo<'src> {
         enum_hint: Option<&'src str>,
         variant_name: &'src str,
     ) -> Option<VariantInfo<'src>> {
-        self.variant_index.get(&(enum_hint, variant_name)).map(|&idx| self.variants[idx])
+        self.variant_index.get(&(enum_hint, variant_name))
+            .and_then(|&idx| self.variants.as_slice().get(idx).copied())
     }
 
     pub(crate) fn is_enum_name(&self, name: &str) -> bool {
@@ -349,8 +350,10 @@ impl<'src> ModuleInfo<'src> {
                     if let Some(path) = cst.children(id).next() {
                         if cst.kind(path) == SyntaxKind::PATH_EXPR {
                             if let Some(&callee) = self.fn_index.get(cst.trimmed_text(path)) {
-                                let next = heads[callee].replace(edges.len());
-                                edges.push((caller, next));
+                                if let Some(head) = heads.as_mut_slice().get_mut(callee) {
+                                    let next = head.replace(edges.len());
+                                    edges.push((caller, next));
+                                }
                             }
                         }
                     }
@@ -360,14 +363,15 @@ impl<'src> ModuleInfo<'src> {
         }
 
         while let Some(name) = pending.pop() {
-            let callee = *self.fn_index.get(name).expect("indexed function");
-            let mut edge = heads[callee].take();
+            let mut edge = self.fn_index.get(name)
+                .and_then(|&callee| heads.as_mut_slice().get_mut(callee).and_then(Option::take));
             while let Some(idx) = edge {
-                let (caller, next) = edges[idx];
-                let f = &mut self.functions[caller];
-                if !f.is_async {
-                    f.is_async = true;
-                    pending.push(f.name);
+                let Some(&(caller, next)) = edges.as_slice().get(idx) else { break };
+                if let Some(f) = self.functions.as_mut_slice().get_mut(caller) {
+                    if !f.is_async {
+                        f.is_async = true;
+                        pending.push(f.name);
+                    }
                 }
                 edge = next;
             }
@@ -380,16 +384,11 @@ fn classify_variant_payload(cst: &Cst<'_>, variant: NodeId) -> VariantPayload {
         return VariantPayload::Record;
     }
     if let Some(tlist) = cst.child_of_kind(variant, SyntaxKind::TUPLE_FIELD_LIST) {
-        let mut count = 0usize;
-        for child in cst.children(tlist) {
-            if cst.kind(child) == SyntaxKind::TUPLE_FIELD {
-                count += 1;
-            }
-        }
-        return if count <= 1 {
-            VariantPayload::SingleTuple
-        } else {
+        let mut fields = cst.children(tlist).filter(|&child| cst.kind(child) == SyntaxKind::TUPLE_FIELD);
+        return if fields.nth(1).is_some() {
             VariantPayload::MultiTuple
+        } else {
+            VariantPayload::SingleTuple
         };
     }
     VariantPayload::Unit

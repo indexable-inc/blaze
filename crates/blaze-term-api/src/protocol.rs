@@ -39,12 +39,13 @@ fn read_message<'a>(raw: &[u8]) -> Result<Value<Alloc<'a>>, ApiError> using allo
             match item.event {
                 Event::StartMap => maps.push((0usize, JsonText::new_in(alloc), true)),
                 Event::EndMap => {
-                    maps.pop().expect("reader balances objects");
+                    maps.pop().ok_or_else(|| ApiError::InvalidJson(String::from_str("unmatched object end")))?;
                 }
                 Event::Key(key) => {
-                    let (count, previous, sorted) = maps.last_mut().expect("reader keys belong to objects");
+                    let (count, previous, sorted) = maps.last_mut()
+                        .ok_or_else(|| ApiError::InvalidJson(String::from_str("key outside object")))?;
                     let current = key.to_string_in(alloc);
-                    *count += 1;
+                    *count = count.saturating_add(1);
                     *sorted &= previous.as_str() <= current.as_str();
                     if *count > MAX_UNSORTED_KEYS && !*sorted {
                         return Err(ApiError::CapacityExceeded {
@@ -58,6 +59,9 @@ fn read_message<'a>(raw: &[u8]) -> Result<Value<Alloc<'a>>, ApiError> using allo
                 | Event::Int(_) | Event::Float(_) | Event::Text(_) => {}
             }
         }
+        if !maps.is_empty() {
+            return Err(ApiError::InvalidJson(String::from_str("unterminated object")));
+        }
     }
     read_in(raw, json_limits(), alloc).map_err(invalid)
 }
@@ -65,7 +69,8 @@ fn read_message<'a>(raw: &[u8]) -> Result<Value<Alloc<'a>>, ApiError> using allo
 fn encode_json<'a>(val: &Value<Alloc<'a>>) -> String using alloc: Alloc<'a> {
     match to_string_in(val, COMPACT_INSERTION, alloc) {
         Ok(s) => String::from_str(s.as_str()),
-        Err(_) => unreachable!("protocol values never contain Value::Bytes or non-finite floats"),
+        // Do not recurse into the failing encoder to report its own error.
+        Err(_) => String::from_str(r#"{"ok":false,"error":"protocol JSON encoding failed","code":"invalid_json"}"#),
     }
 }
 
@@ -571,17 +576,15 @@ pub(crate) fn decode_snapshot<'a>(
 }
 
 fn sorted_symbols_list<'a>(symbols: &[SymbolRecord]) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
-    let mut indices: Vec<usize> = Vec::with_capacity(symbols.len());
-    for i in 0..symbols.len() {
-        indices.push(i);
-    }
-    indices.sort_unstable_by(|&a, &b| symbols[a].name.as_str().cmp(symbols[b].name.as_str()));
+    let mut sorted = Vec::with_capacity(symbols.len());
+    sorted.extend_from_iter(symbols.iter());
+    sorted.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
 
-    let mut list = JsonList::with_capacity_in(indices.len(), alloc);
-    for idx in indices.iter().copied() {
-        list.push(symbol_to_value(&symbols[idx]));
+    let mut list = JsonList::with_capacity_in(sorted.len(), alloc);
+    for &symbol in sorted.iter() {
+        list.push(symbol_to_value(symbol));
     }
-    indices.free();
+    sorted.free();
     Value::List(list)
 }
 
@@ -589,15 +592,13 @@ fn sorted_entities_list<'a>(
     entities: &[EntityMeta],
     filter_kind: Option<EntityKind>,
 ) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
-    let mut indices: Vec<usize> = Vec::with_capacity(entities.len());
-    for (i, ent) in entities.iter().enumerate() {
+    let mut sorted = Vec::with_capacity(entities.len());
+    for ent in entities {
         if filter_kind.is_none_or(|k| ent.id.kind == k) {
-            indices.push(i);
+            sorted.push(ent);
         }
     }
-    indices.sort_unstable_by(|&a, &b| {
-        let ea = &entities[a];
-        let eb = &entities[b];
+    sorted.sort_unstable_by(|ea, eb| {
         ea.id
             .kind
             .as_str()
@@ -605,11 +606,11 @@ fn sorted_entities_list<'a>(
             .then_with(|| ea.id.id.as_str().cmp(eb.id.id.as_str()))
     });
 
-    let mut list = JsonList::with_capacity_in(indices.len(), alloc);
-    for idx in indices.iter().copied() {
-        list.push(entity_to_value(&entities[idx]));
+    let mut list = JsonList::with_capacity_in(sorted.len(), alloc);
+    for &entity in sorted.iter() {
+        list.push(entity_to_value(entity));
     }
-    indices.free();
+    sorted.free();
     Value::List(list)
 }
 
@@ -667,7 +668,7 @@ fn entity_to_value<'a>(meta: &EntityMeta) -> Value<Alloc<'a>> using alloc: Alloc
     if let Some((dev, ino)) = meta.id.parse_file_dev_ino() {
         // Opaque file IDs (including zero-padded numbers) must round-trip
         // without introducing conflicting canonical dev/ino fields.
-        if crate::format_u64_pair(dev, ino, &mut [0; 48]) == meta.id.id.as_str() {
+        if crate::format_u64_pair(dev, ino, &mut [0; 48]) == Some(meta.id.id.as_str()) {
             insert_u64(&mut map, "dev", dev);
             insert_u64(&mut map, "ino", ino);
         }
@@ -850,7 +851,7 @@ fn parse_compact_osc_kv<'a>(
         };
     }
     pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+    if pairs.iter().zip(pairs.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
         return Err(ApiError::InvalidField {
             field: "payload",
             reason: String::from_str("duplicate compact key or alias"),

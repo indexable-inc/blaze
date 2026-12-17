@@ -268,7 +268,7 @@ fn json_ws(raw: &str) -> &str {
 
 fn json_uint(raw: &str) -> Option<(u64, &str)> {
     let end = raw.bytes().take_while(u8::is_ascii_digit).count();
-    let (digits, tail) = raw.split_at(end);
+    let (digits, tail) = raw.split_at_checked(end)?;
     if digits.len() > 1 && digits.starts_with('0') {
         return None;
     }

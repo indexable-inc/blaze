@@ -98,27 +98,26 @@ impl<'a> Encoded<'a> {
 
 /// Keeps an arena-backed result tied to the arena even when its reader has no
 /// allocator capability. Only the builders in this crate can grow these rows.
-/// The option uses the vector's pointer niche and is empty only during teardown.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ArenaGuard<'a, T: Copy> {
-    rows: Option<CompactVec<T>>,
+    rows: CompactVec<T>,
     lifetime: PhantomData<Brand<'a>>,
 }
 
 impl<'a, T: Copy> ArenaGuard<'a, T> {
     const fn new() -> Self {
-        Self { rows: Some(CompactVec::new()), lifetime: PhantomData }
+        Self { rows: CompactVec::new(), lifetime: PhantomData }
     }
 
     #[cfg(any(feature = "commands", test))]
     fn try_from_slice(items: &[T]) -> Result<Self, EnvError> using alloc: Alloc<'a> {
         let rows = CompactVec::try_from_slice(items).map_err(|_| EnvError::AllocFailed)?;
-        Ok(Self { rows: Some(rows), lifetime: PhantomData })
+        Ok(Self { rows, lifetime: PhantomData })
     }
 
     /// Read the initialized rows while the arena guard is alive.
     pub fn as_slice(&self) -> &[T] {
-        self.rows.as_ref().expect("live arena result").as_slice()
+        self.rows.as_slice()
     }
 
     pub fn len(&self) -> usize {
@@ -130,13 +129,11 @@ impl<'a, T: Copy> ArenaGuard<'a, T> {
     }
 
     fn as_mut_slice(&mut self) -> &mut [T] {
-        self.rows.as_mut().expect("live arena result").as_mut_slice()
+        self.rows.as_mut_slice()
     }
 
     fn append(&mut self, value: T) -> Result<(), EnvError> using alloc: Alloc<'a> {
         self.rows
-            .as_mut()
-            .expect("live arena result")
             .try_push(value)
             .map_err(|_| EnvError::AllocFailed)
     }
@@ -150,8 +147,6 @@ impl<T: Copy> Default for ArenaGuard<'_, T> {
 
 impl<T: Copy> Drop for ArenaGuard<'_, T> {
     fn drop(&mut self) {
-        if let Some(rows) = replace_linear(&mut self.rows, None) {
-            rows.drop_in_bump();
-        }
+        replace_linear(&mut self.rows, CompactVec::new()).drop_in_bump();
     }
 }

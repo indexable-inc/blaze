@@ -33,10 +33,7 @@ impl<'a, 'src> VerifiedSafeTree<'a, 'src> {
 pub(crate) fn verify_safe_for_js<'a, 'src>(
     cst: &'a Cst<'src>,
 ) -> Result<VerifiedSafeTree<'a, 'src>, JsEmitError> {
-    let nodes = cst.all_nodes();
-    let mut idx = 0usize;
-    while idx < nodes.len() {
-        let node = &nodes[idx];
+    for node in cst.all_nodes() {
         let kind = node.kind;
         if kind == SyntaxKind::UNSAFE_KW {
             return Err(JsEmitError::UnsupportedUnsafe {
@@ -76,7 +73,6 @@ pub(crate) fn verify_safe_for_js<'a, 'src>(
                 byte_offset: node.start,
             });
         }
-        idx += 1;
     }
 
     Ok(VerifiedSafeTree { cst })

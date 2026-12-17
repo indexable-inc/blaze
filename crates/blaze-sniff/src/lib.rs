@@ -146,7 +146,7 @@ pub fn sniff_symlink() -> SniffResult {
 /// Classify a regular file from its filename and up to [`SNIFF_HEAD_BYTES`] of header bytes.
 pub fn sniff_file(name: &str, head: &[u8]) -> SniffResult {
     let base = basename(name);
-    let head = &head[..head.len().min(SNIFF_HEAD_BYTES)];
+    let head = head.get(..SNIFF_HEAD_BYTES).unwrap_or(head);
 
     // 1. High-confidence binary magic headers (beats misleading extensions!).
     if let Some(m) = sniff_magic(head, base) {
@@ -219,18 +219,15 @@ pub fn sniff_file(name: &str, head: &[u8]) -> SniffResult {
 }
 
 fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
-    if head.len() < 4 {
-        return None;
-    }
-
     // Mach-O 64-bit / 32-bit / Universal (macOS binaries & dylibs).
-    match &head[..4] {
+    match head.get(..4)? {
         [0xCF, 0xFA, 0xED, 0xFE] | [0xFE, 0xED, 0xFA, 0xCF] => {
-            let cpu = if head.len() >= 8 {
-                if head[0] == 0xCF {
-                    u32::from_le_bytes([head[4], head[5], head[6], head[7]])
+            let cpu = if let Some([a, b, c, d]) = head.get(4..8) {
+                let bytes = [*a, *b, *c, *d];
+                if head.first() == Some(&0xCF) {
+                    u32::from_le_bytes(bytes)
                 } else {
-                    u32::from_be_bytes([head[4], head[5], head[6], head[7]])
+                    u32::from_be_bytes(bytes)
                 }
             } else {
                 0
@@ -259,12 +256,11 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
         }
         // ELF binary (`\x7FELF`)
         [0x7F, b'E', b'L', b'F'] => {
-            let label = if head.len() >= 20 {
-                let le = head[5] == 1;
-                let mach = if le {
-                    u16::from_le_bytes([head[18], head[19]])
+            let label = if let Some([a, b]) = head.get(18..20) {
+                let mach = if head.get(5) == Some(&1) {
+                    u16::from_le_bytes([*a, *b])
                 } else {
-                    u16::from_be_bytes([head[18], head[19]])
+                    u16::from_be_bytes([*a, *b])
                 };
                 match mach {
                     183 => "ELF arm64",
@@ -292,14 +288,15 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
             });
         }
         // PNG (`89 50 4E 47 0D 0A 1A 0A`) + IHDR width/height!
-        [0x89, b'P', b'N', b'G'] if head.len() >= 8 && &head[4..8] == b"\r\n\x1a\n" => {
-            let dims = if head.len() >= 24 && &head[12..16] == b"IHDR" {
-                let w = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
-                let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
-                Some((w, h))
-            } else {
-                None
-            };
+        [0x89, b'P', b'N', b'G'] if head.starts_with(b"\x89PNG\r\n\x1a\n") => {
+            let dims = head.get(12..24).and_then(|chunk| {
+                let [a, b, c, d, e, f, g, h] = chunk.strip_prefix(b"IHDR")? else {
+                    return None;
+                };
+                let width = u32::from_be_bytes([*a, *b, *c, *d]);
+                let height = u32::from_be_bytes([*e, *f, *g, *h]);
+                Some((width, height))
+            });
             return Some(SniffResult {
                 category: FileCategory::Image,
                 label: "PNG",
@@ -318,10 +315,11 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
         }
         // GIF87a / GIF89a + width/height!
         [b'G', b'I', b'F', b'8'] if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") => {
-            let dims = head.get(6..10).map(|screen| {
-                let w = u16::from_le_bytes([screen[0], screen[1]]) as u32;
-                let h = u16::from_le_bytes([screen[2], screen[3]]) as u32;
-                (w, h)
+            let dims = head.get(6..10).and_then(|screen| {
+                let [a, b, c, d] = screen else { return None };
+                let w = u16::from_le_bytes([*a, *b]);
+                let h = u16::from_le_bytes([*c, *d]);
+                Some((u32::from(w), u32::from(h)))
             });
             return Some(SniffResult {
                 category: FileCategory::Image,
@@ -331,8 +329,9 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
             });
         }
         // RIFF (WebP / WAV)
-        [b'R', b'I', b'F', b'F'] if head.len() >= 12 => {
-            if &head[8..12] == b"WEBP" {
+        [b'R', b'I', b'F', b'F'] => {
+            let format = head.get(8..12)?;
+            if format == b"WEBP" {
                 return Some(SniffResult {
                     category: FileCategory::Image,
                     label: "WebP",
@@ -340,7 +339,7 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
                     is_binary: true,
                 });
             }
-            if &head[8..12] == b"WAVE" {
+            if format == b"WAVE" {
                 return Some(SniffResult {
                     category: FileCategory::Media,
                     label: "WAV audio",
@@ -425,7 +424,7 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
     }
 
     // Gzip (`1F 8B`)
-    if head[0] == 0x1F && head[1] == 0x8B {
+    if head.starts_with(b"\x1F\x8B") {
         let label = if ends_with_ignore_ascii_case(base, ".tar.gz")
             || ends_with_ignore_ascii_case(base, ".tgz")
         {
@@ -459,7 +458,7 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
         });
     }
     // POSIX tar (`ustar` at offset 257)
-    if head.len() >= 262 && &head[257..262] == b"ustar" {
+    if head.get(257..262) == Some(b"ustar".as_slice()) {
         return Some(SniffResult {
             category: FileCategory::Archive,
             label: "Tar archive",
@@ -482,7 +481,7 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
         });
     }
     // Windows PE (`MZ`)
-    if head[0] == b'M' && head[1] == b'Z' && (ends_with_ignore_ascii_case(base, ".exe") || ends_with_ignore_ascii_case(base, ".dll")) {
+    if head.starts_with(b"MZ") && (ends_with_ignore_ascii_case(base, ".exe") || ends_with_ignore_ascii_case(base, ".dll")) {
         return Some(SniffResult {
             category: FileCategory::Executable,
             label: "PE binary",
@@ -544,10 +543,7 @@ fn sniff_exact_filename(base: &str) -> Option<SniffResult> {
 }
 
 fn sniff_shebang(head: &[u8]) -> Option<SniffResult> {
-    if !head.starts_with(b"#!") {
-        return None;
-    }
-    let body = &head[2..];
+    let body = head.strip_prefix(b"#!")?;
     let first = body.split(|&b| b == b'\n').next()?;
     let line = match core::str::from_utf8(first) {
         Ok(line) => line.trim(),
@@ -583,19 +579,15 @@ fn sniff_shebang(head: &[u8]) -> Option<SniffResult> {
 }
 
 fn sniff_extension(base: &str) -> Option<SniffResult> {
-    let dot = base.rfind('.')?;
-    if dot == 0 || dot + 1 >= base.len() {
+    let (stem, ext) = base.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
         return None;
     }
-    let ext = &base[dot + 1..];
     let mut lower = [0u8; 16];
-    if ext.len() > lower.len() {
-        return None;
-    }
-    for (i, b) in ext.bytes().enumerate() {
-        lower[i] = b.to_ascii_lowercase();
-    }
-    let Ok(ext_lc) = core::str::from_utf8(&lower[..ext.len()]) else {
+    let bytes = lower.get_mut(..ext.len())?;
+    bytes.copy_from_slice(ext.as_bytes());
+    bytes.make_ascii_lowercase();
+    let Ok(ext_lc) = core::str::from_utf8(bytes) else {
         return None;
     };
 
@@ -681,7 +673,7 @@ fn looks_binary(head: &[u8]) -> bool {
             non_text += 1;
         }
     }
-    non_text * 10 > head.len()
+    non_text > head.len() / 10
 }
 
 fn basename(path: &str) -> &str {
@@ -690,12 +682,12 @@ fn basename(path: &str) -> &str {
 }
 
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    s.as_bytes().get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
-    s.len() >= suffix.len()
-        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    s.as_bytes().get(s.len().saturating_sub(suffix.len())..)
+        .is_some_and(|end| end.eq_ignore_ascii_case(suffix.as_bytes()))
 }
 
 #[cfg(test)]

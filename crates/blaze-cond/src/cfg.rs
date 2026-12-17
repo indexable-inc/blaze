@@ -72,7 +72,7 @@ struct Lexer<'s> {
 impl<'s> Lexer<'s> {
     fn skip_space(&mut self) {
         let bytes = self.text.as_bytes();
-        while self.at < bytes.len() && bytes[self.at].is_ascii_whitespace() {
+        while bytes.get(self.at).is_some_and(u8::is_ascii_whitespace) {
             self.at += 1;
         }
     }
@@ -95,11 +95,11 @@ impl<'s> Lexer<'s> {
             b'"' | b'r' if b == b'"' || matches!(bytes.get(start + 1), Some(b'#' | b'"')) => (Tok::Quote, start),
             b if b == b'_' || b.is_ascii_alphabetic() || b >= 0x80 => {
                 let mut i = start;
-                while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric() || bytes[i] >= 0x80) {
+                while bytes.get(i).is_some_and(|&c| c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80) {
                     i += 1;
                 }
                 self.at = i;
-                (Tok::Ident(&self.text[start..i]), start)
+                (self.text.get(start..i).map_or(Tok::Bad, Tok::Ident), start)
             }
             _ => (Tok::Bad, start),
         }
@@ -125,7 +125,7 @@ impl<'s> Literal<'s> {
     fn walk(self, mut push: impl FnMut(char)) -> Result<(&'s str, usize), ParseError> {
         let Self { text, at } = self;
         let bytes = text.as_bytes();
-        let raw = bytes[at] == b'r';
+        let raw = bytes.get(at) == Some(&b'r');
         let start = at + usize::from(raw);
         let mut quote = start;
         while bytes.get(quote) == Some(&b'#') {
@@ -134,13 +134,14 @@ impl<'s> Literal<'s> {
         if quote - start > 255 || bytes.get(quote) != Some(&b'"') {
             return Err(ParseError::InvalidDelimiter { at });
         }
-        let hashes = &text[start..quote];
-        let mut chars = text[quote + 1..].chars();
+        let hashes = text.get(start..quote).ok_or(ParseError::InvalidDelimiter { at })?;
+        let mut chars = text.get(quote + 1..).ok_or(ParseError::InvalidDelimiter { at })?.chars();
         while let Some(c) = chars.next() {
             let pos = text.len() - chars.as_str().len() - c.len_utf8();
             match c {
                 '"' if chars.as_str().starts_with(hashes) => {
-                    return Ok((&text[quote + 1..pos], pos + 1 + hashes.len()));
+                    let body = text.get(quote + 1..pos).ok_or(ParseError::InvalidDelimiter { at })?;
+                    return Ok((body, pos + 1 + hashes.len()));
                 }
                 '\r' => {
                     if chars.next() != Some('\n') {
@@ -164,11 +165,18 @@ impl<'s> Literal<'s> {
 
     /// Replay a validated literal into the exact byte count from the first walk.
     fn write<'b>(self, out: &'b mut [u8]) -> Result<&'b str, ParseError> {
-        let mut used = 0;
+        let mut remaining = Some(&mut *out);
         self.walk(|c| {
-            used += c.encode_utf8(&mut out[used..]).len();
+            remaining = remaining.take().and_then(|tail| {
+                let (dst, rest) = tail.split_at_mut_checked(c.len_utf8())?;
+                c.encode_utf8(dst);
+                Some(rest)
+            });
         })?;
-        core::str::from_utf8(&out[..used]).map_err(|_| ParseError::InvalidEscape { at: self.at })
+        if !matches!(remaining, Some(rest) if rest.is_empty()) {
+            return Err(ParseError::NeedsArena { at: self.at });
+        }
+        core::str::from_utf8(out).map_err(|_| ParseError::InvalidEscape { at: self.at })
     }
 }
 
@@ -363,7 +371,9 @@ impl<'s> Postfix<'s, '_> {
         match self {
             Self::Count(len) => **len += 1,
             Self::Fill { ops, at } => {
-                ops[*at] = op;
+                if let Some(slot) = ops.get_mut(*at) {
+                    *slot = op;
+                }
                 *at += 1;
             }
         }
@@ -491,7 +501,11 @@ fn postfix<'s, 'a>(
     let mut len = 0;
     let ((), end) = read(text, &mut Postfix::Count(&mut len), None)?;
     let ops = arena.try_put_iter(core::iter::repeat_n(Op::False, len))?;
-    read(text, &mut Postfix::Fill { ops, at: 0 }, strings)?;
+    let mut fill = Postfix::Fill { ops: &mut *ops, at: 0 };
+    let ((), filled_end) = read(text, &mut fill, strings)?;
+    if filled_end != end || !matches!(fill, Postfix::Fill { at, .. } if at == len) {
+        return Err(ParseError::Unexpected { at: end });
+    }
     Ok((Expr { ops }, end))
 }
 
@@ -573,14 +587,12 @@ pub fn lower<'a>(
             Op::All(n) | Op::Any(n) => {
                 let all = matches!(op, Op::All(_));
                 let n = usize::try_from(n).map_err(|_| CondError::MalformedExpr { at })?;
-                if stack.len() < n {
-                    return Err(CondError::MalformedExpr { at });
-                }
                 // Pop the deepest variables first. Folding a flat list in
                 // ascending variable order rebuilds every prefix, costing
                 // quadratic nodes even though the final diagram is linear.
-                let base = stack.len() - n;
-                stack.as_mut_slice()[base..].sort_unstable_by_key(|&c| (bdd.level_of(c), c));
+                let base = stack.len().checked_sub(n).ok_or(CondError::MalformedExpr { at })?;
+                stack.as_mut_slice().get_mut(base..).ok_or(CondError::MalformedExpr { at })?
+                    .sort_unstable_by_key(|&c| (bdd.level_of(c), c));
                 let mut acc = if all { Cond::TRUE } else { Cond::FALSE };
                 for _ in 0..n {
                     let Some(c) = stack.pop() else { return Err(CondError::MalformedExpr { at }) };

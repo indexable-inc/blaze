@@ -26,9 +26,12 @@ impl<K: Portable + Eq + Hash, V, A: Allocator + Clone> Carried<K, V, A> {
         Carried { map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }) }
     }
 
-    /// An empty table in `alloc` with room for `capacity` entries.
+    /// An empty table in `alloc`. If the capacity hint cannot be reserved,
+    /// grow on insertion like `new_in`.
     pub fn with_capacity_in(capacity: usize, alloc: A) -> Carried<K, V, A> {
-        Carried { map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: Some(capacity) }) }
+        let mut table = Self::new_in(alloc);
+        let _reservation = table.map.try_reserve(capacity);
+        table
     }
 
     /// Puts `value` under `key`, giving back the value it held before, if any.

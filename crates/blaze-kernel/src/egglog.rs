@@ -180,7 +180,10 @@ impl EGraph {
             }
             let p_idx = usize::try_from(p).unwrap_or(usize::MAX);
             let gp = parents.get(p_idx).copied().unwrap_or(p);
-            parents[idx] = gp;
+            let Some(parent) = parents.get_mut(idx) else {
+                return EClassId(id);
+            };
+            *parent = gp;
             id = gp;
         }
     }
@@ -224,20 +227,22 @@ impl EGraph {
         let mut concrete_args = [0u32; MAX_ENODE_ARITY];
         let mut canon_args = [0u32; MAX_ENODE_ARITY];
         let mut child_hashes = [DefHash::ZERO; MAX_ENODE_ARITY];
-        let mut i = 0usize;
-        while i < args.len() {
-            let arg = args[i];
+        let hashes = child_hashes.get_mut(..args.len()).ok_or(EgglogError::InvalidArity(arity))?;
+        for (((&arg, concrete), hash), canonical) in args.iter()
+            .zip(concrete_args.iter_mut())
+            .zip(hashes.iter_mut())
+            .zip(canon_args.iter_mut())
+        {
             let arg_idx = usize::try_from(arg).map_err(|_| EgglogError::InvalidNode(arg))?;
             let Some(child) = self.nodes.as_slice().get(arg_idx) else {
                 return Err(EgglogError::InvalidNode(arg));
             };
-            concrete_args[i] = arg;
-            child_hashes[i] = child.hash;
-            canon_args[i] = self.find(arg).0;
-            i += 1;
+            *concrete = arg;
+            *hash = child.hash;
+            *canonical = self.find(arg).0;
         }
 
-        let term_hash = hash_eq_term(op, &child_hashes[..args.len()]);
+        let term_hash = hash_eq_term(op, hashes);
         let canon = CanonicalENode { op, arity, args: canon_args };
 
         // The canonical representative need not be the requested concrete term.
@@ -248,6 +253,12 @@ impl EGraph {
 
         // Reserve every parallel column and index before publishing the node.
         let node_id = u32::try_from(self.nodes.len()).map_err(|_| EgglogError::AllocFailed)?;
+        // Class sizes and merge counts must fit u32, and no use edge may
+        // receive SENTINEL. Check the entire batch before publishing a node.
+        let edge_end = self.use_node.len().checked_add(args.len()).ok_or(EgglogError::AllocFailed)?;
+        if node_id == SENTINEL || u32::try_from(edge_end).is_err() {
+            return Err(EgglogError::AllocFailed);
+        }
         self.nodes.try_reserve(1)?;
         self.uf_parent.try_reserve(1)?;
         self.class_size.try_reserve(1)?;
@@ -273,19 +284,18 @@ impl EGraph {
             .map_err(|_| EgglogError::AllocFailed)?;
 
         // Register parent-use links on each child's canonical class for O(|affected|) rebuild.
-        let mut j = 0usize;
-        while j < args.len() {
-            let c_class = usize::try_from(canon_args[j]).unwrap_or(0);
+        for &class in canon_args.iter().take(args.len()) {
+            let c_class = usize::try_from(class).map_err(|_| EgglogError::InvalidNode(class))?;
             let edge_id = u32::try_from(self.use_node.len()).map_err(|_| EgglogError::AllocFailed)?;
-            let prev_head = self.use_head.as_slice()[c_class];
+            let head = self.use_head.as_mut_slice().get_mut(c_class)
+                .ok_or(EgglogError::InvalidNode(class))?;
             self.use_node
                 .try_push(node_id)
                 .map_err(|_| EgglogError::AllocFailed)?;
             self.use_next
-                .try_push(prev_head)
+                .try_push(*head)
                 .map_err(|_| EgglogError::AllocFailed)?;
-            self.use_head.as_mut_slice()[c_class] = edge_id;
-            j += 1;
+            *head = edge_id;
         }
 
         if let Some(&rep) = self.hashcons.get(&canon) {
@@ -336,64 +346,73 @@ impl EGraph {
         // at most log2(node_count) times, regardless of axiom orientation.
         let a_root = usize::try_from(ra).map_err(|_| EgglogError::InvalidNode(ra))?;
         let b_root = usize::try_from(rb).map_err(|_| EgglogError::InvalidNode(rb))?;
+        let a_size = *self.class_size.as_slice().get(a_root).ok_or(EgglogError::InvalidNode(ra))?;
+        let b_size = *self.class_size.as_slice().get(b_root).ok_or(EgglogError::InvalidNode(rb))?;
+        let merged_size = a_size.checked_add(b_size).ok_or(EgglogError::AllocFailed)?;
+        let merges = self.merges.checked_add(1).ok_or(EgglogError::AllocFailed)?;
         let (a, b, ra, ra_idx, rb_idx) =
-            if self.class_size.as_slice()[a_root] < self.class_size.as_slice()[b_root] {
+            if a_size < b_size {
                 (b, a, rb, b_root, a_root)
             } else {
                 (a, b, ra, a_root, b_root)
             };
         // Reserve before changing either forest or splicing any use edges.
         let mut count = 0usize;
-        let mut edge = self.use_head.as_slice()[rb_idx];
+        let first = *self.use_head.as_slice().get(rb_idx).ok_or(EgglogError::InvalidNode(b))?;
+        let mut edge = first;
         while edge != SENTINEL {
-            count += 1;
-            edge = self.use_next.as_slice()[usize::try_from(edge).unwrap_or(0)];
+            let idx = usize::try_from(edge).map_err(|_| EgglogError::NotProvable)?;
+            edge = *self.use_next.as_slice().get(idx).ok_or(EgglogError::NotProvable)?;
+            count = count.checked_add(1).ok_or(EgglogError::AllocFailed)?;
         }
         self.rebuild_worklist.try_reserve(count)?;
 
         // Attach `b`'s proof spanning tree onto `a` by reversing `b`'s path to its proof root.
-        self.reroot_proof_tree(b);
+        self.reroot_proof_tree(b)?;
         let b_idx = usize::try_from(b).map_err(|_| EgglogError::InvalidNode(b))?;
-        self.proof_parent.as_mut_slice()[b_idx] = Some(ProofEdge { parent: a, reason });
+        *self.proof_parent.as_mut_slice().get_mut(b_idx).ok_or(EgglogError::InvalidNode(b))? =
+            Some(ProofEdge { parent: a, reason });
 
         // Union `rb` into `ra` and enqueue all parent e-nodes using `rb` for congruence rebuild.
-        let moved = self.class_size.as_slice()[rb_idx];
-        self.class_size.as_mut_slice()[ra_idx] += moved;
-        self.uf_parent.as_mut_slice()[rb_idx] = ra;
+        *self.class_size.as_mut_slice().get_mut(ra_idx).ok_or(EgglogError::InvalidNode(ra))? = merged_size;
+        *self.uf_parent.as_mut_slice().get_mut(rb_idx).ok_or(EgglogError::InvalidNode(b))? = ra;
 
         // Enqueue parent uses of `rb` and splice them onto `ra` so subsequent merges propagate.
-        let mut cursor = self.use_head.as_slice()[rb_idx];
+        let mut cursor = first;
+        let heads = self.use_head.as_mut_slice();
+        let ra_head = heads.get_mut(ra_idx).ok_or(EgglogError::InvalidNode(ra))?;
         while cursor != SENTINEL {
-            let c_idx = usize::try_from(cursor).unwrap_or(0);
-            let parent_node = self.use_node.as_slice()[c_idx];
-            let next = self.use_next.as_slice()[c_idx];
+            let c_idx = usize::try_from(cursor).map_err(|_| EgglogError::NotProvable)?;
+            let parent_node = *self.use_node.as_slice().get(c_idx).ok_or(EgglogError::NotProvable)?;
+            let link = self.use_next.as_mut_slice().get_mut(c_idx).ok_or(EgglogError::NotProvable)?;
             self.rebuild_worklist
                 .try_push(parent_node)
                 .map_err(|_| EgglogError::AllocFailed)?;
             // Splice edge onto `ra`'s use list.
-            let ra_head = self.use_head.as_slice()[ra_idx];
-            self.use_next.as_mut_slice()[c_idx] = ra_head;
-            self.use_head.as_mut_slice()[ra_idx] = cursor;
+            let next = core::mem::replace(link, *ra_head);
+            *ra_head = cursor;
             cursor = next;
         }
-        self.use_head.as_mut_slice()[rb_idx] = SENTINEL;
-        self.merges += 1;
+        *heads.get_mut(rb_idx).ok_or(EgglogError::InvalidNode(b))? = SENTINEL;
+        self.merges = merges;
         Ok(true)
     }
 
     /// Re-roots the proof spanning tree containing `start` so `start` becomes its root.
-    fn reroot_proof_tree(&mut self, start: u32) {
+    fn reroot_proof_tree(&mut self, start: u32) -> Result<(), EgglogError> {
         let parents = self.proof_parent.as_mut_slice();
         let mut prev_node = start;
-        let mut prev_edge = parents[usize::try_from(start).unwrap_or(0)].take();
+        let idx = usize::try_from(start).map_err(|_| EgglogError::InvalidNode(start))?;
+        let mut prev_edge = parents.get_mut(idx).ok_or(EgglogError::InvalidNode(start))?.take();
         while let Some(edge) = prev_edge {
             let next_node = edge.parent;
-            let next_idx = usize::try_from(next_node).unwrap_or(0);
-            let next_edge = parents[next_idx];
-            parents[next_idx] = Some(ProofEdge { parent: prev_node, reason: edge.reason });
+            let next_idx = usize::try_from(next_node).map_err(|_| EgglogError::InvalidNode(next_node))?;
+            let parent = parents.get_mut(next_idx).ok_or(EgglogError::InvalidNode(next_node))?;
+            let next_edge = parent.replace(ProofEdge { parent: prev_node, reason: edge.reason });
             prev_node = next_node;
             prev_edge = next_edge;
         }
+        Ok(())
     }
 
     /// Restores the congruence-closure invariant across all affected parent e-nodes up to
@@ -402,7 +421,7 @@ impl EGraph {
         let start_merges = self.merges;
         while let Some(&node_id) = self.rebuild_worklist.as_slice().last() {
             let idx = usize::try_from(node_id).map_err(|_| EgglogError::InvalidNode(node_id))?;
-            let node = self.nodes.as_slice()[idx];
+            let node = *self.nodes.as_slice().get(idx).ok_or(EgglogError::InvalidNode(node_id))?;
             let arity = usize::from(node.arity).min(MAX_ENODE_ARITY);
             let mut canon_args = [0u32; MAX_ENODE_ARITY];
             let mut i = 0usize;
@@ -506,7 +525,11 @@ impl EGraph {
             LinearGuard::new(CompactVec::<(u32, ProofEdge)>::new(), |v| v.drop_with(alloc));
         let mut cur = from;
         let mut hops = 0usize;
-        while let Some(edge) = self.proof_parent.as_slice()[usize::try_from(cur).unwrap_or(0)] {
+        loop {
+            let idx = usize::try_from(cur).map_err(|_| EgglogError::InvalidNode(cur))?;
+            let Some(edge) = *self.proof_parent.as_slice().get(idx).ok_or(EgglogError::InvalidNode(cur))? else {
+                break;
+            };
             if hops > self.nodes.len() {
                 return Err(EgglogError::ExplanationDepthExceeded);
             }
@@ -522,7 +545,11 @@ impl EGraph {
             LinearGuard::new(CompactVec::<(u32, ProofEdge)>::new(), |v| v.drop_with(alloc));
         cur = to;
         hops = 0;
-        while let Some(edge) = self.proof_parent.as_slice()[usize::try_from(cur).unwrap_or(0)] {
+        loop {
+            let idx = usize::try_from(cur).map_err(|_| EgglogError::InvalidNode(cur))?;
+            let Some(edge) = *self.proof_parent.as_slice().get(idx).ok_or(EgglogError::InvalidNode(cur))? else {
+                break;
+            };
             if hops > self.nodes.len() {
                 return Err(EgglogError::ExplanationDepthExceeded);
             }
@@ -609,8 +636,10 @@ impl EGraph {
             ProofReason::Congruence { lhs, rhs } => {
                 let (actual_l, actual_r) =
                     if lhs == want_lhs && rhs == want_rhs { (lhs, rhs) } else { (rhs, lhs) };
-                let ln = self.nodes.as_slice()[usize::try_from(actual_l).unwrap_or(0)];
-                let rn = self.nodes.as_slice()[usize::try_from(actual_r).unwrap_or(0)];
+                let l = usize::try_from(actual_l).map_err(|_| EgglogError::InvalidNode(actual_l))?;
+                let r = usize::try_from(actual_r).map_err(|_| EgglogError::InvalidNode(actual_r))?;
+                let ln = self.nodes.as_slice().get(l).ok_or(EgglogError::InvalidNode(actual_l))?;
+                let rn = self.nodes.as_slice().get(r).ok_or(EgglogError::InvalidNode(actual_r))?;
                 let arity = usize::from(ln.arity).min(MAX_ENODE_ARITY);
                 let mut arg_steps = [0u32; MAX_ENODE_ARITY];
                 let mut a = 0usize;
@@ -920,6 +949,11 @@ impl EgglogEngine {
             return Ok(false);
         }
         let id = u32::try_from(self.facts.len()).map_err(|_| EgglogError::AllocFailed)?;
+        // Keep linked fact IDs distinct from the terminator. This bounds
+        // every column count and delta offset by u32::MAX as well.
+        if id == SENTINEL {
+            return Err(EgglogError::AllocFailed);
+        }
         // No partial relation, provenance or column links on allocation failure.
         self.facts.try_reserve(1)?;
         self.derivs.try_reserve(1)?;
@@ -1032,18 +1066,19 @@ impl EgglogEngine {
 
             // Snapshot current delta and index it by RelationId in O(|delta|).
             let delta_end = self.facts.len();
-            let delta_count = delta_end - self.delta_start;
+            let delta = self.facts.as_slice().get(self.delta_start..delta_end)
+                .ok_or(EgglogError::NotProvable)?;
             let delta_min_id = u32::try_from(self.delta_start)
                 .map_err(|_| EgglogError::AllocFailed)?;
 
             let mut delta_rel_head =
                 LinearGuard::new(Map::<RelationId, u32>::new(), |m| m.drop_with(alloc));
             let mut delta_rel_next = LinearGuard::new(
-                CompactVec::<u32>::try_with_capacity(delta_count)?,
+                CompactVec::<u32>::try_with_capacity(delta.len())?,
                 |v| v.drop_with(alloc),
             );
-            for pos in 0..delta_count {
-                let rel = self.facts.as_slice()[self.delta_start + pos].rel;
+            for (pos, fact) in delta.iter().enumerate() {
+                let rel = fact.rel;
                 let prev = delta_rel_head.get(&rel).copied().unwrap_or(SENTINEL);
                 delta_rel_next
                     .try_push(prev)
@@ -1070,13 +1105,14 @@ impl EgglogEngine {
                         delta_rel_head.get(&delta_atom.rel).copied().unwrap_or(SENTINEL);
                     while d_cursor != SENTINEL {
                         self.charge_join(&mut join_steps, budget)?;
-                        let d_idx = usize::try_from(d_cursor).unwrap_or(0);
-                        let delta_fid = delta_min_id + d_cursor;
-                        d_cursor = delta_rel_next.as_slice()[d_idx];
+                        let d_idx = usize::try_from(d_cursor).map_err(|_| EgglogError::NotProvable)?;
+                        let delta_fid = delta_min_id.checked_add(d_cursor)
+                            .ok_or(EgglogError::AllocFailed)?;
+                        d_cursor = *delta_rel_next.as_slice().get(d_idx).ok_or(EgglogError::NotProvable)?;
 
                         let mut env = [None::<u32>; MAX_RULE_VARS];
-                        let fact = self.facts.as_slice()[usize::try_from(delta_fid).unwrap_or(0)];
-                        if !unify_atom(&delta_atom, &fact, &mut env) {
+                        let fact = delta.get(d_idx).ok_or(EgglogError::NotProvable)?;
+                        if !unify_atom(&delta_atom, fact, &mut env) {
                             continue;
                         }
                         let mut premises = [0u32; MAX_BODY_ATOMS];
@@ -1107,13 +1143,12 @@ impl EgglogEngine {
                         delta_rel_head.get(&delta_atom.rel).copied().unwrap_or(SENTINEL);
                     while d_cursor != SENTINEL {
                         self.charge_join(&mut join_steps, budget)?;
-                        let d_idx = usize::try_from(d_cursor).unwrap_or(0);
-                        let delta_fid = delta_min_id + d_cursor;
-                        d_cursor = delta_rel_next.as_slice()[d_idx];
+                        let d_idx = usize::try_from(d_cursor).map_err(|_| EgglogError::NotProvable)?;
+                        d_cursor = *delta_rel_next.as_slice().get(d_idx).ok_or(EgglogError::NotProvable)?;
 
                         let mut env = [None::<u32>; MAX_RULE_VARS];
-                        let fact = self.facts.as_slice()[usize::try_from(delta_fid).unwrap_or(0)];
-                        if !unify_atom(&delta_atom, &fact, &mut env) {
+                        let fact = delta.get(d_idx).ok_or(EgglogError::NotProvable)?;
+                        if !unify_atom(&delta_atom, fact, &mut env) {
                             continue;
                         }
                         let cfg = JoinCfg { delta_pos: d_pos, delta_min_id, budget };
@@ -1251,18 +1286,20 @@ impl EgglogEngine {
         while cursor != SENTINEL {
             self.charge_join(join_steps, cfg.budget)?;
             let fid = cursor;
-            cursor = match next_col {
-                Some(col) => self.col_next_slice(col)[usize::try_from(fid).unwrap_or(0)],
-                None => self.rel_next.as_slice()[usize::try_from(fid).unwrap_or(0)],
+            let idx = usize::try_from(fid).map_err(|_| EgglogError::NotProvable)?;
+            let links = match next_col {
+                Some(col) => self.col_next_slice(col),
+                None => self.rel_next.as_slice(),
             };
+            cursor = *links.get(idx).ok_or(EgglogError::NotProvable)?;
             // Standard seminaive deduplication: atoms before `delta_pos` match only pre-delta
             // facts so no tuple combination is visited twice across delta positions.
             if atom_idx < cfg.delta_pos && fid >= cfg.delta_min_id {
                 continue;
             }
-            let fact = self.facts.as_slice()[usize::try_from(fid).unwrap_or(0)];
+            let fact = self.facts.as_slice().get(idx).ok_or(EgglogError::NotProvable)?;
             let mut next_env = *env;
-            if unify_atom(&atom, &fact, &mut next_env) {
+            if unify_atom(&atom, fact, &mut next_env) {
                 premises[atom_idx] = fid;
                 self.eval_body_rest(
                     clause,
@@ -1320,16 +1357,18 @@ impl EgglogEngine {
         while cursor != SENTINEL {
             self.charge_join(join_steps, cfg.budget)?;
             let fid = cursor;
-            cursor = match next_col {
-                Some(col) => self.col_next_slice(col)[usize::try_from(fid).unwrap_or(0)],
-                None => self.rel_next.as_slice()[usize::try_from(fid).unwrap_or(0)],
+            let idx = usize::try_from(fid).map_err(|_| EgglogError::NotProvable)?;
+            let links = match next_col {
+                Some(col) => self.col_next_slice(col),
+                None => self.rel_next.as_slice(),
             };
+            cursor = *links.get(idx).ok_or(EgglogError::NotProvable)?;
             if atom_idx < cfg.delta_pos && fid >= cfg.delta_min_id {
                 continue;
             }
-            let fact = self.facts.as_slice()[usize::try_from(fid).unwrap_or(0)];
+            let fact = self.facts.as_slice().get(idx).ok_or(EgglogError::NotProvable)?;
             let mut next_env = *env;
-            if unify_atom(&atom, &fact, &mut next_env) {
+            if unify_atom(&atom, fact, &mut next_env) {
                 self.eval_eq_body_rest(
                     rule,
                     cfg,
@@ -1401,8 +1440,8 @@ impl EgglogEngine {
             if emitted.contains_key(&fid) {
                 continue;
             }
-            let f_idx = usize::try_from(fid).unwrap_or(0);
-            let deriv = self.derivs.as_slice()[f_idx];
+            let f_idx = usize::try_from(fid).map_err(|_| EgglogError::NotProvable)?;
+            let deriv = *self.derivs.as_slice().get(f_idx).ok_or(EgglogError::NotProvable)?;
             if !expanded {
                 stack
                     .try_push((fid, true))
@@ -1421,7 +1460,7 @@ impl EgglogEngine {
                     }
                 }
             } else {
-                let fact = self.facts.as_slice()[f_idx];
+                let fact = *self.facts.as_slice().get(f_idx).ok_or(EgglogError::NotProvable)?;
                 let step_deriv = match deriv {
                     FactDeriv::Base => StepDerivation::Base,
                     FactDeriv::Derived { rule, premise_len, premises } => {

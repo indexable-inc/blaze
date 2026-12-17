@@ -9,7 +9,7 @@
 //!
 //! A chunk is one pointer word. Null means all zeros and address 1 means all ones. A mixed
 //! chunk points to a block holding the reference and bit counts, a spare-list link, the
-//! allocator and 32 words of bits (272 bytes plus allocator and padding on 64-bit targets).
+//! allocator and 32 words of bits (280 bytes plus allocator and any extra padding on 64-bit targets).
 //! There a set of uniform chunks is 8 bytes per 2,048 ids (a 32nd of a bit set's
 //! memory); a mixed chunk costs its block once however many copies share it. `contains` reads
 //! the chunk word and at most one bit word: one or two lines. A copy of the set is a copy of
@@ -46,7 +46,7 @@ use blaze_int::Int;
 use blaze_own::{AllocFailure, Vec};
 
 use crate::{
-    error::{fail, refused},
+    error::{fail, overflow, refused},
     id::Id,
     plant::{self, Plant},
 };
@@ -70,7 +70,9 @@ const WORDS: usize = CHUNK_BITS / 64;
 /// - `next` links the block into a list of spare blocks while a combine holds it, else null.
 #[repr(C)]
 struct Block<A> {
-    refs: Cell<u32>,
+    // Each reference occupies a distinct pointer slot, so the address space
+    // bounds the number of live owners below usize::MAX.
+    refs: Cell<usize>,
     count: u32,
     next: *mut Block<A>,
     alloc: A,
@@ -149,14 +151,15 @@ unsafe fn release<A: AllocatorClone>(block: *mut Block<A>) {
 ///
 /// The caller holds a live reference to `block` and takes ownership of the new one on success.
 #[track_caller]
-// SAFETY: only the Cell changes, on one thread, and overflow panics before publication.
-unsafe fn share<A>(block: *mut Block<A>) {
+// SAFETY: only the Cell changes, on one thread, and overflow refuses publication.
+unsafe fn share<A>(block: *mut Block<A>) -> Result<(), AllocFailure> {
     // SAFETY: the caller's reference keeps the initialized Cell live through the increment.
     let refs = unsafe { &(*block).refs };
     let Some(more) = refs.get().checked_add(1) else {
-        panic!("blaze_kit: a chunk of a `ChunkedBitSet` shared by more than u32::MAX sets");
+        return Err(overflow(type_name::<Block<A>>(), refs.get(), 1));
     };
     refs.set(more);
+    Ok(())
 }
 
 /// A fresh block of `words` with `count` bits set and one reference, in a clone of `alloc`.
@@ -194,22 +197,21 @@ impl<A: AllocatorClone> Spares<A> {
 
     /// A spare block; the combine counted one for every use.
     #[track_caller]
-    fn take(&mut self) -> *mut Block<A> {
+    fn take(&mut self) -> Option<*mut Block<A>> {
         let block = self.head;
         if block.is_null() {
-            panic!("blaze_kit: a ChunkedBitSet combine took more spare blocks than it counted");
+            return None;
         }
         // SAFETY: a block on the list is live and its `next` is the rest of the list.
         unsafe {
             self.head = (*block).next;
             (*block).next = ptr::null_mut();
         }
-        block
+        Some(block)
     }
 
     fn drain(&mut self) {
-        while !self.head.is_null() {
-            let block = self.take();
+        while let Some(block) = self.take() {
             // SAFETY: a spare block is live with one reference, the list's, given up here.
             unsafe { release(block) };
         }
@@ -234,6 +236,7 @@ enum Op {
 }
 
 /// A set of ids `I` below a domain. A copy costs one pointer per chunk of 2,048 ids.
+/// Insertion requires an id in the domain. Combining sets requires equal domains.
 pub struct ChunkedBitSet<I: Id, A: AllocatorClone> {
     chunks: Vec<*mut Block<A>, A>,
     domain: usize,
@@ -278,22 +281,23 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
         (self.domain - k * CHUNK_BITS).min(CHUNK_BITS)
     }
 
-    /// The chunk and the bit within it of `id`; an id outside the domain panics.
+    /// The chunk and the bit within it, if the domain contains this id.
     #[inline]
     #[track_caller]
-    fn place(&self, id: I) -> (usize, usize) {
+    fn place(&self, id: I) -> Option<(usize, usize)> {
         let at = id.index();
         if at >= self.domain {
-            panic!("blaze_kit: id {at} is outside the domain of `{}`, {}", type_name::<Self>(), self.domain);
+            return None;
         }
-        (at / CHUNK_BITS, at % CHUNK_BITS)
+        Some((at / CHUNK_BITS, at % CHUNK_BITS))
     }
 
     #[inline]
     #[track_caller]
     pub fn contains(&self, id: I) -> bool {
-        let (k, bit) = self.place(id);
-        match chunk(self.chunks[k]) {
+        let Some((k, bit)) = self.place(id) else { return false };
+        let Some(&slot) = self.chunks.get(k) else { return false };
+        match chunk(slot) {
             Chunk::Zeros => false,
             Chunk::Ones => true,
             // SAFETY: a mixed chunk word points at a live block.
@@ -304,8 +308,8 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
     /// Chunk `k`'s block, unshared: copied first when another chunk word shares it. Refused
     /// with nothing changed.
     fn writable(&mut self, k: usize) -> Result<*mut Block<A>, AllocFailure> {
-        let Chunk::Mixed(block) = chunk(self.chunks[k]) else {
-            panic!("blaze_kit: requested a writable block for a uniform chunk");
+        let Some(Chunk::Mixed(block)) = self.chunks.get(k).copied().map(chunk) else {
+            return Err(overflow(type_name::<Self>(), k, 1));
         };
         // SAFETY: this slot owns a live reference. Copy the fields before calling the
         // allocator, which may release other owners. No field borrow spans that call.
@@ -323,7 +327,7 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
     /// Adds `id`; whether it was new. Refused with nothing changed when a block cannot be had.
     #[track_caller]
     pub fn try_insert(&mut self, id: I) -> Result<bool, AllocFailure> {
-        let (k, bit) = self.place(id);
+        let Some((k, bit)) = self.place(id) else { return Ok(false) };
         let bits = self.bits(k);
         let (word, mask) = (bit / 64, 1u64 << (bit % 64));
         match chunk(self.chunks[k]) {
@@ -361,9 +365,10 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
         }
     }
 
-    /// [`ChunkedBitSet::try_insert`], panicking with the refusal.
+    /// Panics on an id outside the domain or allocation failure.
     #[track_caller]
     pub fn insert(&mut self, id: I) -> bool {
+        assert!(self.place(id).is_some(), "blaze_kit: id outside chunked bit set domain");
         match self.try_insert(id) {
             Ok(new) => new,
             Err(failure) => fail(failure),
@@ -374,7 +379,7 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
     /// had (taking one id out of an all-ones chunk makes it mixed).
     #[track_caller]
     pub fn try_remove(&mut self, id: I) -> Result<bool, AllocFailure> {
-        let (k, bit) = self.place(id);
+        let Some((k, bit)) = self.place(id) else { return Ok(false) };
         let bits = self.bits(k);
         let (word, mask) = (bit / 64, 1u64 << (bit % 64));
         match chunk(self.chunks[k]) {
@@ -532,18 +537,12 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
         }
     }
 
+    /// Different domains cannot share tail masks.
     /// The two passes of a combine: count the spare blocks it could need and make them, so
     /// nothing can be refused half way; then each chunk once.
     #[track_caller]
     fn combine(&mut self, other: &ChunkedBitSet<I, A>, op: Op) -> Result<bool, AllocFailure> {
-        if self.domain != other.domain {
-            panic!(
-                "blaze_kit: a combine of `{}`s of domains {} and {}",
-                type_name::<Self>(),
-                self.domain,
-                other.domain
-            );
-        }
+        assert_eq!(self.domain, other.domain, "blaze_kit: incompatible chunked bit set domains");
         let mut need = 0usize;
         for (k, (&s, &o)) in self.chunks.iter().zip(other.chunks.iter()).enumerate() {
             need += usize::from(match (chunk(s), chunk(o)) {
@@ -570,13 +569,13 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
                 // Takes the other's block, shared.
                 (Op::Union, Chunk::Zeros, Chunk::Mixed(b)) | (Op::Intersect, Chunk::Ones, Chunk::Mixed(b)) => {
                     // SAFETY: `b` is live; this chunk word takes a reference.
-                    unsafe { share(b) };
+                    unsafe { share(b) }?;
                     b
                 }
                 // The complement of the other's block, in a spare.
                 (Op::Subtract, Chunk::Ones, Chunk::Mixed(b)) => {
                     let full = full_words(bits);
-                    let fresh = spares.take();
+                    let fresh = spares.take().ok_or_else(|| overflow(type_name::<Block<A>>(), need, 1))?;
                     // SAFETY: `b` is live; `fresh` is a spare, live and unshared.
                     unsafe {
                         for w in 0..WORDS {
@@ -611,7 +610,7 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
                         } else if blaze_int::idx(count) == bits {
                             ones()
                         } else if self.shared(k) {
-                            let fresh = spares.take();
+                            let fresh = spares.take().ok_or_else(|| overflow(type_name::<Block<A>>(), need, 1))?;
                             // SAFETY: `fresh` is a spare, live and unshared.
                             unsafe {
                                 (*fresh).words = out;
@@ -651,7 +650,7 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
         for &word in self.chunks.iter() {
             if let Chunk::Mixed(block) = chunk(word) {
                 // SAFETY: `block` is live; the copy's chunk word takes a reference.
-                unsafe { share(block) };
+                unsafe { share(block) }?;
             }
             copy.chunks.push(word);
         }

@@ -198,14 +198,10 @@ impl<T, A: Allocator> TimerWheel<T, A> {
                 Ok(raw) if raw < MOST => raw,
                 Ok(_) | Err(_) => return Err(Refused { value, why: overflow(type_name::<Self>(), len, 1) }),
             };
-            let entry = Entry { deadline, prev: NONE, next: NONE, generation: 0, list: 0, value: Some(value) };
-            if let Err(refused) = self.entries.try_push(entry) {
-                let value = match refused.value.value {
-                    Some(value) => value,
-                    None => unreachable!("the entry was made with its value"),
-                };
-                return Err(Refused { value, why: refused.why });
+            if let Err(why) = self.entries.try_reserve(1) {
+                return Err(Refused { value, why });
             }
+            self.entries.push(Entry { deadline, prev: NONE, next: NONE, generation: 0, list: 0, value: Some(value) });
             raw
         };
         let list = self.place(deadline);
@@ -223,19 +219,17 @@ impl<T, A: Allocator> TimerWheel<T, A> {
     }
 
     /// Frees entry `at` (off its list already), giving its value back.
-    fn release(&mut self, at: u32) -> T {
+    fn release(&mut self, at: u32) -> Option<T> {
         let free = self.free;
-        let entry = &mut self.entries[blaze_int::idx(at)];
+        let entry = self.entries.get_mut(blaze_int::idx(at))?;
+        let value = entry.value.take()?;
         if let Some(next_generation) = entry.generation.checked_add(1) {
             entry.generation = next_generation;
             entry.next = free;
             self.free = at;
         }
-        self.len -= 1;
-        match entry.value.take() {
-            Some(value) => value,
-            None => unreachable!("a linked entry holds its value"),
-        }
+        self.len = self.len.saturating_sub(1);
+        Some(value)
     }
 
     /// Whether `timer` still waits.
@@ -247,7 +241,8 @@ impl<T, A: Allocator> TimerWheel<T, A> {
 
     /// The deadline of `timer`, while it waits.
     pub fn deadline(&self, timer: Timer) -> Option<u64> {
-        self.contains(timer).then(|| self.entries[blaze_int::idx(timer.index)].deadline)
+        let entry = self.entries.get(blaze_int::idx(timer.index))?;
+        (entry.generation == timer.generation && entry.value.is_some()).then_some(entry.deadline)
     }
 
     /// Takes `timer` out before it fires; its value, or `None` when it fired or was cancelled.
@@ -256,7 +251,7 @@ impl<T, A: Allocator> TimerWheel<T, A> {
             return None;
         }
         self.unlink(timer.index);
-        Some(self.release(timer.index))
+        self.release(timer.index)
     }
 
     /// The lowest level's earliest occupied slot at or after `elapsed`, and its start.
@@ -287,8 +282,7 @@ impl<T, A: Allocator> TimerWheel<T, A> {
     }
 
     /// A timer due at `now` and its value, or `None` when none is; the wheel moves to `now`.
-    /// Call until `None` to fire all. A `now` before [`TimerWheel::elapsed`] is a bug and
-    /// panics naming both.
+    /// Call until `None` to fire all. An earlier clock reading panics.
     #[track_caller]
     pub fn poll(&mut self, now: u64) -> Option<(Timer, T)> {
         if now < self.elapsed {
@@ -299,7 +293,7 @@ impl<T, A: Allocator> TimerWheel<T, A> {
             if due != NONE {
                 self.unlink(due);
                 let generation = self.entries[blaze_int::idx(due)].generation;
-                let value = self.release(due);
+                let value = self.release(due)?;
                 return Some((Timer { index: due, generation }, value));
             }
             let Some((list, start)) = self.next_slot() else {

@@ -19,7 +19,7 @@ pub enum CondError {
     CountTooLarge { vars: u16 },
     /// The irredundant cover took more than `most` steps or cubes (rule 18).
     CoverCap { most: u32 },
-    /// A cfg expression whose postfix form is malformed (an operator with too few operands).
+    /// A missing operand or invalid diagram edge at this position.
     MalformedExpr { at: usize },
     /// Limits past what an arena can address: more than [`MOST_NODES`](crate::MOST_NODES)
     /// nodes, or a cache of more than 2^26 entries.
@@ -46,7 +46,7 @@ impl fmt::Display for CondError {
                 write!(f, "a condition's sum of products took more than {most} steps or cubes")
             }
             CondError::MalformedExpr { at } => {
-                write!(f, "a cfg expression's operator at {at} has fewer operands than it takes")
+                write!(f, "a cfg expression has a missing or invalid operand at {at}")
             }
             CondError::BadLimits { nodes, cache_bits } => write!(
                 f,

@@ -24,13 +24,12 @@
 use core::fmt;
 
 use blaze_ed25519::sha512::Sha512;
-use blaze_int::Cast;
 
 use crate::group::{GroupElement, Point, Scalar, SecretScalar, ct_bytes_eq_64};
 use crate::hash::{CONTEXT_STRING, derive_nonzero_scalar, h_dkg_challenge};
 use crate::keys::{
     KeyPackage, PublicKeyPackage, SecretPolynomial, SigningShare, VerifiableSecretSharingCommitment,
-    VerifyingShare, VerifyingShareEntry, eval_polynomial, validate_threshold_params,
+    VerifyingShare, VerifyingShareEntry, eval_polynomial, participant_slots, validate_threshold_params,
 };
 use crate::{FrostError, MAX_PARTICIPANTS, ParticipantId};
 
@@ -176,26 +175,28 @@ impl Round2Packages {
     /// Borrows the package at slot `idx`.
     #[must_use]
     pub fn get(&self, idx: usize) -> Option<&Round2Package> {
-        if idx < self.len { self.entries[idx].as_ref() } else { None }
+        self.entries.get(idx)?.as_ref()
     }
 
     /// Borrows the outbound package addressed to `recipient`.
     #[must_use]
     pub fn for_recipient(&self, recipient: ParticipantId) -> Option<&Round2Package> {
-        self.entries[..self.len].iter().flatten().find(|pkg| pkg.recipient == recipient)
+        self.entries.iter().flatten().find(|pkg| pkg.recipient == recipient)
     }
 
     /// Moves out the outbound package addressed to `recipient` without cloning secret shares,
     /// maintaining a dense `0..self.len()` prefix.
     #[must_use]
     pub fn take_for_recipient(&mut self, recipient: ParticipantId) -> Option<Round2Package> {
-        let idx = self.entries[..self.len]
+        let entries = self.entries.get_mut(..self.len)?;
+        let idx = entries
             .iter()
             .position(|slot| matches!(slot, Some(pkg) if pkg.recipient == recipient))?;
-        let taken = self.entries[idx].take();
-        let last = self.len - 1;
+        let last = self.len.checked_sub(1)?;
+        let taken = entries.get_mut(idx)?.take();
         if idx != last {
-            self.entries[idx] = self.entries[last].take();
+            let replacement = entries.get_mut(last)?.take();
+            *entries.get_mut(idx)? = replacement;
         }
         self.len = last;
         taken
@@ -262,17 +263,18 @@ pub fn part1(
     let t = usize::from(min_signers);
 
     let mut coefficients = SecretPolynomial([Scalar::ZERO; MAX_PARTICIPANTS]);
-    for (k, slot) in coefficients.0[..t].iter_mut().enumerate() {
-        let idx = Cast::<usize, u32>::narrow_or_stop(k);
+    let coeffs = participant_slots(&mut coefficients.0, t)?;
+    for (idx, slot) in (0..u32::from(min_signers)).zip(coeffs.iter_mut()) {
         *slot = derive_nonzero_scalar(b"dkg-poly", seed, None, identifier.get(), idx);
     }
 
     let mut commit_elems = [GroupElement::BASEPOINT; MAX_PARTICIPANTS];
-    for (dst, coeff) in commit_elems[..t].iter_mut().zip(&coefficients.0[..t]) {
+    let commit_elems = participant_slots(&mut commit_elems, t)?;
+    for (dst, coeff) in commit_elems.iter_mut().zip(coeffs) {
         *dst = GroupElement::mul_base(coeff)?;
     }
 
-    let commitment = VerifiableSecretSharingCommitment::new(&commit_elems[..t])?;
+    let commitment = VerifiableSecretSharingCommitment::new(commit_elems)?;
 
     // Schnorr PoK of a_{i,0}: k <- H(seed), R = [k]G, c = HDKG(i || C_0 || R), z = k + a_0 * c.
     let pok_nonce =
@@ -306,16 +308,22 @@ pub fn part2(
         commitment: own_commitment,
     } = secret_package;
     validate_round1_packages(self_id, min_signers, max_signers, round1_packages)?;
-    let round1_digest = compute_round1_transcript_digest(round1_packages);
+    let round1_digest = compute_round1_transcript_digest(round1_packages)?;
 
     let t = usize::from(min_signers);
     // Validate the aggregate before releasing any evaluations. Nonzero individual
     // coefficients can cancel, leaving fewer than t unknown coefficients.
     let mut combined = [Point::IDENTITY; MAX_PARTICIPANTS];
-    for (k, dst) in combined[..t].iter_mut().enumerate() {
-        let mut acc = own_commitment.as_slice()[k].to_point();
+    let combined = participant_slots(&mut combined, t)?;
+    for (k, (dst, own)) in combined.iter_mut().zip(own_commitment.as_slice()).enumerate() {
+        let mut acc = own.to_point();
         for peer in round1_packages {
-            acc = acc.add(&peer.commitment.as_slice()[k].to_point());
+            let coefficient = peer.commitment.as_slice().get(k).ok_or(
+                FrostError::InvalidVssCommitmentCount {
+                    sender: peer.sender, expected: t, actual: peer.commitment.len(),
+                },
+            )?;
+            acc = acc.add(&coefficient.to_point());
         }
         if acc.is_identity() {
             return Err(FrostError::IdentityElement);
@@ -323,31 +331,33 @@ pub fn part2(
         *dst = acc;
     }
 
-    let group_public_key = GroupElement::from_prime_order_point(&combined[0])?;
+    let invalid = FrostError::InvalidParameters { min_signers, max_signers };
+    let group_public_key = GroupElement::from_prime_order_point(combined.first().ok_or(invalid)?)?;
     let mut entries = [VerifyingShareEntry {
         identifier: self_id,
         verifying_share: VerifyingShare::from_element(group_public_key),
     }; MAX_PARTICIPANTS];
     let roster = core::iter::once(self_id).chain(round1_packages.iter().map(|peer| peer.sender));
     for (entry, id) in entries.iter_mut().zip(roster) {
-        let point = eval_points_horner(&combined[..t], id);
+        let point = eval_points_horner(combined, id);
         let element = GroupElement::from_prime_order_point(&point)?;
         *entry = VerifyingShareEntry {
             identifier: id,
             verifying_share: VerifyingShare::from_element(element),
         };
     }
-    let public_keys =
-        PublicKeyPackage::new(group_public_key, &entries[..usize::from(max_signers)], min_signers)?;
+    let entries = participant_slots(&mut entries, usize::from(max_signers))?;
+    let public_keys = PublicKeyPackage::new(group_public_key, entries, min_signers)?;
 
-    let coeffs = &secret_poly.0[..t];
+    let coeffs = secret_poly.0.get(..t)
+        .ok_or(FrostError::InvalidParameters { min_signers, max_signers })?;
     let own_share = SigningShare::from_scalar(*eval_polynomial(coeffs, self_id).as_scalar())?;
 
     let mut outbound: [Option<Round2Package>; MAX_PARTICIPANTS] = [const { None }; MAX_PARTICIPANTS];
-    for (idx, peer_pkg) in round1_packages.iter().enumerate() {
+    for (slot, peer_pkg) in outbound.iter_mut().zip(round1_packages) {
         let scalar = eval_polynomial(coeffs, peer_pkg.sender);
         let share = SigningShare::from_scalar(*scalar.as_scalar())?;
-        outbound[idx] = Some(Round2Package::new(self_id, peer_pkg.sender, share));
+        *slot = Some(Round2Package::new(self_id, peer_pkg.sender, share));
     }
 
     let round2_secret = Round2SecretPackage {
@@ -374,12 +384,12 @@ pub fn part3(
         round2_secret.consume();
     validate_round1_packages(self_id, min_signers, max_signers, round1_packages)?;
 
-    let actual_r1_digest = compute_round1_transcript_digest(round1_packages);
+    let actual_r1_digest = compute_round1_transcript_digest(round1_packages)?;
     if !ct_bytes_eq_64(&actual_r1_digest, &expected_r1_digest) {
         return Err(FrostError::TranscriptMismatch);
     }
 
-    let expected_peers = usize::from(max_signers) - 1;
+    let expected_peers = round1_packages.len();
     if round2_packages.len() != expected_peers {
         return Err(FrostError::InvalidRound2PackageCount {
             expected: expected_peers,
@@ -388,14 +398,15 @@ pub fn part3(
     }
 
     // Validate recipients, uniqueness of senders, and Feldman VSS equation for every incoming share.
-    for (idx, r2) in round2_packages.iter().enumerate() {
+    let mut remaining = round2_packages.iter();
+    while let Some(r2) = remaining.next() {
         if r2.recipient != self_id {
             return Err(FrostError::WrongRecipient { expected: self_id, actual: r2.recipient });
         }
         if r2.sender == self_id {
             return Err(FrostError::DuplicateParticipant(r2.sender));
         }
-        for other in &round2_packages[idx + 1..] {
+        for other in remaining.as_slice() {
             if r2.sender == other.sender {
                 return Err(FrostError::DuplicateParticipant(r2.sender));
             }
@@ -436,19 +447,21 @@ pub fn part3(
 }
 
 /// Computes an order-independent canonical SHA-512 digest of the peer Round 1 packages.
-fn compute_round1_transcript_digest(round1_packages: &[Round1Package]) -> [u8; 64] {
-    let mut order = [0usize; MAX_PARTICIPANTS];
-    let len = round1_packages.len();
-    for (idx, slot) in order[..len].iter_mut().enumerate() {
-        *slot = idx;
+fn compute_round1_transcript_digest(round1_packages: &[Round1Package]) -> Result<[u8; 64], FrostError> {
+    let first = round1_packages.first().ok_or(FrostError::InvalidRound1PackageCount {
+        expected: 1, actual: 0,
+    })?;
+    let mut order = [first; MAX_PARTICIPANTS];
+    let peers = participant_slots(&mut order, round1_packages.len())?;
+    for (slot, peer) in peers.iter_mut().zip(round1_packages) {
+        *slot = peer;
     }
-    order[..len].sort_unstable_by_key(|&idx| round1_packages[idx].sender);
+    peers.sort_unstable_by_key(|peer| peer.sender);
 
     let mut hasher = Sha512::new();
     hasher.update(CONTEXT_STRING);
     hasher.update(b"dkg-r1-transcript");
-    for &idx in &order[..len] {
-        let pkg = &round1_packages[idx];
+    for pkg in peers.iter() {
         hasher.update(&pkg.sender.to_bytes());
         for elem in pkg.commitment.as_slice() {
             hasher.update(elem.as_bytes());
@@ -456,7 +469,7 @@ fn compute_round1_transcript_digest(round1_packages: &[Round1Package]) -> [u8; 6
         hasher.update(pkg.proof_of_knowledge.r.as_bytes());
         hasher.update(&pkg.proof_of_knowledge.z.to_bytes());
     }
-    hasher.finalize()
+    Ok(hasher.finalize())
 }
 
 fn validate_round1_packages(
@@ -466,7 +479,8 @@ fn validate_round1_packages(
     round1_packages: &[Round1Package],
 ) -> Result<(), FrostError> {
     validate_threshold_params(min_signers, max_signers)?;
-    let expected_peers = usize::from(max_signers) - 1;
+    let expected_peers = usize::from(max_signers).checked_sub(1)
+        .ok_or(FrostError::InvalidParameters { min_signers, max_signers })?;
     if round1_packages.len() != expected_peers {
         return Err(FrostError::InvalidRound1PackageCount {
             expected: expected_peers,
@@ -474,11 +488,12 @@ fn validate_round1_packages(
         });
     }
     let expected_commitments = usize::from(min_signers);
-    for (idx, pkg) in round1_packages.iter().enumerate() {
+    let mut remaining = round1_packages.iter();
+    while let Some(pkg) = remaining.next() {
         if pkg.sender == self_id {
             return Err(FrostError::DuplicateParticipant(self_id));
         }
-        for other in &round1_packages[idx + 1..] {
+        for other in remaining.as_slice() {
             if pkg.sender == other.sender {
                 return Err(FrostError::DuplicateParticipant(pkg.sender));
             }
@@ -498,11 +513,7 @@ fn validate_round1_packages(
 }
 
 fn eval_points_horner(commitments: &[Point], id: ParticipantId) -> Point {
-    let mut acc = commitments[commitments.len() - 1];
-    let mut k = commitments.len() - 1;
-    while k > 0 {
-        k -= 1;
-        acc = acc.mul_u16(id.get()).add(&commitments[k]);
-    }
-    acc
+    commitments.iter().rev().copied()
+        .reduce(|acc, point| acc.mul_u16(id.get()).add(&point))
+        .unwrap_or(Point::IDENTITY)
 }

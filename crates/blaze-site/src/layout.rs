@@ -1421,7 +1421,6 @@ pub fn find_matches<A: Allocator + Copy>(
             flat_chars.try_push(lc).map_err(|r| SiteError::Alloc(r.why))?;
             owner.try_push(i).map_err(|r| SiteError::Alloc(r.why))?;
             pushed = true;
-            break;
         }
         if !pushed {
             flat_chars.try_push(c.ch).map_err(|r| SiteError::Alloc(r.why))?;
@@ -1439,22 +1438,14 @@ pub fn find_matches<A: Allocator + Copy>(
         return Ok(out);
     }
 
-    let mut pos = 0usize;
-    while pos + nlen <= flen {
-        let mut matched = true;
-        for k in 0..nlen {
-            if flat_chars.get(pos + k) != needle.get(k) {
-                matched = false;
-                break;
-            }
-        }
-        if matched {
-            let from = owner.get(pos).copied().unwrap_or(0);
-            let to = owner.get(pos + nlen - 1).copied().unwrap_or(from).saturating_add(1);
+    let mut next_start = 0usize;
+    let windows = flat_chars.as_slice().windows(nlen).zip(owner.as_slice().windows(nlen));
+    for (pos, (chars, indices)) in windows.enumerate() {
+        if pos >= next_start && chars == needle.as_slice() {
+            let (Some(&from), Some(&last)) = (indices.first(), indices.last()) else { break };
+            let to = last.saturating_add(1);
             out.try_push(CharRange { from, to }).map_err(|r| SiteError::Alloc(r.why))?;
-            pos += nlen;
-        } else {
-            pos += 1;
+            next_start = pos.saturating_add(nlen);
         }
     }
     Ok(out)

@@ -17,30 +17,23 @@ pub fn push_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
 
 /// Clean slice-based HTML escaping (preserves UTF-8 in O(n) with minimal copies).
 pub fn write_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let rep = match bytes[i] {
+    let mut start = 0;
+    for (i, byte) in text.bytes().enumerate() {
+        let rep = match byte {
             0 => "\u{fffd}",
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
             b'"' => "&quot;",
-            _ => {
-                i += 1;
-                continue;
-            }
+            _ => continue,
         };
-        if start < i {
-            out.push_str(&text[start..i]);
-        }
+        let Some(run) = text.get(start..i) else { return };
+        out.push_str(run);
         out.push_str(rep);
-        i += 1;
-        start = i;
+        start = i + 1;
     }
-    if start < bytes.len() {
-        out.push_str(&text[start..]);
+    if let Some(tail) = text.get(start..) {
+        out.push_str(tail);
     }
 }
 
@@ -210,14 +203,17 @@ const MAX_INLINE_DEPTH: usize = 32;
 
 // Searches for each delimiter start monotonically later. Cache hits as well as
 // misses because a closing bracket need not introduce a valid link.
-fn closing(text: &str, start: usize, delimiter: &str, next: &mut usize) -> Option<usize> {
+fn closing<'t>(text: &'t str, start: usize, delimiter: &str, next: &mut usize) -> Option<(&'t str, usize)> {
     if *next < start {
-        *next = match text[start..].find(delimiter) {
-            Some(offset) => start + offset,
+        *next = match text.get(start..)?.find(delimiter) {
+            Some(offset) => start.checked_add(offset)?,
             None => text.len(),
         };
     }
-    if *next == text.len() { None } else { Some(*next - start) }
+    if *next == text.len() {
+        return None;
+    }
+    Some((text.get(start..*next)?, (*next).checked_add(delimiter.len())?))
 }
 
 fn render_inline_at<'a>(
@@ -235,48 +231,43 @@ fn render_inline_at<'a>(
     let mut next_bracket = 0;
     let mut next_paren = 0;
     let mut next_ref = 0;
-    let bytes = text.as_bytes();
-    let len = bytes.len();
+
     let mut i = 0usize;
 
-    while i < len {
+    while let Some(rest) = text.get(i..) {
         // Inline code: `...`
-        if bytes[i] == b'`' {
-            if let Some(rel_end) = text[i + 1..].find('`') {
-                let code = &text[i + 1..i + 1 + rel_end];
+        if let Some(body) = rest.strip_prefix('`') {
+            if let Some((code, tail)) = body.split_once('`') {
                 out.push_str("<code>");
                 write_escaped(out, code);
                 out.push_str("</code>");
-                i += rel_end + 2;
+                i = text.len() - tail.len();
                 continue;
             }
         }
         // Bold: **...**
-        if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'*' {
-            if let Some(rel_end) = text[i + 2..].find("**") {
-                let inner = &text[i + 2..i + 2 + rel_end];
+        if let Some(body) = rest.strip_prefix("**") {
+            if let Some((inner, tail)) = body.split_once("**") {
                 out.push_str("<strong>");
                 render_inline_at(inner, served, cites, out, depth + 1);
                 out.push_str("</strong>");
-                i += rel_end + 4;
+                i = text.len() - tail.len();
                 continue;
             }
         }
         // Emphasis: *...*
-        if bytes[i] == b'*' {
-            if let Some(rel_end) = text[i + 1..].find('*') {
-                let inner = &text[i + 1..i + 1 + rel_end];
+        if let Some(body) = rest.strip_prefix('*') {
+            if let Some((inner, tail)) = body.split_once('*') {
                 out.push_str("<em>");
                 render_inline_at(inner, served, cites, out, depth + 1);
                 out.push_str("</em>");
-                i += rel_end + 2;
+                i = text.len() - tail.len();
                 continue;
             }
         }
         // Inline reference: [[key]]
-        if bytes[i] == b'[' && i + 1 < len && bytes[i + 1] == b'[' {
-            if let Some(rel_end) = closing(text, i + 2, "]]", &mut next_double) {
-                let key = &text[i + 2..i + 2 + rel_end];
+        if rest.starts_with("[[") {
+            if let Some((key, end)) = closing(text, i + 2, "]]", &mut next_double) {
                 if let Some((num, entry)) = cites.cite_str(key) {
                     out.push_str("<a href=\"");
                     write_href(out, served, entry.href);
@@ -290,18 +281,15 @@ fn render_inline_at<'a>(
                 } else {
                     write_escaped(out, key);
                 }
-                i += rel_end + 4;
+                i = end;
                 continue;
             }
         }
         // Link: [label](href) or [label][ref]
-        if bytes[i] == b'[' {
-            if let Some(close_bracket) = closing(text, i + 1, "]", &mut next_bracket) {
-                let label = &text[i + 1..i + 1 + close_bracket];
-                let after = i + 2 + close_bracket;
-                if after < len && bytes[after] == b'(' {
-                    if let Some(close_paren) = closing(text, after + 1, ")", &mut next_paren) {
-                        let href = &text[after + 1..after + 1 + close_paren];
+        if rest.starts_with('[') {
+            if let Some((label, after)) = closing(text, i + 1, "]", &mut next_bracket) {
+                if text.as_bytes().get(after) == Some(&b'(') {
+                    if let Some((href, end)) = closing(text, after + 1, ")", &mut next_paren) {
                         let external = href.starts_with("https://") || href.starts_with("http://");
                         out.push_str("<a href=\"");
                         write_href(out, served, href);
@@ -312,12 +300,11 @@ fn render_inline_at<'a>(
                         out.push('>');
                         render_inline_at(label, served, cites, out, depth + 1);
                         out.push_str("</a>");
-                        i = after + 2 + close_paren;
+                        i = end;
                         continue;
                     }
-                } else if after < len && bytes[after] == b'[' {
-                    if let Some(close_ref) = closing(text, after + 1, "]", &mut next_ref) {
-                        let key = &text[after + 1..after + 1 + close_ref];
+                } else if text.as_bytes().get(after) == Some(&b'[') {
+                    if let Some((key, end)) = closing(text, after + 1, "]", &mut next_ref) {
                         if let Some((num, entry)) = cites.cite_str(key) {
                             out.push_str("<a href=\"");
                             write_href(out, served, entry.href);
@@ -331,14 +318,14 @@ fn render_inline_at<'a>(
                         } else {
                             render_inline_at(label, served, cites, out, depth + 1);
                         }
-                        i = after + 2 + close_ref;
+                        i = end;
                         continue;
                     }
                 }
             }
         }
         // Plain character
-        let ch = text[i..].chars().next().unwrap_or(' ');
+        let Some(ch) = rest.chars().next() else { break };
         let mut buf = [0u8; 4];
         write_escaped(out, ch.encode_utf8(&mut buf));
         i += ch.len_utf8();

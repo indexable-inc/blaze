@@ -47,20 +47,19 @@ where
     F: FnMut(&str, &mut OwnString<Alloc<'a>>),
 {
     let mut rest = src;
-    while let Some(open) = rest.find('«') {
-        let before = &rest[..open];
+    while let Some((before, after_open)) = rest.split_once('«') {
         if !before.is_empty() {
             emit_code(before, out);
         }
-        let after_open = &rest[open + '«'.len_utf8()..];
-        if let Some(close) = after_open.find('»') {
-            let hint = &after_open[..close];
+        if let Some((hint, tail)) = after_open.split_once('»') {
             out.push_str("<span class=\"inlay\">");
             push_escaped(out, hint);
             out.push_str("</span>");
-            rest = &after_open[close + '»'.len_utf8()..];
+            rest = tail;
         } else {
-            emit_code(&rest[open..], out);
+            if let Some(unclosed) = rest.strip_prefix(before) {
+                emit_code(unclosed, out);
+            }
             return;
         }
     }
@@ -90,83 +89,82 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
     let len = bytes.len();
     let mut i = 0usize;
 
-    while i < len {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         // Line comment: `//...` or `--...` (Lean proof block comments)
-        if (b == b'/' && i + 1 < len && bytes[i + 1] == b'/')
-            || (b == b'-' && i + 1 < len && bytes[i + 1] == b'-')
-        {
+        if matches!(b, b'/' | b'-') && bytes.get(i + 1) == Some(&b) {
             let start = i;
-            while i < len && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|&c| c != b'\n') {
                 i += 1;
             }
-            push_span(out, "hljs-comment", &src[start..i]);
+            let Some(token) = src.get(start..i) else { return };
+            push_span(out, "hljs-comment", token);
             continue;
         }
         // Block comment: `/* ... */`
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             let start = i;
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
-            push_span(out, "hljs-comment", &src[start..i]);
+            let Some(body) = src.get(i + 2..) else { return };
+            i = match body.split_once("*/") {
+                Some((_, tail)) => len - tail.len(),
+                None => len,
+            };
+            let Some(token) = src.get(start..i) else { return };
+            push_span(out, "hljs-comment", token);
             continue;
         }
         // Double-quoted string literal
         if b == b'"' {
             let start = i;
             i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\\' && i + 1 < len {
                     i += 2;
                     continue;
                 }
-                if bytes[i] == b'"' {
+                if c == b'"' {
                     i += 1;
                     break;
                 }
                 i += 1;
             }
-            push_span(out, "hljs-string", &src[start..i]);
+            let Some(token) = src.get(start..i) else { return };
+            push_span(out, "hljs-string", token);
             continue;
         }
         // Attribute: `#[...]`
-        if b == b'#' && i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'!') {
+        if b == b'#' && matches!(bytes.get(i + 1).copied(), Some(b'[' | b'!')) {
             let start = i;
-            while i < len && bytes[i] != b']' && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|&c| c != b']' && c != b'\n') {
                 i += 1;
             }
-            if i < len && bytes[i] == b']' {
+            if bytes.get(i) == Some(&b']') {
                 i += 1;
             }
-            push_span(out, "hljs-meta", &src[start..i]);
+            let Some(token) = src.get(start..i) else { return };
+            push_span(out, "hljs-meta", token);
             continue;
         }
         // Number literal
         if b.is_ascii_digit() {
             let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+            while bytes.get(i).is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') {
                 i += 1;
             }
-            push_span(out, "hljs-number", &src[start..i]);
+            let Some(token) = src.get(start..i) else { return };
+            push_span(out, "hljs-number", token);
             continue;
         }
         // Identifier / keyword / type / function call
         if is_ident_start(b) {
             let start = i;
             i += 1;
-            while i < len && is_ident_continue(bytes[i]) {
+            while bytes.get(i).copied().is_some_and(is_ident_continue) {
                 i += 1;
             }
-            let word = &src[start..i];
+            let Some(word) = src.get(start..i) else { return };
             // Peek ahead for `(` to highlight function call heads
-            let mut look = i;
-            while look < len && bytes[look] == b' ' {
-                look += 1;
-            }
-            let is_call = look < len && (bytes[look] == b'(' || bytes[look] == b'!');
+            let Some(tail) = src.get(i..) else { return };
+            let is_call = matches!(tail.trim_start_matches(' ').as_bytes().first().copied(), Some(b'(' | b'!'));
             if RUST_KEYWORDS.contains(&word) {
                 push_span(out, "hljs-keyword", word);
             } else if RUST_LITERALS.contains(&word) {
@@ -183,7 +181,7 @@ fn highlight_rust_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
             continue;
         }
         // UTF-8 safe single-char advance
-        let ch = src[i..].chars().next().unwrap_or(' ');
+        let Some(ch) = src.get(i..).and_then(|s| s.chars().next()) else { return };
         let mut buf = [0u8; 4];
         push_escaped(out, ch.encode_utf8(&mut buf));
         i += ch.len_utf8();
@@ -197,23 +195,22 @@ fn highlight_toml_chunk<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
         }
         let trimmed = line.trim_start();
         let lead = line.len().saturating_sub(trimmed.len());
-        out.push_str(&line[..lead]);
+        let Some(indent) = line.get(..lead) else { return };
+        out.push_str(indent);
         if trimmed.starts_with('#') {
             push_span(out, "hljs-comment", trimmed);
             continue;
         }
         if trimmed.starts_with('[') {
-            if let Some(comment_pos) = trimmed.find('#') {
-                push_span(out, "hljs-section", &trimmed[..comment_pos]);
-                push_span(out, "hljs-comment", &trimmed[comment_pos..]);
+            if let Some((section, comment)) = trimmed.find('#').and_then(|pos| trimmed.split_at_checked(pos)) {
+                push_span(out, "hljs-section", section);
+                push_span(out, "hljs-comment", comment);
             } else {
                 push_span(out, "hljs-section", trimmed);
             }
             continue;
         }
-        if let Some(eq_pos) = trimmed.find('=') {
-            let key = &trimmed[..eq_pos];
-            let rest = &trimmed[eq_pos + 1..];
+        if let Some((key, rest)) = trimmed.split_once('=') {
             push_span(out, "hljs-attr", key);
             out.push('=');
             highlight_toml_value(rest, out);
@@ -227,30 +224,31 @@ fn highlight_toml_value<'a>(val: &str, out: &mut OwnString<Alloc<'a>>) {
     let bytes = val.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    while i < len {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if b == b'#' {
-            push_span(out, "hljs-comment", &val[i..]);
+            let Some(token) = val.get(i..) else { return };
+            push_span(out, "hljs-comment", token);
             return;
         }
         if b == b'"' {
             let start = i;
             i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\\' && i + 1 < len {
                     i += 2;
                     continue;
                 }
-                if bytes[i] == b'"' {
+                if c == b'"' {
                     i += 1;
                     break;
                 }
                 i += 1;
             }
-            push_span(out, "hljs-string", &val[start..i]);
+            let Some(token) = val.get(start..i) else { return };
+            push_span(out, "hljs-string", token);
             continue;
         }
-        let ch = val[i..].chars().next().unwrap_or(' ');
+        let Some(ch) = val.get(i..).and_then(|s| s.chars().next()) else { return };
         let mut buf = [0u8; 4];
         push_escaped(out, ch.encode_utf8(&mut buf));
         i += ch.len_utf8();
@@ -267,26 +265,27 @@ fn highlight_bash<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
         let mut i = 0usize;
         let mut expect_cmd = true;
 
-        while i < len {
-            let b = bytes[i];
+        while let Some(&b) = bytes.get(i) {
             if b.is_ascii_whitespace() {
                 let start = i;
-                while i < len && bytes[i].is_ascii_whitespace() {
+                while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
                     i += 1;
                 }
-                out.push_str(&line[start..i]);
+                let Some(token) = line.get(start..i) else { return };
+                out.push_str(token);
                 continue;
             }
             if b == b'#' {
-                push_span(out, "hljs-comment", &line[i..]);
+                let Some(token) = line.get(i..) else { return };
+                push_span(out, "hljs-comment", token);
                 break;
             }
             if b == b'"' || b == b'\'' {
                 let quote = b;
                 let start = i;
                 i += 1;
-                while i < len && bytes[i] != quote {
-                    if quote == b'"' && bytes[i] == b'\\' && i + 1 < len {
+                while bytes.get(i).is_some_and(|&c| c != quote) {
+                    if quote == b'"' && bytes.get(i) == Some(&b'\\') && i + 1 < len {
                         i += 2;
                         continue;
                     }
@@ -295,28 +294,29 @@ fn highlight_bash<'a>(src: &str, out: &mut OwnString<Alloc<'a>>) {
                 if i < len {
                     i += 1;
                 }
-                push_span(out, "hljs-string", &line[start..i]);
+                let Some(token) = line.get(start..i) else { return };
+                push_span(out, "hljs-string", token);
                 expect_cmd = false;
                 continue;
             }
             if b == b'|' || b == b'&' || b == b';' || b == b'>' {
                 let start = i;
                 i += 1;
-                if i < len && bytes[i] == b {
+                if bytes.get(i) == Some(&b) {
                     i += 1;
                 }
-                push_span(out, "hljs-keyword", &line[start..i]);
+                let Some(token) = line.get(start..i) else { return };
+                push_span(out, "hljs-keyword", token);
                 expect_cmd = true;
                 continue;
             }
             let start = i;
-            while i < len
-                && !bytes[i].is_ascii_whitespace()
-                && !matches!(bytes[i], b'|' | b'&' | b';' | b'>' | b'#')
-            {
+            while bytes.get(i).is_some_and(|&c| {
+                !c.is_ascii_whitespace() && !matches!(c, b'|' | b'&' | b';' | b'>' | b'#')
+            }) {
                 i += 1;
             }
-            let word = &line[start..i];
+            let Some(word) = line.get(start..i) else { return };
             if word.starts_with('-') {
                 push_span(out, "hljs-attr", word);
             } else if expect_cmd {

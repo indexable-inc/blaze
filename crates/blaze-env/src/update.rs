@@ -194,7 +194,7 @@ pub fn plan_env_update<'a>(
         (a.locked.name, a.locked.target).cmp(&(b.locked.name, b.locked.target))
     });
     if candidates.as_slice().windows(2).any(|pair| {
-        pair[0].locked.name == pair[1].locked.name && pair[0].locked.target == pair[1].locked.target
+        matches!(pair, [a, b] if a.locked.name == b.locked.name && a.locked.target == b.locked.target)
     }) {
         return Err(EnvError::MalformedWireLine { line: 0, what: "ambiguous verified package" });
     }
@@ -205,13 +205,15 @@ pub fn plan_env_update<'a>(
         }).map_err(|_| EnvError::MissingAttestation {
             what: "verified package artifact matching manifest entry",
         })?;
-        let locked = candidates.as_slice()[index].as_locked();
+        let locked = candidates.as_slice().get(index).ok_or(EnvError::MissingAttestation {
+            what: "verified package artifact matching manifest entry",
+        })?.as_locked();
         with alloc = arena.alloc() { next_pkgs.append(locked) }?;
 
         let prev_entry = current_lock.and_then(|c| {
             let rows = c.lock().packages.as_slice();
             match rows.binary_search_by(|p| (p.name, p.target).cmp(&(locked.name, locked.target))) {
-                Ok(i) => Some(&rows[i]),
+                Ok(i) => rows.get(i),
                 Err(_) => None,
             }
         });

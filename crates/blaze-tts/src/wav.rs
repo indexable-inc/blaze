@@ -137,12 +137,12 @@ impl WavHeader {
                 reason: "buffer shorter than 44-byte RIFF/WAVE header",
             });
         }
-        if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WAVE".as_slice()) {
             return Err(TtsError::InvalidWavHeader {
                 reason: "missing RIFF or WAVE magic",
             });
         }
-        if &bytes[12..16] != b"fmt " || &bytes[36..40] != b"data" {
+        if bytes.get(12..16) != Some(b"fmt ".as_slice()) || bytes.get(36..40) != Some(b"data".as_slice()) {
             return Err(TtsError::InvalidWavHeader {
                 reason: "missing fmt or data chunk tag",
             });
@@ -218,7 +218,7 @@ impl WavHeader {
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, TtsError> {
     let slice = bytes
-        .get(off..off + 2)
+        .get(off..).and_then(|tail| tail.get(..2))
         .ok_or(TtsError::InvalidWavHeader {
             reason: "truncated u16 header field",
         })?;
@@ -230,7 +230,7 @@ fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, TtsError> {
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, TtsError> {
     let slice = bytes
-        .get(off..off + 4)
+        .get(off..).and_then(|tail| tail.get(..4))
         .ok_or(TtsError::InvalidWavHeader {
             reason: "truncated u32 header field",
         })?;

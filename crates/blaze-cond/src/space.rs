@@ -108,16 +108,14 @@ impl<'s> NameParts<'s> {
     fn cmp(&self, name: &[u8]) -> Ordering {
         let mut rest = name;
         for part in self.parts {
-            let n = part.len().min(rest.len());
-            match part[..n].cmp(&rest[..n]) {
+            let Some((prefix, tail)) = rest.split_at_checked(part.len()) else {
+                return part.cmp(rest);
+            };
+            match part.cmp(prefix) {
                 Ordering::Equal => {}
                 other => return other,
             }
-            if n < part.len() {
-                // `name` ended inside this part.
-                return Ordering::Greater;
-            }
-            rest = &rest[n..];
+            rest = tail;
         }
         if rest.is_empty() { Ordering::Equal } else { Ordering::Less }
     }
@@ -349,24 +347,28 @@ impl Space<'_> {
         self.targets.len()
     }
 
-    /// A variable's name, as the space spells it.
+    /// A variable's name, or the empty string for an out-of-space index.
     pub fn name(&self, var: Var) -> &str {
-        let r = &self.vars[usize::from(var.index())].name;
-        // The pool holds only what `&str`s put there, cut at their ends.
-        core::str::from_utf8(&self.pool[idx(r.start)..idx(r.end)]).expect("variable spans contain whole UTF-8 strings")
+        let Some(info) = self.vars.get(usize::from(var.index())) else { return "" };
+        let r = info.name;
+        let Some(bytes) = self.pool.get(idx(r.start)..idx(r.end)) else { return "" };
+        core::str::from_utf8(bytes).unwrap_or("")
     }
 
+    /// Out-of-space indices are treated as unset switches.
     pub fn kind(&self, var: Var) -> VarKind {
-        self.vars[usize::from(var.index())].kind
+        self.vars.get(usize::from(var.index())).map_or(VarKind::Switch, |v| v.kind)
     }
 
+    /// Out-of-space indices use the key of the empty name.
     pub fn key(&self, var: Var) -> VarKey {
-        self.vars[usize::from(var.index())].key
+        self.vars.get(usize::from(var.index())).map_or_else(|| VarKey::of(b""), |v| v.key)
     }
 
     /// The variable of a key, if the space holds it.
     pub fn by_key(&self, key: VarKey) -> Option<Var> {
-        self.by_key.binary_search_by_key(&key, |(k, _)| *k).ok().map(|at| Var::new(self.by_key[at].1))
+        let Ok(at) = self.by_key.binary_search_by_key(&key, |(k, _)| *k) else { return None };
+        Some(Var::new(self.by_key.get(at)?.1))
     }
 
     fn find(&self, parts: NameParts<'_>) -> Option<Var> {
@@ -444,19 +446,26 @@ impl Space<'_> {
             let i = usize::from(var.index());
             if on && self.vars.get(i)?.kind == VarKind::TargetAtom {
                 let bit = 1u64 << (i % 64);
-                if set[i / 64] & bit == 0 {
-                    set[i / 64] |= bit;
+                let word = set.get_mut(i / 64)?;
+                if *word & bit == 0 {
+                    *word |= bit;
                     count += 1;
                 }
             }
         }
         self.targets.iter().find_map(|(name, atoms)| {
-            let atoms = &self.cubes[idx(atoms.start)..idx(atoms.end)];
+            let atoms = self.cubes.get(idx(atoms.start)..idx(atoms.end))?;
             let matches = atoms.len() == count && atoms.iter().all(|&v| {
-                set[usize::from(v / 64)] & (1u64 << (v % 64)) != 0
+                set.get(usize::from(v / 64)).is_some_and(|&word| word & (1u64 << (v % 64)) != 0)
             });
-            matches.then(|| core::str::from_utf8(&self.pool[idx(name.start)..idx(name.end)])
-                .expect("target spans contain whole UTF-8 strings"))
+            if !matches {
+                return None;
+            }
+            let bytes = self.pool.get(idx(name.start)..idx(name.end))?;
+            match core::str::from_utf8(bytes) {
+                Ok(target) => Some(target),
+                Err(_) => None,
+            }
         })
     }
 

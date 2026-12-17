@@ -104,17 +104,18 @@ impl History {
     }
 
     fn last_index(&self) -> Option<usize> {
-        (self.len != 0).then(|| (self.first + self.len - 1) % self.slots.len())
+        self.first.checked_add(self.len.checked_sub(1)?)?.checked_rem(self.slots.len())
     }
 
     fn last(&self) -> Option<&UndoSnap> {
-        self.last_index().map(|i| &self.slots[i])
+        self.slots.get(self.last_index()?)
     }
 
     fn pop(&mut self) -> Option<UndoSnap> {
         let i = self.last_index()?;
+        let slot = self.slots.get_mut_at(i)?;
         self.len -= 1;
-        Some(replace_linear(&mut self.slots[i], UndoSnap { text: String::new(), cursor: 0 }))
+        Some(replace_linear(slot, UndoSnap { text: String::new(), cursor: 0 }))
     }
 
     fn clear(&mut self, alloc: Alloc<'_>) {
@@ -133,9 +134,10 @@ impl History {
             self.slots.reserve(1);
             self.slots.push(UndoSnap { text: String::from_str(text), cursor });
         } else {
-            let i = (self.first + self.len) % self.slots.len();
+            let Some(i) = (self.first + self.len).checked_rem(self.slots.len()) else { return };
+            let Some(slot) = self.slots.get_mut_at(i) else { return };
             let next = UndoSnap { text: String::from_str(text), cursor };
-            replace_linear(&mut self.slots[i], next).drop_with(alloc);
+            replace_linear(slot, next).drop_with(alloc);
         }
         if self.len == limit {
             self.first = (self.first + 1) % limit;
@@ -478,9 +480,15 @@ impl<'a> VimMachine<'a> {
         c
     }
 
-    fn push_count_digit(&mut self, digit: usize) {
+    fn push_count_digit(&mut self, ch: char) -> bool {
+        let Ok(byte) = u8::try_from(ch) else { return false };
+        if !byte.is_ascii_digit() || (byte == b'0' && self.count_buf == 0) {
+            return false;
+        }
+        let digit = usize::from(byte - b'0');
         let next = self.count_buf.saturating_mul(10).saturating_add(digit);
         self.count_buf = next.min(self.opts.max_count);
+        true
     }
 
     /// Feed one normalized [`KeyEvent`] into the Vim state machine.
@@ -516,7 +524,7 @@ impl<'a> VimMachine<'a> {
             return Outcome::PassThrough;
         }
         let outcome = match self.mode {
-            Mode::Insert => unreachable!(),
+            Mode::Insert => return self.feed_insert(key, buf),
             Mode::Normal => self.feed_normal(key, buf, objects),
             Mode::Visual | Mode::VisualLine => self.feed_visual(key, buf, objects),
         };
@@ -773,9 +781,8 @@ impl<'a> VimMachine<'a> {
         if let Pending::Op(op, prefix) = self.pending {
             if let (KeyCode::Char(ch), false) = (key.code, key.mods.ctrl) {
                 // Count digits after operator (`d2w`, `c3l`).
-                if ch.is_ascii_digit() && (ch != '0' || self.count_buf > 0) {
+                if self.push_count_digit(ch) {
                     self.push_recorded(key);
-                    self.push_count_digit(usize::from(u8::try_from(ch).unwrap() - b'0'));
                     return Outcome::Handled { mutated: false, yanked: false };
                 }
                 // Counts on opposite sides of the operator multiply (2d3w = d6w).
@@ -907,8 +914,11 @@ impl<'a> VimMachine<'a> {
         objects: &O,
     ) -> Outcome {
         // Count digits (`1..=9`, or `0` when count already started).
-        if ch.is_ascii_digit() && (ch != '0' || self.count_buf > 0) {
-            self.push_count_digit(usize::from(u8::try_from(ch).unwrap() - b'0'));
+        if self.push_count_digit(ch) {
+            return Outcome::Handled { mutated: false, yanked: false };
+        }
+        if let Some(kind) = find_kind_for(ch) {
+            self.pending = Pending::Find { op: None, kind };
             return Outcome::Handled { mutated: false, yanked: false };
         }
 
@@ -1006,10 +1016,6 @@ impl<'a> VimMachine<'a> {
             }
             'g' => {
                 self.pending = Pending::PrefixG { op: None };
-                Outcome::Handled { mutated: false, yanked: false }
-            }
-            'f' | 'F' | 't' | 'T' => {
-                self.pending = Pending::Find { op: None, kind: find_kind_for(ch).unwrap() };
                 Outcome::Handled { mutated: false, yanked: false }
             }
             ';' | ',' => {
@@ -1188,7 +1194,11 @@ impl<'a> VimMachine<'a> {
                         if cursor > first.start {
                             joined.push(' ');
                         }
-                        joined.push_str(&text[first_non_blank(text, next.start)..next.end]);
+                        let Some(line) = text.get(first_non_blank(text, next.start)..next.end) else {
+                            self.cancel_recording();
+                            return Outcome::Handled { mutated: false, yanked: false };
+                        };
+                        joined.push_str(line);
                         end = next.end;
                     }
                     buf.replace_range(first.end, end, joined.as_str());
@@ -1250,14 +1260,18 @@ impl<'a> VimMachine<'a> {
             let mut n = self.count_buf;
             let mut digits = [0u8; 20];
             let mut len = 0usize;
-            while n > 0 && len < digits.len() {
-                digits[len] = u8::try_from(n % 10).unwrap();
+            for digit in &mut digits {
+                if n == 0 {
+                    break;
+                }
+                let Ok(value) = u8::try_from(n % 10) else { return };
+                *digit = value;
                 n /= 10;
                 len += 1;
             }
-            for i in (0..len).rev() {
+            for &digit in digits.iter().take(len).rev() {
                 with alloc = self.storage.alloc {
-                    self.storage.recording_keys.push(KeyEvent::char(char::from(b'0' + digits[i])));
+                    self.storage.recording_keys.push(KeyEvent::char(char::from(b'0' + digit)));
                 }
             }
         }
@@ -1277,7 +1291,7 @@ impl<'a> VimMachine<'a> {
         let mut any_mut = false;
         let mut any_yank = false;
         for i in 0..self.storage.last_dot.len() {
-            let k = self.storage.last_dot[i];
+            let Some(&k) = self.storage.last_dot.get(i) else { break };
             if let Outcome::Handled { mutated, yanked } = self.feed(k, buf, objects) {
                 any_mut |= mutated;
                 any_yank |= yanked;
@@ -1366,8 +1380,11 @@ impl<'a> VimMachine<'a> {
             return Outcome::Handled { mutated: false, yanked: false };
         };
 
-        if ch.is_ascii_digit() && (ch != '0' || self.count_buf > 0) {
-            self.push_count_digit(usize::from(u8::try_from(ch).unwrap() - b'0'));
+        if self.push_count_digit(ch) {
+            return Outcome::Handled { mutated: false, yanked: false };
+        }
+        if let Some(kind) = find_kind_for(ch) {
+            self.pending = Pending::Find { op: None, kind };
             return Outcome::Handled { mutated: false, yanked: false };
         }
 
@@ -1463,14 +1480,18 @@ impl<'a> VimMachine<'a> {
                 }
                 if let Some(span) = self.visual_span_for_op(buf.text()) {
                     let paste_len = self.storage.register.text.len();
-                    let retained = buf.text().len() - (span.end - span.start);
+                    let text = buf.text();
+                    let Some(selected) = text.get(span.start..span.end) else {
+                        return Outcome::Handled { mutated: false, yanked: false };
+                    };
+                    let retained = text.len() - selected.len();
                     if isize::try_from(retained.saturating_add(paste_len)).is_err() {
                         return Outcome::Handled { mutated: false, yanked: false };
                     }
                     self.push_undo_raw(buf.text());
                     let alloc = self.storage.alloc;
                     let replaced = with alloc = alloc {
-                        String::from_str(&buf.text()[span.start..span.end])
+                        String::from_str(selected)
                     };
                     let paste = replace_linear(&mut self.storage.register.text, replaced);
                     self.storage.register.kind = sel_kind;
@@ -1558,10 +1579,6 @@ impl<'a> VimMachine<'a> {
                 self.pending = Pending::PrefixG { op: None };
                 Outcome::Handled { mutated: false, yanked: false }
             }
-            'f' | 'F' | 't' | 'T' => {
-                self.pending = Pending::Find { op: None, kind: find_kind_for(ch).unwrap() };
-                Outcome::Handled { mutated: false, yanked: false }
-            }
             _ => Outcome::Handled { mutated: false, yanked: false },
         }
     }
@@ -1570,7 +1587,7 @@ impl<'a> VimMachine<'a> {
         let sp = self.visual_selection(text)?;
         if self.mode == Mode::VisualLine {
             let mut end = sp.end;
-            if end < text.len() && text.as_bytes()[end] == b'\n' {
+            if end < text.len() && text.as_bytes().get(end) == Some(&b'\n') {
                 end += 1;
             }
             Some(Span::new(sp.start, end))
@@ -1719,15 +1736,16 @@ impl<'a> VimMachine<'a> {
         buf: &mut B,
     ) -> Outcome {
         // External resolvers may return stale ranges. Never widen them into other text.
-        if buf.text().get(span.start..span.end).is_none() {
+        let text = buf.text();
+        let Some(selected) = text.get(span.start..span.end) else {
             self.cancel_recording();
             return Outcome::Handled { mutated: false, yanked: false };
-        }
+        };
 
         match op {
             Operator::Yank => {
                 with alloc = self.storage.alloc {
-                    self.storage.register.set(&buf.text()[span.start..span.end], kind);
+                    self.storage.register.set(selected, kind);
                 }
                 self.cursor = clamp_normal_cursor(buf.text(), span.start);
                 self.cancel_recording();
@@ -1736,12 +1754,11 @@ impl<'a> VimMachine<'a> {
             Operator::Delete => {
                 // Borrow the preceding separator only for an unterminated final line,
                 // including the empty line after a trailing newline.
-                let selected = &buf.text()[span.start..span.end];
                 let del_start = if kind == MotionKind::Linewise
                     && span.end == buf.text().len()
                     && span.start > 0
                     && !selected.ends_with('\n')
-                    && buf.text().as_bytes()[span.start - 1] == b'\n'
+                    && text.as_bytes().get(span.start - 1) == Some(&b'\n')
                 {
                     span.start - 1
                 } else {
@@ -1767,24 +1784,18 @@ impl<'a> VimMachine<'a> {
             }
             Operator::Change => {
                 self.push_undo_raw(buf.text());
-                let (chg_s, chg_e) = if kind == MotionKind::Linewise {
-                    // `cc` / `S` clears line content while keeping its newline.
-                    let end = if span.end > span.start
-                        && buf.text().as_bytes()[span.end - 1] == b'\n'
-                    {
-                        span.end - 1
-                    } else {
-                        span.end
-                    };
-                    (span.start, end)
+                // Keep the final newline for a linewise change.
+                let changed = if kind == MotionKind::Linewise {
+                    selected.strip_suffix('\n').unwrap_or(selected)
                 } else {
-                    (span.start, span.end)
+                    selected
                 };
                 with alloc = self.storage.alloc {
-                    self.storage.register.set(&buf.text()[chg_s..chg_e], kind);
+                    self.storage.register.set(changed, kind);
                 }
-                buf.replace_range(chg_s, chg_e, "");
-                self.cursor = clamp_boundary(buf.text(), chg_s);
+                let end = span.start + changed.len();
+                buf.replace_range(span.start, end, "");
+                self.cursor = clamp_boundary(buf.text(), span.start);
                 self.mode = Mode::Insert;
                 self.desired_col = None;
                 // Keep recording open until `Esc` leaves Insert mode so `.` repeats the full change!
@@ -1796,7 +1807,7 @@ impl<'a> VimMachine<'a> {
                     return Outcome::Handled { mutated: false, yanked: false };
                 }
                 self.push_undo_raw(buf.text());
-                let slice = &buf.text()[span.start..span.end];
+                let slice = selected;
                 let alloc = self.storage.alloc;
                 with alloc = alloc {
                     let mut out = LinearGuard::new(
@@ -1804,32 +1815,16 @@ impl<'a> VimMachine<'a> {
                         move |s| s.drop_with(alloc),
                     );
                     for ch in slice.chars() {
-                        match op {
-                            Operator::Lowercase => {
-                                for l in ch.to_lowercase() {
-                                    out.push(l);
-                                }
+                        if op == Operator::Lowercase || (op == Operator::ToggleCase && ch.is_uppercase()) {
+                            for lower in ch.to_lowercase() {
+                                out.push(lower);
                             }
-                            Operator::Uppercase => {
-                                for u in ch.to_uppercase() {
-                                    out.push(u);
-                                }
+                        } else if op == Operator::Uppercase || ch.is_lowercase() {
+                            for upper in ch.to_uppercase() {
+                                out.push(upper);
                             }
-                            Operator::ToggleCase => {
-                                if ch.is_uppercase() {
-                                    for l in ch.to_lowercase() {
-                                        out.push(l);
-                                    }
-                                } else if ch.is_lowercase() {
-                                    for u in ch.to_uppercase() {
-                                        out.push(u);
-                                    }
-                                } else {
-                                    out.push(ch);
-                                }
-                            }
-                            Operator::Delete | Operator::Change | Operator::Yank
-                            | Operator::Indent | Operator::Dedent => unreachable!(),
+                        } else {
+                            out.push(ch);
                         }
                     }
                     buf.replace_range(span.start, span.end, out.as_str());
@@ -1839,10 +1834,13 @@ impl<'a> VimMachine<'a> {
                 Outcome::Handled { mutated: true, yanked: false }
             }
             Operator::Indent | Operator::Dedent => {
-                self.push_undo_raw(buf.text());
-                let ls = line_bounds(buf.text(), span.start).start;
-                let le = line_bounds(buf.text(), span.end.saturating_sub(1).max(ls)).end;
-                let slice = &buf.text()[ls..le];
+                let ls = line_bounds(text, span.start).start;
+                let le = line_bounds(text, span.end.saturating_sub(1).max(ls)).end;
+                let Some(slice) = text.get(ls..le) else {
+                    self.cancel_recording();
+                    return Outcome::Handled { mutated: false, yanked: false };
+                };
+                self.push_undo_raw(text);
                 let alloc = self.storage.alloc;
                 with alloc = alloc {
                     let mut out = LinearGuard::new(
@@ -1952,12 +1950,12 @@ impl<'a> VimMachine<'a> {
 fn horizontal_end(text: &str, mut pos: usize, count: usize, backward: bool) -> usize {
     for _ in 0..count {
         if backward {
-            if pos == 0 || text.as_bytes()[pos - 1] == b'\n' {
+            if pos == 0 || text.as_bytes().get(pos - 1) == Some(&b'\n') {
                 break;
             }
             pos = prev_char(text, pos);
         } else {
-            if pos == text.len() || text.as_bytes()[pos] == b'\n' {
+            if pos == text.len() || text.as_bytes().get(pos) == Some(&b'\n') {
                 break;
             }
             pos = next_char(text, pos);
@@ -2089,7 +2087,7 @@ fn linewise_span(text: &str, a: usize, b: usize) -> Span {
     let hi = a.max(b);
     let s = line_bounds(text, lo).start;
     let hi_lb = line_bounds(text, hi);
-    let e = if hi_lb.end < text.len() && text.as_bytes()[hi_lb.end] == b'\n' {
+    let e = if hi_lb.end < text.len() && text.as_bytes().get(hi_lb.end) == Some(&b'\n') {
         hi_lb.end + 1
     } else {
         hi_lb.end
@@ -2107,7 +2105,7 @@ fn multi_line_span(text: &str, cursor: usize, count: usize) -> Span {
         let next = line_bounds(text, end + 1);
         end = next.end;
     }
-    if end < text.len() && text.as_bytes()[end] == b'\n' {
+    if end < text.len() && text.as_bytes().get(end) == Some(&b'\n') {
         end += 1;
     } else if first.start == 0 && end == text.len() {
         return Span::new(0, text.len());

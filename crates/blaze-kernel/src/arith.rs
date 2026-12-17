@@ -247,27 +247,27 @@ impl ArithOracle {
 
         let mut dist = [None::<i128>; MAX_ARITH_VARS];
         let mut pred_edge = [None::<usize>; MAX_ARITH_VARS];
-        dist[start] = Some(0);
+        *dist.get_mut(start).ok_or(ArithError::CapacityExceeded)? = Some(0);
 
         let edges = self.edges.as_slice();
-        let mut round = 0usize;
-        while round < MAX_ARITH_VARS {
+        for round in 1..=MAX_ARITH_VARS {
             let mut changed = false;
             for (e_idx, edge) in edges.iter().enumerate() {
                 let u = usize::from(edge.from_var);
                 let v = usize::from(edge.to_var);
-                if let Some(du) = dist[u] {
+                if let Some(du) = *dist.get(u).ok_or(ArithError::CapacityExceeded)? {
                     let cand = du.checked_add(edge.weight).ok_or(ArithError::ArithmeticOverflow)?;
-                    let better = match dist[v] {
+                    let target = dist.get_mut(v).ok_or(ArithError::CapacityExceeded)?;
+                    let better = match *target {
                         None => true,
                         Some(dv) => cand < dv,
                     };
                     if better {
-                        if round + 1 == MAX_ARITH_VARS {
+                        if round == MAX_ARITH_VARS {
                             return Err(ArithError::NegativeCycle);
                         }
-                        dist[v] = Some(cand);
-                        pred_edge[v] = Some(e_idx);
+                        *target = Some(cand);
+                        *pred_edge.get_mut(v).ok_or(ArithError::CapacityExceeded)? = Some(e_idx);
                         changed = true;
                     }
                 }
@@ -275,12 +275,9 @@ impl ArithOracle {
             if !changed {
                 break;
             }
-            round += 1;
         }
 
-        let Some(best) = dist[end] else {
-            return Err(ArithError::NotProvable);
-        };
+        let best = dist.get(end).copied().flatten().ok_or(ArithError::NotProvable)?;
         if best > required_max {
             return Err(ArithError::NotProvable);
         }
@@ -289,20 +286,14 @@ impl ArithOracle {
         let mut rev = FixedVec::<DiffEdgeWitness, MAX_DIFF_CHAIN>::new();
         let mut cur = end;
         while cur != start {
-            let Some(e_idx) = pred_edge[cur] else {
-                return Err(ArithError::NotProvable);
-            };
-            let edge = edges[e_idx];
+            let e_idx = pred_edge.get(cur).copied().flatten().ok_or(ArithError::NotProvable)?;
+            let edge = *edges.get(e_idx).ok_or(ArithError::NotProvable)?;
             rev.push(edge).map_err(|_| ArithError::CapacityExceeded)?;
             cur = usize::from(edge.from_var);
         }
         let mut chain = FixedVec::<DiffEdgeWitness, MAX_DIFF_CHAIN>::new();
-        let mut i = rev.len();
-        while i > 0 {
-            i -= 1;
-            chain
-                .push(rev.as_slice()[i])
-                .map_err(|_| ArithError::CapacityExceeded)?;
+        for &edge in rev.as_slice().iter().rev() {
+            chain.push(edge).map_err(|_| ArithError::CapacityExceeded)?;
         }
 
         let claim = ArithClaim::DifferenceBound { start_var, end_var, required_max };

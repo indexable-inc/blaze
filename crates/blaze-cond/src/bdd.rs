@@ -399,8 +399,19 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// The variable a condition tests first, `None` for a constant.
     pub fn top(&self, f: Cond) -> Option<Var> {
-        let v = self.node[idx(f.node())].var;
+        let v = self.node.get(idx(f.node()))?.var;
         (v != TERMINAL).then_some(Var(v))
+    }
+
+    // A caller can pass an edge from a different diagram. Validate roots
+    // before walking them. Children are local indices established by mk.
+    #[inline]
+    pub(crate) fn check_edge(&self, f: Cond) -> Result<(), CondError> {
+        let at = idx(f.node());
+        if at >= self.node.len() {
+            return Err(CondError::MalformedExpr { at });
+        }
+        Ok(())
     }
 
     #[inline]
@@ -511,9 +522,8 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
         if self.plant.has(CondPlant::IteCacheSkipsElse) { 0 } else { h.0 }
     }
 
-    fn result(&mut self) -> Cond {
-        let Some(r) = self.results.pop() else { unreachable!("a join's operands are on the result stack") };
-        r
+    fn result(&mut self) -> Result<Cond, CondError> {
+        self.results.pop().ok_or(CondError::MalformedExpr { at: self.frames.len() })
     }
 
     /// Runs the machine from `first` to its one result.
@@ -527,11 +537,11 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                     Norm::Done(r) => spush(arena, &mut self.results, r)?,
                     Norm::Go { f, g, h, neg } => {
                         if let Some(r) = self.cache_get(f.0, g.0, self.ite_key(h)) {
-                            self.stats.hits += 1;
+                            self.stats.hits = self.stats.hits.saturating_add(1);
                             spush(arena, &mut self.results, r.neg_if(neg))?;
                             continue;
                         }
-                        self.stats.steps += 1;
+                        self.stats.steps = self.stats.steps.saturating_add(1);
                         let var = self.level(f).min(self.level(g)).min(self.level(h));
                         let (f0, f1) = self.cof(f, var);
                         let (g0, g1) = self.cof(g, var);
@@ -542,8 +552,8 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                     }
                 },
                 Frame::IteJoin { f, g, h, var, neg } => {
-                    let high = self.result();
-                    let low = self.result();
+                    let high = self.result()?;
+                    let low = self.result()?;
                     let r = self.mk(arena, var, low, high)?;
                     let key = self.ite_key(h);
                     self.cache_put(f.0, g.0, key, r);
@@ -562,11 +572,11 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                         let f = f.regular();
                         let key = u32::from(var) << 1 | u32::from(value);
                         if let Some(r) = self.cache_get(f.0, key, OP_RESTRICT) {
-                            self.stats.hits += 1;
+                            self.stats.hits = self.stats.hits.saturating_add(1);
                             spush(arena, &mut self.results, r.neg_if(neg))?;
                             continue;
                         }
-                        self.stats.steps += 1;
+                        self.stats.steps = self.stats.steps.saturating_add(1);
                         let (low, high) = self.cof(f, top);
                         spush(arena, &mut self.frames, Frame::RestrictJoin { f, key, var: top, neg })?;
                         spush(arena, &mut self.frames, Frame::Restrict { f: high, var, value })?;
@@ -574,8 +584,8 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                     }
                 }
                 Frame::RestrictJoin { f, key, var, neg } => {
-                    let high = self.result();
-                    let low = self.result();
+                    let high = self.result()?;
+                    let low = self.result()?;
                     let r = self.mk(arena, var, low, high)?;
                     self.cache_put(f.0, key, OP_RESTRICT, r);
                     spush(arena, &mut self.results, r.neg_if(neg))?;
@@ -595,11 +605,11 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                         continue;
                     }
                     if let Some(r) = self.cache_get(f.0, cube.0, OP_EXISTS) {
-                        self.stats.hits += 1;
+                        self.stats.hits = self.stats.hits.saturating_add(1);
                         spush(arena, &mut self.results, r)?;
                         continue;
                     }
-                    self.stats.steps += 1;
+                    self.stats.steps = self.stats.steps.saturating_add(1);
                     let (low, high) = self.cof(f, top);
                     let quantify = self.level(cube) == top;
                     let rest = if quantify { Cond(self.node[idx(cube.node())].high) } else { cube };
@@ -608,8 +618,8 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                     spush(arena, &mut self.frames, Frame::Exists { f: low, cube: rest })?;
                 }
                 Frame::ExistsJoin { f, cube, var, quantify } => {
-                    let high = self.result();
-                    let low = self.result();
+                    let high = self.result()?;
+                    let low = self.result()?;
                     if quantify {
                         spush(arena, &mut self.frames, Frame::ExistsDone { f, cube })?;
                         spush(arena, &mut self.frames, Frame::Ite(low, Cond::TRUE, high))?;
@@ -620,17 +630,20 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                     }
                 }
                 Frame::ExistsDone { f, cube } => {
-                    let r = self.result();
+                    let r = self.result()?;
                     self.cache_put(f.0, cube.0, OP_EXISTS, r);
                     spush(arena, &mut self.results, r)?;
                 }
             }
         }
-        Ok(self.result())
+        self.result()
     }
 
     /// `if f { g } else { h }`.
     pub fn ite(&mut self, arena: Arena<'a>, f: Cond, g: Cond, h: Cond) -> Result<Cond, CondError> {
+        self.check_edge(f)?;
+        self.check_edge(g)?;
+        self.check_edge(h)?;
         match normalize(f, g, h) {
             Norm::Done(r) => Ok(r),
             Norm::Go { .. } => self.run(arena, Frame::Ite(f, g, h)),
@@ -660,6 +673,8 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     /// first pair both satisfy, makes no node, and caches each pair it proves disjoint. Its
     /// stack of pairs may grow, so it takes the arena too.
     pub fn disjoint(&mut self, arena: Arena<'a>, a: Cond, b: Cond) -> Result<bool, CondError> {
+        self.check_edge(a)?;
+        self.check_edge(b)?;
         self.pairs.clear();
         spush(arena, &mut self.pairs, (a, b, false))?;
         while let Some((f, g, done)) = self.pairs.pop() {
@@ -677,10 +692,10 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
                 return Ok(false);
             }
             if self.cache_get(f.0, g.0, OP_DISJOINT).is_some() {
-                self.stats.hits += 1;
+                self.stats.hits = self.stats.hits.saturating_add(1);
                 continue;
             }
-            self.stats.steps += 1;
+            self.stats.steps = self.stats.steps.saturating_add(1);
             let var = self.level(f).min(self.level(g));
             let (f0, f1) = self.cof(f, var);
             let (g0, g1) = self.cof(g, var);
@@ -693,6 +708,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// `f` with `var` fixed at `value`.
     pub fn restrict(&mut self, arena: Arena<'a>, f: Cond, var: Var, value: bool) -> Result<Cond, CondError> {
+        self.check_edge(f)?;
         if var.0 >= self.vars {
             return Err(CondError::UnknownVar { var: var.0, vars: self.vars });
         }
@@ -725,6 +741,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
 
     /// `f` with each of `vars` quantified away: true where some value of them makes `f` true.
     pub fn exists(&mut self, arena: Arena<'a>, f: Cond, vars: &[Var]) -> Result<Cond, CondError> {
+        self.check_edge(f)?;
         let cube = self.cube(arena, vars)?;
         self.run(arena, Frame::Exists { f, cube })
     }
@@ -735,7 +752,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
         while !e.is_const() {
             let n = idx(e.node());
             let c = e.0 & 1;
-            let node = self.node[n];
+            let Some(node) = self.node.get(n) else { return false };
             e = Cond(if value(Var(node.var)) { node.high } else { node.low } ^ c);
         }
         e.is_true()
@@ -766,6 +783,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     /// parents, each once, in the one order of a depth-first walk that takes the low edge first;
     /// `slot` of each is its place in `order`, from 1. The canonical order of the portable form.
     pub(crate) fn post_order(&mut self, arena: Arena<'a>, root: Cond) -> Result<(), CondError> {
+        self.check_edge(root)?;
         self.begin(arena)?;
         self.order.clear();
         self.walk.clear();
@@ -862,6 +880,9 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
             let v = u32::from(node.var);
             let (ml, ll) = from(self, Cond(node.low));
             let (mh, lh) = from(self, Cond(node.high));
+            if ll <= v || lh <= v {
+                return Err(CondError::MalformedExpr { at });
+            }
             // Reserved for every row above: this push does not grow.
             spush(arena, &mut self.counts, (ml << (ll - v - 1)) + (mh << (lh - v - 1)))?;
         }

@@ -18,7 +18,7 @@ use core::num::NonZeroU16;
 
 use crate::group::{GroupElement, Point, Scalar, SecretScalar, ct_bytes_eq, lagrange_coefficient};
 use crate::hash::{h1_binding_factor, h2_challenge, h3_nonce, h4_message, h5_commitments};
-use crate::keys::{KeyPackage, PublicKeyPackage, VerifyingShare};
+use crate::keys::{KeyPackage, PublicKeyPackage, VerifyingShare, participant_slots};
 use crate::{FrostError, MAX_PARTICIPANTS, MIN_THRESHOLD, ParticipantId, SCALAR_LEN, SIGNATURE_LEN};
 
 /// Standard 64-byte RFC 8032 Ed25519 signature (`R || z`).
@@ -94,23 +94,18 @@ impl<'a> SigningPackage<'a> {
         if commitments.is_empty() {
             return Err(FrostError::InsufficientSigners { required: MIN_THRESHOLD, actual: 0 });
         }
-        if commitments.len() > MAX_PARTICIPANTS {
-            return Err(FrostError::TooManyParticipants {
-                max: MAX_PARTICIPANTS,
-                actual: commitments.len(),
-            });
-        }
         let placeholder = SigningCommitments {
             identifier: ParticipantId::from_non_zero(NonZeroU16::MIN),
             hiding: GroupElement::BASEPOINT,
             binding: GroupElement::BASEPOINT,
         };
         let mut buf = [placeholder; MAX_PARTICIPANTS];
-        buf[..commitments.len()].copy_from_slice(commitments);
-        buf[..commitments.len()].sort_unstable_by_key(|item| item.identifier);
-        for pair in buf[..commitments.len()].windows(2) {
-            if pair[0].identifier == pair[1].identifier {
-                return Err(FrostError::DuplicateParticipant(pair[0].identifier));
+        let entries = participant_slots(&mut buf, commitments.len())?;
+        entries.copy_from_slice(commitments);
+        entries.sort_unstable_by_key(|item| item.identifier);
+        for (a, b) in entries.iter().zip(entries.iter().skip(1)) {
+            if a.identifier == b.identifier {
+                return Err(FrostError::DuplicateParticipant(a.identifier));
             }
         }
         Ok(Self { commitments: buf, len: commitments.len(), message })
@@ -217,7 +212,7 @@ pub fn compute_binding_factors(
     prefix[96..160].copy_from_slice(&h5_commitments(commitments));
 
     let mut factors = [Scalar::ZERO; MAX_PARTICIPANTS];
-    for (dst, item) in factors[..commitments.len()].iter_mut().zip(commitments) {
+    for (dst, item) in factors.iter_mut().zip(commitments) {
         *dst = h1_binding_factor(&prefix, item.identifier);
     }
     factors
@@ -280,28 +275,28 @@ pub fn sign(
         Ok(idx) => idx,
         Err(_) => return Err(FrostError::UnknownParticipant(my_id)),
     };
-    if commitments[my_idx] != own_commitments {
+    if commitments.get(my_idx) != Some(&own_commitments) {
         return Err(FrostError::CommitmentMismatch(my_id));
     }
 
     let pk = key_package.group_public_key();
     let binding_factors = compute_binding_factors(&pk, signing_package);
-    let group_commitment =
-        compute_group_commitment(signing_package, &binding_factors[..commitments.len()])?;
+    let group_commitment = compute_group_commitment(signing_package, &binding_factors)?;
     let challenge = h2_challenge(&group_commitment, &pk, signing_package.message());
 
     let mut ids = [my_id; MAX_PARTICIPANTS];
-    for (dst, item) in ids[..commitments.len()].iter_mut().zip(commitments) {
+    let ids = participant_slots(&mut ids, commitments.len())?;
+    for (dst, item) in ids.iter_mut().zip(commitments) {
         *dst = item.identifier;
     }
-    let lambda_i = lagrange_coefficient(my_id, &ids[..commitments.len()])?;
-    let rho_i = binding_factors[my_idx];
+    let lambda_i = lagrange_coefficient(my_id, ids)?;
+    let rho_i = binding_factors.get(my_idx).ok_or(FrostError::UnknownParticipant(my_id))?;
 
     let secret = key_package.signing_share().as_scalar();
     let z_i = nonces
         .hiding
         .as_scalar()
-        .add(&nonces.binding.as_scalar().mul(&rho_i))
+        .add(&nonces.binding.as_scalar().mul(rho_i))
         .add(&lambda_i.mul(secret).mul(&challenge));
 
     Ok(SignatureShare { identifier: my_id, share: z_i })
@@ -371,26 +366,28 @@ pub fn aggregate(
             Ok(idx) => idx,
             Err(_) => return Err(FrostError::UnknownParticipant(share.identifier)),
         };
-        if aligned[idx].is_some() {
+        let slot = aligned.get_mut(idx).ok_or(FrostError::UnknownParticipant(share.identifier))?;
+        if slot.is_some() {
             return Err(FrostError::DuplicateParticipant(share.identifier));
         }
-        aligned[idx] = Some(share);
+        *slot = Some(share);
     }
 
     let pk = pubkeys.group_public_key();
     let binding_factors = compute_binding_factors(&pk, signing_package);
-    let group_commitment = compute_group_commitment(signing_package, &binding_factors[..count])?;
+    let group_commitment = compute_group_commitment(signing_package, &binding_factors)?;
     let challenge = h2_challenge(&group_commitment, &pk, signing_package.message());
 
-    let mut ids = [commitments[0].identifier; MAX_PARTICIPANTS];
-    for (dst, item) in ids[..count].iter_mut().zip(commitments) {
+    let mut ids = [ParticipantId::from_non_zero(NonZeroU16::MIN); MAX_PARTICIPANTS];
+    let ids = participant_slots(&mut ids, count)?;
+    for (dst, item) in ids.iter_mut().zip(commitments) {
         *dst = item.identifier;
     }
 
     let mut z_sum = Scalar::ZERO;
-    for idx in 0..count {
-        let id = commitments[idx].identifier;
-        let share = match aligned[idx] {
+    for ((commitment, slot), factor) in commitments.iter().zip(&aligned).zip(&binding_factors) {
+        let id = commitment.identifier;
+        let share = match slot {
             Some(s) => s,
             None => return Err(FrostError::UnknownParticipant(id)),
         };
@@ -398,14 +395,14 @@ pub fn aggregate(
             Some(vs) => vs,
             None => return Err(FrostError::UnknownParticipant(id)),
         };
-        let lambda_i = lagrange_coefficient(id, &ids[..count])?;
+        let lambda_i = lagrange_coefficient(id, ids)?;
         verify_signature_share(
-            &commitments[idx],
-            &binding_factors[idx],
+            commitment,
+            factor,
             &lambda_i,
             &challenge,
             &verifying_share,
-            &share,
+            share,
         )?;
         z_sum = z_sum.add(&share.share);
     }

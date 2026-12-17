@@ -213,7 +213,8 @@ impl ItemKey {
 
     /// Whether the key is of something inside a body ([`ItemKey::INNER`]).
     pub fn is_inner(&self) -> bool {
-        self.0.0[8] & ItemKey::INNER != 0
+        let [_, _, _, _, _, _, _, _, flags, ..] = self.0.0;
+        flags & ItemKey::INNER != 0
     }
 
     /// Whether the key is of an item of `krate`, by its first 8 bytes. Two crates of one
