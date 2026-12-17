@@ -29,6 +29,7 @@ use crate::machine::Machine;
 use crate::rules::target_feature::Gate;
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
 use crate::world::{TypeAttrs, World};
+use blaze_ty::effect_ty::{EffectRow, EffectSet};
 
 /// What reifying a fn item gave ([`Machine::reify_fn_item`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +77,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             .map_err(|r| crate::error::table_alloc(r.why))?;
         let list = self.mk_list(&all)?;
         let ty = self.mk(TyView::FnPtr(list, header))?;
+        let ty = match self.reads.fn_effect_row(k)? {
+            Some(EffectRow::Concrete(effects)) => self.ty.with_fn_effects(ty, effects)?,
+            // A pointer cannot express a free tail. Cover every possible instantiation.
+            Some(EffectRow::Poly { .. }) => self.ty.with_fn_effects(ty, EffectSet::ALL_HOST_AND_DEVICE)?,
+            None => ty,
+        };
         Ok(Reify::Ptr { ty, list, header, gated })
     }
 }

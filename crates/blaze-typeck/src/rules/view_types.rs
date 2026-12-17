@@ -681,8 +681,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
             let arg_exprs = self.body.expr_list(args_list)?;
             let mut call_views = crate::scratch_vec::<(PatId, ExprId, FieldView, Option<ItemKey>, Ty)>(self.alloc);
+            let offset = usize::from(recv_opt.is_some());
             for (i, arg_expr) in recv_opt.into_iter().chain(arg_exprs.iter().copied()).enumerate() {
-                let param_idx = crate::table_index16(i)?;
+                let formal = match i.checked_sub(offset) {
+                    None => 0,
+                    Some(source) => offset + self.source_to_param(e, source),
+                };
+                let param_idx = crate::table_index16(formal)?;
                 let Some((pat, forced_shared)) = peel_local_for_arg(&self.body, arg_expr, None) else {
                     continue;
                 };
@@ -827,6 +832,17 @@ pub struct InferredMethodView<'a> {
 pub fn infer_private_method_view<'a>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
+    alloc: Alloc<'a>,
+) -> InferredMethodView<'a> {
+    infer_private_method_view_with_bindings(body, checked, &[], alloc)
+}
+
+/// Pass `&report.bindings` from this body's `check_with_named_args` or
+/// `check_with_extras` so each use of `self` contributes its formal's view.
+pub fn infer_private_method_view_with_bindings<'a>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    bindings: &[crate::CallArgBinding],
     alloc: Alloc<'a>,
 ) -> InferredMethodView<'a> {
     let mut callee_uses: Vec<(ItemKey, u16), Alloc<'a>> = Vec::new_in(alloc);
@@ -1050,10 +1066,7 @@ pub fn infer_private_method_view<'a>(
             escapes_whole = true;
             continue;
         };
-        let offset: u16 = if recv_opt.is_some() { 1 } else { 0 };
-        if args.len() > usize::from(u16::MAX - offset) + 1 {
-            return InferredMethodView { direct: FieldView::EMPTY, callee_uses, escapes_whole: true };
-        }
+        let offset = usize::from(recv_opt.is_some());
         let mut check_arg = |param_idx: u16, arg_expr: ExprId| {
             let Some((pat, _)) = peel_local_for_arg(body, arg_expr, Some(&mut escapes_whole)) else { return };
             if !self_pats.contains(&pat) {
@@ -1072,7 +1085,12 @@ pub fn infer_private_method_view<'a>(
         if let Some(r) = recv_opt {
             check_arg(0, r);
         }
-        for (param, &a) in (offset..=u16::MAX).zip(args.iter()) {
+        let plan = crate::CallArgBinding::lookup(bindings, e);
+        for (source, &a) in args.iter().enumerate() {
+            let formal = crate::ArgBindingPlan::source_to_param(plan, source);
+            let Ok(param) = u16::try_from(offset + formal) else {
+                return InferredMethodView { direct: FieldView::EMPTY, callee_uses, escapes_whole: true };
+            };
             check_arg(param, a);
         }
     }
@@ -1292,9 +1310,59 @@ mod tests {
     }
 
     #[test]
-    fn machine_enforces_view_reads_writes_coercions_and_infers_private_methods() {
+    fn reordered_arguments_use_formal_views_and_inferred_receiver_edges() -> Result<(), CheckError> {
+        use blaze_own::{DropWith, LinearGuard};
+        use crate::{CallArgSpec, Needs, Outcome};
+
+        let alloc = heap().alloc();
         let mut fx = crate::fixture::Fx::new();
-        let u32_t = fx.t.intern(PNode::Uint(crate::ids::UintTy::U32)).expect("u32");
+        let field = fx.u32();
+        let state = fx.strukt("State", 0, &[("a", field), ("b", field)]);
+        let ty = fx.adt(state, &[]);
+        let shared = fx.r(Mutbl::Not, ty);
+        let unit = fx.unit();
+        let owner = fx.func("owner", 0, &[shared, shared], unit, [].into());
+        let read = fx.func("read", 0, &[shared, shared], unit, [].into());
+        let views = [
+            (0, FieldView::shared(FieldSet::singleton(0))),
+            (1, FieldView::shared(FieldSet::singleton(1))),
+        ];
+        fx.set_param_views(owner, &views);
+        fx.set_param_views(read, &views);
+        let left = Some(Name::of("left"));
+        let right = Some(Name::of("right"));
+        fx.set_param_names(read, &[left, right]);
+        fx.finish();
+
+        let mut b = crate::fixture::Bb::new();
+        b.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        let this = b.param("self");
+        let other = b.param("other");
+        let callee = b.path(&["read"]);
+        let first = b.local(other);
+        let second = b.local(this);
+        let root = b.call(callee, &[first, second]);
+        let body = b.view(owner, root);
+        let specs = [
+            CallArgSpec { expr: first, label: right, span_start: Some(0) },
+            CallArgSpec { expr: second, label: left, span_start: Some(1) },
+        ];
+        let mut tc = crate::InferCtx::new_in(alloc);
+        let (out, report) = crate::check_with_named_args(&body, &fx, &mut tc, &Needs::new_in(alloc), &specs, alloc)?;
+        let report = LinearGuard::new(report, |r| r.drop_with(alloc));
+        let Outcome::Done(checked) = out else { return Err(CheckError::Malformed(Malformed::HoleInAnswer)) };
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+        assert_eq!(report.bindings.len(), 1);
+        let inferred = infer_private_method_view_with_bindings(&body, &checked, &report.bindings, alloc);
+        assert!(!inferred.escapes_whole);
+        assert_eq!(inferred.callee_uses.as_slice(), &[(read, 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn machine_enforces_view_reads_writes_coercions_and_infers_private_methods() -> Result<(), CheckError> {
+        let mut fx = crate::fixture::Fx::new();
+        let u32_t = fx.u32();
         let unit_t = fx.unit();
         let s_adt = fx.strukt("S", 0, &[("a", u32_t), ("b", u32_t), ("c", u32_t)]);
         let empty_args = fx.list(&[]);
@@ -1318,7 +1386,7 @@ mod tests {
         let priv_helper = fx.impl_fn(imp, "priv_helper", true, &[mut_s], u32_t);
         fx.finish();
 
-        let run = |b: &crate::fixture::Bb, owner: ItemKey, root: ExprId| -> Checked<'static> {
+        let run = |b: &crate::fixture::Bb, owner: ItemKey, root: ExprId| -> Result<Checked<'static>, CheckError> {
             let a = heap().alloc();
             let mut tc = crate::infer::InferCtx::new_in(a);
             match crate::check_with(
@@ -1328,11 +1396,9 @@ mod tests {
                 &crate::world::Needs::new_in(a),
                 crate::machine::Plant::None,
                 a,
-            )
-            .expect("check")
-            {
-                crate::Outcome::Done(c) => c,
-                crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+            )? {
+                crate::Outcome::Done(c) => Ok(c),
+                crate::Outcome::Need(_) => Err(CheckError::Malformed(Malformed::HoleInAnswer)),
             }
         };
 
@@ -1353,7 +1419,7 @@ mod tests {
             let mcall = b.method(s0_call, "read_a", &[]);
             let st2 = b.semi(mcall);
             let root = b.block(&[st0, st1, st2], None);
-            let c = run(&b, bump_b, root);
+            let c = run(&b, bump_b, root)?;
             assert!(c.diags.is_empty(), "valid view reads/writes/narrowing must pass, got {:?}", c.diags);
         }
 
@@ -1365,7 +1431,7 @@ mod tests {
             let f_c = b.e(Expr::Field { base: s0, name: Name::of("c") });
             let st0 = b.semi(f_c);
             let root = b.block(&[st0], None);
-            let c = run(&b, bump_b, root);
+            let c = run(&b, bump_b, root)?;
             assert!(
                 c.diags.iter().any(|d| d.code == DiagCode::ViewFieldOutside && d.name == Some(Name::of("c"))),
                 "expected ViewFieldOutside for `c`, got {:?}",
@@ -1383,7 +1449,7 @@ mod tests {
             let assign = b.e(Expr::Assign { lhs: f_a, rhs: lit1 });
             let st0 = b.semi(assign);
             let root = b.block(&[st0], None);
-            let c = run(&b, bump_b, root);
+            let c = run(&b, bump_b, root)?;
             assert!(
                 c.diags.iter().any(|d| d.code == DiagCode::ViewMutatingShared && d.name == Some(Name::of("a"))),
                 "expected ViewMutatingShared for `a`, got {:?}",
@@ -1399,7 +1465,7 @@ mod tests {
             let mcall = b.method(s0, "takes_whole", &[]);
             let st0 = b.semi(mcall);
             let root = b.block(&[st0], None);
-            let c = run(&b, bump_b, root);
+            let c = run(&b, bump_b, root)?;
             assert!(
                 c.diags.iter().any(|d| d.code == DiagCode::ViewInvalidNarrowing),
                 "expected ViewInvalidNarrowing when calling whole-&self method, got {:?}",
@@ -1420,7 +1486,7 @@ mod tests {
             let s_a = b.local(p_self);
             let f_a = b.e(Expr::Field { base: s_a, name: Name::of("a") });
             let root = b.block(&[st0], Some(f_a));
-            let c = run(&b, priv_helper, root);
+            let c = run(&b, priv_helper, root)?;
             assert!(c.diags.is_empty(), "priv_helper body must check clean: {:?}", c.diags);
             let h = heap();
             let inferred = infer_private_method_view(&b.view(priv_helper, root), &c, h.alloc());
@@ -1429,5 +1495,6 @@ mod tests {
             assert_eq!(inferred.direct.writable, FieldSet::singleton(1));
             assert!(inferred.callee_uses.is_empty());
         }
+        Ok(())
     }
 }

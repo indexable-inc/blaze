@@ -12,6 +12,7 @@ use std::string::String;
 use std::vec::Vec;
 
 use blaze_own::Alloc;
+use blaze_ty::effect_ty::EffectRow;
 use blaze_ty::{ImplId, SelfShapeKey, TraitId, TraitImplIndex, TraitImplIndexBuilder};
 
 use crate::body::{
@@ -158,7 +159,9 @@ pub struct Fx {
     /// Declared partial-borrow field views `(param_idx, FieldView)` per fn ([`Fx::set_param_views`]).
     param_views: Vec<(ItemKey, Vec<(u16, blaze_ty::view_ty::FieldView)>)>,
     /// Declared `using` capability parameters per fn ([`Fx::set_using_params`]).
-    fn_using: Vec<(ItemKey, Vec<crate::world::UsingParam>)>,
+    fn_using: HashMap<ItemKey, Vec<crate::world::UsingParam>>,
+    param_names: HashMap<ItemKey, Vec<Option<Name>>>,
+    effect_rows: HashMap<ItemKey, EffectRow>,
     /// Declared return region `-> T in r` per fn ([`Fx::set_return_region`]).
     fn_return_region: Vec<(ItemKey, Name)>,
     /// The members (a struct's field, an inherent impl's fn) the checked body may not name
@@ -348,7 +351,9 @@ impl Fx {
             attrs: Vec::new(),
             legacy: Vec::new(),
             param_views: Vec::new(),
-            fn_using: Vec::new(),
+            fn_using: HashMap::new(),
+            param_names: HashMap::new(),
+            effect_rows: HashMap::new(),
             fn_return_region: Vec::new(),
             hidden_members: Vec::new(),
             const_strict: false,
@@ -1116,16 +1121,21 @@ impl Fx {
         self.adt_row(item).map(|a| Adt { kind: a.kind, generics: a.generics, variants: &a.variants, fields: &a.fields, types: self.t.view() })
     }
 
+    pub fn set_param_names(&mut self, item: ItemKey, names: &[Option<Name>]) {
+        self.param_names.insert(item, names.to_vec());
+    }
+
+    pub fn set_effect_row(&mut self, item: ItemKey, row: EffectRow) {
+        self.effect_rows.insert(item, row);
+    }
+
+    /// An explicitly empty slice declares `using {}`. Omitting this setter leaves it implicit.
     pub fn set_using_params(&mut self, item: ItemKey, params: &[crate::world::UsingParam]) {
-        self.fn_using.push((item, params.to_vec()));
+        self.fn_using.insert(item, params.to_vec());
     }
 
     pub fn set_return_region(&mut self, item: ItemKey, name: &str) {
         self.fn_return_region.push((item, Name::of(name)));
-    }
-
-    fn using_of(&self, item: ItemKey) -> &[crate::world::UsingParam] {
-        self.fn_using.iter().find(|(k, _)| *k == item).map_or(&[], |(_, v)| v.as_slice())
     }
 
     fn return_region_of(&self, item: ItemKey) -> Option<Name> {
@@ -1133,12 +1143,13 @@ impl Fx {
     }
 
     pub fn sig_of(&self, item: ItemKey) -> Option<FnSig<'_>> {
+        let capabilities = self.fn_using.get(&item);
         self.fn_row(item).map(|f| FnSig { fn_mode: f.fn_mode, parent_count: f.parent, own_count: f.own, declared_count: f.own - f.anon, self_param: f.self_param,
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
-        using_params: self.using_of(item),
-        explicit_empty_using: false,
+        using_params: capabilities.map_or(&[], Vec::as_slice),
+        explicit_empty_using: capabilities.is_some_and(Vec::is_empty),
         return_region: self.return_region_of(item),
         return_regions: &[],
         param_regions: &[],
@@ -1373,19 +1384,22 @@ impl World for Fx {
     }
 
     fn fn_sig(&self, _: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
-        Ok(self.fn_row(item).map(|f| FnSig { fn_mode: f.fn_mode, parent_count: f.parent, own_count: f.own, declared_count: f.own - f.anon, self_param: f.self_param,
-        header: f.header,
-        c_variadic: false,
-        legacy_const_generics: self.legacy_of(item),
-        using_params: self.using_of(item),
-        explicit_empty_using: false,
-        return_region: self.return_region_of(item),
-        return_regions: &[],
-        param_regions: &[],
-        param_views: self.param_views_of(item),
-        inputs: &f.inputs,
-        output: f.output,
-        types: self.t.view(), }))
+        if self.withheld.contains(&crate::world::Question::FnSig(item)) {
+            return Err(Missing);
+        }
+        Ok(self.sig_of(item))
+    }
+
+    fn fn_param_names(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
+        Ok(self.param_names.get(&item).map(Vec::as_slice))
+    }
+
+    fn tracks_effect_rows(&self, _: Seal) -> bool {
+        true
+    }
+
+    fn fn_effect_row(&self, _: Seal, item: ItemKey) -> Fetch<Option<EffectRow>> {
+        Ok(self.effect_rows.get(&item).copied())
     }
 
     fn predicates(&self, _: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {

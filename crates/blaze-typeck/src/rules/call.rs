@@ -72,6 +72,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 && !self.operator_settled_builtin(e, args)?
             {
                 self.check_item_call(e, item)?;
+                self.record_operator_effect(e, Some(item))?;
+            }
+        }
+        for i in 0..self.unresolved_operators.len() {
+            let &(e, args) = self.unresolved_operators.get(i).ok_or_else(|| missing_row("operators", i))?;
+            if !self.operator_settled_builtin(e, args)? {
+                self.record_operator_effect(e, None)?;
             }
         }
         // mut_places has now selected Index vs IndexMut and Deref vs DerefMut.
@@ -114,12 +121,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Overloaded place operations have no ordinary method call node.
     fn check_place_method(&mut self, e: ExprId, tr: ItemKey, name: Name) -> Result<(), Stop> {
-        if let Some(method) = self.reads.assoc_item(tr, name)? {
-            self.check_item_call(e, method.item)?;
+        let method = self.reads.assoc_item(tr, name)?.map(|m| m.item);
+        if let Some(item) = method {
+            self.check_item_call(e, item)?;
         } else if self.expr_mode(e) != FnMode::Exec {
             // A builtin implementation with no associated item has no
             // logical signature and may only run in executable code.
             self.diag(DiagCode::NoMethod, At::Expr(e), About::name(name));
+        }
+        self.record_operator_effect(e, method)
+    }
+
+    // Selection runs after the expression walk, when the closure stack is empty.
+    fn record_operator_effect(&mut self, e: ExprId, method: Option<ItemKey>) -> Result<(), Stop> {
+        if self.body.blaze_edition.is_some_and(edition::BlazeEdition::is_blaze_safe_by_default) {
+            let enclosing = *self.expr_closures.get(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
+            self.indirect_calls.try_push(crate::effect_row::IndirectCall {
+                call: e, enclosing_closure: enclosing, receiver: None, method,
+            }).map_err(|r| table_alloc(r.why))?;
         }
         Ok(())
     }
@@ -212,33 +231,41 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if kind != AdjustKind::ClosureFnPointer {
                 continue;
             }
-            let source = match self.adjust.rows_rev(expr).find(|&row| row < i) {
-                Some(row) => *self.adjust.column::<2>().get(row).ok_or_else(|| missing_row("adjustments", row))?,
-                None => self.checked_expr_ty(expr)?,
-            };
-            // Coercion can see a closure behind an associated type while expr_ty
-            // still records the projection. Replay only that normalization in a
-            // probe: keep the expression id, never a speculative type or obligation.
-            let view = self.view(source);
-            let owner = if let TyView::Closure(owner, _) = view {
-                Some(owner)
-            } else if matches!(view, TyView::Alias { .. }) {
-                self.probe(|m| -> Result<Option<ExprId>, Stop> {
-                    let normalized = m.try_structurally_resolve(source)?;
-                    let TyView::Closure(owner, _) = m.view(normalized) else { return Ok(None) };
-                    Ok(Some(owner))
-                })?
-            } else if matches!(view, TyView::Error) {
+            let (source, owner) = self.closure_pointer_source(i, expr)?;
+            if self.is_err(source) {
                 continue;
-            } else {
-                None
-            };
+            }
             // A committed closure adjustment must still identify a capture-free owner.
             if owner.map_or(true, |id| self.captures.binary_search_by_key(&id, |row| row.0).is_ok()) {
                 self.diag(DiagCode::Mismatch, At::Expr(expr), About::types(target, source));
             }
         }
         Ok(())
+    }
+
+    pub(super) fn closure_pointer_source(
+        &mut self, i: usize, expr: ExprId,
+    ) -> Result<(Ty, Option<ExprId>), Stop> {
+        let source = match self.adjust.rows_rev(expr).find(|&row| row < i) {
+            Some(row) => *self.adjust.column::<2>().get(row).ok_or_else(|| missing_row("adjustments", row))?,
+            None => self.checked_expr_ty(expr)?,
+        };
+        // Coercion can see a closure behind an associated type while expr_ty
+        // still records the projection. Replay only that normalization in a
+        // probe: keep the expression id, never a speculative type or obligation.
+        let view = self.view(source);
+        let owner = if let TyView::Closure(owner, _) = view {
+            Some(owner)
+        } else if matches!(view, TyView::Alias { .. }) {
+            self.probe(|m| -> Result<Option<ExprId>, Stop> {
+                let normalized = m.try_structurally_resolve(source)?;
+                let TyView::Closure(owner, _) = m.view(normalized) else { return Ok(None) };
+                Ok(Some(owner))
+            })?
+        } else {
+            None
+        };
+        Ok((source, owner))
     }
 
     /// Weakest expected `ClosureKind` among any unsettled local closures inside `t` (e.g.
@@ -321,12 +348,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(Some((self.err_list(n)?, self.common.err)));
             };
             let output = self.project(owner, args, Name::of(method.result), Cause::Expr(e))?;
-            if let Some(m) = self.reads.assoc_item(tr, Name::of(method.method))? {
-                self.record_callee(e, m.item, args);
-                self.check_item_call(e, m.item)?;
+            let selected = self.reads.assoc_item(tr, Name::of(method.method))?.map(|m| m.item);
+            if let Some(item) = selected {
+                self.record_callee(e, item, args);
+                self.check_item_call(e, item)?;
             } else {
                 self.check_call_mode(e, FnMode::Exec);
             }
+            self.record_callable_effect(e, callee, t, selected)?;
             if let Some(mutbl) = method.borrow {
                 let borrowed = self.mk(TyView::Ref(mutbl, t))?;
                 self.adjust.push((callee, AdjustKind::Borrow { mutbl, two_phase: false, raw: false }, borrowed));
@@ -360,6 +389,27 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn is_inferred_variant_callee(&self, e: ExprId) -> Result<bool, Stop> {
         let node = self.body.expr(self.unparen(e)?)?;
         Ok(matches!(node, crate::body::Expr::Path(p) if self.body.path(p)?.inferred_enum))
+    }
+
+    /// Keep the selected autoderef step. The operand itself may still have a
+    /// reference type when the effect pass runs after inference.
+    fn record_indirect_call(
+        &mut self, call: ExprId, callee: ExprId, args: List, ty: Ty,
+    ) -> Result<(), Stop> {
+        self.reject_arg_labels(call, args)?;
+        self.check_call_mode(call, FnMode::Exec);
+        self.record_callable_effect(call, callee, ty, None)
+    }
+
+    fn record_callable_effect(
+        &mut self, call: ExprId, callee: ExprId, ty: Ty, method: Option<ItemKey>,
+    ) -> Result<(), Stop> {
+        if self.body.blaze_edition.is_some_and(edition::BlazeEdition::is_blaze_safe_by_default) {
+            self.indirect_calls.try_push(crate::effect_row::IndirectCall {
+                call, enclosing_closure: self.closure_stack.last().copied(), receiver: Some((callee, ty)), method,
+            }).map_err(|r| table_alloc(r.why))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn expr_call(&mut self, f: Frame, e: ExprId, callee: ExprId, args: List) -> Result<Flow, Stop> {
@@ -405,6 +455,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 // `#[rustc_legacy_const_generics]`: the const parameters' types at
                                 // the listed positions (rules/legacy_const.rs).
                                 let inputs = self.legacy_const_inputs(callee, k, inputs, arg_ids.len())?;
+                                let inputs = self.bind_call_site(e, k, args, false, inputs)?;
                                 Some((inputs, output))
                             }
                             None => None,
@@ -412,19 +463,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         // Calling through `unsafe extern "C" fn(A, ...)`: extend the formal inputs
                         // with one fresh variable per extra argument; `check_c_variadic_args` enforces
                         // C's default argument promotions (E0617) after all arguments are typed.
-                        TyView::FnPtr(l, h) if h.c_variadic => {
-                            self.check_call_mode(e, FnMode::Exec);
+                        TyView::FnPtr(l, h) => {
+                            self.record_indirect_call(e, callee, args, step.ty)?;
                             let (inputs, output) = self.fn_ptr_sig(l)?;
-                            let inputs = self.c_variadic_extra_inputs(inputs, arg_ids.len())?;
+                            let inputs = if h.c_variadic {
+                                self.c_variadic_extra_inputs(inputs, arg_ids.len())?
+                            } else {
+                                inputs
+                            };
                             Some((inputs, output))
                         }
-                        TyView::FnPtr(l, _) => {
-                            self.check_call_mode(e, FnMode::Exec);
-                            Some(self.fn_ptr_sig(l)?)
-                        }
                         TyView::Closure(_, sig) | TyView::ClosureOf { sig, .. } => {
-                            self.check_call_mode(e, FnMode::Exec);
                             if let TyView::FnPtr(l, _) = self.view(sig) {
+                                self.record_indirect_call(e, callee, args, step.ty)?;
                                 let (inputs, output) = self.fn_ptr_sig(l)?;
                                 // A closure is called through its `Fn*` impl (the Reference,
                                 // "Call expressions": a closure operand's call is
@@ -458,6 +509,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             self.adjust_autoderef(callee, &steps, i);
                             match self.overloaded_call(e, callee, step.ty, arg_ids.len())? {
                                 Some((inputs, output)) => {
+                                    self.reject_arg_labels(e, args)?;
                                     return self.start_args(f, e, arg_ids, inputs, output, 2, false);
                                 }
                                 None => {
@@ -480,7 +532,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let errs = self.err_list(arg_ids.len())?;
                 self.start_args(f, e, arg_ids, errs, self.common.err, 2, false)
             }
-            _ => {
+            2..=u8::MAX => {
                 if self.next_arg(f, arg_ids, 2)? {
                     return Ok(Flow::Wait);
                 }
@@ -503,7 +555,101 @@ mod tests {
     use edition::PackageEdition;
 
     #[test]
-    fn callable_kind_reaches_the_first_field_of_a_wide_tuple() {
+    fn labels_require_declared_parameters() -> Result<(), crate::CheckError> {
+        use blaze_own::DropWith;
+        use crate::ids::Name;
+        use crate::{CallArgSpec, CheckError, Malformed, check_with_named_args};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = Fx::new();
+        let boolean = world.ty(PNode::Bool);
+        let sig = world.list(&[boolean, boolean]);
+        let ptr = world.ty(PNode::FnPtr(sig, FnPtrHeader::RUST));
+        let pointer = world.func("pointer", 0, &[ptr], boolean, [].into());
+        let closure = world.func("closure", 0, &[], boolean, [].into());
+        let legacy = world.func("legacy", 0, &[], boolean, [].into());
+        let item = world.func("item", 0, &[boolean], boolean, [].into());
+        let name = Name::of("value");
+        world.set_param_names(item, &[Some(name)]);
+        let once = world.tr("FnOnce", 2, Default::default(), &["Output"]);
+        world.lang(LangItem::FnOnce, once);
+        let param = world.param(0);
+        let tuple = world.tuple(&[boolean]);
+        let bound = world.bound(once, &[param, tuple]);
+        let output = world.proj(once, &[param, tuple], "Output", boolean);
+        let overloaded = world.func("overloaded", 1, &[param], boolean, [bound, output].into());
+        world.finish();
+        for owner in [pointer, closure, overloaded, legacy] {
+            let mut body = Bb::new();
+            body.body_edition(Edition::E2024);
+            body.blaze_edition((owner != legacy).then_some(edition::BlazeEdition::Blaze2026_11));
+            let callee = if owner == closure {
+                let value = body.bind("value");
+                let result = body.local(value);
+                body.closure(&[value], result)
+            } else if owner == legacy {
+                body.path(&["item"])
+            } else {
+                let f = body.param("f");
+                body.local(f)
+            };
+            let arg = body.bool();
+            let root = body.call(callee, &[arg]);
+            let specs = [CallArgSpec { expr: arg, label: Some(name), span_start: Some(4) }];
+            let mut cx = InferCtx::analysis_in(alloc);
+            let (outcome, report) = check_with_named_args(
+                &body.view(owner, root), &world, &mut cx, &Needs::new_in(alloc), &specs, alloc,
+            )?;
+            report.drop_with(alloc);
+            let Outcome::Done(result) = outcome else {
+                return Err(CheckError::Malformed(Malformed::HoleInAnswer));
+            };
+            let mut unknown = result.diags.iter().filter(|d| d.code == DiagCode::UnknownArgLabel);
+            assert_eq!(unknown.next().and_then(|d| d.name), Some(name), "{owner:?}");
+            assert!(unknown.next().is_none());
+            if owner == overloaded {
+                assert!(result.diags.iter().any(|d| d.code == DiagCode::EffectRowViolation));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_uses_the_selected_method_row() -> Result<(), crate::CheckError> {
+        use blaze_ty::effect_ty::{EffectRow, EffectSet};
+        use crate::body::{BinOp, Expr};
+        use crate::{CheckError, Malformed, Mutbl};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        for allowed in [EffectSet::PURE, EffectSet::FS] {
+            let mut world = Fx::new();
+            let boolean = world.ty(PNode::Bool);
+            let eq = world.tr("PartialEq", 2, Default::default(), &[]);
+            world.lang(LangItem::PartialEq, eq);
+            let (a, b) = (world.param(0), world.param(1));
+            let inputs = [world.r(Mutbl::Not, a), world.r(Mutbl::Not, b)];
+            let method = world.trait_fn(eq, "eq", true, &inputs, boolean);
+            world.set_effect_row(method, EffectRow::concrete(EffectSet::FS));
+            let bound = world.bound(eq, &[a, a]);
+            let owner = world.func("compare", 1, &[a, a], boolean, [bound].into());
+            world.set_effect_row(owner, EffectRow::concrete(allowed));
+            world.finish();
+            let mut body = Bb::new();
+            body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+            let (x, y) = (body.param("x"), body.param("y"));
+            let (lhs, rhs) = (body.local(x), body.local(y));
+            let root = body.e(Expr::Binary { op: BinOp::Eq, lhs, rhs });
+            let mut cx = InferCtx::analysis_in(alloc);
+            let result = check(&body.view(owner, root), &world, &mut cx, &Needs::new_in(alloc), alloc)?;
+            let Outcome::Done(checked) = result else { return Err(CheckError::Malformed(Malformed::HoleInAnswer)) };
+            assert_eq!(checked.diags.len(), usize::from(allowed == EffectSet::PURE), "{:?}", checked.diags);
+            assert!(checked.diags.iter().all(|d| d.code == DiagCode::EffectRowViolation));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn callable_kind_reaches_the_first_field_of_a_wide_tuple() -> Result<(), crate::Stop> {
         use crate::columns::SigFrom;
         use crate::ids::ItemKey;
         use crate::machine::{Machine, PendingClosure, Plant};
@@ -517,23 +663,26 @@ mod tests {
         let world = Fx::new();
         let mut cx = InferCtx::new_in(alloc);
         let reads = Reads::new_in(&world, alloc);
-        let mut m = Machine::new_in(body.view(ItemKey(42), expr), reads, &mut cx, Plant::None, alloc).unwrap();
+        let mut m = Machine::new_in(body.view(ItemKey(42), expr), reads, &mut cx, Plant::None, alloc)?;
         m.record_closure(PendingClosure {
             expr,
+            return_site: None,
             sig_from: SigFrom::Inferred,
             expected_kind: Some(ClosureKind::FnOnce),
         });
         let mut elements = [m.common.bool_; 65];
-        let io = m.mk_list(&[m.common.bool_]).unwrap();
-        let signature = m.ty.mk(TyView::FnPtr(io, FnPtrHeader::RUST)).unwrap();
-        elements[0] = m.ty.mk(TyView::Closure(expr, signature)).unwrap();
-        let fields = m.mk_list(&elements).unwrap();
-        let tuple = m.ty.mk(TyView::Tuple(fields)).unwrap();
-        assert_eq!(m.overloaded_call_min_kind(tuple).unwrap(), Some(ClosureKind::FnOnce));
+        let io = m.mk_list(&[m.common.bool_])?;
+        let signature = m.ty.mk(TyView::FnPtr(io, FnPtrHeader::RUST))?;
+        let [first, ..] = &mut elements;
+        *first = m.ty.mk(TyView::Closure(expr, signature))?;
+        let fields = m.mk_list(&elements)?;
+        let tuple = m.ty.mk(TyView::Tuple(fields))?;
+        assert_eq!(m.overloaded_call_min_kind(tuple)?, Some(ClosureKind::FnOnce));
+        Ok(())
     }
 
     #[test]
-    fn blaze_edition_refuses_the_resolved_forget_even_under_another_name() {
+    fn blaze_edition_refuses_the_resolved_forget_even_under_another_name() -> Result<(), crate::CheckError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut world = Fx::new();
         let unit = world.unit();
@@ -555,7 +704,8 @@ mod tests {
             ("alias", "blaze-2026.11", true, true),
             ("alias", "2024", true, false),
         ] {
-            let edition = PackageEdition::of_manifest(manifest_edition).expect("package edition");
+            let edition = PackageEdition::of_manifest(manifest_edition)
+                .map_err(|_| crate::CheckError::Malformed(crate::Malformed::HoleInAnswer))?;
             let mut body = Bb::new();
             body.body_edition(Edition::E2024);
             let callee = body.path(&[written]);
@@ -568,13 +718,14 @@ mod tests {
             };
             let view = BodyView { blaze_edition: edition.blaze, ..body.view(owner, root) };
             let mut types = InferCtx::new_in(alloc);
-            let Outcome::Done(checked) = check(&view, &world, &mut types, &Needs::new_in(alloc), alloc).expect("check") else {
-                panic!("fixture has all facts");
+            let Outcome::Done(checked) = check(&view, &world, &mut types, &Needs::new_in(alloc), alloc)? else {
+                return Err(crate::CheckError::Malformed(crate::Malformed::HoleInAnswer));
             };
             assert_eq!(checked.diags.len(), usize::from(refused), "{written}, {manifest_edition}, as value: {as_value}");
             if refused {
-                assert_eq!(checked.diags[0].code, DiagCode::BlazeEditionForget);
+                assert_eq!(checked.diags.first().map(|d| d.code), Some(DiagCode::BlazeEditionForget));
             }
         }
+        Ok(())
     }
 }

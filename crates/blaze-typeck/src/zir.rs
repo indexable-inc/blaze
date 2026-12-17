@@ -641,9 +641,8 @@ pub struct TypeckBody {
     pub asm_operands: Vec<tc::AsmOperand>,
     pub asm_clobbers: Vec<(u32, u32)>,
     pub asm_text: String,
-    /// The value of each integer literal that is a call's argument, or the operand of a `-`
-    /// that is one, as written without a sign; ascending by the literal's id
-    /// (`BodyView::call_arg_ints`: a `#[rustc_legacy_const_generics]` callee's const argument).
+    /// Unsigned literal magnitudes in expression order, shared by checked arithmetic
+    /// and legacy const argument lowering.
     pub call_arg_ints: Vec<(ExprId, u128)>,
     /// The const term of each call argument that is an anonymous constant at a
     /// `#[rustc_legacy_const_generics]` position ([`Types::legacy_term`]), keyed by the
@@ -1079,7 +1078,7 @@ fn int_suffix_node(s: Option<IntSuffix>) -> Option<tc::PNode> {
 /// The value of integer literal `lit` as written, with no sign (decimal, `0x`, `0o` or `0b`,
 /// `_` separators, an optional suffix: `0x1f`, `1_000u16`), and its suffix; `None` when `lit`
 /// is no integer literal or its value does not fit `u128`. The one reader of an integer
-/// literal's text here ([`const_literal`], [`Conv::call_arg_ints`]).
+/// literal's text here ([`const_literal`], [`Conv::expr`]).
 fn int_literal(lit: &str) -> Option<(u128, Option<IntSuffix>)> {
     let Some(Lit::Int(suffix)) = blaze_zir::body::lit::lit_of(blaze_zir::SyntaxKind::INT_NUMBER, lit) else { return None };
     let (digits, radix) = match lit.get(..2) {
@@ -1407,40 +1406,6 @@ impl Conv<'_, '_, '_, '_, '_> {
                 TypeRef::InRegion { ty, .. } => walk.push(Frame::Visit(ty, path))?,
                 TypeRef::Dyn(..) | TypeRef::Impl(..) | TypeRef::Never | TypeRef::Macro(..) | TypeRef::Record(..)
                 | TypeRef::Union(..) | TypeRef::Error => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// Each of call arguments `args` that is an integer literal, or a `-` whose operand is one
-    /// (through parentheses, as blaze-typeck rules/legacy_const.rs `legacy_term` reads it):
-    /// the literal's id and its value as written, without the sign, into `call_arg_ints`. A
-    /// literal whose value does not fit `u128` is not recorded; the checker names the gap where
-    /// it needs the value. Pushed in conversion order; `to_typeck` sorts the column once.
-    fn call_arg_ints(&mut self, args: List) -> Result<(), Refused> using alloc: Alloc<'_> {
-        for &a in self.v.ids(args)? {
-            let mut x = ExprId(a);
-            let mut negated = false;
-            let mut remaining = self.v.exprs.len();
-            loop {
-                remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(tc::Limit::Steps))?;
-                let expr = self.v.expr(x)?;
-                if let Expr::Paren(inner) = expr {
-                    x = inner;
-                } else if let Expr::Unary { op: UnOp::Neg, operand } = expr {
-                    if negated {
-                        break;
-                    }
-                    negated = true;
-                    x = operand;
-                } else {
-                    break;
-                }
-            }
-            let Expr::Lit(Lit::Int(_)) = self.v.expr(x)? else { continue };
-            let text = self.v.text_at(self.v.expr_range(x)?)?.trim();
-            if let Some((value, _)) = int_literal(text) {
-                self.out.call_arg_ints.push((x, value));
             }
         }
         Ok(())
@@ -1833,7 +1798,16 @@ impl Conv<'_, '_, '_, '_, '_> {
         let r = self.v.expr_range(e)?;
         Ok(match self.v.expr(e)? {
             Expr::Missing => tc::Expr::Missing,
-            Expr::Lit(l) => tc::Expr::Lit(self.lit(l, r)?),
+            Expr::Lit(l) => {
+                // Conversion visits ids in order. Read the magnitude once, even for
+                // literals inside parentheses or beneath unary negation.
+                if matches!(l, Lit::Int(_)) {
+                    if let Some((value, _)) = int_literal(self.v.text_at(r)?.trim()) {
+                        self.out.call_arg_ints.push((e, value));
+                    }
+                }
+                tc::Expr::Lit(self.lit(l, r)?)
+            }
             Expr::Local { pat, .. } => tc::Expr::Local(pat),
             Expr::Path(p) => tc::Expr::Path(self.path(p, true, PathNs::Value)?),
             Expr::Paren(i) => tc::Expr::Paren(i),
@@ -1881,7 +1855,6 @@ impl Conv<'_, '_, '_, '_, '_> {
             Expr::Become { value } => tc::Expr::Become { value },
             Expr::Yield { .. } => return self.refuse("`yield`", r),
             Expr::Call { callee, args } => {
-                self.call_arg_ints(args)?;
                 self.legacy_args(callee, args)?;
                 tc::Expr::Call { callee, args: self.exprs(args)? }
             }
@@ -2785,11 +2758,7 @@ pub fn to_typeck<'a>(
             }
         }
     }
-    // A call's arguments may have smaller ids than an earlier-converted call's; the checker
-    // binary-searches the column (`BodyView::call_arg_int`). One literal is the argument of
-    // one call, so no id repeats.
-    c.out.call_arg_ints.sort_unstable_by_key(|&(x, _)| x);
-    // The same for the legacy arguments' terms (`BodyView::legacy_arg`); one argument is
+    // Sort legacy arguments' terms for binary search (`BodyView::legacy_arg`). One argument is
     // one call's, so no id repeats.
     c.out.legacy_args.sort_unstable_by_key(|&(x, _)| x);
     for i in 0..view.pats.len() {

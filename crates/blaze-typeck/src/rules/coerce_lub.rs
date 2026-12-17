@@ -16,7 +16,7 @@
 //! stays itself: nothing is reified); else each side's fn pointer (a fn item's with its own
 //! header; a closure's with the Rust ABI and, beside a fn item, that item's safety, else safe:
 //! rustc's `closure_sig_as_fn_ptr_ty` with `b_sig.safety()` / `Safety::Safe`), the two pointers
-//! unified as their least upper bound (regions are erased, so unification is the lub); every
+//! unified after taking the union of their required effects; every
 //! earlier source of the site and the new one record the pointer as their adjustment
 //! (`ReifyFnPointer` or `ClosureFnPointer`). Two pointers that do not unify (another signature,
 //! ABI or safety) are the site's mismatch: nothing else is tried after this case, as in rustc.
@@ -24,11 +24,14 @@
 //! A fn item is reified by the one rule (rules/reify.rs): an intrinsic on either side is
 //! refused by name at its own source, and the site becomes the error type.
 //!
+//! An existing pointer also participates in the effect union, including the pointer produced
+//! by a previous pair of arms. Only items reify, and a safety widening remains a separate step.
+//!
 //! The other direction ([`Machine::lub_earlier_to_new`]; the Reference, "Least upper bound
 //! coercions"; rustc's `try_find_coercion_lub`, "Then try to coerce the previous expressions to
 //! the type of the new one"): when the new source does not coerce to the site's type, every
 //! earlier source coerces to the new source's type instead, each recording the adjustments
-//! (`if c { f } else { p }` with `p: fn(u8)`: `f` reifies, the `if` is `fn(u8)`). Only when no
+//! for ordinary coercions. Only when no
 //! earlier source carries an adjustment of its own, a noop reborrow aside; else the plain lub
 //! (equal types). A noop reborrow (rustc's `try_find_coercion_lub`: "other than noop
 //! reborrows") is a builtin deref and a borrow of the mutability of the source's own reference
@@ -56,12 +59,16 @@ use crate::rules::reify::Reify;
 use crate::rules::target_feature::Gate;
 use crate::ty::{Cause, Ty, TyView, TypeCtx};
 use crate::world::World;
+use blaze_ty::effect_ty::EffectSet;
+
+fn joined_effects(a: Option<EffectSet>, b: Option<EffectSet>) -> EffectSet {
+    a.unwrap_or(EffectSet::HOST_ALL).union(b.unwrap_or(EffectSet::HOST_ALL))
+}
 
 /// What [`Machine::fn_lub`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FnLub {
-    /// One side is neither a fn item nor a closure that captures nothing: the site goes on to
-    /// its plain coercions.
+    /// The site goes on to its plain coercions.
     NotFns,
     /// The site's type is now this (the merged type itself, or the fn pointer both reify to).
     Merged(Ty),
@@ -93,6 +100,30 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// The fn-item case of the lub of `merged` (the site's type so far) and `ty` (source `e`'s
     /// type) at site `site`; the module doc says the order.
     pub(crate) fn fn_lub(&mut self, site: u32, e: ExprId, merged: Ty, ty: Ty) -> Result<FnLub, Stop> {
+        let merged = self.ty.shallow_resolve(merged);
+        let ty = self.ty.shallow_resolve(ty);
+        if let Some(a) = self.ty.fn_ptr_header(merged) {
+            if let Some(b) = self.ty.fn_ptr_header(ty) {
+                if b.is_unsafe() && !a.is_unsafe() {
+                    return self.pointer_lub(site, None, ty, merged);
+                }
+                return self.pointer_lub(site, Some(e), merged, ty);
+            }
+            if matches!(self.view(ty), TyView::FnDef(..)) {
+                return self.pointer_lub(site, Some(e), merged, ty);
+            }
+            return Ok(FnLub::NotFns);
+        }
+        if self.ty.fn_ptr_header(ty).is_some() {
+            #[cfg(test)]
+            if self.plant == crate::machine::Plant::LubEarlierOff {
+                return Ok(FnLub::NotFns);
+            }
+            if matches!(self.view(merged), TyView::FnDef(..)) {
+                return self.pointer_lub(site, None, ty, merged);
+            }
+            return Ok(FnLub::NotFns);
+        }
         // Repeated uses of the same closure keep its type even when it captures.
         // Avoid a body-sized capture walk per arm before discovering that identity.
         if merged == ty && matches!(self.view(merged), TyView::Closure(..) | TyView::FnDef(..)) {
@@ -116,6 +147,15 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             Reify::Ptr { ty, gated, .. } => (ty, gated),
             Reify::NoSig => return Ok(FnLub::Mismatch),
             Reify::Refused => return Ok(FnLub::Merged(self.common.err)),
+        };
+        // Both branches flow into the same pointer. A still-latent closure
+        // or an unmarked item carries the ordinary host pointer budget.
+        let (ea, eb) = (self.ty.declared_fn_effects(pa), self.ty.declared_fn_effects(pb));
+        let (pa, pb) = if ea != eb {
+            let joined = joined_effects(ea, eb);
+            (self.ty.with_fn_effects(pa, joined)?, self.ty.with_fn_effects(pb, joined)?)
+        } else {
+            (pa, pb)
         };
         if self.commit_if(|m| Ok::<_, Stop>(if m.unify(pa, pb)? { Some(()) } else { None }))?.is_none() {
             // One side a gated `#[target_feature]` fn, the other safe, and nothing else apart:
@@ -143,6 +183,68 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         self.adjust.push((e, kb, pa));
         Ok(FnLub::Merged(pa))
+    }
+
+    /// Widen an existing pointer's effects before checking the other signature. `source`
+    /// names the new arm when it converts, or is absent when earlier arms convert together.
+    fn pointer_lub(&mut self, site: u32, source: Option<ExprId>, ptr: Ty, other: Ty) -> Result<FnLub, Stop> {
+        let first = self.checked_coerce_site(site)?.first_source;
+        let at = match source {
+            Some(e) => e,
+            None => self.lub_source(first)?.0,
+        };
+        let item = self.view(other);
+        let src = if let TyView::FnDef(k, args) = item {
+            match self.reify_fn_item(other, k, args, Cause::Expr(at))? {
+                Reify::Ptr { ty, gated, .. } => {
+                    if gated && matches!(self.view(ptr), TyView::FnPtr(_, h) if h.safety == Safety::Safe) {
+                        self.diag(DiagCode::TargetFeatureToSafeFnPointer, At::Expr(at), About::types(ptr, other));
+                        return Ok(FnLub::Merged(self.common.err));
+                    }
+                    ty
+                }
+                Reify::NoSig => return Ok(FnLub::Mismatch),
+                Reify::Refused => return Ok(FnLub::Merged(self.common.err)),
+            }
+        } else {
+            other
+        };
+        let (Some(a), Some(b)) = (self.ty.fn_ptr_header(ptr), self.ty.fn_ptr_header(src)) else {
+            return Ok(FnLub::Mismatch);
+        };
+        let (ea, eb) = (a.declared_effects(), b.declared_effects());
+        let joined = joined_effects(ea, eb);
+        let target = if ea == eb || ea == Some(joined) {
+            ptr
+        } else {
+            self.ty.with_fn_effects(ptr, joined)?
+        };
+        if !self.coerce(None, src, target, false)? {
+            return Ok(FnLub::Mismatch);
+        }
+        let widen = a.is_unsafe() && !b.is_unsafe();
+        let reify = matches!(item, TyView::FnDef(..));
+        if reify || widen {
+            let record = |m: &mut Self, e| {
+                if reify {
+                    m.adjust.push((e, AdjustKind::ReifyFnPointer, if widen { src } else { target }));
+                }
+                if widen {
+                    m.adjust.push((e, AdjustKind::UnsafeFnPointer, target));
+                }
+            };
+            if let Some(e) = source {
+                record(self, e);
+            } else {
+                let mut cur = first;
+                while cur != u32::MAX {
+                    let (e, next) = self.lub_source(cur)?;
+                    record(self, e);
+                    cur = next;
+                }
+            }
+        }
+        Ok(FnLub::Merged(target))
     }
 
     /// `t` as a side of the lub: a fn item, or a closure that captures nothing; else `None`.
@@ -199,7 +301,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// probe: nothing bound).
     fn only_safety_apart(&mut self, gated: Ty, other: Ty) -> Result<bool, Stop> {
         let TyView::FnPtr(l, h) = self.view(gated) else { return Ok(false) };
-        let safe = self.mk(TyView::FnPtr(l, FnPtrHeader { safety: Safety::Safe, ..h }))?;
+        let safe = self.ty.rebuild_view(gated, TyView::FnPtr(l, FnPtrHeader { safety: Safety::Safe, ..h }))?;
         self.probe(|m| m.unify(safe, other))
     }
 
@@ -355,6 +457,52 @@ mod tests {
     use crate::infer::InferCtx;
     use crate::portable::PNode;
 
+    #[test]
+    fn pointer_and_item_effect_joins_ignore_arm_order() -> Result<(), crate::error::Stop> {
+        use crate::machine::{Machine, Plant, Source};
+        use crate::ty::{Ty, TyView};
+        use crate::world::Reads;
+        use blaze_ty::effect_ty::{EffectRow, EffectSet};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let unit = fx.unit();
+        let noop = fx.func("noop", 0, &[], unit, [].into());
+        let read = fx.func("read", 0, &[], unit, [].into());
+        let send = fx.func("send", 0, &[], unit, [].into());
+        fx.set_effect_row(noop, EffectRow::PURE);
+        fx.set_effect_row(read, EffectRow::concrete(EffectSet::FS));
+        fx.set_effect_row(send, EffectRow::concrete(EffectSet::NET));
+        fx.finish();
+        let mut body = Bb::new();
+        let arms = [body.bool(), body.bool(), body.bool()];
+        let root = body.bool();
+        let mut cx = InferCtx::new_in(alloc);
+        let tys = &mut cx.terms.cx.tys;
+        let io = tys.mk_ty_list(&[blaze_ty::Ty::UNIT]);
+        let mut ptr = |effects| Ty(tys.fn_ptr(io, blaze_ty::FnHeader::RUST.with_effects(effects)).node().bits());
+        let pure = ptr(EffectSet::PURE);
+        let fs = ptr(EffectSet::FS);
+        let net = ptr(EffectSet::NET);
+        let expected = ptr(EffectSet::FS.union(EffectSet::NET));
+        let mut m = Machine::new_in(body.view(noop, root), Reads::new_in(&fx, alloc), &mut cx, Plant::None, alloc)?;
+        let args = m.mk_list(&[])?;
+        let f = m.mk(TyView::FnDef(noop, args))?;
+        let g = m.mk(TyView::FnDef(read, args))?;
+        let h = m.mk(TyView::FnDef(send, args))?;
+        for [a, b, c] in [[f, g, h], [pure, g, h], [f, fs, net], [pure, fs, net]] {
+            for order in [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] {
+                let hint = m.fresh()?;
+                let site = m.new_coerce_many(hint)?;
+                for (arm, ty) in arms.into_iter().zip(order) {
+                    m.coerce_many_push(site, Source::Expr(arm), ty)?;
+                }
+                assert_eq!(m.coerce_many_complete(site)?, expected);
+            }
+        }
+        Ok(())
+    }
+
     fn run_check(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId) -> crate::Checked<'static> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
@@ -400,7 +548,7 @@ mod tests {
         let s1 = b.let_(f1, None, m1);
 
         // 2. 200-element array: 199 elements of `f_a`, last element `p_fn: fn(u8) -> u8`
-        //    -> all 199 earlier elements reify via `lub_earlier_to_new`.
+        //    -> all 199 earlier elements reify via `pointer_lub`.
         let arr_elems: [_; ARMS] = core::array::from_fn(|i| {
             if i + 1 < ARMS { b.path(&["f_a"]) } else { b.local(p_fn) }
         });

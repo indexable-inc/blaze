@@ -332,6 +332,13 @@ pub enum DiagCode {
     ModeControl,
     /// A termination measure other than an integer or a nonempty tuple of integers.
     InvalidDecreases,
+    DuplicateArgLabel,
+    UnknownArgLabel,
+    MissingArgLabel,
+    PositionalAfterNamedArg,
+    AdjacentSameTypePositionalArgs,
+    UnprovedIntArithOverflow,
+    EffectRowViolation,
 }
 
 impl DiagCode {
@@ -461,6 +468,13 @@ impl DiagCode {
             DiagCode::ModeMutation => "mode-mutation",
             DiagCode::ModeControl => "mode-control",
             DiagCode::InvalidDecreases => "invalid-decreases",
+            DiagCode::DuplicateArgLabel => "duplicate-arg-label",
+            DiagCode::UnknownArgLabel => "unknown-arg-label",
+            DiagCode::MissingArgLabel => "missing-arg-label",
+            DiagCode::PositionalAfterNamedArg => "positional-after-named-arg",
+            DiagCode::AdjacentSameTypePositionalArgs => "adjacent-same-type-positional-args",
+            DiagCode::UnprovedIntArithOverflow => "unproved-int-arith-overflow",
+            DiagCode::EffectRowViolation => "effect-row-violation",
         }
     }
 }

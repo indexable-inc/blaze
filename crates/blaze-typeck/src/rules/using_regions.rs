@@ -32,11 +32,11 @@ use blaze_ty::region_ty::{LexicalRegionId, RegionAnalysisError, RegionScope, Reg
 
 use crate::body::{Expr, Pat, Stmt, StructBase};
 use crate::columns::{AdjustKind, UsingPassMode};
-use crate::diag::{About, At, DiagCode};
+use crate::diag::{About, At, Diag, DiagCode};
 use crate::error::{CheckError, Limit, Malformed, Stop};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId, StmtId};
 use crate::machine::{Lower, Machine};
-use crate::portable::PNode;
+use crate::portable::{PNode, PTy};
 use crate::rules::region_escape::RegionEnv;
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
 use crate::world::{Adt, AdtKind, Def, FnSig, PClause, TraitDefaults, TraitFlags, TypeAttrs, World};
@@ -47,6 +47,50 @@ const MAX_STEPS: usize = 1 << 16;
 const MAX_TY_DEPTH: usize = 32;
 /// Maximum iterative steps when classifying a type's OxCaml [`ModalKind`] (Rule 18).
 const MAX_MODAL_STEPS: usize = 256;
+
+/// A missing capability before writeback (`Ty`), in a checked record (`PTy`),
+/// or rendered with the caller's name and type printers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsingMissingWitness<T = PTy, N = Name> {
+    pub name: N,
+    pub req_ty: T,
+}
+
+impl<T> UsingMissingWitness<T> {
+    /// Resolve the interned name and instantiated type in their original tables.
+    pub fn display<'s>(
+        self,
+        name_of: impl FnOnce(Name) -> &'s str,
+        type_of: impl FnOnce(T) -> &'s str,
+    ) -> UsingMissingWitness<&'s str, &'s str> {
+        UsingMissingWitness { name: name_of(self.name), req_ty: type_of(self.req_ty) }
+    }
+}
+
+/// Format the insertion suggestion without allocating a diagnostic string.
+pub fn format_add_using_witness(
+    name: &str,
+    ty_display: &str,
+    f: &mut core::fmt::Formatter<'_>,
+) -> core::fmt::Result {
+    write!(f, "add using {name}: {ty_display}")
+}
+
+impl core::fmt::Display for UsingMissingWitness<&str, &str> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        format_add_using_witness(self.name, self.req_ty, f)
+    }
+}
+
+impl Diag {
+    /// Recover the structured suggestion directly from the portable diagnostic.
+    pub fn missing_using(&self) -> Option<UsingMissingWitness> {
+        if self.code != DiagCode::MissingCapability {
+            return None;
+        }
+        Some(UsingMissingWitness { name: self.name?, req_ty: self.expected? })
+    }
+}
 
 fn region_expr<T>(column: &[T], expr: ExprId) -> Result<&T, CheckError> {
     column.get(expr.ix()).ok_or(CheckError::Malformed(Malformed::Expr(expr)))
@@ -690,6 +734,15 @@ fn bind_info(pat: Pat) -> Option<(Name, bool)> {
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
+    fn missing_using_capability(&mut self, call: ExprId, name: Name, req_ty: Ty) {
+        let witness = UsingMissingWitness { name, req_ty: self.ty.shallow_resolve(req_ty) };
+        self.diag(
+            DiagCode::MissingCapability,
+            At::Expr(call),
+            About::expected_named(witness.req_ty, witness.name),
+        );
+    }
+
     /// Implicit arguments have no Expr::Local or Expr::Ref node. Check the same
     /// boundaries here before a capability can become a runtime capture.
     fn check_capability_mode(
@@ -724,6 +777,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `region tmp = ...;`, `T in r` provenance, and region escape safety.
     pub(crate) fn check_using_and_regions(&mut self) -> Result<(), Stop> {
         let owner_sig = self.reads.fn_sig(self.body.owner)?;
+        let explicit_empty_using = owner_sig.is_some_and(|s| s.explicit_empty_using);
         let owner_has_features = owner_sig.is_some_and(|s| {
             !s.using_params.is_empty()
                 || s.explicit_empty_using
@@ -840,7 +894,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let Some(sig) = owner_sig {
             region_capacity(sig.using_params.len())?;
             region_capacity(sig.param_regions.len())?;
-            for u in sig.using_params {
+            let incoming = if explicit_empty_using { &[] } else { sig.using_params };
+            for u in incoming {
                 if let Some(&pat) = self.body.params.get(idx(u.param_index)) {
                     let local_ty = self.checked_local_ty(pat)?;
                     let ty = self.ty.shallow_resolve(local_ty);
@@ -1557,8 +1612,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         Expr::Call { callee, args } => {
                             let arg_list = self.body.expr_list(args)?;
+                            // Free-call receiver semantics follow formal slot zero.
+                            let receiver_source = self.param_to_source(e, 0);
                             let target = self.call_target_from_call(
-                                arg_list,
+                                arg_list.get(receiver_source).copied(),
                                 &expr_owner_region,
                                 &pat_decl_region,
                                 &active_regions,
@@ -1568,6 +1625,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 e,
                                 &mut steps,
                                 target,
+                                explicit_empty_using,
                                 &ctx_frames,
                                 &ctx_bindings,
                                 &active_regions,
@@ -1581,7 +1639,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             )?;
                             if target.recv_is_mut && arg_list.len() > 1 {
                                 self.check_mut_call_arg_regions(
-                                    arg_list.get(1..).ok_or(CheckError::Limit(Limit::Frames))?,
+                                    arg_list.iter().enumerate().filter_map(|(i, &arg)| {
+                                        (i != receiver_source).then_some(arg)
+                                    }),
                                     target,
                                     &expr_region_ty,
                                     &active_regions,
@@ -1650,6 +1710,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 e,
                                 &mut steps,
                                 target,
+                                explicit_empty_using,
                                 &ctx_frames,
                                 &ctx_bindings,
                                 &active_regions,
@@ -1664,7 +1725,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             let arg_list = self.body.expr_list(args)?;
                             if target.recv_is_mut {
                                 self.check_mut_call_arg_regions(
-                                    arg_list,
+                                    arg_list.iter().copied(),
                                     target,
                                     &expr_region_ty,
                                     &active_regions,
@@ -2366,13 +2427,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     fn call_target_from_call(
         &mut self,
-        arg_list: &[ExprId],
+        receiver: Option<ExprId>,
         expr_owner_region: &[Option<PatId>],
         pat_decl_region: &[Option<LexicalRegionId>],
         active_regions: &ActiveRegions,
         local_region_stack: &[LexicalRegionId],
     ) -> Result<CallTarget, Stop> {
-        let Some(&first) = arg_list.first() else {
+        let Some(first) = receiver else {
             return Ok(CallTarget::default());
         };
         let first_ty = self.checked_expr_ty(first)?;
@@ -2706,6 +2767,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         param_name: Name,
         req_ty: Ty,
         kind: ScopedParamKind<'a>,
+        explicit_empty_using: bool,
         ctx_frames: &[usize],
         ctx_bindings: &[ActiveCap],
         resolved_here: &mut HashMap<PatId, bool>,
@@ -2896,7 +2958,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
 
         // Rule 3: Canonical Default Fallback when no active `with` binding is in scope.
-        let default = if req_is_mut {
+        let default = if req_is_mut || explicit_empty_using {
             None
         } else {
             self.find_canonical_default_witness(call, &bounds, alloc)?
@@ -2923,11 +2985,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
 
-        self.diag(
-            DiagCode::MissingCapability,
-            At::Expr(call),
-            About::expected_named(req_ty, param_name),
-        );
+        self.missing_using_capability(call, param_name, req_ty);
         Ok(())
     }
 
@@ -2982,7 +3040,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// call on a longer-lived non-primitive receiver.
     fn check_mut_call_arg_regions(
         &mut self,
-        args: &[ExprId],
+        args: impl Iterator<Item = ExprId>,
         target: CallTarget,
         expr_region_ty: &[RegionTyId],
         active_regions: &ActiveRegions,
@@ -2995,7 +3053,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if target.recv_is_primitive {
             return Ok(());
         }
-        for &arg_e in args {
+        for arg_e in args {
             // 1. Explicit local region binding passed directly (`&tmp`, `&mut tmp`, `tmp`).
             let local = self.peel_local_expr(arg_e)?.and_then(|p| active_regions.local(p));
             if local.is_some_and(|ar| region_depth(Some(ar.id), local_region_stack) > recv_depth) {
@@ -3034,6 +3092,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         call: ExprId,
         steps: &mut usize,
         target: CallTarget,
+        explicit_empty_using: bool,
         ctx_frames: &[usize],
         ctx_bindings: &[ActiveCap],
         active_regions: &ActiveRegions,
@@ -3123,6 +3182,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     u.name,
                     req_ty,
                     scoped_kind,
+                    explicit_empty_using,
                     ctx_frames,
                     ctx_bindings,
                     &mut resolved_here,
@@ -3142,7 +3202,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let Some(owner_pat) = target.receiver_owner {
                 let owner_cap = if owner_binding.is_some() {
                     owner_binding
-                } else if let Some(r) = active_regions.by_pat(owner_pat) {
+                } else if let Some(r) = active_regions.by_pat(owner_pat)
+                    .filter(|r| !explicit_empty_using || !r.is_caller)
+                {
+                    // A parameter can name a region without providing a capability.
+                    // Under `using {}`, only a local provider may supply one.
                     let pat = self.body.pat(owner_pat)?;
                     let ty = self.checked_local_ty(owner_pat)?;
                     Some(ActiveCap {
@@ -3225,11 +3289,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
 
             let Some((cap, pass, provide_sel)) = chosen else {
-                self.diag(
-                    DiagCode::MissingCapability,
-                    At::Expr(call),
-                    About::expected_named(req_ty, u.name),
-                );
+                self.missing_using_capability(call, u.name, req_ty);
                 continue;
             };
 
@@ -3319,8 +3379,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             matched = true;
             let arg = match receiver {
                 Some(recv) if sig.self_param && input == 0 => Some(recv),
-                Some(_) if sig.self_param => arg_list.get(idx(input - 1)).copied(),
-                Some(_) | None => arg_list.get(idx(input)).copied(),
+                Some(_) if sig.self_param => arg_list.get(self.param_to_source(call, idx(input - 1))).copied(),
+                Some(_) | None => arg_list.get(self.param_to_source(call, idx(input))).copied(),
             };
             // Arity errors are diagnosed during call checking.
             let Some(arg) = arg else { continue };
@@ -3519,7 +3579,7 @@ mod tests {
     }
 
     #[test]
-    fn region_walks_reach_wide_bindings_and_refuse_incomplete_supertraits() {
+    fn region_walks_reach_wide_bindings_and_refuse_incomplete_supertraits() -> Result<(), crate::Stop> {
         use crate::machine::{Machine, Plant};
         use crate::world::Reads;
         use crate::{CheckError, Limit, Stop};
@@ -3545,41 +3605,43 @@ mod tests {
         let e = b.bool();
         let mut cx = InferCtx::new_in(alloc);
         let reads = Reads::new_in(&fx, alloc);
-        let mut m = Machine::new_in(b.view(ItemKey(42), e), reads, &mut cx, Plant::None, alloc).unwrap();
+        let mut m = Machine::new_in(b.view(ItemKey(42), e), reads, &mut cx, Plant::None, alloc)?;
         let mut work = crate::scratch_vec(alloc);
-        m.push_expr_children(e, crate::body::Expr::OutRef { operand: e }, &mut work).unwrap();
+        m.push_expr_children(e, crate::body::Expr::OutRef { operand: e }, &mut work)?;
         assert!(matches!(work.as_slice(), [super::Action::EnterExpr(child)] if *child == e));
         let mut depths = [0; 131];
         let mut scopes = [None; 131];
-        m.record_pat_decl_info(pat, None, 1, &mut scopes, &mut depths).unwrap();
+        m.record_pat_decl_info(pat, None, 1, &mut scopes, &mut depths)?;
         assert_eq!(depths, [1; 131]);
         assert_eq!(
             m.is_intrinsic_or_coherent_trait(root),
             Err(Stop::Error(CheckError::Limit(Limit::Supertraits)))
         );
+        Ok(())
     }
 
     #[test]
-    fn leaving_a_region_restores_shadowed_names_and_local_owners() {
+    fn leaving_a_region_restores_shadowed_names_and_local_owners() -> Result<(), crate::CheckError> {
         use super::{ActiveRegion, ActiveRegions, LexicalRegionId, PatId};
 
         let alloc = blaze_own::testing::heap().alloc();
-        let mut regions = crate::zir::Guarded::new(with alloc = alloc { ActiveRegions::new(1) }.unwrap(), alloc);
+        let mut regions = crate::zir::Guarded::new(with alloc = alloc { ActiveRegions::new(1) }?, alloc);
         let name = Name::of("arena");
         let outer = ActiveRegion { name, id: LexicalRegionId::new(1), pat: PatId(0), is_caller: false };
-        with alloc = alloc { regions.value_mut().push(outer) }.unwrap();
+        with alloc = alloc { regions.value_mut().push(outer) }?;
         let mark = regions.stack.len();
         let inner = ActiveRegion { name, id: LexicalRegionId::new(2), pat: PatId(1), is_caller: false };
-        with alloc = alloc { regions.value_mut().push(inner) }.unwrap();
-        with alloc = alloc { regions.value_mut().push(ActiveRegion { name: Name::of("alias"), is_caller: true, ..outer }) }.unwrap();
-        assert_eq!(regions.named(name).unwrap().id, inner.id);
-        assert!(regions.by_pat(outer.pat).unwrap().is_caller);
-        assert_eq!(regions.local(outer.pat).unwrap().id, outer.id);
-        regions.value_mut().truncate(mark).unwrap();
-        assert_eq!(regions.named(name).unwrap().id, outer.id);
-        assert!(!regions.by_pat(outer.pat).unwrap().is_caller);
+        with alloc = alloc { regions.value_mut().push(inner) }?;
+        with alloc = alloc { regions.value_mut().push(ActiveRegion { name: Name::of("alias"), is_caller: true, ..outer }) }?;
+        assert_eq!(regions.named(name).map(|r| r.id), Some(inner.id));
+        assert!(regions.by_pat(outer.pat).is_some_and(|r| r.is_caller));
+        assert_eq!(regions.local(outer.pat).map(|r| r.id), Some(outer.id));
+        regions.value_mut().truncate(mark)?;
+        assert_eq!(regions.named(name).map(|r| r.id), Some(outer.id));
+        assert!(regions.by_pat(outer.pat).is_some_and(|r| !r.is_caller));
         assert!(regions.named(Name::of("alias")).is_none());
         assert!(regions.local(inner.pat).is_none());
+        Ok(())
     }
 
     #[test]
@@ -3771,14 +3833,13 @@ mod tests {
     }
 
     #[test]
-    fn rcap_actor_spawn_boundary_propagates_through_container_and_enforces_classifier() {
+    fn rcap_actor_spawn_boundary_propagates_through_container_and_enforces_classifier() -> Result<(), CapClassifierError> {
         // 1. Direct Capless reach-capability helper verification.
         let mut portable_caps = RcapSet::EMPTY;
         assert_eq!(portable_caps.insert(ReachCap::direct(CapClassId::Alloc)), Ok(()));
         assert_eq!(portable_caps.insert(ReachCap::direct(CapClassId::IoNet)), Ok(()));
         let container_ok =
-            check_container_rcaps(&portable_caps, 11, &CapClassifier::ACTOR_SPAWN_SAFE)
-                .expect("Alloc + IoNet allowed across actor spawn");
+            check_container_rcaps(&portable_caps, 11, &CapClassifier::ACTOR_SPAWN_SAFE)?;
         assert_eq!(check_actor_spawn_rcaps(&container_ok), Ok(()));
 
         let local_caps = RcapSet::single(ReachCap::direct(CapClassId::LocalRegion));
@@ -3907,6 +3968,7 @@ mod tests {
                 checked.diags
             );
         }
+        Ok(())
     }
 
     #[test]
@@ -4136,6 +4198,72 @@ mod tests {
     }
 
     #[test]
+    fn missing_using_names_the_instantiated_type_and_with_provides_it_locally() {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, [].into(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        let alloc = fx.strukt("Alloc", 0, &[]);
+        let alloc_ty = fx.adt(alloc, &[]);
+        let unit = fx.unit();
+        let t = fx.param(0);
+        let needs = fx.func("needs", 1, &[t, t], unit, [].into());
+        fx.set_using_params(needs, &[UsingParam {
+            name: Name::of("alloc"), param_index: 1, mutbl: Mutbl::Not,
+        }]);
+        let _make = fx.func("make", 0, &[], alloc_ty, [].into());
+        let ordinary = fx.func("ordinary", 0, &[alloc_ty], unit, [].into());
+        let empty = fx.func("empty", 0, &[alloc_ty], unit, [].into());
+        fx.set_using_params(empty, &[]);
+        fx.finish();
+        assert!(fx.sig_of(empty).is_some_and(|sig| sig.explicit_empty_using));
+
+        for owner in [ordinary, empty] {
+            for provided in [false, true] {
+                let mut bb = Bb::new();
+                bb.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+                let _input = bb.param("input");
+                let binding = bb.bind("alloc");
+                let provider = bb.path(&["make"]);
+                let value = bb.call(provider, &[]);
+                let declaration = bb.let_(binding, None, value);
+                if provided {
+                    bb.mark_with(declaration);
+                }
+                let sample_pat = bb.bind("sample");
+                if owner == empty {
+                    // The ordinary input names a region but is not an ambient provider.
+                    bb.pat_in_region(sample_pat, "input");
+                }
+                let make = bb.path(&["make"]);
+                let init = bb.call(make, &[]);
+                let sample_decl = bb.let_(sample_pat, None, init);
+                let callee = bb.path(&["needs"]);
+                let sample = bb.local(sample_pat);
+                let call = bb.call(callee, &[sample]);
+                let root = bb.block(&[declaration, sample_decl], Some(call));
+                let checked = run_check(&fx, &bb, owner, root);
+                let args = checked.call_using_args_of(call);
+                if provided {
+                    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+                    assert!(matches!(args, [arg] if arg.binding == binding));
+                } else {
+                    assert!(args.is_empty());
+                    let suggestion = checked.diags.iter().find_map(crate::Diag::missing_using)
+                        .map(|missing| std::format!("{}", missing.display(
+                            |name| { assert_eq!(name, Name::of("alloc")); "alloc" },
+                            |ty| {
+                                assert!(matches!(checked.types.view().get(ty),
+                                    Some(PNode::Adt(key, _)) if *key == alloc));
+                                fx.name_of(alloc)
+                            },
+                        )));
+                    assert_eq!(suggestion.as_deref(), Some("add using alloc: Alloc"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn using_dynamic_trait_object_capability_matches_via_ty_eq() {
         let mut fx = Fx::new();
         let sized = fx.tr("Sized", 1, [].into(), &[]);
@@ -4215,6 +4343,10 @@ mod tests {
     }
 
     impl crate::world::World for PickWorld<'_> {
+        fn fn_param_names(&self, seal: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
+            crate::world::World::fn_param_names(self.inner, seal, item)
+        }
+
         fn fn_sig(&self, seal: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
             let mut sig = crate::world::World::fn_sig(self.inner, seal, item)?;
             if item == self.pick {
@@ -4305,7 +4437,8 @@ mod tests {
     }
 
     #[test]
-    fn call_result_borrows_only_from_inputs_named_by_the_return_region() {
+    fn call_result_borrows_only_from_inputs_named_by_the_return_region() -> Result<(), crate::CheckError> {
+        use blaze_own::DropWith;
         let mut fx = Fx::new();
         let sized = fx.tr("Sized", 1, [].into(), &[]);
         fx.lang(LangItem::Sized, sized);
@@ -4316,6 +4449,9 @@ mod tests {
         let unit = fx.unit();
         let _mk = fx.func("mk_handle", 0, &[], ty, [].into());
         let pick = fx.func("pick", 0, &[ty, ty], ty, [].into());
+        let left = Some(Name::of("left"));
+        let right = Some(Name::of("right"));
+        fx.set_param_names(pick, &[left, right]);
         fx.set_return_region(pick, "r2");
         let imp = fx.imp("impl Handle", 0, ty, None, &[], [].into());
         let method = fx.impl_fn(imp, "choose", true, &[ty, ty], ty);
@@ -4323,15 +4459,17 @@ mod tests {
         let owner = fx.func("caller", 0, &[], unit, [].into());
         fx.finish();
 
-        for (callee, first_region, second_region, inner_first, escapes) in [
-            (pick, "r1", "r2", false, true),
-            (pick, "r1", "r2", true, false),
-            (pick, "r2", "r2", true, true),
-            (pick, "r2", "r2", false, true),
-            (method, "r1", "r2", false, true),
-            (method, "r1", "r2", true, false),
-            (method, "r2", "r1", true, true),
-            (method, "r2", "r1", false, false),
+        for (callee, first_region, second_region, inner_first, escapes, reordered) in [
+            (pick, "r1", "r2", false, true, false),
+            (pick, "r1", "r2", true, false, false),
+            (pick, "r1", "r2", false, true, true),
+            (pick, "r1", "r2", true, false, true),
+            (pick, "r2", "r2", true, true, false),
+            (pick, "r2", "r2", false, true, false),
+            (method, "r1", "r2", false, true, false),
+            (method, "r1", "r2", true, false, false),
+            (method, "r2", "r1", true, true, false),
+            (method, "r2", "r1", false, false, false),
         ] {
             let world = PickWorld {
                 inner: &fx,
@@ -4364,7 +4502,13 @@ mod tests {
                 bb.method(first, "choose", &[second])
             } else {
                 let path = bb.path(&["pick"]);
-                bb.call(path, &[first, second])
+                if reordered {
+                    // Reverse source order while preserving the formal region bindings.
+                    bb.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+                    bb.call(path, &[second, first])
+                } else {
+                    bb.call(path, &[first, second])
+                }
             };
             let result = bb.bind("result");
             let binding = bb.let_(result, None, call);
@@ -4372,7 +4516,24 @@ mod tests {
             let block = bb.block(&[inner_region, inner_binding, binding], Some(tail));
             let discard = bb.semi(block);
             let root = bb.block(&[outer_region, outer_binding, discard], None);
-            let checked = run_check(&world, &bb, owner, root);
+            let checked = if reordered {
+                let alloc = blaze_own::testing::heap().alloc();
+                let mut cx = InferCtx::new_in(alloc);
+                let specs = [
+                    crate::CallArgSpec { expr: second, label: right, span_start: Some(0) },
+                    crate::CallArgSpec { expr: first, label: left, span_start: Some(1) },
+                ];
+                let (out, report) = crate::check_with_named_args(
+                    &bb.view(owner, root), &world, &mut cx, &Needs::new_in(alloc), &specs, alloc,
+                )?;
+                report.drop_with(alloc);
+                let Outcome::Done(result) = out else {
+                    return Err(crate::CheckError::Malformed(crate::Malformed::HoleInAnswer));
+                };
+                result
+            } else {
+                run_check(&world, &bb, owner, root)
+            };
             let expected_owner = if escapes { inner } else { outer };
             assert_eq!(checked.local_region_owner_of(result), Some(expected_owner));
             if escapes {
@@ -4385,5 +4546,6 @@ mod tests {
                 assert!(checked.diags.is_empty(), "{:?}", checked.diags);
             }
         }
+        Ok(())
     }
 }

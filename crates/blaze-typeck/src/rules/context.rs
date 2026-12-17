@@ -24,6 +24,7 @@ use blaze_ty::context_ty::{
 };
 
 use crate::ids::{ExprId, ItemKey, Mutbl, Name};
+use crate::rules::using_regions::UsingMissingWitness;
 use crate::ty::Ty;
 
 /// Converts a `blaze-typeck` [`Ty`] handle to a `blaze-ty` key handle losslessly.
@@ -220,6 +221,15 @@ pub enum ContextDiagKind {
 }
 
 impl ContextDiagKind {
+    /// The same `add using` suggestion as a checked call. Anonymous
+    /// requirements have no declared name to insert.
+    pub fn missing_using(self) -> Option<UsingMissingWitness<Ty>> {
+        let Self::MissingContext { required, param_name: Some(name) } = self else {
+            return None;
+        };
+        Some(UsingMissingWitness { name, req_ty: required })
+    }
+
     /// Converts a [`ContextError`] from `blaze-ty` into a structured [`ContextDiagKind`].
     #[inline]
     pub const fn from_context_error(err: ContextError, param_name: Option<Name>) -> Self {
@@ -937,8 +947,9 @@ mod tests {
             &[],
             alloc,
         ).map(|v| LinearGuard::new(v, |v| v.drop_with(alloc)));
+        let failure = err.err();
         assert_eq!(
-            err.err(),
+            failure,
             Some(ContextDiagnostic {
                 at: ExprId(99),
                 callee: Some(callee),
@@ -948,6 +959,13 @@ mod tests {
                 },
             })
         );
+        let suggestion = failure.and_then(|d| d.kind.missing_using()).map(|missing| {
+            std::format!("{}", missing.display(
+                |name| { assert_eq!(name, clock_name); "clock" },
+                |ty| { assert_eq!(ty, clock_ty); "Clock" },
+            ))
+        });
+        assert_eq!(suggestion.as_deref(), Some("add using clock: Clock"));
     }
 
     #[test]

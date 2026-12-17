@@ -296,6 +296,50 @@ mod tests {
     }
 
     #[test]
+    fn signature_projections_replay_together_in_any_read_order() {
+        use blaze_ty::effect_ty::{EffectRow, EffectSet, EffectVar};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = crate::fixture::Fx::new();
+        let unit = fx.unit();
+        let item = fx.func("map", 0, &[unit, unit], unit, std::vec::Vec::new());
+        fx.finish();
+        let question = Question::FnSig(item);
+        let body = body(&world());
+        let names = [Some(Name::of("offset")), None];
+        let row = EffectRow::poly(EffectSet::ALLOC, EffectVar(1));
+        fx.set_param_names(item, &names);
+        fx.set_effect_row(item, row);
+
+        let mut reads = crate::world::Reads::new_in(&fx, alloc);
+        assert_eq!(reads.fn_param_names(item), Ok(Some(names.as_slice())));
+        assert!(matches!(reads.fn_sig(item), Ok(Some(_))));
+        assert_eq!(reads.fn_effect_row(item), Ok(Some(row)));
+        let (kept, _) = reads.finish(alloc);
+        assert_eq!(kept.rows.len(), 1);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Holds));
+
+        fx.set_param_names(item, &[None, Some(Name::of("offset"))]);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Moved(question)));
+        fx.set_param_names(item, &names);
+        for changed in [
+            EffectRow::poly(EffectSet::ALLOC, EffectVar(2)),
+            EffectRow::poly(EffectSet::FS, EffectVar(1)),
+            EffectRow::concrete(EffectSet::ALLOC),
+        ] {
+            fx.set_effect_row(item, changed);
+            assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Moved(question)));
+        }
+        fx.set_effect_row(item, row);
+        let mut reads = crate::world::Reads::new_in(&fx, alloc);
+        assert_eq!(reads.fn_effect_row(item), Ok(Some(row)));
+        let (effects_first, _) = reads.finish(alloc);
+        assert_eq!(effects_first.hash_of(&question), kept.hash_of(&question));
+        fx.withhold(question);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Missing(question)));
+    }
+
+    #[test]
     fn replay_tracks_crate_ownership() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut fx = crate::fixture::Fx::new();
