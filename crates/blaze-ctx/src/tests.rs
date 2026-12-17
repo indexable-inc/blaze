@@ -223,26 +223,11 @@ fn nested_owners_release_on_replacement_early_exit_and_partial_decode() {
 fn tokenizer_splits_identifiers_camel_snake_kebab_and_paths() {
     let a = heap();
     let toks = tokenize("HTTPServer::parse_refinement_predicates crates/blaze-ty/src/lib.rs FooBar2Baz", a);
-    let as_strs: alloc::vec::Vec<&str> = toks.as_slice().iter().map(Text::as_str).collect();
-    assert_eq!(
-        as_strs,
-        alloc::vec![
-            "http",
-            "server",
-            "parse",
-            "refinement",
-            "predicates",
-            "crates",
-            "blaze",
-            "ty",
-            "src",
-            "lib",
-            "rs",
-            "foo",
-            "bar2",
-            "baz"
-        ]
-    );
+    let expected = [
+        "http", "server", "parse", "refinement", "predicates", "crates", "blaze", "ty", "src", "lib",
+        "rs", "foo", "bar2", "baz",
+    ];
+    assert!(toks.as_slice().iter().map(Text::as_str).eq(expected));
 
     let tris = with alloc = a { guard(extract_trigrams(toks.as_slice()), a) };
     assert!(tris.0.contains(b"ref"));
@@ -327,25 +312,19 @@ fn hybrid_bm25_trigram_and_1hop_graph_expansion() {
     let opts = QueryOpts::new("terminal persisted refinement serialization", 2000);
     let res = search(&index, &opts, a).expect("search should succeed");
     assert!(!res.hits.is_empty());
-    let top_ids: alloc::vec::Vec<&str> = res.hits.as_slice().iter().map(|h| h.id.as_str()).collect();
-    assert!(top_ids.contains(&"doc:docs/plan/design/refined-values.md"));
-    assert!(top_ids.contains(&"crate:blaze-ty"));
+    let hits = res.hits.as_slice();
+    assert!(hits.iter().any(|h| h.id.as_str() == "crate:blaze-ty"));
 
     // Plan doc with `phase: partial` renders `plan:partial` in hits and sections.
-    let plan_hit = res
-        .hits
-        .as_slice()
+    let (pos_plan, plan_hit) = hits
         .iter()
-        .find(|h| h.id.as_str() == "doc:docs/plan/design/refined-values.md")
+        .enumerate()
+        .find(|(_, h)| h.id.as_str() == "doc:docs/plan/design/refined-values.md")
         .unwrap();
     assert_eq!(plan_hit.status.as_str(), "plan:partial");
 
     // Current/plan refined-values.md must outrank superseded old-types.md.
-    let pos_plan = top_ids
-        .iter()
-        .position(|&id| id == "doc:docs/plan/design/refined-values.md")
-        .unwrap();
-    if let Some(pos_sup) = top_ids.iter().position(|&id| id == concat!("doc:docs/", "v2/plan/design/old-types.md")) {
+    if let Some(pos_sup) = hits.iter().position(|h| h.id.as_str() == concat!("doc:docs/", "v2/plan/design/old-types.md")) {
         assert!(pos_plan < pos_sup, "plan doc should outrank superseded doc");
     }
 
@@ -586,13 +565,12 @@ fn kb_fresh_auto_surfacing_priority_and_budget_in_area_and_query() {
     // `query` auto-surfaces fresh KB entries matching directly or via 1-hop `applies_to` within budget.
     let res = search(&index, &QueryOpts::new("blaze-ty CBOR refinement", 2000), a).unwrap();
     assert!(res.used_tokens <= res.budget_tokens);
-    let kb_hits: alloc::vec::Vec<_> = res.hits.as_slice().iter().filter(|h| h.kind.is_kb()).collect();
-    assert!(!kb_hits.is_empty(), "expected fresh KB entries to auto-surface in query");
-    assert!(kb_hits.len() <= 5);
-    assert!(kb_hits.iter().any(|h| h.id.as_str() == "note:gotcha:ty-serial-gotcha"));
-    assert!(kb_hits.iter().any(|h| h.id.as_str() == "note:dead_end:ty-hashmap-dead-end"));
-    assert!(kb_hits.iter().all(|h| h.status.as_str() == "fresh"));
-    assert!(kb_hits.iter().all(|h| h.ptr.as_str().contains(".jsonl#L")));
+    let kb_hits = || res.hits.as_slice().iter().filter(|h| h.kind.is_kb());
+    assert!((1..=5).contains(&kb_hits().count()), "expected one to five fresh KB entries");
+    assert!(kb_hits().any(|h| h.id.as_str() == "note:gotcha:ty-serial-gotcha"));
+    assert!(kb_hits().any(|h| h.id.as_str() == "note:dead_end:ty-hashmap-dead-end"));
+    assert!(kb_hits().all(|h| h.status.as_str() == "fresh"));
+    assert!(kb_hits().all(|h| h.ptr.as_str().contains(".jsonl#L")));
 
     // Host-scoped invariant with empty `path_hashes` is fresh and surfaced in `area blaze-data`.
     let data_area = area_report(&index, "blaze-data", AreaOpts::default(), a).unwrap();

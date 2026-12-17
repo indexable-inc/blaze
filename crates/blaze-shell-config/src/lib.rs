@@ -142,19 +142,61 @@ pub enum AltScreenPlacement {
     Inline,
 }
 
-/// Read-only configuration exposed by [`UserConfig`].
-#[derive(PartialEq, Eq)]
-pub struct ConfigData {
+/// Public fields can be swapped between configs. Keep each independently
+/// movable buffer together with its allocator, exposing only shared reads.
+pub struct Abbreviations<'a> {
+    entries: Vec<NamedDesc>,
+    alloc: Alloc<'a>,
+}
+
+impl Abbreviations<'_> {
+    pub fn iter(&self) -> core::slice::Iter<'_, NamedDesc> {
+        self.entries.as_slice().iter()
+    }
+}
+
+impl Drop for Abbreviations<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.entries, Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
+}
+
+/// The original value or diagnostic for a rejected setting.
+pub struct RejectedValue<'a> {
+    text: String,
+    alloc: Alloc<'a>,
+}
+
+impl<'a> RejectedValue<'a> {
+    fn new(value: &str) -> Self using alloc: Alloc<'a> {
+        Self { text: String::from_str(value), alloc }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+}
+
+impl Drop for RejectedValue<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.text, String::new()).drop_with(self.alloc);
+    }
+}
+
+/// The shell caches this owner in an Rc. Private rules share one allocator
+/// and are released on eviction or when parsing unwinds.
+pub struct UserConfig<'a> {
+    alloc: Alloc<'a>,
     /// Default symbol/label for the local machine (`[host]`).
-    pub host: SymbolRule,
+    host: SymbolRule,
     /// Per-hostname overrides (`[hosts.<hostname>]`, case-insensitive match; works for SSH too).
-    pub hosts: Vec<(String, SymbolRule)>,
+    hosts: Vec<(String, SymbolRule)>,
     /// Per-project overrides (`[projects."/abs/path"]` or `[projects."~/path"]` or basename).
-    pub projects: Vec<(String, SymbolRule)>,
+    projects: Vec<(String, SymbolRule)>,
     /// Command-position abbreviations (`[abbreviations]`).
-    pub abbreviations: Vec<NamedDesc>,
+    pub abbreviations: Abbreviations<'a>,
     /// Manual CLI flag/subcommand overrides (`[completions.<cmd>]`).
-    pub completions: Vec<CompletionSpecOverride>,
+    completions: Vec<CompletionSpecOverride>,
     /// Whether to display detected project toolchain/language badges (Rust, Python, Nix, etc.)
     /// in the prompt capsule (`[prompt] show_toolchains = true|false`, default `false`).
     pub show_toolchains: bool,
@@ -169,7 +211,7 @@ pub struct ConfigData {
     /// The `[terminal] alt_screen` value when it was neither `"pane"` nor `"inline"` (a string
     /// of anything else, or a non-string). The host refuses to place alternate-screen programs
     /// by a value it could not read and names this one instead.
-    pub alt_screen_rejected: Option<String>,
+    pub alt_screen_rejected: Option<RejectedValue<'a>>,
     /// The deadline, in seconds, of an external command nobody is watching: a stage captured
     /// into a pipeline or a variable, or any run of a headless shell (`[external]
     /// capture_deadline_secs`, default [`EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT`]). A command
@@ -177,7 +219,7 @@ pub struct ConfigData {
     pub external_capture_deadline_secs: u64,
     /// The rejected `[external] capture_deadline_secs` value or a type/range diagnostic.
     /// The host names it and keeps the default.
-    pub external_capture_deadline_rejected: Option<String>,
+    pub external_capture_deadline_rejected: Option<RejectedValue<'a>>,
 }
 
 /// Default of [`UserConfig::external_capture_deadline_secs`]: what the shell captures itself
@@ -214,7 +256,7 @@ impl fmt::Debug for CompletionSpecOverride {
     }
 }
 
-impl fmt::Debug for ConfigData {
+impl fmt::Debug for UserConfig<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         struct Rules<'s>(&'s [(String, SymbolRule)]);
         impl fmt::Debug for Rules<'_> {
@@ -222,19 +264,22 @@ impl fmt::Debug for ConfigData {
                 f.debug_map().entries(self.0.iter().map(|(k, v)| (k.as_str(), v))).finish()
             }
         }
-        f.debug_struct("ConfigData")
+        f.debug_struct("UserConfig")
             .field("host", &self.host)
             .field("hosts", &Rules(&self.hosts))
             .field("projects", &Rules(&self.projects))
-            .field("abbreviations", &self.abbreviations)
+            .field("abbreviations", &self.abbreviations.entries)
             .field("completions", &self.completions)
             .field("show_toolchains", &self.show_toolchains)
             .field("show_processes", &self.show_processes)
             .field("auto_popup", &self.auto_popup)
             .field("alt_screen", &self.alt_screen)
-            .field("alt_screen_rejected", &self.alt_screen_rejected.as_deref())
+            .field("alt_screen_rejected", &self.alt_screen_rejected.as_ref().map(RejectedValue::as_str))
             .field("external_capture_deadline_secs", &self.external_capture_deadline_secs)
-            .field("external_capture_deadline_rejected", &self.external_capture_deadline_rejected.as_deref())
+            .field(
+                "external_capture_deadline_rejected",
+                &self.external_capture_deadline_rejected.as_ref().map(RejectedValue::as_str),
+            )
             .finish()
     }
 }
@@ -261,39 +306,31 @@ impl<'a> DropWith<Alloc<'a>> for CompletionSpecOverride {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for ConfigData {
-    fn drop_with(self, alloc: Alloc<'a>) {
-        self.host.drop_with(alloc);
-        self.hosts.drop_with_alloc_elems(alloc);
-        self.projects.drop_with_alloc_elems(alloc);
-        self.abbreviations.drop_with_alloc_elems(alloc);
-        self.completions.drop_with_alloc_elems(alloc);
-        self.alt_screen_rejected.drop_with(alloc);
-        self.external_capture_deadline_rejected.drop_with(alloc);
-    }
-}
-
-/// The shell caches this owner in an Rc. Keep one allocator for the entire tree
-/// so eviction releases all nested buffers even outside the parsing scope.
-pub struct UserConfig<'a>(LinearGuard<(ConfigData, Alloc<'a>), for<'b> fn((ConfigData, Alloc<'b>))>);
-
-impl core::ops::Deref for UserConfig<'_> {
-    type Target = ConfigData;
-
-    fn deref(&self) -> &ConfigData {
-        &self.0.0
-    }
-}
-
-impl core::fmt::Debug for UserConfig<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(&**self, f)
+impl Drop for UserConfig<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.host, SymbolRule::empty()).drop_with(self.alloc);
+        replace_linear(&mut self.hosts, Vec::new()).drop_with_alloc_elems(self.alloc);
+        replace_linear(&mut self.projects, Vec::new()).drop_with_alloc_elems(self.alloc);
+        replace_linear(&mut self.completions, Vec::new()).drop_with_alloc_elems(self.alloc);
     }
 }
 
 impl PartialEq for UserConfig<'_> {
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        self.host == other.host
+            && self.hosts == other.hosts
+            && self.projects == other.projects
+            && self.abbreviations.entries == other.abbreviations.entries
+            && self.completions == other.completions
+            && self.show_toolchains == other.show_toolchains
+            && self.show_processes == other.show_processes
+            && self.auto_popup == other.auto_popup
+            && self.alt_screen == other.alt_screen
+            && self.alt_screen_rejected.as_ref().map(RejectedValue::as_str)
+                == other.alt_screen_rejected.as_ref().map(RejectedValue::as_str)
+            && self.external_capture_deadline_secs == other.external_capture_deadline_secs
+            && self.external_capture_deadline_rejected.as_ref().map(RejectedValue::as_str)
+                == other.external_capture_deadline_rejected.as_ref().map(RejectedValue::as_str)
     }
 }
 
@@ -302,15 +339,12 @@ impl Eq for UserConfig<'_> {}
 impl<'a> UserConfig<'a> {
     /// Empty config in `alloc`.
     pub fn empty_in(alloc: Alloc<'a>) -> Self {
-        fn release(#[blaze::consumes] (data, alloc): (ConfigData, Alloc<'_>)) {
-            data.drop_with(alloc);
-        }
-
-        let data = ConfigData {
+        Self {
+            alloc,
             host: SymbolRule::empty(),
             hosts: Vec::new(),
             projects: Vec::new(),
-            abbreviations: Vec::new(),
+            abbreviations: Abbreviations { entries: Vec::new(), alloc },
             completions: Vec::new(),
             show_toolchains: false,
             show_processes: false,
@@ -319,8 +353,7 @@ impl<'a> UserConfig<'a> {
             alt_screen_rejected: None,
             external_capture_deadline_secs: EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT,
             external_capture_deadline_rejected: None,
-        };
-        Self(LinearGuard::new((data, alloc), release))
+        }
     }
 
     /// Parse a TOML document into [`UserConfig`] using `blaze-toml` and explicit `alloc`.
@@ -336,8 +369,7 @@ impl<'a> UserConfig<'a> {
     }
 
     fn parse(root: Item<'_, '_, '_>) -> Self using alloc: Alloc<'a> {
-        let mut owner = Self::empty_in(alloc);
-        let cfg = &mut owner.0.0;
+        let mut cfg = Self::empty_in(alloc);
         for v in root.children() {
             match v.key() {
                 "host" => {
@@ -366,8 +398,8 @@ impl<'a> UserConfig<'a> {
                             let key = entry.key().trim();
                             let value = text.trim();
                             if single_line(entry.key()) && !key.is_empty() && !value.is_empty() {
-                                cfg.abbreviations.reserve(1);
-                                cfg.abbreviations.push(NamedDesc::new(key, value));
+                                cfg.abbreviations.entries.reserve(1);
+                                cfg.abbreviations.entries.push(NamedDesc::new(key, value));
                             }
                         }
                     }
@@ -397,12 +429,10 @@ impl<'a> UserConfig<'a> {
                             } else if placement == "inline" {
                                 cfg.alt_screen = AltScreenPlacement::Inline;
                             } else {
-                                replace_linear(&mut cfg.alt_screen_rejected, Some(String::from_str(t)))
-                                    .drop_with(alloc);
+                                cfg.alt_screen_rejected = Some(RejectedValue::new(t));
                             }
                         } else {
-                            replace_linear(&mut cfg.alt_screen_rejected, Some(String::from_str("<not a string>")))
-                                .drop_with(alloc);
+                            cfg.alt_screen_rejected = Some(RejectedValue::new("<not a string>"));
                         }
                     }
                 }
@@ -417,8 +447,7 @@ impl<'a> UserConfig<'a> {
                             cfg.external_capture_deadline_secs = u64::from(seconds);
                         } else {
                             let bad = value.as_str().unwrap_or("<expected whole seconds in 1..=4294967295>");
-                            replace_linear(&mut cfg.external_capture_deadline_rejected, Some(String::from_str(bad)))
-                                .drop_with(alloc);
+                            cfg.external_capture_deadline_rejected = Some(RejectedValue::new(bad));
                         }
                     }
                 }
@@ -434,7 +463,7 @@ impl<'a> UserConfig<'a> {
                 _ => {}
             }
         }
-        owner
+        cfg
     }
 
     /// Resolve the effective symbol and label override for `(hostname, is_remote)`.
@@ -716,9 +745,34 @@ mod tests {
             erased.handle(),
         )?;
         let mut expected = UserConfig::empty_in(erased.handle());
-        expected.0.0.auto_popup = true;
+        expected.auto_popup = true;
         assert_eq!(cfg, expected);
         counting.assert_empty();
+        Ok(())
+    }
+
+    #[test]
+    fn public_buffers_keep_their_allocator_when_swapped() -> Result<(), blaze_toml::Error> {
+        let first = blaze_own::testing::Counting::new(test_alloc());
+        let second = blaze_own::testing::Counting::new(test_alloc());
+        let a = blaze_own::Erased::new(&first);
+        let b = blaze_own::Erased::new(&second);
+        let mut src = UserConfig::parse_in(
+            "[abbreviations]\nx = 'echo'\n[terminal]\nalt_screen = 'bad'\n[external]\ncapture_deadline_secs = 0\n",
+            a.handle(),
+        )?;
+        let mut dst = UserConfig::empty_in(b.handle());
+        blaze_own::swap_linear(&mut src.abbreviations, &mut dst.abbreviations);
+        blaze_own::swap_linear(&mut src.alt_screen_rejected, &mut dst.alt_screen_rejected);
+        blaze_own::swap_linear(&mut src.external_capture_deadline_rejected, &mut dst.external_capture_deadline_rejected);
+        assert_eq!(src, UserConfig::empty_in(b.handle()));
+        drop(src);
+        assert_eq!(dst.abbreviations.iter().count(), 1);
+        assert_eq!(dst.alt_screen_rejected.as_ref().map(RejectedValue::as_str), Some("bad"));
+        assert!(dst.external_capture_deadline_rejected.is_some());
+        drop(dst);
+        first.assert_empty();
+        second.assert_empty();
         Ok(())
     }
 
@@ -740,8 +794,9 @@ good = "echo ok"
             test_alloc(),
         )?;
         assert!(cfg.host.label.is_none());
-        assert_eq!(cfg.abbreviations.len(), 1);
-        assert_eq!(cfg.abbreviations[0].name.as_str(), "good");
+        let mut entries = cfg.abbreviations.iter();
+        assert_eq!(entries.next().map(|e| e.name.as_str()), Some("good"));
+        assert!(entries.next().is_none());
         let spec = cfg.completion_override("tool").expect("safe flag");
         assert_eq!(spec.flags.len(), 1);
         assert_eq!(spec.flags[0].name.as_str(), "--ok");
@@ -777,9 +832,11 @@ auto_popup = true
 "#,
             test_alloc(),
         )?;
-        assert_eq!(cfg.abbreviations.len(), 1);
-        assert_eq!(cfg.abbreviations[0].name.as_str(), "literal");
-        assert_eq!(cfg.abbreviations[0].desc.as_str(), "2026-01-02");
+        let mut entries = cfg.abbreviations.iter();
+        let entry = entries.next().expect("quoted abbreviation");
+        assert_eq!(entry.name.as_str(), "literal");
+        assert_eq!(entry.desc.as_str(), "2026-01-02");
+        assert!(entries.next().is_none());
         assert!(cfg.completion_override("tool").is_none());
         assert!(cfg.show_processes && cfg.auto_popup);
         Ok(())
@@ -834,12 +891,11 @@ ignored = false
                 .and_then(SymbolRule::symbol_str),
             Some("🔥")
         );
-        assert_eq!(cfg.abbreviations.len(), 1);
-        assert_eq!(cfg.abbreviations[0].name.as_str(), "cl");
-        assert_eq!(
-            cfg.abbreviations[0].desc.as_str(),
-            "claude --dangerously-skip-permissions"
-        );
+        let mut entries = cfg.abbreviations.iter();
+        let entry = entries.next().expect("abbreviation");
+        assert_eq!(entry.name.as_str(), "cl");
+        assert_eq!(entry.desc.as_str(), "claude --dangerously-skip-permissions");
+        assert!(entries.next().is_none());
         let ov = cfg.completion_override("mycli").expect("override");
         assert_eq!(ov.flags[0].name.as_str(), "--fast");
         assert_eq!(ov.subcommands[0].name.as_str(), "run");
@@ -864,7 +920,7 @@ ignored = false
         assert!(cfg.alt_screen_rejected.is_none());
 
         let cfg = UserConfig::parse_in("[terminal]\nalt_screen = \"tab\"\n", alloc)?;
-        assert_eq!(cfg.alt_screen_rejected.as_ref().map(String::as_str), Some("tab"));
+        assert_eq!(cfg.alt_screen_rejected.as_ref().map(RejectedValue::as_str), Some("tab"));
         Ok(())
     }
 
@@ -903,7 +959,7 @@ ignored = false
 
         let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = \"5m\"\n", alloc)?;
         assert_eq!(
-            cfg.external_capture_deadline_rejected.as_ref().map(String::as_str),
+            cfg.external_capture_deadline_rejected.as_ref().map(RejectedValue::as_str),
             Some("5m")
         );
         Ok(())

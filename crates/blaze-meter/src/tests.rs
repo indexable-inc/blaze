@@ -3,7 +3,32 @@
 //! counter through the real global allocator is blaze-mem's `tests/meter.rs`.
 
 use super::*;
-use std::format;
+
+struct Output {
+    bytes: [u8; 4096],
+    len: usize,
+}
+
+impl Output {
+    fn new() -> Self {
+        Self { bytes: [0; 4096], len: 0 }
+    }
+
+    fn render(&mut self, value: impl fmt::Display) -> &str {
+        self.len = 0;
+        fmt::write(self, format_args!("{value}")).expect("report fits the fixture buffer");
+        core::str::from_utf8(&self.bytes[..self.len]).expect("only UTF-8 was written")
+    }
+}
+
+impl fmt::Write for Output {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.len.checked_add(text.len()).ok_or(fmt::Error)?;
+        self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?.copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
 
 /// Two threads add at once, each its own known amounts, each between its own two snapshots:
 /// each sees exactly its own, and a difference of two threads' snapshots is refused.
@@ -15,7 +40,7 @@ fn two_threads_counters_do_not_bleed() {
             let start = &start;
             move || {
                 let before = Meter::now();
-                start.wait();
+                let _ = start.wait();
                 for _ in 0..1000 {
                     add(Count::StoreGets, u64::from(by));
                     heap_allocated(usize::from(by));
@@ -73,11 +98,12 @@ fn counter_lookup_handles_the_last_cell_and_both_missing_cases() {
 
 #[test]
 fn grouped_pads_decimal_groups_and_propagates_writer_errors() {
-    assert_eq!(format!("{}", Grouped(0)), "0");
-    assert_eq!(format!("{}", Grouped(999)), "999");
-    assert_eq!(format!("{}", Grouped(1000)), "1,000");
-    assert_eq!(format!("{}", Grouped(1_000_007)), "1,000,007");
-    assert_eq!(format!("{}", Grouped(u64::MAX)), "18,446,744,073,709,551,615");
+    let mut output = Output::new();
+    assert_eq!(output.render(Grouped(0)), "0");
+    assert_eq!(output.render(Grouped(999)), "999");
+    assert_eq!(output.render(Grouped(1000)), "1,000");
+    assert_eq!(output.render(Grouped(1_000_007)), "1,000,007");
+    assert_eq!(output.render(Grouped(u64::MAX)), "18,446,744,073,709,551,615");
 
     struct NoSeparator;
     impl fmt::Write for NoSeparator {
@@ -91,6 +117,8 @@ fn grouped_pads_decimal_groups_and_propagates_writer_errors() {
 
 #[test]
 fn the_line_says_only_what_is_not_zero() {
+    let mut output = Output::new();
+    assert_eq!(output.render(Field { group: Group::FrameTagBytes, index: 3 }), "frame_bytes[3]");
     let mut used = Used::ZERO;
     used.cells.counts[Count::StoreGets.index()] = 96_285;
     used.cells.counts[Count::StoreRead.index()] = 1_003_422_144;
@@ -100,7 +128,7 @@ fn the_line_says_only_what_is_not_zero() {
     used.cells.counts[Count::HeapBytes.index()] = 9_800_000;
     used.system.instructions = Reading::Got(1_210_000_000);
     used.system.minor_faults = Reading::Unavailable(Why::NotPerThread);
-    let line = std::format!("{used}");
+    let line = output.render(used);
     assert_eq!(
         line,
         "used: 1.2 G instr, 412 allocs 9.8 MB (most under 64 B), faults unavailable (not kept per thread here), 96,285 store gets 1.0 GB (1,204 keys), 17 stat, 0 waits"
@@ -133,7 +161,7 @@ fn this_threads_instructions_are_read_or_named() {
     let used = Meter::now().since(&before).expect("one thread's pair");
     match used.system.instructions {
         Reading::Got(n) => assert!(n >= 1_000_000, "{n}"),
-        Reading::Unavailable(why) => std::println!("instructions unavailable here: {}", why.says()),
+        Reading::Unavailable(why) => assert!(!why.says().is_empty(), "{why:?}"),
     }
     #[cfg(target_os = "macos")]
     assert_eq!(used.system.minor_faults, Reading::Unavailable(Why::NotPerThread));
@@ -297,6 +325,7 @@ fn returning_top_holder_keeps_all_new_time() {
 
 #[test]
 fn earlier_heap_overflow_cannot_mask_lock_overflow() {
+    let mut output = Output::new();
     let mut used = Used::ZERO;
     used.cells.counts[Count::HeapBytes.index()] = u64::MAX;
     used.cells.counts[Count::LockWaits.index()] = 1;
@@ -305,15 +334,16 @@ fn earlier_heap_overflow_cannot_mask_lock_overflow() {
     let sum = used.plus(&used);
     assert_eq!(sum.overflowed, Some(Field { group: Group::Counts, index: Count::HeapBytes.index() }));
     for combined in [sum, Used::ZERO.plus(&sum), used.most(&sum), sum.divided(2)] {
-        assert!(format!("{}", LocksReport { used: &combined, worker_ns: None }).contains("OVERFLOWED"));
+        assert!(output.render(LocksReport { used: &combined, worker_ns: None }).contains("OVERFLOWED"));
     }
-    assert!(!format!("{}", LocksReport { used: &used, worker_ns: None }).contains("OVERFLOWED"));
+    assert!(!output.render(LocksReport { used: &used, worker_ns: None }).contains("OVERFLOWED"));
     used.overflowed = Some(Field { group: Group::Counts, index: Count::LockWaits.index() });
-    assert!(format!("{}", LocksReport { used: &used, worker_ns: None }).contains("OVERFLOWED"));
+    assert!(output.render(LocksReport { used: &used, worker_ns: None }).contains("OVERFLOWED"));
 }
 
 #[test]
 fn wait_reports_saturate_but_live_deltas_cross_the_total_limit() {
+    let mut output = Output::new();
     let mut first = Waited::ZERO;
     first.charge("first", None, u64::MAX, u64::MAX);
     let mut next = first;
@@ -342,7 +372,7 @@ fn wait_reports_saturate_but_live_deltas_cross_the_total_limit() {
     assert!(sum.locks_reconcile());
     assert_eq!(sum.locks.total(), (2, u64::MAX));
     assert_eq!(sum.locks.by_wait()[0].and_then(|row| row.top).map(|top| top.caused_ns), Some(u64::MAX));
-    assert!(format!("{}", LocksReport { used: &sum, worker_ns: Some(1) }).contains("OVERFLOWED"));
+    assert!(output.render(LocksReport { used: &sum, worker_ns: Some(1) }).contains("OVERFLOWED"));
 }
 
 /// The lock table loses nothing to eviction, keeps the holder that caused most, reconciles with
@@ -350,6 +380,7 @@ fn wait_reports_saturate_but_live_deltas_cross_the_total_limit() {
 /// lock wait bypassed the table.
 #[test]
 fn lock_waits_reconcile_and_name_their_holder() {
+    let mut output = Output::new();
     let before = Meter::now();
     let holder = |doing, hold_ns| Some(LockHolder { doing, hold_ns, whole: true });
     lock_waited("store.head", Behind::Holder, 30, holder("merge", 50));
@@ -370,7 +401,7 @@ fn lock_waits_reconcile_and_name_their_holder() {
     assert_eq!((top.doing, top.caused_ns, top.longest_hold_ns), ("merge", 55, 50));
     let ready = used.locks.rows.iter().flatten().find(|row| row.lock == "sched.ready").expect("its row");
     assert_eq!((ready.writes_behind_read, ready.unseen_holder), (1, 1));
-    let report = format!("{}", LocksReport { used: &used, worker_ns: Some(1_000_000) });
+    let report = output.render(LocksReport { used: &used, worker_ns: Some(1_000_000) });
     assert!(report.starts_with("locks: "), "{report}");
     assert!(report.contains("store.head") && report.contains("`merge`"), "{report}");
     assert!(!report.contains("UNACCOUNTED"), "{report}");
@@ -378,7 +409,7 @@ fn lock_waits_reconcile_and_name_their_holder() {
     let mut bypassed = used;
     bypassed.cells.counts[Count::LockWaits.index()] += 1;
     assert!(!bypassed.locks_reconcile());
-    assert!(format!("{}", LocksReport { used: &bypassed, worker_ns: None }).contains("UNACCOUNTED"));
+    assert!(output.render(LocksReport { used: &bypassed, worker_ns: None }).contains("UNACCOUNTED"));
 }
 
 /// 2026-11-20's overflow, its shape: one thread allocates, another frees it, each between its
@@ -440,25 +471,25 @@ fn a_thread_frees_what_another_allocated_and_mixed_pairs_are_refused() {
     assert_eq!(stopped.since(&real), Err(Unpaired::AcrossStop));
     // PLANTED (rule 23): the old subtraction (no epoch, cells wrapped) of the same pair gives
     // the panic's numbers: each touched class wraps to near 2^64, and their sum passes u64.
-    let wrapped: std::vec::Vec<u64> = stopped.cells.sizes.iter().zip(real.cells.sizes.iter()).map(|(now, then)| now.wrapping_sub(*then)).collect();
+    let wrapped: [u64; SIZES] = core::array::from_fn(|i| stopped.cells.sizes[i].wrapping_sub(real.cells.sizes[i]));
     assert!(wrapped.iter().filter(|class| **class > u64::MAX / 2).count() >= 2, "{wrapped:?}");
     assert_eq!(wrapped.iter().try_fold(0u64, |sum, class| sum.checked_add(*class)), None, "control: the old pair overflows the sum");
     // And the epoch is the only thing refusing it: the same pair in one epoch is a cell that
     // went down, named.
     let same_epoch = Meter { whose: real.whose(), ..stopped };
-    match same_epoch.since(&real) {
-        Err(Unpaired::Backwards { field, before, now: 0 }) => {
-            assert!(before > 0);
-            assert!(matches!(field.group, Group::Counts | Group::Sizes), "{field}");
-        }
-        other => panic!("a cell that went down was not refused: {other:?}"),
-    }
+    let pair = same_epoch.since(&real);
+    let Err(Unpaired::Backwards { field, before, now: 0 }) = pair else {
+        panic!("a cell that went down was not refused: {pair:?}");
+    };
+    assert!(before > 0);
+    assert!(matches!(field.group, Group::Counts | Group::Sizes), "{field}");
 }
 
 /// Sums of [`Used`] never wrap: a [`Used::plus`] past `u64` saturates the cell and names it,
 /// and the summed readers say which add passed `u64`; the line prints both.
 #[test]
 fn sums_past_u64_are_named_not_wrapped() {
+    let mut output = Output::new();
     let mut big = Used::ZERO;
     big.cells.sizes[3] = u64::MAX - 1;
     let mut more = Used::ZERO;
@@ -468,14 +499,14 @@ fn sums_past_u64_are_named_not_wrapped() {
     assert_eq!(sum.cells.sizes[3], u64::MAX);
     assert_eq!(sum.overflowed, Some(Field { group: Group::Sizes, index: 3 }));
     assert_eq!(sum.allocations(), Err(Overflow { sum: "allocations (the size classes' sum)", at: Field { group: Group::Sizes, index: 4 } }));
-    let line = std::format!("{sum}");
+    let line = output.render(sum);
     assert!(line.contains("OVERFLOWED sizes[3]") && line.contains("allocations (the size classes' sum) passed u64 at sizes[4]"), "{line}");
     // CONTROL: the same adds under u64 are exact and say nothing of an overflow.
     let mut small = Used::ZERO;
     small.cells.sizes[3] = 7;
     let fine = small.plus(&more);
     assert_eq!((fine.allocations(), fine.overflowed), (Ok(13), None));
-    assert!(!std::format!("{fine}").contains("OVERFLOWED"));
+    assert!(!output.render(fine).contains("OVERFLOWED"));
 }
 
 /// Many tables' rows gathered: the kept set, its order and `other` are a function of the
@@ -498,24 +529,27 @@ fn gathering_waits_is_a_function_of_the_multiset_not_the_order() {
     second.charge("y", Some(1), 1, 105);
     second.charge("z", Some(1), 1, 105);
     assert_eq!((first.other_ns, second.other_ns), (0, 0));
-    let mut rows: std::vec::Vec<WaitRow> = first.rows.iter().chain(second.rows.iter()).flatten().copied().collect();
+    let mut all = first.rows.into_iter().chain(second.rows).flatten();
+    let mut rows: [WaitRow; WAIT_ROWS + 6] = core::array::from_fn(|_| all.next().expect("eight rows and six rows"));
+    assert_eq!(all.next(), None);
     let other = (first.other_count + second.other_count, first.other_ns + second.other_ns);
-    let want = Waited::gathered(&mut rows.clone(), other.0, other.1);
+    let gather = |mut copy: [WaitRow; WAIT_ROWS + 6]| Waited::gathered(&mut copy, other.0, other.1);
+    let want = gather(rows);
     for turn in 0..rows.len() {
         rows.rotate_left(1);
-        assert_eq!(Waited::gathered(&mut rows.clone(), other.0, other.1), want, "rotation {turn}");
+        assert_eq!(gather(rows), want, "rotation {turn}");
     }
     rows.reverse();
-    assert_eq!(Waited::gathered(&mut rows, other.0, other.1), want);
+    assert_eq!(gather(rows), want);
     // The eight largest in rank order: l, k, j, i, h (107), g (106), then of the three at 105
     // f and y by name; z, e, d, c, b and a are in `other`.
-    let kept: std::vec::Vec<&str> = want.rows.iter().flatten().map(|row| row.on).collect();
+    let kept = want.rows.map(|row| row.expect("full table").on);
     assert_eq!(kept, ["l", "k", "j", "i", "h", "g", "f", "y"]);
     assert_eq!((want.other_count, want.other_ns), (6, 105 + 104 + 103 + 102 + 101 + 100));
     assert_eq!(want.total(), (first.total().0 + second.total().0, first.total().1 + second.total().1));
     // The control: the merge-order form keeps y one way and z the other on these tables.
     let names = |waited: Waited| {
-        let mut names: std::vec::Vec<&str> = waited.rows.iter().flatten().map(|row| row.on).collect();
+        let mut names = waited.rows.map(|row| row.expect("full table").on);
         names.sort_unstable();
         names
     };

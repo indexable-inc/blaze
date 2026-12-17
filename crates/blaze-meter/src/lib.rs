@@ -48,7 +48,7 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-// The tests' threads, barriers, channels, `format!` and vectors: `core` has none of them.
+// Only the two TLS isolation tests need real threads and synchronization.
 #[cfg(test)]
 extern crate std;
 
@@ -261,7 +261,7 @@ impl Cells {
         [
             (Group::Counts, &self.counts),
             (Group::Sizes, &self.sizes),
-            (Group::FrameBytes, &self.frame_bytes),
+            (Group::FrameTagBytes, &self.frame_bytes),
             (Group::FrameResets, &self.frame_resets),
             (Group::Calls, &self.calls),
             (Group::CallNs, &self.call_ns),
@@ -273,7 +273,7 @@ impl Cells {
         [
             (Group::Counts, &mut self.counts),
             (Group::Sizes, &mut self.sizes),
-            (Group::FrameBytes, &mut self.frame_bytes),
+            (Group::FrameTagBytes, &mut self.frame_bytes),
             (Group::FrameResets, &mut self.frame_resets),
             (Group::Calls, &mut self.calls),
             (Group::CallNs, &mut self.call_ns),
@@ -307,7 +307,7 @@ impl Cells {
 pub enum Group {
     Counts,
     Sizes,
-    FrameBytes,
+    FrameTagBytes,
     FrameResets,
     Calls,
     CallNs,
@@ -1407,7 +1407,7 @@ impl Used {
     }
 
     pub fn frame_bytes(&self) -> Result<u64, Overflow> {
-        Used::sum("frame bytes (the tags' sum)", Group::FrameBytes, &self.cells.frame_bytes)
+        Used::sum("frame bytes (the tags' sum)", Group::FrameTagBytes, &self.cells.frame_bytes)
     }
 
     pub fn frame_resets(&self) -> Result<u64, Overflow> {

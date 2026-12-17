@@ -18,7 +18,7 @@ impl fmt::Display for Field {
         let group = match self.group {
             Group::Counts => "counts",
             Group::Sizes => "sizes",
-            Group::FrameBytes => "frame_bytes",
+            Group::FrameTagBytes => "frame_bytes",
             Group::FrameResets => "frame_resets",
             Group::Calls => "calls",
             Group::CallNs => "call_ns",
@@ -28,7 +28,7 @@ impl fmt::Display for Field {
                 Some(call) => write!(f, "{group}[{}]", call.name()),
                 None => write!(f, "{group}[{}]", self.index),
             },
-            Group::Counts | Group::Sizes | Group::FrameBytes | Group::FrameResets => write!(f, "{group}[{}]", self.index),
+            Group::Counts | Group::Sizes | Group::FrameTagBytes | Group::FrameResets => write!(f, "{group}[{}]", self.index),
         }
     }
 }
