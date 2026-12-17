@@ -2073,7 +2073,12 @@ pub fn git_ls_entry_statuses(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        classify_changed_file_kind, parse_git_diff_numstat, path_from_cwd, query_blaze_git_status,
+        status_label_for_tag,
+    };
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2092,7 +2097,7 @@ mod tests {
         assert_eq!(shown("/elsewhere", "a.rs"), "/repo/a.rs");
     }
 
-    fn make_temp_repo(tag: &str) -> PathBuf {
+    fn make_temp_repo(tag: &str) -> std::io::Result<PathBuf> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -2100,11 +2105,11 @@ mod tests {
             "blaze-shell-prompt-{tag}-{}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
-    fn run_git(dir: &Path, args: &[&str]) {
+    fn run_git(dir: &Path, args: &[&str]) -> std::io::Result<()> {
         let st = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -2112,9 +2117,9 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .expect("spawn git");
+            .status()?;
         assert!(st.success(), "git {args:?} failed");
+        Ok(())
     }
 
     #[test]
@@ -2132,29 +2137,33 @@ mod tests {
     }
 
     #[test]
-    fn changed_details_populates_status_kind_size_and_diff_stats() {
-        let dir = make_temp_repo("changed-details");
-        run_git(&dir, &["init", "-q", "-b", "main"]);
-        run_git(&dir, &["config", "user.email", "test@blaze.dev"]);
-        run_git(&dir, &["config", "user.name", "Blaze Test"]);
+    fn changed_details_populates_status_kind_size_and_diff_stats() -> std::io::Result<()> {
+        let dir = make_temp_repo("changed-details")?;
+        run_git(&dir, &["init", "-q", "-b", "main"])?;
+        run_git(&dir, &["config", "user.email", "test@blaze.dev"])?;
+        run_git(&dir, &["config", "user.name", "Blaze Test"])?;
 
-        fs::create_dir_all(dir.join("src")).expect("mkdir src");
-        fs::write(dir.join("src/lib.rs"), "pub fn a() {}\npub fn b() {}\n").expect("write lib.rs");
-        fs::write(dir.join("config.toml"), "mode = \"slow\"\n").expect("write toml");
-        fs::write(dir.join("old.md"), "# old doc\n").expect("write old.md");
-        run_git(&dir, &["add", "."]);
-        run_git(&dir, &["commit", "-q", "-m", "init"]);
+        fs::create_dir_all(dir.join("src"))?;
+        fs::write(dir.join("src/lib.rs"), "pub fn a() {}\npub fn b() {}\n")?;
+        fs::write(dir.join("config.toml"), "mode = \"slow\"\n")?;
+        fs::write(dir.join("old.md"), "# old doc\n")?;
+        run_git(&dir, &["add", "."])?;
+        run_git(&dir, &["commit", "-q", "-m", "init"])?;
 
         // 1. Untracked-only snapshot first (verifies 0ms no-git-diff path too).
-        fs::write(dir.join("k3-meta.install.lock"), "v1\n").expect("write lock");
-        fs::write(dir.join("local-bf16.env"), "MODEL=bf16\n").expect("write env");
-        let untracked_only = query_blaze_git_status(dir.to_str().unwrap()).expect("git status");
+        fs::write(dir.join("k3-meta.install.lock"), "v1\n")?;
+        fs::write(dir.join("local-bf16.env"), "MODEL=bf16\n")?;
+        let Some(cwd) = dir.to_str() else { panic!("non-UTF-8 fixture path {dir:?}") };
+        let Some(untracked_only) = query_blaze_git_status(cwd) else {
+            panic!("missing git status");
+        };
         assert_eq!(untracked_only.changed_details.len(), 2);
-        let lock = untracked_only
+        let Some(lock) = untracked_only
             .changed_details
             .iter()
-            .find(|d| d.path == "k3-meta.install.lock")
-            .expect("lock detail");
+            .find(|d| d.path == "k3-meta.install.lock") else {
+            panic!("missing lock detail");
+        };
         assert_eq!(lock.tag, "?");
         assert_eq!(lock.status_label, "untracked");
         assert_eq!(lock.kind_label, "Lockfile");
@@ -2162,11 +2171,12 @@ mod tests {
         assert_eq!(lock.added_lines, None);
         assert_eq!(lock.deleted_lines, None);
 
-        let env = untracked_only
+        let Some(env) = untracked_only
             .changed_details
             .iter()
-            .find(|d| d.path == "local-bf16.env")
-            .expect("env detail");
+            .find(|d| d.path == "local-bf16.env") else {
+            panic!("missing env detail");
+        };
         assert_eq!(env.tag, "?");
         assert_eq!(env.status_label, "untracked");
         assert_eq!(env.kind_label, "Env");
@@ -2178,19 +2188,21 @@ mod tests {
         fs::write(
             dir.join("src/lib.rs"),
             "pub fn a() {}\npub fn c() {}\npub fn d() {}\n",
-        )
-        .expect("modify lib.rs");
-        fs::write(dir.join("config.toml"), "mode = \"fast\"\nworkers = 8\n").expect("modify toml");
-        fs::remove_file(dir.join("old.md")).expect("remove old.md");
+        )?;
+        fs::write(dir.join("config.toml"), "mode = \"fast\"\nworkers = 8\n")?;
+        fs::remove_file(dir.join("old.md"))?;
 
-        let mixed = query_blaze_git_status(dir.to_str().unwrap()).expect("mixed git status");
+        let Some(mixed) = query_blaze_git_status(cwd) else {
+            panic!("missing mixed git status");
+        };
         assert_eq!(mixed.changed_details.len(), mixed.changed_files.len());
 
-        let modified = mixed
+        let Some(modified) = mixed
             .changed_details
             .iter()
-            .find(|d| d.path == "src/lib.rs")
-            .expect("modified lib.rs");
+            .find(|d| d.path == "src/lib.rs") else {
+            panic!("missing modified lib.rs");
+        };
         assert_eq!(modified.tag, "M");
         assert_eq!(modified.status_label, "modified");
         assert_eq!(modified.kind_label, "Rust");
@@ -2198,11 +2210,12 @@ mod tests {
         assert_eq!(modified.added_lines, Some(2));
         assert_eq!(modified.deleted_lines, Some(1));
 
-        let toml = mixed
+        let Some(toml) = mixed
             .changed_details
             .iter()
-            .find(|d| d.path == "config.toml")
-            .expect("modified config.toml");
+            .find(|d| d.path == "config.toml") else {
+            panic!("missing modified config.toml");
+        };
         assert_eq!(toml.tag, "M");
         assert_eq!(toml.status_label, "modified");
         assert_eq!(toml.kind_label, "TOML");
@@ -2220,21 +2233,19 @@ mod tests {
             "File"
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)
     }
 
     #[test]
-    fn branch_relation_reports_divergence_and_common_ancestor() {
-        use std::process::Command;
-
+    fn branch_relation_reports_divergence_and_common_ancestor() -> std::io::Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "blaze_shell_branch_rel_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp repo");
+        fs::create_dir_all(&dir)?;
 
-        let run_git = |args: &[&str]| {
+        let run_git = |args: &[&str]| -> std::io::Result<()> {
             let status = Command::new("git")
                 .current_dir(&dir)
                 .env("GIT_AUTHOR_NAME", "Blaze")
@@ -2242,35 +2253,40 @@ mod tests {
                 .env("GIT_COMMITTER_NAME", "Blaze")
                 .env("GIT_COMMITTER_EMAIL", "blaze@example.com")
                 .args(args)
-                .status()
-                .expect("spawn git");
+                .status()?;
             assert!(status.success(), "git {args:?} failed");
+            Ok(())
         };
 
-        run_git(&["init", "-q", "-b", "main"]);
-        fs::write(dir.join("a.txt"), "base\n").expect("write base");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "common base commit"]);
+        run_git(&["init", "-q", "-b", "main"])?;
+        fs::write(dir.join("a.txt"), "base\n")?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-q", "-m", "common base commit"])?;
 
         // Create feature branch with 2 commits ahead of common base.
-        run_git(&["switch", "-q", "-c", "feat/demo"]);
-        fs::write(dir.join("feat1.txt"), "1\n2\n3\n").expect("write feat1");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "feat commit one"]);
-        fs::write(dir.join("a.txt"), "updated\nmore\n").expect("modify a");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "feat commit two"]);
+        run_git(&["switch", "-q", "-c", "feat/demo"])?;
+        fs::write(dir.join("feat1.txt"), "1\n2\n3\n")?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-q", "-m", "feat commit one"])?;
+        fs::write(dir.join("a.txt"), "updated\nmore\n")?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-q", "-m", "feat commit two"])?;
 
         // Advance `main` by 1 commit so `feat/demo` is 2 ahead, 1 behind `main`.
-        run_git(&["switch", "-q", "main"]);
-        fs::write(dir.join("main2.txt"), "m\n").expect("write main2");
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "main moved ahead"]);
+        run_git(&["switch", "-q", "main"])?;
+        fs::write(dir.join("main2.txt"), "m\n")?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-q", "-m", "main moved ahead"])?;
 
         // Switch back to `feat/demo` and verify `query_blaze_git_status` populates `branch_relation`.
-        run_git(&["switch", "-q", "feat/demo"]);
-        let st = query_blaze_git_status(dir.to_str().unwrap()).expect("git status");
-        let rel = st.branch_relation.expect("expected branch relation vs main");
+        run_git(&["switch", "-q", "feat/demo"])?;
+        let Some(cwd) = dir.to_str() else { panic!("non-UTF-8 fixture path {dir:?}") };
+        let Some(st) = query_blaze_git_status(cwd) else {
+            panic!("missing git status");
+        };
+        let Some(rel) = st.branch_relation else {
+            panic!("missing branch relation vs main");
+        };
         assert_eq!(rel.base_ref, "main");
         assert_eq!(rel.ahead, 2);
         assert_eq!(rel.behind, 1);
@@ -2293,9 +2309,11 @@ mod tests {
         assert_eq!(rel.behind_commits[0].deleted_lines, 0);
 
         // Second call hits the in-process OID cache and returns the exact same relation.
-        let st2 = query_blaze_git_status(dir.to_str().unwrap()).expect("cached git status");
+        let Some(st2) = query_blaze_git_status(cwd) else {
+            panic!("missing cached git status");
+        };
         assert_eq!(st2.branch_relation, Some(rel));
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)
     }
 }

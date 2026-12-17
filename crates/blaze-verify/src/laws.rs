@@ -1161,9 +1161,16 @@ pub fn emit_lean_law_obligation<W: fmt::Write>(ob: &LawObligation, out: &mut W) 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AlgebraicLawForm, LawCheckResult, LawFuel, LawKind, LawObligation, LawPlant, LawProofHint,
+        LeanTheorem, NeedsProofReason, TraitLaw, Witness, WitnessReason, check_law_obligation,
+        emit_lean_law_obligation, falsify_hash_eq_laws, falsify_ord_laws, falsify_pattern_domain_laws,
+        falsify_pattern_domain_laws_planted,
+    };
+    use crate::ProofHint;
+    use core::cmp::Ordering;
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{Erased, FixedString};
+    use blaze_own::{Alloc, BrandedAlloc, Erased, FixedString, TextHead};
     use blaze_sim::{Config, Tape, broke, check};
 
     fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>) -> R) -> R {
@@ -1184,12 +1191,12 @@ mod tests {
             };
             let fuel = LawFuel { max_steps: 1, ..LawFuel::DEFAULT };
             assert!(matches!(
-                check_law_obligation(&ob, fuel, alloc).unwrap(),
-                LawCheckResult::NeedsProof {
+                check_law_obligation(&ob, fuel, alloc),
+                Ok(LawCheckResult::NeedsProof {
                     reason: NeedsProofReason::SolverUnknown,
                     hint: Some(ProofHint::FuelExhausted { used_steps: 1, limit_steps: 1, .. }),
                     ..
-                }
+                })
             ));
         });
     }
@@ -1239,10 +1246,9 @@ mod tests {
                     proof_hint: LawProofHint::Auto,
                     algebraic_form: Some(form),
                 };
-                let res = check_law_obligation(&ob, LawFuel::DEFAULT, alloc)
-                    .expect("law check must succeed");
+                let res = check_law_obligation(&ob, LawFuel::DEFAULT, alloc);
                 assert!(
-                    matches!(res, LawCheckResult::DischargedAuto { .. }),
+                    matches!(res, Ok(LawCheckResult::DischargedAuto { .. })),
                     "expected DischargedAuto for {:?}/{:?}, got {:?}",
                     law.kind,
                     form,
@@ -1257,13 +1263,13 @@ mod tests {
                 proof_hint: LawProofHint::Auto,
                 algebraic_form: Some(AlgebraicLawForm::BrokenNonReflexiveOrd),
             };
-            let res = check_law_obligation(&broken, LawFuel::DEFAULT, alloc).unwrap();
+            let res = check_law_obligation(&broken, LawFuel::DEFAULT, alloc);
             assert!(matches!(
                 res,
-                LawCheckResult::Counterexample(Witness {
+                Ok(LawCheckResult::Counterexample(Witness {
                     reason: WitnessReason::SolverCounterexample,
                     ..
-                })
+                }))
             ));
         });
     }
@@ -1354,22 +1360,23 @@ mod tests {
 
         // Unverified Lean proof reference + isolated Lean 4 v4.35.0 obligation emission.
         run_leak_checked(|alloc| {
-            let thm = LeanTheorem::parse("BlazeLir.LawfulTraits.int_interval_subset_sound")
-                .expect("valid Lean theorem");
+            let Ok(thm) = LeanTheorem::parse("BlazeLir.LawfulTraits.int_interval_subset_sound") else {
+                panic!("invalid Lean theorem name");
+            };
             let ob = LawObligation {
                 law: TraitLaw::canonical("PatternDomain", LawKind::PatternSubsetSound),
                 impl_target: TextHead::of("IntIntervalDomain"),
                 proof_hint: LawProofHint::LeanRef(thm),
                 algebraic_form: None,
             };
-            let res = check_law_obligation(&ob, LawFuel::TIGHT, alloc).unwrap();
-            assert!(matches!(res, LawCheckResult::NeedsProof {
+            let res = check_law_obligation(&ob, LawFuel::TIGHT, alloc);
+            assert!(matches!(res, Ok(LawCheckResult::NeedsProof {
                 reason: NeedsProofReason::ExternalProofRequested, ..
-            }));
+            })));
 
             let mut buf = FixedString::<1024>::new();
-            emit_lean_law_obligation(&ob, &mut buf).expect("emit Lean obligation");
-            let emitted = buf.text().expect("fits buffer");
+            assert_eq!(emit_lean_law_obligation(&ob, &mut buf), Ok(()));
+            let Ok(emitted) = buf.text() else { panic!("Lean obligation exceeds buffer") };
             assert!(emitted.contains("set_option maxHeartbeats 200000"));
             assert!(emitted.contains("namespace BlazeLir.LawfulTraits"));
             assert!(emitted.contains("theorem int_interval_subset_sound"));

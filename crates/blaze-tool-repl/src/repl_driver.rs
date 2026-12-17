@@ -1062,14 +1062,15 @@ mod tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{BrandedAlloc, LinearGuard, Path, Phases, ReplDriver, Unsynced};
 
     #[test]
     fn repl_driver_stages_redefinition_rollback_and_reset_cleanly() {
         let io = Io::simulated(SimWorld::new(72, Limits::USUAL));
-        let fs = io.need_fs().expect("fs");
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-        let mut phases = Phases::new(io.need_clock().expect("clock"));
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("cx") };
+        let Ok(clock) = io.need_clock() else { panic!("clock") };
+        let mut phases = Phases::new(clock);
         let heap = blaze_own::testing::heap();
         let raw_alloc = heap.alloc();
         BrandedAlloc::scope(raw_alloc, |branded| {
@@ -1119,21 +1120,19 @@ mod tests {
                         |_, _| {
                             ran = true;
                             let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "live REPL definitions");
-                            session_dir
-                                .read_all(&cx, &Path::new("src/defs.rs").expect("defs"), &mut bytes)
-                                .expect("read defs.rs");
-                            let defs = core::str::from_utf8(bytes.as_slice()).expect("utf8");
+                            let Ok(defs_path) = Path::new("src/defs.rs") else { panic!("defs") };
+                            assert!(session_dir.read_all(&cx, &defs_path, &mut bytes).is_ok(), "read defs.rs");
+                            let Ok(defs) = core::str::from_utf8(bytes.as_slice()) else { panic!("utf8") };
                             assert!(expected_defs.is_some_and(|needle| defs.contains(needle)));
                             // A later turn must restore even unchanged definitions.
-                            session_dir.remove_unsynced(&cx, &Path::new("src/defs.rs").expect("defs"), Unsynced::No)
-                                .expect("remove generated definitions");
+                            assert!(session_dir.remove_unsynced(&cx, &defs_path, Unsynced::No).is_ok(),
+                                "remove generated definitions");
                             let mut main = bstd::mem::Bytes::new_in(cx.frame(), "REPL entry point");
-                            session_dir
-                                .read_all(&cx, &Path::new("src/main.rs").expect("main"), &mut main)
-                                .expect("read main.rs");
-                            let source = core::str::from_utf8(main.as_slice()).expect("utf8");
-                            let (_, after_drop) = source.split_once("core::mem::drop(state);").expect("drop");
-                            let (_, after_value) = after_drop.split_once("__BLAZE_VALUE_7__").expect("value");
+                            let Ok(main_path) = Path::new("src/main.rs") else { panic!("main") };
+                            assert!(session_dir.read_all(&cx, &main_path, &mut main).is_ok(), "read main.rs");
+                            let Ok(source) = core::str::from_utf8(main.as_slice()) else { panic!("utf8") };
+                            let Some((_, after_drop)) = source.split_once("core::mem::drop(state);") else { panic!("drop") };
+                            let Some((_, after_value)) = after_drop.split_once("__BLAZE_VALUE_7__") else { panic!("value") };
                             assert!(after_value.contains("__BLAZE_END_7__"));
                             if code.starts_with("let incomplete") {
                                 Ok((0, "__BLAZE_TURN_7__", ""))
@@ -1150,13 +1149,10 @@ mod tests {
                 assert_eq!(ran, expected_defs.is_some());
             }
             assert!(repl.committed_cells.is_empty());
-            let src = session_dir.subdir(&Path::new("src").expect("src"));
-            assert!(
-                src.own_entries(&cx)
-                    .expect("list after reset")
-                    .iter()
-                    .all(|(name, _)| !name.starts_with("cell_"))
-            );
+            let Ok(src_path) = Path::new("src") else { panic!("src") };
+            let src = session_dir.subdir(&src_path);
+            let Ok(entries) = src.own_entries(&cx) else { panic!("list after reset") };
+            assert!(entries.iter().all(|(name, _)| !name.starts_with("cell_")));
         });
     }
 }

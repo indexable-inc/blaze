@@ -87,6 +87,21 @@
         "crates/blaze-tool-rt/src/guarded.rs",
         "crates/blaze-tool-rt/src/sibling.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Check simulated IO, paths and arguments explicitly while preserving public return types.",
+      "mechanism": "Replaced 41 unwrap/expect calls. Replaced 4 glob imports with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-rt/src/auth.rs",
+        "crates/blaze-tool-rt/src/checkout.rs",
+        "crates/blaze-tool-rt/src/cli_util.rs",
+        "crates/blaze-tool-rt/src/entry.rs",
+        "crates/blaze-tool-rt/src/env_files.rs",
+        "crates/blaze-tool-rt/src/home.rs",
+        "crates/blaze-tool-rt/src/sibling.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

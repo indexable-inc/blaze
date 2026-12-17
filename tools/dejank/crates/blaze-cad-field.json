@@ -147,6 +147,19 @@
         "crates/blaze-cad-field/src/eval.rs",
         "crates/blaze-cad-field/src/tests.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Name evaluator test imports and handle field test failures explicitly.",
+      "mechanism": "Import evaluator dependencies individually and check fallible graph construction, tape compilation and evaluation in tests.",
+      "files": [
+        "crates/blaze-cad-field/src/eval.rs",
+        "crates/blaze-cad-field/src/tape.rs",
+        "crates/blaze-cad-field/src/tests.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran."
     }
   ],
   "open": [

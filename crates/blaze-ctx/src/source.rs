@@ -15,7 +15,6 @@ struct Token<'s> {
     line: u32,
 }
 
-#[blaze::pure]
 fn tokens(src: &str, docs_only: bool) -> impl Iterator<Item = Token<'_>> + Clone {
     let mut rest = src;
     let mut line = 1u32;
@@ -62,7 +61,6 @@ fn tokens(src: &str, docs_only: bool) -> impl Iterator<Item = Token<'_>> + Clone
 
 /// Share literal and comment boundaries with declaration scanning. A raw
 /// string or nested block comment can contain entire lines starting in //!.
-#[blaze::pure]
 pub(crate) fn inner_docs(src: &str) -> impl Iterator<Item = &str> {
     let input = if src.contains("//!") { src } else { "" };
     tokens(input, true).map(|token| token.text)
@@ -70,7 +68,6 @@ pub(crate) fn inner_docs(src: &str) -> impl Iterator<Item = &str> {
 
 // Return the unconsumed suffix. Every successful branch advances at least
 // one scalar and all slicing boundaries come from UTF-8 string operations.
-#[blaze::pure]
 fn opaque(s: &str) -> Option<&str> {
     if s.starts_with(|c: char| c.is_ascii_digit()) {
         let mut tail = s.trim_start_matches(is_xid_continue);
@@ -144,7 +141,6 @@ fn opaque(s: &str) -> Option<&str> {
 // A quoted string inside an interpolation must not end its enclosing
 // f-string. Match the compiler's 128-frame bound and keep an incomplete
 // suffix opaque if the nesting limit is exceeded.
-#[blaze::pure]
 fn interpolated(mut body: &str) -> &str {
     let mut braces = [0usize; 128];
     let mut level = 0usize;

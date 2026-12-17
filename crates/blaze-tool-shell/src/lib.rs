@@ -1716,11 +1716,11 @@ mod tests {
     }
 
     fn stdout_of(io: &Io) -> OwnString<blaze_own::Alloc<'static>> {
-        io.script(|host| {
-            let text = core::str::from_utf8(&host.out).expect("utf8");
+        let Some(stdout) = io.script(|host| {
+            let Ok(text) = core::str::from_utf8(&host.out) else { panic!("invalid stdout UTF-8") };
             OwnString::from_str_in(text, blaze_own::testing::heap().alloc())
-        })
-        .expect("sim host")
+        }) else { panic!("expected a simulated host") };
+        stdout
     }
 
     #[test]
@@ -1728,7 +1728,7 @@ mod tests {
         for raw in ["", "/", "///", "relative", "/home/../etc", "/h/./x", "/h\n"] {
             assert!(super::install_base(raw).is_err(), "{raw:?}");
         }
-        assert_eq!(super::install_base("/h/").expect("home"), "/h");
+        assert!(matches!(super::install_base("/h/"), Ok("/h")));
         let mut spec = super::BLAZE_APP;
         assert!(super::validate_tokens(&spec).is_ok());
         spec.name = "bad;command";
@@ -1736,7 +1736,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_and_dispatched_completion_keep_guest_flags_after_separator() {
+    fn direct_and_dispatched_completion_keep_guest_flags_after_separator() -> Result<(), super::CliError> {
         use blaze_tool_rt::sibling::{SiblingTool, normalize_tool_argv};
 
         let tool = SiblingTool::Complete;
@@ -1746,44 +1746,47 @@ mod tests {
         for raw in [direct.as_slice(), dispatched.as_slice()] {
             let argv = normalize_tool_argv(sub, &[sub], raw, blaze_own::testing::heap().alloc());
             let io = sim_with(argv.as_slice(), &[]);
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
-            let args = io.need_args().expect("args");
+            let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
+            let args = io.need_args()?;
             let erased = Erased::new(cx.frame());
-            let parsed = super::parse_shell_args(&cx, &args, &io.need_out().expect("out"), erased.handle())
-                .expect("valid completion request")
-                .expect("guest --help is a completion word");
+            let Some(parsed) = super::parse_shell_args(&cx, &args, &io.need_out()?, erased.handle())? else {
+                panic!("guest --help is a completion word");
+            };
             assert_eq!(parsed.passthrough(), &["blaze", "run", "--help"]);
             assert!(stdout_of(&io).is_empty());
         }
+        Ok(())
     }
 
     #[test]
-    fn first_guest_word_is_not_a_run_target() {
+    fn first_guest_word_is_not_a_run_target() -> Result<(), super::CliError> {
         let heap = blaze_own::testing::heap();
         let io = sim_with(&["blaze", "__complete", "--", "blaze", "run", "--", "rg"], &[]);
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         complete(
-            &cx, &io.need_args().expect("args"), &io.need_fs().expect("fs"),
-            io.env().as_ref(), &io.need_clock().expect("clock"), &io.need_out().expect("out"), heap,
-        ).expect("guest word");
+            &cx, &io.need_args()?, &io.need_fs()?,
+            io.env().as_ref(), &io.need_clock()?, &io.need_out()?, heap,
+        )?;
         assert!(stdout_of(&io).is_empty());
+        Ok(())
     }
 
     #[test]
-    fn completion_rejects_out_of_bounds_cursor_and_conflicting_input() {
+    fn completion_rejects_out_of_bounds_cursor_and_conflicting_input() -> Result<(), super::CliError> {
         let heap = blaze_own::testing::heap();
         for argv in [
             ["blaze", "__complete", "--index", "2", "--", "blaze"],
             ["blaze", "__complete", "--line", "blaze", "--", "blaze"],
         ] {
             let io = sim_with(&argv, &[]);
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
             assert!(complete(
-                &cx, &io.need_args().expect("args"), &io.need_fs().expect("fs"),
-                io.env().as_ref(), &io.need_clock().expect("clock"), &io.need_out().expect("out"), heap,
+                &cx, &io.need_args()?, &io.need_fs()?,
+                io.env().as_ref(), &io.need_clock()?, &io.need_out()?, heap,
             ).is_err());
             assert!(stdout_of(&io).is_empty());
         }
+        Ok(())
     }
 
     #[test]
@@ -1799,7 +1802,7 @@ mod tests {
                 line.push_str(chunk);
             }
             let io = sim_with(&["blaze", "__complete", "--line", line.as_str()], &[]);
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
             let result = complete(
                 &cx, &io.need_args()?, &io.need_fs()?, io.env().as_ref(),
                 &io.need_clock()?, &io.need_out()?, heap,
@@ -1824,7 +1827,7 @@ mod tests {
 
         // Direct stdout rendering for fish.
         let io = sim_with(&["blaze", "completions", "fish"], &[]);
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         let status = completions(
             &cx,
             &io.need_args()?,
@@ -1840,7 +1843,7 @@ mod tests {
 
         // `--install` writes all 4 autoloaded shell completion files under HOME.
         let io = sim_with(&["blaze", "completions", "--install"], &[("HOME", "/h")]);
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         let fs = io.need_fs()?;
         let status = completions(
             &cx,
@@ -1872,7 +1875,7 @@ mod tests {
 
         // Single subcommand man page on stdout.
         let io = sim_with(&["blaze", "man", "build"], &[]);
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         let status = man(
             &cx,
             &io.need_args()?,
@@ -1888,7 +1891,7 @@ mod tests {
 
         // `--install` writes blaze.1 and subcommand pages into $HOME/.local/share/man/man1.
         let io = sim_with(&["blaze", "man", "--install"], &[("HOME", "/h")]);
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         let fs = io.need_fs()?;
         let status = man(
             &cx,
@@ -1910,7 +1913,7 @@ mod tests {
             fs.root()
                 .read_all(&cx, &Path::new(rel)?, &mut bytes)?;
             assert!(
-                core::str::from_utf8(bytes.as_slice()).expect("utf8").contains(".TH "),
+                core::str::from_utf8(bytes.as_slice()).is_ok_and(|text| text.contains(".TH ")),
                 "{rel} should contain roff .TH header"
             );
         }
@@ -1926,7 +1929,7 @@ mod tests {
             &["blaze", "__complete", "--shell", "nushell", "--line", "blaze build -p ap"],
             &[("HOME", "/h")],
         );
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         let fs = io.need_fs()?;
         fs.root()
             .publish(
@@ -1971,28 +1974,30 @@ mod tests {
             ],
             &[("HOME", "/h")],
         );
-        let cx_gh = io_gh.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx_gh) = io_gh.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         let fs_gh = io_gh.need_fs()?;
         let clock_gh = io_gh.need_clock()?;
         let erased = Erased::new(cx_gh.frame());
-        let fname = cache_filename_in("github-repo", "rip", erased.handle()).expect("fname");
+        let Ok(fname) = cache_filename_in("github-repo", "rip", erased.handle()) else {
+            panic!("create cache filename");
+        };
         let mut cands = OwnVec::new_in(erased.handle());
-        cands.push(
-            Candidate::with_group_in(
-                "github:BurntSushi/ripgrep",
-                "★ 52k · Rust",
-                "github",
-                erased.handle(),
-            )
-            .expect("cand"),
-        );
+        let Ok(candidate) = Candidate::with_group_in(
+            "github:BurntSushi/ripgrep",
+            "★ 52k · Rust",
+            "github",
+            erased.handle(),
+        ) else { panic!("create GitHub candidate") };
+        cands.push(candidate);
         let entry = CompletionCacheEntry {
             key: OwnString::from_str_in("github-repo:rip", erased.handle()),
             fetched_at_secs: clock_gh.wall().secs(),
             ttl_secs: 600,
             candidates: cands,
         };
-        let encoded = encode_cache_entry_in(&entry, erased.handle()).expect("encode");
+        let Ok(encoded) = encode_cache_entry_in(&entry, erased.handle()) else {
+            panic!("encode completion cache entry");
+        };
         let cache_rel = super::format_scratch(
             erased.handle(),
             format_args!("h/{}/{}", blaze_paths::home::COMPLETIONS, fname.as_str()),
@@ -2035,7 +2040,7 @@ mod tests {
             ],
             &[],
         );
-        let cx_g = io_grant.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx_g) = io_grant.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         let status = complete(
             &cx_g,
             &io_grant.need_args()?,
@@ -2055,7 +2060,7 @@ mod tests {
             &["blaze", "__complete", "--shell", "bash", "--", "blaze", "run", "--grant=fs="],
             &[],
         );
-        let cx = inline.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx) = inline.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         complete(
             &cx,
             &inline.need_args()?,
@@ -2075,7 +2080,7 @@ mod tests {
 
         for shell_name in ["zsh", "bash", "fish", "nushell"] {
             let io = sim_with(&["blaze", "completions", shell_name], &[]);
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
             let status = completions(
                 &cx,
                 &io.need_args()?,
@@ -2131,7 +2136,7 @@ mod tests {
                 ],
                 &[("HOME", "/h")],
             );
-            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
             let status = complete(
                 &cx,
                 &io.need_args()?,
@@ -2165,7 +2170,7 @@ mod tests {
             ],
             &[("HOME", "/h")],
         );
-        let cx_l = io_local.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx_l) = io_local.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         let fs_l = io_local.need_fs()?;
         fs_l.root()
             .publish(
@@ -2193,11 +2198,16 @@ mod tests {
         )?;
         assert_eq!(status.0, 0);
         let local_out = stdout_of(&io_local);
-        let rs_pos = local_out.find("rg-demo.rs\tRust source file\n").expect("local .rs");
-        let dir_pos = local_out.find("rg-local/\tdirectory\n").expect("local dir");
-        let pkg_pos = local_out
-            .find("github:BurntSushi/ripgrep\t52k★ fast regex search (rg)\n")
-            .expect("pkg_index ripgrep");
+        let Some(rs_pos) = local_out.find("rg-demo.rs\tRust source file\n") else {
+            panic!("missing local .rs");
+        };
+        let Some(dir_pos) = local_out.find("rg-local/\tdirectory\n") else {
+            panic!("missing local dir");
+        };
+        let Some(pkg_pos) = local_out
+            .find("github:BurntSushi/ripgrep\t52k★ fast regex search (rg)\n") else {
+            panic!("missing pkg_index ripgrep");
+        };
         assert!(rs_pos < pkg_pos && dir_pos < pkg_pos, "local targets must precede remote targets:\n{local_out}");
 
         // 3. Optional `~/.blaze/pkg-index.bzix` live overlay is served by `blaze __complete`.
@@ -2212,9 +2222,9 @@ mod tests {
             ],
             &[("HOME", "/h")],
         );
-        let cx_ov = io_ov.cx(BUDGET, TASK_FRAME).expect("cx");
+        let Ok(cx_ov) = io_ov.cx(BUDGET, TASK_FRAME) else { panic!("create test context") };
         let fs_ov = io_ov.need_fs()?;
-        let bzix = blaze_fetch::pkg_index::encode_pkg_index_in(
+        let Ok(bzix) = blaze_fetch::pkg_index::encode_pkg_index_in(
             &[blaze_fetch::pkg_index::PkgEntry::new(
                 "livepkg",
                 "github:ix-dev/livepkg",
@@ -2222,8 +2232,7 @@ mod tests {
                 "from cdn pkg-index.bzix",
             )],
             heap.alloc(),
-        )
-        .expect("encode BZIX01");
+        ) else { panic!("encode BZIX01") };
         let idx_rel = super::format_scratch(
             heap.alloc(),
             format_args!("h/{}/{}", blaze_paths::home::ROOT, blaze_tool_rt::pkg_index::PKG_INDEX_NAME),

@@ -14,7 +14,7 @@ use blaze_ladder::front2::inspect_view::{
     render_llm_json, render_llm_view,
 };
 use blaze_own::cap::String;
-use blaze_own::{Alloc, Box as OwnBox};
+use blaze_own::Alloc;
 use blaze_tool_rt::cli_util::format_usage_text;
 use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 use blaze_tool_rt::checkout::checked_path;
@@ -554,7 +554,6 @@ pub(crate) fn run(
         }
     };
 
-    let store_alloc = heap.alloc();
     let view = inspect_file_view(
         display_path.as_str(),
         source,
@@ -562,10 +561,10 @@ pub(crate) fn run(
         target,
         ctx_refs.as_slice(),
         opts,
-        store_alloc,
+        alloc,
         frame,
     )
-    .map_err(|e| CliError::Tool(OwnBox::new_in(e, store_alloc)))?;
+    .map_err(CliError::Tool)?;
 
     let rendered = if parsed.flag("json") {
         render_llm_json(&view, frame)

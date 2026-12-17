@@ -53,6 +53,15 @@
       "files": [
         "crates/blaze-tool-env/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Reviewed env, home and system templates. Preserved pure annotations in generated DSL source for consumers.",
+      "mechanism": "Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

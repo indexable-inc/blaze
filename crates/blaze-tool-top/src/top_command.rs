@@ -37,7 +37,7 @@ use bstd::mem::Frame;
 use bstd::out::Out;
 
 use blaze_tool_rt::entry::CliError;
-use blaze_tool_rt::guarded::guard;
+use blaze_tool_rt::guarded::{Guarded, guard};
 #[cfg(unix)]
 use blaze_tool_rt::entry::check_cancelled;
 use blaze_tool_rt::monitor::{LiveDirectory, load_user_theme};
@@ -581,10 +581,14 @@ pub(crate) fn render_snapshot_tab<'f>(
     snap: &TopSnapshot,
     sort: TopSort,
     alloc: Alloc<'f>,
-) -> Result<blaze_own::String<Alloc<'f>>, CliError> {
+) -> Result<Guarded<'f, String>, CliError> {
     let value = build_snapshot_value(snap, sort, alloc);
-    bstd::tab::write_pretty(&value, alloc)
-        .map_err(|err| CliError::context("blaze top: failed to encode blaze-tab snapshot", err))
+    let mut text = guard(String::new(), alloc);
+    with alloc = alloc {
+        bstd::tab::write_into(&value, &mut text.0, bstd::tab::WriteOptions::PRETTY)
+            .map_err(|err| CliError::context("blaze top: failed to encode blaze-tab snapshot", err))?;
+    }
+    Ok(text)
 }
 
 /// Serializes `snap` into deterministic RFC-8259 JSON (zero ANSI escapes).
@@ -592,15 +596,22 @@ pub(crate) fn render_snapshot_json<'f>(
     snap: &TopSnapshot,
     sort: TopSort,
     alloc: Alloc<'f>,
-) -> Result<blaze_own::String<Alloc<'f>>, CliError> {
+) -> Result<Guarded<'f, String>, CliError> {
     let value = build_snapshot_value(snap, sort, alloc);
-    bstd::json::to_string_in(&value, bstd::json::WriteOptions::COMPACT, alloc)
-        .map_err(|err| CliError::context("blaze top: failed to encode JSON snapshot", err))
+    let text = with alloc = alloc {
+        bstd::json::to_string_planted(&value, bstd::json::WriteOptions::COMPACT, blaze_own::planted::NoPlant)
+            .map_err(|err| CliError::context("blaze top: failed to encode JSON snapshot", err))?
+    };
+    Ok(guard(text, alloc))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Args, Env, Erased, Frame, MAX_TOP_INTERVAL_MS, MIN_TOP_INTERVAL_MS, Status, TopProcRow,
+        TopSnapshot, TopSort, Value, command, parse_top_opts, render_snapshot_json,
+        render_snapshot_tab, viewport,
+    };
     use blaze_screen::{LIVE_FLAG_JIT, LiveKind, LiveSlot};
 
     #[test]
@@ -615,8 +626,8 @@ mod tests {
         use bstd::io::{Io, Limits, SimWorld};
 
         let io = Io::simulated(SimWorld::new(85, Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        let out = io.need_out().expect("stdout");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+        let Ok(out) = io.need_out() else { panic!("stdout") };
         let alloc = blaze_own::testing::heap().shared();
         let parse = |ms: &str| {
             let words = ["blaze", "top", "--interval-ms", ms];
@@ -680,24 +691,26 @@ mod tests {
 
     #[test]
     fn snapshot_tab_and_json_emit_zero_ansi_and_round_trip() {
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other) else { panic!("frame") };
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
         let snap = fixture_snapshot();
 
-        let tab_text = render_snapshot_tab(&snap, TopSort::Cpu, alloc).expect("render tab");
+        let Ok(tab_text) = render_snapshot_tab(&snap, TopSort::Cpu, alloc) else { panic!("render tab") };
         assert!(!tab_text.as_str().contains('\x1b'), "tab output must contain zero ANSI escapes");
         assert!(tab_text.as_str().contains("blaze-cli"));
         assert!(tab_text.as_str().contains("blaze-screen"));
-        let parsed_tab = bstd::tab::read(tab_text.as_bytes(), bstd::tab::Limits::SHIPPED, alloc)
-            .expect("tab output must parse cleanly via bstd::tab::read");
+        let Ok(parsed_tab) = bstd::tab::read(tab_text.as_bytes(), bstd::tab::Limits::SHIPPED, alloc) else {
+            panic!("tab output must parse cleanly via bstd::tab::read")
+        };
         assert!(matches!(&parsed_tab, Value::Map(root)
             if root.get("host").is_some() && root.get("summary").is_some() && root.get("processes").is_some()));
 
-        let json_text = render_snapshot_json(&snap, TopSort::Cpu, alloc).expect("render JSON");
+        let Ok(json_text) = render_snapshot_json(&snap, TopSort::Cpu, alloc) else { panic!("render JSON") };
         assert!(!json_text.as_str().contains('\x1b'), "json output must contain zero ANSI escapes");
-        let parsed_json = bstd::json::read_in(json_text.as_bytes(), bstd::json::Limits::SHIPPED, alloc)
-            .expect("json output must parse cleanly via bstd::json::read_in");
+        let Ok(parsed_json) = bstd::json::read_in(json_text.as_bytes(), bstd::json::Limits::SHIPPED, alloc) else {
+            panic!("json output must parse cleanly via bstd::json::read_in")
+        };
         assert!(matches!(&parsed_json, Value::Map(root)
             if matches!(root.get("processes"), Some(Value::List(procs)) if procs.len() == 2)));
     }
@@ -710,7 +723,7 @@ mod tests {
             let mut world = SimWorld::new(seed, Limits::USUAL);
             world.args = words.iter().map(|&s| s.into()).collect();
             let io = Io::simulated(world);
-            let args = io.need_args().expect("args");
+            let Ok(args) = io.need_args() else { panic!("args") };
             (io, args)
         };
 
@@ -722,8 +735,8 @@ mod tests {
 
         // 1. Default off-TTY `--once` emits compact `blaze-tab` with our live slot present.
         let (io, args_tab) = make_args(83, &["blaze", "top", "--once"]);
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
-        let fs = io.need_fs().expect("fs");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("cx") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
         let _guard = blaze_tool_rt::monitor::LiveSlotGuard::enter(
             &cx,
             &fs,
@@ -739,20 +752,20 @@ mod tests {
         let erased = Erased::new(frame);
         let alloc = erased.handle();
 
-        let out_tab = io.need_out().expect("stdout");
-        let st = command(&cx, &args_tab, &fs, Some(&env), &out_tab).expect("blaze top --once");
+        let Ok(out_tab) = io.need_out() else { panic!("stdout") };
+        let Ok(st) = command(&cx, &args_tab, &fs, Some(&env), &out_tab) else { panic!("blaze top --once") };
         assert_eq!(st, Status::OK);
-        let tab_bytes = io.script(|host| host.out.clone()).expect("sim stdout");
-        let tab_str = core::str::from_utf8(&tab_bytes).expect("utf8 tab");
+        let Some(tab_bytes) = io.script(|host| host.out.clone()) else { panic!("sim stdout") };
+        let Ok(tab_str) = core::str::from_utf8(&tab_bytes) else { panic!("utf8 tab") };
         assert!(!tab_str.contains('\x1b'));
         assert!(tab_str.contains("blaze-top-e2e"), "expected live slot in tab output:\n{tab_str}");
-        bstd::tab::read(tab_str.as_bytes(), bstd::tab::Limits::SHIPPED, alloc)
-            .expect("e2e tab output parses");
+        assert!(bstd::tab::read(tab_str.as_bytes(), bstd::tab::Limits::SHIPPED, alloc).is_ok(),
+            "e2e tab output parses");
 
         // 2. Explicit `--once --format json` emits deterministic JSON with our live slot present.
         let (io_json, args_json) = make_args(84, &["blaze", "top", "--once", "--format", "json"]);
-        let cx_j = io_json.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx_j");
-        let fs_j = io_json.need_fs().expect("fs_j");
+        let Ok(cx_j) = io_json.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("cx_j") };
+        let Ok(fs_j) = io_json.need_fs() else { panic!("fs_j") };
         let _guard_j = blaze_tool_rt::monitor::LiveSlotGuard::enter(
             &cx_j,
             &fs_j,
@@ -763,14 +776,16 @@ mod tests {
             "/Volumes/Projects/blaze",
             "running",
         );
-        let out_json = io_json.need_out().expect("stdout json");
-        let st_j = command(&cx_j, &args_json, &fs_j, Some(&env), &out_json).expect("blaze top --once --format json");
+        let Ok(out_json) = io_json.need_out() else { panic!("stdout json") };
+        let Ok(st_j) = command(&cx_j, &args_json, &fs_j, Some(&env), &out_json) else {
+            panic!("blaze top --once --format json")
+        };
         assert_eq!(st_j, Status::OK);
-        let json_bytes = io_json.script(|host| host.out.clone()).expect("sim json stdout");
-        let json_str = core::str::from_utf8(&json_bytes).expect("utf8 json");
+        let Some(json_bytes) = io_json.script(|host| host.out.clone()) else { panic!("sim json stdout") };
+        let Ok(json_str) = core::str::from_utf8(&json_bytes) else { panic!("utf8 json") };
         assert!(!json_str.contains('\x1b'));
         assert!(json_str.contains("demo-bin"), "expected live slot in json output:\n{json_str}");
-        bstd::json::read_in(json_str.as_bytes(), bstd::json::Limits::SHIPPED, alloc)
-            .expect("e2e json output parses");
+        assert!(bstd::json::read_in(json_str.as_bytes(), bstd::json::Limits::SHIPPED, alloc).is_ok(),
+            "e2e json output parses");
     }
 }

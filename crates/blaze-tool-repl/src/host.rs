@@ -492,7 +492,10 @@ pub fn collect_store_usage_via_blaze(
 }
 
 pub mod pkg_selector {
-    use super::*;
+    use super::{
+        Alloc, BTreeSet, Bytes, CliError, CompactString, Cx, Dir, Document, EntryKind, Guarded,
+        Limits, Path, Pattern, ReadWrite, Scratch, String, Vec, format_scratch, format_usage_text, guard,
+    };
 
     pub const MAX_WORKSPACE_MEMBERS: usize = 512;
     pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -668,17 +671,17 @@ pub mod pkg_selector {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MAX_SESSION_FRAME_BYTES, OutputFormat, Vec, guard, parse_store_usage_json_to_table, read_sibling_pipe};
 
     #[test]
     fn sibling_pipe_rejects_invalid_utf8_and_excess_bytes() {
         let shared = blaze_own::testing::heap().shared();
         assert!(read_sibling_pipe(&b"bad\xfe"[..], "stdout", MAX_SESSION_FRAME_BYTES, shared).is_err());
-        let oversized = blaze_own::Vec::from_elem_in(
-            b' ', MAX_SESSION_FRAME_BYTES + 1, blaze_own::testing::heap().shared(),
-        );
-        assert!(read_sibling_pipe(oversized.as_slice(), "stderr", MAX_SESSION_FRAME_BYTES, shared).is_err());
-        assert!(read_sibling_pipe(oversized.as_slice(), "stdout", oversized.len(), shared).is_ok());
+        let alloc = blaze_own::testing::heap().alloc();
+        let oversized = with alloc = alloc { guard(Vec::from_elem(b' ', MAX_SESSION_FRAME_BYTES + 1), alloc) };
+        let bytes = oversized.0.as_slice();
+        assert!(read_sibling_pipe(bytes, "stderr", MAX_SESSION_FRAME_BYTES, shared).is_err());
+        assert!(read_sibling_pipe(bytes, "stdout", bytes.len(), shared).is_ok());
     }
 
     #[test]

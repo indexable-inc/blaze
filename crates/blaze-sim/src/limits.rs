@@ -68,7 +68,6 @@ impl PointId {
     /// For [`points!`](crate::points) alone: the id of the variant at `path`, which the macro
     /// writes from `module_path!()` and the variant's tokens.
     #[doc(hidden)]
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -77,7 +76,6 @@ impl PointId {
     }
 
     /// The variant's path: what a report prints of a point no case reached.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -160,7 +158,6 @@ pub(crate) const LIMIT_KINDS: u64 = 16;
 /// second choice, `Tape::limit`'s). Seven kinds in sixteen are the smallest legal value (the calm
 /// one among them), four the next value up, two the one above that, one uniform, two the shipped
 /// value: the boundaries first, the shipped value now and then.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -191,7 +188,6 @@ pub(crate) enum TinyCapChoice {
 
 /// Maps `kind` (below [`TINY_CAP_KINDS`]) into a hostile-scale cap choice in `min..=max`
 /// (`min < max`). Calm (`0`) is `min`, so shrinking converges to the tightest failing cap.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]

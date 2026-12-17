@@ -7,6 +7,21 @@
   "last_pr": 4083,
   "fixed": [
     {
+      "pr": 0,
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Replace PBR test globs and implicit success checks.",
+      "mechanism": "Import shading, texture and postprocessing symbols explicitly and check fallible test operations and optional samples.",
+      "files": [
+        "crates/blaze-pbr/src/bloom.rs",
+        "crates/blaze-pbr/src/denoise.rs",
+        "crates/blaze-pbr/src/env.rs",
+        "crates/blaze-pbr/src/lib.rs",
+        "crates/blaze-pbr/src/texture.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran."
+    },
+    {
       "pr": 3916,
       "lane": "H53",
       "severity": "P1",

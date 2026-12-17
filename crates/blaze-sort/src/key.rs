@@ -11,7 +11,7 @@
 //! | `f32`, `f64` | its bits, all flipped when negative, else the sign bit set | `total_cmp`'s: `-NaN < -inf < .. < -0.0 < +0.0 < .. < +inf < +NaN` |
 //! | `NonZero<_>` of the above | the integer's image | the integer's |
 //! | `[K; N]`, `(A, ..)` up to four | the images end to end, the first most significant | lexicographic, as derived `Ord` is |
-//! | an id over a `u32` | [`radix_key!`] | the id's own |
+//! | an id over a `u32` | the wrapped `u32` | the id's own |
 //!
 //! # Why a marker trait, not reflection or plain data
 //!
@@ -20,8 +20,8 @@
 //! Reflection (`core::mem::type_info`) sees fields, not whether `Ord` is derived or written
 //! by hand, so it cannot tell that struct from one whose order is all its fields; and it
 //! panics the pinned compiler on tuples. The property is the type's promise, so it is a
-//! trait: implemented here for the types whose order is known, and by a type's own crate,
-//! with [`radix_key!`], where the author knows it.
+//! trait: implemented here for the types whose order is known, and by a type's own crate
+//! with an `unsafe impl RadixKey` that upholds the same contract.
 //!
 //! The trait is a `#[rustc_specialization_trait]`, as blaze-hash's `PlainKey` is, so the
 //! generic front doors ([`sort_stable_in`](crate::sort_stable_in),
@@ -46,6 +46,24 @@ use crate::plant::{self, Plant};
 ///
 /// The order a sort here gives is the images' order. For a type that is `Ord` it is `Ord`'s;
 /// for `f32` and `f64`, which are not, it is `total_cmp`'s.
+///
+/// A wrapper can delegate to its only field when that field determines identity and order.
+/// Implementing the specialization trait requires `#![feature(min_specialization)]`.
+///
+/// ```ignore
+/// use blaze_sort::RadixKey;
+///
+/// #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// struct FileId(u32);
+///
+/// // SAFETY: both equality and ordering are derived from the wrapped integer.
+/// unsafe impl RadixKey for FileId {
+///     const BYTES: usize = <u32 as RadixKey>::BYTES;
+///     fn image(&self) -> u128 {
+///         self.0.image()
+///     }
+/// }
+/// ```
 ///
 /// # Safety
 ///
@@ -561,45 +579,4 @@ unsafe impl<A: RadixKey, B: RadixKey, C: RadixKey, D: RadixKey> RadixKey for (A,
             .then_with(|| self.2.cmp_image(&other.2))
             .then_with(|| self.3.cmp_image(&other.3))
     }
-}
-
-/// `RadixKey` for a type that is one integer key in order: a typed id over a `u32`, an index,
-/// a timestamp. The `unsafe` is written at the call, as the promise is the caller's: the
-/// expression is a pure function of the value, one-to-one, and the type's `Ord` (if any) is
-/// the order of what it gives.
-///
-/// ```ignore
-/// #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-/// struct FileId(u32);
-/// blaze_sort::radix_key!(unsafe FileId => u32, |id| id.0);
-/// ```
-///
-/// The crate that writes it turns on `#![feature(min_specialization)]`, as an impl of any
-/// `#[rustc_specialization_trait]` asks.
-#[macro_export]
-macro_rules! radix_key {
-    (unsafe $ty:ty => $inner:ty, |$value:ident| $image:expr) => {
-        // SAFETY: the caller's promise, written `unsafe` at the macro: `$image` is pure and
-        // one-to-one, and `$ty`'s order is `$inner`'s order of it.
-        unsafe impl $crate::RadixKey for $ty {
-            const BYTES: usize = <$inner as $crate::RadixKey>::BYTES;
-            #[inline(always)]
-            fn image(&self) -> u128 {
-                let project = |$value: &$ty| -> $inner { $image };
-                <$inner as $crate::RadixKey>::image(&project(self))
-            }
-
-            #[inline(always)]
-            fn byte(&self, at: usize) -> u8 {
-                let project = |$value: &$ty| -> $inner { $image };
-                <$inner as $crate::RadixKey>::byte(&project(self), at)
-            }
-
-            #[inline(always)]
-            fn cmp_image(&self, other: &Self) -> ::core::cmp::Ordering {
-                let project = |$value: &$ty| -> $inner { $image };
-                <$inner as $crate::RadixKey>::cmp_image(&project(self), &project(other))
-            }
-        }
-    };
 }

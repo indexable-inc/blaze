@@ -5,6 +5,17 @@
   "last_pr": 4083,
   "fixed": [
     {
+      "pr": 0,
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Name rendering test dependencies and handle fallible setup explicitly.",
+      "mechanism": "Import the picture symbols used by the tests and check rendering results and optional values at their use sites.",
+      "files": [
+        "crates/blaze-cad-picture/src/tests.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran."
+    },
+    {
       "pr": 3916,
       "lane": "H53",
       "severity": "P1",

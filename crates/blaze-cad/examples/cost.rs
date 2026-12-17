@@ -14,7 +14,11 @@ mod hull_model;
 
 use std::time::Instant;
 
-use blaze_cad::prelude::*;
+use blaze_cad::prelude::{
+    Detail, ExportOpts, FitOpts, Inside, InterferenceOpts, Length, MeshPartOpts, MinWallOpts, Model, ModelError,
+    ModelOpts, Part, PictureOpts, PieceCache, PieceCacheOpts, Placement, Shown, export_glb, fits_within, mesh_part,
+    min_wall, no_interference, picture, placed_tape,
+};
 use blaze_cad::u64_f64;
 
 fn ms(t: Instant) -> f64 {

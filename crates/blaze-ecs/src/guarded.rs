@@ -6,7 +6,7 @@
 use core::fmt::{self, Write as _};
 
 use blaze_own::cap::{
-    BTreeMap, BTreeSet, BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString, Vec as CapVec, VecIdx,
+    self, BTreeMap, BTreeSet, BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString, VecIdx,
 };
 use blaze_own::{Alloc, AllocFailure, Arena, Bump, DropWith, FixedString, LenIdx, LinearGuard};
 
@@ -18,7 +18,7 @@ use super::error::EcsError;
 pub type Guarded<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
 
 /// Lifetime-bound linear teardown guard for types that implement `DropWith<Alloc<'a>>` (for
-/// example `World<'a>`, `Table<'a>`, `CapVec<Table<'a>>`, `CapVec<DeferredOp<'a>>`).
+/// example `World<'a>`, `Table<'a>`, `cap::Vec<Table<'a>>`, `cap::Vec<DeferredOp<'a>>`).
 pub type GuardedIn<'a, T> = LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>;
 
 /// Wrap a `#[blaze::linear]` value in a [`Guarded`] so early `?` returns always tear it down.
@@ -62,19 +62,19 @@ pub fn dismiss_in<'a, T>(#[blaze::consumes] g: GuardedIn<'a, T>) -> T {
     value
 }
 
-/// Guard a [`CapVec`] of `#[blaze::linear]` elements so early `?` returns run `T::drop_with(alloc)`
+/// Guard a [`cap::Vec`] of `#[blaze::linear]` elements so early `?` returns run `T::drop_with(alloc)`
 /// on every pushed element before freeing the vector buffer.
 #[inline]
 pub fn guard_vec_linear<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] value: CapVec<T>,
+    #[blaze::consumes] value: cap::Vec<T>,
     alloc: Alloc<'a>,
-) -> GuardedIn<'a, CapVec<T>> {
+) -> GuardedIn<'a, cap::Vec<T>> {
     fn release<'a, T: DropWith<Alloc<'a>>>(
-        #[blaze::consumes] (value, alloc): (CapVec<T>, Alloc<'a>),
+        #[blaze::consumes] (value, alloc): (cap::Vec<T>, Alloc<'a>),
     ) {
         alloc.elements(value);
     }
-    let release_fn: fn((CapVec<T>, Alloc<'a>)) = release::<'a, T>;
+    let release_fn: fn((cap::Vec<T>, Alloc<'a>)) = release::<'a, T>;
     LinearGuard::new((value, alloc), release_fn)
 }
 
@@ -94,24 +94,24 @@ pub(crate) fn guard_flatmap_linear_key<'a, K: DropWith<Alloc<'a>>, V>(
     LinearGuard::new((value, alloc), release_fn)
 }
 
-/// Push a `#[blaze::linear]` element onto a [`CapVec`], properly consuming the element via
+/// Push a `#[blaze::linear]` element onto a [`cap::Vec`], properly consuming the element via
 /// [`DropWith`] if allocation is refused.
 #[inline]
 #[blaze::consumes]
 pub(crate) fn push_linear<T: for<'b> DropWith<Alloc<'b>>>(
-    #[blaze::consumes] vec: &mut CapVec<T>,
+    #[blaze::consumes] vec: &mut cap::Vec<T>,
     #[blaze::consumes] value: T,
 ) -> Result<(), EcsError>
 using alloc: Alloc<'_> {
     push_linear_in(vec, value)
 }
 
-/// Push a `#[blaze::linear]` element onto a [`CapVec`] where `T: DropWith<Alloc<'a>>` (for `'a`-bound
+/// Push a `#[blaze::linear]` element onto a [`cap::Vec`] where `T: DropWith<Alloc<'a>>` (for `'a`-bound
 /// linear structs such as `Table<'a>` or `Observer<'a>`).
 #[inline]
 #[blaze::consumes]
 pub(crate) fn push_linear_in<'a, T: DropWith<Alloc<'a>>>(
-    #[blaze::consumes] vec: &mut CapVec<T>,
+    #[blaze::consumes] vec: &mut cap::Vec<T>,
     #[blaze::consumes] value: T,
 ) -> Result<(), EcsError>
 using alloc: Alloc<'a> {
@@ -206,7 +206,7 @@ pub(crate) fn flatmap_pop_last<K, V>(
 #[inline]
 #[blaze::consumes]
 pub(crate) fn get_two_mut<T>(
-    #[blaze::consumes] values: &mut CapVec<T>,
+    #[blaze::consumes] values: &mut cap::Vec<T>,
     lower: usize,
     upper: usize,
 ) -> Option<(&mut T, &mut T)> {
@@ -255,7 +255,7 @@ pub trait Release: Copy + sealed::Context {
     fn toggles(self, bits: Option<CapBitCol>);
 
     #[blaze::consumes]
-    fn elements<T: DropWith<Self>>(self, items: CapVec<T>) {
+    fn elements<T: DropWith<Self>>(self, items: cap::Vec<T>) {
         self.drain(items, |item| item.drop_with(self));
     }
 
@@ -444,7 +444,7 @@ pub fn f64_to_f32_no_cast(v: f64) -> Option<f32> {
 fn bump_and_arena_drain_each_element_once_in_reverse() -> Result<(), AllocFailure> {
     blaze_own::testing::with_arena(|arena| {
         with alloc = arena.alloc() {
-            let items = CapVec::try_from_slice(&[1, 2, 3])?;
+            let items = cap::Vec::try_from_slice(&[1, 2, 3])?;
             let mut expected = [3, 2, 1].into_iter();
             arena.bump().drain(items, |item| assert_eq!(expected.next(), Some(item)));
             assert_eq!(expected.next(), None);

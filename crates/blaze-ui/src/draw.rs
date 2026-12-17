@@ -79,7 +79,6 @@ fn usize_to_u32_sat(v: usize) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
 }
 
-#[blaze::pure]
 fn check_gpu_values(values: &[f32]) -> Result<(), UiError> {
     if values.iter().all(|v| v.abs() <= MAX_GPU_VALUE) {
         Ok(())
@@ -88,7 +87,6 @@ fn check_gpu_values(values: &[f32]) -> Result<(), UiError> {
     }
 }
 
-#[blaze::pure]
 pub(crate) fn checked_viewport(width: f32, height: f32, dpr: f32, time: f32) -> Result<ViewportUniform, UiError> {
     if !time.is_finite() {
         return Err(UiError::CapacityExceeded);
@@ -771,13 +769,13 @@ fn lookup_glyph_cell(ch: char) -> Option<(u8, u8)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DrawList, GlyphInst, GpuPatch, GpuSlot, RectInst, Rgba, culled_rect_inst};
 
     #[test]
     fn invalid_uploads_preserve_previous_frame_and_slot() {
         let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
-        draw.begin_frame(100.0, 100.0, 1.0, 0.0).expect("frame");
-        draw.reserve_slack(0, 1, 1).expect("slack");
+        assert_eq!(draw.begin_frame(100.0, 100.0, 1.0, 0.0), Ok(()));
+        assert_eq!(draw.reserve_slack(0, 1, 1), Ok(()));
         let before = draw.viewport;
         assert!(draw.begin_frame(f32::INFINITY, 1.0, 1.0, 0.0).is_err());
         assert!(draw.begin_incremental_frame(1.0, 1.0, 1.0, f32::NAN).is_err());
@@ -794,8 +792,8 @@ mod tests {
     #[test]
     fn malformed_glyph_range_does_not_partially_patch_rects() {
         let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
-        draw.begin_frame(100.0, 100.0, 1.0, 0.0).expect("frame");
-        draw.reserve_slack(0, 1, 0).expect("slack");
+        assert_eq!(draw.begin_frame(100.0, 100.0, 1.0, 0.0), Ok(()));
+        assert_eq!(draw.reserve_slack(0, 1, 0), Ok(()));
         let mut slot = GpuSlot { rect_cap: 1, glyph_cap: 1, ..GpuSlot::default() };
         let inst = RectInst::default();
         assert_eq!(draw.patch_slot(&mut slot, &[inst], &[]), Ok(false));
@@ -811,9 +809,8 @@ mod tests {
     #[test]
     fn clipping_uses_local_advances_at_large_origins() {
         let mut draw = DrawList::new_in(blaze_own::testing::heap().alloc());
-        draw.begin_frame(100.0, 100.0, 1.0, 0.0).expect("frame");
-        let width = draw.text_max_width(1.0e10, 0.0, "->abc", 10.0, Rgba::WHITE, 18.0).expect("text");
-        assert_eq!(width, 18.0);
+        assert_eq!(draw.begin_frame(100.0, 100.0, 1.0, 0.0), Ok(()));
+        assert_eq!(draw.text_max_width(1.0e10, 0.0, "->abc", 10.0, Rgba::WHITE, 18.0), Ok(18.0));
         assert_eq!(draw.glyphs.len(), 2); // Ligature and ellipsis.
         assert_eq!(draw.measure_text("abc", 1.0), 3.0);
     }

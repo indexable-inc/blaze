@@ -7,7 +7,6 @@ pub(crate) const MAX_GPU_VALUE: f32 = 72_057_594_037_927_936.0; // 2^56
 
 /// Round a layout or outline coordinate once, at the f32 storage boundary.
 /// Include the hidden bit so a carry naturally promotes a subnormal or increments the exponent.
-#[blaze::pure]
 pub(crate) fn f64_to_f32(value: f64) -> f32 {
     let bits = value.to_bits();
     let sign = (bits >> 32).truncate_to::<u32>() & 0x8000_0000;
@@ -115,7 +114,6 @@ impl Rect {
     pub const ZERO: Self = Self { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
 
     /// A positive extent must still span distinct coordinates after f32 rounding.
-    #[blaze::pure]
     pub(crate) fn is_valid(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
             && self.right().is_finite() && self.bottom().is_finite()

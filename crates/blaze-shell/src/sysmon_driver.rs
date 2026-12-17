@@ -1384,7 +1384,12 @@ mod macos {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        SignalError, fnv1a_64_hex, friendly_versioned_exe_name, parse_creator_pid,
+        parse_kern_procargs2, send_process_signal,
+    };
+    #[cfg(target_os = "macos")]
+    use super::{DropWith, fs, read_proc_cmdline, sample_snapshot};
 
     #[test]
     fn parse_creator_pid_extracts_valid_pids_and_rejects_malformed() {
@@ -1564,11 +1569,9 @@ mod tests {
         assert!(s1.uptime_secs > 0, "expected non-zero host uptime");
 
         let my_pid = std::process::id();
-        let me = s1
-            .processes
-            .iter()
-            .find(|p| p.pid == my_pid)
-            .expect("expected current test process in process list");
+        let Some(me) = s1.processes.iter().find(|p| p.pid == my_pid) else {
+            panic!("expected current test process in process list");
+        };
         assert!(
             me.start_time_secs > 0 && me.start_time_secs <= s1.wall_time_secs.saturating_add(1),
             "expected valid pbi_start_tvsec for current process"

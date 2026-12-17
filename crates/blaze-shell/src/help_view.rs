@@ -550,7 +550,7 @@ pub fn layout_help_doc(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CellMetrics, HitAction, Scene, layout_help_doc, parse_help_doc_in};
 
     #[test]
     fn renders_git_help_doc_with_interactive_run_insert_and_copy_hits() {
@@ -564,7 +564,9 @@ mod tests {
             "grow, mark and tweak your common history",
             "   reset      Set `HEAD` or the index to a known state",
         ];
-        let doc = parse_help_doc_in("git --help", &sample, blaze_own::testing::heap().alloc()).expect("git --help");
+        let Some(doc) = parse_help_doc_in("git --help", &sample, blaze_own::testing::heap().alloc()) else {
+            panic!("failed to parse git help");
+        };
         let mut scene = Scene::new();
         let h = layout_help_doc(&mut scene, &doc, 16.0, 20.0, 820.0, 100.0, CellMetrics::default(), 0);
         assert!(h > 180.0);

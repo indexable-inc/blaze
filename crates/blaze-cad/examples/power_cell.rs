@@ -42,7 +42,18 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use blaze_cad::prelude::*;
+use blaze_cad::prelude::{
+    Angle, AssetBakeOpts, AssetPreset, AttachmentFrame, BoxOpts, CameraFidelityOpts, CameraFidelityReport, Curve2dPoint,
+    Decal, DecalMaterial, DecalOpts, DecalProjection, DecalShape, DecalSpec, EdgeSelect, EdgeWearMask, ExportLodOpts,
+    FinishAssignment, GameAsset, GameAssetOpts, GameCameraRig, GlbPreviewOpts, GuideRail, GuidedLoftOpts, GuidedStation,
+    InterferenceOpts, Length, LoftContinuity, Material, MaterialRegion, MaterialRole, MaterialRule, MeshPictureOpts,
+    Model, ModelOpts, PanelOpts, PartDecal, PartFeature, PartMaterialRegion, PartOpts, PatternOpts, Placement, Profile,
+    ProfileOpts, ProjectCurveOpts, RadiusProfile, RailPoint, RegionSelector, SeamSpec, Shading, Shown, StripLight,
+    StudioOpts, SurfaceFinish, SurfacePattern, SurfaceRegion, SurfaceRegionOpts, SurfaceSweepOpts, SweepCrossSection,
+    TriangleBudget, TrimMode, VariableBlendOpts, build_game_asset, check_camera_fidelity, compare_glb_revisions,
+    decal_feature_target, derive_panel, fill_region_pattern, mm3, project_curve_to_surface, render_glb_views,
+    resolve_region, sweep_on_surface,
+};
 use blaze_cad_field::compile;
 use blaze_cad_out::PngOpts;
 use blaze_math::Vec3;

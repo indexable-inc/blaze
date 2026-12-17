@@ -16,7 +16,7 @@ use std::{
     vec::Vec,
 };
 
-use blaze_own::Int;
+use blaze_own::{AllocFailure, Int};
 use blaze_rng::SplitMix64 as Rng;
 use blaze_sim::{Broke, Config, Tape};
 
@@ -178,8 +178,11 @@ impl Case for bool {
 impl Case for char {
     const NAME: &'static str = "char";
     fn make(raw: u64, _: u64) -> char {
-        let at = u32::try_from(raw % 0x11_0000).expect("Unicode range");
-        char::from_u32(at).unwrap_or(char::from_u32(at % 0xD800).unwrap())
+        let at = (raw % 0x11_0000).truncate_to::<u32>();
+        let Some(ch) = char::from_u32(at).or_else(|| char::from_u32(at % 0xD800)) else {
+            panic!("invalid scalar below the surrogate range");
+        };
+        ch
     }
     fn order(a: &char, b: &char) -> Ordering {
         a.cmp(b)
@@ -189,7 +192,7 @@ impl Case for char {
 impl Case for NonZero<u32> {
     const NAME: &'static str = "NonZero<u32>";
     fn make(raw: u64, _: u64) -> NonZero<u32> {
-        NonZero::new(raw.truncate_to::<u32>().max(1)).unwrap()
+        NonZero::new(raw.truncate_to::<u32>()).unwrap_or(NonZero::<u32>::MIN)
     }
     fn order(a: &NonZero<u32>, b: &NonZero<u32>) -> Ordering {
         a.cmp(b)
@@ -215,7 +218,7 @@ const F32_SPECIAL: [f32; 10] =
 impl Case for f64 {
     const NAME: &'static str = "f64";
     fn make(raw: u64, _: u64) -> f64 {
-        if raw % 4 == 0 { F64_SPECIAL[usize::try_from(raw / 4 % 10).expect("special index")] } else { f64::from_bits(raw) }
+        if raw % 4 == 0 { F64_SPECIAL[(raw / 4 % 10).truncate_to::<usize>()] } else { f64::from_bits(raw) }
     }
     fn order(a: &f64, b: &f64) -> Ordering {
         a.total_cmp(b)
@@ -225,7 +228,7 @@ impl Case for f64 {
 impl Case for f32 {
     const NAME: &'static str = "f32";
     fn make(raw: u64, _: u64) -> f32 {
-        if raw % 4 == 0 { F32_SPECIAL[usize::try_from(raw / 4 % 10).expect("special index")] } else { f32::from_bits(raw.truncate_to::<u32>()) }
+        if raw % 4 == 0 { F32_SPECIAL[(raw / 4 % 10).truncate_to::<usize>()] } else { f32::from_bits(raw.truncate_to::<u32>()) }
     }
     fn order(a: &f32, b: &f32) -> Ordering {
         a.total_cmp(b)
@@ -366,7 +369,7 @@ fn kernels<T: Case>(v: &[T]) -> Result<(), Broke> {
     ensure(same_all(&got, &expect), || format!("sort_in differs (sort differs) for {n} {name}: {v:?} gave {got:?}"))?;
 
     // Stability: each key paired with its index; std's stable sort is the reference.
-    let mut tagged: Vec<(T, u32)> = v.iter().enumerate().map(|(at, &k)| (k, u32::try_from(at).expect("case index"))).collect();
+    let mut tagged: Vec<(T, u32)> = v.iter().copied().zip(0u32..).collect();
     let mut stable = tagged.clone();
     stable.sort_by(|a, b| T::order(&a.0, &b.0));
     crate::sort_by_key_in(blaze_own::testing::heap().alloc(), &mut tagged, |pair| pair.0).map_err(|e| Broke::Harness(e.to_string()))?;
@@ -542,24 +545,37 @@ fn images_order_as_the_standard_form() {
 }
 
 #[test]
-fn wrapped_wide_key_uses_the_high_bytes() {
+fn wrapped_wide_key_uses_the_high_bytes() -> Result<(), AllocFailure> {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     struct Wide([u64; 3]);
     // SAFETY: the only field determines identity and order.
-    crate::radix_key!(unsafe Wide => [u64; 3], |key| {
-        if key.0[0] == 1 {
-            return [1, key.0[1], key.0[2]];
+    unsafe impl RadixKey for Wide {
+        const BYTES: usize = <[u64; 3] as RadixKey>::BYTES;
+
+        #[inline(always)]
+        fn image(&self) -> u128 {
+            self.0.image()
         }
-        key.0
-    });
+
+        #[inline(always)]
+        fn byte(&self, at: usize) -> u8 {
+            self.0.byte(at)
+        }
+
+        #[inline(always)]
+        fn cmp_image(&self, other: &Self) -> Ordering {
+            self.0.cmp_image(&other.0)
+        }
+    }
     let mut keys = [Wide([2, 0, 0]), Wide([1, 0, 0])];
     crate::sort(&mut keys);
     assert_eq!(keys[0], Wide([1, 0, 0]));
     let mut keys: Vec<Wide> = (0..64u64).rev().map(|i| Wide([i, 0, 0])).collect();
     keys.swap(0, 1); // Exercise the byte scatter past the descending-run shortcut.
-    crate::sort_in(blaze_own::testing::heap().alloc(), &mut keys).unwrap();
+    crate::sort_in(blaze_own::testing::heap().alloc(), &mut keys)?;
     assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
     assert_eq!(keys[1].byte(16), 1);
+    Ok(())
 }
 
 #[test]
@@ -608,7 +624,7 @@ fn sort_by_key_moves_owned_values() {
         let mut rng = Rng::new(tape.next_u64("seed"));
         let distinct = 1 + tape.below(300, "distinct");
         let mut v: Vec<(u16, String)> =
-            (0..n).map(|at| (u16::try_from(rng.below(distinct)).expect("bounded key"), format!("value {at}"))).collect();
+            (0..n).map(|at| (rng.below(distinct).truncate_to::<u16>(), format!("value {at}"))).collect();
         let mut expect = v.clone();
         expect.sort_by_key(|pair| pair.0);
         crate::sort_by_key_in(blaze_own::testing::heap().alloc(), &mut v, |pair| pair.0).map_err(|e| Broke::Harness(e.to_string()))?;
@@ -643,7 +659,7 @@ fn stable_sort_of_other_types_equals_std() {
         let mut rng = Rng::new(tape.next_u64("seed"));
         let distinct = 1 + tape.below(40, "distinct");
         let mut v: Vec<Keyed> =
-            (0..n).map(|at| Keyed { key: u8::try_from(rng.below(distinct)).expect("bounded key"), payload: u32::try_from(at).expect("case index") }).collect();
+            (0u32..).take(n).map(|payload| Keyed { key: rng.below(distinct).truncate_to::<u8>(), payload }).collect();
         if tape.coin("presorted") {
             v.sort_by_key(|k| u32::MAX - k.payload);
         }
@@ -676,8 +692,11 @@ fn a_panic_in_the_comparator_keeps_every_value() {
                 };
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     if stable {
-                        crate::sort_stable_by_in(blaze_own::testing::heap().alloc(), &mut sorted, |a, b| compare(a, b).is_lt())
-                            .expect("sort scratch");
+                        if let Err(error) = crate::sort_stable_by_in(
+                            blaze_own::testing::heap().alloc(), &mut sorted, |a, b| compare(a, b).is_lt(),
+                        ) {
+                            panic!("sort scratch: {error}");
+                        }
                     } else {
                         crate::sort_unstable_by(&mut sorted, compare);
                     }
@@ -694,9 +713,9 @@ fn a_panic_in_the_comparator_keeps_every_value() {
 
 #[test]
 fn vector_find_equals_scalar_at_every_length_and_alignment() {
-    fn each<T: Copy + PartialEq + Debug>(make: impl Fn(u64) -> T, find: fn(&[T], T) -> Option<usize>) {
+    fn each<T: Copy + PartialEq + Debug>(make: impl Fn(u8) -> T, find: fn(&[T], T) -> Option<usize>) {
         let longest = if cfg!(miri) { 40 } else { 150 };
-        let buffer: Vec<T> = (0..longest + 16).map(|at| make(u64::try_from(at % 7).expect("small residue"))).collect();
+        let buffer: Vec<T> = (0u8..7).cycle().take(longest + 16).map(&make).collect();
         let needle = make(100);
         for offset in 0..16 {
             for len in 0..=longest {
@@ -719,15 +738,15 @@ fn vector_find_equals_scalar_at_every_length_and_alignment() {
             }
         }
     }
-    each(|x| u16::try_from(x).expect("small input"), search::find_lanes::<u16, 8>);
-    each(|x| u32::try_from(x).expect("small input"), search::find_lanes::<u32, 4>);
-    each(|x| x, search::find_lanes::<u64, 2>);
+    each(u16::from, search::find_lanes::<u16, 8>);
+    each(u32::from, search::find_lanes::<u32, 4>);
+    each(u64::from, search::find_lanes::<u64, 2>);
 }
 
 #[test]
 fn vector_mismatch_equals_scalar_at_every_length_and_alignment() {
-    let longest = if cfg!(miri) { 70 } else { 200 };
-    let a: Vec<u8> = (0..longest + 16).map(|at| u8::try_from(at * 7 % 251).expect("residue")).collect();
+    let longest: usize = if cfg!(miri) { 70 } else { 200 };
+    let a: Vec<u8> = (0..longest + 16).map(|at| (at * 7 % 251).truncate_to::<u8>()).collect();
     for offset in 0..16 {
         for len in 0..=longest {
             let x = &a[offset..offset + len];
@@ -743,20 +762,20 @@ fn vector_mismatch_equals_scalar_at_every_length_and_alignment() {
 }
 
 /// `position`, `contains`, `eq` and `cmp` against core on one type.
-fn compares<T: Ord + Copy + Debug>(tape: &Tape, make: impl Fn(u64) -> T) -> Result<(), Broke> {
+fn compares<T: Ord + Copy + Debug>(tape: &Tape, make: impl Fn(u8) -> T) -> Result<(), Broke> {
     let n = length(tape);
     let mut rng = Rng::new(tape.next_u64("seed"));
     let distinct = 1 + tape.below(20, "distinct");
-    let a: Vec<T> = (0..n).map(|_| make(rng.below(distinct))).collect();
+    let a: Vec<T> = (0..n).map(|_| make(rng.below(distinct).truncate_to::<u8>())).collect();
     let mut b = a.clone();
     if n > 0 && tape.coin("change") {
         let at = rng.index(n);
-        b[at] = make(rng.below(distinct + 1));
+        b[at] = make(rng.below(distinct + 1).truncate_to::<u8>());
     }
     if tape.coin("cut") {
         b.truncate(rng.index(n + 1));
     }
-    let needle = make(rng.below(distinct + 1));
+    let needle = make(rng.below(distinct + 1).truncate_to::<u8>());
     let want = a.iter().position(|x| *x == needle);
     ensure(crate::position(&a, &needle) == want, || format!("position differs: {want:?}"))?;
     ensure(crate::contains(&a, &needle) == a.contains(&needle), || format!("contains differs"))?;
@@ -766,13 +785,18 @@ fn compares<T: Ord + Copy + Debug>(tape: &Tape, make: impl Fn(u64) -> T) -> Resu
 
 fn any_compare(tape: &Tape) -> Result<(), Broke> {
     match tape.below(8, "type") {
-        0 => compares(tape, |x| u8::try_from(x).expect("small input")),
-        1 => compares(tape, |x| i16::try_from(x).expect("small input") - 7),
-        2 => compares(tape, |x| u32::try_from(x).expect("small input") * 0x0101_0101),
-        3 => compares(tape, |x| i32::try_from(x).expect("small input") - 9),
-        4 => compares(tape, |x| (i64::try_from(x).expect("small input") - 3) << 40),
-        5 => compares(tape, |x| char::from_u32(u32::try_from(x).expect("small input") + 0x3b1).unwrap()),
-        6 => compares(tape, |x| [u8::try_from(x).expect("small input"), 3, u8::try_from(x * 5).expect("small product")]),
+        0 => compares(tape, |x| x),
+        1 => compares(tape, |x| i16::from(x) - 7),
+        2 => compares(tape, |x| u32::from(x) * 0x0101_0101),
+        3 => compares(tape, |x| i32::from(x) - 9),
+        4 => compares(tape, |x| (i64::from(x) - 3) << 40),
+        5 => compares(tape, |x| {
+            let Some(ch) = char::from_u32(u32::from(x) + 0x3b1) else {
+                panic!("invalid scalar for offset {x}");
+            };
+            ch
+        }),
+        6 => compares(tape, |x| [x, 3, x * 5]),
         _ => compares(tape, |x| u128::from(x) * 0x1_0000_0001),
     }
 }
@@ -817,12 +841,12 @@ fn the_oracle_catches_a_short_lower_bound() {
 
 #[test]
 fn the_oracle_catches_a_misordered_find() {
-    control(Plant::FindSecondVectorFirst, "position differs", |tape| compares(tape, |x| u32::try_from(x).expect("small input")));
+    control(Plant::FindSecondVectorFirst, "position differs", |tape| compares(tape, u32::from));
 }
 
 #[test]
 fn the_oracle_catches_a_skipped_mismatch_vector() {
-    control(Plant::MismatchSkipsVector, "cmp differs", |tape| compares(tape, |x| x));
+    control(Plant::MismatchSkipsVector, "cmp differs", |tape| compares(tape, u64::from));
 }
 
 #[test]
@@ -842,7 +866,7 @@ fn key_sort_oom_keeps_owned_values_and_releases_pairs() {
 }
 
 #[test]
-fn float_scatter_preserves_nan_payloads_and_signed_zeros() {
+fn float_scatter_preserves_nan_payloads_and_signed_zeros() -> Result<(), AllocFailure> {
     let mut values = [
         f64::from_bits(0x7ff8_0000_0000_0002),
         f64::from_bits(0xfff8_0000_0000_0001),
@@ -855,37 +879,39 @@ fn float_scatter_preserves_nan_payloads_and_signed_zeros() {
     ];
     let mut expected = values;
     expected.sort_by(f64::total_cmp);
-    crate::kernels::lsd(blaze_own::testing::heap().alloc(), &mut values).unwrap();
+    crate::kernels::lsd(blaze_own::testing::heap().alloc(), &mut values)?;
     assert_eq!(values.map(f64::to_bits), expected.map(f64::to_bits));
+    Ok(())
 }
 
 #[test]
-fn the_scratch_comes_from_the_named_allocator_and_only_when_needed() {
+fn the_scratch_comes_from_the_named_allocator_and_only_when_needed() -> Result<(), AllocFailure> {
     use blaze_own::{Erased, testing::Counting};
     let counting = Erased::new(Counting::new(std::alloc::System));
     let n = if cfg!(miri) { crate::lsd_from(size_of::<u32>()) } else { 10_000 };
     let mut rng = Rng::new(9);
     let mut v: Vec<u32> = (0..n).map(|_| rng.next_u32()).collect();
-    crate::sort_in(counting.handle(), &mut v).unwrap();
+    crate::sort_in(counting.handle(), &mut v)?;
     assert!(v.windows(2).all(|pair| pair[0] <= pair[1]));
     assert_eq!(counting.inner().allocations(), 1, "one scratch buffer for a sort of random keys");
     // In order, reversed, or all one value: no scratch.
-    crate::sort_in(counting.handle(), &mut v).unwrap();
+    crate::sort_in(counting.handle(), &mut v)?;
     v.reverse();
-    crate::sort_in(counting.handle(), &mut v).unwrap();
+    crate::sort_in(counting.handle(), &mut v)?;
     let mut same = vec![5u64; n];
-    crate::sort_in(counting.handle(), &mut same).unwrap();
-    let mut wide: Vec<_> = (0..crate::LSD_FROM).map(|i| [u64::try_from(i).expect("case index"), 0, 0]).collect();
-    crate::sort_in(counting.handle(), &mut wide).unwrap();
+    crate::sort_in(counting.handle(), &mut same)?;
+    let mut wide: Vec<_> = (0u64..).take(crate::LSD_FROM).map(|i| [i, 0, 0]).collect();
+    crate::sort_in(counting.handle(), &mut wide)?;
     wide.reverse();
-    crate::sort_in(counting.handle(), &mut wide).unwrap();
+    crate::sort_in(counting.handle(), &mut wide)?;
     assert!(wide.windows(2).all(|pair| pair[0] <= pair[1]));
     let calls = core::cell::Cell::new(0);
     crate::sort_by_key_in(counting.handle(), &mut [7u32], |value| {
         calls.set(calls.get() + 1);
         *value
-    }).unwrap();
+    })?;
     assert_eq!(calls.get(), 1);
     assert_eq!(counting.inner().allocations(), 1, "input in order, reversed or constant asked for scratch");
     assert_eq!(counting.inner().live(), 0, "the scratch was not freed");
+    Ok(())
 }

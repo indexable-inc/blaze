@@ -231,13 +231,18 @@ fn load_path(path: PathBuf) -> Rc<UserConfig<'static>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Path, STARTER_CONFIG, SystemTime, UserConfig, Write, config_dir_from, fs, io,
+        publish_starter, write_starter,
+    };
+    #[cfg(unix)]
+    use super::{Publication, Rc, load_path, publish_file};
     use std::time::UNIX_EPOCH;
 
     #[cfg(unix)]
     #[test]
     fn reload_recovers_from_bad_edit_with_same_size_and_mtime() -> io::Result<()> {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
         let dir = std::env::temp_dir().join(format!("blaze-reload-{}-{nanos}", std::process::id()));
         fs::create_dir(&dir)?;
         let path = dir.join("config.toml");
@@ -265,17 +270,18 @@ mod tests {
     }
 
     #[test]
-    fn only_absolute_xdg_config_overrides_home() {
+    fn only_absolute_xdg_config_overrides_home() -> io::Result<()> {
         let home = "/home/user";
-        let xdg = std::env::current_dir().unwrap().join("xdg");
+        let xdg = std::env::current_dir()?.join("xdg");
         assert_eq!(config_dir_from(home, Some(&xdg)), xdg.join("blaze-shell"));
         assert_eq!(config_dir_from(home, Some(Path::new("."))), config_dir_from(home, None));
         assert!(!config_dir_from("", Some(Path::new("."))).is_absolute());
+        Ok(())
     }
 
     #[test]
     fn starter_publishes_only_complete_bytes_and_loses_races_cleanly() -> io::Result<()> {
-        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
         let dir = std::env::temp_dir().join(format!("blaze-publish-{}-{nanos}", std::process::id()));
         fs::create_dir(&dir)?;
         let path = dir.join("config.toml");
@@ -284,7 +290,8 @@ mod tests {
             assert!(!path.try_exists()?);
             Err(io::Error::from(io::ErrorKind::WriteZero))
         });
-        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        let Err(error) = failed else { panic!("partial config write succeeded") };
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
         assert!(fs::read_dir(&dir)?.next().is_none());
         publish_starter(&path, |file| {
             file.write_all(STARTER_CONFIG.as_bytes())?;
@@ -297,7 +304,7 @@ mod tests {
 
     #[test]
     fn starter_never_replaces_a_user_config() -> io::Result<()> {
-        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
         let dir = std::env::temp_dir().join(format!("blaze-starter-{}-{nanos}", std::process::id()));
         fs::create_dir(&dir)?;
         let path = dir.join("config.toml");

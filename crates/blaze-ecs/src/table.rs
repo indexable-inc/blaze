@@ -10,7 +10,7 @@ use core::borrow::Borrow;
 use core::cmp::Ordering;
 
 use blaze_data::Value;
-use blaze_own::cap::{BTreeMap, Vec as CapVec};
+use blaze_own::cap::{self, BTreeMap};
 use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::column::{
@@ -24,11 +24,11 @@ use super::reflect::ReflectError;
 
 /// Canonical sorted archetype key usable for zero-allocation `&[Id]` lookups in [`BTreeMap`].
 #[blaze::linear]
-pub(crate) struct ArchetypeKey(pub(crate) CapVec<Id>);
+pub(crate) struct ArchetypeKey(pub(crate) cap::Vec<Id>);
 
 impl ArchetypeKey {
     pub(crate) fn from_slice(ids: &[Id]) -> Result<Self, EcsError> using alloc: Alloc<'_> {
-        let mut v = guard(CapVec::try_with_capacity(ids.len())?, alloc);
+        let mut v = guard(cap::Vec::try_with_capacity(ids.len())?, alloc);
         for &id in ids {
             v.0.try_push(id).map_err(|r| EcsError::Alloc(r.why))?;
         }
@@ -85,9 +85,9 @@ pub(crate) struct TableColumn<'a> {
 #[blaze::linear]
 pub struct Table<'a> {
     pub(crate) id: TableId,
-    pub(crate) archetype: CapVec<Id>,
-    pub(crate) entities: CapVec<Entity>,
-    pub(crate) columns: CapVec<TableColumn<'a>>,
+    pub(crate) archetype: cap::Vec<Id>,
+    pub(crate) entities: cap::Vec<Entity>,
+    pub(crate) columns: cap::Vec<TableColumn<'a>>,
     pub(crate) add_edges: BTreeMap<Id, TableId>,
     pub(crate) remove_edges: BTreeMap<Id, TableId>,
 }
@@ -96,7 +96,7 @@ impl<'a> Table<'a> {
     /// Construct a new empty table for the sorted canonical `archetype`.
     pub(crate) fn new(
         id: TableId,
-        #[blaze::consumes] archetype: CapVec<Id>,
+        #[blaze::consumes] archetype: cap::Vec<Id>,
         components: &[ComponentMeta],
     ) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
@@ -104,7 +104,7 @@ impl<'a> Table<'a> {
         if arch.0.as_slice().windows(2).any(|pair| matches!(pair, [a, b] if a >= b)) {
             return Err(EcsError::InvalidTable(id));
         }
-        let mut columns = guard(CapVec::<TableColumn<'a>>::new(), alloc);
+        let mut columns = guard(cap::Vec::<TableColumn<'a>>::new(), alloc);
         for &entry in arch.0.as_slice() {
             if let Id::Component(cid) = entry {
                 let meta = components
@@ -120,7 +120,7 @@ impl<'a> Table<'a> {
         Ok(Self {
             id,
             archetype: dismiss(arch),
-            entities: CapVec::new(),
+            entities: cap::Vec::new(),
             columns: dismiss(columns),
             add_edges: BTreeMap::new(),
             remove_edges: BTreeMap::new(),

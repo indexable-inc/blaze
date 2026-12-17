@@ -14,7 +14,11 @@ mod hull_model;
 
 use std::time::Instant;
 
-use blaze_cad::prelude::*;
+use blaze_cad::prelude::{
+    Density, Detail, ExportOpts, FitOpts, Inside, InterferenceOpts, Length, MinWallOpts, Model, ModelOpts, Part,
+    PictureOpts, Shown, export_glb, fits_within, mass_properties, min_wall, no_interference, part_tape, picture,
+    placed_tape,
+};
 use blaze_cad::{Checked, ThinWall};
 
 fn report(what: &str, c: &Checked<ThinWall>, ms: f64) {

@@ -96,8 +96,8 @@ fn ends_on(
 fn a_search_ends_on_the_least_failing_tape() {
     crate::check(Config::cases(12), |tape| {
         let t = tape.range(1..100, "t");
-        let k = usize::try_from(tape.range(1..6, "k")).expect("k is drawn below 6");
-        let m = usize::try_from(tape.range(1..7, "m")).expect("m is drawn below 7");
+        let k = usize::try_from(tape.range(1..6, "k")).map_err(|error| format!("k below 6: {error}"))?;
+        let m = usize::try_from(tape.range(1..7, "m")).map_err(|error| format!("m below 7: {error}"))?;
         ends_on(Plant::None, |inner| at_least(inner, t), &[t])?;
         // With `edge-first` (test.md S1a) the list first draws its size kind, calm on the least
         // tape; the shrinker never deletes a leading calm choice. S2's replay decisions are the
@@ -245,7 +245,7 @@ fn reports_outside_reads(plant: Plant) -> Result<(), String> {
 /// `Verdict::NotAFunction`.
 #[test]
 fn a_body_that_reads_outside_its_tape_is_not_a_function() {
-    reports_outside_reads(Plant::None).unwrap();
+    assert_eq!(reports_outside_reads(Plant::None), Ok(()));
 }
 
 #[test]
@@ -363,7 +363,7 @@ fn a_given_seed_runs_alone_and_is_shrunk() {
     assert_eq!(phases.last(), Some(&Phase::Final));
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((failed.seed, failed.case, failed.cases), (Some(7), 1, 1));
-    assert_eq!(least_of(&verdict).unwrap().as_slice(), &[1]);
+    assert_eq!(crate::tests::replay_values(&failed.least).as_slice(), &[1]);
 }
 
 #[test]
@@ -373,7 +373,7 @@ fn a_given_tape_runs_alone_with_no_shrinking() {
     assert_eq!(phases, vec![Phase::Given]);
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((failed.seed, failed.case, failed.cases, failed.shrink_runs), (None, 1, 1, 0));
-    assert_eq!(least_of(&verdict).unwrap().as_slice(), &[0, 5]);
+    assert_eq!(crate::tests::replay_values(&failed.least).as_slice(), &[0, 5]);
 }
 
 #[test]

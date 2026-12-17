@@ -21,13 +21,10 @@ fn a_panic_in_a_body_is_caught_with_its_place_and_message() {
     });
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     let Origin::Panic { at } = &failed.failure.origin else { panic!("{verdict:?}") };
-    let line: u32 = failed
-        .failure
-        .text
-        .strip_prefix("boom on line ")
-        .expect("the message is kept")
-        .parse()
-        .unwrap();
+    let Some(line) = failed.failure.text.strip_prefix("boom on line ") else {
+        panic!("panic message changed: {}", failed.failure.text);
+    };
+    let Ok(line) = line.parse::<u32>() else { panic!("invalid panic line: {line}") };
     let place = format!("{}:{line}:", file!());
     assert!(at.starts_with(&place), "the panic was kept at `{at}`, not at `{place}<column>`");
     assert!(at[place.len()..].parse::<u32>().is_ok(), "`{at}` does not end in a column");
@@ -78,7 +75,7 @@ fn nested_searches_keep_their_own_panics() {
     });
     let Verdict::Failed(outer) = &outer else { panic!("{outer:?}") };
     assert_eq!(outer.failure.text, "the outer body");
-    let inner = inner.take().expect("the outer body ran the inner search");
+    let Some(inner) = inner.take() else { panic!("the outer body skipped the inner search") };
     let Verdict::Failed(inner) = &inner else { panic!("{inner:?}") };
     assert_eq!(inner.failure.text, "the inner body");
     assert_ne!(inner.failure.origin, outer.failure.origin);
@@ -105,17 +102,18 @@ fn a_discard_and_an_overrun_are_told_from_a_panic() {
 
 #[test]
 fn check_passes_a_passing_body_and_returns_the_report_otherwise() {
-    check_given(Config::cases(4), Given::NOTHING, |tape: &Tape| {
+    let passed = check_given(Config::cases(4), Given::NOTHING, |tape: &Tape| {
         tape.below(2, "x");
-    }).expect("passing body");
-    let said = check_given(
+    });
+    assert_eq!(passed, Ok(()));
+    let Err(said) = check_given(
         Config::cases(4).shrink_runs(0),
         Given::NOTHING,
         |tape: &Tape| -> Result<(), String> {
             tape.below(2, "x");
             Err("always".to_owned())
         },
-    ).expect_err("a failing check returns its report");
+    ) else { panic!("a failing check returns its report") };
     assert!(said.contains("failed at seed 0 (case 1 of 4): always"), "{said}");
 }
 

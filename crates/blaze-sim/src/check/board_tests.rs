@@ -25,9 +25,9 @@ use crate::tape::Tape;
 /// A board of `spec` on a page of its length, and a copy of its front through the plan: the
 /// child reads its plan into its own memory, as `check` does.
 fn board_of(spec: &Spec<'_>) -> (Vec<u8>, Shape, Vec<u8>) {
-    let shape = Shape::of(spec).expect("a plan within the caps");
+    let Ok(shape) = Shape::of(spec) else { panic!("plan exceeds the caps") };
     let mut page = vec![0u8; shape.end()];
-    encode(spec, &mut page).expect("a page of the board's length");
+    assert_eq!(encode(spec, &mut page), Ok(shape));
     let front = page[..shape.tape_at()].to_vec();
     (page, shape, front)
 }
@@ -48,7 +48,7 @@ fn panics_at_17(plant: Plant) -> Result<(), String> {
         coverage_bytes: 0,
     };
     let (mut page, shape, front) = board_of(&spec);
-    let plan = Plan::open(&shape, &front).expect("the plan opens");
+    let Ok(plan) = Plan::open(&shape, &front) else { panic!("the plan failed to open") };
     let cases = Cell::new(0u32);
     let drew = Cell::new(None);
     let mut writer = Writer::planted(Bytes(&mut page), shape, plant);
@@ -118,11 +118,11 @@ fn a_returned_failure_ends_the_board_with_its_record() {
         coverage_bytes: 0,
     };
     let (mut page, shape, front) = board_of(&spec);
-    let plan = Plan::open(&shape, &front).expect("the plan opens");
+    let Ok(plan) = Plan::open(&shape, &front) else { panic!("the plan failed to open") };
     let cases = Cell::new(0u32);
     let drew = Cell::new((0, 0));
     let mut writer = Writer::new(Bytes(&mut page), shape);
-    let verdict =
+    let Ok(verdict) =
         search_on_board(Config::cases(256), 1, &plan, &mut writer, |tape: &Tape| -> Result<(), Broke> {
             cases.set(cases.get() + 1);
             let (a, b) = (tape.below(10, "a"), tape.below(10, "b"));
@@ -134,15 +134,14 @@ fn a_returned_failure_ends_the_board_with_its_record() {
                 return Err(Broke::Oracle("planted: case 5".to_owned()));
             }
             Ok(())
-        })
-        .expect("the board takes every write");
+        }) else { panic!("the board rejected a write") };
     drop(writer);
     let Verdict::Failed(Failed { seed, case, cases: of, failure, .. }) = &verdict else {
         panic!("{verdict:?}")
     };
     assert_eq!((*seed, *case, *of), (Some(2), 5, 12), "{verdict:?}");
     assert_eq!(failure.origin, Origin::Oracle, "{verdict:?}");
-    let board = Board::open(&page).expect("an ended board opens");
+    let Ok(board) = Board::open(&page) else { panic!("an ended board failed to open") };
     let Progress::Ended { counts, case, tape, end } = board.progress() else {
         panic!("{:?}", board.progress())
     };
@@ -170,18 +169,17 @@ fn a_pass_ends_the_board_passed_and_another_check_runs_its_declared_cases() {
     };
     for (check, cases, given_run) in [(1u32, 12u32, 2u32), (2, 7, 0)] {
         let (mut page, shape, front) = board_of(&spec);
-        let plan = Plan::open(&shape, &front).expect("the plan opens");
+        let Ok(plan) = Plan::open(&shape, &front) else { panic!("the plan failed to open") };
         let mut writer = Writer::new(Bytes(&mut page), shape);
-        let verdict = search_on_board(Config::cases(7), check, &plan, &mut writer, |tape: &Tape| {
+        let Ok(verdict) = search_on_board(Config::cases(7), check, &plan, &mut writer, |tape: &Tape| {
             tape.below(10, "a");
-        })
-        .expect("the board takes every write");
+        }) else { panic!("the board rejected a write") };
         drop(writer);
         let Verdict::Passed(Passed { cases: ran, .. }) = verdict else {
             panic!("check {check}: {verdict:?}")
         };
         assert_eq!(ran, cases, "check {check}");
-        let board = Board::open(&page).expect("an ended board opens");
+        let Ok(board) = Board::open(&page) else { panic!("an ended board failed to open") };
         let Progress::Ended { counts, case, end: End::Passed, .. } = board.progress() else {
             panic!("check {check}: {:?}", board.progress())
         };

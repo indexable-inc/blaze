@@ -162,6 +162,17 @@
         "crates/blaze-ctx/src/tests.rs",
         "crates/blaze-ctx/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Remove six plain function purity annotations from scoring and source scanning.",
+      "mechanism": "No tests inspect the annotation text. Keep allocator-backed byte payloads required by blaze-data and retain linear cleanup guards. The apps workspace still specifies edition 2024.",
+      "files": [
+        "crates/blaze-ctx/src/search.rs",
+        "crates/blaze-ctx/src/source.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran. Zero glob imports, format_into! calls or unwrap/expect family calls."
     }
   ],
   "open": [

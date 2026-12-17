@@ -43,6 +43,15 @@
       "files": [
         "crates/blaze-tool-shell/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Propagate shell test errors and check simulated output and completion positions.",
+      "mechanism": "Replaced 40 unwrap/expect calls. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-shell/src/lib.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

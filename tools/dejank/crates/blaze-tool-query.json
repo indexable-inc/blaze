@@ -67,6 +67,16 @@
       "files": [
         "crates/blaze-tool-query/src/query_command.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Use guarded storage for query test arguments, stdout and boundary inputs.",
+      "mechanism": "Replaced 51 unwrap/expect calls. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-query/src/auth_command.rs",
+        "crates/blaze-tool-query/src/tests/query_command_tests.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

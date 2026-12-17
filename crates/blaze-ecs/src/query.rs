@@ -1,7 +1,7 @@
 //! Declarative Flecs 4.2 queries, incremental [`CachedQuery`], wildcard & `Any` pair matching,
 //! `Parent` & `ChildOf` cascade ordering, `group_by` partitioning, and change-detection filters.
 
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap;
 use blaze_own::{Alloc, DropWith};
 
 use super::error::EcsError;
@@ -22,7 +22,7 @@ pub enum QueryTerm {
 /// `changed_since` filtering. Zero stored allocator bytes.
 #[blaze::linear]
 pub struct QuerySpec {
-    pub(crate) terms: CapVec<QueryTerm>,
+    pub(crate) terms: cap::Vec<QueryTerm>,
     pub(crate) cascade_rel: Option<Entity>,
     pub(crate) cascade_parent: bool,
     pub(crate) group_by_rel: Option<Entity>,
@@ -36,7 +36,7 @@ impl QuerySpec {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            terms: CapVec::new(),
+            terms: cap::Vec::new(),
             cascade_rel: None,
             cascade_parent: false,
             group_by_rel: None,
@@ -226,7 +226,7 @@ impl QuerySpec {
     /// Consume and extract the inner terms vector (for constructing a `Monitor`).
     #[inline]
     #[blaze::consumes]
-    pub(crate) fn into_parts(self) -> (CapVec<QueryTerm>, bool) {
+    pub(crate) fn into_parts(self) -> (cap::Vec<QueryTerm>, bool) {
         let Self { terms, include_prefabs, .. } = self;
         (terms, include_prefabs)
     }
@@ -252,7 +252,7 @@ impl<C: crate::guarded::Release> DropWith<C> for QuerySpec {
 #[blaze::linear]
 pub struct CachedQuery {
     spec: QuerySpec,
-    matched_tables: CapVec<TableId>,
+    matched_tables: cap::Vec<TableId>,
     last_table_count: usize,
 }
 
@@ -260,7 +260,7 @@ impl CachedQuery {
     /// Construct a new cached query wrapping `spec`.
     #[inline]
     pub const fn new(#[blaze::consumes] spec: QuerySpec) -> Self {
-        Self { spec, matched_tables: CapVec::new(), last_table_count: 0 }
+        Self { spec, matched_tables: cap::Vec::new(), last_table_count: 0 }
     }
 
     /// Access the underlying query specification.
@@ -339,8 +339,8 @@ pub struct QueryGroup {
 /// CSR-packed `group_by` query result (zero nested `Vec<Vec<T>>`, zero stored allocator bytes).
 #[blaze::linear]
 pub struct GroupedEntities {
-    pub groups: CapVec<QueryGroup>,
-    pub entities: CapVec<Entity>,
+    pub groups: cap::Vec<QueryGroup>,
+    pub entities: cap::Vec<Entity>,
 }
 
 impl GroupedEntities {

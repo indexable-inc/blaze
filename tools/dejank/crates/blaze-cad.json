@@ -221,6 +221,27 @@
         "crates/blaze-cad/src/surface.rs",
         "crates/blaze-cad/src/tests.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H520",
+      "severity": "P2",
+      "summary": "Name CAD imports in tests, examples and crate documentation. Handle test failures explicitly.",
+      "mechanism": "Replace prelude and module globs with individual symbols and check fallible camera, model and geometry test operations.",
+      "files": [
+        "crates/blaze-cad/examples/cabin.rs",
+        "crates/blaze-cad/examples/cost.rs",
+        "crates/blaze-cad/examples/hull.rs",
+        "crates/blaze-cad/examples/mirror.rs",
+        "crates/blaze-cad/examples/pbr_hero.rs",
+        "crates/blaze-cad/examples/power_cell.rs",
+        "crates/blaze-cad/examples/shared/hull_model.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ],
+      "verification": "H520 static audit only. No builds or tests ran."
     }
   ],
   "open": [

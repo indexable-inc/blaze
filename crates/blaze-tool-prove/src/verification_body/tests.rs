@@ -34,14 +34,16 @@ fn check_module<'src>(
         let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
             db.free(alloc);
         });
-        let reports = prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, alloc)
-            .expect("well-formed typed module");
+        let Ok(reports) = prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, alloc) else {
+            panic!("well-formed typed module");
+        };
         for (report, body) in zip_exact(reports.as_slice(), module.bodies) {
             assert_eq!(report.name, body.name);
         }
         check(reports.as_slice());
-        let replay = prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, alloc)
-            .expect("repeat verification with a populated proof database");
+        let Ok(replay) = prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, alloc) else {
+            panic!("repeat verification with a populated proof database");
+        };
         for (first, second) in zip_exact(reports.as_slice(), replay.as_slice()) {
             assert_eq!(first.key, second.key);
             let expected = match first.outcome {
@@ -107,8 +109,11 @@ fn cached_spec_dependency_walk_respects_the_requested_step_limit() {
             (tight, exhausted),
             (ProveBudget::DEFAULT, Outcome::Cached),
         ] {
-            let reports = prove_verification_module(&module, &mut db, budget, a).expect("valid module");
-            assert_eq!(reports.as_slice()[0].outcome, expected);
+            let Ok(reports) = prove_verification_module(&module, &mut db, budget, a) else {
+                panic!("valid module");
+            };
+            let [report] = reports.as_slice() else { panic!("expected one verification report") };
+            assert_eq!(report.outcome, expected);
             reports.drop_with(*a.alloc());
         }
     });
@@ -215,11 +220,10 @@ fn caller_cache_tracks_unfolded_definitions_and_ignores_private_proof_edits() {
             let specs: [VerificationSpecFn<'static>; 1] = [spec];
             let bodies: [VerificationBody<'static>; 2] = [proof, caller];
             let module = VerificationModule { specs: &specs, bodies: &bodies };
-            let reports = prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, a)
-                .expect("valid double module");
-            assert_eq!(reports.len(), 2);
-            let proof = reports.as_slice().first().expect("lemma report");
-            let caller = reports.as_slice().last().expect("caller report");
+            let Ok(reports) = prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, a) else {
+                panic!("valid double module");
+            };
+            let [proof, caller] = reports.as_slice() else { panic!("expected lemma and caller reports") };
             assert_eq!(proof.outcome, Outcome::Verified);
             let result = (proof.key, caller.key, caller.outcome);
             reports.drop_with(*a.alloc());
@@ -402,17 +406,20 @@ fn an_integer_cache_hit_does_not_prove_wrapping_arithmetic() {
             params: &[VerificationParam { name: "n", sort: Sort::Bv { width: 8, signed: false } }],
             ..integer
         };
-        let first = prove_verification_body(&integer, &mut db, ProveBudget::DEFAULT, a)
-            .expect("integer certificate");
+        let Ok(first) = prove_verification_body(&integer, &mut db, ProveBudget::DEFAULT, a) else {
+            panic!("integer certificate");
+        };
         assert_eq!(first.outcome, Outcome::Verified);
         let tight = ProveBudget::new(64, 17, 0);
-        let replay = prove_verification_body(&word, &mut db, tight, a)
-            .expect("bounded wrapping replay");
+        let Ok(replay) = prove_verification_body(&word, &mut db, tight, a) else {
+            panic!("bounded wrapping replay");
+        };
         assert_eq!(replay.outcome, Outcome::Unknown(
             blaze_verify::ProofHint::fuel_exhausted(64, 64, 0, 17, word.name),
         ));
-        let second = prove_verification_body(&word, &mut db, ProveBudget::DEFAULT, a)
-            .expect("check wrapping arithmetic");
+        let Ok(second) = prove_verification_body(&word, &mut db, ProveBudget::DEFAULT, a) else {
+            panic!("check wrapping arithmetic");
+        };
         assert_eq!(second.outcome, Outcome::Counterexample);
     });
 }

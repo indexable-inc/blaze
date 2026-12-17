@@ -873,9 +873,14 @@ mod tests {
     use std::net::TcpListener;
     use std::time::UNIX_EPOCH;
 
-    use super::*;
+    use super::{
+        Duration, File, Instant, MAX_SNIPPET_CHARS, PathBuf, PreviewRole, ServerReachability,
+        SystemTime, TranscriptEntry, encode_claude_project_dir, fs, invalidate_probe_cache,
+        lookup_or_probe_server, parse_claude_jsonl_tail, parse_codex_jsonl_tail, probe_cache,
+        probe_cache_key, probe_revision, read_agent_transcript_tail, record_probe_result,
+    };
 
-    fn make_temp_dir(tag: &str) -> PathBuf {
+    fn make_temp_dir(tag: &str) -> std::io::Result<PathBuf> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -884,8 +889,8 @@ mod tests {
             "blaze-agent-probe-{tag}-{}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     #[test]
@@ -1006,9 +1011,9 @@ mod tests {
     }
 
     #[test]
-    fn read_agent_transcript_tail_reads_bounded_claude_and_codex_files() {
-        let root = make_temp_dir("tail");
-        let home_str = root.to_str().expect("utf8 temp path");
+    fn read_agent_transcript_tail_reads_bounded_claude_and_codex_files() -> std::io::Result<()> {
+        let root = make_temp_dir("tail")?;
+        let Some(home_str) = root.to_str() else { panic!("non-UTF-8 temp path {root:?}") };
         let cwd = "/Volumes/Projects/demo_app";
 
         // 1. Claude transcript larger than 24 KiB verifies bounded seek + partial-line skip.
@@ -1016,22 +1021,20 @@ mod tests {
             .join(".claude")
             .join("projects")
             .join(encode_claude_project_dir(cwd));
-        fs::create_dir_all(&claude_dir).expect("create claude project dir");
+        fs::create_dir_all(&claude_dir)?;
         let claude_file = claude_dir.join("session-1.jsonl");
         {
-            let mut f = File::create(&claude_file).expect("create claude jsonl");
+            let mut f = File::create(&claude_file)?;
             for i in 0..400 {
                 writeln!(
                     f,
                     "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"padding line {i:04} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}}}"
-                )
-                .expect("write padding");
+                )?;
             }
             writeln!(
                 f,
                 "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Final Claude answer\"}}]}}}}"
-            )
-            .expect("write tail line");
+            )?;
         }
         let claude_entries = read_agent_transcript_tail("claude", cwd, home_str, 2);
         assert_eq!(claude_entries.len(), 2);
@@ -1045,7 +1048,7 @@ mod tests {
 
         // 2. Codex transcript matched by session_meta cwd.
         let codex_dir = root.join(".codex").join("sessions").join("2026/03/20");
-        fs::create_dir_all(&codex_dir).expect("create codex sessions dir");
+        fs::create_dir_all(&codex_dir)?;
         let codex_file = codex_dir.join("rollout-2026-03-20T15-42-09-test.jsonl");
         fs::write(
             &codex_file,
@@ -1057,26 +1060,25 @@ mod tests {
                 ),
                 cwd = cwd
             ),
-        )
-        .expect("write codex jsonl");
+        )?;
         let codex_entries = read_agent_transcript_tail("codex", cwd, home_str, 4);
         assert_eq!(codex_entries.len(), 2);
         assert_eq!(codex_entries[0].text, "Run tests");
         assert_eq!(codex_entries[1].text, "All green");
 
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root)
     }
 
     #[test]
-    fn probe_cache_probes_local_listener_and_invalidates_cleanly() {
+    fn probe_cache_probes_local_listener_and_invalidates_cleanly() -> std::io::Result<()> {
         assert_eq!(lookup_or_probe_server("", 22), ServerReachability::Offline);
         assert_eq!(
             lookup_or_probe_server("127.0.0.1", 0),
             ServerReachability::Offline
         );
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral tcp listener");
-        let port = listener.local_addr().expect("local addr").port();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
 
         invalidate_probe_cache();
         let rev_before = probe_revision();
@@ -1105,15 +1107,22 @@ mod tests {
 
         // An old result must not overwrite a new probe of the same host.
         let key = probe_cache_key("127.0.0.1", port);
-        let old_gen = probe_cache().lock().expect("cache")[&key].generation;
+        let old_gen = {
+            let Ok(cache) = probe_cache().lock() else { panic!("probe cache poisoned") };
+            let Some(entry) = cache.get(&key) else { panic!("probe result missing") };
+            entry.generation
+        };
         invalidate_probe_cache();
         assert_eq!(
             lookup_or_probe_server("127.0.0.1", port),
             ServerReachability::Probing
         );
         record_probe_result("127.0.0.1", port, old_gen, ServerReachability::Offline);
-        assert_ne!(probe_cache().lock().expect("cache")[&key].state, ServerReachability::Offline);
+        let Ok(cache) = probe_cache().lock() else { panic!("probe cache poisoned") };
+        let Some(entry) = cache.get(&key) else { panic!("new probe missing") };
+        assert_ne!(entry.state, ServerReachability::Offline);
 
         drop(listener);
+        Ok(())
     }
 }

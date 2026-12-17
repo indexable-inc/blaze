@@ -1369,11 +1369,16 @@ pub fn assume_hint_to_tv_inst(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AssumeAtom, AssumeHint, AssumeScope, RegMapEntry, TvAirBlock, TvAirInst, TvAirTerm,
+        TvBinOp, TvCertError, TvCertificate, TvExprId, TvExprNode, TvIntCond, TvUnOp,
+        assume_hint_to_tv_inst, emit_transval_cert, lower_atomic_cmp, verify_contract_and_lower_assumes,
+    };
+    use core::fmt::{self, Write};
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::Erased;
+    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard};
 
-    use crate::ir::VerifyLimits;
+    use crate::ir::{CmpOp, IntSort, VerifyError, VerifyIr, VerifyLimits};
 
     struct FixedStrBuf<const N: usize> {
         buf: [u8; N],
@@ -1386,7 +1391,10 @@ mod tests {
         }
 
         fn as_str(&self) -> &str {
-            core::str::from_utf8(&self.buf[..self.len]).expect("valid utf8")
+            match core::str::from_utf8(&self.buf[..self.len]) {
+                Ok(text) => text,
+                Err(error) => panic!("invalid certificate UTF-8: {error}"),
+            }
         }
     }
 
@@ -1444,8 +1452,12 @@ mod tests {
 
         let mut buf1 = FixedStrBuf::<4096>::new();
         let mut buf2 = FixedStrBuf::<4096>::new();
-        let r1 = emit_transval_cert(&cert, 4096, &mut buf1).expect("emit cert 1");
-        let r2 = emit_transval_cert(&cert, 4096, &mut buf2).expect("emit cert 2");
+        let Ok(r1) = emit_transval_cert(&cert, 4096, &mut buf1) else {
+            panic!("failed to emit cert 1");
+        };
+        let Ok(r2) = emit_transval_cert(&cert, 4096, &mut buf2) else {
+            panic!("failed to emit cert 2");
+        };
 
         assert_eq!(r1, r2);
         assert_eq!(buf1.as_str(), buf2.as_str());
@@ -1502,15 +1514,18 @@ mod tests {
     #[test]
     fn assume_hints_require_word_bounds_at_the_point_of_use() {
         let erased = Erased::new(Counting::new(TestHeap));
-        BrandedAlloc::scope(Alloc::of(&erased), |alloc| {
-            let mut ir = VerifyIr::new(VerifyLimits::SHIPPED);
-            let i = ir.add_var("i", IntSort::U64, alloc).expect("index");
-            let n = ir.add_var("n", IntSort::U64, alloc).expect("length");
-            let idx = ir.var(i, alloc).expect("i");
-            let len = ir.var(n, alloc).expect("n");
-            let one = ir.const_int(1, alloc).expect("one");
-            let plus = ir.add(len, one, alloc).expect("n + 1");
-            let minus = ir.sub(len, one, alloc).expect("n - 1");
+        let scratch = Alloc::of(&erased);
+        let built = BrandedAlloc::scope(scratch, |alloc| -> Result<(), VerifyError> {
+            let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+                v.free(alloc);
+            });
+            let i = ir.add_var("i", IntSort::U64, alloc)?;
+            let n = ir.add_var("n", IntSort::U64, alloc)?;
+            let idx = ir.var(i, alloc)?;
+            let len = ir.var(n, alloc)?;
+            let one = ir.const_int(1, alloc)?;
+            let plus = ir.add(len, one, alloc)?;
+            let minus = ir.sub(len, one, alloc)?;
             for rhs in [plus, minus] {
                 assert_eq!(
                     lower_atomic_cmp(&ir, AssumeScope::EntryRequires, CmpOp::Lt, idx, rhs),
@@ -1519,71 +1534,76 @@ mod tests {
             }
 
             // The mathematical postcondition holds, but -1 <u 1 is false.
-            let negative = ir.const_int(-1, alloc).expect("negative");
-            let body = ir.assign(i, negative, alloc).expect("assign");
-            let req = ir.lt(idx, len, alloc).expect("i < n");
-            let ens = ir.lt(idx, one, alloc).expect("i < 1");
-            let contract = ir.make_contract("set_negative", req, ens, body, alloc).expect("contract");
+            let negative = ir.const_int(-1, alloc)?;
+            let body = ir.assign(i, negative, alloc)?;
+            let req = ir.lt(idx, len, alloc)?;
+            let ens = ir.lt(idx, one, alloc)?;
+            let contract = ir.make_contract("set_negative", req, ens, body, alloc)?;
             let mut hints = [None; 2];
-            let (verdict, report) = verify_contract_and_lower_assumes(
+            let Ok((verdict, Some(report))) = verify_contract_and_lower_assumes(
                 &mut ir, &contract, alloc, &mut hints,
-            ).expect("lower");
-            assert_eq!(report.expect("proved").emitted, 1);
-            assert_eq!(hints[0].expect("entry").scope(), AssumeScope::EntryRequires);
+            ) else { panic!("expected proved contract with lowered hints") };
+            assert_eq!(report.emitted, 1);
+            assert_eq!(hints[0].map(|hint| hint.scope()), Some(AssumeScope::EntryRequires));
             assert!(hints[1].is_none());
             verdict.free(alloc);
 
-            let both = ir.and(req, req, alloc).expect("conjunction");
-            let contract = ir.make_contract("two_requires", both, ens, body, alloc).expect("contract");
+            let both = ir.and(req, req, alloc)?;
+            let contract = ir.make_contract("two_requires", both, ens, body, alloc)?;
             assert!(matches!(
                 verify_contract_and_lower_assumes(&mut ir, &contract, alloc, &mut hints[..1]),
                 Err(TvCertError::HintBufferTooSmall { limit: 1 })
             ));
             assert!(hints[0].is_none());
-            ir.free(alloc);
+            Ok(())
         });
+        assert_eq!(built, Ok(()));
         erased.inner().assert_empty();
     }
 
     #[test]
     fn verify_contract_and_lower_assumes_produces_bce_hints_and_tv_assume_inst() {
         let erased = Erased::new(Counting::new(TestHeap));
-        BrandedAlloc::scope(Alloc::of(&erased), |alloc| {
-            let mut ir = VerifyIr::new(VerifyLimits::SHIPPED);
-            let i = ir.add_var("i", IntSort::Nat, alloc).expect("var i");
-            let arr = ir.add_var("arr", IntSort::Nat, alloc).expect("var arr");
-            let e_i = ir.var(i, alloc).expect("e_i");
-            let e_len = ir.len(arr, alloc).expect("e_len");
-            let req = ir.cmp(CmpOp::Lt, e_i, e_len, alloc).expect("i < len(arr)");
-            let ens = ir.pred_true(alloc).expect("true");
-            let check = ir.index_check(e_i, e_len, 1, alloc).expect("index_check");
-            let contract =
-                ir.make_contract("safe_get", req, ens, check, alloc).expect("contract");
+        let scratch = Alloc::of(&erased);
+        let built = BrandedAlloc::scope(scratch, |alloc| -> Result<(), VerifyError> {
+            let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+                v.free(alloc);
+            });
+            let i = ir.add_var("i", IntSort::Nat, alloc)?;
+            let arr = ir.add_var("arr", IntSort::Nat, alloc)?;
+            let e_i = ir.var(i, alloc)?;
+            let e_len = ir.len(arr, alloc)?;
+            let req = ir.cmp(CmpOp::Lt, e_i, e_len, alloc)?;
+            let ens = ir.pred_true(alloc)?;
+            let check = ir.index_check(e_i, e_len, 1, alloc)?;
+            let contract = ir.make_contract("safe_get", req, ens, check, alloc)?;
 
             let mut hints: [Option<AssumeHint>; 8] = [None; 8];
 
-            let (verdict, report_opt) =
+            let Ok((verdict, report_opt)) =
                 verify_contract_and_lower_assumes(&mut ir, &contract, alloc, &mut hints)
-                    .expect("verify_contract_and_lower_assumes");
+            else { panic!("failed to lower verified contract") };
             assert!(verdict.is_proved());
-            let report = report_opt.expect("proved contract emits assume hints");
+            let Some(report) = report_opt else {
+                panic!("proved contract must emit assume hints");
+            };
             assert_eq!(report.emitted, 1);
-            let h0 = hints[0].expect("first assume hint populated");
+            let Some(h0) = hints[0] else {
+                panic!("missing first assume hint");
+            };
             assert_eq!(h0.scope(), AssumeScope::EntryRequires);
             assert_eq!(h0.atom(), AssumeAtom::IdxBelowLen { idx: i, arr });
 
             // Bridge lowered AssumeHint directly into a `BlazeSemantics.TransVal` AirInst::Assume.
             let mut tv_exprs = [TvExprNode::Const(0); 8];
             let mut tv_len = 0usize;
-            let inst = assume_hint_to_tv_inst(
+            let Ok(Some(inst)) = assume_hint_to_tv_inst(
                 &h0,
                 |v| v.0,
                 |a| a.0 + 10,
                 &mut tv_exprs,
                 &mut tv_len,
-            )
-            .expect("lower to TvAirInst")
-            .expect("atomic hint lowers");
+            ) else { panic!("expected atomic hint to lower to TvAirInst") };
             assert_eq!(inst, TvAirInst::Assume { cond: TvExprId(2) });
             assert_eq!(tv_exprs[2], TvExprNode::Cmp {
                 cond: TvIntCond::Ult,
@@ -1592,8 +1612,9 @@ mod tests {
             });
 
             verdict.free(alloc);
-            ir.free(alloc);
+            Ok(())
         });
+        assert_eq!(built, Ok(()));
         erased.inner().assert_empty();
     }
 }

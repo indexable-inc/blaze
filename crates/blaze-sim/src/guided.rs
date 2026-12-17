@@ -83,7 +83,6 @@ pub struct GuidedConfig {
 impl GuidedConfig {
     /// 10,000 cases from seed 0, 1,000 shrink runs, `Tape::MOST_CHOICES`, a corpus of 1,024
     /// tapes of 256 choices, one fresh case in 16, and `coverage_words` words of coverage.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -100,7 +99,6 @@ impl GuidedConfig {
         }
     }
 
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -109,7 +107,6 @@ impl GuidedConfig {
         self
     }
 
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -118,7 +115,6 @@ impl GuidedConfig {
         self
     }
 
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -127,7 +123,6 @@ impl GuidedConfig {
         self
     }
 
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -136,7 +131,6 @@ impl GuidedConfig {
         self
     }
 
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -145,7 +139,6 @@ impl GuidedConfig {
         self
     }
 
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -154,7 +147,6 @@ impl GuidedConfig {
         self
     }
 
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -165,7 +157,6 @@ impl GuidedConfig {
 
     /// The words of memory a phase of this config needs: a slot per corpus tape (its length,
     /// then a value and a bound per choice), the coverage seen, and the tape being proposed.
-    #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn memory_words(&self) -> Result<usize, GuidedError> {
@@ -402,7 +393,6 @@ pub struct Guided<'m> {
 impl<'m> Guided<'m> {
     /// A phase of `config` over `memory` (at least `config.memory_words()` long; its words are
     /// cleared), with an empty corpus.
-    #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn new(config: GuidedConfig, memory: &'m mut [u64]) -> Result<Guided<'m>, GuidedError> {
@@ -445,7 +435,6 @@ impl<'m> Guided<'m> {
 
     /// `new` with the corpus `bytes` hold (the form [`Guided::write_corpus`] writes), replayed
     /// first.
-    #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn with_corpus(
@@ -474,7 +463,6 @@ impl<'m> Guided<'m> {
     }
 
     /// The most choices a case of this phase may draw.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -483,7 +471,6 @@ impl<'m> Guided<'m> {
     }
 
     /// The most cases this phase proposes: its cases, its shrink runs and the final run.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -492,7 +479,6 @@ impl<'m> Guided<'m> {
     }
 
     /// Tapes the corpus holds now.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -502,7 +488,6 @@ impl<'m> Guided<'m> {
 
     /// The case to run next, or the verdict once the phase is done. Called again before `ran`,
     /// it proposes the same case.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn next(&mut self) -> Next<'_> {
         if !self.ready && matches!(self.stage, Stage::Replay { .. } | Stage::Guide) {
@@ -530,7 +515,6 @@ impl<'m> Guided<'m> {
 
     /// What the case `next` proposed drew, how it ended, and what it covered (`coverage_words`
     /// words; read only before a failure: a shrink's cases are judged by their end alone).
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn ran(
         &mut self,
@@ -646,7 +630,6 @@ impl<'m> Guided<'m> {
 
     /// The length of the corpus's bytes: the form word, the count, and per tape its length and
     /// values.
-    #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn corpus_bytes(&self) -> usize {
@@ -660,7 +643,6 @@ impl<'m> Guided<'m> {
     /// The corpus as bytes into `out`: [`CORPUS_FORM`], the count of tapes, then each tape,
     /// oldest first, as its length and its values, every word little-endian. Gives the bytes
     /// written.
-    #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn write_corpus(&self, out: &mut [u8]) -> Result<usize, CorpusError> {

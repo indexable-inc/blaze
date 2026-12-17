@@ -41,7 +41,7 @@ use blaze_comptime::types::{
     StructRepr, SynthesizedStructKey, TextSpan, TypeExprKind, TypeKey, TypeSynthesisError,
     is_rust_keyword, validate_ident,
 };
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap;
 use blaze_own::{
     Alloc, AllocFailure, DropWith, LinearGuard, Refused, TextHead, swap_linear,
 };
@@ -404,8 +404,8 @@ pub enum EcsQueryClause {
 
 /// Flat, zero-stored-allocator AST parsed from a Flecs 4.2 query DSL string.
 pub struct EcsQueryAst<'a> {
-    terms: CapVec<EcsQueryTerm<'a>>,
-    clauses: CapVec<EcsQueryClause>,
+    terms: cap::Vec<EcsQueryTerm<'a>>,
+    clauses: cap::Vec<EcsQueryClause>,
     group_by_rel: Option<&'a str>,
     order_by_comp: Option<&'a str>,
 }
@@ -425,8 +425,8 @@ impl<'a> EcsQueryAst<'a> {
     #[inline]
     fn empty() -> Self {
         Self {
-            terms: CapVec::new(),
-            clauses: CapVec::new(),
+            terms: cap::Vec::new(),
+            clauses: cap::Vec::new(),
             group_by_rel: None,
             order_by_comp: None,
         }
@@ -1231,7 +1231,7 @@ fn span_text(text: &[u8], span: TextSpan) -> &str {
     text.get(lo..hi).and_then(|bytes| core::str::from_utf8(bytes).ok()).unwrap_or("")
 }
 
-fn intern_text(text: &mut CapVec<u8>, s: &str) -> Result<TextSpan, EcsQueryError>
+fn intern_text(text: &mut cap::Vec<u8>, s: &str) -> Result<TextSpan, EcsQueryError>
 using alloc: Alloc<'_> {
     let Ok(start) = u32::try_from(text.len()) else {
         return Err(EcsQueryError::AllocFailed);
@@ -1248,9 +1248,9 @@ using alloc: Alloc<'_> {
 /// named entities for compile-time validation and `Type::struct_from` row synthesis.
 pub struct EcsSchema {
     by_name: blaze_own::cap::BTreeMap<TypeKey, usize>,
-    names: CapVec<TextSpan>,
-    kinds: CapVec<EcsItemKind>,
-    text: CapVec<u8>,
+    names: cap::Vec<TextSpan>,
+    kinds: cap::Vec<EcsItemKind>,
+    text: cap::Vec<u8>,
 }
 
 impl fmt::Debug for EcsSchema {
@@ -1270,7 +1270,7 @@ impl EcsSchema {
     /// Create an empty schema with zero allocations.
     #[inline]
     pub const fn new() -> Self {
-        Self { by_name: blaze_own::cap::BTreeMap::new(), names: CapVec::new(), kinds: CapVec::new(), text: CapVec::new() }
+        Self { by_name: blaze_own::cap::BTreeMap::new(), names: cap::Vec::new(), kinds: cap::Vec::new(), text: cap::Vec::new() }
     }
 
     /// Create a schema pre-populated with Flecs 4.2 built-in relations and traits
@@ -1569,9 +1569,9 @@ fn subject_binding_depth(subject: TermSubject<'_>, vars: &[BoundVar<'_>]) -> Opt
 
 fn collect_bound_vars<'a>(
     ast: &EcsQueryAst<'a>,
-) -> Result<CapVec<BoundVar<'a>>, EcsQueryError>
+) -> Result<cap::Vec<BoundVar<'a>>, EcsQueryError>
 using alloc: Alloc<'_> {
-    let mut vars = query_guard(CapVec::<BoundVar<'a>>::new(), alloc);
+    let mut vars = query_guard(cap::Vec::<BoundVar<'a>>::new(), alloc);
 
     // Fixed-point binding over positive required (`And`) pairs: `$this` is depth 0; any pair
     // anchored at depth `d` binds its `$var` slots at depth `d + 1`.
@@ -1634,7 +1634,7 @@ using alloc: Alloc<'_> {
 
     let bound_vars = query_guard(collect_bound_vars(ast)?, alloc);
 
-    let mut accesses = query_guard(CapVec::<AccessRecord<'_>>::new(), alloc);
+    let mut accesses = query_guard(cap::Vec::<AccessRecord<'_>>::new(), alloc);
 
     let mut cascade_rel: Option<&str> = None;
 
@@ -1872,9 +1872,9 @@ using alloc: Alloc<'_> {
 
     let bound_vars = query_guard(collect_bound_vars(ast)?, alloc);
 
-    let mut name_buf = query_guard(CapVec::<u8>::new(), alloc);
-    let mut planned = query_guard(CapVec::<PlannedRowField>::new(), alloc);
-    let mut seen_comp_fields = query_guard(CapVec::<(TermSubject<'_>, &str)>::new(), alloc);
+    let mut name_buf = query_guard(cap::Vec::<u8>::new(), alloc);
+    let mut planned = query_guard(cap::Vec::<PlannedRowField>::new(), alloc);
+    let mut seen_comp_fields = query_guard(cap::Vec::<(TermSubject<'_>, &str)>::new(), alloc);
 
     // Phase 1 (read-only wrt `arena`): collect all field names and kinds, validate identifiers
     // and pairwise field-name uniqueness BEFORE touching `arena`.
@@ -1961,7 +1961,7 @@ using alloc: Alloc<'_> {
 
     // Phase 2: all validation passed — materialize field types into `arena` and synthesize via
     // `ComptimeTypeArena::struct_from` (`Type::struct_from`).
-    let mut descs = query_guard(CapVec::<ComptimeFieldDesc<'_>>::new(), alloc);
+    let mut descs = query_guard(cap::Vec::<ComptimeFieldDesc<'_>>::new(), alloc);
 
     let mut entity_ty: Option<ComptimeType> = None;
     for field in planned.as_slice() {
@@ -2010,7 +2010,7 @@ using alloc: Alloc<'_> {
 }
 
 fn push_component_field_name(
-    out: &mut CapVec<u8>,
+    out: &mut cap::Vec<u8>,
     subject: TermSubject<'_>,
     comp_name: &str,
 ) -> Result<(), EcsQueryError>
@@ -2041,7 +2041,7 @@ using alloc: Alloc<'_> {
     if matches!(written, "crate" | "self" | "Self" | "super" | "_") {
         out.try_extend_from_slice(b"_comp")?;
     } else if is_rust_keyword(written) {
-        let mut tmp = query_guard(CapVec::<u8>::new(), alloc);
+        let mut tmp = query_guard(cap::Vec::<u8>::new(), alloc);
         tmp.try_extend_from_slice(b"r#")?;
         tmp.try_extend_from_slice(written.as_bytes())?;
         out.truncate(start);
@@ -2051,7 +2051,7 @@ using alloc: Alloc<'_> {
 }
 
 fn push_escaped_ident(
-    out: &mut CapVec<u8>,
+    out: &mut cap::Vec<u8>,
     ident: &str,
     unescapable_suffix: &str,
 ) -> Result<(), EcsQueryError>
@@ -2068,7 +2068,7 @@ using alloc: Alloc<'_> {
     Ok(())
 }
 
-fn push_snake_bytes(out: &mut CapVec<u8>, s: &str) -> Result<(), EcsQueryError>
+fn push_snake_bytes(out: &mut cap::Vec<u8>, s: &str) -> Result<(), EcsQueryError>
 using alloc: Alloc<'_> {
     let bytes = s.as_bytes();
     let mut prev: Option<u8> = None;
@@ -2098,7 +2098,7 @@ using alloc: Alloc<'_> {
 pub fn format_ecs_row_type(
     arena: &ComptimeTypeArena,
     ty: ComptimeType,
-    out: &mut CapVec<u8>,
+    out: &mut cap::Vec<u8>,
 ) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
     format_row_type_bounded(arena, ty, out, 0)
@@ -2107,7 +2107,7 @@ using alloc: Alloc<'_> {
 fn format_row_type_bounded(
     arena: &ComptimeTypeArena,
     ty: ComptimeType,
-    out: &mut CapVec<u8>,
+    out: &mut cap::Vec<u8>,
     depth: usize,
 ) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
@@ -2182,7 +2182,7 @@ using alloc: Alloc<'_> {
     }
 }
 
-fn push_u64_decimal(out: &mut CapVec<u8>, mut v: u64) -> Result<(), AllocFailure>
+fn push_u64_decimal(out: &mut cap::Vec<u8>, mut v: u64) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
     let mut digits = [0u8; 20];
     let mut len = 0usize;
@@ -2256,10 +2256,10 @@ pub struct PlanStep {
 
 /// Cost-ordered, zero-stored-allocator query plan produced by [`plan_ecs_query`].
 pub struct EcsQueryPlan {
-    steps: CapVec<PlanStep>,
+    steps: cap::Vec<PlanStep>,
     cascade_rel: Option<TextSpan>,
-    var_names: CapVec<TextSpan>,
-    text: CapVec<u8>,
+    var_names: cap::Vec<TextSpan>,
+    text: cap::Vec<u8>,
 }
 
 impl fmt::Debug for EcsQueryPlan {
@@ -2276,10 +2276,10 @@ impl EcsQueryPlan {
     #[inline]
     fn empty() -> Self {
         Self {
-            steps: CapVec::new(),
+            steps: cap::Vec::new(),
             cascade_rel: None,
-            var_names: CapVec::new(),
-            text: CapVec::new(),
+            var_names: cap::Vec::new(),
+            text: cap::Vec::new(),
         }
     }
 
@@ -2654,11 +2654,11 @@ struct CompiledAccess {
 /// via [`World::exec_compiled_query`] with zero runtime DSL parsing.
 #[blaze::linear]
 pub struct CompiledEcsQuery {
-    steps: CapVec<CompiledStep>,
-    or_branches: CapVec<CompiledBranch>,
-    accesses: CapVec<CompiledAccess>,
-    var_names: CapVec<TextSpan>,
-    var_text: CapVec<u8>,
+    steps: cap::Vec<CompiledStep>,
+    or_branches: cap::Vec<CompiledBranch>,
+    accesses: cap::Vec<CompiledAccess>,
+    var_names: cap::Vec<TextSpan>,
+    var_text: cap::Vec<u8>,
     traversed_slot_count: u16,
     cascade_rel: Option<Entity>,
     group_by_rel: Option<Entity>,
@@ -2686,11 +2686,11 @@ impl CompiledEcsQuery {
     #[inline]
     fn empty() -> Self {
         Self {
-            steps: CapVec::new(),
-            or_branches: CapVec::new(),
-            accesses: CapVec::new(),
-            var_names: CapVec::new(),
-            var_text: CapVec::new(),
+            steps: cap::Vec::new(),
+            or_branches: cap::Vec::new(),
+            accesses: cap::Vec::new(),
+            var_names: cap::Vec::new(),
+            var_text: cap::Vec::new(),
             traversed_slot_count: 0,
             cascade_rel: None,
             group_by_rel: None,
@@ -2800,7 +2800,7 @@ impl<C: crate::guarded::Release> DropWith<C> for CompiledEcsQuery {
 #[blaze::linear]
 pub struct CachedDslQuery {
     compiled: CompiledEcsQuery,
-    matched_tables: CapVec<TableId>,
+    matched_tables: cap::Vec<TableId>,
     last_table_count: usize,
     /// None for an explicit baseline, otherwise the timeline of the last execution.
     restore_epoch: Option<u64>,
@@ -3692,7 +3692,7 @@ impl<'a> World<'a> {
         let mut cached = query_guard(
             CachedDslQuery {
                 compiled,
-                matched_tables: CapVec::new(),
+                matched_tables: cap::Vec::new(),
                 last_table_count: 0,
                 restore_epoch: Some(self.restore_epoch),
                 last_exec_tick: 0,
@@ -3775,15 +3775,15 @@ impl<'a> World<'a> {
         let trav_count = usize::from(compiled.traversed_slot_count);
 
         let mut depths = query_guard(blaze_own::cap::BTreeMap::new(), alloc);
-        let mut matched_rows = query_guard(CapVec::<MatchedRow>::new(), alloc);
-        let mut matched_vars = query_guard(CapVec::<Entity>::new(), alloc);
-        let mut matched_traversed = query_guard(CapVec::<Entity>::new(), alloc);
+        let mut matched_rows = query_guard(cap::Vec::<MatchedRow>::new(), alloc);
+        let mut matched_vars = query_guard(cap::Vec::<Entity>::new(), alloc);
+        let mut matched_traversed = query_guard(cap::Vec::<Entity>::new(), alloc);
 
         // Reusable flat scratch buffers for candidate variable/traversal frames per entity.
-        let mut cur_vars = query_guard(CapVec::<Entity>::new(), alloc);
-        let mut next_vars = query_guard(CapVec::<Entity>::new(), alloc);
-        let mut cur_trav = query_guard(CapVec::<Entity>::new(), alloc);
-        let mut next_trav = query_guard(CapVec::<Entity>::new(), alloc);
+        let mut cur_vars = query_guard(cap::Vec::<Entity>::new(), alloc);
+        let mut next_vars = query_guard(cap::Vec::<Entity>::new(), alloc);
+        let mut cur_trav = query_guard(cap::Vec::<Entity>::new(), alloc);
+        let mut next_trav = query_guard(cap::Vec::<Entity>::new(), alloc);
 
         let wildcard = self.wildcard();
         let prefab_tag = self.prefab();
@@ -4424,8 +4424,8 @@ fn eval_bind_pair_step(
     binding: PairBinding,
     max_emit: usize,
     (frame_v, frame_t): (&[Entity], &[Entity]),
-    next_vars: &mut CapVec<Entity>,
-    next_trav: &mut CapVec<Entity>,
+    next_vars: &mut cap::Vec<Entity>,
+    next_trav: &mut cap::Vec<Entity>,
 ) -> Result<usize, EcsQueryError>
 using alloc: Alloc<'_> {
     let PairBinding { rel: rel_elem, target: target_elem, any_only, rel_is_sparse } = binding;
@@ -4543,7 +4543,7 @@ fn find_component_up(
     include_self: bool,
 ) -> Result<Option<Entity>, EcsQueryError>
 using alloc: Alloc<'_> {
-    let mut queue = query_guard(CapVec::<Entity>::new(), alloc);
+    let mut queue = query_guard(cap::Vec::<Entity>::new(), alloc);
     let mut visited = query_guard(blaze_own::cap::BTreeSet::new(), alloc);
     visited.try_insert(start).map_err(|r| EcsError::Alloc(r.why))?;
     queue.try_push(start)?;
@@ -4587,7 +4587,7 @@ using alloc: Alloc<'_> {
 #[cfg(test)]
 mod tests {
     use blaze_comptime::types::{ComptimeTypeArena, FieldVis, TypeExprKind};
-    use blaze_own::cap::Vec as CapVec;
+    use blaze_own::cap;
     use blaze_own::{Alloc, LinearGuard, testing::heap};
 
     use super::{
@@ -4741,7 +4741,7 @@ mod tests {
             assert_eq!(arena.str_at(fields[3].name), "parent");
             assert!(matches!(arena.kind_of(fields[3].ty), Some(TypeExprKind::Named { .. })));
 
-            let mut buf = query_guard(CapVec::<u8>::new(), alloc);
+            let mut buf = query_guard(cap::Vec::<u8>::new(), alloc);
             format_ecs_row_type(&arena, row1.row_ty, &mut buf)?;
             assert_eq!(
                 buf.as_slice(),
@@ -5230,7 +5230,7 @@ mod tests {
                 a,
             );
 
-            let mut groups = query_guard(CapVec::<Option<Entity>>::new(), a);
+            let mut groups = query_guard(cap::Vec::<Option<Entity>>::new(), a);
             let first = world
                 .exec_cached_dsl_query(&mut cached, |row| {
                     groups.try_push(row.group_id()).map_err(|r| EcsError::Alloc(r.why))?;

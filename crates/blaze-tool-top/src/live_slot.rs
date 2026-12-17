@@ -90,7 +90,7 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Bytes, Frame, LiveDirectory, LiveSlot, Path, SLOT_BYTES, scan_and_reap_live_slots};
     use core::fmt::Write as _;
     use blaze_screen::{LIVE_FLAG_JIT, LiveKind};
     use blaze_tool_rt::monitor::{with_live_slot_lock, write_slot_file};
@@ -100,19 +100,19 @@ mod tests {
     #[test]
     fn scan_and_reap_keeps_live_self_and_reaps_dead_and_mismatched_slots() {
         let io = Io::simulated(SimWorld::new(71, Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
-        let fs = io.need_fs().expect("fs");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("root context") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
         let vars = bstd::env::Vars::from_pairs_in(
             &[("BLAZE_HOME", "/blaze-home")],
             blaze_own::testing::heap().shared(),
         );
         let env = bstd::env::Env::from_vars(vars);
-        let directory = LiveDirectory::open(&cx, &fs, Some(&env)).expect("live dir");
+        let Ok(directory) = LiveDirectory::open(&cx, &fs, Some(&env)) else { panic!("live dir") };
         let dir = directory.dir();
-        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other) else { panic!("frame") };
         let erased = blaze_own::Erased::new(&frame);
         let scan = || scan_and_reap_live_slots(&cx, &directory, &frame, erased.handle());
-        let (initial, reaped) = scan().expect("initial scan");
+        let Ok((initial, reaped)) = scan() else { panic!("initial scan") };
         assert!(initial.is_empty());
         assert_eq!(reaped, 0);
 
@@ -133,7 +133,7 @@ mod tests {
         live_slot.set_target("blaze-cli");
         live_slot.set_phase("emit");
         let mut self_name = blaze_screen::LineBuf::<32>::new();
-        write!(self_name, "{self_pid}.slot").expect("PID fits");
+        assert!(write!(self_name, "{self_pid}.slot").is_ok(), "PID fits");
         for (invalid, pid) in [
             ("nested/1.slot", 1), ("0.slot", 0), ("+1.slot", 1), ("01.slot", 1),
             ("2147483648.slot", 2_147_483_648), ("1.slot", 2),
@@ -144,7 +144,7 @@ mod tests {
         let mut invalid = live_slot;
         invalid.set_target("bad\x1b[31m");
         assert!(write_slot_file(&cx, dir, self_name.as_str(), &invalid).is_err());
-        write_slot_file(&cx, dir, self_name.as_str(), &live_slot).expect("write self slot");
+        assert!(write_slot_file(&cx, dir, self_name.as_str(), &live_slot).is_ok(), "write self slot");
 
         // A new publisher won the race after the scan read the old bytes.
         // The reaper must leave the replacement available for the next scan.
@@ -152,13 +152,13 @@ mod tests {
         old.started_ms = 999;
         let mut original = [0u8; SLOT_BYTES];
         old.encode(&mut original);
-        let rel = Path::new(self_name.as_str()).expect("slot path");
+        let Ok(rel) = Path::new(self_name.as_str()) else { panic!("slot path") };
         let mut raw = Bytes::new_in(&frame, "slot recheck");
-        assert!(!directory.reap_if_unchanged(&cx, &rel, &original, &mut raw).expect("changed slot"));
-        with_live_slot_lock(&cx, dir, |_| {
+        assert!(matches!(directory.reap_if_unchanged(&cx, &rel, &original, &mut raw), Ok(false)));
+        let Ok(()) = with_live_slot_lock(&cx, dir, |_| {
             assert!(write_slot_file(&cx, dir, self_name.as_str(), &old).is_err());
             Ok(())
-        }).expect("reaper excludes publisher");
+        }) else { panic!("reaper excludes publisher") };
 
         // 2. Dead / impossible PID slot -> must be reaped.
         let dead_slot = LiveSlot {
@@ -166,33 +166,33 @@ mod tests {
             kind: LiveKind::Check,
             ..LiveSlot::EMPTY
         };
-        write_slot_file(&cx, dir, "2147483647.slot", &dead_slot).expect("write dead slot");
+        assert!(write_slot_file(&cx, dir, "2147483647.slot", &dead_slot).is_ok(), "write dead slot");
 
-        let (found, reaped) = scan().expect("scan");
+        let Ok((found, reaped)) = scan() else { panic!("scan") };
         assert!(matches!(found.as_slice(), [slot] if slot.pid == self_pid && slot.target_str() == "blaze-cli"));
         assert_eq!(reaped, 1);
 
         // Second scan sees zero stale slots left to reap.
-        let (found2, reaped2) = scan().expect("scan");
+        let Ok((found2, reaped2)) = scan() else { panic!("scan") };
         assert_eq!(found2.len(), 1);
         assert_eq!(reaped2, 0);
 
         if self_start != 0 {
             live_slot.start_time_ns = if self_start == 1 { 2 } else { 1 };
-            write_slot_file(&cx, dir, self_name.as_str(), &live_slot).expect("write reused slot");
-            let (remaining, count) = scan().expect("scan");
+            assert!(write_slot_file(&cx, dir, self_name.as_str(), &live_slot).is_ok(), "write reused slot");
+            let Ok((remaining, count)) = scan() else { panic!("scan") };
             assert!(remaining.is_empty());
             assert_eq!(count, 1);
         }
 
-        let corrupt = Path::new("2147483647.slot").expect("path");
+        let Ok(corrupt) = Path::new("2147483647.slot") else { panic!("path") };
         let mut encoded = [0u8; SLOT_BYTES];
         dead_slot.encode(&mut encoded);
         let mut oversized = [0u8; SLOT_BYTES + 1];
         oversized[..SLOT_BYTES].copy_from_slice(&encoded);
         for bytes in [&b"bad"[..], oversized.as_slice()] {
-            dir.publish_unsynced(&cx, &corrupt, Content::bytes(bytes), Unsynced::No)
-                .expect("write corrupt slot");
+            assert!(dir.publish_unsynced(&cx, &corrupt, Content::bytes(bytes), Unsynced::No).is_ok(),
+                "write corrupt slot");
             assert!(scan().is_err());
             assert!(scan().is_err());
         }

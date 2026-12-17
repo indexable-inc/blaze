@@ -9,11 +9,7 @@
 #[cfg(target_os = "macos")]
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
-use core::ffi::c_void;
-#[cfg(target_os = "macos")]
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use core::ptr::NonNull;
 
 #[cfg(target_os = "macos")]
 use blaze_ui::shaders::GlyphInst;
@@ -131,7 +127,9 @@ fn parse_svg_dims(svg: &str) -> Option<(u32, u32)> {
 
 #[cfg(target_os = "macos")]
 mod mac_imageio {
-    use super::*;
+    use super::IMAGE_ATLAS_SIZE;
+    use core::ffi::c_void;
+    use core::ptr::NonNull;
 
     pub(super) use objc2_core_foundation::{
         CFAttributedString, CFBoolean, CFData, CFDictionary, CFNumber, CFRange, CFRetained,
@@ -470,14 +468,14 @@ mod mac_imageio {
 
 #[cfg(target_os = "macos")]
 fn decode_cg_image_dims(bytes: &[u8]) -> Option<(u32, u32)> {
-    use mac_imageio::*;
+    use mac_imageio::ImageSource;
     let src = ImageSource::from_bytes(bytes)?;
     src.frame_dims(0)
 }
 
 #[cfg(target_os = "macos")]
 fn read_frame_delay_ms(src: &mac_imageio::ImageSource, idx: usize) -> u64 {
-    use mac_imageio::*;
+    use mac_imageio::{CFDictionary, CFNumber, cf_dict_get};
     let Some(dict) = src.frame_properties(idx) else {
         return 83;
     };
@@ -506,7 +504,7 @@ fn decode_frame_rgba(
     dst_w: usize,
     dst_h: usize,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGContext, CGInterpolationQuality, cg_rect, cg_size};
     let img = src.frame_image(frame_idx)?;
     let (width, height) = cg_size(dst_w, dst_h)?;
     with_rgba_bitmap(dst_w, dst_h, |ctx| {
@@ -544,7 +542,7 @@ fn apply_circle_mask_rgba(rgba: &mut [u8], w: usize, h: usize) {
 /// natively via CoreGraphics + CoreText at Retina resolution (`dst_w x dst_h`).
 #[cfg(target_os = "macos")]
 fn decode_svg_rgba(path: &Path, dst_w: usize, dst_h: usize) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGContext, CGLineCap, CGLineJoin, cg_rect, cg_size};
     let svg = String::from_utf8(read_image(path)?).ok()?;
     if dst_w == 0 || dst_h == 0 {
         return None;
@@ -837,7 +835,7 @@ fn draw_svg_text(
     col: [f64; 4],
     anchor: &str,
 ) {
-    use mac_imageio::*;
+    use mac_imageio::{CGColor, CGContext, FontSpec, LineStyle, draw_ct_line, make_ct_font, make_ct_line};
     let Some(font) = make_ct_font(FontSpec::Ui { bold }, px_size) else {
         return;
     };
@@ -867,7 +865,7 @@ fn trace_svg_path(
     sy: f64,
     dst_h: f64,
 ) {
-    use mac_imageio::*;
+    use mac_imageio::CGContext;
     CGContext::begin_path(Some(ctx));
     let bytes = d.as_bytes();
     let len = bytes.len();
@@ -1421,7 +1419,7 @@ impl ImageAtlas {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::*;
+    use super::{ImageAtlas, ImageQuad, Path, probe_image_size};
 
     #[test]
     fn decodes_animated_gif_and_avif_and_svg_chart() {
@@ -1489,7 +1487,7 @@ mod tests {
 /// straight-RGBA8 Retina bitmap using CoreText + Apple Color Emoji cascade.
 #[cfg(target_os = "macos")]
 pub(crate) fn rasterize_coretext_rgba(text: &str, w_px: usize, h_px: usize) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGColor, FontSpec, LineStyle, MeasuredLine, cg_size, make_ct_font, make_ct_line};
     if text.is_empty() || w_px == 0 || h_px == 0 {
         return None;
     }
@@ -1517,7 +1515,7 @@ fn render_centered_line(
     h_px: usize,
     measured: Option<mac_imageio::MeasuredLine>,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGContext, cg_size, draw_ct_line};
     let (width, height) = cg_size(w_px, h_px)?;
     with_rgba_bitmap(w_px, h_px, |ctx| {
         CGContext::set_should_antialias(Some(ctx), true);
@@ -1544,7 +1542,7 @@ pub(crate) fn rasterize_custom_font_glyph_rgba(
     h_px: usize,
     tint: Option<[u8; 4]>,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGColor, FontSpec, LineStyle, MeasuredLine, cg_size, make_ct_font, make_ct_line};
     if w_px == 0 || h_px == 0 {
         return None;
     }
@@ -1594,7 +1592,7 @@ pub(crate) fn rasterize_png_bytes_rgba(
     w_px: usize,
     h_px: usize,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGContext, CGImage, CGInterpolationQuality, ImageSource, cg_rect, cg_size};
     if png_bytes.is_empty() || w_px == 0 || h_px == 0 {
         return None;
     }
@@ -1630,7 +1628,7 @@ pub(crate) fn shape_and_raster_ligature_alpha(
     h: usize,
     baseline: f64,
 ) -> Option<Vec<u8>> {
-    use mac_imageio::*;
+    use mac_imageio::{CGContext, LineStyle, ct_line_glyph_ids, draw_ct_line, make_ct_line};
     if text.is_empty() || w == 0 || h == 0 {
         return None;
     }

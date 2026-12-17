@@ -6046,7 +6046,15 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CompletionKind, Editor, LiveHint, collect_path_completions, completed_words,
+        is_known_command_prefix, parse_history_jsonl_line, parse_nuon_abbreviations,
+        remote_insert, shell_quote_if_needed, token_start_offset,
+    };
+    use blaze_own::Alloc;
+    use blaze_sh::lex::HighlightSpan;
+    use blaze_sh::{EngineState, Value};
+    use std::fs;
 
     #[test]
     fn history_rejects_invalid_fields_and_keeps_unsigned_durations() {
@@ -6058,9 +6066,9 @@ mod tests {
         ] {
             assert!(parse_history_jsonl_line(bad).is_none());
         }
-        let entry = parse_history_jsonl_line(
+        let Some(entry) = parse_history_jsonl_line(
             r#"{"cmd":"x","dur":18446744073709551615,"branch":null,"future":true}"#,
-        ).unwrap();
+        ) else { panic!("valid history entry rejected") };
         assert_eq!(entry.duration_ms, u64::MAX);
     }
 
@@ -6071,7 +6079,9 @@ mod tests {
             "001", "1..3", "..7", "..-1", "1kb", "true", "false", "null", "nothing",
         ] {
             let src = shell_quote_if_needed(raw);
-            let tokens = blaze_sh::lex::tokenize(&src, blaze_own::testing::heap().alloc()).unwrap();
+            let Ok(tokens) = blaze_sh::lex::tokenize(&src, blaze_own::testing::heap().alloc()) else {
+                panic!("failed to tokenize quoted text {src:?}");
+            };
             assert_eq!(tokens.as_slice().len(), 2);
             assert!(matches!(
                 tokens.as_slice().first().map(|token| &token.kind),
@@ -6133,7 +6143,9 @@ mod tests {
         ed.path_bins = Some(Vec::new());
         let start = token_start_offset(&ed.text);
         let items = ed.compute_completions(&state, &[], start, "ech");
-        let index = items.iter().position(|item| item.insert == "echo").unwrap();
+        let Some(index) = items.iter().position(|item| item.insert == "echo") else {
+            panic!("missing echo completion");
+        };
         ed.set_completions(start, items);
         ed.cursor = "echo ".len() + 1;
         assert!(!ed.apply_completion(index));
@@ -6166,9 +6178,13 @@ mod tests {
     fn blaze_completion_keeps_the_remote_trigger_and_unicode_prefix() {
         let mut ed = Editor::new();
         ed.set_text_initial("echo 雪 | blaze run github:org/to".to_owned());
-        let ctx = blaze_cli_spec::remote::detect_remote_context(&ed.text, Alloc::global()).unwrap();
+        let Some(ctx) = blaze_cli_spec::remote::detect_remote_context(&ed.text, Alloc::global()) else {
+            panic!("missing remote context");
+        };
         let start = token_start_offset(&ed.text);
-        let insert = remote_insert(&ed.text, start, &ctx, "org/tool".to_owned()).unwrap();
+        let Some(insert) = remote_insert(&ed.text, start, &ctx, "org/tool".to_owned()) else {
+            panic!("invalid remote insertion range");
+        };
         let item = CompletionKind::RemoteRepo.matched(
             insert, String::new(), String::new(), Vec::new(),
         );
@@ -6227,7 +6243,9 @@ mod tests {
         let mut ed = Editor::new();
         ed.set_text_initial("blaze -p '雪 | 空' profile gc 字".to_owned());
         ed.cursor -= 1;
-        let LiveHint::Signature { signature, anchor_byte, flags, .. } = ed.live_inline_hint().unwrap();
+        let Some(LiveHint::Signature { signature, anchor_byte, flags, .. }) = ed.live_inline_hint() else {
+            panic!("missing inline signature");
+        };
         assert_eq!(anchor_byte, "blaze -p '雪 | 空' profile gc ".len());
         assert!(signature.starts_with("blaze profile gc "));
         assert!(flags.iter().any(|(flag, _)| flag == "--dry-run"));
@@ -6337,24 +6355,27 @@ mod tests {
     }
 
     #[test]
-    fn tab_completion_auto_completes_common_dir_prefix_and_populates_fs_meta() {
+    fn tab_completion_auto_completes_common_dir_prefix_and_populates_fs_meta() -> std::io::Result<()> {
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_nanos();
         let root = std::env::temp_dir().join(format!("blaze-tab-lcp-{}-{nanos}", std::process::id()));
         let vol = root.join("Volumes");
         let proj = vol.join("Projects");
         let blaze_a = proj.join("blaze");
         let blaze_b = proj.join("blaze-shell-1124");
         let sample_file = proj.join("notes.txt");
-        fs::create_dir_all(&blaze_a).unwrap();
-        fs::create_dir_all(&blaze_b).unwrap();
-        fs::write(&sample_file, "hello world").unwrap();
+        fs::create_dir_all(&blaze_a)?;
+        fs::create_dir_all(&blaze_b)?;
+        fs::write(&sample_file, "hello world")?;
 
         let state = EngineState::new(&root.to_string_lossy(), &[], blaze_own::testing::heap().alloc());
         let mut ed = Editor::new();
         // Seed zoxide with multiple descendants under `<root>/Volumes/Projects/...` + an unrelated path.
-        let now = i64::try_from(nanos).unwrap();
+        let now = i64::try_from(nanos).map_err(std::io::Error::other)?;
         ed.zoxide.record_visit(&ed.local_host, &proj.to_string_lossy(), now);
         ed.zoxide.record_visit(&ed.local_host, &blaze_a.to_string_lossy(), now);
         ed.zoxide.record_visit(&ed.local_host, &blaze_b.to_string_lossy(), now);
@@ -6382,8 +6403,12 @@ mod tests {
         // 4. File completions carry mtime_ns and exact size_bytes for heatmap + size bars.
         let mut file_hits = Vec::new();
         collect_path_completions(&proj.to_string_lossy(), "not", false, &mut file_hits);
-        let note = file_hits.iter().find(|(_, it)| it.label == "notes.txt").expect("notes.txt found");
-        let meta = note.1.fs_meta.as_ref().expect("fs_meta populated");
+        let Some(note) = file_hits.iter().find(|(_, it)| it.label == "notes.txt") else {
+            panic!("missing notes.txt completion");
+        };
+        let Some(meta) = note.1.fs_meta.as_ref() else {
+            panic!("missing file metadata");
+        };
         assert_eq!(meta.size_bytes, Some(11));
         assert!(meta.mtime_ns.is_some());
 
@@ -6391,9 +6416,9 @@ mod tests {
         // `ruff/`, `tokio/`) must beat distant zoxide `/Volumes/Projects/andrewgazelka/rgb` and
         // expand immediately on first Tab!
         let big = root.join("big-repos");
-        fs::create_dir_all(big.join("ripgrep")).unwrap();
-        fs::create_dir_all(big.join("ruff")).unwrap();
-        fs::create_dir_all(big.join("tokio")).unwrap();
+        fs::create_dir_all(big.join("ripgrep"))?;
+        fs::create_dir_all(big.join("ruff"))?;
+        fs::create_dir_all(big.join("tokio"))?;
         let big_state = EngineState::new(&big.to_string_lossy(), &[], blaze_own::testing::heap().alloc());
         ed.zoxide.record_visit(&ed.local_host, "/Volumes/Projects/andrewgazelka/rgb", now);
         ed.set_text_initial("cd rg".to_owned());
@@ -6401,7 +6426,7 @@ mod tests {
         assert_eq!(ed.text, "cd ripgrep/");
         assert!(ed.completions.is_empty());
 
-        let _ = fs::remove_dir_all(&root);
+        fs::remove_dir_all(&root)
     }
 
     #[test]
@@ -6445,8 +6470,9 @@ mod tests {
         ed.set_text_initial("git add".to_owned());
         ed.refresh_assist(&state, &[], false);
         assert!(ed.completions.is_empty());
-        match ed.live_inline_hint().expect("git add signature") {
-            LiveHint::Signature { signature, about, flags, .. } => {
+        match ed.live_inline_hint() {
+            None => panic!("missing git add signature"),
+            Some(LiveHint::Signature { signature, about, flags, .. }) => {
                 assert!(signature.starts_with("git add"));
                 assert!(about.contains("Stage"));
                 assert!(flags.iter().any(|(f, _)| f == "-A"));
@@ -6470,8 +6496,9 @@ mod tests {
         ed.set_text_initial("bgit wt add ".to_owned());
         ed.refresh_assist(&state, &[], false);
         assert!(ed.completions.is_empty());
-        match ed.live_inline_hint().expect("bgit wt add signature") {
-            LiveHint::Signature { signature, about, flags, .. } => {
+        match ed.live_inline_hint() {
+            None => panic!("missing bgit wt add signature"),
+            Some(LiveHint::Signature { signature, about, flags, .. }) => {
                 assert!(signature.contains("add"));
                 assert!(about.contains("worktree"));
                 assert!(flags.iter().any(|(f, _)| f == "--vfs"));
@@ -6489,7 +6516,7 @@ mod tests {
     }
 
     #[test]
-    fn dot_subject_and_var_path_completions_drill_into_previous_output() {
+    fn dot_subject_and_var_path_completions_drill_into_previous_output() -> std::io::Result<()> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut state = EngineState::new("/tmp", &[], alloc);
         let mut pkg = blaze_sh::Record::new(alloc);
@@ -6516,7 +6543,9 @@ mod tests {
         // 2. Refreshing after `.package.` immediately shows `name`, `version`, `edition` with live previews!
         ed.refresh_assist(&state, &[], false);
         assert_eq!(ed.completions.len(), 3);
-        let ver = ed.completions.iter().find(|c| c.label == "version").expect("version field");
+        let Some(ver) = ed.completions.iter().find(|c| c.label == "version") else {
+            panic!("missing version field");
+        };
         assert_eq!(ver.insert, ".package.version");
         assert_eq!(ver.doc, "0.1.0");
 
@@ -6530,13 +6559,12 @@ mod tests {
         // 4. Piped `open Cargo.lock | .pack` parses the file on-the-fly (cached by mtime)
         // and auto-completes `.package.` -> `name`, `version`, `source`!
         let tmp_dir = std::env::temp_dir().join(format!("blaze-pipe-dot-{}", std::process::id()));
-        fs::create_dir_all(&tmp_dir).expect("create pipe completion fixture");
+        fs::create_dir_all(&tmp_dir)?;
         let lock_path = tmp_dir.join("Cargo.lock");
         fs::write(
             &lock_path,
             "version = 4\n\n[[package]]\nname = \"adler2\"\nversion = \"2.0.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
-        )
-        .unwrap();
+        )?;
         let tmp_state = EngineState::new(&tmp_dir.to_string_lossy(), &[], alloc);
         ed.set_text_initial("open Cargo.lock | .pack".to_owned());
         ed.refresh_assist(&tmp_state, &[], false);
@@ -6574,24 +6602,22 @@ mod tests {
         assert_eq!(ed.completions[0].label, "package");
         assert_eq!(ed.completions[0].insert, ".package.");
 
-        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::remove_dir_all(&tmp_dir)
     }
 
     #[test]
-    fn default_auto_open_ranks_data_files_exact_case_and_never_flashes_red() {
+    fn default_auto_open_ranks_data_files_exact_case_and_never_flashes_red() -> std::io::Result<()> {
         let alloc = blaze_own::testing::heap().alloc();
         let tmp_dir = std::env::temp_dir().join(format!("blaze-ac-overhaul-{}", std::process::id()));
-        fs::create_dir_all(&tmp_dir).expect("create auto-open fixture");
+        fs::create_dir_all(&tmp_dir)?;
         fs::write(
             tmp_dir.join("Cargo.lock"),
             "version = 4\n\n[[package]]\nname = \"adler2\"\nversion = \"2.0.1\"\n",
-        )
-        .unwrap();
+        )?;
         fs::write(
             tmp_dir.join("Cargo.toml"),
             "[package]\nname = \"hello\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
+        )?;
         let tmp_cwd = tmp_dir.to_string_lossy().into_owned();
         let state = EngineState::new(&tmp_cwd, &[], alloc);
         let mut ed = Editor::new();
@@ -6648,8 +6674,7 @@ mod tests {
         fs::write(
             tmp_dir.join("Cargo.lock"),
             "version = 4\n\n[[package]]\nname = \"adler2\"\nversion = \"2.0.1\"\ndependencies = [\"cfg-if\"]\n",
-        )
-        .unwrap();
+        )?;
         ed.set_text_initial("Cargo.lock".to_owned());
         ed.refresh_assist(&state, &[], false);
         assert!(
@@ -6657,8 +6682,12 @@ mod tests {
             "bare `Cargo.lock` must immediately offer `.package` drill-down, got {:?}",
             ed.completions.iter().map(|c| (&c.label, &c.insert)).collect::<Vec<_>>()
         );
-        let pkg_idx = ed.completions.iter().position(|c| c.label == ".package").unwrap();
-        let pkg_pv = ed.completions[pkg_idx].preview.as_ref().expect(".package must carry live table preview");
+        let Some(pkg_idx) = ed.completions.iter().position(|c| c.label == ".package") else {
+            panic!("missing .package completion");
+        };
+        let Some(pkg_pv) = ed.completions[pkg_idx].preview.as_ref() else {
+            panic!(".package must carry live table preview");
+        };
         assert!(pkg_pv.type_tag.starts_with("table["), "got {}", pkg_pv.type_tag);
         assert!(!pkg_pv.table_headers.is_empty());
         assert!(!pkg_pv.rows.is_empty());
@@ -6672,8 +6701,12 @@ mod tests {
         // Next refresh immediately shows `name`, `version`, `dependencies` with live previews!
         ed.refresh_assist(&state, &[], false);
         assert!(ed.completions.iter().any(|c| c.label == "dependencies"));
-        let dep_idx = ed.completions.iter().position(|c| c.label == "dependencies").unwrap();
-        let dep_pv = ed.completions[dep_idx].preview.as_ref().expect("dependencies must carry list preview");
+        let Some(dep_idx) = ed.completions.iter().position(|c| c.label == "dependencies") else {
+            panic!("missing dependencies completion");
+        };
+        let Some(dep_pv) = ed.completions[dep_idx].preview.as_ref() else {
+            panic!("dependencies must carry list preview");
+        };
         assert!(dep_pv.type_tag.starts_with("list<"), "got {}", dep_pv.type_tag);
         assert!(ed.completions[dep_idx].doc.contains("cfg-if"), "expected non-null sample, got {}", ed.completions[dep_idx].doc);
 
@@ -6683,7 +6716,9 @@ mod tests {
         ed.refresh_assist(&state, &[], false);
         assert_eq!(ed.completions[0].label, "[]");
         assert_eq!(ed.completions[0].insert, "Cargo.lock.package.dependencies[]");
-        let flat_pv = ed.completions[0].preview.as_ref().expect("[] must carry flattened list preview");
+        let Some(flat_pv) = ed.completions[0].preview.as_ref() else {
+            panic!("[] must carry flattened list preview");
+        };
         assert_eq!(flat_pv.rows[0].cells[0], "cfg-if");
         assert!(ed.apply_selected_completion());
         assert_eq!(ed.text, "Cargo.lock.package.dependencies[]");
@@ -6691,7 +6726,9 @@ mod tests {
         // Auto-dot strips cleanly if user hits Space, `[`, or Enter directly on `Cargo.lock.package.`!
         ed.set_text_initial("Cargo.lock".to_owned());
         ed.refresh_assist(&state, &[], false);
-        let pkg_idx = ed.completions.iter().position(|c| c.label == ".package").unwrap();
+        let Some(pkg_idx) = ed.completions.iter().position(|c| c.label == ".package") else {
+            panic!("missing .package completion");
+        };
         assert!(ed.apply_completion(pkg_idx));
         assert_eq!(ed.text, "Cargo.lock.package.");
         ed.insert_typed(" ");
@@ -6699,10 +6736,12 @@ mod tests {
 
         ed.set_text_initial("Cargo.lock".to_owned());
         ed.refresh_assist(&state, &[], false);
-        let pkg_idx = ed.completions.iter().position(|c| c.label == ".package").unwrap();
+        let Some(pkg_idx) = ed.completions.iter().position(|c| c.label == ".package") else {
+            panic!("missing .package completion");
+        };
         assert!(ed.apply_completion(pkg_idx));
         assert_eq!(ed.take_submitted(), "Cargo.lock.package");
 
-        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::remove_dir_all(&tmp_dir)
     }
 }

@@ -3,7 +3,7 @@
 use core::marker::PhantomData;
 
 use blaze_data::{Int, Map, Value};
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap;
 use blaze_own::{Alloc, AllocFailure, String as OwnString, Vec as OwnVec};
 
 use super::guarded::{dismiss, guard};
@@ -28,9 +28,9 @@ pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {
 
 /// Collects deterministic [`FieldDesc`] metadata (`name`, `index`, `offset`, `size`, `align`,
 /// `ty_name`, `type_tag`) for every field of `T` via `inline for f in fields_of::<T>()`.
-pub fn reflect_fields<T: 'static>() -> Result<CapVec<FieldDesc>, AllocFailure>
+pub fn reflect_fields<T: 'static>() -> Result<cap::Vec<FieldDesc>, AllocFailure>
 using alloc: Alloc<'_> {
-    let mut out = guard(CapVec::<FieldDesc>::new(), alloc);
+    let mut out = guard(cap::Vec::<FieldDesc>::new(), alloc);
     inline for f in fields_of::<T>() {
         out.0
             .try_push(FieldDesc::from_raw(

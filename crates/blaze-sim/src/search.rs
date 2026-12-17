@@ -63,7 +63,6 @@ impl Config {
     };
 
     /// What the search does with what it observed (observe.rs).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -73,7 +72,6 @@ impl Config {
     }
 
     /// [`Config::DEFAULT`] with `cases` cases.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -84,7 +82,6 @@ impl Config {
     }
 
     /// The first seed of the run.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -94,7 +91,6 @@ impl Config {
     }
 
     /// The runs the shrinker may spend.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -104,7 +100,6 @@ impl Config {
     }
 
     /// The most choices one case may draw.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -116,7 +111,6 @@ impl Config {
     /// Points some passing case has to reach, as text. Deprecated (D165): declare the points with
     /// [`points!`](crate::points), note them with `Tape::reach` and require them with
     /// [`Config::must_reach_points`].
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -127,7 +121,6 @@ impl Config {
 
     /// Typed reach points some passing case has to reach: `&[LogPoint::Full.id()]`, or every
     /// point of an enum with `<LogPoint as Point>::IDS`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -137,7 +130,6 @@ impl Config {
     }
 
     /// What the person gave from outside, in place of what this config had.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::nonblocking]
     pub fn given(mut self, given: Given) -> Config {
@@ -163,7 +155,6 @@ impl Given {
     /// From the three settings' texts (`BLAZE_SIM_SEED`, `BLAZE_SIM_SEEDS`, `BLAZE_SIM_TAPE`).
     /// A number is decimal digits only; a count of 0 is refused, as is a tape with a seed or a
     /// count, and a seed with a count (the seed runs alone, so the count would mean nothing).
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn parse(
         seed: Option<&str>,
@@ -194,7 +185,6 @@ impl Given {
     }
 
     // Public fields let callers construct the same selection without parsing the environment.
-    #[blaze::pure]
     #[blaze::nonblocking]
     fn validate_selection(
         seed: Option<u64>,
@@ -610,7 +600,6 @@ impl Search {
     /// A search of `config`. A `Given` mixing selections or requesting zero seeds panics
     /// with the same reason as `Given::parse`. `ObserveMode::Enforce` is judged by the driver once the
     /// search is done (check.rs `enforced`), from `tally`; the search itself observes either way.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn new(mut config: Config) -> Search {
         let given = &mut config.given;
@@ -657,7 +646,6 @@ impl Search {
     /// shrinks `record`, the failing case's record, and runs the least tape once more, as it does
     /// for a failure of its own. The failure has no seed, since a guided case is a tape; `case` is
     /// which case it was, from 1, of `config.cases`, the cases that phase ran.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub(crate) fn after_failure(
         config: Config,
@@ -696,7 +684,6 @@ impl Search {
     }
 
     /// The most choices a case of this search may draw.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -705,7 +692,6 @@ impl Search {
     }
 
     /// What the passing cases of the run drew so far (observe.rs); whole once the search is done.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -715,7 +701,6 @@ impl Search {
 
     /// The points the passing cases of the run reached so far, each once, in the order first
     /// reached: typed points (`Tape::reach`) as their ids' paths, and the deprecated text points.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -724,7 +709,6 @@ impl Search {
     }
 
     /// Whether some passing case of the run reached the typed point `point`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -742,7 +726,6 @@ impl Search {
     }
 
     /// The most cases this search proposes: its cases, its shrink runs and the final run.
-    #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn most_runs(&self) -> u64 {
@@ -751,7 +734,6 @@ impl Search {
 
     /// The case to run next, or the verdict once the search is done. Called again before `ran`,
     /// it proposes the same case.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn next(&mut self) -> Next<'_> {
         if matches!(self.stage, Stage::Shrink(..)) {
@@ -833,7 +815,6 @@ impl Search {
     }
 
     /// What the case `next` proposed drew, and how it ended. Invalid results fail the harness.
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub fn ran(&mut self, record: &Record, ended: Ended) {
         if !self.proposed {
@@ -1082,7 +1063,6 @@ impl Search {
         missing
     }
 
-    #[blaze::pure]
     #[blaze::nonblocking]
     pub(crate) fn is_done(&self) -> bool {
         matches!(self.stage, Stage::Done(_))
@@ -1094,7 +1074,6 @@ impl Search {
     }
 }
 
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]

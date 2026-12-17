@@ -6,7 +6,7 @@
 //! safely during active query iteration without invalidating table slices, and flushes all queued
 //! operations deterministically in FIFO order when defer depth returns to `0`.
 
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap;
 use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::error::EcsError;
@@ -126,13 +126,13 @@ pub(crate) enum DeferredOp<'a> {
 #[blaze::linear]
 pub(crate) struct DeferQueue<'a> {
     pub(crate) depth: u32,
-    pub(crate) ops: CapVec<DeferredOp<'a>>,
+    pub(crate) ops: cap::Vec<DeferredOp<'a>>,
 }
 
 impl<'a> DeferQueue<'a> {
     #[inline]
     pub(crate) const fn new() -> Self {
-        Self { depth: 0, ops: CapVec::new() }
+        Self { depth: 0, ops: cap::Vec::new() }
     }
 
     #[inline]

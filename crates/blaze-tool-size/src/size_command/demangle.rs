@@ -317,11 +317,11 @@ mod tests {
     use blaze_own::Erased;
     use bstd::mem::{Frame, Tag};
 
-    use super::*;
+    use super::demangle;
 
     #[test]
     fn legacy_paths_strip_the_hash_and_decode_rust_escapes() {
-        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 20, Tag::Other) else { panic!("frame") };
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
         assert_eq!(
@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn v0_paths_handle_disambiguators_namespaces_and_rust_punycode() {
-        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 20, Tag::Other) else { panic!("frame") };
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
         assert_eq!(demangle("__RNvNtCs7_A4demo3mod4func", alloc).0.as_str(), "__RNvNtCs7_A4demo3mod4func");
@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn unrelated_and_incomplete_symbols_keep_the_original_spelling() {
-        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 20, Tag::Other) else { panic!("frame") };
         let erased = Erased::new(&frame);
         for spelling in [
             "_printf", "_ZN3foo3barE", "__ZN40aE", "_ZN1éE", "_RNvC4demo99x",

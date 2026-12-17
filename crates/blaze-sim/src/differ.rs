@@ -529,13 +529,14 @@ fn a_single_case_replay_cannot_certify_stale_approvals() {
         crate::Given { tape: Some(vec![0]), ..crate::Given::NOTHING },
         crate::Given { seed: Some(42), ..crate::Given::NOTHING },
     ] {
-        let run = compare(
+        let Ok(run) = compare(
             Config::cases(1).given(given),
             |tape| tape.below(10, "x"),
             &[Side::new("a", &id), Side::new("b", &id)],
             &Differ::plain().approved(&approved),
-        )
-        .expect("two sides");
+        ) else {
+            panic!("two sides");
+        };
         assert!(matches!(run.verdict, Verdict::Passed(_)));
         assert!(!run.summary.judged);
         assert_eq!(run.summary.stale().count(), 0);

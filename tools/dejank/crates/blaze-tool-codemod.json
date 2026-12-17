@@ -55,6 +55,15 @@
         "crates/blaze-tool-codemod/src/main.rs",
         "crates/blaze-tool-codemod/src/codemod_command.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Check codemod setup and command results explicitly.",
+      "mechanism": "Replaced 20 unwrap/expect calls. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-codemod/src/codemod_command.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

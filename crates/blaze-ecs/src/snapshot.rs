@@ -14,7 +14,7 @@
 //!
 //! Zero `unsafe`, zero `<A: Allocator>`, zero ambient I/O.
 
-use blaze_own::cap::{BTreeMap, BTreeSet, Vec as CapVec};
+use blaze_own::cap::{self, BTreeMap, BTreeSet};
 use blaze_own::Alloc;
 
 use super::column::scalar_bytes;
@@ -104,7 +104,7 @@ fn decode_entity_ref(
 type ComponentRecord = (u32, ComponentId, u64, bool, usize, usize);
 
 struct BinWriter<'a> {
-    out: &'a mut CapVec<u8>,
+    out: &'a mut cap::Vec<u8>,
 }
 
 impl BinWriter<'_> {
@@ -215,10 +215,10 @@ impl<'b> BinReader<'b> {
 }
 
 /// Serialize `world` into a deterministic self-contained binary snapshot.
-pub(crate) fn save_world_snapshot(world: &World<'_>) -> Result<CapVec<u8>, EcsError>
+pub(crate) fn save_world_snapshot(world: &World<'_>) -> Result<cap::Vec<u8>, EcsError>
 using alloc: Alloc<'_> {
     let builtins = builtin_list(world.builtins());
-    let mut user_entities = guard(CapVec::<Entity>::new(), alloc);
+    let mut user_entities = guard(cap::Vec::<Entity>::new(), alloc);
     let mut user_map = guard(BTreeMap::<Entity, u32>::new(), alloc);
 
     for slot_idx in 0..world.slot_capacity() {
@@ -235,7 +235,7 @@ using alloc: Alloc<'_> {
         let _ = user_map.0.try_insert(ent, code).map_err(|r| EcsError::Alloc(r.why))?;
     }
 
-    let mut out = guard(CapVec::<u8>::new(), alloc);
+    let mut out = guard(cap::Vec::<u8>::new(), alloc);
     out.0.try_extend_from_slice(SNAPSHOT_MAGIC)?;
     {
         let mut w = BinWriter { out: &mut out.0 };
@@ -277,9 +277,9 @@ using alloc: Alloc<'_> {
         // Section 3: Dense archetype components (excluding `Parent` & `ParentDepth`, saved in Section 7).
         let parent_cid = world.component_id::<Parent>();
         let depth_cid = world.component_id::<super::id::ParentDepth>();
-        let mut payload = guard(CapVec::<u8>::new(), alloc);
-        let mut dense_records = guard(CapVec::<ComponentRecord>::new(), alloc);
-        let mut dense_blob = guard(CapVec::<u8>::new(), alloc);
+        let mut payload = guard(cap::Vec::<u8>::new(), alloc);
+        let mut dense_records = guard(cap::Vec::<ComponentRecord>::new(), alloc);
+        let mut dense_blob = guard(cap::Vec::<u8>::new(), alloc);
 
         for table in world.tables() {
             let ents = table.entities();
@@ -316,8 +316,8 @@ using alloc: Alloc<'_> {
         w.components(world, dense_records.0.as_slice(), dense_blob.0.as_slice())?;
 
         // Section 4: Sparse components.
-        let mut sparse_records = guard(CapVec::<ComponentRecord>::new(), alloc);
-        let mut sparse_blob = guard(CapVec::<u8>::new(), alloc);
+        let mut sparse_records = guard(cap::Vec::<ComponentRecord>::new(), alloc);
+        let mut sparse_blob = guard(cap::Vec::<u8>::new(), alloc);
         for (&cid, col) in world.sparse_component_entries() {
             // Section 7 remaps parent handles and reconstructs depths for both storage kinds.
             if Some(cid) == parent_cid || Some(cid) == depth_cid {
@@ -351,7 +351,7 @@ using alloc: Alloc<'_> {
         w.components(world, sparse_records.0.as_slice(), sparse_blob.0.as_slice())?;
 
         // Section 5: Tags (archetype + sparse DontFragment tags).
-        let mut tag_records = guard(CapVec::<(u32, u32)>::new(), alloc);
+        let mut tag_records = guard(cap::Vec::<(u32, u32)>::new(), alloc);
         for table in world.tables() {
             for &ent in table.entities() {
                 if world.is_pair_relation(ent) {
@@ -386,7 +386,7 @@ using alloc: Alloc<'_> {
         }
 
         // Section 6: Pairs (archetype + sparse DontFragment pairs).
-        let mut pair_records = guard(CapVec::<(u32, u32, u32)>::new(), alloc);
+        let mut pair_records = guard(cap::Vec::<(u32, u32, u32)>::new(), alloc);
         for table in world.tables() {
             for &ent in table.entities() {
                 if world.is_pair_relation(ent) {
@@ -434,7 +434,7 @@ using alloc: Alloc<'_> {
         }
 
         // Section 7: Flecs 4.2 `Parent` hierarchy links (`(child, parent)` in depth-ascending order).
-        let mut parent_links = guard(CapVec::<(u32, u32, u32)>::new(), alloc);
+        let mut parent_links = guard(cap::Vec::<(u32, u32, u32)>::new(), alloc);
         for &ent in builtins.iter().chain(user_entities.0.as_slice().iter()) {
             if let Some(parent) = world.parent_component_of(ent)? {
                 let c_code = encode_entity_ref(ent, &builtins, &user_map.0)?;
@@ -455,8 +455,8 @@ using alloc: Alloc<'_> {
 
         // Section 8: Data-bearing `(Component, Target)` pairs.
         let mut dp_records =
-            guard(CapVec::<(u32, ComponentId, u32, u64, bool, usize, usize)>::new(), alloc);
-        let mut dp_blob = guard(CapVec::<u8>::new(), alloc);
+            guard(cap::Vec::<(u32, ComponentId, u32, u64, bool, usize, usize)>::new(), alloc);
+        let mut dp_blob = guard(cap::Vec::<u8>::new(), alloc);
         for (&(cid, tgt), col) in world.pair_data_entries() {
             let tgt_code = encode_entity_ref(tgt, &builtins, &user_map.0)?;
             for &ent in col.entities() {
@@ -566,7 +566,7 @@ using alloc: Alloc<'a> {
     if count >= BUILTIN_FLAG || u32_to_usize(count) > bytes.len() - r.pos {
         return Err(EcsError::InvalidSnapshot { reason: "invalid entity count" });
     }
-    let mut names = guard(CapVec::new(), alloc);
+    let mut names = guard(cap::Vec::new(), alloc);
     let mut unique_names = guard(BTreeSet::new(), alloc);
     for _ in 0..count {
         let name = if r.flag()? {
@@ -585,7 +585,7 @@ using alloc: Alloc<'a> {
     drop(unique_names);
 
     // Borrow payloads until replay. Decode each exactly once in the staging world.
-    let mut records = guard(CapVec::new(), alloc);
+    let mut records = guard(cap::Vec::new(), alloc);
     let mut seen = guard(BTreeSet::new(), alloc);
     let mut parents = guard(BTreeSet::new(), alloc);
     let mut has_children = guard(BTreeSet::new(), alloc);
@@ -663,7 +663,7 @@ using alloc: Alloc<'a> {
     if r.pos != bytes.len() {
         return Err(EcsError::InvalidSnapshot { reason: "trailing snapshot data" });
     }
-    let mut user_entities = guard(CapVec::<Entity>::try_with_capacity(names.0.len())?, alloc);
+    let mut user_entities = guard(cap::Vec::<Entity>::try_with_capacity(names.0.len())?, alloc);
     for (_, &(cid, policy, sparse, toggle)) in traits.0.iter() {
         if let Some(id) = cid {
             world.set_on_instantiate_by_id(id, policy)?;

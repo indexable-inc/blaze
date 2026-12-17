@@ -857,33 +857,32 @@ fn bv_order_preserves_the_high_unsigned_bit() {
 
     let erased = Erased::new(Counting::new(TestHeap));
     let scratch = Alloc::of(&erased);
-    BrandedAlloc::scope(scratch, |alloc| {
+    let built = BrandedAlloc::scope(scratch, |alloc| -> Result<(), VerifyError> {
         let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
             v.free(alloc);
         });
-        let u = ir.add_var("u", IntSort::U64, alloc).unwrap();
-        let s = ir.add_var("s", IntSort::I64, alloc).unwrap();
-        let x = ir.var(u, alloc).unwrap();
-        let y = ir.var(s, alloc).unwrap();
-        let high = ir.const_int(1i128 << 63, alloc).unwrap();
-        let mixed = ir.lt(x, y, alloc).unwrap();
-        let bound = ir.ge(x, high, alloc).unwrap();
-        let pred = ir.and(mixed, bound, alloc).unwrap();
+        let u = ir.add_var("u", IntSort::U64, alloc)?;
+        let s = ir.add_var("s", IntSort::I64, alloc)?;
+        let x = ir.var(u, alloc)?;
+        let y = ir.var(s, alloc)?;
+        let high = ir.const_int(1i128 << 63, alloc)?;
+        let mixed = ir.lt(x, y, alloc)?;
+        let bound = ir.ge(x, high, alloc)?;
+        let pred = ir.and(mixed, bound, alloc)?;
         let mut out = OwnString::new_in(scratch);
-        emit_smtlib2(&ir, pred, "order", None, SmtLogic::QfBv64, &mut out, scratch).unwrap();
+        assert!(emit_smtlib2(&ir, pred, "order", None, SmtLogic::QfBv64, &mut out, scratch).is_ok());
         assert!(out.as_str().contains("(bvslt ((_ zero_extend 1) u_v0) ((_ sign_extend 1) s_v1))"));
         assert!(out.as_str().contains("((_ zero_extend 1) #x8000000000000000)"));
         for (comparison, expected) in [
-            (ir.eq(x, y, alloc).unwrap(), "(= ((_ zero_extend 1) u_v0) ((_ sign_extend 1) s_v1))"),
-            (ir.ne(x, y, alloc).unwrap(), "(not (= ((_ zero_extend 1) u_v0) ((_ sign_extend 1) s_v1)))"),
+            (ir.eq(x, y, alloc)?, "(= ((_ zero_extend 1) u_v0) ((_ sign_extend 1) s_v1))"),
+            (ir.ne(x, y, alloc)?, "(not (= ((_ zero_extend 1) u_v0) ((_ sign_extend 1) s_v1)))"),
         ] {
             let mut query = OwnString::new_in(scratch);
-            emit_smtlib2(&ir, comparison, "equality", None, SmtLogic::QfBv64, &mut query, scratch)
-                .unwrap();
+            assert!(emit_smtlib2(&ir, comparison, "equality", None, SmtLogic::QfBv64, &mut query, scratch).is_ok());
             assert!(query.as_str().contains(expected));
         }
-        let sum = ir.add(x, y, alloc).unwrap();
-        let ambiguous = ir.lt(sum, high, alloc).unwrap();
+        let sum = ir.add(x, y, alloc)?;
+        let ambiguous = ir.lt(sum, high, alloc)?;
         assert_eq!(
             emit_smtlib2(&ir, ambiguous, "mixed", None, SmtLogic::QfBv64, &mut out, scratch),
             Err(SmtEmitError::IrError(VerifyError::InvalidExpr {
@@ -891,53 +890,55 @@ fn bv_order_preserves_the_high_unsigned_bit() {
             })),
         );
         let range = IntSort::Range { min: 0, max: 1i128 << 63 };
-        let r = ir.add_var("r", range, alloc).unwrap();
-        let havoc = ir.add_synthetic_var(u, IntSort::Int, "_loop", alloc).unwrap();
+        let r = ir.add_var("r", range, alloc)?;
+        let havoc = ir.add_synthetic_var(u, IntSort::Int, "_loop", alloc)?;
         for var in [r, havoc] {
-            let value = ir.var(var, alloc).unwrap();
+            let value = ir.var(var, alloc)?;
             assert_eq!(unsigned_bv_result(&ir, value, 0, scratch), Ok(Some(true)));
         }
+        Ok(())
     });
+    assert_eq!(built, Ok(()));
     erased.inner().assert_empty();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{SmtEmitError, SmtLogic, emit_smtlib2};
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{Erased, String as OwnString};
-    use crate::ir::{FuncArity, VerifyLimits};
+    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, String as OwnString};
+    use crate::ir::{FuncArity, IntSort, VerifyError, VerifyIr, VerifyLimits};
 
     #[test]
     fn bv_totalization_cannot_hide_an_undefined_operation() {
         let erased = Erased::new(Counting::new(TestHeap));
         let scratch = Alloc::of(&erased);
-        BrandedAlloc::scope(scratch, |alloc| {
+        let built = BrandedAlloc::scope(scratch, |alloc| -> Result<(), VerifyError> {
             let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
                 v.free(alloc);
             });
-            let lhs = ir.const_int(i128::from(i64::MIN), alloc).unwrap();
-            let var = ir.add_var("count", IntSort::I64, alloc).unwrap();
-            let dynamic = ir.var(var, alloc).unwrap();
-            let zero = ir.const_int(0, alloc).unwrap();
-            let minus_one = ir.const_int(-1, alloc).unwrap();
-            let all_ones = ir.const_int(i128::from(u64::MAX), alloc).unwrap();
-            let last = ir.const_int(63, alloc).unwrap();
-            let width = ir.const_int(64, alloc).unwrap();
+            let lhs = ir.const_int(i128::from(i64::MIN), alloc)?;
+            let var = ir.add_var("count", IntSort::I64, alloc)?;
+            let dynamic = ir.var(var, alloc)?;
+            let zero = ir.const_int(0, alloc)?;
+            let minus_one = ir.const_int(-1, alloc)?;
+            let all_ones = ir.const_int(i128::from(u64::MAX), alloc)?;
+            let last = ir.const_int(63, alloc)?;
+            let width = ir.const_int(64, alloc)?;
             for name in ["bvshl", "bvlshr", "bvashr", "bvudiv", "bvurem", "bvsdiv", "bvsrem"] {
-                let func = ir.add_func(name, FuncArity::BINARY, alloc).unwrap();
+                let func = ir.add_func(name, FuncArity::BINARY, alloc)?;
                 let shift = matches!(name, "bvshl" | "bvlshr" | "bvashr");
                 let unsigned_div = matches!(name, "bvudiv" | "bvurem");
                 for (rhs, valid) in [
                     (dynamic, false), (zero, shift), (minus_one, unsigned_div),
                     (all_ones, unsigned_div), (last, true), (width, !shift),
                 ] {
-                    let word = ir.app2(func, lhs, rhs, alloc).unwrap();
-                    let goal = ir.eq(word, word, alloc).unwrap();
+                    let word = ir.app2(func, lhs, rhs, alloc)?;
+                    let goal = ir.eq(word, word, alloc)?;
                     let mut out = OwnString::new_in(scratch);
                     let result = emit_smtlib2(&ir, goal, name, None, SmtLogic::QfBv64, &mut out, scratch);
                     if valid {
-                        result.unwrap();
+                        assert!(result.is_ok(), "{result:?}");
                     } else {
                         assert_eq!(result, Err(SmtEmitError::IrError(VerifyError::InvalidExpr {
                             expr: word, count: ir.expr_count(),
@@ -949,7 +950,9 @@ mod tests {
                     }
                 }
             }
+            Ok(())
         });
+        assert_eq!(built, Ok(()));
         erased.inner().assert_empty();
     }
 }

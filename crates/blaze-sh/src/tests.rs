@@ -774,9 +774,7 @@ fn closures_control_flow_defs_and_try_catch() {
 fn direct_data_conversion_obeys_the_reader_depth_limit() {
     let mut data = blaze_data::Value::Null;
     for _ in 0..=blaze_json::Limits::SHIPPED.most_depth {
-        let mut items = blaze_own::Vec::with_capacity_in(1, alloc());
-        items.push(data);
-        data = blaze_data::Value::List(items);
+        data = blaze_data::Value::array_from([data], alloc());
     }
     assert!(matches!(Value::from_blaze_data(&data, alloc()), Value::Error(e) if e.kind == ErrorKind::Budget));
 }

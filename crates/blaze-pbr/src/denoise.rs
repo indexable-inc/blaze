@@ -283,7 +283,7 @@ pub fn denoise_atrous(
 mod tests {
     use blaze_own::testing::heap;
 
-    use super::*;
+    use super::{DenoiseOpts, GBufferPixel, denoise_atrous};
 
     #[test]
     fn firefly_clamp_suppresses_isolated_spike_and_preserves_sky() {
@@ -299,15 +299,16 @@ mod tests {
         hdr[0] = [5.0, 6.0, 7.0];
         gbuf[0] = GBufferPixel::SKY;
 
-        denoise_atrous(
+        if let Err(error) = denoise_atrous(
             &mut hdr,
             &gbuf,
             w,
             ht,
             DenoiseOpts { passes: 1, firefly_clamp: true, ..DenoiseOpts::DEFAULT },
             h,
-        )
-        .unwrap();
+        ) {
+            panic!("firefly denoise failed: {error:?}");
+        }
 
         assert!(hdr[12][0] < 2.0, "isolated firefly must be clamped: {:?}", hdr[12]);
         assert_eq!(hdr[0], [5.0, 6.0, 7.0], "sky pixel must remain untouched");

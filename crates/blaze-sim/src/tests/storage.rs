@@ -108,7 +108,8 @@ impl<S: Planted<StorePlant>> SegmentedStore<S> {
         if self.segments.is_empty() {
             self.open_fresh_segment();
         }
-        self.segments.last_mut().expect("non-empty segments")
+        let Some(segment) = self.segments.last_mut() else { panic!("non-empty segments") };
+        segment
     }
 
     /// Appends one record, rotating to a new segment whenever the active segment would exceed
@@ -325,7 +326,8 @@ impl<S: Planted<StorePlant>> StorageFaultTarget for SegmentedStore<S> {
                         keep_bytes -= rec.encoded_bytes();
                     }
                 }
-                seg.records.truncate(cut.expect("tear must cut a dirty record"));
+                let Some(cut) = cut else { panic!("tear must cut a dirty record") };
+                seg.records.truncate(cut);
                 self.recover()
             }
             StorageFault::StaleManifestRoot { lag_generations } => {
@@ -335,8 +337,9 @@ impl<S: Planted<StorePlant>> StorageFaultTarget for SegmentedStore<S> {
             }
             StorageFault::ReorderedSync { promote_slot, defer_slot } => {
                 assert!(defer_slot < promote_slot);
-                let promoted = self.segments.iter_mut().filter(|s| s.pending())
-                    .nth(promote_slot).expect("promoted slot must be pending");
+                let Some(promoted) = self.segments.iter_mut().filter(|s| s.pending()).nth(promote_slot) else {
+                    panic!("promoted slot must be pending");
+                };
                 for rec in &mut promoted.records {
                     if !rec.torn {
                         rec.synced = true;
@@ -352,7 +355,8 @@ impl<S: Planted<StorePlant>> StorageFaultTarget for SegmentedStore<S> {
                 self.segments[0].id = self.next_seg_id;
                 self.next_seg_id += 1;
                 if phase == 1 {
-                    let generation = self.manifests.last().expect("initial root").generation + 1;
+                    let Some(root) = self.manifests.last() else { panic!("missing initial root") };
+                    let generation = root.generation + 1;
                     let live_segments = self.segments.iter().map(|s| s.id).collect();
                     self.manifests.push(ManifestSnapshot { generation, live_segments });
                 }
@@ -512,7 +516,7 @@ fn only_partial_tails_leave_a_torn_record_after_the_synced_prefix() {
             store.sync_and_commit();
             store.append(2, 16);
             store.append(3, 16);
-            store.inject_storage_fault(fault).unwrap();
+            assert_eq!(store.inject_storage_fault(fault), Ok(()));
             let torn = plant == StorePlant::KeepTornTail && keep_bytes % frame != 0;
             assert_eq!(store.has_torn_record(), torn);
             let expected = if torn { vec![1, if keep_bytes < frame { 2 } else { 3 }] } else { vec![1] };
@@ -530,10 +534,10 @@ fn pending_sync_slots_skip_clean_segments_and_gc_preserves_committed_keys() {
     store.append(3, 16);
     store.append(4, 48);
     let fault = StorageFault::ReorderedSync { defer_slot: 0, promote_slot: 1 };
-    store.inject_storage_fault(fault).unwrap();
+    assert_eq!(store.inject_storage_fault(fault), Ok(()));
     assert_eq!(store.live_key_set(), vec![1, 2, 4]);
     for phase in 0..2 {
-        store.inject_storage_fault(StorageFault::CrashMidGc { phase }).unwrap();
+        assert_eq!(store.inject_storage_fault(StorageFault::CrashMidGc { phase }), Ok(()));
         assert_eq!(store.live_key_set(), vec![1, 2, 4]);
     }
 }

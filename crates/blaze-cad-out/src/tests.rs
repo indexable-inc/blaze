@@ -42,10 +42,28 @@ use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, Par
 use blaze_data::Value;
 use blaze_deflate::{Crc32, Level, MAX_RATIO, unzlib};
 use blaze_int::Int;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_sim::{Broken, Config, Tape, controls};
 
-use crate::*;
+use crate::{
+    Anisotropy, Clearcoat, Collider, DEFAULT_FILL, DEFAULT_STROKE, Encoding, FlecsOpts, FlecsPlant,
+    GlbError, GlbOpts, GlbPlant, GlbReadError, GlbReadOpts, Image, ImageData, ImageId, Joint, JointKind,
+    Limits, Lod, MassFacts, Material, MaterialField, MaterialTextures, Matrix, NormalBits, NormalTexture,
+    ObjOpts, ObjPart, ObjReadError, ObjReadOpts, ObjUnit, Part, PbrTextures, PngError, PngKind, PngOpts,
+    PngPlant, Scene, SectionGrid, Sheen, Socket, StepOpts, StepPrimitive, StepUnit, StlError, StlOpts,
+    StlPlant, StlUnit, SummaryOpts, SummaryPlant, SvgError, SvgOpts, SvgPlant, TextureImage, TexturePack,
+    TextureRef, ThreeMfCompression, ThreeMfOpts, ThreeMfUnit, Transform, Transmission, Trs, Up,
+    flecs_prefab, flecs_prefab_planted, glb, glb_planted, glb_textured, obj, png, png_planted, read_glb,
+    read_obj, step_mesh, step_primitive, stl, stl_planted, summary_planted, svg, svg_planted, threemf_mesh,
+};
+
+#[track_caller]
+pub(super) fn checked<T, E: fmt::Debug>(result: Result<T, E>, label: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{label}: {error:?}"),
+    }
+}
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
 pub(super) fn heap() -> Alloc<'static> {
@@ -413,7 +431,7 @@ fn numbers(v: &J, key: &str, at: &str) -> Result<Option<StdVec<f64>>, Invalid> {
 }
 
 fn numbers_or(v: &J, key: &str, default: &[f64]) -> StdVec<f64> {
-    numbers(v, key, "").expect("validated numeric field").unwrap_or_else(|| default.to_vec())
+    checked(numbers(v, key, ""), "validated numeric field").unwrap_or_else(|| default.to_vec())
 }
 
 fn reference(index: u64, len: usize, at: String) -> Result<usize, Invalid> {
@@ -757,8 +775,8 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
     let nodes = g.list("nodes");
     let n = nodes.len();
     let meshes = g.list("meshes").len();
-    let mut parent = crate::work_vec::<Option<usize>>(n, heap()).expect("node parents");
-    with alloc = heap() { parent.try_resize(n, None) }.expect("initialize parents");
+    let mut parent = checked(crate::work_vec::<Option<usize>>(n, heap()), "node parents");
+    checked(with alloc = heap() { parent.try_resize(n, None) }, "initialize parents");
     for (i, node) in nodes.iter().enumerate() {
         let here = format(format_args!("nodes[{i}]"));
         for child in list(node, "children") {
@@ -1323,7 +1341,7 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
 fn triangles_of(g: &Parsed, mesh: &J) -> StdVec<(Option<u32>, [u32; 3])> {
     let mut out = StdVec::new();
     for prim in list(mesh, "primitives") {
-        let material = prim.get("material").and_then(|x| x.as_u64()).map(|m| u32::try_from(m).expect("validated material index"));
+        let material = prim.get("material").and_then(|x| x.as_u64()).map(|m| checked(u32::try_from(m), "validated material index"));
         let Some(indices) = prim.get("indices").and_then(|x| x.as_u64()).map(at) else { continue };
         for k in 0..g.accs[indices].count / 3 {
             let corner = |c: u64| g.index(indices, 3 * k + c);
@@ -1527,7 +1545,7 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
     }
     let mut i = 8;
     let mut header = None;
-    let mut idat = crate::work_vec(0, heap()).expect("IDAT buffer");
+    let mut idat = checked(crate::work_vec(0, heap()), "IDAT buffer");
     let mut ended = false;
     while i < file.len() {
         if ended {
@@ -1559,7 +1577,7 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
                 if header.is_none() {
                     return Err(bad("IDAT before IHDR"));
                 }
-                with alloc = heap() { idat.try_extend_from_slice(data) }.expect("append IDAT");
+                checked(with alloc = heap() { idat.try_extend_from_slice(data) }, "append IDAT");
             }
             b"IEND" => {
                 if len != 0 {
@@ -1592,8 +1610,8 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
     if raw.len() != raw_len {
         return Err(bad("IDAT inflates to the wrong length"));
     }
-    let mut pixels = crate::work_vec(stride * rows, heap()).expect("PNG oracle pixels");
-    with alloc = heap() { pixels.try_resize(stride * rows, 0u8) }.expect("initialize pixels");
+    let mut pixels = checked(crate::work_vec(stride * rows, heap()), "PNG oracle pixels");
+    checked(with alloc = heap() { pixels.try_resize(stride * rows, 0u8) }, "initialize pixels");
     for y in 0..rows {
         let kind = raw[y * (stride + 1)];
         for x in 0..stride {
@@ -1604,7 +1622,7 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
                 0 => 0,
                 1 => a,
                 2 => b,
-                3 => u8::try_from((u16::from(a) + u16::from(b)) / 2).expect("byte average"),
+                3 => checked(u8::try_from((u16::from(a) + u16::from(b)) / 2), "byte average"),
                 4 => paeth(a, b, c),
                 _ => return Err(bad("filter type")),
             };
@@ -1956,35 +1974,37 @@ fn obj_vertex_colour_is_never_used_as_a_homogeneous_weight() {
     let coloured = b"v 1 0 0 0.5 0 1\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
     assert!(matches!(discard(read_obj(coloured, opts)), Err(ObjReadError::Syntax { line: 1, .. })));
     let weighted = b"v 1 0 0 0.5\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
-    assert_eq!(crate::guard(read_obj(weighted, opts).unwrap(), heap()).positions[0], [2.0, 0.0, 0.0]);
+    let loaded = crate::guard(checked(read_obj(weighted, opts), "weighted vertex"), heap());
+    assert_eq!(loaded.positions[0], [2.0, 0.0, 0.0]);
 }
 
 #[test]
 fn step_distance_tolerance_is_independent_of_file_units() {
     for unit in [StepUnit::Meter, StepUnit::Millimeter, StepUnit::Inch] {
-        let bytes = crate::guard(step_primitive(
-            StepPrimitive::Sphere { center: [0.0; 3], radius: 0.01 },
-            StepOpts { name: "sphere", unit, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. },
-        ).unwrap(), heap());
-        let text = core::str::from_utf8(&bytes).unwrap();
-        let (_, value) = text.split_once("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(").unwrap();
-        let (number, _) = value.split_once(')').unwrap();
-        let metres = number.parse::<f64>().unwrap() / unit.scale_from_metres();
+        let sphere = StepPrimitive::Sphere { center: [0.0; 3], radius: 0.01 };
+        let opts = StepOpts { name: "sphere", unit, limits: Limits::SHIPPED, alloc: heap(), scratch: heap(), .. };
+        let bytes = crate::guard(checked(step_primitive(sphere, opts), "step_primitive"), heap());
+        let text = checked(core::str::from_utf8(&bytes), "valid UTF-8");
+        let Some((_, value)) = text.split_once("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(") else {
+            panic!("missing STEP length tolerance");
+        };
+        let Some((number, _)) = value.split_once(')') else { panic!("unterminated STEP length") };
+        let metres = checked(number.parse::<f64>(), "STEP tolerance") / unit.scale_from_metres();
         assert!((metres - 1.0e-9).abs() < 1.0e-23);
     }
 }
 
 #[test]
 fn obj_default_role_does_not_inherit_previous_part_material() {
-    let mesh = MeshView::new(TRIANGLE).unwrap();
+    let mesh = checked(MeshView::new(TRIANGLE), "MeshView::new");
     let parts = [
         ObjPart { name: "painted", mesh, material_names: &["mat 0"] },
         ObjPart { name: "bare", mesh, material_names: &[] },
     ];
     let unit = ObjUnit::Meter;
     let limits = Limits::SHIPPED;
-    let bytes = crate::guard(obj(&parts, ObjOpts { title: "", unit, limits, alloc: heap(), .. }).unwrap(), heap());
-    let loaded = crate::guard(read_obj(&bytes, ObjReadOpts { unit, limits, alloc: heap(), scratch: heap(), .. }).unwrap(), heap());
+    let bytes = crate::guard(checked(obj(&parts, ObjOpts { title: "", unit, limits, alloc: heap(), .. }), "obj"), heap());
+    let loaded = crate::guard(checked(read_obj(&bytes, ObjReadOpts { unit, limits, alloc: heap(), scratch: heap(), .. }), "read_obj"), heap());
     assert_eq!(loaded.roles.as_slice(), &[MaterialRole(0), MaterialRole(1)]);
 }
 
@@ -2000,25 +2020,22 @@ fn manufacturing_exports_close_shading_seams_and_step_separates_shells() {
         StdVec::from([[8, 2, 1], [4, 6, 5], [0, 1, 3], [4, 5, 7], [0, 3, 2], [4, 7, 6], [1, 2, 3], [5, 6, 7]]),
     );
     soup.normals[8] = [0.0, 0.0, -1.0];
-    let mesh = check(soup.view().unwrap(), CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }).unwrap();
+    let view = checked(soup.view(), "split view");
+    let mesh = checked(check(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }), "check");
     let limits = Limits::SHIPPED;
-    let bytes = crate::guard(step_mesh(
-        &mesh,
-        StepOpts { name: "split", unit: StepUnit::Meter, limits, alloc: heap(), scratch: heap(), .. },
-    ).unwrap(), heap());
-    let text = core::str::from_utf8(&bytes).unwrap();
+    let opts = StepOpts { name: "split", unit: StepUnit::Meter, limits, alloc: heap(), scratch: heap(), .. };
+    let bytes = crate::guard(checked(step_mesh(&mesh, opts), "step_mesh"), heap());
+    let text = checked(core::str::from_utf8(&bytes), "valid UTF-8");
     assert_eq!(text.matches("=VERTEX_POINT(").count(), 8);
     assert_eq!(text.matches("=EDGE_CURVE(").count(), 12);
     assert_eq!(text.matches("=CLOSED_SHELL(").count(), 2);
     assert_eq!(text.matches("=MANIFOLD_SOLID_BREP(").count(), 2);
 
-    let archive = crate::guard(threemf_mesh(
-        &mesh,
-        ThreeMfOpts {
-            title: "split", unit: ThreeMfUnit::Meter, compression: ThreeMfCompression::Stored,
-            limits, alloc: heap(), scratch: heap(), ..
-        },
-    ).unwrap(), heap());
+    let opts = ThreeMfOpts {
+        title: "split", unit: ThreeMfUnit::Meter, compression: ThreeMfCompression::Stored,
+        limits, alloc: heap(), scratch: heap(), ..
+    };
+    let archive = crate::guard(checked(threemf_mesh(&mesh, opts), "threemf_mesh"), heap());
     let count = |tag: &[u8]| archive.windows(tag.len()).filter(|&w| w == tag).count();
     assert_eq!(count(b"<vertex "), 8);
     assert_eq!(count(b"<triangle "), 8);
@@ -2028,14 +2045,13 @@ fn manufacturing_exports_close_shading_seams_and_step_separates_shells() {
 #[test]
 fn golden_stl_tetrahedron_and_errors() {
     let solid = Soup::tet_solid([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
-    let view = solid.view().expect("tet view");
-    let verified = check(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }).expect("verified tet");
+    let view = checked(solid.view(), "tet view");
+    let verified = checked(check(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }), "verified tet");
 
-    let got = crate::guard(stl(
+    let got = crate::guard(checked(stl(
         &verified,
         StlOpts { title: "tet", unit: StlUnit::Metres, limits: Limits::SHIPPED, alloc: heap() },
-    )
-    .expect("golden stl"), heap());
+    ), "golden stl"), heap());
 
     // Expected 284 bytes = 80 header + 4 count + 4 * 50 facets.
     let mut want = StdVec::with_capacity(284);
@@ -2075,8 +2091,7 @@ fn golden_stl_tetrahedron_and_errors() {
 
     // Millimetres overflow refusal on huge f32 coordinate.
     let huge = Soup::tet_solid([0.0, 0.0, 0.0], [1.0e37, 1.0e37, 1.0e37]);
-    let huge_v = check(huge.view().expect("huge view"), CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() })
-        .expect("verified huge");
+    let huge_v = checked(check(checked(huge.view(), "huge view"), CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }), "verified huge");
     assert_eq!(
         discard(stl(&huge_v, StlOpts { title: "", unit: StlUnit::Millimetres, limits: Limits::SHIPPED, alloc: heap() })),
         Err(StlError::Overflow { triangle: 0, corner: 1 }),
@@ -2109,7 +2124,7 @@ fn check_xml_balanced(doc: &str) -> Result<(), SvgInvalid> {
     }
     let bytes = doc.as_bytes();
     let mut i = 0usize;
-    let mut stack = crate::work_vec::<&str>(0, heap()).expect("XML stack");
+    let mut stack = checked(crate::work_vec::<&str>(0, heap()), "XML stack");
     let mut seen_root = false;
     while i < bytes.len() {
         if bytes[i] != b'<' {
@@ -2150,7 +2165,7 @@ fn check_xml_balanced(doc: &str) -> Result<(), SvgInvalid> {
                 seen_root = true;
             }
             if !self_closing {
-                with alloc = heap() { stack.try_push(name) }.map_err(|r| r.why).expect("push XML tag");
+                checked(with alloc = heap() { stack.try_push(name) }.map_err(|r| r.why), "push XML tag");
             }
         }
     }
@@ -2198,9 +2213,9 @@ fn parse_path_d(d: &str) -> Result<StdVec<Subpath>, SvgInvalid> {
                 i += 3;
             }
             "Z" => {
-                let sp = cur.as_mut().ok_or(bad("Z without M"))?;
+                let mut sp = cur.take().ok_or(bad("Z without M"))?;
                 sp.closed = true;
-                subpaths.push(cur.take().unwrap());
+                subpaths.push(sp);
                 i += 1;
             }
             _ => return Err(bad("unexpected path command")),
@@ -2285,17 +2300,17 @@ fn loop_metrics_math_mm(sp: &Subpath) -> (f64, f64, [f64; 2]) {
         sx += a[0];
         sy += a[1];
     }
-    let count = f64::from(u32::try_from(n).expect("sampled path fits u32"));
+    let count = f64::from(checked(u32::try_from(n), "sampled path fits u32"));
     (perim, 0.5 * area2, [sx / count, sy / count])
 }
 
 fn sample_grid(nx: u32, ny: u32, origin: [f64; 2], step: f64, f: impl Fn(f64, f64) -> f64) -> cap::Vec<f64> {
-    let mut values = crate::work_vec(blaze_int::idx(nx) * blaze_int::idx(ny), heap()).expect("SVG grid");
+    let mut values = checked(crate::work_vec(blaze_int::idx(nx) * blaze_int::idx(ny), heap()), "SVG grid");
     for iy in 0..ny {
         let y = origin[1] + f64::from(iy) * step;
         for ix in 0..nx {
             let x = origin[0] + f64::from(ix) * step;
-            with alloc = heap() { values.try_push(f(x, y)) }.map_err(|r| r.why).expect("sample grid");
+            checked(with alloc = heap() { values.try_push(f(x, y)) }.map_err(|r| r.why), "sample grid");
         }
     }
     LinearGuard::dismiss(values)
@@ -2373,7 +2388,7 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
                 set(&mut values, 1, 2, out_val);
             }
             let cy_m = origin[1] + 1.5 * step;
-            let values = with alloc = heap() { cap::Vec::try_from_slice(&values) }.expect("saddle grid");
+            let values = checked(with alloc = heap() { cap::Vec::try_from_slice(&values) }, "saddle grid");
             (nx, ny, origin, step, values, SvgScenario::Saddle { connected, cy_m })
         }
     };
@@ -2550,20 +2565,18 @@ fn svg_edge_cases_open_empty_zero_and_errors() {
 
     // 1. Open contour: half-plane x <= 0.005 slicing through the grid boundary.
     let vals_open = crate::guard(sample_grid(10, 10, [0.0, 0.0], 0.002, |x, _y| x - 0.005), heap());
-    let open_svg = crate::guard(svg(&SectionGrid { nx: 10, ny: 10, origin: [0.0, 0.0], step: 0.002, values: &vals_open }, base_opts(Limits::SHIPPED))
-        .expect("open svg"), heap());
-    let parsed_open = parse_svg(&open_svg).expect("parse open svg");
+    let open_svg = crate::guard(checked(svg(&SectionGrid { nx: 10, ny: 10, origin: [0.0, 0.0], step: 0.002, values: &vals_open }, base_opts(Limits::SHIPPED)), "open svg"), heap());
+    let parsed_open = checked(parse_svg(&open_svg), "parse open svg");
     assert!(parsed_open.silhouette.is_empty(), "open half-plane has no closed loops");
     assert_eq!(parsed_open.open_contours.len(), 1, "expected one open contour polyline");
     assert!(!parsed_open.open_contours[0].closed, "open contour must not close with Z");
-    let open_str = core::str::from_utf8(&open_svg).expect("utf8");
+    let open_str = checked(core::str::from_utf8(&open_svg), "utf8");
     assert!(open_str.contains("<title>Cut &lt;1&gt; &amp; &quot;2&quot;</title>"), "XML title escaping");
 
     // 2. Empty contour (all positive samples) still produces valid standalone SVG with viewBox.
     let vals_empty = [1.0f64; 16];
-    let empty_svg = crate::guard(svg(&SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &vals_empty }, base_opts(Limits::SHIPPED))
-        .expect("empty svg"), heap());
-    let parsed_empty = parse_svg(&empty_svg).expect("parse empty svg");
+    let empty_svg = crate::guard(checked(svg(&SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &vals_empty }, base_opts(Limits::SHIPPED)), "empty svg"), heap());
+    let parsed_empty = checked(parse_svg(&empty_svg), "parse empty svg");
     assert!(parsed_empty.silhouette.is_empty());
     assert!(parsed_empty.open_contours.is_empty());
     assert!(parsed_empty.view_box[2] > 0.0 && parsed_empty.view_box[3] > 0.0);
@@ -2573,9 +2586,8 @@ fn svg_edge_cases_open_empty_zero_and_errors() {
     let h = 1.0 / 128.0;
     let vals_zero = crate::guard(sample_grid(9, 9, [-4.0 * h, -4.0 * h], h, |x, y| x.abs().max(y.abs()) - 2.0 * h), heap());
     assert!(vals_zero.contains(&0.0), "grid must hit bit-exact 0.0 on boundary nodes");
-    let zero_svg = crate::guard(svg(&SectionGrid { nx: 9, ny: 9, origin: [-4.0 * h, -4.0 * h], step: h, values: &vals_zero }, base_opts(Limits::SHIPPED))
-        .expect("exact zero svg"), heap());
-    let parsed_zero = parse_svg(&zero_svg).expect("parse exact zero svg");
+    let zero_svg = crate::guard(checked(svg(&SectionGrid { nx: 9, ny: 9, origin: [-4.0 * h, -4.0 * h], step: h, values: &vals_zero }, base_opts(Limits::SHIPPED)), "exact zero svg"), heap());
+    let parsed_zero = checked(parse_svg(&zero_svg), "parse exact zero svg");
     assert_eq!(parsed_zero.silhouette.len(), 1);
     let (_p, area, _c) = loop_metrics_math_mm(&parsed_zero.silhouette[0]);
     // 4h × 4h square minus four corner right triangles of legs h (area 0.5 h^2 each) = 14 h^2.
@@ -2633,10 +2645,10 @@ fn craft_png_with_filters(width: u32, height: u32, colour_type: u8, row_filters:
     assert_eq!(row_filters.len(), rows);
     assert_eq!(pixels.len(), stride * rows);
 
-    let mut raw = crate::work_vec((stride + 1) * rows, heap()).expect("PNG test pixels");
+    let mut raw = checked(crate::work_vec((stride + 1) * rows, heap()), "PNG test pixels");
     for y in 0..rows {
         let f = row_filters[y];
-        with alloc = heap() { raw.try_push(f) }.map_err(|r| r.why).expect("append PNG byte");
+        checked(with alloc = heap() { raw.try_push(f) }.map_err(|r| r.why), "append PNG byte");
         for x in 0..stride {
             let cur = pixels[y * stride + x];
             let a = if x >= bpp { pixels[y * stride + x - bpp] } else { 0 };
@@ -2646,20 +2658,20 @@ fn craft_png_with_filters(width: u32, height: u32, colour_type: u8, row_filters:
                 0 => 0,
                 1 => a,
                 2 => b,
-                3 => u8::try_from((u16::from(a) + u16::from(b)) / 2).expect("byte average"),
+                3 => checked(u8::try_from((u16::from(a) + u16::from(b)) / 2), "byte average"),
                 4 => paeth(a, b, c),
                 _ => panic!("bad test filter"),
             };
-            with alloc = heap() { raw.try_push(cur.wrapping_sub(pred)) }.map_err(|r| r.why).expect("append PNG byte");
+            checked(with alloc = heap() { raw.try_push(cur.wrapping_sub(pred)) }.map_err(|r| r.why), "append PNG byte");
         }
     }
     let mut zdata = blaze_own::Vec::new_in(heap());
-    blaze_deflate::zlib(&raw, Level::Default, heap(), &mut zdata).expect("zlib");
+    checked(blaze_deflate::zlib(&raw, Level::Default, heap(), &mut zdata), "zlib");
 
     let mut out = StdVec::new();
     out.extend_from_slice(&SIGNATURE);
     let push_chunk = |buf: &mut StdVec<u8>, kind: &[u8; 4], data: &[u8]| {
-        buf.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+        buf.extend_from_slice(&checked(u32::try_from(data.len()), "u32::try_from").to_be_bytes());
         buf.extend_from_slice(kind);
         buf.extend_from_slice(data);
         let mut crc = Crc32::new();
@@ -2682,27 +2694,26 @@ fn craft_png_with_filters(width: u32, height: u32, colour_type: u8, row_filters:
 fn png_round_trips_rgba8_and_grey8_all_filters() {
     // 1. Round-trip RGBA8 and Grey8 images encoded by `png()` across multiple patterns.
     let (w, h) = (13u32, 10u32);
-    let mut rgba = crate::work_vec(blaze_int::idx(w * h * 4), heap()).expect("PNG test pixels");
-    let mut grey = crate::work_vec(blaze_int::idx(w * h), heap()).expect("PNG test pixels");
+    let mut rgba = checked(crate::work_vec(blaze_int::idx(w * h * 4), heap()), "PNG test pixels");
+    let mut grey = checked(crate::work_vec(blaze_int::idx(w * h), heap()), "PNG test pixels");
     for y in 0..h {
         for x in 0..w {
             let r = (x * 19 + y * 37).to_le_bytes()[0];
             let g = (x * 53 ^ y * 17).to_le_bytes()[0];
             let b = (x.wrapping_mul(x) + y * 11).to_le_bytes()[0];
             let a = if (x + y) % 3 == 0 { 255 } else { (x * 23 + y * 7).to_le_bytes()[0] };
-            with alloc = heap() { rgba.try_extend_from_slice(&[r, g, b, a]) }.expect("append pixel");
-            with alloc = heap() { grey.try_push(r.wrapping_add(g)) }.map_err(|r| r.why).expect("append PNG byte");
+            checked(with alloc = heap() { rgba.try_extend_from_slice(&[r, g, b, a]) }, "append pixel");
+            checked(with alloc = heap() { grey.try_push(r.wrapping_add(g)) }.map_err(|r| r.why), "append PNG byte");
         }
     }
 
     for (kind, pixels) in [(PngKind::Rgba8, &rgba[..]), (PngKind::Grey8, &grey[..])] {
         for level in [Level::Store, Level::Fast, Level::Default] {
-            let encoded = png(
+            let encoded = checked(png(
                 Image { width: w, height: h, kind, pixels },
                 PngOpts { level, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
-            )
-            .expect("png encode");
-            let decoded = crate::guard(crate::decode_png(encoded.as_slice(), Limits::SHIPPED, heap(), heap()).expect("png decode"), heap());
+            ), "png encode");
+            let decoded = crate::guard(checked(crate::decode_png(encoded.as_slice(), Limits::SHIPPED, heap(), heap()), "png decode"), heap());
             assert_eq!(decoded.width, w);
             assert_eq!(decoded.height, h);
             assert_eq!(decoded.kind, kind);
@@ -2713,23 +2724,23 @@ fn png_round_trips_rgba8_and_grey8_all_filters() {
     // 2. Explicitly exercise every filter type 0..=4 for Grey8, RGBA8, and RGB8 (expanded to RGBA8).
     let filters = [0u8, 1, 2, 3, 4, 4, 3, 2, 1, 0];
     let grey_all = craft_png_with_filters(w, h, 0, &filters, &grey);
-    let dec_grey = crate::guard(crate::decode_png(&grey_all, Limits::SHIPPED, heap(), heap()).expect("decode grey all filters"), heap());
+    let dec_grey = crate::guard(checked(crate::decode_png(&grey_all, Limits::SHIPPED, heap(), heap()), "decode grey all filters"), heap());
     assert_eq!(dec_grey.kind, PngKind::Grey8);
     assert_eq!(&dec_grey.pixels[..], &grey[..]);
 
     let rgba_all = craft_png_with_filters(w, h, 6, &filters, &rgba);
-    let dec_rgba = crate::guard(crate::decode_png(&rgba_all, Limits::SHIPPED, heap(), heap()).expect("decode rgba all filters"), heap());
+    let dec_rgba = crate::guard(checked(crate::decode_png(&rgba_all, Limits::SHIPPED, heap(), heap()), "decode rgba all filters"), heap());
     assert_eq!(dec_rgba.kind, PngKind::Rgba8);
     assert_eq!(&dec_rgba.pixels[..], &rgba[..]);
 
-    let mut rgb = crate::work_vec(blaze_int::idx(w * h * 3), heap()).expect("PNG test pixels");
-    let mut rgb_as_rgba = crate::work_vec(blaze_int::idx(w * h * 4), heap()).expect("PNG test pixels");
+    let mut rgb = checked(crate::work_vec(blaze_int::idx(w * h * 3), heap()), "PNG test pixels");
+    let mut rgb_as_rgba = checked(crate::work_vec(blaze_int::idx(w * h * 4), heap()), "PNG test pixels");
     for chunk in rgba.chunks_exact(4) {
-        with alloc = heap() { rgb.try_extend_from_slice(&chunk[0..3]) }.expect("append pixel");
-        with alloc = heap() { rgb_as_rgba.try_extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]) }.expect("append pixel");
+        checked(with alloc = heap() { rgb.try_extend_from_slice(&chunk[0..3]) }, "append pixel");
+        checked(with alloc = heap() { rgb_as_rgba.try_extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]) }, "append pixel");
     }
     let rgb_all = craft_png_with_filters(w, h, 2, &filters, &rgb);
-    let dec_rgb = crate::guard(crate::decode_png(&rgb_all, Limits::SHIPPED, heap(), heap()).expect("decode rgb8 all filters"), heap());
+    let dec_rgb = crate::guard(checked(crate::decode_png(&rgb_all, Limits::SHIPPED, heap(), heap()), "decode rgb8 all filters"), heap());
     assert_eq!(dec_rgb.kind, PngKind::Rgba8);
     assert_eq!(&dec_rgb.pixels[..], &rgb_as_rgba[..]);
 
@@ -2777,9 +2788,9 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
             PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
         )
     };
-    let base_png = texture(4, &base_pixels).expect("base png");
-    let mr_png = texture(2, &mr_pixels).expect("mr png");
-    let norm_png = texture(2, &norm_pixels).expect("norm png");
+    let base_png = checked(texture(4, &base_pixels), "base png");
+    let mr_png = checked(texture(2, &mr_pixels), "mr png");
+    let norm_png = checked(texture(2, &norm_pixels), "norm png");
 
     // 2. Multi-material mesh on a non-cubic bounding box (so quantized normal inverse-transpose scaling is exercised!).
     let positions: [P3; 6] = [
@@ -2817,7 +2828,7 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
     let triangles: [[u32; 3]; 4] = [[0, 1, 2], [0, 2, 3], [0, 1, 4], [2, 3, 5]];
     let tri_parts = [PartId(0); 4];
     let tri_roles = [MaterialRole(0), MaterialRole(0), MaterialRole(1), MaterialRole(1)];
-    let main_view = MeshView::new(Columns {
+    let main_view = checked(MeshView::new(Columns {
         positions: &positions,
         normals: &normals,
         tangents: &tangents,
@@ -2827,16 +2838,14 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
         parts: &tri_parts,
         roles: &tri_roles,
         creases: &[],
-    })
-    .expect("main view");
+    }), "main view");
 
     // Child part mesh (1 triangle, role 1, UVs + tangents).
-    let child_view = MeshView::new(Columns {
+    let child_view = checked(MeshView::new(Columns {
         positions: &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.5]],
         roles: &[MaterialRole(1)],
         ..TEXTURED_TRIANGLE
-    })
-    .expect("child view");
+    }), "child view");
 
     let root_trs = Transform::Trs(Trs {
         translation: [1.5, -2.0, 0.75],
@@ -2917,19 +2926,18 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
         Encoding::Quantized { normals: NormalBits::Eight },
     ] {
         for up in [Up::Z, Up::Y] {
-            let first = crate::guard(glb_textured(&scene, &tex_pack, glb_opts(encoding, up)).expect("glb_textured"), heap());
-            let second = crate::guard(glb_textured(&scene, &tex_pack, glb_opts(encoding, up)).expect("glb_textured deterministic"), heap());
+            let first = crate::guard(checked(glb_textured(&scene, &tex_pack, glb_opts(encoding, up)), "glb_textured"), heap());
+            let second = crate::guard(checked(glb_textured(&scene, &tex_pack, glb_opts(encoding, up)), "glb_textured deterministic"), heap());
             assert_eq!(&first[..], &second[..], "textured GLB must be byte-deterministic");
 
             // Validate against independent glTF 2.0 parser.
-            parse(&first).expect("validating glTF parser");
+            checked(parse(&first), "validating glTF parser");
 
             // Read back through `read_glb` in the same `up` frame.
-            let loaded = crate::guard(read_glb(
+            let loaded = crate::guard(checked(read_glb(
                 &first,
                 GlbReadOpts { up, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() },
-            )
-            .expect("read_glb"), heap());
+            ), "read_glb"), heap());
 
             // Hierarchy & transforms.
             assert_eq!(loaded.parts.len(), 3);
@@ -2969,7 +2977,7 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
             }
 
             // Main mesh positions, normals, UVs, tangents, triangles & material roles.
-            let mesh = loaded.parts[0].mesh.as_ref().expect("hull mesh");
+            let Some(mesh) = loaded.parts[0].mesh.as_ref() else { panic!("missing hull mesh") };
             let mv = mesh.view();
             assert_eq!(mv.vertex_count(), 6);
             assert_eq!(mv.triangle_count(), 4);
@@ -2994,9 +3002,8 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
             for (v, (got, want)) in mv.normals().iter().zip(normals.iter()).enumerate() {
                 check_xyz("norm", got, want, norm_tol, v);
             }
-            let got_uvs = mv.uvs().expect("TEXCOORD_0 round-tripped");
-            assert_eq!(got_uvs, &uvs[..]);
-            let got_tangents = mv.tangents().expect("TANGENT round-tripped");
+            assert_eq!(mv.uvs(), Some(&uvs[..]), "TEXCOORD_0 round-tripped");
+            let Some(got_tangents) = mv.tangents() else { panic!("missing TANGENT") };
             for (v, (&got_t, &want_t)) in got_tangents.iter().zip(tangents.iter()).enumerate() {
                 check_xyz("tangent", &got_t, &want_t, 1e-6, v);
                 assert_eq!(got_t[3], want_t[3], "tangent handedness w must match");
@@ -3033,22 +3040,21 @@ fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_g
         Err(GlbError::TooManyMaterialTextures { got: 3, materials: 2 }),
     );
     assert_eq!(
-        discard(read_glb(b"short", GlbReadOpts { up: Up::Y, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() })).unwrap_err(),
-        GlbReadError::TooShort { len: 5 },
+        discard(read_glb(b"short", GlbReadOpts { up: Up::Y, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() })),
+        Err(GlbReadError::TooShort { len: 5 }),
     );
     assert_eq!(
         discard(read_glb(
             b"NOPE\x02\x00\x00\x00\x14\x00\x00\x00\x00\x00\x00\x00JSON",
             GlbReadOpts { up: Up::Y, limits: Limits::SHIPPED, alloc: heap(), scratch: heap() }
-        ))
-        .unwrap_err(),
-        GlbReadError::BadMagic,
+        )),
+        Err(GlbReadError::BadMagic),
     );
 }
 
 #[test]
 fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
-    let view = MeshView::new(Columns { colours: &[[240, 180, 220, 128]; 3], ..TEXTURED_TRIANGLE }).unwrap();
+    let view = checked(MeshView::new(Columns { colours: &[[240, 180, 220, 128]; 3], ..TEXTURED_TRIANGLE }), "MeshView::new");
 
     let albedo_px = [180u8, 120, 80, 255, 190, 130, 90, 255, 170, 110, 70, 255, 185, 125, 85, 255];
     let normal_px = [128u8, 128, 255, 255, 132, 126, 255, 255, 124, 130, 255, 255, 128, 128, 255, 255];
@@ -3075,22 +3081,21 @@ fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
         ..
     }];
     let scene = Scene { parts: &parts, materials: &materials, images: &images };
-    let a = crate::guard(glb(&scene, glb_opts(Encoding::Float, Up::Z)).expect("textured glb"), heap());
-    let b = crate::guard(glb(&scene, glb_opts(Encoding::Float, Up::Z)).expect("deterministic glb"), heap());
+    let a = crate::guard(checked(glb(&scene, glb_opts(Encoding::Float, Up::Z)), "textured glb"), heap());
+    let b = crate::guard(checked(glb(&scene, glb_opts(Encoding::Float, Up::Z)), "deterministic glb"), heap());
     assert_eq!(&*a, &*b, "textured GLB must be byte-for-byte deterministic");
 
-    let parsed = parse(&a).expect("valid glTF 2.0");
-    let root = &parsed.json;
-    let prim = &root.get("meshes").unwrap().as_list().unwrap()[0]
-        .get("primitives").unwrap().as_list().unwrap()[0];
-    let attrs = prim.get("attributes").unwrap();
+    let parsed = checked(parse(&a), "valid glTF 2.0");
+    let Some(mesh) = parsed.list("meshes").first() else { panic!("missing mesh") };
+    let Some(prim) = list(mesh, "primitives").first() else { panic!("missing primitive") };
+    let Some(attrs) = prim.get("attributes") else { panic!("missing attributes") };
     assert!(attrs.get("TEXCOORD_0").is_some(), "TEXCOORD_0 must be emitted");
     assert!(attrs.get("TANGENT").is_some(), "TANGENT must be emitted");
     assert!(attrs.get("COLOR_0").is_some(), "COLOR_0 must be emitted");
-    assert_eq!(root.get("images").unwrap().as_list().unwrap().len(), 2);
-    assert_eq!(root.get("textures").unwrap().as_list().unwrap().len(), 2);
-    assert_eq!(root.get("samplers").unwrap().as_list().unwrap().len(), 1);
-    let exts = root.get("extensionsUsed").unwrap().as_list().unwrap();
+    assert_eq!(parsed.list("images").len(), 2);
+    assert_eq!(parsed.list("textures").len(), 2);
+    assert_eq!(parsed.list("samplers").len(), 1);
+    let exts = parsed.list("extensionsUsed");
     let has_ext = |name: &str| exts.iter().any(|v| v.as_str() == Some(name));
     assert!(has_ext("KHR_materials_anisotropy"));
     assert!(has_ext("KHR_materials_sheen"));
@@ -3113,7 +3118,7 @@ fn glb_emits_uvs_tangents_colors_textures_pbr_extensions_and_sockets() {
 
 #[test]
 fn flecs_v42_prefab_emits_hierarchy_materials_sockets_and_catches_planted_bugs() {
-    let view = MeshView::new(TRIANGLE).unwrap();
+    let view = checked(MeshView::new(TRIANGLE), "MeshView::new");
     let sockets = [Socket { name: "nav.port", transform: Transform::IDENTITY }];
     let parts = [
         Part {
@@ -3147,10 +3152,10 @@ fn flecs_v42_prefab_emits_hierarchy_materials_sockets_and_catches_planted_bugs()
         alloc: heap(),
         scratch: heap(),
     };
-    let a = crate::guard(flecs_prefab(&scene, opts).expect("flecs prefab"), heap());
-    let b = crate::guard(flecs_prefab(&scene, opts).expect("deterministic flecs prefab"), heap());
+    let a = crate::guard(checked(flecs_prefab(&scene, opts), "flecs prefab"), heap());
+    let b = crate::guard(checked(flecs_prefab(&scene, opts), "deterministic flecs prefab"), heap());
     assert_eq!(&*a, &*b, "Flecs prefab must be byte-for-byte deterministic");
-    let text = core::str::from_utf8(&a).expect("valid UTF-8");
+    let text = checked(core::str::from_utf8(&a), "valid UTF-8");
     assert!(text.contains("@tree ChildOf"), "Flecs 4.2 prefab must carry @tree ChildOf");
     assert!(text.contains("(OnInstantiate, Copy)"), "per-instance overrides must use Flecs 4.2 Copy");
     assert!(!text.contains("Override"), "must never emit removed pre-4.2 Override trait");
@@ -3161,8 +3166,8 @@ fn flecs_v42_prefab_emits_hierarchy_materials_sockets_and_catches_planted_bugs()
     assert!(text.contains("cc0://ambientcg/PaintedMetal017_2K"));
     assert!(text.contains("(cad.UsesMaterial, materials_Frigate.paint_hull)"));
 
-    let no_tree = crate::guard(flecs_prefab_planted(&scene, opts, FlecsPlant::OmitTreeChildOf).unwrap(), heap());
-    assert!(!core::str::from_utf8(&no_tree).unwrap().contains("@tree ChildOf"));
-    let no_sock = crate::guard(flecs_prefab_planted(&scene, opts, FlecsPlant::SkipSockets).unwrap(), heap());
-    assert!(!core::str::from_utf8(&no_sock).unwrap().contains("socket_nav_port"));
+    let no_tree = crate::guard(checked(flecs_prefab_planted(&scene, opts, FlecsPlant::OmitTreeChildOf), "flecs_prefab_planted"), heap());
+    assert!(!checked(core::str::from_utf8(&no_tree), "tree prefab UTF-8").contains("@tree ChildOf"));
+    let no_sock = crate::guard(checked(flecs_prefab_planted(&scene, opts, FlecsPlant::SkipSockets), "flecs_prefab_planted"), heap());
+    assert!(!checked(core::str::from_utf8(&no_sock), "socket prefab UTF-8").contains("socket_nav_port"));
 }

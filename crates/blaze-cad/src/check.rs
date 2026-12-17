@@ -1141,7 +1141,7 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
             let name = part.name.as_str().as_bytes();
             h(&tape.search_digest());
             h(&tape.limits().most_boxes.to_le_bytes());
-            // Name stores its byte count as u8 (Name::CAP is 48).
+            // The byte count fits in one byte because Name::CAP is 48.
             let [len, ..] = name.len().to_le_bytes();
             h(&[len]);
             h(name);
@@ -1839,56 +1839,59 @@ fn split(b: &Aabb3) -> Result<FixedVec<Aabb3, 8>, ModelError> {
 
 #[cfg(test)]
 mod key_tests {
-    use super::*;
-    use blaze_cad_field::{BoxOpts, GraphOpts, HalfSpaceOpts, Placement};
-    use crate::PartOpts;
+    use super::{InterferenceOpts, OverhangOpts, no_interference, no_interference_assembly, overhang_check};
+    use blaze_cad_field::{BoxOpts, CompileOpts, Detail, Graph, GraphOpts, HalfSpaceOpts, Name, Placement, compile};
+    use blaze_units::Length;
+    use crate::{ModelError, Part, PartOpts, placed_tape};
 
     #[test]
-    fn surface_key_distinguishes_direction_tolerance_and_budgets() {
+    fn surface_key_distinguishes_direction_tolerance_and_budgets() -> Result<(), ModelError> {
         let scratch = blaze_own::testing::heap().alloc();
         let mut g = Graph::new(GraphOpts { alloc: scratch, .. });
-        let solid = g.cuboid(BoxOpts { size: [Length::mm(10.0); 3], .. }).expect("cube");
-        let part = Part::new(&mut g, PartOpts { solid, name: "cube" }).expect("part");
+        let solid = g.cuboid(BoxOpts { size: [Length::mm(10.0); 3], .. })?;
+        let part = Part::new(&mut g, PartOpts { solid, name: "cube" })?;
         let opts = OverhangOpts { scratch, most_boxes: 1, .. };
-        let key = |o| overhang_check(&g, &part, o).expect("surface check").key;
-        let baseline = key(opts);
-        assert_ne!(baseline, key(OverhangOpts { build_dir: [1e-7, 0.0, 1.0], ..opts }));
-        assert_ne!(baseline, key(OverhangOpts { tolerance: Length::nm(2_000), ..opts }));
-        assert_ne!(baseline, key(OverhangOpts { most_boxes: 2, ..opts }));
-        assert_ne!(baseline, key(OverhangOpts { most_steps_per_point: 1, ..opts }));
+        let key = |o| overhang_check(&g, &part, o).map(|check| check.key);
+        let baseline = key(opts)?;
+        assert_ne!(baseline, key(OverhangOpts { build_dir: [1e-7, 0.0, 1.0], ..opts })?);
+        assert_ne!(baseline, key(OverhangOpts { tolerance: Length::nm(2_000), ..opts })?);
+        assert_ne!(baseline, key(OverhangOpts { most_boxes: 2, ..opts })?);
+        assert_ne!(baseline, key(OverhangOpts { most_steps_per_point: 1, ..opts })?);
+        Ok(())
     }
 
     #[test]
-    fn symmetric_pair_search_and_ordered_assembly_witnesses() {
+    fn symmetric_pair_search_and_ordered_assembly_witnesses() -> Result<(), ModelError> {
         let scratch = blaze_own::testing::heap().alloc();
         let mut g = Graph::new(GraphOpts { alloc: scratch, .. });
-        let big = g.cuboid(BoxOpts { size: [Length::mm(100.0); 3], .. }).expect("big");
-        let small = g.cuboid(BoxOpts { size: [Length::mm(1.0); 3], .. }).expect("small");
-        let a: Part = Part::new(&mut g, PartOpts { solid: big, name: "a" }).expect("part a").weaken();
-        let b: Part = Part::new(&mut g, PartOpts { solid: small, name: "b" }).expect("part b")
+        let big = g.cuboid(BoxOpts { size: [Length::mm(100.0); 3], .. })?;
+        let small = g.cuboid(BoxOpts { size: [Length::mm(1.0); 3], .. })?;
+        let a: Part = Part::new(&mut g, PartOpts { solid: big, name: "a" })?.weaken();
+        let b: Part = Part::new(&mut g, PartOpts { solid: small, name: "b" })?
             .moved_to(Placement::shift(Length::mm(30.0), Length::ZERO, Length::ZERO)).weaken();
-        let ta = placed_tape(&mut g, &a, Detail::Shape, scratch).expect("tape a");
-        let tb = placed_tape(&mut g, &b, Detail::Shape, scratch).expect("tape b");
+        let ta = placed_tape(&mut g, &a, Detail::Shape, scratch)?;
+        let tb = placed_tape(&mut g, &b, Detail::Shape, scratch)?;
         let opts = InterferenceOpts { scratch, clearance: Length::mm(1.0), most_boxes: 1, .. };
-        let ab = no_interference(&ta, &tb, opts).expect("a b");
-        let ba = no_interference(&tb, &ta, opts).expect("b a");
+        let ab = no_interference(&ta, &tb, opts)?;
+        let ba = no_interference(&tb, &ta, opts)?;
         assert_eq!(ab.key, ba.key);
         assert_eq!(ab.verdict, ba.verdict);
-        let half = g.half_space(HalfSpaceOpts { .. }).expect("half space");
-        let unbounded = compile(&g, half.id(), CompileOpts { alloc: scratch, .. }).expect("half-space tape");
-        let forward = no_interference(&ta, &unbounded, opts).expect("bounded first");
-        let reverse = no_interference(&unbounded, &ta, opts).expect("unbounded first");
+        let half = g.half_space(HalfSpaceOpts { .. })?;
+        let unbounded = compile(&g, half.id(), CompileOpts { alloc: scratch, .. })?;
+        let forward = no_interference(&ta, &unbounded, opts)?;
+        let reverse = no_interference(&unbounded, &ta, opts)?;
         assert_eq!(forward, reverse);
-        let empty = g.empty().expect("empty");
-        let te = compile(&g, empty.id(), CompileOpts { alloc: scratch, .. }).expect("empty tape");
+        let empty = g.empty()?;
+        let te = compile(&g, empty.id(), CompileOpts { alloc: scratch, .. })?;
         assert!(matches!(no_interference(&te, &ta, opts), Err(ModelError::EmptySolid { arg: "a", .. })));
         assert!(matches!(no_interference(&ta, &te, opts), Err(ModelError::EmptySolid { arg: "b", .. })));
         let more = InterferenceOpts { most_boxes: 2, ..opts };
-        assert_ne!(ab.key, no_interference(&ta, &tb, more).expect("more boxes").key);
-        let first = no_interference_assembly(&mut g, &[a, b], opts).expect("assembly");
-        let reversed = no_interference_assembly(&mut g, &[b, a], opts).expect("reversed");
+        assert_ne!(ab.key, no_interference(&ta, &tb, more)?.key);
+        let first = no_interference_assembly(&mut g, &[a, b], opts)?;
+        let reversed = no_interference_assembly(&mut g, &[b, a], opts)?;
         assert_ne!(first.key, reversed.key);
         let renamed = Part { name: Name::new("other"), ..a };
-        assert_ne!(first.key, no_interference_assembly(&mut g, &[renamed, b], opts).expect("renamed").key);
+        assert_ne!(first.key, no_interference_assembly(&mut g, &[renamed, b], opts)?.key);
+        Ok(())
     }
 }

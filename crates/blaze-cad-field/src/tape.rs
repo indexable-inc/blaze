@@ -355,11 +355,12 @@ const MAGIC: [u8; 4] = *b"BCFT";
 #[cfg(test)]
 #[test]
 fn search_digest_includes_root_box_but_piece_digest_ignores_it() {
+    use crate::tests::ok;
     use crate::{BoxOpts, CompileOpts, Graph, GraphOpts, compile};
     let alloc = blaze_own::testing::heap().alloc();
     let mut graph = Graph::new(GraphOpts { alloc, .. });
-    let solid = graph.cuboid(BoxOpts { size: [blaze_units::Length::mm(1.0); 3], .. }).expect("cube");
-    let mut tape = compile(&graph, solid.id(), CompileOpts { alloc, .. }).expect("tape");
+    let solid = ok(graph.cuboid(BoxOpts { size: [blaze_units::Length::mm(1.0); 3], .. }));
+    let mut tape = ok(compile(&graph, solid.id(), CompileOpts { alloc, .. }));
     let shape = tape.digest();
     let search = tape.search_digest();
     tape.aabb.hi.x += 1.0;

@@ -2274,7 +2274,13 @@ fn intersect_clip(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BlockId, CellMetrics, HitAction, INLINE_VISIBLE_ROWS, ProcessMetric, Scene, SortColumn,
+        SysMonState, byte_count_f64, draw_metric_cell, format_count_compact, format_iec_bytes,
+        format_uptime, layout_sysmon_block, theme, visible_rows_for_height,
+    };
+    #[cfg(target_pointer_width = "64")]
+    use super::count_f32;
 
     #[test]
     fn large_counts_round_once_across_byte_boundaries() {
@@ -2543,7 +2549,9 @@ mod tests {
         st.engine.ingest(make_snap(1_000_000_000, 1));
         st.engine.ingest(make_snap(2_000_000_000, 2));
         assert_eq!(st.engine.rows().len(), 16);
-        let parent = st.engine.rows().iter().find(|row| row.pid == 100).unwrap();
+        let Some(parent) = st.engine.rows().iter().find(|row| row.pid == 100) else {
+            panic!("parent process missing from tree");
+        };
         assert_eq!(parent.cpu_pct, 25.0);
         assert_eq!(parent.gpu_pct, 12.0);
         assert_eq!(parent.disk_bps, 3 * 1024 * 1024);

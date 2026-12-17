@@ -1368,7 +1368,7 @@ impl<'a> Value<'a> {
 
     fn encode_data(&self, alloc: Alloc<'a>) -> Result<blaze_data::Value<Alloc<'a>>, fmt::Error> {
         // The data format owns map keys and payloads in its allocator-parameterized containers.
-        use blaze_data::ToValue;
+        use blaze_data::{ArrayBuilder, ToValue};
         use blaze_own::{String as DataString, Vec as DataVec};
 
         Ok(match self {
@@ -1398,11 +1398,11 @@ impl<'a> Value<'a> {
                 blaze_data::Value::Map(map)
             }
             Value::List(items) => {
-                let mut out = DataVec::with_capacity_in(items.len().min(MAX_ITEMS), alloc);
+                let mut out = ArrayBuilder::with_capacity(items.len().min(MAX_ITEMS), alloc);
                 for item in items.iter() {
-                    out.push(item.encode_data(alloc)?);
+                    out.push_value(item.encode_data(alloc)?);
                 }
-                blaze_data::Value::List(out)
+                out.build()
             }
             Value::Record(rec) => {
                 let mut map = blaze_data::Map::new_in(alloc);
@@ -1412,7 +1412,7 @@ impl<'a> Value<'a> {
                 blaze_data::Value::Map(map)
             }
             Value::Table(t) => {
-                let mut out = DataVec::with_capacity_in(t.nrows().min(MAX_ITEMS), alloc);
+                let mut out = ArrayBuilder::with_capacity(t.nrows().min(MAX_ITEMS), alloc);
                 for r in 0..t.nrows() {
                     let mut map = blaze_data::Map::new_in(alloc);
                     for (c, name) in t.columns.iter().enumerate() {
@@ -1422,9 +1422,9 @@ impl<'a> Value<'a> {
                         };
                         map.insert(DataString::from_str_in(name.as_ref(), alloc), data);
                     }
-                    out.push(blaze_data::Value::Map(map));
+                    out.push_value(blaze_data::Value::Map(map));
                 }
-                blaze_data::Value::List(out)
+                out.build()
             }
             Value::Error(e) => Self::encode_error(e, alloc),
         })

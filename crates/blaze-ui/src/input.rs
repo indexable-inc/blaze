@@ -604,7 +604,6 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
     }
 }
 
-#[blaze::pure]
 fn canvas_point(entity: Entity, content: Rect, x: f32, y: f32) -> Result<(f32, f32), UiError> {
     let local_x = x - content.x;
     let local_y = y - content.y;

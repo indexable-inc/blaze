@@ -43,6 +43,15 @@
       "files": [
         "crates/blaze-tool-prof/src/prof.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Use guarded scratch text for profiling tests. Preserve the RPC annotation types.",
+      "mechanism": "Replaced 19 unwrap/expect calls. Replaced 1 glob import with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-prof/src/prof.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

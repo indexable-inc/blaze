@@ -724,7 +724,7 @@ fn put_coord(out: &mut Bytes<'_, '_>, v: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BlueprintOpts, BlueprintUnit, Limits, blueprint};
     use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, PartId, check};
     use crate::tests::heap;
 
@@ -735,7 +735,7 @@ mod tests {
         ];
         let normals = [[0.0, 0.0, 1.0]; 5];
         let draw = |count: usize| {
-            let view = MeshView::new(Columns {
+            let view = match MeshView::new(Columns {
                 positions: &positions[..count],
                 normals: &normals[..count],
                 triangles: &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
@@ -745,16 +745,25 @@ mod tests {
                 uvs: &[],
                 colours: &[],
                 creases: &[],
-            }).unwrap();
-            let solid = check(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }).unwrap();
-            blueprint(&solid, BlueprintOpts {
+            }) {
+                Ok(view) => view,
+                Err(err) => panic!("invalid tetrahedron columns: {err:?}"),
+            };
+            let solid = match check(view, CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }) {
+                Ok(solid) => solid,
+                Err(err) => panic!("tetrahedron verification failed: {err:?}"),
+            };
+            match blueprint(&solid, BlueprintOpts {
                 part_name: "tetrahedron",
                 unit: BlueprintUnit::Meter,
                 limits: Limits::SHIPPED,
                 alloc: heap(),
                 scratch: heap(),
                 ..
-            }).unwrap()
+            }) {
+                Ok(bytes) => bytes,
+                Err(err) => panic!("tetrahedron blueprint failed: {err:?}"),
+            }
         };
         assert_eq!(crate::guard(draw(4), heap()).as_slice(), crate::guard(draw(5), heap()).as_slice());
     }

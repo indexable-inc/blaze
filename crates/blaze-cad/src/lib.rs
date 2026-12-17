@@ -5,7 +5,7 @@
 //! # A model, in the shape an author (or a language model) writes it
 //!
 //! ```ignore
-//! use blaze_cad::prelude::*;
+//! use blaze_cad::prelude::{BoxOpts, Length, MinWallOpts, Model, ModelOpts, PartOpts, Shown, min_wall};
 //!
 //! let mut model = Model::new(ModelOpts { alloc, .. });
 //! let g = model.graph();

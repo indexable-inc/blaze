@@ -9960,7 +9960,21 @@ pub(crate) fn run_verify_after_check_with_stats(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Args, BrandedAlloc, CapString, CapVec, Choice, CliError, Content, CstTree, Cx,
+        DEFAULT_BUDGET, DEFAULT_FUEL, DEFAULT_SEED, Durable, EffectManifest, Frame, Fs, Guarded,
+        LinearGuard, MAX_EXPR_DEPTH, MAX_SOURCE_FILE_BYTES, ObligationKind, ObligationReport, Out,
+        Path, ProofDb, ProofDbLimits, ProofHint, ProveBudget, ProveSettings, ProveStatus, Scratch,
+        Status, SummaryCounts, SynthVerdict, TopEntryPoint, UnsafeProveTelemetry, VerifiedWire,
+        VerifyCheckOutcome, View, bv_options, collect_tcb_audit_entries, copy_text, guard,
+        invalidate_check_verify_cache, parse_prove_args, prove_source_text, prove_source_text_with_db,
+        push_suite_report, render_agent, render_json, render_person, render_tcb_audit_json,
+        render_tcb_audit_tab, report_from_synth_verdict, run_all_verification_suites,
+        run_language_safety_suite, run_lir_validation_suite, run_synthesis_suite,
+        run_verify_after_check_with_stats, run_world_validation_suite, sort_tcb_audit_entries,
+        source_may_have_verification_obligations, summarize_tcb_audit, verify_any_pcc_wire,
+        verify_pcc_file_text,
+    };
     use blaze_cert::pcc::verify_pcc_wire;
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::mem::TASK_FRAME;
@@ -10025,7 +10039,8 @@ mod tests {
     // Change one hex digit without moving any of the envelope fields.
     fn tamper_digest<'a>(wire: &str, missing: &str, alloc: Alloc<'a>) -> Guarded<'a, CapString> {
         let needle = "envelope_blake3: ";
-        let pos = wire.find(needle).expect(missing) + needle.len();
+        let Some(start) = wire.find(needle) else { panic!("{missing}") };
+        let pos = start + needle.len();
         let flipped = if wire.as_bytes()[pos] == b'0' { '1' } else { '0' };
         let mut tampered = with alloc = alloc { guard(CapString::with_capacity(wire.len()), alloc) };
         with alloc = tampered.1 {
@@ -10078,7 +10093,10 @@ fn next(x: u32) -> (r: u32)
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
-    next(41) as i32
+    match i32::try_from(next(41)) {
+        Ok(value) => value,
+        Err(_) => -1,
+    }
 }
 "#;
         let reports = prove_fixture("c_verify_clauses.rs", src);
@@ -10116,7 +10134,10 @@ fn half(x: u32) -> (r: u32)
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
-    half(84) as i32
+    match i32::try_from(half(84)) {
+        Ok(value) => value,
+        Err(_) => -1,
+    }
 }
 "#;
         let reports = prove_fixture("c_contract_test.rs", src);
@@ -10196,23 +10217,25 @@ fn nested_return(x: bool) -> bool {
             assert!(rep.round_trip_verified);
             assert!(rep.cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
         }
-        let bv_pass = reports
+        let Some(bv_pass) = reports
             .as_slice()
             .iter()
-            .find(|r| r.item.0.as_str() == "lir::bv_add_sub_cancel_i64")
-            .expect("expected BV+LRAT certified pass `lir::bv_add_sub_cancel_i64`");
-        let wire = bv_pass
-            .pcc_wire
-            .as_ref()
-            .expect("BV+LRAT pass must carry BLAZE-PCC-V1 wire");
-        verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc)
-            .expect("BV+LRAT LIR pass PCC wire must pass load-time verifier");
+            .find(|r| r.item.0.as_str() == "lir::bv_add_sub_cancel_i64") else {
+            panic!("expected BV+LRAT certified pass `lir::bv_add_sub_cancel_i64`");
+        };
+        let Some(wire) = bv_pass.pcc_wire.as_ref() else {
+            panic!("BV+LRAT pass must carry BLAZE-PCC-V1 wire");
+        };
+        if let Err(error) = verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc) {
+            panic!("BV+LRAT LIR pass PCC wire must pass load-time verifier: {error:?}");
+        }
 
-        let bv_ctrl = reports
+        let Some(bv_ctrl) = reports
             .as_slice()
             .iter()
-            .find(|r| r.item.0.as_str() == "lir::bv_planted_u32_overflow_control")
-            .expect("expected BV+LRAT planted overflow control");
+            .find(|r| r.item.0.as_str() == "lir::bv_planted_u32_overflow_control") else {
+            panic!("expected BV+LRAT planted overflow control");
+        };
         assert_eq!(bv_ctrl.kind, ObligationKind::LirControl);
         assert!(
             bv_ctrl
@@ -10305,7 +10328,9 @@ fn refl(x: u32) -> bool {
             counts.record(r);
         }
 
-        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other) else {
+            panic!("frame");
+        };
         let j1 = render_json(reports.as_slice(), &counts, &frame);
         let j2 = render_json(reports.as_slice(), &counts, &frame);
         assert_eq!(j1.0.as_str(), j2.0.as_str());
@@ -10343,21 +10368,26 @@ fn half_fixed(x: i32) -> (r: i32)
         assert_eq!(reports.len(), 2);
         assert_eq!(repeated.len(), 2);
         assert_eq!(reports[0].status, ProveStatus::Refuted);
-        let ce = reports[0].counterexample.as_ref().expect("signed counterexample");
-        let x = ce.0.as_str()
+        let Some(ce) = reports[0].counterexample.as_ref() else {
+            panic!("signed counterexample");
+        };
+        let Some(input) = ce.0.as_str()
             .strip_prefix("inputs=[x=")
             .and_then(|s| s.strip_suffix(']'))
-            .expect("single input")
-            .parse::<i32>()
-            .expect("signed i32");
+        else { panic!("single input") };
+        let Ok(x) = input.parse::<i32>() else { panic!("signed i32") };
         assert!(x < 0 && x & 1 == 1);
         assert_ne!(x >> 1, x / 2);
         assert_eq!(reports[1].status, ProveStatus::Proved);
         assert!(reports[1].round_trip_verified);
-        let wire = reports[1].pcc_wire.as_ref().expect("LRAT certificate");
-        let verified = verify_pcc_wire(
+        let Some(wire) = reports[1].pcc_wire.as_ref() else {
+            panic!("LRAT certificate");
+        };
+        let Ok(verified) = verify_pcc_wire(
             wire.0.as_str(), &EffectManifest::pure_total(), blaze_own::testing::heap().alloc(),
-        ).expect("check LRAT certificate");
+        ) else {
+            panic!("check LRAT certificate");
+        };
         assert_eq!(verified.kind(), blaze_cert::pcc::CertKind::BitVecLrat);
         let mut counts = SummaryCounts::default();
         for (first, second) in reports.as_slice().iter().zip(repeated.as_slice()) {
@@ -10372,7 +10402,9 @@ fn half_fixed(x: i32) -> (r: i32)
                 second.export_text.as_ref().map(|s| s.0.as_str()),
             );
         }
-        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other) else {
+            panic!("frame");
+        };
         let json = render_json(reports.as_slice(), &counts, &frame);
         let replay = render_json(repeated.as_slice(), &counts, &frame);
         assert_eq!(json.0.as_str(), replay.0.as_str());
@@ -10382,10 +10414,14 @@ fn half_fixed(x: i32) -> (r: i32)
     #[test]
     fn deterministic_prove_budget_and_proof_hint_rendering() {
         let heap = blaze_own::testing::heap();
-        let frame = Frame::with_reserve(1 << 18, bstd::mem::Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 18, bstd::mem::Tag::Other) else {
+            panic!("frame");
+        };
         let parse_budget = |argv: &[&str]| {
             let args = Args::from_list(bstd::args::ArgList::from_slices_in(argv, heap.shared()));
-            let parsed = parse_prove_args(&args, &frame).expect("prove args");
+            let Ok(parsed) = parse_prove_args(&args, &frame) else {
+                panic!("prove args");
+            };
             parsed.budget
         };
         assert_eq!(
@@ -10495,10 +10531,9 @@ fn good_next(x: u32) -> (r: u32)
         assert_eq!(bad.item.0.as_str(), "overflow.rs::bad_next");
         assert_eq!(bad.kind, ObligationKind::Contract);
         assert_eq!(bad.status, ProveStatus::Refuted);
-        let ce = bad
-            .counterexample
-            .as_ref()
-            .expect("bad_next must report exact u32::MAX counterexample");
+        let Some(ce) = bad.counterexample.as_ref() else {
+            panic!("bad_next must report exact u32::MAX counterexample");
+        };
         assert!(
             ce.0.as_str().contains("4294967295"),
             "expected u32::MAX (4294967295) in counterexample, got `{}`",
@@ -10512,13 +10547,13 @@ fn good_next(x: u32) -> (r: u32)
         assert!(good.axioms.is_empty(), "expected 0 axioms for LRAT proof");
         assert!(good.round_trip_verified);
         assert!(good.cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
-        let wire = good
-            .pcc_wire
-            .as_ref()
-            .expect("good_next must carry canonical BLAZE-PCC-V1 wire");
+        let Some(wire) = good.pcc_wire.as_ref() else {
+            panic!("good_next must carry canonical BLAZE-PCC-V1 wire");
+        };
         assert!(wire.0.as_str().starts_with("BLAZE-PCC-V1\n"));
-        let verified = verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc)
-            .expect("good_next BLAZE-PCC-V1 wire must pass load-time verifier");
+        let Ok(verified) = verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc) else {
+            panic!("good_next BLAZE-PCC-V1 wire must pass load-time verifier");
+        };
         assert_eq!(verified.item(), "overflow.rs::good_next");
     }
 
@@ -10565,19 +10600,17 @@ fn good_next(x: u32) -> (r: u32)
             assert!(rep.axioms.is_empty());
             assert!(rep.round_trip_verified);
             assert!(rep.cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
-            let expr = rep
-                .synthesized_expr
-                .as_ref()
-                .expect("synthesized report must carry Rust expression");
+            let Some(expr) = rep.synthesized_expr.as_ref() else {
+                panic!("synthesized report must carry Rust expression");
+            };
             assert!(
                 !expr.0.is_empty(),
                 "synthesized Rust expression for `{}` must be non-empty",
                 rep.item.0.as_str()
             );
-            let wire = rep
-                .pcc_wire
-                .as_ref()
-                .expect("synthesized report must carry BLAZE-PCC-V1 wire");
+            let Some(wire) = rep.pcc_wire.as_ref() else {
+                panic!("synthesized report must carry BLAZE-PCC-V1 wire");
+            };
             verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc).unwrap_or_else(
                 |e| {
                     panic!(
@@ -10589,7 +10622,9 @@ fn good_next(x: u32) -> (r: u32)
             );
         }
 
-        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let Ok(frame) = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other) else {
+            panic!("frame");
+        };
         let person = render_person(reports.as_slice(), &counts, false, &frame);
         let json = render_json(reports.as_slice(), &counts, &frame);
         assert!(person.0.as_str().contains("synth:"));
@@ -10613,12 +10648,12 @@ fn guarded_inc(x: u32) -> (r: u32)
 
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, ProveStatus::Proved);
-        let wire = reports[0]
-            .pcc_wire
-            .as_ref()
-            .expect("proved report must emit BLAZE-PCC-V1 wire");
-        verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc)
-            .expect("untampered PCC wire must verify");
+        let Some(wire) = reports[0].pcc_wire.as_ref() else {
+            panic!("proved report must emit BLAZE-PCC-V1 wire");
+        };
+        if let Err(error) = verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc) {
+            panic!("untampered PCC wire must verify: {error:?}");
+        }
 
         let tampered = tamper_digest(
             wire.0.as_str(), "BLAZE-PCC-V1 wire must contain envelope_blake3 header", alloc,
@@ -10663,25 +10698,34 @@ fn max_u8(x: u8, y: u8) -> (r: u8 where r >= x && r >= y && (r == x || r == y)) 
         assert_eq!(half.status, ProveStatus::Proved, "half failed: {:?}", half.reason.as_ref().map(|reason| reason.0.as_str()));
         assert!(half.axioms.is_empty());
         assert!(half.cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
-        let half_wire = half.pcc_wire.as_ref().expect("half must carry BLAZE-PCC-V1 wire");
-        verify_pcc_wire(half_wire.0.as_str(), &EffectManifest::pure_total(), alloc)
-            .expect("half PCC wire must verify");
+        let Some(half_wire) = half.pcc_wire.as_ref() else {
+            panic!("half must carry BLAZE-PCC-V1 wire");
+        };
+        if let Err(error) = verify_pcc_wire(half_wire.0.as_str(), &EffectManifest::pure_total(), alloc) {
+            panic!("half PCC wire must verify: {error:?}");
+        }
 
         let nz = &reports[1];
         assert_eq!(nz.item.0.as_str(), "refine_synth.rs::non_zero_where");
         assert_eq!(nz.kind, ObligationKind::Contract);
         assert_eq!(nz.status, ProveStatus::Proved, "non_zero_where failed: {:?}", nz.reason.as_ref().map(|reason| reason.0.as_str()));
-        let nz_wire = nz.pcc_wire.as_ref().expect("non_zero_where must carry PCC wire");
-        verify_pcc_wire(nz_wire.0.as_str(), &EffectManifest::pure_total(), alloc)
-            .expect("non_zero_where PCC wire must verify");
+        let Some(nz_wire) = nz.pcc_wire.as_ref() else {
+            panic!("non_zero_where must carry PCC wire");
+        };
+        if let Err(error) = verify_pcc_wire(nz_wire.0.as_str(), &EffectManifest::pure_total(), alloc) {
+            panic!("non_zero_where PCC wire must verify: {error:?}");
+        }
 
         let pos = &reports[2];
         assert_eq!(pos.item.0.as_str(), "refine_synth.rs::positive_range");
         assert_eq!(pos.kind, ObligationKind::Contract);
         assert_eq!(pos.status, ProveStatus::Proved, "positive_range failed: {:?}", pos.reason.as_ref().map(|reason| reason.0.as_str()));
-        let pos_wire = pos.pcc_wire.as_ref().expect("positive_range must carry PCC wire");
-        verify_pcc_wire(pos_wire.0.as_str(), &EffectManifest::pure_total(), alloc)
-            .expect("positive_range PCC wire must verify");
+        let Some(pos_wire) = pos.pcc_wire.as_ref() else {
+            panic!("positive_range must carry PCC wire");
+        };
+        if let Err(error) = verify_pcc_wire(pos_wire.0.as_str(), &EffectManifest::pure_total(), alloc) {
+            panic!("positive_range PCC wire must verify: {error:?}");
+        }
 
         let synth = &reports[3];
         assert_eq!(synth.item.0.as_str(), "refine_synth.rs::max_u8");
@@ -10689,14 +10733,16 @@ fn max_u8(x: u8, y: u8) -> (r: u8 where r >= x && r >= y && (r == x || r == y)) 
         assert_eq!(synth.status, ProveStatus::Proved, "max_u8 synthesis failed: {:?}", synth.reason.as_ref().map(|reason| reason.0.as_str()));
         assert!(synth.axioms.is_empty());
         assert!(synth.cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
-        let expr = synth
-            .synthesized_expr
-            .as_ref()
-            .expect("synthesized max_u8 must report Rust expression");
+        let Some(expr) = synth.synthesized_expr.as_ref() else {
+            panic!("synthesized max_u8 must report Rust expression");
+        };
         assert!(!expr.0.is_empty());
-        let synth_wire = synth.pcc_wire.as_ref().expect("synthesized max_u8 must carry BLAZE-PCC-V1 wire");
-        let verified = verify_pcc_wire(synth_wire.0.as_str(), &EffectManifest::pure_total(), alloc)
-            .expect("synthesized max_u8 PCC wire must verify");
+        let Some(synth_wire) = synth.pcc_wire.as_ref() else {
+            panic!("synthesized max_u8 must carry BLAZE-PCC-V1 wire");
+        };
+        let Ok(verified) = verify_pcc_wire(synth_wire.0.as_str(), &EffectManifest::pure_total(), alloc) else {
+            panic!("synthesized max_u8 PCC wire must verify");
+        };
         assert_eq!(verified.item(), "refine_synth.rs::max_u8");
     }
 
@@ -10738,24 +10784,27 @@ fn trusted_ffi() -> u32 {
         assert_eq!(ok_rep.kind.as_str(), "unsafe_proof");
         assert_eq!(ok_rep.status, ProveStatus::Proved, "checked_ok failed: {:?}", ok_rep.reason.as_ref().map(|reason| reason.0.as_str()));
         assert!(ok_rep.cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
-        let ok_wire = ok_rep.pcc_wire.as_ref().expect("proved unsafe must carry BLAZE-PCC-V1 wire");
-        verify_pcc_wire(ok_wire.0.as_str(), &EffectManifest::pure_total(), alloc)
-            .expect("proved unsafe PCC wire must verify");
+        let Some(ok_wire) = ok_rep.pcc_wire.as_ref() else {
+            panic!("proved unsafe must carry BLAZE-PCC-V1 wire");
+        };
+        if let Err(error) = verify_pcc_wire(ok_wire.0.as_str(), &EffectManifest::pure_total(), alloc) {
+            panic!("proved unsafe PCC wire must verify: {error:?}");
+        }
 
         let bad_rep = &reports[1];
         assert_eq!(bad_rep.kind, ObligationKind::UnsafeProof);
         assert_eq!(bad_rep.status, ProveStatus::Refuted);
-        let ce = bad_rep
-            .counterexample
-            .as_ref()
-            .expect("refuted unsafe proof must report exact counterexample");
-        let i_val_str = ce.0
+        let Some(ce) = bad_rep.counterexample.as_ref() else {
+            panic!("refuted unsafe proof must report exact counterexample");
+        };
+        let Some(i_val_str) = ce.0
             .as_str()
             .split("i=")
             .nth(1)
-            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-            .expect("counterexample must contain `i=<num>`");
-        let i_val: u32 = i_val_str.parse().expect("numeric i value");
+            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()) else {
+            panic!("counterexample must contain `i=<num>`");
+        };
+        let Ok(i_val) = i_val_str.parse::<u32>() else { panic!("numeric i value") };
         assert!(
             (10..16).contains(&i_val),
             "expected counterexample 10 <= i < 16 breaking `i < 10`, got i={i_val} ({})",
@@ -10765,10 +10814,9 @@ fn trusted_ffi() -> u32 {
         let bare_rep = &reports[2];
         assert_eq!(bare_rep.kind, ObligationKind::UnsafeProof);
         assert_eq!(bare_rep.status, ProveStatus::Refused);
-        let reason = bare_rep
-            .reason
-            .as_ref()
-            .expect("unproven unsafe must explain required annotation");
+        let Some(reason) = bare_rep.reason.as_ref() else {
+            panic!("unproven unsafe must explain required annotation");
+        };
         assert!(
             reason.0.as_str().contains("unproven unsafe"),
             "expected `unproven unsafe` diagnostic, got `{}`",
@@ -10802,16 +10850,20 @@ pub extern "C" fn main() -> i32 {
         let bad = &reports[0];
         assert_eq!(bad.kind, ObligationKind::OverflowSafety);
         assert_eq!(bad.status, ProveStatus::Refuted);
-        let ce = bad
-            .counterexample
-            .as_ref()
-            .expect("signed overflow must produce exact counterexample");
+        let Some(ce) = bad.counterexample.as_ref() else {
+            panic!("signed overflow must produce exact counterexample");
+        };
         let parse_signed = |key: &str| -> i32 {
-            let after = ce.0.as_str().split(key).nth(1).expect("missing var in counterexample");
+            let Some(after) = ce.0.as_str().split(key).nth(1) else {
+                panic!("missing var in counterexample");
+            };
             let end = after
                 .find(|c: char| !(c.is_ascii_digit() || c == '-'))
                 .unwrap_or(after.len());
-            after[..end].parse::<i32>().expect("valid i32 in counterexample")
+            match after[..end].parse::<i32>() {
+                Ok(value) => value,
+                Err(error) => panic!("invalid i32 in counterexample: {error}"),
+            }
         };
         let a_val = parse_signed("a=");
         let b_val = parse_signed("b=");
@@ -10825,9 +10877,12 @@ pub extern "C" fn main() -> i32 {
         assert_eq!(good.status, ProveStatus::Proved, "safe_add failed: {:?}", good.reason.as_ref().map(|reason| reason.0.as_str()));
         assert!(good.axioms.is_empty());
         assert!(good.cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
-        let wire = good.pcc_wire.as_ref().expect("safe_add must carry BLAZE-PCC-V1 wire");
-        verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc)
-            .expect("safe_add PCC wire must verify");
+        let Some(wire) = good.pcc_wire.as_ref() else {
+            panic!("safe_add must carry BLAZE-PCC-V1 wire");
+        };
+        if let Err(error) = verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc) {
+            panic!("safe_add PCC wire must verify: {error:?}");
+        }
     }
 
     #[test]
@@ -10929,7 +10984,9 @@ fn suffix(flag: bool, x: i8, x_1: u8, #[blaze::secret] s: i8) -> bool {
 "#);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, ProveStatus::Refuted);
-        let ce = reports[0].counterexample.as_ref().expect("secret sign must affect the branch");
+        let Some(ce) = reports[0].counterexample.as_ref() else {
+            panic!("secret sign must affect the branch");
+        };
         let text = ce.0.as_str();
         assert!(text.contains("x=-") && text.contains("x_1=255"), "{text}");
         assert_ne!(text.contains("s_1=-"), text.contains("s_2=-"), "{text}");
@@ -10954,10 +11011,9 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
         let leaky = &reports[0];
         assert_eq!(leaky.kind, ObligationKind::ConstantTime);
         assert_eq!(leaky.status, ProveStatus::Refuted);
-        let ce = leaky
-            .counterexample
-            .as_ref()
-            .expect("secret branch leak must report exact (s_1, s_2) counterexample");
+        let Some(ce) = leaky.counterexample.as_ref() else {
+            panic!("secret branch leak must report exact (s_1, s_2) counterexample");
+        };
         assert!(
             ce.0.as_str().contains("s_1=") && ce.0.as_str().contains("s_2="),
             "expected diverging (s_1, s_2) pair, got `{}`",
@@ -10969,9 +11025,12 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
         assert_eq!(clean.status, ProveStatus::Proved, "clean ct failed: {:?}", clean.reason.as_ref().map(|reason| reason.0.as_str()));
         assert!(clean.axioms.is_empty());
         assert!(clean.cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
-        let wire = clean.pcc_wire.as_ref().expect("clean ct must carry BLAZE-PCC-V1 wire");
-        verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc)
-            .expect("clean ct PCC wire must verify");
+        let Some(wire) = clean.pcc_wire.as_ref() else {
+            panic!("clean ct must carry BLAZE-PCC-V1 wire");
+        };
+        if let Err(error) = verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc) {
+            panic!("clean ct PCC wire must verify: {error:?}");
+        }
     }
 
     #[test]
@@ -11009,10 +11068,9 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
                 assert!(rep.counterexample.is_some());
             } else {
                 positive_wires += 1;
-                let wire = rep
-                    .pcc_wire
-                    .as_ref()
-                    .expect("positive language metatheorem must carry BLAZE-PCC-V1 wire");
+                let Some(wire) = rep.pcc_wire.as_ref() else {
+                    panic!("positive language metatheorem must carry BLAZE-PCC-V1 wire");
+                };
                 if sample_wire.is_none() {
                     sample_wire = Some(copy_text(wire.0.as_str(), alloc));
                 }
@@ -11025,7 +11083,9 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
             "expected Core-Blaze zero-axiom CIC type soundness metatheorem in suite"
         );
 
-        let valid_wire = sample_wire.expect("at least one valid BLAZE-PCC-V1 wire");
+        let Some(valid_wire) = sample_wire else {
+            panic!("at least one valid BLAZE-PCC-V1 wire");
+        };
         let mut pcc_reports = with alloc = alloc { Scratch::new() };
         verify_pcc_file_text("valid.pcc", valid_wire.0.as_str(), alloc, &mut pcc_reports);
         assert_eq!(pcc_reports.len(), 1);
@@ -11110,7 +11170,8 @@ fn clean(pub_x: u32, #[blaze::secret] s: u32) -> u32 {
             "fn ordinary() { let proof {} = value; }",
             "struct ghost {} struct proof {}",
             "fn proof_fn() { spec_fn(); proof(); ghost(); }",
-            "fn ordinary() { let ghost = 0; let x = ghost as i64; }",
+            "fn ordinary() { let ghost = 0; let x = i64::from(ghost); }",
+            "use crate::{ghost as renamed};",
             "/* proof fn /* ghost let x */ */ // spec fn",
             r##"let s = r#"proof { ghost let x } spec fn a()"#;"##,
             r#"let s = "proof fn p() {} ghost { }";"#,
@@ -11182,12 +11243,11 @@ pub fn ordinary(x: u32) -> (u32, u32) {
     impl CheckFixture {
         fn new(seed: u64) -> Self {
             let io = Io::simulated(SimWorld::new(seed, Limits::USUAL));
-            Self {
-                cx: io.cx(BUDGET, TASK_FRAME).expect("cx"),
-                fs: io.need_fs().expect("fs"),
-                out: io.need_out().expect("out"),
-                err: io.need_err().expect("err"),
-            }
+            let Ok(cx) = io.cx(BUDGET, TASK_FRAME) else { panic!("simulation context") };
+            let Ok(fs) = io.need_fs() else { panic!("simulation filesystem") };
+            let Ok(out) = io.need_out() else { panic!("simulation stdout") };
+            let Ok(err) = io.need_err() else { panic!("simulation stderr") };
+            Self { cx, fs, out, err }
         }
 
         fn verify(&self, packages: &[&str], explicit: bool) -> Result<VerifyCheckOutcome, CliError> {
@@ -11198,9 +11258,10 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         }
 
         fn publish(&self, rel: &str, bytes: &[u8], path_msg: &str, write_msg: &str) {
-            let path = Path::new(rel).expect(path_msg);
-            self.fs.root().publish(&self.cx, &path, Content::bytes(bytes), Durable::No)
-                .expect(write_msg);
+            let Ok(path) = Path::new(rel) else { panic!("{path_msg}: {rel}") };
+            if let Err(error) = self.fs.root().publish(&self.cx, &path, Content::bytes(bytes), Durable::No) {
+                panic!("{write_msg}: {rel}: {error:?}");
+            }
         }
 
         fn populate(&self, files: &[(&str, &str)]) {
@@ -11244,7 +11305,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
 
         // 1. Selecting `-p pkg_a` MUST succeed, touch ONLY `pkg_a`'s 1 `.rs` file, and NEVER
         //    walk or fail on `pkg_b`'s oversized file or `pkg_bad`'s failing contract.
-        let ok_a = fixture.verify(&["pkg_a"], false).expect("pkg_a verify must succeed");
+        let Ok(ok_a) = fixture.verify(&["pkg_a"], false) else {
+            panic!("pkg_a verify must succeed");
+        };
         bstd::test::assert_eq!(ok_a.status, Status::OK);
         assert!(!ok_a.stats.warm_cache_hit, "first cold run must not hit warm cache");
         bstd::test::assert_eq!(ok_a.stats.files_walked, 1, "must walk ONLY pkg_a's single .rs file");
@@ -11256,20 +11319,22 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         let err_b = fixture.verify(&["pkg_b"], true);
         match err_b {
             Err(CliError::Text { what: "source file exceeds `blaze prove` single-file size limit" }) => {}
-            Err(error) => Err::<(), _>(error).expect("unexpected error verifying oversized pkg_b"),
+            Err(error) => panic!("unexpected error verifying oversized pkg_b: {error:?}"),
             Ok(_) => panic!("explicit --verify on oversized pkg_b must fail loudly"),
         }
 
         // 3. Auto-verification counts the skip but must report incomplete verification.
-        let skip_b = fixture.verify(&["pkg_b"], false)
-            .expect("default auto-verify must not crash on oversized generated file");
+        let Ok(skip_b) = fixture.verify(&["pkg_b"], false) else {
+            panic!("default auto-verify must not crash on oversized generated file");
+        };
         bstd::test::assert_eq!(skip_b.status, Status(1));
         bstd::test::assert_eq!(skip_b.stats.skipped_oversized, 1);
         bstd::test::assert_eq!(skip_b.stats.files_read, 0, "oversized file must be caught via stat before read");
 
         // 4. Negative soundness control: selecting `-p pkg_bad` MUST catch the failing contract.
-        let bad = fixture.verify(&["pkg_bad"], false)
-            .expect("pkg_bad verify must return Status(1) rather than IO error");
+        let Ok(bad) = fixture.verify(&["pkg_bad"], false) else {
+            panic!("pkg_bad verify must return Status(1) rather than IO error");
+        };
         bstd::test::assert_eq!(bad.status, Status(1), "refuted contract in selected package must exit 1");
         bstd::test::assert_eq!(bad.stats.obligations, 1);
         bstd::test::assert_eq!(bad.stats.files_parsed, 1);
@@ -11285,12 +11350,16 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             ("pkg_a/src/lib.rs", "pub fn member() {}\n"),
         ]);
         let packages = ["root", "pkg_a"];
-        let cold = fixture.verify(&packages, false).expect("verify both targets");
+        let Ok(cold) = fixture.verify(&packages, false) else {
+            panic!("verify both targets");
+        };
         bstd::test::assert_eq!(cold.status, Status::OK);
         bstd::test::assert_eq!(cold.stats.files_walked, 2);
 
         fixture.populate(&[("pkg_a/new.rs", "pub fn added() {}\n")]);
-        let changed = fixture.verify(&packages, false).expect("discover new member file");
+        let Ok(changed) = fixture.verify(&packages, false) else {
+            panic!("discover new member file");
+        };
         assert!(changed.stats.incremental_cache_hit);
         bstd::test::assert_eq!(changed.stats.files_walked, 1);
     }
@@ -11308,7 +11377,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         ]);
 
         // 1. Cold run: scans `pkg_a`, writes `.blaze/answer` clean receipt.
-        let cold = fixture.verify(&["pkg_a"], false).expect("cold run");
+        let Ok(cold) = fixture.verify(&["pkg_a"], false) else {
+            panic!("cold run");
+        };
         bstd::test::assert_eq!(cold.status, Status::OK);
         assert!(!cold.stats.warm_cache_hit);
         bstd::test::assert_eq!(cold.stats.files_read, 1);
@@ -11321,7 +11392,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         );
 
         // 2. Warm no-op run: MUST hit the clean receipt with ZERO `.rs` reads or parses (Rule 23).
-        let warm = fixture.verify(&["pkg_a"], false).expect("warm no-op run");
+        let Ok(warm) = fixture.verify(&["pkg_a"], false) else {
+            panic!("warm no-op run");
+        };
         bstd::test::assert_eq!(warm.status, Status::OK);
         assert!(warm.stats.warm_cache_hit, "warm no-op MUST hit clean receipt fast path");
         bstd::test::assert_eq!(warm.stats.files_walked, 0, "warm no-op must walk 0 files");
@@ -11329,14 +11402,18 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         bstd::test::assert_eq!(warm.stats.files_parsed, 0, "warm no-op must parse 0 files");
 
         // 3. Explicit `--verify` MUST bypass the warm skip and re-scan the package.
-        let forced = fixture.verify(&["pkg_a"], true).expect("explicit --verify run");
+        let Ok(forced) = fixture.verify(&["pkg_a"], true) else {
+            panic!("explicit --verify run");
+        };
         bstd::test::assert_eq!(forced.status, Status::OK);
         assert!(!forced.stats.warm_cache_hit, "explicit --verify must never skip");
         bstd::test::assert_eq!(forced.stats.files_read, 1);
 
         // 4. `--no-verify` invalidation clears the clean receipt so the next run re-verifies.
         invalidate_check_verify_cache(&fixture.cx, &fixture.fs, None, None);
-        let after_inval = fixture.verify(&["pkg_a"], false).expect("post-invalidation run");
+        let Ok(after_inval) = fixture.verify(&["pkg_a"], false) else {
+            panic!("post-invalidation run");
+        };
         bstd::test::assert_eq!(after_inval.status, Status::OK);
         assert!(!after_inval.stats.warm_cache_hit, "invalidated receipt must miss");
         bstd::test::assert_eq!(after_inval.stats.files_read, 1);
@@ -11350,14 +11427,18 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             "lib path", "overwrite lib.rs with failing contract",
         );
 
-        let caught = fixture.verify(&["pkg_a"], false).expect("edited failing contract run");
+        let Ok(caught) = fixture.verify(&["pkg_a"], false) else {
+            panic!("edited failing contract run");
+        };
         assert!(!caught.stats.warm_cache_hit, "edited file stamp must invalidate receipt");
         bstd::test::assert_eq!(caught.status, Status(1), "refuted contract after edit must exit 1");
         bstd::test::assert_eq!(caught.stats.obligations, 1);
 
         // 6. Repeat run with failing contract STILL present and certified profile STILL present:
         //    receipt was cleared on failure, so it MUST STILL exit 1 (zero soundness hole!).
-        let repeat_bad = fixture.verify(&["pkg_a"], false).expect("repeat failing contract run");
+        let Ok(repeat_bad) = fixture.verify(&["pkg_a"], false) else {
+            panic!("repeat failing contract run");
+        };
         assert!(!repeat_bad.stats.warm_cache_hit);
         bstd::test::assert_eq!(repeat_bad.status, Status(1), "repeat run with failing contract must still exit 1");
     }
@@ -11379,7 +11460,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         ]);
 
         // 1. Cold run: walks and reads all 6 `.rs` files, writes `.blaze/answer` (`verify-clean-v3`).
-        let cold = fixture.verify(&["pkg_multi"], false).expect("cold run");
+        let Ok(cold) = fixture.verify(&["pkg_multi"], false) else {
+            panic!("cold run");
+        };
         bstd::test::assert_eq!(cold.status, Status::OK);
         assert!(!cold.stats.warm_cache_hit);
         assert!(!cold.stats.incremental_cache_hit);
@@ -11394,7 +11477,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             "b path", "edit b.rs",
         );
 
-        let inc = fixture.verify(&["pkg_multi"], false).expect("incremental 1-file edit");
+        let Ok(inc) = fixture.verify(&["pkg_multi"], false) else {
+            panic!("incremental 1-file edit");
+        };
         bstd::test::assert_eq!(inc.status, Status::OK);
         assert!(!inc.stats.warm_cache_hit);
         assert!(inc.stats.incremental_cache_hit, "1-file edit MUST hit incremental receipt fast path");
@@ -11404,8 +11489,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
 
         // 3. Subsequent no-op run immediately after incremental edit: `.blaze/answer` was updated,
         //    so it hits warm no-op with 0 reads and 0 dir listings!
-        let warm = fixture.verify(&["pkg_multi"], false)
-            .expect("warm no-op after incremental edit");
+        let Ok(warm) = fixture.verify(&["pkg_multi"], false) else {
+            panic!("warm no-op after incremental edit");
+        };
         bstd::test::assert_eq!(warm.status, Status::OK);
         assert!(warm.stats.warm_cache_hit, "updated receipt must serve subsequent warm no-op");
         bstd::test::assert_eq!(warm.stats.dirs_listed, 0);
@@ -11419,8 +11505,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             "sub path", "edit sub/mod.rs with failing contract",
         );
 
-        let caught = fixture.verify(&["pkg_multi"], false)
-            .expect("failing contract incremental edit");
+        let Ok(caught) = fixture.verify(&["pkg_multi"], false) else {
+            panic!("failing contract incremental edit");
+        };
         bstd::test::assert_eq!(caught.status, Status(1), "refuted contract in edited file must exit 1");
         assert!(caught.stats.incremental_cache_hit, "must catch edited failing contract incrementally");
         bstd::test::assert_eq!(caught.stats.files_read, 1, "must read ONLY the edited file");
@@ -11441,7 +11528,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         ]);
 
         // 1. Cold run on `-p pkg_a`: seeds `.blaze/answer`.
-        let cold = fixture.verify(&["pkg_a"], false).expect("cold pkg_a");
+        let Ok(cold) = fixture.verify(&["pkg_a"], false) else {
+            panic!("cold pkg_a");
+        };
         bstd::test::assert_eq!(cold.status, Status::OK);
         bstd::test::assert_eq!(cold.stats.files_read, 3);
 
@@ -11452,7 +11541,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             "c.rs", "add clean c.rs",
         );
 
-        let add_clean = fixture.verify(&["pkg_a"], false).expect("incremental add clean file");
+        let Ok(add_clean) = fixture.verify(&["pkg_a"], false) else {
+            panic!("incremental add clean file");
+        };
         bstd::test::assert_eq!(add_clean.status, Status::OK);
         assert!(add_clean.stats.incremental_cache_hit);
         bstd::test::assert_eq!(add_clean.stats.dirs_listed, 1, "must list ONLY the 1 moved dir");
@@ -11466,8 +11557,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             "new_bad.rs", "add new_bad.rs",
         );
 
-        let caught_new_file = fixture.verify(&["pkg_a"], false)
-            .expect("incremental new failing file");
+        let Ok(caught_new_file) = fixture.verify(&["pkg_a"], false) else {
+            panic!("incremental new failing file");
+        };
         bstd::test::assert_eq!(
             caught_new_file.status,
             Status(1),
@@ -11479,10 +11571,13 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         bstd::test::assert_eq!(caught_new_file.stats.obligations, 1);
 
         // Clean up `new_bad.rs` and re-seed receipt for subdir control.
-        fixture.fs.root()
-            .remove(&fixture.cx, &Path::new("crates/pkg_a/src/new_bad.rs").expect("rm new_bad"), Durable::No)
-            .expect("remove new_bad.rs");
-        let reseed = fixture.verify(&["pkg_a"], false).expect("reseed receipt");
+        let Ok(path) = Path::new("crates/pkg_a/src/new_bad.rs") else { panic!("rm new_bad") };
+        if let Err(error) = fixture.fs.root().remove(&fixture.cx, &path, Durable::No) {
+            panic!("remove new_bad.rs: {error:?}");
+        }
+        let Ok(reseed) = fixture.verify(&["pkg_a"], false) else {
+            panic!("reseed receipt");
+        };
         bstd::test::assert_eq!(reseed.status, Status::OK);
 
         // 4. Negative soundness control: add a brand-new nested subdirectory containing a failing
@@ -11492,8 +11587,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             "deep_bad.rs", "add fresh_sub/deep_bad.rs",
         );
 
-        let caught_new_dir = fixture.verify(&["pkg_a"], false)
-            .expect("incremental new failing subdir");
+        let Ok(caught_new_dir) = fixture.verify(&["pkg_a"], false) else {
+            panic!("incremental new failing subdir");
+        };
         bstd::test::assert_eq!(
             caught_new_dir.status,
             Status(1),
@@ -11504,14 +11600,17 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         bstd::test::assert_eq!(caught_new_dir.stats.obligations, 1);
 
         // Clean up `fresh_sub/deep_bad.rs` and verify whole-workspace glob parent soundness.
-        fixture.fs.root()
-            .remove(&fixture.cx, &Path::new("crates/pkg_a/src/fresh_sub/deep_bad.rs").expect("rm deep_bad"), Durable::No)
-            .expect("remove deep_bad.rs");
+        let Ok(path) = Path::new("crates/pkg_a/src/fresh_sub/deep_bad.rs") else { panic!("rm deep_bad") };
+        if let Err(error) = fixture.fs.root().remove(&fixture.cx, &path, Durable::No) {
+            panic!("remove deep_bad.rs: {error:?}");
+        }
 
         // 5. Whole-workspace run with `members = ["crates/*"]`: seeds receipt pinning `crates` as
         //    `GlobParent`. Adding a brand-new member `crates/pkg_new` moves `crates`'s stamp,
         //    busting the receipt and catching the new member's failing contract!
-        let ws_cold = fixture.verify(&[], false).expect("whole workspace cold");
+        let Ok(ws_cold) = fixture.verify(&[], false) else {
+            panic!("whole workspace cold");
+        };
         bstd::test::assert_eq!(ws_cold.status, Status::OK);
 
         let pkg_new_toml = "[package]\nname = \"pkg_new\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
@@ -11524,8 +11623,9 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             "pkg_new lib.rs", "add pkg_new lib.rs",
         );
 
-        let ws_caught = fixture.verify(&[], false)
-            .expect("whole workspace catches new glob member");
+        let Ok(ws_caught) = fixture.verify(&[], false) else {
+            panic!("whole workspace catches new glob member");
+        };
         bstd::test::assert_eq!(
             ws_caught.status,
             Status(1),
@@ -11925,7 +12025,9 @@ unsafe fn bare_unsafe_fn() {}
 unsafe impl Send for Handle {}
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("tcb audit frame");
+        let Ok(frame) = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other) else {
+            panic!("tcb audit frame");
+        };
         let reports = prove_fixture("src/ffi.rs", src);
 
         let mut entries = with alloc = alloc { Scratch::new() };

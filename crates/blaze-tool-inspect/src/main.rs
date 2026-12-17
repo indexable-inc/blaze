@@ -12,7 +12,7 @@ use blaze_tool_rt::sibling::SiblingTool;
 #[global_allocator]
 static HEAP: blaze_mem::counted::Counted = blaze_mem::counted::Counted;
 
-type CliError = entry::CliError<blaze_own::Box<blaze_ladder::front2::inspect::InspectError, blaze_own::Alloc<'static>>>;
+type CliError = entry::CliError<blaze_ladder::front2::inspect::InspectError>;
 
 fn main() -> bstd::entry::Exit {
     entry::main(SiblingTool::Inspect, |cx, args, io, heap| {

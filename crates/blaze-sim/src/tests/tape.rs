@@ -9,7 +9,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use blaze_rng::SplitMix64;
 
 use crate::tape::{Choice, Int, Note, Plant, Record, Span, Tail, Tape};
-use crate::{Broke, Config, Root};
+#[cfg(feature = "edge-first")]
+use crate::Root;
+use crate::{Broke, Config};
 
 #[test]
 fn seeded_lists_can_take_the_only_optional_element() {
@@ -100,15 +102,21 @@ fn call(tape: &Tape) -> Call {
         0 => Call::NextU64,
         1 => Call::NextU32,
         2 => Call::Below(bound(tape)),
-        3 => Call::Index(usize::try_from(bound(tape)).expect(
-            "a bound is any `u64`, which is a `usize` on the 64-bit targets blaze's tests run on",
-        )),
+        3 => {
+            let Ok(index) = usize::try_from(bound(tape)) else {
+                panic!("a u64 bound must fit usize on 64-bit test targets");
+            };
+            Call::Index(index)
+        }
         4 => {
             let start = bound(tape);
             Call::Range(start, bound(tape))
         }
         5 => Call::OneIn(bound(tape)),
-        6 => Call::Chance(*tape.pick(&CHANCES, "p").expect("CHANCES is not empty")),
+        6 => {
+            let Some(&p) = tape.pick(&CHANCES, "p") else { panic!("CHANCES is not empty") };
+            Call::Chance(p)
+        }
         7 => Call::Coin,
         8 => Call::Unit,
         9 => Call::Pick(size(tape)),
@@ -448,9 +456,16 @@ fn a_prefix_value_above_most_is_lowered_and_counted() {
     assert_eq!(record.clamped, 3);
     assert_eq!(record.unused, 0);
     assert_eq!(record.choices[0], Choice { value: 2, most: 2, label: "below" });
-    let mut values = blaze_own::Vec::from_slice_in(&[9], crate::Root::default());
-    record.values_in(&mut values);
-    assert_eq!(values.as_slice(), &[2, 1, 1, u64::from(u32::MAX)], "trailing zeros are cut");
+    let expected = &[2, 1, 1, u64::from(u32::MAX)];
+    let mut owned = blaze_own::Vec::from_slice_in(&[9], crate::Root::default());
+    record.values_in(&mut owned);
+    assert_eq!(owned.as_slice(), expected, "trailing zeros are cut");
+    let mut values = crate::tests::scratch_values();
+    with alloc = blaze_own::testing::heap().alloc() {
+        values.push(9);
+        record.values_cap(&mut values);
+    }
+    assert_eq!(values.as_slice(), expected, "trailing zeros are cut");
 }
 
 #[test]
@@ -467,8 +482,10 @@ fn a_draw_past_the_bound_overruns() {
     tape.coin("first");
     tape.coin("second");
     let caught = catch_unwind(AssertUnwindSafe(|| tape.coin("third")));
-    let payload = caught.expect_err("the third draw is past the bound");
-    let message = payload.downcast_ref::<String>().expect("the overrun's message is formatted");
+    let Err(payload) = caught else { panic!("the third draw is past the bound") };
+    let Some(message) = payload.downcast_ref::<String>() else {
+        panic!("the overrun's message is formatted");
+    };
     assert_eq!(message, "a case drew more than 2 choices (the last: `third`)");
     let record = finished(&tape);
     assert!(record.overran);
@@ -635,7 +652,7 @@ fn discard_sets_discarded() {
     tape.assume(true);
     assert!(!finished(&tape).discarded);
     let caught = catch_unwind(AssertUnwindSafe(|| tape.assume(false)));
-    let payload = caught.expect_err("assume(false) discards");
+    let Err(payload) = caught else { panic!("assume(false) discards") };
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"discarded"));
     assert!(finished(&tape).discarded);
 }
@@ -669,19 +686,13 @@ fn reset_clears_the_case_and_keeps_the_new_tails_stream() {
     let mut record = before;
     tape.finish(&mut record);
     assert_eq!(
-        record,
-        Record {
-            choices: blaze_own::Vec::from_array_in(
-                [Choice { value: a, most: u64::MAX, label: "a" }, Choice { value: b, most: u64::MAX, label: "b" }],
-                Root::default()
-            ),
-            spans: blaze_own::Vec::new_in(Root::default()),
-            notes: blaze_own::Vec::new_in(Root::default()),
-            reached: blaze_own::Vec::new_in(Root::default()),
-            discarded: false,
-            overran: false,
-            clamped: 0,
-            unused: 0,
-        }
+        record.choices.as_slice(),
+        &[
+            Choice { value: a, most: u64::MAX, label: "a" },
+            Choice { value: b, most: u64::MAX, label: "b" },
+        ]
     );
+    assert!(record.spans.is_empty() && record.notes.is_empty() && record.reached.is_empty());
+    assert!(!record.discarded && !record.overran);
+    assert_eq!((record.clamped, record.unused), (0, 0));
 }

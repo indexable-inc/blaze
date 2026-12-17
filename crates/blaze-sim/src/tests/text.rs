@@ -61,7 +61,7 @@ fn print_writes_runs_and_cuts_trailing_zeros() {
 }
 
 fn refused(text: &str) -> (usize, Problem) {
-    let error = parse(text).expect_err(text);
+    let Err(error) = parse(text) else { panic!("unexpectedly parsed {text:?}") };
     (error.at, error.problem)
 }
 

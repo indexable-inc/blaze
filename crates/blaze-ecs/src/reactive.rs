@@ -6,7 +6,7 @@ use core::any::Any;
 use core::cell::Cell;
 use core::marker::PhantomData;
 
-use blaze_own::cap::{BTreeMap, BTreeSet, Vec as CapVec};
+use blaze_own::cap::{self, BTreeMap, BTreeSet};
 use blaze_own::{Alloc, Box as OwnBox, DropWith, swap_linear};
 
 use super::error::EcsError;
@@ -145,7 +145,7 @@ struct ReactiveNode<'a> {
     state: Cell<DirtyState>,
     queued: Cell<bool>,
     value_epoch: u64,
-    deps: CapVec<(NodeId, u64)>,
+    deps: cap::Vec<(NodeId, u64)>,
     subs: BTreeSet<NodeId>,
     cell: Option<OwnBox<dyn AnyValueCell + 'a, Alloc<'a>>>,
     memo_fn: Option<OwnBox<dyn AnyMemoCompute<'a> + 'a, Alloc<'a>>>,
@@ -168,7 +168,7 @@ impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for ReactiveNode<'a> {
 /// Tracked read context handed to `Memo` compute functions and `Effect` reactive holes.
 pub struct ReadCx<'r, 'a> {
     nodes: &'r [ReactiveNode<'a>],
-    recorded: &'r mut CapVec<(NodeId, u64)>,
+    recorded: &'r mut cap::Vec<(NodeId, u64)>,
     alloc: Alloc<'a>,
     deferred_dep: Option<NodeId>,
     error: Option<EcsError>,
@@ -222,13 +222,13 @@ impl<'r, 'a> ReadCx<'r, 'a> {
 /// Glitch-free push-pull reactive dependency graph with zero `<A: Allocator>` generics.
 #[blaze::linear]
 pub struct ReactiveGraph<'a> {
-    nodes: CapVec<ReactiveNode<'a>>,
+    nodes: cap::Vec<ReactiveNode<'a>>,
     epoch: u64,
-    pending_effects: CapVec<NodeId>,
-    pending_memos: CapVec<NodeId>,
-    eval_stack: CapVec<(NodeId, usize)>,
-    push_stack: CapVec<NodeId>,
-    deps_scratch: CapVec<(NodeId, u64)>,
+    pending_effects: cap::Vec<NodeId>,
+    pending_memos: cap::Vec<NodeId>,
+    eval_stack: cap::Vec<(NodeId, usize)>,
+    push_stack: cap::Vec<NodeId>,
+    deps_scratch: cap::Vec<(NodeId, u64)>,
     /// Cumulative count of `Memo` recomputations.
     pub memo_evals: u64,
     /// Cumulative count of `Effect` executions.
@@ -240,13 +240,13 @@ impl<'a> ReactiveGraph<'a> {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            nodes: CapVec::new(),
+            nodes: cap::Vec::new(),
             epoch: 1,
-            pending_effects: CapVec::new(),
-            pending_memos: CapVec::new(),
-            eval_stack: CapVec::new(),
-            push_stack: CapVec::new(),
-            deps_scratch: CapVec::new(),
+            pending_effects: cap::Vec::new(),
+            pending_memos: cap::Vec::new(),
+            eval_stack: cap::Vec::new(),
+            push_stack: cap::Vec::new(),
+            deps_scratch: cap::Vec::new(),
             memo_evals: 0,
             effect_evals: 0,
         }
@@ -269,7 +269,7 @@ impl<'a> ReactiveGraph<'a> {
             state: Cell::new(DirtyState::Clean),
             queued: Cell::new(false),
             value_epoch: self.epoch,
-            deps: CapVec::new(),
+            deps: cap::Vec::new(),
             subs: BTreeSet::new(),
             cell: Some(cell),
             memo_fn: None,
@@ -360,7 +360,7 @@ impl<'a> ReactiveGraph<'a> {
             state: Cell::new(DirtyState::Dirty),
             queued: Cell::new(false),
             value_epoch: 0,
-            deps: CapVec::new(),
+            deps: cap::Vec::new(),
             subs: BTreeSet::new(),
             cell: Some(cell),
             memo_fn: Some(memo_fn),
@@ -407,7 +407,7 @@ impl<'a> ReactiveGraph<'a> {
             state: Cell::new(DirtyState::Dirty),
             queued: Cell::new(false),
             value_epoch: 0,
-            deps: CapVec::new(),
+            deps: cap::Vec::new(),
             subs: BTreeSet::new(),
             cell: None,
             memo_fn: None,
@@ -449,7 +449,7 @@ impl<'a> ReactiveGraph<'a> {
     pub fn dispose(&mut self, id: NodeId) using alloc: Alloc<'_> {
         self.mark_subscribers(id);
         let idx = u32_to_usize(id.0);
-        let mut old_deps = guard(CapVec::<(NodeId, u64)>::new(), alloc);
+        let mut old_deps = guard(cap::Vec::<(NodeId, u64)>::new(), alloc);
         if let Some(node) = self.nodes.get_mut_at(idx) {
             swap_linear(&mut old_deps.0, &mut node.deps);
             node.subs.clear();
@@ -693,7 +693,7 @@ impl<'a> ReactiveGraph<'a> {
         self.deps_scratch.dedup();
         // Install new edges before removing any old ones. On refusal,
         // undo only additions made by this attempt.
-        let mut kept = guard(CapVec::<(NodeId, u64)>::new(), alloc);
+        let mut kept = guard(cap::Vec::<(NodeId, u64)>::new(), alloc);
         if let Some(node) = self.nodes.get_mut_at(idx) {
             swap_linear(&mut kept.0, &mut node.deps);
         }
@@ -847,7 +847,7 @@ impl<C: crate::guarded::Release, K: Ord + Copy> DropWith<C> for IncrementalCount
 #[blaze::linear]
 pub struct IncrementalFilter<K: Ord + Copy> {
     pos_by_key: BTreeMap<K, usize>,
-    matched: CapVec<K>,
+    matched: cap::Vec<K>,
     version: Signal<u64>,
 }
 
@@ -855,7 +855,7 @@ impl<K: Ord + Copy> IncrementalFilter<K> {
     pub fn new<'a>(graph: &mut ReactiveGraph<'a>) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
         let version = graph.signal(0u64)?;
-        Ok(Self { pos_by_key: BTreeMap::new(), matched: CapVec::new(), version })
+        Ok(Self { pos_by_key: BTreeMap::new(), matched: cap::Vec::new(), version })
     }
 
     #[inline]

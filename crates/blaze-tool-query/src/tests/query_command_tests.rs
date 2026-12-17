@@ -1,6 +1,8 @@
 use core::time::Duration;
 
+use blaze_own::cap::Vec;
 use blaze_own::testing::heap as test_heap;
+use blaze_tool_rt::guarded::{Guarded, Scratch, format_scratch, guard};
 use bstd::args::ArgList;
 use bstd::fs::{Content, Durable};
 use bstd::io::{Io, Limits, SimWorld};
@@ -53,9 +55,10 @@ impl CodeDbQueryTransport for RecordingTransport {
         assert_eq!(request.accept_header(), expected.format.accept_header());
         let header = request.token.authorization_header()
             .map_err(|err| QueryTransportError::detail(super::AuthError::Endpoint(err)))?;
-        assert_eq!(header.as_str(), blaze_own::text::format(test_heap().shared(), format_args!("Authorization: Bearer {TOKEN}")).as_str());
-        assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{request:?}")).as_str().contains(TOKEN));
-        assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{request}")).as_str().contains(TOKEN));
+        let alloc = test_heap().alloc();
+        assert_eq!(header.as_str(), format_scratch(alloc, format_args!("Authorization: Bearer {TOKEN}")).as_str());
+        assert!(!format_scratch(alloc, format_args!("{request:?}")).as_str().contains(TOKEN));
+        assert!(!format_scratch(alloc, format_args!("{request}")).as_str().contains(TOKEN));
         {
             let wire = request.to_http(test_heap().shared())?;
             assert_eq!(wire.method, blaze_http::Method::Post);
@@ -72,7 +75,7 @@ impl CodeDbQueryTransport for RecordingTransport {
                 name.as_str() == "Authorization"
                     && Some(value.as_str()) == header.as_str().strip_prefix("Authorization: ")
             }));
-            assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{wire:?}")).as_str().contains(TOKEN));
+            assert!(!format_scratch(alloc, format_args!("{wire:?}")).as_str().contains(TOKEN));
         }
         if let Some(err) = self.transport_err {
             return Err(err);
@@ -123,11 +126,14 @@ fn args(argv: &[&str]) -> Args {
     Args::from_list(ArgList::from_slices_in(argv, test_heap().shared()))
 }
 
-fn stdout(cx: &Cx, out: &Out, io: &Io) -> blaze_own::String<blaze_own::SharedAlloc<'static>> {
-    out.flush(cx).expect("flush stdout");
-    io.script(|host| {
-        blaze_own::String::from_str_in(core::str::from_utf8(&host.out).expect("utf8"), test_heap().shared())
-    }).expect("stdout")
+fn stdout(cx: &Cx, out: &Out, io: &Io) -> Guarded<'static, CapString> {
+    assert!(out.flush(cx).is_ok(), "flush stdout");
+    let Some(text) = io.script(|host| {
+        let Ok(text) = core::str::from_utf8(&host.out) else { panic!("utf8") };
+        let alloc = test_heap().alloc();
+        with alloc = alloc { guard(CapString::from_str(text), alloc) }
+    }) else { panic!("stdout") };
+    text
 }
 
 #[test]
@@ -154,9 +160,9 @@ fn logged_out_shows_login_without_network_for_each_terminal_mode() {
                 world.env.push(("BLAZE_TOKEN".into(), token.into()));
             }
             let io = Io::simulated(world);
-            let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
-            let fs = io.need_fs().expect("fs");
-            let out = io.need_out().expect("output");
+            let Ok(cx) = io.cx(Duration::from_secs(30), TASK_FRAME) else { panic!("context") };
+            let Ok(fs) = io.need_fs() else { panic!("fs") };
+            let Ok(out) = io.need_out() else { panic!("output") };
             let env = io.env();
             let mut transport = RecordingTransport::default();
             let mut stdin = StaticStdin::new("");
@@ -170,11 +176,12 @@ fn logged_out_shows_login_without_network_for_each_terminal_mode() {
                     &mut transport,
                     &mut stdin,
                 );
-                assert_eq!(result.expect("logged-out query"), Status::FAILED);
+                assert!(matches!(result, Ok(Status::FAILED)), "logged-out query");
             }
             assert_eq!(transport.calls, 0);
             assert_eq!(stdin.reads, 0);
             let printed = stdout(&cx, &out, &io);
+            let printed = printed.as_str();
             assert!(printed.contains("Connect to ix Code DB"));
             assert!(printed.contains("blaze login --org '<ORG>' --url '<CODE_DB_URL>' --token '<TOKEN>'"));
             assert!(printed.contains("BLAZE_CODE_DB_URL='<URL>/orgs/<ORG>' BLAZE_TOKEN='<TOKEN>' blaze query"));
@@ -236,36 +243,41 @@ fn saved_login_and_environment_route_all_repl_queries_through_single_exec_endpoi
             world.env.push(("BLAZE_TOKEN".into(), TOKEN.into()));
         }
         let io = Io::simulated(world);
-        let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
-        let fs = io.need_fs().expect("fs");
-        let out = io.need_out().expect("output");
+        let Ok(cx) = io.cx(Duration::from_secs(30), TASK_FRAME) else { panic!("context") };
+        let Ok(fs) = io.need_fs() else { panic!("fs") };
+        let Ok(out) = io.need_out() else { panic!("output") };
         let env = io.env();
         if saved {
             let login = args(&["blaze", "login", "--org", "acme", "--url", ENDPOINT, "--token", TOKEN]);
-            let mut rng = io.need_rng().expect("rng");
+            let Ok(mut rng) = io.need_rng() else { panic!("rng") };
             let result = run_login(&cx, &login, &fs, env.as_ref(), &mut rng, &out);
-            assert_eq!(result.expect("save auth.json"), Status::OK);
+            assert!(matches!(result, Ok(Status::OK)), "save auth.json");
         }
         let mut transport = RecordingTransport::default();
         let mut stdin = StaticStdin::new("");
         for &(query, format, body) in queries {
-            let mut argv = blaze_own::Vec::from_array_in(["blaze", "query"], test_heap().shared());
-            argv.extend_from_slice(query);
+            let argv = with alloc = test_heap().alloc() {
+                let mut argv = Scratch::with_capacity(2 + query.len());
+                argv.extend_from_slice(&["blaze", "query"]);
+                argv.extend_from_slice(query);
+                args(argv.as_slice())
+            };
             transport.expected = Some(ExpectedRequest { body, format });
             let result = command_with_transport_and_stdin(
                 &cx,
-                &args(&argv),
+                &argv,
                 &fs,
                 env.as_ref(),
                 &out,
                 &mut transport,
                 &mut stdin,
             );
-            assert_eq!(result.expect("query result"), Status::OK);
+            assert!(matches!(result, Ok(Status::OK)), "query result");
         }
         assert_eq!(transport.calls, queries.len());
         assert_eq!(stdin.reads, 0);
         let printed = stdout(&cx, &out, &io);
+        let printed = printed.as_str();
         assert!(printed.contains("canonical_path\tkind\nrun_order\tfn\n"));
         assert!(printed.contains(r#""format":"json""#));
         assert!(!printed.contains(TOKEN));
@@ -279,20 +291,17 @@ fn file_and_stdin_inputs_and_option_validation() {
     world.env.push(("BLAZE_CODE_DB_URL".into(), ENDPOINT.into()));
     world.env.push(("BLAZE_TOKEN".into(), TOKEN.into()));
     let io = Io::simulated(world);
-    let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
-    let fs = io.need_fs().expect("fs");
-    let out = io.need_out().expect("output");
+    let Ok(cx) = io.cx(Duration::from_secs(30), TASK_FRAME) else { panic!("context") };
+    let Ok(fs) = io.need_fs() else { panic!("fs") };
+    let Ok(out) = io.need_out() else { panic!("output") };
     let env = io.env();
 
     let script = "  failed_txs.where(|t| t.fail_kind == \"BorrowError\").take(5)\n";
-    fs.root()
-        .publish(
-            &cx,
-            &Path::new("queries/borrow_errors.blz").expect("script path"),
-            Content::bytes(script.as_bytes()),
-            Durable::No,
-        )
-        .expect("write script");
+    let publish = |name: &str, bytes: &[u8]| {
+        let Ok(path) = Path::new(name) else { panic!("script path: {name}") };
+        assert!(fs.root().publish(&cx, &path, Content::bytes(bytes), Durable::No).is_ok(), "write {name}");
+    };
+    publish("queries/borrow_errors.blz", script.as_bytes());
 
     let expected_body =
         r#"{"expr":"failed_txs.where(|t| t.fail_kind == \"BorrowError\").take(5)","format":"blaze-tab"}"#;
@@ -316,7 +325,7 @@ fn file_and_stdin_inputs_and_option_validation() {
             &mut transport,
             &mut refusing_stdin,
         );
-        assert_eq!(result.expect("file query"), Status::OK);
+        assert!(matches!(result, Ok(Status::OK)), "file query");
     }
     assert_eq!(transport.calls, 2);
 
@@ -349,23 +358,19 @@ fn file_and_stdin_inputs_and_option_validation() {
             &mut transport,
             &mut stdin,
         );
-        assert_eq!(result.expect("stdin query"), Status::OK);
+        assert!(matches!(result, Ok(Status::OK)), "stdin query");
     }
     assert_eq!(stdin.reads, 3);
     assert_eq!(transport.calls, 5);
 
     // Exact 32 KiB file succeeds (leading spaces trimmed before send); 32 KiB + 1 byte is refused.
-    let mut exact_limit = blaze_own::Vec::from_elem_in(b' ', MAX_EXEC_EXPR_BYTES - "entropy()".len(), test_heap().shared());
-    exact_limit.extend_from_slice(b"entropy()");
-    assert_eq!(exact_limit.len(), MAX_EXEC_EXPR_BYTES);
-    fs.root()
-        .publish(
-            &cx,
-            &Path::new("queries/exact_limit.blz").expect("exact path"),
-            Content::bytes(&exact_limit),
-            Durable::No,
-        )
-        .expect("write exact-limit script");
+    let alloc = test_heap().alloc();
+    with alloc = alloc {
+        let mut exact = guard(Vec::from_elem(b' ', MAX_EXEC_EXPR_BYTES - "entropy()".len()), alloc);
+        exact.0.extend_from_slice(b"entropy()");
+        assert_eq!(exact.0.len(), MAX_EXEC_EXPR_BYTES);
+        publish("queries/exact_limit.blz", exact.0.as_slice());
+    }
     transport.expected = Some(ExpectedRequest {
         body: r#"{"expr":"entropy()","format":"blaze-tab"}"#,
         format: ExecOutputFormat::BlazeTab,
@@ -379,31 +384,28 @@ fn file_and_stdin_inputs_and_option_validation() {
         &mut transport,
         &mut refusing_stdin,
     );
-    assert_eq!(ok_exact.expect("exact 32 KiB script"), Status::OK);
+    assert!(matches!(ok_exact, Ok(Status::OK)), "exact 32 KiB script");
     assert_eq!(transport.calls, 6);
 
-    let over_limit = blaze_own::Vec::from_elem_in(b'a', MAX_EXEC_EXPR_BYTES + 1, test_heap().shared());
-    fs.root()
-        .publish(
-            &cx,
-            &Path::new("queries/over_limit.blz").expect("over path"),
-            Content::bytes(&over_limit),
-            Durable::No,
-        )
-        .expect("write over-limit script");
+    with alloc = alloc {
+        let over = guard(Vec::from_elem(b'a', MAX_EXEC_EXPR_BYTES + 1), alloc);
+        publish("queries/over_limit.blz", over.0.as_slice());
+    }
 
     // Invalid invocations are refused locally with zero extra network calls.
     let calls_before = transport.calls;
     let mut empty_stdin = StaticStdin::new("   \n\t ");
-    let mut long_path = blaze_own::String::new_in(test_heap().shared());
-    for _ in 0..=super::MAX_PATH_BYTES / 2 {
-        long_path.push('é');
+    let mut long_path = guard(CapString::new(), alloc);
+    let mut deep_path = guard(CapString::new(), alloc);
+    with alloc = alloc {
+        for _ in 0..=super::MAX_PATH_BYTES / 2 {
+            long_path.0.push('é');
+        }
+        for _ in 0..super::MAX_PATH_COMPONENTS {
+            deep_path.0.push_str("a/");
+        }
+        deep_path.0.push_str("query.blz");
     }
-    let mut deep_path = blaze_own::String::new_in(test_heap().shared());
-    for _ in 0..super::MAX_PATH_COMPONENTS {
-        deep_path.push_str("a/");
-    }
-    deep_path.push_str("query.blz");
     let invalid_cases: &[&[&str]] = &[
         &["blaze", "query", "entropy()", "--file", "queries/borrow_errors.blz"],
         &["blaze", "query", "--file", "queries/over_limit.blz"],
@@ -437,7 +439,7 @@ fn file_and_stdin_inputs_and_option_validation() {
             &mut empty_stdin,
         );
         if let Err(ref e) = err {
-            assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{e}")).as_str().contains(TOKEN));
+            assert!(!format_scratch(alloc, format_args!("{e}")).as_str().contains(TOKEN));
         }
         if argv.last() == Some(&"not-a-number") {
             assert!(matches!(err, Err(CliError::UsageText(detail)) if detail.as_str().contains("--fuel")));
@@ -475,9 +477,9 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
     world.env.push(("BLAZE_CODE_DB_URL".into(), ENDPOINT.into()));
     world.env.push(("BLAZE_TOKEN".into(), TOKEN.into()));
     let io = Io::simulated(world);
-    let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
-    let fs = io.need_fs().expect("fs");
-    let out = io.need_out().expect("output");
+    let Ok(cx) = io.cx(Duration::from_secs(30), TASK_FRAME) else { panic!("context") };
+    let Ok(fs) = io.need_fs() else { panic!("fs") };
+    let Ok(out) = io.need_out() else { panic!("output") };
     let env = io.env();
 
     let tab_query = args(&["blaze", "query", "entropy()"]);
@@ -542,7 +544,7 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
     ];
 
     for &(status, resp_body, needles) in error_cases {
-        let before_len = stdout(&cx, &out, &io).len();
+        let before_len = stdout(&cx, &out, &io).as_str().len();
         transport.expected = Some(ExpectedRequest { body: tab_body, format: ExecOutputFormat::BlazeTab });
         transport.status = status;
         transport.wire_format = None;
@@ -557,9 +559,9 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
             &mut transport,
             &mut stdin,
         );
-        assert_eq!(result.expect("http error status"), Status::FAILED);
+        assert!(matches!(result, Ok(Status::FAILED)), "http error status");
         let full = stdout(&cx, &out, &io);
-        let delta = full.as_str().get(before_len..).expect("stdout retained its previous UTF-8 prefix");
+        let Some(delta) = full.as_str().get(before_len..) else { panic!("stdout retained its previous UTF-8 prefix") };
         assert!(!delta.contains("ambiguous"));
         assert!(!delta.contains('\u{2028}'));
         assert!(!delta.contains('\u{2029}'));
@@ -631,7 +633,7 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
             &mut transport,
             &mut stdin,
         );
-        assert_eq!(result.expect("unsafe tab refusal"), Status::FAILED);
+        assert!(matches!(result, Ok(Status::FAILED)), "unsafe tab refusal");
     }
 
     // Unsafe, wrong-format, or non-ok 200 JSON responses are refused.
@@ -668,7 +670,7 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
             &mut transport,
             &mut stdin,
         );
-        assert_eq!(result.expect("unsafe json refusal"), Status::FAILED);
+        assert!(matches!(result, Ok(Status::FAILED)), "unsafe json refusal");
     }
     transport.wire_format = None;
 
@@ -685,11 +687,12 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
             &mut transport,
             &mut stdin,
         );
-        assert_eq!(result.expect("transport error"), Status::FAILED);
-        assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{err} {err:?}")).as_str().contains(TOKEN));
+        assert!(matches!(result, Ok(Status::FAILED)), "transport error");
+        assert!(!format_scratch(test_heap().alloc(), format_args!("{err} {err:?}")).as_str().contains(TOKEN));
     }
 
     let printed = stdout(&cx, &out, &io);
+    let printed = printed.as_str();
     assert_eq!(stdin.reads, 0);
     assert!(printed.contains("invalid or unsafe blaze-tab response"));
     assert!(printed.contains("invalid or unsafe JSON response"));
@@ -701,28 +704,31 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
 
 #[test]
 fn response_row_limit_counts_complete_rows_only() {
-    let token = super::RedactedToken::parse(TOKEN).expect("test credential");
+    let Ok(token) = super::RedactedToken::parse(TOKEN) else { panic!("test credential") };
     let valid = |text: &str, format, wire| {
         super::validate_ok_response(text.as_bytes(), format, wire, &token, test_heap().alloc()).is_ok()
     };
-    let mut tab = blaze_own::String::from_str_in("id\n", test_heap().shared());
-    let mut json = blaze_own::String::from_str_in(r#"{"ok":true,"rows":["#, test_heap().shared());
-    for n in 0..super::MAX_EXEC_ROWS {
-        tab.push_str("1\n");
-        if n != 0 {
-            json.push(',');
+    let alloc = test_heap().alloc();
+    with alloc = alloc {
+        let mut tab = guard(CapString::from_str("id\n"), alloc);
+        let mut json = guard(CapString::from_str(r#"{"ok":true,"rows":["#), alloc);
+        for n in 0..super::MAX_EXEC_ROWS {
+            tab.0.push_str("1\n");
+            if n != 0 {
+                json.0.push(',');
+            }
+            json.0.push_str(r#"{"id":[1,2]}"#);
         }
-        json.push_str(r#"{"id":[1,2]}"#);
+        let rows_end = json.0.len();
+        json.0.push_str("]}");
+        assert!(valid(tab.as_str(), ExecOutputFormat::BlazeTab, ResponseWireFormat::BlazeTab));
+        assert!(valid(json.as_str(), ExecOutputFormat::Json, ResponseWireFormat::Json));
+        tab.0.push('2');
+        json.0.truncate(rows_end);
+        json.0.push_str(",0]}");
+        assert!(!valid(tab.as_str(), ExecOutputFormat::BlazeTab, ResponseWireFormat::BlazeTab));
+        assert!(!valid(json.as_str(), ExecOutputFormat::Json, ResponseWireFormat::Json));
     }
-    let rows_end = json.len();
-    json.push_str("]}");
-    assert!(valid(tab.as_str(), ExecOutputFormat::BlazeTab, ResponseWireFormat::BlazeTab));
-    assert!(valid(json.as_str(), ExecOutputFormat::Json, ResponseWireFormat::Json));
-    tab.push('2');
-    json.truncate(rows_end);
-    json.push_str(",0]}");
-    assert!(!valid(tab.as_str(), ExecOutputFormat::BlazeTab, ResponseWireFormat::BlazeTab));
-    assert!(!valid(json.as_str(), ExecOutputFormat::Json, ResponseWireFormat::Json));
 }
 
 #[test]
@@ -753,18 +759,16 @@ fn code_db_environment_token_is_scoped_to_its_org_and_origin() {
     world.env.push(("BLAZE_CODE_DB_URL".into(), ENDPOINT.into()));
     world.env.push(("BLAZE_TOKEN".into(), TOKEN.into()));
     let io = Io::simulated(world);
-    let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
+    let Ok(cx) = io.cx(Duration::from_secs(30), TASK_FRAME) else { panic!("context") };
     let env = io.env();
-    let fs = io.need_fs().expect("fs");
+    let Ok(fs) = io.need_fs() else { panic!("fs") };
     for (endpoint, has_token) in [
         (ENDPOINT, true),
         ("https://pkg.ix.dev/orgs/another", false),
         ("https://another.example/orgs/acme", false),
         ("https://pkg.ix.dev", false),
     ] {
-        let auth = resolve_opt_in_code_db_auth(&cx, &fs, env.as_ref(), Some(endpoint), cx.frame())
-            .expect("resolve explicit endpoint")
-            .expect("explicit endpoint present");
+        let Ok(Some(auth)) = resolve_opt_in_code_db_auth(&cx, &fs, env.as_ref(), Some(endpoint), cx.frame()) else { panic!("explicit endpoint present") };
         assert_eq!(auth.bearer_token.is_some(), has_token);
     }
 }
@@ -775,10 +779,10 @@ fn plaintext_query_endpoint_is_refused_before_transport() {
     world.env.push(("BLAZE_CODE_DB_URL".into(), "http://localhost:8080/orgs/acme".into()));
     world.env.push(("BLAZE_TOKEN".into(), TOKEN.into()));
     let io = Io::simulated(world);
-    let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
-    let fs = io.need_fs().expect("fs");
+    let Ok(cx) = io.cx(Duration::from_secs(30), TASK_FRAME) else { panic!("context") };
+    let Ok(fs) = io.need_fs() else { panic!("fs") };
     let env = io.env();
-    let out = io.need_out().expect("output");
+    let Ok(out) = io.need_out() else { panic!("output") };
     let mut transport = RecordingTransport::default();
     let mut stdin = StaticStdin::new("");
     let refused = command_with_transport_and_stdin(

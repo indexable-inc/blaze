@@ -648,7 +648,7 @@ fn tag_end(s: &str) -> Option<usize> {
             (None, '"' | '\'') => quote = Some(c),
             (Some(q), c) if c == q => quote = None,
             (None, '>') => return Some(i),
-            _ => {}
+            (None, _) | (Some(_), _) => {}
         }
     }
     None
@@ -1325,7 +1325,7 @@ fn rasterize_svg_art_rgba(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Seg, SvgError, icon_name_for_file, parse_color, parse_svg};
 
     fn refused(svg: &str) -> SvgError<'_> {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
@@ -1335,7 +1335,9 @@ mod tests {
             Ok(_) => panic!("parsed, wanted a refusal: {svg}"),
             Err(e) => e,
         };
-        counting.check().expect("malformed SVG left live allocations");
+        if let Err(leak) = counting.check() {
+            panic!("malformed SVG left live allocations: {leak:?}");
+        }
         error
     }
 
@@ -1353,7 +1355,11 @@ mod tests {
                 Err(SvgError::Alloc(why)) => Err(why),
                 Err(error) => panic!("{}", blaze_text::Shown(error)),
             }
-        }).expect("SVG allocation failure must release all layers and segments");
+        });
+        let events = match events {
+            Ok(events) => events,
+            Err(error) => panic!("SVG allocation failure must release all layers and segments: {error:?}"),
+        };
         assert!(events >= 3);
     }
 
@@ -1404,12 +1410,14 @@ mod tests {
         // A half turn is two or three cubics (rounding at the quarter-turn split) between the
         // move and the close.
         let mut layers = art.inner().layers.iter();
-        let arc = &layers.next().expect("arc layer").segs;
+        let Some(layer) = layers.next() else { panic!("missing arc layer") };
+        let arc = &layer.segs;
         assert!(arc.len() == 4 || arc.len() == 5, "{} segments", arc.len());
         let mut segments = arc.iter();
         assert!(segments.next() == Some(&Seg::Move([2.0, 8.0])));
         assert!(segments.next_back() == Some(&Seg::Close));
         assert!(segments.all(|s| matches!(s, Seg::Cubic(..))));
-        assert_eq!(layers.next().expect("circle layer").segs.len(), 6);
+        let Some(circle) = layers.next() else { panic!("missing circle layer") };
+        assert_eq!(circle.segs.len(), 6);
     }
 }

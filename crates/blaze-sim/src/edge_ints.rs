@@ -108,7 +108,6 @@ pub(crate) struct Width {
 #[cfg(feature = "edge-first")]
 impl Width {
     /// `T`'s width.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -117,7 +116,6 @@ impl Width {
     }
 
     /// Where 0 sits on the ordered line: [`SIGN`] for a signed type, 0 for an unsigned one.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -126,7 +124,6 @@ impl Width {
     }
 
     /// The type's least value, ordered.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -135,7 +132,6 @@ impl Width {
     }
 
     /// The type's greatest value, ordered.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -149,7 +145,6 @@ impl Width {
 
     /// The number `-magnitude` (when `negative`) or `magnitude`, ordered; `None` when it lies
     /// past the ordered line, where it is outside every type.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -220,7 +215,6 @@ struct IntAt {
 #[cfg(feature = "edge-first")]
 impl Row {
     /// How many values the row lists before the range filters them.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -235,7 +229,6 @@ impl Row {
 
     /// The row's `index`th value, ordered, if it exists on the line (`None` past it, or dropped
     /// by a planted bug). Not yet filtered by the range.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -302,7 +295,6 @@ impl Row {
     }
 
     /// The row's `index`th value if it lies in the range.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -316,7 +308,6 @@ impl Row {
     }
 
     /// How many of the row's values lie in the range.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -332,7 +323,6 @@ impl Row {
 
     /// Whether some value of the row lies in the range: stops at the first, so a choice tests
     /// every row this way and counts only the row it picks.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -341,7 +331,6 @@ impl Row {
     }
 
     /// The `slot`th value of the row inside the range, counting round; `None` when none is.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -375,7 +364,6 @@ fn edge_slot(tape: &Tape, slots: u64, label: &'static str) -> Option<u64> {
 /// that hold a value inside the range (`holds`, in the order of `rows`), round. `None` when no
 /// row holds one.
 #[cfg(feature = "edge-first")]
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -480,7 +468,6 @@ const SIZE_ROWS: [(SizeRow, u64); 4] =
 #[cfg(feature = "edge-first")]
 impl SizeRow {
     /// How many sizes the row lists before `min..=max` filters them.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -493,7 +480,6 @@ impl SizeRow {
     }
 
     /// The row's `index`th size if it lies in `min..=max`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -527,7 +513,6 @@ impl SizeRow {
     }
 
     /// How many of the row's sizes lie in `min..=max`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -542,7 +527,6 @@ impl SizeRow {
     }
 
     /// The `slot`th size of the row inside `min..=max`, counting round; `None` when none is.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -572,7 +556,6 @@ impl SizeRow {
 ///
 /// With the feature off: `None`, and nothing is drawn.
 #[cfg(all(test, not(feature = "edge-first")))]
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]

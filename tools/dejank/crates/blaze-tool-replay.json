@@ -53,6 +53,15 @@
       "files": [
         "crates/blaze-tool-replay/src/replay_command.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Propagate replay test errors and check trace boundaries before slicing.",
+      "mechanism": "Replaced 33 unwrap/expect calls. Replaced 1 glob import with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-replay/src/replay_command.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

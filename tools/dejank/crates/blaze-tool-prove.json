@@ -95,6 +95,20 @@
         "crates/blaze-tool-prove/src/main.rs",
         "crates/blaze-tool-prove/src/prove_command.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Use blaze_own::text::format for frame text and guarded cap::String for saved diagnostics. Removed eight redundant attributes and replaced three numeric casts in fixtures.",
+      "mechanism": "Replaced 128 unwrap/expect calls. Replaced 2 glob imports with explicit names. Reviewed wildcard arms and container ownership.",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs",
+        "crates/blaze-tool-prove/src/verification_body.rs",
+        "crates/blaze-tool-prove/src/verification_body/ackermann.rs",
+        "crates/blaze-tool-prove/src/verification_body/lower.rs",
+        "crates/blaze-tool-prove/src/verification_body/tests.rs"
+      ],
+      "verification": "Static audit only. No builds or tests ran."
     }
   ],
   "open": [],

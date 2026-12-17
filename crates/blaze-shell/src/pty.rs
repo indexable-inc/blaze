@@ -566,7 +566,10 @@ fn open_pty(ws: &Winsize) -> io::Result<(File, File)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AsRawFd, O_NONBLOCK, Pty, PtyError, VecDeque, Winsize, c_int, fcntl, io, open_pty,
+        pump_input,
+    };
 
     #[test]
     fn pane_environment_and_relative_path_reach_the_pty_child() {
@@ -576,8 +579,8 @@ mod tests {
             ("PANE_VALUE".to_owned(), "two words=é".to_owned()),
         ];
         let script = r#"[ "$PANE_VALUE" = 'two words=é' ] && [ "$PWD" = / ] && [ "$PATH" = bin ]"#;
-        let pty = Pty::spawn_with_env(&["sh", "-c", script], "/", &env, 80, 24, (0, 0))
-            .expect("spawn with pane environment");
+        let Ok(pty) = Pty::spawn_with_env(&["sh", "-c", script], "/", &env, 80, 24, (0, 0))
+        else { panic!("spawn with pane environment") };
         assert_success(&pty);
     }
 
@@ -586,27 +589,39 @@ mod tests {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let Ok(elapsed) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        else { panic!("clock before Unix epoch") };
+        let nanos = elapsed.as_nanos();
         let root = std::path::Path::new("/tmp")
             .join(format!("blaze-pty-script-{}-{nanos}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(root.join("bin")).unwrap();
+        if let Err(error) = fs::create_dir(&root) {
+            panic!("create test directory: {error}");
+        }
+        if let Err(error) = fs::create_dir(root.join("bin")) {
+            panic!("create bin directory: {error}");
+        }
         let script = root.join("bin/plain");
-        fs::write(&script, r#"[ "$0" = bin/plain ] && [ "$#" = 2 ] &&
+        if let Err(error) = fs::write(&script, r#"[ "$0" = bin/plain ] && [ "$#" = 2 ] &&
             [ "$1" = 'two words' ] && [ "$2" = '-x' ] &&
             [ "$PANE_VALUE" = 'from pane' ] && [ "$PATH" = missing:bin ]
-"#).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+"#) {
+            panic!("write script: {error}");
+        }
+        if let Err(error) = fs::set_permissions(&script, fs::Permissions::from_mode(0o700)) {
+            panic!("make script executable: {error}");
+        }
         let env = [
             ("PATH".to_owned(), "missing:bin".to_owned()),
             ("PANE_VALUE".to_owned(), "from pane".to_owned()),
         ];
-        let pty = Pty::spawn_with_env(
-            &["plain", "two words", "-x"], root.to_str().unwrap(), &env, 80, 24, (0, 0),
-        ).expect("spawn executable text file");
+        let Some(cwd) = root.to_str() else { panic!("non-UTF-8 test path") };
+        let Ok(pty) = Pty::spawn_with_env(
+            &["plain", "two words", "-x"], cwd, &env, 80, 24, (0, 0),
+        ) else { panic!("spawn executable text file") };
         assert_success(&pty);
-        fs::remove_dir_all(root).unwrap();
+        if let Err(error) = fs::remove_dir_all(root) {
+            panic!("remove test directory: {error}");
+        }
     }
 
     fn assert_success(pty: &Pty) {
@@ -660,7 +675,9 @@ mod tests {
         const F_GETFD: c_int = 1;
         const FD_CLOEXEC: c_int = 1;
         const F_GETFL: c_int = 3;
-        let (master, slave) = open_pty(&Winsize::new(80, 24, (0, 0))).unwrap();
+        let Ok((master, slave)) = open_pty(&Winsize::new(80, 24, (0, 0))) else {
+            panic!("open PTY pair");
+        };
         for file in [&master, &slave] {
             // SAFETY: F_GETFD reads the flags of a live descriptor.
             let flags = unsafe { fcntl(file.as_raw_fd(), F_GETFD) };
@@ -675,19 +692,25 @@ mod tests {
     fn partial_paste_resumes_before_later_input() {
         let mut queue = VecDeque::new();
         let mut sent = Vec::new();
-        pump_input(&mut queue, b"abc", |chunk| {
+        if let Err(error) = pump_input(&mut queue, b"abc", |chunk| {
             if sent.is_empty() {
                 sent.push(chunk[0]);
                 return Ok(1);
             }
             Err(io::Error::from(io::ErrorKind::WouldBlock))
-        }).unwrap();
+        }) {
+            panic!("pump input: {error}");
+        }
         assert_eq!(queue.len(), 2);
-        pump_input(&mut queue, b"d", |_| Err(io::Error::from(io::ErrorKind::WouldBlock))).unwrap();
-        pump_input(&mut queue, &[], |chunk| {
+        if let Err(error) = pump_input(&mut queue, b"d", |_| Err(io::Error::from(io::ErrorKind::WouldBlock))) {
+            panic!("queue blocked input: {error}");
+        }
+        if let Err(error) = pump_input(&mut queue, &[], |chunk| {
             sent.extend_from_slice(chunk);
             Ok(chunk.len())
-        }).unwrap();
+        }) {
+            panic!("pump input: {error}");
+        }
         assert_eq!(sent.as_slice(), b"abcd");
         assert!(queue.is_empty());
     }

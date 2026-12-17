@@ -227,16 +227,16 @@ mod tests {
     #[test]
     fn home_requires_relative_subpaths_and_no_linked_components() {
         let io = bstd::Io::sim(42);
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        let fs = io.need_fs().expect("filesystem");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+        let Ok(fs) = io.need_fs() else { panic!("filesystem") };
         let home = HomeRoot::BlazeHome("/home");
         for path in ["/outside", "../outside", r"\outside", "C:/outside", "run/../outside"] {
             let result = home.open_subpath(&cx, &fs, path, cx.frame());
             assert!(result.is_err_and(|error| error.why == HomeWhy::Dotted), "{path}");
         }
-        let dir = home.open_dir(&cx, &fs).expect("lazy home");
-        let link = dir.name().child("run").expect("child");
-        io.with_sim(|sim| sim.symlink(&link, "/outside")).expect("simulation");
+        let Ok(dir) = home.open_dir(&cx, &fs) else { panic!("lazy home") };
+        let Some(link) = dir.name().child("run") else { panic!("child") };
+        assert!(io.with_sim(|sim| sim.symlink(&link, "/outside")).is_some(), "simulation");
         assert!(home.open_subpath(&cx, &fs, "run/live", cx.frame()).is_err());
     }
 

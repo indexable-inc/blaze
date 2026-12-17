@@ -31,7 +31,6 @@ impl NodeSet {
     pub const EMPTY: NodeSet = NodeSet(0);
 
     /// Wraps a raw 128-bit mask where bit `i` represents `NodeId(i)`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -41,7 +40,6 @@ impl NodeSet {
     }
 
     /// Underlying 128-bit mask.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -51,7 +49,6 @@ impl NodeSet {
     }
 
     /// Singleton set `{node}`, rejecting `node.0 >= MAX_NODES`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -64,7 +61,6 @@ impl NodeSet {
     }
 
     /// Set `{0, 1, ..., n - 1}` for `n <= MAX_NODES`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -80,7 +76,6 @@ impl NodeSet {
     }
 
     /// Builds a [`NodeSet`] from a slice of [`NodeId`]s.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -98,7 +93,6 @@ impl NodeSet {
     }
 
     /// Inserts `node` into this set.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -110,7 +104,6 @@ impl NodeSet {
     }
 
     /// Returns whether `node` belongs to this set.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -123,7 +116,6 @@ impl NodeSet {
     }
 
     /// Set union `self ∪ other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -133,7 +125,6 @@ impl NodeSet {
     }
 
     /// Set intersection `self ∩ other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -143,7 +134,6 @@ impl NodeSet {
     }
 
     /// Set difference `self \ other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -153,7 +143,6 @@ impl NodeSet {
     }
 
     /// Cardinality `|self|`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -163,7 +152,6 @@ impl NodeSet {
     }
 
     /// Whether `self` is empty.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -173,7 +161,6 @@ impl NodeSet {
     }
 
     /// Whether `self ⊆ other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -212,7 +199,6 @@ pub struct QuorumProof {
 
 impl QuorumProof {
     /// Number of nodes in the verified universe.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -222,7 +208,6 @@ impl QuorumProof {
     }
 
     /// Number of read quorums verified.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -232,7 +217,6 @@ impl QuorumProof {
     }
 
     /// Number of write quorums verified.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -242,7 +226,6 @@ impl QuorumProof {
     }
 
     /// Minimum `|w1 ∩ w2|` across all write-quorum pairs (`>= 1`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -252,7 +235,6 @@ impl QuorumProof {
     }
 
     /// Minimum `|w ∩ r|` across all write-read quorum pairs (`>= 1`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -288,7 +270,6 @@ pub struct ByzantineQuorumProof {
 
 impl ByzantineQuorumProof {
     /// Maximum tolerated Byzantine faults `f`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -298,7 +279,6 @@ impl ByzantineQuorumProof {
     }
 
     /// Minimum write-write intersection size (`>= f + 1`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -308,7 +288,6 @@ impl ByzantineQuorumProof {
     }
 
     /// Minimum write-read intersection size (`>= f + 1`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -353,7 +332,6 @@ pub struct QuorumSystem {
 
 impl QuorumSystem {
     /// Creates an empty quorum system over `nodes` with zero allocations.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -541,7 +519,6 @@ impl QuorumSystem {
     }
 
     /// Declared node universe.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -702,7 +679,6 @@ impl<'a> DropWith<Alloc<'a>> for QuorumSystem {
     }
 }
 
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -717,7 +693,6 @@ fn grid_row_mask(cols: u8, row: u8) -> NodeSet {
     NodeSet(bits)
 }
 
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -803,7 +778,6 @@ impl AssumptionMask {
     );
 
     /// Union `self | other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -813,7 +787,6 @@ impl AssumptionMask {
     }
 
     /// Intersection `self & other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -823,7 +796,6 @@ impl AssumptionMask {
     }
 
     /// Whether `self` contains all bits of `other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -833,7 +805,6 @@ impl AssumptionMask {
     }
 
     /// Whether no assumption bits are set.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -843,7 +814,6 @@ impl AssumptionMask {
     }
 
     /// Underlying bitmask value.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -865,7 +835,6 @@ pub struct GstBound {
 
 impl GstBound {
     /// Constructs a validated [`GstBound`], returning `None` if `max_message_delay_ticks == 0`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -925,7 +894,6 @@ pub struct FlpPartitionProof {
 
 impl FlpPartitionProof {
     /// Number of purely asynchronous safety claims verified.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -935,7 +903,6 @@ impl FlpPartitionProof {
     }
 
     /// Number of FLP-honest liveness claims verified.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -945,7 +912,6 @@ impl FlpPartitionProof {
     }
 
     /// Largest declared `gst_ticks` across partial-synchrony liveness claims (`0` if none).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -955,7 +921,6 @@ impl FlpPartitionProof {
     }
 
     /// Largest declared post-GST delay bound `Δ` across partial-synchrony liveness claims (`0` if none).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -966,7 +931,6 @@ impl FlpPartitionProof {
 }
 
 /// Verifies the FLP safety/liveness partition across a protocol's safety and liveness claims.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -1033,7 +997,6 @@ pub struct AsyncSafetyWitness {
 
 impl AsyncSafetyWitness {
     /// Constructs a safety witness from a verified [`QuorumProof`].
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1043,7 +1006,6 @@ impl AsyncSafetyWitness {
     }
 
     /// Underlying verified quorum intersection proof.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1067,7 +1029,6 @@ impl PartialSyncLivenessWitness {
     /// The witness covers the entire partition, so use its latest stabilization
     /// tick and largest post-stabilization delay. A zero maximum delay means
     /// no claim declared partial synchrony.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1087,7 +1048,6 @@ impl PartialSyncLivenessWitness {
     }
 
     /// Verified quorum intersection proof.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1097,7 +1057,6 @@ impl PartialSyncLivenessWitness {
     }
 
     /// Verified FLP partition proof.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1107,7 +1066,6 @@ impl PartialSyncLivenessWitness {
     }
 
     /// Declared partial-synchrony GST bound.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -1117,7 +1075,6 @@ impl PartialSyncLivenessWitness {
     }
 
     /// Returns whether virtual tick `now_ticks` is past GST (`now_ticks >= gst_ticks`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]

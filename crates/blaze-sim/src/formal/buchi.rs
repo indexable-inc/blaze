@@ -36,7 +36,6 @@ impl PropMask {
     pub const EMPTY: PropMask = PropMask(0);
 
     /// Wraps a raw 64-bit proposition mask.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -46,7 +45,6 @@ impl PropMask {
     }
 
     /// Underlying 64-bit mask.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -56,7 +54,6 @@ impl PropMask {
     }
 
     /// Singleton mask for proposition index `bit` (`0..64`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -69,7 +66,6 @@ impl PropMask {
     }
 
     /// Union `self | other`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -79,7 +75,6 @@ impl PropMask {
     }
 
     /// Whether all bits in `other` are set in `self`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -104,7 +99,6 @@ impl PropGuard {
     pub const TRUE: PropGuard = PropGuard { required: PropMask::EMPTY, forbidden: PropMask::EMPTY };
 
     /// Constructs a guard requiring `required` and forbidding `forbidden`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -114,7 +108,6 @@ impl PropGuard {
     }
 
     /// Evaluates this guard against `props`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -173,7 +166,6 @@ pub struct BuchiAutomaton {
 impl BuchiAutomaton {
     /// Creates an empty Büchi automaton with `acceptance_sets` generalized acceptance conditions
     /// (`1` for standard Büchi, `2..=64` for Generalized Büchi, `0` for all-accepting).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -339,7 +331,6 @@ impl BuchiAutomaton {
     }
 
     /// Number of states in this automaton.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -349,7 +340,6 @@ impl BuchiAutomaton {
     }
 
     /// Number of generalized acceptance sets (`1` for standard Büchi).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -360,7 +350,6 @@ impl BuchiAutomaton {
 
     /// Computes the next degeneralization counter given current `counter` and effective acceptance
     /// bitmask `eff_acc`. Product states with `counter == self.acceptance_sets` are accepting.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -425,7 +414,6 @@ pub struct BuchiConfig {
 
 impl BuchiConfig {
     /// Sensible bounded defaults (`65_536` product states, `262_144` product edges).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -436,7 +424,6 @@ impl BuchiConfig {
 }
 
 impl Default for BuchiConfig {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]

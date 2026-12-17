@@ -121,6 +121,21 @@
         "crates/blaze-radix/src/csr.rs",
         "crates/blaze-radix/src/csr/tests.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Named the parent imports used by both test modules and handled fallible sorts, CSR operations and conversions explicitly.",
+      "mechanism": "Static audit only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-radix/src/tests.rs",
+        "crates/blaze-radix/src/csr/tests.rs"
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "lane": "H520",
+      "summary": "Static audit only. No glob imports, macro_rules! definitions, unwrap/expect calls or numeric as casts remain. All wildcard arms match integers. No builds or tests ran."
     }
   ],
   "open": [],

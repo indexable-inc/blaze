@@ -50,7 +50,6 @@ pub trait Outcome {
 }
 
 impl Outcome for () {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -60,7 +59,6 @@ impl Outcome for () {
 }
 
 impl Outcome for Result<(), Broke> {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -90,7 +88,6 @@ impl<E: fmt::Display> Outcome for Result<(), Broken<E>> {
 }
 
 impl Outcome for Result<(), String> {
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -546,7 +543,7 @@ fn search_on_board_observing<O: Outcome, P: Page>(
 }
 
 #[test]
-fn board_refuses_unrepresentable_case_numbers_before_running() {
+fn board_refuses_unrepresentable_case_numbers_before_running() -> Result<(), BoardError> {
     let spec = board::Spec {
         target_check: 1,
         given: &[&[1]],
@@ -555,16 +552,17 @@ fn board_refuses_unrepresentable_case_numbers_before_running() {
         record_cap: 1,
         coverage_bytes: 0,
     };
-    let shape = Shape::of(&spec).expect("small board");
+    let shape = Shape::of(&spec)?;
     let mut bytes = vec![0; shape.end()];
-    board::encode(&spec, &mut bytes).expect("sized board");
+    board::encode(&spec, &mut bytes)?;
     let front = bytes[..shape.tape_at()].to_vec();
-    let plan = Plan::open(&shape, &front).expect("valid plan");
+    let plan = Plan::open(&shape, &front)?;
     let mut writer = Writer::new(board::Bytes(&mut bytes), shape);
     let result = search_on_board(Config::cases(u32::MAX), 1, &plan, &mut writer, |_| -> () {
         panic!("the first case must not run");
     });
     assert!(matches!(result, Err(BoardError::OverCap { .. })));
+    Ok(())
 }
 
 /// The choices a record holds.
@@ -887,7 +885,6 @@ pub fn check<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) {
 
 /// Whether a selection still runs the whole declared range. A one-case replay can
 /// have exactly the same count and yet exercise a different input.
-#[blaze::pure]
 pub(crate) fn given_is_declared(given: &Given, cases: u32) -> bool {
     given.tape.is_none() && given.seed.is_none() && given.seeds.unwrap_or(cases) == cases
 }

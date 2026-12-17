@@ -13,7 +13,7 @@ use core::any::{Any, TypeId};
 use blaze_data::Value;
 use blaze_json::{Limits as JsonLimits, WriteOptions as JsonWriteOptions};
 use blaze_own::cap::{
-    BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString, Vec as CapVec,
+    self, BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString,
 };
 use blaze_own::{Alloc, AllocFailure, Box as OwnBox, DropWith};
 
@@ -41,7 +41,7 @@ impl<T: 'static> Copy for ReflectVtable<T> {}
 
 /// Optional deterministic binary codec for full binary snapshot save & restore.
 pub struct BinaryCodec<T: 'static> {
-    pub encode: for<'a> fn(&T, &mut CapVec<u8>, Alloc<'a>) -> Result<(), EcsError>,
+    pub encode: for<'a> fn(&T, &mut cap::Vec<u8>, Alloc<'a>) -> Result<(), EcsError>,
     pub decode: fn(&[u8]) -> Result<T, EcsError>,
 }
 
@@ -60,7 +60,7 @@ impl<T: 'static> Copy for BinaryCodec<T> {}
 /// through [`crate::World::save_snapshot`] and [`crate::World::restore_snapshot`].
 pub trait SnapshotCodec: Sized + 'static {
     /// Append canonical deterministic bytes for `&self` onto `out`.
-    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_>;
+    fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_>;
     /// Decode `Self` from the exact bytes previously produced by [`Self::encode_snapshot`].
     fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError>;
 }
@@ -86,7 +86,7 @@ impl Storage {
         val: &T,
         codec: Option<BinaryCodec<T>>,
         reflect: Option<ReflectVtable<T>>,
-        out: &mut CapVec<u8>,
+        out: &mut cap::Vec<u8>,
     ) -> Result<bool, EcsError>
     using alloc: Alloc<'_> {
         if let Some(codec) = codec {
@@ -143,7 +143,7 @@ impl Storage {
 pub(crate) fn snapshot_codec_vtable<T: SnapshotCodec>() -> BinaryCodec<T> {
     fn enc<'a, T: SnapshotCodec>(
         val: &T,
-        out: &mut CapVec<u8>,
+        out: &mut cap::Vec<u8>,
         alloc: Alloc<'a>,
     ) -> Result<(), EcsError> {
         with alloc = alloc { val.encode_snapshot(out) }
@@ -159,7 +159,7 @@ pub(super) fn scalar_bytes<const N: usize>(bytes: &[u8], reason: &'static str) -
 }
 
 impl SnapshotCodec for u32 {
-    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
         out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
     }
 
@@ -169,7 +169,7 @@ impl SnapshotCodec for u32 {
 }
 
 impl SnapshotCodec for i32 {
-    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
         out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
     }
 
@@ -179,7 +179,7 @@ impl SnapshotCodec for i32 {
 }
 
 impl SnapshotCodec for u64 {
-    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
         out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
     }
 
@@ -189,7 +189,7 @@ impl SnapshotCodec for u64 {
 }
 
 impl SnapshotCodec for i64 {
-    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
         out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
     }
 
@@ -199,7 +199,7 @@ impl SnapshotCodec for i64 {
 }
 
 impl SnapshotCodec for f32 {
-    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
         out.try_extend_from_slice(&self.to_le_bytes()).map_err(EcsError::Alloc)
     }
 
@@ -209,7 +209,7 @@ impl SnapshotCodec for f32 {
 }
 
 impl SnapshotCodec for bool {
-    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
         out.try_push(u8::from(*self)).map_err(|r| EcsError::Alloc(r.why))
     }
     fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
@@ -222,7 +222,7 @@ impl SnapshotCodec for bool {
 }
 
 impl SnapshotCodec for Entity {
-    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
         out.try_extend_from_slice(&self.raw().to_le_bytes()).map_err(EcsError::Alloc)
     }
     fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
@@ -232,7 +232,7 @@ impl SnapshotCodec for Entity {
 }
 
 impl SnapshotCodec for super::id::Parent {
-    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
         self.0.encode_snapshot(out)
     }
     fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
@@ -241,7 +241,7 @@ impl SnapshotCodec for super::id::Parent {
 }
 
 impl SnapshotCodec for super::id::ParentDepth {
-    fn encode_snapshot(&self, out: &mut CapVec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
+    fn encode_snapshot(&self, out: &mut cap::Vec<u8>) -> Result<(), EcsError> using alloc: Alloc<'_> {
         self.0.encode_snapshot(out)
     }
     fn decode_snapshot(bytes: &[u8]) -> Result<Self, EcsError> {
@@ -403,7 +403,7 @@ pub trait AnyColumn {
         table: TableId,
         row: usize,
         cid: ComponentId,
-        out: &mut CapVec<u8>,
+        out: &mut cap::Vec<u8>,
     ) -> Result<bool, EcsError>
     using alloc: Alloc<'_>;
 
@@ -421,8 +421,8 @@ pub trait AnyColumn {
 /// Concrete zero-stored-allocator contiguous SoA column for component type `T`.
 #[blaze::linear]
 pub struct TypedColumn<T: 'static> {
-    data: CapVec<T>,
-    changed_ticks: CapVec<u64>,
+    data: cap::Vec<T>,
+    changed_ticks: cap::Vec<u64>,
     enabled: Option<CapBitCol>,
     max_tick: u64,
     duplicator: Option<fn(&T) -> T>,
@@ -467,8 +467,8 @@ impl<T: 'static> TypedColumn<T> {
     #[inline]
     pub const fn new(duplicator: Option<fn(&T) -> T>) -> Self {
         Self {
-            data: CapVec::new(),
-            changed_ticks: CapVec::new(),
+            data: cap::Vec::new(),
+            changed_ticks: cap::Vec::new(),
             enabled: None,
             max_tick: 0,
             duplicator,
@@ -673,7 +673,7 @@ impl<C: crate::guarded::Release, T: 'static> DropWith<C> for TypedColumn<T> {
 }
 
 /// Safe non-linear wrapper around `TypedColumn<T>` so it can live inside `OwnBox<dyn AnyColumn + 'a, Alloc<'a>>`
-/// while deterministically tearing down all `CapVec`/`CapBitCol` buffers on drop.
+/// while deterministically tearing down all `cap::Vec`/`CapBitCol` buffers on drop.
 pub(crate) struct GuardedColumn<'a, T: 'static> {
     inner: Guarded<'a, TypedColumn<T>>,
 }
@@ -848,7 +848,7 @@ impl<'a, T: 'static> AnyColumn for GuardedColumn<'a, T> {
         table: TableId,
         row: usize,
         _cid: ComponentId,
-        out: &mut CapVec<u8>,
+        out: &mut cap::Vec<u8>,
     ) -> Result<bool, EcsError>
     using alloc: Alloc<'_> {
         let val = self.inner.0.checked(table, row)?;
@@ -930,7 +930,7 @@ pub trait AnySparseColumn {
         &self,
         entity: Entity,
         cid: ComponentId,
-        out: &mut CapVec<u8>,
+        out: &mut cap::Vec<u8>,
     ) -> Result<bool, EcsError>
     using alloc: Alloc<'_>;
 
@@ -950,9 +950,9 @@ pub trait AnySparseColumn {
 /// O(1) swap-remove.
 #[blaze::linear]
 pub struct SparseColumn<T: 'static> {
-    entities: CapVec<Entity>,
-    data: CapVec<T>,
-    changed_ticks: CapVec<u64>,
+    entities: cap::Vec<Entity>,
+    data: cap::Vec<T>,
+    changed_ticks: cap::Vec<u64>,
     enabled: Option<CapBitCol>,
     index: CapFlatMap<Entity, usize>,
     max_tick: u64,
@@ -970,9 +970,9 @@ impl<T: 'static> SparseColumn<T> {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            entities: CapVec::new(),
-            data: CapVec::new(),
-            changed_ticks: CapVec::new(),
+            entities: cap::Vec::new(),
+            data: cap::Vec::new(),
+            changed_ticks: cap::Vec::new(),
             enabled: None,
             index: CapFlatMap::new(),
             max_tick: 0,
@@ -1201,7 +1201,7 @@ impl<'a, T: 'static> AnySparseColumn for GuardedSparseColumn<'a, T> {
         &self,
         entity: Entity,
         cid: ComponentId,
-        out: &mut CapVec<u8>,
+        out: &mut cap::Vec<u8>,
     ) -> Result<bool, EcsError>
     using alloc: Alloc<'_> {
         let val = self.inner.0.get(entity).ok_or(EcsError::MissingComponent(cid))?;

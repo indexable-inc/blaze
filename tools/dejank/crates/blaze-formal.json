@@ -90,6 +90,20 @@
       "files": [
         "crates/blaze-formal/src/tv.rs"
       ]
+    },
+    {
+      "lane": "H520",
+      "summary": "Replaced test extractions with explicit patterns and result assertions while retaining linear cleanup.",
+      "mechanism": "Static audit only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-formal/src/tests.rs"
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "lane": "H520",
+      "summary": "Static audit only. No glob imports, macro_rules! definitions, unwrap/expect calls or numeric as casts remain. All wildcard arms match integers. No builds or tests ran."
     }
   ],
   "open": [],

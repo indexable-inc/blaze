@@ -1753,7 +1753,7 @@ fn mean_of(points: &[D3]) -> D3 {
     for p in points {
         sum = add(sum, *p);
     }
-    // At most a few hundred points: exact as f64.
+    // A few hundred points at most, so f64 represents the count exactly.
     scale(sum, 1.0 / grid_float(i64::try_from(points.len().max(1)).unwrap_or(i64::MAX)))
 }
 

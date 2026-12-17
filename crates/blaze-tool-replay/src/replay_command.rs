@@ -171,7 +171,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Args, CliError, HEADER_LEN, Path, Status, run};
     use blaze_own::Erased;
     use blaze_replay::{BoundaryEvent, FixedLogBuf, ReplayRecorder};
     use bstd::args::ArgList;
@@ -180,59 +180,77 @@ mod tests {
     use bstd::vfs::MAX_PATH_LEN;
 
     #[test]
-    fn command_verifies_and_inspects_bzrl01_trace() {
+    fn command_verifies_and_inspects_bzrl01_trace() -> Result<(), CliError> {
         let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        let fs = io.need_fs().expect("fs");
-        let out = io.need_out().expect("stdout");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else {
+            panic!("create test context");
+        };
+        let fs = io.need_fs()?;
+        let out = io.need_out()?;
         let heap = blaze_own::testing::heap();
         let alloc = heap.shared();
         let mk_args = |words: &[&str]| Args::from_list(ArgList::from_slices_in(words, alloc));
 
-        let mut rec = ReplayRecorder::new(FixedLogBuf::<2048>::new(), 73, [0x42; 32]).expect("rec");
-        rec.record(&BoundaryEvent::ClockTick { mono_ns: 1_000 }).expect("ev0");
-        rec.record(&BoundaryEvent::PanicMarker { site_hash: [0x99; 32], msg: "bug73" }).expect("ev1");
-        rec.seal().expect("seal");
+        let Ok(mut rec) = ReplayRecorder::new(FixedLogBuf::<2048>::new(), 73, [0x42; 32]) else {
+            panic!("create trace recorder");
+        };
+        assert!(rec.record(&BoundaryEvent::ClockTick { mono_ns: 1_000 }).is_ok(), "ev0");
+        assert!(rec.record(&BoundaryEvent::PanicMarker { site_hash: [0x99; 32], msg: "bug73" }).is_ok(), "ev1");
+        assert!(rec.seal().is_ok(), "seal");
         let buf = rec.into_sink();
 
-        let trace_path = Path::new("crash.bzrl").expect("path");
+        let trace_path = Path::new("crash.bzrl")?;
         fs.root()
-            .publish(&cx, &trace_path, Content::bytes(buf.as_slice()), Durable::No)
-            .expect("write trace");
+            .publish(&cx, &trace_path, Content::bytes(buf.as_slice()), Durable::No)?;
 
         let summary_args = mk_args(&["blaze", "replay", "crash.bzrl"]);
-        assert_eq!(run(&cx, &summary_args, &fs, &out, heap).expect("replay summary"), Status::OK);
-        let summary_bytes = io.script(|host| host.out.clone()).expect("stdout");
-        let summary_str = core::str::from_utf8(&summary_bytes).expect("utf8");
+        assert_eq!(run(&cx, &summary_args, &fs, &out, heap)?, Status::OK);
+        let Some(summary_bytes) = io.script(|host| host.out.clone()) else {
+            panic!("read simulated stdout");
+        };
+        let Ok(summary_str) = core::str::from_utf8(&summary_bytes) else {
+            panic!("utf8");
+        };
         assert!(summary_str.contains("BZRL01"));
         assert!(summary_str.contains("events: 2"));
         let erased = Erased::new(cx.frame());
-        bstd::tab::read(summary_str.as_bytes(), bstd::tab::Limits::SHIPPED, erased.handle())
-            .expect("summary parses as blaze-tab");
+        assert!(
+            bstd::tab::read(summary_str.as_bytes(), bstd::tab::Limits::SHIPPED, erased.handle()).is_ok(),
+            "summary parses as blaze-tab"
+        );
 
-        io.script(|host| host.out.clear()).expect("clear stdout");
+        assert!(io.script(|host| host.out.clear()).is_some(), "clear stdout");
         let inspect_args = mk_args(&["blaze", "replay", "crash.bzrl", "--inspect", "--from", "1"]);
-        assert_eq!(run(&cx, &inspect_args, &fs, &out, heap).expect("replay inspect"), Status::OK);
-        let inspect_bytes = io.script(|host| host.out.clone()).expect("stdout");
-        let inspect_str = core::str::from_utf8(&inspect_bytes).expect("utf8");
+        assert_eq!(run(&cx, &inspect_args, &fs, &out, heap)?, Status::OK);
+        let Some(inspect_bytes) = io.script(|host| host.out.clone()) else {
+            panic!("read simulated stdout");
+        };
+        let Ok(inspect_str) = core::str::from_utf8(&inspect_bytes) else {
+            panic!("utf8");
+        };
         assert!(inspect_str.contains("PanicMarker"));
         assert!(inspect_str.contains("bug73"));
-        bstd::tab::read(inspect_str.as_bytes(), bstd::tab::Limits::SHIPPED, erased.handle())
-            .expect("inspect table parses as blaze-tab");
+        assert!(
+            bstd::tab::read(inspect_str.as_bytes(), bstd::tab::Limits::SHIPPED, erased.handle()).is_ok(),
+            "inspect table parses as blaze-tab"
+        );
+        Ok(())
     }
 
     #[test]
-    fn invalid_ranges_and_incomplete_traces_produce_no_output() {
+    fn invalid_ranges_and_incomplete_traces_produce_no_output() -> Result<(), CliError> {
         let io = Io::simulated(SimWorld::new(74, Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        let fs = io.need_fs().expect("fs");
-        let out = io.need_out().expect("stdout");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else {
+            panic!("create test context");
+        };
+        let fs = io.need_fs()?;
+        let out = io.need_out()?;
         let heap = blaze_own::testing::heap();
         let invoke = |words: &[&str]| {
             let args = Args::from_list(ArgList::from_slices_in(words, heap.shared()));
             run(&cx, &args, &fs, &out, heap)
         };
-        let path = Path::new("trace").expect("path");
+        let path = Path::new("trace")?;
         let absolute = if cfg!(windows) { "C:/nested/../trace" } else { "/nested/../trace" };
         for raw in ["../trace", "nested/../trace", absolute, "nested/C:/trace"] {
             assert!(matches!(invoke(&["blaze", "replay", raw]), Err(CliError::Path(_))));
@@ -244,20 +262,26 @@ mod tests {
             }
         }
         let long = [b'a'; MAX_PATH_LEN + 1];
-        let raw = core::str::from_utf8(&long).expect("ASCII path");
+        let Ok(raw) = core::str::from_utf8(&long) else {
+            panic!("ASCII path");
+        };
         assert!(matches!(invoke(&["blaze", "replay", raw]), Err(CliError::Usage(_))));
         let mut deep = [b'a'; 2 * 128 + 1];
         for separator in deep.iter_mut().skip(1).step_by(2) {
             *separator = b'/';
         }
-        let raw = core::str::from_utf8(&deep).expect("ASCII path");
+        let Ok(raw) = core::str::from_utf8(&deep) else {
+            panic!("ASCII path");
+        };
         assert!(matches!(invoke(&["blaze", "replay", raw]), Err(CliError::Usage(_))));
-        let mut rec = ReplayRecorder::new(FixedLogBuf::<512>::new(), 74, [0; 32]).expect("rec");
-        rec.record(&BoundaryEvent::ClockTick { mono_ns: 1 }).expect("tick");
-        rec.seal().expect("seal");
+        let Ok(mut rec) = ReplayRecorder::new(FixedLogBuf::<512>::new(), 74, [0; 32]) else {
+            panic!("create trace recorder");
+        };
+        assert!(rec.record(&BoundaryEvent::ClockTick { mono_ns: 1 }).is_ok(), "tick");
+        assert!(rec.seal().is_ok(), "seal");
         let buf = rec.into_sink();
         let bytes = buf.as_slice();
-        fs.root().publish(&cx, &path, Content::bytes(bytes), Durable::No).expect("trace");
+        fs.root().publish(&cx, &path, Content::bytes(bytes), Durable::No)?;
         for option in ["--from", "--to", "--limit"] {
             assert!(matches!(
                 invoke(&["blaze", "replay", "trace", option, "1"]),
@@ -272,14 +296,14 @@ mod tests {
             invoke(&["blaze", "replay", "trace", "--inspect", "--limit", "16385"]),
             Err(CliError::Usage(_))
         ));
-        for prefix in [
-            bytes.get(..HEADER_LEN - 1).expect("partial header"),
-            bytes.get(..HEADER_LEN + 1).expect("partial record"),
-            bytes.split_last().expect("sealed trace").1,
-        ] {
-            fs.root().publish(&cx, &path, Content::bytes(prefix), Durable::No).expect("prefix");
+        let Some(header) = bytes.get(..HEADER_LEN - 1) else { panic!("partial header") };
+        let Some(record) = bytes.get(..HEADER_LEN + 1) else { panic!("partial record") };
+        let Some((_, unsealed)) = bytes.split_last() else { panic!("sealed trace") };
+        for prefix in [header, record, unsealed] {
+            fs.root().publish(&cx, &path, Content::bytes(prefix), Durable::No)?;
             assert!(matches!(invoke(&["blaze", "replay", "trace"]), Err(CliError::UsageText(_))));
         }
-        assert!(io.script(|host| host.out.is_empty()).expect("stdout"));
+        assert_eq!(io.script(|host| host.out.is_empty()), Some(true));
+        Ok(())
     }
 }

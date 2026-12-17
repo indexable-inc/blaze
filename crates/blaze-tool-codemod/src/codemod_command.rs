@@ -504,9 +504,9 @@ mod tests {
     #[test]
     fn missing_target_is_not_an_empty_successful_walk() {
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        let fs = io.need_fs().expect("files");
-        let out = io.need_out().expect("stdout");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+        let Ok(fs) = io.need_fs() else { panic!("files") };
+        let Ok(out) = io.need_out() else { panic!("stdout") };
         let heap = blaze_own::testing::heap();
         let args = Args::from_list(ArgList::from_slices_in(
             &["blaze", "codemod", "--rename-path", "old", "--to", "new", "--in", "missing"],
@@ -521,9 +521,9 @@ mod tests {
     #[test]
     fn rejects_ambiguous_apply_scope_before_walking() {
         let io = Io::simulated(SimWorld::new(4, Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        let fs = io.need_fs().expect("files");
-        let out = io.need_out().expect("stdout");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+        let Ok(fs) = io.need_fs() else { panic!("files") };
+        let Ok(out) = io.need_out() else { panic!("stdout") };
         let heap = blaze_own::testing::heap();
         let args = Args::from_list(ArgList::from_slices_in(
             &["blaze", "codemod", "--rename-path", "old", "--to", "new", "--apply", "--in", ".", "src"],
@@ -538,20 +538,23 @@ mod tests {
     #[test]
     fn absolute_file_selection_does_not_depend_on_an_extension() {
         let io = Io::simulated(SimWorld::new(2, Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        let fs = io.need_fs().expect("files");
-        let file = bstd::path::Path::new("repo/script").expect("path");
-        fs.root().publish_synced(&cx, &file, bstd::fs::Content::bytes(b"old()")).expect("script");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+        let Ok(fs) = io.need_fs() else { panic!("files") };
+        let Ok(file) = bstd::path::Path::new("repo/script") else { panic!("path") };
+        if let Err(err) = fs.root().publish_synced(&cx, &file, bstd::fs::Content::bytes(b"old()")) {
+            panic!("could not publish script: {err}");
+        }
         for raw in ["/repo/script/", "repo/script/", "repo/script/."] {
             assert!(super::resolve_target_scope(&cx, &fs, Some(raw), cx.frame()).is_err());
         }
-        let scope = super::resolve_target_scope(&cx, &fs, Some("/repo/script"), cx.frame())
-            .expect("absolute target");
+        let Ok(scope) = super::resolve_target_scope(&cx, &fs, Some("/repo/script"), cx.frame()) else {
+            panic!("could not resolve absolute target");
+        };
         match scope {
             super::TargetScope::SingleFile { dir, rel, display_prefix } => {
                 assert_eq!(display_prefix, Some("/repo"));
                 assert_eq!(rel.as_str(), "script");
-                assert!(dir.stat(&cx, &rel).expect("stat").is_some());
+                assert!(matches!(dir.stat(&cx, &rel), Ok(Some(_))));
             }
             super::TargetScope::Walk { .. } => panic!("file treated as a directory"),
         }
@@ -560,17 +563,21 @@ mod tests {
     #[test]
     fn apply_refuses_to_drop_execute_bits_before_replacing_any_source() {
         let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-        let fs = io.need_fs().expect("files");
+        let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+        let Ok(fs) = io.need_fs() else { panic!("files") };
         let dir = fs.root();
-        let out = io.need_out().expect("stdout");
+        let Ok(out) = io.need_out() else { panic!("stdout") };
         let heap = blaze_own::testing::heap();
-        let first = bstd::path::Path::new("repo/src/a.rs").expect("first path");
-        let script = bstd::path::Path::new("repo/src/z.rs").expect("script path");
+        let Ok(first) = bstd::path::Path::new("repo/src/a.rs") else { panic!("first path") };
+        let Ok(script) = bstd::path::Path::new("repo/src/z.rs") else { panic!("script path") };
         for path in [&first, &script] {
-            dir.publish_synced(&cx, path, bstd::fs::Content::bytes(b"old()")).expect("source");
+            if let Err(err) = dir.publish_synced(&cx, path, bstd::fs::Content::bytes(b"old()")) {
+                panic!("could not publish source: {err}");
+            }
         }
-        dir.set_mode_synced(&cx, &script, bstd::fs::FileMode::EXECUTABLE).expect("executable");
+        if let Err(err) = dir.set_mode_synced(&cx, &script, bstd::fs::FileMode::EXECUTABLE) {
+            panic!("could not set executable mode: {err}");
+        }
         let args = Args::from_list(ArgList::from_slices_in(
             &["blaze", "codemod", "--rename-path", "old", "--to", "new", "--in", "/repo", "--apply"],
             heap.shared(),
@@ -580,7 +587,9 @@ mod tests {
             Err(CliError::UsageText(message)) if message.as_str().contains("executable mode")
         ));
         let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "source");
-        super::read_source(&cx, &dir, &first, &mut bytes).expect("unchanged source");
+        if let Err(err) = super::read_source(&cx, &dir, &first, &mut bytes) {
+            panic!("could not read unchanged source: {err}");
+        }
         assert_eq!(bytes.as_slice(), b"old()");
     }
 

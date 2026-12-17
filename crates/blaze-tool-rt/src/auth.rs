@@ -311,12 +311,12 @@ fn auth_path() -> Result<Path, AuthError> {
 #[test]
 fn auth_fields_decode_escapes_without_disclosing_bad_token_bytes() -> Result<(), &'static str> {
     let io = bstd::Io::sim(43);
-    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+    let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
     let bytes = br#"{"version":1,"code_db_url":"https://example.org","org":"team","tok\u0065n":"a\u0062c"}"#;
-    let auth = parse_auth_json(bytes, cx.frame()).expect("escaped credential");
+    let Ok(auth) = parse_auth_json(bytes, cx.frame()) else { panic!("escaped credential") };
     assert!(auth.token().appears_in("abc"));
     let bad = br#"{"token":"secret\Q"}"#;
-    let error = parse_auth_json(bad, cx.frame()).expect_err("invalid escape");
+    let Err(error) = parse_auth_json(bad, cx.frame()) else { panic!("invalid escape") };
     let AuthError::Json { at, category } = &error else {
         return Err("expected a redacted JSON diagnostic");
     };
@@ -334,8 +334,8 @@ fn cache_override_cannot_claim_an_unscoped_code_db_token() {
     let mut world = bstd::io::SimWorld::new(44, bstd::io::Limits::USUAL);
     world.env.push((BLAZE_TOKEN_VAR.into(), "unscoped".into()));
     let io = bstd::Io::simulated(world);
-    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-    let fs = io.need_fs().expect("filesystem");
+    let Ok(cx) = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME) else { panic!("context") };
+    let Ok(fs) = io.need_fs() else { panic!("filesystem") };
     let endpoint = Some("https://cache.example.org/orgs/team");
     let result = resolve_opt_in_code_db_auth(&cx, &fs, io.env().as_ref(), endpoint, cx.frame());
     assert!(result.is_ok_and(|resolved| resolved.is_some_and(|auth| auth.bearer_token.is_none())));

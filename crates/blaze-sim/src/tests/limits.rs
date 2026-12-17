@@ -273,9 +273,11 @@ fn a_draw_that_never_varied_fails_an_enforced_run_by_its_label() {
         let _cap = tape.limit(16u32, 1, "cap");
         tape.assume(tape.below(2, "pinned") == 1);
     };
-    check_given(Config::cases(200), Given::NOTHING, pinned).expect("observe only");
-    let said = check_given(Config::cases(200).observe(ObserveMode::Enforce), Given::NOTHING, pinned)
-        .expect_err("a draw that never varied fails an enforced run");
+    assert_eq!(check_given(Config::cases(200), Given::NOTHING, pinned), Ok(()));
+    let Err(said) = check_given(Config::cases(200).observe(ObserveMode::Enforce), Given::NOTHING, pinned)
+    else {
+        panic!("a draw that never varied fails an enforced run");
+    };
     assert!(said.contains("under `ObserveMode::Enforce`"), "{said}");
     assert!(said.contains("  `pinned` never varied ("), "{said}");
     assert!(!said.contains("`cap` never varied"), "{said}");
@@ -285,10 +287,9 @@ fn a_draw_that_never_varied_fails_an_enforced_run_by_its_label() {
 /// than ignore it.
 #[test]
 fn search_refuses_enforce_by_name() {
-    let payload = catch_unwind(|| search(Config::cases(1).observe(ObserveMode::Enforce), |tape| {
+    let Err(payload) = catch_unwind(|| search(Config::cases(1).observe(ObserveMode::Enforce), |tape| {
         let _ = tape.below(2, "n");
-    }))
-    .expect_err("`search` refuses `Enforce`");
+    })) else { panic!("`search` refuses `Enforce`") };
     let said = payload.downcast_ref::<&str>().map(|said| (*said).to_owned()).unwrap_or_default();
     assert!(said.contains("`ObserveMode::Enforce` is judged by the driver"), "{said}");
 }
@@ -345,7 +346,9 @@ fn tiny_cap_or_shipped_hammers_hostile_range_for_4gib_cap() {
     let mut hostile = 0usize;
     let mut shipped = 0usize;
     for seed in 0..256 {
-        let cap = Tape::seeded(seed).tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg").expect("ordered limits");
+        let Some(cap) = Tape::seeded(seed).tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg") else {
+            panic!("ordered limits");
+        };
         if (64..=4096).contains(&cap) {
             hostile += 1;
         } else if cap == FOUR_GIB {

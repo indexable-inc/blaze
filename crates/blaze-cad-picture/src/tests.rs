@@ -12,11 +12,19 @@
 use core::fmt;
 
 use blaze_cad_field::{BoxOpts, CompileOpts, Graph, GraphOpts, Outside, Placement, Scratch, Solid, SphereOpts, compile, eval_point};
-use blaze_own::Alloc;
+use blaze_cad_out::PngOpts;
+use blaze_own::{Alloc, LinearGuard, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 use blaze_units::{Angle, Length};
 
-use crate::*;
+use crate::{
+    Camera, GBufferPixel, HighlightStyle, MaterialLook, MaterialMaps, MeshHighlight, MeshNormalSource,
+    MeshPictureOpts, MeshPicturePlant, MeshScenePart, PANEL_BORDER_PX, PbrOpts, PbrRenderParams, Picture,
+    PictureError, PictureOpts, PicturePlant, PreparedMeshScene, Projection, QuadOpts, RenderMode, Shading,
+    SmartMaterial, StripLight, StudioOpts, TextureMap, View, Wireframe, ZebraOpts, compose_grid,
+    compose_side_by_side, diff_pictures, finish_pbr_frame, quad_preview, render, render_mesh,
+    render_mesh_scene, render_mesh_scene_planted, render_planted, render_untiled, work_vec,
+};
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
 fn heap() -> Alloc<'static> {
@@ -25,7 +33,7 @@ fn heap() -> Alloc<'static> {
 
 fn harness(e: impl fmt::Debug) -> Broken<PictureBroken> {
     let mut message = Default::default();
-    fmt::write(&mut message, format_args!("{e:?}")).expect("format harness error");
+    let Ok(()) = fmt::write(&mut message, format_args!("{e:?}")) else { panic!("format harness error") };
     Broken::Harness(message)
 }
 
@@ -213,7 +221,7 @@ fn render_is_deterministic() {
             return Err(Broken::Oracle(PictureBroken::Wrong { why: "two renders differ" }));
         }
         let png = a.png(png_opts()).map_err(harness)?;
-        let head = png.get(..8).map(|bytes| <[u8; 8]>::try_from(bytes).expect("eight-byte prefix"));
+        let head = png.first_chunk::<8>().copied();
         if head != Some(*b"\x89PNG\r\n\x1a\n") {
             return Err(Broken::Oracle(PictureBroken::PngHeader { head }));
         }
@@ -279,14 +287,18 @@ fn tiled_matches_untiled_parity() {
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
     let mut acc: Option<Solid<Outside>> = None;
     for i in 0..8 {
-        let s = g.sphere(SphereOpts { radius: Length::mm(14.0), .. }).expect("sphere");
-        let s = g.place(s, Placement::shift(Length::mm(45.0 * f64::from(i) - 157.5), Length::ZERO, Length::ZERO)).expect("place");
+        let Ok(s) = g.sphere(SphereOpts { radius: Length::mm(14.0), .. }) else { panic!("sphere") };
+        let Ok(s) = g.place(s, Placement::shift(Length::mm(45.0 * f64::from(i) - 157.5), Length::ZERO, Length::ZERO)) else { panic!("place") };
         acc = Some(match acc {
             None => s.weaken::<Outside>(),
-            Some(a) => g.union(a, s).expect("union"),
+            Some(a) => match g.union(a, s) {
+                Ok(joined) => joined,
+                Err(error) => panic!("union failed: {error:?}"),
+            },
         });
     }
-    let tape = compile(&g, acc.expect("solid").id(), CompileOpts { alloc: heap(), .. }).expect("tape");
+    let Some(solid) = acc else { panic!("empty multi-part model") };
+    let Ok(tape) = compile(&g, solid.id(), CompileOpts { alloc: heap(), .. }) else { panic!("tape") };
     let v = View {
         eye: [Length::mm(0.0), Length::mm(-500.0), Length::mm(120.0)],
         target: [Length::ZERO; 3],
@@ -295,7 +307,7 @@ fn tiled_matches_untiled_parity() {
         height: 96,
         ..
     };
-    let pic = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), .. }).expect("render");
+    let Ok(pic) = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), .. }) else { panic!("render") };
     assert!(pic.stats.tiles_culled > 0, "expected empty tiles to be culled");
     assert!(pic.stats.tiles_simplified > 0, "expected non-empty tiles to simplify the tape");
     assert!(pic.stats.hits > 0);
@@ -306,13 +318,12 @@ fn tiled_matches_untiled_parity() {
 #[test]
 fn thin_wall_never_skipped_by_stride_acceleration() {
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let wall = g
-        .cuboid(BoxOpts { size: [Length::mm(0.05), Length::mm(120.0), Length::mm(120.0)], .. })
-        .expect("thin wall");
-    let back = g.cuboid(BoxOpts { size: [Length::mm(40.0), Length::mm(120.0), Length::mm(120.0)], .. }).expect("back");
-    let back = g.place(back, Placement::shift(Length::mm(-40.0), Length::ZERO, Length::ZERO)).expect("place back");
-    let solid = g.union(wall, back).expect("union");
-    let tape = compile(&g, solid.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
+    let Ok(wall) = g
+        .cuboid(BoxOpts { size: [Length::mm(0.05), Length::mm(120.0), Length::mm(120.0)], .. }) else { panic!("thin wall") };
+    let Ok(back) = g.cuboid(BoxOpts { size: [Length::mm(40.0), Length::mm(120.0), Length::mm(120.0)], .. }) else { panic!("back") };
+    let Ok(back) = g.place(back, Placement::shift(Length::mm(-40.0), Length::ZERO, Length::ZERO)) else { panic!("place back") };
+    let Ok(solid) = g.union(wall, back) else { panic!("union") };
+    let Ok(tape) = compile(&g, solid.id(), CompileOpts { alloc: heap(), .. }) else { panic!("tape") };
 
     let views = [
         View {
@@ -334,8 +345,8 @@ fn thin_wall_never_skipped_by_stride_acceleration() {
     ];
 
     for v in views {
-        let pic = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), .. }).expect("render");
-        let cam = Camera::new(&v).expect("cam");
+        let Ok(pic) = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), .. }) else { panic!("render") };
+        let Ok(cam) = Camera::new(&v) else { panic!("cam") };
         // Centre pixel must hit the front face of the thin wall at x = +0.025 mm, never the box at x = -20 mm.
         let (cx, cy) = (v.width / 2, v.height / 2);
         let d = pic.depth()[crate::idx(cy * v.width + cx)];
@@ -355,12 +366,12 @@ fn thin_wall_never_skipped_by_stride_acceleration() {
 #[test]
 fn studio_ao_darkens_concave_corner() {
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let floor = g.cuboid(BoxOpts { size: [Length::mm(120.0), Length::mm(120.0), Length::mm(10.0)], .. }).expect("floor");
-    let floor = g.place(floor, Placement::shift(Length::mm(50.0), Length::ZERO, Length::mm(-5.0))).expect("place floor");
-    let wall = g.cuboid(BoxOpts { size: [Length::mm(10.0), Length::mm(120.0), Length::mm(120.0)], .. }).expect("wall");
-    let wall = g.place(wall, Placement::shift(Length::mm(-5.0), Length::ZERO, Length::mm(55.0))).expect("place wall");
-    let bracket = g.union(floor, wall).expect("bracket");
-    let tape = compile(&g, bracket.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
+    let Ok(floor) = g.cuboid(BoxOpts { size: [Length::mm(120.0), Length::mm(120.0), Length::mm(10.0)], .. }) else { panic!("floor") };
+    let Ok(floor) = g.place(floor, Placement::shift(Length::mm(50.0), Length::ZERO, Length::mm(-5.0))) else { panic!("place floor") };
+    let Ok(wall) = g.cuboid(BoxOpts { size: [Length::mm(10.0), Length::mm(120.0), Length::mm(120.0)], .. }) else { panic!("wall") };
+    let Ok(wall) = g.place(wall, Placement::shift(Length::mm(-5.0), Length::ZERO, Length::mm(55.0))) else { panic!("place wall") };
+    let Ok(bracket) = g.union(floor, wall) else { panic!("bracket") };
+    let Ok(tape) = compile(&g, bracket.id(), CompileOpts { alloc: heap(), .. }) else { panic!("tape") };
 
     let v = View {
         eye: [Length::mm(140.0), Length::ZERO, Length::mm(140.0)],
@@ -371,10 +382,10 @@ fn studio_ao_darkens_concave_corner() {
         ..
     };
     let studio = |opts| render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(opts), .. });
-    let no_ao = studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.0, .. }).expect("no_ao");
-    let with_ao = studio(StudioOpts { ao_strength: 0.85, ao_steps: 5, shadow_strength: 0.0, .. }).expect("with_ao");
+    let Ok(no_ao) = studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.0, .. }) else { panic!("no_ao") };
+    let Ok(with_ao) = studio(StudioOpts { ao_strength: 0.85, ao_steps: 5, shadow_strength: 0.0, .. }) else { panic!("with_ao") };
 
-    let cam = Camera::new(&v).expect("cam");
+    let Ok(cam) = Camera::new(&v) else { panic!("cam") };
     let mut corner_delta = 0.0f64;
     let mut exposed_delta = f64::INFINITY;
     let mut corner_hits = 0u32;
@@ -420,26 +431,25 @@ fn studio_soft_shadows_darken_occluded_floor() {
         height: 64,
         ..
     };
-    let cam = Camera::new(&v).expect("cam");
-    let key_dir = (cam.up * 0.72 - cam.right * 0.45 - cam.forward * 0.52).normalized().expect("key_dir");
+    let Ok(cam) = Camera::new(&v) else { panic!("cam") };
+    let Some(key_dir) = (cam.up * 0.72 - cam.right * 0.45 - cam.forward * 0.52).normalized() else { panic!("key_dir") };
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let floor = g.cuboid(BoxOpts { size: [Length::mm(240.0), Length::mm(240.0), Length::mm(10.0)], .. }).expect("floor");
-    let floor = g.place(floor, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(-5.0))).expect("place floor");
+    let Ok(floor) = g.cuboid(BoxOpts { size: [Length::mm(240.0), Length::mm(240.0), Length::mm(10.0)], .. }) else { panic!("floor") };
+    let Ok(floor) = g.place(floor, Placement::shift(Length::ZERO, Length::ZERO, Length::mm(-5.0))) else { panic!("place floor") };
     // Place an occluder sphere directly along `key_dir` from the floor centre `(0, 0, 0)`.
-    let occluder = g.sphere(SphereOpts { radius: Length::mm(20.0), .. }).expect("occluder");
-    let occluder = g
+    let Ok(occluder) = g.sphere(SphereOpts { radius: Length::mm(20.0), .. }) else { panic!("occluder") };
+    let Ok(occluder) = g
         .place(
             occluder,
             Placement::shift(Length::m(key_dir.x * 0.07), Length::m(key_dir.y * 0.07), Length::m(key_dir.z * 0.07)),
-        )
-        .expect("place occluder");
-    let scene = g.union(floor, occluder).expect("scene");
-    let tape = compile(&g, scene.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
+        ) else { panic!("place occluder") };
+    let Ok(scene) = g.union(floor, occluder) else { panic!("scene") };
+    let Ok(tape) = compile(&g, scene.id(), CompileOpts { alloc: heap(), .. }) else { panic!("tape") };
 
     let studio = |opts| render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(opts), .. });
-    let unshadowed = studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.0, .. }).expect("unshadowed");
-    let shadowed = studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.80, shadow_softness: 12.0, shadow_steps: 48, .. }).expect("shadowed");
+    let Ok(unshadowed) = studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.0, .. }) else { panic!("unshadowed") };
+    let Ok(shadowed) = studio(StudioOpts { ao_strength: 0.0, shadow_strength: 0.80, shadow_softness: 12.0, shadow_steps: 48, .. }) else { panic!("shadowed") };
 
     // Centre pixel hits `(0, 0, 0)` on the floor directly beneath the key-light occluder.
     let centre_idx = crate::idx((v.height / 2) * v.width + (v.width / 2));
@@ -477,15 +487,15 @@ fn sphere_view() -> View {
 #[test]
 fn supersample_2x2_smooths_silhouettes() {
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let ball = g.sphere(SphereOpts { radius: Length::mm(40.0), .. }).expect("sphere");
-    let tape = compile(&g, ball.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
+    let Ok(ball) = g.sphere(SphereOpts { radius: Length::mm(40.0), .. }) else { panic!("sphere") };
+    let Ok(tape) = compile(&g, ball.id(), CompileOpts { alloc: heap(), .. }) else { panic!("tape") };
 
     let v = sphere_view();
     let bg = [255, 255, 255, 255];
     let col = [20, 40, 80];
 
-    let s1 = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, colour: col, supersample: 1, .. }).expect("1x");
-    let s2 = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, colour: col, supersample: 2, .. }).expect("2x");
+    let Ok(s1) = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, colour: col, supersample: 1, .. }) else { panic!("1x") };
+    let Ok(s2) = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, colour: col, supersample: 2, .. }) else { panic!("2x") };
 
     assert_eq!(s1.stats.rays, u64::from(v.width * v.height));
     assert_eq!(s2.stats.rays, 4 * u64::from(v.width * v.height));
@@ -499,9 +509,9 @@ fn supersample_2x2_smooths_silhouettes() {
     // PNG stores straight alpha. The RGB of an invisible background must not
     // contaminate partially covered pixels, even when the background is white.
     let clear = [255, 255, 255, 0];
-    let transparent = render(&tape, v, PictureOpts {
+    let Ok(transparent) = render(&tape, v, PictureOpts {
         alloc: heap(), scratch: heap(), background: clear, colour: [0; 3], supersample: 2, ..
-    }).expect("transparent silhouette");
+    }) else { panic!("transparent silhouette") };
     assert_eq!(&transparent.pixels()[..4], &clear);
     let mut edges = 0;
     for px in transparent.pixels().chunks_exact(4) {
@@ -513,22 +523,19 @@ fn supersample_2x2_smooths_silhouettes() {
     assert!(edges > 0);
 
     // Invalid supersample values return typed errors.
-    assert_eq!(
-        render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), supersample: 0, .. }).unwrap_err(),
-        PictureError::BadSupersample { supersample: 0 }
-    );
-    assert_eq!(
-        render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), supersample: 3, .. }).unwrap_err(),
-        PictureError::BadSupersample { supersample: 3 }
-    );
+    for supersample in [0, 3] {
+        let invalid = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), supersample, .. });
+        let Err(error) = invalid else { panic!("accepted supersample {supersample}") };
+        assert_eq!(error, PictureError::BadSupersample { supersample });
+    }
 }
 
 /// Normal, Depth, and Matcap render modes produce accurate visual encodings.
 #[test]
 fn normals_depth_and_matcap_modes() {
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let ball = g.sphere(SphereOpts { radius: Length::mm(40.0), .. }).expect("sphere");
-    let tape = compile(&g, ball.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
+    let Ok(ball) = g.sphere(SphereOpts { radius: Length::mm(40.0), .. }) else { panic!("sphere") };
+    let Ok(tape) = compile(&g, ball.id(), CompileOpts { alloc: heap(), .. }) else { panic!("tape") };
 
     let v = View {
         eye: [Length::mm(200.0), Length::ZERO, Length::ZERO],
@@ -540,7 +547,7 @@ fn normals_depth_and_matcap_modes() {
     };
     let bg = [10, 20, 30, 255];
 
-    let normals = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, mode: RenderMode::Normals, .. }).expect("normals");
+    let Ok(normals) = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, mode: RenderMode::Normals, .. }) else { panic!("normals") };
     let c = crate::idx((v.height / 2) * v.width + (v.width / 2));
     let cpx = &normals.pixels()[c * 4..c * 4 + 4];
     // Front of sphere faces +X -> RGB ≈ [255, 128, 128, 255].
@@ -549,7 +556,7 @@ fn normals_depth_and_matcap_modes() {
     assert!((i32::from(cpx[2]) - 128).abs() <= 8, "front normal B should be ~128, got {}", cpx[2]);
     assert_eq!(&normals.pixels()[0..4], &bg, "background pixel must stay background");
 
-    let depth = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, mode: RenderMode::Depth, .. }).expect("depth");
+    let Ok(depth) = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, mode: RenderMode::Depth, .. }) else { panic!("depth") };
     assert_eq!(depth.stats.grads, 0, "depth mode should not evaluate gradients");
     let near_val = depth.pixels()[c * 4];
     // Find a hit pixel farther from centre (greater depth -> darker).
@@ -563,7 +570,7 @@ fn normals_depth_and_matcap_modes() {
     }
     assert!(near_val > far_val + 30, "nearer sphere centre ({near_val}) must be brighter than limb ({far_val})");
 
-    let matcap = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, mode: RenderMode::Matcap, .. }).expect("matcap");
+    let Ok(matcap) = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), background: bg, mode: RenderMode::Matcap, .. }) else { panic!("matcap") };
     assert_eq!(&matcap.pixels()[0..4], &bg);
     assert_ne!(&matcap.pixels()[c * 4..c * 4 + 4], &bg);
 }
@@ -572,11 +579,11 @@ fn normals_depth_and_matcap_modes() {
 #[test]
 fn studio_and_modes_are_bit_deterministic() {
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let box_ = g.cuboid(BoxOpts { size: [Length::mm(60.0), Length::mm(60.0), Length::mm(20.0)], round: Length::mm(3.0), .. }).expect("box");
-    let ball = g.sphere(SphereOpts { radius: Length::mm(22.0), .. }).expect("ball");
-    let ball = g.place(ball, Placement::shift(Length::mm(10.0), Length::mm(-8.0), Length::mm(20.0))).expect("place");
-    let solid = g.union(box_, ball).expect("union");
-    let tape = compile(&g, solid.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
+    let Ok(box_) = g.cuboid(BoxOpts { size: [Length::mm(60.0), Length::mm(60.0), Length::mm(20.0)], round: Length::mm(3.0), .. }) else { panic!("box") };
+    let Ok(ball) = g.sphere(SphereOpts { radius: Length::mm(22.0), .. }) else { panic!("ball") };
+    let Ok(ball) = g.place(ball, Placement::shift(Length::mm(10.0), Length::mm(-8.0), Length::mm(20.0))) else { panic!("place") };
+    let Ok(solid) = g.union(box_, ball) else { panic!("union") };
+    let Ok(tape) = compile(&g, solid.id(), CompileOpts { alloc: heap(), .. }) else { panic!("tape") };
 
     let v = View {
         eye: [Length::mm(140.0), Length::mm(-120.0), Length::mm(100.0)],
@@ -596,8 +603,8 @@ fn studio_and_modes_are_bit_deterministic() {
 
     for (mode, shading, supersample) in configs {
         let o = PictureOpts { alloc: heap(), scratch: heap(), mode, shading, supersample, .. };
-        let a = render(&tape, v, o).expect("render a");
-        let b = render(&tape, v, o).expect("render b");
+        let Ok(a) = render(&tape, v, o) else { panic!("render a") };
+        let Ok(b) = render(&tape, v, o) else { panic!("render b") };
         assert_eq!(a.pixels(), b.pixels(), "pixels differ for {mode:?}");
         assert_eq!(a.stats, b.stats, "stats differ for {mode:?}");
         for (da, db) in a.depth().iter().zip(b.depth().iter()) {
@@ -847,9 +854,9 @@ fn mesh_preview_matches_sdf_silhouette_and_draws_wireframe() {
     use blaze_cad_out::Material;
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let cube = g.cuboid(BoxOpts { size: [Length::mm(50.0); 3], round: Length::mm(4.0), .. }).expect("cube");
-    let tape = compile(&g, cube.id(), CompileOpts { alloc: heap(), .. }).expect("compile");
-    let meshed = mesh(&tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.0), .. }).expect("mesh");
+    let Ok(cube) = g.cuboid(BoxOpts { size: [Length::mm(50.0); 3], round: Length::mm(4.0), .. }) else { panic!("cube") };
+    let Ok(tape) = compile(&g, cube.id(), CompileOpts { alloc: heap(), .. }) else { panic!("compile") };
+    let Ok(meshed) = mesh(&tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.0), .. }) else { panic!("mesh") };
 
     let v = View {
         eye: [Length::mm(110.0), Length::mm(-110.0), Length::mm(90.0)],
@@ -872,12 +879,12 @@ fn mesh_preview_matches_sdf_silhouette_and_draws_wireframe() {
         ..
     }];
 
-    let sdf_pic = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), .. }).expect("sdf render");
+    let Ok(sdf_pic) = render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), .. }) else { panic!("sdf render") };
     let preview = |supersample, wireframe| {
         render_mesh(meshed.mesh.view(), &MAT, v, MeshPictureOpts { alloc: heap(), scratch: heap(), supersample, wireframe, .. })
     };
-    let mesh_pic1 = preview(2, Wireframe::Off).expect("mesh render 1");
-    let mesh_pic2 = preview(2, Wireframe::Off).expect("mesh render 2");
+    let Ok(mesh_pic1) = preview(2, Wireframe::Off) else { panic!("mesh render 1") };
+    let Ok(mesh_pic2) = preview(2, Wireframe::Off) else { panic!("mesh render 2") };
     assert_eq!(mesh_pic1.pixels(), mesh_pic2.pixels(), "mesh preview must be bit-deterministic");
 
     // Silhouette hit agreement with the exact SDF render (interior pixels agree within tolerance).
@@ -892,8 +899,8 @@ fn mesh_preview_matches_sdf_silhouette_and_draws_wireframe() {
     assert!(both_hit > 300, "expected substantial overlap with SDF render, got {both_hit}");
 
     // Wireframe overlay must visibly alter pixels relative to solid shading.
-    let wire_pic = preview(1, Wireframe::Overlay { width_px: 1.2, colour: [20, 20, 25] }).expect("wireframe render");
-    let solid_1x = preview(1, Wireframe::Off).expect("solid 1x");
+    let Ok(wire_pic) = preview(1, Wireframe::Overlay { width_px: 1.2, colour: [20, 20, 25] }) else { panic!("wireframe render") };
+    let Ok(solid_1x) = preview(1, Wireframe::Off) else { panic!("solid 1x") };
     assert_ne!(wire_pic.pixels(), solid_1x.pixels(), "wireframe overlay must draw visible triangle edges");
 }
 
@@ -906,12 +913,12 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     use blaze_cad_out::Material;
 
     let mut gs = Graph::new(GraphOpts { alloc: heap(), .. });
-    let ball = gs.sphere(SphereOpts { radius: Length::mm(45.0), .. }).expect("sphere");
-    let sphere_tape = compile(&gs, ball.id(), CompileOpts { alloc: heap(), .. }).expect("sphere tape");
+    let Ok(ball) = gs.sphere(SphereOpts { radius: Length::mm(45.0), .. }) else { panic!("sphere") };
+    let Ok(sphere_tape) = compile(&gs, ball.id(), CompileOpts { alloc: heap(), .. }) else { panic!("sphere tape") };
 
     let mut gb = Graph::new(GraphOpts { alloc: heap(), .. });
-    let cube = gb.cuboid(BoxOpts { size: [Length::mm(80.0); 3], .. }).expect("box");
-    let box_tape = compile(&gb, cube.id(), CompileOpts { alloc: heap(), .. }).expect("box tape");
+    let Ok(cube) = gb.cuboid(BoxOpts { size: [Length::mm(80.0); 3], .. }) else { panic!("box") };
+    let Ok(box_tape) = compile(&gb, cube.id(), CompileOpts { alloc: heap(), .. }) else { panic!("box tape") };
 
     // Oblique view looking directly across the sharp 90° vertical edge between the -Y and +X faces.
     let v = View {
@@ -927,8 +934,8 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     let stripes = |tape: &blaze_cad_field::Tape<'_>, opts| {
         render(tape, v, PictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Zebra(opts), .. })
     };
-    let z_sphere_1 = stripes(&sphere_tape, zebra).expect("zebra sphere 1");
-    let z_sphere_2 = stripes(&sphere_tape, zebra).expect("zebra sphere 2");
+    let Ok(z_sphere_1) = stripes(&sphere_tape, zebra) else { panic!("zebra sphere 1") };
+    let Ok(z_sphere_2) = stripes(&sphere_tape, zebra) else { panic!("zebra sphere 2") };
     assert_eq!(z_sphere_1.pixels(), z_sphere_2.pixels(), "SDF zebra render must be bit-deterministic");
 
     // Across the sphere's centre row, reflection stripes must alternate between dark and light bands.
@@ -955,16 +962,15 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     assert!(transitions >= 6, "sphere centre scanline should show multiple zebra bands, got {transitions}");
 
     // Shifting phase or switching to world space must visibly move the reflected stripes.
-    let z_shifted = stripes(&sphere_tape, ZebraOpts { phase: 0.35, ..zebra }).expect("zebra shifted");
+    let Ok(z_shifted) = stripes(&sphere_tape, ZebraOpts { phase: 0.35, ..zebra }) else { panic!("zebra shifted") };
     assert_ne!(z_shifted.pixels(), z_sphere_1.pixels(), "zebra phase shift must roll stripes");
 
-    let z_world = stripes(&sphere_tape, ZebraOpts { stripes: 12.0, axis: [0.0, 0.0, 1.0], world_space: true, .. })
-        .expect("zebra world");
+    let Ok(z_world) = stripes(&sphere_tape, ZebraOpts { stripes: 12.0, axis: [0.0, 0.0, 1.0], world_space: true, .. }) else { panic!("zebra world") };
     assert_ne!(z_world.pixels(), z_sphere_1.pixels(), "world-space zebra axis must differ from camera-space");
 
     // Creased sharp box: the -Y face (left of centre) and +X face (right of centre) have opposite
     // reflection projections along camera-right, creating a sharp 1-pixel discontinuity at the crease.
-    let z_box = stripes(&box_tape, zebra).expect("zebra box");
+    let Ok(z_box) = stripes(&box_tape, zebra) else { panic!("zebra box") };
     let mut max_crease_jump = 0.0f64;
     let mut prev_hit_luma: Option<f64> = None;
     for x in 0..v.width {
@@ -985,8 +991,8 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     );
 
     // Exported mesh tracer also supports deterministic zebra reflection mode.
-    let meshed = mesh(&sphere_tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.5), .. }).expect("mesh");
-    let smooth = shade(&meshed.mesh.view(), ShadeOpts { cos_crease: 0.0, alloc: heap(), scratch: heap() }).expect("shade");
+    let Ok(meshed) = mesh(&sphere_tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.5), .. }) else { panic!("mesh") };
+    let Ok(smooth) = shade(&meshed.mesh.view(), ShadeOpts { cos_crease: 0.0, alloc: heap(), scratch: heap() }) else { panic!("shade") };
     const MAT: [Material<'static>; 1] = [Material {
         name: "body",
         base_colour: [0.6, 0.6, 0.6, 1.0],
@@ -997,8 +1003,8 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
     let mesh_stripes = || {
         render_mesh(smooth.view(), &MAT, v, MeshPictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Zebra(zebra), .. })
     };
-    let mesh_z1 = mesh_stripes().expect("mesh zebra 1");
-    let mesh_z2 = mesh_stripes().expect("mesh zebra 2");
+    let Ok(mesh_z1) = mesh_stripes() else { panic!("mesh zebra 1") };
+    let Ok(mesh_z2) = mesh_stripes() else { panic!("mesh zebra 2") };
     assert_eq!(mesh_z1.pixels(), mesh_z2.pixels(), "mesh zebra render must be bit-deterministic");
 
     let mut mesh_min = f64::INFINITY;
@@ -1023,8 +1029,8 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
     assert_eq!(StudioOpts::DEFAULT.strip_lights, [None; 4]);
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let ball = g.sphere(SphereOpts { radius: Length::mm(42.0), .. }).expect("sphere");
-    let tape = compile(&g, ball.id(), CompileOpts { alloc: heap(), .. }).expect("tape");
+    let Ok(ball) = g.sphere(SphereOpts { radius: Length::mm(42.0), .. }) else { panic!("sphere") };
+    let Ok(tape) = compile(&g, ball.id(), CompileOpts { alloc: heap(), .. }) else { panic!("tape") };
 
     let v = sphere_view();
 
@@ -1032,8 +1038,8 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
     let sdf = |studio| {
         render(&tape, v, PictureOpts { alloc: heap(), scratch: heap(), colour: [80, 90, 105], shading: Shading::Studio(studio), .. })
     };
-    let base_sdf = sdf(StudioOpts::DEFAULT).expect("base sdf");
-    let explicit_none = sdf(StudioOpts { strip_lights: [None; 4], .. }).expect("explicit none");
+    let Ok(base_sdf) = sdf(StudioOpts::DEFAULT) else { panic!("base sdf") };
+    let Ok(explicit_none) = sdf(StudioOpts { strip_lights: [None; 4], .. }) else { panic!("explicit none") };
     assert_eq!(base_sdf.pixels(), explicit_none.pixels(), "all-None strip lights must be bit-identical to default");
 
     // Overhead horizontal strip light vs grazing side strip light on SDF.
@@ -1046,11 +1052,11 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
         ..
     };
 
-    let horiz_1 = sdf(strip_horiz_opts).expect("horiz 1");
-    let horiz_2 = sdf(strip_horiz_opts).expect("horiz 2");
+    let Ok(horiz_1) = sdf(strip_horiz_opts) else { panic!("horiz 1") };
+    let Ok(horiz_2) = sdf(strip_horiz_opts) else { panic!("horiz 2") };
     assert_eq!(horiz_1.pixels(), horiz_2.pixels(), "strip light render must be bit-deterministic");
 
-    let side_sdf = sdf(strip_side_opts).expect("side sdf");
+    let Ok(side_sdf) = sdf(strip_side_opts) else { panic!("side sdf") };
     assert_ne!(horiz_1.pixels(), side_sdf.pixels(), "repositioning strip light must move the reflection ribbon");
 
     let max_hit_delta = |a: &Picture<'_>, b: &Picture<'_>| -> f64 {
@@ -1067,8 +1073,8 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
     assert!(sdf_boost > 35.0, "strip light should add bright specular ribbon on SDF sphere, got max delta={sdf_boost}");
 
     // Same verification on exported mesh studio PBR path.
-    let meshed = mesh(&tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.5), .. }).expect("mesh");
-    let smooth = shade(&meshed.mesh.view(), ShadeOpts { cos_crease: 0.0, alloc: heap(), scratch: heap() }).expect("shade");
+    let Ok(meshed) = mesh(&tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.5), .. }) else { panic!("mesh") };
+    let Ok(smooth) = shade(&meshed.mesh.view(), ShadeOpts { cos_crease: 0.0, alloc: heap(), scratch: heap() }) else { panic!("shade") };
     const MAT: [Material<'static>; 1] = [Material {
         name: "brushed_metal",
         base_colour: [0.22, 0.25, 0.30, 1.0],
@@ -1079,9 +1085,9 @@ fn strip_lights_add_grazing_reflection_ribbons_deterministically() {
     let preview = |studio| {
         render_mesh(smooth.view(), &MAT, v, MeshPictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(studio), .. })
     };
-    let base_mesh = preview(StudioOpts::DEFAULT).expect("base mesh");
-    let strip_mesh_1 = preview(strip_side_opts).expect("strip mesh 1");
-    let strip_mesh_2 = preview(strip_side_opts).expect("strip mesh 2");
+    let Ok(base_mesh) = preview(StudioOpts::DEFAULT) else { panic!("base mesh") };
+    let Ok(strip_mesh_1) = preview(strip_side_opts) else { panic!("strip mesh 1") };
+    let Ok(strip_mesh_2) = preview(strip_side_opts) else { panic!("strip mesh 2") };
     assert_eq!(strip_mesh_1.pixels(), strip_mesh_2.pixels(), "mesh strip light render must be bit-deterministic");
 
     let mesh_boost = max_hit_delta(&base_mesh, &strip_mesh_1);
@@ -1105,7 +1111,7 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
     let parts_col = [PartId(0); 2];
     let roles_col = [MaterialRole(0); 2];
 
-    let quad = MeshView::new(Columns {
+    let Ok(quad) = MeshView::new(Columns {
         positions: &positions,
         normals: &normals,
         tangents: &tangents,
@@ -1115,8 +1121,7 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
         parts: &parts_col,
         roles: &roles_col,
         creases: &[],
-    })
-    .expect("quad view");
+    }) else { panic!("quad view") };
     let scene_parts = [MeshScenePart { mesh: quad, parent: None, transform: Transform::IDENTITY, tint_override: None }];
 
     const MAT: [Material<'static>; 1] = [Material {
@@ -1165,13 +1170,12 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
         normal: None,
         normal_scale: 1.0,
     }];
-    let pic_base = render_mesh_scene(
+    let Ok(pic_base) = render_mesh_scene(
         &scene_parts,
         &MAT,
         v,
         MeshPictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Classic, material_maps: &base_maps, .. },
-    )
-    .expect("base map render");
+    ) else { panic!("base map render") };
     let left_idx = (16 * 32 + 6) * 4;
     let right_idx = (16 * 32 + 25) * 4;
     assert!(
@@ -1192,13 +1196,12 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
         normal: Some(TextureMap { width: 4, height: 4, rgba: &normal_rgba }),
         normal_scale: 1.0,
     }];
-    let pic_norm = render_mesh_scene(
+    let Ok(pic_norm) = render_mesh_scene(
         &scene_parts,
         &MAT,
         v,
         MeshPictureOpts { alloc: heap(), scratch: heap(), mode: RenderMode::Normals, material_maps: &normal_maps, .. },
-    )
-    .expect("normal map render");
+    ) else { panic!("normal map render") };
     let left_nx = pic_norm.pixels()[left_idx];
     let right_nx = pic_norm.pixels()[right_idx];
     assert!(
@@ -1231,13 +1234,12 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
         ],
         ..
     };
-    let pic_mr = render_mesh_scene(
+    let Ok(pic_mr) = render_mesh_scene(
         &scene_parts,
         &MAT,
         v,
         MeshPictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Studio(mr_studio), material_maps: &mr_maps, .. },
-    )
-    .expect("metallic_roughness render");
+    ) else { panic!("metallic_roughness render") };
     let top_luma = luma(&pic_mr.pixels()[(6 * 32 + 16) * 4..(6 * 32 + 16) * 4 + 4]);
     let bot_luma = luma(&pic_mr.pixels()[(25 * 32 + 16) * 4..(25 * 32 + 16) * 4 + 4]);
     assert!(
@@ -1252,29 +1254,26 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
         normal: Some(TextureMap { width: 4, height: 4, rgba: &normal_rgba }),
         normal_scale: 1.0,
     }];
-    let unplanted = render_mesh_scene_planted(
+    let Ok(unplanted) = render_mesh_scene_planted(
         &scene_parts,
         &MAT,
         v,
         MeshPictureOpts { alloc: heap(), scratch: heap(), material_maps: &full_maps, .. },
         NoPlant,
-    )
-    .expect("unplanted");
-    let planted = render_mesh_scene_planted(
+    ) else { panic!("unplanted") };
+    let Ok(planted) = render_mesh_scene_planted(
         &scene_parts,
         &MAT,
         v,
         MeshPictureOpts { alloc: heap(), scratch: heap(), material_maps: &full_maps, .. },
         MeshPicturePlant::IgnoreTextures,
-    )
-    .expect("planted");
-    let no_maps = render_mesh_scene(
+    ) else { panic!("planted") };
+    let Ok(no_maps) = render_mesh_scene(
         &scene_parts,
         &MAT,
         v,
         MeshPictureOpts { alloc: heap(), scratch: heap(), .. },
-    )
-    .expect("no maps");
+    ) else { panic!("no maps") };
     assert_eq!(planted.pixels(), no_maps.pixels(), "IgnoreTextures plant should match untextured render");
     assert_ne!(unplanted.pixels(), planted.pixels(), "baked PBR maps must alter output vs IgnoreTextures plant");
 
@@ -1288,40 +1287,38 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
         alloc: heap(), scratch: heap(), shading: Shading::Pbr(pbr), material_maps: &full_maps,
         background: [255, 255, 255, 0], ..
     };
-    let scene = PreparedMeshScene::new(&scene_parts, &MAT, opts.fallback_colour, heap()).expect("prepared quad");
+    let Ok(scene) = PreparedMeshScene::new(&scene_parts, &MAT, opts.fallback_colour, heap()) else { panic!("prepared quad") };
     let mut hdr = [[0.0; 3]; 4];
     let mut gbuf = [GBufferPixel::SKY; 4];
     let mut depth = [0.0; 4];
-    scene.render_pbr_rows(
+    let Ok(_) = scene.render_pbr_rows(
         View { width: 2, height: 2, ..v }, &opts, &pbr, 0, 2, &mut hdr, &mut gbuf, &mut depth,
-    ).expect("textured HDR");
+    ) else { panic!("textured HDR") };
     assert!((f64::from(gbuf[0].albedo[0]) - 0.95 * crate::shade::srgb_to_linear(240)).abs() < 1e-6);
     assert!(gbuf[0].albedo[2] < 0.02 && gbuf[1].albedo[2] > 0.8);
     assert!(gbuf[0].normal[0] < -0.5 && gbuf[1].normal[0] > 0.5);
     assert!(gbuf[0].preserve > 0.5 && gbuf[2].preserve == 0.0);
-    let stored = scene.with_baked_maps(&full_maps).expect("retain atlas");
+    let Ok(stored) = scene.with_baked_maps(&full_maps) else { panic!("retain atlas") };
     let expected = gbuf;
     let small = View { width: 2, height: 2, ..v };
     let params = PbrRenderParams { supersample: 1, .. };
     gbuf = [GBufferPixel::SKY; 4];
-    stored.as_ref().render_pbr_rows(small, &params, &pbr, 0, 2, &mut hdr, &mut gbuf, &mut depth)
-        .expect("borrowed band uses retained atlas");
+    let Ok(_) = stored.as_ref().render_pbr_rows(small, &params, &pbr, 0, 2, &mut hdr, &mut gbuf, &mut depth)
+        else { panic!("borrowed band uses retained atlas") };
     assert_eq!(gbuf, expected);
     let disabled = MeshPictureOpts { material_maps: &[MaterialMaps::NONE], ..opts };
-    stored.render_pbr_rows(small, &disabled, &pbr, 0, 2, &mut hdr, &mut gbuf, &mut depth)
-        .expect("explicit map override");
+    let Ok(_) = stored.render_pbr_rows(small, &disabled, &pbr, 0, 2, &mut hdr, &mut gbuf, &mut depth)
+        else { panic!("explicit map override") };
     assert_eq!(gbuf[0].albedo, [0.95; 3]);
     let invalid = [MaterialMaps { normal_scale: f64::NAN, ..full_maps[0] }];
-    assert_eq!(
-        render_mesh_scene(&scene_parts, &MAT, v, MeshPictureOpts { material_maps: &invalid, ..opts }).unwrap_err(),
-        PictureError::Unbounded
-    );
+    let Err(error) = render_mesh_scene(&scene_parts, &MAT, v, MeshPictureOpts { material_maps: &invalid, ..opts })
+        else { panic!("accepted non-finite normal scale") };
+    assert_eq!(error, PictureError::Unbounded);
 
     let wide = View {
         width: 4, height: 4, projection: Projection::Orthographic { height: Length::mm(160.0) }, ..v
     };
-    let rgba = render_mesh_scene(&scene_parts, &MAT, wide, MeshPictureOpts { supersample: 2, ..opts })
-        .expect("transparent HDR");
+    let Ok(rgba) = render_mesh_scene(&scene_parts, &MAT, wide, MeshPictureOpts { supersample: 2, ..opts }) else { panic!("transparent HDR") };
     assert_eq!(&rgba.pixels()[..4], &opts.background);
     assert_eq!(rgba.pixels()[7], 64, "one of four rotated samples hits the quad");
     assert_eq!(rgba.pixels()[5 * 4 + 3], 255);
@@ -1335,9 +1332,9 @@ fn mesh_renderer_samples_baked_base_roughness_and_normal_maps_and_catches_plant(
     let close = View {
         width: 2, height: 2, projection: Projection::Orthographic { height: Length::m(8e-9) }, ..v
     };
-    let detail = render_mesh_scene(&[tiny], &MAT, close, MeshPictureOpts {
+    let Ok(detail) = render_mesh_scene(&[tiny], &MAT, close, MeshPictureOpts {
         alloc: heap(), scratch: heap(), mode: RenderMode::Normals, ..
-    }).expect("nanoscale quad");
+    }) else { panic!("nanoscale quad") };
     assert_eq!(detail.stats.hits, 4);
 }
 
@@ -1346,8 +1343,8 @@ fn frame_planes_release_on_every_refusal() {
     use blaze_own::{Erased, testing::every_failure};
 
     let mut graph = Graph::new(GraphOpts { alloc: heap(), .. });
-    let sphere = graph.sphere(SphereOpts { radius: Length::mm(32.0), .. }).expect("sphere");
-    let tape = compile(&graph, sphere.id(), CompileOpts { alloc: heap(), .. }).expect("compile");
+    let Ok(sphere) = graph.sphere(SphereOpts { radius: Length::mm(32.0), .. }) else { panic!("sphere") };
+    let Ok(tape) = compile(&graph, sphere.id(), CompileOpts { alloc: heap(), .. }) else { panic!("compile") };
     let view = View {
         eye: [Length::mm(180.0), Length::ZERO, Length::ZERO],
         target: [Length::ZERO; 3],
@@ -1356,14 +1353,14 @@ fn frame_planes_release_on_every_refusal() {
         height: 4,
         ..
     };
-    let events = every_failure(&heap(), |allocator| -> Result<(), PictureError> {
+    let Ok(events) = every_failure(&heap(), |allocator| -> Result<(), PictureError> {
         let erased = Erased::new(allocator);
         let alloc = erased.handle();
         let pic = render(&tape, view, PictureOpts { alloc, scratch: alloc, .. })?;
         let diff = diff_pictures(&pic, &pic, 0, 1.0, alloc)?;
         compose_side_by_side(&[&pic, &diff.heatmap], 1, [0; 4], alloc)?;
         Ok(())
-    }).expect("a failed plane or scratch allocation must propagate without leaking");
+    }) else { panic!("a failed plane or scratch allocation must propagate without leaking") };
     assert!(events >= 6);
 }
 
@@ -1372,12 +1369,12 @@ fn frame_planes_release_on_every_refusal() {
 #[test]
 fn compare_diff_and_compose_side_by_side_and_grid() {
     let mut g1 = Graph::new(GraphOpts { alloc: heap(), .. });
-    let s1 = g1.sphere(SphereOpts { radius: Length::mm(32.0), .. }).expect("s1");
-    let t1 = compile(&g1, s1.id(), CompileOpts { alloc: heap(), .. }).expect("t1");
+    let Ok(s1) = g1.sphere(SphereOpts { radius: Length::mm(32.0), .. }) else { panic!("s1") };
+    let Ok(t1) = compile(&g1, s1.id(), CompileOpts { alloc: heap(), .. }) else { panic!("t1") };
 
     let mut g2 = Graph::new(GraphOpts { alloc: heap(), .. });
-    let s2 = g2.sphere(SphereOpts { radius: Length::mm(44.0), .. }).expect("s2");
-    let t2 = compile(&g2, s2.id(), CompileOpts { alloc: heap(), .. }).expect("t2");
+    let Ok(s2) = g2.sphere(SphereOpts { radius: Length::mm(44.0), .. }) else { panic!("s2") };
+    let Ok(t2) = compile(&g2, s2.id(), CompileOpts { alloc: heap(), .. }) else { panic!("t2") };
 
     let v = View {
         eye: [Length::mm(180.0), Length::ZERO, Length::ZERO],
@@ -1387,13 +1384,13 @@ fn compare_diff_and_compose_side_by_side_and_grid() {
         height: 24,
         ..
     };
-    let pic_a = render(&t1, v, PictureOpts { alloc: heap(), scratch: heap(), .. }).expect("pic_a");
-    let pic_b = render(&t2, v, PictureOpts { alloc: heap(), scratch: heap(), .. }).expect("pic_b");
+    let Ok(pic_a) = render(&t1, v, PictureOpts { alloc: heap(), scratch: heap(), .. }) else { panic!("pic_a") };
+    let Ok(pic_b) = render(&t2, v, PictureOpts { alloc: heap(), scratch: heap(), .. }) else { panic!("pic_b") };
     let v_small = View { eye: v.eye, target: v.target, projection: v.projection, width: 16, height: 16, .. };
-    let pic_small = render(&t1, v_small, PictureOpts { alloc: heap(), scratch: heap(), .. }).expect("small");
+    let Ok(pic_small) = render(&t1, v_small, PictureOpts { alloc: heap(), scratch: heap(), .. }) else { panic!("small") };
 
     // Identical pictures produce exact zero diff.
-    let same = diff_pictures(&pic_a, &pic_a, 0, 4.0, heap()).expect("same diff");
+    let Ok(same) = diff_pictures(&pic_a, &pic_a, 0, 4.0, heap()) else { panic!("same diff") };
     assert_eq!(same.rms_error, 0.0);
     assert_eq!(same.max_channel_delta, 0);
     assert_eq!(same.changed_pixels, 0);
@@ -1402,7 +1399,7 @@ fn compare_diff_and_compose_side_by_side_and_grid() {
     assert_eq!((same.heatmap.width, same.heatmap.height), (24, 24));
 
     // Edited radius produces positive RMS, changed pixel count, and warm amber/crimson heatmap pixels.
-    let edited = diff_pictures(&pic_a, &pic_b, 2, 4.0, heap()).expect("edited diff");
+    let Ok(edited) = diff_pictures(&pic_a, &pic_b, 2, 4.0, heap()) else { panic!("edited diff") };
     assert!(edited.rms_error > 0.01, "expected non-zero RMS error, got {}", edited.rms_error);
     assert!(edited.max_channel_delta > 20, "expected large channel delta, got {}", edited.max_channel_delta);
     assert!(edited.changed_pixels > 20, "expected many changed pixels, got {}", edited.changed_pixels);
@@ -1419,21 +1416,17 @@ fn compare_diff_and_compose_side_by_side_and_grid() {
     assert_eq!(u64::try_from(hot_pixels), Ok(edited.changed_pixels), "every changed pixel should be highlighted in amber/crimson");
 
     // Dimension mismatch returns typed error.
-    assert_eq!(
-        diff_pictures(&pic_a, &pic_small, 0, 1.0, heap()).unwrap_err(),
-        PictureError::DimensionMismatch { left: (24, 24), right: (16, 16) }
-    );
+    let Err(error) = diff_pictures(&pic_a, &pic_small, 0, 1.0, heap()) else { panic!("accepted mismatched pictures") };
+    assert_eq!(error, PictureError::DimensionMismatch { left: (24, 24), right: (16, 16) });
 
     // Empty panel slice returns typed Empty error.
-    assert_eq!(
-        compose_side_by_side(&[], 4, [20, 20, 24, 255], heap()).unwrap_err(),
-        PictureError::Empty { width: 0, height: 0 }
-    );
+    let Err(error) = compose_side_by_side(&[], 4, [20, 20, 24, 255], heap()) else { panic!("accepted empty panel list") };
+    assert_eq!(error, PictureError::Empty { width: 0, height: 0 });
 
     // Side-by-side composition places panels verbatim inside 1 px border frames with exact dimensions.
     let gap = 6u32;
     let bg = [240, 242, 244, 255];
-    let sbs = compose_side_by_side(&[&pic_a, &pic_b], gap, bg, heap()).expect("sbs");
+    let Ok(sbs) = compose_side_by_side(&[&pic_a, &pic_b], gap, bg, heap()) else { panic!("sbs") };
     let cell_w = 24 + 2 * PANEL_BORDER_PX;
     let cell_h = 24 + 2 * PANEL_BORDER_PX;
     assert_eq!(sbs.width, 2 * cell_w + gap);
@@ -1455,7 +1448,7 @@ fn compare_diff_and_compose_side_by_side_and_grid() {
     // 2×2 contact sheet grid places all four panels at exact grid coordinates.
     let grid_gap = 4u32;
     let grid_bg = [24, 26, 30, 255];
-    let grid = compose_grid(&[&pic_a, &pic_b, &edited.heatmap, &pic_a], 2, grid_gap, grid_bg, heap()).expect("grid");
+    let Ok(grid) = compose_grid(&[&pic_a, &pic_b, &edited.heatmap, &pic_a], 2, grid_gap, grid_bg, heap()) else { panic!("grid") };
     assert_eq!(grid.width, 2 * cell_w + grid_gap);
     assert_eq!(grid.height, 2 * cell_h + grid_gap);
     // Panel 2 (`edited.heatmap`) sits at row 1, col 0.
@@ -1480,12 +1473,11 @@ fn pbr_shading_with_cc0_textures_smart_wear_and_ground_is_deterministic() {
     use blaze_pbr::{ProceduralKind, synthesize_cc0_pack};
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let s = g
-        .cuboid(BoxOpts { size: [Length::mm(120.0), Length::mm(80.0), Length::mm(60.0)], round: Length::mm(8.0), .. })
-        .unwrap();
-    let tape = compile(&g, s.id(), CompileOpts { alloc: heap(), .. }).unwrap();
+    let Ok(s) = g
+        .cuboid(BoxOpts { size: [Length::mm(120.0), Length::mm(80.0), Length::mm(60.0)], round: Length::mm(8.0), .. }) else { panic!("failed to build s") };
+    let Ok(tape) = compile(&g, s.id(), CompileOpts { alloc: heap(), .. }) else { panic!("failed to build tape") };
     let grid = auto_grid(&tape.aabb(), Length::mm(3.0), None);
-    let meshed = mesh(
+    let Ok(meshed) = mesh(
         &tape,
         MeshOpts {
             tolerance: Length::mm(3.0),
@@ -1496,28 +1488,24 @@ fn pbr_shading_with_cc0_textures_smart_wear_and_ground_is_deterministic() {
             scratch: heap(),
             ..
         },
-    )
-    .unwrap();
-    let uvd = project_uvs(
+    ) else { panic!("failed to build meshed") };
+    let Ok(uvd) = project_uvs(
         &meshed.mesh.view(),
         ProjectUvOpts { mode: UvMode::BoxMetric { tile_size: Length::mm(80.0), grain: UvGrainAxis::Longest }, alloc: heap(), scratch: heap() },
-    )
-    .unwrap();
-    let tanned = attach_tangents(&uvd.view(), TangentOpts { alloc: heap(), scratch: heap() }).unwrap();
-    let baked = bake_sdf_surface(
+    ) else { panic!("failed to build uvd") };
+    let Ok(tanned) = attach_tangents(&uvd.view(), TangentOpts { alloc: heap(), scratch: heap() }) else { panic!("failed to build tanned") };
+    let Ok(baked) = bake_sdf_surface(
         &tanned.view(),
         &tape,
         BakeSurfaceOpts { ao_radius: Length::mm(30.0), curvature_radius: Length::mm(4.0), cavity_radius: Length::mm(6.0), alloc: heap(), scratch: heap(), .. },
-    )
-    .unwrap();
+    ) else { panic!("failed to build baked") };
 
-    let pack = synthesize_cc0_pack(
+    let Ok(pack) = synthesize_cc0_pack(
         ProceduralKind::HullPlating { base_rgb: [0.35, 0.42, 0.50], metallic: 0.75, roughness: 0.35, panels: 2 },
         64,
         heap(),
         heap(),
-    )
-    .unwrap();
+    ) else { panic!("failed to build pack") };
     let look = [MaterialLook { textures: pack.view(1.0, false), smart: SmartMaterial::PAINTED_METAL }];
     let mat = [Material { name: "hull", base_colour: [1.0, 1.0, 1.0, 1.0], metallic: 1.0, roughness: 1.0, .. }];
     let view = View {
@@ -1537,11 +1525,11 @@ fn pbr_shading_with_cc0_textures_smart_wear_and_ground_is_deterministic() {
             MeshPictureOpts { alloc: heap(), scratch: heap(), shading: Shading::Pbr(pbr), material_looks: &look, .. },
         )
     };
-    let p1 = render_hull(PbrOpts::HANGAR).expect("pbr render 1");
-    let p2 = render_hull(PbrOpts::HANGAR).expect("pbr render 2");
+    let Ok(p1) = render_hull(PbrOpts::HANGAR) else { panic!("pbr render 1") };
+    let Ok(p2) = render_hull(PbrOpts::HANGAR) else { panic!("pbr render 2") };
     assert_eq!(p1.pixels(), p2.pixels(), "PBR render must be byte-for-byte deterministic");
 
-    let p_clean = render_hull(PbrOpts { instance_wear: 0.0, ..PbrOpts::HANGAR }).expect("pbr clean");
+    let Ok(p_clean) = render_hull(PbrOpts { instance_wear: 0.0, ..PbrOpts::HANGAR }) else { panic!("pbr clean") };
     assert_ne!(p1.pixels(), p_clean.pixels(), "SDF smart-material wear must visibly modulate shaded pixels");
 }
 
@@ -1551,15 +1539,16 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
     use blaze_cad_out::Material;
 
     fn plane<T: Copy + 'static>(n: usize, value: T) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>)> {
-        let mut data = work_vec(n, heap()).expect("reserve frame plane");
-        with alloc = heap() { data.try_resize(n, value) }.expect("fill frame plane");
+        let Ok(mut data) = work_vec(n, heap()) else { panic!("reserve frame plane") };
+        let filled = with alloc = heap() { data.try_resize(n, value) };
+        let Ok(()) = filled else { panic!("fill frame plane") };
         data
     }
 
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let cube = g.cuboid(BoxOpts { size: [Length::mm(70.0); 3], round: Length::mm(8.0), .. }).expect("cube");
-    let tape = compile(&g, cube.id(), CompileOpts { alloc: heap(), .. }).expect("compile");
-    let meshed = mesh(&tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.2), .. }).expect("mesh");
+    let Ok(cube) = g.cuboid(BoxOpts { size: [Length::mm(70.0); 3], round: Length::mm(8.0), .. }) else { panic!("cube") };
+    let Ok(tape) = compile(&g, cube.id(), CompileOpts { alloc: heap(), .. }) else { panic!("compile") };
+    let Ok(meshed) = mesh(&tape, MeshOpts { alloc: heap(), scratch: heap(), tolerance: Length::mm(1.2), .. }) else { panic!("mesh") };
 
     const MAT: [Material<'static>; 1] = [Material {
         name: "titanium",
@@ -1574,7 +1563,7 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
         parent: None,
         tint_override: None,
     }];
-    let scene = PreparedMeshScene::new(&parts, &MAT, [180, 185, 192], heap()).expect("prepare scene");
+    let Ok(scene) = PreparedMeshScene::new(&parts, &MAT, [180, 185, 192], heap()) else { panic!("prepare scene") };
     let scene_ref = scene.as_ref();
 
     let view = View {
@@ -1592,11 +1581,9 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
     let mut hdr_full = plane(n, [0.0f64; 3]);
     let mut gbuf_full = plane(n, GBufferPixel::SKY);
     let mut depth_full = plane(n, f64::INFINITY);
-    let st_full = scene_ref
-        .render_pbr_rows(view, &params, &pbr, 0, view.height, &mut hdr_full, &mut gbuf_full, &mut depth_full)
-        .expect("full band");
-    let pic_full = finish_pbr_frame(&mut hdr_full, &gbuf_full, &depth_full, view.width, view.height, &pbr, st_full, heap(), heap())
-        .expect("finish full");
+    let Ok(st_full) = scene_ref
+        .render_pbr_rows(view, &params, &pbr, 0, view.height, &mut hdr_full, &mut gbuf_full, &mut depth_full) else { panic!("full band") };
+    let Ok(pic_full) = finish_pbr_frame(&mut hdr_full, &gbuf_full, &depth_full, view.width, view.height, &pbr, st_full, heap(), heap()) else { panic!("finish full") };
 
     let mid = view.height / 2;
     let split = crate::idx(mid * view.width);
@@ -1606,13 +1593,12 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
     let (h0, h1) = hdr_tiled.split_at_mut(split);
     let (g0, g1) = gbuf_tiled.split_at_mut(split);
     let (d0, d1) = depth_tiled.split_at_mut(split);
-    let st0 = scene_ref.render_pbr_rows(view, &params, &pbr, 0, mid, h0, g0, d0).expect("band 0");
-    let st1 = scene_ref.render_pbr_rows(view, &params, &pbr, mid, view.height, h1, g1, d1).expect("band 1");
+    let Ok(st0) = scene_ref.render_pbr_rows(view, &params, &pbr, 0, mid, h0, g0, d0) else { panic!("band 0") };
+    let Ok(st1) = scene_ref.render_pbr_rows(view, &params, &pbr, mid, view.height, h1, g1, d1) else { panic!("band 1") };
     let mut st_sum = st0;
     st_sum.rays += st1.rays;
     st_sum.hits += st1.hits;
-    let pic_tiled = finish_pbr_frame(&mut hdr_tiled, &gbuf_tiled, &depth_tiled, view.width, view.height, &pbr, st_sum, heap(), heap())
-        .expect("finish tiled");
+    let Ok(pic_tiled) = finish_pbr_frame(&mut hdr_tiled, &gbuf_tiled, &depth_tiled, view.width, view.height, &pbr, st_sum, heap(), heap()) else { panic!("finish tiled") };
 
     assert_eq!(pic_full.pixels(), pic_tiled.pixels(), "tiled parallel bands must match full frame bit-for-bit");
     assert_eq!(pic_full.depth(), depth_full.as_slice());
@@ -1622,22 +1608,20 @@ fn prepared_scene_tiled_bands_match_full_frame_bit_for_bit() {
 #[test]
 fn quad_preview_deterministic_and_ink_overlay() {
     let mut g = Graph::new(GraphOpts { alloc: heap(), .. });
-    let body = g
+    let Ok(body) = g
         .cuboid(BoxOpts {
             size: [Length::mm(40.0), Length::mm(30.0), Length::mm(24.0)],
             round: Length::mm(2.0),
             ..
-        })
-        .unwrap();
-    let hole = g
+        }) else { panic!("failed to build body") };
+    let Ok(hole) = g
         .cylinder(blaze_cad_field::CylinderOpts {
             radius: Length::mm(7.0),
             height: Length::mm(30.0),
             ..
-        })
-        .unwrap();
-    let part = g.difference(body, hole).unwrap();
-    let tape = compile(&g, part.id(), CompileOpts { alloc: heap(), .. }).unwrap();
+        }) else { panic!("failed to build hole") };
+    let Ok(part) = g.difference(body, hole) else { panic!("failed to build part") };
+    let Ok(tape) = compile(&g, part.id(), CompileOpts { alloc: heap(), .. }) else { panic!("failed to build tape") };
 
     let opts = QuadOpts {
         panel_width: 48,
@@ -1646,21 +1630,21 @@ fn quad_preview_deterministic_and_ink_overlay() {
         ink_edges: true,
         ..
     };
-    let pic_a = quad_preview(&tape, opts, heap(), heap()).expect("quad_preview a");
-    let pic_b = quad_preview(&tape, opts, heap(), heap()).expect("quad_preview b");
+    let Ok(pic_a) = quad_preview(&tape, opts, heap(), heap()) else { panic!("quad_preview a") };
+    let Ok(pic_b) = quad_preview(&tape, opts, heap(), heap()) else { panic!("quad_preview b") };
 
     let expected_dim = 2 * (48 + 2 * PANEL_BORDER_PX) + 6;
     assert_eq!(pic_a.width, expected_dim);
     assert_eq!(pic_a.height, expected_dim);
     assert_eq!(pic_a.pixels(), pic_b.pixels(), "quad_preview must be byte-for-byte deterministic");
 
-    let png_a = pic_a.png(png_opts()).expect("encode png a");
-    let png_b = pic_b.png(png_opts()).expect("encode png b");
+    let Ok(png_a) = pic_a.png(png_opts()) else { panic!("encode png a") };
+    let Ok(png_b) = pic_b.png(png_opts()) else { panic!("encode png b") };
     assert_eq!(&*png_a, &*png_b, "quad_preview PNG output must be deterministic");
     assert_eq!(&png_a[..8], b"\x89PNG\r\n\x1a\n");
 
     // Verify ink overlay visibly adds crisp dark edges compared to `ink_edges: false`.
-    let no_ink = quad_preview(
+    let Ok(no_ink) = quad_preview(
         &tape,
         QuadOpts {
             panel_width: 48,
@@ -1671,8 +1655,7 @@ fn quad_preview_deterministic_and_ink_overlay() {
         },
         heap(),
         heap(),
-    )
-    .expect("quad_preview without ink");
-    let diff = diff_pictures(&no_ink, &pic_a, 8, 2.0, heap()).expect("diff ink vs no-ink");
+    ) else { panic!("quad_preview without ink") };
+    let Ok(diff) = diff_pictures(&no_ink, &pic_a, 8, 2.0, heap()) else { panic!("diff ink vs no-ink") };
     assert!(diff.changed_pixels > 50, "ink overlay must draw silhouette/crease edges: {} px", diff.changed_pixels);
 }

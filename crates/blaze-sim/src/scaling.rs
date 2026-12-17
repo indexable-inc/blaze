@@ -33,7 +33,6 @@ pub enum ScalingBound {
 
 impl ScalingBound {
     /// Human-readable asymptotic notation for diagnostics.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -65,7 +64,6 @@ pub enum Axis {
 
 impl Axis {
     /// Human-readable axis name for diagnostics.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -100,7 +98,6 @@ impl WorkSample {
     pub const ZERO: WorkSample = WorkSample { steps: 0, bytes: 0 };
 
     /// Construct a sample with explicit deterministic `steps` and `bytes`.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -109,7 +106,6 @@ impl WorkSample {
     }
 
     /// Construct a sample measuring `steps` alone (`bytes = 0`).
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -141,7 +137,6 @@ impl ScalingCheck {
 
     /// Construct a scaling check with [`Self::DEFAULT_SLACK_PCT`] (50% slack).
     /// Returns `None` unless the smaller sample is positive and the larger is at least fourfold.
-    #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub const fn new(n_small: usize, n_large: usize) -> Option<ScalingCheck> {
@@ -152,7 +147,6 @@ impl ScalingCheck {
     }
 
     /// Override the constant-factor slack percentage.
-    #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -225,7 +219,6 @@ impl Error for ScalingViolation {}
 /// Exact for every power of two; accurate within `2^-16` for all non-powers of two; monotonically
 /// non-decreasing for all `n >= 1`. Clamps `n == 1` to `1.0` so `OLogN` and `ONLogN` never divide
 /// by zero.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -256,7 +249,6 @@ fn log2_q16_clamped(n: usize) -> u128 {
 }
 
 /// Exact 128x128 -> 256-bit unsigned product `(hi, lo)`.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -280,7 +272,6 @@ const fn mul_wide_u128(a: u128, b: u128) -> (u128, u128) {
 
 /// Exact rational `(num, den)` of the theoretical growth factor `f(n_large) / f(n_small)`.
 /// Both `num` and `den` are strictly positive for `n_small >= 1` and `n_large > n_small`.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -300,7 +291,6 @@ fn theoretical_growth(bound: ScalingBound, n_small: usize, n_large: usize) -> (u
 }
 
 /// Floor of `num * (100 + slack_pct) / den`, clamped to `u64::MAX`.
-#[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -325,8 +315,9 @@ fn floor_max_ratio_x100(num: u128, den: u128, slack_pct: u32) -> u64 {
 fn quadratic_violation_keeps_the_scaled_remainder() {
     // (13 / 3)^2 = 18 + 7/9. Even the remainder 7 * unit^2 times 100 overflows.
     let unit = 1usize << 60;
-    let err = check_scaling(ScalingBound::ON2, 3 * unit, 13 * unit, 1, 19, 0)
-        .expect_err("19 exceeds 169/9");
+    let Err(err) = check_scaling(ScalingBound::ON2, 3 * unit, 13 * unit, 1, 19, 0) else {
+        panic!("19 exceeds 169/9");
+    };
     let AxisError::Violation(err) = err else { panic!("valid sample sizes") };
     assert_eq!(err.max_allowed_ratio_x100, 1877);
 }
@@ -340,7 +331,6 @@ fn quadratic_violation_keeps_the_scaled_remainder() {
 /// (`small == 0 && large > 0`) always fails with `observed_ratio_x100 == u64::MAX`.
 ///
 /// Invalid sample sizes return `AxisError::InvalidSizes`.
-#[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn check_axis(
@@ -359,7 +349,6 @@ pub fn check_axis(
         .map_err(AxisError::Violation)
 }
 
-#[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 fn measure_axis(
@@ -422,7 +411,6 @@ fn measure_axis(
 /// Equivalent to [`check_axis`] with [`Axis::Time`].
 ///
 /// Invalid sample sizes return `AxisError::InvalidSizes`.
-#[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn check_scaling(
@@ -438,7 +426,6 @@ pub fn check_scaling(
 
 /// Check both `steps` (`Axis::Time`) and `bytes` (`Axis::Space`) of two [`WorkSample`]s against
 /// their independent bounds under `cfg`.
-#[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn check_work_scaling(

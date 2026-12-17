@@ -24,11 +24,18 @@ use crate::proof_db::{
 };
 use crate::smtlib2::{SmtLogic, emit_smtlib2};
 use crate::solver::{ProofDigest, Verdict, prove_pred};
+use crate::tests::{some, success};
 use crate::unsafe_prove::{
     AxiomReasonDigest, RefinementOutcome, RefinementSpec, UnsafeDischargeOutcome, UnsafeObligation,
     UnsafeObligationKind, UnsafeProofStatus, UnsafeProveError, check_refinement,
     write_unproven_diagnostic,
 };
+
+#[track_caller]
+fn discharged<T>(result: Result<T, UnsafeProveError>) -> T {
+    let Ok(value) = result else { panic!("unsafe proof operation failed") };
+    value
+}
 
 fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>) -> R) -> R {
     let erased = Erased::new(Counting::new(TestHeap));
@@ -166,22 +173,22 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
         let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |x: VerifyIr<'_>| {
             x.free(alloc);
         });
-        let x = ir.add_var("x", IntSort::Nat, alloc).unwrap();
-        let n = ir.add_var("n", IntSort::Nat, alloc).unwrap();
-        let zero = ir.const_int(0, alloc).unwrap();
-        let one = ir.const_int(1, alloc).unwrap();
-        let xe = ir.var(x, alloc).unwrap();
-        let ne = ir.var(n, alloc).unwrap();
+        let x = success(ir.add_var("x", IntSort::Nat, alloc));
+        let n = success(ir.add_var("n", IntSort::Nat, alloc));
+        let zero = success(ir.const_int(0, alloc));
+        let one = success(ir.const_int(1, alloc));
+        let xe = success(ir.var(x, alloc));
+        let ne = success(ir.var(n, alloc));
 
         // Three distinct real solver proofs for inductive base/step/exit & unsafe discharge.
-        let p_base = ir.le(zero, xe, alloc).unwrap();
-        let p_step_lhs = ir.lt(xe, ne, alloc).unwrap();
-        let x_plus_1 = ir.add(xe, one, alloc).unwrap();
-        let p_step_rhs = ir.le(x_plus_1, ne, alloc).unwrap();
-        let p_step = ir.implies(p_step_lhs, p_step_rhs, alloc).unwrap();
-        let p_exit_lhs = ir.eq(xe, ne, alloc).unwrap();
-        let p_exit_rhs = ir.le(ne, xe, alloc).unwrap();
-        let p_exit = ir.implies(p_exit_lhs, p_exit_rhs, alloc).unwrap();
+        let p_base = success(ir.le(zero, xe, alloc));
+        let p_step_lhs = success(ir.lt(xe, ne, alloc));
+        let x_plus_1 = success(ir.add(xe, one, alloc));
+        let p_step_rhs = success(ir.le(x_plus_1, ne, alloc));
+        let p_step = success(ir.implies(p_step_lhs, p_step_rhs, alloc));
+        let p_exit_lhs = success(ir.eq(xe, ne, alloc));
+        let p_exit_rhs = success(ir.le(ne, xe, alloc));
+        let p_exit = success(ir.implies(p_exit_lhs, p_exit_rhs, alloc));
 
         let v_base = LinearGuard::new(prove_pred(&ir, p_base, alloc), |v: Verdict<'_>| {
             v.free(alloc);
@@ -443,8 +450,7 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
         // 5. SmtUnsatCoreWitness: real SMT-LIB2 emitted query + planted tampered commitment.
         let mut smt_text = OwnString::new_in(*alloc.alloc());
         let smt_bytes =
-            emit_smtlib2(&ir, p_step, "step_vc", None, SmtLogic::QfLia, &mut smt_text, *alloc.alloc())
-                .unwrap();
+            success(emit_smtlib2(&ir, p_step, "step_vc", None, SmtLogic::QfLia, &mut smt_text, *alloc.alloc()));
         assert!(smt_bytes > 0);
         let q_digest = QueryDigest::from_smtlib2(smt_text.as_bytes());
         let core_digest = *ProofDigest(blaze_blake3::hash(b"unsat-core-clause-1-2")).as_bytes();
@@ -471,7 +477,7 @@ fn proof_kernel_accepts_all_five_witness_kinds_and_rejects_planted_bad_witnesses
 
         // Planted bad: tampered commitment byte.
         let mut bad_commit = commitment;
-        *bad_commit.first_mut().unwrap() ^= 0xFF;
+        *some(bad_commit.first_mut()) ^= 0xFF;
         let smt_tampered = ProofWitness::SmtUnsatCoreWitness(SmtUnsatCoreWitnessData {
             proof_key: pk1,
             query_digest: q_digest,
@@ -620,7 +626,7 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
             v.drop_with(*alloc.alloc());
         });
         with alloc = *alloc.alloc() { corrupted.extend_from_slice(encoded.as_slice()); }
-        *corrupted.as_mut_slice().get_mut(20).unwrap() ^= 0x01;
+        *some(corrupted.as_mut_slice().get_mut(20)) ^= 0x01;
         match ProofDb::decode(corrupted.as_slice(), ProofDbLimits::SMALLEST, alloc) {
             Ok(d) => {
                 d.free(alloc);
@@ -631,7 +637,7 @@ fn proof_db_bounded_capacity_conflict_refusal_and_round_trip_serialization() {
         }
 
         // Corrupting magic triggers InvalidMagic!
-        *corrupted.as_mut_slice().first_mut().unwrap() = b'X';
+        *some(corrupted.as_mut_slice().first_mut()) = b'X';
         match ProofDb::decode(corrupted.as_slice(), ProofDbLimits::SMALLEST, alloc) {
             Ok(d) => {
                 d.free(alloc);
@@ -653,24 +659,24 @@ fn refinement_checker_proves_equivalent_kernel_and_catches_buggy_divergence_with
                 LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
                     v.free(alloc);
                 });
-            let x = ir.add_var("x", IntSort::I64, alloc).unwrap();
-            let t = ir.add_var("t", IntSort::I64, alloc).unwrap();
-            let out = ir.add_var("out", IntSort::I64, alloc).unwrap();
+            let x = success(ir.add_var("x", IntSort::I64, alloc));
+            let t = success(ir.add_var("t", IntSort::I64, alloc));
+            let out = success(ir.add_var("out", IntSort::I64, alloc));
 
-            let xe = ir.var(x, alloc).unwrap();
-            let te = ir.var(t, alloc).unwrap();
-            let c17 = ir.const_int(17, alloc).unwrap();
-            let x_plus_17 = ir.add(xe, c17, alloc).unwrap();
-            let spec_out = ir.add(x_plus_17, x_plus_17, alloc).unwrap();
+            let xe = success(ir.var(x, alloc));
+            let te = success(ir.var(t, alloc));
+            let c17 = success(ir.const_int(17, alloc));
+            let x_plus_17 = success(ir.add(xe, c17, alloc));
+            let spec_out = success(ir.add(x_plus_17, x_plus_17, alloc));
 
-            let s1 = ir.assign(t, x_plus_17, alloc).unwrap();
-            let t_plus_t = ir.add(te, te, alloc).unwrap();
-            let s2 = ir.assign(out, t_plus_t, alloc).unwrap();
-            let body = ir.seq(&[s1, s2], alloc).unwrap();
+            let s1 = success(ir.assign(t, x_plus_17, alloc));
+            let t_plus_t = success(ir.add(te, te, alloc));
+            let s2 = success(ir.assign(out, t_plus_t, alloc));
+            let body = success(ir.seq(&[s1, s2], alloc));
 
-            let pre = ir.pred_true(alloc).unwrap();
+            let pre = success(ir.pred_true(alloc));
             let spec_d = SpecDigest::from_bytes(b"spec_hash(x) = (x+17)+(x+17)");
-            let impl_d = BodyDigest::from_ir_stmt(&ir, body, alloc).unwrap();
+            let impl_d = success(BodyDigest::from_ir_stmt(&ir, body, alloc));
             let pk = ProofKey::derive(impl_d, spec_d, &[], &[]);
 
             let rspec = RefinementSpec {
@@ -711,30 +717,30 @@ fn refinement_checker_proves_equivalent_kernel_and_catches_buggy_divergence_with
                 LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
                     v.free(alloc);
                 });
-            let x = ir.add_var("x", IntSort::I64, alloc).unwrap();
-            let t = ir.add_var("t", IntSort::I64, alloc).unwrap();
-            let out = ir.add_var("out", IntSort::I64, alloc).unwrap();
+            let x = success(ir.add_var("x", IntSort::I64, alloc));
+            let t = success(ir.add_var("t", IntSort::I64, alloc));
+            let out = success(ir.add_var("out", IntSort::I64, alloc));
 
-            let xe = ir.var(x, alloc).unwrap();
-            let te = ir.var(t, alloc).unwrap();
-            let c1 = ir.const_int(1, alloc).unwrap();
-            let c17 = ir.const_int(17, alloc).unwrap();
-            let c128 = ir.const_int(128, alloc).unwrap();
-            let x_plus_17 = ir.add(xe, c17, alloc).unwrap();
-            let spec_out = ir.add(x_plus_17, x_plus_17, alloc).unwrap();
+            let xe = success(ir.var(x, alloc));
+            let te = success(ir.var(t, alloc));
+            let c1 = success(ir.const_int(1, alloc));
+            let c17 = success(ir.const_int(17, alloc));
+            let c128 = success(ir.const_int(128, alloc));
+            let x_plus_17 = success(ir.add(xe, c17, alloc));
+            let spec_out = success(ir.add(x_plus_17, x_plus_17, alloc));
 
-            let s1 = ir.assign(t, x_plus_17, alloc).unwrap();
-            let cond = ir.ge(xe, c128, alloc).unwrap();
-            let t_plus_t = ir.add(te, te, alloc).unwrap();
-            let buggy_val = ir.add(t_plus_t, c1, alloc).unwrap();
-            let s_buggy = ir.assign(out, buggy_val, alloc).unwrap();
-            let s_good = ir.assign(out, t_plus_t, alloc).unwrap();
-            let branch = ir.if_stmt(cond, s_buggy, s_good, alloc).unwrap();
-            let body = ir.seq(&[s1, branch], alloc).unwrap();
+            let s1 = success(ir.assign(t, x_plus_17, alloc));
+            let cond = success(ir.ge(xe, c128, alloc));
+            let t_plus_t = success(ir.add(te, te, alloc));
+            let buggy_val = success(ir.add(t_plus_t, c1, alloc));
+            let s_buggy = success(ir.assign(out, buggy_val, alloc));
+            let s_good = success(ir.assign(out, t_plus_t, alloc));
+            let branch = success(ir.if_stmt(cond, s_buggy, s_good, alloc));
+            let body = success(ir.seq(&[s1, branch], alloc));
 
-            let pre = ir.pred_true(alloc).unwrap();
+            let pre = success(ir.pred_true(alloc));
             let spec_d = SpecDigest::from_bytes(b"spec_hash(x) = (x+17)+(x+17)");
-            let impl_d = BodyDigest::from_ir_stmt(&ir, body, alloc).unwrap();
+            let impl_d = success(BodyDigest::from_ir_stmt(&ir, body, alloc));
             let pk = ProofKey::derive(impl_d, spec_d, &[], &[]);
 
             let rspec = RefinementSpec {
@@ -786,14 +792,14 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             LinearGuard::new(CodeDb::new(CodeDbLimits::SHIPPED), |d: CodeDb<'_>| d.free(alloc));
 
         // 1. Pure functional `spec_hash`: `ensures(ret == (x + 3) + (x + 3))`.
-        let x = ir.add_var("x", IntSort::I64, alloc).unwrap();
-        let t = ir.add_var("t", IntSort::I64, alloc).unwrap();
-        let out = ir.add_var("out", IntSort::I64, alloc).unwrap();
-        let xe = ir.var(x, alloc).unwrap();
-        let te = ir.var(t, alloc).unwrap();
-        let c3 = ir.const_int(3, alloc).unwrap();
-        let x_plus_3 = ir.add(xe, c3, alloc).unwrap();
-        let spec_hash_expr = ir.add(x_plus_3, x_plus_3, alloc).unwrap();
+        let x = success(ir.add_var("x", IntSort::I64, alloc));
+        let t = success(ir.add_var("t", IntSort::I64, alloc));
+        let out = success(ir.add_var("out", IntSort::I64, alloc));
+        let xe = success(ir.var(x, alloc));
+        let te = success(ir.var(t, alloc));
+        let c3 = success(ir.const_int(3, alloc));
+        let x_plus_3 = success(ir.add(xe, c3, alloc));
+        let spec_hash_expr = success(ir.add(x_plus_3, x_plus_3, alloc));
 
         let spec_hash_body = BodyDigest::from_bytes(b"pub fn spec_hash(x: i64) -> i64 { (x + 3) + (x + 3) }");
         let spec_hash_spec = SpecDigest::from_bytes(b"requires(0 <= x <= 1024) ensures(ret == (x + 3) + (x + 3))");
@@ -832,16 +838,14 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
                     proof_status: ItemProofStatus::Unverified,
                 },
                 alloc,
-            )
-            .ok()
-            .unwrap();
+            )?;
 
         // 2. Imperative `fast_hash` refining `spec_hash`.
-        let s1 = ir.assign(t, x_plus_3, alloc).unwrap();
-        let t_plus_t = ir.add(te, te, alloc).unwrap();
-        let s2 = ir.assign(out, t_plus_t, alloc).unwrap();
-        let fast_body_stmt = ir.seq(&[s1, s2], alloc).unwrap();
-        let fast_body_digest = BodyDigest::from_ir_stmt(&ir, fast_body_stmt, alloc).unwrap();
+        let s1 = success(ir.assign(t, x_plus_3, alloc));
+        let t_plus_t = success(ir.add(te, te, alloc));
+        let s2 = success(ir.assign(out, t_plus_t, alloc));
+        let fast_body_stmt = success(ir.seq(&[s1, s2], alloc));
+        let fast_body_digest = success(BodyDigest::from_ir_stmt(&ir, fast_body_stmt, alloc));
         let fast_spec_digest = spec_hash_spec;
 
         let id_fast_hash = code_db
@@ -856,12 +860,10 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
                     proof_status: ItemProofStatus::Unverified,
                 },
                 alloc,
-            )
-            .ok()
-            .unwrap();
+            )?;
 
         let fast_pk = code_db.compute_item_proof_key(id_fast_hash, &[], alloc)?;
-        let pre_true = ir.pred_true(alloc).unwrap();
+        let pre_true = success(ir.pred_true(alloc));
         let ref_spec = RefinementSpec {
             spec_item: id_spec_hash,
             spec_digest: spec_hash_spec,
@@ -877,7 +879,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             impl_body: fast_body_stmt,
         };
         let ref_out = LinearGuard::new(
-            check_refinement(&mut ir, &ref_spec, alloc).ok().unwrap(),
+            discharged(check_refinement(&mut ir, &ref_spec, alloc)),
             |o: RefinementOutcome<'_>| o.free(alloc),
         );
         let fast_cert = ref_out.cert().unwrap_or_else(|| panic!("fast_hash must refine spec_hash"));
@@ -886,14 +888,14 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
 
         // 3. `unsafe` slice indexer `slice_get_unchecked`, initially Unproven, then discharged by
         //    `BoundsWitness`!
-        let idx = ir.add_var("idx", IntSort::Range { min: 0, max: 31 }, alloc).unwrap();
-        let len = ir.add_var("len", IntSort::Range { min: 32, max: 1024 }, alloc).unwrap();
-        let idx_e = ir.var(idx, alloc).unwrap();
-        let len_e = ir.var(len, alloc).unwrap();
-        let zero = ir.const_int(0, alloc).unwrap();
-        let ge0 = ir.le(zero, idx_e, alloc).unwrap();
-        let lt_len = ir.lt(idx_e, len_e, alloc).unwrap();
-        let bounds_pre = ir.and(ge0, lt_len, alloc).unwrap();
+        let idx = success(ir.add_var("idx", IntSort::Range { min: 0, max: 31 }, alloc));
+        let len = success(ir.add_var("len", IntSort::Range { min: 32, max: 1024 }, alloc));
+        let idx_e = success(ir.var(idx, alloc));
+        let len_e = success(ir.var(len, alloc));
+        let zero = success(ir.const_int(0, alloc));
+        let ge0 = success(ir.le(zero, idx_e, alloc));
+        let lt_len = success(ir.lt(idx_e, len_e, alloc));
+        let bounds_pre = success(ir.and(ge0, lt_len, alloc));
 
         let slice_ob_init = UnsafeObligation::new(
             ItemId(0),
@@ -915,14 +917,12 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
                     proof_status: ItemProofStatus::Unverified,
                 },
                 alloc,
-            )
-            .ok()
-            .unwrap();
+            )?;
 
         // 4. Unproven `unsafe` FFI wrapper `ffi_sys_mmap_raw`.
-        let ptr_v = ir.add_var("ptr", IntSort::Int, alloc).unwrap();
-        let ptr_e = ir.var(ptr_v, alloc).unwrap();
-        let ptr_non_null = ir.ne(ptr_e, zero, alloc).unwrap();
+        let ptr_v = success(ir.add_var("ptr", IntSort::Int, alloc));
+        let ptr_e = success(ir.var(ptr_v, alloc));
+        let ptr_non_null = success(ir.ne(ptr_e, zero, alloc));
         let ffi_ob = UnsafeObligation::new(
             ItemId(0),
             120,
@@ -941,9 +941,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
                     proof_status: ItemProofStatus::Unverified,
                 },
                 alloc,
-            )
-            .ok()
-            .unwrap();
+            )?;
 
         // 5. Trusted axiom item `arch_barrier`.
         let axiom_digest = AxiomReasonDigest::from_reason("ARM64 DMB ISH hardware contract");
@@ -959,9 +957,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
                     proof_status: ItemProofStatus::TrustedAxiom { reason_digest: axiom_digest },
                 },
                 alloc,
-            )
-            .ok()
-            .unwrap();
+            )?;
 
         // 6. Top-level caller `pipeline_run` -> calls `fast_hash` and `slice_get_unchecked`,
         //    and `cli_entry` -> calls `pipeline_run` (transitive caller!).
@@ -977,9 +973,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
                     proof_status: ItemProofStatus::Unverified,
                 },
                 alloc,
-            )
-            .ok()
-            .unwrap();
+            )?;
         let id_cli = code_db
             .add_item(
                 AddItemOpts {
@@ -992,9 +986,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
                     proof_status: ItemProofStatus::Unverified,
                 },
                 alloc,
-            )
-            .ok()
-            .unwrap();
+            )?;
 
         assert!(code_db.add_call_edge(id_pipeline, id_fast_hash, alloc).is_ok());
         assert!(code_db.add_call_edge(id_pipeline, id_slice_get, alloc).is_ok());
@@ -1037,11 +1029,9 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         });
 
         let slice_cert = {
-            let obs = code_db.item_obligations_mut(id_slice_get).ok().unwrap();
-            obs.first_mut().unwrap()
-                .discharge_with_witness(&ir, &slice_proof_ob, &slice_witness)
-                .ok()
-                .unwrap()
+            let obs = code_db.item_obligations_mut(id_slice_get)?;
+            let obligation = some(obs.first_mut());
+            discharged(obligation.discharge_with_witness(&ir, &slice_proof_ob, &slice_witness))
         };
         let mut unrelated = UnsafeObligation::new(
             id_slice_get, 48, UnsafeObligationKind::PtrInBounds, ge0,
@@ -1060,7 +1050,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         let mut standalone_ob =
             UnsafeObligation::new(id_slice_get, 48, UnsafeObligationKind::PtrInBounds, bounds_pre);
         let standalone_out = LinearGuard::new(
-            standalone_ob.prove_and_discharge(&ir, slice_pk, alloc).ok().unwrap(),
+            discharged(standalone_ob.prove_and_discharge(&ir, slice_pk, alloc)),
             |o: UnsafeDischargeOutcome<'_>| o.free(alloc),
         );
         assert!(standalone_out.cert().is_some());
@@ -1072,11 +1062,11 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
 
         // Query unproven unsafe: ONLY `ffi_mmap_raw` remains!
         let unproven = LinearGuard::new(
-            code_db.query_unproven_unsafe(alloc).ok().unwrap(),
+            code_db.query_unproven_unsafe(alloc)?,
             |r: UnprovenUnsafeResult<'_>| r.free(alloc),
         );
         assert_eq!(unproven.len(), 1);
-        let hit = unproven.hits().first().unwrap();
+        let hit = some(unproven.hits().first());
         assert!(hit.item_id == id_ffi);
         assert!(hit.obligation.kind == UnsafeObligationKind::PtrNonNull);
 
@@ -1084,7 +1074,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         let mut diag = LinearGuard::new(CompactVec::new(), |v: CompactVec<u8>| {
             v.drop_with(*alloc.alloc());
         });
-        let ffi_rec = code_db.item(id_ffi).ok().unwrap();
+        let ffi_rec = code_db.item(id_ffi)?;
         let emitted = with alloc = *alloc.alloc() {
             write_unproven_diagnostic(
                 &hit.obligation,
@@ -1093,14 +1083,14 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             )
         }.unwrap_or_else(|_| panic!("writing proof diagnostic failed"));
         assert!(emitted);
-        let diag_str = core::str::from_utf8(diag.as_slice()).unwrap();
+        let diag_str = success(core::str::from_utf8(diag.as_slice()));
         assert!(diag_str.starts_with("unproven unsafe obligation: blaze_sys::ffi_mmap_raw (+120): ptr_non_null"));
         assert!(diag_str.ends_with("— discharge with ProofWitness"));
 
         // Proved obligation emits NO diagnostic.
-        let slice_obs = code_db.item_obligations(&code_db.item(id_slice_get).ok().unwrap());
+        let slice_obs = code_db.item_obligations(&code_db.item(id_slice_get)?);
         let emitted_proved = with alloc = *alloc.alloc() {
-            write_unproven_diagnostic(slice_obs.first().unwrap(), "blaze_slice::get_unchecked", &mut diag)
+            write_unproven_diagnostic(some(slice_obs.first()), "blaze_slice::get_unchecked", &mut diag)
         }.unwrap_or_else(|_| panic!("writing proof diagnostic failed"));
         assert!(!emitted_proved);
 
@@ -1116,7 +1106,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
                     trusted_axioms: 1,
                 }
         );
-        assert!(code_db.item(id_axiom).ok().unwrap().proof_status.is_trusted_axiom());
+        assert!(code_db.item(id_axiom)?.proof_status.is_trusted_axiom());
 
         // Incremental ProofKey + `query_spec_impact`:
         // Cache `pipeline_run`'s ProofCert in `proof_db`.
@@ -1142,13 +1132,13 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
             proven_len_min: 1,
             solver_proof: None,
         });
-        let pipe_cert = ProofKernel::check_witness(&pipe_ob, &pipe_w).ok().unwrap();
+        let pipe_cert = success(ProofKernel::check_witness(&pipe_ob, &pipe_w));
         assert!(proof_db.insert(pipe_cert, alloc) == Ok(InsertOutcome::Inserted));
 
         // 1) Body-only edit to `fast_hash`: 0 callers affected AND `pipeline_run`'s ProofKey is
         //    100% unchanged and still cached!
         let impact_body = LinearGuard::new(
-            code_db.query_spec_impact(id_fast_hash, SpecChange::BodyOnly, alloc).ok().unwrap(),
+            code_db.query_spec_impact(id_fast_hash, SpecChange::BodyOnly, alloc)?,
             |r: SpecImpactResult<'_>| r.free(alloc),
         );
         assert_eq!(impact_body.len(), 0);
@@ -1164,9 +1154,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         //    AND `pipeline_run`'s ProofKey changes!
         let impact_spec = LinearGuard::new(
             code_db
-                .query_spec_impact(id_fast_hash, SpecChange::SpecModified, alloc)
-                .ok()
-                .unwrap(),
+                .query_spec_impact(id_fast_hash, SpecChange::SpecModified, alloc)?,
             |r: SpecImpactResult<'_>| r.free(alloc),
         );
         assert!(impact_spec.affected_callers() == [id_pipeline, id_cli]);
@@ -1185,7 +1173,7 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
         //   - `cli_entry`    (200_000 ns)
         // Proved items (`spec_hash`, `slice_get`) and trusted axiom (`arch_barrier`) are excluded!
         let hottest = LinearGuard::new(
-            code_db.query_hottest_unverified(3, alloc).ok().unwrap(),
+            code_db.query_hottest_unverified(3, alloc)?,
             |r: HotUnverifiedResult<'_>| r.free(alloc),
         );
         let [ffi, pipeline, fast_hash] = hottest.entries() else {
@@ -1312,7 +1300,7 @@ fn zero_offset_deref_requires_an_element_even_when_the_slice_is_live() {
             no_mut_alias: None,
         };
         let entry = synthesize_valid_entry_assumptions(&mut ir, &[slice], alloc)?;
-        let access = DerefAccess::zero_offset_element(&mut ir, slice, alloc)?.unwrap();
+        let access = some(DerefAccess::zero_offset_element(&mut ir, slice, alloc)?);
         let ob = access.into_obligation(ItemId(1), 12);
         assert!(ob.kind == UnsafeObligationKind::PtrInBounds);
         let goal = ir.implies(entry, ob.precondition, alloc)?;
@@ -1336,7 +1324,7 @@ fn zero_offset_deref_requires_an_element_even_when_the_slice_is_live() {
             ..slice
         };
         let entry = synthesize_valid_entry_assumptions(&mut ir, &[reference], alloc)?;
-        let access = DerefAccess::zero_offset_element(&mut ir, reference, alloc)?.unwrap();
+        let access = some(DerefAccess::zero_offset_element(&mut ir, reference, alloc)?);
         let goal = ir.implies(entry, access.predicate(), alloc)?;
         let verdict = LinearGuard::new(prove_pred(&ir, goal, alloc), |v: Verdict<'_>| v.free(alloc));
         assert!(verdict.is_proved());
@@ -1364,14 +1352,14 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
         });
 
         let bool_sort = IntSort::Range { min: 0, max: 1 };
-        let ref_nn = ir.add_var("r_non_null", bool_sort, alloc).ok().unwrap();
-        let ref_al = ir.add_var("r_aligned", bool_sort, alloc).ok().unwrap();
-        let ref_lv = ir.add_var("r_live", bool_sort, alloc).ok().unwrap();
-        let ref_vb = ir.add_var("r_valid_bits", bool_sort, alloc).ok().unwrap();
+        let ref_nn = success(ir.add_var("r_non_null", bool_sort, alloc));
+        let ref_al = success(ir.add_var("r_aligned", bool_sort, alloc));
+        let ref_lv = success(ir.add_var("r_live", bool_sort, alloc));
+        let ref_vb = success(ir.add_var("r_valid_bits", bool_sort, alloc));
 
-        let raw_nn = ir.add_var("p_non_null", bool_sort, alloc).ok().unwrap();
-        let cell_nn = ir.add_var("c_non_null", bool_sort, alloc).ok().unwrap();
-        let cell_nma = ir.add_var("c_no_mut_alias", bool_sort, alloc).ok().unwrap();
+        let raw_nn = success(ir.add_var("p_non_null", bool_sort, alloc));
+        let cell_nn = success(ir.add_var("c_non_null", bool_sort, alloc));
+        let cell_nma = success(ir.add_var("c_no_mut_alias", bool_sort, alloc));
 
         let params = [
             EntryParamFacts {
@@ -1403,13 +1391,13 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
             },
         ];
 
-        let entry = synthesize_valid_entry_assumptions(&mut ir, &params, alloc).ok().unwrap();
-        let one = ir.const_int(1, alloc).ok().unwrap();
+        let entry = success(synthesize_valid_entry_assumptions(&mut ir, &params, alloc));
+        let one = success(ir.const_int(1, alloc));
 
         // 1. Safe `&T` non-null discharges AND caches in `ProofDb`.
-        let ref_nn_e = ir.var(ref_nn, alloc).ok().unwrap();
-        let ref_goal = ir.eq(ref_nn_e, one, alloc).ok().unwrap();
-        let ref_imp = ir.implies(entry, ref_goal, alloc).ok().unwrap();
+        let ref_nn_e = success(ir.var(ref_nn, alloc));
+        let ref_goal = success(ir.eq(ref_nn_e, one, alloc));
+        let ref_imp = success(ir.implies(entry, ref_goal, alloc));
         let key = ProofKey::derive(
             BodyDigest::from_bytes(b"safe_ref_read"),
             SpecDigest::from_bytes(b"fn(&u32)->u32"),
@@ -1417,21 +1405,21 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
             &[],
         );
         let mut ob_safe = UnsafeObligation::new(ItemId(1), 12, UnsafeObligationKind::PtrNonNull, ref_imp);
-        let first = prove_or_reuse_unsafe_obligation(&mut ob_safe, &ir, key, &mut db, alloc).ok().unwrap();
+        let first = discharged(prove_or_reuse_unsafe_obligation(&mut ob_safe, &ir, key, &mut db, alloc));
         assert!(matches!(first, UnsafeCachedDischarge::ProvedAndCached { .. }));
         first.free(alloc);
         assert!(ob_safe.status.is_proved());
 
         // Second discharge with identical modular ProofKey hits ProofDb cache!
         let mut ob_safe_2 = UnsafeObligation::new(ItemId(1), 12, UnsafeObligationKind::PtrNonNull, ref_imp);
-        let second = prove_or_reuse_unsafe_obligation(&mut ob_safe_2, &ir, key, &mut db, alloc).ok().unwrap();
+        let second = discharged(prove_or_reuse_unsafe_obligation(&mut ob_safe_2, &ir, key, &mut db, alloc));
         assert!(second.is_cache_hit());
         second.free(alloc);
         assert!(ob_safe_2.status.is_proved());
 
         // A different provable predicate under the same key must neither hit nor replace it.
-        let original = db.get(key).unwrap();
-        ob_safe.precondition = ir.pred_true(alloc).unwrap();
+        let original = some(db.get(key));
+        ob_safe.precondition = success(ir.pred_true(alloc));
         assert!(matches!(
             prove_or_reuse_unsafe_obligation(&mut ob_safe, &ir, key, &mut db, alloc),
             Err(UnsafeProveError::ProofDbError(ProofDbError::ConflictingCertForKey {
@@ -1442,30 +1430,29 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
         assert_eq!(db.get(key), Some(original));
 
         // 2. Raw `*const T` has ZERO synthetic validity -> counterexample!
-        let raw_nn_e = ir.var(raw_nn, alloc).ok().unwrap();
-        let raw_goal = ir.eq(raw_nn_e, one, alloc).ok().unwrap();
-        let raw_imp = ir.implies(entry, raw_goal, alloc).ok().unwrap();
+        let raw_nn_e = success(ir.var(raw_nn, alloc));
+        let raw_goal = success(ir.eq(raw_nn_e, one, alloc));
+        let raw_imp = success(ir.implies(entry, raw_goal, alloc));
         // Same item, offset, key and rule, but the actual predicate has changed.
         ob_safe_2.precondition = raw_imp;
-        let stale = prove_or_reuse_unsafe_obligation(&mut ob_safe_2, &ir, key, &mut db, alloc)
-            .ok().unwrap();
+        let stale = discharged(prove_or_reuse_unsafe_obligation(&mut ob_safe_2, &ir, key, &mut db, alloc));
         assert!(matches!(stale, UnsafeCachedDischarge::Counterexample { .. }));
         stale.free(alloc);
         assert!(ob_safe_2.status.is_unproven());
         let raw_key = ProofKey::derive(BodyDigest::from_bytes(b"raw_deref"), SpecDigest::from_bytes(b"fn(*const u32)"), &[], &[]);
         let mut ob_raw = UnsafeObligation::new(ItemId(2), 4, UnsafeObligationKind::PtrNonNull, raw_imp);
-        let raw_out = prove_or_reuse_unsafe_obligation(&mut ob_raw, &ir, raw_key, &mut db, alloc).ok().unwrap();
+        let raw_out = discharged(prove_or_reuse_unsafe_obligation(&mut ob_raw, &ir, raw_key, &mut db, alloc));
         assert!(matches!(raw_out, UnsafeCachedDischarge::Counterexample { .. }));
         raw_out.free(alloc);
         assert!(ob_raw.status.is_unproven());
 
         // 3. `&UnsafeCell<T>` is non-null, but does NOT imply `no_mut_alias == 1`!
-        let cell_nma_e = ir.var(cell_nma, alloc).ok().unwrap();
-        let cell_goal = ir.eq(cell_nma_e, one, alloc).ok().unwrap();
-        let cell_imp = ir.implies(entry, cell_goal, alloc).ok().unwrap();
+        let cell_nma_e = success(ir.var(cell_nma, alloc));
+        let cell_goal = success(ir.eq(cell_nma_e, one, alloc));
+        let cell_imp = success(ir.implies(entry, cell_goal, alloc));
         let cell_key = ProofKey::derive(BodyDigest::from_bytes(b"cell_mut"), SpecDigest::from_bytes(b"fn(&UnsafeCell<u32>)"), &[], &[]);
         let mut ob_cell = UnsafeObligation::new(ItemId(3), 8, UnsafeObligationKind::NoMutableAlias, cell_imp);
-        let cell_out = prove_or_reuse_unsafe_obligation(&mut ob_cell, &ir, cell_key, &mut db, alloc).ok().unwrap();
+        let cell_out = discharged(prove_or_reuse_unsafe_obligation(&mut ob_cell, &ir, cell_key, &mut db, alloc));
         assert!(matches!(cell_out, UnsafeCachedDischarge::Counterexample { .. }));
         cell_out.free(alloc);
         assert!(ob_cell.status.is_unproven());
@@ -1485,9 +1472,9 @@ fn unsafe_digest_fuel_exhaustion_keeps_the_goal_open() {
         let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |d: ProofDb<'_>| {
             d.free(alloc);
         });
-        let x = ir.add_var("x", IntSort::Nat, alloc).unwrap();
-        let x = ir.var(x, alloc).unwrap();
-        let goal = ir.eq(x, x, alloc).unwrap();
+        let x = success(ir.add_var("x", IntSort::Nat, alloc));
+        let x = success(ir.var(x, alloc));
+        let goal = success(ir.eq(x, x, alloc));
         let key = ProofKey::derive(
             BodyDigest::from_bytes(b"identity"), SpecDigest::from_bytes(b"x == x"), &[], &[],
         );
@@ -1518,10 +1505,10 @@ fn unsafe_discharge_preserves_unknown_hint_without_caching_a_proof() {
         let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |d: ProofDb<'_>| {
             d.free(alloc);
         });
-        let x = ir.add_var("x", IntSort::Nat, alloc).unwrap();
-        let x = ir.var(x, alloc).unwrap();
-        let square = ir.mul(x, x, alloc).unwrap();
-        let goal = ir.ge(square, x, alloc).unwrap();
+        let x = success(ir.add_var("x", IntSort::Nat, alloc));
+        let x = success(ir.var(x, alloc));
+        let square = success(ir.mul(x, x, alloc));
+        let goal = success(ir.ge(square, x, alloc));
         let key = ProofKey::derive(
             BodyDigest::from_bytes(b"read_square"),
             SpecDigest::from_bytes(b"x * x >= x"),
