@@ -47,6 +47,10 @@ impl CapSet {
     pub const CLOCK: Self = Self(1 << 6);
     pub const RNG: Self = Self(1 << 7);
     pub const ALL: Self = Self((1 << CAP_DOMAIN_BITS) - 1);
+    /// CTFE supplies allocation from its compile-time arena.
+    pub const CTFE_ALLOWED: Self = Self::ALLOC;
+    /// All domains outside the compile-time arena block CTFE.
+    pub const CTFE_FORBIDDEN: Self = Self::ALL.difference(Self::CTFE_ALLOWED);
 
     /// Canonical names in bit order.
     pub const DOMAINS: [(&'static str, Self); CAP_DOMAIN_BITS] = [
@@ -87,6 +91,16 @@ impl CapSet {
         self.0 == 0
     }
 
+    /// Exact capability domains to report in a CTFE refusal.
+    pub const fn ctfe_blocking_caps(self) -> Self {
+        self.intersection(Self::CTFE_FORBIDDEN)
+    }
+
+    /// Whether the compile-time arena supplies every required capability.
+    pub const fn is_ctfe_eligible(self) -> bool {
+        self.ctfe_blocking_caps().is_empty()
+    }
+
     pub const fn contains(self, required: Self) -> bool {
         self.0 & required.0 == required.0
     }
@@ -107,6 +121,17 @@ impl CapSet {
         Self(self.0 & !other.0)
     }
 }
+
+const _: () = assert!(
+    CapSet::CTFE_FORBIDDEN.bits()
+        == (CapSet::FS.bits()
+            | CapSet::NET.bits()
+            | CapSet::ENV.bits()
+            | CapSet::PROC.bits()
+            | CapSet::STDIO.bits()
+            | CapSet::CLOCK.bits()
+            | CapSet::RNG.bits())
+);
 
 impl Default for CapSet {
     fn default() -> Self {

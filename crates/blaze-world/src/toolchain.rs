@@ -115,6 +115,50 @@ pub struct ToolchainCrate<'w> {
 }
 
 impl ToolchainCrate<'_> {
+    pub const fn forces_cap_prelude(&self) -> bool {
+        self.implicit.forces_cap_prelude()
+    }
+
+    pub const fn forces_auto_drop_with(&self) -> bool {
+        self.implicit.forces_auto_drop_with()
+    }
+
+    pub const fn forces_native_entry_and_test(&self) -> bool {
+        self.implicit.forces_native_entry_and_test()
+    }
+
+    pub const fn forces_comptime_type_position(&self) -> bool {
+        self.implicit.forces_comptime_type_position()
+    }
+
+    pub const fn forces_safe_defaults(&self) -> bool {
+        self.implicit.forces_safe_defaults()
+    }
+
+    pub const fn forces_explicit_effects(&self) -> bool {
+        self.implicit.forces_explicit_effects()
+    }
+
+    pub const fn forces_single_canonical_syntax(&self) -> bool {
+        self.implicit.forces_single_canonical_syntax()
+    }
+
+    pub const fn forces_checked_arith(&self) -> bool {
+        self.implicit.forces_checked_arith()
+    }
+
+    pub const fn forces_named_ambiguous_args(&self) -> bool {
+        self.implicit.forces_named_ambiguous_args()
+    }
+
+    pub const fn denies_glob_imports(&self) -> bool {
+        self.implicit.denies_glob_imports()
+    }
+
+    pub const fn forces_witness_diagnostics(&self) -> bool {
+        self.implicit.forces_witness_diagnostics()
+    }
+
     /// The portable directory belongs to one manifest, target and compiler.
     /// Individual rows still require the full feature- and cfg-closed unit key.
     pub fn shard_scope(id: ToolchainId, target: ContentId, compiler: ContentId) -> ContentId {
@@ -777,6 +821,20 @@ mod tests {
         };
         let Some(ecs) = tc.crates().iter().find(|c| c.name == "blaze_ecs") else { panic!("blaze_ecs present") };
         assert_eq!(ecs.edition, blaze_surface::Edition::E2024);
+        let core = crate::must_some(tc.crates().iter().find(|c| c.name == "core"));
+        for (krate, expected) in [(core, false), (ecs, true)] {
+            assert_eq!(krate.forces_cap_prelude(), expected);
+            assert_eq!(krate.forces_auto_drop_with(), expected);
+            assert_eq!(krate.forces_native_entry_and_test(), expected);
+            assert_eq!(krate.forces_comptime_type_position(), expected);
+            assert_eq!(krate.forces_safe_defaults(), expected);
+            assert_eq!(krate.forces_explicit_effects(), expected);
+            assert_eq!(krate.forces_single_canonical_syntax(), expected);
+            assert_eq!(krate.forces_checked_arith(), expected);
+            assert_eq!(krate.forces_named_ambiguous_args(), expected);
+            assert_eq!(krate.denies_glob_imports(), expected);
+            assert_eq!(krate.forces_witness_diagnostics(), expected);
+        }
 
         let (bad_id, bad_files) = make_shelf("1999", false);
         let mut bad_shelf = MemShelf(&bad_files);

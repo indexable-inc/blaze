@@ -116,6 +116,7 @@
     "H456 reviewed every #4286 hunk in five files by source inspection. PolicyRules covers blaze-effects callers and tests without Deref. The broker preserves InvalidHost(PathError), FixedString failures expose Full.cap as usize, and both new manifest payloads support the Copy and Eq derives required by blaze-cli. No stale matches or source fixes found. No builds or tests run.",
     "H479 reviewed all seven source files for policy bounds, attenuation, manifest arithmetic and OS profile synthesis. Added a regression for full Landlock input sections and the extra built-in mask. Source review only.",
     "H515 Added eight `using` domains in CapSet, policy synthesis and attenuation, and broker permission checks. Static review only.",
-    "H528 source review verified is_empty receivers and found no EffectSet calls. Switched bounded sections to SmallVec, reducing the 64-bit policy from 224 to 128 bytes. The manifest reader now stores only the unread slice. Pinned both layouts plus PolicyRules, ResourceLimits and CapSet."
+    "H528 source review verified is_empty receivers and found no EffectSet calls. Switched bounded sections to SmallVec, reducing the 64-bit policy from 224 to 128 bytes. The manifest reader now stores only the unread slice. Pinned both layouts plus PolicyRules, ResourceLimits and CapSet.",
+    "H545 CapSet permits only arena allocation during CTFE and reports all blocking capabilities. Static review only."
   ]
 }

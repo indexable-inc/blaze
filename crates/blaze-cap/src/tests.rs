@@ -78,6 +78,31 @@ pub(crate) fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id,
 }
 
 #[test]
+fn ctfe_allows_only_arena_allocation() {
+    for caps in [CapSet::NONE, CapSet::ALLOC] {
+        assert!(caps.is_ctfe_eligible());
+        assert!(caps.ctfe_blocking_caps() == CapSet::NONE);
+    }
+    for domain in [
+        CapSet::FS, CapSet::NET, CapSet::ENV, CapSet::PROC, CapSet::STDIO, CapSet::CLOCK, CapSet::RNG,
+    ] {
+        for caps in [domain, domain.union(CapSet::ALLOC)] {
+            assert!(!caps.is_ctfe_eligible());
+            assert!(caps.ctfe_blocking_caps() == domain);
+        }
+    }
+    let io = CapSet::FS.union(CapSet::NET);
+    assert!(io.union(CapSet::ALLOC).ctfe_blocking_caps() == io);
+    assert!(CapSet::ALL.ctfe_blocking_caps() == CapSet::CTFE_FORBIDDEN);
+    for bits in 0..=CapSet::ALL.bits() {
+        let caps = CapSet::from_bits(bits);
+        assert!(caps.is_ctfe_eligible() == (caps == CapSet::NONE || caps == CapSet::ALLOC));
+        assert!(caps.is_ctfe_eligible() == caps.ctfe_blocking_caps().is_empty());
+        assert!(caps.ctfe_blocking_caps() == caps.difference(CapSet::ALLOC));
+    }
+}
+
+#[test]
 fn using_domains_have_stable_bits_names_and_spelling() {
     let names = ["Alloc", "Fs", "Net", "Env", "Proc", "Stdio", "Clock", "Rng"];
     assert!(CAP_DOMAIN_BITS == names.len());

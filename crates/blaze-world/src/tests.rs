@@ -433,6 +433,19 @@ fn the_inputs_hold_what_each_unit_is_given() {
 
     let blz = by_name(&w, "blz")[0];
     assert!(matches!(blz.input.implicit.std, StdIs::Bstd(_)), "a blaze-edition member's `std` is bstd");
+    for (krate, expected) in [(app, false), (blz, true)] {
+        assert_eq!(krate.forces_cap_prelude(), expected);
+        assert_eq!(krate.forces_auto_drop_with(), expected);
+        assert_eq!(krate.forces_native_entry_and_test(), expected);
+        assert_eq!(krate.forces_comptime_type_position(), expected);
+        assert_eq!(krate.forces_safe_defaults(), expected);
+        assert_eq!(krate.forces_explicit_effects(), expected);
+        assert_eq!(krate.forces_single_canonical_syntax(), expected);
+        assert_eq!(krate.forces_checked_arith(), expected);
+        assert_eq!(krate.forces_named_ambiguous_args(), expected);
+        assert_eq!(krate.denies_glob_imports(), expected);
+        assert_eq!(krate.forces_witness_diagnostics(), expected);
+    }
     assert_eq!(w.sysroot.bstd.map(|c| w.crates[c.index()].input.name), Some("bstd"));
     assert_eq!(w.sysroot.std.map(|c| w.crates[c.index()].input.name), Some("std"));
 

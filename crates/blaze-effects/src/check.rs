@@ -9,6 +9,8 @@
 //! `FnOnce`): what it captures by shared reference and mutates is `state` the same way.
 #![blaze::sans_io]
 
+#[cfg(feature = "cap")]
+use blaze_cap::CapSet;
 use blaze_own::cap::{BTreeMap, BTreeSet, Vec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 use blaze_ty::effect_ty::{EFFECT_BITS, EffectError, EffectSet, check_exact_effects};
@@ -18,6 +20,84 @@ use crate::facts::{Mode, Target};
 use crate::marks::{EffectEdition, ItemRow, MarkError};
 use crate::scan::{BoundArg, Cause, Via, Witness};
 use crate::solve::Summary;
+
+/// Structured compile-time evaluation (CTFE) refusal naming the exact blocking
+/// intrinsic effects and/or non-arena capabilities.
+#[cfg(feature = "cap")]
+#[blaze::no_auto]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CtfeEligibilityError {
+    pub blocking_effects: EffectSet,
+    pub blocking_caps: CapSet,
+}
+
+#[cfg(feature = "cap")]
+impl core::fmt::Debug for CtfeEligibilityError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CtfeEligibilityError")
+            .field("blocking_effects", &self.blocking_effects)
+            .field("blocking_caps", &self.blocking_caps.bits())
+            .finish()
+    }
+}
+
+#[cfg(feature = "cap")]
+impl CtfeEligibilityError {
+    pub const fn blocking_effects(self) -> EffectSet {
+        self.blocking_effects
+    }
+
+    pub const fn blocking_caps(self) -> CapSet {
+        self.blocking_caps
+    }
+
+    /// Report both blocking rows in canonical order without allocating.
+    pub fn format_one_shot_witness(&self, out: &mut dyn core::fmt::Write) -> core::fmt::Result {
+        out.write_str("cannot evaluate at compile time")?;
+        let mut prefix = ": function has ";
+        if !self.blocking_effects.is_pure() {
+            write!(out, "{prefix}{}", self.blocking_effects)?;
+            prefix = " and ";
+        }
+        if !self.blocking_caps.is_empty() {
+            out.write_str(prefix)?;
+            out.write_str("using (")?;
+            let mut separator = "";
+            for (name, domain) in CapSet::DOMAINS {
+                if self.blocking_caps.contains(domain) {
+                    out.write_str(separator)?;
+                    out.write_str(name)?;
+                    separator = ", ";
+                }
+            }
+            out.write_str(")")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cap")]
+impl core::fmt::Display for CtfeEligibilityError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.format_one_shot_witness(f)
+    }
+}
+
+/// Canonical CTFE eligibility oracle for `blaze-2026.11` and later.
+/// Pure functions may use only `using ()` or a compile-time arena via `using (alloc)`.
+#[cfg(feature = "cap")]
+pub const fn check_ctfe_eligibility(
+    effects: EffectSet,
+    caps: CapSet,
+) -> Result<(), CtfeEligibilityError> {
+    let blocking_effects = effects.ctfe_blocking_effects();
+    let blocking_caps = caps.ctfe_blocking_caps();
+    if blocking_effects.is_pure() && blocking_caps.is_empty() {
+        Ok(())
+    } else {
+        Err(CtfeEligibilityError { blocking_effects, blocking_caps })
+    }
+}
 
 /// A summary as its root sees it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

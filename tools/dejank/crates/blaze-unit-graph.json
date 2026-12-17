@@ -202,6 +202,7 @@
     "H440 static review. Already on blaze-2026.11. Rust std paths appear only in documentation. No requested cast, macro, legacy vector or production error-handling violations found. Scratch::into_vec retains its scoped unsafe transfer with the original grant because cap::Vec has no safe owning conversion preserving the CLI payload pointer.",
     "H494 static review. crates/blaze-cli/src/graph.rs:1131–1132 consumes Scratch::into_vec().into_global() for a zero-copy heap transfer. Keep the owning blaze_own::Vec return and its allocator grant. Existing String and BTreeMap uses remain. Valid test-helper edges between distinct units still resolve. No builds or tests ran.",
     "H510 source review of Pre-HC13 blaze-2026.11 production violations 15 -> 0.",
-    "H524 covered both Blaze editions, Rust 2015–2024 and host exceptions in prelude tests. Static checks covered all 13 Rust files. No builds or tests ran."
+    "H524 covered both Blaze editions, Rust 2015–2024 and host exceptions in prelude tests. Static checks covered all 13 Rust files. No builds or tests ran.",
+    "H545 StdIs and Implicit forward all 11 edition flags. Binary entry selection uses the native entry and test flag. Static review only."
   ]
 }
