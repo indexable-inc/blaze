@@ -136,29 +136,8 @@ fn simd_primitives_match_scalar_across_block_boundaries() {
 }
 
 #[test]
-fn comptime_enum_tags_and_discriminant_tag_need_no_proc_macro() {
-    use crate::comptime::{TaggedEnum, discriminant_tag};
-
-    crate::enum_tags! {
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        enum Color {
-            Red,
-            Green,
-            Blue,
-        }
-    }
-
-    assert_eq!(Color::VARIANT_COUNT, 3);
-    assert_eq!(Color::Red.tag(), 0);
-    assert_eq!(Color::Green.tag(), 1);
-    assert_eq!(Color::Blue.tag(), 2);
-    assert_eq!(Color::Blue.variant_name(), "Blue");
-    assert_ne!(discriminant_tag(&Color::Red), discriminant_tag(&Color::Blue));
-}
-
-#[test]
 fn type_set_order_independent_disjoint_borrows_row_poly_and_lacks() {
-    use crate::type_set::{Cons, ExtendSet, HasPairMut, Lacks, UniqueSet};
+    use crate::type_set::{Cons, Distinct, ExtendSet, HasPairMut, Lacks, Nil, UniqueSet};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     struct MaxSpeed(u32);
@@ -171,13 +150,14 @@ fn type_set_order_independent_disjoint_borrows_row_poly_and_lacks() {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     struct Cargo(u32);
 
-    crate::declare_distinct!(MaxSpeed, Health, Armor, Burning, Cargo);
+    impl Distinct<Burning> for Health {}
+    impl Distinct<Burning> for MaxSpeed {}
 
-    type Ship = crate::TypeSet![MaxSpeed, Health];
+    type Ship = Cons<MaxSpeed, Cons<Health, Nil>>;
     type Frigate = ExtendSet<Cargo, Ship>;
 
     // Construct in arbitrary order {Health(500), MaxSpeed(100)} and reorder into Ship {MaxSpeed, Health}.
-    let raw = crate::tset! { Health(500), MaxSpeed(100) };
+    let raw = Nil.extend(MaxSpeed(100)).extend(Health(500));
     let mut s: Ship = raw.project();
     assert_eq!(core::mem::size_of::<Ship>(), core::mem::size_of::<(MaxSpeed, Health)>());
 
@@ -212,15 +192,14 @@ fn type_set_order_independent_disjoint_borrows_row_poly_and_lacks() {
         e.extend_lacking(Burning)
     }
 
-    let ship_h = crate::tset! { Health(500), MaxSpeed(100) };
-    let burning_ship = ignite(ship_h);
+    let burning_ship = ignite(raw);
     assert_eq!(*burning_ship.get::<Burning, _>(), Burning);
     assert_eq!(burning_ship.get::<Health, _>().0, 500);
 
     // Type-level extension Frigate = {Cargo, ..Ship}.
-    let frigate: Frigate = crate::tset! { Health(300), MaxSpeed(80), Cargo(40) }.project();
+    let frigate: Frigate = Nil.extend(Cargo(40)).extend(MaxSpeed(80)).extend(Health(300)).project();
     assert_eq!(frigate.get::<Cargo, _>().0, 40);
     assert_eq!(frigate.get::<MaxSpeed, _>().0, 80);
     assert!(<Frigate as UniqueSet>::ALL_DISTINCT);
-    assert!(!<crate::TypeSet![Health, Health] as UniqueSet>::ALL_DISTINCT);
+    assert!(!<Cons<Health, Cons<Health, Nil>> as UniqueSet>::ALL_DISTINCT);
 }

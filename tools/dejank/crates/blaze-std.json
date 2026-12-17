@@ -329,13 +329,47 @@
         "crates/blaze-std/src/watch/req.rs",
         "crates/blaze-std/src/workers.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H429",
+      "severity": "P2",
+      "summary": "Remove 49 unused macro exports, their private helpers and tests, and 11 distinct dependency macros from the bstd facade. Rename telemetry Field::FrameBytes to ArenaBytes.",
+      "mechanism": "Traced calls, imports, attribute expansions and generated source across the repository. Switched internal enum conversions and container tests to blaze_own directly. Preserved type-set, field-lens and prefab coverage in plain Rust. Retained the compiler version constant and ported the registered SemVer fixtures to SemverDomain in a private test module to keep scripts/layouts.txt consistent. The telemetry field keeps its index, unit, source and display label. Static review only.",
+      "files": [
+        "crates/blaze-std/src/comptime.rs",
+        "crates/blaze-std/src/context.rs",
+        "crates/blaze-std/src/diff/patch.rs",
+        "crates/blaze-std/src/git.rs",
+        "crates/blaze-std/src/gpu.rs",
+        "crates/blaze-std/src/inline_visit.rs",
+        "crates/blaze-std/src/keyof.rs",
+        "crates/blaze-std/src/lib.rs",
+        "crates/blaze-std/src/net.rs",
+        "crates/blaze-std/src/newtype.rs",
+        "crates/blaze-std/src/otp.rs",
+        "crates/blaze-std/src/par.rs",
+        "crates/blaze-std/src/pat_ty.rs",
+        "crates/blaze-std/src/prefab.rs",
+        "crates/blaze-std/src/record_ty.rs",
+        "crates/blaze-std/src/telemetry/brief.rs",
+        "crates/blaze-std/src/test_kit.rs",
+        "crates/blaze-std/src/tests.rs",
+        "crates/blaze-std/src/tests/fast_tests.rs",
+        "crates/blaze-std/src/tests/forms.rs",
+        "crates/blaze-std/src/tests/names.rs",
+        "crates/blaze-std/src/tests/union_tests.rs",
+        "crates/blaze-std/src/type_set.rs",
+        "crates/blaze-std/src/union_ty.rs",
+        "crates/blaze-std/src/view.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) closed all in-scope P0/P1 findings across blaze-std. MetalGpuBackend migrated to scoped callbacks in #4025. H305 retired the ID-based GPU hooks after the remaining blaze-silicon tests migrated. Pack 2 extends the H272 safety module and exposes sorted_entries through map as well. H175 keeps saturation in telemetry/report.rs and buffer validation in the block and frame modules. H210 closed the remaining Stage-0 method and let-chain traps and hardened ARM64 task/deque and task/idle ordering and EINTR/mapped_file I/O."
+    "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) closed all in-scope P0/P1 findings across blaze-std. MetalGpuBackend migrated to scoped callbacks in #4025. H305 retired the ID-based GPU hooks after the remaining blaze-silicon tests migrated. Pack 2 extends the H272 safety module and exposes sorted_entries through map as well. H175 keeps saturation in telemetry/report.rs and buffer validation in the block and frame modules. H210 closed the remaining Stage-0 method and let-chain traps and hardened ARM64 task/deque and task/idle ordering and EINTR/mapped_file I/O. H429 kept one unused_unsafe allowance in cpu.rs because Blaze and rustc differ on NEON calls. Stored Vec signatures remain tied to CBOR writers, external consumers or shared allocators."
   },
   "conclusions": [
     "ct_eq_u64 and ct_mask_from_bool were audited and verified constant-time/sound (do not re-investigate).",
@@ -360,6 +394,7 @@
     "H372 exports with zero direct external calls (58, including helpers used by other expansions) are TypeSet, Union, __blaze_call_args, __blaze_field_val, __blaze_missing_ty, __blaze_record_builder, __blaze_record_fn_params, __blaze_record_req_setters, __blaze_union_from_structural, __blaze_union_narrow_methods, __blaze_using_parse, __blaze_using_ret, __blaze_using_split_generics, __bstd_test_fixture, __bstd_test_fixture_bytes, __bstd_test_list, __bstd_test_map, __bstd_test_say, __bstd_test_say_err, __bstd_test_set, __define_view_construct, __define_view_parse, __define_view_struct_only, __grant_spellings, __made, __packed_flags_auto_consts, __packed_flags_methods, __packed_flags_ops, __test_body, __test_setup, __views_construct, __views_construct_acc, __views_define_one, __views_field_expr, __views_field_ty, __views_parse_fields, call, call_using, declare_distinct, define_union, define_value_set, define_view, enum_from, enum_tags, field_lens, host, inline_visit, launch_body, record_fn, soa_bitflags, test, try_widen, tset, union_val, using_fn, views, vocab, with_context.",
     "H372 dependency macro re-exports through bstd have 645 explicit external calls to mem::format_in and zero each to id::id, newtype::newtype, vec::vec_in, soa::soa, soa::with_soa_cols, arena::frame_format, test::any_in_by_any, comptime::enum_from, data::{fields,value,__value} and bitflags::{bitflags,__flags}. Excludes inherited core prelude macros.",
     "H372 reduced production casts by 747 net (749 removed, two centralized enum conversions added) and wildcard map_err mappings by 159 net, including shared YAML formatting conversion and typed GraphQL, allocation and UTF-8 causes. Removed 23 let _ bindings. Handled 18 cursor writes, one fit flag, one submission and one formatting result. Two bindings held a length and an already propagated flush. Guest startup, float conversions, enum indexes and some error and cleanup paths remain.",
-    "H372 removed one redundant union_ty allow and narrowed record_ty lint coverage. Four allow attributes remain. cpu accommodates different NEON unsafe requirements across compilers. union_ty generates optional methods that callers can leave unused. record_ty uses caller field names as type parameters, emits optional setters and imports parent names only some expansions reference."
+    "H372 removed one redundant union_ty allow and narrowed record_ty lint coverage. Four allow attributes remain. cpu accommodates different NEON unsafe requirements across compilers. union_ty generates optional methods that callers can leave unused. record_ty uses caller field names as type parameters, emits optional setters and imports parent names only some expansions reference.",
+    "H429 retained 16 macro exports. test::assert_eq, test::assert_ne and test::text alias __bstd_test_assert_eq, __bstd_test_assert_ne and __bstd_test_text. path and var validate literals. main expands through launch_body and __grant_spellings. test expands through __test_setup and __test_body. Both use __made. packed_flags invokes __packed_flags_auto_consts, __packed_flags_methods and __packed_flags_ops. The three distinct dependency macros are mem::format_in (also in the edition prelude), id::id and newtype::newtype. The latter two are emitted by blaze-bstd-convert/src/sm_compiler/scaffold.rs. Both comptime paths to blaze_own::enum_from were removed."
   ]
 }

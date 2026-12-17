@@ -1,4 +1,4 @@
-//! Typed names: the `const fn` checks that `path!`, `var!` and `host!` run as the crate
+//! Typed names: the `const fn` checks that `path!` and `var!` run as the crate
 //! compiles are the checks `new` and `parse` run at run time.
 //!
 //! - [`Path::new`]'s byte-wise check refuses exactly what the rule by text (std's `split`,
@@ -10,7 +10,6 @@ use blaze_sim::{Config, Tape};
 
 use crate::{
     env::{VarName, VarNameWhy},
-    net::HostPort,
     path::{Path, PathWhy},
 };
 
@@ -54,7 +53,6 @@ fn a_path_is_refused_as_the_rule_by_text_refuses_it() {
 fn literals_are_checked_as_the_crate_compiles() {
     assert_eq!(crate::path!("data/log"), Path::new("data/log").expect("a path"));
     assert_eq!(crate::var!("HOME"), VarName::new("HOME").expect("a variable name"));
-    assert_eq!(crate::host!("api.stripe.com:443"), HostPort::new("api.stripe.com", 443).expect("a host"));
     let why = |raw: &str| VarName::new(raw).err().map(|error| error.why);
     assert_eq!((why(""), why("A=B"), why("A\0")), (Some(VarNameWhy::Empty), Some(VarNameWhy::Equals), Some(VarNameWhy::Nul)));
 }

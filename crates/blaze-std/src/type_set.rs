@@ -3,13 +3,13 @@
 //! Models an anonymous product type whose fields are keyed by member type rather than name:
 //!
 //! - **Order-independent identity & conversion**: `{MaxSpeed, Health}` and `{Health, MaxSpeed}`
-//!   carry the exact same members and convert cleanly via [`Subset::project`] / [`Reorder::reorder`]
+//!   carry the exact same members and convert cleanly via [`Subset::project`]
 //!   with zero runtime overhead.
 //! - **Compile-time uniqueness & `Lacks<T>`**: duplicate members (`{Health, Health}`) are rejected
 //!   at compile time via `const` monomorphization checks (`TypeSetMeta::IS_UNIQUE`) and explicit
 //!   [`Lacks`] / [`Distinct`] bounds for open row-polymorphic functions.
 //! - **100% safe disjoint multi-field borrows (`#![forbid(unsafe_code)]`)**:
-//!   [`HasPairMut::borrow_pair_mut`] and [`HasPairMut::borrow_mut_ref`] prove at compile time via
+//!   [`HasPairMut::borrow_pair_mut`] and [`Cons::borrow_mut_ref`] prove at compile time via
 //!   inductive Peano witnesses ([`Here`], [`There`]) that two borrowed members occupy distinct
 //!   fields — attempting to mutably borrow the same member type twice is a compile-time type error.
 //! - **Row-polymorphic extension & subsetting**: `fn damage<S, I1, I2>(e: &mut S, amount: u32)`
@@ -25,7 +25,7 @@ use core::any::type_name;
 
 /// Compile-time byte equality for `&str` (used by `const` type-set uniqueness checks).
 #[inline]
-pub(crate) const fn str_eq(a: &str, b: &str) -> bool {
+const fn str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     if ab.len() != bb.len() {
@@ -75,40 +75,7 @@ pub trait TypeSetMeta {
     fn contains_name(name: &str) -> bool;
 }
 
-/// Const-evaluable uniqueness / membership helper (mirrors [`TypeSetMeta`] in `const` contexts).
-pub trait ConstTypeSet {
-    const LEN: usize;
-    const IS_UNIQUE: bool;
-    const NAMES: &'static [&'static str];
-}
-
-const fn slice_contains_str(haystack: &[&str], needle: &str) -> bool {
-    let mut i = 0;
-    while i < haystack.len() {
-        if str_eq(haystack[i], needle) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-const fn slice_all_unique(names: &[&str]) -> bool {
-    let mut i = 0;
-    while i < names.len() {
-        let mut j = i + 1;
-        while j < names.len() {
-            if str_eq(names[i], names[j]) {
-                return false;
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Static compile-time linked list of canonical member type names for a [`TypeSet`].
+/// Static compile-time linked list of canonical member type names for a type set.
 #[derive(Clone, Copy, Debug)]
 pub struct TypeNode {
     pub name: &'static str,
@@ -155,62 +122,54 @@ pub trait UniqueSet: TypeSetMeta {
     }
 }
 
-// Products and sums share the same type-name list, independent of value layout.
-macro_rules! impl_type_metadata {
-    ($empty:ident, $node:ident) => {
-        impl TypeSetMeta for $empty {
-            const LEN: usize = 0;
-            const IS_UNIQUE: bool = true;
+impl TypeSetMeta for Nil {
+    const LEN: usize = 0;
+    const IS_UNIQUE: bool = true;
 
-            #[inline]
-            fn contains_name(_name: &str) -> bool {
-                false
-            }
-        }
-
-        impl<H, T: TypeSetMeta> TypeSetMeta for $node<H, T> {
-            const LEN: usize = 1 + T::LEN;
-            const MEMBER_NAMES: Option<&'static TypeNode> = Some(&TypeNode {
-                name: core::any::type_name::<H>(),
-                tail: T::MEMBER_NAMES,
-            });
-            const IS_UNIQUE: bool = T::IS_UNIQUE
-                && !$crate::type_set::node_contains(T::MEMBER_NAMES, core::any::type_name::<H>());
-
-            #[inline]
-            fn contains_name(name: &str) -> bool {
-                $crate::type_set::str_eq(core::any::type_name::<H>(), name) || T::contains_name(name)
-            }
-        }
-
-        impl UniqueSet for $empty {
-            const NODE: Option<&'static TypeNode> = None;
-        }
-
-        // A custom tail can expose NODE while leaving MEMBER_NAMES opaque.
-        impl<H, T: UniqueSet> UniqueSet for $node<H, T> {
-            const NODE: Option<&'static TypeNode> = Some(&TypeNode {
-                name: core::any::type_name::<H>(),
-                tail: T::NODE,
-            });
-        }
-
-        #[cfg(test)]
-        const _: () = {
-            type Pair = $node<u8, $node<u16, $empty>>;
-            type Repeated = $node<u16, Pair>;
-            assert!(<Pair as TypeSetMeta>::IS_UNIQUE);
-            assert!(!<Repeated as TypeSetMeta>::IS_UNIQUE);
-            assert!(!<$node<u32, Repeated> as TypeSetMeta>::IS_UNIQUE);
-        };
-    };
+    #[inline]
+    fn contains_name(_name: &str) -> bool {
+        false
+    }
 }
-pub(crate) use impl_type_metadata;
 
-impl_type_metadata!(Nil, Cons);
+impl<H, T: TypeSetMeta> TypeSetMeta for Cons<H, T> {
+    const LEN: usize = 1 + T::LEN;
+    const MEMBER_NAMES: Option<&'static TypeNode> = Some(&TypeNode {
+        name: type_name::<H>(),
+        tail: T::MEMBER_NAMES,
+    });
+    const IS_UNIQUE: bool = T::IS_UNIQUE
+        && !node_contains(T::MEMBER_NAMES, type_name::<H>());
+
+    #[inline]
+    fn contains_name(name: &str) -> bool {
+        str_eq(type_name::<H>(), name) || T::contains_name(name)
+    }
+}
+
+impl UniqueSet for Nil {
+    const NODE: Option<&'static TypeNode> = None;
+}
+
+// A custom tail can expose NODE while leaving MEMBER_NAMES opaque.
+impl<H, T: UniqueSet> UniqueSet for Cons<H, T> {
+    const NODE: Option<&'static TypeNode> = Some(&TypeNode {
+        name: type_name::<H>(),
+        tail: T::NODE,
+    });
+}
+
+#[cfg(test)]
+const _: () = {
+    type Pair = Cons<u8, Cons<u16, Nil>>;
+    type Repeated = Cons<u16, Pair>;
+    assert!(<Pair as TypeSetMeta>::IS_UNIQUE);
+    assert!(!<Repeated as TypeSetMeta>::IS_UNIQUE);
+    assert!(!<Cons<u32, Repeated> as TypeSetMeta>::IS_UNIQUE);
+};
 
 /// Marker proving two types `A` and `B` are distinct for explicit generic `where R: Lacks<T>`
-/// bounds. Built-in macros and `declare_distinct!` implement it symmetrically; concrete calls can
+/// bounds. Implement this marker symmetrically. Concrete calls can
 /// also rely directly on [`UniqueSet`] compile-time monomorphization checks.
 pub trait Distinct<Other> {}
 
@@ -452,61 +411,4 @@ where
         let (head, rem) = self.pluck();
         Cons { head, tail: rem.project() }
     }
-}
-
-/// Checks at compile time that a slice of canonical type names has no duplicates.
-#[inline]
-pub const fn assert_names_unique(names: &[&str]) -> bool {
-    slice_all_unique(names)
-}
-
-/// Checks at compile time whether `needle` is absent from `names`.
-#[inline]
-pub const fn lacks_name(names: &[&str], needle: &str) -> bool {
-    !slice_contains_str(names, needle)
-}
-
-/// Type-level syntax for a type set: `TypeSet![MaxSpeed, Health]`.
-#[macro_export]
-macro_rules! TypeSet {
-    () => {
-        $crate::type_set::Nil
-    };
-    ($head:ty $(, $tail:ty)* $(,)?) => {
-        $crate::type_set::Cons<$head, $crate::TypeSet![$($tail),*]>
-    };
-}
-
-/// Value constructor for a type set with compile-time uniqueness enforcement:
-/// `tset! { Health(500), MaxSpeed(100) }`.
-#[macro_export]
-macro_rules! tset {
-    () => {
-        $crate::type_set::Nil
-    };
-    ($val:expr $(,)?) => {
-        $crate::type_set::Cons {
-            head: $val,
-            tail: $crate::type_set::Nil,
-        }
-    };
-    ($head:expr, $($tail:expr),+ $(,)?) => {{
-        let tail = $crate::tset!($($tail),+);
-        tail.extend($head)
-    }};
-}
-
-/// Declares pairwise [`Distinct`] impls between a list of component types so generic
-/// `where R: Lacks<T>` row-polymorphic functions work cleanly on `rustc` today.
-#[macro_export]
-macro_rules! declare_distinct {
-    () => {};
-    ($only:ty $(,)?) => {};
-    ($first:ty, $($rest:ty),+ $(,)?) => {
-        $(
-            impl $crate::type_set::Distinct<$rest> for $first {}
-            impl $crate::type_set::Distinct<$first> for $rest {}
-        )+
-        $crate::declare_distinct!($($rest),+);
-    };
 }

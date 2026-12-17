@@ -25,8 +25,7 @@
 //!    - Iteration ([`Archetype::for_each_mut`]) resolves shared vs owned storage **at compile
 //!      time** (zero runtime `is_self` branch).
 //! 3. **Parameterized Reactive Templates ([`Reactive`])**:
-//!    - Pairs seamlessly with [`crate::record_fn!`] / [`crate::call!`] named arguments with
-//!      defaults (`fn obj_row(ui: &mut UiWorld, p: { name: &str, depth: u32 = 0, open: bool = false })`).
+//!    - Compares typed props and skips reconciliation when they are unchanged.
 //!    - Returns statically typed `Slots` (O(1) field access, replacing runtime `SlotOf` pairs).
 //!    - Supports true **retractions** (removing optional components/children when a prop flips
 //!      `true -> false`) while preserving live runtime/animation state on untouched slots.
@@ -448,7 +447,7 @@ impl<Props, Slots, State> Reactive<Props, Slots, State> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{declare_distinct, tset};
+    use crate::type_set::{Distinct, Nil};
 
     // Nominal ECS components (`struct`, NOT `type` aliases!).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -469,14 +468,20 @@ mod tests {
         y: i32,
     }
 
-    declare_distinct!(Node, Flex, Padding, Fill, Position);
+    impl Distinct<Flex> for Node {}
+    impl Distinct<Padding> for Node {}
+    impl Distinct<Padding> for Flex {}
+    impl Distinct<Fill> for Node {}
+    impl Distinct<Fill> for Flex {}
+    impl Distinct<Fill> for Padding {}
 
     #[test]
     fn prefab_inheritance_zero_copy_sharing_and_override_promotion() {
         let a = blaze_own::testing::heap().alloc();
 
         // Base prefab `ui.Node`, extended to `ui.Row`, extended to `ui.Box` with overridden `Flex`.
-        let ui_node = Prefab::new(tset! { Node { ordered_children: true } }, tset! { Position { x: 0, y: 0 } });
+        let origin = Nil.extend(Position { x: 0, y: 0 });
+        let ui_node = Prefab::new(Nil.extend(Node { ordered_children: true }), origin);
         let ui_row = ui_node.extend_shared(Flex { gap: 0 });
         let ui_box = ui_row
             .extend_shared(Padding(12))
@@ -490,7 +495,7 @@ mod tests {
         let mut table = Archetype::from_prefab_in(ui_box, a);
         let mut first = EntityId::new(0, 0);
         for i in 0..1000i32 {
-            let id = table.spawn_with(tset! { Position { x: i, y: i * 2 } }).expect("spawn");
+            let id = table.spawn_with(Nil.extend(Position { x: i, y: i * 2 })).expect("spawn");
             if i == 0 {
                 first = id;
             }
@@ -503,10 +508,7 @@ mod tests {
             let (_fill, rest) = table.shared().pluck::<Fill, _>();
             (rest, ())
         };
-        let mut overridden_table = Archetype::from_prefab_in(
-            Prefab::new(rest_shared, tset! { Fill(0), Position { x: 0, y: 0 } }),
-            a,
-        );
+        let mut overridden_table = Archetype::from_prefab_in(Prefab::new(rest_shared, origin.extend(Fill(0))), a);
         let promoted = table
             .override_component(first, Fill(0xFF00AA), &mut overridden_table)
             .expect("entity 0 promoted");
@@ -530,12 +532,10 @@ mod tests {
         assert_eq!(overridden_table.get_own(promoted).unwrap().get::<Fill, _>().0, 0xFF00AA);
     }
 
-    // End-to-end Reactive Template combining `bstd::record_fn!` named args with defaults + retractions.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum RowLook {
         On,
         Rest,
-        Done,
     }
 
     struct MiniUiWorld {
@@ -555,31 +555,21 @@ mod tests {
         name: u32,
     }
 
-    crate::record_fn! {
-        fn make_obj_row_props(
-            _marker: (),
-            p: {
-                name: &'static str,
-                depth: u32 = 0,
-                kids: bool = false,
-                open: bool = false,
-                look: RowLook = RowLook::Rest,
-            }
-        ) -> make_obj_row_props::Args {
-            p
-        }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct RowProps {
+        kids: bool,
+        look: RowLook,
     }
 
     fn ink_for(look: RowLook) -> u32 {
         match look {
             RowLook::On => 0xFFFFFF,
             RowLook::Rest => 0xCCCCCC,
-            RowLook::Done => 0x777777,
         }
     }
 
     #[test]
-    fn reactive_template_with_named_default_props_and_retractions() {
+    fn reactive_template_skips_unchanged_props_and_retracts() {
         let mut world = MiniUiWorld {
             next_id: 0,
             disclose_pressable: false,
@@ -587,8 +577,7 @@ mod tests {
             hover_amt: 0,
         };
 
-        // Instantiate using named args with defaults (`depth = 0, open = false, look = Rest`):
-        let initial = crate::call!(make_obj_row_props((), { name: "agent-1", kids: true, .. }));
+        let initial = RowProps { kids: true, look: RowLook::Rest };
         let mut row = Reactive::mount(&mut world, initial, |w, p| {
             w.next_id += 3;
             w.disclose_pressable = p.kids;
@@ -610,12 +599,7 @@ mod tests {
         assert!(r_noop.skipped);
 
         // Reconcile: `kids` turns `false` (triggers real retraction of `Pressable`!) and `look` turns `On`.
-        let updated = crate::call!(make_obj_row_props((), {
-            name: "agent-1",
-            kids: false,
-            look: RowLook::On,
-            ..
-        }));
+        let updated = RowProps { kids: false, look: RowLook::On };
         let report = row.reconcile(&mut world, updated, |w, prev, next, _slots, _| {
             let mut r = ReconcileReport::default();
             if prev.kids != next.kids {

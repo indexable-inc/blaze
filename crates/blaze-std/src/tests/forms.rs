@@ -20,7 +20,7 @@ crate::id::id! {
     struct Row;
 }
 
-crate::soa::soa! {
+blaze_own::soa! {
     frame
     struct Point, Points, PointRef {
         x: u32 => xs / xs_mut,
@@ -47,12 +47,12 @@ fn squares(n: u32, alloc: Alloc<'_>) -> crate::vec::Vec<u32, Alloc<'_>> {
 
 #[test]
 fn the_vectors_are_made_in_a_frame() {
-    use crate::vec::{FixedVec, InlineVec, Packed, SharedSegs, Vec, vec_in};
+    use crate::vec::{FixedVec, InlineVec, Packed, SharedSegs, Vec};
     let (_io, cx) = task();
 
     let mut grown = Vec::new_in(cx.frame());
     grown.push(7u32);
-    let listed = vec_in![cx.frame(); 1u32, 2, 3];
+    let listed = blaze_own::vec_in![cx.frame(); 1u32, 2, 3];
     assert_eq!((grown.as_slice(), listed.as_slice()), (&[7][..], &[1, 2, 3][..]));
 
     let mut fixed: FixedVec<u32, 2> = FixedVec::new();

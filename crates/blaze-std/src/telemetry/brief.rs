@@ -16,7 +16,7 @@ pub enum Field {
     HeapBytes,
     Frees,
     FreedBytes,
-    FrameBytes,
+    ArenaBytes,
     Mapped,
     StoreGets,
     StoreRead,
@@ -44,7 +44,7 @@ impl Field {
         Field::HeapBytes,
         Field::Frees,
         Field::FreedBytes,
-        Field::FrameBytes,
+        Field::ArenaBytes,
         Field::Mapped,
         Field::StoreGets,
         Field::StoreRead,
@@ -72,7 +72,7 @@ impl Field {
             Field::HeapBytes => "heap",
             Field::Frees => "frees",
             Field::FreedBytes => "freed",
-            Field::FrameBytes => "frames",
+            Field::ArenaBytes => "frames",
             Field::Mapped => "mapped",
             Field::StoreGets => "store gets",
             Field::StoreRead => "store read",
@@ -90,7 +90,7 @@ impl Field {
     pub const fn unit(self) -> Unit {
         match self {
             Field::UserNs | Field::SystemNs | Field::CallNs | Field::WaitNs => Unit::Ns,
-            Field::HeapBytes | Field::FreedBytes | Field::FrameBytes | Field::Mapped | Field::StoreRead | Field::StorePutBytes | Field::Hashed => {
+            Field::HeapBytes | Field::FreedBytes | Field::ArenaBytes | Field::Mapped | Field::StoreRead | Field::StorePutBytes | Field::Hashed => {
                 Unit::Bytes
             }
             Field::Instructions | Field::Cycles | Field::Faults | Field::Allocs | Field::Frees
@@ -143,7 +143,7 @@ impl Brief {
         v[Field::HeapBytes.index()] = count(Count::HeapBytes);
         v[Field::Frees.index()] = count(Count::HeapFrees);
         v[Field::FreedBytes.index()] = count(Count::HeapFreedBytes);
-        v[Field::FrameBytes.index()] = cells.frame_bytes.iter().fold(0u64, |sum, n| sum.saturating_add(*n));
+        v[Field::ArenaBytes.index()] = cells.frame_bytes.iter().fold(0u64, |sum, n| sum.saturating_add(*n));
         v[Field::Mapped.index()] = count(Count::Mapped);
         v[Field::StoreGets.index()] = count(Count::StoreGets);
         v[Field::StoreRead.index()] = count(Count::StoreRead);

@@ -91,21 +91,8 @@ impl fmt::Display for Addr {
     }
 }
 
-/// Hosts and ports, checked as they are made: blaze-url's, their one home (rule
-/// one-concept-one-home), here under bstd's names. [`crate::host!`] checks a literal as the
-/// crate compiles with [`check_literal`].
+/// Hosts and ports checked by blaze-url.
 pub use blaze_url::host::{HOST_MOST, HostPort, HostPortError, HostPortWhy, check_literal, refused, refused_host};
-
-/// A [`HostPort`] from a string literal, checked as the crate compiles:
-/// `host!("api.stripe.com:443")`. A bad literal (`host!("a..b:443")`) is a compile error
-/// saying why.
-#[macro_export]
-macro_rules! host {
-    ($raw:literal) => {{
-        const _: () = $crate::net::check_literal($raw);
-        $crate::net::HostPort::parse($raw).expect("a host! literal was checked as the crate compiled")
-    }};
-}
 
 /// Which addresses a [`Net`] may reach one way.
 #[derive(Clone, PartialEq, Eq, Debug)] // clone: a refcount or a copy

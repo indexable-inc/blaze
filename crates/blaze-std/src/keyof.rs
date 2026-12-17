@@ -488,32 +488,6 @@ pub fn project_triple<T, A, B, C>(
     (a.get(row), b.get(row), c.get(row))
 }
 
-/// Constructs a safe, zero-cost [`FieldLens`] for a struct field in one expression.
-///
-/// Use the 4-argument form `field_lens!(User, email: &str, 1)` in `const` items, or the
-/// 3-argument form `field_lens!(User, email, 1)` in expressions where the field type is inferred.
-#[macro_export]
-macro_rules! field_lens {
-    ($ty:ty, $field:ident : $fty:ty, $index:expr $(,)?) => {
-        $crate::keyof::FieldLens::<$ty, $fty>::new(
-            ::core::stringify!($field),
-            $index,
-            |row: &$ty| &row.$field,
-            |row: &mut $ty| &mut row.$field,
-        )
-    };
-    ($ty:ty, $field:ident, $index:expr $(,)?) => {
-        $crate::keyof::FieldLens::<$ty, _>::new(
-            ::core::stringify!($field),
-            $index,
-            |row: &$ty| &row.$field,
-            |row: &mut $ty| &mut row.$field,
-        )
-    };
-}
-
-pub use crate::field_lens;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,10 +535,10 @@ mod tests {
         }
     }
 
-    const ID_LENS: FieldLens<User, u64> = field_lens!(User, id: u64, 0);
-    const EMAIL_LENS: FieldLens<User, &'static str> = field_lens!(User, email: &'static str, 1);
-    const SCORE_LENS: FieldLens<User, i32> = field_lens!(User, score: i32, 2);
-    const ACTIVE_LENS: FieldLens<User, bool> = field_lens!(User, active: bool, 3);
+    const ID_LENS: FieldLens<User, u64> = FieldLens::new("id", 0, |u| &u.id, |u| &mut u.id);
+    const EMAIL_LENS: FieldLens<User, &'static str> = FieldLens::new("email", 1, |u| &u.email, |u| &mut u.email);
+    const SCORE_LENS: FieldLens<User, i32> = FieldLens::new("score", 2, |u| &u.score, |u| &mut u.score);
+    const ACTIVE_LENS: FieldLens<User, bool> = FieldLens::new("active", 3, |u| &u.active, |u| &mut u.active);
 
     fn sample_users() -> [User; 4] {
         [
@@ -667,21 +641,5 @@ mod tests {
         assert_eq!(pluck(&empty, ID_LENS).next(), None);
         sort_by_key_field(&mut empty, ID_LENS);
         assert!(find_by_field(&empty, ID_LENS, &10).is_none());
-
-        // 7. 3-arg inferred `field_lens!` and generic-function `field_lens!`.
-        let inferred_score = field_lens!(User, score, 2);
-        assert!(inferred_score.same_field(&SCORE_LENS));
-        assert_eq!(*inferred_score.get(&users[0]), 45);
-
-        struct Wrapper<T> {
-            value: T,
-        }
-        fn make_value_lens<T>() -> FieldLens<Wrapper<T>, T> {
-            field_lens!(Wrapper<T>, value: T, 0)
-        }
-        let mut wrapped = Wrapper { value: 99u32 };
-        let wlens = make_value_lens::<u32>();
-        assert_eq!(patch(&mut wrapped, wlens, 100u32), 99u32);
-        assert_eq!(*wlens.get(&wrapped), 100u32);
     }
 }

@@ -32,7 +32,7 @@
 //!   naming its type and where it was made; one finished, or dropped by an unwind, does not.
 //! - [`cell`]: one token reads and writes every cell of its kind, behind one lock across
 //!   threads too.
-//! - [`names`]: the compile-time checks of `path!`, `var!` and `host!` are the run-time ones.
+//! - [`names`]: the compile-time checks of `path!` and `var!` are the run-time ones.
 //! - [`scopes`]: when a scope joins, its tasks have all ended, and each join gives its own
 //!   outcome.
 //! - [`inflight`]: a `Pending` op waited for or cancelled never lands after it returned.
@@ -152,7 +152,6 @@ mod swap;
 mod syncs;
 #[cfg(all(blaze_stage0_rustc, debug_assertions))]
 mod unfinished;
-mod union_tests;
 mod upgrades;
 mod walk;
 mod world;
