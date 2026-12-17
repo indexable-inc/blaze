@@ -336,7 +336,8 @@ impl<A: Allocator> Response<A> {
                 self.state = State::Ended { whole, framing: Framing::Close };
                 Ok(())
             }
-            State::Head { .. } | State::Body { .. } => {
+            State::Head { .. }
+            | State::Body { framing: Framing::Empty | Framing::Length { .. } | Framing::Chunked(_), .. } => {
                 Err(self.fail(Why::Truncated { body: self.body }))
             }
         }
@@ -413,7 +414,7 @@ impl<A: Allocator> Response<A> {
     fn head_line(&mut self, line_start: usize, input: &[u8], at: &mut usize) -> Result<bool, Why> {
         let most = self.limits.most_head;
         let malformed = if line_start == 0 { Why::StatusLine } else { Why::HeaderLine };
-        let limit = most as usize - self.interim_bytes;
+        let limit = usize::try_from(most).map_err(|_| Why::HeadOver { most })? - self.interim_bytes;
         if !read_line(&mut self.head, input, at, limit, Why::HeadOver { most }, malformed)? {
             return Ok(false);
         }
@@ -540,7 +541,7 @@ impl<A: Allocator> Response<A> {
             Chunk::DataCr | Chunk::DataLf => return Err(Why::ChunkEnd),
             Chunk::Trailer { fields, bytes, etag } => {
                 let most = self.limits.most_head;
-                let limit = (most - bytes) as usize;
+                let limit = usize::try_from(most - bytes).map_err(|_| Why::HeadOver { most })?;
                 if !read_line(&mut self.line, input, at, limit, Why::HeadOver { most }, Why::HeaderLine)? {
                     return Ok(());
                 }
@@ -563,7 +564,8 @@ impl<A: Allocator> Response<A> {
                 if etag && is_etag {
                     return Err(Why::HeaderLine);
                 }
-                let bytes = bytes + self.line.len() as u32;
+                let line_len = u32::try_from(self.line.len()).map_err(|_| Why::HeadOver { most })?;
+                let bytes = bytes.checked_add(line_len).ok_or(Why::HeadOver { most })?;
                 self.line.clear();
                 Chunk::Trailer { fields: fields + 1, bytes, etag: etag || is_etag }
             }
@@ -579,6 +581,8 @@ impl<A: Allocator> Response<A> {
         let mut lines = head.split_inclusive(|&b| b == b'\n');
         let first = lines.next().ok_or(Why::StatusLine)?;
         let (version, status) = status_line(first.strip_suffix(b"\r\n").ok_or(Why::StatusLine)?)?;
+        let most = self.limits.most_head;
+        let field_offset = |n: usize| u32::try_from(n).map_err(|_| Why::HeadOver { most });
         let mut offset = first.len();
         for raw_line in lines {
             let start = offset;
@@ -597,7 +601,10 @@ impl<A: Allocator> Response<A> {
             let v0 = start + colon + 1 + lead;
             let v1 = start + colon + 1 + raw.len() - trail;
             self.fields
-                .try_push(Field { name: (start as u32, (start + colon) as u32), value: (v0 as u32, v1 as u32) })
+                .try_push(Field {
+                    name: (field_offset(start)?, field_offset(start + colon)?),
+                    value: (field_offset(v0)?, field_offset(v1)?),
+                })
                 .map_err(|refused| Why::Alloc(refused.why))?;
         }
         if status == 101 {

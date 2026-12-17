@@ -1090,7 +1090,7 @@ pub fn check_san_matches(san_raw: Option<&[u8]>, server_name: &ServerName) -> Re
                     return Ok(());
                 }
             }
-            (_, ServerName::DnsName { .. } | ServerName::IpAddress(_)) => {}
+            (_, ServerName::DnsName { .. } | ServerName::IpAddress(IpAddr::V4(_) | IpAddr::V6(_))) => {}
         }
     }
     Err(X509Error::HostnameMismatch)
@@ -1262,8 +1262,36 @@ fn verify_path_recursive(
             sig_budget,
         ) {
             Ok(()) => return Ok(()),
-            Err(X509Error::ChainTooDeep) if *sig_budget == 0 => return Err(X509Error::ChainTooDeep),
-            Err(e) => last_err = Some(e),
+            Err(X509Error::ChainTooDeep) => {
+                if *sig_budget == 0 {
+                    return Err(X509Error::ChainTooDeep);
+                }
+                last_err = Some(X509Error::ChainTooDeep);
+            }
+            Err(e @ (X509Error::UnexpectedEof
+            | X509Error::UnexpectedTag { .. }
+            | X509Error::InvalidDerLength
+            | X509Error::TrailingData
+            | X509Error::InvalidBitString
+            | X509Error::InvalidOid
+            | X509Error::UnsupportedVersion(_)
+            | X509Error::SignatureAlgorithmMismatch
+            | X509Error::UnsupportedSignatureAlgorithm
+            | X509Error::UnsupportedPublicKey
+            | X509Error::InvalidPublicKey
+            | X509Error::InvalidValidityTime
+            | X509Error::NotYetValid { .. }
+            | X509Error::Expired { .. }
+            | X509Error::DuplicateExtension
+            | X509Error::UnsupportedCriticalExtension
+            | X509Error::InvalidExtension(_)
+            | X509Error::HostnameMismatch
+            | X509Error::InvalidExtendedKeyUsage
+            | X509Error::InvalidKeyUsage
+            | X509Error::InvalidCaConstraints
+            | X509Error::BadSignature
+            | X509Error::UnknownIssuer
+            | X509Error::RootStoreFull)) => last_err = Some(e),
         }
     }
 

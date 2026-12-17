@@ -726,7 +726,7 @@ impl<'a> Connection<'a> {
                 with alloc = self.alloc { frame::write_goaway(&mut self.out, last, fault.code) }?;
                 Err(H2Error::Connection(fault))
             }
-            Err(other) => {
+            Err(other @ (H2Error::Closed | H2Error::Refused(_) | H2Error::Alloc(_))) => {
                 self.closed = true;
                 Err(other)
             }

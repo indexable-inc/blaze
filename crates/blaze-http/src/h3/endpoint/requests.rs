@@ -505,8 +505,8 @@ impl<'a> Endpoint<'a> {
         if let Some(range) = request.range {
             size += 32 + "range".len() + range.header().as_str().len();
         }
-        if size.saturating_add(request.authority.len()).saturating_add(request.path.len())
-            > frame::MOST_FRAME as usize
+        if size.saturating_add(request.authority.len()).saturating_add(request.path.len()) as u64
+            > frame::MOST_FRAME
         {
             return Err(fail(format_args!("request fields too large")));
         }
@@ -646,7 +646,7 @@ impl<'a> Endpoint<'a> {
             }
             for &(name, value) in headers {
                 size = size.saturating_add(32).saturating_add(name.len()).saturating_add(value.len());
-                if size > frame::MOST_FRAME as usize || !regular.add(name, value)
+                if size as u64 > frame::MOST_FRAME || !regular.add(name, value)
                     || name == "te"
                 {
                     return Err(conn.error(Step::Request, format_args!("invalid response field")));
@@ -834,11 +834,11 @@ impl<'a> Conn<'a> {
         for n in numbers {
             let Some(get) = self.reqs.gets.get(&n) else { continue };
             let end = match (get.stream, self.reqs.goaway) {
-                (None, _) => RequestEnd::NotStarted { why: NotStarted::Unsent(error.clone()) },
+                (None, Some(_) | None) => RequestEnd::NotStarted { why: NotStarted::Unsent(error.clone()) },
                 (Some(id), Some(last)) if !get.responded && u64::from(id) >= last => {
                     RequestEnd::NotStarted { why: NotStarted::GoAway { last } }
                 }
-                (Some(_), _) => RequestEnd::Lost(error.clone()),
+                (Some(_), Some(_) | None) => RequestEnd::Lost(error.clone()),
             };
             self.end_get(n, end, cx);
         }
@@ -913,7 +913,8 @@ impl<'a> Conn<'a> {
                 }
             };
             if framing.left != 0 {
-                let take = framing.left.min((input.len() - at) as u64) as usize;
+                let take = usize::try_from(framing.left.min((input.len() - at) as u64))
+                    .expect("the chunk is bounded by the remaining input");
                 framing.left -= take as u64;
                 let bytes = &input[at..at + take];
                 at += take;
@@ -952,14 +953,15 @@ impl<'a> Conn<'a> {
                     format_args!("unexpected frame {ty:#x} on request stream {id}"), cx);
             }
             if ty == frame::HEADERS {
-                if len > frame::MOST_FRAME {
-                    return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
-                        format_args!("HEADERS of {len} bytes on stream {id}"), cx);
-                }
-                if len as usize > input.len() - start {
+                let len = match usize::try_from(len) {
+                    Ok(n) if len <= frame::MOST_FRAME => n,
+                    Ok(_) | Err(_) => return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                        format_args!("HEADERS of {len} bytes on stream {id}"), cx),
+                };
+                if len > input.len() - start {
                     break;
                 }
-                at = start + len as usize;
+                at = start + len;
                 let block = &input[start..at];
                 match self.side {
                     Side::Client => self.head_came(n, block, cx),
@@ -1090,7 +1092,7 @@ impl<'a> Conn<'a> {
                     "{object}: the answer's content-length is {said}, past the {most} bytes it may have"
                 ),
             )),
-            (None, _) | (Some(_), Some(_)) | (Some(_), None) => None,
+            (None | Some(_), None | Some(_)) => None,
         };
         if let Some(error) = refused {
             return self.end_get(n, RequestEnd::Failed(error), cx);
@@ -1118,14 +1120,14 @@ impl<'a> Conn<'a> {
             }
             End::Reset(code) => RequestEnd::Reset { code },
             End::Fin => match (&get.head, get.exact) {
-                (None, ..) => {
+                (None, Some(_) | None) => {
                     failed(format_args!("{object}: the stream ended before the answer's head"))
                 }
                 (Some(_), Some(exact)) if get.body != exact => failed(format_args!(
                     "{object}: the body ended at {} bytes, and {exact} were expected",
                     get.body
                 )),
-                (Some(_), _) => RequestEnd::Done,
+                (Some(_), Some(_) | None) => RequestEnd::Done,
             },
         };
         self.end_get(n, outcome, cx);

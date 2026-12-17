@@ -1169,7 +1169,23 @@ impl ComputeCluster {
         let verified = match verify_slice_response_planted(resp, verifier, plant) {
             Ok(verified) => LinearGuard::new(verified, |v| v.drop_with(alloc)),
             Err(VerifyError::MalformedResponse(ProtocolError::AllocFailed(err))) => return Err(err),
-            Err(verify_err) => {
+            Err(verify_err @ (VerifyError::UnknownWorkerKey { .. }
+            | VerifyError::InvalidSignature { .. }
+            | VerifyError::OutputDigestMismatch { .. }
+            | VerifyError::MalformedResponse(
+                ProtocolError::BadMagic { .. }
+                | ProtocolError::UnknownFrameTag { .. }
+                | ProtocolError::UnknownTaskKind { .. }
+                | ProtocolError::Truncated { .. }
+                | ProtocolError::TrailingBytes { .. }
+                | ProtocolError::FrameTooLarge { .. }
+                | ProtocolError::TooManyTasks { .. }
+                | ProtocolError::TooManyBlobs { .. }
+                | ProtocolError::BlobTooLarge { .. }
+                | ProtocolError::BlobDigestMismatch { .. }
+                | ProtocolError::OutputDigestMismatch { .. }
+                | ProtocolError::LengthOverflow,
+            ))) => {
                 return self.quarantine_peer(
                     now_ms,
                     peer_idx,
@@ -1479,7 +1495,7 @@ impl ComputeCluster {
                     .estimated_cost
                     .cmp(&a.spec.estimated_cost)
                     .then_with(|| a.spec.task_id.cmp(&b.spec.task_id)),
-                (None, _) | (Some(_), None) => Ordering::Equal,
+                (None, None | Some(_)) | (Some(_), None) => Ordering::Equal,
             }
         });
     }

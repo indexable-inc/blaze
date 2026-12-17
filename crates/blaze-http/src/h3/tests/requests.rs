@@ -338,11 +338,15 @@ impl World {
             return;
         }
         let range = range.map(|it| Range::parse(it).expect("the client sends one closed range"));
-        let (status, at, len) = match range {
-            Some(range) => (206, range.at as usize, range.len as usize),
-            None => (200, 0, object.len()),
+        let (status, bytes) = match range {
+            Some(range) => {
+                let at = usize::try_from(range.at).expect("range starts inside the test object");
+                let last = usize::try_from(range.last().expect("closed range")).expect("range ends inside the test object");
+                (206, &object[at..=last])
+            }
+            None => (200, object.as_slice()),
         };
-        let mut body = Vec::from_slice_in(&object[at..at + len], alloc());
+        let mut body = Vec::from_slice_in(bytes, alloc());
         if self.serving == Serving::OneByteMore {
             body.push(0xa5);
             _ = self.server.respond(request, status, &[("etag", etag.as_str())], &body);
@@ -478,10 +482,14 @@ impl World {
                 )));
             }
             let bytes = self.objects.get(object);
-            let expected: &[u8] = match (bytes, asked.range) {
-                _ if asked.head => &[],
-                (None, _) => &[],
-                (Some(bytes), Some(range)) => &bytes[range.at as usize..(range.at + range.len) as usize],
+            let expected: &[u8] = match (bytes.filter(|_| !asked.head), asked.range) {
+                (None, Some(_) | None) => &[],
+                (Some(bytes), Some(range)) => {
+                    let at = usize::try_from(range.at).map_err(|_| why(format_args!("invalid range start {range:?}")))?;
+                    let len = usize::try_from(range.len).map_err(|_| why(format_args!("invalid range length {range:?}")))?;
+                    bytes.as_slice().get(at..).and_then(|tail| tail.get(..len))
+                        .ok_or_else(|| why(format_args!("range {range:?} exceeds {object}")))?
+                }
                 (Some(bytes), None) => bytes,
             };
             if heard.body.len() > expected.len() {
@@ -742,13 +750,15 @@ fn long_types(mut datagram: &[u8]) -> Vec<u8, Shared> {
         at += 1 + usize::from(dcid);
         let Some(&scid) = datagram.get(at) else { break };
         at += 1 + usize::from(scid);
-        if ty == 0 {
-            let Some((token, n)) = datagram.get(at..).and_then(varint::get) else { break };
-            at += n + token as usize;
+        // An Initial has two length-prefixed fields (token, packet), the others one.
+        let Some(mut rest) = datagram.get(at..) else { break };
+        let fields = if ty == 0 { 2 } else { 1 };
+        for _ in 0..fields {
+            let Some((len, n)) = varint::get(rest) else { return out };
+            let Ok(len) = usize::try_from(len) else { return out };
+            let Some(tail) = rest[n..].get(len..) else { return out };
+            rest = tail;
         }
-        let Some((len, n)) = datagram.get(at..).and_then(varint::get) else { break };
-        at += n + len as usize;
-        let Some(rest) = datagram.get(at..) else { break };
         datagram = rest;
     }
     out

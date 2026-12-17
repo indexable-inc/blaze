@@ -146,7 +146,12 @@ impl ConnectionId {
         }
         let mut bytes = [0u8; MAX_CID_LEN];
         bytes[..src.len()].copy_from_slice(src);
-        Some(Self { bytes, len: src.len() as u8 })
+        let Ok(len) = u8::try_from(src.len()) else { return None };
+        Some(Self { bytes, len })
+    }
+
+    pub(crate) const fn wire_len(&self) -> u8 {
+        self.len
     }
 
     #[inline]

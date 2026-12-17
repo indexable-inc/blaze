@@ -246,31 +246,24 @@ fn caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
     bytes.extend_from_slice(&data);
     bytes.extend_from_slice(b"\r\n0\r\n\r\n");
     let line_most = usize::from(limits.most_chunk_line);
-    let expected = if head.len() > limits.most_head as usize {
-        Err(Why::HeadOver { most: limits.most_head })
+    let (expected, point) = if head.len() as u64 > u64::from(limits.most_head) {
+        (Err(Why::HeadOver { most: limits.most_head }), CapPoint::HeadOver)
     } else if headers + 1 > usize::from(limits.most_headers) {
-        Err(Why::HeadersOver { most: limits.most_headers })
+        (Err(Why::HeadersOver { most: limits.most_headers }), CapPoint::HeadersOver)
     } else if size_line.len() > line_most {
-        Err(Why::ChunkLineOver { most: limits.most_chunk_line })
+        (Err(Why::ChunkLineOver { most: limits.most_chunk_line }), CapPoint::ChunkLineOver)
     } else if data.len() as u64 > limits.most_body {
-        Err(Why::BodyOver { most: limits.most_body })
+        (Err(Why::BodyOver { most: limits.most_body }), CapPoint::BodyOver)
     } else if b"0\r\n".len() > line_most {
-        Err(Why::ChunkLineOver { most: limits.most_chunk_line })
+        (Err(Why::ChunkLineOver { most: limits.most_chunk_line }), CapPoint::ChunkLineOver)
     } else {
-        Ok(data.to_vec())
+        (Ok(data.to_vec()), CapPoint::Read)
     };
     let got = parse_planted(limits, &bytes, &[], false, NoPlant).map(|(_, body)| body).map_err(|e| e.why);
     if got != expected {
         return Err(Broken::Oracle(CapBroken::Disagrees { expected, got }));
     }
-    match got {
-        Ok(_) => tape.reach(CapPoint::Read),
-        Err(Why::HeadOver { .. }) => tape.reach(CapPoint::HeadOver),
-        Err(Why::HeadersOver { .. }) => tape.reach(CapPoint::HeadersOver),
-        Err(Why::BodyOver { .. }) => tape.reach(CapPoint::BodyOver),
-        Err(Why::ChunkLineOver { .. }) => tape.reach(CapPoint::ChunkLineOver),
-        Err(_) => {}
-    }
+    tape.reach(point);
     redirects(tape)
 }
 

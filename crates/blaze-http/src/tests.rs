@@ -130,7 +130,9 @@ fn assert_answer(events: &[Event<'static>], status: u16, body: &[u8]) {
 fn failed<'e>(events: &'e [Event<'static>]) -> &'e Error<'static> {
     match events.last() {
         Some(Event::Failed { error, .. }) => error,
-        other => panic!("not a failure: {other:?}"),
+        other @ (Some(Event::Head { .. } | Event::Body { .. } | Event::Done { .. }) | None) => {
+            panic!("not a failure: {other:?}")
+        }
     }
 }
 

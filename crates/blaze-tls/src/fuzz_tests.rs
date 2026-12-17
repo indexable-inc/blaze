@@ -21,7 +21,7 @@ use blaze_pqc::x25519::{x25519_checked, x25519_public_key};
 use crate::error::{HandshakeError, RecordError, TlsError, X509Error};
 use crate::handshake::{
     AlpnList, ClientEntropy, HELLO_RETRY_REQUEST_RANDOM, HandshakeMachine, NamedGroup, Phase,
-    SignatureScheme, TLS_VERSION_13, TlsPolicy, verify_certificate_verify_sig,
+    SignatureScheme, TLS_VERSION_13, TlsPolicy, u24_bytes, verify_certificate_verify_sig,
 };
 use crate::key_schedule::{
     Digest, HashAlgorithm, KeySchedule, SecretBytes, TranscriptHash, compute_finished_verify_data,
@@ -74,7 +74,8 @@ impl SplitMix64 {
         if bound == 0 {
             return 0;
         }
-        (self.next_u64() as usize) % bound
+        let bound = u64::try_from(bound).expect("usize bound fits in u64");
+        usize::try_from(self.next_u64() % bound).expect("remainder is below the usize bound")
     }
 
     fn fill_bytes(&mut self, dst: &mut [u8]) {
@@ -195,17 +196,15 @@ fn mutate_buffer<const N: usize>(rng: &mut SplitMix64, buf: &mut [u8; N], len: &
 
 fn push_der_tlv<const N: usize>(out: &mut StackBuf<N>, tag: u8, body: &[u8]) {
     out.push(tag);
-    let len = body.len();
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len <= 0xFF {
-        out.push(0x81);
-        out.push(len as u8);
+    if let Ok(len) = u8::try_from(body.len()) {
+        if len >= 0x80 {
+            out.push(0x81);
+        }
+        out.push(len);
     } else {
         out.push(0x82);
-        let [hi, lo] = (len as u16).to_be_bytes();
-        out.push(hi);
-        out.push(lo);
+        let len = u16::try_from(body.len()).expect("DER fixture fits two length bytes");
+        out.extend(&len.to_be_bytes());
     }
     out.extend(body);
 }
@@ -713,7 +712,7 @@ fn fuzz_tls13_record_framing_and_aead_open() {
     for short_len in 0..=AEAD_TAG_LEN {
         let mut opener = RecordCipher::from_raw(CipherSuite::TlsAes128GcmSha256, &key[..16], iv);
         let mut short_buf = [0u8; AEAD_TAG_LEN];
-        let hdr = [23, 0x03, 0x03, 0x00, short_len as u8];
+        let hdr = [23, 0x03, 0x03, 0x00, u8::try_from(short_len).expect("AEAD tag length")];
         assert!(matches!(
             opener.open_record(hdr, &mut short_buf[..short_len], MAX_PLAINTEXT_LEN),
             Err(RecordError::TruncatedCiphertext { len }) if len == short_len
@@ -840,8 +839,7 @@ fn extract_client_hello_fields(ch_record: &[u8]) -> ([u8; 32], [u8; 32]) {
 fn frame_handshake_msg<const N: usize>(msg_type: u8, body: &[u8]) -> StackBuf<N> {
     let mut out = StackBuf::<N>::new();
     out.push(msg_type);
-    let len_be = (body.len() as u32).to_be_bytes();
-    out.extend(&[len_be[1], len_be[2], len_be[3]]);
+    out.extend(&u24_bytes(body.len()).expect("handshake fixture length"));
     out.extend(body);
     out
 }
@@ -863,26 +861,27 @@ fn build_server_hello_msg(
     }
     if let Some((group, share)) = key_share {
         exts.extend(&0x0033u16.to_be_bytes());
-        let ext_len = (4 + share.len()) as u16;
+        let share_len = u16::try_from(share.len()).expect("key share length");
+        let ext_len = share_len.checked_add(4).expect("key share extension length");
         exts.extend(&ext_len.to_be_bytes());
         exts.extend(&group.to_be_bytes());
-        exts.extend(&(share.len() as u16).to_be_bytes());
+        exts.extend(&share_len.to_be_bytes());
         exts.extend(share);
     }
     if let Some((et, ed)) = extra_ext {
         exts.extend(&et.to_be_bytes());
-        exts.extend(&(ed.len() as u16).to_be_bytes());
+        exts.extend(&u16::try_from(ed.len()).expect("extension length").to_be_bytes());
         exts.extend(ed);
     }
 
     let mut body = StackBuf::<480>::new();
     body.extend(&LEGACY_VERSION_TLS12.to_be_bytes());
     body.extend(&random);
-    body.push(session_id_echo.len() as u8);
+    body.push(u8::try_from(session_id_echo.len()).expect("session ID length"));
     body.extend(session_id_echo);
     body.extend(&suite_code.to_be_bytes());
     body.push(0x00); // compression_method = 0
-    body.extend(&(exts.len as u16).to_be_bytes());
+    body.extend(&u16::try_from(exts.len).expect("extension list length").to_be_bytes());
     body.extend(exts.as_slice());
 
     frame_handshake_msg(2, body.as_slice())
@@ -1216,14 +1215,12 @@ fn build_valid_handshake_fixture() -> HandshakeFixture {
 
     // Server Certificate message: context_len(1)=0 || list_len(3) || cert_len(3) || der || exts(2)=0
     let mut cert_entry = StackBuf::<1100>::new();
-    let c_be = (leaf_der.len as u32).to_be_bytes();
-    cert_entry.extend(&[c_be[1], c_be[2], c_be[3]]);
+    cert_entry.extend(&u24_bytes(leaf_der.len).expect("certificate length"));
     cert_entry.extend(leaf_der.as_slice());
     cert_entry.extend(&[0x00, 0x00]);
     let mut cert_body = StackBuf::<1150>::new();
     cert_body.push(0x00); // empty request context
-    let l_be = (cert_entry.len as u32).to_be_bytes();
-    cert_body.extend(&[l_be[1], l_be[2], l_be[3]]);
+    cert_body.extend(&u24_bytes(cert_entry.len).expect("certificate list length"));
     cert_body.extend(cert_entry.as_slice());
     let valid_cert = frame_handshake_msg::<1200>(11, cert_body.as_slice());
 
@@ -1251,7 +1248,7 @@ fn build_valid_handshake_fixture() -> HandshakeFixture {
     let cv_sig = leaf_key.sign(&cv_signed);
     let mut cv_body = StackBuf::<96>::new();
     cv_body.extend(&SignatureScheme::Ed25519.wire_code().to_be_bytes());
-    cv_body.extend(&(cv_sig.len() as u16).to_be_bytes());
+    cv_body.extend(&u16::try_from(cv_sig.len()).expect("signature length").to_be_bytes());
     cv_body.extend(&cv_sig);
     let valid_cv = frame_handshake_msg::<128>(15, cv_body.as_slice());
 
@@ -1424,11 +1421,7 @@ fn fuzz_tls13_all_handshake_phases_direct() {
                     mutate_buffer(&mut rng, &mut msg_buf, &mut n);
                     if n >= 4 {
                         msg_buf[0] = expected_type;
-                        let body_len = (n - 4) as u32;
-                        let be = body_len.to_be_bytes();
-                        msg_buf[1] = be[1];
-                        msg_buf[2] = be[2];
-                        msg_buf[3] = be[3];
+                        msg_buf[1..4].copy_from_slice(&u24_bytes(n - 4).expect("mutated length"));
                     }
                     n
                 }
@@ -1449,10 +1442,7 @@ fn fuzz_tls13_all_handshake_phases_direct() {
                         expected_type
                     };
                     msg_buf[0] = mt;
-                    let be = (body_len as u32).to_be_bytes();
-                    msg_buf[1] = be[1];
-                    msg_buf[2] = be[2];
-                    msg_buf[3] = be[3];
+                    msg_buf[1..4].copy_from_slice(&u24_bytes(body_len).expect("random body length"));
                     rng.fill_bytes(&mut msg_buf[4..4 + body_len]);
                     4 + body_len
                 }

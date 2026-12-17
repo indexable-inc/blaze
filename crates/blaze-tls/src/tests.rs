@@ -20,7 +20,7 @@ use blaze_pqc::x25519::{x25519_checked, x25519_public_key};
 use crate::error::{HandshakeError, RecordError, TlsError, X509Error};
 use crate::handshake::{
     ClientEntropy, HELLO_RETRY_REQUEST_RANDOM, NamedGroup, ProtocolVersion, SignatureScheme,
-    TlsPolicy,
+    TlsPolicy, u24_bytes,
 };
 use crate::key_schedule::{
     Digest, HashAlgorithm, KeySchedule, SecretBytes, TranscriptHash, compute_finished_verify_data,
@@ -841,7 +841,7 @@ impl TestTls13Server {
                 let ss = p256_ecdh(&s_sk, &client_share).unwrap();
                 (s_pk.to_vec(), ss.to_vec())
             }
-            other => panic!("unexpected test group {other:?}"),
+            other @ (None | Some(NamedGroup::Secp384r1)) => panic!("unexpected test group {other:?}"),
         };
 
         // Build ServerHello
@@ -889,15 +889,13 @@ impl TestTls13Server {
         // 2. Certificate
         let mut list = Vec::new();
         for cert in &self.cert_chain {
-            let len_b = u32::try_from(cert.len()).unwrap().to_be_bytes();
-            list.extend_from_slice(&len_b[1..4]);
+            list.extend_from_slice(&u24_bytes(cert.len()).unwrap());
             list.extend_from_slice(cert);
             list.extend_from_slice(&[0x00, 0x00]); // empty cert extensions
         }
         let mut cert_body = Vec::new();
         cert_body.push(0x00); // empty context
-        let list_b = u32::try_from(list.len()).unwrap().to_be_bytes();
-        cert_body.extend_from_slice(&list_b[1..4]);
+        cert_body.extend_from_slice(&u24_bytes(list.len()).unwrap());
         cert_body.extend_from_slice(&list);
         let cert_msg = wrap_hs(11, &cert_body);
         self.transcript.update(&cert_msg);
@@ -956,11 +954,16 @@ impl TestTls13Server {
     }
 }
 
+#[test]
+fn handshake_length_rejects_overflow() {
+    assert_eq!(u24_bytes(0xff_ffff), Ok([0xff; 3]));
+    assert_eq!(u24_bytes(0x100_0000), Err(HandshakeError::BufferTooSmall));
+}
+
 fn wrap_hs(msg_type: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + body.len());
     out.push(msg_type);
-    let b = u32::try_from(body.len()).unwrap().to_be_bytes();
-    out.extend_from_slice(&b[1..4]);
+    out.extend_from_slice(&u24_bytes(body.len()).unwrap());
     out.extend_from_slice(body);
     out
 }

@@ -80,7 +80,7 @@ use core::{
 };
 
 use blaze_core::{
-    self as effects, Address, Conn, Dgram, Done, Driver, Effect, IoError, Tag,
+    self as effects, Address, Conn, Dgram, Driver, Effect, IoError, Tag,
     chan::{self, Receiver, Sender},
     dgram::{Batch, DgramError, Ecn, Options as DgramOptions, Slots},
     sockopt::{Ask as SockAsk, UdpOptions},
@@ -88,7 +88,7 @@ use blaze_core::{
 use blaze_own::{Arc, BTreeMap, BTreeSet, CollectIn, SharedAlloc, String, Vec, VecDeque};
 
 use crate::{
-    Client, Completion, ConnId, Error, Event, Io, Kind, Request, RequestId,
+    Client, Completion, ConnId, Error, Event, Io, Kind, NetDone, Request, RequestId,
     client::Retries,
     mailbox::{self, Unanswered},
 };
@@ -423,7 +423,8 @@ impl<'a> Loop<'a> {
         let asked = self.running.values().chain(self.queued.iter().map(|(_, _, until)| until)).filter_map(|it| *it).min();
         match (self.client.next_deadline(), asked) {
             (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+            (Some(due), None) | (None, Some(due)) => Some(due),
+            (None, None) => None,
         }
     }
 
@@ -601,22 +602,27 @@ impl<'a> Loop<'a> {
                 return;
             }
         }
-        match (op, done) {
+        match (op, crate::NetDone::classify(done)) {
             (Op::Resolve { conn, connect: true }, done) => {
                 if !self.opening(conn) {
                     // Closed while it resolved.
                     return;
                 }
                 let why = match done {
-                    Done::Resolved(at) if !at.is_empty() => {
+                    NetDone::Resolved(at) if !at.is_empty() => {
                         let mut rest = VecDeque::with_capacity_in(at.len(), self.alloc);
                         rest.extend(at);
                         return self.connect(conn, rest, String::new_in(self.alloc));
                     }
-                    Done::Resolved(_) => self.text("the name resolved to no address"),
-                    Done::Unresolved(unresolved) => self.said(&unresolved),
-                    Done::Failed(error) => self.text(&error.0),
-                    done => unexpected("a connect's resolve", &done),
+                    NetDone::Resolved(_) => self.text("the name resolved to no address"),
+                    NetDone::Unresolved(unresolved) => self.said(&unresolved),
+                    NetDone::Failed(error) => self.text(&error.0),
+                    done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                        | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
+                        | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp) => {
+                        unexpected("a connect's resolve", &done)
+                    }
                 };
                 self.conns.remove(&conn);
                 self.client.complete(Completion::ConnectFailed { conn, why });
@@ -626,15 +632,20 @@ impl<'a> Loop<'a> {
                     return;
                 }
                 let completion = match done {
-                    Done::Resolved(at) => Completion::Resolved { conn, addresses: at.iter().map(SocketAddr::ip).collect_in(self.alloc) },
-                    Done::Unresolved(unresolved) => Completion::ResolveFailed { conn, why: self.said(&unresolved) },
-                    Done::Failed(error) => Completion::ResolveFailed { conn, why: self.text(&error.0) },
-                    done => unexpected("a proxy's resolve", &done),
+                    NetDone::Resolved(at) => Completion::Resolved { conn, addresses: at.iter().map(SocketAddr::ip).collect_in(self.alloc) },
+                    NetDone::Unresolved(unresolved) => Completion::ResolveFailed { conn, why: self.said(&unresolved) },
+                    NetDone::Failed(error) => Completion::ResolveFailed { conn, why: self.text(&error.0) },
+                    done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                        | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
+                        | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp) => {
+                        unexpected("a proxy's resolve", &done)
+                    }
                 };
                 self.client.complete(completion);
             }
             (Op::Connect { conn, at, rest, mut tried }, done) => match done {
-                Done::Connected { conn: socket } => {
+                NetDone::Connected(socket) => {
                     if self.opening(conn) {
                         let open = Slot::Open { socket, recv: std::vec::Vec::new(), send: std::vec::Vec::new() };
                         self.conns.insert(conn, open);
@@ -644,7 +655,7 @@ impl<'a> Loop<'a> {
                         self.hangup(socket);
                     }
                 }
-                Done::Failed(error) => {
+                NetDone::Failed(error) => {
                     if !self.opening(conn) {
                         return;
                     }
@@ -655,19 +666,29 @@ impl<'a> Loop<'a> {
                     _ = write!(tried, "{at}: {error}");
                     self.connect(conn, rest, tried);
                 }
-                done => unexpected("a connect", &done),
+                done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                    | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Sent(_)
+                    | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_)) => {
+                    unexpected("a connect", &done)
+                }
             },
             (Op::Send { conn }, done) => {
                 if self.open(conn).is_none() {
                     return;
                 }
                 let completion = match done {
-                    Done::Sent(spent) => {
+                    NetDone::Sent(spent) => {
                         self.keep_send(conn, spent);
                         Completion::Sent { conn }
                     }
-                    Done::Broken { error, .. } | Done::Failed(error) => Completion::Broken { conn, why: self.text(&error.0) },
-                    done => unexpected("a send", &done),
+                    NetDone::Broken(error) | NetDone::Failed(error) => Completion::Broken { conn, why: self.text(&error.0) },
+                    done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                        | NetDone::Accepted(_) | NetDone::Read(_) | NetDone::Connected(_)
+                        | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_)) => {
+                        unexpected("a send", &done)
+                    }
                 };
                 self.client.complete(completion);
             }
@@ -678,31 +699,46 @@ impl<'a> Loop<'a> {
                 match done {
                     // Lent to the client, then back as the connection's next receive's buffer:
                     // empty means the peer closed.
-                    Done::Read(bytes) => {
+                    NetDone::Read(bytes) => {
                         self.client.received(conn, &bytes);
                         self.keep_recv(conn, bytes);
                     }
-                    Done::Broken { error, .. } | Done::Failed(error) => {
+                    NetDone::Broken(error) | NetDone::Failed(error) => {
                         let why = self.text(&error.0);
                         self.client.complete(Completion::Broken { conn, why });
                     }
-                    done => unexpected("a receive", &done),
+                    done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                        | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                        | NetDone::Accepted(_) | NetDone::Sent(_) | NetDone::Connected(_)
+                        | NetDone::HungUp | NetDone::Resolved(_) | NetDone::Unresolved(_)) => {
+                        unexpected("a receive", &done)
+                    }
                 }
             }
             // A hangup's one failure is a socket already gone, which is what it asked.
-            (Op::Hangup, Done::HungUp | Done::Failed(_)) => {}
-            (Op::Timer { due }, Done::Fired) => {
+            (Op::Hangup, NetDone::HungUp | NetDone::Failed(_)) => {}
+            (Op::Timer { due }, NetDone::Fired) => {
                 if self.armed == Some(due) {
                     self.armed = None;
                 }
             }
-            (Op::Sleep { key }, Done::Fired) => self.told.push_back(Told::Woke(key)),
-            (op, done) => panic!("blaze-http's driver: {op:?} completed with {done:?}, which blaze-core's effect never gives"),
+            (Op::Sleep { key }, NetDone::Fired) => self.told.push_back(Told::Woke(key)),
+            (op @ Op::Hangup, done @ (NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
+                | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_) | NetDone::Sent(_)
+                | NetDone::Broken(_) | NetDone::Resolved(_) | NetDone::Unresolved(_)))
+            | (op @ (Op::Timer { .. } | Op::Sleep { .. }),
+                done @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
+                    | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
+                    | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
+                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Failed(_))) => {
+                panic!("blaze-http's driver: {op:?} completed with {done:?}, which blaze-core's effect never gives")
+            }
         }
     }
 }
 
-fn unexpected(what: &str, done: &Done) -> ! {
+fn unexpected(what: &str, done: &crate::NetDone) -> ! {
     panic!("blaze-http's driver: {what} completed with {done:?}, which blaze-core's effect never gives")
 }
 
@@ -1139,8 +1175,8 @@ impl PeerState {
     /// probing, told once ([`FetchEvent::ProbeStopped`]).
     fn udp_done(&mut self, completion: effects::Completion, effects: &mut std::vec::Vec<Effect>) {
         let effects::Completion { tag, done } = completion;
-        let why = match (tag == TAG_UDP_RECV, done) {
-            (true, Done::Datagrams(mut batch)) => {
+        let why = match (tag == TAG_UDP_RECV, crate::NetDone::classify(done)) {
+            (true, NetDone::Datagrams(mut batch)) => {
                 for (head, raw) in batch.each() {
                     // A datagram of another size is no `HAS` reply: not this probe's answer.
                     if let Ok(arr) = <&[u8; MAX_UDP_REPLY]>::try_from(raw) {
@@ -1154,10 +1190,17 @@ impl PeerState {
                 }
                 return;
             }
-            (true, Done::DatagramsFailed { error, .. }) => ProbeStopped::Recv(*error),
-            (false, Done::SentDatagrams(_)) => return,
-            (false, Done::DatagramsFailed { error, .. }) => ProbeStopped::Send(*error),
-            (_, done) => unexpected("the LAN probe socket's effect", &done),
+            (true, NetDone::DatagramsFailed { error, .. }) => ProbeStopped::Recv(*error),
+            (false, NetDone::SentDatagrams(_)) => return,
+            (false, NetDone::DatagramsFailed { error, .. }) => ProbeStopped::Send(*error),
+            (true, done @ NetDone::SentDatagrams(_))
+            | (false, done @ NetDone::Datagrams(_))
+            | (true | false, done @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_)
+                | NetDone::Connected(_) | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp
+                | NetDone::Resolved(_) | NetDone::Unresolved(_) | NetDone::Bound { .. } | NetDone::Fired
+                | NetDone::Failed(_))) => {
+                unexpected("the LAN probe socket's effect", &done)
+            }
         };
         self.stop_probing(why);
     }
@@ -1200,10 +1243,15 @@ fn bind_probe(driver: &mut impl Driver, at: SocketAddr) -> Result<Dgram, UdpBind
                 done.is_empty() && completion.tag == TAG_UDP_BIND,
                 "blaze-http's driver: {completion:?} came for the probe socket's bind, the one effect asked"
             );
-            return match completion.done {
-                Done::Bound { sock, .. } => Ok(sock),
-                Done::Failed(error) => Err(UdpBindWhy::Refused(error)),
-                done => unexpected("the LAN probe socket's bind", &done),
+            return match crate::NetDone::classify(completion.done) {
+                NetDone::Bound { sock, .. } => Ok(sock),
+                NetDone::Failed(error) => Err(UdpBindWhy::Refused(error)),
+                done @ (NetDone::Other(_) | NetDone::Read(_) | NetDone::Accepted(_) | NetDone::Connected(_)
+                    | NetDone::Sent(_) | NetDone::Broken(_) | NetDone::HungUp | NetDone::Resolved(_)
+                    | NetDone::Unresolved(_) | NetDone::Fired | NetDone::Datagrams(_)
+                    | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. }) => {
+                    unexpected("the LAN probe socket's bind", &done)
+                }
             };
         }
         if until.passed(driver.now()) {

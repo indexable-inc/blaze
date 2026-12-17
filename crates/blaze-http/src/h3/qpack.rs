@@ -128,7 +128,7 @@ pub(crate) fn encode<A: Allocator>(fields: &[(&str, &str)], out: &mut Vec<u8, A>
         let named = STATIC.iter().position(|&(n, _)| n == name);
         match (pair, named) {
             // Indexed field line, static: 1 1 index(6).
-            (Some(at), _) => put_int(out, 6, 0b1100_0000, at as u64),
+            (Some(at), None | Some(_)) => put_int(out, 6, 0b1100_0000, at as u64),
             // Literal with name reference, static, may be indexed: 0 1 0 1 index(4).
             (None, Some(at)) => {
                 put_int(out, 4, 0b0101_0000, at as u64);
@@ -365,7 +365,7 @@ fn put_int<A: Allocator>(out: &mut Vec<u8, A>, n: u32, flags: u8, value: u64) {
     out.push(flags | most as u8);
     let mut rest = value - most;
     while rest >= 0x80 {
-        out.push((rest as u8 & 0x7f) | 0x80);
+        out.push(((rest & 0x7f) as u8) | 0x80);
         rest >>= 7;
     }
     out.push(rest as u8);
@@ -468,7 +468,7 @@ mod tests {
         for extra in [0usize, 1] {
             block.clear();
             block.extend_from_slice(&[0, 0, 0x21, b'x']);
-            let len = MOST_FRAME as usize - 33 + extra;
+            let len = usize::try_from(MOST_FRAME).expect("the frame limit fits usize") - 33 + extra;
             put_int(&mut block, 7, 0, len as u64);
             block.resize(block.len() + len, b'a');
             let result = decode(&block, alloc);

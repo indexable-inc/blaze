@@ -53,14 +53,15 @@ impl CertVerifier for PinVerifier {
 fn der_tlv(tag: u8, body: &[u8]) -> std::vec::Vec<u8> {
     let mut out = std::vec::Vec::with_capacity(body.len() + 4);
     out.push(tag);
-    if body.len() < 0x80 {
-        out.push(body.len() as u8);
-    } else if body.len() <= 0xff {
-        out.push(0x81);
-        out.push(body.len() as u8);
+    if let Ok(len) = u8::try_from(body.len()) {
+        if len >= 0x80 {
+            out.push(0x81);
+        }
+        out.push(len);
     } else {
         out.push(0x82);
-        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        let len = u16::try_from(body.len()).expect("test DER body fits two length octets");
+        out.extend_from_slice(&len.to_be_bytes());
     }
     out.extend_from_slice(body);
     out
@@ -508,7 +509,7 @@ fn loopback_handshake_streams_datagrams_and_close() {
                     break;
                 }
                 Err(ReadError::Blocked) => break,
-                Err(e) => panic!("unexpected read error: {e:?}"),
+                Err(e @ ReadError::Reset(_)) => panic!("unexpected read error: {e:?}"),
             }
         }
         let _ = chunks.finalize();
@@ -659,7 +660,7 @@ fn loss_recovery_delivers_stream_under_packet_drops() {
                     break;
                 }
                 Err(ReadError::Blocked) => break,
-                Err(e) => panic!("{e:?}"),
+                Err(e @ ReadError::Reset(_)) => panic!("{e:?}"),
             }
         }
         let _ = chunks.finalize();

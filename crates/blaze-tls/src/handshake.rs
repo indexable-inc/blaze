@@ -370,6 +370,17 @@ impl Drop for EphemeralKeys {
     }
 }
 
+/// Encode a TLS uint24 without discarding the high byte of an oversized length.
+pub(crate) fn u24_bytes(len: usize) -> Result<[u8; 3], HandshakeError> {
+    let [high, a, b, c] = u32::try_from(len)
+        .map_err(|_| HandshakeError::BufferTooSmall)?
+        .to_be_bytes();
+    if high != 0 {
+        return Err(HandshakeError::BufferTooSmall);
+    }
+    Ok([a, b, c])
+}
+
 /// Fixed-capacity handshake byte writer (zero heap allocation, zero panics).
 pub(crate) struct Writer<'a> {
     pub(crate) buf: &'a mut [u8],
@@ -395,11 +406,7 @@ impl<'a> Writer<'a> {
     }
 
     pub(crate) fn push_u24(&mut self, v: usize) -> Result<(), HandshakeError> {
-        if v > 0x00ff_ffff {
-            return Err(HandshakeError::BufferTooSmall);
-        }
-        let b = u32::try_from(v).map_err(|_| HandshakeError::BufferTooSmall)?.to_be_bytes();
-        self.push_slice(&[b[1], b[2], b[3]])
+        self.push_slice(&u24_bytes(v)?)
     }
 
     pub(crate) fn push_u32(&mut self, v: u32) -> Result<(), HandshakeError> {
@@ -429,20 +436,17 @@ impl<'a> Writer<'a> {
     }
 
     pub(crate) fn patch_u16(&mut self, at: usize) -> Result<(), HandshakeError> {
-        let len = self.pos.checked_sub(at + 2).ok_or(HandshakeError::BufferTooSmall)?;
+        let end = at.checked_add(2).ok_or(HandshakeError::BufferTooSmall)?;
+        let len = self.pos.checked_sub(end).ok_or(HandshakeError::BufferTooSmall)?;
         let len_u16 = u16::try_from(len).map_err(|_| HandshakeError::BufferTooSmall)?;
-        let [hi, lo] = len_u16.to_be_bytes();
-        self.buf[at] = hi;
-        self.buf[at + 1] = lo;
+        self.buf[at..end].copy_from_slice(&len_u16.to_be_bytes());
         Ok(())
     }
 
     pub(crate) fn patch_u24(&mut self, at: usize) -> Result<(), HandshakeError> {
-        let len = self.pos.checked_sub(at + 3).ok_or(HandshakeError::BufferTooSmall)?;
-        let b = u32::try_from(len).map_err(|_| HandshakeError::BufferTooSmall)?.to_be_bytes();
-        self.buf[at] = b[1];
-        self.buf[at + 1] = b[2];
-        self.buf[at + 2] = b[3];
+        let end = at.checked_add(3).ok_or(HandshakeError::BufferTooSmall)?;
+        let len = self.pos.checked_sub(end).ok_or(HandshakeError::BufferTooSmall)?;
+        self.buf[at..end].copy_from_slice(&u24_bytes(len)?);
         Ok(())
     }
 
