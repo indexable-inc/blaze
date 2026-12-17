@@ -1372,8 +1372,13 @@ pub use crate::iocp::files::write_unsynced;
 fn sync_dir_of(path: &Path) -> io::Result<()> {
     match path.parent() {
         // durable: the directory's sync of `Effect::Write` and `Effect::Rename`: the new name survives a crash
+        #[cfg(unix)]
         Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
-        Some(_) | None => Ok(()),
+        #[cfg(windows)]
+        Some(parent) => sync_dir(if parent.as_os_str().is_empty() { Path::new(".") } else { parent }),
+        #[cfg(unix)]
+        Some(_) => Ok(()),
+        None => Ok(()),
     }
 }
 

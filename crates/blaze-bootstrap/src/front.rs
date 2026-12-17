@@ -3982,7 +3982,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     .ok_or_else(invalid)?;
                 let alloc = self.alloc;
                 let path = LinearGuard::new(path, move |path| path.drop_with(alloc));
-                let written = Written { kind: path.kind, segments: &path.segments };
+                let written = Written { kind: path.kind, segments: path.segments.as_slice() };
                 let found = self.names.path(info.module, Namespace::Types, written, self.alloc)
                     .map_err(|_| invalid())?;
                 let key = to_tc_key(found.whole(path.segments.len()).ok_or_else(invalid)?.key);
@@ -8675,7 +8675,7 @@ impl<'s, 'a> Reachability<'s, 'a> {
                 let item = self.queue.get(row)?.1.item;
                 let Ok(index) = u32::try_from(row) else { return None };
                 let (next, _) = self.increment_path(root, index, item, item.0)?;
-                *self.paths.get_mut(row)? = DiscoveryPath::Counted(next);
+                *self.paths.get_mut(row)? = DiscoveryPath::Counted { parent, root: next };
                 Some(next)
             }
         }
@@ -8713,11 +8713,11 @@ impl<'s, 'a> Reachability<'s, 'a> {
                 {
                     (DiscoveryPath::Short { parent, len: len + 1 }, 0)
                 }
-                DiscoveryPath::Short { .. } | DiscoveryPath::Counted(_) => {
+                DiscoveryPath::Short { .. } | DiscoveryPath::Counted { .. } => {
                     let root = self.path_root(parent).ok_or_else(invalid)?;
                     let row = u32::try_from(self.queue.len()).map_err(|_| invalid())?;
                     let (next, depth) = self.increment_path(root, row, instance.item, instance.item.0).ok_or_else(invalid)?;
-                    (DiscoveryPath::Counted(next), depth)
+                    (DiscoveryPath::Counted { parent, root: next }, depth)
                 }
             }
         };
@@ -9508,7 +9508,7 @@ impl<'a> Reachability<'_, 'a> {
                 format_args!("unsupported JIT import ABI {:?} for {name}", sig.header.abi.name()), world.alloc,
             )));
         }
-        Ok((Named::C(name), instance.item))
+        Ok((Named::C(world.foreign_name(instance.item, name)?), instance.item))
     }
 }
 
@@ -10304,7 +10304,7 @@ fn walk<'a>(
             // Only AOT shares pointer templates. Avoid lexing the definition
             // for each individually requested monomorphization.
             let mut reusable = false;
-            if requested.is_none() && export_c_name.is_none() && instance != entry_instance {
+            if requested.is_none() && export_c_name.is_none() && cursor >= entry_roots {
                 if let (Some(nonnull), Some(&arg)) = (pointer_candidate(world, instance, &mut pointer_candidates), args_buf.first()) {
                     reusable = pointer_template_eligible(world, instance.item, nonnull, arg,
                         ground_tys, layouts, &mut pointer_starts, work, scratch).is_some();

@@ -319,6 +319,9 @@ impl BootstrapDeclares<'_, '_> {
         let functions = &self.program.functions;
         for (i, &escaped) in taken.iter().enumerate() {
             let f = functions.get(i)?;
+            if target == TargetSpec::WindowsArm64 && (escaped || is_entry(f.symbol)) {
+                pinned.push(f.symbol);
+            }
             if escaped {
                 self.shapes.push(Err(Refusal::AddressTaken));
             } else if f.export_c_name.is_some() || is_entry(f.symbol) {
@@ -1908,11 +1911,16 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                 .and_then(|lane| lane.records.get_mut(offset / stride))
                 .and_then(|slot| slot.take())
                 .ok_or_else(|| BootstrapError::Emit(fmt_msg(format_args!("missing emitted record {i}"), alloc)))?;
-            encoded_records.push(result?);
+            let (bytes, tier, code_len) = result?;
+            code_bytes += code_len;
+            encoded_bytes += bytes.len();
             let compiled = program.functions.get(i).ok_or_else(|| BootstrapError::Emit(fmt_msg(
                 format_args!("missing LIR function {i}"), alloc,
             )))?;
-            symbol_names.push((compiled.symbol, compiled.display_name));
+            encoded_records.push((compiled.symbol, bytes, tier));
+            if named {
+                symbol_names.push((compiled.symbol, compiled.display_name));
+            }
             if let Some(cname) = compiled.export_c_name {
                 exports.push(CExport { name: cname.as_bytes(), symbol: compiled.symbol });
             }
@@ -1974,7 +1982,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         let batch = encoded_records.get(first..end).ok_or_else(|| BootstrapError::Record(fmt_msg(
             format_args!("missing encoded records {first}..{end}"), alloc,
         )))?;
-        for (bytes, _) in batch {
+        for (_, bytes, _) in batch {
             checks.push((bytes.as_slice(), None));
         }
         runner.try_for_each_chunk_mut(checks.as_mut_slice(), 1, |_, chunk| {
@@ -1984,7 +1992,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         }).map_err(|err| BootstrapError::Record(fmt_msg(
             format_args!("validating records {first}..{end}: {err}"), alloc,
         )))?;
-        for (offset, (slot, (_, tier))) in checks.iter_mut().zip(batch.iter()).enumerate() {
+        for (offset, (slot, (symbol, _, tier))) in checks.iter_mut().zip(batch.iter()).enumerate() {
             let idx = first + offset;
             let record = slot.1.take().ok_or_else(|| BootstrapError::Record(fmt_msg(
                 format_args!("missing validation for record {idx}"), alloc,
@@ -1994,10 +2002,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                     alloc,
                 ))
             })?;
-            let symbol = symbol_names.get(idx).ok_or_else(|| BootstrapError::Record(fmt_msg(
-                format_args!("missing symbol for record {idx}"), alloc,
-            )))?.0;
-            record_fns.push(RecordFunction { symbol, record, tier: *tier });
+            record_fns.push(RecordFunction { symbol: *symbol, record, tier: *tier });
         }
         first = end;
     }
@@ -2092,6 +2097,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
             let layout_error = |why: &'static str| BootstrapError::Export(fmt_msg(format_args!("{why}"), alloc));
             with alloc = alloc {
                 match target {
+                    TargetSpec::WindowsArm64 => return Err(layout_error("PE does not use native link slots")),
                     TargetSpec::MacosArm64 => {
                         let text = macho_data_symbols(&mut out_bytes, &rows, &exported.identity, bin_name)
                             .map_err(layout_error)?;

@@ -531,12 +531,17 @@ fn drive<'a>(
         // supplies the package identity used by both file! and CARGO_PKG_*.
         let place = match c.origin {
             Origin::Toolchain { krate, .. } => {
-                if krate >= tc_view.crate_count() {
+                let Some((view, shelf)) = installed.as_mut() else {
+                    return Err(BootstrapError::Toolchain(fmt_msg(
+                        format_args!("toolchain crate {} in a --no-sysroot build", c.name), alloc,
+                    )));
+                };
+                if krate >= view.crate_count() {
                     return Err(BootstrapError::Toolchain(fmt_msg(
                         format_args!("{}: invalid toolchain crate {krate}", c.name), alloc,
                     )));
                 }
-                let row = tc_view.krate(krate);
+                let row = view.krate(krate);
                 let base: &'a CrateEnv<'a> = bump.alloc_val(env);
                 let mut facts = base.facts();
                 facts.package = Some((row.name, row.version));

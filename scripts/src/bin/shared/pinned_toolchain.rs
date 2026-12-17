@@ -22,6 +22,12 @@ pub(super) fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst
     }
     let expected_id = ToolchainId(expected_bytes);
     let src_manifest = src_toolchain.join(pin_hex);
+    match src_manifest.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(format!("{}: expected a regular manifest", src_manifest.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
+    }
     let manifest_bytes = match std::fs::read(&src_manifest) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -29,32 +35,33 @@ pub(super) fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst
     };
     let view = ToolchainView::open(&manifest_bytes, expected_id)
         .map_err(|e| format!("{}: invalid pinned toolchain manifest: {e:?}", src_manifest.display()))?;
-    let mut pack_names: Vec<String> = Vec::new();
+    let mut pack_names = std::collections::BTreeSet::new();
     for krate in view.crates() {
-        let hex_name = blaze_hex::Hex(&krate.pack).to_string();
-        if !pack_names.iter().any(|seen| seen == &hex_name) {
-            let pack = src_toolchain.join(&hex_name);
-            match pack.symlink_metadata() {
-                Ok(meta) if meta.is_file() => {}
-                Ok(_) => return Err(format!("{}: expected a regular pack", pack.display())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(e) => return Err(format!("{}: {e}", pack.display())),
-            }
-            pack_names.push(hex_name);
+        pack_names.insert(blaze_hex::Hex(&krate.pack).to_string());
+    }
+    for name in &pack_names {
+        let pack = src_toolchain.join(name);
+        match pack.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(format!("{}: expected a regular pack", pack.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("{}: {e}", pack.display())),
         }
     }
     std::fs::create_dir_all(dst_toolchain).map_err(|e| format!("{}: {e}", dst_toolchain.display()))?;
     let link_or_copy = |name: &str| -> Result<(), String> {
         let src = src_toolchain.join(name);
         let dst = dst_toolchain.join(name);
-        if dst.is_file() {
-            return Ok(());
-        }
         match std::fs::hard_link(&src, &dst) {
             Ok(()) => Ok(()),
-            Err(_) => std::fs::copy(&src, &dst)
-                .map(|_| ())
-                .map_err(|e| format!("copying {} to {}: {e}", src.display(), dst.display())),
+            Err(link) => {
+                let copy = || -> std::io::Result<u64> {
+                    let mut source = std::fs::File::open(&src)?;
+                    let mut target = std::fs::OpenOptions::new().create_new(true).write(true).open(&dst)?;
+                    std::io::copy(&mut source, &mut target)
+                };
+                copy().map(|_| ()).map_err(|e| format!("linking {} to {}: {link}; copying: {e}", src.display(), dst.display()))
+            }
         }
     };
     for pack in &pack_names {
