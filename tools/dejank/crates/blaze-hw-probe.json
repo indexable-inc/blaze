@@ -1,8 +1,8 @@
 {
   "crate": "blaze-hw-probe",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -16,6 +16,19 @@
         "crates/blaze-hw-probe/src/synth.rs",
         "crates/blaze-hw-probe/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible div_ceil, is_multiple_of, and midpoint calls",
+      "mechanism": "Replaced .div_ceil, .is_multiple_of, and .midpoint across lib.rs, probe.rs, profile.rs, and synth.rs with overflow-safe Stage-0-compatible helpers and verified workspace signature parity.",
+      "files": [
+        "crates/blaze-hw-probe/src/lib.rs",
+        "crates/blaze-hw-probe/src/probe.rs",
+        "crates/blaze-hw-probe/src/profile.rs",
+        "crates/blaze-hw-probe/src/synth.rs"
+      ]
     }
   ],
   "open": [],
@@ -25,6 +38,7 @@
     "notes": "Live calibration and schedule-synthesis crate consumed by gpu, blaze-gpu-emit, and blaze-silicon."
   },
   "conclusions": [
-    "No unsafe code, FFI, sysctl, or CPUID exists in blaze-hw-probe; all 5 source files audited and cleared of P0/P1 defects (#3914)."
+    "No unsafe code, FFI, sysctl, or CPUID exists in blaze-hw-probe; all 5 source files audited and cleared of P0/P1 defects (#3914).",
+    "H249 (#4127) removed Stage-0-incompatible div_ceil, is_multiple_of, and midpoint calls and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

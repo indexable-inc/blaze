@@ -1,8 +1,8 @@
 {
   "crate": "blaze-kit",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4079,
+  "wave": 4,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -41,6 +41,23 @@
         "crates/blaze-kit/src/tests/table.rs",
         "crates/blaze-kit/src/tests/union_find.rs"
       ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible div_ceil, is_none_or, cast_signed/unsigned, and as_chunks",
+      "mechanism": "Replaced .div_ceil in chunked.rs/search.rs/sparse.rs/table.rs, .cast_signed/.cast_unsigned in codec.rs and tests/codec.rs with bit-exact from_ne_bytes/to_ne_bytes, .is_none_or in interval.rs, and .as_chunks in tests/search.rs.",
+      "files": [
+        "crates/blaze-kit/src/chunked.rs",
+        "crates/blaze-kit/src/codec.rs",
+        "crates/blaze-kit/src/interval.rs",
+        "crates/blaze-kit/src/search.rs",
+        "crates/blaze-kit/src/sparse.rs",
+        "crates/blaze-kit/src/table.rs",
+        "crates/blaze-kit/src/tests/codec.rs",
+        "crates/blaze-kit/src/tests/search.rs"
+      ]
     }
   ],
   "open": [],
@@ -52,6 +69,7 @@
   "conclusions": [
     "All 23 source files audited and cleared of P0/P1 defects; #![no_std] preserved and prohibited let-chains, + use<...>, lint allowances, and finite-enum wildcards removed (#3914).",
     "UnionFind snapshot ownership uses a private relaxed atomic counter; timer handles remain wheel-local.",
-    "H221 static audit. Dict lookup and rehash now visit at most one full turn of the table and check slot growth. Added a full-table collision regression. Reviewed dense table bounds, union-find parent and rank invariants, timer retirement and wrap, interval and search arithmetic, codec decoding, sparse compaction, and inline and chunked storage ownership."
+    "H221 static audit. Dict lookup and rehash now visit at most one full turn of the table and check slot growth. Added a full-table collision regression. Reviewed dense table bounds, union-find parent and rank invariants, timer retirement and wrap, interval and search arithmetic, codec decoding, sparse compaction, and inline and chunked storage ownership.",
+    "H249 (#4127) removed all Stage-0-incompatible std methods across production and test modules and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

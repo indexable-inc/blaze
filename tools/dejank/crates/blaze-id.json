@@ -2,7 +2,7 @@
   "crate": "blaze-id",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3914,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -22,6 +22,7 @@
     "notes": "Core foundational ID crate with 60+ workspace consumers; distinct responsibility from blaze-ids."
   },
   "conclusions": [
-    "Full audit of lib.rs and carried.rs found zero P0/P1 defects: full-key equality uses all 32 bytes, ItemKey::slice_of has sound transparent layout/alignment, and Display does not truncate stored identity (#3914)."
+    "Full audit of lib.rs and carried.rs found zero P0/P1 defects: full-key equality uses all 32 bytes, ItemKey::slice_of has sound transparent layout/alignment, and Display does not truncate stored identity (#3914).",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

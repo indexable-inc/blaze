@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ui",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 4079,
+  "wave": 5,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3894,
@@ -76,6 +76,16 @@
         "crates/blaze-ui/src/virtual_list.rs",
         "crates/blaze-ui/src/workbench.rs"
       ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible div_ceil in Slug band count calculation",
+      "mechanism": "Replaced .div_ceil(4) in slug.rs with overflow-safe ceiling division and verified cross-crate workspace signature parity against blaze-ecs, blaze-int, and blaze-own.",
+      "files": [
+        "crates/blaze-ui/src/slug.rs"
+      ]
     }
   ],
   "open": [
@@ -102,6 +112,7 @@
     "H221 static review only. Sorted siblings and dock tabs and explicit paint order keep unordered collections out of layout and drawing. Dock edges require distinct children with matching parents and cannot point to the root. Ancestor and layout walks use live-entity bounds. Nested view stacks now stop at 64 levels. Reactive evaluation propagates blaze-ecs errors.",
     "H221 checks dock ordering and extraction epoch overflow, dock and layout bounds, pointer capture, hit geometry, canvas coordinates, scrolling and slider endpoints. Variable lists reject nonfinite updates and recover Fenwick sums when a large row shrinks. Workbench animation reduces time before scaling.",
     "H221 validates viewport and GPU uploads, text measurement, extraction geometry, Slug coordinates, subdivision limits, bands and coverage. DrawList::begin_incremental_frame and measure_ui_slug_text now return Result and their in-tree UI callers propagate errors.",
-    "H221 found no listed Stage-0 constructs or finite-enum wildcard arms in production. Workbench catch-all arms match numeric action IDs. Added regression assertions. No compilation or tests were run."
+    "H221 found no listed Stage-0 constructs or finite-enum wildcard arms in production. Workbench catch-all arms match numeric action IDs. Added regression assertions. No compilation or tests were run.",
+    "H249 (#4127) verified cross-crate signature parity and replaced Stage-0-incompatible div_ceil in slug.rs (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }
