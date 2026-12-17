@@ -662,6 +662,43 @@ mod predicate_regressions {
     }
 
     #[test]
+    fn auto_summary_skips_lifetimes_at_each_adt_boundary() -> Result<(), crate::Stop> {
+        let facts = world(
+            "lang(sized) trait Sized
+             lang(send) auto trait Send
+             struct Local
+             impl !Send for Local
+             struct Second<A, B>(B)
+             struct Outer<A, B>(Second<'static, A, B>)",
+        );
+        let alloc = blaze_own::testing::heap().alloc();
+        for summaries in [false, true] {
+            let mut solver = Solver::new_in(alloc);
+            solver.turn_off(crate::eval::Off { summaries, ..Default::default() });
+            let mut tys = TestTys::new();
+            let mut reads = blaze_own::Vec::new_in(alloc);
+            let env = solver.env(&mut tys, &facts, &[], &mut reads)?;
+            let lifetime = tys.mk(TyKind::ReStatic)?;
+            let byte = tys.mk(TyKind::Uint(UintTy::U8))?;
+            let local = tys.mk(TyKind::Adt(def_of("adt", "Local"), crate::term::List::EMPTY))?;
+            // Reuse the same summary with the negative impl in opposite slots.
+            for (a, b, expected) in [(byte, local, Answer::No), (local, byte, Answer::Yes)] {
+                for name in ["Second", "Outer"] {
+                    let params = if name == "Second" { tys.mk_list(&[lifetime, a, b])? } else { tys.mk_list(&[a, b])? };
+                    let ty = tys.mk(TyKind::Adt(def_of("adt", name), params))?;
+                    let args = tys.mk_list(&[ty])?;
+                    let pred = Pred::Trait { trait_: def_of("trait", "Send"), args, polarity: Polarity::Positive };
+                    let goal = Goal { env, pred, bound: 0 };
+                    let answer = solver.evaluate(&mut tys, &facts, TypingMode::Analysis, goal, &mut reads)?;
+                    assert_eq!(answer, expected, "{name}, summaries disabled: {summaries}");
+                }
+            }
+            assert_eq!(solver.stats().auto_summaries > 0, !summaries);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repeated_bound_regions_must_agree() {
         let facts = world("trait Sized\ntrait Tr\nstruct Pair<A, B>");
         let mut tys = TestTys::new();

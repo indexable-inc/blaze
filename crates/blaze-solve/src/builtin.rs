@@ -371,7 +371,7 @@ pub(crate) fn dyn_compatible<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, d: Def
     Ok(flags.has(TraitFlags::DYN_COMPATIBLE))
 }
 
-fn non_type(k: TyKind) -> bool {
+pub(crate) fn non_type(k: TyKind) -> bool {
     crate::term::is_region(k) || crate::term::is_const(k)
         || matches!(k, TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_))
 }
@@ -516,9 +516,32 @@ fn assemble_try_as_dyn<T: Tys, F: Facts>(
     if g.polarity != Polarity::Positive {
         return Ok(());
     }
-    let TyKind::Dynamic(preds, _) = cx.kind(self_ty) else {
+    let TyKind::Dynamic(preds, object_region) = cx.kind(self_ty) else {
         return Ok(());
     };
+    // The erased form has only Self. With an explicit region the marker is
+    // invariant in the object's own lifetime (see blaze-borrow's relate).
+    let mut certainty = Certainty::Yes;
+    if g.args.len != 1 {
+        if g.args.len != 2 {
+            return Err(malformed());
+        }
+        let requested = cx.resolve(cx.arg(g.args, 1));
+        let actual = cx.resolve(object_region);
+        let (a, b) = (cx.kind(requested), cx.kind(actual));
+        if !crate::term::is_region(a) || !crate::term::is_region(b) {
+            return Err(malformed());
+        }
+        if requested != actual && !matches!(a, TyKind::ReErased) && !matches!(b, TyKind::ReErased) {
+            if !may_unify(cx, &[(requested, actual)])? {
+                return Ok(());
+            }
+            // A rolled-back probe cannot establish a binding for a Certain candidate.
+            if matches!(a, TyKind::Infer(_)) || matches!(b, TyKind::Infer(_)) {
+                certainty = Certainty::Ambiguous;
+            }
+        }
+    }
     for i in 0..preds.len {
         let p = cx.arg(preds, i);
         if let TyKind::ExTrait(d, _) = cx.kind(p) {
@@ -529,7 +552,7 @@ fn assemble_try_as_dyn<T: Tys, F: Facts>(
             return Ok(());
         }
     }
-    out.push(certain(Certainty::Yes));
+    out.push(certain(certainty));
     Ok(())
 }
 
@@ -825,6 +848,9 @@ fn assemble_unsize<T: Tys, F: Facts>(
             for &(d, l) in supers.iter().skip(1) {
                 if d != target {
                     continue;
+                }
+                if !dyn_compatible(cx, target)? {
+                    return Ok(());
                 }
                 // `ExistentialTraitRef::erase_self_ty`.
                 let rest = cx.mk_list(&cx.list_range_small(l, 1, l.len))?;
@@ -1909,6 +1935,14 @@ fn step_struct_unsize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
     // every other field. The other fields are the ones before the last by POSITION: a field of
     // the same type as the tail (`struct Twice<D: ?Sized> { first: D, data: D }`) is one node
     // of the portable table, so comparing types would skip it and let `D` change.
+    // The masks use type/const ordinals. Lifetimes precede those arguments
+    // in each ADT list and must be preserved by the final equality check.
+    let regions = fold::region_prefix(a_args.len, |i| Some(cx.kind(cx.arg(a_args, i)))).ok_or_else(malformed)?;
+    if a_args.len != b_args.len || a_args.len - regions != adt.generics
+        || fold::region_prefix(b_args.len, |i| Some(cx.kind(cx.arg(b_args, i)))) != Some(regions)
+    {
+        return Ok(Step::No);
+    }
     let n = adt.generics as usize;
     let mut in_tail: Vec<bool, Alloc<'_>> = Vec::from_elem_in(false, n, cx.alloc);
     let mut elsewhere: Vec<bool, Alloc<'_>> = Vec::from_elem_in(false, n, cx.alloc);
@@ -1923,14 +1957,17 @@ fn step_struct_unsize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
         in_tail[i] &= !elsewhere[i];
         any |= in_tail[i];
     }
-    if !any || a_args.len as usize != n || b_args.len as usize != n {
+    if !any {
         return Ok(Step::No);
     }
     let a_tail = cx.import(adt.portable, tail, a_args)?;
     let b_tail = cx.import(adt.portable, tail, b_args)?;
-    let mut new_a: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(n, cx.alloc);
-    for i in 0..n {
-        new_a.push(if in_tail[i] { cx.arg(b_args, i as u32) } else { cx.arg(a_args, i as u32) });
+    let mut new_a = cx.list(a_args);
+    for (i, &change) in in_tail.iter().enumerate() {
+        if change {
+            let slot = regions + i as u32;
+            new_a[slot as usize] = cx.arg(b_args, slot);
+        }
     }
     let new_a = cx.mk_list(&new_a)?;
     let unsized_a = cx.mk(TyKind::Adt(def, new_a))?;

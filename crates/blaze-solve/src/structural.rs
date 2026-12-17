@@ -336,7 +336,11 @@ fn step_auto_in<T: Tys, F: Facts>(
                     params.extend_from_slice(s.params);
                     opaque.extend_from_slice(s.opaque);
                 }
+                // Summary parameters are type/const ordinals, not physical argument slots.
+                let start = crate::fold::region_prefix(args.len, |i| Some(cx.kind(cx.arg(args, i))))
+                    .ok_or_else(malformed)?;
                 for &i in params.iter() {
+                    let i = start.checked_add(i).ok_or_else(malformed)?;
                     if i >= args.len {
                         return Err(malformed());
                     }
@@ -567,12 +571,7 @@ fn step_wf_in<T: Tys, F: Facts>(
         // alias's own item", D89 (b)): each own clause of the associated type with the
         // projection's whole list substituted (the trait's arguments, then the item's own).
         TyKind::Alias(_, AliasKind::Projection, d, args) => {
-            let a = cx.assoc(d)?;
-            let Some(tr) = a.trait_ else { return Err(malformed()) };
-            let parent = crate::alias::object_parent_generics(cx, a, args);
-            if parent > args.len || parent == 0 {
-                return Err(malformed());
-            }
+            let (tr, parent) = crate::alias::checked_projection(cx, d, AliasKind::Projection, args)?;
             let all = cx.list_small(args);
             let trait_args = cx.mk_list(all.get(..parent as usize).ok_or_else(malformed)?)?;
             preds.push(Pred::Trait { trait_: tr, args: trait_args, polarity: Polarity::Positive });

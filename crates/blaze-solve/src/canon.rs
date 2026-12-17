@@ -501,8 +501,12 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
             push_def(out, d);
         }
         TyKind::FnPtr(l, h) => {
+            let binder = tys.fn_binder(t);
+            if binder.bound_vars > 0x7ff || binder.effects.is_some_and(|bits| bits > 0x3ff) {
+                return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
+            }
             out.push(header(T_FNPTR, l.len));
-            out.push(fn_word(h, tys.fn_binder(t)));
+            out.push(fn_word(h, binder));
         }
         TyKind::Closure(d, l) => {
             out.push(header(T_CLOSURE, l.len));
@@ -567,8 +571,16 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
             out.push(i);
         }
         TyKind::ConstValue(t, v) => {
+            // The public Bits payload is NonZeroU8. An oversized signed
+            // width can otherwise encode as a valid unsigned width.
+            let code = t.code();
+            if matches!(t, ValTy::Int(IntTy::Bits(_)) | ValTy::Uint(UintTy::Bits(_)))
+                && ValTy::from_code(code) != Some(t)
+            {
+                return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
+            }
             out.push(header(T_CONST, 0));
-            out.push(t.code());
+            out.push(code);
             if let ValTy::Enum(d) = t {
                 push_def(out, d);
             }
@@ -1066,7 +1078,7 @@ impl<'a> Responses<'a> {
         let bad = SolveError::Malformed(Malformed::Canonical { at: index });
         let row = *pool.rows.get(index as usize).ok_or(bad)?;
         // A stale scratch mark may leave a row whose words were truncated.
-        if row.start.checked_add(row.len).is_none_or(|end| end as usize > pool.words.len()) {
+        if row.start.checked_add(row.len).map_or(true, |end| end as usize > pool.words.len()) {
             return Err(bad);
         }
         Ok(row)

@@ -297,7 +297,11 @@ fn walk_field<T: Tys, F: Facts>(
                 if !s.opaque.is_empty() {
                     return Ok(false);
                 }
+                // Param ordinals exclude lifetimes, just as when importing the field.
+                let start = crate::fold::region_prefix(args.len, |i| elem(args, i).and_then(node))
+                    .ok_or_else(crate::builtin::malformed)?;
                 for &i in s.params {
+                    let i = start.checked_add(i).ok_or_else(crate::builtin::malformed)?;
                     if i >= args.len {
                         return Err(crate::builtin::malformed());
                     }

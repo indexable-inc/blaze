@@ -149,3 +149,37 @@ fn projection_probe_and_replay_share_the_shifted_argument() -> Result<(), Stop> 
         Ok(())
     })
 }
+
+#[test]
+fn gat_arity_is_checked_even_for_a_constant_impl_value() -> Result<(), Stop> {
+    use crate::eval::{Answer, Solver};
+    use crate::testing::{parse::parse_file, world::def_of};
+
+    let file = parse_file(
+        "lang(sized) trait Sized
+         trait Family { type Out<T>; }
+         impl Family for bool { type Out<T> = bool; }
+         impl Family for char { type Out = bool; }",
+    ).expect("GAT declarations");
+    let decls: std::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+    let world = World::build(&decls).expect("GAT world");
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut tys = TestTys::new();
+    let item = def_of("assoc", "Family::Out");
+    let b = tys.mk(TyKind::Bool)?;
+    let c = tys.mk(TyKind::Char)?;
+    let mut evaluate = |args: &[Ty], wf: bool| -> Result<Answer, Stop> {
+        let mut solver = Solver::new_in(alloc);
+        let mut reads = Vec::new_in(alloc);
+        let env = solver.env(&mut tys, &world, &[], &mut reads)?;
+        let args = tys.mk_list(args)?;
+        let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, item, args))?;
+        let pred = if wf { Pred::WellFormed(alias) } else { Pred::Projection { alias, term: b } };
+        solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred, bound: 0 }, &mut reads)
+    };
+    assert_eq!(evaluate(&[b, c], true)?, Answer::Yes);
+    assert_eq!(evaluate(&[b, c], false)?, Answer::Yes);
+    assert!(matches!(evaluate(&[b, b, c], true), Err(Stop::Error(SolveError::Malformed(_)))));
+    assert!(matches!(evaluate(&[c, b], false), Err(Stop::Error(SolveError::Malformed(_)))));
+    Ok(())
+}

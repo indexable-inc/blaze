@@ -612,21 +612,37 @@ fn impl_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) ->
     room(roots.len(), h.assoc.len())?;
     roots.extend(h.assoc.iter().filter(|a| a.own_generics == 0).map(|a| a.value));
     let mut is_const: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, h.generics as usize, alloc);
-    // Learn the prefix during the same walk that marks consts. A later where-clause
-    // or associated value can raise it, so validate the two namespaces together last.
+    // A GAT can extend either namespace. Each value must fit its combined
+    // arity, and only the excess over its own slots constrains the impl.
+    let check = |arity: u32, lifetimes: u32, terms: u32| {
+        let available = arity.saturating_sub(lifetimes);
+        if lifetimes > arity || terms > available {
+            let (index, args) = if lifetimes > arity { (lifetimes - 1, arity) } else { (terms - 1, available) };
+            return Err(SolveError::Malformed(Malformed::Param {
+                index, args, head: None, at: core::panic::Location::caller(), goal: None,
+            }));
+        }
+        Ok(available)
+    };
     let mut regions = 0u32;
     let mut required = 0u32;
     let mut scan = |xs: &[Ty], own: u32, marks: &mut [bool]| {
+        let mut lifetimes = 0u32;
+        let mut terms = 0u32;
         let classify = |k: TyKind| {
             if let TyKind::ReParam(i) = k {
-                regions = regions.max(i.saturating_add(1));
+                lifetimes = lifetimes.max(i.saturating_add(1));
             }
             if let TyKind::Param(i) | TyKind::ConstParam(i) = k {
-                required = required.max(i.saturating_add(1).saturating_sub(own));
+                terms = terms.max(i.saturating_add(1));
             }
             if let TyKind::ConstParam(i) = k { Some(i) } else { None }
         };
-        crate::builtin::params_reached(p, xs, classify, marks, work)
+        crate::builtin::params_reached(p, xs, classify, marks, work)?;
+        check(marks.len() as u32, lifetimes, terms)?;
+        regions = regions.max(lifetimes.saturating_sub(own));
+        required = required.max(terms.saturating_sub(own));
+        Ok::<(), SolveError>(())
     };
     scan(roots, 0, &mut is_const)?;
     // A GAT's parameters follow the impl's. Check each value against its
@@ -641,13 +657,7 @@ fn impl_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) ->
         }
         scan(&[item.value], item.own_generics, &mut is_const[..arity])?;
     }
-    let available = h.generics.saturating_sub(regions);
-    if regions > h.generics || required > available {
-        let (index, args) = if regions > h.generics { (regions - 1, h.generics) } else { (required - 1, available) };
-        return Err(SolveError::Malformed(Malformed::Param {
-            index, args, head: None, at: core::panic::Location::caller(), goal: None,
-        }));
-    }
+    let available = check(h.generics, regions, required)?;
     is_const.truncate(available as usize);
     Ok((regions, is_const))
 }

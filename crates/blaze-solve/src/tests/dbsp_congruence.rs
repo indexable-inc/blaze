@@ -12,7 +12,7 @@ use blaze_sim::{Broken, Config, Tape, check, controls};
 use crate::canon::Canon;
 use crate::congruence::{CongruenceError, CongruencePlant, CongruenceTable};
 use crate::dbsp_impls::{
-    DbspPlant, DbspSolverState, GoalDepKey, ImplChange, ImplKey, ImplRow, SelfHeadKey, ZSet, bilinear_join,
+    DbspPlant, DbspSolverState, GoalDepKey, ImplChange, ImplKey, ImplRow, SelfHeadKey, ZSet, ZSetError, bilinear_join,
 };
 use crate::eval::CanonicalTermId;
 use crate::facts::{Ask, ImplPolarity, Question, Read};
@@ -568,6 +568,42 @@ fn stale_non_impl_read_is_replaced_in_the_shared_cache() -> Result<(), Broke> {
         hit == expected && after.frames == recomputed.frames && after.shared_hits == recomputed.shared_hits + 1,
         || format!("the fresh result did not replace the stale entry: {recomputed:?} -> {after:?}"),
     )
+}
+
+#[test]
+fn impl_delta_reports_first_conflict_in_input_order() -> Result<(), Broke> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut state = DbspSolverState::new_in(blaze_own::testing::heap().shared());
+    let mut edits: Vec<_> = (0..32u128).map(|id| ImplChange {
+        trait_id: Def(100),
+        head: SelfHeadKey(Shape::Bool),
+        row: ImplRow {
+            impl_def: Def(id),
+            shape: Shape::Bool,
+            polarity: ImplPolarity::Positive,
+            header_digest: 0,
+            fingerprint: [0; WIDTH],
+        },
+        weight: 1,
+    }).collect();
+    state.apply_impl_delta(&edits).map_err(harness)?.drop_with(alloc);
+    let before = state.stats();
+    for edit in &mut edits {
+        edit.row.header_digest = 1;
+    }
+    for _ in 0..edits.len() {
+        let expected = edits[0].row.impl_def;
+        match state.apply_impl_delta(&edits) {
+            Err(err) => assert_eq!(err, ZSetError::ConflictingImplRows { impl_def: expected }),
+            Ok(invalidated) => {
+                invalidated.drop_with(alloc);
+                return Err(Broke::Oracle(Invariant::Other("accepted conflicting impl rows".into())));
+            }
+        }
+        assert_eq!(state.stats(), before);
+        edits.rotate_left(1);
+    }
+    Ok(())
 }
 
 #[test]

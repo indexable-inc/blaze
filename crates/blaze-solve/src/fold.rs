@@ -471,8 +471,8 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
 /// How a portable term's generic parameters are instantiated.
 #[derive(Clone, Copy)]
 pub struct Inst<'i> {
-    /// Lifetime arguments first, then type and const arguments. In a trait
-    /// reference `Self` precedes both groups and occupies type slot zero.
+    /// Each declaration contributes lifetimes, then type and const arguments.
+    /// Trait Self occupies type slot zero. A GAT appends another declaration.
     pub args: &'i [Ty],
     /// A variable of the enclosing binder becomes `bound[i]` at any depth (empty: kept as is).
     pub bound: &'i [Ty],
@@ -485,6 +485,66 @@ pub fn import<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, p: Portable<'_>, root: T
     import_at(tys, s, p, root, inst, core::panic::Location::caller())
 }
 
+/// Lifetime prefix of an ordered argument block (excluding a trait Self).
+/// A missing portable row must not be interpreted as a type argument.
+pub(crate) fn region_prefix(len: u32, kind: impl Fn(u32) -> Option<TyKind>) -> Option<u32> {
+    if len == 0 || !is_region(kind(0)?) {
+        return Some(0);
+    }
+    let mut lo = 1;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if is_region(kind(mid)?) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
+}
+
+/// Resolve each ordinal in constant time, even when a GAT adds another
+/// lifetime block after its parent's types. Already grouped arguments borrow
+/// the caller's storage. Only interleaved blocks need a stable partition.
+#[derive(Clone, Copy)]
+struct ImportArgs<'i> {
+    regions: &'i [Ty],
+    values: &'i [Ty],
+    bound: &'i [Ty],
+}
+
+fn import_args<'i, T: Tys>(
+    tys: &T, inst: Inst<'i>, ordered: &'i mut Vec<Ty, Alloc<'_>>,
+) -> Result<ImportArgs<'i>, SolveError> {
+    let args = inst.args;
+    if args.len() > MAX_WALK {
+        return Err(SolveError::Limit(Limit::Walk));
+    }
+    let mut count = 0;
+    let mut mixed = false;
+    for (i, &arg) in args.iter().enumerate() {
+        if is_region(tys.kind(arg)) {
+            mixed |= count != i;
+            count += 1;
+        }
+    }
+    let grouped = if mixed {
+        ordered.resize(args.len(), Ty::NONE);
+        let (mut r, mut v) = (0, count);
+        for &arg in args {
+            let j = if is_region(tys.kind(arg)) { &mut r } else { &mut v };
+            ordered[*j] = arg;
+            *j += 1;
+        }
+        &ordered[..]
+    } else {
+        args
+    };
+    let (regions, values) = grouped.split_at(count);
+    Ok(ImportArgs { regions, values, bound: inst.bound })
+}
+
 /// Evaluates a 0-child portable node `k` at binder depth `depth`.
 #[inline]
 fn import_zero_arity<T: Tys>(
@@ -492,7 +552,7 @@ fn import_zero_arity<T: Tys>(
     s: &mut Scratch<'_>,
     k: TyKind,
     depth: u32,
-    inst: Inst<'_>,
+    inst: ImportArgs<'_>,
     at: &'static core::panic::Location<'static>,
 ) -> Result<Ty, SolveError> {
     let missing = |index, args| SolveError::Malformed(Malformed::Param {
@@ -503,21 +563,8 @@ fn import_zero_arity<T: Tys>(
         return Err(SolveError::Malformed(Malformed::Pred { at, goal: None, asked_by: None }));
     }
     if let TyKind::Param(i) | TyKind::ConstParam(i) | TyKind::ReParam(i) = k {
-        // Lifetimes have an independent ordinal space. Only trait references
-        // can have a leading non-region before the lifetime block (Self).
-        let region = |&arg: &Ty| is_region(tys.kind(arg));
-        let args = inst.args;
-        let start = usize::from(args.first().is_some_and(|arg| !region(arg)));
-        let tail = &args[start..];
-        let count = if tail.first().is_some_and(&region) { tail.partition_point(region) } else { 0 };
-        let index = i as usize;
-        let arg = if is_region(k) {
-            *tail[..count].get(index).ok_or_else(|| missing(i, count as u32))?
-        } else if index < start {
-            args[index]
-        } else {
-            *tail[count..].get(index - start).ok_or_else(|| missing(i, (args.len() - count) as u32))?
-        };
+        let slots = if is_region(k) { inst.regions } else { inst.values };
+        let arg = *slots.get(i as usize).ok_or_else(|| missing(i, slots.len() as u32))?;
         let actual = tys.kind(arg);
         if actual != TyKind::Error && argument_sort(actual) != argument_sort(k) {
             return Err(SolveError::Malformed(Malformed::Sort {
@@ -554,7 +601,7 @@ fn import_leaf<T: Tys>(
     tys: &mut T,
     s: &mut Scratch<'_>,
     k: TyKind,
-    inst: Inst<'_>,
+    inst: ImportArgs<'_>,
     at: &'static core::panic::Location<'static>,
 ) -> Option<Result<Ty, SolveError>> {
     if arity(children(k)) != 0 {
@@ -581,6 +628,8 @@ pub fn import_at<T: Tys>(
     if root.0 >= len {
         return Err(SolveError::Malformed(Malformed::PortableIndex { node: root.0, len }));
     }
+    let mut ordered = Vec::new_in(*s.work.allocator());
+    let inst = import_args(tys, inst, &mut ordered)?;
     if let Some(r) = import_leaf(tys, s, p.nodes[root.0 as usize], inst, at) {
         return r;
     }
@@ -613,6 +662,8 @@ pub fn import_slice<T: Tys>(
         }));
     }
     let wb = s.work.len();
+    let mut ordered = Vec::new_in(*s.work.allocator());
+    let inst = import_args(tys, inst, &mut ordered)?;
     let mut memo_started = false;
     let r = import_slice_inner(tys, s, p, roots, inst, out, at, &mut memo_started);
     s.work.truncate(wb);
@@ -627,7 +678,7 @@ fn import_slice_inner<T: Tys>(
     s: &mut Scratch<'_>,
     p: Portable<'_>,
     roots: &[Ty],
-    inst: Inst<'_>,
+    inst: ImportArgs<'_>,
     out: &mut [Ty],
     at: &'static core::panic::Location<'static>,
     memo_started: &mut bool,
@@ -697,7 +748,7 @@ fn import_walk<T: Tys>(
     s: &mut Scratch<'_>,
     p: Portable<'_>,
     root: Ty,
-    inst: Inst<'_>,
+    inst: ImportArgs<'_>,
     at: &'static core::panic::Location<'static>,
 ) -> Result<Ty, SolveError> {
     // Every node's list is checked to lie inside `p.lists` (below, `PortableIndex`) before any
@@ -718,7 +769,7 @@ fn import_walk<T: Tys>(
         let next_depth = child_depth(k, depth)?;
         if exit == 0 {
             if let Children::List(l) | Children::ListThen(l, _) = c {
-                if (l.start as usize).checked_add(l.len as usize).is_none_or(|end| end > p.lists.len()) {
+                if (l.start as usize).checked_add(l.len as usize).map_or(true, |end| end > p.lists.len()) {
                     return Err(SolveError::Malformed(Malformed::PortableIndex {
                         node: l.start,
                         len: p.lists.len() as u32,
