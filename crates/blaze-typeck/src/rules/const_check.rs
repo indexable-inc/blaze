@@ -211,14 +211,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.body.blaze_edition.is_some_and(edition::BlazeEdition::forces_explicit_effects) {
             let row = self.reads.fn_effect_row(callee)?;
             let caps = self.reads.fn_using_caps(callee)?;
+            let base = row.unwrap_or(EffectRow::PURE).base();
             // Either summary can disprove purity alone. An open row can acquire
             // effects at instantiation even when its base is empty.
             if matches!(row, Some(EffectRow::Poly { .. }))
                 || !evaluate_const_call_purity(
                     true,
                     declared,
-                    row.map_or(0, |r| r.base().intrinsic_only().bits()),
-                    caps.unwrap_or(ConstUsingCaps::EMPTY),
+                    base.ctfe_blocking_effects().bits(),
+                    super::effect_row::const_using_caps(base, caps.unwrap_or(ConstUsingCaps::EMPTY)),
                 ).is_allowed()
             {
                 self.diag(DiagCode::ConstCallImpure, At::Expr(e), about);

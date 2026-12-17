@@ -401,6 +401,31 @@ fn pure_trait_and_inherent_string_parsing_need_no_const_qualifier() {
 }
 
 #[test]
+fn const_checks_packed_authority_even_with_an_empty_using_clause() {
+    for (packed, allowed) in [
+        (EffectSet::ALLOC, true),
+        (EffectSet::FS, false),
+        (EffectSet::NET, false),
+        (EffectSet::ALLOC.union(EffectSet::NET), false),
+    ] {
+        let mut env = base_world();
+        let row = EffectRow::concrete(packed);
+        // Satisfy ordinary effect inclusion so only the CTFE gate can reject the call.
+        env.fx.set_effect_row(env.const_item, row);
+        env.fx.set_effect_row(env.non_const, row);
+        env.fx.set_using_caps(env.non_const, ConstUsingCaps::EMPTY);
+        env.fx.finish();
+        let mut b = Bb::new();
+        b.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+        let path = b.path(&["non_const"]);
+        let call = b.call(path, &[]);
+        let c = check_body(&env.fx, &b, env.const_item, call, Plant::None, InferPlant::None);
+        let expected = (!allowed).then_some(DiagCode::ConstCallImpure);
+        assert!(c.diags.iter().map(|d| d.code).eq(expected), "{packed:?}: {:?}", c.diags);
+    }
+}
+
+#[test]
 fn const_rejects_intrinsic_effects_unresolved_rows_and_host_authority() {
     for (row, caps) in [
         (Some(EffectRow::concrete(EffectSet::STATE)), None),

@@ -62,32 +62,7 @@ mod marks;
 mod message;
 pub mod pgo;
 mod redundant_auto_derive;
-// Compose both token streams at the crate boundary so source and ZIR use
-// the same walk, candidate filtering and scratch buffers.
-#[path = "."]
-mod dispatch {
-    pub(crate) mod rules;
-}
-mod rules {
-    pub use crate::dispatch::rules::{FileMarks, TEMPLATE_BASE, kind_of};
-    pub(crate) use crate::dispatch::rules::{
-        BOUND_ROOT, HOST_GLUE, INHERITED_LOCAL_TRUST, Kind, MODULES, Module, SPELLING_TABLE, Sink,
-        View, WIRE_CODEC_IMPL, WrapperLocals, ad_hoc_const_or_safe_prefix, alloc_in_loop, by_template,
-        capability_shadowed, clone_in_loop, collect_then_iter, compile_in_loop, core_assert_eq,
-        decl_ident, discarded_error, edition_token, edition_unit, find_fn_parts, find_loop_body_open,
-        fmt_idiom, fn_has_gpu_attr,
-        freestanding_bound, func_scan, host_target_fact, incomplete_key_hash_destructure,
-        indexed_slice_loop, inherited_safety, item_terminator, lossy_io_in_digest, lossy_map_err,
-        macro_input_end, module, nested_item_end, no_expect_many_args, parallel_buckets, parallel_maps,
-        path_by_spelling, path_end, pointer_chasing_collection, prefer_bstd_battery,
-        prefer_expect_over_allow, query_option, scope_track, shared_lock, show, silent_store_error_drop,
-        string_dispatch, swallowed_error_cause, thread_bound_cache, unchecked_slice_copy_cast,
-        zip_truncating,
-    };
-    #[cfg(test)]
-    pub(crate) use crate::dispatch::rules::tests;
-    pub(crate) use crate::large_result::{Stream, record_cost};
-}
+mod rules;
 pub mod scan;
 mod sequences;
 mod units;

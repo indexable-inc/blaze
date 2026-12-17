@@ -35,7 +35,7 @@
     "notes": "Clean live impl/lang-item lookup layer over blaze-surface records, consumed by blaze-ladder and blaze-bootstrap."
   },
   "conclusions": [
-    "H442 The only expect calls are inside a cfg(test) closure-row test. PR #4274 changed no source API here. No static edition blockers found.",
+    "H563b removed expect calls in the closure-row test and integration tests. Generated rows and record reads propagate errors. Static review only.",
     "All 3 source files audited and cleared of P0/P1 defects; candidate iteration remains lazy and terminates on errors (#3914).",
     "H249 (#4127) replaced Stage-0-incompatible is_none_or in lib.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) 6-rule safe-by-default & zero-prod-panic compliance sweep verified clean across src/** (static review only; no local compilation/tests per Horde directive).",

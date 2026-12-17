@@ -70,7 +70,7 @@ fn checked_closure<'a>(
 
 #[cfg(test)]
 #[test]
-fn closure_rejects_an_index_past_the_graph() {
+fn closure_rejects_an_index_past_the_graph() -> Result<(), GraphError> {
     let alloc = blaze_own::testing::heap().alloc();
     let input = CrateInput {
         key: blaze_id::CrateItemKey(blaze_id::ContentId([1; 32])),
@@ -78,14 +78,13 @@ fn closure_rejects_an_index_past_the_graph() {
         flags: CrateFlags::NONE,
         deps: &[],
     };
-    let bytes = build_crate_graph(&[input], alloc).expect("one crate");
+    let bytes = build_crate_graph(&[input], alloc)?;
     let aligned = blaze_format::AlignedIn::copy_from(&bytes, alloc);
-    let graph = CrateGraphView::read(&aligned).expect("valid graph");
-    assert_eq!(checked_closure(&graph, CrateIndex::of_bit(0)).expect("own row"), &[1u64]);
-    assert!(matches!(
-        checked_closure(&graph, CrateIndex::of_bit(1)),
-        Err(blaze_format::FormatError::Invalid { .. })
-    ));
+    let graph = CrateGraphView::read(&aligned);
+    let row = |bit| graph.clone().and_then(|view| checked_closure(&view, CrateIndex::of_bit(bit)));
+    assert_eq!(row(0), Ok(&[1u64][..]));
+    assert!(matches!(row(1), Err(blaze_format::FormatError::Invalid { .. })));
+    Ok(())
 }
 
 // The records themselves, and their builders and views, are blaze-surface's (one home per

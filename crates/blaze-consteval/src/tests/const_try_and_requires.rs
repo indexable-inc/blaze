@@ -207,6 +207,8 @@ fn ordinary_const_fn_still_calls_from_residual() {
 fn explicit_effects_gate_const_fn_calls() -> Result<(), String> {
     for (effects, caps) in [
         (EffectSet::PURE, ConstUsingCaps::FS),
+        (EffectSet::FS, ConstUsingCaps::EMPTY),
+        (EffectSet::NET, ConstUsingCaps::EMPTY),
         (EffectSet::STATE, ConstUsingCaps::EMPTY),
     ] {
         let mut w = World::new();
@@ -225,6 +227,11 @@ fn edition_effects_and_authority_gate_unmarked_calls() -> Result<(), String> {
     for (edition, effects, caps, allowed) in [
         (Some(BlazeEdition::Blaze2026_11), EffectSet::PURE, ConstUsingCaps::EMPTY, true),
         (Some(BlazeEdition::Blaze2026_11), EffectSet::PURE, ConstUsingCaps::ALLOC, true),
+        (Some(BlazeEdition::Blaze2026_11), EffectSet::ALLOC, ConstUsingCaps::ALLOC, true),
+        (Some(BlazeEdition::Blaze2026_11), EffectSet::FS, ConstUsingCaps::EMPTY, false),
+        (Some(BlazeEdition::Blaze2026_11), EffectSet::NET, ConstUsingCaps::EMPTY, false),
+        (Some(BlazeEdition::Blaze2026_11), EffectSet::ALLOC, ConstUsingCaps::FS, false),
+        (Some(BlazeEdition::Blaze2026_11), EffectSet::ALLOC.union(EffectSet::PANIC), ConstUsingCaps::ALLOC, false),
         (Some(BlazeEdition::Blaze2026_11), EffectSet::PURE, ConstUsingCaps::FS, false),
         (Some(BlazeEdition::Blaze2026_11), EffectSet::STATE, ConstUsingCaps::EMPTY, false),
         (None, EffectSet::PURE, ConstUsingCaps::EMPTY, false),

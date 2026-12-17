@@ -660,7 +660,7 @@ fn run<'a>(
         (false, true) => pass.walk::<false, true>(false, wave1),
         (true, true) => pass.walk::<true, true>(false, wave1),
     }
-    crate::rules::record_cost(rules, unit.scope, &mut pass.cost);
+    crate::large_result::record_cost(rules, unit.scope, &mut pass.cost);
     let test_at_end = pass.test_at(low_u32(unit.text.len().saturating_sub(1)));
     let from = count(out.list.len())?;
     with alloc = out.allocator() { pass.emit(out.columns_mut())?; }
@@ -1668,7 +1668,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             && !self.scope.marks.has(crate::rules::SPELLING_TABLE);
         let run_fmt_idiom = !self.scope.in_fmt_impl && self.rules.runs(Rule::FmtIdiom);
         let run_battery = self.rules.runs(Rule::PreferBstdBattery);
-        let run_module_stream = !top_level_imports && crate::rules::Stream::enabled(self.rules);
+        let run_module_stream = !top_level_imports && crate::large_result::Stream::enabled(self.rules);
         let read_impl_bounds = !top_level_imports && (self.has_holes || self.rules.runs(Rule::UncheckedSliceCopyCast));
         let run_edition = !top_level_imports && self.scope.blaze_edition
             && self.rules.runs_any(RuleSet::BLAZE_EDITION_ONLY_MASK);
@@ -1678,7 +1678,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         } else {
             crate::rules::WrapperLocals::new()
         };
-        let mut module_stream = crate::rules::Stream::new(self.saw, (run_module_stream && n != 0).then_some(self.rules));
+        let mut module_stream = crate::large_result::Stream::new(self.saw, (run_module_stream && n != 0).then_some(self.rules));
         let read_symbols = self.rules.runs(Rule::UncheckedSymbolUnderscoreStrip);
         // A const argument before an impl body can itself contain another impl.
         let mut pending_impls = Vec::new();
