@@ -9,7 +9,7 @@ use crate::system::Event;
 use crate::{ScriptString, WorldRef};
 use blaze_data::Value;
 use blaze_ecs::Entity as EcsEntity;
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
 use blaze_text::{Put, Show, Shown, Writes};
 use core::fmt;
 use hyperion_layout::layout::{EnumKind, Form, Prim, Recipe};
@@ -28,9 +28,42 @@ pub enum MemberError {
     NotANumber,
 }
 
+// Put is infallible. Keep the first allocation error and never expose partial JSON.
+struct JsonOutput<'a> {
+    alloc: Alloc<'a>,
+    text: cap::String,
+    status: Result<(), AllocFailure>,
+}
+
+impl<'a> JsonOutput<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self { alloc, text: cap::String::new(), status: Ok(()) }
+    }
+
+    fn finish(mut self) -> Result<cap::String, AllocFailure> {
+        self.status?;
+        Ok(replace_linear(&mut self.text, cap::String::new()))
+    }
+}
+
+impl Put for JsonOutput<'_> {
+    fn put_str(&mut self, s: &str) {
+        if self.status.is_ok() {
+            self.status = with alloc = self.alloc { self.text.try_push_str(s) };
+        }
+    }
+}
+
+impl Drop for JsonOutput<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.text, cap::String::new()).drop_with(self.alloc);
+    }
+}
+
 /// Errors returned by reflection & JSON query/edit helpers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReflectError<'s> {
+    Allocation(AllocFailure),
     NulInQuery { expr: &'s str },
     Query { expr: &'s str },
     QueryRows { expr: &'s str },
@@ -48,6 +81,11 @@ pub enum ReflectError<'s> {
 impl Show for ReflectError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
+            ReflectError::Allocation(cause) => {
+                if fmt::write(&mut FmtPut(out), format_args!("{cause}")).is_err() {
+                    out.str("JSON allocation failed");
+                }
+            }
             ReflectError::NulInQuery { expr } => _ = out.str("query ").debug(expr).str(" holds a NUL byte"),
             ReflectError::Query { expr } => _ = out.str("invalid query expression ").debug(expr),
             ReflectError::QueryRows { expr } => _ = out.str("failed to serialize rows for query ").debug(expr),
@@ -83,6 +121,9 @@ impl fmt::Display for ReflectError<'_> {
 
 impl core::error::Error for ReflectError<'_> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::Allocation(cause) = self {
+            return Some(cause);
+        }
         if let Self::InvalidJson { cause, .. } = self {
             return Some(cause);
         }
@@ -646,10 +687,10 @@ impl WorldRef<'_> {
 
     /// [`schema_json_into`](Self::schema_json_into) returned as a string in `alloc`.
     #[must_use]
-    pub fn schema_json_in<'a>(self, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
-        let mut out = OwnString::new_in(alloc);
+    pub fn schema_json_in(self, alloc: Alloc<'_>) -> Result<cap::String, AllocFailure> {
+        let mut out = JsonOutput::new(alloc);
         self.schema_json_into(&mut out, alloc);
-        out
+        out.finish()
     }
 
     /// Whether component `name` is marked host-owned ([`HOST_OWNED`]).
@@ -664,14 +705,14 @@ impl WorldRef<'_> {
 
     /// Components whose metadata lacks a proof for reading or patching values.
     #[must_use]
-    pub fn reflection_gaps_in<'a>(self, alloc: Alloc<'a>) -> OwnVec<OwnString<Alloc<'a>>, Alloc<'a>> {
-        let mut gaps = OwnVec::new_in(alloc);
+    pub fn reflection_gaps_in(self) -> Result<cap::Vec<&'static str>, AllocFailure> using alloc: Alloc<'_> {
+        let mut gaps = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(alloc));
         for entry in &self.core.borrow().comps {
             if entry.size != 0 && !entry.layout_proven {
-                gaps.push(OwnString::from_str_in(entry.name, alloc));
+                gaps.try_push(entry.name).map_err(|refused| refused.why)?;
             }
         }
-        gaps
+        Ok(LinearGuard::dismiss(gaps))
     }
 
     /// Evaluate a comma-separated ECS query expression and serialize matching rows as JSON.
@@ -680,7 +721,7 @@ impl WorldRef<'_> {
         self,
         expr: &'s str,
         alloc: Alloc<'a>,
-    ) -> Result<OwnString<Alloc<'a>>, ReflectError<'s>> {
+    ) -> Result<cap::String, ReflectError<'s>> {
         if expr.as_bytes().contains(&0) {
             return Err(ReflectError::NulInQuery { expr });
         }
@@ -707,7 +748,7 @@ impl WorldRef<'_> {
             }
         }
         let entities = core.query_entities(&fetched, &filters);
-        let mut out = OwnString::new_in(alloc);
+        let mut out = JsonOutput::new(alloc);
         out.str("{\"results\":[");
         for (i, &e) in entities.iter().enumerate() {
             if i > 0 {
@@ -718,15 +759,16 @@ impl WorldRef<'_> {
             out.json_str(&name);
             if let Some(parent) = core.parent_of(e) {
                 out.str(",\"parent\":");
-                let mut pbuf = OwnString::new_in(alloc);
+                let mut pbuf = JsonOutput::new(alloc);
                 core.entity_path_into(parent, &mut pbuf);
-                out.json_str(pbuf.as_str());
+                pbuf.status.map_err(ReflectError::Allocation)?;
+                out.json_str(pbuf.text.as_str());
             }
             out.str(",\"id\":").int(e.raw());
             out.str("}");
         }
         out.str("]}");
-        Ok(out)
+        out.finish().map_err(ReflectError::Allocation)
     }
 
     /// Serialize entity `path` (`hn.Theme.card`) and its owned + inherited components as JSON.
@@ -735,20 +777,21 @@ impl WorldRef<'_> {
         self,
         path: &'s str,
         alloc: Alloc<'a>,
-    ) -> Result<OwnString<Alloc<'a>>, ReflectError<'s>> {
+    ) -> Result<cap::String, ReflectError<'s>> {
         let core = self.core.borrow();
         let Some(e) = core.lookup_path(path) else {
             return Err(ReflectError::NoEntity { path });
         };
-        let mut out = OwnString::new_in(alloc);
+        let mut out = JsonOutput::new(alloc);
         out.str("{\"name\":");
         let name = core.entity_name(e);
         out.json_str(&name);
         if let Some(parent) = core.parent_of(e) {
             out.str(",\"parent\":");
-            let mut pbuf = OwnString::new_in(alloc);
+            let mut pbuf = JsonOutput::new(alloc);
             core.entity_path_into(parent, &mut pbuf);
-            out.json_str(pbuf.as_str());
+            pbuf.status.map_err(ReflectError::Allocation)?;
+            out.json_str(pbuf.text.as_str());
         }
         out.str(",\"components\":{");
         let mut first = true;
@@ -776,7 +819,7 @@ impl WorldRef<'_> {
             }
         }
         out.str("}}");
-        Ok(out)
+        out.finish().map_err(ReflectError::Allocation)
     }
 
     /// Patch `component` on entity `path` from JSON and return its updated JSON representation.
@@ -787,7 +830,7 @@ impl WorldRef<'_> {
         component: &'s str,
         json: &'s str,
         alloc: Alloc<'a>,
-    ) -> Result<OwnString<Alloc<'a>>, ReflectError<'s>> {
+    ) -> Result<cap::String, ReflectError<'s>> {
         if json.as_bytes().contains(&0) {
             return Err(ReflectError::NulInValue { json });
         }
@@ -834,7 +877,7 @@ impl WorldRef<'_> {
             if !ok {
                 return Err(ReflectError::DoesNotFit { component, json });
             }
-            let mut out = OwnString::new_in(alloc);
+            let mut out = JsonOutput::new(alloc);
             // SAFETY: the same guard holds the valid patched value in place.
             unsafe { write_recipe_value(recipe, ptr, &mut out) };
             (ent, cid, comp_entity, out)
@@ -846,29 +889,29 @@ impl WorldRef<'_> {
             ResolvedId::Component { cid, entity: comp_entity },
             None,
         );
-        Ok(out)
+        out.finish().map_err(ReflectError::Allocation)
     }
 
     /// Type schema JSON of component `name`, if registered.
     #[cfg(feature = "json")]
     #[must_use]
-    pub fn type_info_json_in<'a>(self, name: &str, alloc: Alloc<'a>) -> Option<OwnString<Alloc<'a>>> {
+    pub fn type_info_json_in<'a>(self, name: &str, alloc: Alloc<'a>) -> Option<Result<cap::String, AllocFailure>> {
         let core = self.core.borrow();
         let &idx = core.comps_by_name.get(name)?;
         let c = core.comps.get(idx)?;
-        let mut out = OwnString::new_in(alloc);
+        let mut out = JsonOutput::new(alloc);
         if c.size == 0 {
             out.str("null");
         } else {
             write_recipe_schema(c.recipe, &mut out);
         }
-        Some(out)
+        Some(out.finish())
     }
 
     /// Read scene variable `path` (`tone_term_ground`, `tone_accent`, etc.) as JSON in `alloc`.
     #[cfg(feature = "json")]
     #[must_use]
-    pub fn var_json_in<'s>(self, path: &str, alloc: Alloc<'s>) -> Option<OwnString<Alloc<'s>>> {
+    pub fn var_json_in<'s>(self, path: &str, alloc: Alloc<'s>) -> Option<Result<cap::String, AllocFailure>> {
         let core = self.core.borrow();
         let entry = core.vars.get(path)?;
         if !entry.layout_proven {
@@ -878,11 +921,11 @@ impl WorldRef<'_> {
         if ptr.is_null() {
             return None;
         }
-        let mut out = OwnString::new_in(alloc);
+        let mut out = JsonOutput::new(alloc);
         // SAFETY: the entry's typed downcast and proven recipe agree. The
         // shared guard keeps the variable in place throughout serialization.
         unsafe { write_recipe_value(entry.recipe, ptr, &mut out) };
-        Some(out)
+        Some(out.finish())
     }
 
     /// Patch/set mutable scene variable `path` from JSON and notify all `on_var_changed` listeners.

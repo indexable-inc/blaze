@@ -277,14 +277,14 @@ mod tests {
     use super::*;
     use blaze_own::testing::TestHeap;
     use blaze_own::String;
-    use crate::extensions::Scratch;
+    use harness_proto::OwnedVec;
 
     fn key(kind: KeyKind, code: u16, chars: &str, unmod: &str) -> Key<TestHeap> {
         Key { kind, code, chars: String::from_str_in(chars, TestHeap), unmod: String::from_str_in(unmod, TestHeap), mods: 0 }
     }
 
-    fn all(k: &Key<TestHeap>) -> Scratch<Fields, TestHeap> {
-        let mut fields = Scratch::new(TestHeap);
+    fn all(k: &Key<TestHeap>) -> OwnedVec<Fields, TestHeap> {
+        let mut fields = OwnedVec::new_in(TestHeap);
         fields.extend(events(k).unwrap());
         fields
     }

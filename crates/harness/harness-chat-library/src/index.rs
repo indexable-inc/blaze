@@ -10,7 +10,8 @@ use core::num::TryFromIntError;
 use core::time::Duration;
 
 use blaze_hash::{HashMap, HashSet};
-use blaze_own::{DropWith, Erased, String, Vec, cap, replace_linear};
+use blaze_own::{DropWith, Erased, String, cap, replace_linear};
+use harness_proto::OwnedVec;
 use blaze_text::{Put, Show, Writes, text_in};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -612,10 +613,10 @@ impl<A: Allocator + Copy> Index<A> {
     ///
     /// # Errors
     /// A query past its length limit, SQLite refusing, or a stored record that is no session.
-    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit<A>, A>, IndexError<A>> {
+    pub fn search(&self, query: &str, limit: usize) -> Result<OwnedVec<Hit<A>, A>, IndexError<A>> {
         let alloc = self.alloc;
         if limit == 0 {
-            return Ok(Vec::new_in(alloc));
+            return Ok(OwnedVec::new_in(alloc));
         }
         if query.chars().count() > MAX_QUERY_CHARS {
             return Err(fail(&self.path, IndexWhy::QueryTooLong { most: MAX_QUERY_CHARS }));
@@ -623,7 +624,7 @@ impl<A: Allocator + Copy> Index<A> {
         let limit = limit.min(MAX_HITS);
         let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let query = fold_in(query.trim(), alloc);
-        let mut out = Vec::with_capacity_in(limit, alloc); // returned search result page
+        let mut out = OwnedVec::with_capacity_in(limit, alloc); // returned search result page
         let mut seen: HashSet<String<A>, A> = HashSet::new_in(alloc); // one page's keys, preserving SQL rank across stages
         let error = |e: Sql| fail(&self.path, IndexWhy::Sql { doing: Doing::Search, error: e });
         if query.is_empty() {
@@ -684,7 +685,7 @@ impl<A: Allocator + Copy> Index<A> {
     }
 
     /// A result row (session record, excerpt) onto the page, unless its conversation is on it already.
-    fn append_hit(&self, out: &mut Vec<Hit<A>, A>, seen: &mut HashSet<String<A>, A>, r: &rusqlite::Row<'_>) -> Result<(), IndexError<A>> {
+    fn append_hit(&self, out: &mut OwnedVec<Hit<A>, A>, seen: &mut HashSet<String<A>, A>, r: &rusqlite::Row<'_>) -> Result<(), IndexError<A>> {
         let alloc = self.alloc;
         let error = |e: Sql| fail(&self.path, IndexWhy::Sql { doing: Doing::Search, error: e });
         let bytes = r.get_ref(0).and_then(|v| v.as_blob().map_err(rusqlite::Error::from)).map_err(|e| error(e.into()))?;

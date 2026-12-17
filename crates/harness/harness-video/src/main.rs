@@ -37,7 +37,7 @@ mod scene;
 use std::path::Path;
 
 #[cfg(target_os = "macos")]
-use blaze_own::{Alloc, DropWith, String as OwnString, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap, replace_linear};
 #[cfg(target_os = "macos")]
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes, show_with};
 #[cfg(target_os = "macos")]
@@ -101,7 +101,33 @@ pub struct Video {
 
 /// The heap's text, for the paths an error names.
 #[cfg(target_os = "macos")]
-type Text = OwnString<Alloc<'static>>;
+struct Text {
+    value: cap::String,
+    heap: Alloc<'static>,
+}
+
+#[cfg(target_os = "macos")]
+fn diagnostic(
+    heap: Alloc<'static>,
+    write: impl for<'o, 's, 'a> FnOnce(&'o mut blaze_text::put::TextSink<'s, 'a>) -> &'o mut blaze_text::put::TextSink<'s, 'a>,
+) -> Text {
+    let value = with alloc = heap { blaze_text::frame_text_in(write) };
+    Text { value, heap }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Text {
+    fn drop(&mut self) {
+        replace_linear(&mut self.value, cap::String::new()).drop_with(self.heap);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Show for Text {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str(self.value.as_str());
+    }
+}
 
 /// A scene query or diagnostic can outlive the scope that collected it on an error.
 /// Keep its heap grant for teardown on both success and early return.
@@ -161,6 +187,8 @@ enum VideoError<'a> {
     /// A file could not be written at `path`.
     Write { path: Text, why: WriteWhy },
     Cleanup { out: &'a str, failed: Option<Text>, why: WalkError<core::convert::Infallible> },
+    Pixels { path: Text, why: AllocFailure },
+    PaintedNodes(AllocFailure),
     Png { path: Text, why: ImageError },
     NoMetal,
     /// The renderer could not be made on the device: a shader, a brand mark or a Metal object.
@@ -221,6 +249,7 @@ impl Show for VideoError<'_> {
             VideoError::Usage => _ = out.str(USAGE),
             VideoError::BadTime { arg } => _ = out.debug(*arg).str(": expected finite seconds, AT >= 0 or EVERY > 0"),
             VideoError::App { why } => _ = out.str(why),
+            VideoError::PaintedNodes(why) => _ = out.str("collecting painted nodes: ").put_display(why),
             VideoError::NoVideo { scene } => {
                 out.str(scene).str(": no entity has a Video (the root node of the frame carries one)");
             }
@@ -276,6 +305,7 @@ impl Show for VideoError<'_> {
                 }
                 out.str(", but removing the staging directory failed: ").put_display(why);
             }
+            VideoError::Pixels { path, why } => _ = out.show(path).str(": allocating PNG pixels: ").put_display(why),
             VideoError::Png { path, why } => _ = out.show(path).str(": ").put_display(why),
             VideoError::NoMetal => _ = out.str("no Metal device"),
             VideoError::Renderer(e) => _ = out.show(e),
@@ -326,7 +356,7 @@ impl Stage {
         let mut paths = Scratch::new(alloc);
         let mut found = None;
         world.new_query::<&Video>().each_entity(|e, v| {
-            paths.push(blaze_text::text_in(alloc, |o| o.show(&e.path())));
+            paths.push(diagnostic(alloc, |o| o.show(&e.path())));
             found = Some((*e.id(), *v));
         });
         if paths.values.len() > 1 {
@@ -376,7 +406,7 @@ impl Stage {
         let mut paths = Scratch::new(alloc);
         let mut found = None;
         self.world.new_query::<&BlazeMark>().each_entity(|e, m| {
-            paths.push(blaze_text::text_in(alloc, |o| o.show(&e.path())));
+            paths.push(diagnostic(alloc, |o| o.show(&e.path())));
             found = Some(*m);
         });
         // Each glyph that arrives (a `GlyphsIn`) rings as it does, in time order.
@@ -407,11 +437,11 @@ impl Stage {
             }
             if [o.at, dur, amp, freq].iter().any(|v| !v.is_finite() || *v < 0.0)
                 || !(-1.0..=1.0).contains(&pos) || !sweep.is_finite() {
-                bad = Some(VideoError::BadSound { path: blaze_text::text_in(alloc, |o| o.show(&e.path())), at: o.at, dur, freq, amp, pos, sweep });
+                bad = Some(VideoError::BadSound { path: diagnostic(alloc, |o| o.show(&e.path())), at: o.at, dur, freq, amp, pos, sweep });
                 return;
             }
             if s.voice == Voice::Fire && dur > fire_limit {
-                bad = Some(VideoError::FireTooLong { path: blaze_text::text_in(alloc, |o| o.show(&e.path())), dur, limit: fire_limit });
+                bad = Some(VideoError::FireTooLong { path: diagnostic(alloc, |o| o.show(&e.path())), dur, limit: fire_limit });
                 return;
             }
             let voice = match s.voice {
@@ -423,13 +453,13 @@ impl Stage {
                 Voice::Whoosh => V::Whoosh,
                 Voice::Fire => V::Fire,
             };
-            notes.push((blaze_text::text_in(alloc, |o| o.show(&e.path())), Note { voice, at: o.at, dur, freq, amp, pan: pos, sweep }));
+            notes.push((diagnostic(alloc, |o| o.show(&e.path())), Note { voice, at: o.at, dur, freq, amp, pan: pos, sweep }));
         });
         if let Some(err) = bad {
             return Err(err);
         }
         // Paths are unique, so (time, path) is a total order and an unstable sort gives the same mix every run.
-        notes.values.as_mut_slice().sort_unstable_by(|a, b| a.1.at.total_cmp(&b.1.at).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+        notes.values.as_mut_slice().sort_unstable_by(|a, b| a.1.at.total_cmp(&b.1.at).then_with(|| a.0.value.as_str().cmp(b.0.value.as_str())));
         let mut played = Scratch {
             values: with alloc = alloc { cap::Vec::with_capacity(notes.values.len().min(4096)) },
             alloc,
@@ -441,7 +471,7 @@ impl Stage {
         if paths.values.len() > 1 {
             return Err(VideoError::ManyMarks { paths });
         }
-        let mark = match found.zip(paths.values.as_slice().first()) {
+        let mark = match found.zip(paths.values.pop()) {
             None => None,
             Some((m, path)) => {
                 let exit = (m.exit > m.start).then_some(m.exit);
@@ -451,7 +481,7 @@ impl Stage {
                 if !m.start.is_finite() || !m.exit.is_finite() || m.start.abs() > fire_limit
                     || m.exit.abs() > fire_limit || burns > fire_limit
                 {
-                    return Err(VideoError::BadMark { path: path.clone(), start: m.start, exit: m.exit, limit: fire_limit });
+                    return Err(VideoError::BadMark { path, start: m.start, exit: m.exit, limit: fire_limit });
                 }
                 Some((m.start, exit))
             }
@@ -504,7 +534,10 @@ impl Stage {
             ..Draw::default()
         };
         let mut errors = Scratch::new(self.alloc);
-        for &(id, p) in harness_native_ui_draw::painted_in(w, self.alloc).iter() {
+        let heap = self.alloc;
+        let painted = with alloc = heap { harness_native_ui_draw::painted_in(w) };
+        let painted = LinearGuard::new(painted.map_err(VideoError::PaintedNodes)?, |v| v.drop_with(heap));
+        for &(id, p) in painted.iter() {
             let e = w.entity_from_id(id);
             let Some(laid) = e.try_cloned::<&Laid>() else { continue };
             let laid = if p.w > 0.0 || p.h > 0.0 { Laid { x: p.x, y: p.y, w: p.w, h: p.h } } else { laid };
@@ -629,7 +662,7 @@ fn place(cx: &Cx, fs: &Fs, raw: &str) -> Result<Place, WriteWhy> {
 /// the old file or a prefix, and the command is run again.
 #[cfg(target_os = "macos")]
 fn write_file(cx: &Cx, fs: &Fs, raw: &str, bytes: &[u8], alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
-    let fail = |why| VideoError::Write { path: OwnString::from_str_in(raw, alloc), why };
+    let fail = |why| VideoError::Write { path: diagnostic(alloc, |o| o.str(raw)), why };
     let Place { dir, leaf } = place(cx, fs, raw).map_err(fail)?;
     dir.publish_unsynced(cx, &leaf, Content::bytes(bytes), Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))?;
     Ok(())
@@ -645,14 +678,14 @@ fn publish_movie<'a>(
     alloc: Alloc<'static>,
     encode: impl FnOnce(&str) -> Result<f32, VideoError<'a>>,
 ) -> Result<f32, VideoError<'a>> {
-    let fail = |why| VideoError::Write { path: OwnString::from_str_in(out, alloc), why };
+    let fail = |why| VideoError::Write { path: diagnostic(alloc, |o| o.str(out)), why };
     let Place { dir, leaf } = place(cx, fs, out).map_err(fail)?;
     let prefix = out.strip_suffix(leaf.as_str()).ok_or_else(|| fail(WriteWhy::NoName))?;
     let temp = dir.temp_dir(cx, "harness-video", Unsynced::No).map_err(|e| fail(WriteWhy::Stage(e)))?;
     let staged = temp.path().join(&leaf);
     // Preserve the same absolute or working-directory-relative prefix that place opened.
-    let host = blaze_text::text_in(alloc, |o| o.str(prefix).str(staged.as_str()));
-    let result = encode(host.as_str()).and_then(|peak| {
+    let host = diagnostic(alloc, |o| o.str(prefix).str(staged.as_str()));
+    let result = encode(host.value.as_str()).and_then(|peak| {
         dir.rename_replacing_unsynced(cx, &staged, &leaf, Unsynced::No).map_err(|e| fail(WriteWhy::Fs(e)))?;
         Ok(peak)
     });
@@ -660,7 +693,7 @@ fn publish_movie<'a>(
     match temp.finish(cx, RemoveAllOpts { limits, frame: cx.frame() }) {
         Ok(_) => result,
         Err(why) => {
-            let failed = result.err().map(|e| blaze_text::text_in(alloc, |o| o.show(&e)));
+            let failed = result.err().map(|e| diagnostic(alloc, |o| o.show(&e)));
             Err(VideoError::Cleanup { out, failed, why })
         }
     }
@@ -670,13 +703,17 @@ fn publish_movie<'a>(
 #[cfg(target_os = "macos")]
 fn write_png(cx: &Cx, fs: &Fs, path: Text, px: &[u8], (w, h): (u32, u32), alloc: Alloc<'static>) -> Result<(), VideoError<'static>> {
     // Image takes ownership of a stored-allocator vector.
-    let bytes = Image::new(w, h, Color::Rgba, Depth::Eight, blaze_own::Vec::from_slice_in(px, alloc))
+    let mut pixels = blaze_own::Vec::new_in(alloc);
+    if let Err(why) = pixels.try_extend_from_slice(px) {
+        return Err(VideoError::Pixels { path, why });
+    }
+    let bytes = Image::new(w, h, Color::Rgba, Depth::Eight, pixels)
         .and_then(|image| bstd::image::encode(&image, alloc));
     let bytes = match bytes {
         Ok(bytes) => bytes,
         Err(why) => return Err(VideoError::Png { path, why }),
     };
-    write_file(cx, fs, path.as_str(), bytes.as_slice(), alloc)
+    write_file(cx, fs, path.value.as_str(), bytes.as_slice(), alloc)
 }
 
 /// What stops the command before or after its own work: a capability its entry did not grant, or standard error refusing
@@ -820,11 +857,11 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
                 opaque(&mut px);
                 match want {
                     Frames::Video(out) => return Err(VideoError::MissingEncoder { out }),
-                    Frames::Still(path, _) => write_png(cx, fs, OwnString::from_str_in(path, alloc), &px, (pw, ph), alloc)?,
+                    Frames::Still(path, _) => write_png(cx, fs, diagnostic(alloc, |o| o.str(path)), &px, (pw, ph), alloc)?,
                     Frames::Sheet(dir, _) => {
                         // Keep sub-millisecond samples distinct and avoid saturating long timelines.
                         let ms = f64::from(i) * 1000.0 / f64::from(v.fps);
-                        let path = blaze_text::text_in(alloc, |o| {
+                        let path = diagnostic(alloc, |o| {
                             o.str(dir);
                             if f64::from(step) * 1000.0 < f64::from(v.fps) {
                                 let ns = rounded_count(ms * 1_000_000.0);
@@ -888,17 +925,12 @@ mod tests {
         blaze_own::testing::heap().alloc()
     }
 
-    /// Show `e` as text, for a test's panic.
-    fn said(e: &VideoError<'_>) -> Text {
-        blaze_text::text_in(heap(), |o| o.show(e))
-    }
-
     /// The shipped video loads into the app's scene: a token or prim it names that the app renamed fails here, not at
     /// render. `blaze test crates/harness/harness-video`.
     #[test]
     fn launch_loads() {
-        let stage = Stage::load("launch", heap()).unwrap_or_else(|e| panic!("{}", said(&e)));
-        assert!(stage.sound(8_000).unwrap_or_else(|e| panic!("{}", said(&e))).is_some(), "the mark has a soundtrack");
+        let stage = Stage::load("launch", heap()).unwrap_or_else(|e| panic!("{}", Shown(&e)));
+        assert!(stage.sound(8_000).unwrap_or_else(|e| panic!("{}", Shown(&e))).is_some(), "the mark has a soundtrack");
     }
 
     /// A video is made of what the app is: an app widget (`hn.*`) on the app's tokens, moved by a shared `cue.*`, with a
@@ -925,16 +957,16 @@ mod tests {
                 }
                 Ok(())
             })
-            .unwrap_or_else(|e| panic!("{}", said(&e)))
+            .unwrap_or_else(|e| panic!("{}", Shown(&e)))
         };
         let silent = load(false);
-        assert!(silent.sound(8_000).unwrap_or_else(|e| panic!("{}", said(&e))).is_none(), "the app's own sounds are not the video's");
+        assert!(silent.sound(8_000).unwrap_or_else(|e| panic!("{}", Shown(&e))).is_none(), "the app's own sounds are not the video's");
         let mut rings = load(true);
-        let sound = rings.sound(8_000).unwrap_or_else(|e| panic!("{}", said(&e))).unwrap_or_else(|| panic!("the bell is silent"));
+        let sound = rings.sound(8_000).unwrap_or_else(|e| panic!("{}", Shown(&e))).unwrap_or_else(|| panic!("the bell is silent"));
         assert!(sound.iter().any(|s| s[0] != 0.0 || s[1] != 0.0), "the bell is silent");
         // The cue moves the app's widget: faded out before it starts, there after it ends.
         let fade = |stage: &mut Stage, i: u32| {
-            stage.frame(i, 0.1, &mut |_, _, _, _, _| {}).unwrap_or_else(|e| panic!("{}", said(&e)));
+            stage.frame(i, 0.1, &mut |_, _, _, _, _| {}).unwrap_or_else(|e| panic!("{}", Shown(&e)));
             let badge = stage.world.world_ref().lookup("clip::badge");
             badge.try_get::<&harness_native_ui_motion_api::Pose>(|p| p.fade).unwrap_or_else(|| panic!("clip.badge has no Pose"))
         };

@@ -83,9 +83,13 @@ impl App {
 /// # Errors
 /// What refused it and why, naming the entity, component, token or script.
 pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_own::Alloc<'static>, a: H) -> Result<Value, String> {
-    let parse = |what: &str, s: blaze_own::String<blaze_own::Alloc<'static>>| {
+    let parse = |what: &str, s: blaze_own::cap::String| {
+        let s = blaze_own::LinearGuard::new(s, |text| blaze_own::DropWith::drop_with(text, alloc));
         blaze_json::read_in(s.as_str().as_bytes(), FLECS_JSON, a)
             .map_err(|e| format!("{what}: flecs wrote JSON this app cannot read: {e}"))
+    };
+    let allocated = |result: Result<blaze_own::cap::String, blaze_own::AllocFailure>| {
+        result.map_err(|cause| format!("flecs JSON allocation failed: {cause}"))
     };
     // A value as the JSON flecs reads.
     let text = |v: &Value| {
@@ -105,9 +109,9 @@ pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_ow
             }
             Ok(now)
         }
-        Call::Token { name, value: None, .. } => parse(&name, w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?),
+        Call::Token { name, value: None, .. } => parse(&name, allocated(w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?)?),
         Call::Token { name, value: Some(value), save } => {
-            let mut whole = parse(&name, w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?)?;
+            let mut whole = parse(&name, allocated(w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?)?)?;
             world_api::merge(&mut whole, value, a);
             let shown = text(&whole)?;
             // A colour goes down every copy of it (ghostty.rs `retint`); anything else is the variable alone.
@@ -121,7 +125,7 @@ pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_ow
                     shown.as_str()
                 ));
             }
-            let now = parse(&name, w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?)?;
+            let now = parse(&name, allocated(w.var_json_in(&name, alloc).ok_or_else(|| no_var(&name))?)?)?;
             if save {
                 world_api::keep(Call::Token { name, value: Some(now.clone()), save: true }, a)?;
             }
@@ -131,9 +135,9 @@ pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_ow
             let _ = scripts;
             Err("legacy .flecs script execution was removed; use typed Set, Token, Get, Query, or Schema world calls over blaze-ecs".to_owned())
         }
-        Call::Schema { component: None } => parse("the schema", w.schema_json_in(alloc)),
-        Call::Schema { component: Some(c) } => parse(&c, w.type_info_json_in(&c, alloc).ok_or_else(|| format!("the world has no component `{c}` with a type"))?),
-        Call::Saved => Ok(world_api::journal_value(&world_api::journal(a)?, a)),
+        Call::Schema { component: None } => parse("the schema", allocated(w.schema_json_in(alloc))?),
+        Call::Schema { component: Some(c) } => parse(&c, allocated(w.type_info_json_in(&c, alloc).ok_or_else(|| format!("the world has no component `{c}` with a type"))?)?),
+        Call::Saved => world_api::journal_value(&world_api::journal(a)?, a).map_err(|e| format!("building the journal: {e}")),
         Call::Forget { index } => Ok(blaze_data::value!(in a; {"left": world_api::forget(index, a)?})),
     }
 }

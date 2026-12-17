@@ -12,6 +12,7 @@ use crate::{ComponentId, EntityView, WorldRef};
 use blaze_ecs::{ComponentId as EcsCompId, EcsError, Entity as EcsEntity, Id as EcsId, OnDeletePolicy, OnInstantiate};
 use blaze_ecs::guarded::{GuardedIn, guard_in};
 use blaze_own::Alloc;
+use bstd::safety::ScopeGuard;
 use core::any::{Any, TypeId};
 use core::cell::RefCell;
 use hyperion_layout::layout::{Layout, Recipe};
@@ -141,7 +142,9 @@ fn comp_remove_pair_data<T: ComponentId>(
     alloc: Alloc<'static>,
 ) {
     with alloc = alloc {
-        let _ = ecs.remove_pair_data::<T>(entity, target);
+        if let Err(error) = ecs.remove_pair_data::<T>(entity, target) {
+            record_error(-1, &format!("remove pair data: {error}"));
+        }
     }
 }
 
@@ -275,14 +278,8 @@ impl PendingObserver {
             record_error(-1, "observer recursion limit reached");
             return;
         }
-        struct Depth<'a>(&'a RefCell<WorldCore>, u32);
-        impl Drop for Depth<'_> {
-            fn drop(&mut self) {
-                self.0.borrow_mut().observer_depth = self.1;
-            }
-        }
         let previous = core::mem::replace(&mut world.borrow_mut().observer_depth, self.depth + 1);
-        let _depth = Depth(world, previous);
+        let _depth = ScopeGuard::new(previous, |old| world.borrow_mut().observer_depth = old);
         run(world, &self);
     }
 
@@ -1039,10 +1036,15 @@ impl WorldCore {
                 let clone_pair = entry.clone_pair_to;
                 let alloc = core_mut.alloc;
                 if clone_pair(core_mut.ecs_mut(), src, dst, target, alloc) {
-                    with alloc = alloc {
-                        let _ = core_mut.ecs_mut().add_pair(dst, rel_entity, target);
-                    }
+                    // set_pair already stored or queued the data. Keep it tracked
+                    // even if attaching the harness relation fails.
                     core_mut.data_pairs.entry(dst).or_default().push((idx, target));
+                    with alloc = alloc {
+                        if let Err(error) = core_mut.ecs_mut().add_pair(dst, rel_entity, target) {
+                            record_error(-1, &format!("instantiate prefab pair: {error}"));
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -1066,41 +1068,36 @@ impl WorldCore {
             }
             let child_dst = {
                 let core_mut = &mut *ptr.borrow_mut();
-                if !name.is_empty() {
-                    if let Some(existing) = core_mut.lookup_child(dst, &name) {
-                        existing
-                    } else {
-                        let e = core_mut.spawn_entity();
-                        if e.is_null() {
-                            return;
-                        }
-                        let _ = core_mut.reparent(e, dst);
-                        core_mut.set_entity_name(e, &name);
-                        let alloc = core_mut.alloc;
-                        let ordered = core_mut.ecs().ordered_children();
-                        let prefab_tag = core_mut.ecs().prefab();
-                        with alloc = alloc {
-                            let _ = core_mut.ecs_mut().add_tag(e, ordered);
-                            if dst_is_prefab {
-                                let _ = core_mut.ecs_mut().add_tag(e, prefab_tag);
-                            }
-                        }
-                        e
-                    }
+                let existing = if name.is_empty() { None } else { core_mut.lookup_child(dst, &name) };
+                if let Some(existing) = existing {
+                    existing
                 } else {
                     let e = core_mut.spawn_entity();
                     if e.is_null() {
                         return;
                     }
-                    let _ = core_mut.reparent(e, dst);
                     let alloc = core_mut.alloc;
                     let ordered = core_mut.ecs().ordered_children();
                     let prefab_tag = core_mut.ecs().prefab();
-                    with alloc = alloc {
-                        let _ = core_mut.ecs_mut().add_tag(e, ordered);
-                        if dst_is_prefab {
-                            let _ = core_mut.ecs_mut().add_tag(e, prefab_tag);
+                    let setup = (|| -> Result<(), EcsError> {
+                        core_mut.reparent(e, dst)?;
+                        with alloc = alloc {
+                            core_mut.ecs_mut().add_tag(e, ordered)?;
+                            if dst_is_prefab {
+                                core_mut.ecs_mut().add_tag(e, prefab_tag)?;
+                            }
                         }
+                        Ok(())
+                    })();
+                    if let Err(error) = setup {
+                        match with alloc = alloc { core_mut.ecs_mut().despawn(e) } {
+                            Ok(()) => record_error(-1, &format!("instantiate child {name}: {error}")),
+                            Err(cleanup) => record_error(-1, &format!("instantiate child {name}: {error}, cleanup: {cleanup}")),
+                        }
+                        return;
+                    }
+                    if !name.is_empty() {
+                        core_mut.set_entity_name(e, &name);
                     }
                     e
                 }
@@ -1133,7 +1130,9 @@ impl WorldCore {
                     let core_mut = &mut *ptr.borrow_mut();
                     let alloc = core_mut.alloc;
                     with alloc = alloc {
-                        let _ = core_mut.ecs_mut().remove_by_id(entity, cid);
+                        if let Err(error) = core_mut.ecs_mut().remove_by_id(entity, cid) {
+                            record_error(-1, &format!("remove_by_id: {error}"));
+                        }
                     }
                 }
             }
@@ -1158,7 +1157,9 @@ impl WorldCore {
                     let core_mut = &mut *ptr.borrow_mut();
                     let alloc = core_mut.alloc;
                     with alloc = alloc {
-                        let _ = core_mut.ecs_mut().remove_tag(entity, tag);
+                        if let Err(error) = core_mut.ecs_mut().remove_tag(entity, tag) {
+                            record_error(-1, &format!("remove_tag: {error}"));
+                        }
                     }
                 }
             }
@@ -1180,6 +1181,13 @@ impl WorldCore {
                 for t in targets_to_remove {
                     Self::fire_observers(ptr, entity, Event::OnRemove, ResolvedId::Pair(rel, t), Some(t));
                     let core_mut = &mut *ptr.borrow_mut();
+                    let alloc = core_mut.alloc;
+                    with alloc = alloc {
+                        if let Err(error) = core_mut.ecs_mut().remove_pair(entity, rel, t) {
+                            record_error(-1, &format!("remove pair: {error}"));
+                            return;
+                        }
+                    }
                     let child_of = core_mut.ecs().child_of();
                     if rel == child_of {
                         if let Some(name) = core_mut.names.get(&entity).cloned() {
@@ -1188,10 +1196,6 @@ impl WorldCore {
                                 core_mut.children_by_name.insert((EcsEntity::NULL, name), entity);
                             }
                         }
-                    }
-                    let alloc = core_mut.alloc;
-                    with alloc = alloc {
-                        let _ = core_mut.ecs_mut().remove_pair(entity, rel, t);
                     }
                     if let Some(&idx) = core_mut.comps_by_entity.get(&rel) {
                         // Unlike remove_pair, remove_pair_data bypasses ECS deferral.
@@ -1573,24 +1577,15 @@ impl WorldCore {
     }
 
     pub(crate) fn notify_var_changed(ptr: &RefCell<WorldCore>, name: &str) {
-        struct Listeners<'a> {
-            ptr: &'a RefCell<WorldCore>,
-            name: &'a str,
-            callbacks: Vec<Box<dyn FnMut(WorldRef<'_>)>>,
-        }
-        impl Drop for Listeners<'_> {
-            fn drop(&mut self) {
-                let mut core = self.ptr.borrow_mut();
-                core.var_listeners.entry(self.name.to_owned()).or_default().append(&mut self.callbacks);
-            }
-        }
         let callbacks = {
             let core_mut = &mut *ptr.borrow_mut();
             core_mut.var_listeners.remove(name).unwrap_or_default()
         };
-        let mut listeners = Listeners { ptr, name, callbacks };
+        let mut listeners = ScopeGuard::new(callbacks, |mut saved| {
+            ptr.borrow_mut().var_listeners.entry(name.to_owned()).or_default().append(&mut saved);
+        });
         let w = WorldRef::from_cell(ptr);
-        for cb in &mut listeners.callbacks {
+        for cb in listeners.iter_mut() {
             cb(w);
         }
     }

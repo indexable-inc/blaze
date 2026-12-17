@@ -929,7 +929,7 @@ impl App {
             p.set_scrollback(0);
             match read {
                 Ok((rows, _)) => match usize::try_from(s.saturating_add(n)) {
-                    Ok(i) => rows.into_iter().nth(i),
+                    Ok(i) => rows.take(i),
                     Err(_) => None,
                 },
                 Err(e) => {
@@ -948,7 +948,7 @@ impl App {
             Unit::Word => self
                 .row_at(t, at.0)
                 .map(|row| {
-                    let cells: Vec<&str> = row.cells.iter().map(|c| c.text.as_str()).collect();
+                    let cells: Vec<&str> = row.cells().iter().map(|c| c.text.as_str()).collect();
                     let (a, b) = term::word_span(&cells, usize::from(at.1));
                     ((at.0, u16::try_from(a).unwrap_or(u16::MAX)), (at.0, u16::try_from(b).unwrap_or(u16::MAX)))
                 })

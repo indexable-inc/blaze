@@ -9,12 +9,12 @@
 //! directory in turn) go down first and the layer's own colour keys over them. Later lines win.
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, AllocFailure, HostPath, String, Vec};
+use blaze_own::{Alloc, AllocFailure, HostPath};
 use blaze_text::{Put, Show, Writes};
 use bstd::safety::IntNarrowExt;
 
-use crate::Scratch;
-use crate::config::{Colors, Config, Layer, PathBytes, Sources, expand, join_in};
+use crate::OwnedVec;
+use crate::config::{Colors, Config, Layer, Name, PathBytes, Sources, expand, join_in};
 
 /// Includes nest at most this deep (a file including itself stops here).
 pub const MAX_INCLUDE_DEPTH: u8 = 8;
@@ -43,7 +43,7 @@ pub enum Warning<'a> {
     /// A file that is not UTF-8, read as if it were not there.
     NotText { path: PathBytes<'a> },
     /// A theme name found in none of the places looked.
-    ThemeNotFound { name: String<Alloc<'a>> },
+    ThemeNotFound { name: Name<'a> },
 }
 
 impl Show for Warning<'_> {
@@ -68,7 +68,7 @@ impl Show for Warning<'_> {
                 out.str("harness-ghostty-config: ").show(path(p)).str(" is not UTF-8 text; not read");
             }
             Warning::ThemeNotFound { name } => {
-                out.str("harness-ghostty-config: theme ").str(name).str(" not found");
+                out.str("harness-ghostty-config: theme ").str(name.as_str()).str(" not found");
             }
         }
     }
@@ -118,7 +118,7 @@ impl Show for LoadError {
 /// A loaded config and its warnings.
 pub struct Loaded<'a> {
     pub config: Config<'a>,
-    pub warnings: Vec<Warning<'a>, Alloc<'a>>,
+    pub warnings: OwnedVec<'a, Warning<'a>>,
 }
 
 /// Why a file is read.
@@ -156,7 +156,7 @@ pub struct Load<'s, 'a> {
     src: &'s Sources<'a>,
     state: State,
     /// Includes still to read, the next last.
-    stack: Scratch<'a, Wanted<'a>>,
+    stack: OwnedVec<'a, Wanted<'a>>,
     includes_left: usize,
     bytes_left: u32,
     /// The file asked for and not yet answered.
@@ -168,7 +168,7 @@ pub struct Load<'s, 'a> {
     theme: Colors,
     theme_found: bool,
     config: Config<'a>,
-    warnings: Vec<Warning<'a>, Alloc<'a>>,
+    warnings: OwnedVec<'a, Warning<'a>>,
 }
 
 impl<'s, 'a> Load<'s, 'a> {
@@ -177,7 +177,7 @@ impl<'s, 'a> Load<'s, 'a> {
         Load {
             src,
             state: State::Layers { layer: 0, next: 0 },
-            stack: Scratch::new(alloc),
+            stack: OwnedVec::new(alloc),
             includes_left: MAX_INCLUDES,
             bytes_left: MAX_CONFIG_BYTES,
             asked: None,
@@ -186,7 +186,7 @@ impl<'s, 'a> Load<'s, 'a> {
             theme: Colors::UNSET,
             theme_found: false,
             config: Config::new_in(alloc),
-            warnings: Vec::new_in(alloc),
+            warnings: OwnedVec::new(alloc),
         }
     }
 
@@ -210,7 +210,7 @@ impl<'s, 'a> Load<'s, 'a> {
         let text = match bytes.map(core::str::from_utf8) {
             Some(Ok(text)) => Some(text),
             Some(Err(_)) => {
-                let path = wanted.path.try_clone_in(alloc)?;
+                let path = PathBytes::try_from_bytes(&wanted.path, alloc)?;
                 self.warn(Warning::NotText { path })?;
                 None
             }
@@ -218,7 +218,7 @@ impl<'s, 'a> Load<'s, 'a> {
         };
         let Some(text) = text else {
             if wanted.why == (Why::Include { optional: false }) {
-                let path = wanted.path.try_clone_in(alloc)?;
+                let path = PathBytes::try_from_bytes(&wanted.path, alloc)?;
                 self.warn(Warning::MissingInclude { from: wanted.from, path })?;
             }
             return self.watch(wanted.path);
@@ -229,7 +229,7 @@ impl<'s, 'a> Load<'s, 'a> {
             Why::Include { .. } => {}
         }
         // Includes load after the file that names them, in order: pushed last-first.
-        let mut includes = Scratch::new(alloc);
+        let mut includes = OwnedVec::new(alloc);
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -243,7 +243,7 @@ impl<'s, 'a> Load<'s, 'a> {
                 let (optional, p) = v.strip_prefix('?').map_or((false, v), |p| (true, p));
                 let parent = HostPath::from_bytes(&wanted.path).parent();
                 let path = expand(p, parent, &self.src.home, alloc)?;
-                let from = wanted.path.try_clone_in(alloc)?;
+                let from = PathBytes::try_from_bytes(&wanted.path, alloc)?;
                 includes.try_push(Wanted { path, depth: wanted.depth + 1, why: Why::Include { optional }, from })?;
             } else {
                 self.line(k, v)?;
@@ -268,11 +268,11 @@ impl<'s, 'a> Load<'s, 'a> {
     }
 
     fn warn(&mut self, w: Warning<'a>) -> Result<(), LoadError> {
-        self.warnings.try_push(w).map_err(|r| LoadError::Alloc(r.why))
+        self.warnings.try_push(w).map_err(LoadError::Alloc)
     }
 
     fn watch(&mut self, path: PathBytes<'a>) -> Result<(), LoadError> {
-        self.config.watched.try_push(path).map_err(|r| LoadError::Alloc(r.why))
+        self.config.watched.try_push(path).map_err(LoadError::Alloc)
     }
 
     /// One `key = value` line of the file being read.
@@ -302,8 +302,8 @@ impl<'s, 'a> Load<'s, 'a> {
                 State::Layers { layer, next } => {
                     let files = if layer == 0 { &self.src.configs } else { &self.src.overrides };
                     if let Some(path) = files.get(next) {
-                        let path = path.try_clone_in(alloc)?;
-                        self.asked = Some(Wanted { path, depth: 0, why: Why::Layer, from: Vec::new_in(alloc) });
+                        let path = PathBytes::try_from_bytes(path, alloc)?;
+                        self.asked = Some(Wanted { path, depth: 0, why: Why::Layer, from: OwnedVec::new(alloc) });
                         self.state = State::Layers { layer, next: next + 1 };
                         return Ok(());
                     }
@@ -336,22 +336,22 @@ impl<'s, 'a> Load<'s, 'a> {
                         self.state = State::Themes { layer, half: half + 1, place: 0 };
                         continue;
                     };
-                    let path = if name.starts_with('/') || name.starts_with("~/") {
-                        if place == 0 { Some(expand(name, None, &self.src.home, alloc)?) } else { None }
+                    let path = if name.as_str().starts_with('/') || name.as_str().starts_with("~/") {
+                        if place == 0 { Some(expand(name.as_str(), None, &self.src.home, alloc)?) } else { None }
                     } else {
                         match self.src.theme_dirs.get(place) {
-                            Some(dir) => Some(join_in(dir, name.as_bytes(), alloc)?),
+                            Some(dir) => Some(join_in(dir, name.as_str().as_bytes(), alloc)?),
                             None => None,
                         }
                     };
                     match path {
                         Some(path) => {
-                            self.asked = Some(Wanted { path, depth: 0, why: Why::ThemeCandidate, from: Vec::new_in(alloc) });
+                            self.asked = Some(Wanted { path, depth: 0, why: Why::ThemeCandidate, from: OwnedVec::new(alloc) });
                             self.state = State::Themes { layer, half, place: place + 1 };
                             return Ok(());
                         }
                         None => {
-                            let name = name.try_clone_in(alloc)?;
+                            let name = Name::try_new(name.as_str(), alloc)?;
                             self.warn(Warning::ThemeNotFound { name })?;
                             self.state = State::Themes { layer, half: half + 1, place: 0 };
                         }

@@ -54,9 +54,12 @@ fn run_cursor_requires_a_canonical_positive_id() {
 #[test]
 fn session_names_from_the_wire_shape() {
     let alloc = blaze_own::testing::heap().alloc();
-    assert!(session_name(&read(CHAT), alloc).as_str() == crate::UNTITLED_CHAT, "a chat with nothing asked is untitled");
-    assert!(session_name(&read(NAMED), alloc).as_str() == "build the site", "a rename, its white space collapsed");
-    assert!(session_name(&read(SUB), alloc).as_str() == "reviewer", "a sub-agent by its spawn name, before its title");
+    use blaze_own::{DropWith, LinearGuard};
+    for (source, expected) in [(CHAT, crate::UNTITLED_CHAT), (NAMED, "build the site"), (SUB, "reviewer")] {
+        let result = with alloc = alloc { session_name(&read(source)) };
+        let name = LinearGuard::new(result.expect("session name"), |s| s.drop_with(alloc));
+        assert_eq!(name.as_str(), expected);
+    }
 }
 
 /// [`Msg::rows`] copies a list answer into the inbox's heap and refuses records that are not a list, naming the answer.
@@ -66,13 +69,13 @@ fn rows_copy_into_mail_and_refuse_non_list() {
     let alloc = shared.local();
     let list = blaze_json::read_in(format!("[{CHAT}, {NAMED}, {SUB}]").as_bytes(), Limits::SHIPPED, shared).expect("JSON");
     let want = [read(CHAT), read(NAMED), read(SUB)];
-    // `expect_ok` prints a refusal by reflection: `NotAList` derives no `Debug`.
+    // `expect_ok` prints a refusal by reflection: `RowsError` derives no `Debug`.
     let crate::Mail::List(got) = bridge::mail_of(bstd::test::expect_ok(crate::Msg::rows(crate::Answer::List, list)), alloc) else {
         panic!("a list answer yields Mail::List");
     };
     assert!(got.as_slice() == want.as_slice(), "rows copy into the same records");
     let one = blaze_json::read_in(CHAT.as_bytes(), Limits::SHIPPED, shared).expect("JSON");
-    assert!(crate::Msg::rows(crate::Answer::Runs, one).err() == Some(crate::NotAList { answer: crate::Answer::Runs }));
+    assert!(crate::Msg::rows(crate::Answer::Runs, one).err() == Some(crate::RowsError::NotAList { answer: crate::Answer::Runs }));
 }
 
 #[test]

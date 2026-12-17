@@ -152,8 +152,18 @@ pub async fn stop(a: H) -> Result<()> {
     };
     let refused = match hello(&mut s, a).await {
         Ok(()) => {
-            let _ = Ctl { stream: s, a }.req(Request::Shutdown).await;
-            return Ok(());
+            // Shutdown exits without a reply. Only a clean frame boundary counts as EOF.
+            send(&mut s, &Up::Req(Request::Shutdown), a).await?;
+            return match frame_io::read(&mut s, a).await? {
+                None => Ok(()),
+                Some((T_CBOR, payload)) => match decode_down(&payload, a)? {
+                    Down::Error { error } => Err(err!("shutting down harnessd: {error}")),
+                    m @ (Down::Reply(_) | Down::Hello { .. } | Down::Exit { .. } | Down::Changed { .. } | Down::Ui { .. }) => {
+                        Err(err!("unexpected shutdown response: {}", proto::describe(&m, a)))
+                    }
+                },
+                Some((tag, _)) => Err(err!("unexpected shutdown frame {tag}")),
+            };
         }
         Err(e) => e,
     };
@@ -281,9 +291,8 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     let mut ui = Ui { ctl, keys, winch, cwd };
 
     crossterm::terminal::enable_raw_mode()?;
-    let mut out = std::io::stdout();
-    crossterm::execute!(out, crossterm::terminal::EnterAlternateScreen)?;
-    let result = async {
+    let mut result = async {
+        crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
         let mut status = String::new();
         loop {
             if let Some(id) = target.take() {
@@ -304,9 +313,19 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
     }
     .await;
     let mut out = std::io::stdout();
-    let _ = out.write_all(RESET_MODES);
-    let _ = crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen);
-    let _ = crossterm::terminal::disable_raw_mode();
+    // Attempt every restoration even if entering the alternate screen failed.
+    for (action, restored) in [
+        ("reset terminal modes", out.write_all(RESET_MODES)),
+        ("leave alternate screen", crossterm::execute!(out, crossterm::terminal::LeaveAlternateScreen)),
+        ("disable raw mode", crossterm::terminal::disable_raw_mode()),
+    ] {
+        if let Err(e) = restored {
+            result = Err(match result {
+                Ok(()) => err!("{action}: {e}"),
+                Err(prior) => err!("{prior}; {action}: {e}"),
+            });
+        }
+    }
     result
 }
 

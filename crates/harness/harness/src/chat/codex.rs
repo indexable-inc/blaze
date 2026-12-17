@@ -39,7 +39,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A message's `turn/start` input: each picture as a `localImage` (Codex reads the file), then the words; in `a`.
 fn input_items(text: &str, images: &[String], a: H) -> Value {
-    let mut items = List::with_capacity_in(images.len().min(super::MAX_PICTURES) + 1, a);
+    let mut items = blaze_own::Vec::with_capacity_in(images.len().min(super::MAX_PICTURES) + 1, a);
     for path in images {
         items.push(value!(in a; {"type": "localImage", "path": path}));
     }
@@ -475,7 +475,7 @@ impl Codex {
                 ("shell".to_owned(), value!(in a; {"command": item.k("command").owned(a), "cwd": item.k("cwd").owned(a)}))
             }
             "fileChange" => {
-                let mut paths = List::new_in(a);
+                let mut paths = blaze_own::Vec::new_in(a);
                 paths.extend(item.k("changes").items().map(|c| c.k("path").owned(a)));
                 let paths = Value::List(paths);
                 ("apply_patch".to_owned(), value!(in a; {"paths": paths}))

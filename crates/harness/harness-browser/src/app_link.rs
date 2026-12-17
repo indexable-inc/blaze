@@ -110,8 +110,9 @@ fn hello(schema: u32, m: Msg<&[u8]>, alloc: Al) {
             out.str("the app speaks harness schema ").int(schema).str("; this browser host speaks schema ").int(SCHEMA).str(": update the older side")
         });
         eprintln!("harness-browser: {}", error.as_str());
-        // The app is told why on its own port; a failed send leaves only the log line above.
-        let _ = port.send(&cbor::encode(&AppDown::Error { req: None, error }, alloc), &[], alloc.local());
+        if let Err(why) = port.send(&cbor::encode(&AppDown::Error { req: None, error }, alloc), &[], alloc.local()) {
+            eprintln!("harness-browser: reporting schema mismatch: {}", blaze_text::Shown(&why));
+        }
         return;
     }
     for bh in host::app_hello(port).as_deref().into_iter().flatten() {

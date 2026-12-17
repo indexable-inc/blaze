@@ -26,7 +26,7 @@ use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
 
 use crate::callback;
-use crate::extensions::Scratch;
+use harness_proto::OwnedVec;
 use crate::host::{self, Al, Cmd, Host};
 
 // SAFETY: framework linkage only, no foreign functions declared here.
@@ -65,7 +65,7 @@ pub struct Locator {
     /// The manager holds its delegate weakly: this keeps it.
     _delegate: Retained<AnyObject>,
     /// Who waits for the fix: (connection, request).
-    waiting: Scratch<(u64, u64), Al>,
+    waiting: OwnedVec<(u64, u64), Al>,
     /// Count sleeping threads and queued timeout tasks even after an early fix.
     timers: usize,
     /// The person has been asked (once a host: macOS asks once, then the answer is in System Settings).
@@ -175,7 +175,7 @@ fn manager() -> Result<Retained<AnyObject>, Refusal> {
     }
     let kept = manager.clone();
     host::with("keeping the locator", move |h| {
-        h.locator = Some(Locator { manager: kept, _delegate: delegate, waiting: Scratch::new(h.alloc()), timers: 0, asked: false });
+        h.locator = Some(Locator { manager: kept, _delegate: delegate, waiting: OwnedVec::new_in(h.alloc()), timers: 0, asked: false });
     })
     .ok_or(Refusal::NotRunning)?;
     Ok(manager)
@@ -249,8 +249,8 @@ fn ask(manager: &AnyObject) {
 }
 
 /// Everyone waiting, taken from the locator.
-fn take_waiting(h: &mut Host) -> Scratch<(u64, u64), Al> {
-    let empty = Scratch::new(h.alloc());
+fn take_waiting(h: &mut Host) -> OwnedVec<(u64, u64), Al> {
+    let empty = OwnedVec::new_in(h.alloc());
     match h.locator.as_mut() {
         Some(l) => core::mem::replace(&mut l.waiting, empty),
         None => empty,

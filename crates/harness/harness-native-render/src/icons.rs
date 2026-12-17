@@ -198,12 +198,15 @@ fn ink(o: &Outline<'_>, scratch: Alloc<'_>) -> ([f32; 2], f32) {
 pub fn parse<'a>(d: &str, alloc: Alloc<'a>) -> Result<Contours<'a>, PathError> {
     let mut pb = PathBuilder::new_in(alloc);
     let em = |[x, y]: [f64; 2]| [x / VIEW, (VIEW - y) / VIEW];
-    crate::vector::read_segments(d, |s| match s {
-        Seg::Move(p) => pb.move_to(em(p)),
-        Seg::Line(p) => pb.line_to(em(p)),
-        Seg::Quad(c, p) => pb.quad_to(em(c), em(p)),
-        Seg::Cubic(c1, c2, p) => pb.cubic_to(em(c1), em(c2), em(p)),
-        Seg::Close => pb.close(),
+    crate::vector::read_segments(d, |s| {
+        match s {
+            Seg::Move(p) => pb.move_to(em(p)),
+            Seg::Line(p) => pb.line_to(em(p)),
+            Seg::Quad(c, p) => pb.quad_to(em(c), em(p)),
+            Seg::Cubic(c1, c2, p) => pb.cubic_to(em(c1), em(c2), em(p)),
+            Seg::Close => pb.close(),
+        }
+        Ok(())
     })?;
     Ok(pb.finish())
 }

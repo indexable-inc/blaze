@@ -8,14 +8,17 @@
 //!
 //! The JSON protocol before schema 1 used types 1, 3 and 4; [`check`] refuses them by name.
 //!
-//! [`try_frame`] encodes a complete frame. A stream driver checks a header with [`check`] before reading the
+//! [`frame`] encodes a complete frame. A stream driver checks a header with [`check`] before reading the
 //! payload. Buffered readers use [`split`] to consume one complete frame at a time.
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
-use blaze_text::{Put, Show, Writes};
+use blaze_own::AllocFailure;
+use blaze_text::{Put, PutDisplay, Show, Writes};
+
+/// Owned wire data can cross a thread boundary or outlive a suspended write.
+pub type Bytes<A> = crate::OwnedVec<u8, A>;
 
 /// Raw terminal bytes.
 pub const T_DATA: u8 = 2;
@@ -39,11 +42,14 @@ pub enum FrameError {
     UnknownType { t: u8 },
     /// A payload past [`MAX_FRAME`].
     TooLong { len: usize },
+    /// The allocator refused an otherwise valid frame.
+    Allocation(AllocFailure),
 }
 
 impl Show for FrameError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
+            Self::Allocation(error) => _ = out.put_display(&error),
             Self::JsonProtocol { t } => {
                 out.str("frame type ")
                     .int(t)
@@ -79,30 +85,29 @@ impl core::fmt::Debug for FrameError {
     }
 }
 
-impl core::error::Error for FrameError {}
-
-/// A frame's bytes in `alloc`: header and payload.
-///
-/// For oversized payloads, emit only a header that [`check`] rejects. Use [`try_frame`] to handle the error locally.
-#[must_use]
-pub fn frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Vec<u8, A> {
-    let header = head(t, payload.len());
-    let body: &[u8] = if payload.len() > MAX_FRAME { &[] } else { payload };
-    let mut b = Vec::with_capacity_in(HEAD + body.len(), alloc);
-    b.extend_from_slice(&header);
-    b.extend_from_slice(body);
-    b
+impl core::error::Error for FrameError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Allocation(error) => Some(error),
+            Self::JsonProtocol { .. } | Self::UnknownType { .. } | Self::TooLong { .. } => None,
+        }
+    }
 }
 
 /// Encode a frame, checking the size before allocating.
 ///
 /// # Errors
-/// [`FrameError::TooLong`] for a payload past [`MAX_FRAME`].
-pub fn try_frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Result<Vec<u8, A>, FrameError> {
+/// A header [`check`] refuses, or the allocator's failure to reserve the complete frame.
+pub fn frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Result<Bytes<A>, FrameError> {
+    let header = head(t, payload.len());
     if payload.len() > MAX_FRAME {
         return Err(FrameError::TooLong { len: payload.len() });
     }
-    Ok(frame(t, payload, alloc))
+    check(&header)?;
+    let mut bytes = Bytes::try_with_capacity_in(HEAD + payload.len(), alloc).map_err(FrameError::Allocation)?;
+    bytes.try_extend_from_slice(&header).map_err(FrameError::Allocation)?;
+    bytes.try_extend_from_slice(payload).map_err(FrameError::Allocation)?;
+    Ok(bytes)
 }
 
 /// A frame's header. Saturate lengths wider than the wire field so [`check`] rejects every oversized frame.
@@ -146,11 +151,24 @@ pub fn split(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_own::testing::TestHeap;
+    use blaze_own::testing::{Counting, FailAt, TestHeap};
+
+    #[test]
+    fn validate_before_allocation_and_release_after_retry() {
+        let counting = Counting::new(TestHeap);
+        let failing = FailAt::at(&counting, 0);
+        assert_eq!(frame(3, b"", &failing), Err(FrameError::JsonProtocol { t: 3 }));
+        assert_eq!(failing.seen(), 0);
+        assert!(matches!(frame(T_DATA, b"x", &failing), Err(FrameError::Allocation(AllocFailure::Refused { .. }))));
+        let retry = frame(T_DATA, b"x", &failing).unwrap();
+        assert_eq!(split(&retry), Ok(Some((T_DATA, &b"x"[..], HEAD + 1))));
+        drop(retry);
+        counting.assert_empty();
+    }
 
     #[test]
     fn a_frame_splits_back_and_old_types_are_named() {
-        let f = frame(T_CBOR, b"abc", TestHeap);
+        let f = frame(T_CBOR, b"abc", TestHeap).unwrap();
         assert_eq!(f.as_slice(), [6, 0, 0, 0, 3, b'a', b'b', b'c']);
         assert_eq!(split(&f[..4]), Ok(None), "a header in part is not a frame yet");
         assert_eq!(split(&f[..7]), Ok(None), "a payload in part is not a frame yet");

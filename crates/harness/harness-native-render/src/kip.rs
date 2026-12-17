@@ -5,7 +5,7 @@
 //! A picture renders again only when its uniforms change (its pose, its look, its size), so a still Kip costs one quad a
 //! frame and nothing when nothing else draws. The renders go in a command buffer of their own on the frame's queue,
 //! committed just before the frame's, so the frame samples them finished (Metal orders tracked textures on one queue).
-use crate::gpu::{Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, TEXTURE_EDGE, Tex, entry, library, slot_index, texture_2d};
+use crate::gpu::{Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, TEXTURE_EDGE, Tex, emitted_library, entry, slot_index, texture_2d};
 use crate::pack::Frame;
 use harness_native_kip::MascotQuad;
 use harness_native_kip::model::Vertex;
@@ -70,10 +70,7 @@ impl Mascots {
         if !dev.supportsTextureSampleCount(SAMPLES) {
             return Err(ShaderError { shader: SHADER, why: ShaderWhy::Resource("mascot 4x MSAA") });
         }
-        let mut msl = blaze_own::String::new_in(scratch);
-        harness_native_shaders::emit_msl(&shaders::MODULE, &mut msl)
-            .map_err(|core::fmt::Error| ShaderError { shader: SHADER, why: ShaderWhy::Emit })?;
-        let lib = library(dev, SHADER, msl.as_str())?;
+        let lib = emitted_library(dev, SHADER, scratch, |out| harness_native_shaders::emit_msl(&shaders::MODULE, out))?;
         let made = |desc: &MTLRenderPipelineDescriptor, vs: &'static str, fs: &'static str| {
             dev.newRenderPipelineStateWithDescriptor_error(desc)
                 .map_err(|error| ShaderError { shader: SHADER, why: ShaderWhy::Pipeline { vs, fs, error } })

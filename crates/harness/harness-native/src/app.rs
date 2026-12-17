@@ -812,7 +812,13 @@ impl App {
     // ---- model helpers ----
 
     fn objects(&self) -> Vec<u64> {
-        model::tree_in(self.world.world_ref(), self.alloc).iter().map(|&(e, _)| e).collect()
+        match model::tree_in(self.world.world_ref(), self.alloc) {
+            Ok(rows) => rows.iter().map(|&(e, _)| e).collect(),
+            Err(cause) => {
+                eprintln!("harness-native: object inventory: {cause}");
+                Vec::new()
+            }
+        }
     }
 
     fn selected(&self) -> Option<u64> {
@@ -885,7 +891,7 @@ impl App {
         let mail = self.link.mailbox();
         let list = |k: &str| match f.get(k).filter(|v| v.as_list().is_some()) {
             Some(v) => v.clone(),
-            None => Value::List(crate::proto::List::new_in(a)),
+            None => Value::List(blaze_own::Vec::new_in(a)),
         };
         for (answer, k) in [(model::Answer::List, "list"), (model::Answer::Runs, "runs")] {
             mail.send(model::Msg::rows(answer, list(k)).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {}", blaze_text::Shown(&e)))?);
@@ -896,7 +902,7 @@ impl App {
             for v in evs.as_list().unwrap_or(&[]) {
                 let ev = harness_proto::event::Event::<crate::proto::H>::from_json(v, a)
                     .ok_or_else(|| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: not an event: {}", crate::proto::describe(v, a)))?;
-                bytes.extend_from_slice(&ev.frame(a));
+                bytes.extend_from_slice(&ev.frame(a).map_err(|e| format!("framing fixture event: {e}"))?);
             }
             // Reject a bad recording while the fixture loader can still stop the shot.
             let mut transcript = chat::wire::Transcript::new_in(a);
@@ -1000,7 +1006,13 @@ impl App {
             .is_some_and(|t| *t.id() == *w.component_id::<model::Up>());
         self.sync_marks(up);
         let w = self.world.world_ref();
-        let rows = model::tree_in(w, self.alloc);
+        let rows = match model::tree_in(w, self.alloc) {
+            Ok(rows) => rows,
+            Err(cause) => {
+                eprintln!("harness-native: syncing object inventory: {cause}");
+                return;
+            }
+        };
         // Learn's tutor is plumbing, never a row: a session by the name the app gives its tutor (app/learn.rs) is closed
         // out of the tree, running or ended.
         // Closed as cmd+W closes (in `closed`, which the marks are kept from every frame): a tag alone would be taken off
@@ -1139,8 +1151,14 @@ impl App {
         let tree = View::of(w.entity_from_id(self.ids.tree));
         let hint: HashMap<u64, usize> =
             rows.iter().enumerate().map(|(i, &(e, _))| (e, i)).collect();
-        let info: Vec<(String, &str, model::Row)> = model::rows_in(w, self.now_ms(), self.alloc)
-            .into_iter()
+        let visible = match model::rows_in(w, self.now_ms(), self.alloc) {
+            Ok(rows) => rows,
+            Err(cause) => {
+                eprintln!("harness-native: syncing sidebar: {cause}");
+                return;
+            }
+        };
+        let info: Vec<(String, &str, model::Row)> = visible.iter().copied()
             // A chat nothing was ever asked in is no row: it says nothing a person would come back to (only the one in
             // front shows).
             .filter(|r| {
@@ -1466,9 +1484,9 @@ impl App {
     /// Write the closed and pinned keys to native.json (dropping the older Archive's and Trash's keys).
     fn save_marks(&self) {
         if self.persist {
-            crate::prefs::set_keys("closed", self.closed.iter(), self.shared);
-            crate::prefs::set_keys("pinned", self.pinned.iter(), self.shared);
-            crate::prefs::remove(&["archived", "trashed", "hidden"], self.shared);
+            if let Err(error) = crate::prefs::set_marks(&self.closed, &self.pinned, self.shared) {
+                eprintln!("harness-native: saving sidebar preferences: {error}");
+            }
         }
     }
 
@@ -1652,7 +1670,14 @@ impl App {
             String::new(),
             Do::Select(view),
         ));
-        for e in model::archived_in(w, self.alloc).iter().rev().copied() {
+        let archived = match model::archived_in(w, self.alloc) {
+            Ok(items) => items,
+            Err(cause) => {
+                eprintln!("harness-native: palette archive: {cause}");
+                return out;
+            }
+        };
+        for e in archived.iter().rev().copied() {
             let o = w.entity_from_id(e);
             let name = o
                 .try_cloned::<&model::Name>()
@@ -2642,13 +2667,21 @@ impl App {
 
     fn emit(&mut self, main: &mut Draw, sc: f32, upload: &mut dyn FnMut(u32, u32, u32, u32, &[u8])) {
         let held = self.world.lookup(APP).target(Pressed::id(), 0).map(|t| *t.id());
-        let painted = harness_native_ui_draw::painted_in(self.world.world_ref(), self.alloc);
+        let alloc = self.alloc;
+        let painted = with alloc = alloc { harness_native_ui_draw::painted_in(self.world.world_ref()) };
+        let painted = match painted {
+            Ok(items) => blaze_own::LinearGuard::new(items, |v| blaze_own::DropWith::drop_with(v, alloc)),
+            Err(cause) => {
+                eprintln!("harness-native: collecting painted nodes: {cause}");
+                return;
+            }
+        };
         let dark = self.dark;
         // The windowed overlays' draws (src/app/floats.rs), by their node, in the order they first paint.
         let mut floats: Vec<(u64, Draw)> = Vec::new(); // alloc: none, or an overlay window's draw or two a frame
         // The Map cards painted in the main window, for the host to lay its maps over (src/app/maps.rs).
         self.maps.clear();
-        for (id, mut p) in painted {
+        for (id, mut p) in painted.iter().copied() {
             let w = self.world.world_ref();
             let e = w.entity_from_id(id);
             let Some(laid) = e.try_cloned::<&Laid>() else { continue };
@@ -2810,21 +2843,27 @@ impl App {
     /// Command-[ / Command-]: the previous or next row the sidebar shows ([`model::rows`]); it stops at the ends, never wrapping round. Rows folded
     /// away (under a collapsed node, or a run that has finished and left) are not stepped to, as they cannot be seen.
     fn step_object(&mut self, by: i64) {
-        let objs: Vec<u64> = model::rows_in(self.world.world_ref(), self.now_ms(), self.alloc).iter().map(|r| r.e).collect();
-        if objs.is_empty() {
+        let rows = match model::rows_in(self.world.world_ref(), self.now_ms(), self.alloc) {
+            Ok(rows) => rows,
+            Err(cause) => {
+                eprintln!("harness-native: stepping sidebar selection: {cause}");
+                return;
+            }
+        };
+        if rows.is_empty() {
             return;
         }
-        let n = i64::try_from(objs.len()).unwrap_or(i64::MAX);
+        let n = i64::try_from(rows.len()).unwrap_or(i64::MAX);
         // From an archived (or no) object: the first or the last of the tree.
         let at = self
             .selected()
-            .and_then(|s| objs.iter().position(|&e| e == s))
+            .and_then(|s| rows.iter().position(|row| row.e == s))
             .map_or(if by > 0 { -1 } else { n }, |i| i64::try_from(i).unwrap_or(i64::MAX));
         // Stops at the first and last rows rather than wrapping round.
         let to = at.saturating_add(by).clamp(0, n - 1);
         if to != at {
             if let Ok(index) = usize::try_from(to) {
-                self.select(objs.get(index).copied());
+                self.select(rows.get(index).map(|row| row.e));
             }
         }
     }
@@ -3322,11 +3361,11 @@ mod tests {
 
     /// The tree as the daemon's `list` and `runs` tell it, at change `n` (the title and the newest run move each time).
     fn tree(n: usize, a: crate::proto::H) -> (crate::proto::Value, crate::proto::Value) {
-        let mut sessions = crate::proto::List::with_capacity_in(3, a);
+        let mut sessions = blaze_own::Vec::with_capacity_in(3, a);
         for id in 1..=3usize {
             sessions.push(blaze_data::value!(in a; {"id": id, "kind": "shell", "status": "running", "title": format!("t{n}"), "busy": n % 2 == 0}));
         }
-        let mut runs = crate::proto::List::with_capacity_in(100, a);
+        let mut runs = blaze_own::Vec::with_capacity_in(100, a);
         for r in 0..100usize {
             runs.push(blaze_data::value!(in a; {"id": format!("r{}", n + r), "status": "done", "cmd": "echo hi", "session": "s1", "stages": []}));
         }
@@ -3345,14 +3384,16 @@ mod tests {
         let agent = w.entity().child_of(session).set(model::Object { id: 2 }).add((model::Kind::id(), model::Codex::id())).add((model::Status::id(), model::Running::id()));
         model::set_folded(w, *session.id(), false);
         model::select(w, Some(*agent.id()));
-        let rows = model::rows_in(w, model::now_ms(), blaze_own::testing::heap().alloc());
-        let inventory = model::tree_in(w, blaze_own::testing::heap().alloc());
+        let a = blaze_own::testing::heap().alloc();
+        let visible = || model::rows_in(w, model::now_ms(), a).expect("sidebar rows");
+        let objects = || model::tree_in(w, a).expect("object tree");
+        let rows = visible();
+        let inventory = objects();
         assert_eq!(rows.iter().map(|r| r.e).collect::<Vec<_>>(), [*session.id(), *agent.id()]);
         assert!(!model::folded(local) && !model::folded(other), "device groups start expanded");
         model::set_folded(w, *local.id(), true);
-        let a = blaze_own::testing::heap().alloc();
-        assert!(model::rows_in(w, model::now_ms(), a).is_empty(), "the selected agent cannot escape its collapsed device");
-        assert_eq!(model::tree_in(w, a)[..], inventory[..], "folding affects presentation, not inventory");
+        assert!(visible().is_empty(), "the selected agent cannot escape its collapsed device");
+        assert_eq!(objects()[..], inventory[..], "folding affects presentation, not inventory");
         assert_eq!(model::selected(w).map(|e| *e.id()), Some(*agent.id()));
         assert!(!model::folded(session), "the session's own disclosure stays open");
         for e in [session, agent] {
@@ -3360,9 +3401,9 @@ mod tests {
         }
         assert!(!model::folded(other));
         model::set_folded(w, *local.id(), false);
-        assert_eq!(model::rows_in(w, model::now_ms(), a)[..], rows[..]);
+        assert_eq!(visible()[..], rows[..]);
         model::set_folded(w, *other.id(), true);
-        assert_eq!(model::rows_in(w, model::now_ms(), a)[..], rows[..], "another device's fold leaves this group alone");
+        assert_eq!(visible()[..], rows[..], "another device's fold leaves this group alone");
         assert!(!model::folded(local));
     }
 

@@ -148,7 +148,8 @@ fn open(first: &Up, a: H) -> std::io::Result<UnixStream> {
     s.set_read_timeout(Some(HELLO_WAIT))?;
     s.set_write_timeout(Some(HELLO_WAIT))?;
     let mut out = up(&Up::Hello { schema: harness_proto::SCHEMA }, a)?;
-    out.extend_from_slice(&up(first, a)?);
+    out.try_extend_from_slice(&up(first, a)?)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
     std::io::Write::write_all(&mut s, &out)?;
     let pid = peer_pid(&s).map_or("unknown".to_owned(), |p| p.to_string());
     let who = || format!("harnessd (pid {pid}, socket {})", path.display());
@@ -527,13 +528,10 @@ impl Link {
                                 pid.store(p, Ordering::Relaxed);
                             }
                             // The model reads each row by its fields' names (the schema's SessionInfo).
-                            let mut rows = proto::List::with_capacity_in(sessions.len().min(4096), a);
-                            for s in sessions.iter() {
-                                rows.push(blaze_data::ToValue::to_value(s, a));
-                            }
-                            match rows_msg(Answer::List, proto::Value::List(rows)) {
+                            let records = sessions.iter().map(|session| blaze_data::ToValue::to_value(session, a));
+                            match Msg::from_records(Answer::List, records, a) {
                                 Ok(m) => tx.send(m),
-                                Err(e) => eprintln!("harness-native: list: {e}"),
+                                Err(e) => eprintln!("harness-native: list: {}", blaze_text::Shown(&e)),
                             }
                             // The recent shell runs, beside the sessions they ran in.
                             match runs(RUNS, None, None, a) {
@@ -1127,7 +1125,11 @@ impl Link {
                     })
                 };
                 follow(run, stage, "out", &live, |v| send(false, text_of(v, "data")), a);
-                let _ = err_side.join();
+                if let Err(payload) = err_side.join() {
+                    let reason = payload.downcast_ref::<String>().map(String::as_str)
+                        .or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("non-text panic");
+                    eprintln!("harness-native: run {run} stage {stage:?} stderr reader panicked: {reason}");
+                }
             })
         {
             let mut watches = self.run_watch.lock().unwrap_or_else(PoisonError::into_inner);

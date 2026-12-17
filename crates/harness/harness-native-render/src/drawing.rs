@@ -266,8 +266,10 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
         }
         let mut segs = Scratch::new(alloc);
         match name {
-            "path" => crate::vector::read_segments(attr("d").ok_or("<path> has no d")?, |s| segs.push(s))
-                .map_err(|e| format!("<path> d: {e}"))?,
+            "path" => {
+                segs = crate::vector::segments(attr("d").ok_or("<path> has no d")?, alloc)
+                    .map_err(|e| format!("<path> d: {e}"))?;
+            }
             "rect" => {
                 let (rx, ry) = (attr("rx").map(|_| num("rx")).transpose()?, attr("ry").map(|_| num("ry")).transpose()?);
                 let (w, h) = (num("width")?, num("height")?);

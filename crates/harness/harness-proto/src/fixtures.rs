@@ -8,7 +8,8 @@
 //! encoder's output by hand (there is no bless switch: rewriting the repository is not the test's to do).
 use blaze_data::{Map, Value};
 use blaze_own::testing::TestHeap;
-use blaze_own::{BTreeMap, Box, DefaultIn, String, Vec};
+use blaze_own::{BTreeMap, DefaultIn, String};
+use crate::OwnedVec;
 
 use crate::event::{Body, ContextCall, ContextPart, ContextUse, Detail, Effect, Event, Kind, ModelChoice, PlanWindow};
 use crate::msg::{Down, Reply, Request, RunReq, SessionInfo, Up};
@@ -19,8 +20,10 @@ fn s(text: &str) -> String<TestHeap> {
     String::from_str_in(text, H)
 }
 
-fn list<T, const N: usize>(items: [T; N]) -> Vec<T, TestHeap> {
-    Vec::from_array_in(items, H)
+fn list<T, const N: usize>(items: [T; N]) -> OwnedVec<T, TestHeap> {
+    let mut list = OwnedVec::with_capacity_in(N, H);
+    list.extend(items);
+    list
 }
 
 fn map(v: Value<TestHeap>) -> Map<TestHeap> {
@@ -31,12 +34,12 @@ fn map(v: Value<TestHeap>) -> Map<TestHeap> {
 /// One fixture: its name, its bytes, its value (what the JSON file holds).
 struct Fixture {
     name: &'static str,
-    cbor: Box<[u8], TestHeap>,
+    cbor: crate::frame::Bytes<TestHeap>,
     value: Value<TestHeap>,
 }
 
 fn one<T: blaze_data::ToValue<TestHeap>>(name: &'static str, v: &T) -> Fixture {
-    Fixture { name, cbor: crate::cbor::encode(v, H).into_boxed_slice(), value: v.to_value(H) }
+    Fixture { name, cbor: crate::cbor::encode(v, H), value: v.to_value(H) }
 }
 
 /// Every fixture's checked-in files, by name.

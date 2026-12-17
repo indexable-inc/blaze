@@ -562,7 +562,7 @@ impl super::Adapter for Claude {
     fn user(&mut self, text: &str, images: &[String]) -> Vec<String> {
         let a = self.a;
         // Each picture before the words, as Claude Code's own paste puts them: an image block of its bytes.
-        let mut content = List::with_capacity_in(images.len().min(super::MAX_PICTURES) + 1, a);
+        let mut content = blaze_own::Vec::with_capacity_in(images.len().min(super::MAX_PICTURES) + 1, a);
         let mut remaining = super::PICTURE_BYTES;
         for path in images {
             content.push(image_block(path, &mut remaining, a));

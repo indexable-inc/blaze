@@ -16,8 +16,8 @@
 //! Controls: each [`Plant`] must be caught on one of the first [`CONTROL_SEEDS`] seeded plans.
 use super::*;
 use blaze_sim::{Broke, Config, Tape};
-use blaze_own::VecDeque;
-use blaze_own::testing::TestHeap;
+use blaze_own::{DropWith, cap, replace_linear};
+use blaze_own::testing::heap;
 
 /// The app's Mach queue limit in the model (harness-mach's is larger; small here so Full is reached).
 const LIMIT: usize = 3;
@@ -52,9 +52,16 @@ struct World {
     damaged: bool,
     /// A repaint timer is armed.
     later: bool,
-    down: VecDeque<Down, TestHeap>,
-    up: VecDeque<(u32, u8), TestHeap>,
+    down: cap::VecDeque<Down>,
+    up: cap::VecDeque<(u32, u8)>,
     app: App,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        replace_linear(&mut self.down, cap::VecDeque::new()).drop_with(heap().alloc());
+        replace_linear(&mut self.up, cap::VecDeque::new()).drop_with(heap().alloc());
+    }
 }
 
 impl World {
@@ -67,11 +74,11 @@ impl World {
             version: 0,
             damaged: true,
             later: false,
-            down: VecDeque::new_in(TestHeap),
-            up: VecDeque::new_in(TestHeap),
+            down: cap::VecDeque::new(),
+            up: cap::VecDeque::new(),
             app: App::default(),
         };
-        w.down.push_back(Down::Ring { generation: 0 });
+        with alloc = heap().alloc() { w.down.push_back(Down::Ring { generation: 0 }); }
         w
     }
 
@@ -109,7 +116,7 @@ impl World {
         self.seq += 1;
         let delivered = !full && self.down.len() < LIMIT;
         if delivered {
-            self.down.push_back(Down::Frame { generation: g, slot: k, seq: self.seq });
+            with alloc = heap().alloc() { self.down.push_back(Down::Frame { generation: g, slot: k, seq: self.seq }); }
         }
         let a = self.slots.sent(k, self.seq, delivered);
         self.after(a);
@@ -140,7 +147,7 @@ impl World {
         self.slots = Slots::planted(g, self.plant);
         self.content = [0; SLOTS];
         self.later = false;
-        self.down.push_back(Down::Ring { generation: g });
+        with alloc = heap().alloc() { self.down.push_back(Down::Ring { generation: g }); }
         self.damaged = true;
     }
 
@@ -167,7 +174,7 @@ impl World {
         a.shown = Some(slot);
         a.pending = None;
         let g = a.generation.expect("a pending frame is of the app's ring");
-        self.up.push_back((g, slot));
+        with alloc = heap().alloc() { self.up.push_back((g, slot)); }
     }
 
     fn app_draw(&mut self) {

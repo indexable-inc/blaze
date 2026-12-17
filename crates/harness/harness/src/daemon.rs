@@ -326,9 +326,9 @@ impl Session {
         let rx = self.tx.subscribe();
         // The snapshot goes out on the socket as std bytes: the driver's edge (harness-proto's frames are std).
         let snap = term
-            .vt_snapshot_in(self.heap.alloc())
+            .vt_snapshot_in(self.heap.alloc(), <[u8]>::to_vec)
             .map_err(|e| err!("session {}: the attach snapshot: {}", self.id, blaze_text::Shown(&e)))?;
-        Ok((snap.as_slice().to_vec(), rx))
+        Ok((snap, rx))
     }
 
     pub fn screen_text(&self) -> String {
@@ -337,7 +337,7 @@ impl Session {
         }
         let term = self.term.lock();
         match term.text_in(self.heap.alloc()) {
-            Ok(t) => t.as_str().to_owned(),
+            Ok(t) => LinearGuard::new(t, |s: cap::String| s.drop_with(self.heap.alloc())).as_str().to_owned(),
             // The screen is a reply's field: the reason in its place, so the asker sees why.
             Err(e) => format!("harnessd: the screen could not be read: {}", blaze_text::Shown(&e)),
         }
@@ -1062,7 +1062,12 @@ impl Daemon {
                     s.kill();
                 }
                 crate::browser::stop();
-                let _ = std::fs::remove_file(paths::sock());
+                let sock = paths::sock();
+                if let Err(e) = std::fs::remove_file(&sock) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("remove daemon socket {} on shutdown: {e}", sock.display());
+                    }
+                }
                 std::process::exit(0);
             }
             Req::Runs(r) => Reply::Record(runs::handle(r, a)?),
@@ -1411,8 +1416,13 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
         Err(e) if e.is_panic() => {
             let error = format!("harnessd panicked serving this connection: {}; it keeps serving others", panic_text(&*e.into_panic()));
             eprintln!("{error}");
-            if let Ok(fd) = report {
-                let _ = tokio::task::spawn_blocking(move || report_panic(fd, &error, a)).await;
+            match report {
+                Ok(fd) => {
+                    if let Err(e) = tokio::task::spawn_blocking(move || report_panic(fd, &error, a)).await {
+                        eprintln!("connection panic report task: {e}");
+                    }
+                }
+                Err(e) => eprintln!("duplicate connection for panic report: {e}"),
             }
         }
         Err(e) => eprintln!("connection task cancelled: {e}"),
@@ -1424,9 +1434,12 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
 fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
     let mut s = std::os::unix::net::UnixStream::from(fd);
     let message = proto::encode(&Down::Error { error: proto::text(error, a) }, a);
-    let Ok(frame) = harness_proto::frame::try_frame(T_CBOR, &message, a) else {
-        eprintln!("connection panic report exceeds the frame limit");
-        return;
+    let frame = match harness_proto::frame::frame(T_CBOR, &message, a) {
+        Ok(frame) => frame,
+        Err(e) => {
+            eprintln!("framing a connection's panic report: {e}");
+            return;
+        }
     };
     let sent = s
         .set_nonblocking(false)

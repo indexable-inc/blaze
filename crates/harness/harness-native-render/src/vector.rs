@@ -5,8 +5,8 @@
 //!
 //! A sans-IO core: the segments and rings are in the caller's allocator, and a refusal is a [`PathError`] naming the
 //! byte and what was wrong there.
-use blaze_own::{Alloc, DropWith, Vec, cap, replace_linear};
-use blaze_text::{Float, Put, Show, Shown, Writes};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap, replace_linear};
+use blaze_text::{Float, Put, PutDisplay, Show, Shown, Writes};
 use crate::numeric::to_u32;
 
 /// A renderer-owned buffer whose grant remains available for teardown on every error path.
@@ -131,6 +131,8 @@ pub struct PathError {
 /// What was wrong at [`PathError::at`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathWhy {
+    /// The output could not grow to hold the parsed segments.
+    Allocation(AllocFailure),
     /// The data's first token is not a command letter.
     NoCommandFirst,
     /// A number was wanted and what is there does not read as one.
@@ -148,6 +150,7 @@ pub enum PathWhy {
 impl Show for PathError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self.why {
+            PathWhy::Allocation(error) => out.str("path segment allocation: ").put_display(&error),
             PathWhy::NoCommandFirst => out.str("path data does not start with a command"),
             PathWhy::BadNumber => out.str("bad number at byte ").int(self.at),
             PathWhy::ExpectedNumber { expected } => out.str("bad number at byte ").int(self.at).str(": expected ").str(expected),
@@ -257,15 +260,17 @@ impl Lexer<'_> {
 /// SVG path data `d` as absolute segments, in `alloc`.
 ///
 /// # Errors
-/// The byte where it stops making sense, and why ([`PathError`]).
-pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Seg, Alloc<'a>>, PathError> {
-    let mut out = Vec::new_in(alloc);
-    read_segments(d, |seg| out.push(seg))?;
+/// A parse error at a byte of `d`, or insufficient space for the output.
+pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Scratch<'a, Seg>, PathError> {
+    let mut out = Scratch::new(alloc);
+    read_segments(d, |seg| {
+        with alloc = alloc { out.values.try_push(seg).map_err(|refused| refused.why) }
+    })?;
     Ok(out)
 }
 
 /// Emit directly into the destination, including a Slug builder that needs no intermediate array.
-pub(crate) fn read_segments(d: &str, mut emit: impl FnMut(Seg)) -> Result<(), PathError> {
+pub(crate) fn read_segments(d: &str, mut write: impl FnMut(Seg) -> Result<(), AllocFailure>) -> Result<(), PathError> {
     let mut lx = Lexer { s: d, i: 0 };
     if d.trim().is_empty() {
         return Ok(());
@@ -286,10 +291,12 @@ pub(crate) fn read_segments(d: &str, mut emit: impl FnMut(Seg)) -> Result<(), Pa
             Some((k, [cx, cy])) if k == kind => [2.0 * x - cx, 2.0 * y - cy],
             Some(_) | None => cur,
         };
+        let at = lx.i;
+        let mut emit = |seg| write(seg).map_err(|error| PathError { at, why: PathWhy::Allocation(error) });
         match up {
             b'M' => {
                 let p = pt(&mut lx)?;
-                emit(Seg::Move(p));
+                emit(Seg::Move(p))?;
                 (cur, start) = (p, p);
                 last_c = None;
                 // Further pairs after a moveto are linetos.
@@ -300,32 +307,32 @@ pub(crate) fn read_segments(d: &str, mut emit: impl FnMut(Seg)) -> Result<(), Pa
             }
             b'L' => {
                 let p = pt(&mut lx)?;
-                emit(Seg::Line(p));
+                emit(Seg::Line(p))?;
                 cur = p;
                 last_c = None;
             }
             b'H' => {
                 cur = [lx.number()? + bx, y];
-                emit(Seg::Line(cur));
+                emit(Seg::Line(cur))?;
                 last_c = None;
             }
             b'V' => {
                 cur = [x, lx.number()? + by];
-                emit(Seg::Line(cur));
+                emit(Seg::Line(cur))?;
                 last_c = None;
             }
             b'C' | b'S' => {
                 let c1 = if up == b'C' { pt(&mut lx)? } else { reflect(b'C') };
                 let c2 = pt(&mut lx)?;
                 let p = pt(&mut lx)?;
-                emit(Seg::Cubic(c1, c2, p));
+                emit(Seg::Cubic(c1, c2, p))?;
                 cur = p;
                 last_c = Some((b'C', c2));
             }
             b'Q' | b'T' => {
                 let c = if up == b'Q' { pt(&mut lx)? } else { reflect(b'Q') };
                 let p = pt(&mut lx)?;
-                emit(Seg::Quad(c, p));
+                emit(Seg::Quad(c, p))?;
                 cur = p;
                 last_c = Some((b'Q', c));
             }
@@ -333,12 +340,12 @@ pub(crate) fn read_segments(d: &str, mut emit: impl FnMut(Seg)) -> Result<(), Pa
                 let (rx, ry, rot) = (lx.number()?, lx.number()?, lx.number()?);
                 let (large, sweep) = (lx.flag()?, lx.flag()?);
                 let p = pt(&mut lx)?;
-                arc_cubics(cur, [rx, ry], rot, large, sweep, p, &mut emit);
+                arc_cubics(cur, [rx, ry], rot, large, sweep, p, &mut emit)?;
                 cur = p;
                 last_c = None;
             }
             b'Z' => {
-                emit(Seg::Close);
+                emit(Seg::Close)?;
                 cur = start;
                 last_c = None;
             }
@@ -463,16 +470,15 @@ fn arc_cubics(
     large: bool,
     sweep: bool,
     b: [f64; 2],
-    emit: &mut impl FnMut(Seg),
-) {
+    emit: &mut impl FnMut(Seg) -> Result<(), PathError>,
+) -> Result<(), PathError> {
     let [mut rx, mut ry] = r.map(f64::abs);
     let ([ax, ay], [bx, by]) = (a, b);
     if a == b {
-        return;
+        return Ok(());
     }
     if rx == 0.0 || ry == 0.0 {
-        emit(Seg::Cubic(a, b, b));
-        return;
+        return emit(Seg::Cubic(a, b, b));
     }
     let (sn, cs) = rot_deg.to_radians().sin_cos();
     let (hx, hy) = ((ax - bx) * 0.5, (ay - by) * 0.5);
@@ -522,9 +528,10 @@ fn arc_cubics(
             [x0 + k * dax, y0 + k * day],
             [x3 - k * dbx, y3 - k * dby],
             p3,
-        ));
+        ))?;
         p0 = p3;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -569,6 +576,13 @@ mod tests {
             Err(PathError { at: 4, why: PathWhy::UnknownCommand { command: b'X' } })
         );
         assert!(segments("  ", alloc()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn segment_refusal_precedes_later_syntax_errors() {
+        let cause = AllocFailure::CapacityOverflow { what: "segment", len: usize::MAX, additional: 1 };
+        let result = read_segments("M0 0X", |_seg| Err(cause));
+        assert_eq!(result, Err(PathError { at: 1, why: PathWhy::Allocation(cause) }));
     }
 
     #[test]

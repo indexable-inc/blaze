@@ -10,7 +10,7 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-use blaze_own::{Alloc, DropWith, String, Vec, cap};
+use blaze_own::{Alloc, DropWith, cap, replace_linear};
 use blaze_text::{Put, Show, Shown, Writes};
 use harness_native_flecs::MemberError;
 use harness_native_flecs::prelude::*;
@@ -58,13 +58,20 @@ pub enum Refused {
 }
 
 /// A cue [`apply`] refused: its entity's path, its member as written, and the rule.
-pub struct CueError<'a> {
-    pub cue: String<Alloc<'a>>,
-    pub member: String<Alloc<'a>>,
+pub struct CueError {
+    pub cue: cap::String,
+    pub member: cap::String,
     pub refused: Refused,
 }
 
-impl Show for CueError<'_> {
+impl<'a> DropWith<Alloc<'a>> for CueError {
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.cue.drop_with(alloc);
+        self.member.drop_with(alloc);
+    }
+}
+
+impl Show for CueError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.str("cue ").str(self.cue.as_str()).str(": ");
         let member = self.member.as_str();
@@ -83,11 +90,26 @@ impl Show for CueError<'_> {
 }
 
 /// Every cue [`apply`] refused, in the order found (cues that are malformed first, then by node and member), one a line.
-pub struct CueErrors<'a>(pub Vec<CueError<'a>, Alloc<'a>>);
+pub struct CueErrors<'a> {
+    items: cap::Vec<CueError>,
+    alloc: Alloc<'a>,
+}
+
+impl CueErrors<'_> {
+    fn push(&mut self, #[blaze::consumes] error: CueError) {
+        with alloc = self.alloc { self.items.push(error); }
+    }
+}
+
+impl Drop for CueErrors<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.items, cap::Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
+}
 
 impl Show for CueErrors<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        for (i, e) in self.0.iter().enumerate() {
+        for (i, e) in self.items.iter().enumerate() {
             if i > 0 {
                 out.byte(b'\n');
             }
@@ -108,11 +130,11 @@ impl core::fmt::Display for CueErrors<'_> {
 /// What it gathers, and the errors, are made in `alloc`.
 pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(), CueErrors<'a>> {
     let mut found = cap::Vec::new();
-    let mut errors: Vec<CueError<'a>, Alloc<'a>> = Vec::new_in(alloc);
+    let mut errors = CueErrors { items: cap::Vec::new(), alloc };
     world.new_query::<&Cue>().each_entity(|e, c| {
         let refused = |refused| CueError {
-            cue: blaze_text::text_in(alloc, |o| o.show(&e.path())),
-            member: String::from_str_in(c.member.as_str(), alloc),
+            cue: with alloc = alloc { blaze_text::frame_text_in(|o| o.show(&e.path())) },
+            member: with alloc = alloc { cap::String::from_str(c.member.as_str()) },
             refused,
         };
         let node = core::iter::successors(e.parent(), |p| p.parent()).find(|p| p.has(Node::id()));
@@ -164,14 +186,14 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
             .and_then(|(component, path)| set(world, first.node, component, path, value));
         if let Err(refused) = result {
             errors.push(CueError {
-                cue: blaze_text::text_in(alloc, |o| o.show(&world.entity_from_id(first.cue).path())),
-                member: String::from_str_in(first.c.member.as_str(), alloc),
+                cue: with alloc = alloc { blaze_text::frame_text_in(|o| o.show(&world.entity_from_id(first.cue).path())) },
+                member: with alloc = alloc { cap::String::from_str(first.c.member.as_str()) },
                 refused,
             });
         }
     }
     found.drop_with(alloc);
-    if errors.is_empty() { Ok(()) } else { Err(CueErrors(errors)) }
+    if errors.items.is_empty() { Ok(()) } else { Err(errors) }
 }
 
 /// Write `value` into member `path` of `component` on `node` via pure-Blaze recipe reflection.

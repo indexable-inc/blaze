@@ -8,7 +8,7 @@
 //! A driver over the flecs C API (its system is a flecs callback). `walk`'s per-node child list is std's (node-api's
 //! `children`) and stays so until the module entry hands the module an allocator: `harness_native_api::module!`'s
 //! `install(world)` takes none, so the system has no frame to pass `children_in`.
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, cap};
 use harness_native_api::HoverAmt;
 use harness_native_flecs::prelude::*;
 use harness_native_ui_draw_api::{Paint, PaintKind, Painted};
@@ -234,34 +234,29 @@ fn walk(
 
 /// The nodes painted this frame, in paint order: each one's entity id and what the draw pass said of it. The host calls this
 /// after `progress` and renders each from the node's own components.
-#[must_use]
-pub fn painted_in<'a>(world: WorldRef<'_>, alloc: Alloc<'a>) -> OwnVec<(u64, Painted), Alloc<'a>> {
-    let mut out = OwnVec::new_in(alloc);
-    let Some(frame) = world.try_get::<&Paint>(|p| p.frame) else { return out };
+///
+/// # Errors
+/// Returns the allocation failure after releasing any partially collected frame.
+pub fn painted_in(world: WorldRef<'_>) -> Result<cap::Vec<(u64, Painted)>, AllocFailure> using alloc: Alloc<'_> {
+    let mut out = cap::Vec::new();
+    let Some(frame) = world.try_get::<&Paint>(|p| p.frame) else { return Ok(out) };
+    let mut failure = None;
     world.new_query::<&Painted>().each_entity(|e, p| {
-        if p.frame == frame {
-            out.push((*e.id(), *p));
+        if failure.is_none() && p.frame == frame {
+            let pushed = with alloc = alloc { out.try_push((*e.id(), *p)) };
+            if let Err(refused) = pushed {
+                failure = Some(refused.why);
+            }
         }
     });
+    if let Some(error) = failure {
+        out.drop_with(alloc);
+        return Err(error);
+    }
     // Unstable is enough: a key ends in the root (its entity index, unique among live entities) and the paint sequence
     // within that root, which no two painted nodes share.
     out.sort_unstable_by_key(|(_, p)| p.key());
-    out
-}
-
-/// [`painted_in`] on std's heap: kept for harness-native's frame (`harness-native/src/app.rs`), which has no allocator to
-/// hand yet; delete it when that caller passes one.
-#[must_use]
-pub fn painted(world: WorldRef<'_>) -> Vec<(u64, Painted)> {
-    let Some(frame) = world.try_get::<&Paint>(|p| p.frame) else { return Vec::new() };
-    let mut out = Vec::new();
-    world.new_query::<&Painted>().each_entity(|e, p| {
-        if p.frame == frame {
-            out.push((*e.id(), *p));
-        }
-    });
-    out.sort_by_key(|(_, p)| p.key());
-    out
+    Ok(out)
 }
 
 harness_native_api::module!(

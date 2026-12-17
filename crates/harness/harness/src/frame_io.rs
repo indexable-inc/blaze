@@ -34,7 +34,10 @@ impl Drop for Payload {
 /// # Errors
 /// The writer's, or `InvalidInput` if the payload exceeds the frame limit.
 pub async fn write<W: AsyncWrite + Unpin>(w: &mut W, t: u8, payload: &[u8], alloc: H) -> io::Result<()> {
-    let bytes = frame::try_frame(t, payload, alloc).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let bytes = frame::frame(t, payload, alloc).map_err(|e| {
+        let kind = if matches!(e, frame::FrameError::Allocation(_)) { io::ErrorKind::OutOfMemory } else { io::ErrorKind::InvalidInput };
+        io::Error::new(kind, e)
+    })?;
     write_frames(w, &bytes).await
 }
 

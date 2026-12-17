@@ -327,7 +327,11 @@ fn sips_png(bytes: &[u8], out: &std::path::Path) -> Option<()> {
     let mut c = Command::new("/usr/bin/sips");
     c.args(["-s", "format", "png"]).arg(&ico).arg("--out").arg(out);
     let ran = run_bounded(c, &[], FETCH_WAIT, "sips (icon)");
-    let _ = std::fs::remove_file(&ico);
+    if let Err(e) = std::fs::remove_file(&ico) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("remove temporary icon {}: {e}", ico.display());
+        }
+    }
     let ok = ran.ok()?.code == Some(0) && std::fs::read(out).ok()?.starts_with(b"\x89PNG");
     ok.then_some(())
 }

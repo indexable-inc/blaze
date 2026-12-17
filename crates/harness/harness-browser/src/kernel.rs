@@ -13,30 +13,31 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{Sender, channel};
 
-use blaze_own::{Arc, Box};
+use blaze_own::Arc;
 use blaze_text::{Put, PutDisplay, Show, Writes};
 use harness_proto::browser::{KernelDown, KernelUp, SOCK};
 use harness_proto::frame::FrameError;
 use harness_proto::{SCHEMA, cbor, frame};
 
 use crate::cdp_ids::ClientId;
-use crate::extensions::{Lossy, Scratch};
+use harness_proto::OwnedVec;
+use crate::extensions::Lossy;
 use crate::host::{Al, Cmd, Poster, Text};
 
 /// The bytes one read asks the socket for.
 const READ_CHUNK: usize = 64 << 10;
 
 /// Preserve the request number or restored DevTools id when a reply exceeds the wire limit.
-#[must_use]
-pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Box<[u8], Al> {
+pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Result<frame::Bytes<Al>, FrameError> {
     // Avoid cloning a DevTools payload already too large even without its CBOR envelope.
     let cdp_len = if let KernelDown::Cdp { message, .. } = msg { message.len() } else { 0 };
     let error = if cdp_len > frame::MAX_FRAME {
         blaze_text::text_in(alloc, |out| out.str("DevTools response refused: ").show(&FrameError::TooLong { len: cdp_len }))
     } else {
         let payload = cbor::encode(msg, alloc);
-        match frame::try_frame(frame::T_CBOR, &payload, alloc) {
-            Ok(bytes) => return bytes.into_boxed_slice(),
+        match frame::frame(frame::T_CBOR, &payload, alloc) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error @ FrameError::Allocation(_)) => return Err(error),
             Err(error) => blaze_text::text_in(alloc, |out| out.str("browser response refused: ").show(&error)),
         }
     };
@@ -52,7 +53,7 @@ pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Box<[u8],
         },
         KernelDown::Hello { .. } => KernelDown::Error { req: None, error },
     };
-    frame::frame(frame::T_CBOR, &cbor::encode(&refusal, alloc), alloc).into_boxed_slice()
+    frame::frame(frame::T_CBOR, &cbor::encode(&refusal, alloc), alloc)
 }
 
 /// What the socket refused, naming the path or connection.
@@ -268,17 +269,25 @@ impl Peer {
 
 pub struct Replies {
     peer: Arc<Peer, Al>,
-    tx: Sender<(Box<[u8], Al>, usize)>,
+    tx: Sender<(frame::Bytes<Al>, usize)>,
 }
 
 impl Replies {
     /// The UI thread must never wait for socket space. Disconnect a stalled client
     /// instead of dropping individual replies and leaving requests unresolved.
-    pub fn send(&self, bytes: Box<[u8], Al>) {
+    pub fn send(&self, frame: Result<frame::Bytes<Al>, FrameError>) {
         let peer = &self.peer;
         if peer.closed.load(Ordering::Relaxed) {
             return;
         }
+        let bytes = match frame {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                eprintln!("harness-browser: framing reply for connection {}: {}", peer.conn, blaze_text::Shown(&why));
+                peer.close();
+                return;
+            }
+        };
         let charge = bytes.len().max(256);
         let reserved = peer.queued.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             n.checked_add(charge).filter(|total| *total <= WRITE_BUDGET)
@@ -324,7 +333,7 @@ fn start(conn: u64, stream: UnixStream, poster: &Poster, alloc: Al) -> Result<()
     let poster = poster.clone();
     std::thread::Builder::new()
         .name(format!("harness-browser.conn-{conn}.read"))
-        .spawn(move || read_loop(conn, Frames { stream, buf: Scratch::new(alloc), start: 0 }, &tx, &poster, alloc))
+        .spawn(move || read_loop(conn, Frames { stream, buf: OwnedVec::new_in(alloc), start: 0 }, &tx, &poster, alloc))
         .map(drop)
         .map_err(|error| KernelError::Spawn { what: "its reader thread", conn, error })
 }
@@ -334,7 +343,7 @@ struct Frames {
     stream: UnixStream,
     /// Bytes read and not yet taken as a frame; bounded by `frame::MAX_FRAME` plus one chunk (`split` refuses a longer
     /// header).
-    buf: Scratch<u8, Al>,
+    buf: OwnedVec<u8, Al>,
     start: usize,
 }
 

@@ -8,8 +8,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
-use blaze_text::{Put, Show, Writes};
+use crate::OwnedVec;
+use blaze_text::{Put, PutDisplay, Show, Writes};
 
 use crate::event::Event;
 use crate::frame::{self, T_EVENT};
@@ -29,28 +29,34 @@ pub struct Record<'a, A: Allocator> {
 
 /// A log's records, and the torn tail if a crash left one.
 pub struct Log<'a, A: Allocator> {
-    pub records: Vec<Record<'a, A>, A>,
+    pub records: OwnedVec<Record<'a, A>, A>,
     /// Where a frame the log ends inside of starts, and how many bytes of it are there.
     pub torn: Option<(usize, usize)>,
     /// The log's length up to its last whole frame (where an append must start).
     pub end: usize,
 }
 
-/// How many of a foreign file's first bytes [`NotALog::Unknown`] keeps to name it.
+/// How many of a foreign file's first bytes [`LogError::Unknown`] keeps to name it.
 pub const SHOWN: usize = 16;
 
-/// Why bytes are not a chat log of this schema.
+/// Why a log cannot be read or migrated.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum NotALog {
+pub enum LogError {
+    /// A record list, migration plan or output buffer could not grow.
+    Allocation(blaze_own::AllocFailure),
+    /// A converted record could not be framed.
+    Frame(frame::FrameError),
     /// The NDJSON log of before schema 1 (the daemon converts these at start: [`crate::migrate`]).
     Ndjson,
     /// Anything else: its first bytes (`len` of them, at most [`SHOWN`]), to name it.
     Unknown { head: [u8; SHOWN], len: u8 },
 }
 
-impl Show for NotALog {
+impl Show for LogError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            Self::Allocation(e) => _ = out.put_display(e),
+            Self::Frame(e) => e.show(out),
             Self::Ndjson => {
                 out.str("an NDJSON chat log from before harness schema 1 (the daemon converts these when it starts)");
             }
@@ -89,20 +95,28 @@ fn quoted<P: Put + ?Sized>(bytes: &[u8], out: &mut P) {
 }
 
 /// The bridge `{}` needs; the text is [`Show`]'s.
-impl core::fmt::Display for NotALog {
+impl core::fmt::Display for LogError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Display::fmt(&blaze_text::Shown(self), f)
     }
 }
 
 /// For `unwrap_err` in tests: the same text.
-impl core::fmt::Debug for NotALog {
+impl core::fmt::Debug for LogError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Display::fmt(&blaze_text::Shown(self), f)
     }
 }
 
-impl core::error::Error for NotALog {}
+impl core::error::Error for LogError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Allocation(e) => Some(e),
+            Self::Frame(e) => Some(e),
+            Self::Ndjson | Self::Unknown { .. } => None,
+        }
+    }
+}
 
 /// Whether a log needs its [`MAGIC`] written: it is empty, or a crash cut it inside the magic.
 #[must_use]
@@ -113,15 +127,15 @@ pub fn unstarted(bytes: &[u8]) -> bool {
 /// A log's records, each event read into `alloc`.
 ///
 /// # Errors
-/// Bytes that do not start with [`MAGIC`] (an empty or [`unstarted`] log is an empty one).
-pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Log<'_, A>, NotALog> {
+/// Bytes that do not start with [`MAGIC`] (an empty or [`unstarted`] log is an empty one), or record storage refused.
+pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Log<'_, A>, LogError> {
     if unstarted(bytes) {
-        return Ok(Log { records: Vec::new_in(alloc), torn: None, end: bytes.len() });
+        return Ok(Log { records: OwnedVec::new_in(alloc), torn: None, end: bytes.len() });
     }
     let Some(mut rest) = bytes.strip_prefix(MAGIC) else {
         let first = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
         return Err(if first == Some(b'{') {
-            NotALog::Ndjson
+            LogError::Ndjson
         } else {
             let mut head = [0u8; SHOWN];
             let mut len = 0u8;
@@ -129,11 +143,11 @@ pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Log<'_, A>, N
                 *slot = *byte;
                 len = len.saturating_add(1);
             }
-            NotALog::Unknown { head, len }
+            LogError::Unknown { head, len }
         });
     };
     let mut at = MAGIC.len();
-    let mut records = Vec::new_in(alloc);
+    let mut records = OwnedVec::new_in(alloc);
     let mut torn = None;
     while !rest.is_empty() {
         let n = records.len() + 1;
@@ -147,7 +161,7 @@ pub fn read<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<Log<'_, A>, N
             break;
         };
         let event = crate::cbor::decode::<Event<A>, A>(payload, alloc);
-        records.push(Record { n, frame, event });
+        records.try_push(Record { n, frame, event }).map_err(|refused| LogError::Allocation(refused.why))?;
         at += used;
         rest = remaining;
     }
@@ -164,8 +178,8 @@ mod tests {
     #[test]
     fn records_and_a_torn_tail() {
         let h = TestHeap;
-        let a = Event { ts: 1, body: Body::User { text: String::from_str_in("hi", h), images: Vec::new_in(h) } }.frame(h);
-        let b = Event::<TestHeap> { ts: 2, body: Body::Busy { busy: true } }.frame(h);
+        let a = Event { ts: 1, body: Body::User { text: String::from_str_in("hi", h), images: OwnedVec::new_in(h) } }.frame(h).unwrap();
+        let b = Event::<TestHeap> { ts: 2, body: Body::Busy { busy: true } }.frame(h).unwrap();
         let alloc = heap().alloc();
         let mut log = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
         with alloc = alloc {
@@ -183,7 +197,7 @@ mod tests {
             (torn.records.len(), torn.torn, torn.end),
             (1, Some((MAGIC.len() + a.len(), b.len() - 1)), MAGIC.len() + a.len())
         );
-        assert_eq!(read(b"{\"ev\":\"user\"}\n", h).err(), Some(NotALog::Ndjson));
+        assert_eq!(read(b"{\"ev\":\"user\"}\n", h).err(), Some(LogError::Ndjson));
         assert!(read(&MAGIC[..4], h).unwrap().records.is_empty());
     }
 }

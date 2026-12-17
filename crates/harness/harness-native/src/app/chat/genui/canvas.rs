@@ -576,7 +576,14 @@ fn bounds(s: &Shape, room: Laid, alloc: blaze_own::Alloc<'static>) -> Option<Hit
     }
     if !s.d.is_empty() {
         use harness_native_render::vector::Seg;
-        for seg in harness_native_render::vector::segments(&s.d, alloc).ok()? {
+        let segments = match harness_native_render::vector::segments(&s.d, alloc) {
+            Ok(segments) => segments,
+            Err(error) => {
+                eprintln!("harness-native: computing canvas hit bounds: {error}");
+                return None;
+            }
+        };
+        for &seg in segments.iter() {
             match seg {
                 Seg::Move(p) | Seg::Line(p) => pts.push(p.map(scalar)),
                 Seg::Quad(a, p) => pts.extend([a.map(scalar), p.map(scalar)]),

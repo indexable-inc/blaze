@@ -399,7 +399,7 @@ pub fn snapshot(term: &mut harness_vt::Term, theme: &Theme) -> Result<Snapshot, 
     let out = rows
         .iter()
         .map(|row| {
-            row.cells
+            row.cells()
                 .iter()
                 .map(|cell| {
                     let fg = colour(theme, cell.fg, true).unwrap_or(theme.fg);

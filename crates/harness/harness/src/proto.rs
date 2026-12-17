@@ -17,9 +17,9 @@ pub type H = SharedAlloc<'static>;
 /// Text in [`H`].
 pub type Str = blaze_own::String<H>;
 /// A list in [`H`].
-pub type List<T> = blaze_own::Vec<T, H>;
+pub type List<T> = harness_proto::OwnedVec<T, H>;
 /// Bytes in [`H`].
-pub type Bytes = blaze_own::Vec<u8, H>;
+pub type Bytes = harness_proto::frame::Bytes<H>;
 
 pub type Up = harness_proto::msg::Up<H>;
 pub type Down = harness_proto::msg::Down<H>;

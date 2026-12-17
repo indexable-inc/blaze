@@ -18,10 +18,12 @@
 
 use core::alloc::Allocator;
 
-use blaze_cbor::{Limits, write};
+use blaze_cbor::{Head, Limits, major, write};
 use blaze_data::{Cursor, FromValue, Int, Order, ShapeError, ToValue, Value, Visit, Walk};
-use blaze_own::Vec;
+use blaze_own::Int as _;
 use blaze_text::{Put, PutDisplay, Show, Writes};
+
+use crate::frame::Bytes;
 
 /// Why bytes are not the value asked for: not one deterministic-CBOR item (where, and why), or an item that is not
 /// the type (the path in it, and why).
@@ -57,38 +59,57 @@ impl<A: Allocator> core::error::Error for Error<A> {}
 
 /// `v` as deterministic CBOR in `alloc` (its value and the walk's stack in `alloc` too, freed before it returns).
 #[must_use]
-pub fn encode<T: ToValue<A> + ?Sized, A: Allocator + Clone>(v: &T, alloc: A) -> Vec<u8, A> {
+pub fn encode<T: ToValue<A> + ?Sized, A: Allocator + Clone>(v: &T, alloc: A) -> Bytes<A> {
     let value = v.to_value(alloc.clone());
-    let mut out = Vec::new_in(alloc.clone());
+    let mut out = Bytes::new_in(alloc.clone());
     write_value(&value, &mut out, alloc);
     out
 }
 
 /// `value` as deterministic CBOR appended to `out`, the walk's stack and each map's key order in `scratch`.
-pub fn write_value<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Value<A>, out: &mut Vec<u8, B>, scratch: S) {
+pub fn write_value<A: Allocator, B: Allocator, S: Allocator + Clone>(value: &Value<A>, out: &mut Bytes<B>, scratch: S) {
     let start = out.len();
+    // Only blaze-cbor's shortest-float writer still requires its own Vec sink.
+    // Reuse at most nine bytes for every non-integral float in this walk.
+    let mut float = blaze_own::Vec::new_in(scratch.clone());
     for visit in Walk::new_in(value, Order::LengthFirst, scratch) {
         match visit {
-            Visit::Leaf(Value::Null) => write::null(out),
-            Visit::Leaf(Value::Bool(b)) => write::boolean(out, *b),
-            Visit::Leaf(Value::Int(n)) => write::int(out, *n),
+            Visit::Leaf(Value::Null) => out.push(0xf6),
+            Visit::Leaf(Value::Bool(b)) => out.push(if *b { 0xf5 } else { 0xf4 }),
+            Visit::Leaf(Value::Int(n)) => integer(out, *n),
             Visit::Leaf(Value::Float(x)) => match reduce(*x) {
-                Some(n) => write::int(out, n),
-                None => write::float(out, *x),
+                Some(n) => integer(out, n),
+                None => {
+                    float.clear();
+                    write::float(&mut float, *x);
+                    out.extend_from_slice(&float);
+                }
             },
-            Visit::Leaf(Value::Text(text)) => write::text(out, text.as_str()),
-            Visit::Leaf(Value::Bytes(bytes)) => write::bytes(out, bytes.as_slice()),
+            Visit::Leaf(Value::Text(text)) => string(out, major::TEXT, text.as_str().as_bytes()),
+            Visit::Leaf(Value::Bytes(bytes)) => string(out, major::BYTES, bytes.as_slice()),
             // A container must have a start and children. Never leave a partial item if the walk violates this.
             Visit::Leaf(Value::List(_) | Value::Map(_)) => {
                 out.truncate(start);
                 return;
             }
-            Visit::StartList(list) => write::array(out, u64::try_from(list.len()).unwrap_or(u64::MAX)),
-            Visit::StartMap(map) => write::map(out, u64::try_from(map.len()).unwrap_or(u64::MAX)),
-            Visit::Key(_, key) => write::text(out, key),
+            Visit::StartList(list) => out.extend_from_slice(Head::new(major::ARRAY, list.len().widen_to::<u64>()).as_bytes()),
+            Visit::StartMap(map) => out.extend_from_slice(Head::new(major::MAP, map.len().widen_to::<u64>()).as_bytes()),
+            Visit::Key(_, key) => string(out, major::TEXT, key.as_bytes()),
             Visit::Item(_) | Visit::EndList(_) | Visit::EndMap(_) => {}
         }
     }
+}
+
+fn integer<A: Allocator>(out: &mut Bytes<A>, n: Int) {
+    // CBOR stores -1 - n for negatives. Int spans i64::MIN through u64::MAX.
+    let v = n.as_i128();
+    let (kind, magnitude) = if v < 0 { (major::NEGATIVE, !v) } else { (major::UINT, v) };
+    out.extend_from_slice(Head::new(kind, magnitude.truncate_to::<u64>()).as_bytes());
+}
+
+fn string<A: Allocator>(out: &mut Bytes<A>, kind: u8, bytes: &[u8]) {
+    out.extend_from_slice(Head::new(kind, bytes.len().widen_to::<u64>()).as_bytes());
+    out.extend_from_slice(bytes);
 }
 
 /// One whole CBOR item as a `T` in `alloc`, with nothing after it.

@@ -1272,14 +1272,17 @@ impl HarnessView {
             let cards = st.app.take_maps();
             st.maps.sync(&st.window, &cards, st.app.zoom(), st.app.shared());
             if let Some(log) = st.framelog.as_mut() {
-                log.note(
+                if let Err(e) = log.note(
                     entered,
                     t,
                     present,
                     built,
                     objc2_quartz_core::CACurrentMediaTime(),
                     f32::from_bits(st.renderer.gpu_clock().load(Ordering::Relaxed)),
-                );
+                ) {
+                    eprintln!("disabling frame log after write failure: {e}");
+                    st.framelog = None;
+                }
             }
             if st.app.title != st.title {
                 st.title.clone_from(&st.app.title);
@@ -1418,10 +1421,10 @@ mod framelog {
             }
         }
 
-        pub fn note(&mut self, entered: f64, target: f64, present: f64, built: f64, rendered: f64, gpu_ms: f32) {
+        pub fn note(&mut self, entered: f64, target: f64, present: f64, built: f64, rendered: f64, gpu_ms: f32) -> std::io::Result<()> {
             let w = &mut self.file;
-            let _ = writeln!(w, "{entered:.6} {target:.6} {present:.6} {built:.6} {rendered:.6} {gpu_ms:.3}");
-            let _ = w.flush();
+            writeln!(w, "{entered:.6} {target:.6} {present:.6} {built:.6} {rendered:.6} {gpu_ms:.3}")?;
+            w.flush()
         }
     }
 }
@@ -2251,13 +2254,12 @@ mod tests {
     /// The haptics `play` sends exist in this AppKit: the class, its shared performer and the method it calls.
     #[test]
     fn haptic_feedback_api_exists() {
-        use harness_mach::c_str;
         use objc2::runtime::{AnyClass, Sel};
-        let class = AnyClass::get(c_str!("NSHapticFeedbackManager")).expect("AppKit has no NSHapticFeedbackManager");
-        assert!(class.class_method(Sel::register(c_str!("defaultPerformer"))).is_some(), "no +[NSHapticFeedbackManager defaultPerformer]");
+        let class = AnyClass::get(c"NSHapticFeedbackManager").expect("AppKit has no NSHapticFeedbackManager");
+        assert!(class.class_method(Sel::register(c"defaultPerformer")).is_some(), "no +[NSHapticFeedbackManager defaultPerformer]");
         let performer = objc2_app_kit::NSHapticFeedbackManager::defaultPerformer();
         let performer: &objc2::runtime::AnyObject = performer.as_ref();
-        let sel = Sel::register(c_str!("performFeedbackPattern:performanceTime:"));
+        let sel = Sel::register(c"performFeedbackPattern:performanceTime:");
         assert!(performer.class().responds_to(sel), "the default performer does not take performFeedbackPattern:performanceTime:");
     }
 }

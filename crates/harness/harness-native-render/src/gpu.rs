@@ -130,6 +130,7 @@ pub enum ShaderWhy {
     TransparentTexture(String),
     /// Emitting MSL from `harness-native-shaders` failed.
     Emit,
+    SourceAllocation(blaze_own::AllocFailure),
     /// Metal refused the emitted MSL.
     Compile(Retained<NSError>),
     /// An entry point the renderer binds is not in the compiled library.
@@ -145,6 +146,7 @@ impl Show for ShaderError {
             ShaderWhy::Resource(what) => out.str("Metal could not create ").str(what),
             ShaderWhy::TransparentTexture(error) => out.str("1x1 transparent texture: ").str(error),
             ShaderWhy::Emit => out.str("could not emit MSL from Rust shader IR"),
+            ShaderWhy::SourceAllocation(error) => out.str("MSL source allocation: ").put_display(error),
             ShaderWhy::Compile(e) => out.str("Metal could not compile it: ").str(&e.localizedDescription().to_string()),
             ShaderWhy::NoEntry(n) => out.str("its entry point ").str(n).str(" is not in the compiled library"),
             ShaderWhy::Pipeline { vs, fs, error } => out
@@ -248,6 +250,38 @@ pub fn library(dev: &Dev, shader: &'static str, msl: &str) -> Result<Library, Sh
         .map_err(|e| ShaderError { shader, why: ShaderWhy::Compile(e) })
 }
 
+/// Keep the allocator's reason when the emitter can report only a formatting failure.
+pub(crate) fn emitted_library(
+    dev: &Dev,
+    shader: &'static str,
+    scratch: blaze_own::Alloc<'_>,
+    emit: impl FnOnce(&mut dyn core::fmt::Write) -> core::fmt::Result,
+) -> Result<Library, ShaderError> {
+    use blaze_own::{DropWith, LinearGuard, cap};
+    struct Source<'s, 'a> {
+        text: &'s mut cap::String,
+        alloc: blaze_own::Alloc<'a>,
+        failure: Option<blaze_own::AllocFailure>,
+    }
+    impl core::fmt::Write for Source<'_, '_> {
+        fn write_str(&mut self, part: &str) -> core::fmt::Result {
+            let result = with alloc = self.alloc { self.text.try_push_str(part) };
+            result.map_err(|error| {
+                self.failure = Some(error);
+                core::fmt::Error
+            })
+        }
+    }
+    let mut text = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(scratch));
+    let mut source = Source { text: &mut *text, alloc: scratch, failure: None };
+    let result = emit(&mut source);
+    if let Some(error) = source.failure {
+        return Err(ShaderError { shader, why: ShaderWhy::SourceAllocation(error) });
+    }
+    result.map_err(|core::fmt::Error| ShaderError { shader, why: ShaderWhy::Emit })?;
+    library(dev, shader, text.as_str())
+}
+
 /// The function `name` of `shader`'s library `lib`.
 pub fn entry(
     lib: &Library,
@@ -288,10 +322,7 @@ impl Renderer {
     /// sampler, atlas or outline buffer the device does not make.
     pub fn compiled(dev: Dev, scratch: blaze_own::Alloc<'_>) -> Result<Self, RendererError> {
         let queue = dev.newCommandQueue().ok_or(RendererError::NoQueue)?;
-        let mut harness_msl = blaze_own::String::new_in(scratch);
-        harness_native_shaders::emit_msl(&shaders::MODULE, &mut harness_msl)
-            .map_err(|core::fmt::Error| ShaderError { shader: "harness", why: ShaderWhy::Emit })?;
-        let lib = library(&dev, "harness", harness_msl.as_str())?;
+        let lib = emitted_library(&dev, "harness", scratch, |out| harness_native_shaders::emit_msl(&shaders::MODULE, out))?;
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sd.setMagFilter(MTLSamplerMinMagFilter::Linear);

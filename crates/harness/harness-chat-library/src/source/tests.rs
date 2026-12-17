@@ -126,11 +126,11 @@ fn codex_rollouts_keep_conversation_and_tool_identity() {
 #[test]
 fn harness_cbor_keeps_provider_identity_and_tolerates_a_torn_tail() {
     let first = Event { ts: 10, body: Body::Session { agent: s("claude"), model: s("claude-fable-5-2"), session_id: Some(s("provider-1")), effort: Some(s("medium")) } };
-    let second = Event { ts: 11, body: Body::User { text: s("Fix the store"), images: Vec::new_in(H) } };
+    let second = Event { ts: 11, body: Body::User { text: s("Fix the store"), images: OwnedVec::new_in(H) } };
     let mut bytes = bytes(MAGIC);
-    bytes.extend_from_slice(&first.frame(H));
+    bytes.extend_from_slice(&first.frame(H).unwrap());
     let boundary = bytes.len();
-    let frame = second.frame(H);
+    let frame = second.frame(H).unwrap();
     let mut source = source(Provider::Harness);
     source.harness_id = Some(42);
     for cut in 0..frame.len() {
@@ -146,7 +146,7 @@ fn harness_cbor_keeps_provider_identity_and_tolerates_a_torn_tail() {
     let resumed = Event { ts: 12, body: Body::Session {
         agent: self::s("claude"), model: self::s("claude-fable-5-2"), session_id: Some(self::s("")), effort: None,
     } };
-    bytes.extend_from_slice(&resumed.frame(H));
+    bytes.extend_from_slice(&resumed.frame(H).unwrap());
     let resumed = parse(&source, &bytes, H).unwrap();
     assert!(resumed.session.chat_id.as_str() == "provider-1" && resumed.session.effort.is_empty());
     bytes[boundary] = harness_proto::frame::T_DATA;
@@ -186,9 +186,9 @@ fn streaming_records_equal_snapshots_across_buffer_boundaries_and_partial_append
     let mut source = source;
     source.provider = Provider::Harness;
     source.harness_id = Some(8);
-    let event = Event { ts: 1, body: Body::User { text: s("Streaming records"), images: Vec::new_in(H) } };
+    let event = Event { ts: 1, body: Body::User { text: s("Streaming records"), images: OwnedVec::new_in(H) } };
     let mut bytes = bytes(MAGIC);
-    bytes.extend_from_slice(&event.frame(H));
+    bytes.extend_from_slice(&event.frame(H).unwrap());
     bytes.extend_from_slice(&[harness_proto::frame::T_EVENT, 0, 0]);
     let snapshot = parse(&source, &bytes, H).unwrap();
     let streamed = read_harness(&source, &mut BufReader::with_capacity(3, Cursor::new(&bytes[..])), H).unwrap();

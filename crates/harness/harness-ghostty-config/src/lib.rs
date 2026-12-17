@@ -34,38 +34,58 @@ pub use driver::{
 };
 
 /// Keep the grant with the owner so partial loads and failed polls release every entry.
-struct Scratch<'a, T> {
+pub struct OwnedVec<'a, T> {
     alloc: Alloc<'a>,
     values: cap::Vec<T>,
 }
 
-impl<'a, T> Scratch<'a, T> {
-    fn new(alloc: Alloc<'a>) -> Self {
+impl<'a, T> OwnedVec<'a, T> {
+    pub fn try_with_capacity(capacity: usize, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+        let values = with alloc = alloc { cap::Vec::try_with_capacity(capacity) }?;
+        Ok(Self { alloc, values })
+    }
+
+    pub fn new(alloc: Alloc<'a>) -> Self {
         Self { alloc, values: cap::Vec::new() }
     }
 
-    fn try_push(&mut self, value: T) -> Result<(), AllocFailure> {
+    pub fn try_push(&mut self, value: T) -> Result<(), AllocFailure> {
         with alloc = self.alloc { self.values.try_push(value).map_err(|r| r.why) }
     }
 }
 
-impl<T> Drop for Scratch<'_, T> {
+impl<T> core::ops::Deref for OwnedVec<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.values.as_slice()
+    }
+}
+
+impl<'a> OwnedVec<'a, u8> {
+    pub fn try_from_bytes(bytes: &[u8], alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+        let values = with alloc = alloc { cap::Vec::try_from_slice(bytes) }?;
+        Ok(Self { alloc, values })
+    }
+}
+
+impl<T> Drop for OwnedVec<'_, T> {
     fn drop(&mut self) {
         replace_linear(&mut self.values, cap::Vec::new()).drop_with(self.alloc);
     }
 }
 
-impl<T: PartialEq> PartialEq for Scratch<'_, T> {
+impl<T: PartialEq> PartialEq for OwnedVec<'_, T> {
     fn eq(&self, other: &Self) -> bool {
         self.values.as_slice() == other.values.as_slice()
     }
 }
 
-impl<T: Eq> Eq for Scratch<'_, T> {}
+impl<T: Eq> Eq for OwnedVec<'_, T> {}
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{HostPath, Vec};
+    use blaze_own::HostPath;
 
     use super::*;
     use crate::load::{Event, Load, Loaded, Need, Warning};
@@ -89,15 +109,13 @@ mod tests {
     }
 
     fn bytes<'a>(p: &str, alloc: Alloc<'a>) -> config::PathBytes<'a> {
-        let mut v = Vec::new_in(alloc);
-        v.extend_from_slice(p.as_bytes());
-        v
+        OwnedVec::try_from_bytes(p.as_bytes(), alloc).expect("path")
     }
 
-    fn list<'a>(ps: &[&str], alloc: Alloc<'a>) -> Vec<config::PathBytes<'a>, Alloc<'a>> {
-        let mut v = Vec::new_in(alloc);
+    fn list<'a>(ps: &[&str], alloc: Alloc<'a>) -> OwnedVec<'a, config::PathBytes<'a>> {
+        let mut v = OwnedVec::new(alloc);
         for p in ps {
-            v.push(bytes(p, alloc));
+            v.try_push(bytes(p, alloc)).expect("path list");
         }
         v
     }
@@ -137,7 +155,7 @@ mod tests {
         assert!(warnings.is_empty(), "`?missing` is optional");
         assert!(c.found);
         assert_eq!(c.font_family.len(), 1);
-        assert!(c.font_family[0] == "Berkeley Mono");
+        assert!(c.font_family[0].as_str() == "Berkeley Mono");
         assert_eq!(c.font_size, Some(13.0));
         assert_eq!(c.padding_x, Some((5.0, 5.0)));
         assert_eq!(c.padding_y, Some((3.0, 7.0)));
@@ -177,8 +195,8 @@ mod tests {
         let files = Files(&[("/d/config", "config-file = gone\ntheme = nowhere\n")]);
         let src = sources(&["/d/config"], &["/d/themes"], &[], alloc);
         let warnings = run(&src, &files, alloc).warnings;
-        assert!(matches!(&warnings[0], Warning::MissingInclude { path, .. } if path.as_slice() == b"/d/gone"));
-        assert!(matches!(&warnings[1], Warning::ThemeNotFound { name } if *name == "nowhere"));
+        assert!(matches!(&warnings[0], Warning::MissingInclude { path, .. } if &path[..] == b"/d/gone"));
+        assert!(matches!(&warnings[1], Warning::ThemeNotFound { name } if name.as_str() == "nowhere"));
         assert_eq!(warnings.len(), 3, "the dark and the light half each looked: {}", warnings.len());
     }
 
@@ -187,9 +205,9 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let places = Places { home: b"/Users/u", xdg_config_home: None, harness_home: Some(b"/h"), ghostty_resources_dir: None };
         let s = Sources::standard(&places, alloc).ok().expect("alloc");
-        assert!(s.configs[0].as_slice() == b"/Users/u/.config/ghostty/config.ghostty");
-        assert!(s.configs[3].as_slice() == b"/Users/u/Library/Application Support/com.mitchellh.ghostty/config");
-        assert!(s.overrides[0].as_slice() == b"/h/theme");
+        assert!(&s.configs[0][..] == b"/Users/u/.config/ghostty/config.ghostty");
+        assert!(&s.configs[3][..] == b"/Users/u/Library/Application Support/com.mitchellh.ghostty/config");
+        assert!(&s.overrides[0][..] == b"/h/theme");
         assert_eq!(s.theme_dirs.len(), 2);
     }
 

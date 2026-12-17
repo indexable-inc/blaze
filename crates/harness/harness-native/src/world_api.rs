@@ -18,7 +18,7 @@
 //! `to_vec_pretty`); a value's own maps (what flecs wrote) with their keys sorted, as serde_json's map held them.
 //! Each edit of the journal is read on its own ([`blaze_data::decode_list_isolated`]): one this app cannot read (a newer
 //! app's `op`) is said by its place and kept as it is on every write, never dropped and never taking the rest with it.
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -191,10 +191,18 @@ pub fn sock() -> PathBuf {
 /// Another app already serves the socket, or it cannot be bound (named with its path).
 pub fn serve(wake: crate::app::Wake, a: H) -> Result<Receiver<Pending>, String> {
     let path = sock();
-    if UnixStream::connect(&path).is_ok() {
-        return Err(format!("another harness app already serves {}", path.display()));
+    match UnixStream::connect(&path) {
+        Ok(_) => return Err(format!("another harness app already serves {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            let entry = std::fs::symlink_metadata(&path).map_err(|e| format!("inspecting {}: {e}", path.display()))?;
+            if !entry.file_type().is_socket() {
+                return Err(format!("refusing to remove non-socket {}: {e}", path.display()));
+            }
+            std::fs::remove_file(&path).map_err(|e| format!("removing stale socket {}: {e}", path.display()))?;
+        }
+        Err(e) => return Err(format!("checking {}: {e}", path.display())),
     }
-    let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("binding {}: {e}", path.display()))?;
     // The person's own: no other user may ask.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -335,13 +343,15 @@ pub fn journal(a: H) -> Result<Vec<Kept>, String> {
 }
 
 /// The journal as the list `saved` answers and the file holds.
-#[must_use]
-pub fn journal_value(edits: &[Kept], a: H) -> Value {
-    let mut list = proto::List::with_capacity_in(edits.len().min(4096), a);
+///
+/// # Errors
+/// Returns the allocation failure if the journal list cannot grow.
+pub fn journal_value(edits: &[Kept], a: H) -> Result<Value, blaze_own::AllocFailure> {
+    let mut list = blaze_own::Vec::try_with_capacity_in(edits.len().min(4096), a)?;
     for e in edits {
-        list.push(e.value(a));
+        list.try_push(e.value(a)).map_err(|refused| refused.why)?;
     }
-    Value::List(list)
+    Ok(Value::List(list))
 }
 
 /// Write the journal whole: beside it, then renamed over it, so a crash leaves the old one or the new.
@@ -349,7 +359,8 @@ fn write_journal(edits: &[Kept], a: H) -> Result<(), String> {
     let path = journal_path();
     // The calls' keys as serde wrote a struct (declaration order), their values' as built here (sorted).
     let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
-    let text = blaze_json::to_string_in(&journal_value(edits, a), options, a).map_err(|e| format!("the journal: {e}"))?;
+    let value = journal_value(edits, a).map_err(|e| format!("building the journal: {e}"))?;
+    let text = blaze_json::to_string_in(&value, options, a).map_err(|e| format!("the journal: {e}"))?;
     crate::prefs::replace_json(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -471,7 +482,8 @@ mod tests {
             Kept::Edit(Call::Token { name: "t".into(), value: None, save: true }),
         ];
         let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
-        let text = blaze_json::to_string_in(&journal_value(&edits, h()), options, h()).unwrap();
+        let value = bstd::test::expect_ok(journal_value(&edits, h()));
+        let text = blaze_json::to_string_in(&value, options, h()).unwrap();
         let serde = "[\n  {\n    \"op\": \"set\",\n    \"path\": \"p\",\n    \"component\": \"Fill\",\n    \"value\": {\n      \"a\": 2,\n      \"z\": 1\n    },\n    \"save\": true\n  },\n  {\n    \"op\": \"token\",\n    \"name\": \"t\",\n    \"value\": null,\n    \"save\": true\n  }\n]";
         assert_eq!(text.as_str(), serde);
         let back = blaze_data::decode_list_isolated(&Cursor::root(&json(serde), h()), |c| c.get::<Call>()).unwrap();

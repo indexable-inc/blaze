@@ -72,7 +72,7 @@ wrap_app! {
         // `$HARNESS_HOME/browser` (its `extensions` directory names the unpacked extensions to load). A plain comment:
         // cef's `wrap_*!` field matcher (`$field_vis:vis $field_name:ident : $field_type:ty`) takes no attribute, and
         // a `///` is `#[doc]`.
-        dir: blaze_own::Box<[u8], Al>,
+        dir: harness_proto::frame::Bytes<Al>,
         alloc: Al,
     }
 

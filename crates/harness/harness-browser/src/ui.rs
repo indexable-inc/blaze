@@ -11,13 +11,14 @@
 use blaze_own::{AllocFailure, String};
 use blaze_text::{Put, PutDisplay, Show, Writes};
 
-use crate::extensions::{Scratch, ScratchAlloc};
+use core::alloc::Allocator;
+use harness_proto::OwnedVec;
 
 /// Where a UI view may be.
 #[cfg_attr(test, derive(Debug))]
-pub enum Origin<A: ScratchAlloc> {
+pub enum Origin<A: Allocator + Copy> {
     /// One file, its path decoded.
-    File(Scratch<u8, A>),
+    File(OwnedVec<u8, A>),
     /// The host lowercased.
     Http { https: bool, host: String<A>, port: u16 },
 }
@@ -151,7 +152,7 @@ fn read(url: &str) -> Result<Read<'_>, OriginError<'_>> {
     Ok(Read::Http { https, host, port })
 }
 
-impl<A: ScratchAlloc> Origin<A> {
+impl<A: Allocator + Copy> Origin<A> {
     /// The origin of `url`, the first url of a UI view, kept in `alloc`.
     ///
     /// # Errors
@@ -160,7 +161,7 @@ impl<A: ScratchAlloc> Origin<A> {
     pub fn of(url: &str, alloc: A) -> Result<Self, OfError<'_>> {
         match read(url).map_err(OfError::Url)? {
             Read::File(path) => {
-                let mut bytes = Scratch::new(alloc);
+                let mut bytes = OwnedVec::new_in(alloc);
                 bytes.try_reserve(path.len()).map_err(OfError::Alloc)?;
                 bytes.extend(unescaped(path));
                 Ok(Self::File(bytes))

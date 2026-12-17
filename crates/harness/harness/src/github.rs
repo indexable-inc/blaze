@@ -18,7 +18,6 @@ use crate::json::{self, J};
 use crate::proto::{self, H, List, Str, Value};
 use crate::sync::Mutex;
 use blaze_data::value;
-use blaze_own::CollectIn;
 use harness_proto::peek::{BODY_MAX, CHECKS_MAX, GhCheckState, GhCi, GhKind, GhState, REFS_MAX, STEPS_MAX};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -243,11 +242,11 @@ pub fn status(refs: &[GhRef], fresh: bool, a: H) -> err::Result<List<GhItem>> {
             *o = got.next();
         }
     }
-    Ok(out
-        .into_iter()
-        .zip(refs)
-        .map(|(o, r)| o.unwrap_or_else(|| GhItem::failed(r, proto::text(&format!("{}#{}: not answered", r.repo, r.n), a))))
-        .collect_in(a))
+    let mut items = List::with_capacity_in(refs.len(), a);
+    items.extend(out.into_iter().zip(refs).map(|(o, r)| {
+        o.unwrap_or_else(|| GhItem::failed(r, proto::text(&format!("{}#{}: not answered", r.repo, r.n), a)))
+    }));
+    Ok(items)
 }
 
 /// `refs` asked of GitHub through `gh`; a failure of the run itself fails each ref, naming it and why. Each item in `a`.
@@ -309,7 +308,8 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
     }
     let contexts = pr.k("commits").k("nodes").i(0).k("commit").k("statusCheckRollup").k("contexts");
     let s = |n: J<'_>, k: &str| proto::text(n.k(k).str().unwrap_or_default(), a);
-    let checks: List<GhCheck> = contexts
+    let mut checks = List::new_in(a);
+    checks.extend(contexts
         .k("nodes")
         .items()
         .take(CHECKS_MAX)
@@ -354,8 +354,7 @@ pub fn parse_checks(r: &GhRef, answer: &Value, a: H) -> GhChecks {
                 })
             }
             _ => None,
-        })
-        .collect_in(a);
+        }));
     let total = contexts.k("totalCount").u64().unwrap_or(0).max(u64::try_from(checks.len()).unwrap_or(u64::MAX));
     GhChecks { checks, total, ..GhChecks::of(r, a) }
 }

@@ -24,6 +24,7 @@ fn path() -> PathBuf {
 
 /// Why the preferences could not be read or kept, naming the file.
 pub enum Error {
+    Storage { key: &'static str, error: blaze_own::AllocFailure },
     /// The file is there but could not be read.
     Read { path: PathBuf, error: std::io::Error },
     /// The file is not JSON.
@@ -39,6 +40,7 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Storage { key, error } => write!(f, "building preference {key}: {error}"),
             Self::Read { path, error } => write!(f, "{}: {error}", path.display()),
             Self::NotJson { path, error } => write!(f, "{}: not JSON: {error}", path.display()),
             Self::NotObject { path, kind } => write!(f, "{}: a JSON {kind}, not an object of preferences", path.display()),
@@ -88,13 +90,30 @@ pub fn set(key: &str, value: Value, a: H) {
     }
 }
 
-/// `items` as the list of text `key` holds (`closed`, `pinned`; the order the set gives, as serde_json wrote a set).
-pub fn set_keys<'s>(key: &str, items: impl ExactSizeIterator<Item = &'s String>, a: H) {
-    let mut list = proto::List::with_capacity_in(items.len().min(4096), a);
-    for s in items {
-        list.push(Value::Text(proto::text(s, a)));
+/// Publish both sets and retire their legacy keys in the same file replacement.
+///
+/// # Errors
+/// A read, list allocation, encoding or write failure leaves the previous document in place.
+pub fn set_marks(
+    closed: &std::collections::BTreeSet<String>,
+    pinned: &std::collections::BTreeSet<String>,
+    a: H,
+) -> Result<(), Error> {
+    let mut document = read(a)?;
+    for (key, items) in [("closed", closed), ("pinned", pinned)] {
+        let storage = |error| Error::Storage { key, error };
+        let mut list = blaze_own::Vec::try_with_capacity_in(items.len().min(4096), a).map_err(storage)?;
+        for item in items {
+            let text = proto::Str::try_from_str_in(item, a).map_err(storage)?;
+            list.try_push(Value::Text(text)).map_err(|r| storage(r.why))?;
+        }
+        let name = proto::Str::try_from_str_in(key, a).map_err(storage)?;
+        drop(document.insert(name, Value::List(list)));
     }
-    set(key, Value::List(list), a);
+    for key in ["archived", "trashed", "hidden"] {
+        drop(document.remove(key));
+    }
+    write(document, a)
 }
 
 /// Publish a complete JSON document. Each writer owns a distinct sibling until rename.
@@ -151,20 +170,4 @@ pub fn keys(key: &str, a: H) -> Option<std::collections::BTreeSet<String>> {
 /// that is no object).
 pub fn object(key: &str, a: H) -> Map {
     get(key, a).and_then(Value::into_map).unwrap_or_else(|| Map::new_in(a))
-}
-
-/// Drop `keys` from the file (when it has any of them), keeping every other key.
-pub fn remove(keys: &[&str], a: H) {
-    let mut m = match read(a) {
-        Ok(m) => m,
-        Err(e) => return eprintln!("harness-native: preferences: {e}; {keys:?} were not dropped"),
-    };
-    if keys.iter().any(|k| m.contains_key(k)) {
-        for k in keys {
-            drop(m.remove(k));
-        }
-        if let Err(e) = write(m, a) {
-            eprintln!("harness-native: preferences: {e}");
-        }
-    }
 }

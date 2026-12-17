@@ -16,8 +16,8 @@
 //!
 //! The oracle's findings are blaze-sim's `Broke::Oracle` text (a std `String`, blaze-sim's own interface).
 use super::*;
-use blaze_own::testing::TestHeap;
-use blaze_own::{BTreeSet, VecDeque};
+use blaze_own::testing::{TestHeap, heap};
+use blaze_own::{BTreeSet, DropWith, cap, replace_linear};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_text::Shown;
 
@@ -38,19 +38,31 @@ struct Conn {
     /// client id -> token
     asked: BTreeMap<i64, u64, TestHeap>,
     /// The writer queue.
-    inbox: VecDeque<Text, TestHeap>,
+    inbox: cap::VecDeque<Text>,
 }
 
 struct World {
     ids: CdpIds<TestHeap>,
-    conns: Scratch<Conn, TestHeap>,
+    conns: OwnedVec<Conn, TestHeap>,
     /// Connections the host knows (removed when it handles their Dropped).
     host_conns: BTreeSet<usize, TestHeap>,
-    ui: VecDeque<Cmd, TestHeap>,
+    ui: cap::VecDeque<Cmd>,
     /// Two open views (their ids), each with its browser's requests awaiting an answer: (host id, token).
-    views: [(u64, Scratch<(i32, Option<u64>), TestHeap>); 2],
+    views: [(u64, OwnedVec<(i32, Option<u64>), TestHeap>); 2],
     next_view: u64,
     next_token: u64,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        replace_linear(&mut self.inbox, cap::VecDeque::new()).drop_with(heap().alloc());
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        replace_linear(&mut self.ui, cap::VecDeque::new()).drop_with(heap().alloc());
+    }
 }
 
 fn json(text: &str) -> Result<Value<TestHeap>, std::string::String> {
@@ -74,10 +86,10 @@ impl World {
         ids.plant_free_on_drop = plant;
         let mut w = Self {
             ids,
-            conns: Scratch::new(TestHeap),
+            conns: OwnedVec::new_in(TestHeap),
             host_conns: BTreeSet::new_in(TestHeap),
-            ui: VecDeque::new_in(TestHeap),
-            views: [(0, Scratch::new(TestHeap)), (0, Scratch::new(TestHeap))],
+            ui: cap::VecDeque::new(),
+            views: [(0, OwnedVec::new_in(TestHeap)), (0, OwnedVec::new_in(TestHeap))],
             next_view: 0,
             next_token: 0,
         };
@@ -88,7 +100,7 @@ impl World {
 
     fn to_conn(&mut self, conn: usize, msg: Text) {
         if self.host_conns.contains(&conn) {
-            self.conns[conn].inbox.push_back(msg);
+            with alloc = heap().alloc() { self.conns[conn].inbox.push_back(msg); }
         }
     }
 
@@ -97,7 +109,7 @@ impl World {
         self.next_view += 1;
         let view = self.next_view;
         let text = self.ids.host_request(view, HostAsk::TargetInfo, "Target.getTargetInfo", Value::Map(Map::new_in(TestHeap)));
-        self.views[slot] = (view, Scratch::new(TestHeap));
+        self.views[slot] = (view, OwnedVec::new_in(TestHeap));
         match text {
             Ok(t) => {
                 let id = json(&t)?.get("id").and_then(Value::as_i64).ok_or("no id")?;
@@ -124,7 +136,7 @@ impl World {
     fn connect(&mut self) {
         if self.conns.len() < 4 {
             self.host_conns.insert(self.conns.len());
-            self.conns.push(Conn { live: true, next_client: 1, asked: BTreeMap::new_in(TestHeap), inbox: VecDeque::new_in(TestHeap) });
+            self.conns.push(Conn { live: true, next_client: 1, asked: BTreeMap::new_in(TestHeap), inbox: cap::VecDeque::new() });
         }
     }
 
@@ -138,14 +150,14 @@ impl World {
         let text = blaze_text::text_in(TestHeap, |out| {
             out.str("{\"id\":").int(id).str(",\"method\":\"Runtime.evaluate\",\"params\":{\"t\":").int(token).str("}}")
         });
-        self.ui.push_back(Cmd::Kernel { conn, view: self.views[slot].0, text });
+        with alloc = heap().alloc() { self.ui.push_back(Cmd::Kernel { conn, view: self.views[slot].0, text }); }
     }
 
     fn drop_conn(&mut self, conn: usize) {
         let Some(c) = self.conns.get_mut(conn).filter(|c| c.live) else { return };
         c.live = false;
         c.asked = BTreeMap::new_in(TestHeap);
-        self.ui.push_back(Cmd::Dropped { conn });
+        with alloc = heap().alloc() { self.ui.push_back(Cmd::Dropped { conn }); }
     }
 
     /// The UI thread handles one command.
@@ -190,7 +202,7 @@ impl World {
         if reqs.is_empty() {
             return Ok(());
         }
-        let (id, token) = reqs.remove_shift(pick % reqs.len());
+        let (id, token) = reqs.remove_shift(pick % reqs.len()).expect("chosen request exists");
         let view = *view;
         let text = match token {
             Some(t) => blaze_text::text_in(TestHeap, |out| out.str("{\"id\":").int(id).str(",\"result\":{\"t\":").int(t).str("}}")),

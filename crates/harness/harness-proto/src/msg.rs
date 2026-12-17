@@ -21,7 +21,8 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
-use blaze_own::{BTreeMap, DefaultIn, String, Vec};
+use blaze_own::{BTreeMap, DefaultIn, String};
+use crate::OwnedVec;
 
 use crate::event::ModelChoice;
 use crate::peek::{GhChecks, GhItem, GhRef, PageMeta};
@@ -70,7 +71,7 @@ pub enum Request<A: Allocator> {
     Last,
     Spawn {
         kind: String<A>,
-        args: Vec<String<A>, A>,
+        args: OwnedVec<String<A>, A>,
         parent: Option<u64>,
         cwd: Option<String<A>>,
         prompt: Option<String<A>>,
@@ -94,7 +95,7 @@ pub enum Request<A: Allocator> {
     /// Type into a session. `submit` (default true) presses Enter afterwards; text goes in as a bracketed paste so
     /// multi-line messages arrive as one input. `raw` writes bytes verbatim. A chat session takes it as a message, with
     /// `images` (absolute paths of PNG or JPEG files: the agent gets each as an image; left out when empty).
-    Send { id: u64, text: String<A>, raw: bool, submit: Option<bool>, images: Vec<String<A>, A> },
+    Send { id: u64, text: String<A>, raw: bool, submit: Option<bool>, images: OwnedVec<String<A>, A> },
     /// Switch chat session `id`'s model (an id from its `models` event, else from the list its agent kind last gave,
     /// [`Reply::Sessions`]'s `models`) and/or reasoning effort (one that model takes) for its turns from here on. The
     /// daemon checks both against that list, records the choice in the chat's log (a `choice` event, so a resume keeps
@@ -144,7 +145,7 @@ pub enum Request<A: Allocator> {
     /// batched GitHub query for all of them, as `gh` is signed in. Answered from a short-lived cache unless `fresh` (the
     /// chat was just focused). At most [`crate::peek::REFS_MAX`] refs; each comes back as a [`crate::peek::GhItem`],
     /// with an error naming it when it could not be read.
-    GithubStatus { refs: Vec<GhRef<A>, A>, fresh: bool },
+    GithubStatus { refs: OwnedVec<GhRef<A>, A>, fresh: bool },
     /// A pull request's head commit's checks one by one (`pr`, a pull request's ref): each one's state, the step in
     /// progress of one that runs, when it started and ended, and its page, at most [`crate::peek::CHECKS_MAX`]. The app
     /// asks while the pull request's hover card shows and a check is unfinished; answered from a cache of a few seconds.
@@ -212,7 +213,7 @@ pub enum Reply<A: Allocator> {
     /// `list`. `models`: by agent kind (`claude`, `codex`), the models that kind last listed to this daemon (kept across
     /// its restarts), what a chat whose own log has no `models` event picks from; a kind that never listed is absent
     /// (and the key left out when none did).
-    Sessions { sessions: Vec<SessionInfo<A>, A>, models: BTreeMap<String<A>, Vec<ModelChoice<A>, A>, A> },
+    Sessions { sessions: OwnedVec<SessionInfo<A>, A>, models: BTreeMap<String<A>, OwnedVec<ModelChoice<A>, A>, A> },
     /// `info`.
     Daemon { pid: u32, sock: String<A> },
     /// `last`: the session last attached to, if it still runs.
@@ -229,7 +230,7 @@ pub enum Reply<A: Allocator> {
     /// app looks up (crate::browser).
     Browser { pid: u32, sock: String<A>, service: String<A> },
     /// `github_status`: one item a ref asked, in its order.
-    Github { items: Vec<GhItem<A>, A> },
+    Github { items: OwnedVec<GhItem<A>, A> },
     /// `github_checks`.
     GithubChecks { checks: GhChecks<A> },
     /// `page_peek`.
@@ -267,7 +268,7 @@ pub struct SessionInfo<A: Allocator> {
     /// A chat's first user line, a terminal's title.
     pub title: String<A>,
     pub cwd: Option<String<A>>,
-    pub argv: Vec<String<A>, A>,
+    pub argv: OwnedVec<String<A>, A>,
     pub created_ms: Option<u64>,
     pub ended_ms: Option<u64>,
     pub exit: Option<i64>,
@@ -303,7 +304,7 @@ impl<A: Allocator + Clone> DefaultIn<A> for SessionInfo<A> {
             parent: None,
             title: String::new_in(alloc.clone()),
             cwd: None,
-            argv: Vec::new_in(alloc.clone()),
+            argv: OwnedVec::new_in(alloc.clone()),
             created_ms: None,
             ended_ms: None,
             exit: None,
@@ -324,7 +325,7 @@ impl<A: Allocator + Clone> DefaultIn<A> for SessionInfo<A> {
 impl<A: Allocator + Clone> Up<A> {
     /// A request as the message that carries it, encoded.
     #[must_use]
-    pub fn req(r: Request<A>, alloc: A) -> Vec<u8, A> {
+    pub fn req(r: Request<A>, alloc: A) -> crate::frame::Bytes<A> {
         crate::cbor::encode(&Self::Req(r), alloc)
     }
 }
