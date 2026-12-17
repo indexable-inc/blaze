@@ -122,9 +122,8 @@ pub struct CfgConstraints<'s> {
     pub at_most_one: &'s [&'s [CfgAtomSpec<'s>]],
     /// Extracted `#[cfg(...)]` predicate expressions in the crate (e.g. `"all(unix, windows)"`).
     pub branches: &'s [&'s str],
-    /// Automatically assert standard Rust target axioms (`target_os` / `target_arch` /
-    /// `target_family` mutual exclusion, `linux`/`macos` => `unix`, `windows` => `windows`,
-    /// `!(unix && windows)`).
+    /// Enforce single-valued target properties and OS implications for
+    /// `unix` and `windows`. A target may belong to multiple families.
     pub auto_platform_axioms: bool,
 }
 
@@ -220,43 +219,50 @@ impl CfgSlice {
 
     /// Evaluates an arbitrary Rust `#[cfg(...)]` predicate string against this concrete slice.
     pub fn satisfies(&self, cfg_expr: &str) -> Result<bool, CfgMatrixError> {
-        let error = match cfg::holds(cfg_expr, |atom| self.has_atom(CfgAtomSpec::from_cond_atom(atom))) {
-            Ok(value) => return Ok(value),
-            Err(error @ blaze_cond::ParseError::NeedsArena { .. }) => error,
-            Err(error) => return Err(CfgMatrixError::ParseCfg { branch_index: 0, error }),
-        };
-
-        // A decoded atom over 16 KiB leaves room for fewer than 1024 ops in the planner's arena.
-        let parse_buf = Inline::<CFG_PARSE_ARENA_BYTES>::new();
-        let erased = Erased::new(&parse_buf);
-        let ops = parse_cfg_ops(Arena::of_frame(&erased), 0, cfg_expr)?;
-        let mut stack = blaze_own::FixedVec::<bool, 1024>::new();
-        for &op in ops {
-            let value = match op {
-                Op::True => true,
-                Op::False => false,
-                Op::Atom(atom) => self.has_atom(CfgAtomSpec::from_cond_atom(atom)),
-                Op::Not => !stack.pop().ok_or(CfgMatrixError::SolverInvariant)?,
-                Op::All(n) => {
-                    let mut all = true;
-                    for _ in 0..n {
-                        all &= stack.pop().ok_or(CfgMatrixError::SolverInvariant)?;
-                    }
-                    all
-                }
-                Op::Any(n) => {
-                    let mut any = false;
-                    for _ in 0..n {
-                        any |= stack.pop().ok_or(CfgMatrixError::SolverInvariant)?;
-                    }
-                    any
-                }
-            };
-            stack.try_push(value).map_err(|_| CfgMatrixError::ParseCfg { branch_index: 0, error })?;
-        }
-        let [value] = stack.as_slice() else { return Err(CfgMatrixError::SolverInvariant) };
-        Ok(*value)
+        holds(cfg_expr, |atom| self.has_atom(CfgAtomSpec::from_cond_atom(atom)))
+            .map_err(|error| CfgMatrixError::ParseCfg { branch_index: 0, error })
     }
+}
+
+/// Concrete platforms and planned slices must accept the same escaped cfg values.
+pub(crate) fn holds(cfg_expr: &str, has: impl for<'s> Fn(Atom<'s>) -> bool) -> Result<bool, blaze_cond::ParseError> {
+    let error = match cfg::holds(cfg_expr, &has) {
+        Ok(value) => return Ok(value),
+        Err(error @ blaze_cond::ParseError::NeedsArena { .. }) => error,
+        Err(error) => return Err(error),
+    };
+
+    // A decoded atom over 16 KiB leaves room for fewer than 1024 ops in the planner's arena.
+    let parse_buf = Inline::<CFG_PARSE_ARENA_BYTES>::new();
+    let erased = Erased::new(&parse_buf);
+    let ops = cfg::parse_cfg(Arena::of_frame(&erased), cfg_expr)?.ops;
+    let malformed = blaze_cond::ParseError::Unexpected { at: cfg_expr.len() };
+    let mut stack = blaze_own::FixedVec::<bool, 1024>::new();
+    for &op in ops {
+        let value = match op {
+            Op::True => true,
+            Op::False => false,
+            Op::Atom(atom) => has(atom),
+            Op::Not => !stack.pop().ok_or(malformed)?,
+            Op::All(n) => {
+                let mut all = true;
+                for _ in 0..n {
+                    all &= stack.pop().ok_or(malformed)?;
+                }
+                all
+            }
+            Op::Any(n) => {
+                let mut any = false;
+                for _ in 0..n {
+                    any |= stack.pop().ok_or(malformed)?;
+                }
+                any
+            }
+        };
+        stack.try_push(value).map_err(|_| error)?;
+    }
+    let [value] = stack.as_slice() else { return Err(malformed) };
+    Ok(*value)
 }
 
 impl PartialEq for CfgSlice {
@@ -1015,6 +1021,7 @@ fn is_unix_target_os(os: &str) -> bool {
             | "dragonfly"
             | "ios"
             | "android"
+            | "emscripten"
             | "solaris"
             | "illumos"
             | "redox"
@@ -1033,7 +1040,8 @@ fn add_standard_platform_axioms(
 using alloc: Alloc<'_>
 {
     let mut os_vars = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
-    let mut arch_vars = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
+    let mut group = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
+    let mut property = None;
     let mut unix_family = None;
     let mut windows_family = None;
     let mut unix_var: Option<u32> = None;
@@ -1044,7 +1052,15 @@ using alloc: Alloc<'_>
         let v = u32::try_from(idx).map_err(|_| CfgMatrixError::SolverInvariant)?;
         match (spec.name, spec.value) {
             ("target_os", Some(_)) => os_vars.try_push(v).map_err(|_| CfgMatrixError::AllocFailed)?,
-            ("target_arch", Some(_)) => arch_vars.try_push(v).map_err(|_| CfgMatrixError::AllocFailed)?,
+            ("target_arch" | "target_endian" | "target_pointer_width" | "target_vendor" | "target_env" | "target_abi", Some(_)) => {
+                // The universe is sorted by name, then value.
+                if property != Some(spec.name) {
+                    cnf.add_at_most_one(group.as_slice())?;
+                    group.clear();
+                    property = Some(spec.name);
+                }
+                group.try_push(v).map_err(|_| CfgMatrixError::AllocFailed)?;
+            }
             ("target_family", Some("unix")) => unix_family = Some(v),
             ("target_family", Some("windows")) => windows_family = Some(v),
             ("unix", None) => unix_var = Some(v),
@@ -1053,17 +1069,13 @@ using alloc: Alloc<'_>
         }
     }
 
-    // Observed `target_os` and `target_arch` values are mutually exclusive (at-most-one); an
+    // Observed values of each single-valued target property are mutually exclusive; an
     // exhaustive domain requiring exactly-one is stated explicitly via `constraints.exactly_one`
     // so partial subsets (e.g. only mentioning `linux` and `macos`) never falsely make
     // `not(any(target_os = "linux", target_os = "macos"))` dead. `target_family` is multi-valued
     // in Rust (e.g. Emscripten has both `unix` and `wasm`) so it is never mutually excluded here.
-    if os_vars.len() >= 2 {
-        cnf.add_at_most_one(os_vars.as_slice())?;
-    }
-    if arch_vars.len() >= 2 {
-        cnf.add_at_most_one(arch_vars.as_slice())?;
-    }
+    cnf.add_at_most_one(os_vars.as_slice())?;
+    cnf.add_at_most_one(group.as_slice())?;
     // A family predicate can be the only spelling present. Use it as the
     // representative in that case, so OS implications and exclusion still apply.
     for (flag, family) in [(unix_var, unix_family), (windows_var, windows_family)] {

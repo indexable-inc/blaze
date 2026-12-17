@@ -29,7 +29,7 @@ impl fmt::Display for NotADate {
 }
 
 fn leap(year: u16) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 fn days_in(year: u16, month: u8) -> u8 {
@@ -74,8 +74,8 @@ impl Date {
             return Date { month: self.month + 1, day: 1, ..self };
         }
         match self.year.checked_add(1) {
-            Some(year) => Date { year, month: 1, day: 1 },
-            None => self,
+            Some(year) if year <= 9999 => Date { year, month: 1, day: 1 },
+            Some(_) | None => self,
         }
     }
 
@@ -101,7 +101,7 @@ impl Date {
             left -= year_len;
             date.year += 1;
         }
-        while left > 0 && date.year <= 9999 {
+        while left > 0 {
             let month_left = u64::from(days_in(date.year, date.month) - date.day) + 1;
             if left < month_left {
                 // At most 30 steps remain within this month.
@@ -111,7 +111,11 @@ impl Date {
                 break;
             }
             left -= month_left;
-            date = Date { day: days_in(date.year, date.month), ..date }.next();
+            date.day = days_in(date.year, date.month);
+            if date.year == 9999 && date.month == 12 {
+                break;
+            }
+            date = date.next();
         }
         date
     }

@@ -285,8 +285,8 @@ impl<'l, 'a> Passing<'l, 'a> {
         if pending {
             return None;
         }
-        out.sort_by(|a, b| (a.kind, a.name.as_str()).cmp(&(b.kind, b.name.as_str())));
-        refused.sort_by(|a, b| (a.at.manifest, a.at.start, a.kind, a.target.as_str()).cmp(&(b.at.manifest, b.at.start, b.kind, b.target.as_str())));
+        out.sort_unstable_by(|a, b| (a.kind, a.name.as_str()).cmp(&(b.kind, b.name.as_str())));
+        refused.sort_unstable_by(|a, b| (a.at.manifest, a.at.start, a.kind, a.target.as_str()).cmp(&(b.at.manifest, b.at.start, b.kind, b.target.as_str())));
         Some((out, refused))
     }
 

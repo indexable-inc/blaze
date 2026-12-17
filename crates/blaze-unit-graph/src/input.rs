@@ -340,7 +340,7 @@ impl<'a> TargetDesc<'a> {
             Platform::Triple(triple) => return Ok(*triple == self.triple),
             Platform::Cfg(predicate) => predicate.as_str(),
         };
-        blaze_cond::cfg::holds(predicate, |atom| self.has(atom.name, atom.value))
+        crate::cfg_matrix::holds(predicate, |atom| self.has(atom.name, atom.value))
     }
 }
 

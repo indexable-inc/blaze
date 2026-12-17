@@ -396,11 +396,17 @@ fn load_workspace(root: &Path) -> Result<WorkspaceSnapshot, String> {
             return Err(format!("workspace directory too deeply nested: {dir:?}"));
         }
         let under_src = relative.iter().any(|part| part == "src");
+        // Bound the batch before sorting. Directory enumeration order must not
+        // choose the first invalid path or the file that exhausts the byte budget.
+        let mut batch = Vec::new();
         for entry in entries {
             entries_left = entries_left.checked_sub(1).ok_or("workspace exceeds one million entries")?;
             let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+            batch.push((entry.file_name(), entry));
+        }
+        batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, entry) in batch {
             let path = entry.path();
-            let name = entry.file_name();
             let name_str = name.to_str().ok_or_else(|| format!("non-UTF-8 path: {path:?}"))?;
             if name_str.contains('\\') {
                 return Err(format!("ambiguous path separator: {path:?}"));

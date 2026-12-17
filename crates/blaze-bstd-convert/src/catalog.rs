@@ -314,7 +314,7 @@ pub const CRATE_CATALOG: &[CrateMapping] = &[
         target: "blaze_toml::Edit",
         extra_blaze_crate: Some("blaze-toml"),
         bstd_feature: BstdFeature::Core,
-        summary: "Lossless TOML editing lives in `blaze_toml::{Document, Edit}`.",
+        summary: "Use `blaze_toml::Document` for parsing. Enable the `data` feature for `blaze_toml::Edit`.",
         path_rewrites: &[("toml_edit::DocumentMut", "blaze_toml::Document")],
     },
     CrateMapping {
@@ -1097,7 +1097,8 @@ impl EffectKind {
             Self::HttpGet | Self::HttpPost => "http: &bstd::requests::Http",
             Self::RunProcess => "procs: &bstd::procs::Procs",
             Self::SpawnThread => "scope: &mut bstd::task::Scope",
-            Self::WriteOut | Self::WriteErr => "out: &mut bstd::out::Out",
+            Self::WriteOut => "out: &mut bstd::out::Out",
+            Self::WriteErr => "err: &mut bstd::out::Out",
             Self::Random => "rng: &mut bstd::rng::Rng",
             Self::AwaitFuture => "cx: &bstd::Cx",
         }
@@ -1115,7 +1116,8 @@ impl EffectKind {
             Self::HttpGet | Self::HttpPost => "http",
             Self::RunProcess => "procs",
             Self::SpawnThread => "task",
-            Self::WriteOut | Self::WriteErr => "out",
+            Self::WriteOut => "out",
+            Self::WriteErr => "err",
             Self::Random => "rng",
             Self::AwaitFuture => "async",
         }

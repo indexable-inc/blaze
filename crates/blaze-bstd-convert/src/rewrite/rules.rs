@@ -196,7 +196,7 @@ fn rewrite_path(
         }
         let start: usize = first.syntax().text_range().start().into();
         let end: usize = last.syntax().text_range().end().into();
-        if src.get(start..end).is_none_or(|text| text.contains('/')) {
+        if src.get(start..end).map_or(true, |text| text.contains('/')) {
             return (true, false);
         }
         edits.push(SpanEdit { start, end, replacement: target.join("::") });
@@ -517,6 +517,7 @@ pub(super) fn rewrite_rust_source_expressions(
         return (src.to_owned(), 0, true);
     };
     let mut collect_imports = BTreeMap::new();
+    let mut replaced_generics = BTreeSet::new();
     let shadowed = shadowed_names(&root);
     if shadowed.contains("std") || shadowed.contains("*") {
         return (src.to_owned(), 0, true);
@@ -534,6 +535,12 @@ pub(super) fn rewrite_rust_source_expressions(
         let start: usize = range.start().into();
         let end: usize = range.end().into();
         if start < covered_until || node.ancestors().any(|a| is_cfg_test_item(&a)) {
+            continue;
+        }
+        // The receiver precedes the turbofish and can still need edits. Skip
+        // only the generic arguments owned by a collect_in replacement.
+        if node.kind() == SyntaxKind::GENERIC_ARG_LIST && replaced_generics.remove(&start) {
+            covered_until = end;
             continue;
         }
         if node.kind() == SyntaxKind::ATTR {
@@ -567,7 +574,7 @@ pub(super) fn rewrite_rust_source_expressions(
             }
             let mut iter = args.args();
             let Some(arg) = iter.next() else {
-                if src.get(start..end).is_none_or(|text| text.contains('/')) {
+                if src.get(start..end).map_or(true, |text| text.contains('/')) {
                     continue;
                 }
                 let replacement = match (path.as_str(), alloc_arg) {
@@ -595,12 +602,27 @@ pub(super) fn rewrite_rust_source_expressions(
             }
             let arg_start: usize = arg.syntax().text_range().start().into();
             let arg_end: usize = arg.syntax().text_range().end().into();
-            if src.get(start..arg_start).is_none_or(|text| text.contains('/')) || src.get(arg_end..end).is_none_or(|text| text.contains('/')) {
+            if src.get(start..arg_start).map_or(true, |text| text.contains('/')) || src.get(arg_end..end).map_or(true, |text| text.contains('/')) {
                 continue;
             }
             let string = arg.syntax().kind() == SyntaxKind::LITERAL && src.get(arg_start..arg_end).is_some_and(|text| text.starts_with('"'));
             let (prefix, suffix) = match (path.as_str(), alloc_arg) {
-                ("env::var" | "std::env::var", _) if string => ("env.get(&bstd::var!(".to_owned(), "))".to_owned()),
+                ("env::var" | "std::env::var", _) if string => {
+                    // Env::get returns Result<Option<&str>, NotAllowed>. Only
+                    // an untyped discard can ignore the change from std's
+                    // Result<String, VarError>. var! also validates at compile time.
+                    let discard = node.parent().and_then(ast::LetStmt::cast).is_some_and(|stmt| {
+                        stmt.ty().is_none() && matches!(stmt.pat(), Some(ast::Pat::WildcardPat(_)))
+                    });
+                    let key = src.get(arg_start..arg_end)
+                        .and_then(|s| s.strip_prefix('"'))
+                        .and_then(|s| s.strip_suffix('"'));
+                    if !discard || !key.is_some_and(|s| !s.is_empty() && !s.contains(['=', '\\', '\0'])) {
+                        has_remaining_std = true;
+                        continue;
+                    }
+                    ("env.get(&bstd::var!(".to_owned(), "))".to_owned())
+                }
                 ("Vec::with_capacity", Some(a)) => ("bstd::vec::Vec::with_capacity_in(".to_owned(), format!(", {a})")),
                 ("String::with_capacity", Some(a)) => ("bstd::mem::String::with_capacity_in(".to_owned(), format!(", {a})")),
                 ("String::from", Some(a)) if string => ("bstd::mem::String::from_str_in(".to_owned(), format!(", {a})")),
@@ -622,13 +644,13 @@ pub(super) fn rewrite_rust_source_expressions(
             covered_until = arg_start;
         } else if let Some(mc) = ast::MethodCallExpr::cast(node.clone()) {
             let Some(a) = alloc_arg else { continue };
-            if enclosing_threadable_fn(&node).is_none() || mc.arg_list().is_none_or(|al| al.args().next().is_some()) {
+            if enclosing_threadable_fn(&node).is_none() || mc.arg_list().map_or(true, |al| al.args().next().is_some()) {
                 continue;
             }
             let Some(name) = mc.name_ref() else { continue };
             let Some(recv) = mc.receiver() else { continue };
             let recv_end: usize = recv.syntax().text_range().end().into();
-            if src.get(recv_end..end).is_none_or(|text| text.contains('/')) || start != usize::from(recv.syntax().text_range().start()) {
+            if src.get(recv_end..end).map_or(true, |text| text.contains('/')) || start != usize::from(recv.syntax().text_range().start()) {
                 continue;
             }
             let Some(receiver) = src.get(start..recv_end) else { return (src.to_owned(), 0, true) };
@@ -637,6 +659,7 @@ pub(super) fn rewrite_rust_source_expressions(
                 if let Some(generic) = mc.generic_arg_list() {
                     let ty: String = generic.syntax().text().to_string().split_whitespace().collect();
                     if matches!(ty.as_str(), "::<Vec<_>>" | "::<std::vec::Vec<_>>" | "::<alloc::vec::Vec<_>>") {
+                        replaced_generics.insert(usize::from(generic.syntax().text_range().start()));
                         edits.push(SpanEdit {
                             start: name.syntax().text_range().start().into(),
                             end,
@@ -673,7 +696,7 @@ pub(super) fn rewrite_rust_source_expressions(
             let open: usize = tt.syntax().text_range().start().into();
             let end: usize = tt.syntax().text_range().end().into();
             if shadowed.contains(name.split("::").next().unwrap_or(""))
-                || src.get(start..open).is_none_or(|text| text.contains('/'))
+                || src.get(start..open).map_or(true, |text| text.contains('/'))
             {
                 continue;
             }
@@ -729,7 +752,7 @@ pub(super) fn rewrite_rust_source_expressions(
     let Some(rewritten) = try_apply_span_edits(src, edits) else {
         return (src.to_owned(), 0, true);
     };
-    let remaining = has_remaining_std || super::parsed_source(&rewritten).as_ref().is_none_or(has_std_tokens);
+    let remaining = has_remaining_std || super::parsed_source(&rewritten).as_ref().map_or(true, has_std_tokens);
     (rewritten, count, remaining)
 }
 

@@ -86,11 +86,11 @@ pub fn bounds(c: &Comparator<Global>) -> (Option<End>, Option<End>) {
 /// Whether `version` satisfies `c`, by order.
 pub fn admits(c: &Comparator<Global>, version: &Version<Global>) -> bool {
     let (low, high) = bounds(c);
-    let above = low.is_none_or(|it| {
+    let above = low.map_or(true, |it| {
         let order = version.cmp_precedence(&it.at);
         order.is_gt() || (it.inclusive && order.is_eq())
     });
-    let below = high.is_none_or(|it| {
+    let below = high.map_or(true, |it| {
         let order = version.cmp_precedence(&it.at);
         order.is_lt() || (it.inclusive && order.is_eq())
     });
@@ -133,7 +133,7 @@ pub fn fix(patched: &[VersionReq<Global>], version: &Version<Global>) -> Option<
         };
         let low = if low.pre.as_str() == "0" { Version { pre: Prerelease::EMPTY, ..low } } else { low };
         if within(req, &low) && low.cmp_precedence(version).is_gt()
-            && least.as_ref().is_none_or(|it| low.cmp_precedence(it).is_lt())
+            && least.as_ref().map_or(true, |it| low.cmp_precedence(it).is_lt())
         {
             least = Some(low);
         }

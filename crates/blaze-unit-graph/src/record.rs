@@ -38,9 +38,8 @@ use crate::{Ask, CfgAtom, ExtraUnit, HostFeatureSide, LeftOut, LeftOutKind, Pack
 /// `BUG4`: the targets left out by `required-features` after the metadata.
 /// `BUG5`: bit 1 of each unit's flags byte stores `feature_side == HostFeatureSide::Host`.
 pub const MAGIC: &[u8; 4] = b"BUG5";
-/// The domain of [`Source`]'s digest. v5 invalidates graphs made before the
-/// layout path and feature resolution checks, without changing the wire format.
-pub const SOURCE_DOMAIN: &str = "blaze-unit-graph: what a request's unit graph read, v5";
+/// v6 invalidates graphs predating canonical target order and feature validation.
+pub const SOURCE_DOMAIN: &str = "blaze-unit-graph: what a request's unit graph read, v6";
 
 /// Layout checks the anchor before rebasing a shared target to its package.
 /// Only that rebase can contribute parents, all at the start. The record
@@ -84,6 +83,10 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
     w.bytes(MAGIC)?;
     w.u8(resolver_tag(graph.resolver))?;
     for desc in [target, host] {
+        // Both readers require strictly increasing platform atoms.
+        if !desc.cfg.as_slice().is_sorted_by(|a, b| a < b) {
+            return Err(refused);
+        }
         w.text(&desc.triple)?;
         w.count(desc.cfg.len())?;
         for atom in desc.cfg.iter() {
@@ -91,11 +94,9 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
         }
     }
     w.count(graph.units.len())?;
-    let target_sorted = target.cfg.as_slice().is_sorted();
-    let host_sorted = host.cfg.as_slice().is_sorted();
     for (at, unit) in graph.units.iter().enumerate() {
-        let (desc, desc_sorted) = if unit.for_host { (host, host_sorted) } else { (target, target_sorted) };
-        if !cfg_is(unit, desc, desc_sorted) {
+        let desc = if unit.for_host { host } else { target };
+        if !cfg_is(unit, desc) {
             return Err(NotItsCfg { unit: UnitId(u32::try_from(at).map_err(|_| refused)?) });
         }
         w.u32(unit.package.0)?;
@@ -194,7 +195,7 @@ fn is_test(kind: &UnitKind<'_>) -> bool {
 
 /// Whether `unit`'s cfg is the exact sorted, deduplicated set [`crate::resolve::unit_cfg`] makes
 /// on `desc`, verified in-place with zero heap allocations.
-fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>, desc_sorted: bool) -> bool {
+fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>) -> bool {
     // `unit_cfg` always produces strictly sorted, deduplicated atoms.
     if !unit.cfg.as_slice().is_sorted_by(|a, b| a < b) {
         return false;
@@ -206,13 +207,6 @@ fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>, desc_sorted: bool) -> bool
         unit.cfg.as_slice()
             .binary_search_by(|atom| atom.name.as_str().cmp(name).then_with(|| atom.value.as_deref().cmp(&value)))
             .is_ok()
-    };
-    let has_desc_atom = |atom: &CfgAtom<'_>| {
-        if desc_sorted {
-            desc.cfg.as_slice().binary_search(atom).is_ok()
-        } else {
-            desc.cfg.iter().any(|candidate| candidate == atom)
-        }
     };
     // 1. Every atom `unit_cfg` emits must be present in `unit.cfg`.
     for atom in desc.cfg.iter() {
@@ -257,7 +251,7 @@ fn cfg_is<'a>(unit: &Unit<'a>, desc: &TargetDesc<'a>, desc_sorted: bool) -> bool
                         unit.features.iter().any(|feat| feat.as_str() == f)
                     }
                 }))
-            || (!(unwinds && name == crate::resolve::PANIC_KEY) && has_desc_atom(atom));
+            || (!(unwinds && name == crate::resolve::PANIC_KEY) && desc.cfg.as_slice().binary_search(atom).is_ok());
         if !expected {
             return false;
         }

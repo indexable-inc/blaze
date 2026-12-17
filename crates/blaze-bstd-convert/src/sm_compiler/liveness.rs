@@ -158,6 +158,14 @@ pub(super) fn try_compute_liveness(cfg: &SmCfg) -> Option<LivenessInfo> {
         }
     }
 
+    // A resume binding is defined on the suspension edge. Treating it as
+    // a block fact is sound only when that edge is the sole way in.
+    for &target in resume_bound.keys() {
+        if target == cfg.entry.0 || preds.get(target)?.len() != 1 {
+            return None;
+        }
+    }
+
     // 2a. Forward definite-availability fixpoint (`avail_in`, `avail_out`).
     let entry_params: NameSet<'_> = cfg.params.iter().map(|(p, _)| p.as_str()).collect();
     let mut avail_in: Vec<NameSet<'_>> = (0..n).map(|_| all_locals.iter().copied().collect()).collect();

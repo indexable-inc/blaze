@@ -2,7 +2,7 @@
   "crate": "blaze-bstd-convert",
   "status": "clean",
   "wave": 4,
-  "last_pr": 4058,
+  "last_pr": 4088,
   "fixed": [
     {
       "pr": 3914,
@@ -85,7 +85,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4088,
       "lane": "H226",
       "severity": "P1",
       "summary": "Prevent repeated rewrite expansion, duplicate imports and parameters, partial edit batches and stale in-place replacements",
@@ -119,6 +119,7 @@
     "Monolithic rewrite.rs (2,641 lines) and sm_compiler.rs (3,276 lines) decomposed into cohesive internal modules with 100% preserved public API and zero Cargo.toml churn (#3975).",
     "Wave-4 hostile-source/CLI sweep (#4058, H177) eliminated reachable production panics, unbounded recursion, unchecked UTF-8/slice/CFG indexing, and integer overflow across all 20 production files (17 modified).",
     "Syntax-only resolution retains inherent limits around cross-file shadowing, macro expansion, and third-party API equivalence.",
-    "H226 added regressions for repeat conversion, lexical preservation and invalid spans. Verification was static only. In-place rename is atomic per file, with no workspace-wide rollback or exclusion of concurrent writers."
+    "H226 added regressions for repeat conversion, lexical preservation and invalid spans. Verification was static only. In-place rename is atomic per file, with no workspace-wide rollback or exclusion of concurrent writers.",
+    "H253 static review only. Checked syntax and parser APIs, TOML, data, JSON and allocator signatures including test code. Replaced eight is_none_or calls. Used validated Document spans without the optional TOML editor, protected dependency edges and ordered additions and directory reads. Prevented overlapping collect edits, restricted environment rewrites and requested std-bridge for generated global allocator calls. Corrected driver IO, heap grants, allocator defaults, loop storage, resume liveness and duplicate C defines. No compilation or runtime tests were run."
   ]
 }

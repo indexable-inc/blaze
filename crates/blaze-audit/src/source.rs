@@ -25,7 +25,7 @@ use core::fmt;
 
 use blaze_fetch::{Algo, Digest};
 
-use blaze_manifest::lock::{Checksum, Lock, LockSource as Source};
+use blaze_manifest::lock::{Checksum, Lock, LockPackage, LockSource as Source};
 use crate::pins::{SourcePins, is_commit};
 use crate::policy::Settings;
 use crate::{UNPINNED_PATH, WEAK_SOURCE_PIN};
@@ -181,6 +181,19 @@ pub enum Pinned {
     AllowedPath { package: String, path: String },
 }
 
+/// Lock indices follow the input file. Use package identity to order graph edges and driver calls.
+pub(crate) fn package_order<'a>(a: &LockPackage<'a>, b: &LockPackage<'a>) -> core::cmp::Ordering {
+    a.name.as_str().cmp(b.name.as_str())
+        .then_with(|| a.version.cmp(&b.version))
+        .then_with(|| a.source_text.as_str().cmp(b.source_text.as_str()))
+}
+
+pub(crate) fn ordered_packages<'s, 'a>(lock: &'s Lock<'a>) -> Vec<(usize, &'s LockPackage<'a>)> {
+    let mut packages: Vec<_> = lock.packages.iter().enumerate().collect();
+    packages.sort_by(|(_, a), (_, b)| package_order(a, b));
+    packages
+}
+
 /// Every source of `lock` and every outside path dependency, checked: the refusals, and the
 /// git trees and paths it passed, each sorted.
 pub fn check(
@@ -190,9 +203,19 @@ pub fn check(
     settings: &Settings,
     trees: &mut dyn Trees,
 ) -> (Vec<PinRefused, Global>, Vec<Pinned, Global>) {
+    check_packages(&ordered_packages(lock), outside, pins, settings, trees)
+}
+
+pub(crate) fn check_packages(
+    packages: &[(usize, &LockPackage<'_>)],
+    outside: &[OutsidePath],
+    pins: &SourcePins,
+    settings: &Settings,
+    trees: &mut dyn Trees,
+) -> (Vec<PinRefused, Global>, Vec<Pinned, Global>) {
     let mut refused = Vec::new_in(Global);
     let mut passed = Vec::new_in(Global);
-    for package in lock.packages.iter() {
+    for &(_, package) in packages {
         let name = package.name.as_str();
         match &package.source {
             Source::Path => {}

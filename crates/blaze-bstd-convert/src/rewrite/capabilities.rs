@@ -121,12 +121,12 @@ fn collect_cross_crate_imports(
 /// 4. Forwards the added arguments at every intra-crate and cross-crate call site (passing
 ///    `bstd::mem::Alloc::global()` at `main` / `#[test]` root boundaries).
 ///
-/// Invokes `on_crate_edit(summary_idx, edits)` for each modified file and returns the total
+/// Invokes `on_crate_edit(summary_idx, edits, needs_std_bridge)` for each modified file and returns the total
 /// cross-crate call-site rewrites applied.
 pub(super) fn propagate_and_rewrite_workspace_capabilities(
     files: &mut [WorkspaceFile],
     alloc_strategy: AllocStrategy,
-    on_crate_edit: &mut impl FnMut(usize, usize),
+    on_crate_edit: &mut impl FnMut(usize, usize, bool),
 ) -> Option<usize> {
     let known_crates: BTreeSet<String> = files.iter().map(|wf| wf.crate_ident.clone()).collect();
 
@@ -310,6 +310,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
         let src = &mut wf.src;
         let Some(root) = super::parsed_source(src) else { continue };
         let mut edits: Vec<SpanEdit> = Vec::new();
+        let mut needs_std_bridge = false;
         let shadowed = shadowed_names(&root);
 
         for node in root.syntax().descendants() {
@@ -410,7 +411,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
 
                 let Some(callee_added) = callee_added else { continue };
                 let arg_list = call.arg_list()?;
-                let args_str = format_forwarded_args(call.syntax(), callee_added, file_idx, &added_by_fn)?;
+                let args_str = format_forwarded_args(call.syntax(), callee_added, file_idx, &added_by_fn, &mut needs_std_bridge)?;
                 edits.push(argument_edit(&arg_list, args_str)?);
                 if is_cross_crate {
                     cross_crate_rewrites = cross_crate_rewrites.saturating_add(1);
@@ -421,7 +422,7 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
                 let mname = mname_ref.text().to_string();
                 let Some(callee_added) = added_by_method_name.get(&(*summary_idx, mname.as_str())) else { continue };
                 let arg_list = mc.arg_list()?;
-                let args_str = format_forwarded_args(mc.syntax(), callee_added, file_idx, &added_by_fn)?;
+                let args_str = format_forwarded_args(mc.syntax(), callee_added, file_idx, &added_by_fn, &mut needs_std_bridge)?;
                 edits.push(argument_edit(&arg_list, args_str)?);
             }
         }
@@ -430,13 +431,13 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
             let count = edits.len();
             let rewritten = try_apply_span_edits(src, edits)?;
             super::parsed_source(&rewritten)?;
-            staged.push((src, *summary_idx, count, rewritten));
+            staged.push((src, *summary_idx, count, needs_std_bridge, rewritten));
         }
     }
 
-    for (slot, summary_idx, count, rewritten) in staged {
+    for (slot, summary_idx, count, needs_std_bridge, rewritten) in staged {
         *slot = rewritten;
-        on_crate_edit(summary_idx, count);
+        on_crate_edit(summary_idx, count, needs_std_bridge);
     }
     Some(cross_crate_rewrites)
 }
@@ -490,6 +491,7 @@ fn format_forwarded_args(
     callee_added: &BTreeSet<CapParam>,
     file_idx: usize,
     added_by_fn: &BTreeMap<(usize, usize), BTreeSet<CapParam>>,
+    needs_std_bridge: &mut bool,
 ) -> Option<String> {
     let enclosing = call_node.ancestors().skip(1).find_map(ast::Fn::cast)?;
     let fn_start: usize = enclosing.syntax().text_range().start().into();
@@ -506,6 +508,7 @@ fn format_forwarded_args(
         } else if !caller_is_threadable && cap == CapParam::Alloc {
             // Root boundary (`main` / `#[test]`): supply explicit global allocator handle.
             args.push("bstd::mem::Alloc::global()");
+            *needs_std_bridge = true;
         } else {
             // Non-threadable caller missing a non-global capability: do not emit broken syntax.
             return None;
