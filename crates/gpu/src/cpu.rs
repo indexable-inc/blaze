@@ -6,6 +6,8 @@
 //!   `dpdx`, `dpdy`, `fwidth`, perspective-correct interpolation, depth testing, and `discard`
 //!   into caller-owned slices with zero heap allocations and zero global mutable state.
 
+#![forbid(unsafe_code)]
+
 use crate::compute::{DpsOut, Grid, IndexSet, IxSlice, SharedMem, SharedRead, SharedWrite};
 use crate::entry::{InstanceIndex, Position, Thread, VertexIndex};
 use crate::math::{abs, ceil, floor};
@@ -335,14 +337,17 @@ pub fn rasterize_triangles<V: Copy>(
     interp: impl Fn(&V, &V, &V, Vec3) -> V,
     mut fs: impl FnMut(Vec4, &QuadCtx<'_, V>) -> FragOutcome,
 ) {
-    let pixel_count = (width as usize) * (height as usize);
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .expect("framebuffer size exceeds usize");
     assert!(color.len() >= pixel_count, "color framebuffer too small for {width}x{height}");
     if let Some(ref d) = depth {
         assert!(d.len() >= pixel_count, "depth buffer too small for {width}x{height}");
     }
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || instance_count == 0 {
         return;
     }
+    assert!(triangle_count <= u32::MAX / 3, "vertex index exceeds u32");
 
     let fw = width as f32;
     let fh = height as f32;
@@ -372,10 +377,11 @@ pub fn rasterize_triangles<V: Copy>(
             }
             let inv_area = 1.0 / area;
 
-            let min_x = (floor(s0.x.min(s1.x).min(s2.x)) as i32).clamp(0, width as i32 - 1) & !1;
-            let max_x = (ceil(s0.x.max(s1.x).max(s2.x)) as i32).clamp(0, width as i32);
-            let min_y = (floor(s0.y.min(s1.y).min(s2.y)) as i32).clamp(0, height as i32 - 1) & !1;
-            let max_y = (ceil(s0.y.max(s1.y).max(s2.y)) as i32).clamp(0, height as i32);
+            // The final two-pixel step can pass the edge by one on odd framebuffers.
+            let min_x = (floor(s0.x.min(s1.x).min(s2.x)) as i64).clamp(0, i64::from(width) - 1) & !1;
+            let max_x = (ceil(s0.x.max(s1.x).max(s2.x)) as i64).clamp(0, i64::from(width));
+            let min_y = (floor(s0.y.min(s1.y).min(s2.y)) as i64).clamp(0, i64::from(height) - 1) & !1;
+            let max_y = (ceil(s0.y.max(s1.y).max(s2.y)) as i64).clamp(0, i64::from(height));
 
             let mut qy = min_y;
             while qy < max_y {
@@ -401,7 +407,7 @@ pub fn rasterize_triangles<V: Copy>(
                         let l2 = edge_fn(s0.x, s0.y, s1.x, s1.y, fx, fy) * inv_area;
 
                         let inside = l0 >= 0.0 && l1 >= 0.0 && l2 >= 0.0;
-                        let in_vp = px >= 0 && py >= 0 && px < width as i32 && py < height as i32;
+                        let in_vp = px < i64::from(width) && py < i64::from(height);
                         let z = l0 * s0.z + l1 * s1.z + l2 * s2.z;
                         let inv_w = l0 * inv_w0 + l1 * inv_w1 + l2 * inv_w2;
                         let p_bary = if abs(inv_w) > 1e-12 {
@@ -577,7 +583,12 @@ pub fn execute_flattened_reduce<M: Monoid + Copy>(
     input: &[M],
     out: &mut [M],
 ) -> Result<(), ScheduleError> {
-    let in_req = outer.saturating_mul(inner);
+    // A zero-sized monoid can have a slice of length usize::MAX, so saturation
+    // alone would let an overflowing row range through the length check.
+    let in_req = outer.checked_mul(inner).ok_or(ScheduleError::BufferTooSmall {
+        required: usize::MAX,
+        actual: input.len(),
+    })?;
     if input.len() < in_req {
         return Err(ScheduleError::BufferTooSmall { required: in_req, actual: input.len() });
     }

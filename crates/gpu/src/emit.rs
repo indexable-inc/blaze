@@ -6,6 +6,8 @@
 //! / `[[sampler(N)]]` and `@group(0) @binding(N)` slots directly into any [`core::fmt::Write`]
 //! sink (zero heap allocations, zero external dependencies).
 
+#![forbid(unsafe_code)]
+
 use crate::entry::{EntryDesc, Field, FieldKind, Interp, Kind, Out, Stage, ValueTy};
 use core::fmt::{self, Write};
 

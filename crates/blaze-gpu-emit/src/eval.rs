@@ -133,10 +133,21 @@ fn eval_graph(
             continue;
         }
 
+        // A zero-length contraction can have empty inputs but an oversized output.
+        // Check the exact product and allocation byte limit before computing any dense strides or offsets.
+        let dims = &node.shape.dims[..usize::from(node.shape.rank)];
+        let expected = if dims.contains(&0) {
+            0
+        } else {
+            dims.iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(u32_to_usize(d)))
+                .ok_or(EvalError::SizeOverflow { node: id })?
+        };
+        if expected > (isize::MAX as usize) / core::mem::size_of::<f32>() {
+            return Err(EvalError::SizeOverflow { node: id });
+        }
         let buf = match node.op {
-            ComputeOp::Input { slot, shape, .. } => {
-                let expected = usize::try_from(shape.elem_count())
-                    .map_err(|_| EvalError::SizeOverflow { node: id })?;
+            ComputeOp::Input { slot, .. } => {
                 let slice = inputs
                     .get(usize::from(slot))
                     .ok_or(EvalError::MissingInput { slot, provided: inputs.len() })?;
@@ -396,6 +407,11 @@ fn eval_softmax(
 fn reduce_strides(shape: Shape, axis: u8) -> (usize, usize, usize) {
     let rank = usize::from(shape.rank).min(4);
     let ax = usize::from(axis);
+    // Empty outputs need no strides. Partial products can overflow before
+    // reaching the zero dimension, even though the full product is zero.
+    if shape.dims[..ax].contains(&0) || shape.dims[(ax + 1)..rank].contains(&0) {
+        return (0, u32_to_usize(shape.dims[ax]), 0);
+    }
     let mut outer = 1usize;
     for &d in &shape.dims[..ax] {
         outer *= u32_to_usize(d);
@@ -499,8 +515,8 @@ fn eval_flash_attention(p: FlashEval<'_>) -> Vec<f32> using alloc: Alloc<'_> {
             if causal && j0 > i {
                 break;
             }
-            let j_end = (j0 + tile_k).min(seq_len);
-            let tile_len = j_end - j0;
+            let tile_len = tile_k.min(seq_len - j0);
+            let j_end = j0 + tile_len;
 
             let mut m_tile = f32::NEG_INFINITY;
             for (local_j, score_slot) in scores[..tile_len].iter_mut().enumerate() {

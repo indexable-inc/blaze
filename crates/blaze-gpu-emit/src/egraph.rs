@@ -1154,6 +1154,14 @@ fn usize_to_u32(v: usize) -> Result<u32, LaxEvalError> {
     u32::try_from(v).map_err(|_| LaxEvalError::InvalidGraph)
 }
 
+#[inline]
+fn check_lax_elems(count: usize) -> Result<usize, LaxEvalError> {
+    if count > (isize::MAX as usize) / core::mem::size_of::<LaxVal>() {
+        return Err(LaxEvalError::InvalidGraph);
+    }
+    Ok(count)
+}
+
 fn eval_lax_softmax(
     src: &[LaxVal],
     rows: usize,
@@ -1411,23 +1419,30 @@ fn eval_abstract_expr_iter(
                     let c1 = u32_to_usize(sl.dims[1])?;
                     let r2 = u32_to_usize(sr.dims[0])?;
                     let c2 = u32_to_usize(sr.dims[1])?;
+                    let total = check_lax_elems(
+                        vl.len().checked_add(vr.len()).ok_or(LaxEvalError::InvalidGraph)?,
+                    )?;
                     if axis == 0 {
                         if c1 != c2 {
                             return Err(LaxEvalError::InvalidGraph);
                         }
-                        let mut out = guard(Vec::with_capacity((r1 + r2) * c1));
+                        let rows =
+                            sl.dims[0].checked_add(sr.dims[0]).ok_or(LaxEvalError::InvalidGraph)?;
+                        let mut out = guard(Vec::with_capacity(total));
                         for &x in vl.iter() {
                             out.push(x);
                         }
                         for &x in vr.iter() {
                             out.push(x);
                         }
-                        results.push((Shape::d2(usize_to_u32(r1 + r2)?, usize_to_u32(c1)?), out));
+                        results.push((Shape::d2(rows, sl.dims[1]), out));
                     } else {
                         if r1 != r2 {
                             return Err(LaxEvalError::InvalidGraph);
                         }
-                        let mut out = guard(Vec::with_capacity(r1 * (c1 + c2)));
+                        let cols =
+                            sl.dims[1].checked_add(sr.dims[1]).ok_or(LaxEvalError::InvalidGraph)?;
+                        let mut out = guard(Vec::with_capacity(total));
                         for i in 0..r1 {
                             let l_row =
                                 vl.get(i * c1..(i + 1) * c1).ok_or(LaxEvalError::InvalidGraph)?;
@@ -1440,7 +1455,7 @@ fn eval_abstract_expr_iter(
                                 out.push(x);
                             }
                         }
-                        results.push((Shape::d2(usize_to_u32(r1)?, usize_to_u32(c1 + c2)?), out));
+                        results.push((Shape::d2(sl.dims[0], cols), out));
                     }
                 }
                 AbstractExpr::RmsNorm(_) => {
@@ -1610,9 +1625,10 @@ fn eval_lax_node(
             let vv = values.get(v.index()).ok_or(LaxEvalError::InvalidGraph)?.as_slice();
             let s = u32_to_usize(seq_len)?;
             let d = u32_to_usize(head_dim)?;
+            let total = check_lax_elems(s.checked_mul(d).ok_or(LaxEvalError::InvalidGraph)?)?;
             let scale = LaxVal::from_f32_dyadic(f32::from_bits(scale_bits));
             let mut out = LinearGuard::new(
-                Vec::from_elem(LaxVal::ZERO, s * d),
+                Vec::from_elem(LaxVal::ZERO, total),
                 move |v: Vec<LaxVal>| v.drop_with(alloc),
             );
             let mut weights = LinearGuard::new(
@@ -1716,20 +1732,28 @@ fn eval_lax_reduce(
     let rank = usize::from(in_shape.rank).min(4);
     let ax = usize::from(axis);
     let outer_dims = in_shape.dims.get(..ax).ok_or(LaxEvalError::InvalidGraph)?;
-    let mut outer = 1usize;
-    for &d in outer_dims {
-        outer *= u32_to_usize(d)?;
-    }
     let axis_dim = *in_shape.dims.get(ax).ok_or(LaxEvalError::InvalidGraph)?;
     let axis_len = u32_to_usize(axis_dim)?;
     let inner_dims = in_shape.dims.get((ax + 1)..rank).ok_or(LaxEvalError::InvalidGraph)?;
+    // A zero reduction axis still produces one identity per output element.
+    if outer_dims.contains(&0) || inner_dims.contains(&0) {
+        return Ok(Vec::new());
+    }
+    let mut outer = 1usize;
+    for &d in outer_dims {
+        outer = outer.checked_mul(u32_to_usize(d)?).ok_or(LaxEvalError::InvalidGraph)?;
+    }
     let mut inner = 1usize;
     for &d in inner_dims {
-        inner *= u32_to_usize(d)?;
+        inner = inner.checked_mul(u32_to_usize(d)?).ok_or(LaxEvalError::InvalidGraph)?;
+    }
+    let total = check_lax_elems(outer.checked_mul(inner).ok_or(LaxEvalError::InvalidGraph)?)?;
+    if total.checked_mul(axis_len).ok_or(LaxEvalError::InvalidGraph)? > src.len() {
+        return Err(LaxEvalError::InvalidGraph);
     }
     let cols_2d = u32_to_usize(in_shape.dims[1])?.max(1);
     let mut out = LinearGuard::new(
-        Vec::from_elem(LaxVal::ZERO, outer * inner),
+        Vec::from_elem(LaxVal::ZERO, total),
         move |v: Vec<LaxVal>| v.drop_with(alloc),
     );
 
@@ -1790,8 +1814,9 @@ fn eval_lax_stencil2d(
     let r = i64::from(radius);
     let w_u32 = usize_to_u32(width)?;
     let h_u32 = usize_to_u32(height)?;
+    let total = check_lax_elems(width.checked_mul(height).ok_or(LaxEvalError::InvalidGraph)?)?;
     let mut out = LinearGuard::new(
-        Vec::from_elem(LaxVal::ZERO, width * height),
+        Vec::from_elem(LaxVal::ZERO, total),
         move |v: Vec<LaxVal>| v.drop_with(alloc),
     );
 

@@ -2,6 +2,8 @@
 //! [`blaze_silicon::abi`] (Rule 30: one-concept-one-home) so `gpu::abi::UnifiedCmdBuf` executes
 //! directly on live Apple Silicon Metal hardware via [`blaze_silicon::abi_driver`].
 
+#![forbid(unsafe_code)]
+
 pub use blaze_silicon::abi::{
     BarrierCmd, BlendFactor, BlendOp, BlendState, CmdError, CompareOp, CullMode, DepthFormat,
     DepthStencilState, DescriptorHeap, DynamicDrawState, FrameAllocError, GpuAddr, GpuFrameAlloc,

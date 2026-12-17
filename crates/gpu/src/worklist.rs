@@ -5,6 +5,8 @@
 //!
 //! Strictly `#![no_std]`, zero heap allocations, and zero `unsafe`.
 
+#![forbid(unsafe_code)]
+
 use crate::math::exp;
 
 /// Associative binary operation with an identity element, enabling deterministic parallel

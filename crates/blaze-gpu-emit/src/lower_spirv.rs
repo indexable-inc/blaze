@@ -1863,7 +1863,7 @@ pub fn emit_spirv(
         fn_id,
         entry_name,
         iface_vars.as_slice(),
-    );
+    )?;
     emit_inst(
         &mut sec_exec_mode,
         OP_EXECUTION_MODE,
@@ -2393,11 +2393,16 @@ fn emit_entry_point(
     fn_id: u32,
     name: &str,
     iface_vars: &[u32],
-) using alloc: Alloc<'_> {
+) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
     let bytes = name.as_bytes();
-    let str_words = (bytes.len() + 1).div_ceil(4);
-    let wc = usize_to_u32_sat(1 + 2 + str_words + iface_vars.len());
-    out.push((wc << 16) | u32::from(OP_ENTRY_POINT));
+    // The terminating NUL always occupies the final (possibly padded) word.
+    let str_words = bytes.len() / 4 + 1;
+    let wc = u16::try_from(3 + str_words + iface_vars.len()).map_err(|_| {
+        LowerGpuError::UnsupportedOperation {
+            what: "AIR->SPIR-V: OpEntryPoint exceeds the 16-bit instruction word count",
+        }
+    })?;
+    out.push((u32::from(wc) << 16) | u32::from(OP_ENTRY_POINT));
     out.push(exec_model);
     out.push(fn_id);
     for w in 0..str_words {
@@ -2410,6 +2415,7 @@ fn emit_entry_point(
         out.push(word);
     }
     out.extend_from_slice(iface_vars);
+    Ok(())
 }
 
 // =================================================================================================

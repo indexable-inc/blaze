@@ -4,6 +4,8 @@
 //! range-reduced polynomials (accurate to `< 1 ULP` in `f32`, with zero `std` or `libm`
 //! dependencies). On the device the backend lowers intrinsics directly.
 
+#![forbid(unsafe_code)]
+
 use crate::vec::{Vec2, Vec3, Vec4};
 use core::f64::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, LN_2, LOG2_E, PI, SQRT_2};
 use core::ops::{Add, Mul, Neg, Sub};
