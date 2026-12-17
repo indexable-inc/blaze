@@ -399,8 +399,8 @@ struct DeferredTpdeSplit<'v> {
 /// Streams verified LIR functions admitted by [`supports_tpde_stream`] directly through `misel`'s
 /// canonical `<S: MInstSink<'a>>` scalar AArch64 lowering primitives into [`DirectEncodeSink`]:
 /// - **Zero `MFunc` allocation**, **zero `mverify`**, **zero `mra_fast`**.
-/// - Pass 1 ([`TpdeLivenessPlan::analyze_lir`]) pins up to 8 innermost-loop φs and cross-block
-///   loop invariants into callee-saved `X19..=X26`.
+/// - Pass 1 ([`TpdeLivenessPlan::analyze_lir`]) pins up to 4 innermost-loop φs and cross-block
+///   loop invariants into callee-saved `X19..=X22`.
 /// - Pass 2 ([`DirectEncodeSink`]) fuses O(1) local greedy register allocation + direct AArch64
 ///   `u32` word encoding straight into [`Emitted<'a>`].
 pub fn emit_tpde_stream_a64<'a>(
@@ -443,7 +443,7 @@ pub fn emit_tpde_stream_a64<'a>(
     let (slot_off, stack_bytes, _) =
         layout_local_slots(view, 0, crate::pass::FRAME_LIMIT, TierName::Fast, alloc)?;
 
-    // 2. Pass 1: loop-contiguous RPO + coarse liveness + X19..=X26 innermost-loop φ pinning.
+    // 2. Pass 1: loop-contiguous RPO + coarse liveness + X19..=X22 innermost-loop φ pinning.
     let mut plan = TpdeLivenessPlan::analyze_lir(view, alloc);
     let copy_plan_column = |column: &[u32]| {
         with alloc = alloc { scratch_vec(cap::Vec::from_slice(column)) }
@@ -1586,22 +1586,24 @@ fn emit_mfunc_ssa_a64_inner<'a>(
 
     #[cfg(feature = "sfi")]
     let mut metering = None;
+    let mut clobbers = frame_info.final_clobbers;
     if let Some(sfi) = opts.sfi {
-        lower_sfi_mfunc(
+        let fuel_write = lower_sfi_mfunc(
             &mut sel.mfunc,
             sfi,
             #[cfg(feature = "sfi")]
             &mut metering,
             alloc,
         )?;
+        if let Some(reg) = fuel_write {
+            clobbers.clobbered = clobbers.clobbered.with(reg);
+        }
     }
 
     // 10. Mandatory final post-RA structural verification & 1-pass binary encoding with >32KB
     // branch relaxation (`mencode_preverified` avoids running a duplicate `mverify` right after).
     mverify_runs += 1;
     mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::PostRa, e, None))?;
-    #[cfg(feature = "sfi")]
-    let instruction_metered = metering.is_some();
     let encoded = mencode_preverified_with_metering(
         &sel.mfunc,
         #[cfg(feature = "sfi")]
@@ -1645,15 +1647,6 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         fast_path_hit: fast_or_sfi,
     };
 
-    let clobbers = frame_info.final_clobbers;
-    #[cfg(feature = "sfi")]
-    let clobbers = if instruction_metered {
-        let mut clobbers = clobbers;
-        clobbers.clobbered = clobbers.clobbered.with(blaze_tier::Reg(blaze_sfi_verify::constants_gen::FUEL_REG));
-        clobbers
-    } else {
-        clobbers
-    };
     Ok((emitted, clobbers, stats))
 }
 
@@ -14422,12 +14415,14 @@ fn push_sfi_fuel_guard(out: &mut MFunc<'_>, fuel: MReg, weight: u16, trap: MBloc
 /// 4. The default SFI ABI meters backward branches with signed `b.le` guards and conditional
 ///    backedge trampolines. Instruction-metered SFI adds unsigned guards after final encoding,
 ///    where each hardened block's actual instruction count is known.
+///
+/// Return the fuel register when either mode writes it after register allocation.
 fn lower_sfi_mfunc<'a>(
     func: &mut MFunc<'a>,
     sfi: super::SfiEmitConfig,
     #[cfg(feature = "sfi")] metering: &mut Option<super::sfi_meter::Metering>,
     alloc: Alloc<'a>,
-) -> Result<(), TierError> {
+) -> Result<Option<blaze_tier::Reg>, TierError> {
     #[cfg(not(feature = "sfi"))]
     if sfi.instruction_metering {
         return Err(TierError::Refused {
@@ -14476,6 +14471,7 @@ fn lower_sfi_mfunc<'a>(
 
     // Pre-scan to determine whether the shared cold trap block is needed.
     let mut need_trap_blk = false;
+    let mut writes_fuel = sfi.instruction_metering;
     let mut extra_sfi_insts = 64usize;
     let mut extra_sfi_blocks = 4usize;
     let mut pending_backedge_cap = 0usize;
@@ -14495,6 +14491,7 @@ fn lower_sfi_mfunc<'a>(
                 | MOp::Tbnz { target, .. } = op
             {
                 if is_backedge(target, cur_p) {
+                    writes_fuel = true;
                     need_trap_blk = true;
                     extra_sfi_insts = extra_sfi_insts.saturating_add(8);
                     if !matches!(op, MOp::B { .. }) {
@@ -14815,7 +14812,7 @@ fn lower_sfi_mfunc<'a>(
             bounds_trap: trap_blk,
         });
     }
-    Ok(())
+    Ok(writes_fuel.then_some(blaze_tier::Reg(sfi.fuel_reg)))
 }
 
 // -----------------------------------------------------------------------------
@@ -20827,6 +20824,7 @@ mod tests {
                 0,
                 "SFI mode must reserve x23..x26 from general-purpose allocation"
             );
+            assert!(clobbers.clobbers_gpr(sfi_cfg.fuel_reg), "backedge guards decrement fuel after RA");
 
             assert_eq!(emitted.code.len() % 4, 0, "AArch64 code must be 4-byte aligned");
             let mut words = Vec::with_capacity_in(emitted.code.len() / 4, alloc);

@@ -13,7 +13,7 @@
 //!    - GPR scratch: `X9..=X15, X8, X0..=X7` (or caller-supplied `opts.scratch_gpr_order`).
 //!      `X16`/`X17` stay permanently reserved for reload/spill scratch and cycle breaking;
 //!      `X18` is permanently excluded for macOS/cross-OS portability.
-//!    - GPR callee-saved: `X19..=X28`, plus `X29` (`PReg::FP`) and `X30` (`PReg::LR`) ONLY when
+//!    - GPR callee-saved: `X19..=X22` and `X28`, plus `X29` (`PReg::FP`) and `X30` (`PReg::LR`) ONLY when
 //!      `opts.allow_x29_leaf && !has_calls`.
 //!    - FP/NEON scratch: `V16..=V28, V0..=V7` (`V29` through `V31` reserved for spills);
 //!      FP/NEON callee-saved: `V8..=V15`.
@@ -417,7 +417,7 @@ impl<'t, 'a> BoundCallClobbers<'t, 'a> {
 /// Options configuring [`allocate_mfunc`] (Rule 83).
 #[derive(Clone, Copy, Debug)]
 pub struct MRaOpts<'a> {
-    /// Allow `PReg::FP` (`X29`) and `PReg::LR` (`X30`) as the 27th/28th allocatable GPRs
+    /// Allow `PReg::FP` (`X29`) and `PReg::LR` (`X30`) as the 22nd/23rd allocatable GPRs
     /// (strictly for zero-call fixed-frame leaves).
     pub allow_x29_leaf: bool,
     /// Optional preferred GPR scratch allocation order (e.g. from `abi::plan_module_abi`).
@@ -439,12 +439,25 @@ pub struct MRaOpts<'a> {
     /// cold-exit splitting, interference and copy graph construction, and chordal coloring.
     pub fast_mode: bool,
     /// Optional bitmask of GPRs (`bit r` = `Xr`) excluded from general-purpose register
-    /// allocation (e.g. `x23..=x27` under software fault isolation). Defaults to zero.
+    /// allocation in addition to the permanently pinned X23..X27.
     pub reserved_gprs: u32,
     /// When `true` (default in debug/test builds), runs `mverify` at register-allocator entry
     /// and exit. In release builds (`false`), `misel` still runs the final post-RA `mverify`
     /// right before binary encoding, avoiding two redundant full-function verification walks.
     pub verify_ir: bool,
+}
+
+impl MRaOpts<'_> {
+    fn validate_spill_base(self) -> Result<(), MRaError> {
+        // Far accesses need X16/X17. X18, SFI state and LR cannot anchor spills.
+        if self.spill_base_off & 15 != 0
+            || !matches!(self.spill_base_reg, PReg::Sp | PReg::Gpr(0..=15 | 19..=29))
+            || preg_mask(self.spill_base_reg) & u64::from(a64_abi::SFI_PINNED_GPR_MASK) != 0
+        {
+            return Err(MRaError::InvalidSpillOffset { off: self.spill_base_off });
+        }
+        Ok(())
+    }
 }
 
 impl Default for MRaOpts<'_> {
@@ -576,7 +589,7 @@ impl RegPools {
         explicitly_uses_fp: bool,
         explicitly_uses_lr: bool,
     ) -> Self {
-        let mut reserved = opts.reserved_gprs;
+        let mut reserved = opts.reserved_gprs | a64_abi::SFI_PINNED_GPR_MASK;
         if let PReg::Gpr(r) = opts.spill_base_reg {
             reserved |= 1u32 << u32::from(r);
         }
@@ -2966,13 +2979,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     if !func.is_ssa {
         return Err(MRaError::NotInSsa);
     }
-    // A far access materializes its address in X16/X17. Neither scratch,
-    // the platform register nor LR can be the stable frame base.
-    if (opts.spill_base_off & 15) != 0
-        || !matches!(opts.spill_base_reg, PReg::Sp | PReg::Gpr(0..=15 | 19..=29))
-    {
-        return Err(MRaError::InvalidSpillOffset { off: opts.spill_base_off });
-    }
+    opts.validate_spill_base()?;
     if opts.fast_mode {
         return mra_fast::allocate_mfunc_fast(func, opts, alloc);
     }
@@ -4023,6 +4030,36 @@ mod tests {
     }
 
     #[test]
+    fn sfi_state_stays_pinned_even_when_the_caller_leaves_it_available() -> Result<(), super::MRaError> {
+        // X23..X28 are the only candidates offered. All three allocators must use X28.
+        for forward in [None, Some(false), Some(true)] {
+            let mut f = new_ssa(Os::Linux);
+            let block = f.new_block(false);
+            let tmp = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+            f.begin_block(block);
+            f.push_inst(MOp::AddImm {
+                dst: tmp, rn: MReg::gpr(0), imm12: 1, shift12: false, wide: true, sets_flags: false,
+            }, MInstFlags::NONE);
+            f.push_inst(MOp::Mov { dst: MReg::gpr(0), src: tmp, wide: true }, MInstFlags::NONE);
+            f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            f.end_block(block);
+            let opts = MRaOpts {
+                reserved_gprs: 0x0078_ffff,
+                verify_ir: true,
+                ..MRaOpts::default()
+            };
+            let out = match forward {
+                None => allocate_mfunc(&mut f, opts, test_alloc())?,
+                Some(false) => super::allocate_mfunc_fast(&mut f, opts, test_alloc())?,
+                Some(true) => super::mra_fast::allocate_mfunc_tpde_forward(&mut f, opts, true, test_alloc())?.0,
+            };
+            assert_eq!(out.used_callee_saved_gprs, 1 << 28);
+            assert!(!out.clobbers.clobbers_gpr(26));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_frame_bases_and_operands_without_optional_verification() {
         let mut f = new_ssa(Os::MacOs);
         let entry = f.new_block(false);
@@ -4035,7 +4072,7 @@ mod tests {
         f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f.end_block(entry);
         let opts = MRaOpts { verify_ir: false, ..MRaOpts::default() };
-        for spill_base_reg in [PReg::X16, PReg::X17, PReg::Gpr(32), PReg::V(0)] {
+        for spill_base_reg in [PReg::X16, PReg::X17, PReg::X23, PReg::X26, PReg::X27, PReg::Gpr(32), PReg::V(0)] {
             assert_eq!(
                 allocate_mfunc(&mut f, MRaOpts { spill_base_reg, ..opts }, test_alloc()).unwrap_err(),
                 super::MRaError::InvalidSpillOffset { off: 0 },
@@ -4285,7 +4322,7 @@ mod tests {
                 if count == 2 {
                     assert_eq!(out.spill_bytes, 0);
                 } else {
-                    assert!(out.stats.spill_slots_used >= 2);
+                    assert!(out.stats.spill_slots_used >= 7);
                 }
 
                 // Walk backwards through the rewritten moves and reloads. At the call
@@ -4397,17 +4434,17 @@ mod tests {
         assert!(out_ipra.clobbers.clobbers_gpr(30));
         assert_eq!(mverify(&f_ipra), Ok(()));
 
-        // 2. `allow_x29_leaf`: 27 simultaneously live non-remat GPRs fit in 0 spills with X29 enabled!
+        // 2. `allow_x29_leaf`: 23 simultaneously live non-remat GPRs fit in 0 spills with X29 enabled!
         let mut f_leaf = new_ssa(Os::MacOs);
         let lb0 = f_leaf.new_block(false);
         let v_in = f_leaf.alloc_vreg(VRegClass::Gpr64);
-        let mut gprs = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(27)) };
-        for _ in 0..27 {
+        let mut gprs = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(23)) };
+        for _ in 0..23 {
             with alloc = alloc { gprs.0.push(f_leaf.alloc_vreg(VRegClass::Gpr64)); }
         }
         f_leaf.begin_block(lb0);
         f_leaf.push_inst(MOp::Mov { dst: MReg::V(v_in), src: MReg::p(PReg::X0), wide: true }, MInstFlags::NONE);
-        for k in 0..27 {
+        for k in 0..23 {
             let prev = if k == 0 { v_in } else { gprs.as_slice()[k - 1] };
             f_leaf.push_inst(
                 MOp::AddImm {
@@ -4446,8 +4483,9 @@ mod tests {
             MRaOpts { allow_x29_leaf: true, ..MRaOpts::default() },
             alloc,
         )
-        .expect("27-GPR leaf with allow_x29_leaf must succeed");
-        assert_eq!(out_leaf.stats.spill_slots_used, 0, "X29 as 27th GPR must keep 27 live GPRs spill-free");
+        .expect("23-GPR leaf with allow_x29_leaf must succeed");
+        assert_eq!(out_leaf.stats.spill_slots_used, 0, "X29 and LR must keep 23 live GPRs spill-free");
+        assert!(!out_leaf.clobbers.clobbers_gpr(26));
         assert_ne!(out_leaf.used_callee_saved_gprs & (1u32 << 29), 0, "X29 must be reported in used_callee_saved_gprs");
         assert_eq!(mverify(&f_leaf), Ok(()));
 
@@ -4760,15 +4798,15 @@ mod tests {
     }
 
     #[test]
-    fn mra_high_pressure_27_live_gpr_leaf_uses_x0_x15_x19_x29_zero_spills() {
+    fn mra_high_pressure_23_live_gpr_leaf_preserves_sfi_base_without_spills() {
         let alloc = test_alloc();
         let mut func = new_ssa(Os::MacOs);
         let b0 = func.new_block(false);
 
-        // 8 entry params + 19 derived non-remat GPRs = 27 live non-remat GPRs simultaneously,
-        // plus 4 rematerializable `MovImm` constants (31 total live VRegs!).
-        let mut live = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(27)) };
-        for _ in 0..27 {
+        // 8 entry params + 15 derived non-remat GPRs = 23 live non-remat GPRs simultaneously,
+        // plus 4 rematerializable `MovImm` constants (27 total live VRegs!).
+        let mut live = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(23)) };
+        for _ in 0..23 {
             with alloc = alloc { live.0.push(func.alloc_vreg(VRegClass::Gpr64)); }
         }
         let mut remats = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(4)) };
@@ -4797,7 +4835,7 @@ mod tests {
                 MInstFlags::REMATERIALIZABLE,
             );
         }
-        for k in 8..27 {
+        for k in 8..23 {
             let src = live.as_slice()[k - 8];
             let imm12 = u16::try_from(k).expect("k fits imm12");
             func.push_inst(
@@ -4853,17 +4891,18 @@ mod tests {
             MRaOpts { allow_x29_leaf: true, ..MRaOpts::default() },
             alloc,
         )
-        .expect("27 non-remat + 4 remat GPR leaf must allocate with zero spills");
+        .expect("23 non-remat + 4 remat GPR leaf must allocate with zero spills");
 
         assert!(!func.is_ssa);
-        assert_eq!(out.stats.spill_slots_used, 0, "all 27 GPRs + remat must need ZERO stack spills");
+        assert_eq!(out.stats.spill_slots_used, 0, "all 23 GPRs + remat must need ZERO stack spills");
         assert_eq!(out.spill_bytes, 0);
         assert!(
-            out.stats.vregs_rematerialized >= 3,
-            "excess MovImms over 28 GPRs must rematerialize before spilling"
+            out.stats.vregs_rematerialized >= 4,
+            "excess MovImms over 23 GPRs must rematerialize before spilling"
         );
-        assert_ne!(out.used_callee_saved_gprs & (1u32 << 29), 0, "X29 must be used as 27th GPR");
-        assert_ne!(out.used_callee_saved_gprs & (1u32 << 30), 0, "X30 must be used as 28th GPR");
+        assert_ne!(out.used_callee_saved_gprs & (1u32 << 29), 0, "X29 must be used as 22nd GPR");
+        assert_ne!(out.used_callee_saved_gprs & (1u32 << 30), 0, "X30 must be used as 23rd GPR");
+        assert!(!out.clobbers.clobbers_gpr(26));
         assert!(!out.clobbers.clobbers_gpr(18), "X18 must remain untouched on macOS");
         assert_eq!(mverify(&func), Ok(()));
     }
@@ -4883,11 +4922,11 @@ mod tests {
         let v_i = func.alloc_vreg(VRegClass::Gpr64);
         let v_acc = func.alloc_vreg(VRegClass::Gpr64);
 
-        // 24 hot-loop values used multiple times per iteration + 3 long outer-loop low-use values
+        // 19 hot-loop values used multiple times per iteration + 3 long outer-loop low-use values
         // (1 use per iteration, including one fed to `MOp::Prfm`), plus `v_n`, `v_i`, `v_acc`
-        // => 30 simultaneously live non-remat GPRs across `b_loop` (> 27 GPRs!).
-        let mut hot_invs = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(24)) };
-        for _ in 0..24 {
+        // => 25 simultaneously live non-remat GPRs across `b_loop` (> 23 GPRs!).
+        let mut hot_invs = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(19)) };
+        for _ in 0..19 {
             with alloc = alloc { hot_invs.0.push(func.alloc_vreg(VRegClass::Gpr64)); }
         }
         let mut sparse_invs = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(3)) };
@@ -4903,7 +4942,7 @@ mod tests {
             ],
             MInstFlags::NONE,
         );
-        for k in 0..24 {
+        for k in 0..19 {
             let imm12 = u16::try_from((k + 1) * 8).expect("imm12");
             func.push_inst(
                 MOp::AddImm {
@@ -5030,18 +5069,18 @@ mod tests {
             MRaOpts { allow_x29_leaf: true, block_weights: &weights, ..MRaOpts::default() },
             alloc,
         )
-        .expect("30-live-value hot loop with Prfm must allocate cleanly");
+        .expect("25-live-value hot loop with Prfm must allocate cleanly");
 
         assert!(!func.is_ssa);
         assert_eq!(mverify(&func), Ok(()));
         assert!(
             out.stats.spill_slots_used <= 5,
-            "30-live-value leaf using 27 GPRs should spill only sparse outer values, got {}",
+            "25-live-value leaf using 23 GPRs should spill only sparse outer values, got {}",
             out.stats.spill_slots_used
         );
 
         // Count spill reloads (`Ldr` from SP) inside `b_loop`: must stay tiny (<= 6), never
-        // spilling the 48 short hot temporaries `t1`/`t2`!
+        // spilling the 38 short hot temporaries `t1`/`t2`!
         let mut loop_sp_loads = 0u32;
         for i in func.block_inst_range(b_loop) {
             if matches!(func.ops[i], MOp::Ldr { .. }) {
@@ -5112,13 +5151,14 @@ mod tests {
         for _ in 0..6 {
             with alloc = alloc { cold_vals.0.push(func.alloc_vreg(VRegClass::Gpr64)); }
         }
-        let mut hot_vals = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(22)) };
-        for _ in 0..22 {
+        let mut hot_vals = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(17)) };
+        for _ in 0..17 {
             with alloc = alloc { hot_vals.0.push(func.alloc_vreg(VRegClass::Gpr64)); }
         }
 
         // Entry (weight 2): define 4-inst hash constant, 1-inst cheap constant, 6 entry/exit-only
-        // values, and 22 hot-loop values -> 34 live values across `b_loop` (> 28 GPRs!).
+        // values, and 17 hot-loop values. The hash, n, counter and accumulator
+        // must fit alongside the hot values in the 23 unpinned leaf GPRs.
         func.begin_block(b_entry);
         func.push_parallel_copy(
             &[
@@ -5178,7 +5218,7 @@ mod tests {
         );
         func.end_block(b_entry);
 
-        // Hot loop (weight 64): uses `v_hash` (4-inst), `v_cheap` (1-inst), and all 22 `hot_vals`.
+        // Hot loop (weight 64): uses `v_hash` (4-inst), `v_cheap` (1-inst), and all 17 `hot_vals`.
         func.begin_block(b_loop);
         let mut cur = v_acc;
         for &hv in hot_vals.as_slice().iter() {

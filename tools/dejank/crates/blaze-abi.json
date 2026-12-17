@@ -1,5 +1,6 @@
 {
   "crate": "blaze-abi",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 3,
   "last_pr": null,
@@ -46,6 +47,7 @@
     "Production dependencies include only blaze-lir, blaze-own and blaze-tier. Static review only.",
     "H359 retained the four public Vec<T, A> fields on CustomCallPlan and ModuleAbiPlan for caller compatibility. Verification was static only.",
     "H384 static review found no exhaustive external ArgumentReject matches. The sole lossy map_err was fixed. No macro_rules!, ignored fallibles or allow attributes were found.",
-    "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Workspace edition 2024. No scanned blocker to blaze-2026.11."
+    "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Workspace edition 2024. No scanned blocker to blaze-2026.11.",
+    "H486 static review of PR #4318. Replaced obsolete ModuleAbiPlan teardown with nested DropWith using the plan allocator. Restricted SCC pins to x19–x22 and rejected invalid alignments. Added allocation, pinning and alignment regressions."
   ]
 }

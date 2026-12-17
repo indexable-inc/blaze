@@ -221,16 +221,13 @@ pub struct SfiEmitConfig {
     /// Memory-access sandboxing & Spectre v1 mitigation lowering mode (`CselSlh`, `AndMaskPht`,
     /// or `Uxtw4GiB`).
     pub spectre_mode: crate::aarch64_spectre::SpectreMitigationMode,
-    /// Pinned read-only hostcall jump-table base register (default: `x23`).
-    pub hostcall_reg: u8,
-    /// Pinned tenant slice base address register aligned to `2^k` (default: `x26`).
-    pub slice_base_reg: u8,
-    /// Pinned tenant slice mask register `2^k - 1` (default: `x25`).
-    pub slice_mask_reg: u8,
-    /// Pinned tenant slice byte length register for SLH bounds checks (default: `x24`).
-    pub slice_len_reg: u8,
-    /// Pinned deterministic fuel counter register (default: `x27`).
-    pub fuel_reg: u8,
+    // The verifier and host trampoline use fixed, distinct registers. Allowing callers
+    // to reassign a role could free x26 for allocation or alias fuel with the slice base.
+    hostcall_reg: u8,
+    slice_base_reg: u8,
+    slice_mask_reg: u8,
+    slice_len_reg: u8,
+    fuel_reg: u8,
     instruction_metering: bool,
 }
 
@@ -277,14 +274,8 @@ impl SfiEmitConfig {
     /// `blaze_sfi_verify::SfiVerifyPolicy::Uxtw4GiB`).
     pub const fn uxtw_4gib() -> Self {
         Self {
-            policy: blaze_lir::tenant_cert::SpectrePolicy::Off,
             spectre_mode: crate::aarch64_spectre::SpectreMitigationMode::Uxtw4GiB,
-            hostcall_reg: 23,
-            slice_base_reg: 26,
-            slice_mask_reg: 25,
-            slice_len_reg: 24,
-            fuel_reg: 27,
-            instruction_metering: false,
+            ..Self::new(blaze_lir::tenant_cert::SpectrePolicy::Off)
         }
     }
 
@@ -292,16 +283,7 @@ impl SfiEmitConfig {
     /// without the 4-word `cmp/b.hs/csel/csdb` SLH sequence; verified under
     /// `blaze_sfi_verify::SfiVerifyPolicy::AndMaskPht`).
     pub const fn and_mask_pht() -> Self {
-        Self {
-            policy: blaze_lir::tenant_cert::SpectrePolicy::Off,
-            spectre_mode: crate::aarch64_spectre::SpectreMitigationMode::AndMaskPht,
-            hostcall_reg: 23,
-            slice_base_reg: 26,
-            slice_mask_reg: 25,
-            slice_len_reg: 24,
-            fuel_reg: 27,
-            instruction_metering: false,
-        }
+        Self::new(blaze_lir::tenant_cert::SpectrePolicy::Off)
     }
 
     /// Precharge each hardened machine-code basic block using the shared unsigned `x27` budget.
@@ -319,14 +301,33 @@ impl SfiEmitConfig {
         matches!(self.spectre_mode, crate::aarch64_spectre::SpectreMitigationMode::CselSlh)
     }
 
-    /// Bitmask of pinned GPRs (`x23..=x27` under default ABI) excluded from general allocation.
+    /// Bitmask of pinned GPRs (`x23..=x27`) excluded from general allocation.
     #[inline]
     pub const fn reserved_gpr_mask(self) -> u32 {
-        (1u32 << (self.hostcall_reg & 31))
-            | (1u32 << (self.slice_base_reg & 31))
-            | (1u32 << (self.slice_mask_reg & 31))
-            | (1u32 << (self.slice_len_reg & 31))
-            | (1u32 << (self.fuel_reg & 31))
+        (1u32 << self.hostcall_reg)
+            | (1u32 << self.slice_base_reg)
+            | (1u32 << self.slice_mask_reg)
+            | (1u32 << self.slice_len_reg)
+            | (1u32 << self.fuel_reg)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sfi_modes_pin_distinct_host_registers() {
+    for cfg in [
+        SfiEmitConfig::slh(),
+        SfiEmitConfig::strict(),
+        SfiEmitConfig::and_mask_pht(),
+        SfiEmitConfig::uxtw_4gib(),
+    ] {
+        for mode in [cfg, cfg.with_instruction_metering()] {
+            assert_eq!(
+                [mode.hostcall_reg, mode.slice_len_reg, mode.slice_mask_reg, mode.slice_base_reg, mode.fuel_reg],
+                [23, 24, 25, 26, 27],
+            );
+            assert_eq!(mode.reserved_gpr_mask(), mfunc::a64_abi::SFI_PINNED_GPR_MASK);
+        }
     }
 }
 

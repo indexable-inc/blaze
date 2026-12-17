@@ -1612,12 +1612,12 @@ const fn low_ones(width: u32) -> u64 {
     }
 }
 
-/// `value` (the low `width` bits) as an arm64 logical immediate of a `size`-bit operation,
+/// `value` as an arm64 logical immediate of a `size`-bit operation,
 /// encoded `N:immr:imms` (Arm ARM C6.2, `DecodeBitMasks`): an element of 2..=64 bits repeated,
-/// each a rotated run of ones. `None` for 0, all ones, or any other value.
+/// each a rotated run of ones. Reject zero, all ones and values wider than the operation.
 pub fn logical_imm(value: u64, size: u32) -> Option<u64> {
     let value = match size {
-        32 => (value & 0xffff_ffff) | ((value & 0xffff_ffff) << 32),
+        32 if value <= u64::from(u32::MAX) => value | (value << 32),
         64 => value,
         _ => return None,
     };

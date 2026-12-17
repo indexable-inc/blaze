@@ -2949,7 +2949,9 @@ fn emit_opt_x64_inner<'a>(
             max_outgoing_bytes = max_outgoing_bytes.max(shadow + stacked);
             max_win64_byval_bytes = max_win64_byval_bytes.max(x64_win64_byval_bytes(&view, call_sig, call_abi)?);
         } else if (matches!(op, Op::Memcpy | Op::Memset | Op::Memmove | Op::Memcmp) && x64_bulk_needs_call(&view, inst))
-            || matches!(op, Op::Frem | Op::Resume)
+            // Inline assembly can issue a call. Its Win64 home slots must not
+            // overlap locals, spills or the nonvolatile XMM save area.
+            || matches!(op, Op::Frem | Op::Resume | Op::Asm)
         {
             let shadow = u64::try_from(func_abi.shadow_bytes()).unwrap_or(0);
             max_outgoing_bytes = max_outgoing_bytes.max(shadow);
@@ -7550,8 +7552,14 @@ fn emit_x64_alu_mem_inst<'a>(
                     } else if has_bmi2 && matches!(op, Op::Shl | Op::Lshr | Op::Ashr) && (bits == 64 || bits == 32) {
                         // BMI2 3-operand variable shift (`shlx`/`shrx`/`sarx`) — ZERO `rcx` clobber!
                         let rr = ctx.load_gpr(&mut code.0, rhs, R11)?;
-                        let pp = if op == Op::Shl { 1 } else if op == Op::Ashr { 2 } else { 3 };
-                        x64::bmi2_shiftx(&mut code.0, w64, pp, rd, rl, rr);
+                        let shift = if op == Op::Shl {
+                            x64::Bmi2Shift::Shl
+                        } else if op == Op::Ashr {
+                            x64::Bmi2Shift::Ashr
+                        } else {
+                            x64::Bmi2Shift::Lshr
+                        };
+                        x64::bmi2_shiftx(&mut code.0, w64, shift, rd, rl, rr);
                     } else {
                         // Variable shift uses `CL`: save `RCX` into `R11` if needed.
                         let rr = ctx.load_gpr(&mut code.0, rhs, R11)?;
@@ -7714,7 +7722,7 @@ fn emit_x64_alu_mem_inst<'a>(
                         Cc::L
                     };
                     // Narrow inputs are zero-extended. Compare at their actual sign bit.
-                    x64::alu_rr_sized(&mut code.0, x64_alu_width(bits, inst)?, 0x39, rl, rr);
+                    x64::alu_rr_sized(&mut code.0, x64_alu_width(bits, inst)?, x64::SizedAlu::Cmp, rl, rr);
                     let w64 = bits != 32;
                     if rd == rr {
                         x64::cmovcc(&mut code.0, w64, cc.invert(), rd, rl);
@@ -7740,7 +7748,8 @@ fn emit_x64_alu_mem_inst<'a>(
                         let ra = ctx.load_gpr(&mut code.0, lhs_v, R10)?;
                         let rb = ctx.load_gpr(&mut code.0, rhs_v, R11)?;
                         copy_gpr(&mut code.0, true, R10, ra);
-                        x64::alu_rr_sized(&mut code.0, width, if is_sub { 0x29 } else { 0x01 }, R10, rb);
+                        let alu = if is_sub { x64::SizedAlu::Sub } else { x64::SizedAlu::Add };
+                        x64::alu_rr_sized(&mut code.0, width, alu, R10, rb);
                         x64::setcc_zext(&mut code.0, if is_signed { Cc::O } else { Cc::B }, R11);
                         if op_bits < 32 {
                             X64EmitCtx::narrow_x64(&mut code.0, R10, op_bits);
@@ -7813,18 +7822,19 @@ fn emit_x64_alu_mem_inst<'a>(
                     copy_gpr(&mut code.0, true, rd, ra);
                     if op == Op::UaddSat {
                         let max_u = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
-                        x64::alu_rr_sized(&mut code.0, width, 0x01, rd, rb);
+                        x64::alu_rr_sized(&mut code.0, width, x64::SizedAlu::Add, rd, rb);
                         x64::mov_imm64(&mut code.0, R11, max_u); // non-zero imm -> `mov`, preserves CF!
                         x64::cmovcc(&mut code.0, true, Cc::B, rd, R11);
                     } else if op == Op::UsubSat {
-                        x64::alu_rr_sized(&mut code.0, width, 0x29, rd, rb);
+                        x64::alu_rr_sized(&mut code.0, width, x64::SizedAlu::Sub, rd, rb);
                         x64::sbb_rr(&mut code.0, R11, R11); // CF=1 => -1, CF=0 => 0
                         x64::not_r(&mut code.0, true, R11); // CF=1 => 0, CF=0 => -1
                         x64::alu_rr(&mut (&mut code.0, alloc), true, 0x21, rd, R11);
                     } else if matches!(op, Op::SaddSat | Op::SsubSat) {
                         let min_s = 1u64 << (bits - 1);
                         let max_s = min_s - 1;
-                        x64::alu_rr_sized(&mut code.0, width, if op == Op::SsubSat { 0x29 } else { 0x01 }, rd, rb);
+                        let alu = if op == Op::SsubSat { x64::SizedAlu::Sub } else { x64::SizedAlu::Add };
+                        x64::alu_rr_sized(&mut code.0, width, alu, rd, rb);
                         let skip_ovf = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::No);
                         // Overflow: wrapped sign (SF) is opposite true sign -> SF=1 => max_s, SF=0 => min_s!
                         x64::mov_imm64(&mut code.0, rd, min_s);
@@ -10860,6 +10870,39 @@ mod tests {
         // Six MOVSX register arguments, one stack argument and one integer result.
         assert_eq!(out.code.windows(2).filter(|w| *w == [0x0f, 0xbe]).count(), 8);
         assert!(out.code.windows(4).any(|w| w == [0x48, 0x0f, 0xbe, 0xc0]));
+    }
+
+    #[test]
+    fn win64_asm_call_keeps_home_space_below_xmm_saves() {
+        use blaze_lir::builder::{AsmOperand, AsmPiece, RegKind};
+        use blaze_lir::func::AsmOperandKind;
+
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::Win64, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let callee = b.reference(RefKind::Func, 0);
+        let sym = AsmOperand { kind: AsmOperandKind::Sym, reg: "", reg_kind: RegKind::Class, aux: callee.0 };
+        let id = b.asm_block(
+            &[AsmPiece::Text("call "), AsmPiece::Operand { index: 0, modifier: None }],
+            &[sym], 0, "",
+        );
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.asm(id, Ty::NONE, &[]);
+        b.ret(&[]);
+        let func = b.finish_checked().expect("Win64 inline assembly");
+        let out = emit_opt_x64(func.view(), &OneCName("callee"), CallMode::DirectBl, 0, alloc)
+            .expect("inline call emits");
+        // movdqu [rsp+32], xmm6 and its matching reload leave [rsp, rsp+32) free.
+        for opcode in [0x7f, 0x6f] {
+            assert!(out.code.windows(6).any(|w| w == [0xf3, 0x0f, opcode, 0x74, 0x24, 0x20]));
+        }
+        // Two GPR pushes below RBP, ten XMM slots and the home area.
+        assert_eq!(out.frame, 16 + 160 + 32);
+        assert_eq!(out.unwind_frame, Some(blaze_code::unwind::Frame { x_pairs: 0, d_pairs: 0b111 }));
+        // add rsp, 192; pop rsi; pop rdi; pop rbp; ret
+        assert!(out.code.ends_with(&[0x48, 0x81, 0xc4, 0xc0, 0, 0, 0, 0x5e, 0x5f, 0x5d, 0xc3]));
     }
 
     #[test]

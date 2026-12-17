@@ -131,8 +131,23 @@ pub(crate) const fn slots_base(named_end: u32) -> u32 {
 /// stacks `slots` variable ones from [`slots_base`]: rounded up to 16 (AAPCS64 keeps `sp`
 /// 16-aligned at a public interface).
 pub(crate) const fn call_area(named_end: u32, slots: u32) -> u32 {
-    let end = slots_base(named_end) + area_of(slots);
-    end + (end & 8)
+    // Count the bounded named area and the variable slots together before
+    // rounding. An 8-byte named slot and one vararg fit in the same 16 bytes.
+    area_of(slots_base(named_end) / 8 + slots)
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_call_area_rounds_once_after_the_last_slot() {
+    // Apple packs narrow named arguments. Linux uses a full eight bytes.
+    for named in [1, 4, 8] {
+        assert_eq!(call_area(named, 1), 16);
+        assert_eq!(call_area(named, 2), 32);
+        assert_eq!(call_area(named, 3), 32);
+    }
+    assert_eq!(call_area(16, 1), 32);
+    let limit = super::stack::MOST_AREA;
+    assert_eq!(call_area(limit - 24, 1), limit - 16);
 }
 
 /// The place of the next variable argument, of type `ty`, on `os`: `regs` is the register walk

@@ -813,7 +813,7 @@ pub struct FnAttrs(pub u32);
 
 impl FnAttrs {
     pub const NONE: FnAttrs = FnAttrs(0);
-    /// `_Noreturn`, `__attribute__((noreturn))`: rendered `-> !`.
+    /// `_Noreturn`, `__attribute__((noreturn))` render as `-> !` for void results.
     pub const NORETURN: FnAttrs = FnAttrs(1);
     /// `returns_twice`: not rendered ([`Unexpressed::ReturnsTwice`]).
     pub const RETURNS_TWICE: FnAttrs = FnAttrs(2);

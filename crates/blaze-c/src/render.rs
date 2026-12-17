@@ -540,13 +540,13 @@ impl<'v, 'r> R<'v, 'r> {
         self.result(out, row.a, false, depth)
     }
 
-    /// ` -> R` (nothing for `void`, `-> !` for a function that does not return).
+    /// Preserve non-void results even for diverging functions. An aggregate
+    /// result can require a hidden pointer that shifts the explicit arguments.
     fn result(&self, out: &mut String, k: u32, noreturn: bool, depth: u32) -> Result<(), Fail> using alloc: Alloc<'_> {
-        if noreturn {
-            out.push_str(" -> !");
-            return Ok(());
-        }
         if self.ty(self.resolve(k)?)?.kind == tag::VOID {
+            if noreturn {
+                out.push_str(" -> !");
+            }
             return Ok(());
         }
         out.push_str(" -> ");

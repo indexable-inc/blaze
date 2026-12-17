@@ -138,6 +138,14 @@ const fn u32_of(v: u8) -> u32 {
     u32::from_le_bytes([v, 0, 0, 0])
 }
 
+// Match the SFI verifier's writable registers. x23 holds the hostcall table,
+// x24..x26 the slice state, x27 fuel and x30 the return address. Register 31
+// is XZR here, legal as a load sink or UXTW offset but never a mask scratch.
+#[inline]
+const fn tenant_reg(reg: u8) -> bool {
+    matches!(reg, 0..=22 | 28 | 29 | 31)
+}
+
 /// Encodes an unscaled LFI `Uxtw4GiB` register-offset load `ldr{b,h,,} Rt, [x26, Wm, uxtw]`
 /// (`Rn = x26`, `option = 0b010` (`UXTW`), `S = 0`).
 ///
@@ -145,7 +153,7 @@ const fn u32_of(v: u8) -> u32 {
 /// with zero preceding mask instructions.
 #[inline]
 pub const fn encode_ldr_uxtw_base_sized(width: UxtwAccessWidth, rt: u8, rm: u8) -> u32 {
-    assert!(rt < 32 && rm < 32);
+    assert!(tenant_reg(rt) && tenant_reg(rm));
     0x3860_4800
         | (width.size_bits() << 30)
         | (u32_of(rm) << 16)
@@ -157,7 +165,7 @@ pub const fn encode_ldr_uxtw_base_sized(width: UxtwAccessWidth, rt: u8, rm: u8) 
 /// (`Rn = x26`, `option = 0b010` (`UXTW`), `S = 0`).
 #[inline]
 pub const fn encode_str_uxtw_base_sized(width: UxtwAccessWidth, rt: u8, rm: u8) -> u32 {
-    assert!(rt < 32 && rm < 32);
+    assert!(rt < 32 && tenant_reg(rm));
     0x3820_4800
         | (width.size_bits() << 30)
         | (u32_of(rm) << 16)
@@ -182,7 +190,7 @@ pub const fn encode_str_uxtw_base(rt: u8, rm: u8) -> u32 {
 /// Accepting `u8` makes negative offsets below `x26` unrepresentable at compile time.
 #[inline]
 pub const fn encode_ldur_base(rt: u8, imm8: u8) -> u32 {
-    assert!(rt < 32);
+    assert!(tenant_reg(rt));
     0xF840_0000
         | (u32_of(imm8) << 12)
         | (u32_of(SFI_SLICE_BASE_REG) << 5)
@@ -202,7 +210,7 @@ pub const fn encode_stur_base(rt: u8, imm8: u8) -> u32 {
 /// Encodes Monocle `AndMaskPht` data-flow index mask `and Xd, Xn, x25` (64-bit, `LSL #0`).
 #[inline]
 pub const fn encode_and_mask_x(rd: u8, rn: u8) -> u32 {
-    assert!(rd < 32 && rn < 32);
+    assert!(tenant_reg(rd) && rd != 31 && rn < 32);
     0x8A00_0000
         | (u32_of(SFI_SLICE_MASK_REG) << 16)
         | (u32_of(rn) << 5)
@@ -212,7 +220,7 @@ pub const fn encode_and_mask_x(rd: u8, rn: u8) -> u32 {
 /// Encodes a 64-bit tenant slice register-offset load `ldr Xt, [x26, Xm]` (`option = 0b011` LSL, `S = 0`).
 #[inline]
 pub const fn encode_ldr_reg64_base(rt: u8, rm: u8) -> u32 {
-    assert!(rt < 32 && rm < 32);
+    assert!(tenant_reg(rt) && tenant_reg(rm) && rm != 31);
     0xF860_6800
         | (u32_of(rm) << 16)
         | (u32_of(SFI_SLICE_BASE_REG) << 5)
@@ -222,7 +230,7 @@ pub const fn encode_ldr_reg64_base(rt: u8, rm: u8) -> u32 {
 /// Encodes a 64-bit tenant slice register-offset store `str Xt, [x26, Xm]` (`option = 0b011` LSL, `S = 0`).
 #[inline]
 pub const fn encode_str_reg64_base(rt: u8, rm: u8) -> u32 {
-    assert!(rt < 32 && rm < 32);
+    assert!(rt < 32 && tenant_reg(rm) && rm != 31);
     0xF820_6800
         | (u32_of(rm) << 16)
         | (u32_of(SFI_SLICE_BASE_REG) << 5)
@@ -243,6 +251,7 @@ pub const fn encode_and_mask_pht_load(rt: u8, masked_reg: u8, idx_reg: u8) -> [u
 /// `and X<masked_reg>, X<idx_reg>, x25; str X<rt>, [x26, X<masked_reg>]`.
 #[inline]
 pub const fn encode_and_mask_pht_store(rt: u8, masked_reg: u8, idx_reg: u8) -> [u32; 2] {
+    assert!(rt != masked_reg, "AND would overwrite the store value");
     [
         encode_and_mask_x(masked_reg, idx_reg),
         encode_str_reg64_base(rt, masked_reg),
@@ -349,14 +358,15 @@ fn emit_tenant_access(
         },
         SpectreMitigationMode::CselSlh => {
             // `CselSlh` clamps the index in place in `masked_reg` and ignores `idx_reg`.
-            push_word(code, encode_cmp_slice_len(masked_reg));
-            push_word(code, encode_b_cond(COND_HS, oob_trap_rel_words));
-            push_word(code, encode_csel_x(masked_reg, masked_reg, 31, COND_LO));
-            push_word(code, CSDB);
             let word = match access {
                 TenantAccess::Load(rt) => encode_ldr_reg64_base(rt, masked_reg),
                 TenantAccess::Store(rt) => encode_str_reg64_base(rt, masked_reg),
             };
+            let branch = encode_b_cond(COND_HS, oob_trap_rel_words);
+            push_word(code, encode_cmp_slice_len(masked_reg));
+            push_word(code, branch);
+            push_word(code, encode_csel_x(masked_reg, masked_reg, 31, COND_LO));
+            push_word(code, CSDB);
             push_word(code, word);
             20
         }
@@ -393,4 +403,42 @@ pub fn emit_tenant_store(
     oob_trap_rel_words: i32,
 ) -> usize using alloc: Alloc<'_> {
     emit_tenant_access(code, mode, TenantAccess::Store(rt), masked_reg, idx_reg, oob_trap_rel_words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenant_registers_exclude_pinned_state_and_keep_zero_offsets() {
+        for reg in 0..=u8::MAX {
+            assert_eq!(tenant_reg(reg), reg < 32 && !matches!(reg, 23..=27 | 30));
+        }
+        assert_eq!(encode_ldr_uxtw_base(1, 31), 0xf87f_4b41);
+        assert_eq!(encode_and_mask_pht_load(1, 1, 0), [0x8a19_0001, 0xf861_6b41]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn tenant_load_cannot_replace_slice_base() {
+        encode_ldr_uxtw_base(SFI_SLICE_BASE_REG, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn masked_access_cannot_discard_offset() {
+        encode_and_mask_pht_load(1, 31, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn masked_store_cannot_replace_fuel() {
+        encode_and_mask_pht_store(0, 27, 1);
+    }
+
+    #[test]
+    #[should_panic]
+    fn masked_store_cannot_destroy_its_source() {
+        encode_and_mask_pht_store(1, 1, 0);
+    }
 }

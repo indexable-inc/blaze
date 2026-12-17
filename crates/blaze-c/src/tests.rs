@@ -1609,6 +1609,33 @@ fn a_record_and_its_rebuild_do_not_differ() {
 }
 
 #[test]
+fn noreturn_preserves_indirect_result_abi_and_rejects_inexact_results() {
+    let mut b = builder();
+    let mut types = Types::new(false);
+    let int = types.int(&mut b).unwrap();
+    let void = types.void(&mut b).unwrap();
+    let words = b.ty(CType::Array { elem: int, len: Some(8), quals: Quals::NONE }).unwrap();
+    let data = b.name("data").unwrap();
+    let large = record(&mut b, "large", body(32, 4, None, &[field(Some(data), words, 0)], &[])).unwrap();
+    let empty = record(&mut b, "empty", body(0, 1, None, &[], &[])).unwrap();
+    let origin = origin(&mut b, 0).unwrap();
+    let code = b.name("code").unwrap();
+    for (label, result) in [("stop", void), ("stop_large", large), ("stop_empty", empty)] {
+        let name = b.name(label).unwrap();
+        let ty = func(&mut b, result, &[int]).unwrap();
+        b.function(Function {
+            name, ns: NsId::GLOBAL, symbol: name, ty, param_names: &[Some(code)],
+            attrs: FnAttrs::NORETURN, owner: None, linkage: Linkage::External, body: false, origin,
+        }).unwrap();
+    }
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "fn stop(code: ::core::ffi::c_int) -> !;");
+    assert_has(&rust, "fn stop_large(code: ::core::ffi::c_int) -> large;");
+    assert!(!rust.contains("fn stop_empty("));
+    assert_eq!(named_causes(&b, &findings), [("stop_empty", Unexpressed::ByValueNotExact)]);
+}
+
+#[test]
 fn inexact_array_elements_prevent_outer_by_value_calls() {
     let mut b = builder();
     let int = Types::new(false).int(&mut b).unwrap();

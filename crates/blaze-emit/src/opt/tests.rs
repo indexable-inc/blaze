@@ -1640,7 +1640,7 @@ fn opt_stack_slots_struct_load_store_and_address_folding_match_evaluator_on_hard
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn opt_high_register_pressure_spilling_over_30_live_values_matches_evaluator_on_hardware() {
-    // 1. Straight-line function with 32 simultaneously live values (exceeds all 26 allocatable GPRs,
+    // 1. Straight-line function with 32 simultaneously live values (exceeds even the 23 leaf GPRs,
     //    forcing genuine spill-slot allocation, reloads via X16/X17, and stores to spill slots!).
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(

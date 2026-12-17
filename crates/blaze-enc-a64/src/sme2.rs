@@ -3277,6 +3277,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sme2_word_and_byte_outputs_agree() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let words = LinearGuard::new(emit_sme2_gemm_f32_words(), |v| v.drop_with(alloc));
+            let bytes = LinearGuard::new(emit_sme2_gemm_f32(), |v| v.drop_with(alloc));
+            assert!(!words.is_empty());
+            let expected = words.as_slice().iter().flat_map(|w| w.to_le_bytes());
+            assert!(expected.eq(bytes.as_slice().iter().copied()));
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn sme2_rejects_low_counter_predicate() {
+        ld1w_x4_imm(28, 7, X0, -8);
+    }
+
+    #[test]
+    #[should_panic]
+    fn sme2_rejects_misaligned_group() {
+        st1w_x4_imm(30, 15, X0, 7);
+    }
+
+    #[test]
+    #[should_panic]
+    fn sme2_rejects_tile_overflow() {
+        fmopa_s(4, 7, 7, 31, 31);
+    }
+
+    #[test]
+    #[should_panic]
+    fn sve_rejects_out_of_range_vector_offset() {
+        ld1w_imm(31, 7, X0, -9);
+    }
+
+    #[test]
     fn sme2_and_neon_encodings_match_apple_assembler() {
         // SME / SME2 streaming mode & ZA control
         assert_eq!(smstart(), 0xd503_477f);

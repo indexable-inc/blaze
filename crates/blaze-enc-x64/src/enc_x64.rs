@@ -252,21 +252,34 @@ pub enum OperandWidth {
     B64,
 }
 
-/// Width-exact binary ALU reg-reg setting exact width `CF`/`OF`/`SF`/`ZF`.
-/// `op_word`: `add=0x01, sub=0x29, cmp=0x39` (byte form is `op_word - 1`).
+/// Register operations whose byte and wider encodings differ only in bit zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizedAlu {
+    Add,
+    Sub,
+    Cmp,
+}
+
+/// Set `CF`/`OF`/`SF`/`ZF` at the requested operand width.
 pub fn alu_rr_sized(
     buf: &mut cap::Vec<u8>,
     width: OperandWidth,
-    op_word: u8,
+    op: SizedAlu,
     dst: XReg,
     src: XReg,
 ) using alloc: Alloc<'_> {
+    let op_byte = match op {
+        SizedAlu::Add => 0x00,
+        SizedAlu::Sub => 0x28,
+        SizedAlu::Cmp => 0x38,
+    };
+    let op_word = op_byte | 1;
     match width {
         OperandWidth::B8 => {
             if dst >= 4 || src >= 4 {
                 buf.push(rex(false, src, 0, dst));
             }
-            buf.push(op_word - 1);
+            buf.push(op_byte);
             buf.push(modrm(3, src, dst));
         }
         OperandWidth::B16 => {
@@ -1033,8 +1046,28 @@ pub fn bmi2_mulx(buf: &mut cap::Vec<u8>, hi: XReg, lo: XReg, src: XReg) using al
     buf.extend_from_slice(&[0xf6, modrm(3, hi, src)]);
 }
 
-/// BMI2 3-operand variable shift (`shlx`: pp=1, `shrx`: pp=3, `sarx`: pp=2) — ZERO `rcx` clobber!
-pub fn bmi2_shiftx(buf: &mut cap::Vec<u8>, w64: bool, pp: u8, dst: XReg, src: XReg, cnt: XReg) using alloc: Alloc<'_> {
+/// VEX.0F38 F7 with pp=0 encodes BEXTR, which also writes flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bmi2Shift {
+    Shl,
+    Ashr,
+    Lshr,
+}
+
+/// BMI2 three-operand variable shift preserving flags and accepting any count register.
+pub fn bmi2_shiftx(
+    buf: &mut cap::Vec<u8>,
+    w64: bool,
+    op: Bmi2Shift,
+    dst: XReg,
+    src: XReg,
+    cnt: XReg,
+) using alloc: Alloc<'_> {
+    let pp = match op {
+        Bmi2Shift::Shl => 1,
+        Bmi2Shift::Ashr => 2,
+        Bmi2Shift::Lshr => 3,
+    };
     emit_vex3(buf, w64, dst, 0, src, 2, cnt, false, pp); // VEX.LZ.{66,F2,F3}.0F38.W{0,1} F7 /r
     buf.extend_from_slice(&[0xf7, modrm(3, dst, src)]);
 }
@@ -1648,6 +1681,74 @@ mod tests {
     }
 
     #[test]
+    fn bmi2_shifts_select_distinct_prefixes_with_extended_operands() {
+        use super::Bmi2Shift;
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut buf = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+            for (op, vex) in [(Bmi2Shift::Shl, 0xb1), (Bmi2Shift::Ashr, 0xb2), (Bmi2Shift::Lshr, 0xb3)] {
+                super::bmi2_shiftx(&mut buf, true, op, R10, R11, super::R9);
+                assert_eq!(buf.as_slice(), &[0xc4, 0x42, vex, 0xf7, 0xd3]);
+                buf.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn sized_alu_selects_byte_and_word_encodings_with_low_byte_rex() {
+        use super::{OperandWidth, SizedAlu};
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut buf = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+            for (op, byte, word) in [
+                (SizedAlu::Add, 0x00, 0x01),
+                (SizedAlu::Sub, 0x28, 0x29),
+                (SizedAlu::Cmp, 0x38, 0x39),
+            ] {
+                alu_rr_sized(&mut buf, OperandWidth::B8, op, RBP, RSP);
+                alu_rr_sized(&mut buf, OperandWidth::B16, op, R11, R10);
+                assert_eq!(buf.as_slice(), &[0x40, byte, 0xe5, 0x66, 0x45, word, 0xd3]);
+                buf.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn extended_sib_and_rip_relative_offsets_have_distinct_encodings() {
+        use super::{R12, R13};
+        let alloc = test_alloc();
+        with alloc = alloc {
+            let mut buf = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+            // R12 is an index when REX.X is set. R13 needs disp8 even at offset zero.
+            load_sib_disp(&mut buf, 8, R10, R13, R12, 3, 0);
+            assert_eq!(buf.as_slice(), &[0x4f, 0x8b, 0x54, 0xe5, 0]);
+            assert_eq!(super::mov_rip_got(&mut buf, R10), 8);
+            assert_eq!(buf.as_slice(), &[0x4f, 0x8b, 0x54, 0xe5, 0, 0x4c, 0x8b, 0x15, 0, 0, 0, 0]);
+            buf.clear();
+            super::load_disp(&mut (&mut *buf, alloc), 8, R10, R12, -128);
+            assert_eq!(buf.as_slice(), &[0x4d, 0x8b, 0x54, 0x24, 0x80]);
+            buf.clear();
+            super::load_disp(&mut (&mut *buf, alloc), 8, R10, R12, -129);
+            assert_eq!(buf.as_slice(), &[0x4d, 0x8b, 0x94, 0x24, 0x7f, 0xff, 0xff, 0xff]);
+        }
+    }
+
+    #[test]
+    fn exact_move_rejects_immediate_overflow_before_writing() {
+        let alloc = test_alloc();
+        let mut buf = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
+        for (wide, value) in [
+            (false, i128::from(i32::MIN) - 1),
+            (false, i128::from(u32::MAX) + 1),
+            (true, i128::from(i64::MIN) - 1),
+            (true, i128::from(u64::MAX) + 1),
+        ] {
+            assert!(super::mov_imm_exact(&mut (&mut *buf, alloc), wide, R10, value).is_err());
+            assert!(buf.is_empty());
+        }
+    }
+
+    #[test]
     fn evex_disp8_requires_an_exact_multiple_of_the_tuple_size() {
         let alloc = test_alloc();
         with alloc = alloc {
@@ -1940,10 +2041,10 @@ mod tests {
 
             // add sil, dil => 40 00 FE; add ax, cx => 66 01 C8
             buf.clear();
-            alu_rr_sized(&mut buf, super::OperandWidth::B8, 0x01, RSI, RDI);
+            alu_rr_sized(&mut buf, super::OperandWidth::B8, super::SizedAlu::Add, RSI, RDI);
             assert_eq!(buf.as_slice(), &[0x40, 0x00, 0xfe]);
             buf.clear();
-            alu_rr_sized(&mut buf, super::OperandWidth::B16, 0x01, RAX, RCX);
+            alu_rr_sized(&mut buf, super::OperandWidth::B16, super::SizedAlu::Add, RAX, RCX);
             assert_eq!(buf.as_slice(), &[0x66, 0x01, 0xc8]);
 
             // lock cmpxchg byte/word/dword/qword [rdi], rcx/sil

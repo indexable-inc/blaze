@@ -1044,11 +1044,7 @@ fn allocate_fast<'a>(
     if !func.is_ssa {
         return Err(MRaError::NotInSsa);
     }
-    if (opts.spill_base_off & 15) != 0
-        || !matches!(opts.spill_base_reg, PReg::Sp | PReg::Gpr(0..=15 | 19..=29))
-    {
-        return Err(MRaError::InvalidSpillOffset { off: opts.spill_base_off });
-    }
+    opts.validate_spill_base()?;
     if opts.verify_ir {
         mverify(func).map_err(MRaError::InputMalformed)?;
     }

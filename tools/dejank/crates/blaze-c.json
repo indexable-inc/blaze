@@ -1,5 +1,6 @@
 {
   "crate": "blaze-c",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4132,
@@ -90,6 +91,7 @@
     "Static review only. Workspace dependency removal, lockfile and inventory updates, ratchet refreshes and build and test coverage for the feature combinations remain for integration.",
     "H387 reviewed all blaze-c sources including front/aro. Canonicalization and rendering replaced 211 direct production indexes with checked lookups or iteration. One type map and three name maps now use scoped cap::Map and cap::Set with allocator-matched teardown. Vec and CompactVec already used cap. Nine error conversions now retain their causes. Seven discarded bindings were removed, including four that already propagated errors.",
     "H387 render key v2. Generated bitfields use signed byte reinterpretation and explicit low-byte extraction across widths. Data slots use pointer methods and return null for a missing table. Callable slots return Option and report a missing table or entry with None. Removed five cast sites and one lint allowance in generated text and the corresponding five casts and one allowance in fixtures. Added mixed-width bitfield coverage. Source inspection only, no compilation, execution or leak measurement.",
-    "H427 static audit only. Already on blaze-2026.11 with 0 production stored-allocator Vec sites. This audit changed no source or public API and introduced no external breakage."
+    "H427 static audit only. Already on blaze-2026.11 with 0 production stored-allocator Vec sites. This audit changed no source or public API and introduced no external breakage.",
+    "H486 static review of PR #4318. Ledger-only in that PR. Preserved non-void results of noreturn declarations so indirect result pointers and by-value validation survive rendering. Bumped the render key and added coverage."
   ]
 }

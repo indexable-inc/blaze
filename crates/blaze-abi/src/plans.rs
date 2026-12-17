@@ -11,11 +11,24 @@ pub const FRAME_LIMIT: u32 = 1 << 24;
 
 #[inline]
 pub const fn align_up_u32(val: u32, align: u32) -> Option<u32> {
+    if !align.is_power_of_two() {
+        return None;
+    }
     let mask = align - 1;
     match val.checked_add(mask) {
         Some(v) => Some(v & !mask),
         None => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn alignment_rejects_invalid_masks_and_unrepresentable_ends() {
+    assert_eq!(align_up_u32(1, 0), None);
+    assert_eq!(align_up_u32(4, 3), None);
+    assert_eq!(align_up_u32(u32::MAX - 14, 16), None);
+    assert_eq!(align_up_u32(u32::MAX - 15, 16), Some(u32::MAX - 15));
+    assert_eq!(align_up_u32(17, 16), Some(32));
 }
 
 #[inline]
