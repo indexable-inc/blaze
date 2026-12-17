@@ -1,6 +1,6 @@
 //! Comprehensive `#![no_std]` unit tests for `blaze-search`.
 
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, DropWith, String, Vec};
 
 use crate::{
     ActorKind, BSG1_MAGIC, DEFAULT_FRECENCY_HALF_LIFE_MS, DocId, DocInput, DocKind, Edge,
@@ -143,23 +143,17 @@ fn multi_branch_cross_language_llm_rrf_without_translating_corpus() {
         QueryBranch::new("いんすた すとーりー 投稿", Some("ja"), 1.0),
         QueryBranch::new("historia publicacion foto", Some("es"), 1.0),
     ];
-    let resp = engine.search(&SearchQuery::multi_branch(&branches, now).with_limit(10));
+    let resp = engine.search(a, &SearchQuery::multi_branch(&branches, now).with_limit(10));
 
     assert_eq!(resp.total_matched, 3);
     assert_eq!(resp.hits.len(), 3);
-    let ids: Vec<DocId, _> = {
-        let mut v = Vec::new_in(a);
-        for h in resp.hits.iter() {
-            v.push(h.doc_id);
-        }
-        v
-    };
-    assert!(ids.as_slice().contains(&en_id));
-    assert!(ids.as_slice().contains(&ja_id));
-    assert!(ids.as_slice().contains(&es_id));
+    for id in [en_id, ja_id, es_id] {
+        assert!(resp.hits.iter().any(|hit| hit.doc_id == id));
+    }
     // Verify script facets capture both Latin (en + es) and Kana (ja)
     assert!(resp.facets.top_scripts.iter().any(|f| f.label.as_str() == "latin" && f.count == 2));
     assert!(resp.facets.top_scripts.iter().any(|f| f.label.as_str() == "kana" && f.count == 1));
+    resp.drop_with(a);
 }
 
 #[test]
@@ -216,7 +210,7 @@ fn oov_invented_word_with_navboost_and_cochange_beats_static_competitor() {
     }).expect("index test document");
 
     // Before signals, the noisy draft with repeated title term outranks canonical
-    let before = engine.search(&SearchQuery::simple("xyzzynova protocol", now));
+    let before = engine.search(a, &SearchQuery::simple("xyzzynova protocol", now));
     assert_eq!(before.hits.first().map(|h| h.doc_id), Some(noisy_dup));
 
     // Add live Navboost feedback (VoteUp + Cite on canonical, Skip on noisy_dup) & co-change edges
@@ -239,12 +233,14 @@ fn oov_invented_word_with_navboost_and_cochange_beats_static_competitor() {
     engine.add_cochange_group(&[canonical, helper1, helper2], 1.5);
 
     // After Navboost + co-change signals (zero embeddings!), canonical lifts cleanly to #1
-    let after = engine.search(&SearchQuery::simple("xyzzynova protocol", now));
+    let after = engine.search(a, &SearchQuery::simple("xyzzynova protocol", now));
     let top = after.hits.first().expect("expected top hit");
     assert_eq!(top.doc_id, canonical);
     assert!(top.breakdown.navboost_vote > 0.0);
     assert!(top.breakdown.frecency > 0.0);
     assert!(top.breakdown.graph_authority > after.hits[1].breakdown.graph_authority);
+    after.drop_with(a);
+    before.drop_with(a);
 }
 
 #[test]
@@ -304,7 +300,7 @@ fn pagerank_hub_beats_isolated_duplicate_and_ppr_biases_neighborhood() {
     });
 
     // Global PageRank: central hub outranks isolated duplicate
-    let global_resp = engine.search(&SearchQuery::simple("request router", now));
+    let global_resp = engine.search(a, &SearchQuery::simple("request router", now));
     assert_eq!(global_resp.hits.len(), 2);
     assert_eq!(global_resp.hits[0].doc_id, hub_doc);
     assert!(
@@ -314,6 +310,7 @@ fn pagerank_hub_beats_isolated_duplicate_and_ppr_biases_neighborhood() {
 
     // Personalized PageRank seeded at legacy_focal flips authority toward legacy neighborhood
     let ppr_resp = engine.search(
+        a,
         &SearchQuery::simple("request router", now).with_focal_seeds(&[(legacy_focal, 1.0)]),
     );
     assert_eq!(ppr_resp.hits[0].doc_id, isolated_doc);
@@ -329,6 +326,8 @@ fn pagerank_hub_beats_isolated_duplicate_and_ppr_biases_neighborhood() {
     }
     g.add_cochange_group(huge_commit.as_slice(), 1.0);
     assert_eq!(g.edge_count(), MAX_COCHANGE_GROUP * (MAX_COCHANGE_GROUP - 1));
+    ppr_resp.drop_with(a);
+    global_resp.drop_with(a);
 }
 
 #[test]
@@ -500,6 +499,7 @@ fn heterogeneous_entities_filters_upsert_external_rrf_and_llm_formatters() {
     let external_dense = [(mem_id, 0.95f32), (note_id, 0.70f32)];
     let resp = engine
         .search(
+            a,
             &SearchQuery::simple("navboost ranking", now)
                 .with_external_scores(&external_dense),
         )
@@ -526,6 +526,7 @@ fn heterogeneous_entities_filters_upsert_external_rrf_and_llm_formatters() {
 
     // Filtered query by DocKind::Message returns only the chat message
     let only_msg = engine.search(
+        a,
         &SearchQuery::simple("navboost ranking", now)
             .with_kind(DocKind::Message)
             .with_namespace("chat"),
@@ -535,6 +536,7 @@ fn heterogeneous_entities_filters_upsert_external_rrf_and_llm_formatters() {
 
     // External scorer callback hook works alongside slice scores
     let boosted = engine.search(
+        a,
         &SearchQuery::simple("navboost ranking", now)
             .with_external_scorer(&|id| if id == file_id { 10.0 } else { 0.0 }),
     );
@@ -552,10 +554,14 @@ fn heterogeneous_entities_filters_upsert_external_rrf_and_llm_formatters() {
     assert!(json.as_str().contains("\"elapsed_us\":42"));
     assert!(json.as_str().contains("mem://agent/search-prefs"));
 
-    let explain = resp.format_explain(a);
+    let mut explain = String::new_in(a);
+    resp.format_explain(&mut explain).expect("format_explain failed");
     assert!(explain.as_str().contains("matched=4 returned=4 elapsed_us=42"));
     assert!(explain.as_str().contains("nav="));
     assert!(explain.as_str().contains("auth="));
+    boosted.drop_with(a);
+    only_msg.drop_with(a);
+    resp.drop_with(a);
 }
 
 #[test]
@@ -719,7 +725,8 @@ fn reordered_long_query_finds_persisted_vote() {
 
 #[test]
 fn external_ranking_counts_one_valid_rank_per_document() {
-    let mut engine = SearchEngine::new_in(heap());
+    let output = heap();
+    let mut engine = SearchEngine::new_in(output);
     for uri in ["a", "b", "c"] {
         engine.upsert_doc(DocInput {
             uri, namespace: "test", kind: DocKind::Note, updated_ms: 1, fields: &[],
@@ -733,8 +740,8 @@ fn external_ranking_counts_one_valid_rank_per_document() {
         (b, 0.7), (a, 0.8), (a, 0.9), (a, 0.9), (c, f32::NAN),
         (c, f32::INFINITY), (c, -1.0), (c, f32::from_bits(1)), (DocId(99), 1.0),
     ];
-    let expected = engine.search(&SearchQuery::simple("", 1).with_external_scores(&clean));
-    let actual = engine.search(&SearchQuery::simple("", 1).with_external_scores(&noisy));
+    let expected = engine.search(output, &SearchQuery::simple("", 1).with_external_scores(&clean));
+    let actual = engine.search(output, &SearchQuery::simple("", 1).with_external_scores(&noisy));
     assert_eq!(actual.total_matched, 2);
     assert_eq!(actual.hits.len(), 2);
     for (hit, reference) in actual.hits.iter().zip(expected.hits.iter()) {
@@ -742,11 +749,14 @@ fn external_ranking_counts_one_valid_rank_per_document() {
         assert_eq!(hit.breakdown, reference.breakdown);
         assert!(hit.score.is_finite());
     }
+    actual.drop_with(output);
+    expected.drop_with(output);
 }
 
 #[test]
 fn extreme_fusion_keeps_finite_scores_and_stable_id_ties_after_upsert() {
-    let mut engine = SearchEngine::new_in(heap());
+    let output = heap();
+    let mut engine = SearchEngine::new_in(output);
     for uri in ["first", "second", "first"] {
         engine.upsert_doc(DocInput {
             uri, namespace: "test", kind: DocKind::Note, updated_ms: 1,
@@ -761,7 +771,7 @@ fn extreme_fusion_keeps_finite_scores_and_stable_id_ties_after_upsert() {
     let weights = crate::SignalWeights {
         lexical: f32::MAX, recency: f32::INFINITY, ..crate::SignalWeights::DEFAULT
     };
-    let response = engine.search(&SearchQuery::multi_branch(&branches, 1)
+    let response = engine.search(output, &SearchQuery::multi_branch(&branches, 1)
         .with_weights(weights).with_rrf_k(f32::MAX));
     assert_eq!(response.hits.len(), 2);
     for (i, hit) in response.hits.iter().enumerate() {
@@ -771,4 +781,5 @@ fn extreme_fusion_keeps_finite_scores_and_stable_id_ties_after_upsert() {
         assert_eq!(hit.breakdown.recency, 0.0);
         assert_eq!(hit.matched_terms.len(), 2);
     }
+    response.drop_with(output);
 }

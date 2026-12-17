@@ -83,6 +83,16 @@
       "files": [
         "crates/blaze-mcp/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Remove an unused allocating request ID clone and distinguish JSON error causes.",
+      "mechanism": "Report the rejected value category in the nonrecursive error envelope and adapt the RPC test to fallible package construction.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs",
+        "crates/blaze-mcp/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -101,6 +111,7 @@
     "H302 replaced unchecked diagnostic truncation with checked byte and UTF-8 ranges.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 static audit retained DataVec for wire lists and DataString for blaze-data and blaze-json boundaries. Public signatures are unchanged.",
-    "H361 static audit. JSON-RPC dispatch and response encoding contain no macro definitions, allow attributes or ignored let bindings. Retained the public request ID ownership API."
+    "H361 static audit. JSON-RPC dispatch and response encoding contain no macro definitions, allow attributes or ignored let bindings. Retained the public request ID ownership API.",
+    "H392 Removed unused RequestId::clone_in, updated the Target constructor caller and retained the writer failure category. DataVec and DataString serve blaze-data and blaze-json. Kept externally used stdio APIs. No blaze-std dependency."
   ]
 }

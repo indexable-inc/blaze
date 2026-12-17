@@ -62,6 +62,15 @@
         "crates/blaze-bench/src/clock.rs",
         "crates/blaze-bench/src/harness.rs"
       ]
+    },
+    {
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Use a checked slice split for schedule lookup.",
+      "mechanism": "Read the word with split_at_checked and a nonempty slice pattern, retaining the logical pair bound and const Option API.",
+      "files": [
+        "crates/blaze-bench/src/harness.rs"
+      ]
     }
   ],
   "open": [
@@ -91,6 +100,7 @@
     "H302 replaced unchecked sample, scratch and report buffer access in the harness, math, statistics and reporting code.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 confirmed fixed-size scratch storage and typed clock, statistics and silicon errors. No legacy allocator containers or dead helpers found.",
-    "H361 static audit. No macro definitions or allow attributes. The Windows probe propagates clock errors and the timed loop consumes each generic output after the optimizer barrier."
+    "H361 static audit. No macro definitions or allow attributes. The Windows probe propagates clock errors and the timed loop consumes each generic output after the optimizer barrier.",
+    "H392 made schedule word access checked. Fixed buffers and typed clock and statistics errors remain. No legacy containers, trivial macros or blaze-std dependency."
   ]
 }

@@ -62,6 +62,16 @@
       "files": [
         "crates/blaze-meter/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Remove decimal narrowing and use checked counter access.",
+      "mechanism": "Keep up to six trailing thousands groups as u64 so formatting only propagates writer errors. Use split_at_checked in the const counter lookup.",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/print.rs"
+      ]
     }
   ],
   "open": [
@@ -89,6 +99,7 @@
     "H302 checked counter, report and OS buffer access and bounded conversions of OS readings.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 removed test casts and found no stored-allocator containers. The formatter's checked conversion to u16 always fits because decimal groups are below 1000.",
-    "H361 static audit. No macro definitions or allow attributes. The testing-only atomic fetch_update closure always returns Some, so contention retries and only the prior state is discarded."
+    "H361 static audit. No macro definitions or allow attributes. The testing-only atomic fetch_update closure always returns Some, so contention retries and only the prior state is discarded.",
+    "H392 removed the formatter's lossy map_err and simplified checked counter access. Preserved public meter APIs used by blaze-core and blaze-mem. No legacy containers, trivial macros or blaze-std dependency."
   ]
 }

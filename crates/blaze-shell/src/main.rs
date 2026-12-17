@@ -186,8 +186,8 @@ fn headless_repl() -> std::io::Result<()> {
                 }
                 if !matches!(res.outcome.value, Value::Nothing) {
                     let mut s = String::new();
-                    res.outcome.value.format_cell(&mut s).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "cannot format shell result")
+                    res.outcome.value.format_cell(&mut s).map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("cannot format shell result: {error}"))
                     })?;
                     writeln!(out, "{s}")?;
                 }
@@ -2384,7 +2384,8 @@ mod macos_app {
                 });
                 let term = Terminal::new_in(opts, alloc)
                     .map_err(|e| format!("terminal allocation failed: {e}"))?;
-                let pty = Pty::spawn_with_env(&argv_refs, &spawn.cwd, &spawn.env, cols, rows, px)?;
+                let pty = Pty::spawn_with_env(&argv_refs, &spawn.cwd, &spawn.env, cols, rows, px)
+                    .map_err(|error| error.to_string())?;
                 Ok((pty, term))
             });
             match prepared {

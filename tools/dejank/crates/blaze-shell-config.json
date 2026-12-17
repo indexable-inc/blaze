@@ -49,6 +49,15 @@
       "files": [
         "crates/blaze-shell-config/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Return TOML errors from UserConfig::parse_in.",
+      "mechanism": "Forward Document::with_parsed errors with offsets instead of replacing malformed documents with empty settings. Expose ParseFailure so the shell can retry allocator refusals without waiting for an edit. Adapt fixtures and distinguish malformed TOML from a valid empty document.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -66,6 +75,7 @@
     "H302 static review verified checked deadline conversion.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 static audit confirmed cap vectors and strings throughout. UserConfig guards the tree and drops nested elements with the original allocator.",
-    "H361 static audit. Configuration parsing and resolution contain no macro definitions, allow attributes or ignored let bindings. No source change needed."
+    "H361 static audit. Configuration parsing and resolution contain no macro definitions, allow attributes or ignored let bindings. No source change needed.",
+    "H392 Only blaze-shell and local fixtures call parse_in. They now handle its Result. Storage already uses cap vectors and strings. No blaze-std dependency."
   ]
 }

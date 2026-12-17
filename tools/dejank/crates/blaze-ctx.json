@@ -113,6 +113,20 @@
       "files": [
         "crates/blaze-ctx/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H392",
+      "severity": "P2",
+      "summary": "Share capability trigram extraction and preserve budget and cache failures.",
+      "mechanism": "Return cap::BTreeSet under using alloc. Propagate typed tab errors from search and area_report without copying probe output. Use SafeRelPath for KB anchors, WireSlice for embedding components and truncate_utf8 for summaries. Retain integer and hash conversion details.",
+      "files": [
+        "crates/blaze-ctx/src/bin/blaze-ctx.rs",
+        "crates/blaze-ctx/src/embed.rs",
+        "crates/blaze-ctx/src/format.rs",
+        "crates/blaze-ctx/src/search.rs",
+        "crates/blaze-ctx/src/tests.rs",
+        "crates/blaze-ctx/src/tree.rs"
+      ]
     }
   ],
   "open": [
@@ -144,6 +158,7 @@
     "H302 static review verified checked cache and source access, direct candidate references and bounded reservations.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 static audit retained the public extract_trigrams set and blaze_data map keys and byte vectors. Private trees use guarded cap containers.",
-    "H361 static audit. No macro definitions or allow attributes. Incomplete manifests retain the directory identity and source indexing. Only parsed metadata can override the name."
+    "H361 static audit. No macro definitions or allow attributes. Incomplete manifests retain the directory identity and source indexing. Only parsed metadata can override the name.",
+    "H392 Repo-wide search found no outside callers of the migrated APIs. Updated the CLI and test callers. Guarded test trigram sets across assertion failures. Direct snapshots validate anchors before hashing or freshness checks, matching the CLI scan. Retained allocator-bearing data keys, bytes and writer output at codec boundaries and the driver's explicit non-durable cache publication."
   ]
 }

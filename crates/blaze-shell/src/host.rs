@@ -1255,7 +1255,7 @@ fn run_child(
             Some(cancel) => Ok(cancel),
             None => match wake_at {
                 Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
-                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                None => rx.recv().map_err(RecvTimeoutError::from),
             },
         };
         match event {

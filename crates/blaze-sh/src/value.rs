@@ -1202,7 +1202,7 @@ impl<'a> Value<'a> {
             return Err(ShellError::new(ErrorKind::Budget, span, "display limit exceeded", alloc));
         }
         let mut text = Scoped::new(String::new(), alloc);
-        self.write_cell(&mut text).map_err(|_| {
+        self.write_cell(&mut text).map_err(|fmt::Error| {
             ShellError::new(ErrorKind::Format, span, "value formatting failed", alloc)
         })?;
         if text.len() > MAX_BYTES {
@@ -1235,7 +1235,7 @@ impl<'a> Value<'a> {
     ) -> Result<blaze_data::Value<Alloc<'a>>, ShellError<'a>> {
         // A closure serializes as a scalar. Its captured environment stays local.
         self.check_expansion(span, alloc, None)?;
-        self.encode_data(alloc).map_err(|_| {
+        self.encode_data(alloc).map_err(|fmt::Error| {
             ShellError::new(ErrorKind::Format, span, "formatting a data value failed", alloc)
         })
     }
@@ -1575,7 +1575,8 @@ pub fn format_u64_commas(n: u64, out: &mut impl fmt::Write) -> fmt::Result {
             len += 1;
             group = 0;
         }
-        *buf.get_mut(len).ok_or(fmt::Error)? = b'0' + u8::try_from(x % 10).map_err(|_| fmt::Error)?;
+        let Ok(digit) = u8::try_from(x % 10) else { return Err(fmt::Error); };
+        *buf.get_mut(len).ok_or(fmt::Error)? = b'0' + digit;
         len += 1;
         group += 1;
         x /= 10;
@@ -1745,7 +1746,7 @@ pub fn format_relative_time(dt: DateTime, now_ns: i64, out: &mut impl fmt::Write
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        let idx = usize::try_from(month - 1).map_err(|_| fmt::Error)?;
+        let Ok(idx) = usize::try_from(month - 1) else { return Err(fmt::Error); };
         let mon = MONTHS.get(idx).ok_or(fmt::Error)?;
         if year == now_year {
             write!(out, "{mon} {day}")

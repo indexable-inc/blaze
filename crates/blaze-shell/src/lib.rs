@@ -121,7 +121,9 @@ enum ChildScope {
 
 /// Only signal the group while its leader remains unreaped, pinning its PID.
 fn signal_group(pid: u32, signal: i32) -> Result<(), blaze_sys::Errno> {
-    let group = i32::try_from(pid).map_err(|_| blaze_sys::Errno::Inval)?;
+    let Ok(group) = i32::try_from(pid) else {
+        return Err(blaze_sys::Errno::Inval);
+    };
     if group <= 1 {
         return Err(blaze_sys::Errno::Inval);
     }
@@ -1715,7 +1717,7 @@ symbol = "👋🌎"
 "~/Projects/blaze" = "🔥"
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        let cfg = crate::config::UserConfig::parse_in(toml, alloc);
+        let cfg = crate::config::UserConfig::parse_in(toml, alloc).expect("valid host configuration");
         let h_local = cfg.resolve_host("hydra", false).expect("local host");
         assert_eq!(h_local.symbol_str(), Some("🦑"));
         assert_eq!(h_local.label_str(), Some(""));

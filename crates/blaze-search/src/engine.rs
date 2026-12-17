@@ -3,7 +3,7 @@
 
 use core::alloc::Allocator;
 use core::cmp::Ordering;
-use core::fmt::Write as _;
+use core::fmt;
 
 use blaze_data::{Int, Map as DataMap, ToValue, Value};
 use blaze_hash::{FixedState, Map, MapOpts, OrderSet, OrderSetOpts};
@@ -225,52 +225,82 @@ pub struct ScoreBreakdown {
 }
 
 /// Single ranked search hit with transparent signal breakdown and matched normalized terms.
-pub struct SearchHit<A: Allocator> {
+#[blaze::linear]
+pub struct SearchHit {
     pub doc_id: DocId,
-    pub uri: String<A>,
-    pub namespace: String<A>,
+    pub uri: cap::String,
+    pub namespace: cap::String,
     pub kind: DocKind,
     pub script: ScriptKind,
     pub score: f32,
     pub breakdown: ScoreBreakdown,
-    pub matched_terms: Vec<String<A>, A>,
+    pub matched_terms: cap::Vec<cap::String>,
 }
 
 /// Facet bucket label and match count.
-pub struct FacetCount<A: Allocator> {
-    pub label: String<A>,
+#[blaze::linear]
+pub struct FacetCount {
+    pub label: cap::String,
     pub count: usize,
 }
 
 /// Aggregated facets over all documents matching a query (before `limit` truncation).
-pub struct SearchFacets<A: Allocator> {
-    pub top_kinds: Vec<FacetCount<A>, A>,
-    pub top_namespaces: Vec<FacetCount<A>, A>,
-    pub top_scripts: Vec<FacetCount<A>, A>,
+#[blaze::linear]
+pub struct SearchFacets {
+    pub top_kinds: cap::Vec<FacetCount>,
+    pub top_namespaces: cap::Vec<FacetCount>,
+    pub top_scripts: cap::Vec<FacetCount>,
 }
 
 /// Complete typed search response with hits, facets, match count, and LLM-first formatters.
-pub struct SearchResponse<A: Allocator> {
-    pub hits: Vec<SearchHit<A>, A>,
-    pub facets: SearchFacets<A>,
+#[blaze::linear]
+pub struct SearchResponse {
+    pub hits: cap::Vec<SearchHit>,
+    pub facets: SearchFacets,
     pub total_matched: usize,
     pub elapsed_us: u64,
 }
 
-impl<A: Allocator + Clone> SearchResponse<A> {
+impl<'a> DropWith<Alloc<'a>> for SearchHit {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.uri.drop_with(alloc);
+        self.namespace.drop_with(alloc);
+        self.matched_terms.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for FacetCount {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.label.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for SearchFacets {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.top_kinds.drop_with_alloc_elems(alloc);
+        self.top_namespaces.drop_with_alloc_elems(alloc);
+        self.top_scripts.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for SearchResponse {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.hits.drop_with_alloc_elems(alloc);
+        self.facets.drop_with(alloc);
+    }
+}
+
+impl SearchResponse {
     /// Stamps caller-measured execution time (preserving sans-IO determinism inside [`SearchEngine`]).
     #[inline]
+    #[blaze::consumes]
     pub fn with_elapsed_us(mut self, elapsed_us: u64) -> Self {
         self.elapsed_us = elapsed_us;
         self
-    }
-
-    /// Converts the response into a structured [`blaze_data::Value`].
-    ///
-    /// Hits are encoded as a homogeneous list of maps so [`format_tab`](Self::format_tab)
-    /// automatically compresses them into a compact token-dense `blaze-tab` table.
-    pub fn to_value(&self, alloc: A) -> Value<A> {
-        self.to_value_in(alloc)
     }
 
     /// Formats the search response as compact LLM-first `blaze-tab` text.
@@ -278,29 +308,28 @@ impl<A: Allocator + Clone> SearchResponse<A> {
         &self,
         alloc: Alloc<'a>,
     ) -> Result<String<Alloc<'a>>, blaze_tab::WriteError<Alloc<'a>>> {
-        let value = self.to_value_in(alloc);
+        let value = self.to_value(alloc);
         blaze_tab::write_pretty(&value, alloc)
     }
 
     /// Formats the search response as deterministic RFC 8259 JSON text.
-    pub fn format_json(&self, alloc: A) -> Result<String<A>, blaze_json::WriteError<A>> {
+    pub fn format_json<A: Allocator + Clone>(&self, alloc: A) -> Result<String<A>, blaze_json::WriteError<A>> {
         let value = self.to_value(alloc.clone());
         blaze_json::to_string_in(&value, blaze_json::WriteOptions::COMPACT, alloc)
     }
 
     /// Formats a human- and LLM-readable `--explain` report detailing every signal contribution.
-    pub fn format_explain(&self, alloc: A) -> String<A> {
-        let mut out = String::new_in(alloc);
-        let _ = writeln!(
+    pub fn format_explain(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        writeln!(
             out,
             "matched={} returned={} elapsed_us={}",
             self.total_matched,
             self.hits.len(),
             self.elapsed_us
-        );
+        )?;
         for (rank_idx, hit) in self.hits.iter().enumerate() {
             let b = hit.breakdown;
-            let _ = write!(
+            write!(
                 out,
                 "#{rank} [{kind}|{script}] {uri} (ns={ns}, id={id}) total={total:.4} \
                  [lex={lex:.4} rrf={rrf:.4} auth={auth:.4} frec={frec:.4} nav={nav:.4} rec={rec:.4} ext={ext:.4}] terms=",
@@ -318,20 +347,20 @@ impl<A: Allocator + Clone> SearchResponse<A> {
                 nav = b.navboost_vote,
                 rec = b.recency,
                 ext = b.external,
-            );
+            )?;
             for (ti, term) in hit.matched_terms.iter().enumerate() {
                 if ti > 0 {
-                    out.push(',');
+                    out.write_char(',')?;
                 }
-                out.push_str(term.as_str());
+                out.write_str(term.as_str())?;
             }
-            out.push('\n');
+            out.write_char('\n')?;
         }
-        out
+        Ok(())
     }
 
-    /// Helper converting this response into a [`Value`] in an arbitrary allocator `B`.
-    fn to_value_in<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
+    /// Converts hits and facets into structured values in the wire allocator.
+    pub fn to_value<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
         let mut root = DataMap::new_in(alloc.clone());
         root.insert(
             String::from_str_in("total_matched", alloc.clone()),
@@ -430,14 +459,14 @@ impl<A: Allocator + Clone> SearchResponse<A> {
     }
 }
 
-impl<A: Allocator + Clone> ToValue<A> for SearchResponse<A> {
+impl<A: Allocator + Clone> ToValue<A> for SearchResponse {
     fn to_value(&self, alloc: A) -> Value<A> {
         SearchResponse::to_value(self, alloc)
     }
 }
 
-fn facets_to_value_in<A: Allocator, B: Allocator + Clone>(
-    facets: &[FacetCount<A>],
+fn facets_to_value_in<B: Allocator + Clone>(
+    facets: &[FacetCount],
     alloc: B,
 ) -> Value<B> {
     let mut list = Vec::with_capacity_in(facets.len().min(MAX_INITIAL_ROWS), alloc.clone());
@@ -473,9 +502,11 @@ fn signed_log1p(x: f32) -> f32 {
     if x < 0.0 { -mag } else { mag }
 }
 
-/// The index cannot assign a fresh 32-bit identifier.
+/// The index cannot assign an ID or represent a posting offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexError {
+    DocumentIndex(core::num::TryFromIntError),
+    TermIndex(core::num::TryFromIntError),
     DocumentIdsExhausted,
     TermIdsExhausted,
 }
@@ -598,7 +629,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         let doc_id = match existing {
             Some(id) => id,
             None => DocId(
-                u32::try_from(self.index.docs.len()).map_err(|_| IndexError::DocumentIdsExhausted)?,
+                u32::try_from(self.index.docs.len()).map_err(IndexError::DocumentIndex)?,
             ),
         };
         let initial_terms = self.index.terms.len();
@@ -688,14 +719,14 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             rec.namespace.push_str(input.namespace);
         }
         for (&term_id, &field_tf) in doc_terms.iter() {
-            let term_index = usize::try_from(term_id).map_err(|_| IndexError::TermIdsExhausted)?;
+            let term_index = usize::try_from(term_id).map_err(IndexError::TermIndex)?;
             let list = index.postings.get_mut(term_index).ok_or(IndexError::TermIdsExhausted)?;
             // Each pair is unique and both IDs fit in u32. Neither list contains
             // this pair yet, so each length is strictly below 2^32.
             let doc_slot = u32::try_from(rec.indexed_terms.len())
-                .map_err(|_| IndexError::TermIdsExhausted)?;
+                .map_err(IndexError::TermIndex)?;
             let slot = u32::try_from(list.len())
-                .map_err(|_| IndexError::DocumentIdsExhausted)?;
+                .map_err(IndexError::DocumentIndex)?;
             with alloc = owner.handle() {
                 rec.indexed_terms.push((term_id, slot));
                 list.push(Posting { doc_id, field_tf, doc_slot });
@@ -720,16 +751,16 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         while let Some((term_id, slot)) = self.index.docs.get_mut(doc_id.index())
             .ok_or(IndexError::DocumentIdsExhausted)?.indexed_terms.pop()
         {
-            let term_index = usize::try_from(term_id).map_err(|_| IndexError::TermIdsExhausted)?;
+            let term_index = usize::try_from(term_id).map_err(IndexError::TermIndex)?;
             let list = self.index.postings.get_mut(term_index).ok_or(IndexError::TermIdsExhausted)?;
-            let index = usize::try_from(slot).map_err(|_| IndexError::DocumentIdsExhausted)?;
+            let index = usize::try_from(slot).map_err(IndexError::DocumentIndex)?;
             if index >= list.len() {
                 return Err(IndexError::DocumentIdsExhausted);
             }
             list.remove_swap(index);
             if let Some(moved) = list.get(index) {
                 let doc_slot = usize::try_from(moved.doc_slot)
-                    .map_err(|_| IndexError::TermIdsExhausted)?;
+                    .map_err(IndexError::TermIndex)?;
                 let moved_rec = self.index.docs.get_mut(moved.doc_id.index())
                     .ok_or(IndexError::DocumentIdsExhausted)?;
                 let backlink = moved_rec.indexed_terms.get_mut(doc_slot)
@@ -795,13 +826,12 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     /// Recomputes cached global PageRank authority across all indexed documents.
     /// An empty result above the graph's working budget caches uniform authority (1.0).
     pub fn recompute_authority(&mut self) {
-        self.graph.authority = self.graph.compute_pagerank(
+        self.graph.refresh_authority(
             self.index.docs.len(),
             DEFAULT_PAGERANK_DAMPING,
             DEFAULT_PAGERANK_ITERS,
             DEFAULT_PAGERANK_EPS,
         );
-        self.graph.authority_doc_count = Some(self.index.docs.len());
     }
 
     /// Returns the cached global PageRank authority for `doc_id` (recomputing lazily if dirty).
@@ -834,15 +864,16 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     }
 
     /// Executes a multi-signal search over the indexed corpus.
-    pub fn search(&mut self, query: &SearchQuery<'_>) -> SearchResponse<A> {
+    /// Release the response with `drop_with` and the same output allocator.
+    pub fn search(&mut self, output: Alloc<'_>, query: &SearchQuery<'_>) -> SearchResponse {
         let doc_count = self.index.docs.len();
         if doc_count == 0 {
             return SearchResponse {
-                hits: Vec::new_in(self.index.alloc.clone()),
+                hits: cap::Vec::new(),
                 facets: SearchFacets {
-                    top_kinds: Vec::new_in(self.index.alloc.clone()),
-                    top_namespaces: Vec::new_in(self.index.alloc.clone()),
-                    top_scripts: Vec::new_in(self.index.alloc.clone()),
+                    top_kinds: cap::Vec::new(),
+                    top_namespaces: cap::Vec::new(),
+                    top_scripts: cap::Vec::new(),
                 },
                 total_matched: 0,
                 elapsed_us: 0,
@@ -851,13 +882,16 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
         // Ensure authority vector is ready (global cached or seed-biased PPR).
         let ppr_override = if !query.focal_seeds.is_empty() {
-            Some(self.graph.personalized_pagerank(
-                doc_count,
-                query.focal_seeds,
-                DEFAULT_PAGERANK_DAMPING,
-                DEFAULT_PAGERANK_ITERS,
-                DEFAULT_PAGERANK_EPS,
-            ))
+            let ranks = with alloc = output {
+                self.graph.personalized_pagerank(
+                    doc_count,
+                    query.focal_seeds,
+                    DEFAULT_PAGERANK_DAMPING,
+                    DEFAULT_PAGERANK_ITERS,
+                    DEFAULT_PAGERANK_EPS,
+                )
+            };
+            Some(LinearGuard::new(ranks, |v| v.drop_with(output)))
         } else {
             if self.graph.authority_doc_count != Some(doc_count) {
                 self.recompute_authority();
@@ -869,7 +903,9 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             Some(v) => v.as_slice(),
             None => self.graph.authority.as_slice(),
         };
-        BrandedAlloc::scope(&self.index.alloc, |cx| self.rank(query, authority, cx))
+        BrandedAlloc::scope(&self.index.alloc, |cx| {
+            with alloc = output { self.rank(query, authority, cx) }
+        })
     }
 
     fn rank(
@@ -877,7 +913,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         query: &SearchQuery<'_>,
         authority_slice: &[f32],
         cx: &BrandedAlloc<'_, &A>,
-    ) -> SearchResponse<A> {
+    ) -> SearchResponse using alloc: Alloc<'_> {
         let doc_count = self.index.docs.len();
         let single_branch = [QueryBranch::new(query.text, None, 1.0)];
         let branches: &[QueryBranch<'_>] = if !query.branches.is_empty() {
@@ -1090,8 +1126,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         });
 
         let w = query.weights;
-        let mut scored: Vec<SearchHit<A>, A> =
-            Vec::with_capacity_in(total_matched.min(MAX_INITIAL_ROWS), self.index.alloc.clone());
+        let mut scored = cap::Vec::with_capacity(total_matched.min(MAX_INITIAL_ROWS));
 
         for (&doc_id, cand) in candidates.iter() {
             let Some(rec) = self.index.docs.get(doc_id.index()) else {
@@ -1139,21 +1174,18 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 lexical + rrf + graph_authority + frecency + navboost_vote + recency + external,
             );
 
-            let mut matched_terms = Vec::with_capacity_in(
-                cand.matched_term_ids.len().min(MAX_INITIAL_ROWS),
-                self.index.alloc.clone(),
-            );
+            let mut matched_terms = cap::Vec::with_capacity(cand.matched_term_ids.len().min(MAX_INITIAL_ROWS));
             for &tid in cand.matched_term_ids.iter() {
                 if let Some(t) = self.index.terms.get(usize::try_from(tid).unwrap_or(usize::MAX)) {
-                    matched_terms.push(String::from_str_in(t.as_str(), self.index.alloc.clone()));
+                    matched_terms.push(cap::String::from_str(t.as_str()));
                 }
             }
             matched_terms.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
 
             scored.push(SearchHit {
                 doc_id,
-                uri: String::from_str_in(rec.uri.as_str(), self.index.alloc.clone()),
-                namespace: String::from_str_in(rec.namespace.as_str(), self.index.alloc.clone()),
+                uri: cap::String::from_str(rec.uri.as_str()),
+                namespace: cap::String::from_str(rec.namespace.as_str()),
                 kind: rec.kind,
                 script: rec.script,
                 score: total,
@@ -1174,25 +1206,24 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         scored.sort_unstable_by(|a, b| {
             cmp_f32_desc(a.score, b.score).then_with(|| a.doc_id.cmp(&b.doc_id))
         });
-        if query.limit < scored.len() {
-            scored.truncate(query.limit);
+        // Truncating the backing vector alone would leak each discarded hit's strings.
+        while scored.len() > query.limit {
+            scored.pop().drop_with(alloc);
         }
 
         let top_kinds = build_enum_facets(
             DocKind::ALL.iter().map(|k| (k.as_str(), kind_counts.get(k.index()).copied().unwrap_or(0))),
-            self.index.alloc.clone(),
         );
         let top_scripts = build_enum_facets(
             ScriptKind::ALL
                 .iter()
                 .map(|s| (s.as_str(), script_counts.get(s.index()).copied().unwrap_or(0))),
-            self.index.alloc.clone(),
         );
         let mut top_namespaces =
-            Vec::with_capacity_in(ns_counts.len().min(MAX_INITIAL_ROWS), self.index.alloc.clone());
+            cap::Vec::with_capacity(ns_counts.len().min(MAX_INITIAL_ROWS));
         for (&ns, &count) in ns_counts.iter() {
             top_namespaces.push(FacetCount {
-                label: String::from_str_in(ns, self.index.alloc.clone()),
+                label: cap::String::from_str(ns),
                 count,
             });
         }
@@ -1209,15 +1240,14 @@ impl<A: Allocator + Clone> SearchEngine<A> {
     }
 }
 
-fn build_enum_facets<'a, A: Allocator + Clone>(
+fn build_enum_facets<'a>(
     items: impl Iterator<Item = (&'a str, usize)>,
-    alloc: A,
-) -> Vec<FacetCount<A>, A> {
-    let mut out = Vec::new_in(alloc.clone());
+) -> cap::Vec<FacetCount> using alloc: Alloc<'_> {
+    let mut out = cap::Vec::new();
     for (label, count) in items {
         if count > 0 {
             out.push(FacetCount {
-                label: String::from_str_in(label, alloc.clone()),
+                label: cap::String::from_str(label),
                 count,
             });
         }

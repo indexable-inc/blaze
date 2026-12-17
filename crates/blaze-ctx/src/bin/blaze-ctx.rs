@@ -88,13 +88,14 @@ enum CtxError<'r> {
     Walk(WalkError<PathError>),
     /// A crate's folder under `crates/` has a name no path holds.
     CrateName(PathError),
+    AnchorPath(PathError),
     NotUtf8(Path, core::str::Utf8Error),
     Workspace(blaze_toml::Error),
     Cache { path: &'static str, error: CacheError<'static> },
     InvalidIndex(CacheError<'static>),
     NoIndex { path: &'static str },
     DocNotFound { doc: &'r str, indexed: usize },
-    Search(SearchError),
+    Search(SearchError<'static>),
     Format(FormatError<'static>),
     Out(OutError),
     Memory(Stopped),
@@ -123,6 +124,7 @@ impl fmt::Display for CtxError<'_> {
             CtxError::Fs(error) => write!(f, "{error}"),
             CtxError::Walk(error) => write!(f, "{error}"),
             CtxError::CrateName(error) => write!(f, "a folder under crates/ has a name no path holds: {error}"),
+            CtxError::AnchorPath(error) => write!(f, "invalid KB anchor path: {error}"),
             CtxError::NotUtf8(path, error) => write!(f, "{:?} is not UTF-8: {error}", path.as_str()),
             CtxError::Workspace(error) => write!(f, "Cargo.toml: {error}"),
             CtxError::Cache { path, error } => {
@@ -460,7 +462,8 @@ impl Run<'_> {
         }
         let arena = self.arena()?;
         let index = self.load_index(arena.alloc())?;
-        let report = area_report(&index, target, AreaOpts { include_stale: flags.include_stale }, alloc);
+        let report = area_report(&index, target, AreaOpts { include_stale: flags.include_stale }, alloc)
+            .map_err(CtxError::Search)?;
         let val = area_to_value(&report, alloc);
         let rendered = render_value(&val, flags.format, alloc).map_err(CtxError::Format)?;
         self.write_stdout(rendered.as_str())
@@ -548,9 +551,7 @@ impl Run<'_> {
         };
         let mut anchor_sha256: Scratch<'static, (Text<'static>, [u8; 32])> = Scratch::new();
         for raw_path in anchor_paths {
-            let Ok(rel) = Path::new(raw_path.as_str()) else {
-                continue;
-            };
+            let rel = Path::new(raw_path.as_str()).map_err(CtxError::AnchorPath)?;
             if self.is_file(&rel)? {
                 let bytes = self.read(frame, &rel)?;
                 let digest = blaze_sha256::digest(bytes.as_slice());

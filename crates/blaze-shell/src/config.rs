@@ -135,11 +135,14 @@ pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
         return Rc::new(UserConfig::empty_in(Alloc::global()));
     }
     let alloc = Alloc::global();
-    let read_failed = |err: io::Error| {
-        eprintln!("blaze-shell: cannot load {}: {err}", path.display());
+    let last_valid = || {
         CACHE.with(|c| c.borrow().get(&path)
             .map(|entry| Rc::clone(&entry.cfg))
             .unwrap_or_else(|| Rc::new(UserConfig::empty_in(alloc))))
+    };
+    let read_failed = |err: io::Error| {
+        let _ = writeln!(io::stderr(), "blaze-shell: cannot load {}: {err}", path.display());
+        last_valid()
     };
     let stamp = match fs::metadata(&path) {
         Ok(m) if !m.is_file() => {
@@ -163,16 +166,26 @@ pub fn load_cached(home: &str) -> Rc<UserConfig<'static>> {
     }
 
     const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
-    let parsed = match stamp {
-        None => UserConfig::empty_in(alloc),
+    let rc = match stamp {
+        None => Rc::new(UserConfig::empty_in(alloc)),
         Some(_) => match crate::prompt::read_text_limited(&path, MAX_CONFIG_BYTES) {
-            Ok(s) => UserConfig::parse_in(&s, alloc),
+            Ok(s) => match UserConfig::parse_in(&s, alloc) {
+                Ok(cfg) => Rc::new(cfg),
+                Err(error) => {
+                    let _ = writeln!(io::stderr(), "blaze-shell: cannot parse {}: {}", path.display(), error.display(&s));
+                    // A refused allocation may succeed on the next redraw without
+                    // a file edit. Only cache failures tied to the file contents.
+                    if let blaze_shell_config::ParseFailure::Memory(blaze_own::AllocFailure::Refused { .. }) = error.what {
+                        return last_valid();
+                    }
+                    last_valid()
+                }
+            },
             // Even NotFound can be transient between stat and open. Never
             // associate a failed read with the previously observed stamp.
             Err(err) => return read_failed(err),
         },
     };
-    let rc = Rc::new(parsed);
     CACHE.with(|c| {
         let mut map = c.borrow_mut();
         if map.len() > 8 {
@@ -229,7 +242,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&path)?, STARTER_CONFIG);
         fs::write(&path, "[editor]\nauto_popup = true\n")?;
         write_starter(&path)?;
-        assert!(UserConfig::parse_in(&fs::read_to_string(&path)?, Alloc::global()).auto_popup);
+        assert!(UserConfig::parse_in(&fs::read_to_string(&path)?, Alloc::global())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?.auto_popup);
         fs::remove_file(&path)?;
         #[cfg(unix)]
         {

@@ -21,12 +21,12 @@ use core::fmt;
 
 use blaze_data::{Cursor, Fields, FromValue, Kind, Map, ShapeError, ToValue, Value};
 use blaze_json::{Limits as JsonLimits, from_slice_in};
-use blaze_own::{Alloc, String, Vec, cap};
+use blaze_own::{Alloc, AllocFailure, String, Vec};
 
 use crate::{
     ApiDecodeError, ApiTabDecodeError, CompileMode, DebugOpts, Request, SafetyPolicy, Target,
-    clone_str_vec, decode_tab, encode_json, encode_tab, opt_str_eq, put, take_bool_or_false, take_debug_or_none,
-    take_optional_text, take_vec_or_empty,
+    JsonEncoding, TabEncoding, decode_tab, encode_json, encode_tab, opt_str_eq, put,
+    take_bool_or_false, take_debug_or_none, take_optional_text, take_vec_or_empty,
 };
 
 /// Type alias for [`BuildSpec`] over an erased [`Alloc`] handle.
@@ -291,34 +291,13 @@ impl<A: Allocator> BuildSpec<A> {
         }
     }
 
-    /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> BuildSpec<B> {
-        BuildSpec {
-            packages: clone_str_vec(&self.packages, &alloc),
-            bin: self.bin.as_ref().map(|s| String::from_str_in(s.as_str(), alloc.clone())),
-            profile: self.profile,
-            emit: self.emit,
-            targets: clone_str_vec(&self.targets, &alloc),
-            out: self.out.as_ref().map(|s| String::from_str_in(s.as_str(), alloc.clone())),
-            out_dir: self.out_dir.as_ref().map(|s| String::from_str_in(s.as_str(), alloc.clone())),
-            pgo_profile: self
-                .pgo_profile
-                .as_ref()
-                .map(|s| String::from_str_in(s.as_str(), alloc.clone())),
-            opt_all: self.opt_all,
-            allow_unsafe: self.allow_unsafe,
-            workers: self.workers,
-            debug: self.debug,
-        }
-    }
-
     /// Validate cross-field invariants shared by strict JSON/TAB decoding and REPL pipeline actions.
-    pub fn validate(&self) -> Result<(), &'static str> {
-        crate::validate_package_names(&self.packages)?;
+    pub fn validate(&self) -> Result<(), (&'static str, &'static str)> {
+        crate::validate_package_names(&self.packages).map_err(|msg| ("packages", msg))?;
         for target in self.targets.iter() {
-            validate_target_entry(target.as_str())?;
+            validate_target_entry(target.as_str()).map_err(|msg| ("targets", msg))?;
         }
-        self.validate_options().map_err(|(_, msg)| msg)
+        self.validate_options()
     }
 
     fn validate_options(&self) -> Result<(), (&'static str, &'static str)> {
@@ -350,26 +329,26 @@ impl<A: Allocator> BuildSpec<A> {
     /// `debug`). Use [`Self::to_cli_argv_in`] or pass [`BuildSpec`] directly when preserving
     /// `profile`, multi-target `targets`, `out_dir`, `pgo_profile`, `workers`, or standalone
     /// [`LinkMode`] / [`LtoMode`].
-    pub fn to_request_in<B: Allocator + Clone>(&self, alloc: B) -> Request<B> {
+    pub fn to_request_in<B: Allocator + Clone>(&self, alloc: B) -> Result<Request<B>, AllocFailure> {
         let target = if let Some(bin) = &self.bin {
             let pkg = self.packages.first().map(|p| p.as_str());
-            Target::bin(pkg, bin.as_str(), alloc.clone())
+            Target::bin(pkg, bin.as_str(), alloc.clone())?
         } else if self.packages.is_empty() {
             Target::Workspace
         } else if let [package] = self.packages.as_slice() {
-            Target::package(package.as_str(), alloc.clone())
+            Target::package(package.as_str(), alloc.clone())?
         } else {
-            Target::Packages(clone_str_vec(&self.packages, &alloc))
+            Target::packages(self.packages.iter().map(|name| name.as_str()), alloc.clone())?
         };
         let mut safety = SafetyPolicy::strict_in(alloc.clone());
         safety.allow_all_unsafe = self.allow_unsafe;
-        Request::Build {
+        Ok(Request::Build {
             target,
             mode: self.emit.to_compile_mode(self.opt_all),
-            out: self.out.as_ref().map(|o| String::from_str_in(o.as_str(), alloc)),
+            out: self.out.as_ref().map(|o| String::try_from_str_in(o.as_str(), alloc)).transpose()?,
             safety,
             debug: self.debug,
-        }
+        })
     }
 
     /// Convert this [`BuildSpec`] into ONE canonical `blaze build` argv (all selected packages
@@ -508,20 +487,6 @@ impl<A: Allocator> TestSpec<A> {
             fail_fast: None,
             allow_unsafe: false,
             debug: DebugOpts::NONE,
-        }
-    }
-
-    /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> TestSpec<B> {
-        TestSpec {
-            packages: clone_str_vec(&self.packages, &alloc),
-            filter: self.filter.as_ref().map(|s| String::from_str_in(s.as_str(), alloc)),
-            workers: self.workers,
-            lib: self.lib,
-            doc: self.doc,
-            fail_fast: self.fail_fast,
-            allow_unsafe: self.allow_unsafe,
-            debug: self.debug,
         }
     }
 
@@ -670,20 +635,6 @@ impl<A: Allocator> CheckSpec<A> {
             allow_unsafe: false,
             workers: None,
             debug: DebugOpts::NONE,
-        }
-    }
-
-    /// Deep-clone into another allocator `alloc`.
-    pub fn clone_in<B: Allocator + Clone>(&self, alloc: B) -> CheckSpec<B> {
-        CheckSpec {
-            packages: clone_str_vec(&self.packages, &alloc),
-            targets: clone_str_vec(&self.targets, &alloc),
-            verify: self.verify,
-            certify: self.certify,
-            matrix: self.matrix,
-            allow_unsafe: self.allow_unsafe,
-            workers: self.workers,
-            debug: self.debug,
         }
     }
 
@@ -1287,8 +1238,8 @@ pub fn decode_emit_mode_json<A: Allocator + Clone>(
 }
 
 /// Encode `mode` as deterministic compact JSON.
-pub fn encode_emit_mode_json<B: Allocator + Clone>(mode: EmitMode, alloc: B) -> String<B> {
-    encode_json(&mode, alloc)
+pub fn encode_emit_mode_json<'a>(mode: EmitMode) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(&mode)
 }
 
 /// Strictly decode a canonical [`BuildSpec`] from JSON (`blaze build '{...}'` / `blaze repl`).
@@ -1301,11 +1252,8 @@ pub fn decode_build_spec_json<A: Allocator + Clone>(
 }
 
 /// Encode `spec` as deterministic compact JSON (sorted keys).
-pub fn encode_build_spec_json<A: Allocator, B: Allocator + Clone>(
-    spec: &BuildSpec<A>,
-    alloc: B,
-) -> String<B> {
-    encode_json(spec, alloc)
+pub fn encode_build_spec_json<'a, A: Allocator>(spec: &BuildSpec<A>) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(spec)
 }
 
 /// Strictly decode a [`BuildSpec`] from compact `blaze-tab`.
@@ -1317,7 +1265,7 @@ pub fn decode_build_spec_tab<'a>(
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
-pub fn encode_build_spec_tab<A: Allocator>(spec: &BuildSpec<A>) -> cap::String using alloc: Alloc<'_> {
+pub fn encode_build_spec_tab<'a, A: Allocator>(spec: &BuildSpec<A>) -> TabEncoding<'a> using alloc: Alloc<'a> {
     encode_tab(spec)
 }
 
@@ -1330,11 +1278,8 @@ pub fn decode_test_spec_json<A: Allocator + Clone>(
 }
 
 /// Encode `spec` as deterministic compact JSON.
-pub fn encode_test_spec_json<A: Allocator, B: Allocator + Clone>(
-    spec: &TestSpec<A>,
-    alloc: B,
-) -> String<B> {
-    encode_json(spec, alloc)
+pub fn encode_test_spec_json<'a, A: Allocator>(spec: &TestSpec<A>) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(spec)
 }
 
 /// Strictly decode a [`TestSpec`] from compact `blaze-tab`.
@@ -1346,7 +1291,7 @@ pub fn decode_test_spec_tab<'a>(
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
-pub fn encode_test_spec_tab<A: Allocator>(spec: &TestSpec<A>) -> cap::String using alloc: Alloc<'_> {
+pub fn encode_test_spec_tab<'a, A: Allocator>(spec: &TestSpec<A>) -> TabEncoding<'a> using alloc: Alloc<'a> {
     encode_tab(spec)
 }
 
@@ -1360,11 +1305,8 @@ pub fn decode_check_spec_json<A: Allocator + Clone>(
 }
 
 /// Encode `spec` as deterministic compact JSON.
-pub fn encode_check_spec_json<A: Allocator, B: Allocator + Clone>(
-    spec: &CheckSpec<A>,
-    alloc: B,
-) -> String<B> {
-    encode_json(spec, alloc)
+pub fn encode_check_spec_json<'a, A: Allocator>(spec: &CheckSpec<A>) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(spec)
 }
 
 /// Strictly decode a [`CheckSpec`] from compact `blaze-tab`.
@@ -1376,7 +1318,7 @@ pub fn decode_check_spec_tab<'a>(
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
-pub fn encode_check_spec_tab<A: Allocator>(spec: &CheckSpec<A>) -> cap::String using alloc: Alloc<'_> {
+pub fn encode_check_spec_tab<'a, A: Allocator>(spec: &CheckSpec<A>) -> TabEncoding<'a> using alloc: Alloc<'a> {
     encode_tab(spec)
 }
 
@@ -1389,11 +1331,8 @@ pub fn decode_run_spec_json<A: Allocator + Clone>(
 }
 
 /// Encode `spec` as deterministic compact JSON.
-pub fn encode_run_spec_json<A: Allocator, B: Allocator + Clone>(
-    spec: &RunSpec<A>,
-    alloc: B,
-) -> String<B> {
-    encode_json(spec, alloc)
+pub fn encode_run_spec_json<'a, A: Allocator>(spec: &RunSpec<A>) -> JsonEncoding<'a> using alloc: Alloc<'a> {
+    encode_json(spec)
 }
 
 // ---------------------------------------------------------------------------

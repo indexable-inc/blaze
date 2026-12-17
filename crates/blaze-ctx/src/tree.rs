@@ -631,7 +631,10 @@ impl<'a> CtxIndex<'a> {
             // 3. KB notes (`agents/kb/{facts,dead_ends,baselines}.jsonl`).
             let mut anchors = LinearGuard::new(BTreeMap::<&str, [u8; 32]>::new(), |v| v.drop_with(alloc));
             for &(path, digest) in snapshot.anchor_sha256 {
-                anchors.insert(path, digest);
+                // Direct snapshots can bypass the CLI's anchor scan.
+                if let Ok(rel) = bstd::safety::SafeRelPath::parse(path) {
+                    anchors.insert(rel.as_str(), digest);
+                }
             }
 
             let mut notes = Scratch::new();
@@ -1628,7 +1631,8 @@ fn hash_kb_snapshot(
 }
 
 /// Scans one or more KB JSONL byte slices (`facts.jsonl`, `dead_ends.jsonl`) and returns the
-/// sorted, deduplicated set of repo-relative file paths referenced by `"path_hashes"`.
+/// sorted, deduplicated set of portable repo-relative paths referenced by `"path_hashes"`.
+/// Invalid anchors stay unresolved, so the corresponding notes cannot be marked fresh.
 pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
     with alloc = alloc {
         let mut unique = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
@@ -1645,8 +1649,8 @@ pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> S
                 if let Ok(Value::Map(ref map)) = parsed {
                     if let Some(Value::Map(ph)) = map.get("path_hashes") {
                         for (path, _) in ph.iter() {
-                            if !path.is_empty() {
-                                unique.insert(Text::from_str(path));
+                            if let Ok(rel) = bstd::safety::SafeRelPath::parse(path) {
+                                unique.insert(Text::from_str(rel.as_str()));
                             }
                         }
                     }
@@ -2088,7 +2092,7 @@ fn clean_single_line<'a>(s: &str, max_bytes: usize) -> Text<'a> using alloc: All
     if truncated && max_bytes >= 12 {
         // Back up to last word boundary to avoid clipped half-words, then add "...".
         let target_len = max_bytes.saturating_sub(3);
-        let cut = crate::search::floor_char_boundary(out.as_str(), target_len);
+        let cut = bstd::safety::truncate_utf8(out.as_str(), target_len).len();
         out.truncate(cut);
         if let Some(last_sp) = out.as_str().rfind(' ').filter(|&pos| pos >= target_len / 2) {
             out.truncate(last_sp);
@@ -2400,7 +2404,9 @@ fn req_u64<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<u64, CacheError<'a>> u
 
 fn req_u32<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<u32, CacheError<'a>> using alloc: Alloc<'a> {
     let n = req_u64(map, key)?;
-    u32::try_from(n).map_err(|_| CacheError::Malformed(Text::formatted(format_args!("u32 overflow in '{key}'"))))
+    u32::try_from(n).map_err(|err| {
+        CacheError::Malformed(Text::formatted(format_args!("u32 overflow in '{key}' ({n}): {err}")))
+    })
 }
 
 fn req_list<'m, 'a>(map: &'m Map<Alloc<'a>>, key: &str) -> Result<&'m [Value<Alloc<'a>>], CacheError<'a>> using alloc: Alloc<'a> {
@@ -2423,7 +2429,9 @@ fn req_str_list<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<Scratch<'a, Text<
 fn req_hash<'a>(map: &Map<Alloc<'a>>, key: &str) -> Result<[u8; 32], CacheError<'a>> using alloc: Alloc<'a> {
     let malformed = || CacheError::Malformed(Text::formatted(format_args!("missing 32-byte hash '{key}'")));
     let bytes = map.get(key).and_then(Value::as_bytes).ok_or_else(malformed)?;
-    <[u8; 32]>::try_from(bytes).map_err(|_| malformed())
+    <[u8; 32]>::try_from(bytes).map_err(|err| {
+        CacheError::Malformed(Text::formatted(format_args!("hash '{key}' has {} bytes, expected 32: {err}", bytes.len())))
+    })
 }
 
 fn crate_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<CrateNode<'a>, CacheError<'a>> using alloc: Alloc<'a> {
@@ -2488,8 +2496,10 @@ fn doc_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<DocNode<'a>, CacheError<'a
         let Value::Map(hm) = item else {
             return Err(CacheError::Malformed(Text::from_str("heading entry is not a map")));
         };
-        let level = u8::try_from(req_u32(hm, "level")?)
-            .map_err(|_| CacheError::Malformed(Text::from_str("invalid heading level or line span")))?;
+        let level = req_u32(hm, "level")?;
+        let level = u8::try_from(level).map_err(|err| {
+            CacheError::Malformed(Text::formatted(format_args!("invalid heading level {level}: {err}")))
+        })?;
         let start_line = req_u32(hm, "start_line")?;
         let end_line = req_u32(hm, "end_line")?;
         if !(1..=6).contains(&level) || start_line == 0 || start_line > end_line || end_line > line_count {

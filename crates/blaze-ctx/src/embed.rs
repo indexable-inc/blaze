@@ -24,6 +24,8 @@ pub enum EmbedError {
     EmptyVector,
     /// A vector contained NaN or infinity.
     NonFiniteValue { index: usize },
+    /// The cache dimension exceeds the host's addressable size.
+    DimensionOverflow { dim: u64, cause: core::num::TryFromIntError },
     /// Malformed serialized embedding data in cache.
     MalformedCache,
 }
@@ -38,6 +40,7 @@ impl fmt::Display for EmbedError {
             EmbedError::NonFiniteValue { index } => {
                 write!(f, "embedding vector contains non-finite float at index {index}")
             }
+            EmbedError::DimensionOverflow { dim, cause } => write!(f, "invalid embedding dimension {dim}: {cause}"),
             EmbedError::MalformedCache => f.write_str("malformed embedding store in cached index"),
         }
     }
@@ -176,8 +179,8 @@ impl<'a> EmbeddingStore<'a> {
         let Some(Value::Int(n)) = map.get("dim") else {
             return Err(EmbedError::MalformedCache);
         };
-        let dim = usize::try_from(n.as_u64().ok_or(EmbedError::MalformedCache)?)
-            .map_err(|_| EmbedError::MalformedCache)?;
+        let dim = n.as_u64().ok_or(EmbedError::MalformedCache)?;
+        let dim = usize::try_from(dim).map_err(|cause| EmbedError::DimensionOverflow { dim, cause })?;
         let Some(Value::Map(vecs_map)) = map.get("vectors") else {
             return Err(EmbedError::MalformedCache);
         };
@@ -198,9 +201,10 @@ impl<'a> EmbeddingStore<'a> {
             }
             with alloc = alloc {
                 let mut floats = Scratch::with_capacity(found.min(MAX_CACHE_RESERVE));
-                for (index, chunk) in raw.as_slice().chunks_exact(4).enumerate() {
-                    let bytes = <[u8; 4]>::try_from(chunk).map_err(|_| EmbedError::MalformedCache)?;
-                    let value = f32::from_le_bytes(bytes);
+                let mut wire = bstd::safety::WireSlice::new(raw.as_slice());
+                for index in 0..found {
+                    let bits = wire.take_u32_le().ok_or(EmbedError::MalformedCache)?;
+                    let value = f32::from_bits(bits);
                     if !value.is_finite() {
                         return Err(EmbedError::NonFiniteValue { index });
                     }

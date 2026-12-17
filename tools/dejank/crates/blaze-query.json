@@ -20,6 +20,7 @@
     "H302 found no production panic paths, unchecked indexing, lossy casts, unbounded allocation or recursion, ordering issues, enum wildcards or Stage-0 traps. No source edits were needed.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
     "H342 found allocation-free query combinators, no dead helpers or lint allowances and no discarded error details.",
-    "H361 static audit. No macro definitions or allow attributes. The only ignored binding is a documentation example explaining how a dropped need is diagnosed."
+    "H361 static audit. No macro definitions or allow attributes. The only ignored binding is a documentation example explaining how a dropped need is diagnosed.",
+    "H392 No source changes. Allocation-free Answer and Needed combinators already carry typed failures. No production panic, discarded map_err cause, trivial macro or blaze-std dependency."
   ]
 }

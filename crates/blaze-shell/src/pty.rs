@@ -72,9 +72,7 @@ const TIOCPTYGNAME: u64 = 0x4080_7453;
 const TIOCSCTTY: u64 = 0x2000_7461;
 const TIOCSWINSZ: u64 = 0x8008_7467;
 const MAX_EXEC_BYTES: usize = 1024 * 1024;
-const E2BIG: c_int = 7;
 const ERANGE: c_int = 34;
-const EINVAL: c_int = 22;
 const ENOENT: c_int = 2;
 const ENOEXEC: c_int = 8;
 const ECHILD: c_int = 10;
@@ -122,16 +120,21 @@ pub fn login_shell() -> Option<String> {
 }
 
 /// Why [`Pty::spawn`] started nothing.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PtyError {
     /// No program was named.
     EmptyArgv,
     /// Argument `index` holds a NUL byte, which no C string can carry.
-    NulInArgument { index: usize },
+    NulInArgument { index: usize, offset: usize },
     /// The working directory's path holds a NUL byte.
-    NulInDir,
-    /// PTY setup or fork failed with `errno`.
-    Forkpty { errno: i32 },
+    NulInDir { offset: usize },
+    InvalidEnvironmentKey { index: usize },
+    NulInEnvironment { index: usize, offset: usize },
+    LaunchLimit { field: &'static str },
+    PathBuffer(std::collections::TryReserveError),
+    Reaper(io::Error),
+    Open(io::Error),
+    Fork(io::Error),
 }
 
 impl blaze_text::Show for PtyError {
@@ -139,9 +142,15 @@ impl blaze_text::Show for PtyError {
         use blaze_text::Writes;
         match *self {
             PtyError::EmptyArgv => _ = out.str("empty argv"),
-            PtyError::NulInArgument { index } => _ = out.str("argument ").int(index).str(" holds a NUL byte"),
-            PtyError::NulInDir => _ = out.str("the working directory holds a NUL byte"),
-            PtyError::Forkpty { errno } => _ = out.str("PTY setup failed (errno ").int(errno).str(")"),
+            PtyError::NulInArgument { index, offset } => _ = out.str("argument ").int(index).str(" holds a NUL at byte ").int(offset),
+            PtyError::NulInDir { offset } => _ = out.str("working directory holds a NUL at byte ").int(offset),
+            PtyError::InvalidEnvironmentKey { index } => _ = out.str("invalid key in PTY environment entry ").int(index),
+            PtyError::NulInEnvironment { index, offset } => _ = out.str("PTY environment entry ").int(index).str(" holds a NUL at byte ").int(offset),
+            PtyError::LaunchLimit { field } => _ = out.str("PTY ").str(field).str(" exceeds launch budget"),
+            PtyError::PathBuffer(ref error) => _ = out.str("PTY search buffer: ").str(&error.to_string()),
+            PtyError::Reaper(ref error) => _ = out.str("PTY reaper: ").str(&error.to_string()),
+            PtyError::Open(ref error) => _ = out.str("opening PTY: ").str(&error.to_string()),
+            PtyError::Fork(ref error) => _ = out.str("forking PTY: ").str(&error.to_string()),
         }
     }
 }
@@ -275,15 +284,17 @@ impl Pty {
         // environment bytes here so both spawn paths can use execve exclusively.
         let mut remaining = MAX_EXEC_BYTES;
         let mut entries = Vec::new();
-        for (key, value) in std::env::vars_os() {
+        for (index, (key, value)) in std::env::vars_os().enumerate() {
             remaining = remaining.checked_sub(key.len())
                 .and_then(|n| n.checked_sub(value.len()))
                 .and_then(|n| n.checked_sub(2))
-                .ok_or(PtyError::Forkpty { errno: E2BIG })?;
+                .ok_or(PtyError::LaunchLimit { field: "environment" })?;
             let mut entry = key.into_vec();
             entry.push(b'=');
             entry.extend(value.into_vec());
-            entries.push(CString::new(entry).map_err(|_| PtyError::Forkpty { errno: EINVAL })?);
+            entries.push(CString::new(entry).map_err(|error| PtyError::NulInEnvironment {
+                index, offset: error.nul_position(),
+            })?);
         }
         let path = entries.iter()
             .find_map(|entry| entry.as_bytes().strip_prefix(b"PATH="))
@@ -300,17 +311,17 @@ impl Pty {
         cols: u16,
         rows: u16,
         px: (u16, u16),
-    ) -> Result<Pty, String> {
+    ) -> Result<Pty, PtyError> {
         if argv.is_empty() {
-            return Err(PtyError::EmptyArgv.to_string());
+            return Err(PtyError::EmptyArgv);
         }
         let mut remaining = MAX_EXEC_BYTES.checked_sub(dir.len())
-            .ok_or("PTY working directory exceeds launch budget")?;
+            .ok_or(PtyError::LaunchLimit { field: "working directory" })?;
         let mut entries = Vec::with_capacity(env.len().min(1024));
         let mut path = None;
         for (index, (key, value)) in env.iter().enumerate() {
             if key.is_empty() || key.contains('=') {
-                return Err(format!("invalid PTY environment entry {index}"));
+                return Err(PtyError::InvalidEnvironmentKey { index });
             }
             if key == "PATH" {
                 path = Some(value.as_str());
@@ -319,23 +330,26 @@ impl Pty {
                 remaining = remaining.checked_sub(key.len())
                     .and_then(|n| n.checked_sub(value.len()))
                     .and_then(|n| n.checked_sub(2))
-                    .ok_or("PTY environment exceeds launch budget")?;
-                entries.push(CString::new(format!("{key}={value}")).map_err(|error| {
-                    format!("invalid PTY environment entry {index}: {error}")
-                })?);
+                    .ok_or(PtyError::LaunchLimit { field: "environment" })?;
+                entries.push(CString::new(format!("{key}={value}")).map_err(|error|
+                    PtyError::NulInEnvironment { index, offset: error.nul_position() }
+                )?);
             }
         }
-        entries.push(CString::new(format!("PWD={dir}")).map_err(|_| PtyError::NulInDir.to_string())?);
+        entries.push(CString::new(format!("PWD={dir}")).map_err(|error| PtyError::NulInDir {
+            offset: error.nul_position().saturating_sub("PWD=".len()),
+        })?);
         let path = if let Some(path) = path {
             path
         } else {
             let default = crate::host::DEFAULT_EXEC_PATH;
             entries.push(CString::new(format!("PATH={default}"))
-                .map_err(|error| format!("invalid default PTY search path: {error}"))?);
+                .map_err(|error| PtyError::NulInEnvironment {
+                    index: entries.len(), offset: error.nul_position(),
+                })?);
             default
         };
         Self::spawn_inner(argv, dir, path.as_bytes(), &entries, Winsize::new(cols, rows, px))
-            .map_err(|error| error.to_string())
     }
 
     fn spawn_inner(
@@ -348,18 +362,21 @@ impl Pty {
         if argv.is_empty() {
             return Err(PtyError::EmptyArgv);
         }
-        let too_large = PtyError::Forkpty { errno: E2BIG };
-        argv.iter().try_fold(MAX_EXEC_BYTES.checked_sub(dir.len()).ok_or(too_large)?, |left, arg| {
+        let room = MAX_EXEC_BYTES.checked_sub(dir.len())
+            .ok_or(PtyError::LaunchLimit { field: "working directory" })?;
+        argv.iter().try_fold(room, |left, arg| {
             left.checked_sub(arg.len())?.checked_sub(1)
-        }).ok_or(too_large)?;
+        }).ok_or(PtyError::LaunchLimit { field: "arguments" })?;
         let args: Vec<CString> = argv
             .iter()
             .enumerate()
-            .map(|(index, a)| CString::new(*a).map_err(|_| PtyError::NulInArgument { index }))
+            .map(|(index, a)| CString::new(*a).map_err(|error| PtyError::NulInArgument {
+                index, offset: error.nul_position(),
+            }))
             .collect::<Result<_, _>>()?;
         let mut ptrs: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
         ptrs.push(core::ptr::null());
-        let dir = CString::new(dir).map_err(|_| PtyError::NulInDir)?;
+        let dir = CString::new(dir).map_err(|error| PtyError::NulInDir { offset: error.nul_position() })?;
         let mut envp: Vec<*const c_char> = Vec::new();
         let mut shell_argv: Vec<*const c_char> = Vec::new();
         let program = args.first().ok_or(PtyError::EmptyArgv)?.as_bytes_with_nul();
@@ -367,10 +384,10 @@ impl Pty {
         let search: &[u8] = if program.contains(&b'/') { &[] } else { path };
         // Reuse one path buffer. Even an enormous PATH of empty components
         // must never multiply the storage for a long program name.
-        let start = search.len().checked_add(1).ok_or(too_large)?;
-        let len = start.checked_add(program.len()).ok_or(too_large)?;
+        let start = search.len().checked_add(1).ok_or(PtyError::LaunchLimit { field: "search path" })?;
+        let len = start.checked_add(program.len()).ok_or(PtyError::LaunchLimit { field: "program path" })?;
         let mut file = Vec::new();
-        file.try_reserve_exact(len).map_err(|_| too_large)?;
+        file.try_reserve_exact(len).map_err(PtyError::PathBuffer)?;
         file.resize(search.len(), 0u8);
         file.push(b'/');
         file.extend_from_slice(program);
@@ -386,19 +403,14 @@ impl Pty {
         let file_ptr = file.as_mut_ptr();
         let shell_ptr = shell_argv.as_mut_ptr();
         let prefixes = search.split(|&byte| byte == b':');
-        let reaper = pty_reaper().map_err(|e| PtyError::Forkpty {
-            errno: e.raw_os_error().unwrap_or(EINVAL),
-        })?;
-        let (master, slave) = open_pty(&ws).map_err(|e| PtyError::Forkpty {
-            errno: e.raw_os_error().unwrap_or(EINVAL),
-        })?;
+        let reaper = pty_reaper().map_err(PtyError::Reaper)?;
+        let (master, slave) = open_pty(&ws).map_err(PtyError::Open)?;
         let slave_fd = slave.as_raw_fd();
         // SAFETY: both descriptors are already close-on-exec. Only the parent
         // unwinds this stack; the child reaches execve or _exit below.
         let pid = unsafe { fork() };
         if pid < 0 {
-            // SAFETY: `__error` returns this thread's `errno`, set by the failed fork.
-            return Err(PtyError::Forkpty { errno: unsafe { *__error() } });
+            return Err(PtyError::Fork(io::Error::last_os_error()));
         }
         if pid == 0 {
             // SAFETY: TIOCSCTTY is a direct Darwin tty syscall with no data
@@ -546,7 +558,7 @@ fn open_pty(ws: &Winsize) -> io::Result<(File, File)> {
         }
     }
     let path = CStr::from_bytes_until_nul(&name)
-        .map_err(|_| io::Error::from_raw_os_error(EINVAL))?;
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let slave = open_pty_end(OsStr::from_bytes(path.to_bytes()), 0)?;
     // SAFETY: ws points to the Darwin winsize layout for the live slave.
     if unsafe { ioctl(slave.as_raw_fd(), TIOCSWINSZ, core::ptr::from_ref(ws)) } < 0 {
@@ -617,7 +629,8 @@ mod tests {
         for (name, value) in [("", "value"), ("K=Y", "value"), ("K", "bad\0value")] {
             let env = [(name.to_owned(), value.to_owned())];
             let result = Pty::spawn_with_env(&["sh"], "/", &env, 80, 24, (0, 0));
-            assert!(matches!(result, Err(message) if message.contains("environment entry 0")));
+            assert!(matches!(result, Err(PtyError::InvalidEnvironmentKey { index: 0 })
+                | Err(PtyError::NulInEnvironment { index: 0, offset: 5 })));
         }
     }
 

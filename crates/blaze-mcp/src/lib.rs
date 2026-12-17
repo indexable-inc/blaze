@@ -69,15 +69,6 @@ pub enum RequestId {
 }
 
 impl RequestId {
-    /// Clone this identifier into `alloc`.
-    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
-        match self {
-            Self::Int(n) => Self::Int(*n),
-            Self::Text(s) => Self::Text(CompactString::from_str(s.as_str())),
-            Self::Null => Self::Null,
-        }
-    }
-
     /// Consume and free any owned string buffer in `alloc`.
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
@@ -846,9 +837,16 @@ fn encode_map_compact(map: Map<Alloc<'_>>) -> String using alloc: Alloc<'_> {
     match to_string_in(&val, JsonWriteOptions::COMPACT, alloc) {
         Ok(text) => String::from_str(text.as_str()),
         // The error envelope itself failed to encode. Do not re-enter the writer.
-        Err(_) => String::from_str(
-            r#"{"error":{"code":-32603,"message":"cannot encode error response"},"id":null,"jsonrpc":"2.0"}"#,
-        ),
+        Err(error) => {
+            let reason = match error.what {
+                blaze_json::Unwritable::Bytes => "raw bytes",
+                blaze_json::Unwritable::NonFinite(_) => "non-finite float",
+            };
+            let mut reply = String::from_str(r#"{"error":{"code":-32603,"message":"cannot encode error response: "#);
+            reply.push_str(reason);
+            reply.push_str(r#""},"id":null,"jsonrpc":"2.0"}"#);
+            reply
+        }
     }
 }
 

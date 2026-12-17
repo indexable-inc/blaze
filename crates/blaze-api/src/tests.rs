@@ -23,6 +23,27 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+#[test]
+fn request_construction_propagates_allocation_refusals() {
+    let spec = decode_build_spec_json(r#"{"packages":["a","b"],"out":"app"}"#, heap()).expect("spec");
+    let events = blaze_own::testing::every_failure(&heap(), |alloc| -> Result<(), blaze_own::AllocFailure> {
+        drop(spec.to_request_in(alloc)?);
+        drop(Target::package("app", alloc)?);
+        drop(Target::bin(Some("app"), "server", alloc)?);
+        drop(Target::test(Some("app"), Some("filter"), alloc)?);
+        drop(WhyQuery::target("main", alloc)?);
+        Ok(())
+    }).expect("each refusal must reach the caller and release earlier fields");
+    assert!(events > 0);
+}
+
+fn encoded<'a, E: core::fmt::Debug>(
+    alloc: Alloc<'a>,
+    #[blaze::consumes] result: Result<cap::String, E>,
+) -> LinearGuard<cap::String, impl FnOnce(cap::String) + 'a> {
+    LinearGuard::new(result.expect("encode"), move |text| text.drop_with(alloc))
+}
+
 fn round_trip_request(req: &Request<Alloc<'static>>) -> String<Alloc<'static>> {
     let a = heap();
     let json = encode_request_json(req, a);
@@ -30,7 +51,7 @@ fn round_trip_request(req: &Request<Alloc<'static>>) -> String<Alloc<'static>> {
         .unwrap_or_else(|e| panic!("request JSON failed to round-trip: {e}\njson: {}", json.as_str()));
     assert_eq!(&back, req, "JSON round-trip mismatch; json: {}", json.as_str());
 
-    let tab = LinearGuard::new(with alloc = a { encode_request_tab(req) }, |text| text.drop_with(a));
+    let tab = encoded(a, with alloc = a { encode_request_tab(req) });
     let back_tab = decode_request_tab(tab.as_str(), a)
         .unwrap_or_else(|e| panic!("request TAB failed to round-trip: {e}\ntab: {}", tab.as_str()));
     assert_eq!(&back_tab, req, "TAB round-trip mismatch; tab: {}", tab.as_str());
@@ -71,7 +92,7 @@ fn round_trip_all_request_and_target_variants() {
     let mut custom_safety = SafetyPolicy::strict_in(a);
     custom_safety.allow_all_unsafe = true;
     let check_pkg = Request::Check {
-        target: Target::package("blaze-api", a),
+        target: Target::package("blaze-api", a).expect("wire text"),
         safety: custom_safety,
         debug: DebugOpts { stats: true, causal_parquet: true, plain: false },
     };
@@ -79,7 +100,7 @@ fn round_trip_all_request_and_target_variants() {
 
     // 3. Build (JIT lazy, Bin without package, no out)
     let build_jit_lazy = Request::Build {
-        target: Target::bin(None, "hello", a),
+        target: Target::bin(None, "hello", a).expect("wire text"),
         mode: CompileMode::Jit { eager: false },
         out: None,
         safety: SafetyPolicy::strict_in(a),
@@ -93,7 +114,7 @@ fn round_trip_all_request_and_target_variants() {
 
     // 4. Build (JIT eager, Bin with package, explicit out)
     let build_jit_eager = Request::Build {
-        target: Target::bin(Some("app"), "server", a),
+        target: Target::bin(Some("app"), "server", a).expect("wire text"),
         mode: CompileMode::Jit { eager: true },
         out: Some(String::from_str_in("dist/server", a)),
         safety: SafetyPolicy::strict_in(a),
@@ -106,7 +127,7 @@ fn round_trip_all_request_and_target_variants() {
         let mut safety = SafetyPolicy::strict_in(a);
         safety.allow_all_unsafe = true;
         let build_aot = Request::Build {
-            target: Target::package("demo", a),
+            target: Target::package("demo", a).expect("wire text"),
             mode: CompileMode::ExperimentalAot { opt_all },
             out: Some(String::from_str_in("/tmp/demo", a)),
             safety,
@@ -120,7 +141,7 @@ fn round_trip_all_request_and_target_variants() {
     args.push(String::from_str_in("--port", a));
     args.push(String::from_str_in("8080", a));
     let run_req = Request::Run {
-        target: Target::bin(Some("web"), "webd", a),
+        target: Target::bin(Some("web"), "webd", a).expect("wire text"),
         args,
         safety: SafetyPolicy::strict_in(a),
         debug: DebugOpts::NONE,
@@ -129,14 +150,14 @@ fn round_trip_all_request_and_target_variants() {
 
     // 7. Test (Test target with and without package/filter)
     let test_all = Request::Test {
-        target: Target::test(None, None, a),
+        target: Target::test(None, None, a).expect("wire text"),
         safety: SafetyPolicy::strict_in(a),
         debug: DebugOpts::NONE,
     };
     round_trip_request(&test_all);
 
     let test_filtered = Request::Test {
-        target: Target::test(Some("blaze-api"), Some("round_trip"), a),
+        target: Target::test(Some("blaze-api"), Some("round_trip"), a).expect("wire text"),
         safety: SafetyPolicy::strict_in(a),
         debug: DebugOpts { stats: false, causal_parquet: false, plain: true },
     };
@@ -146,7 +167,7 @@ fn round_trip_all_request_and_target_variants() {
     round_trip_request(&Request::Why { query: WhyQuery::Summary { limit: 15 } });
     round_trip_request(&Request::Why { query: WhyQuery::Top { limit: 5 } });
     round_trip_request(&Request::Why { query: WhyQuery::Wasted { limit: 50 } });
-    round_trip_request(&Request::Why { query: WhyQuery::target("src/main.rs::main", a) });
+    round_trip_request(&Request::Why { query: WhyQuery::target("src/main.rs::main", a).expect("wire text") });
 }
 
 #[test]
@@ -255,7 +276,10 @@ fn decode_compile_mode_json_for_build_opts() {
 
     let jit_default = decode_compile_mode_json(r#"{"kind":"jit"}"#, a).expect("jit default");
     assert_eq!(jit_default, CompileMode::Jit { eager: false });
-    assert_eq!(encode_compile_mode_json(jit_default, a).as_str(), r#"{"eager":false,"kind":"jit"}"#);
+    assert_eq!(
+        encoded(a, with alloc = a { encode_compile_mode_json(jit_default) }).as_str(),
+        r#"{"eager":false,"kind":"jit"}"#
+    );
 
     let jit_eager =
         decode_compile_mode_json(r#"{"kind":"jit","eager":true}"#, a).expect("jit eager");
@@ -265,7 +289,7 @@ fn decode_compile_mode_json_for_build_opts() {
         .expect("aot opt_all");
     assert_eq!(aot_opt, CompileMode::ExperimentalAot { opt_all: true });
     assert_eq!(
-        encode_compile_mode_json(aot_opt, a).as_str(),
+        encoded(a, with alloc = a { encode_compile_mode_json(aot_opt) }).as_str(),
         r#"{"kind":"experimental_aot","opt_all":true}"#
     );
 
@@ -451,7 +475,7 @@ fn response_json_and_tab_round_trip() {
     let back = decode_response_json(json.as_str(), a).expect("decode ok response");
     assert_eq!(back, ok_resp);
 
-    let tab = LinearGuard::new(with alloc = a { encode_response_tab(&ok_resp) }, |text| text.drop_with(a));
+    let tab = encoded(a, with alloc = a { encode_response_tab(&ok_resp) });
     assert!(tab.as_str().contains("status:ok"), "tab: {}", tab.as_str());
     let decoded: Response<Alloc<'_>> =
         blaze_tab::read_typed(tab.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, a)
@@ -498,9 +522,9 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
     assert_eq!(pre.packages[1].as_str(), "blaze-repl");
 
     // Round-trip JSON + TAB.
-    let pre_json = encode_build_spec_json(&pre, a);
+    let pre_json = encoded(a, with alloc = a { encode_build_spec_json(&pre) });
     assert_eq!(decode_build_spec_json(pre_json.as_str(), a).expect("rt json"), pre);
-    let pre_tab = LinearGuard::new(with alloc = a { encode_build_spec_tab(&pre) }, |text| text.drop_with(a));
+    let pre_tab = encoded(a, with alloc = a { encode_build_spec_tab(&pre) });
     assert_eq!(decode_build_spec_tab(pre_tab.as_str(), a).expect("rt tab"), pre);
 
     // 3. Bundle mode.
@@ -538,12 +562,12 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
     )
     .expect("standalone explicit full lto");
     assert_eq!(sa_full_lto.emit, EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Full });
-    let sa_full_json = encode_build_spec_json(&sa_full_lto, a);
+    let sa_full_json = encoded(a, with alloc = a { encode_build_spec_json(&sa_full_lto) });
     assert_eq!(
         decode_build_spec_json(sa_full_json.as_str(), a).expect("rt standalone full json"),
         sa_full_lto
     );
-    let sa_full_tab = LinearGuard::new(with alloc = a { encode_build_spec_tab(&sa_full_lto) }, |text| text.drop_with(a));
+    let sa_full_tab = encoded(a, with alloc = a { encode_build_spec_tab(&sa_full_lto) });
     assert_eq!(
         decode_build_spec_tab(sa_full_tab.as_str(), a).expect("rt standalone full tab"),
         sa_full_lto
@@ -562,19 +586,15 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
     // 6. Standalone EmitMode JSON codec and CLI shorthand parser.
     assert_eq!(decode_emit_mode_json(r#""precompiled""#, a).expect("emit pre"), EmitMode::Precompiled);
     assert_eq!(
-        encode_emit_mode_json(
-            EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin },
-            a,
-        )
-        .as_str(),
+        encoded(a, with alloc = a {
+            encode_emit_mode_json(EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin })
+        }).as_str(),
         r#"{"kind":"standalone","link":"full","lto":"thin"}"#
     );
     assert_eq!(
-        encode_emit_mode_json(
-            EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Full },
-            a,
-        )
-        .as_str(),
+        encoded(a, with alloc = a {
+            encode_emit_mode_json(EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Full })
+        }).as_str(),
         r#"{"kind":"standalone","link":"full","lto":"full"}"#
     );
     assert_eq!(
@@ -605,10 +625,10 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
     assert!(argv.iter().map(|s| s.as_str()).eq(expected), "expected {expected:?}, got {argv:?}");
 
     // 8. BuildSpec -> Request uses Target::Packages for multi-crate batches.
-    let req = pre.to_request_in(a);
+    let req = pre.to_request_in(a).expect("build request");
     match &req {
         Request::Build { target, mode, .. } => {
-            assert_eq!(target, &Target::packages(&["blaze-api", "blaze-repl"], a));
+            assert_eq!(target, &Target::packages(["blaze-api", "blaze-repl"].into_iter(), a).expect("packages"));
             assert_eq!(*mode, CompileMode::Jit { eager: true });
         }
         Request::Check { .. } | Request::Run { .. } | Request::Test { .. } | Request::Why { .. } => {
@@ -633,11 +653,11 @@ fn build_packages_obey_request_wire_invariants_without_reordering() {
     assert!(matches!(shape, Shape::Invalid { .. }));
 
     let mut spec = decode_build_spec_json(r#"{"packages":["z","a","m"]}"#, a).expect("unique names");
-    let request = spec.to_request_in(a);
+    let request = spec.to_request_in(a).expect("build request");
     let json = round_trip_request(&request);
     assert!(json.as_str().contains(r#""names":["z","a","m"]"#));
     spec.packages.push(String::from_str_in("z", a));
-    assert!(spec.validate().is_err());
+    assert!(matches!(spec.validate(), Err(("packages", _))));
 }
 
 #[test]
@@ -789,8 +809,8 @@ fn typed_target_count_survives_cli_expansion() {
         r#"{"targets":["native"],"emit":"bundle","out":"app"}"#, a,
     ).expect("one target");
     spec.targets[0] = String::from_str_in("native,aarch64-unknown-linux-gnu", a);
-    assert!(spec.validate().is_err());
-    let tab = LinearGuard::new(with alloc = a { encode_build_spec_tab(&spec) }, |text| text.drop_with(a));
+    assert!(matches!(spec.validate(), Err(("targets", _))));
+    let tab = encoded(a, with alloc = a { encode_build_spec_tab(&spec) });
     match decode_build_spec_tab(tab.as_str(), a).expect_err("packed targets in TAB") {
         crate::ApiTabDecodeError::Schema(e) => assert_eq!(e.path.as_str(), "targets[0]"),
         crate::ApiTabDecodeError::Syntax(e) => panic!("unexpected TAB syntax error: {e}"),
@@ -836,7 +856,7 @@ fn test_filter_cannot_change_harness_behavior() {
     assert_eq!(argv[2].as_str(), "--");
     assert_eq!(argv[3].as_str(), "suite::a-b");
     spec.filter = Some(String::from_str_in("--ignored", a));
-    let tab = LinearGuard::new(with alloc = a { encode_test_spec_tab(&spec) }, |text| text.drop_with(a));
+    let tab = encoded(a, with alloc = a { encode_test_spec_tab(&spec) });
     let err = decode_test_spec_tab(tab.as_str(), a).expect_err("TAB harness option");
     match err {
         crate::ApiTabDecodeError::Schema(e) => assert_eq!(e.path.as_str(), "filter"),
@@ -856,9 +876,9 @@ fn test_check_and_run_specs_round_trip_and_validate() {
     assert_eq!(test_spec.filter.as_ref().map(|s| s.as_str()), Some("dst"));
     assert_eq!(test_spec.workers, Some(4));
     assert_eq!(test_spec.fail_fast, Some(true));
-    let json = encode_test_spec_json(&test_spec, a);
+    let json = encoded(a, with alloc = a { encode_test_spec_json(&test_spec) });
     assert_eq!(decode_test_spec_json(json.as_str(), a).expect("rt test json"), test_spec);
-    let tab = LinearGuard::new(with alloc = a { encode_test_spec_tab(&test_spec) }, |text| text.drop_with(a));
+    let tab = encoded(a, with alloc = a { encode_test_spec_tab(&test_spec) });
     assert_eq!(decode_test_spec_tab(tab.as_str(), a).expect("rt test tab"), test_spec);
 
     let check_spec: CheckSpec<_> = decode_check_spec_json(
@@ -866,7 +886,7 @@ fn test_check_and_run_specs_round_trip_and_validate() {
         a,
     )
     .expect("check spec");
-    let check_json = encode_check_spec_json(&check_spec, a);
+    let check_json = encoded(a, with alloc = a { encode_check_spec_json(&check_spec) });
     assert_eq!(decode_check_spec_json(check_json.as_str(), a).expect("rt check"), check_spec);
 
     let run_spec: RunSpec<_> = decode_run_spec_json(
@@ -874,7 +894,7 @@ fn test_check_and_run_specs_round_trip_and_validate() {
         a,
     )
     .expect("run spec");
-    let run_json = encode_run_spec_json(&run_spec, a);
+    let run_json = encoded(a, with alloc = a { encode_run_spec_json(&run_spec) });
     assert_eq!(decode_run_spec_json(run_json.as_str(), a).expect("rt run"), run_spec);
 
     // Unknown field on TestSpec refused.
@@ -927,12 +947,12 @@ fn check_spec_certify_and_cfg_matrix_defaults_codecs_and_argv() {
     assert!(opt_in.certify);
     assert_eq!(opt_in.matrix, CfgMatrixMode::AllCfgs);
 
-    let json = encode_check_spec_json(&opt_in, a);
+    let json = encoded(a, with alloc = a { encode_check_spec_json(&opt_in) });
     assert!(json.as_str().contains(r#""certify":true"#));
     assert!(json.as_str().contains(r#""matrix":"all_cfgs""#));
     assert_eq!(decode_check_spec_json(json.as_str(), a).expect("rt json"), opt_in);
 
-    let tab = LinearGuard::new(with alloc = a { encode_check_spec_tab(&opt_in) }, |text| text.drop_with(a));
+    let tab = encoded(a, with alloc = a { encode_check_spec_tab(&opt_in) });
     assert_eq!(decode_check_spec_tab(tab.as_str(), a).expect("rt tab"), opt_in);
 
     let argv = opt_in.to_cli_argv_in(a);

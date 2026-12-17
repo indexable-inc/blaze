@@ -1315,7 +1315,7 @@ pub(crate) fn to_csv_string<'a>(
     with alloc = alloc {
         let mut buffer = Scoped::new(String::new(), alloc);
         let mut out = BoundedWriter(&mut buffer);
-        let too_large = |_: core::fmt::Error| budget_err(span, "formatted output exceeds byte limit", alloc);
+        let too_large = |core::fmt::Error| budget_err(span, "formatted output exceeds byte limit", alloc);
         match val {
             Value::Table(t) => {
                 for (c, element) in t.columns.iter().enumerate() {
@@ -1396,7 +1396,7 @@ pub(crate) fn to_text_string<'a>(
     with alloc = alloc {
         let mut buffer = Scoped::new(String::new(), alloc);
         let mut out = BoundedWriter(&mut buffer);
-        let too_large = |_: core::fmt::Error| budget_err(span, "formatted output exceeds byte limit", alloc);
+        let too_large = |core::fmt::Error| budget_err(span, "formatted output exceeds byte limit", alloc);
         match val {
             Value::Table(t) => {
                 for (c, element) in t.columns.iter().enumerate() {
@@ -1603,7 +1603,7 @@ pub(crate) fn require_string<'a>(
                 let mut out = Scoped::new(String::new(), alloc);
                 for (i, m) in path.iter().enumerate() {
                     let mut writer = BoundedWriter(&mut out);
-                    let too_long = |_: core::fmt::Error| budget_err(span, "cell path exceeds byte limit", alloc);
+                    let too_long = |core::fmt::Error| budget_err(span, "cell path exceeds byte limit", alloc);
                     if i > 0 {
                         writer.write_char('.').map_err(too_long)?;
                     }
@@ -1987,8 +1987,9 @@ fn builtin_tree<'a>(
             | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
             | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => require_int(&val, "depth", span, alloc).map_err(Control::Error)?,
         };
-        usize::try_from(n.clamp(TREE_MIN_DEPTH, TREE_MAX_DEPTH))
-            .map_err(|_| type_err("tree depth out of range", span, alloc))?
+        Control::integer(
+            n.clamp(TREE_MIN_DEPTH, TREE_MAX_DEPTH), ErrorKind::Type, "tree depth out of range", span, alloc,
+        )?
     } else if args.has_flag("depth", "L") {
         return Err(arity_err("tree", "`-L`/`--depth` requires an integer depth", span, alloc));
     } else {
@@ -2113,7 +2114,7 @@ fn tree_walk<'a>(
             Value::string(type_str, alloc),
             Value::string(rel.as_str(), alloc),
             Value::string(prefix.as_str(), alloc),
-            Value::Int(i64::try_from(depth).map_err(|_| type_err("tree depth out of range", ctx.span, alloc))?),
+            Value::Int(Control::integer(depth, ErrorKind::Type, "tree depth out of range", ctx.span, alloc)?),
         ];
         ctx.table.push_row_values(&row);
 
@@ -2811,14 +2812,9 @@ fn builtin_select<'a>(
                 let mut out = t.empty_like();
                 for (v, s) in args.pos.iter() {
                     let idx = require_int(v, "index", *s, alloc).map_err(Control::Error)?;
-                    let index = usize::try_from(idx).map_err(|_| {
-                        Control::Error(ShellError::new(
-                            ErrorKind::IndexOutOfBounds,
-                            *s,
-                            "row index out of bounds",
-                            alloc,
-                        ))
-                    })?;
+                    let index: usize = Control::integer(
+                        idx, ErrorKind::IndexOutOfBounds, "row index out of bounds", *s, alloc,
+                    )?;
                     let rec = t.require_row(index, *s).map_err(Control::Error)?;
                     out.try_push_record(&rec, span).map_err(Control::Error)?;
                 }
@@ -2828,7 +2824,9 @@ fn builtin_select<'a>(
                 let mut out = PVec::new(alloc);
                 for (v, s) in args.pos.iter() {
                     let idx = require_int(v, "index", *s, alloc).map_err(Control::Error)?;
-                    let index = usize::try_from(idx).map_err(|_| list_index_err(*s, alloc))?;
+                    let index: usize = Control::integer(
+                        idx, ErrorKind::IndexOutOfBounds, "list index out of bounds", *s, alloc,
+                    )?;
                     let item = items.get(index).ok_or_else(|| list_index_err(*s, alloc))?;
                     out.push(item.share());
                 }
@@ -3859,9 +3857,7 @@ fn builtin_length<'a>(
         input
     };
     let length = |n: usize| {
-        i64::try_from(n).map(Value::Int).map_err(|_| {
-            Control::Error(ShellError::new(ErrorKind::Overflow, span, "length exceeds i64", alloc))
-        })
+        Control::integer(n, ErrorKind::Overflow, "length exceeds i64", span, alloc).map(Value::Int)
     };
     match input {
         Value::Table(t) => length(t.nrows()),
@@ -3900,9 +3896,7 @@ fn builtin_length<'a>(
                 let span_len = i128::from(r.start) - i128::from(end) + if r.inclusive { 0 } else { -1 };
                 span_len / -i128::from(r.step) + 1
             };
-            i64::try_from(count).map(Value::Int).map_err(|_| {
-                Control::Error(ShellError::new(ErrorKind::Overflow, span, "range length exceeds i64", alloc))
-            })
+            Control::integer(count, ErrorKind::Overflow, "range length exceeds i64", span, alloc).map(Value::Int)
         }
         Value::Nothing => Ok(Value::Int(0)),
         other @ (Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Path { .. }
@@ -4103,20 +4097,22 @@ fn builtin_enumerate<'a>(
 ) -> Result<Value<'a>, Control<'a>> {
     let alloc = eval.alloc();
     let mut table = Table::from_col_names(&["index", "item"], alloc);
+    let index_value = |index: usize| {
+        Control::integer(index, ErrorKind::IndexOutOfBounds, "enumeration index exceeds i64", span, alloc)
+            .map(Value::Int)
+    };
     match input {
         Value::List(items) => {
             eval.charge_cells(2, items.len(), span)?;
             for (i, element) in items.iter().enumerate() {
-                let index = i64::try_from(i).map_err(|_| list_index_err(span, alloc))?;
-                table.push_row_values(&[Value::Int(index), element.share()]);
+                table.push_row_values(&[index_value(i)?, element.share()]);
             }
             Ok(Value::Table(table))
         }
         Value::Table(t) => {
             eval.charge_cells(t.ncols().saturating_add(2), t.nrows(), span)?;
             for r in 0..t.nrows() {
-                let index = i64::try_from(r).map_err(|_| list_index_err(span, alloc))?;
-                table.push_row_values(&[Value::Int(index), Value::Record(t.require_row(r, span).map_err(Control::Error)?)]);
+                table.push_row_values(&[index_value(r)?, Value::Record(t.require_row(r, span).map_err(Control::Error)?)]);
             }
             Ok(Value::Table(table))
         }
@@ -4124,8 +4120,7 @@ fn builtin_enumerate<'a>(
             let items = r.collect_bounded(crate::MAX_ITEMS / 2, alloc).map_err(Control::Error)?;
             eval.charge_cells(2, items.len(), span)?;
             for (i, element) in items.iter().enumerate() {
-                let index = i64::try_from(i).map_err(|_| list_index_err(span, alloc))?;
-                table.push_row_values(&[Value::Int(index), element.share()]);
+                table.push_row_values(&[index_value(i)?, element.share()]);
             }
             Ok(Value::Table(table))
         }
@@ -4956,15 +4951,11 @@ fn builtin_math<'a>(
     };
 
     let mean = |total: i128, count: usize| -> Result<i64, Control<'a>> {
-        let n = i128::try_from(count).map_err(|_| {
-            Control::Error(ShellError::new(ErrorKind::Overflow, span, "mean count too large", alloc))
-        })?;
+        let n: i128 = Control::integer(count, ErrorKind::Overflow, "mean count too large", span, alloc)?;
         let avg = total.checked_div(n).ok_or_else(|| {
             Control::Error(ShellError::new(ErrorKind::DivisionByZero, span, "empty mean", alloc))
         })?;
-        i64::try_from(avg).map_err(|_| {
-            Control::Error(ShellError::new(ErrorKind::Overflow, span, "integer mean overflow", alloc))
-        })
+        Control::integer(avg, ErrorKind::Overflow, "integer mean overflow", span, alloc)
     };
     match sub {
         "sum" => {
@@ -4982,9 +4973,7 @@ fn builtin_math<'a>(
                         };
                         total += i128::from(*n);
                     }
-                    let total = i64::try_from(total).map_err(|_| {
-                        Control::Error(ShellError::new(ErrorKind::Overflow, span, "overflow in `math sum`", alloc))
-                    })?;
+                    let total: i64 = Control::integer(total, ErrorKind::Overflow, "overflow in `math sum`", span, alloc)?;
                     if matches!(first, Value::Size(_)) {
                         Ok(Value::Size(Bytes(total)))
                     } else {
@@ -5023,9 +5012,7 @@ fn builtin_math<'a>(
                     if is_float {
                         Ok(Value::Float(float_sum))
                     } else {
-                        i64::try_from(int_sum).map(Value::Int).map_err(|_| {
-                            Control::Error(ShellError::new(ErrorKind::Overflow, span, "overflow in `math sum`", alloc))
-                        })
+                        Control::integer(int_sum, ErrorKind::Overflow, "overflow in `math sum`", span, alloc).map(Value::Int)
                     }
                 }
                 Value::Nothing | Value::Bool(_) | Value::String(_) | Value::Path { .. }
@@ -5277,16 +5264,14 @@ fn builtin_str<'a>(
             };
             let items = iter_to_pvec(eval, input, span)?;
             let mut out = Scoped::new(String::new(), alloc);
+            let mut writer = BoundedWriter(&mut out);
+            let too_large = |core::fmt::Error| Control::Error(budget_err(span, "joined string exceeds byte limit", alloc));
             for (i, element) in items.iter().enumerate() {
                 eval.charge(1, span)?;
                 if i > 0 {
-                    BoundedWriter(&mut out).write_str(sep.as_str()).map_err(|_| {
-                        Control::Error(budget_err(span, "joined string exceeds byte limit", alloc))
-                    })?;
+                    writer.write_str(sep.as_str()).map_err(too_large)?;
                 }
-                element.format_cell(&mut BoundedWriter(&mut out)).map_err(|_| {
-                    Control::Error(budget_err(span, "joined string exceeds byte limit", alloc))
-                })?;
+                element.format_cell(&mut writer).map_err(too_large)?;
             }
             Ok(Value::string(out.as_str(), alloc))
         }
@@ -6365,7 +6350,7 @@ fn builtin_freq<'a>(
     let mut counts = Scoped::new(Vec::new(), alloc);
     for (index, entry) in entries.iter().enumerate() {
         let mut label = Scoped::new(String::new(), alloc);
-        entry.value.format_cell(&mut BoundedWriter(&mut label)).map_err(|_| {
+        entry.value.format_cell(&mut BoundedWriter(&mut label)).map_err(|core::fmt::Error| {
             Control::Error(budget_err(span, "frequency label exceeds byte limit", alloc))
         })?;
         counts.push((index, label, entry.count));
@@ -6413,6 +6398,7 @@ fn builtin_find<'a>(
         input
     };
     let mut cell_buf = Scoped::new(String::new(), alloc);
+    let too_large = |core::fmt::Error| Control::Error(budget_err(span, "search cell exceeds byte limit", alloc));
     match input {
         Value::Table(t) => {
             let mut out = t.empty_like();
@@ -6422,9 +6408,7 @@ fn builtin_find<'a>(
                 for c in 0..t.ncols() {
                     cell_buf.clear();
                     if let Some(v) = t.cell(r, c) {
-                        v.format_cell(&mut BoundedWriter(&mut cell_buf)).map_err(|_| {
-                            Control::Error(budget_err(span, "search cell exceeds byte limit", alloc))
-                        })?;
+                        v.format_cell(&mut BoundedWriter(&mut cell_buf)).map_err(too_large)?;
                         if contains_ci(cell_buf.as_str(), needle_lower.as_str(), alloc) {
                             matched = true;
                             break;
@@ -6442,9 +6426,7 @@ fn builtin_find<'a>(
             for v in items.iter() {
                 eval.charge(1, span)?;
                 cell_buf.clear();
-                v.format_cell(&mut BoundedWriter(&mut cell_buf)).map_err(|_| {
-                    Control::Error(budget_err(span, "search cell exceeds byte limit", alloc))
-                })?;
+                v.format_cell(&mut BoundedWriter(&mut cell_buf)).map_err(too_large)?;
                 if contains_ci(cell_buf.as_str(), needle_lower.as_str(), alloc) {
                     out.push(v.share());
                 }
@@ -6456,9 +6438,7 @@ fn builtin_find<'a>(
             for (k, v) in r.iter() {
                 eval.charge(1, span)?;
                 cell_buf.clear();
-                v.format_cell(&mut BoundedWriter(&mut cell_buf)).map_err(|_| {
-                    Control::Error(budget_err(span, "search cell exceeds byte limit", alloc))
-                })?;
+                v.format_cell(&mut BoundedWriter(&mut cell_buf)).map_err(too_large)?;
                 if contains_ci(k, needle_lower.as_str(), alloc)
                     || contains_ci(cell_buf.as_str(), needle_lower.as_str(), alloc)
                 {
@@ -6535,7 +6515,7 @@ fn builtin_print<'a>(
     eval.emit_stream(|| {
         let mut text = Scoped::new(String::new(), alloc);
         let mut out = BoundedWriter(&mut text);
-        let too_large = |_: core::fmt::Error| {
+        let too_large = |core::fmt::Error| {
             Control::Error(budget_err(span, "print output exceeds byte limit", alloc))
         };
         if args.pos.is_empty() {
@@ -6594,14 +6574,14 @@ fn builtin_help<'a>(
     }
 
     let mut name = Scoped::new(String::new(), alloc);
+    let mut writer = BoundedWriter(&mut name);
+    let too_large = |core::fmt::Error| Control::Error(budget_err(span, "command name exceeds byte limit", alloc));
     for (i, (v, s)) in args.pos.iter().enumerate() {
         let w = require_string(v, "command", *s, alloc).map_err(Control::Error)?;
         if i > 0 {
-            name.push(' ');
+            writer.write_char(' ').map_err(too_large)?;
         }
-        BoundedWriter(&mut name).write_str(w.as_str()).map_err(|_| {
-            Control::Error(budget_err(span, "command name exceeds byte limit", alloc))
-        })?;
+        writer.write_str(w.as_str()).map_err(too_large)?;
     }
 
     if let Some(spec) = find_spec(name.as_str()) {
