@@ -65,6 +65,7 @@
     "H267 static audit verified source-ordered rule ties, scoped TOML extraction into a fresh configuration and no targeted Stage-0 traps, including inline tests.",
     "H302 static review verified checked deadline conversion.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
-    "H342 static audit confirmed cap vectors and strings throughout. UserConfig guards the tree and drops nested elements with the original allocator."
+    "H342 static audit confirmed cap vectors and strings throughout. UserConfig guards the tree and drops nested elements with the original allocator.",
+    "H361 static audit. Configuration parsing and resolution contain no macro definitions, allow attributes or ignored let bindings. No source change needed."
   ]
 }

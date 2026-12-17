@@ -169,22 +169,9 @@ pub(crate) fn compact<'a, T: DropWith<Alloc<'a>>>(
     }
 }
 
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
+pub(super) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return false;
-    }
-    for win in h.windows(n.len()) {
-        if win
-            .iter()
-            .zip(n.iter())
-            .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
-        {
-            return true;
-        }
-    }
-    false
+    !n.is_empty() && haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn is_section_header(trimmed: &str) -> bool {

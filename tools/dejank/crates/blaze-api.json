@@ -60,6 +60,16 @@
         "crates/blaze-api/src/build_spec.rs",
         "crates/blaze-api/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H361",
+      "severity": "P2",
+      "summary": "Remove the unused reverse compile-mode conversion and duplicate request tags.",
+      "mechanism": "Encode cmd through Request::cmd_str and share the identical Check and Test payload path while preserving field order.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -77,6 +87,7 @@
     "H267 verified deterministic JSON and TAB encoding, ordered argument lists and local decoding state. No unordered output, persistent mutations or targeted Stage-0 traps found.",
     "H302 capped initial allocations, checked decimal formatting and removed panic paths in JSON and TAB codecs.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
-    "H342 static audit preserved public request, response, spec, argv and wire types. Scoped scratch is guarded on success and duplicate-name rejection."
+    "H342 static audit preserved public request, response, spec, argv and wire types. Scoped scratch is guarded on success and duplicate-name rejection.",
+    "H361 static audit. No macro definitions, allow attributes or ignored let bindings. Repository search found no callers of EmitMode::from_compile_mode. The forward conversion is still used."
   ]
 }

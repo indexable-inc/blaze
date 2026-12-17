@@ -771,25 +771,20 @@ mod imp {
                                     break;
                                 }
                             }
+                            // Wait for the presentation timestamp or shutdown, even on spurious wakes.
+                            let now = Instant::now();
+                            if next_deadline > now {
+                                let Ok((ready, _)) = cv.wait_timeout_while(g, next_deadline - now, |s| !s.stop) else {
+                                    break;
+                                };
+                                g = ready;
+                            }
                             if g.stop {
                                 break;
                             }
                             if let Some(recycled) = g.recycle_buf.take().filter(|b| b.len() == frame_bytes) {
                                 work_buf = recycled;
                             }
-                        }
-
-                        // Wait until this frame's exact `stts` presentation timestamp.
-                        let now = Instant::now();
-                        if next_deadline > now {
-                            let wait = next_deadline - now;
-                            let (lock, cv) = &*t_shared;
-                            if let Ok(g) = lock.lock() {
-                                let _ = cv.wait_timeout(g, wait);
-                            }
-                        }
-                        if t_shared.0.lock().map_or(true, |g| g.stop) {
-                            break;
                         }
 
                         let Some(sample) = seq.samples.get(idx) else {

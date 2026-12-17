@@ -104,6 +104,15 @@
         "crates/blaze-ctx/src/search.rs",
         "crates/blaze-ctx/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H361",
+      "severity": "P2",
+      "summary": "Handle optional manifest metadata and consolidate sorted text extraction.",
+      "mechanism": "Return the package name from the bounded TOML callback and allocate the directory name only when needed. Share the capped ordered drain across seven index fields and collections.",
+      "files": [
+        "crates/blaze-ctx/src/tree.rs"
+      ]
     }
   ],
   "open": [
@@ -134,6 +143,7 @@
     "H267 verified ordered maps, total score comparisons with stable tie-breakers and H244 Stage-0 compatibility. Cache publication now rejects duplicate node IDs before replacement.",
     "H302 static review verified checked cache and source access, direct candidate references and bounded reservations.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
-    "H342 static audit retained the public extract_trigrams set and blaze_data map keys and byte vectors. Private trees use guarded cap containers."
+    "H342 static audit retained the public extract_trigrams set and blaze_data map keys and byte vectors. Private trees use guarded cap containers.",
+    "H361 static audit. No macro definitions or allow attributes. Incomplete manifests retain the directory identity and source indexing. Only parsed metadata can override the name."
   ]
 }

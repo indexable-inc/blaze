@@ -1333,7 +1333,7 @@ impl GitStatusWorker {
         let res_bg = Arc::clone(&result);
         let flag_bg = Arc::clone(&has_update);
 
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("blaze-git-status".to_owned())
             .spawn(move || {
                 loop {
@@ -1361,8 +1361,14 @@ impl GitStatusWorker {
                         }
                     }
                 }
-            })
-            .ok();
+            }) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "blaze-shell: cannot start git status worker: {error}");
+                None
+            }
+        };
 
         Self { req, result, has_update, handle }
     }
@@ -1393,7 +1399,10 @@ impl Drop for GitStatusWorker {
             cvar.notify_all();
         }
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            if h.join().is_err() {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "blaze-shell: git status worker panicked");
+            }
         }
     }
 }

@@ -9,7 +9,6 @@
 
 use crate::{CaptureLimit, capture_command};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -476,34 +475,11 @@ fn fetch_avatar_bg(
         } else {
             format!("{url}?s=64")
         };
-        let _ = fs::create_dir_all(cache_dir);
-        let tmp_path = cache_dir.join(format!("{key}.img.tmp"));
         let final_path = cache_dir.join(format!("{key}.img"));
-        let mut command = Command::new("curl");
-        command
-            .args([
-                "-fsSL",
-                "--globoff",
-                "--max-time",
-                "5",
-                "--max-filesize",
-                "2097152",
-                "--connect-timeout",
-                "3",
-                "-A",
-                "blaze-shell",
-                "-o",
-            ])
-            .arg(&tmp_path)
-            .arg(&sized_url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let ok = crate::run_to_exit(&mut command).is_ok_and(|s| s.success());
-        if ok && verify_image_magic(&tmp_path) && fs::rename(&tmp_path, &final_path).is_ok() {
+        let mut cmd = Command::new("curl");
+        cmd.args(["--max-time", "5", "-A", "blaze-shell"]);
+        if crate::remote_driver::cache_avatar(cmd, &sized_url, &final_path, verify_image_magic) {
             status = AvatarCacheStatus::Ok;
-        } else {
-            let _ = fs::remove_file(&tmp_path);
         }
     }
 
@@ -610,15 +586,8 @@ fn avatar_fields_are_decoded_from_the_top_level_author_only() {
 
 /// Verify downloaded bytes start with a valid raster image header (PNG, JPEG, GIF, WebP) so an
 /// HTML rate-limit / 404 page never poisons the local disk cache.
-fn verify_image_magic(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut bytes = [0u8; 64];
-    if !file.metadata().is_ok_and(|m| (64..=2 * 1024 * 1024).contains(&m.len()))
-        || file.read_exact(&mut bytes).is_err()
-    {
+fn verify_image_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 {
         return false;
     }
     let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);

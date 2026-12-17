@@ -88,6 +88,7 @@
     "H267 fixed report ties and reviewed perf error cleanup and Stage-0 calls. Live bounded tallies retain their documented order-dependent eviction policy.",
     "H302 checked counter, report and OS buffer access and bounded conversions of OS readings.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
-    "H342 removed test casts and found no stored-allocator containers. The formatter's checked conversion to u16 always fits because decimal groups are below 1000."
+    "H342 removed test casts and found no stored-allocator containers. The formatter's checked conversion to u16 always fits because decimal groups are below 1000.",
+    "H361 static audit. No macro definitions or allow attributes. The testing-only atomic fetch_update closure always returns Some, so contention retries and only the prior state is discarded."
   ]
 }

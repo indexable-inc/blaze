@@ -227,18 +227,6 @@ impl EmitMode {
             Self::Standalone { .. } => CompileMode::ExperimentalAot { opt_all },
         }
     }
-
-    /// Lift a [`CompileMode`] into canonical [`EmitMode`].
-    pub const fn from_compile_mode(mode: CompileMode, profile: Profile) -> Self {
-        match mode {
-            CompileMode::Jit { eager: false } => Self::Jit,
-            CompileMode::Jit { eager: true } => Self::Precompiled,
-            CompileMode::ExperimentalAot { .. } => Self::Standalone {
-                link: LinkMode::default_for_profile(profile),
-                lto: LtoMode::Thin,
-            },
-        }
-    }
 }
 
 impl fmt::Display for EmitMode {

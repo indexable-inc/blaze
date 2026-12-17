@@ -76,12 +76,20 @@ impl FrecencyStore {
 
         let dir = PathBuf::from(home).join(".local/share/blaze-shell");
         let path = dir.join("zoxide.jsonl");
-        let _ = fs::create_dir_all(&dir);
-        if let Ok(raw) = crate::prompt::read_text_limited(&path, 32 * 1024 * 1024) {
-            for line in raw.lines() {
-                if let Some(entry) = parse_jsonl(line) {
-                    self.join_entry(entry);
+        if let Err(error) = fs::create_dir_all(&dir) {
+            let _ = writeln!(std::io::stderr(), "blaze-shell: cannot create {}: {error}", dir.display());
+        }
+        match crate::prompt::read_text_limited(&path, 32 * 1024 * 1024) {
+            Ok(raw) => {
+                for line in raw.lines() {
+                    if let Some(entry) = parse_jsonl(line) {
+                        self.join_entry(entry);
+                    }
                 }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "blaze-shell: cannot read {}: {error}", path.display());
             }
         }
         self.store_file = Some(path);

@@ -10,6 +10,8 @@ use core::fmt;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear, take_option};
 
+use crate::help_parser::contains_ascii_ci;
+
 /// Structured representation of a parsed CLI `--help` or `man` page.
 pub struct HelpDoc<'a> {
     // The shell caches this document beyond the parser's allocation scope.
@@ -190,15 +192,6 @@ fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
     let h = haystack.as_bytes();
     let p = prefix.as_bytes();
     h.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p))
-}
-
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// True when `cmd_source` is a direct help/man invocation (not piped into another command).

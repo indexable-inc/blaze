@@ -6506,7 +6506,7 @@ mod tests {
         // 4. Piped `open Cargo.lock | .pack` parses the file on-the-fly (cached by mtime)
         // and auto-completes `.package.` -> `name`, `version`, `source`!
         let tmp_dir = std::env::temp_dir().join(format!("blaze-pipe-dot-{}", std::process::id()));
-        let _ = fs::create_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create pipe completion fixture");
         let lock_path = tmp_dir.join("Cargo.lock");
         fs::write(
             &lock_path,
@@ -6557,7 +6557,7 @@ mod tests {
     fn default_auto_open_ranks_data_files_exact_case_and_never_flashes_red() {
         let alloc = blaze_own::testing::heap().alloc();
         let tmp_dir = std::env::temp_dir().join(format!("blaze-ac-overhaul-{}", std::process::id()));
-        let _ = fs::create_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create auto-open fixture");
         fs::write(
             tmp_dir.join("Cargo.lock"),
             "version = 4\n\n[[package]]\nname = \"adler2\"\nversion = \"2.0.1\"\n",

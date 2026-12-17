@@ -625,13 +625,14 @@ fn folder_proc_worker_loop() {
 
             if state.folders.is_empty() {
                 let seq = state.wake_seq;
-                let Ok((mut state, _)) = watcher.wake.wait_timeout_while(
+                let Ok((awake, _)) = watcher.wake.wait_timeout_while(
                     state,
                     FOLDER_IDLE_WAIT,
                     |s| s.wake_seq == seq && s.folders.is_empty(),
                 ) else {
                     return;
                 };
+                state = awake;
                 let now = Instant::now();
                 state
                     .folders
@@ -639,22 +640,14 @@ fn folder_proc_worker_loop() {
                 if state.folders.is_empty() {
                     continue;
                 }
-                let list = state
-                    .folders
-                    .iter()
-                    .take(MAX_WATCHED_FOLDERS)
-                    .map(|(k, v)| (k.clone(), v.pane_roots.clone()))
-                    .collect();
-                (list, state.wake_seq)
-            } else {
-                let list = state
-                    .folders
-                    .iter()
-                    .take(MAX_WATCHED_FOLDERS)
-                    .map(|(k, v)| (k.clone(), v.pane_roots.clone()))
-                    .collect();
-                (list, state.wake_seq)
             }
+            let list = state
+                .folders
+                .iter()
+                .take(MAX_WATCHED_FOLDERS)
+                .map(|(k, v)| (k.clone(), v.pane_roots.clone()))
+                .collect();
+            (list, state.wake_seq)
         };
 
         let raw = sample_snapshot(alloc);
@@ -722,12 +715,11 @@ fn folder_proc_worker_loop() {
         FOLDER_PROC_REVISION.fetch_add(1, Ordering::Release);
 
         // Sleep 1.4s between ticks, waking immediately if a brand-new folder is registered.
-        if let Ok(state) = watcher.watch.lock() {
-            let _ = watcher.wake.wait_timeout_while(
-                state,
-                FOLDER_SAMPLE_INTERVAL,
-                |s| s.wake_seq == observed_wake_seq,
-            );
+        let Ok(state) = watcher.watch.lock() else { return };
+        if watcher.wake.wait_timeout_while(state, FOLDER_SAMPLE_INTERVAL, |s| {
+            s.wake_seq == observed_wake_seq
+        }).is_err() {
+            return;
         }
     }
 }
@@ -829,8 +821,10 @@ mod macos {
         fn drop(&mut self) {
             if self.0 != 0 {
                 // SAFETY: `self.0` is an owned `io_object_t` handle from IOKit.
-                unsafe {
-                    let _ = IOObjectRelease(self.0);
+                let status = unsafe { IOObjectRelease(self.0) };
+                if status != 0 {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr(), "blaze-shell: IOObjectRelease({}) failed: {status}", self.0);
                 }
             }
         }

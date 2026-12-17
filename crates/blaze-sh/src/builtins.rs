@@ -1143,6 +1143,24 @@ pub(crate) fn to_toml_string<'a>(
     Ok(Scoped::new(with alloc = alloc { String::from_str(out.as_str()) }, alloc))
 }
 
+fn column_headers<'a>(
+    count: usize,
+    names: &[Scoped<'a, String>],
+) -> PVec<'a, ARc<'a, str>> using alloc: Alloc<'a> {
+    let mut headers = PVec::new(alloc);
+    for i in 0..count {
+        if let Some(name) = names.get(i) {
+            headers.push(Rc::from_str_in(name.as_str(), alloc));
+        } else {
+            let mut name = Scoped::new(String::new(), alloc);
+            // Scoped<String> appends infallibly, and only a usize is formatted.
+            let _ = write!(name, "column{i}");
+            headers.push(Rc::from_str_in(name.as_str(), alloc));
+        }
+    }
+    headers
+}
+
 /// RFC 4180 CSV parser into a columnar [`Table`].
 pub(crate) fn parse_csv<'a>(
     text: &str,
@@ -1231,13 +1249,7 @@ pub(crate) fn parse_csv<'a>(
 
         let (headers, data_start) = if no_headers {
             let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-            let mut h = PVec::new(alloc);
-            for i in 0..max_cols {
-                let mut cname = Scoped::new(String::new(), alloc);
-                let _ = write!(cname, "column{i}");
-                h.push(Rc::from_str_in(cname.as_str(), alloc));
-            }
-            (h, 0usize)
+            (column_headers(max_cols, &[]), 0usize)
         } else {
             let mut h = PVec::new(alloc);
             for cell in first_row.iter() {
@@ -2348,18 +2360,7 @@ fn builtin_save<'a>(
     };
 
     eval.charge_bytes(bytes.len(), span)?;
-    let ans = eval.request(Request::WriteFile { path, bytes, append }, span)?;
-    match ans {
-        Answer::Ok => Ok(Value::Nothing),
-        Answer::DirEntries(_) | Answer::Stat(_) | Answer::FileBytes(_) | Answer::ChangedDir(_)
-        | Answer::FoundPath(_) | Answer::Now(_) | Answer::Sys(_) | Answer::Processes(_)
-        | Answer::External(_) | Answer::Rust(_) | Answer::Forked(_) | Answer::Err(_) => Err(Control::Error(ShellError::new(
-            ErrorKind::Io,
-            span,
-            "unexpected host answer for `save`",
-            alloc,
-        ))),
-    }
+    request_ok(eval, Request::WriteFile { path, bytes, append }, span, "unexpected host answer for `save`")
 }
 
 #[derive(Clone, Copy)]
@@ -2392,14 +2393,17 @@ fn resolve_arg_path<'a>(
     Ok(path)
 }
 
-fn request_fs<'a>(
+const UNEXPECTED_FS_ANSWER: &str = "unexpected host answer for filesystem operation";
+
+fn request_ok<'a>(
     eval: &mut Evaluator<'a, '_>,
-    op: FsOp<'a>,
+    request: Request<'a>,
     span: Span,
+    unexpected: &str,
 ) -> Result<Value<'a>, Control<'a>> {
-    let Answer::Ok = eval.request(Request::FsOp(op), span)? else {
+    let Answer::Ok = eval.request(request, span)? else {
         return Err(Control::Error(ShellError::new(
-            ErrorKind::Io, span, "unexpected host answer for filesystem operation", eval.alloc(),
+            ErrorKind::Io, span, unexpected, eval.alloc(),
         )));
     };
     Ok(Value::Nothing)
@@ -2422,7 +2426,7 @@ fn request_paths<'a>(
     eval.check_request_batch(paths.len(), span)?;
     paths.reverse();
     while let Some((path, at)) = paths.pop() {
-        request_fs(eval, op(path), at)?;
+        request_ok(eval, Request::FsOp(op(path)), at, UNEXPECTED_FS_ANSWER)?;
     }
     Ok(Value::Nothing)
 }
@@ -2439,7 +2443,7 @@ fn builtin_cp<'a>(
     let recursive = args.has_flag("recursive", "r");
     let src = resolve_arg_path(eval, from, *from_span, PathRole::Other)?;
     let dst = resolve_arg_path(eval, to, *to_span, PathRole::Other)?;
-    request_fs(eval, FsOp::Cp { src, dst, recursive }, span)
+    request_ok(eval, Request::FsOp(FsOp::Cp { src, dst, recursive }), span, UNEXPECTED_FS_ANSWER)
 }
 
 fn builtin_mv<'a>(
@@ -2453,7 +2457,7 @@ fn builtin_mv<'a>(
     };
     let src = resolve_arg_path(eval, from, *from_span, PathRole::Removal)?;
     let dst = resolve_arg_path(eval, to, *to_span, PathRole::Other)?;
-    request_fs(eval, FsOp::Mv { src, dst }, span)
+    request_ok(eval, Request::FsOp(FsOp::Mv { src, dst }), span, UNEXPECTED_FS_ANSWER)
 }
 
 fn builtin_rm<'a>(
@@ -2537,8 +2541,7 @@ fn builtin_sleep<'a>(
             alloc,
         )));
     }
-    let _ = eval.request(Request::Sleep { duration }, span)?;
-    Ok(Value::Nothing)
+    request_ok(eval, Request::Sleep { duration }, span, "unexpected host answer for `sleep`")
 }
 
 fn builtin_which<'a>(
@@ -4167,16 +4170,7 @@ fn builtin_transpose<'a>(
         Value::Table(t) => {
             let total_cols = t.nrows().saturating_add(1);
             eval.charge_cells(total_cols, t.ncols().max(1), span)?;
-            let mut headers = PVec::new(alloc);
-            for i in 0..total_cols {
-                if let Some(custom) = custom_names.get(i) {
-                    headers.push(Rc::from_str_in(custom.as_str(), alloc));
-                } else {
-                    let mut cname = Scoped::new(String::new(), alloc);
-                    let _ = write!(cname, "column{i}");
-                    headers.push(Rc::from_str_in(cname.as_str(), alloc));
-                }
-            }
+            let headers = column_headers(total_cols, custom_names.as_slice());
             let mut out = Table::new(headers, alloc);
             for (c, element) in t.columns.iter().enumerate() {
                 let mut row = Scoped::new(Vec::with_capacity(total_cols.min(crate::MAX_ITEMS)), alloc);
@@ -5547,16 +5541,7 @@ fn builtin_split_column<'a>(
     }
 
     eval.charge_cells(max_cols, lines.len(), span)?;
-    let mut headers = PVec::new(alloc);
-    for i in 0..max_cols {
-        if let Some(c) = custom_cols.get(i) {
-            headers.push(Rc::from_str_in(c.as_str(), alloc));
-        } else {
-            let mut cname = Scoped::new(String::new(), alloc);
-            let _ = write!(cname, "column{i}");
-            headers.push(Rc::from_str_in(cname.as_str(), alloc));
-        }
-    }
+    let headers = column_headers(max_cols, custom_cols.as_slice());
     let mut table = Table::new(headers, alloc);
     for row in split_rows.iter() {
         table.push_row_values(row.as_slice());

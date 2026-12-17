@@ -1198,10 +1198,13 @@ fn run_child(
     if let (Some(input), Some(pipe)) = (stdin_bytes, stdin) {
         let mut pipe = RunPipe::new(pipe, &wake).map_err(spawn_error)?;
         let data = input.to_vec();
-        // A program that exits without reading its input closes the pipe: the write's error
-        // is that, and the program's outcome says how it ended.
+        // Early exit and run teardown both close the pipe. Report other write failures.
         thread::Builder::new().spawn(move || {
-            let _ = pipe.write_all(&data);
+            if let Err(error) = pipe.write_all(&data) {
+                if error.kind() != std::io::ErrorKind::BrokenPipe {
+                    let _ = writeln!(std::io::stderr(), "blaze-shell: writing stdin for PID {pid}: {error}");
+                }
+            }
         }).map_err(spawn_error)?;
     }
     let mut pipes_open = 0u8;
@@ -2114,7 +2117,7 @@ mod tests {
         run_fs_op(&op_dir_perm, cwd, "").expect("-r -P must remove dir");
         assert!(!sub.exists());
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove host test directory");
     }
 
     #[test]
@@ -2134,7 +2137,7 @@ mod tests {
         run_fs_op(&op, cwd, "").expect("permanent rm must succeed");
         assert!(!file.exists());
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove host test directory");
     }
 
     #[cfg(target_os = "macos")]
@@ -2154,10 +2157,10 @@ mod tests {
                 trashed_path.display()
             );
             // Clean up test file from Trash so unit tests leave no clutter.
-            let _ = fs::remove_file(trashed_path);
+            fs::remove_file(trashed_path).expect("remove test file from Trash");
         }
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove host test directory");
     }
 
     #[test]
@@ -2243,7 +2246,7 @@ mod tests {
             .expect("git log should return rich table");
         assert!(matches!(log_tbl, blaze_sh::Value::Table(t) if t.nrows == 1));
 
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove host test directory");
     }
 
     /// `sh -c <script>` as a command for [`run_child`].
@@ -2327,7 +2330,7 @@ mod tests {
         assert_eq!(run.end.outcome, ExternalOutcome::Exited(0));
         assert_eq!(text_of(&run, OutputStream::Stdout), "one\ntwo\n");
         assert_eq!(watch.pid(), None, "the watch lets go of the pid when the run ends");
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove host test directory");
     }
 
     #[test]

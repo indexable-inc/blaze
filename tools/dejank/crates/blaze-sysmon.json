@@ -67,6 +67,7 @@
     "H267 verified ordered snapshot maps, total float comparisons and PID tie-breaks in process and folder views. No fallible I/O state or targeted Stage-0 traps found.",
     "H302 checked history, ancestry and process tree access, capped initial allocations and bounded metric conversions.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
-    "H342 verified cap vectors, strings and tree teardown statically. The previous-process map retains the engine allocator across calls for updates and teardown."
+    "H342 verified cap vectors, strings and tree teardown statically. The previous-process map retains the engine allocator across calls for updates and teardown.",
+    "H361 static audit. No macro definitions, allow attributes or ignored let bindings in the monitor core. Platform wait handling belongs to the shell driver."
   ]
 }

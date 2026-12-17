@@ -1359,7 +1359,6 @@ fn layout_starship_line(
     let tool_s = m.icon_md();
 
     // Consistent calm capsule styling across both live & past prompts (never flashes/dims on Enter!).
-    let _ = is_live;
     let (cap_bg, cap_bd, sep_col, dir_col, meta_col, icon_alpha) = (
         theme::BG_SURFACE,
         theme::LINE,
@@ -5134,7 +5133,6 @@ fn layout_command_output(
             if is_err || crate::diag_view::looks_like_diagnostic_output(&group, out.exit_code) {
                 li = end;
                 let right_reserve = if row_idx == 0 { pill_w + 14.0 } else { 0.0 };
-                let card_y0 = cur_y;
                 let h = crate::diag_view::layout_stderr_diagnostic_group(
                     scene,
                     &group,
@@ -5148,8 +5146,6 @@ fn layout_command_output(
                 );
                 cur_y += h + 4.0;
                 row_idx += li - group_start;
-                let at_lbl = format_duration_ns((*at_ns).max(0).unsigned_abs());
-                let _ = (card_y0, at_lbl);
                 continue;
             }
         }
