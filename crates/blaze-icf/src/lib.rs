@@ -874,7 +874,7 @@ fn discover_param_groups(
             && member.record.code().len() > thunk_bytes
             && pinned_symbols.binary_search(&member.symbol).is_err())
     };
-    let mut signatures = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut signatures = LinearGuard::new(CapVec::<(u32, Digest, u32)>::new(), move |v| v.drop_with(alloc));
     for bucket in runs(structures, |a, b| a.hash == b.hash) {
         let mut add_group = |pos, diff_reloc_idx, member_count: u32| -> Result<(), FoldError> {
             let merged = member_count - 1;

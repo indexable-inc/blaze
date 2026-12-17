@@ -149,8 +149,8 @@ const fn tail_word(mut rest: &[u8]) -> u64 {
 pub const fn name_hash(bytes: &[u8]) -> u64 {
     let mut h = name_hash_start(bytes.len());
     let mut rest = bytes;
-    while let &[a, b, c, d, e, f, g, last, ref tail @ ..] = rest {
-        h = name_hash_word(h, u64::from_le_bytes([a, b, c, d, e, f, g, last]));
+    while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
+        h = name_hash_word(h, u64::from_le_bytes(*chunk));
         rest = tail;
     }
     if !rest.is_empty() {
@@ -164,8 +164,8 @@ pub const fn name_hash(bytes: &[u8]) -> u64 {
 pub const fn hash(bytes: &[u8], seed: u64) -> u64 {
     let mut h = seed ^ K0;
     let mut rest = bytes;
-    while let &[a, b, c, d, e, f, g, last, ref tail @ ..] = rest {
-        h = fold(h ^ u64::from_le_bytes([a, b, c, d, e, f, g, last]), K1);
+    while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
+        h = fold(h ^ u64::from_le_bytes(*chunk), K1);
         rest = tail;
     }
     fold(fold(h ^ tail_word(rest), K1) ^ wide_word(bytes.len()), K2)

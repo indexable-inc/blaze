@@ -75,9 +75,9 @@ fn low_u16(word: u32) -> u16 {
 /// Borrow a complete fixed-width prefix, leaving short input to the scalar path.
 #[inline(always)]
 fn byte_prefix<const N: usize>(bytes: &[u8]) -> Option<&[u8; N]> {
-    match bytes[..bytes.len().min(N)].try_into() {
+    match <&[u8; N]>::try_from(bytes.get(..N)?) {
         Ok(block) => Some(block),
-        Err(_) => None, // The prefix is shorter than N.
+        Err(_) => None,
     }
 }
 
