@@ -70,6 +70,12 @@ const INITIAL: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
+fn wipe<T: Copy + Default, const N: usize>(buffer: &mut [T; N]) {
+    buffer.fill(T::default());
+    core::hint::black_box(&*buffer);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -113,8 +119,8 @@ impl Default for Sha256 {
 
 impl Sha256 {
     fn clear(&mut self) {
-        self.state.fill(0);
-        self.pending.fill(0);
+        wipe(&mut self.state);
+        wipe(&mut self.pending);
         self.pending_len = 0;
         self.len = 0;
         core::hint::black_box(&*self);
@@ -161,6 +167,8 @@ impl Sha256 {
         for (word, at) in state.iter().zip(out.as_chunks_mut::<4>().0) {
             *at = word.to_be_bytes();
         }
+        wipe(&mut state);
+        wipe(&mut tail);
         out
     }
 }
@@ -226,6 +234,7 @@ fn portable(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
         for (word, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *word = word.wrapping_add(add);
         }
+        wipe(&mut w);
     }
 }
 
@@ -412,6 +421,9 @@ mod x86 {
             }
             abef = _mm_add_epi32(abef, abef_was);
             cdgh = _mm_add_epi32(cdgh, cdgh_was);
+            words = [_mm_set_epi64x(0, 0); 4];
+            core::hint::black_box(&words);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         }
         let feba = _mm_shuffle_epi32(abef, 0x1b);
         let dchg = _mm_shuffle_epi32(cdgh, 0xb1);
@@ -424,8 +436,8 @@ mod x86 {
 /// request to an S3 bucket (SigV4's chain of keyed digests). A key longer than SHA-256's block
 /// (64 bytes) is hashed first, a shorter one padded with zeros, as RFC 2104 says.
 ///
-/// Clearing owned state on drop and temporary pads after use is best effort.
-/// `black_box` cannot guarantee erasure of compiler copies or registers.
+/// Best-effort erasure uses `black_box` and `compiler_fence` on owned state and
+/// temporary pads. Compiler copies and registers may retain secrets.
 /// The caller retains responsibility for the original key.
 #[derive(Clone)]
 pub struct HmacSha256 {
@@ -448,8 +460,7 @@ impl HmacSha256 {
             let mut reduced = long_key.update(key).finish();
             long_key.clear();
             block[..32].copy_from_slice(&reduced);
-            reduced.fill(0);
-            core::hint::black_box(&reduced);
+            wipe(&mut reduced);
         } else {
             block[..key.len()].copy_from_slice(key);
         }
@@ -464,8 +475,7 @@ impl HmacSha256 {
         }
         let mut outer = Sha256::new();
         outer.update(&block);
-        block.fill(0);
-        core::hint::black_box(&block);
+        wipe(&mut block);
         HmacSha256 { inner, outer }
     }
 
@@ -479,8 +489,7 @@ impl HmacSha256 {
         let mut outer = self.outer.clone(); // clone: 104 bytes of hasher state, so `finish` borrows
         let mut inner_tag = self.inner.finish();
         outer.update(&inner_tag);
-        inner_tag.fill(0);
-        core::hint::black_box(&inner_tag);
+        wipe(&mut inner_tag);
         let tag = outer.finish();
         outer.clear();
         tag

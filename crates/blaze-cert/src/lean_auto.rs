@@ -2351,8 +2351,10 @@ fn try_equational_rewrite<'a>(
         // Keep local hypotheses ahead of global lemmas, tie-breaking within each group.
         let local_end = rules.0.as_slice().iter().take_while(|rule| rule.is_local).count();
         let mut rng = state.config.seed ^ (u64::from(depth) << 32) ^ u64::from(rw_steps) ^ 0x5257_0000;
-        let (local, global) = rules.0.as_mut_slice().split_at_mut_checked(local_end)
-            .ok_or(StepAbort::NoProof)?;
+        if local_end > rules.0.len() {
+            return Err(StepAbort::NoProof);
+        }
+        let (local, global) = rules.0.as_mut_slice().split_at_mut(local_end);
         shuffle(local, &mut rng);
         shuffle(global, &mut rng);
     }
@@ -2900,7 +2902,7 @@ fn try_cases_and_induction<'a>(
 
     for h in ctx.hyps.0.as_slice() {
         let Some(fv_id) = h.fvar_id else { continue };
-        if !env.contains_fvar(goal, Some(fv_id), 0) {
+        if !env.contains_fvar(goal, Some(fv_id), 0).map_err(StepAbort::Kernel)? {
             continue;
         }
         let Ok(ty_w) = env.whnf(h.ty) else { continue };

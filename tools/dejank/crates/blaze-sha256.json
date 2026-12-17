@@ -24,6 +24,15 @@
         "crates/blaze-sha256/src/lib.rs",
         "crates/blaze-sha256/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H223",
+      "severity": "P1",
+      "summary": "Add safe compression-buffer and HMAC state scrubbing while preserving conditional #![forbid(unsafe_code)]",
+      "mechanism": "Scrubbed portable and SIMD compression schedules and HMAC buffers via safe fill/reset + black_box + compiler_fence helpers with zero new unsafe blocks and #4020 conditional #![forbid(unsafe_code)] intact; verified pre-mutation 64-bit length overflow guard and zero Stage-0 traps.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -37,6 +46,7 @@
     "Cross-crate crypto seam verified (#3936): exposes canonical [u8; 32] digests and streaming Sha256 consumed consistently by blaze-tls (key schedule/handshake) and blaze-pqc (HMAC/RSA/multipart hashing).",
     "Unconditional #![no_std] and #![deny(unsafe_code)] / conditional #![forbid(unsafe_code)] hygiene verified (#3936, #4020).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, typed 64-byte compression blocks, cfg-matched #[expect(unsafe_code)], and intact #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
-    "Zero open P0/P1 issues remain after Wave-2/3 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, #4020, H187)."
+    "Zero open P0/P1 issues remain after Wave-2/3 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, #4020, H187).",
+    "H223 static audit verified pre-mutation length overflow guard, safe HMAC/compression erasure, conditional #![forbid(unsafe_code)], and zero Stage-0 traps."
   ]
 }

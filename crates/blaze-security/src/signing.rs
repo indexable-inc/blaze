@@ -15,24 +15,13 @@
 use core::fmt;
 
 use blaze_ed25519::sha512::Sha512;
+pub(crate) use blaze_ed25519::{scrub_bytes, scrub_u64s};
 pub use blaze_ed25519::{Encoding, Refused, VerifyingKey, verify, verify_parts};
-
-pub(crate) fn scrub_bytes(buf: &mut [u8]) {
-    buf.fill(0);
-    core::hint::black_box(&*buf);
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
-
-pub(crate) fn scrub_u64s(buf: &mut [u64]) {
-    buf.fill(0);
-    core::hint::black_box(&*buf);
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
 
 pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
-        diff |= a[i] ^ b[i];
+        diff |= core::hint::black_box(a[i] ^ b[i]);
     }
     core::hint::black_box(diff) == 0
 }
@@ -323,7 +312,7 @@ impl ExtPoint {
         }
     }
 
-    fn scalar_mul_base(scalar: &[u8; 32]) -> ExtPoint {
+    fn encoded_base_multiple(scalar: &[u8; 32]) -> [u8; 32] {
         let base = ExtPoint::basepoint();
         let mut acc = ExtPoint::IDENTITY;
         let mut bit = 256usize;
@@ -335,20 +324,31 @@ impl ExtPoint {
             let mask = core::hint::black_box(0u64.wrapping_sub(b));
             acc = ExtPoint::ct_select(mask, &acc, &added);
         }
-        acc
-    }
-
-    fn encode(&self) -> [u8; 32] {
-        let z_inv = self.z.invert();
-        let x = self.x.mul(&z_inv).to_bytes();
-        let mut y = self.y.mul(&z_inv).to_bytes();
+        // Only the affine encoding is public. Clear the projective scale and coordinates.
+        let mut z_inv = acc.z.invert();
+        let x = acc.x.mul(&z_inv).to_bytes();
+        let mut y = acc.y.mul(&z_inv).to_bytes();
         y[31] |= (x[0] & 1) << 7;
+        scrub_u64s(&mut z_inv.0);
+        scrub_u64s(&mut acc.x.0);
+        scrub_u64s(&mut acc.y.0);
+        scrub_u64s(&mut acc.z.0);
+        scrub_u64s(&mut acc.t.0);
         y
     }
 }
 
 const SCALAR_L: [u64; 4] =
     [0x5812_631a_5cf5_d3ed, 0x14de_f9de_a2f7_9cd6, 0, 0x1000_0000_0000_0000];
+
+// The nonce lives across the second message pass. Clear it even on unwind.
+struct SecretScalar([u64; 4]);
+
+impl Drop for SecretScalar {
+    fn drop(&mut self) {
+        scrub_u64s(&mut self.0);
+    }
+}
 
 #[inline]
 fn sub_4(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
@@ -487,7 +487,7 @@ impl Ed25519SigningKey {
         key.clamped_scalar[31] |= 64;
         key.nonce_prefix.copy_from_slice(&digest[32..]);
         scrub_bytes(&mut digest);
-        key.public_key = ExtPoint::scalar_mul_base(&key.clamped_scalar).encode();
+        key.public_key = ExtPoint::encoded_base_multiple(&key.clamped_scalar);
         key
     }
 
@@ -514,10 +514,10 @@ impl Ed25519SigningKey {
             h1.update(part);
         }
         let mut r_digest = h1.finalize_and_clear();
-        let mut r_limbs = reduce_512_mod_l(&r_digest);
+        let r_limbs = SecretScalar(reduce_512_mod_l(&r_digest));
         scrub_bytes(&mut r_digest);
-        let mut r_bytes_scalar = scalar_to_32(&r_limbs);
-        let r_point = ExtPoint::scalar_mul_base(&r_bytes_scalar).encode();
+        let mut r_bytes_scalar = scalar_to_32(&r_limbs.0);
+        let r_point = ExtPoint::encoded_base_multiple(&r_bytes_scalar);
         scrub_bytes(&mut r_bytes_scalar);
 
         let mut h2 = Sha512::new();
@@ -527,10 +527,8 @@ impl Ed25519SigningKey {
             h2.update(part);
         }
         let k_limbs = reduce_512_mod_l(&h2.finalize());
-        let mut a_limbs = scalar_from_32(&self.clamped_scalar);
-        let s_bytes = mul_add_mod_l(&r_limbs, &k_limbs, &a_limbs);
-        scrub_u64s(&mut r_limbs);
-        scrub_u64s(&mut a_limbs);
+        let a_limbs = SecretScalar(scalar_from_32(&self.clamped_scalar));
+        let s_bytes = mul_add_mod_l(&r_limbs.0, &k_limbs, &a_limbs.0);
 
         let mut sig = [0u8; 64];
         sig[0..32].copy_from_slice(&r_point);

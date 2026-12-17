@@ -22,6 +22,15 @@
       "files": [
         "crates/blaze-rng/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H223",
+      "severity": "P2",
+      "summary": "Verify deterministic SplitMix64 non-CSPRNG scope, #![forbid(unsafe_code)], and zero Stage-0 traps",
+      "mechanism": "Audited crates/blaze-rng/src/lib.rs: confirmed pure deterministic SplitMix64 with no OS entropy or CSPRNG paths, unbiased rejection sampling in below(n), #![forbid(unsafe_code)], and zero Stage-0 traps or finite-enum wildcards.",
+      "files": [
+        "crates/blaze-rng/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -35,6 +44,7 @@
     "Cross-crate security seam verified (#3936): neither blaze-tls nor blaze-pqc declares a dependency on blaze-rng, guaranteeing zero accidental non-CSPRNG leakage into key or nonce generation.",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and bounded chunk/index handling across lib.rs (no local compilation/tests run per Horde mandate).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187)."
+    "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187).",
+    "H223 static audit re-verified deterministic non-CSPRNG isolation, #![forbid(unsafe_code)], and zero Stage-0 traps."
   ]
 }

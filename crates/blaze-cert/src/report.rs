@@ -140,7 +140,12 @@ pub(crate) fn expect_step_violation<'a, K: ProofKind<'a>>(
             let summary = format_scratch(alloc, format_args!("{caught} ({})", ce.as_str()));
             kind.report(name, true, summary, None, Some(ce))
         }
-        other => failed_report(name, kind, format_scratch(alloc, format_args!("{expected}, got {other:?}")), None),
+        other @ (CoindVerdict::Proved { .. }
+        | CoindVerdict::InitViolated(_)
+        | CoindVerdict::BudgetExceeded { .. }
+        | CoindVerdict::Refused { .. }) => {
+            failed_report(name, kind, format_scratch(alloc, format_args!("{expected}, got {other:?}")), None)
+        }
     }
 }
 

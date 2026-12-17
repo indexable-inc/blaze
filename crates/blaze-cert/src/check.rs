@@ -30,16 +30,16 @@
 //! in a tree set with O(log s) lookup and insertion time per edge.
 //!
 //! A back-edge from row `s` to its ancestor `t` (a later row) is allowed exactly where the
-//! solver's path kind is coinductive. Every row in `(s, t]`
-//! (a superset of the cycle's goals, since nested references only go to earlier rows) is a
-//! goal of an auto or coinductive trait or a projection, and at least one is a trait's.
+//! solver's path kind is coinductive. As a conservative filter, every row in `(s, t]`
+//! must be a positive auto or coinductive trait goal or a projection. Every actual cycle must pass
+//! through a coinductive trait, even when the derivation shares nested steps.
 
 use blaze_int::{Int, idx, len32};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Vec};
 use blaze_solve::SolveError;
 use blaze_solve::assembly::Clause;
-use blaze_solve::canon::Decode;
+use blaze_solve::canon::{Canon, Decode};
 use blaze_solve::error::{Limit, Malformed, Met, Stop};
 use blaze_solve::term::CONST_SLOT;
 use blaze_solve::facts::{AdtFlags, Ask, Facts, ImplFlags, ImplHeader, ImplPolarity, Log, Portable, Question, Read, TraitFlags};
@@ -196,6 +196,8 @@ pub struct Checker<'a> {
     /// One decoder for the whole certificate: canonical variable `i` is one fresh variable in
     /// every row.
     decode: Decode<'a>,
+    canon: Canon<'a>,
+    encoded: Vec<u32, Alloc<'a>>,
     words: Guarded<'a, CapVec<u32>>,
     terms: Guarded<'a, CapVec<Ty>>,
     goals: Guarded<'a, CapVec<Pred>>,
@@ -203,7 +205,8 @@ pub struct Checker<'a> {
     /// Per row: 1 a projection, 2 an auto or coinductive trait's goal, 3 anything else.
     class: Guarded<'a, CapVec<u8>>,
     forced: Guarded<'a, CapVec<u32>>,
-    coinductive: Guarded<'a, CapVec<u32>>,
+    /// Nonzero for rows depending on a back-edge, then reused for walk stamps.
+    cycle_marks: Guarded<'a, CapVec<u32>>,
     work: Work<'a>,
 }
 
@@ -251,13 +254,15 @@ impl<'a> Checker<'a> {
         Checker {
             alloc,
             decode: Decode::new_in(alloc),
+            canon: Canon::new_in(alloc),
+            encoded: Vec::new_in(alloc),
             words: guard(CapVec::new(), alloc),
             terms: guard(CapVec::new(), alloc),
             goals: guard(CapVec::new(), alloc),
             expected: guard(CapVec::new(), alloc),
             class: guard(CapVec::new(), alloc),
             forced: guard(CapVec::new(), alloc),
-            coinductive: guard(CapVec::new(), alloc),
+            cycle_marks: guard(CapVec::new(), alloc),
             work: Work {
                 scratch: Scratch::new_in(alloc),
                 list: guard(CapVec::new(), alloc),
@@ -277,8 +282,10 @@ impl<'a> Checker<'a> {
         let mut cost = Cost::default();
         // A fresh numbering: the last check's variables were of its own arena.
         self.decode.reset();
+        self.canon.clear();
         self.goals.0.clear();
         self.class.0.clear();
+        self.cycle_marks.0.clear();
         for row in 0..view.rows() {
             let step = StepId(row);
             cost.rows += 1;
@@ -292,7 +299,12 @@ impl<'a> Checker<'a> {
             }
             let rule = match view.step(step) {
                 // Checked once every row is decoded: its target is a later row.
-                Step::Coinductive { .. } => continue,
+                Step::Coinductive { .. } => {
+                    with alloc = self.alloc {
+                        self.cycle_marks.0.push(1);
+                    }
+                    continue;
+                }
                 Step::Impl { impl_, args } => {
                     self.decode_args(tys, args, step, &mut cost)?;
                     RowRule::Impl(impl_)
@@ -425,14 +437,19 @@ impl<'a> Checker<'a> {
 
     fn decode_goal<T: Tys>(&mut self, tys: &mut T, view: View<'_>, step: StepId, cost: &mut Cost) -> Result<Pred, CheckError> {
         let p = self.decode_words(tys, view.goal(step), step, cost)?;
-        let mut extra = false;
-        while self.decode.take_ty().is_some() {
-            extra = true;
+        let goal = p.ok_or(CheckError::GoalWords { step })?;
+        if self.decode.take_ty().is_some() {
+            return Err(CheckError::GoalWords { step });
         }
-        match p {
-            Some(p) if !extra => Ok(p),
-            Some(_) | None => Err(CheckError::GoalWords { step }),
+        // Decode retains a separate list stack across calls. A stray list can
+        // otherwise supply a missing operand in a later row. Check the entire
+        // canonical encoding, keeping variable numbering across the same rows.
+        self.encoded.clear();
+        self.canon.pred(tys, &mut self.encoded, goal).map_err(solve(step))?;
+        if self.encoded.as_slice() != self.words.0.as_slice() {
+            return Err(CheckError::GoalWords { step });
         }
+        Ok(goal)
     }
 
     /// The row's argument terms into `self.terms`, in order.
@@ -448,6 +465,13 @@ impl<'a> Checker<'a> {
         if p.is_some() {
             return Err(CheckError::ArgWords { step });
         }
+        self.encoded.clear();
+        for &arg in self.terms.0.iter() {
+            self.canon.term(tys, &mut self.encoded, arg).map_err(solve(step))?;
+        }
+        if self.encoded.as_slice() != self.words.0.as_slice() {
+            return Err(CheckError::ArgWords { step });
+        }
         Ok(())
     }
 
@@ -457,36 +481,90 @@ impl<'a> Checker<'a> {
         if len32(self.expected.0.len()) != Ok(have) {
             return Err(CheckError::NestedCount { step, want: self.expected.0.len(), have });
         }
+        let mut mark = 0u32;
         for (clause, (child, &want)) in (0u32..).zip(view.nested(step).zip(self.expected.0.iter())) {
             // `child < step` (View::read): decoded already.
             let &got = self.goals.0.get(idx(child.0)).ok_or(CheckError::NestedMismatch { step, clause })?;
+            // Erasure is not transitive. A recursive assumption must match
+            // exactly throughout its use, including shared intermediate rows.
+            let &recursive = self.cycle_marks.0.get(idx(child.0)).ok_or(CheckError::NestedMismatch { step, clause })?;
+            mark |= recursive;
+            let regions = if recursive == 0 { RegionEq::ErasedWildcard } else { RegionEq::Exact };
             if !(with alloc = self.alloc {
-                same_pred(tys, want, got, &mut self.work.pairs.0, cost)
+                same_pred_with(tys, want, got, regions, &mut self.work.pairs.0, cost)
             }).map_err(solve(step))? {
                 return Err(CheckError::NestedMismatch { step, clause });
             }
         }
+        with alloc = self.alloc {
+            self.cycle_marks.0.push(mark);
+        }
         Ok(())
     }
 
-    /// Every back-edge: its goal is its target's, and the rows between are coinductive (the
-    /// module doc). Prefix counts make each one O(1).
+    /// Check ancestry on nested edges alone. For projection targets also search
+    /// the projection-only graph, including other back-edges: a return path there
+    /// is an unguarded cycle. A coinductive sibling in the interval proves nothing.
+    fn reaches_back(
+        &mut self, view: View<'_>, target: StepId, back: StepId, projections_only: bool, fuel: &mut usize,
+    ) -> Result<bool, CheckError> {
+        let bad = CheckError::InductiveCycle { step: back };
+        // Two distinct nonzero stamps per row, bounded by 2 * MAX_ROWS.
+        let stamp = 2 * back.0 + 1 + u32::from(projections_only);
+        self.words.0.clear();
+        with alloc = self.alloc {
+            self.words.0.push(target.0);
+        }
+        while let Some(row) = self.words.0.pop() {
+            let here = StepId(row);
+            let jump = if projections_only {
+                if let Step::Coinductive { target } = view.step(here) { Some(target) } else { None }
+            } else {
+                None
+            };
+            for child in view.nested(here).chain(jump) {
+                *fuel = (*fuel).checked_sub(1).ok_or(CheckError::Solve {
+                    step: back, error: SolveError::Limit(Limit::Walk),
+                })?;
+                if child == back {
+                    return Ok(true);
+                }
+                if projections_only {
+                    if self.class.0.get(idx(child.0)) != Some(&PROJECTION) {
+                        continue;
+                    }
+                } else if child.0 < back.0 {
+                    // Nested references strictly decrease.
+                    continue;
+                }
+                let seen = self.cycle_marks.0.get_mut(idx(child.0)).ok_or(bad)?;
+                if *seen != stamp {
+                    *seen = stamp;
+                    with alloc = self.alloc {
+                        self.words.0.push(child.0);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn cycles<T: Tys>(&mut self, tys: &T, view: View<'_>, cost: &mut Cost) -> Result<(), CheckError> {
         self.forced.0.clear();
-        self.coinductive.0.clear();
-        let (mut f, mut c) = (0u32, 0u32);
+        self.cycle_marks.0.clear();
+        let mut f = 0u32;
         with alloc = self.alloc {
             self.forced.0.push(0);
-            self.coinductive.0.push(0);
         }
         for &k in self.class.0.iter() {
             f += u32::from(k == FORCED);
-            c += u32::from(k == COINDUCTIVE);
             with alloc = self.alloc {
                 self.forced.0.push(f);
-                self.coinductive.0.push(c);
+                self.cycle_marks.0.push(0);
             }
         }
+        // Bound the total work even for many overlapping walks on a shared DAG.
+        let mut fuel = fold::MAX_WALK;
         for row in 0..view.rows() {
             let step = StepId(row);
             let Step::Coinductive { target } = view.step(step) else { continue };
@@ -494,14 +572,16 @@ impl<'a> Checker<'a> {
             let &g = self.goals.0.get(idx(row)).ok_or(bad)?;
             let &t = self.goals.0.get(idx(target.0)).ok_or(bad)?;
             if !(with alloc = self.alloc {
-                same_pred(tys, g, t, &mut self.work.pairs.0, cost)
+                same_pred_with(tys, g, t, RegionEq::Exact, &mut self.work.pairs.0, cost)
             }).map_err(solve(step))? {
                 return Err(CheckError::BackEdgeGoal { step, target });
             }
             let (lo, hi) = (idx(row) + 1, idx(target.0) + 1);
             let inductive = CheckError::InductiveCycle { step };
             if self.forced.0.get(hi).ok_or(inductive)? != self.forced.0.get(lo).ok_or(inductive)?
-                || self.coinductive.0.get(hi).ok_or(inductive)? == self.coinductive.0.get(lo).ok_or(inductive)?
+                || !self.reaches_back(view, target, step, false, &mut fuel)?
+                || (self.class.0.get(idx(row)) == Some(&PROJECTION)
+                    && self.reaches_back(view, target, step, true, &mut fuel)?)
             {
                 return Err(inductive);
             }
@@ -883,7 +963,10 @@ impl<'a> Checker<'a> {
             }
             // Different implicit lifetime prefixes can produce the same obligations.
             if i != 0 {
-                let (first, next) = self.expected.0.split_at_checked(base).ok_or(refuse)?;
+                if base > self.expected.0.len() {
+                    return Err(refuse);
+                }
+                let (first, next) = self.expected.0.split_at(base);
                 if first.len() != next.len() {
                     return Err(refuse);
                 }
@@ -1274,9 +1357,13 @@ fn trait_self<T: Tys>(tys: &T, goal: Pred, step: StepId) -> Result<(Def, Ty, Lis
 /// The goal's class for the cycle rule (eval.rs, `step_kind_for_source`).
 fn class_of<F: Facts>(ask: &Ask<'_, F>, reads: &mut FactReads<'_>, goal: Pred) -> Result<u8, Stop> {
     Ok(match goal {
-        Pred::Trait { trait_, .. } => {
+        Pred::Trait { trait_, polarity, .. } => {
             let d = ask.trait_def(reads, trait_)?;
-            if d.flags.has(TraitFlags::AUTO) || d.flags.has(TraitFlags::COINDUCTIVE) { COINDUCTIVE } else { FORCED }
+            if polarity == Polarity::Positive && (d.flags.has(TraitFlags::AUTO) || d.flags.has(TraitFlags::COINDUCTIVE)) {
+                COINDUCTIVE
+            } else {
+                FORCED
+            }
         }
         Pred::Projection { .. } | Pred::NormalizesTo { .. } => PROJECTION,
         Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. } | Pred::WellFormed(_)

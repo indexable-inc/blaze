@@ -524,8 +524,8 @@ pub fn verify_planted_oob_control<'a>() -> MemoryArrayReport<'a> using alloc: Al
             let ce_str = format_counterexample(&ce);
             let len_val = lookup_bv(&ce, "len");
             let i_val = lookup_bv(&ce, "i");
-            match (len_val, i_val) {
-                (Some(lv), Some(iv)) if lv > 0 && iv == lv => MemoryArrayReport {
+            match len_val.zip(i_val) {
+                Some((lv, iv)) if lv > 0 && iv == lv => MemoryArrayReport {
                     name: guard(String::from_str(NAME), alloc),
                     kind: MemoryArrayKind::PlantedOobControl,
                     passed: true,
@@ -540,7 +540,7 @@ pub fn verify_planted_oob_control<'a>() -> MemoryArrayReport<'a> using alloc: Al
                     pcc_wire: None,
                     counterexample: Some(ce_str),
                 },
-                _ => failed_report(
+                Some(_) | None => failed_report(
                     NAME,
                     MemoryArrayKind::PlantedOobControl,
                     format_scratch(

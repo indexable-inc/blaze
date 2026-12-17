@@ -2232,7 +2232,7 @@ pub fn verify_planted_secret_timing_control<'a>() -> LangPropertyReport<'a> usin
                 counterexample: Some(ce_str),
             }
         }
-        other => failed_report(
+        other @ (BvVerdict::Proved(_) | BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. }) => failed_report(
             name,
             LangPropertyKind::PlantedSoundnessControl,
             format_scratch(alloc, format_args!("expected Refuted for planted secret timing leak, got {other:?}")),
@@ -2374,7 +2374,7 @@ pub fn prove_incremental_key_soundness<'a>() -> LangPropertyReport<'a> using all
                 counterexample: Some(ce_str),
             }
         }
-        other => failed_report(
+        other @ (BvVerdict::Proved(_) | BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. }) => failed_report(
             name,
             LangPropertyKind::IncrementalKeySoundness,
             format_scratch(alloc, format_args!("expected missing-cfg key to be refuted with TwoValues, got {other:?}")),

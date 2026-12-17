@@ -24,6 +24,17 @@
         "crates/blaze-ed25519/src/lib.rs",
         "crates/blaze-ed25519/src/sha512.rs"
       ]
+    },
+    {
+      "lane": "H223",
+      "severity": "P0",
+      "summary": "Harden constant-time field byte comparison and SHA-512 Drop state scrubbing while preserving #![forbid(unsafe_code)]",
+      "mechanism": "Converted field::bytes_eq from early-exit loop to bitwise OR accumulation, added Drop state scrubbing to Sha512 and shared safe scrub_bytes/scrub_u64s helpers (fill + black_box + compiler_fence) under #![forbid(unsafe_code)], and verified strict RFC 8032 canonical S/y/x==0 sign-bit/torsion checks and zero Stage-0 traps.",
+      "files": [
+        "crates/blaze-ed25519/src/field.rs",
+        "crates/blaze-ed25519/src/lib.rs",
+        "crates/blaze-ed25519/src/sha512.rs"
+      ]
     }
   ],
   "open": [],
@@ -37,6 +48,7 @@
     "Cross-crate crypto seam verified (#3936): verify enforces exact 32-byte public keys and 64-byte signatures returning Result<(), Refused>, consumed cleanly by blaze-tls, blaze-pqc, and blaze-security, while public sha512 serves SHA-384/512 to all three.",
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and typed-chunk signature/block parsing across all 8 files while preserving #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187)."
+    "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187).",
+    "H223 static audit verified strict RFC 8032 decoding/verification, constant-time field comparison, Sha512 Drop erasure, #![forbid(unsafe_code)], and zero Stage-0 traps."
   ]
 }

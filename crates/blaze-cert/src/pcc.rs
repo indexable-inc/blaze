@@ -40,7 +40,7 @@ const WIRE_END: &str = "END-BLAZE-PCC-V1";
 const EFFECT_FLAG_MASK: u8 = 0b0001_1111;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-/// Bitmask / structured manifest of effects an artifact is certified to stay within.
+/// Producer-declared effect guarantees checked against the caller's policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct EffectManifest {
     pub pure: bool,
@@ -171,6 +171,7 @@ pub struct KInductionEnvelope<'a> {
 
 /// Owns the canonical bytes checked by [`verify_k_induction_envelope`]. Exporting these
 /// bytes cannot accidentally pick up subsequent edits to the untrusted envelope.
+/// The caller must establish that the supplied formulas describe the intended system.
 pub struct VerifiedKInduction<'a> {
     item: Guarded<'a, String>,
     effects: EffectManifest,
@@ -246,9 +247,9 @@ pub enum VerifiedWire<'a> {
     KInduction(VerifiedKInduction<'a>),
 }
 
-/// Rule-74 proof token minted ONLY by [`verify_pcc_envelope`] after full BLAKE3 integrity,
-/// effect-policy compliance, and fresh zero-trust TCB kernel verification.
-/// Private constructor prevents forging outside this module.
+/// Records successful proof replay and envelope integrity checks by [`verify_pcc_envelope`].
+/// The specification digest, implementation digest and effects remain producer claims.
+/// Callers must independently bind the checked proposition to the artifact and its effects.
 pub struct VerifiedArtifact<'a> {
     item: Guarded<'a, String>,
     kind: CertKind,
@@ -315,9 +316,9 @@ pub fn blake3_bytes(data: &[u8]) -> [u8; 32] {
 /// Encode a 32-byte digest as 64 lowercase ASCII hexadecimal digits.
 pub fn hex_encode_32(digest: &[u8; 32]) -> [u8; 64] {
     let mut bytes = [0; 64];
-    for ([hi, lo], &byte) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(digest) {
-        *hi = HEX_DIGITS[usize::from(byte >> 4)];
-        *lo = HEX_DIGITS[usize::from(byte & 0x0f)];
+    for (pair, &byte) in bytes.chunks_exact_mut(2).zip(digest) {
+        pair[0] = HEX_DIGITS[usize::from(byte >> 4)];
+        pair[1] = HEX_DIGITS[usize::from(byte & 0x0f)];
     }
     bytes
 }
@@ -355,8 +356,8 @@ fn hex_decode_32<'a>(hex: &str, field: &str) -> Result<[u8; 32], Guarded<'a, Str
             format_scratch(alloc, format_args!("pcc: invalid lowercase hex character in `{field}` at byte {i}"))
         })
     };
-    for (i, (byte, &[hi, lo])) in out.iter_mut().zip(bytes.as_chunks::<2>().0).enumerate() {
-        *byte = (nibble(hi, i * 2)? << 4) | nibble(lo, i * 2 + 1)?;
+    for (i, (byte, pair)) in out.iter_mut().zip(bytes.chunks_exact(2)).enumerate() {
+        *byte = (nibble(pair[0], i * 2)? << 4) | nibble(pair[1], i * 2 + 1)?;
     }
     Ok(out)
 }
@@ -570,28 +571,20 @@ fn take_len_block<'s, 'a>(
     prefix: &str,
     context: &str,
 ) -> Result<(&'s str, &'s str), Guarded<'a, String>> using alloc: Alloc<'a> {
-    let (len_str, after_hdr) = take_prefixed_line(input, prefix)?;
-    let byte_len = match len_str.parse::<usize>() {
-        Ok(n) => n,
-        Err(_) => {
-            return Err(format_scratch(
-                alloc,
-                format_args!("pcc: invalid byte length `{len_str}` for `{context}`"),
-            ));
-        }
-    };
+    let (byte_len, after_hdr) = take_number::<usize>(input, prefix)?;
     if byte_len >= after_hdr.len() {
         return Err(format_scratch(
             alloc,
             format_args!("pcc: truncated `{context}` payload: need {} bytes plus newline, have {}", byte_len, after_hdr.len()),
         ));
     }
-    let Some((body, after_body)) = after_hdr.split_at_checked(byte_len) else {
+    if !after_hdr.is_char_boundary(byte_len) {
         return Err(format_scratch(
             alloc,
             format_args!("pcc: `{context}` byte length {byte_len} splits a UTF-8 code point"),
         ));
-    };
+    }
+    let (body, after_body) = after_hdr.split_at(byte_len);
     let Some(rest) = after_body.strip_prefix('\n') else {
         return Err(format_scratch(
             alloc,
@@ -817,6 +810,11 @@ fn take_number<'s, 'a, T: core::str::FromStr>(
     prefix: &str,
 ) -> Result<(T, &'s str), Guarded<'a, String>> using alloc: Alloc<'a> {
     let (text, rest) = take_prefixed_line(input, prefix)?;
+    if text.is_empty() || (text.len() > 1 && text.starts_with('0'))
+        || !text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format_scratch(alloc, format_args!("pcc: noncanonical integer after `{prefix}`")));
+    }
     let value = text.parse::<T>().map_err(|_| {
         format_scratch(alloc, format_args!("pcc: invalid integer after `{prefix}`"))
     })?;
@@ -932,13 +930,7 @@ pub fn parse_envelope<'a>(wire: &str) -> Result<PccEnvelope<'a>, Guarded<'a, Str
         ));
     }
 
-    let (ver_str, rest) = take_prefixed_line(rest, "version: ")?;
-    let version = match ver_str.parse::<u32>() {
-        Ok(v) => v,
-        Err(_) => {
-            return Err(format_scratch(alloc, format_args!("pcc: invalid version `{ver_str}`")));
-        }
-    };
+    let (version, rest) = take_number::<u32>(rest, "version: ")?;
     if version != PCC_FORMAT_VERSION {
         return Err(format_scratch(
             alloc,
@@ -951,16 +943,7 @@ pub fn parse_envelope<'a>(wire: &str) -> Result<PccEnvelope<'a>, Guarded<'a, Str
         return Err(format_scratch(alloc, format_args!("pcc: unknown cert kind `{kind_str}`")));
     };
 
-    let (eff_str, rest) = take_prefixed_line(rest, "effects: ")?;
-    let effect_bits = match eff_str.parse::<u8>() {
-        Ok(b) => b,
-        Err(_) => {
-            return Err(format_scratch(
-                alloc,
-                format_args!("pcc: invalid effects bitmask `{eff_str}`"),
-            ));
-        }
-    };
+    let (effect_bits, rest) = take_number::<u8>(rest, "effects: ")?;
     if (effect_bits & !EFFECT_FLAG_MASK) != 0 {
         return Err(format_scratch(
             alloc,
@@ -985,8 +968,7 @@ pub fn parse_envelope<'a>(wire: &str) -> Result<PccEnvelope<'a>, Guarded<'a, Str
     let (pa_str, rest) = take_len_block(rest, "payload_a_len: ", "payload_a")?;
     let (pb_str, rest) = take_len_block(rest, "payload_b_len: ", "payload_b")?;
 
-    let end_ok = rest == WIRE_END || rest == "END-BLAZE-PCC-V1\n";
-    if !end_ok {
+    if rest.strip_suffix('\n') != Some(WIRE_END) {
         return Err(format_scratch(
             alloc,
             format_args!("pcc: expected closing `{WIRE_END}` trailer with no trailing bytes"),
@@ -1020,13 +1002,12 @@ pub(crate) fn digests_equal_ct(a: &[u8; 32], b: &[u8; 32]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-/// The standalone zero-trust load-time / link-time verification gate:
-/// 1. Validates format version.
-/// 2. Recomputes `cert_blake3` and `envelope_blake3` -> rejects any single-bit tampering.
-/// 3. Checks `env.effects.satisfies(required_effects)` -> rejects capability/effect violations.
-/// 4. Dispatches to the fresh TCB kernel (`verify_lrat_text` or fresh
-///    `KernelEnv::load_export + verify_theorem(&DEFAULT_ALLOWED_AXIOMS)`).
-/// 5. ONLY if all checks pass, mints and returns [`VerifiedArtifact`].
+/// Check the version and recomputed hashes, compare declared effects with the
+/// requested policy, and replay the embedded LRAT proofs or CIC theorem.
+///
+/// Anyone can recompute these hashes. They do not authenticate the specification,
+/// implementation or effect claims. This function has no independent inputs from
+/// which to derive the expected proof obligations or actual program effects.
 pub fn verify_pcc_envelope<'a>(
     env: &PccEnvelope<'a>,
     required_effects: &EffectManifest,
@@ -1149,7 +1130,7 @@ pub fn verify_pcc_envelope<'a>(
     })
 }
 
-/// Parse a `BLAZE-PCC-V1` wire envelope and run the full zero-trust [`verify_pcc_envelope`] gate.
+/// Parse a `BLAZE-PCC-V1` wire envelope and run [`verify_pcc_envelope`].
 pub fn verify_pcc_wire<'a>(
     wire: &str,
     required_effects: &EffectManifest,
@@ -1178,8 +1159,12 @@ using alloc: Alloc<'a>
     Ok(())
 }
 
-/// Check the complete ordered base sequence and the step before capturing the
-/// canonical wire bytes. No producer-supplied proof counts or step totals are trusted.
+/// Check the ordered base depths, hashes and declared effect policy, then replay
+/// every base and step LRAT proof against its supplied CNF.
+///
+/// The hashes do not authenticate the specification, implementation or effects.
+/// The caller must verify that the CNFs encode the intended bases and step for
+/// the same transition system and invariant.
 pub fn verify_k_induction_envelope<'a>(
     env: &KInductionEnvelope<'a>,
     required_effects: &EffectManifest,

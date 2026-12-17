@@ -1069,8 +1069,9 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> usi
             let off_v = lookup_bv(&ce, "offset");
             let min_v = lookup_bv(&ce, "min_len");
             let idx_v = lookup_bv(&ce, "i");
-            match (len_v, cell_v, off_v, min_v, idx_v) {
-                (Some(lv), Some(cv), Some(ov), Some(mv), Some(iv))
+            let witness = len_v.and_then(|lv| Some((lv, cell_v?, off_v?, min_v?, idx_v?)));
+            match witness {
+                Some((lv, cv, ov, mv, iv))
                     if lv >= 1 && cv < lv && ov < mv && mv <= lv && cv == ov && cv == iv =>
                 {
                     FlowSoundnessReport {
@@ -1086,7 +1087,7 @@ pub fn verify_planted_moves_prefix_only_uaf<'a>() -> FlowSoundnessReport<'a> usi
                         counterexample: Some(ce_str),
                     }
                 }
-                _ => failed_report(
+                Some(_) | None => failed_report(
                     NAME,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl,
                     format_scratch(
@@ -1151,34 +1152,14 @@ pub fn verify_planted_constant_disjoint_off_by_one<'a>() -> FlowSoundnessReport<
             let p2_a = lookup_bv(&ce, "p2_a");
             let p2_b = lookup_bv(&ce, "p2_b");
 
-            let extracted = match (
-                len_v, cell_v, p1_sub, p1_end, p1_a, p1_b, p2_sub, p2_end, p2_a, p2_b,
-            ) {
-                (
-                    Some(lv),
-                    Some(cv),
-                    Some(false),
-                    Some(false),
-                    Some(off),
-                    Some(_),
-                    Some(true),
-                    Some(false),
-                    Some(from),
-                    Some(to),
-                ) => Some((lv, cv, off, from, to)),
-                (
-                    Some(lv),
-                    Some(cv),
-                    Some(true),
-                    Some(false),
-                    Some(from),
-                    Some(to),
-                    Some(false),
-                    Some(false),
-                    Some(off),
-                    Some(_),
-                ) => Some((lv, cv, off, from, to)),
-                _ => None,
+            let p1 = p1_sub.and_then(|sub| Some((sub, p1_end?, p1_a?, p1_b?)));
+            let p2 = p2_sub.and_then(|sub| Some((sub, p2_end?, p2_a?, p2_b?)));
+            let extracted = match len_v.and_then(|lv| Some((lv, cell_v?, p1?, p2?))) {
+                Some((lv, cv, (false, false, off, _), (true, false, from, to)))
+                | Some((lv, cv, (true, false, from, to), (false, false, off, _))) => {
+                    Some((lv, cv, off, from, to))
+                }
+                Some(_) | None => None,
             };
 
             match extracted {
@@ -1255,8 +1236,8 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
             let shared_v = lookup_bv(&ce, "shared_count");
             let op_v = lookup_bv(&ce, "ev::op");
             let next_ub_v = lookup_bv(&ce, "next::ub_flag");
-            match (phase_v, shared_v, op_v, next_ub_v) {
-                (Some(PHASE_RESERVED), Some(sh), Some(TP_OP_WRITE_TWO_PHASE), Some(1))
+            match phase_v.and_then(|phase| Some((phase, shared_v?, op_v?, next_ub_v?))) {
+                Some((PHASE_RESERVED, sh, TP_OP_WRITE_TWO_PHASE, 1))
                     if sh >= 1 =>
                 {
                     FlowSoundnessReport {
@@ -1272,7 +1253,7 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
                         counterexample: Some(ce_str),
                     }
                 }
-                _ => failed_report(
+                Some(_) | None => failed_report(
                     name,
                     FlowSoundnessKind::PlantedSoundnessRegressionControl,
                     format_scratch(
@@ -1286,7 +1267,10 @@ pub fn verify_planted_two_phase_write_while_reserved<'a>() -> FlowSoundnessRepor
                 ),
             }
         }
-        other => failed_report(
+        other @ (CoindVerdict::Proved { .. }
+        | CoindVerdict::InitViolated(_)
+        | CoindVerdict::BudgetExceeded { .. }
+        | CoindVerdict::Refused { .. }) => failed_report(
             name,
             FlowSoundnessKind::PlantedSoundnessRegressionControl,
             format_scratch(

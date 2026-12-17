@@ -150,9 +150,7 @@ fn compress(state: &mut [u64; 8], block: &[u8; BLOCK_LEN]) {
     }
     // Signing can feed a secret prefix through update before finalize_and_clear
     // gets control. Scrub the local message schedule while it is still in scope.
-    w.fill(0);
-    core::hint::black_box(&w);
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    crate::scrub_u64s(&mut w);
 }
 
 /// A SHA-512 computation fed in pieces: equal to [`hash`] of the pieces joined, however they
@@ -170,6 +168,13 @@ pub struct Sha512 {
 impl Default for Sha512 {
     fn default() -> Sha512 {
         Sha512::new()
+    }
+}
+
+impl Drop for Sha512 {
+    fn drop(&mut self) {
+        // Also cover abandoned computations and unwinding before finalization.
+        self.clear();
     }
 }
 
@@ -217,17 +222,15 @@ impl Sha512 {
 
     /// Computes the digest and best-effort scrubs the internal chaining state and block buffer
     /// (for callers hashing secret key material such as Ed25519 seeds or nonce prefixes).
-    pub fn finalize_and_clear(mut self) -> [u8; DIGEST_LEN] {
-        let out = self.finish_inner();
-        self.clear();
-        out
+    pub fn finalize_and_clear(self) -> [u8; DIGEST_LEN] {
+        self.finalize()
     }
 
     /// Best-effort zeroes the internal chaining state, buffered block, and counters.
     /// Private so callers cannot reuse a zero-IV hasher after scrubbing; use [`Self::finalize_and_clear`].
     fn clear(&mut self) {
-        self.state.fill(0);
-        self.buffer.fill(0);
+        crate::scrub_u64s(&mut self.state);
+        crate::scrub_bytes(&mut self.buffer);
         self.buffered = 0;
         self.fed = 0;
         core::hint::black_box(&*self);
@@ -245,7 +248,7 @@ impl Sha512 {
         self.buffer[BLOCK_LEN - 16..].copy_from_slice(&bits.to_be_bytes());
         compress(&mut self.state, &self.buffer);
         let mut out = [0u8; DIGEST_LEN];
-        for (bytes, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(self.state) {
+        for (bytes, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(&self.state) {
             *bytes = word.to_be_bytes();
         }
         out
@@ -299,9 +302,10 @@ impl Sha384 {
     }
 
     pub fn finalize(self) -> [u8; SHA384_DIGEST_LEN] {
-        let full = self.inner.finalize();
+        let mut full = self.inner.finalize();
         let mut out = [0u8; SHA384_DIGEST_LEN];
         out.copy_from_slice(&full[..SHA384_DIGEST_LEN]);
+        crate::scrub_bytes(&mut full);
         out
     }
 }

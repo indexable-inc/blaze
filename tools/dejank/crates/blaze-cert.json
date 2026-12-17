@@ -109,6 +109,32 @@
         "crates/blaze-cert/src/tests.rs",
         "crates/blaze-cert/src/tv.rs"
       ]
+    },
+    {
+      "lane": "H223",
+      "severity": "P0",
+      "summary": "Deep proof-kernel soundness audit (universe/fuel/de Bruijn/certificate cycles) and Stage-0 split_at_checked cleanup",
+      "mechanism": "Hardened lean_kernel.rs (duplicate universe params, fuel-checked level/def-eq/substitution/FVar checks, binder lift overflow, constructor/recursor/literal/projection validation, atomic export rejection), check.rs (canonical rows, coinductive/projection cycles, exact recursive regions), derivation.rs (slot reuse/order, Auto payload), bv_lrat.rs, pcc.rs, coind_cegis.rs, cic_ir.rs, cic_solver.rs, cic_world.rs, opt_gate.rs, tv.rs, and type_borrow_cert.rs; replaced all split_at_checked calls and Stage-0 traps, and made finite-enum matches exhaustive.",
+      "files": [
+        "crates/blaze-cert/src/backend_and_runtime_proofs.rs",
+        "crates/blaze-cert/src/bv_lrat.rs",
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/cic_world.rs",
+        "crates/blaze-cert/src/coind_cegis.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/flow_soundness_proofs.rs",
+        "crates/blaze-cert/src/lang_safety.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/memory_and_array_proofs.rs",
+        "crates/blaze-cert/src/opt_gate.rs",
+        "crates/blaze-cert/src/pcc.rs",
+        "crates/blaze-cert/src/report.rs",
+        "crates/blaze-cert/src/tv.rs",
+        "crates/blaze-cert/src/type_borrow_cert.rs"
+      ]
     }
   ],
   "open": [],
@@ -124,6 +150,7 @@
     "Arithmetic translation validation (tv.rs, cic_ir.rs, cic_solver.rs, bv_lrat.rs) matches blaze-lir/src/arith.rs on signed MIN / -1 -> Trap vs MIN % -1 -> Ok(0), boundary/dynamic shifts, signed overshift sign-fill, exact word contract lowering, and unbounded Nat overflow falsification; cross-crate crypto/trust seam across blaze-cert, blaze-security, blaze-ed25519, blaze-blake3, blaze-sha1, blaze-sha256, and blaze-rng is hardened by construction (#3976).",
     "Both #3974 (blaze-solve) follow-ups (FnPtr binder counts/declared effects/escaping bound vars and object replay arity/existential lifetimes/supertraits/projections/exact witness merging) are closed in blaze-cert, and #![forbid(unsafe_code)] + Miri/SIMD/feature-detection audits are enforced across all 7 cert/crypto crates (#4020). Cross-crate follow-up for blaze-solve: builtin.rs:1718-1723 (replace_projections) should track binder depth and shift free bound variables to match blaze-cert's sound shift_in.",
     "H187 static audit verified zero Stage-0 mblaze traps (no let-chains or + use<...>), zero bare #[allow(...)], zero finite-enum wildcards, and fail-closed untrusted-input panic-free handling across all 25 source files (no local compilation/tests run per Horde mandate).",
-    "Zero open P0/P1 issues remain after Wave-3 hardening, cross-crate sync, and H187 panic-free sweep (#3912, #3936, #3976, #4020, H187)."
+    "Zero open P0/P1 issues remain after Wave-3 hardening, cross-crate sync, and H187 panic-free sweep (#3912, #3936, #3976, #4020, H187).",
+    "H223 deep static soundness & adversarial review verified fail-closed Lean kernel/check/derivation/PCC/CIC/borrow-cert invariants and zero Stage-0 traps (no local compilation/tests run per Horde mandate)."
   ]
 }

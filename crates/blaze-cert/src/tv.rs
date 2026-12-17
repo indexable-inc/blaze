@@ -268,7 +268,7 @@ const fn sign_bit(width: u8) -> u64 {
 
 #[inline]
 const fn sign_extend_from_to(val: u64, from_w: u8, to_w: u8) -> u64 {
-    to_signed(val, from_w).cast_unsigned() & mask_width(to_w)
+    u64::from_ne_bytes(to_signed(val, from_w).to_ne_bytes()) & mask_width(to_w)
 }
 
 fn validate_func(func: &AirFunc) -> Result<(), AirMalformedError> {
@@ -393,14 +393,14 @@ fn eval_node(
     fuel_used: &mut u64,
     fuel_limit: u64,
 ) -> Option<AirOutcome> {
-    let idx = usize::from(node.0);
-    if let Some(cached) = *cache.get(idx)? {
-        return Some(cached);
-    }
     if *fuel_used >= fuel_limit {
         return None;
     }
     *fuel_used += 1;
+    let idx = usize::from(node.0);
+    if let Some(cached) = *cache.get(idx)? {
+        return Some(cached);
+    }
 
     let mask = mask_width(width);
     let op = *func.nodes.as_slice().get(idx)?;
@@ -412,11 +412,11 @@ fn eval_node(
         AirOp::Ub => AirOutcome::Ub,
         AirOp::Not(a) => match eval_node(func, a, width, inputs, cache, fuel_used, fuel_limit)? {
             AirOutcome::Ok(v) => AirOutcome::Ok((!v) & mask),
-            other => other,
+            other @ (AirOutcome::Trap | AirOutcome::Ub) => other,
         },
         AirOp::Neg(a) => match eval_node(func, a, width, inputs, cache, fuel_used, fuel_limit)? {
             AirOutcome::Ok(v) => AirOutcome::Ok(v.wrapping_neg() & mask),
-            other => other,
+            other @ (AirOutcome::Trap | AirOutcome::Ub) => other,
         },
         AirOp::Select { cond, then_v, else_v } => {
             match eval_node(func, cond, width, inputs, cache, fuel_used, fuel_limit)? {
@@ -424,7 +424,7 @@ fn eval_node(
                     let chosen = if c != 0 { then_v } else { else_v };
                     eval_node(func, chosen, width, inputs, cache, fuel_used, fuel_limit)?
                 }
-                other => other,
+                other @ (AirOutcome::Trap | AirOutcome::Ub) => other,
             }
         }
         AirOp::Assume { cond, val } => {
@@ -436,7 +436,7 @@ fn eval_node(
                         eval_node(func, val, width, inputs, cache, fuel_used, fuel_limit)?
                     }
                 }
-                other => other,
+                other @ (AirOutcome::Trap | AirOutcome::Ub) => other,
             }
         }
         AirOp::Add(a, b)
@@ -459,14 +459,14 @@ fn eval_node(
         | AirOp::Slt(a, b) => {
             let lhs = match eval_node(func, a, width, inputs, cache, fuel_used, fuel_limit)? {
                 AirOutcome::Ok(v) => v,
-                other => {
+                other @ (AirOutcome::Trap | AirOutcome::Ub) => {
                     *cache.get_mut(idx)? = Some(other);
                     return Some(other);
                 }
             };
             let rhs = match eval_node(func, b, width, inputs, cache, fuel_used, fuel_limit)? {
                 AirOutcome::Ok(v) => v,
-                other => {
+                other @ (AirOutcome::Trap | AirOutcome::Ub) => {
                     *cache.get_mut(idx)? = Some(other);
                     return Some(other);
                 }
@@ -527,7 +527,7 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> Option<Air
                 AirOutcome::Ub
             } else {
                 let Ok(sh) = u32::try_from(b) else { return None };
-                AirOutcome::Ok(to_signed(a, width).wrapping_shr(sh).cast_unsigned() & mask)
+                AirOutcome::Ok(u64::from_ne_bytes(to_signed(a, width).wrapping_shr(sh).to_ne_bytes()) & mask)
             }
         }
         AirOp::UDiv(_, _) => {
@@ -543,7 +543,7 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> Option<Air
             if sb == 0 || (sa == min_s && sb == -1) {
                 AirOutcome::Trap
             } else {
-                AirOutcome::Ok(sa.wrapping_div(sb).cast_unsigned() & mask)
+                AirOutcome::Ok(u64::from_ne_bytes(sa.wrapping_div(sb).to_ne_bytes()) & mask)
             }
         }
         AirOp::SRem(_, _) => {
@@ -551,7 +551,7 @@ fn eval_binop(op: AirOp, lhs: u64, rhs: u64, width: u8, mask: u64) -> Option<Air
                 AirOutcome::Trap
             } else {
                 let rem = to_signed(a, width).wrapping_rem(to_signed(b, width));
-                AirOutcome::Ok(rem.cast_unsigned() & mask)
+                AirOutcome::Ok(u64::from_ne_bytes(rem.to_ne_bytes()) & mask)
             }
         }
         AirOp::Eq(_, _) => AirOutcome::Ok(u64::from(a == b) & mask),
