@@ -783,7 +783,7 @@ impl Runtime {
             return Err(compile("module record has an empty `decls` symbol name".to_owned()));
         }
         let c_decls = CString::new(decls_name)
-            .map_err(|_| compile(format!("decls symbol `{decls_name}` contains interior NUL byte")))?;
+            .map_err(|error| compile(format!("decls symbol `{decls_name}` contains interior NUL byte at {}", error.nul_position())))?;
 
         let tier = module.exec_tier().map_err(|error| RuntimeError::Io {
             path: module.dir.join(SAFETY_MARKER_FILE),
@@ -873,9 +873,9 @@ fn private_dir(dir: &Path) -> Result<u32, RuntimeError> {
         }
         #[cfg(target_os = "macos")]
         {
-            let cpath = CString::new(crate::sandbox::os_bytes(dir.as_os_str())).map_err(|_| RuntimeError::Io {
+            let cpath = CString::new(crate::sandbox::os_bytes(dir.as_os_str())).map_err(|error| RuntimeError::Io {
                 path: dir.to_owned(),
-                error: io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"),
+                error: io::Error::new(io::ErrorKind::InvalidInput, error),
             })?;
             match blaze_sys::macos::has_extended_acl(&cpath) {
                 Ok(false) => {}
@@ -951,7 +951,7 @@ pub(crate) unsafe fn callback_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'
     if len == 0 {
         return Some(&[]);
     }
-    if ptr.is_null() || isize::try_from(len).is_err() || (ptr as usize).checked_add(len).is_none() {
+    if ptr.is_null() || isize::try_from(len).is_err() || ptr.addr().checked_add(len).is_none() {
         return None;
     }
     // SAFETY: Non-null, non-wrapping byte range within isize. The caller guarantees its
@@ -973,7 +973,7 @@ pub(crate) unsafe fn write_sized_reply(ctx: Option<&mut CallContext>, into: *mut
         return -2;
     };
     if !value.is_empty() && value.len() <= capacity {
-        if into.is_null() || (into as usize).checked_add(value.len()).is_none() {
+        if into.is_null() || into.addr().checked_add(value.len()).is_none() {
             if let Some(ctx) = ctx {
                 ctx.stop.get_or_insert_with(|| Stop("null or wrapping destination buffer passed to host callback".to_owned()));
             }
@@ -1072,7 +1072,7 @@ unsafe extern "C" fn host_reply(ctx_ptr: *mut u8, into: *mut u8) {
     let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
     let res = catch_unwind(AssertUnwindSafe(|| {
         if !ctx.reply.is_empty() {
-            if into.is_null() || (into as usize).checked_add(ctx.reply.len()).is_none() {
+            if into.is_null() || into.addr().checked_add(ctx.reply.len()).is_none() {
                 ctx.stop.get_or_insert_with(|| Stop("null or wrapping reply buffer passed to host reply".to_owned()));
                 ctx.reply.clear();
                 return;
@@ -1123,7 +1123,7 @@ unsafe extern "C" fn host_env_var(ctx_ptr: *mut u8, name: *const u8, len: usize,
         if ctx.stop.is_some() {
             return -1;
         }
-        if len > blaze_comptime::WireLimits::SHIPPED.most_name as usize {
+        if len > crate::wide(blaze_comptime::WireLimits::SHIPPED.most_name) {
             ctx.stop = Some(Stop(format!("environment variable name of {len} bytes exceeds wire limit")));
             return -1;
         }
@@ -1274,7 +1274,7 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
                         let size = words.len().checked_add(name.len())
                             .and_then(|n| n.checked_add(val.len()))
                             .and_then(|n| n.checked_add(2));
-                        if !matches!(size, Some(n) if n <= WireLimits::SHIPPED.most_words as usize) {
+                        if !matches!(size, Some(n) if n <= crate::wide(WireLimits::SHIPPED.most_words)) {
                             ctx.stop = Some(Stop("environment list exceeds comptime wire limit".to_owned()));
                             return -1;
                         }
@@ -1353,7 +1353,7 @@ pub(crate) fn handle_comptime_frame(ctx: &mut CallContext, req: &[u8]) -> core::
             if len > WireLimits::SHIPPED.most_random {
                 write_comptime_answer(ctx, &Answer::Error(SysError::TooLarge))
             } else {
-                let zeros = vec![0u8; len as usize];
+                let zeros = vec![0u8; crate::wide(len)];
                 write_comptime_answer(ctx, &Answer::Random { bytes: &zeros })
             }
         }

@@ -363,9 +363,9 @@ fn private_dir(package: &str, dir: &Path) -> Result<u32, ScriptError> {
         }
         #[cfg(target_os = "macos")]
         {
-            let cpath = std::ffi::CString::new(crate::sandbox::os_bytes(dir.as_os_str())).map_err(|_| ScriptError {
+            let cpath = std::ffi::CString::new(crate::sandbox::os_bytes(dir.as_os_str())).map_err(|error| ScriptError {
                 package: package.to_owned(),
-                why: ScriptWhy::Load(format!("{}: path contains NUL", dir.display())),
+                why: ScriptWhy::Load(format!("{}: path contains NUL at {}", dir.display(), error.nul_position())),
             })?;
             match blaze_sys::macos::has_extended_acl(&cpath) {
                 Ok(false) => {}
@@ -1022,7 +1022,7 @@ fn run_native_build_script_in(
     let deadline = Deadline::after(clock.now().since_start(), deadline_dur);
     let cx = world
         .cx(deadline_dur.saturating_add(Duration::from_secs(60)), TASK_FRAME)
-        .map_err(|_| "hermetic world stopped".to_owned())?;
+        .map_err(|error| format!("hermetic world stopped: {error:?}"))?;
     let tree = RootKind::Tree { tree: bin_digest };
     let mut roots = guard(CapVec::new(), alloc);
     let mut spellings = guard(CapVec::new(), alloc);

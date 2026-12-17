@@ -119,15 +119,14 @@ impl OnDir {
         if len_u64 > max_bytes {
             return Ok(None);
         }
-        let len = usize::try_from(len_u64).map_err(|_| FilesError::Stopped { name: *name })?;
-        let cap = len.checked_add(1).ok_or(FilesError::Stopped { name: *name })?;
+        let cap = name.read_capacity(len_u64)?;
         let mut bytes = buffer(cap);
         // Loop until `cap` (`len + 1`, proving file growth) or a zero-length read proves true EOF
         // so short positional reads on FUSE/network filesystems never truncate a valid record and
         // trigger a false corruption repair.
         let mut filled = 0usize;
         while filled < cap {
-            let step_off = u64::try_from(filled).map_err(|_| FilesError::Stopped { name: *name })?;
+            let step_off = name.offset(filled)?;
             let dst = bytes.get_mut(filled..cap).ok_or(FilesError::Stopped { name: *name })?;
             let n = file.read_into(dst, step_off).wait(&cx).map_err(FilesError::Effect)?;
             if n == 0 {
@@ -138,7 +137,7 @@ impl OnDir {
                 break;
             }
         }
-        if filled > len {
+        if filled >= cap {
             return Err(FilesError::OtherBytes { name: *name });
         }
         let read = bytes.get(..filled).ok_or(FilesError::Stopped { name: *name })?;
@@ -161,11 +160,11 @@ impl OnDir {
         };
         let len = match file.len(&cx) {
             Ok(len) if len > max => return Ok(Held::Oversized),
-            Ok(len) => usize::try_from(len).map_err(|_| FilesError::Stopped { name: *name })?,
+            Ok(len) => len,
             Err(error) if error.kind == FsKind::NotFound => return Ok(Held::Absent),
             Err(error) => return Err(FilesError::Effect(error)),
         };
-        let cap = len.checked_add(1).ok_or(FilesError::Stopped { name: *name })?;
+        let cap = name.read_capacity(len)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(cap).map_err(|_| FilesError::Stopped { name: *name })?;
         bytes.resize(cap, 0u8);
@@ -173,13 +172,13 @@ impl OnDir {
         let first = read;
         while read != 0 && read < cap {
             let dst = bytes.get_mut(read..).ok_or(FilesError::Stopped { name: *name })?;
-            let step = file.read_into(dst, read as u64).wait(&cx).map_err(FilesError::Effect)?;
+            let step = file.read_into(dst, name.offset(read)?).wait(&cx).map_err(FilesError::Effect)?;
             if step == 0 {
                 break;
             }
             read = read.checked_add(step).ok_or(FilesError::Stopped { name: *name })?;
         }
-        if read > len {
+        if read >= cap {
             return Ok(Held::Replaced);
         }
         bytes.truncate(read);
@@ -639,6 +638,23 @@ pub struct RecordName {
 }
 
 impl RecordName {
+    fn read_capacity(&self, len: u64) -> Result<usize, FilesError> {
+        let len = usize::try_from(len).map_err(|_| FilesError::Stopped { name: *self })?;
+        len.checked_add(1).ok_or(FilesError::Stopped { name: *self })
+    }
+
+    fn offset(&self, at: usize) -> Result<u64, FilesError> {
+        u64::try_from(at).map_err(|_| FilesError::Stopped { name: *self })
+    }
+
+    fn sealed_len(&self, body: usize, limit: u64) -> Result<usize, FilesError> {
+        let len = body.checked_add(SEAL_LEN).ok_or(FilesError::Stopped { name: *self })?;
+        if self.offset(len)? > limit {
+            return Err(FilesError::Stopped { name: *self });
+        }
+        Ok(len)
+    }
+
     // The empty name is rejected by OnDir::path before any filesystem operation.
     const INVALID: Self = Self { bytes: [0; 72], len: 0 };
 
@@ -753,9 +769,7 @@ impl DirStore {
     #[cfg(feature = "runtime")]
     pub(crate) fn put_c_probe(&self, key: &ContentId, bytes: &[u8]) -> Result<(), FilesError> {
         let name = Self::named(b"c-probe/", key);
-        if bytes.len() as u64 > crate::probe_clang::MAX_RECORD_BYTES - SEAL_LEN as u64 {
-            return Err(FilesError::Stopped { name });
-        }
+        name.sealed_len(bytes.len(), crate::probe_clang::MAX_RECORD_BYTES)?;
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Other).map_err(|_| FilesError::Stopped { name })?;
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
@@ -819,11 +833,9 @@ impl DirStore {
         if let Some(held) = self.get_at(name)? {
             return if held == bytes { Ok(()) } else { Err(FilesError::OtherBytes { name }) };
         }
-        if bytes.len() as u64 > MAX_RECORD - SEAL_LEN as u64 {
-            return Err(FilesError::Stopped { name });
-        }
+        let len = name.sealed_len(bytes.len(), MAX_RECORD)?;
         let mut whole = Vec::new();
-        whole.try_reserve_exact(bytes.len() + SEAL_LEN).map_err(|_| FilesError::Stopped { name })?;
+        whole.try_reserve_exact(len).map_err(|_| FilesError::Stopped { name })?;
         whole.extend_from_slice(bytes);
         whole.extend_from_slice(&ContentId::of(SEAL, bytes).0);
         if self.files.publish_if_absent(&name, &whole)? {
@@ -989,7 +1001,7 @@ pub(crate) fn base_key_under(host_version: u32, module_wasm_sha256: &str, export
     hasher.update(&export.index.to_le_bytes()).update(&[kind_byte(export.kind)]);
     match name_len {
         Ok(len) => hasher.update(&len.to_le_bytes()),
-        Err(_) => hasher.update(&(export.name.len() as u64).to_le_bytes()),
+        Err(_) => hasher.update(&crate::wire_len(export.name.len()).to_le_bytes()),
     };
     hasher.update(export.name.as_bytes());
     hasher.update(&[kind_byte(call.kind), edition.byte()]);
@@ -1128,6 +1140,12 @@ fn answer_len(produced: &Produced<'_>) -> usize {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Corrupt(pub &'static str);
 
+impl Corrupt {
+    fn index(self, value: u32) -> Result<usize, Self> {
+        usize::try_from(value).map_err(|_| self)
+    }
+}
+
 struct Cursor<'b> {
     bytes: &'b [u8],
 }
@@ -1209,7 +1227,7 @@ impl<'b> Cursor<'b> {
         }
         #[cfg(not(feature = "runtime"))]
         {
-            let len = usize::try_from(self.u32(what)?).map_err(|_| Corrupt(what))?;
+            let len = Corrupt(what).index(self.u32(what)?)?;
             self.take(len, what)
         }
     }
@@ -1275,7 +1293,7 @@ fn answer_of<'a>(mut c: Cursor<'_>, reads: Reads<'a>, edition: Edition, alloc: A
 /// An answer's diagnostics and their text: what `c` holds after the tokens and their origins,
 /// in the loose form ([`answer_into`]) and in a table's dense one alike.
 fn tail_of(mut c: Cursor<'_>, out: &mut Produced<'_>) -> Result<(), Corrupt> {
-    let count = usize::try_from(c.u32("the diagnostic count")?).map_err(|_| Corrupt("the diagnostic count"))?;
+    let count = Corrupt("the diagnostic count").index(c.u32("the diagnostic count")?)?;
     if count > MAX_DIAGNOSTICS || count > c.bytes.len() / 9 {
         return Err(Corrupt("the diagnostic count"));
     }
@@ -1309,8 +1327,8 @@ fn tail_of(mut c: Cursor<'_>, out: &mut Produced<'_>) -> Result<(), Corrupt> {
             ProcDiagnostic::Emitted { message, .. } | ProcDiagnostic::Panicked { message } => message,
         };
         let end = message.at.checked_add(message.len).ok_or(Corrupt("diagnostic range overflow"))?;
-        let start = usize::try_from(message.at).map_err(|_| Corrupt("diagnostic range overflow"))?;
-        let end = usize::try_from(end).map_err(|_| Corrupt("diagnostic range overflow"))?;
+        let start = Corrupt("diagnostic range overflow").index(message.at)?;
+        let end = Corrupt("diagnostic range overflow").index(end)?;
         messages.get(start..end).ok_or(Corrupt("diagnostic range outside text"))?;
     }
     out.text.extend_from_slice(text);
@@ -1345,8 +1363,9 @@ pub enum RecordError {
     /// bytes of one answer or of one read list): more than the table's 32-bit word for it
     /// holds. The table's own places are 64-bit.
     TooLarge { krate: ContentId, what: &'static str, count: usize },
-    /// The allocator the results were handed refused the `bytes` of the row of `base` (its
-    /// read list or its answer, each one block of its own length).
+    /// Allocation failed for a results row or for scratch space while grouping crate results.
+    /// `base` identifies the expansion for a row and the crate for scratch space.
+    /// Scratch capacity overflow is reported as `usize::MAX` bytes.
     NoRoom { base: ContentId, bytes: usize },
 }
 
@@ -1367,7 +1386,7 @@ impl core::fmt::Display for RecordError {
                 write!(f, "the proc-macro results of crate {krate:x}: {count} {what}, more than the table's 32-bit word for it holds; not kept")
             }
             RecordError::NoRoom { base, bytes } => {
-                write!(f, "the expansion of base {base:x}: its allocator refused the {bytes} bytes of its row (blaze-proc-macro table.rs `CrateResults::insert`)")
+                write!(f, "proc-macro results for {base:x} could not allocate {bytes} bytes for row or scratch storage")
             }
         }
     }

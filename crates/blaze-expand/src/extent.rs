@@ -26,6 +26,7 @@ use core::{fmt, ops::Range};
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
+use crate::atoms::wide;
 use crate::guarded::{Guarded, guard};
 use parser::{PrefixEntryPoint, Step, SyntaxKind};
 
@@ -215,17 +216,17 @@ impl Tree<'_> {
 
     /// The node's tokens.
     pub(crate) fn range(&self, node: usize) -> Range<usize> {
-        self.nodes.0.get(node).map_or(self.end..self.end, |n| n.start as usize..n.end as usize)
+        self.nodes.0.get(node).map_or(self.end..self.end, |n| wide(n.start)..wide(n.end))
     }
 
     pub(crate) fn parent(&self, node: usize) -> Option<usize> {
         let parent = self.nodes.0.get(node)?.parent;
-        (parent != ROOT).then_some(parent as usize)
+        (parent != ROOT).then_some(wide(parent))
     }
 
     /// The index past the node's subtree.
     pub(crate) fn past(&self, node: usize) -> usize {
-        self.nodes.0.get(node).map_or(self.len(), |n| n.past as usize)
+        self.nodes.0.get(node).map_or(self.len(), |n| wide(n.past))
     }
 
     /// The token past the element.
@@ -276,7 +277,7 @@ impl Tree<'_> {
         let next = self.past(node);
         match self.nodes.0.get(next) {
             Some(after) if after.kind == SyntaxKind::COMMA && self.parent(next) == self.parent(node) => {
-                range.start..after.end as usize
+                range.start..wide(after.end)
             }
             Some(_) | None => range,
         }
@@ -312,7 +313,7 @@ fn boundaries<'a>(tokens: &[Token]) -> Guarded<'a, Vec<Boundary>> using alloc: A
             TokenKind::Close(Delim::Invisible) => {
                 row.depth -= 1;
                 if row.parent != ROOT {
-                    row.parent = rows.get(row.parent as usize).map_or(ROOT, |open| open.parent);
+                    row.parent = rows.get(wide(row.parent)).map_or(ROOT, |open| open.parent);
                 }
                 row.opens = 0;
             }
@@ -373,7 +374,7 @@ impl<'s, 'a> Words<'s, 'a> {
         if count != tokens.len() {
             first.0.reserve(count + 1);
             for (at, &word) in word_at.0.iter().enumerate() {
-                if first.0.len() == word as usize {
+                if first.0.len() == wide(word) {
                     first.0.push(index(at));
                 }
             }
@@ -392,7 +393,7 @@ impl<'s, 'a> Words<'s, 'a> {
 
     /// The word the token `at` starts (the next one, for an invisible delimiter).
     fn word_of(&self, at: usize, prefix: Prefix) -> Result<usize, ExtentError> {
-        self.word_at.0.get(at).map(|&word| word as usize)
+        self.word_at.0.get(at).map(|&word| wide(word))
             .ok_or(ExtentError { what: prefix.extent(), why: ExtentWhy::Refused, token: index(at) })
     }
 
@@ -401,13 +402,13 @@ impl<'s, 'a> Words<'s, 'a> {
         if self.first.0.is_empty() {
             word.min(self.tokens.len())
         } else {
-            self.first.0.get(word).map_or(self.tokens.len(), |&at| at as usize)
+            self.first.0.get(word).map_or(self.tokens.len(), |&at| wide(at))
         }
     }
 
     fn visible(&self, start: usize, end: usize) -> Option<usize> {
         match &self.invisible {
-            Some(rows) => Some((rows.0.get(start)?.visible as usize).min(end)),
+            Some(rows) => Some(wide(rows.0.get(start)?.visible).min(end)),
             None => Some(start),
         }
     }
@@ -421,7 +422,7 @@ impl<'s, 'a> Words<'s, 'a> {
         let rows = &rows.0;
         let left = rows.get(start)?;
         let right = rows.get(end)?;
-        let opens = (left.opens as usize).min(start.checked_sub(from)?);
+        let opens = wide(left.opens).min(start.checked_sub(from)?);
         let Ok(opens) = i64::try_from(opens) else { return None };
         let depth = (left.depth - opens).max(right.depth - i64::from(right.closes));
         if depth > left.depth || depth > right.depth {
@@ -566,15 +567,15 @@ impl<'s, 'a> Words<'s, 'a> {
                         return Err(ExtentError { what: prefix.extent(), why: ExtentWhy::Refused, token: index(self.token_at(word)) });
                     };
                     let past = index(nodes.len());
-                    let Some(node) = nodes.get_mut(node as usize) else {
+                    let Some(node) = nodes.get_mut(wide(node)) else {
                         return Err(ExtentError { what: prefix.extent(), why: ExtentWhy::Refused, token: index(self.token_at(word)) });
                     };
                     (node.end, node.past) = (index(word), past);
                 }
                 Step::Token { kind, n_input_tokens } => {
                     let parent = open.last().copied().unwrap_or(ROOT);
-                    leaf(nodes, parent, kind, word, n_input_tokens as usize);
-                    word += n_input_tokens as usize;
+                    leaf(nodes, parent, kind, word, usize::from(n_input_tokens));
+                    word += usize::from(n_input_tokens);
                 }
                 Step::FloatSplit { ends_in_dot } => {
                     let parent = open.last().copied().unwrap_or(ROOT);
@@ -589,14 +590,14 @@ impl<'s, 'a> Words<'s, 'a> {
                             return Err(ExtentError { what: prefix.extent(), why: ExtentWhy::Refused, token: index(self.token_at(word)) });
                         };
                         let past = index(nodes.len());
-                        let Some(node) = nodes.get_mut(node as usize) else {
+                        let Some(node) = nodes.get_mut(wide(node)) else {
                             return Err(ExtentError { what: prefix.extent(), why: ExtentWhy::Refused, token: index(self.token_at(word)) });
                         };
                         (node.end, node.past) = (index(word), past);
                     }
                 }
                 Step::Error { .. } => {
-                    let what = open.iter().rev().find_map(|&n| Extent::of(nodes.get(n as usize)?.kind)).unwrap_or(prefix.extent());
+                    let what = open.iter().rev().find_map(|&n| Extent::of(nodes.get(wide(n))?.kind)).unwrap_or(prefix.extent());
                     return Err(ExtentError { what, why: ExtentWhy::Refused, token: index(self.token_at(word).max(from)) });
                 }
             }
@@ -610,11 +611,11 @@ impl<'s, 'a> Words<'s, 'a> {
             let range = match node.leaf {
                 // A token: without the invisible delimiters before it (a lifetime from its `'`).
                 true => {
-                    let start = self.token_at(node.start as usize).max(from);
-                    let end = self.token_at(node.end as usize).max(start);
+                    let start = self.token_at(wide(node.start)).max(from);
+                    let end = self.token_at(wide(node.end)).max(start);
                     self.visible(start, end).map(|visible| visible..end)
                 }
-                false => self.node_range(node.start as usize, node.end as usize, from),
+                false => self.node_range(wide(node.start), wide(node.end), from),
             };
             let Some(range) = range else {
                 // The innermost element the node is part of, itself included.
@@ -625,9 +626,9 @@ impl<'s, 'a> Words<'s, 'a> {
                     if let Some(what) = Extent::of(ancestor.kind) {
                         break what;
                     }
-                    owner = (ancestor.parent != ROOT).then_some(ancestor.parent as usize);
+                    owner = (ancestor.parent != ROOT).then_some(wide(ancestor.parent));
                 };
-                let token = self.token_at(node.start as usize).max(from);
+                let token = self.token_at(wide(node.start)).max(from);
                 return Err(ExtentError { what, why: ExtentWhy::Unbalanced, token: index(token) });
             };
             let entry = nodes.get_mut(at).ok_or(refused)?;

@@ -129,7 +129,7 @@ fn drain(mut file: &File, path: &str) -> Result<u64, JobserverError> {
         match file.read(&mut buf) {
             // A fifo blaze holds open for writing never ends; zero is the kernel's "nothing".
             Ok(0) => return Ok(found),
-            Ok(n) => found += n as u64,
+            Ok(n) => found += crate::wire_len(n),
             Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(found),
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(io(path, "counting the tokens at rest")(error)),
@@ -141,8 +141,8 @@ fn drain(mut file: &File, path: &str) -> Result<u64, JobserverError> {
 /// bytes, and far more on macOS and Linux; a command has at most a few hundred workers).
 fn fill(mut file: &File, count: u32, path: &str) -> Result<(), JobserverError> {
     let buf = [TOKEN; 256];
-    let mut left = usize::try_from(count).map_err(|_| {
-        io(path, "counting its tokens")(IoError::new(ErrorKind::InvalidInput, "token count too large"))
+    let mut left = usize::try_from(count).map_err(|error| {
+        io(path, "counting its tokens")(IoError::new(ErrorKind::InvalidInput, error))
     })?;
     while left > 0 {
         let n = left.min(buf.len());

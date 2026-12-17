@@ -33,6 +33,7 @@ mod oracle_tests;
 pub(crate) use input::{LOOKAHEAD, consumed, words_of};
 mod transcribe;
 
+use crate::atoms::wide;
 use crate::frame::{Frame, Tag, task};
 use blaze_own::{Alloc, DropWith};
 use blaze_own::cap::Vec as CapVec;
@@ -74,7 +75,7 @@ pub(crate) struct DefTok(u32);
 
 impl DefTok {
     fn at(self) -> usize {
-        (self.0 & !PARAMS) as usize
+        wide(self.0 & !PARAMS)
     }
 
     /// The origin of a token copied from the definition.
@@ -504,7 +505,7 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
 /// The high bit selects the stream and the all-ones value denotes a missing specifier.
 fn check_def_len(source: Stream, len: usize) -> Result<(), ExpandError> {
     let limit = if source == Stream::Params { PARAMS - 1 } else { PARAMS };
-    if len > limit as usize {
+    if len > wide(limit) {
         return Err(ExpandError::Stream {
             stream: Some(source),
             error: StreamError::TooLarge { table: Table::Tokens },
@@ -531,7 +532,7 @@ fn closes_in<'f>(
     check_def_len(source, stream.len())?;
     let mut close = guard(CapVec::from_elem(NONE, stream.len()), alloc);
     let mut invalid = None;
-    let unbalanced = stream.check_groups(|start, end| match close.0.get_mut(start as usize) {
+    let unbalanced = stream.check_groups(|start, end| match close.0.get_mut(wide(start)) {
         Some(slot) => *slot = end,
         None => invalid = Some(start),
     });
@@ -623,7 +624,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         let kind = self.kind(*c)?;
         let tok = c.tok();
         c.at = match kind {
-            TokenKind::Open(_) => c.src.close.get(c.at as usize)?.checked_add(1)?,
+            TokenKind::Open(_) => c.src.close.get(wide(c.at))?.checked_add(1)?,
             TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }
             | TokenKind::Close(_) => c.at + 1,
         };
@@ -636,7 +637,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         let tok = self.next(c)?;
         match self.def.kind(tok) {
             TokenKind::Open(_) => {
-                let close = *c.src.close.get(open as usize)?;
+                let close = *c.src.close.get(wide(open))?;
                 Some((tok, Cur { src: c.src, at: open + 1, end: close }))
             }
             TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }
@@ -880,7 +881,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                         self.program.columns.0.locs.push(Loc::RepEnd(rep));
                         let after = crate::tokens::index(self.program.locs.len());
                         let vars_end = crate::tokens::index(self.program.rep_vars.len());
-                        let rep = self.program.columns.0.reps.get_mut(rep as usize).ok_or(INVALID_RULE)?;
+                        let rep = self.program.columns.0.reps.get_mut(wide(rep)).ok_or(INVALID_RULE)?;
                         rep.body = body;
                         rep.after = after;
                         rep.vars_len = vars_end - rep.vars;
@@ -924,9 +925,9 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                     if visible {
                         self.program.columns.0.locs.push(Loc::Open(delim));
                     }
-                    top.at = end as usize;
+                    top.at = wide(end);
                     with alloc = Alloc::of(self.frame) {
-                        stack.push(FlatFrame { at: at + 1, to: end as usize, close: Some(Close::Group(delim)) });
+                        stack.push(FlatFrame { at: at + 1, to: wide(end), close: Some(Close::Group(delim)) });
                     }
                 }
                 Op::Repeat { end, sep, kind } => {
@@ -936,9 +937,9 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                     self.program.columns.0.reps.push(Rep { body: 0, after: 0, vars, vars_len: 0, sep, kind });
                     self.program.columns.0.locs.push(Loc::RepStart(rep));
                     let body = crate::tokens::index(self.program.locs.len());
-                    top.at = end as usize;
+                    top.at = wide(end);
                     with alloc = Alloc::of(self.frame) {
-                        stack.push(FlatFrame { at: at + 1, to: end as usize, close: Some(Close::Repeat { rep, body }) });
+                        stack.push(FlatFrame { at: at + 1, to: wide(end), close: Some(Close::Repeat { rep, body }) });
                     }
                 }
                 Op::Ignore { .. }
@@ -953,7 +954,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
 
     /// What the first input token must be for the matcher at `locs` to match.
     fn first(&self, locs: u32) -> Result<First, DefError> {
-        Ok(match *self.program.locs.get(locs as usize).ok_or(INVALID_RULE)? {
+        Ok(match *self.program.locs.get(wide(locs)).ok_or(INVALID_RULE)? {
             Loc::Literal(tok) | Loc::Ident(tok) | Loc::Punct { at: tok, .. } => First::Token(tok),
             Loc::Crate(_) => First::Crate,
             Loc::Subtree(delim) if delim != Delim::Invisible => First::Group(delim),
@@ -965,13 +966,13 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
 
     /// rustc's check that no repetition of the arm's pattern can match no tokens.
     fn validate(&self, arm: usize) -> Result<(), DefError> {
-        let start = self.program.arms.get(arm).ok_or(INVALID_RULE)?.locs as usize;
+        let start = wide(self.program.arms.get(arm).ok_or(INVALID_RULE)?.locs);
         let mut at = start;
         loop {
             match *self.program.locs.get(at).ok_or(INVALID_RULE)? {
                 Loc::Eof => return Ok(()),
                 Loc::RepStart(rep) => {
-                    let rep = *self.program.reps.get(rep as usize).ok_or(INVALID_RULE)?;
+                    let rep = *self.program.reps.get(wide(rep)).ok_or(INVALID_RULE)?;
                     if rep.sep == NONE && self.empty_body(rep)? {
                         return Err(DefError::EmptyRepetition);
                     }
@@ -986,17 +987,17 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
     /// Whether every top-level place of `rep`'s body is a `vis` or a repetition that may match
     /// nothing (an empty body too).
     fn empty_body(&self, rep: Rep) -> Result<bool, DefError> {
-        let mut at = rep.body as usize;
-        let end = (rep.after as usize).checked_sub(1).ok_or(INVALID_RULE)?;
+        let mut at = wide(rep.body);
+        let end = wide(rep.after).checked_sub(1).ok_or(INVALID_RULE)?;
         while at < end {
             match *self.program.locs.get(at).ok_or(INVALID_RULE)? {
                 Loc::Var { kind: Some(Frag::Vis), .. } => at += 1,
                 Loc::RepStart(inner) => {
-                    let inner = *self.program.reps.get(inner as usize).ok_or(INVALID_RULE)?;
+                    let inner = *self.program.reps.get(wide(inner)).ok_or(INVALID_RULE)?;
                     if inner.kind == RepKind::OneOrMore {
                         return Ok(false);
                     }
-                    at = inner.after as usize;
+                    at = wide(inner.after);
                 }
                 Loc::Literal(_) | Loc::Ident(_) | Loc::Crate(_) | Loc::Punct { .. }
                 | Loc::Var { .. } | Loc::Subtree(_) | Loc::Open(_) | Loc::Close(_)
@@ -1326,13 +1327,13 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
                     }
                     // astlog-ignore: expand-hand-extent (the macro language: `${concat(a, $b)}`)
                     if !args.is_empty() && !self.expect_char(&mut args, &[',']) {
-                        self.program.columns.0.concat.truncate(start as usize);
+                        self.program.columns.0.concat.truncate(wide(start));
                         return None;
                     }
                 }
                 let len = crate::tokens::index(self.program.concat.len()) - start;
                 if len < 2 {
-                    self.program.columns.0.concat.truncate(start as usize);
+                    self.program.columns.0.concat.truncate(wide(start));
                     return None;
                 }
                 Op::Concat { start, len, func }
@@ -1454,7 +1455,7 @@ pub(crate) fn write_literal(
         LitKind::ByteStrRaw(hashes) => ("br", hashes, "\""),
         LitKind::CStrRaw(hashes) => ("cr", hashes, "\""),
     };
-    let boundary = text.len().checked_sub(suffix_len as usize).ok_or(fmt::Error)?;
+    let boundary = text.len().checked_sub(wide(suffix_len)).ok_or(fmt::Error)?;
     let inside = text.get(..boundary).ok_or(fmt::Error)?;
     let suffix = text.get(boundary..).ok_or(fmt::Error)?;
     f.write_str(prefix)?;
@@ -1774,14 +1775,14 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
     pub(crate) fn parser_text(&self, start: u32, len: u32) -> &str {
         let invalid = "invalid macro parser message";
         let Some(end) = start.checked_add(len) else { return invalid };
-        let Some(bytes) = self.parser_texts.0.get(start as usize..end as usize) else { return invalid };
+        let Some(bytes) = self.parser_texts.0.get(wide(start)..wide(end)) else { return invalid };
         core::str::from_utf8(bytes).unwrap_or(invalid)
     }
 
     /// Keeps a parser message for the error that names it.
     pub(crate) fn keep_text(&mut self, text: &str) -> Result<Msg, Bound> {
         // Every retained byte consumes fuel, so both offsets fit the u32 table.
-        self.budget.charge(text.len() as u64)?;
+        self.budget.charge(u64::try_from(text.len()).unwrap_or(u64::MAX))?;
         let start = crate::tokens::index(self.parser_texts.0.len());
         with alloc = self.parser_texts.1 {
             self.parser_texts.0.extend_from_slice(text.as_bytes());

@@ -9,10 +9,11 @@
 //! parameter gets rustc's `*self` `Clone`, and a `#[derive_const]` impl is `impl const`, its
 //! trait bounds `[const]`.
 
-use core::{fmt, ops::Range};
+use core::ops::Range;
 
 use blaze_own::{Alloc, cap::Vec};
 
+use crate::atoms::wide;
 use crate::{
     adt::{self, Adt, AdtKind, FieldsKind, ParamKind, Variant},
     call::{AlsoCopy, CallKind, CallShape, Constness, DeriveFacts},
@@ -114,7 +115,7 @@ pub fn derive_meta<'a>(
     let punct = |at: usize, want: char| matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Punct { char, .. }) if char == want);
     let open = |at: usize, want: Delim| matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Open(d)) if d == want);
     let ident = |at: usize| matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Ident { .. }));
-    let mut name = meta.start as usize;
+    let mut name = wide(meta.start);
     // A built-in attribute may be named by its path in a standard library prelude (the
     // Reference, Attributes: built-in attributes are in the prelude, so
     // `::core::prelude::v1::derive` names `derive`; libc's `s!` writes it): an optional `::`,
@@ -147,7 +148,7 @@ pub fn derive_meta<'a>(
         _ => return None,
     };
     let close = attr.close_of(name + 1)?;
-    if !open(name + 1, Delim::Paren) || close + 1 != meta.end as usize {
+    if !open(name + 1, Delim::Paren) || close + 1 != wide(meta.end) {
         return None;
     }
     let mut paths = guard(Vec::<Range<u32>>::new(), alloc);
@@ -297,8 +298,7 @@ impl<'a> W<'_, '_, 'a> {
         self.made_ident(|text| {
             match field.name {
                 Some(at) => text.push_output(input.text_at(at))?,
-                None => fmt::Write::write_fmt(text, format_args!("f{}", field.index))
-                    .map_err(|_| StreamError::TooLarge { table: Table::Text })?,
+                None => text.format_output(format_args!("f{}", field.index))?,
             }
             text.push_output(side.suffix())?;
             Ok(())
@@ -318,8 +318,7 @@ impl<'a> W<'_, '_, 'a> {
     /// A made integer literal, a tuple field's index.
     fn index_literal(&mut self, value: usize) -> Written {
         let mut text = Buf::new_in(self.out.alloc);
-        fmt::Write::write_fmt(&mut text, format_args!("{value}"))
-            .map_err(|_| StreamError::TooLarge { table: Table::Text })?;
+        text.format_output(format_args!("{value}"))?;
         let kind =
             TokenKind::Literal { kind: LitKind::Integer, suffix_len: 0, spacing: Spacing::Alone };
         self.out.made(kind, text.as_str(), MADE)

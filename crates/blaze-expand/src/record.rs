@@ -18,6 +18,7 @@ use core::mem::size_of;
 
 use blaze_own::{Alloc, Arena};
 use blaze_own::cap::Vec;
+use crate::atoms::wide;
 use crate::guarded::{Guarded, guard};
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts};
@@ -71,7 +72,7 @@ pub enum RecordColumn {
 }
 
 impl RecordColumn {
-    fn select<T>(self, columns: &mut [T; COLUMNS]) -> &mut T {
+    pub(crate) fn select<T>(self, columns: &mut [T; COLUMNS]) -> &mut T {
         let [tokens, text, lens, ctxs, origins, suffixes, contexts, nested, holes,
             reads, subjects, diagnostics, notes, arm] = columns;
         match self {
@@ -187,8 +188,8 @@ impl fmt::Display for RecordError {
 
 impl core::error::Error for RecordError {}
 
-fn wide(value: usize) -> u64 {
-    value as u64
+fn size64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 fn spacing_bits(spacing: Spacing) -> u32 {
@@ -330,7 +331,7 @@ impl Expansion<'_> {
         }
         for hole in self.holes.iter() {
             c.leb(RecordColumn::Holes, u64::from(hole.token));
-            c.put(RecordColumn::Holes, &[hole.of as u8]);
+            c.put(RecordColumn::Holes, &[hole.of.byte()]);
         }
         for read in self.reads.list() {
             let kind = match read.kind {
@@ -347,7 +348,7 @@ impl Expansion<'_> {
             };
             let subject = self.reads.subject(read);
             c.put(RecordColumn::Reads, &[kind]);
-            c.leb(RecordColumn::Reads, wide(subject.len()));
+            c.leb(RecordColumn::Reads, size64(subject.len()));
             c.put(RecordColumn::ReadText, subject.as_bytes());
             match read.answer {
                 ReadAnswer::Absent => c.put(RecordColumn::Reads, &[0]),
@@ -421,7 +422,7 @@ fn write_stream(c: &mut Columns<'_>, tokens: &TokenStream<'_>) using alloc: Allo
         c.put(RecordColumn::Tokens, &token_word(token.kind).to_le_bytes());
         let text = tokens.text_of(token);
         c.put(RecordColumn::Text, text.as_bytes());
-        c.leb(RecordColumn::TextLens, wide(text.len()));
+        c.leb(RecordColumn::TextLens, size64(text.len()));
         c.leb(RecordColumn::Ctxs, u64::from(token.ctx.raw()));
         if let TokenKind::Literal { suffix_len, .. } = token.kind {
             c.leb(RecordColumn::Suffixes, u64::from(suffix_len));
@@ -490,11 +491,11 @@ where
         }
     }
     let root_at = out.next::<[Slice<u8>; N]>();
-    let field = wide(size_of::<Slice<u8>>());
+    let field = size64(size_of::<Slice<u8>>());
     let mut root = [Slice::<u8>::EMPTY; N];
     for (i, (slot, (at, len))) in root.iter_mut().zip(places).enumerate() {
         if len != 0 {
-            *slot = Slice::between(root_at + wide(i) * field, at, len);
+            *slot = Slice::between(root_at + size64(i) * field, at, len);
         }
     }
     let written = out.push(&root);
@@ -680,9 +681,9 @@ impl<'b> Col<'b> {
     fn str(&mut self, len: usize) -> Result<&'b str, RecordError> {
         let start = self.at;
         let bytes = self.take(len)?;
-        core::str::from_utf8(bytes).map_err(|_| RecordError::Invalid {
+        core::str::from_utf8(bytes).map_err(|error| RecordError::Invalid {
             column: self.column,
-            at: start,
+            at: start + error.valid_up_to(),
             what: "text that is not UTF-8",
         })
     }
@@ -709,11 +710,11 @@ impl<'b> Col<'b> {
 }
 
 fn spacing_of(bits: u32) -> Option<Spacing> {
-    [Spacing::Alone, Spacing::Joint, Spacing::JointHidden].get(bits as usize).copied()
+    [Spacing::Alone, Spacing::Joint, Spacing::JointHidden].get(wide(bits)).copied()
 }
 
 fn delim_of(bits: u32) -> Option<Delim> {
-    [Delim::Paren, Delim::Brace, Delim::Bracket, Delim::Invisible].get(bits as usize).copied()
+    [Delim::Paren, Delim::Brace, Delim::Bracket, Delim::Invisible].get(wide(bits)).copied()
 }
 
 fn lit_of(tag: u32, hashes: u8) -> Option<LitKind> {
@@ -843,14 +844,14 @@ impl<'a> Expansion<'a> {
             let origin = TokenOrigin::from_word(word).ok_or_else(|| origins.bad("an origin of no kind"))?;
             exp.origins.push(origin);
         }
-        let token_at = |col: &Col<'_>, at: u32| match (at as usize) < len {
+        let token_at = |col: &Col<'_>, at: u32| match wide(at) < len {
             true => Ok(at),
             false => Err(col.bad("a token index past the expansion's tokens")),
         };
         let range = |col: &mut Col<'_>| -> Result<Range, RecordError> {
             let start = col.u32()?;
             let end = col.u32()?;
-            match start <= end && (end as usize) <= len {
+            match start <= end && wide(end) <= len {
                 true => Ok(Range { start, end }),
                 false => Err(col.bad("a range of tokens the expansion does not have")),
             }
@@ -887,18 +888,18 @@ impl<'a> Expansion<'a> {
                 _ => return Err(nested.bad("a nested call's parameters neither absent nor given")),
             };
             // Only examine disjoint ranges, even when a record repeats a group.
-            let group = |r: Range| exp.tokens.close_of(r.start as usize) == Some(r.end as usize - 1);
+            let group = |r: Range| exp.tokens.close_of(wide(r.start)) == Some(wide(r.end) - 1);
             if let Some(params) = params {
                 if kind != NestedKind::Macro2 || params.start < path.end || params.end != args.start
                     || params.end - params.start < 2
-                    || exp.tokens.tokens().get(params.start as usize).map(|t| t.kind) != Some(TokenKind::Open(Delim::Paren))
+                    || exp.tokens.tokens().get(wide(params.start)).map(|t| t.kind) != Some(TokenKind::Open(Delim::Paren))
                     || !group(params)
                 {
                     return Err(nested.bad("invalid nested macro parameter group"));
                 }
             }
             if kind == NestedKind::Macro2
-                && exp.tokens.tokens().get(args.start as usize).map(|t| t.kind) != Some(TokenKind::Open(Delim::Brace))
+                && exp.tokens.tokens().get(wide(args.start)).map(|t| t.kind) != Some(TokenKind::Open(Delim::Brace))
             {
                 return Err(nested.bad("a nested macro body without braces"));
             }
@@ -938,7 +939,7 @@ impl<'a> Expansion<'a> {
 fn check_pairs(stream: &TokenStream<'_>) -> Result<(), RecordError> {
     if let Some(at) = stream.unbalanced() {
         return Err(RecordError::Invalid {
-            column: RecordColumn::Tokens, at: at as usize * 4, what: "unpaired or crossing delimiters",
+            column: RecordColumn::Tokens, at: wide(at) * 4, what: "unpaired or crossing delimiters",
         });
     }
     Ok(())
@@ -1012,7 +1013,8 @@ fn read_tokens_in<'a>(
     }
     for word in words.chunks_exact(4) {
         let entries = r.col(RecordColumn::Tokens);
-        let raw = u32::from_le_bytes(word.try_into().map_err(|_| entries.bad("incomplete token word"))?);
+        let &[a, b, c, d] = word else { return Err(entries.bad("incomplete token word")) };
+        let raw = u32::from_le_bytes([a, b, c, d]);
         let mut kind =
             token_of(raw).ok_or_else(|| entries.bad("a token entry this crate does not write"))?;
         entries.at += 4;
@@ -1025,8 +1027,8 @@ fn read_tokens_in<'a>(
         if let TokenKind::Literal { kind: lit, spacing, .. } = kind {
             let suffixes = r.col(RecordColumn::Suffixes);
             let suffix_len = suffixes.u32()?;
-            if suffix_len as usize > text.len()
-                || !text.is_char_boundary(text.len() - suffix_len as usize)
+            if wide(suffix_len) > text.len()
+                || !text.is_char_boundary(text.len() - wide(suffix_len))
             {
                 return Err(suffixes.bad("a literal's suffix longer than its text"));
             }
@@ -1089,8 +1091,8 @@ fn read_diagnostics(
         let start = col.at;
         let at = col.u32()?;
         let len = col.u32()?;
-        let end = (at as usize).checked_add(len as usize);
-        let text = end.and_then(|end| notes.get(at as usize..end));
+        let end = wide(at).checked_add(wide(len));
+        let text = end.and_then(|end| notes.get(wide(at)..end));
         match text {
             Some(_) => Ok(Text { at, len }),
             None => Err(RecordError::Invalid {

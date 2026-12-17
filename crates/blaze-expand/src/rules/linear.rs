@@ -28,6 +28,7 @@
 //! refuses the definition: "duplicate matcher binding"), and a step where a fixed token and a
 //! separator of another length take the same token ([`Outcome::Exact`]).
 
+use crate::atoms::wide;
 use crate::frame::Frame;
 use blaze_own::{Alloc, DropWith};
 use blaze_own::cap::Vec as CapVec;
@@ -108,9 +109,9 @@ impl<'a> Nests<'a> {
     /// Declared depth survives even a match with zero iterations.
     pub(super) fn binder_depth(&self, arm: &Arm, binder: u32) -> u32 {
         let tables = &self.tables.0;
-        match arm.names.checked_add(binder).and_then(|i| tables.var_rep.get(i as usize)).copied() {
+        match arm.names.checked_add(binder).and_then(|i| tables.var_rep.get(wide(i))).copied() {
             None | Some(NONE) => 0,
-            Some(rep) => tables.rep_depth.get(rep as usize).map_or(0, |depth| *depth + 1),
+            Some(rep) => tables.rep_depth.get(wide(rep)).map_or(0, |depth| *depth + 1),
         }
     }
 
@@ -152,33 +153,33 @@ fn nest_in(program: &mut Program<'_>) -> Option<()> using alloc: Alloc<'_> {
     let Program { columns, binder_count, nests, .. } = program;
     let super::ProgramColumns { arms, locs, reps, ops, concat, .. } = &columns.0;
     let nests = &mut nests.tables.0;
-    nests.var_rep.resize(*binder_count as usize, UNSEEN);
-    nests.direct.resize(*binder_count as usize, true);
+    nests.var_rep.resize(wide(*binder_count), UNSEEN);
+    nests.direct.resize(wide(*binder_count), true);
     nests.rep_parent.resize(reps.len(), NONE);
     nests.rep_depth.resize(reps.len(), 0);
     for arm in arms.iter() {
         // Only skip references in top-level, separator-free `$($x)*` runs. A single
         // other use (including a count or concat) requires ordinary bindings.
-        let direct = nests.direct.get_mut(arm.names as usize..arm.names.checked_add(arm.binders)? as usize)?;
+        let direct = nests.direct.get_mut(wide(arm.names)..wide(arm.names.checked_add(arm.binders)?))?;
         let mut outer_end = arm.ops;
         let mut pc = arm.ops;
         while pc < arm.ops_end {
-            match *ops.get(pc as usize)? {
+            match *ops.get(wide(pc))? {
                 Op::Repeat { end, sep, .. } if pc >= outer_end => {
                     if sep == NONE && pc.checked_add(2) == Some(end)
-                        && matches!(ops.get(pc as usize + 1), Some(Op::Var { .. })) {
+                        && matches!(ops.get(wide(pc) + 1), Some(Op::Var { .. })) {
                         pc = end;
                         continue;
                     }
                     outer_end = end;
                 }
                 Op::Var { binder, .. } | Op::Ignore { binder, .. } | Op::Count { binder, .. }
-                    if binder != NONE => *direct.get_mut(binder as usize)? = false,
+                    if binder != NONE => *direct.get_mut(wide(binder))? = false,
                 Op::Concat { start, len, .. } => {
-                    for &elem in concat.get(start as usize..start.checked_add(len)? as usize)? {
+                    for &elem in concat.get(wide(start)..wide(start.checked_add(len)?))? {
                         if let ConcatElem::Var { binder, .. } = elem {
                             if binder != NONE {
-                                *direct.get_mut(binder as usize)? = false;
+                                *direct.get_mut(wide(binder))? = false;
                             }
                         }
                     }
@@ -192,24 +193,24 @@ fn nest_in(program: &mut Program<'_>) -> Option<()> using alloc: Alloc<'_> {
         let (mut cur, mut depth) = (NONE, 0u32);
         let (mut lo, mut hi) = (NONE, 0u32);
         let mut dup = false;
-        let mut at = arm.locs as usize;
+        let mut at = wide(arm.locs);
         loop {
             match *locs.get(at)? {
                 Loc::Eof => break,
                 Loc::RepStart(rep) => {
-                    *nests.rep_parent.get_mut(rep as usize)? = cur;
-                    *nests.rep_depth.get_mut(rep as usize)? = depth;
+                    *nests.rep_parent.get_mut(wide(rep))? = cur;
+                    *nests.rep_depth.get_mut(wide(rep))? = depth;
                     cur = rep;
                     depth += 1;
                     lo = lo.min(rep);
                     hi = hi.max(rep + 1);
                 }
                 Loc::RepEnd(rep) => {
-                    cur = *nests.rep_parent.get(rep as usize)?;
+                    cur = *nests.rep_parent.get(wide(rep))?;
                     depth = depth.checked_sub(1)?;
                 }
                 Loc::Var { binder, .. } => {
-                    let slot = nests.var_rep.get_mut(arm.names.checked_add(binder)? as usize)?;
+                    let slot = nests.var_rep.get_mut(wide(arm.names.checked_add(binder)?))?;
                     dup |= *slot != UNSEEN;
                     *slot = cur;
                 }
@@ -272,7 +273,7 @@ pub(crate) struct FlatNode {
 impl<'p> Flat<'p> {
     fn begin(&mut self, arm: &Arm, nest: ArmNest) using alloc: Alloc<'_> {
         (self.names, self.binders, self.rep_lo) = (arm.names, arm.binders, nest.rep_lo);
-        let (binders, reps) = (arm.binders as usize, nest.reps as usize);
+        let (binders, reps) = (wide(arm.binders), wide(nest.reps));
         while self.vals.len() < binders {
             self.vals.reserve(1);
             self.vals.push(ValuesOfBinder { fragments: CapVec::new(), run: None });
@@ -295,15 +296,15 @@ impl<'p> Flat<'p> {
     #[inline]
     fn apply(&mut self, event: Event) -> Result<(), Refused> using alloc: Alloc<'_> {
         match event {
-            Event::Bind(binder, fragment) => self.vals.get_mut(binder as usize)
+            Event::Bind(binder, fragment) => self.vals.get_mut(wide(binder))
                 .ok_or(Refused::Invalid)?.fragments.push(fragment),
             Event::Enter(rep) => {
-                let rep = rep.checked_sub(self.rep_lo).ok_or(Refused::Invalid)? as usize;
+                let rep = wide(rep.checked_sub(self.rep_lo).ok_or(Refused::Invalid)?);
                 let total = *self.total.get(rep).ok_or(Refused::Invalid)?;
                 self.offs.get_mut(rep).ok_or(Refused::Invalid)?.push(total);
             }
             Event::Iter(rep) => {
-                let rep = rep.checked_sub(self.rep_lo).ok_or(Refused::Invalid)? as usize;
+                let rep = wide(rep.checked_sub(self.rep_lo).ok_or(Refused::Invalid)?);
                 *self.total.get_mut(rep).ok_or(Refused::Invalid)? += 1;
             }
         }
@@ -314,24 +315,24 @@ impl<'p> Flat<'p> {
         if binder >= self.binders {
             return None;
         }
-        let toks = self.vals.get(binder as usize)?.run?;
-        let rep = *self.nests.tables.0.var_rep.get(self.names.checked_add(binder)? as usize)?;
-        Some((toks, *self.total.get(rep.checked_sub(self.rep_lo)? as usize)?))
+        let toks = self.vals.get(wide(binder))?.run?;
+        let rep = *self.nests.tables.0.var_rep.get(wide(self.names.checked_add(binder)?))?;
+        Some((toks, *self.total.get(wide(rep.checked_sub(self.rep_lo)?))?))
     }
 
     /// The repetition `level` repetitions deep around `binder`, or `None` when the binder is
     /// under only `level` of them.
     fn rep_at(&self, binder: u32, level: u32) -> Option<u32> {
-        let mut rep = *self.nests.tables.0.var_rep.get(self.names.checked_add(binder)? as usize)?;
+        let mut rep = *self.nests.tables.0.var_rep.get(wide(self.names.checked_add(binder)?))?;
         if rep == NONE {
             return None;
         }
-        let depth = *self.nests.tables.0.rep_depth.get(rep as usize)? + 1;
+        let depth = *self.nests.tables.0.rep_depth.get(wide(rep))? + 1;
         if level >= depth {
             return None;
         }
         for _ in 0..depth - 1 - level {
-            rep = *self.nests.tables.0.rep_parent.get(rep as usize)?;
+            rep = *self.nests.tables.0.rep_parent.get(wide(rep))?;
         }
         Some(rep)
     }
@@ -339,10 +340,10 @@ impl<'p> Flat<'p> {
     /// Global iteration ordinals for this occurrence, ending at the next
     /// occurrence's first ordinal or the repetition total.
     fn iterations(&self, rep: u32, ord: u32) -> Option<core::ops::Range<u32>> {
-        let rep = rep.checked_sub(self.rep_lo)? as usize;
+        let rep = wide(rep.checked_sub(self.rep_lo)?);
         let offs = self.offs.get(rep)?;
-        let start = *offs.get(ord as usize)?;
-        let end = offs.get(ord.checked_add(1)? as usize).or_else(|| self.total.get(rep))?;
+        let start = *offs.get(wide(ord))?;
+        let end = offs.get(wide(ord.checked_add(1)?)).or_else(|| self.total.get(rep))?;
         Some(start..*end)
     }
 }
@@ -356,8 +357,8 @@ impl Values for Flat<'_> {
 
     fn kind(&self, node: FlatNode) -> NodeKind {
         match self.rep_at(node.binder, node.level) {
-            None => self.vals.get(node.binder as usize)
-                .and_then(|vals| vals.fragments.get(node.ord as usize))
+            None => self.vals.get(wide(node.binder))
+                .and_then(|vals| vals.fragments.get(wide(node.ord)))
                 .copied().map_or(NodeKind::Empty, NodeKind::Fragment),
             Some(rep) => match self.iterations(rep, node.ord) {
                 Some(range) if range.start < range.end => NodeKind::Nested(range.end - range.start),
@@ -619,10 +620,10 @@ impl<'p> Linear<'p> {
     fn flush(&mut self, mut pend: u32) -> Result<(), Refused> using alloc: Alloc<'_> {
         while pend != NONE {
             self.order.push(pend);
-            pend = self.events.get(pend as usize).ok_or(Refused::Invalid)?.1;
+            pend = self.events.get(wide(pend)).ok_or(Refused::Invalid)?.1;
         }
         while let Some(at) = self.order.pop() {
-            self.flat.apply(self.events.get(at as usize).ok_or(Refused::Invalid)?.0)?;
+            self.flat.apply(self.events.get(wide(at)).ok_or(Refused::Invalid)?.0)?;
         }
         self.events.clear();
         Ok(())
@@ -694,13 +695,13 @@ fn match_in<'f>(
                 m.flush(t.pend)?;
                 t.pend = NONE;
             }
-            let loc = *program.locs.get(t.dot as usize).ok_or(Refused::Invalid)?;
+            let loc = *program.locs.get(wide(t.dot)).ok_or(Refused::Invalid)?;
             match loc {
                 Loc::RepStart(r) => {
-                    let rep = *program.reps.get(r as usize).ok_or(Refused::Invalid)?;
+                    let rep = *program.reps.get(wide(r)).ok_or(Refused::Invalid)?;
                     m.emit(&mut t, Event::Enter(r), solo)?;
-                    let after = *program.locs.get(rep.after as usize).ok_or(Refused::Invalid)?;
-                    let first = *program.locs.get(rep.body as usize).ok_or(Refused::Invalid)?;
+                    let after = *program.locs.get(wide(rep.after)).ok_or(Refused::Invalid)?;
+                    let first = *program.locs.get(wide(rep.body)).ok_or(Refused::Invalid)?;
                     // One `tt` a time up to the group's close: every tree of the level, in
                     // one loop. With trees left, the way out (a close, the end) does not
                     // take the token, so the one position is the one in the body.
@@ -714,7 +715,7 @@ fn match_in<'f>(
                             && rep.sep == NONE
                             && rep.kind != RepKind::ZeroOrOne
                             && matches!(after, Loc::Close(_) | Loc::Eof)
-                            && program.locs.get(rep.body as usize + 1) == Some(&Loc::RepEnd(r))
+                            && program.locs.get(wide(rep.body) + 1) == Some(&Loc::RepEnd(r))
                             && !src.is_empty()
                     }) {
                         // One invocation of this repetition in the match, and no use of an
@@ -722,9 +723,9 @@ fn match_in<'f>(
                         // its rollback limit and fragments requiring spacing corrections.
                         let at = src.at;
                         let tables = &program.nests.tables.0;
-                        let slot = arm.names.checked_add(binder).ok_or(Refused::Invalid)? as usize;
-                        let local = r.checked_sub(nest.rep_lo).ok_or(Refused::Invalid)? as usize;
-                        let mut direct = *tables.rep_depth.get(r as usize).ok_or(Refused::Invalid)? == 0
+                        let slot = wide(arm.names.checked_add(binder).ok_or(Refused::Invalid)?);
+                        let local = wide(r.checked_sub(nest.rep_lo).ok_or(Refused::Invalid)?);
+                        let mut direct = *tables.rep_depth.get(wide(r)).ok_or(Refused::Invalid)? == 0
                             && *tables.direct.get(slot).ok_or(Refused::Invalid)?;
                         while !src.is_empty() {
                             engine.budget.step()?;
@@ -753,7 +754,7 @@ fn match_in<'f>(
                             }
                         }
                         if direct {
-                            m.flat.vals.get_mut(binder as usize).ok_or(Refused::Invalid)?.run = Some(Toks { at, end: src.at });
+                            m.flat.vals.get_mut(wide(binder)).ok_or(Refused::Invalid)?.run = Some(Toks { at, end: src.at });
                         }
                         // The level is at its end, and nothing of it is taken yet: the one
                         // position goes on after the repetition, with the end under it.
@@ -773,15 +774,15 @@ fn match_in<'f>(
                     }
                 }
                 Loc::RepEnd(r) => {
-                    let rep = *program.reps.get(r as usize).ok_or(Refused::Invalid)?;
+                    let rep = *program.reps.get(wide(r)).ok_or(Refused::Invalid)?;
                     let mut left = false;
-                    let after = *program.locs.get(rep.after as usize).ok_or(Refused::Invalid)?;
+                    let after = *program.locs.get(wide(rep.after)).ok_or(Refused::Invalid)?;
                     if !t.sep && fit(view, def, after, under, &mut glued) != Fit::No {
                         left = true;
                         m.work.push(Thread { dot: rep.after, sep: false, ..t });
                     }
                     if rep.sep != NONE && !t.sep {
-                        let sep = *program.seps.get(rep.sep as usize).ok_or(Refused::Invalid)?;
+                        let sep = *program.seps.get(wide(rep.sep)).ok_or(Refused::Invalid)?;
                         if let Some(after) = expect_separator(view, def, src, sep) {
                             t.after = after;
                             t.sep = true;
@@ -789,7 +790,7 @@ fn match_in<'f>(
                             m.next.push(t);
                         }
                     } else if rep.kind != RepKind::ZeroOrOne
-                        && fit(view, def, *program.locs.get(rep.body as usize).ok_or(Refused::Invalid)?, under, &mut glued) != Fit::No
+                        && fit(view, def, *program.locs.get(wide(rep.body)).ok_or(Refused::Invalid)?, under, &mut glued) != Fit::No
                     {
                         t.dot = rep.body;
                         t.sep = false;
@@ -886,7 +887,7 @@ fn match_in<'f>(
             blaze_own::swap_linear(&mut m.work, &mut m.next);
         } else {
             let (mut t, value, after) = m.bb.pop().ok_or(Refused::Invalid)?;
-            let Loc::Var { binder, .. } = *program.locs.get(t.dot as usize).ok_or(Refused::Invalid)? else {
+            let Loc::Var { binder, .. } = *program.locs.get(wide(t.dot)).ok_or(Refused::Invalid)? else {
                 return Err(Refused::Invalid);
             };
             m.flush(t.pend)?;

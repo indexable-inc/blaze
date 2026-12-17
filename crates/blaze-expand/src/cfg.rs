@@ -9,6 +9,7 @@ use core::ops::Range;
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
+use crate::atoms::wide;
 use crate::guarded::{Guarded, GuardedVec, guard};
 
 use crate::literal::{Buf, string_value};
@@ -519,7 +520,7 @@ fn cfg_attr_metas_in<E>(
     // a fresh delimiter stack for every suffix on the caller's arena.
     let mut close = guard(CapVec::from_elem(u32::MAX, list.len()), alloc);
     let mut invalid_open = false;
-    if attr.check_groups(|open, end| match close.0.get_mut(open as usize) {
+    if attr.check_groups(|open, end| match close.0.get_mut(wide(open)) {
         Some(slot) => *slot = end,
         None => invalid_open = true,
     }).is_some() || invalid_open
@@ -564,7 +565,7 @@ fn cfg_attr_metas_in<E>(
         let mut at = start;
         while at < inside.end {
             match list.get(at).ok_or(CfgAttrError::NotCfgAttr)?.kind {
-                TokenKind::Open(_) => at = *close.0.get(at).ok_or(CfgAttrError::NotCfgAttr)? as usize,
+                TokenKind::Open(_) => at = wide(*close.0.get(at).ok_or(CfgAttrError::NotCfgAttr)?),
                 TokenKind::Close(_) => return Err(CfgAttrError::NotCfgAttr),
                 // astlog-ignore: expand-hand-extent (LEFT: cfg_attr's metas by depth-0 commas; to move onto the MetaItem tree's CFG_ATTR_META with a CfgAttrError variant and blaze-ladder foreign_locals.rs in one batch)
                 TokenKind::Punct { char: ',', .. } => {

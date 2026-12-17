@@ -155,6 +155,10 @@ macro_rules! frame_tags {
         pub(crate) enum $name { $($variant = $value),+ }
 
         impl $name {
+            pub(crate) fn byte(self) -> u8 {
+                match self { $(Self::$variant => $value),+ }
+            }
+
             pub(crate) fn from_byte(b: u8) -> Option<Self> {
                 match b {
                     $($value => Some(Self::$variant),)+
@@ -204,7 +208,7 @@ pub(crate) fn encode_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
         .checked_add(1)
         .filter(|&n| n <= MAX_FRAME_BYTES)
         .ok_or_else(|| format!("IPC frame payload of {} bytes exceeds limit {MAX_FRAME_BYTES}", payload.len()))?;
-    let body_len_u32 = u32::try_from(body_len).map_err(|_| "IPC frame length exceeds u32".to_owned())?;
+    let body_len_u32 = u32::try_from(body_len).map_err(|e| format!("IPC frame length {body_len} exceeds u32: {e}"))?;
     let mut out = Vec::with_capacity(4 + body_len);
     out.extend_from_slice(&body_len_u32.to_le_bytes());
     out.push(tag);
@@ -219,7 +223,7 @@ pub(crate) fn encode_frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(any(unix, test))]
 pub(crate) fn try_split_frame(buf: &[u8]) -> Result<Option<(u8, &[u8], usize)>, String> {
     let [a, b, c, d, body @ ..] = buf else { return Ok(None) };
-    let body_len = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+    let body_len = crate::wide(u32::from_le_bytes([*a, *b, *c, *d]));
     if body_len == 0 || body_len > MAX_FRAME_BYTES {
         return Err(format!("invalid IPC frame length {body_len} (must be in 1..={MAX_FRAME_BYTES})"));
     }
@@ -386,7 +390,7 @@ impl ConfinedWorker {
     }
 
     fn send_frame(&self, tag: HostTag, payload: &[u8], started_at: Instant, deadline: Duration) -> Result<(), String> {
-        let frame = encode_frame(tag as u8, payload)?;
+        let frame = encode_frame(tag.byte(), payload)?;
         let fd = blaze_sys::Fd::new(self.host_fd.as_raw_fd());
         write_all_nonblocking(fd, &frame, started_at, deadline)
     }
@@ -674,7 +678,7 @@ impl ConfinedWorkerPool {
                 }
                 WorkerTag::EnvVar => {
                     let mut reply = Vec::new();
-                    if req.len() > blaze_comptime::WireLimits::SHIPPED.most_name as usize {
+                    if req.len() > crate::wide(blaze_comptime::WireLimits::SHIPPED.most_name) {
                         call_ctx.stop = Some(Stop(format!("environment variable name of {} bytes exceeds wire limit", req.len())));
                     }
                     if call_ctx.stop.is_none() {
@@ -972,10 +976,10 @@ fn spawn_confined_worker_process(
         module: module.to_owned(),
         why: "Seatbelt SBPL profile lacks a NUL terminator".to_owned(),
     })?;
-    let profile_text = core::str::from_utf8(profile_bytes).map_err(|_| {
+    let profile_text = core::str::from_utf8(profile_bytes).map_err(|e| {
         SandboxError::Seatbelt {
             module: module.to_owned(),
-            why: "Seatbelt SBPL profile is not UTF-8".to_owned(),
+            why: format!("Seatbelt SBPL profile is not UTF-8: {e}"),
         }
     })?;
 
@@ -1054,7 +1058,7 @@ fn spawn_confined_worker_process(
         .bits();
     let add_path = |path_str: &str, access: u64, optional: bool| -> Result<(), SandboxError> {
         let c_path = CString::new(path_str)
-            .map_err(|_| confine_err(format!("path `{path_str}` contains interior NUL")))?;
+            .map_err(|e| confine_err(format!("path `{path_str}` contains interior NUL: {e}")))?;
         let flags = OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC);
         let (fd, is_dir) = match openat(CWD, blaze_sys::Path::new(&c_path), flags.with(OpenFlags::DIRECTORY), 0) {
             Ok(fd) => (fd, true),
@@ -1182,7 +1186,7 @@ fn worker_write_all(fd: blaze_sys::Fd, mut bytes: &[u8]) -> Result<(), ()> {
 
 #[cfg(unix)]
 fn worker_send_frame(fd: blaze_sys::Fd, tag: WorkerTag, payload: &[u8]) -> Result<(), ()> {
-    let frame = encode_frame(tag as u8, payload).map_err(|_| ())?;
+    let frame = encode_frame(tag.byte(), payload).map_err(|_| ())?;
     worker_write_all(fd, &frame)
 }
 
@@ -1209,7 +1213,7 @@ fn worker_read_frame(fd: blaze_sys::Fd) -> Result<Option<(HostTag, Vec<u8>)>, ()
     if !worker_read_exact(fd, &mut hdr)? {
         return Ok(None);
     }
-    let body_len = u32::from_le_bytes(hdr) as usize;
+    let body_len = crate::wide(u32::from_le_bytes(hdr));
     if body_len == 0 || body_len > MAX_FRAME_BYTES {
         return Err(());
     }
@@ -1310,7 +1314,7 @@ unsafe extern "C" fn worker_cb_reply(ctx_ptr: *mut u8, into: *mut u8) {
     // SAFETY: The serial callback has exclusive access to the live WorkerCallCtx in run_worker_main.
     let ctx = unsafe { &mut *ctx_ptr.cast::<WorkerCallCtx>() };
     if !ctx.reply_buf.is_empty() {
-        if into.is_null() || (into as usize).checked_add(ctx.reply_buf.len()).is_none() {
+        if into.is_null() || into.addr().checked_add(ctx.reply_buf.len()).is_none() {
             ctx.aborted = true;
         } else {
             // SAFETY: The guest provides disjoint storage of the size returned by dispatch.
@@ -1355,7 +1359,7 @@ unsafe extern "C" fn worker_cb_env_var(
     if ctx.aborted {
         return -1;
     }
-    if len > blaze_comptime::WireLimits::SHIPPED.most_name as usize {
+    if len > crate::wide(blaze_comptime::WireLimits::SHIPPED.most_name) {
         ctx.aborted = true;
         return -1;
     }
@@ -1636,7 +1640,7 @@ mod tests {
         use std::{io::Write as _, os::fd::AsRawFd as _, os::unix::net::UnixStream};
         let accepts = |tag: HostTag, payload: &[u8]| {
             let (reader, mut writer) = UnixStream::pair().unwrap();
-            writer.write_all(&encode_frame(tag as u8, payload).unwrap()).unwrap();
+            writer.write_all(&encode_frame(tag.byte(), payload).unwrap()).unwrap();
             drop(writer);
             matches!(worker_read_frame(blaze_sys::Fd::new(reader.as_raw_fd())), Ok(Some(_)))
         };
@@ -1665,7 +1669,7 @@ mod tests {
             raw_stderr: None,
             incoming: Vec::new(),
         };
-        let tag = WorkerTag::ReadyErr as u8;
+        let tag = WorkerTag::ReadyErr.byte();
         writer.write_all(&encode_frame(tag, b"first").unwrap()).unwrap();
         writer.write_all(&encode_frame(tag, b"last").unwrap()).unwrap();
         drop(writer);
@@ -1677,11 +1681,11 @@ mod tests {
 
     #[test]
     fn frame_codec_round_trips_and_rejects_oversized_or_zero_frames() {
-        let encoded = encode_frame(HostTag::Expand as u8, b"hello").expect("encodes");
+        let encoded = encode_frame(HostTag::Expand.byte(), b"hello").expect("encodes");
         assert_eq!(try_split_frame(&encoded[..3]).expect("partial hdr"), None);
         assert_eq!(try_split_frame(&encoded[..6]).expect("partial body"), None);
         let (tag, payload, consumed) = try_split_frame(&encoded).expect("valid").expect("complete");
-        assert_eq!(tag, HostTag::Expand as u8);
+        assert_eq!(tag, HostTag::Expand.byte());
         assert_eq!(payload, b"hello");
         assert_eq!(consumed, encoded.len());
 

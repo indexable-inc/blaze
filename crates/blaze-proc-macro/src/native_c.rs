@@ -287,7 +287,7 @@ impl FileArea<'_> {
 
 impl Area for FileArea<'_> {
     fn put(&mut self, bytes: &[u8]) -> Result<FileRef, StoreFailed> {
-        let file = FileRef { sha256: blaze_sha256::digest(bytes), len: bytes.len() as u64 };
+        let file = FileRef { sha256: blaze_sha256::digest(bytes), len: crate::wire_len(bytes.len()) };
         if self.has(file) {
             return Ok(file);
         }
@@ -323,10 +323,11 @@ impl Area for FileArea<'_> {
         let mut left = file.len;
         while left > 0 {
             let Ok(n) = opened.read(&mut buf) else { return false };
-            if n == 0 || n as u64 > left {
+            let Ok(read) = u64::try_from(n) else { return false };
+            if read == 0 || read > left {
                 return false;
             }
-            left -= n as u64;
+            left -= read;
             let Some(chunk) = buf.get(..n) else { return false };
             hash.update(chunk);
         }
@@ -362,7 +363,7 @@ impl ReportParser for Depfile {
                     let len = rest.iter().position(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')).unwrap_or(rest.len());
                     let (word, tail) = rest.split_at(len);
                     if let Some(bad) = word.iter().position(|b| matches!(b, b'\\' | b'$')) {
-                        let at = u32::try_from(text.len() - rest.len() + bad).map_err(|_| malformed(u32::MAX))?;
+                        let at = u32::try_from(text.len() - rest.len() + bad).unwrap_or(u32::MAX);
                         return Err(malformed(at));
                     }
                     each(word)?;
@@ -784,21 +785,21 @@ impl ShelfClang<'_> {
         let mut mounts = Scratch::new();
         let mut folders = Scratch::new();
         for laid in self.laid() {
-            let id = RootId::from_index(roots.len()).map_err(|_| refused(alloc, &["too many folders laid"]))?;
+            let id = RootId::from_index(roots.len()).map_err(|e| refused(alloc, &["too many folders laid: ", &format!("{e:?}")]))?;
             roots.push(Root { name: laid.name, kind: RootKind::Tree { tree: Digest(laid.digest) } });
             mounts.push(Mount { spelling: laid.host.as_bytes(), root: id });
             folders.push(laid.host);
         }
-        let output = RootId::from_index(roots.len()).map_err(|_| refused(alloc, &["too many folders laid"]))?;
+        let output = RootId::from_index(roots.len()).map_err(|e| refused(alloc, &["too many folders laid: ", &format!("{e:?}")]))?;
         roots.push(Root { name: "a C task's folder", kind: RootKind::Output });
         mounts.push(Mount { spelling: self.task_out.as_bytes(), root: output });
-        let roots = Roots::new(&roots).map_err(|_| refused(alloc, &["the roots of a C task were refused"]))?;
+        let roots = Roots::new(&roots).map_err(|e| refused(alloc, &["the roots of a C task were refused: ", &format!("{e:?}")]))?;
 
         let task_out_dir = subdir_for_abs(self.fs_root, self.task_out)
             .map_err(|e| refused(alloc, &["the task folder is invalid: ", crate::record::home_why_str(&e.why)]))?;
         let files = CFiles { folders: &folders, out: OutDir { root: output, folder: self.task_out, dir: blaze_own::Share::share(&task_out_dir), package_root: None }, facts: self.facts };
         files.clear_output().map_err(|_| refused(alloc, &["the task folder could not be emptied: ", self.task_out]))?;
-        let report = RelPath::new(DEPFILE, blaze_roots::Limits::SHIPPED.most_path).map_err(|_| refused(alloc, &["the depfile's name"]))?;
+        let report = RelPath::new(DEPFILE, blaze_roots::Limits::SHIPPED.most_path).map_err(|e| refused(alloc, &["the depfile's name: ", &format!("{e:?}")]))?;
         // The first run's depfile is the compile's read list (the preprocessor's, when two).
         let reads = match self.run_clang(&first, roots, &mounts, &files, ReportSpec::Program { file: report, parser: &Depfile })? {
             Ok(reads) => reads,
@@ -817,7 +818,7 @@ impl ShelfClang<'_> {
             }
         }
         // The depfile was the report; the object alone goes to the file area, renamed in.
-        std::fs::remove_file(depfile.0.as_str()).map_err(|_| refused(alloc, &["the depfile could not be removed: ", depfile.0.as_str()]))?;
+        std::fs::remove_file(depfile.0.as_str()).map_err(|e| refused(alloc, &["the depfile could not be removed: ", depfile.0.as_str(), ": ", &e.to_string()]))?;
         let mut listed = list_files(&task_out_dir, self.task_out, false, |_| true)
             .map_err(|e| refused(alloc, &["the task folder could not be listed: ", &e.to_string()]))?;
         // The object alone: the preprocessed text (`-save-temps=obj`'s, or the first of two

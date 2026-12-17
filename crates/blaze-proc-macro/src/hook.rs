@@ -28,14 +28,15 @@ use std::{
 };
 
 use blaze_expand::{
-    Edition, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, MacroKind, Place, PlaceOf, ProcCall, ProcKind,
+    BlazeEdition, Edition, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, MacroKind, Place, PlaceOf, ProcCall, ProcKind,
     Produced, TokenStream,
 };
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{Alloc, SharedAlloc};
+use blaze_own::{Alloc, AllocFailure, SharedAlloc};
 use bstd::sync::PublishOnce;
 
 use crate::{
+    guarded::Scratch,
     host::{CallError, CompiledFinding, ExpandError, Limits, Loaded, Runtime, RuntimeError},
     module::{Exported, ModuleError, ModuleRecord, Source},
     parts::Part,
@@ -571,18 +572,32 @@ impl<'r> ProcMacros<'r> {
         let mut mark = self.runtime.parts().start();
         let mut kept = KeptAll::default();
         // Group once instead of scanning all packages again for every table.
-        let mut slots = blaze_own::Vec::from_iter_in(self.slots.iter(), self.runtime.heap().shared());
+        let alloc = self.runtime.heap().alloc();
+        let no_room = |base, why| RecordError::NoRoom {
+            base,
+            bytes: match why {
+                AllocFailure::Refused { layout, .. } => layout.size(),
+                AllocFailure::CapacityOverflow { .. } => usize::MAX,
+            },
+        };
+        let mut slots = with alloc = alloc { Scratch::new() };
+        for slot in self.slots.iter() {
+            (with alloc = alloc { slots.try_push(slot) })
+                .map_err(|failure| no_room(slot.results.krate(), failure.why))?;
+        }
         // Visit tables by crate identity so the first write failure is independent
         // of allocation addresses and which worker registered its package first.
-        slots.sort_unstable_by_key(|slot| slot.results.krate().0);
-        let mut verdicts = blaze_own::Vec::new_in(self.runtime.heap().shared());
+        slots.as_mut_slice().sort_unstable_by_key(|slot| slot.results.krate().0);
+        let mut verdicts = with alloc = alloc { Scratch::new() };
         let mut remaining = slots.as_slice().iter().peekable();
         while let Some(first) = remaining.next() {
             let results = &first.results;
             verdicts.clear();
-            verdicts.push(&first.verdicts);
+            (with alloc = alloc { verdicts.try_push(&first.verdicts) })
+                .map_err(|failure| no_room(results.krate(), failure.why))?;
             while let Some(slot) = remaining.next_if(|slot| Arc::ptr_eq(&slot.results, results)) {
-                verdicts.push(&slot.verdicts);
+                (with alloc = alloc { verdicts.try_push(&slot.verdicts) })
+                    .map_err(|failure| no_room(results.krate(), failure.why))?;
             }
             if let Kept::Written { rows, bytes } = results.keep(self.store, verdicts.as_slice())? {
                 kept.tables += 1;
@@ -952,6 +967,10 @@ impl<C: ExpandCx> ExpandCx for ProcCx<'_, '_, C> {
 
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
         self.inner.cfg(predicate)
+    }
+
+    fn blaze_edition(&self) -> Option<BlazeEdition> {
+        self.inner.blaze_edition()
     }
 
     fn cfg_version_enabled(&self) -> bool {

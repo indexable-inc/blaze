@@ -188,14 +188,14 @@ pub fn lay_with_area<'a>(
         let failed = |why: String| LayError::Files { folder: folder.to_owned(), why };
         // Under `work` by construction (`root` is `<work>/<rel>`).
         let under = folder.strip_prefix(work).map(|r| r.trim_start_matches('/')).ok_or_else(|| failed("not under the work folder".to_owned()))?;
-        let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
+        let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|error| failed(format!("its world stopped: {error:?}")))?;
         let empty_tree = files.is_empty() && stored.is_empty();
         // An empty tree is laid as an empty folder (a marker written, then removed).
         let marker: [(String, Vec<u8>); 1] = [(".blaze-made".to_owned(), Vec::new())];
         let all = if empty_tree { marker.as_slice() } else { files };
         for (name, bytes) in all {
             let at = format!("{under}/{name}");
-            let path = bstd::path::Path::new(&at).map_err(|_| failed(format!("{name}: not a relative path")))?;
+            let path = bstd::path::Path::new(&at).map_err(|error| failed(format!("{name}: not a relative path: {error:?}")))?;
             let file = world.create(&cx, &path).map_err(|e| failed(format!("{name}: {e}")))?;
             // A failed write closes the file before its error is told: the handle is linear,
             // and `?` on the write left it open, dropped.

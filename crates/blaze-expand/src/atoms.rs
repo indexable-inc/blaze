@@ -66,7 +66,7 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes([a, b, c, d]))
 }
 
-fn wide(value: u32) -> usize {
+pub(crate) fn wide(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
@@ -94,6 +94,12 @@ pub enum AtomsError {
     TooLarge,
     /// The stream the rows were read into refused a token.
     Stream(StreamError),
+}
+
+impl From<blaze_own::AllocFailure> for AtomsError {
+    fn from(_: blaze_own::AllocFailure) -> Self {
+        Self::TooLarge
+    }
 }
 
 impl fmt::Display for AtomsError {
@@ -432,7 +438,7 @@ impl<'b> AtomsBuilder<'b> {
         let slots = current.checked_mul(2).and_then(usize::checked_next_power_of_two)
             .ok_or(AtomsError::TooLarge)?.max(16);
         let additional = slots - self.slots.0.len();
-        self.slots.0.try_reserve(additional).map_err(|_| AtomsError::TooLarge)?;
+        self.slots.0.try_reserve(additional)?;
         self.slots.0.clear();
         self.slots.0.resize(slots, 0);
         for (index, &made) in self.made.0.iter().enumerate() {
@@ -477,8 +483,8 @@ impl<'b> AtomsBuilder<'b> {
         let id = u32::try_from(self.made.0.len()).ok().filter(|id| *id < u32::MAX).ok_or(AtomsError::TooLarge)?;
         let start = u32::try_from(self.text.0.len()).map_err(|_| AtomsError::TooLarge)?;
         let end = u32::try_from(text.len()).ok().and_then(|len| start.checked_add(len)).ok_or(AtomsError::TooLarge)?;
-        self.made.0.try_reserve(1).map_err(|_| AtomsError::TooLarge)?;
-        self.text.0.try_reserve(text.len()).map_err(|_| AtomsError::TooLarge)?;
+        self.made.0.try_reserve(1)?;
+        self.text.0.try_reserve(text.len())?;
         self.text.0.extend_from_slice(text);
         self.made.0.push(Made { word, suffix_len, start, end });
         *slot = id + 1;
@@ -487,7 +493,7 @@ impl<'b> AtomsBuilder<'b> {
 
     /// Interns every token of `stream`, appending each one's id to `interned` in order.
     pub fn intern_stream(&mut self, stream: &TokenStream<'_>, interned: &mut CapVec<u32>) -> Result<(), AtomsError> using alloc: Alloc<'_> {
-        interned.try_reserve(stream.len()).map_err(|_| AtomsError::TooLarge)?;
+        interned.try_reserve(stream.len())?;
         let old_ids = interned.len();
         let old_atoms = self.len();
         let old_text = self.text.0.len();

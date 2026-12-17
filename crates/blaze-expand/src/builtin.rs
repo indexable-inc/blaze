@@ -8,6 +8,7 @@
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
+use crate::atoms::wide;
 use crate::guarded::{Guarded, guard};
 
 use crate::{
@@ -207,7 +208,7 @@ fn eager<'a>(
     let mut calls = guard(Vec::<crate::expansion::NestedCall>::new(), alloc);
     let mut capacity = Ok(());
     nested::visit_calls(input, |nested| {
-        if nested.kind == NestedKind::FnLike && nested.args.end as usize <= end {
+        if nested.kind == NestedKind::FnLike && wide(nested.args.end) <= end {
             let len = if answers.is_empty() { out.exp.nested.len() } else { calls.0.len() };
             capacity = check_table::<crate::expansion::NestedCall>(len, 1, Table::Tokens);
             if capacity.is_err() {
@@ -238,7 +239,7 @@ fn eager<'a>(
     let mut from = guard(Vec::<TokenOrigin>::new(), alloc);
     let mut at = 0;
     for (n, (nested, answer)) in calls.iter().zip(answers.iter()).enumerate() {
-        while at < nested.path.start as usize {
+        while at < wide(nested.path.start) {
             stream.push_from(input, at)?;
             from.0.push(TokenOrigin::Input(index(at)));
             at += 1;
@@ -250,7 +251,7 @@ fn eager<'a>(
             stream.push_from(*answer, token).map_err(in_answer)?;
             from.0.push(TokenOrigin::Input(nested.path.start));
         }
-        at = nested.args.end as usize;
+        at = wide(nested.args.end);
     }
     while at < input.len() {
         stream.push_from(input, at)?;
@@ -305,7 +306,7 @@ fn args_refused(args: &Args<'_>, error: ExtentError) -> (&'static str, Option<To
         ExtentWhy::Unseparated => "expected `,` between the arguments",
         ExtentWhy::Refused | ExtentWhy::Trailing | ExtentWhy::Unbalanced => "an argument is not an expression",
     };
-    (message, at_token(args, error.token as usize))
+    (message, at_token(args, wide(error.token)))
 }
 
 /// The builtin's arguments ([`Args::split`]), or `None` with their refusal diagnosed.
@@ -500,7 +501,7 @@ fn bytes_array(
             }
             Atom::Lit { .. } | Atom::Bool(_) | Atom::Other { .. } => return Err(invalid),
         };
-        let count = usize::try_from(count).map_err(|_| too_large)?;
+        let count = usize::try_from(count).ok().ok_or(too_large)?;
         // Charge the entire escaped repeat before materializing any copies.
         let mut escaped = Buf::new_in(value.allocator());
         literal::escape_bytes(&[byte], &mut escaped).map_err(|_| too_large)?;
@@ -1232,7 +1233,7 @@ fn refuse_predicate(
         | CfgPredicateError::UnstableCfgVersion { token } => token,
         CfgPredicateError::Atom(error) => return Err(error),
     };
-    let at = start + token as usize;
+    let at = start.saturating_add(wide(token));
     let at = (at < out.call.input().len()).then(|| TokenOrigin::Input(index(at)));
     let message = out.note_display(&error)?;
     out.diagnose(Diagnostic::Builtin { message, at });
@@ -1276,8 +1277,7 @@ fn place(
     match (rec.place(ask)?, number) {
         (Place::Number(value), true) => {
             let mut text = Buf::new_in(out.alloc);
-            core::fmt::Write::write_fmt(&mut text, format_args!("{value}u32"))
-                .map_err(|_| StreamError::TooLarge { table: Table::Text })?;
+            text.format_output(format_args!("{value}u32"))?;
             let kind = TokenKind::Literal {
                 kind: LitKind::Integer,
                 suffix_len: 3,

@@ -8,6 +8,7 @@ use core::fmt;
 use blaze_own::Alloc;
 use blaze_own::cap::String;
 
+use crate::atoms::wide;
 use crate::error::{StreamError, Table};
 use crate::guarded::{Guarded, guard};
 use crate::tokens::LitKind;
@@ -50,6 +51,14 @@ impl<'a> Buf<'a> {
         with alloc = self.0.1 {
             self.0.0.try_reserve(additional).map_err(|_| StreamError::TooLarge { table: Table::Text })
         }
+    }
+
+    fn check_literal(&mut self, additional: usize) -> Result<(), LitError> {
+        self.check_output(additional).map_err(|_| LitError::OutputTooLarge)
+    }
+
+    pub(crate) fn format_output(&mut self, args: fmt::Arguments<'_>) -> Result<(), StreamError> {
+        fmt::Write::write_fmt(self, args).map_err(|fmt::Error| StreamError::TooLarge { table: Table::Text })
     }
 
     pub(crate) fn push_output(&mut self, text: &str) -> Result<(), StreamError> {
@@ -173,7 +182,7 @@ pub(crate) fn byte_element(kind: LitKind, text: &str, suffix_len: u32) -> Result
                 return Err(LitError::NotAU8);
             }
             let value = integer_value(body)?;
-            u8::try_from(value).map_err(|_| LitError::NotAU8)
+            u8::try_from(value).ok().ok_or(LitError::NotAU8)
         }
         LitKind::Char | LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_) => {
             Err(LitError::CharOrStr)
@@ -317,7 +326,7 @@ pub(crate) fn string_value(
     let mut result = Ok(());
     string_chars(kind, body, |ch| {
         if result.is_ok() {
-            result = out.check_output(ch.len_utf8()).map_err(|_| LitError::OutputTooLarge);
+            result = out.check_literal(ch.len_utf8());
             if result.is_ok() {
                 out.push_char(ch);
             }
@@ -358,7 +367,7 @@ pub(crate) fn concat_piece(
         }
         LitKind::Char => {
             let char = unescape_char(body)?;
-            out.check_output(char.len_utf8()).map_err(|_| LitError::OutputTooLarge)?;
+            out.check_literal(char.len_utf8())?;
             out.push_char(char);
             Ok(())
         }
@@ -372,15 +381,14 @@ pub(crate) fn concat_piece(
                 rest /= 10;
                 digits += 1;
             }
-            out.check_output(digits + usize::from(negative)).map_err(|_| LitError::OutputTooLarge)?;
+            out.check_literal(digits + usize::from(negative))?;
             if negative {
                 out.push_str("-");
             }
             fmt::Write::write_fmt(out, format_args!("{value}")).map_err(|_| LitError::OutputTooLarge)
         }
         LitKind::Float => {
-            out.check_output(body.len().saturating_add(usize::from(negative)))
-                .map_err(|_| LitError::OutputTooLarge)?;
+            out.check_literal(body.len().saturating_add(usize::from(negative)))?;
             if negative {
                 out.push_str("-");
             }
@@ -394,7 +402,7 @@ pub(crate) fn concat_piece(
 }
 
 fn split_suffix(text: &str, suffix_len: u32) -> Result<(&str, &str), LitError> {
-    let at = text.len().checked_sub(suffix_len as usize).ok_or(LitError::Invalid)?;
+    let at = text.len().checked_sub(wide(suffix_len)).ok_or(LitError::Invalid)?;
     if !text.is_char_boundary(at) {
         return Err(LitError::Invalid);
     }
@@ -486,8 +494,7 @@ pub(crate) fn escape_str(value: &str, out: &mut Buf<'_>) -> Result<(), StreamErr
             ch if ch.is_control() => {
                 // C0 and C1 controls need one or two hex digits.
                 out.check_output(5 + usize::from(u32::from(ch) >= 16))?;
-                fmt::Write::write_fmt(out, format_args!("\\u{{{:x}}}", u32::from(ch)))
-                    .map_err(|_| StreamError::TooLarge { table: Table::Text })?;
+                out.format_output(format_args!("\\u{{{:x}}}", u32::from(ch)))?;
                 continue;
             }
             ch => ch.encode_utf8(&mut utf8),
@@ -514,8 +521,7 @@ pub(crate) fn escape_bytes(bytes: &[u8], out: &mut Buf<'_>) -> Result<(), Stream
             }
             _ => {
                 out.check_output(4)?;
-                fmt::Write::write_fmt(out, format_args!("\\x{byte:02x}"))
-                    .map_err(|_| StreamError::TooLarge { table: Table::Text })?;
+                out.format_output(format_args!("\\x{byte:02x}"))?;
                 continue;
             }
         };

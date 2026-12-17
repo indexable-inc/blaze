@@ -24,6 +24,7 @@ use core::fmt;
 
 use blaze_own::{Alloc, Arena};
 use blaze_own::cap::Vec as CapVec;
+use crate::atoms::wide;
 use crate::guarded::{Guarded, GuardedVec, guard};
 
 use blaze_format::zero_copy::align_up;
@@ -110,8 +111,18 @@ impl core::error::Error for KeptError {}
 
 pub(super) fn u32_at(bytes: &[u8], at: usize) -> Result<u32, KeptError> {
     let end = at.checked_add(4).ok_or(KeptError::TooLarge)?;
-    let word = bytes.get(at..end).ok_or(KeptError::Short { what: "a 32-bit word" })?;
-    Ok(u32::from_le_bytes(word.try_into().map_err(|_| KeptError::Short { what: "a 32-bit word" })?))
+    let Some(&[a, b, c, d]) = bytes.get(at..end) else {
+        return Err(KeptError::Short { what: "a 32-bit word" });
+    };
+    Ok(u32::from_le_bytes([a, b, c, d]))
+}
+
+pub(crate) fn oom<E>(_: E) -> KeptError {
+    KeptError::OutOfMemory
+}
+
+pub(crate) fn narrow(value: usize) -> Result<u32, KeptError> {
+    u32::try_from(value).map_err(|_| KeptError::TooLarge)
 }
 
 /// The cfg atoms an item walk asked ([`crate::ItemAttrs`]) with what each was answered, in the
@@ -141,9 +152,8 @@ impl<'a> Asked<'a> {
         with alloc = self.bytes.1 {
             let bytes = &mut self.bytes.0;
             let additional = ATOM_HEAD + usize::from(name_len) + usize::from(value_len);
-            u32::try_from(bytes.len() + additional).map_err(|_| KeptError::TooLarge)?;
-            bytes.try_reserve(additional)
-                .map_err(|_| KeptError::OutOfMemory)?;
+            narrow(bytes.len() + additional)?;
+            bytes.try_reserve(additional).map_err(oom)?;
             bytes.extend_from_slice(&[u8::from(answer), u8::from(value.is_some())]);
             bytes.extend_from_slice(&name_len.to_le_bytes());
             bytes.extend_from_slice(&value_len.to_le_bytes());
@@ -155,7 +165,7 @@ impl<'a> Asked<'a> {
     }
 
     pub fn len(&self) -> usize {
-        self.count as usize
+        wide(self.count)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -271,7 +281,7 @@ impl<'e> KeptEntry<'e> {
         if bytes.len() < ENTRY_HEAD {
             return Err(KeptError::Short { what: "an entry's head" });
         }
-        let (count, len) = (u32_at(bytes, 0)? as usize, u32_at(bytes, 4)? as usize);
+        let (count, len) = (wide(u32_at(bytes, 0)?), wide(u32_at(bytes, 4)?));
         let lens_at = ENTRY_HEAD.checked_add(len).ok_or(KeptError::TooLarge)?;
         let tokens_len_at = lens_at.checked_add(COLUMNS * 4).ok_or(KeptError::TooLarge)?;
         let mut at = tokens_len_at.checked_add(4).ok_or(KeptError::TooLarge)?;
@@ -281,12 +291,12 @@ impl<'e> KeptEntry<'e> {
         let asked = AskedIter::checked(bytes.get(ENTRY_HEAD..lens_at).ok_or(KeptError::Short { what: "an entry's asked atoms" })?, count)?;
         let mut columns: [&'e [u8]; COLUMNS] = [&[]; COLUMNS];
         for (column, place) in columns.iter_mut().enumerate() {
-            let end = at.checked_add(u32_at(bytes, lens_at + column * 4)? as usize).ok_or(KeptError::TooLarge)?;
+            let end = at.checked_add(wide(u32_at(bytes, lens_at + column * 4)?)).ok_or(KeptError::TooLarge)?;
             *place = bytes.get(at..end).ok_or(KeptError::Short { what: "an entry's columns" })?;
             at = end;
         }
         let tokens_at = align_up(at, TOKENS_ALIGN).map_err(|_| KeptError::TooLarge)?;
-        let tokens_end = tokens_at.checked_add(u32_at(bytes, tokens_len_at)? as usize).ok_or(KeptError::TooLarge)?;
+        let tokens_end = tokens_at.checked_add(wide(u32_at(bytes, tokens_len_at)?)).ok_or(KeptError::TooLarge)?;
         let tokens = bytes.get(tokens_at..tokens_end).ok_or(KeptError::Short { what: "an entry's token record" })?;
         if bytes.get(at..tokens_at).ok_or(KeptError::TokenPad)?.iter().any(|&b| b != 0) {
             return Err(KeptError::TokenPad);
@@ -341,18 +351,18 @@ pub fn write_entry<'b>(arena: Arena<'b>, asked: &Asked<'_>, expansion: &Expansio
         expansion.write_columns()
     };
     let tokens = expansion.token_record(arena, maps).map_err(|error| KeptError::TokenRecord { error })?;
-    let asked_len = u32::try_from(asked.bytes.0.len()).map_err(|_| KeptError::TooLarge)?;
-    let tokens_len = u32::try_from(tokens.len()).map_err(|_| KeptError::TooLarge)?;
+    let asked_len = narrow(asked.bytes.0.len())?;
+    let tokens_len = narrow(tokens.len())?;
     let mut end = ENTRY_HEAD + asked.bytes.0.len() + COLUMNS * 4 + 4;
     let mut lengths = [0u32; COLUMNS];
     for (column, len) in columns.iter().zip(&mut lengths) {
-        *len = u32::try_from(column.0.len()).map_err(|_| KeptError::TooLarge)?;
+        *len = narrow(column.0.len())?;
         end = end.checked_add(column.0.len()).ok_or(KeptError::TooLarge)?;
     }
     let tokens_at = align_up(end, TOKENS_ALIGN).map_err(|_| KeptError::TooLarge)?;
     let total = tokens_at.checked_add(tokens.len()).ok_or(KeptError::TooLarge)?;
     with alloc = alloc {
-        let mut storage = guard(CapVec::<u8>::try_with_capacity(total).map_err(|_| KeptError::OutOfMemory)?, alloc);
+        let mut storage = guard(CapVec::<u8>::try_with_capacity(total).map_err(oom)?, alloc);
         let out = &mut storage.0;
         out.extend_from_slice(&asked.count.to_le_bytes());
         out.extend_from_slice(&asked_len.to_le_bytes());

@@ -2591,7 +2591,7 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
             if fa.skip_serializing { continue; }
             if let Some(path) = fa.skip_serializing_if.as_deref() {
                 let _ = writeln!(out, "        let __skip{i} = {path}({});", data.access.get(i)?);
-                let _ = write!(len, " + (!__skip{i}) as usize");
+                let _ = write!(len, " + if __skip{i} {{ 0 }} else {{ 1 }}");
             } else {
                 len.push_str(" + 1");
             }

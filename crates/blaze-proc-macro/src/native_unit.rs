@@ -541,9 +541,9 @@ fn read_file_on(
     name: &str,
 ) -> Result<std::vec::Vec<u8>, NativeUnitError> {
     let failed = |why: String| NativeUnitError::Read { path: format!("{folder}/{name}"), why };
-    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
+    let cx = io.cx(Duration::from_secs(60), TASK_FRAME).map_err(|e| failed(e.to_string()))?;
     let mut bytes = Bytes::new_in(cx.frame(), "a native build script's input");
-    let path = bstd::path::Path::new(name).map_err(|_| failed("not a relative path".to_owned()))?;
+    let path = bstd::path::Path::new(name).map_err(|e| failed(e.to_string()))?;
     root.read_all_confined(&cx, &path, &mut bytes).map_err(|e| failed(e.to_string()))?;
     Ok(bytes.as_slice().to_vec())
 }
@@ -914,8 +914,8 @@ fn stage_linux_clang_cfg<'a>(
     let io = native.fs_root.world();
     let stage_root = subdir_for_abs(native.fs_root, stage_base.0.as_str())
         .map_err(|e| failed(crate::record::home_why_str(&e.why)))?;
-    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped"))?;
-    let path = bstd::path::Path::new(cfg_rel_file.0.as_str()).map_err(|_| failed("clang.cfg: not a relative path"))?;
+    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|e| failed(&e.to_string()))?;
+    let path = bstd::path::Path::new(cfg_rel_file.0.as_str()).map_err(|e| failed(&e.to_string()))?;
     let file = stage_root.create(&cx, &path).map_err(|e| failed(format_scratch(alloc, format_args!("clang.cfg: {e}")).0.as_str()))?;
     if let Err(e) = file.write_at(&cx, 0, cfg_text.as_bytes(), Durable::No) {
         let _ = file.close(&cx, Durable::No);
@@ -938,7 +938,7 @@ fn fresh_folder_on(
 ) -> Result<String, NativeUnitError> {
     let folder = format!("{work}/{rel}");
     let failed = |why: String| NativeUnitError::Files { package: package.to_owned(), folder: folder.clone(), why };
-    bstd::path::Path::new(rel).map_err(|_| failed("invalid work folder".to_owned()))?;
+    bstd::path::Path::new(rel).map_err(|e| failed(e.to_string()))?;
     match symlink_metadata(&folder) {
         Ok(meta) if meta.is_dir() => {
             remove_tree_under_on(io, root, rel, alloc);
@@ -950,13 +950,13 @@ fn fresh_folder_on(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(failed(e.to_string())),
     }
-    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
+    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|e| failed(e.to_string()))?;
     let marker = ".blaze-made";
     let made: [(String, std::vec::Vec<u8>); 1] = [(marker.to_owned(), std::vec::Vec::new())];
     let all = if files.is_empty() { made.as_slice() } else { files };
     for (name, bytes) in all {
         let under = format!("{rel}/{name}");
-        let path = bstd::path::Path::new(&under).map_err(|_| failed(format!("{name}: not a relative path")))?;
+        let path = bstd::path::Path::new(&under).map_err(|e| failed(e.to_string()))?;
         let file = root.create(&cx, &path).map_err(|e| failed(format!("{name}: {e}")))?;
         // A failed write closes the file before its error is told: the handle is linear, and
         // `?` on the write left it open, dropped.
@@ -977,7 +977,7 @@ fn fresh_folder_on(
     }
     if files.is_empty() {
         let under_marker = format!("{rel}/{marker}");
-        let marker_path = bstd::path::Path::new(&under_marker).map_err(|_| failed(format!("{marker}: not a relative path")))?;
+        let marker_path = bstd::path::Path::new(&under_marker).map_err(|e| failed(e.to_string()))?;
         root.remove(&cx, &marker_path, Durable::No).map_err(|e| failed(e.to_string()))?;
     }
     Ok(folder)
@@ -1004,11 +1004,11 @@ fn cached_mem_pkg_folder(
     alloc: Alloc<'_>,
 ) -> Result<String, NativeUnitError> {
     let mut h = blaze_ids::Hasher::new("blaze-proc-macro native pkg-cache 1");
-    h.update(&(files.len() as u64).to_le_bytes());
+    h.update(&crate::wire_len(files.len()).to_le_bytes());
     for (name, bytes) in files {
-        h.update(&(name.len() as u64).to_le_bytes());
+        h.update(&crate::wire_len(name.len()).to_le_bytes());
         h.update(name.as_bytes());
-        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(&crate::wire_len(bytes.len()).to_le_bytes());
         h.update(bytes);
     }
     let digest = h.finish();
@@ -1023,7 +1023,7 @@ fn cached_mem_pkg_folder(
                 return Err(failed("cached package path was redirected".to_owned()));
             }
             // Recheck the complete published tree, including empty directories.
-            let path = bstd::path::Path::new(final_rel.0.as_str()).map_err(|_| failed("invalid package path".to_owned()))?;
+            let path = bstd::path::Path::new(final_rel.0.as_str()).map_err(|e| failed(e.to_string()))?;
             let dir = root.subdir(&path);
             let entries = list_files(&dir, &final_dir, true, |_| true).map_err(|e| failed(e.to_string()))?;
             let mut expected = std::collections::BTreeMap::new();
@@ -1038,13 +1038,13 @@ fn cached_mem_pkg_folder(
                 return Err(failed("cached package entry count changed".to_owned()));
             }
             let matches_file = |name: &str, bytes: &[u8]| -> Result<bool, NativeUnitError> {
-                let path = bstd::path::Path::new(name).map_err(|_| failed(format!("invalid cached path: {name}")))?;
-                let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
+                let path = bstd::path::Path::new(name).map_err(|e| failed(e.to_string()))?;
+                let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|e| failed(e.to_string()))?;
                 let mut chunk = Bytes::new_in(cx.frame(), "cached package bytes");
                 let mut at = 0usize;
                 loop {
                     chunk.clear();
-                    let n = dir.read_range_confined(&cx, &path, at as u64, 64 << 10, &mut chunk)
+                    let n = dir.read_range_confined(&cx, &path, crate::wire_len(at), 64 << 10, &mut chunk)
                         .map_err(|e| failed(format!("{name}: {e}")))?;
                     if n != chunk.as_slice().len() {
                         return Err(failed(format!("{name}: inconsistent cached read length at {at}")));
@@ -1063,7 +1063,7 @@ fn cached_mem_pkg_folder(
                 let valid = match expected.get(entry.name.as_str()).copied() {
                     Some(None) => entry.kind == bstd::fs::EntryKind::Dir,
                     Some(Some(bytes)) => entry.kind == bstd::fs::EntryKind::File
-                        && entry.len == bytes.len() as u64
+                        && entry.len == crate::wire_len(bytes.len())
                         && (!cfg!(unix) || entry.executable == bytes.starts_with(b"#!"))
                         && matches_file(&entry.name, bytes)?,
                     None => false,
@@ -1083,9 +1083,9 @@ fn cached_mem_pkg_folder(
     }
     let stage_rel = format_scratch(alloc, format_args!("pkg-cache/.stage-{run_key}"));
     let _ = fresh_folder_on(io, root, work, stage_rel.0.as_str(), files, package, alloc)?;
-    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|_| failed("its world stopped".to_owned()))?;
-    let from = bstd::path::Path::new(stage_rel.0.as_str()).map_err(|_| failed("stage rel invalid".to_owned()))?;
-    let to = bstd::path::Path::new(final_rel.0.as_str()).map_err(|_| failed("final rel invalid".to_owned()))?;
+    let cx = io.cx(WORK_TREE_DEADLINE, TASK_FRAME).map_err(|e| failed(e.to_string()))?;
+    let from = bstd::path::Path::new(stage_rel.0.as_str()).map_err(|e| failed(e.to_string()))?;
+    let to = bstd::path::Path::new(final_rel.0.as_str()).map_err(|e| failed(e.to_string()))?;
     if let Err(error) = root.rename_replacing_unsynced(&cx, &from, &to, bstd::fs::Unsynced::No) {
         remove_tree_under_on(io, root, stage_rel.0.as_str(), alloc);
         if !present()? {
@@ -1293,7 +1293,7 @@ pub(crate) fn native_outputs_in<'a>(
                 .map_err(|e| NativeUnitError::Read { path: native.sdk.to_owned(), why: crate::record::home_why_str(&e.why).to_owned() })?;
             let sdk_io = native.fs_root.world();
             let text = |file: &str| -> Result<String, NativeUnitError> {
-                String::from_utf8(read_file_on(sdk_io, &sdk_root, native.sdk, file)?).map_err(|_| NativeUnitError::Read { path: format!("{}/{file}", native.sdk), why: "it is not UTF-8".to_owned() })
+                String::from_utf8(read_file_on(sdk_io, &sdk_root, native.sdk, file)?).map_err(|e| NativeUnitError::Read { path: format!("{}/{file}", native.sdk), why: e.utf8_error().to_string() })
             };
             let (settings, built) = (text(blaze_apple_sdk::SETTINGS)?, text(blaze_apple_sdk::SYSTEM_VERSION)?);
             let (_, id) = blaze_apple_sdk::identity_of(&settings, &built).map_err(|why| NativeUnitError::Read { path: native.sdk.to_owned(), why: format!("{why}, which a native script's key holds (D69)") })?;

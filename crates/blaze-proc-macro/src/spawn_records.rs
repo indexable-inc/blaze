@@ -37,7 +37,7 @@ pub(crate) fn answer_fits(answer: &SpawnAnswer) -> bool {
             Seen::Miss { .. } => {}
         }
     }
-    size as u64 <= MAX_RECORD
+    crate::wire_len(size) <= MAX_RECORD
 }
 
 /// `inner` with its answers kept in `records` by request key.

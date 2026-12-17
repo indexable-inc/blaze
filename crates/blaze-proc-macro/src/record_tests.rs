@@ -782,7 +782,7 @@ fn zero_production_native_world_or_io_native_in_proc_macro_src() {
     let src_root = manifest_root.subdir(&bstd::path::Path::new("src").expect("src"));
     let cx = src_io.cx(core::time::Duration::from_secs(60), bstd::mem::TASK_FRAME).expect("cx");
     let alloc = blaze_own::testing::heap().alloc();
-    let mut files = blaze_own::Vec::new_in(alloc);
+    let mut files = with alloc = alloc { crate::guarded::Scratch::new() };
     let limits = bstd::fs::WalkLimits { folders: 256, entries: 4096, depth: 16 };
     src_root
         .walk(&cx, None, limits, cx.frame(), |entries, enter| {
@@ -794,14 +794,14 @@ fn zero_production_native_world_or_io_native_in_proc_macro_src() {
                 let name = entries.name(i);
                 if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
                     let rel = entries.path(i).expect("walk rel path");
-                    files.push(rel);
+                    with alloc = alloc { files.push(rel); }
                 }
             }
             Ok::<_, bstd::fs::FsError>(())
         })
         .expect("walk src");
     let scanned = files.len();
-    for bpath in files.iter() {
+    for bpath in files.as_slice() {
         let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "proc-macro src scan");
         src_root.read_all(&cx, bpath, &mut bytes).expect("read src file");
         let text = core::str::from_utf8(bytes.as_slice()).expect("utf8 src file");

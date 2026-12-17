@@ -458,7 +458,7 @@ impl Spelling {
 }
 
 fn literal_parts(text: &str, suffix_len: u32) -> Result<(&str, &str), ServerError> {
-    let split = text.len().checked_sub(suffix_len as usize).ok_or(ServerError::Malformed {
+    let split = text.len().checked_sub(crate::wide(suffix_len)).ok_or(ServerError::Malformed {
         method: None,
         what: Malformed::Short("a literal suffix"),
     })?;
@@ -498,12 +498,12 @@ impl Server {
     pub fn new(edition: Edition, limits: ServerLimits, call: &ProcCall<'_>, scratch: Alloc<'static>, run_input: &mut Vec<u8>) -> Result<Server, ServerError> {
         // The bridge and the produced text tables can represent only u32 offsets.
         let limits = ServerLimits {
-            text: limits.text.min(u32::MAX as usize),
-            spans: limits.spans.min(u32::MAX as usize),
-            tokens: limits.tokens.min(u32::MAX as usize),
+            text: limits.text.min(crate::wide(u32::MAX)),
+            spans: limits.spans.min(crate::wide(u32::MAX)),
+            tokens: limits.tokens.min(crate::wide(u32::MAX)),
             ..limits
         };
-        if limits.spans < MIXED_SITE as usize {
+        if limits.spans < crate::wide(MIXED_SITE) {
             return Err(ServerError::Limit(ProcLimit::Output));
         }
         let empty = TokenStream::new_in(scratch);
@@ -606,7 +606,7 @@ impl Server {
     fn span_data(&self, method: Method, handle: SpanId) -> Result<SpanData, ServerError> {
         handle
             .checked_sub(1)
-            .and_then(|at| self.spans.get(at as usize).copied())
+            .and_then(|at| self.spans.get(crate::wide(at)).copied())
             .ok_or(ServerError::NoSuchSpan { method, handle })
     }
 
@@ -617,7 +617,7 @@ impl Server {
     /// derive's name, in the file holding the item). `def_site`'s file, a made token's, a
     /// made call's site, or a call whose file the host does not answer is refused by name.
     fn file_of(&self, span: SpanData) -> Result<Sym, ServerError> {
-        let lo = span.place.start.0 as usize;
+        let lo = crate::wide(span.place.start.0);
         match span.place.source {
             Source::Input if self.written_input.0.get(lo) != Some(&true) => {
                 return Err(ServerError::FileOfMadeToken);
@@ -677,12 +677,12 @@ impl Server {
             return Err(ServerError::UnbalancedGroup { at });
         }
         let mut out = Vec::with_capacity_in(tokens.len(), Global);
-        for (i, token) in tokens.iter().enumerate() {
-            let i = output_offset(i)?;
+        for (at, token) in tokens.iter().enumerate() {
+            let i = output_offset(at)?;
             let text = stream.text_of(token);
             let tok = match token.kind {
                 TokenKind::Open(delim) => {
-                    let close = *closes.get(i as usize).ok_or(ServerError::UnbalancedGroup { at: i as usize })?;
+                    let close = *closes.get(at).ok_or(ServerError::UnbalancedGroup { at })?;
                     let open = self.span(span_of(i))?;
                     let close_span = self.span(span_of(close))?;
                     let mut entire = span_of(i);
@@ -751,7 +751,7 @@ impl Server {
 
     /// A handle for `toks`.
     fn hold(&mut self, toks: Vec<Tok, Global>) -> Result<u32, ServerError> {
-        if toks.len() > self.limits.tokens - self.tokens || self.live >= self.limits.handles || self.streams.len() >= u32::MAX as usize {
+        if toks.len() > self.limits.tokens - self.tokens || self.live >= self.limits.handles || self.streams.len() >= crate::wide(u32::MAX) {
             return Err(ServerError::Limit(ProcLimit::Output));
         }
         self.tokens += toks.len();
@@ -761,7 +761,7 @@ impl Server {
     }
 
     fn take(&mut self, method: Method, handle: u32) -> Result<Vec<Tok, Global>, ServerError> {
-        let slot = handle.checked_sub(1).and_then(|at| self.streams.get_mut(at as usize));
+        let slot = handle.checked_sub(1).and_then(|at| self.streams.get_mut(crate::wide(at)));
         let toks = slot.and_then(Option::take).ok_or(ServerError::NoSuchStream { method, handle })?;
         self.live -= 1;
         self.tokens -= toks.len();
@@ -771,7 +771,7 @@ impl Server {
     fn get(&self, method: Method, handle: u32) -> Result<&[Tok], ServerError> {
         handle
             .checked_sub(1)
-            .and_then(|at| self.streams.get(at as usize))
+            .and_then(|at| self.streams.get(crate::wide(at)))
             .and_then(Option::as_deref)
             .ok_or(ServerError::NoSuchStream { method, handle })
     }
@@ -1000,7 +1000,7 @@ impl Server {
                 if let Some(toks) = source {
                     let invalid = ServerError::NoSuchSpan { method, handle };
                     let offset = |(token, side): (u32, Side)| {
-                        (token as usize).checked_add(usize::from(side == Side::After)).ok_or(invalid)
+                        crate::wide(token).checked_add(usize::from(side == Side::After)).ok_or(invalid)
                     };
                     let range = offset(span.place.start)?..offset(span.place.end)?;
                     let text = self.print(toks.get(range).ok_or(invalid)?)?;
@@ -1130,8 +1130,8 @@ impl Server {
             Tok::Literal { sym, suffix, .. } => (sym, suffix),
             Tok::Open { .. } | Tok::Close { .. } | Tok::Punct { .. } => return Ok(left),
         };
-        left.checked_sub(sym.len as usize)
-            .and_then(|n| n.checked_sub(suffix.map_or(0, |s| s.len as usize)))
+        left.checked_sub(crate::wide(sym.len))
+            .and_then(|n| n.checked_sub(suffix.map_or(0, |s| crate::wide(s.len))))
             .ok_or(ServerError::Limit(ProcLimit::Output))
     }
 
@@ -1432,7 +1432,7 @@ impl Server {
         for diag in self.diags.iter() {
             let (at, len) = diag.message;
             let message = Text { at: output_offset(text.len()).map_err(ProduceError::Server)?, len };
-            let bytes = self.diag_text.get(at as usize..).and_then(|rest| rest.get(..len as usize))
+            let bytes = self.diag_text.get(crate::wide(at)..).and_then(|rest| rest.get(..crate::wide(len)))
                 .ok_or(ProduceError::Server(ServerError::Malformed { method: Some(Method::EmitDiagnostic), what: Malformed::Short("diagnostic text") }))?;
             text.extend_from_slice(bytes);
             let at = diag.span.map(&origin).transpose()?;

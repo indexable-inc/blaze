@@ -131,7 +131,7 @@ fn kernel_release<'a>() -> Result<Guarded<'a, CapString>, CommandPinsError<'a>> 
         bytes.push(byte);
     }
     let text = core::str::from_utf8(&bytes)
-        .map_err(|_| CommandPinsError::KernelRelease { error: std::io::ErrorKind::InvalidData.into() })?;
+        .map_err(|error| CommandPinsError::KernelRelease { error: std::io::Error::new(std::io::ErrorKind::InvalidData, error) })?;
     Ok(guard(CapString::from_str(text), alloc))
 }
 
@@ -250,7 +250,7 @@ fn fact_now_pinned(subject: &str, pins: Option<&FactPins>) -> FactNow using allo
     let mut args = Scratch::new();
     for line in lines {
         // Replay cannot legitimately need more arguments than a spawn can carry.
-        if args.len() >= crate::spawn_route::MAX_ARGUMENTS as usize {
+        if args.len() >= crate::wide(crate::spawn_route::MAX_ARGUMENTS) {
             return FactNow::Answer(None);
         }
         args.push(line);
