@@ -1,8 +1,8 @@
 {
   "crate": "blaze-scope",
   "status": "dirty",
-  "wave": 3,
-  "last_pr": 4092,
+  "wave": 4,
+  "last_pr": 4122,
   "fixed": [
     {
       "pr": 3876,
@@ -221,6 +221,39 @@
         "crates/blaze-scope/src/tests/scope_record.rs",
         "crates/blaze-scope/src/tests_record.rs",
         "crates/blaze-scope/src/tree_record.rs"
+      ]
+    },
+    {
+      "pr": 4122,
+      "lane": "H259",
+      "severity": "P1",
+      "summary": "Prepare scoped FrozenCrateNames encoders (encode_names and encode_items), sweep 24 blaze-scope files for Stage-0 compatibility, verify cross-crate signature parity and close stale H82 and H114 items.",
+      "mechanism": "Encode names and items into worker-local storage without exposing source collections or their allocator. The items driver receives only Send tasks. CLI migration and get removal remain open. Replace is_none_or with map_or(true, ...) and div_ceil with explicit rounding. Compare dependency and caller signatures against origin/main by source inspection. Confirm shared body placement and included-file tracking for H82 and indexed package_bins lookup for H114.",
+      "files": [
+        "crates/blaze-scope/src/cells/mod.rs",
+        "crates/blaze-scope/src/cells/switch.rs",
+        "crates/blaze-scope/src/cells/tests.rs",
+        "crates/blaze-scope/src/compact_index.rs",
+        "crates/blaze-scope/src/crate_roots.rs",
+        "crates/blaze-scope/src/crate_scope.rs",
+        "crates/blaze-scope/src/expansion_records.rs",
+        "crates/blaze-scope/src/held_bodies_record.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/items_record/buckets.rs",
+        "crates/blaze-scope/src/items_record/cols.rs",
+        "crates/blaze-scope/src/items_record/grain.rs",
+        "crates/blaze-scope/src/items_record/members.rs",
+        "crates/blaze-scope/src/items_record/owners.rs",
+        "crates/blaze-scope/src/items_record/values.rs",
+        "crates/blaze-scope/src/main_call.rs",
+        "crates/blaze-scope/src/names.rs",
+        "crates/blaze-scope/src/names_cells.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/scope_record.rs",
+        "crates/blaze-scope/src/task/lower.rs",
+        "crates/blaze-scope/src/tests/items_record.rs",
+        "crates/blaze-scope/src/tests/kept_item_shared_places.rs"
       ]
     }
   ],

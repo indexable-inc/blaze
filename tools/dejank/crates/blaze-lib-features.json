@@ -1,8 +1,8 @@
 {
   "crate": "blaze-lib-features",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4052,
+  "wave": 4,
+  "last_pr": 4122,
   "fixed": [
     {
       "pr": 4052,
