@@ -112,8 +112,10 @@ impl FailClosedScope {
     #[inline]
     const fn widen(self, other: FailClosedScope) -> FailClosedScope {
         match (self, other) {
-            (FailClosedScope::Crate, _) | (_, FailClosedScope::Crate) => FailClosedScope::Crate,
-            (FailClosedScope::Module, _) | (_, FailClosedScope::Module) => FailClosedScope::Module,
+            (FailClosedScope::Crate, FailClosedScope::None | FailClosedScope::Module | FailClosedScope::Crate)
+            | (FailClosedScope::None | FailClosedScope::Module, FailClosedScope::Crate) => FailClosedScope::Crate,
+            (FailClosedScope::Module, FailClosedScope::None | FailClosedScope::Module)
+            | (FailClosedScope::None, FailClosedScope::Module) => FailClosedScope::Module,
             (FailClosedScope::None, FailClosedScope::None) => FailClosedScope::None,
         }
     }
@@ -210,25 +212,13 @@ pub struct ItemEdge {
 pub struct LazyModuleGraph<A: Allocator> {
     modules: Vec<ModuleSpec, A>,
     items: Vec<ItemSpec, A>,
-    /// CSR offsets for forward module edges (`from -> (to, kind)`).
-    mod_edge_off: Vec<u32, A>,
-    mod_edge_to: Vec<u32, A>,
-    mod_edge_kind: Vec<EdgeKind, A>,
-    /// CSR offsets for crate -> modules mapping (used on fail-closed crate scope).
-    crate_mod_off: Vec<u32, A>,
-    crate_mods: Vec<u32, A>,
-    /// CSR offsets for forward item dependency edges (`caller -> callee`).
-    item_fwd_off: Vec<u32, A>,
-    item_fwd_to: Vec<u32, A>,
-    /// CSR offsets for reverse item dependency edges (`callee -> caller`), enabling
-    /// `O(|Cone_G(Δ)|)` incremental invalidation independent of `|C|` and `|F|`.
+    mod_edges: Adjacency<(usize, EdgeKind), A>,
+    /// Sorted by crate ID so sparse IDs never determine allocation size.
+    crate_mods: Vec<(CrateId, usize), A>,
+    item_fwd: Adjacency<usize, A>,
     #[cfg(test)]
-    item_rev_off: Vec<u32, A>,
-    #[cfg(test)]
-    item_rev_to: Vec<u32, A>,
-    /// CSR offsets for module -> items mapping (used when a module fails closed via glob/macro).
-    mod_item_off: Vec<u32, A>,
-    mod_items: Vec<u32, A>,
+    item_rev: Adjacency<usize, A>,
+    mod_items: Adjacency<usize, A>,
 }
 
 /// Output of [`LazyModuleGraph::solve`], allocated in the caller's scratch [`Frame`].
@@ -252,7 +242,7 @@ pub struct DemandPlan<'f> {
 }
 
 impl<A: Allocator + Copy> LazyModuleGraph<A> {
-    /// Builds a flat CSR [`LazyModuleGraph`] in `O(M + I + E_mod + E_item)`.
+    /// Builds a flat CSR graph with sorted lookups for sparse crate and item IDs.
     pub fn build(
         modules_in: &[ModuleSpec],
         items_in: &[ItemSpec],
@@ -268,157 +258,60 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         let mut items = Vec::with_capacity_in(item_count, alloc);
         items.extend_from_slice(items_in);
 
-        // 1. Module forward CSR.
-        let mut mod_counts = Vec::from_elem_in(0u32, mod_count, alloc);
-        let mut total_mod_edges = 0usize;
-        for edge in mod_edges_in.iter() {
-            let from = usize::try_from(edge.from.0).unwrap_or(usize::MAX);
-            let to = usize::try_from(edge.to.0).unwrap_or(usize::MAX);
-            if from < mod_count && to < mod_count {
-                mod_counts[from] = mod_counts[from].saturating_add(1);
-                total_mod_edges = total_mod_edges.saturating_add(1);
-            }
-        }
-        let mod_edge_off = prefix_sums(&mod_counts, alloc);
-        let mut mod_cursor = Vec::from_slice_in(&mod_edge_off[..mod_count], alloc);
-        let mut mod_edge_to = Vec::from_elem_in(0u32, total_mod_edges, alloc);
-        let mut mod_edge_kind = Vec::from_elem_in(EdgeKind::SubmoduleDecl, total_mod_edges, alloc);
-        for edge in mod_edges_in.iter() {
-            let from = usize::try_from(edge.from.0).unwrap_or(usize::MAX);
-            let to = usize::try_from(edge.to.0).unwrap_or(usize::MAX);
-            if from < mod_count && to < mod_count {
-                let pos = usize::try_from(mod_cursor[from]).unwrap_or(usize::MAX);
-                if pos < total_mod_edges {
-                    mod_edge_to[pos] = edge.to.0;
-                    mod_edge_kind[pos] = edge.kind;
-                    mod_cursor[from] = mod_cursor[from].saturating_add(1);
-                }
-            }
-        }
+        let mod_edges = Adjacency::new(
+            mod_count,
+            mod_edges_in.iter().filter_map(|edge| {
+                let from = usize::try_from(edge.from.0).ok()?;
+                let to = usize::try_from(edge.to.0).ok()?;
+                (to < mod_count).then_some((from, (to, edge.kind)))
+            }),
+            (0, EdgeKind::SubmoduleDecl),
+            alloc,
+        );
 
-        // 2. Crate -> modules CSR.
-        let max_crate = modules
-            .iter()
-            .map(|m| usize::try_from(m.crate_id.0).unwrap_or(0).saturating_add(1))
-            .fold(0usize, usize::max);
-        let mut crate_counts = Vec::from_elem_in(0u32, max_crate, alloc);
-        for m in modules.iter() {
-            let c = usize::try_from(m.crate_id.0).unwrap_or(usize::MAX);
-            if c < max_crate {
-                crate_counts[c] = crate_counts[c].saturating_add(1);
-            }
-        }
-        let crate_mod_off = prefix_sums(&crate_counts, alloc);
-        let mut crate_cursor = Vec::from_slice_in(&crate_mod_off[..max_crate], alloc);
-        let mut crate_mods = Vec::from_elem_in(0u32, mod_count, alloc);
+        let mut crate_mods = Vec::with_capacity_in(mod_count, alloc);
         for (idx, m) in modules.iter().enumerate() {
-            let c = usize::try_from(m.crate_id.0).unwrap_or(usize::MAX);
-            if c < max_crate {
-                let pos = usize::try_from(crate_cursor[c]).unwrap_or(usize::MAX);
-                if pos < mod_count {
-                    crate_mods[pos] = u32::try_from(idx).unwrap_or(u32::MAX);
-                    crate_cursor[c] = crate_cursor[c].saturating_add(1);
-                }
-            }
+            crate_mods.push((m.crate_id, idx));
         }
+        crate_mods.sort_unstable_by_key(|&(id, _)| id);
 
-        // 3. Item forward + reverse CSR (mapping arbitrary `ItemId` via sorted lookup).
-        let mut item_id_map: Vec<(u32, u32), A> = Vec::with_capacity_in(item_count, alloc);
+        let mut item_id_map = Vec::with_capacity_in(item_count, alloc);
         for (idx, item) in items.iter().enumerate() {
-            if let Ok(slot) = u32::try_from(idx) {
-                item_id_map.push((item.item_id.0, slot));
-            }
+            item_id_map.push((item.item_id, idx));
         }
         item_id_map.sort_unstable_by_key(|&(id, _)| id);
         let lookup_item = |id: ItemId| -> Option<usize> {
-            item_id_map
-                .binary_search_by_key(&id.0, |&(k, _)| k)
-                .ok()
-                .and_then(|pos| usize::try_from(item_id_map[pos].1).ok())
+            let pos = item_id_map.binary_search_by_key(&id, |&(k, _)| k).ok()?;
+            Some(item_id_map.get(pos)?.1)
         };
-
-        let mut fwd_counts = Vec::from_elem_in(0u32, item_count, alloc);
+        let dependencies = item_edges_in.iter().filter_map(|edge| {
+            Some((lookup_item(edge.from)?, lookup_item(edge.to)?))
+        });
         #[cfg(test)]
-        let mut rev_counts = Vec::from_elem_in(0u32, item_count, alloc);
-        let mut total_item_edges = 0usize;
-        for edge in item_edges_in.iter() {
-            if let (Some(from), Some(to)) = (lookup_item(edge.from), lookup_item(edge.to)) {
-                fwd_counts[from] = fwd_counts[from].saturating_add(1);
-                #[cfg(test)]
-                {
-                    rev_counts[to] = rev_counts[to].saturating_add(1);
-                }
-                #[cfg(not(test))]
-                let _ = to;
-                total_item_edges = total_item_edges.saturating_add(1);
-            }
-        }
-        let item_fwd_off = prefix_sums(&fwd_counts, alloc);
-        #[cfg(test)]
-        let item_rev_off = prefix_sums(&rev_counts, alloc);
-        let mut fwd_cursor = Vec::from_slice_in(&item_fwd_off[..item_count], alloc);
-        #[cfg(test)]
-        let mut rev_cursor = Vec::from_slice_in(&item_rev_off[..item_count], alloc);
-        let mut item_fwd_to = Vec::from_elem_in(0u32, total_item_edges, alloc);
-        #[cfg(test)]
-        let mut item_rev_to = Vec::from_elem_in(0u32, total_item_edges, alloc);
-        for edge in item_edges_in.iter() {
-            if let (Some(from), Some(to)) = (lookup_item(edge.from), lookup_item(edge.to)) {
-                let fpos = usize::try_from(fwd_cursor[from]).unwrap_or(usize::MAX);
-                if fpos < total_item_edges {
-                    item_fwd_to[fpos] = u32::try_from(to).unwrap_or(u32::MAX);
-                    fwd_cursor[from] = fwd_cursor[from].saturating_add(1);
-                }
-                #[cfg(test)]
-                {
-                    let rpos = usize::try_from(rev_cursor[to]).unwrap_or(usize::MAX);
-                    if rpos < total_item_edges {
-                        item_rev_to[rpos] = u32::try_from(from).unwrap_or(u32::MAX);
-                        rev_cursor[to] = rev_cursor[to].saturating_add(1);
-                    }
-                }
-            }
-        }
-
-        // 4. Module -> items CSR.
-        let mut mod_item_counts = Vec::from_elem_in(0u32, mod_count, alloc);
-        let mut total_mod_items = 0usize;
-        for item in items.iter() {
-            let m = usize::try_from(item.module_id.0).unwrap_or(usize::MAX);
-            if m < mod_count {
-                mod_item_counts[m] = mod_item_counts[m].saturating_add(1);
-                total_mod_items = total_mod_items.saturating_add(1);
-            }
-        }
-        let mod_item_off = prefix_sums(&mod_item_counts, alloc);
-        let mut mi_cursor = Vec::from_slice_in(&mod_item_off[..mod_count], alloc);
-        let mut mod_items = Vec::from_elem_in(0u32, total_mod_items, alloc);
-        for (idx, item) in items.iter().enumerate() {
-            let m = usize::try_from(item.module_id.0).unwrap_or(usize::MAX);
-            if m < mod_count {
-                let pos = usize::try_from(mi_cursor[m]).unwrap_or(usize::MAX);
-                if pos < total_mod_items {
-                    mod_items[pos] = u32::try_from(idx).unwrap_or(u32::MAX);
-                    mi_cursor[m] = mi_cursor[m].saturating_add(1);
-                }
-            }
-        }
+        let item_rev = Adjacency::new(
+            item_count,
+            dependencies.clone().map(|(from, to)| (to, from)),
+            0,
+            alloc,
+        );
+        let item_fwd = Adjacency::new(item_count, dependencies, 0, alloc);
+        let mod_items = Adjacency::new(
+            mod_count,
+            items.iter().enumerate().filter_map(|(idx, item)| {
+                Some((usize::try_from(item.module_id.0).ok()?, idx))
+            }),
+            0,
+            alloc,
+        );
 
         LazyModuleGraph {
             modules,
             items,
-            mod_edge_off,
-            mod_edge_to,
-            mod_edge_kind,
-            crate_mod_off,
+            mod_edges,
             crate_mods,
-            item_fwd_off,
-            item_fwd_to,
+            item_fwd,
             #[cfg(test)]
-            item_rev_off,
-            #[cfg(test)]
-            item_rev_to,
-            mod_item_off,
+            item_rev,
             mod_items,
         }
     }
@@ -490,182 +383,102 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         let mut fail_closed_globs = 0u32;
         let mut fail_closed_macros = 0u32;
 
-        // 1. Seed entry roots + soundness roots + foreign-type implicit-trait impl modules.
-        let mut any_root = false;
+        // Each queue admits a slot only on its first visit, even in cyclic graphs.
+        let mut crate_expanded = Vec::from_elem_in(false, mod_count, frame);
         for (idx, m) in self.modules.iter().enumerate() {
             if m.is_entry_file || m.has_soundness_root || m.has_foreign_implicit_impl {
-                any_root = true;
-                if !pulled_modules[idx] {
-                    pulled_modules[idx] = true;
-                    mod_queue.push(idx);
-                }
+                enqueue_once(idx, &mut pulled_modules, &mut mod_queue);
             }
         }
         for (idx, item) in self.items.iter().enumerate() {
             if item.is_entry_root || item.is_soundness_root {
-                any_root = true;
-                if !pulled_items[idx] {
-                    pulled_items[idx] = true;
-                    item_queue.push(idx);
-                }
-                let m = usize::try_from(item.module_id.0).unwrap_or(usize::MAX);
-                if m < mod_count && !pulled_modules[m] {
-                    pulled_modules[m] = true;
-                    mod_queue.push(m);
+                enqueue_once(idx, &mut pulled_items, &mut item_queue);
+                if let Ok(m) = usize::try_from(item.module_id.0) {
+                    enqueue_once(m, &mut pulled_modules, &mut mod_queue);
                 }
             }
         }
 
-        if !any_root && (mod_count > 0 || item_count > 0) {
+        if mod_queue.is_empty() && item_queue.is_empty() {
             return self.solve(DemandMode::AllWorkspace, frame);
         }
 
-        // 2. Interleaved fixed-point BFS over item edges, module edges, and fail-closed globs.
+        // Interleaved fixed-point BFS over item edges, module edges, and fail-closed globs.
         let mut mod_head = 0usize;
         let mut glob_head = 0usize;
         let mut item_head = 0usize;
-
         while item_head < item_queue.len() || mod_head < mod_queue.len() || glob_head < glob_queue.len() {
-            while item_head < item_queue.len() {
-                let u = item_queue[item_head];
-                item_head += 1;
-                let item = self.items[u];
-                let m = usize::try_from(item.module_id.0).unwrap_or(usize::MAX);
-                if m < mod_count {
-                    if !pulled_modules[m] {
-                        pulled_modules[m] = true;
-                        mod_queue.push(m);
-                    }
-                    if item.fail_closed_mod && !glob_expanded[m] {
+            while let Some(&u) = item_queue.get(item_head) {
+                item_head = item_head.saturating_add(1);
+                let Some(item) = self.items.get(u) else {
+                    return self.solve(DemandMode::AllWorkspace, frame);
+                };
+                if let Ok(m) = usize::try_from(item.module_id.0) {
+                    enqueue_once(m, &mut pulled_modules, &mut mod_queue);
+                    if item.fail_closed_mod && enqueue_once(m, &mut glob_expanded, &mut glob_queue) {
                         fail_closed_macros = fail_closed_macros.saturating_add(1);
-                        glob_expanded[m] = true;
-                        glob_queue.push(m);
                     }
                 }
-                let e_start = usize::try_from(self.item_fwd_off[u]).unwrap_or(0);
-                let e_end = usize::try_from(self.item_fwd_off[u + 1]).unwrap_or(e_start);
-                for &v_u32 in self.item_fwd_to[e_start..e_end].iter() {
-                    let v = usize::try_from(v_u32).unwrap_or(usize::MAX);
-                    if v < item_count && !pulled_items[v] {
-                        pulled_items[v] = true;
-                        item_queue.push(v);
-                    }
+                for &v in self.item_fwd.row(u) {
+                    enqueue_once(v, &mut pulled_items, &mut item_queue);
                 }
             }
 
-            while mod_head < mod_queue.len() {
-                let m = mod_queue[mod_head];
-                mod_head += 1;
-                let spec = self.modules[m];
+            while let Some(&m) = mod_queue.get(mod_head) {
+                mod_head = mod_head.saturating_add(1);
+                let Some(spec) = self.modules.get(m) else {
+                    return self.solve(DemandMode::AllWorkspace, frame);
+                };
                 match spec.fail_closed {
                     FailClosedScope::None => {}
                     FailClosedScope::Module => {
-                        if !glob_expanded[m] {
+                        if enqueue_once(m, &mut glob_expanded, &mut glob_queue) {
                             fail_closed_macros = fail_closed_macros.saturating_add(1);
-                            glob_expanded[m] = true;
-                            glob_queue.push(m);
                         }
                     }
                     FailClosedScope::Crate => {
                         fail_closed_macros = fail_closed_macros.saturating_add(1);
-                        let c = usize::try_from(spec.crate_id.0).unwrap_or(usize::MAX);
-                        if c.saturating_add(1) < self.crate_mod_off.len() {
-                            let c_start = usize::try_from(self.crate_mod_off[c]).unwrap_or(0);
-                            let c_end = usize::try_from(self.crate_mod_off[c + 1]).unwrap_or(c_start);
-                            for &cm_u32 in self.crate_mods[c_start..c_end].iter() {
-                                let cm = usize::try_from(cm_u32).unwrap_or(usize::MAX);
-                                if cm < mod_count {
-                                    if !pulled_modules[cm] {
-                                        pulled_modules[cm] = true;
-                                        mod_queue.push(cm);
-                                    }
-                                    // Also push onto `glob_queue` so every item in the fail-closed
-                                    // crate is marked pulled and its outgoing item edges are walked.
-                                    if !glob_expanded[cm] {
-                                        glob_expanded[cm] = true;
-                                        glob_queue.push(cm);
-                                    }
+                        let lo = self.crate_mods.partition_point(|&(id, _)| id < spec.crate_id);
+                        let Some(expanded) = crate_expanded.get_mut(lo) else {
+                            return self.solve(DemandMode::AllWorkspace, frame);
+                        };
+                        if !*expanded {
+                            *expanded = true;
+                            for &(id, cm) in self.crate_mods.iter().skip(lo) {
+                                if id != spec.crate_id {
+                                    break;
                                 }
+                                enqueue_once(cm, &mut pulled_modules, &mut mod_queue);
+                                enqueue_once(cm, &mut glob_expanded, &mut glob_queue);
                             }
                         }
                     }
                 }
-                let e_start = usize::try_from(self.mod_edge_off[m]).unwrap_or(0);
-                let e_end = usize::try_from(self.mod_edge_off[m + 1]).unwrap_or(e_start);
-                for idx in e_start..e_end {
-                    let target = usize::try_from(self.mod_edge_to[idx]).unwrap_or(usize::MAX);
-                    if target >= mod_count {
-                        continue;
-                    }
-                    match self.mod_edge_kind[idx] {
-                        EdgeKind::SubmoduleDecl => {}
-                        EdgeKind::ExplicitUse | EdgeKind::ExternCrate => {
-                            if !pulled_modules[target] {
-                                pulled_modules[target] = true;
-                                mod_queue.push(target);
-                            }
-                        }
+                for &(target, kind) in self.mod_edges.row(m) {
+                    match kind {
+                        EdgeKind::SubmoduleDecl => continue,
+                        EdgeKind::ExplicitUse | EdgeKind::ExternCrate => {}
                         EdgeKind::GlobImport => {
                             fail_closed_globs = fail_closed_globs.saturating_add(1);
-                            if !pulled_modules[target] {
-                                pulled_modules[target] = true;
-                                mod_queue.push(target);
-                            }
-                            if !glob_expanded[target] {
-                                glob_expanded[target] = true;
-                                glob_queue.push(target);
-                            }
+                            enqueue_once(target, &mut glob_expanded, &mut glob_queue);
                         }
                         EdgeKind::MacroCall => {
                             fail_closed_macros = fail_closed_macros.saturating_add(1);
-                            if !pulled_modules[target] {
-                                pulled_modules[target] = true;
-                                mod_queue.push(target);
-                            }
-                            if !glob_expanded[target] {
-                                glob_expanded[target] = true;
-                                glob_queue.push(target);
-                            }
+                            enqueue_once(target, &mut glob_expanded, &mut glob_queue);
                         }
                     }
+                    enqueue_once(target, &mut pulled_modules, &mut mod_queue);
                 }
             }
 
-            while glob_head < glob_queue.len() {
-                let m = glob_queue[glob_head];
-                glob_head += 1;
-                let i_start = usize::try_from(self.mod_item_off[m]).unwrap_or(0);
-                let i_end = usize::try_from(self.mod_item_off[m + 1]).unwrap_or(i_start);
-                for &it_u32 in self.mod_items[i_start..i_end].iter() {
-                    let it = usize::try_from(it_u32).unwrap_or(usize::MAX);
-                    if it < item_count && !pulled_items[it] {
-                        pulled_items[it] = true;
-                        item_queue.push(it);
-                    }
+            while let Some(&m) = glob_queue.get(glob_head) {
+                glob_head = glob_head.saturating_add(1);
+                for &it in self.mod_items.row(m) {
+                    enqueue_once(it, &mut pulled_items, &mut item_queue);
                 }
-                let e_start = usize::try_from(self.mod_edge_off[m]).unwrap_or(0);
-                let e_end = usize::try_from(self.mod_edge_off[m + 1]).unwrap_or(e_start);
-                for idx in e_start..e_end {
-                    let target = usize::try_from(self.mod_edge_to[idx]).unwrap_or(usize::MAX);
-                    if target >= mod_count {
-                        continue;
-                    }
-                    match self.mod_edge_kind[idx] {
-                        EdgeKind::SubmoduleDecl
-                        | EdgeKind::ExplicitUse
-                        | EdgeKind::GlobImport
-                        | EdgeKind::MacroCall
-                        | EdgeKind::ExternCrate => {
-                            if !pulled_modules[target] {
-                                pulled_modules[target] = true;
-                                mod_queue.push(target);
-                            }
-                            if !glob_expanded[target] {
-                                glob_expanded[target] = true;
-                                glob_queue.push(target);
-                            }
-                        }
-                    }
+                for &(target, _) in self.mod_edges.row(m) {
+                    enqueue_once(target, &mut pulled_modules, &mut mod_queue);
+                    enqueue_once(target, &mut glob_expanded, &mut glob_queue);
                 }
             }
         }
@@ -677,8 +490,8 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         #[cfg(test)]
         let mut pulled_module_files = Vec::new_in(frame);
         let mut skipped_module_files = Vec::new_in(frame);
-        for (idx, m) in self.modules.iter().enumerate() {
-            if pulled_modules[idx] {
+        for (m, &pulled) in self.modules.iter().zip(pulled_modules.iter()) {
+            if pulled {
                 lazy_modules_pulled = lazy_modules_pulled.saturating_add(1);
                 #[cfg(test)]
                 pulled_module_files.push(m.file_name);
@@ -702,8 +515,8 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         let mut pulled_head_names = Vec::from_iter_in(
             self.items
                 .iter()
-                .enumerate()
-                .filter_map(|(idx, item)| pulled_items[idx].then_some(item.head_name).flatten()),
+                .zip(pulled_items.iter())
+                .filter_map(|(item, &pulled)| pulled.then_some(item.head_name).flatten()),
             frame,
         );
         #[cfg(test)]
@@ -749,24 +562,23 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
 
         for &id in edited.iter() {
             if let Ok(pos) = id_to_slot.binary_search_by_key(&id.0, |&(k, _)| k) {
-                let slot = id_to_slot[pos].1;
-                if visited.insert(slot) {
-                    queue.push(slot);
-                    out.push(self.items[slot].item_id);
+                if let Some(&(_, slot)) = id_to_slot.get(pos) {
+                    if visited.insert(slot) {
+                        queue.push(slot);
+                        out.push(id);
+                    }
                 }
             }
         }
         let mut head = 0usize;
-        while head < queue.len() {
-            let u = queue[head];
-            head += 1;
-            let start = usize::try_from(self.item_rev_off[u]).unwrap_or(0);
-            let end = usize::try_from(self.item_rev_off[u + 1]).unwrap_or(start);
-            for &dep_slot_u32 in self.item_rev_to[start..end].iter() {
-                let dep_slot = usize::try_from(dep_slot_u32).unwrap_or(usize::MAX);
-                if dep_slot < item_count && visited.insert(dep_slot) {
-                    queue.push(dep_slot);
-                    out.push(self.items[dep_slot].item_id);
+        while let Some(&u) = queue.get(head) {
+            head = head.saturating_add(1);
+            for &dep_slot in self.item_rev.row(u) {
+                if let Some(item) = self.items.get(dep_slot) {
+                    if visited.insert(dep_slot) {
+                        queue.push(dep_slot);
+                        out.push(item.item_id);
+                    }
                 }
             }
         }
@@ -849,7 +661,7 @@ where
     }
 
     if demand == DemandMode::AllWorkspace {
-        let mut specs = Vec::with_capacity_in(n, frame);
+        let Ok(mut specs) = Vec::try_with_capacity_in(n, frame) else { return None };
         for f in files.iter() {
             specs.push(ModuleSpec {
                 crate_id: f.crate_id,
@@ -865,22 +677,22 @@ where
         return Some(graph.solve(DemandMode::AllWorkspace, frame));
     }
 
-    let mut root_count = 0;
+    let mut root_count = 0usize;
     let mut root_names = 0usize;
     let mut child_count = 0usize;
     for file in files {
         child_count = child_count.checked_add(file.child_files.len())?;
         if file.is_crate_root {
-            root_count += 1;
+            root_count = root_count.checked_add(1)?;
             root_names = root_names.checked_add(1)?.checked_add(file.crate_aliases.len())?;
         }
     }
 
     // Index files by `Name`, crate roots by crate id/name, and module stems.
-    let mut by_file_name: Vec<(Name, usize), &'f Frame> = Vec::with_capacity_in(n, frame);
-    let mut crate_roots_by_name: Vec<(&'a str, usize), &'f Frame> = Vec::with_capacity_in(root_names, frame);
-    let mut crate_root_by_id: Vec<(u32, usize), &'f Frame> = Vec::with_capacity_in(root_count, frame);
-    let mut mod_by_stem: Vec<(&'a str, usize), &'f Frame> = Vec::with_capacity_in(n, frame);
+    let Ok(mut by_file_name) = Vec::try_with_capacity_in(n, frame) else { return None };
+    let Ok(mut crate_roots_by_name) = Vec::try_with_capacity_in(root_names, frame) else { return None };
+    let Ok(mut crate_root_by_id) = Vec::try_with_capacity_in(root_count, frame) else { return None };
+    let Ok(mut mod_by_stem) = Vec::try_with_capacity_in(n, frame) else { return None };
 
     for (idx, f) in files.iter().enumerate() {
         by_file_name.push((f.file_name, idx));
@@ -908,22 +720,27 @@ where
     mod_by_stem.dedup();
 
     // Cached lazy text loader.
-    let mut text_loaded = Vec::from_elem_in(false, n, frame);
-    let mut texts: Vec<Option<&'a str>, &'f Frame> = Vec::from_elem_in(None, n, frame);
+    let Ok(mut texts) = Vec::try_with_capacity_in(n, frame) else { return None };
+    texts.resize(n, None::<&'a str>);
     let mut ensure_text = |idx: usize| -> Option<&'a str> {
-        if !text_loaded[idx] {
-            text_loaded[idx] = true;
-            texts[idx] = load_text(idx);
+        let slot = texts.get_mut(idx)?;
+        if slot.is_none() {
+            *slot = load_text(idx);
         }
-        texts[idx]
+        *slot
     };
 
-    let mut specs: Vec<ModuleSpec, &'f Frame> = Vec::with_capacity_in(n, frame);
-    let mut mod_edges: Vec<ModuleEdge, &'f Frame> = Vec::with_capacity_in(child_count, frame);
-    let mut pulled = Vec::from_elem_in(false, n, frame);
-    let mut glob_expanded = Vec::from_elem_in(false, n, frame);
-    let mut queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(n, frame);
-    let mut glob_queue: Vec<usize, &'f Frame> = Vec::with_capacity_in(n, frame);
+    let Ok(mut specs) = Vec::try_with_capacity_in(n, frame) else { return None };
+    if u32::try_from(child_count).is_err() {
+        return None;
+    }
+    let Ok(mut mod_edges) = Vec::try_with_capacity_in(child_count, frame) else { return None };
+    let Ok(mut pulled) = Vec::try_with_capacity_in(n, frame) else { return None };
+    pulled.resize(n, false);
+    let Ok(mut glob_expanded) = Vec::try_with_capacity_in(n, frame) else { return None };
+    glob_expanded.resize(n, false);
+    let Ok(mut queue) = Vec::try_with_capacity_in(n, frame) else { return None };
+    let Ok(mut glob_queue) = Vec::try_with_capacity_in(n, frame) else { return None };
     let mut entry_seeded = false;
 
     // Step 1: O(item headers) scan — seed entry files, soundness roots, `#[macro_export]`,
@@ -937,16 +754,9 @@ where
         }
 
         // Record structural `SubmoduleDecl` edges for every child file.
-        if let Ok(from_u32) = u32::try_from(idx) {
-            for &child_name in f.child_files.iter() {
-                let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm) else { continue };
-                if let Ok(to_u32) = u32::try_from(by_file_name[pos].1) {
-                    mod_edges.push(ModuleEdge {
-                        from: ModuleId(from_u32),
-                        to: ModuleId(to_u32),
-                        kind: EdgeKind::SubmoduleDecl,
-                    });
-                }
+        for &child_name in f.child_files.iter() {
+            if let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm) {
+                push_module_edge(idx, by_file_name.get(pos)?.1, EdgeKind::SubmoduleDecl, &mut mod_edges)?;
             }
         }
 
@@ -965,7 +775,9 @@ where
                 {
                     let unraw = strip_raw_prefix(entry.name);
                     if !unraw.is_empty() {
-                        local_types.insert(unraw);
+                        if local_types.try_insert(unraw).is_err() {
+                            return None;
+                        }
                     }
                 }
                 ItemDetail::Impl => {
@@ -1022,7 +834,7 @@ where
                 if needs_attr_check {
                     for attr in f.view.attrs(&item) {
                         if !attr.inner && !matches!(attr.kind, AttrKind::Doc | AttrKind::Cfg)
-                            && attr_requires_eager_pull(item.checked_in_file(attr.range)?.get(text)?, frame)
+                            && try_attr_requires_eager_pull(item.checked_in_file(attr.range)?.get(text)?, frame)?
                         {
                             has_soundness_root = true;
                             break;
@@ -1032,7 +844,7 @@ where
                 if !has_soundness_root && !has_foreign_implicit_impl && item.kind() == ItemKind::Impl
                 {
                     let sig = item.checked_in_file(item.signature)?.get(text)?;
-                    if impl_header_needs_eager_pull(sig, &local_types, frame) {
+                    if impl_header_needs_eager_pull(sig, &local_types, frame)? {
                         has_foreign_implicit_impl = true;
                     }
                 }
@@ -1052,9 +864,8 @@ where
             head_count: f.sig_count,
         });
 
-        if (f.is_entry_file || has_soundness_root || has_foreign_implicit_impl) && !pulled[idx] {
-            pulled[idx] = true;
-            queue.push(idx);
+        if f.is_entry_file || has_soundness_root || has_foreign_implicit_impl {
+            enqueue_module(idx, &mut pulled, &mut queue)?;
         }
     }
 
@@ -1064,17 +875,18 @@ where
 
     // Demand-frontier discovery over ONLY pulled files (building exact `ModuleEdge`s fed into
     // `LazyModuleGraph::build` + `LazyModuleGraph::solve`!).
-    let mut mentioned_idents: BTreeSet<&'a str, &'f Frame> = BTreeSet::new_in(frame);
+    let mut mentioned_idents: BTreeSet<&str, &'f Frame> = BTreeSet::new_in(frame);
     for &entry_item in entry_items.iter() {
         if !entry_item.is_empty() {
-            mentioned_idents.insert(entry_item);
+            if mentioned_idents.try_insert(entry_item).is_err() {
+                return None;
+            }
         }
     }
     // A deferred alias/inline-module chain contributes segments but no file edge.
-    let mut reexports: Vec<(usize, &'a str, Option<usize>, &'f [&'a str]), &'f Frame> =
-        Vec::with_capacity_in(root_count, frame);
+    let Ok(mut reexports) = Vec::try_with_capacity_in(root_count, frame) else { return None };
     // `(owner_idx, mod_ident, child_file_idx)`
-    let mut declared_children: Vec<(usize, &'a str, usize), &'f Frame> = Vec::with_capacity_in(child_count, frame);
+    let Ok(mut declared_children) = Vec::try_with_capacity_in(child_count, frame) else { return None };
     let mut ident_scratch: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
     let mut macro_call_scratch: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
 
@@ -1084,17 +896,11 @@ where
     let mut reexport_scan_len = 0usize;
     let mut mentions_dirty = true;
 
-    let push_edge = |from: usize, to: usize, kind: EdgeKind, edges: &mut Vec<ModuleEdge, &'f Frame>| {
-        if let (Ok(f_u32), Ok(t_u32)) = (u32::try_from(from), u32::try_from(to)) {
-            edges.push(ModuleEdge { from: ModuleId(f_u32), to: ModuleId(t_u32), kind });
-        }
-    };
-
     while q_head < queue.len() || g_head < glob_queue.len() || mentions_dirty {
         while q_head < queue.len() {
-            let idx = queue[q_head];
-            q_head += 1;
-            let f = &files[idx];
+            let idx = *queue.get(q_head)?;
+            q_head = q_head.checked_add(1)?;
+            let f = files.get(idx)?;
             let Some(text) = ensure_text(idx) else {
                 return None;
             };
@@ -1102,8 +908,12 @@ where
             // Pass A: collect ALL `mod child;` declarations (and `#[macro_use] mod`), plus ALL
             // `extern crate foo as bar;` aliases BEFORE inspecting any `use` item (so `pub use
             // m02::f;` preceding `pub mod m02;` always resolves cleanly!).
-            let mut matched_children = Vec::from_elem_in(false, f.child_files.len(), frame);
-            let mut local_mod_map: Vec<(&'a str, usize), &'f Frame> = Vec::with_capacity_in(f.child_files.len(), frame);
+            let Ok(mut matched_children) = Vec::try_with_capacity_in(f.child_files.len(), frame)
+            else {
+                return None;
+            };
+            matched_children.resize(f.child_files.len(), false);
+            let Ok(mut local_mod_map) = Vec::try_with_capacity_in(f.child_files.len(), frame) else { return None };
             let mut local_crate_aliases: Vec<(&'a str, usize), &'f Frame> = Vec::new_in(frame);
 
             for entry in f.view.items() {
@@ -1121,7 +931,7 @@ where
                         let mut is_macro_use = false;
                         for attr in f.view.attrs(&item) {
                             if !attr.inner && !matches!(attr.kind, AttrKind::Doc | AttrKind::Cfg)
-                                && attr_is_macro_use(item.checked_in_file(attr.range)?.get(text)?, frame)
+                                && attr_is_macro_use(item.checked_in_file(attr.range)?.get(text)?, frame)?
                             {
                                 is_macro_use = true;
                                 break;
@@ -1133,49 +943,39 @@ where
                             else {
                                 continue;
                             };
-                            let child_idx = by_file_name[pos].1;
-                            let child_path = files[child_idx].path;
+                            let child_idx = by_file_name.get(pos)?.1;
+                            let child_path = files.get(child_idx)?.path;
                             let is_match = if let Some(exp) = explicit_path {
                                 child_path.ends_with(exp)
                             } else {
                                 path_matches_mod_ident(child_path, mod_name)
                             };
                             if is_match {
-                                matched_children[ci] = true;
+                                *matched_children.get_mut(ci)? = true;
                                 matched_any = true;
                                 if !mod_name.is_empty() {
-                                    local_mod_map.push((mod_name, child_idx));
+                                    if local_mod_map.try_push((mod_name, child_idx)).is_err() {
+                                        return None;
+                                    }
                                 }
                                 if is_macro_use {
-                                    push_edge(idx, child_idx, EdgeKind::MacroCall, &mut mod_edges);
-                                    if !pulled[child_idx] {
-                                        pulled[child_idx] = true;
-                                        queue.push(child_idx);
-                                    }
-                                    if !glob_expanded[child_idx] {
-                                        glob_expanded[child_idx] = true;
-                                        glob_queue.push(child_idx);
-                                    }
+                                    push_module_edge(idx, child_idx, EdgeKind::MacroCall, &mut mod_edges)?;
+                                    enqueue_module(child_idx, &mut pulled, &mut queue)?;
+                                    enqueue_module(child_idx, &mut glob_expanded, &mut glob_queue)?;
                                 }
                             }
                         }
                         if !matched_any && !mod_name.is_empty() {
                             let candidates = range_in_sorted_by_key(mod_by_stem.as_slice(), mod_name);
-                            let local = candidates.iter().filter(|&&(_, cand)| files[cand].crate_id == f.crate_id);
-                            local_mod_map.reserve(local.count());
                             for &(_, cand) in candidates {
-                                if files[cand].crate_id == f.crate_id {
-                                    local_mod_map.push((mod_name, cand));
+                                if files.get(cand)?.crate_id == f.crate_id {
+                                    if local_mod_map.try_push((mod_name, cand)).is_err() {
+                                        return None;
+                                    }
                                     if is_macro_use {
-                                        push_edge(idx, cand, EdgeKind::MacroCall, &mut mod_edges);
-                                        if !pulled[cand] {
-                                            pulled[cand] = true;
-                                            queue.push(cand);
-                                        }
-                                        if !glob_expanded[cand] {
-                                            glob_expanded[cand] = true;
-                                            glob_queue.push(cand);
-                                        }
+                                        push_module_edge(idx, cand, EdgeKind::MacroCall, &mut mod_edges)?;
+                                        enqueue_module(cand, &mut pulled, &mut queue)?;
+                                        enqueue_module(cand, &mut glob_expanded, &mut glob_queue)?;
                                     }
                                 }
                             }
@@ -1189,15 +989,14 @@ where
                         };
                         let roots = range_in_sorted_by_key(crate_roots_by_name.as_slice(), ext_name);
                         if let Some(alias) = alias_name.filter(|name| !name.is_empty()) {
-                            local_crate_aliases.reserve(roots.len());
+                            if local_crate_aliases.try_reserve(roots.len()).is_err() {
+                                return None;
+                            }
                             local_crate_aliases.extend(roots.iter().map(|&(_, root_idx)| (alias, root_idx)));
                         }
                         for &(_, root_idx) in roots {
-                            push_edge(idx, root_idx, EdgeKind::ExternCrate, &mut mod_edges);
-                            if !pulled[root_idx] {
-                                pulled[root_idx] = true;
-                                queue.push(root_idx);
-                            }
+                            push_module_edge(idx, root_idx, EdgeKind::ExternCrate, &mut mod_edges)?;
+                            enqueue_module(root_idx, &mut pulled, &mut queue)?;
                         }
                     }
                     ItemDetail::Mod { inline: true, .. }
@@ -1212,11 +1011,16 @@ where
             }
 
             // Publish this file's complete batch, including stem matches and repeated declarations.
-            declared_children.reserve(local_mod_map.len());
+            if declared_children.try_reserve(local_mod_map.len()).is_err() {
+                return None;
+            }
             declared_children.extend(local_mod_map.iter().map(|&(name, child)| (idx, name, child)));
             // Keep source order among duplicate bindings, including ambiguous aliases.
-            local_mod_map.sort_stable_by(|a, b| a.0.cmp(b.0), frame);
-            local_crate_aliases.sort_stable_by(|a, b| a.0.cmp(b.0), frame);
+            if local_mod_map.try_sort_stable_by(|a, b| a.0.cmp(b.0), frame).is_err()
+                || local_crate_aliases.try_sort_stable_by(|a, b| a.0.cmp(b.0), frame).is_err()
+            {
+                return None;
+            }
 
             // Pass B: inspect `use` statements, macro calls, and item bodies/signatures.
             for entry in f.view.items() {
@@ -1225,15 +1029,14 @@ where
                     let use_slice = item.range.get(text)?;
                     let is_reexport = !matches!(item.visibility, WrittenVis::Private);
                     let mut use_paths: Vec<UsePathRef<'a, 'f>, &'f Frame> = Vec::new_in(frame);
-                    parse_use_paths(use_slice, &mut use_paths, frame);
-                    for path_ref in use_paths.iter() {
+                    parse_use_paths(use_slice, &mut use_paths, frame)?;
+                    for path_ref in use_paths {
                         if path_ref.is_glob {
                             // Always record all segments in `mentioned_idents` (so enum globs like
                             // `use dep_lib::m02::Color::*;` always pull `m02`!).
                             for &seg in path_ref.segments.as_slice().iter() {
-                                if mentioned_idents.insert(seg) {
-                                    mentions_dirty = true;
-                                }
+                                let Ok(inserted) = mentioned_idents.try_insert(seg) else { return None };
+                                mentions_dirty |= inserted;
                             }
                             let glob_ctx = GlobResolveCtx {
                                 origin_idx: idx,
@@ -1246,35 +1049,26 @@ where
                                 mod_by_stem: mod_by_stem.as_slice(),
                             };
                             let resolved = pull_glob_targets(
-                                path_ref,
+                                &path_ref,
                                 &glob_ctx,
                                 &mut pulled,
                                 &mut glob_expanded,
                                 &mut queue,
                                 &mut glob_queue,
                                 &mut mod_edges,
-                            );
+                            )?;
                             if !resolved {
                                 // Fail-closed on the owning crate root for unresolved globs
                                 // (`use crate::*;`, `use super::*;`, aliased module globs).
-                                specs[idx].fail_closed =
-                                    specs[idx].fail_closed.widen(FailClosedScope::Crate);
-                                if !glob_expanded[idx] {
-                                    glob_expanded[idx] = true;
-                                    glob_queue.push(idx);
-                                }
+                                let spec = specs.get_mut(idx)?;
+                                spec.fail_closed = spec.fail_closed.widen(FailClosedScope::Crate);
+                                enqueue_module(idx, &mut glob_expanded, &mut glob_queue)?;
                                 for &(_, root_idx) in
                                     range_in_sorted_by_u32(crate_root_by_id.as_slice(), f.crate_id.0)
                                 {
-                                    push_edge(idx, root_idx, EdgeKind::GlobImport, &mut mod_edges);
-                                    if !pulled[root_idx] {
-                                        pulled[root_idx] = true;
-                                        queue.push(root_idx);
-                                    }
-                                    if !glob_expanded[root_idx] {
-                                        glob_expanded[root_idx] = true;
-                                        glob_queue.push(root_idx);
-                                    }
+                                    push_module_edge(idx, root_idx, EdgeKind::GlobImport, &mut mod_edges)?;
+                                    enqueue_module(root_idx, &mut pulled, &mut queue)?;
+                                    enqueue_module(root_idx, &mut glob_expanded, &mut glob_queue)?;
                                 }
                             }
                             continue;
@@ -1282,21 +1076,25 @@ where
                         if is_reexport && f.is_crate_root {
                             let exported = path_ref.alias.unwrap_or(path_ref.leaf);
                             if !exported.is_empty() {
-                                let seg_slice: &'f [&'a str] =
-                                    frame.alloc_slice_copy(path_ref.segments.as_slice());
+                                let seg_slice: &[&'a str] = path_ref.segments.into_bump_slice();
                                 let before = reexports.len();
                                 if let Some(target_mod) = path_ref.first_non_kw_mod {
                                     let children = range_in_sorted_by_key(local_mod_map.as_slice(), target_mod);
                                     let roots = range_in_sorted_by_key(crate_roots_by_name.as_slice(), target_mod);
                                     let aliases = range_in_sorted_by_key(local_crate_aliases.as_slice(), target_mod);
-                                    reexports.reserve(children.len().checked_add(aliases.len())?.checked_add(roots.len())?);
+                                    let count = children.len().checked_add(aliases.len())?.checked_add(roots.len())?;
+                                    if reexports.try_reserve(count).is_err() {
+                                        return None;
+                                    }
                                     for &(_, target) in children.iter().chain(aliases.iter()).chain(roots.iter()) {
                                         reexports.push((idx, exported, Some(target), seg_slice));
                                     }
                                 }
                                 if reexports.len() == before {
                                     let children = range_in_sorted_by_key(local_mod_map.as_slice(), path_ref.leaf);
-                                    reexports.reserve(children.len().max(1));
+                                    if reexports.try_reserve(children.len().max(1)).is_err() {
+                                        return None;
+                                    }
                                     for &(_, child_idx) in children {
                                         reexports.push((idx, exported, Some(child_idx), seg_slice));
                                     }
@@ -1311,35 +1109,26 @@ where
                             }
                         } else {
                             for &seg in path_ref.segments.as_slice().iter() {
-                                if mentioned_idents.insert(seg) {
-                                    mentions_dirty = true;
-                                }
+                                let Ok(inserted) = mentioned_idents.try_insert(seg) else { return None };
+                                mentions_dirty |= inserted;
                                 for &(_, root_idx) in range_in_sorted_by_key(local_crate_aliases.as_slice(), seg) {
-                                    push_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                                    if !pulled[root_idx] {
-                                        pulled[root_idx] = true;
-                                        queue.push(root_idx);
-                                    }
+                                    push_module_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges)?;
+                                    enqueue_module(root_idx, &mut pulled, &mut queue)?;
                                 }
                                 for &(_, root_idx) in
                                     range_in_sorted_by_key(crate_roots_by_name.as_slice(), seg)
                                 {
-                                    push_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                                    if !pulled[root_idx] {
-                                        pulled[root_idx] = true;
-                                        queue.push(root_idx);
-                                    }
+                                    push_module_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges)?;
+                                    enqueue_module(root_idx, &mut pulled, &mut queue)?;
                                 }
                                 for &(_, child_idx) in range_in_sorted_by_key(local_mod_map.as_slice(), seg) {
-                                    push_edge(idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                                    if !pulled[child_idx] {
-                                        pulled[child_idx] = true;
-                                        queue.push(child_idx);
-                                    }
+                                    push_module_edge(idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges)?;
+                                    enqueue_module(child_idx, &mut pulled, &mut queue)?;
                                 }
                             }
-                            if path_ref.alias.is_some_and(|alias| mentioned_idents.insert(alias)) {
-                                mentions_dirty = true;
+                            if let Some(alias) = path_ref.alias {
+                                let Ok(inserted) = mentioned_idents.try_insert(alias) else { return None };
+                                mentions_dirty |= inserted;
                             }
                         }
                     }
@@ -1347,11 +1136,9 @@ where
 
                 // Item-position macro call in a pulled file fails closed on the module.
                 if item.kind() == ItemKind::MacroCall {
-                    specs[idx].fail_closed = specs[idx].fail_closed.widen(FailClosedScope::Module);
-                    if !glob_expanded[idx] {
-                        glob_expanded[idx] = true;
-                        glob_queue.push(idx);
-                    }
+                    let spec = specs.get_mut(idx)?;
+                    spec.fail_closed = spec.fail_closed.widen(FailClosedScope::Module);
+                    enqueue_module(idx, &mut glob_expanded, &mut glob_queue)?;
                 }
 
                 // Scan identifiers & body macro invocations in non-`mod`/non-`use` top-level items.
@@ -1368,26 +1155,19 @@ where
                         slice,
                         &mut ident_scratch,
                         &mut macro_call_scratch,
-                    );
+                    )?;
                     for &ident in ident_scratch.iter() {
-                        if mentioned_idents.insert(ident) {
-                            mentions_dirty = true;
-                        }
+                        let Ok(inserted) = mentioned_idents.try_insert(ident) else { return None };
+                        mentions_dirty |= inserted;
                         for &(_, root_idx) in range_in_sorted_by_key(local_crate_aliases.as_slice(), ident) {
-                            push_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                            if !pulled[root_idx] {
-                                pulled[root_idx] = true;
-                                queue.push(root_idx);
-                            }
+                            push_module_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges)?;
+                            enqueue_module(root_idx, &mut pulled, &mut queue)?;
                         }
                         for &(_, root_idx) in
                             range_in_sorted_by_key(crate_roots_by_name.as_slice(), ident)
                         {
-                            push_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                            if !pulled[root_idx] {
-                                pulled[root_idx] = true;
-                                queue.push(root_idx);
-                            }
+                            push_module_edge(idx, root_idx, EdgeKind::ExplicitUse, &mut mod_edges)?;
+                            enqueue_module(root_idx, &mut pulled, &mut queue)?;
                         }
                     }
                     // Non-builtin macro invocation inside a pulled item (e.g. `include!()`,
@@ -1399,24 +1179,16 @@ where
                             } else {
                                 FailClosedScope::Module
                             };
-                            specs[idx].fail_closed = specs[idx].fail_closed.widen(scope);
-                            if !glob_expanded[idx] {
-                                glob_expanded[idx] = true;
-                                glob_queue.push(idx);
-                            }
+                            let spec = specs.get_mut(idx)?;
+                            spec.fail_closed = spec.fail_closed.widen(scope);
+                            enqueue_module(idx, &mut glob_expanded, &mut glob_queue)?;
                             if scope == FailClosedScope::Crate {
                                 for &(_, root_idx) in
                                     range_in_sorted_by_u32(crate_root_by_id.as_slice(), f.crate_id.0)
                                 {
-                                    push_edge(idx, root_idx, EdgeKind::MacroCall, &mut mod_edges);
-                                    if !pulled[root_idx] {
-                                        pulled[root_idx] = true;
-                                        queue.push(root_idx);
-                                    }
-                                    if !glob_expanded[root_idx] {
-                                        glob_expanded[root_idx] = true;
-                                        glob_queue.push(root_idx);
-                                    }
+                                    push_module_edge(idx, root_idx, EdgeKind::MacroCall, &mut mod_edges)?;
+                                    enqueue_module(root_idx, &mut pulled, &mut queue)?;
+                                    enqueue_module(root_idx, &mut glob_expanded, &mut glob_queue)?;
                                 }
                             }
                         }
@@ -1427,55 +1199,39 @@ where
             // Fail-closed: any `child_file` listed by the outline not matched to a `mod`
             // declaration is conservatively pulled immediately.
             for (ci, &child_name) in f.child_files.iter().enumerate() {
-                if matched_children[ci] {
+                if *matched_children.get(ci)? {
                     continue;
                 }
                 if let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm) {
-                    let child_idx = by_file_name[pos].1;
-                    push_edge(idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                    if !pulled[child_idx] {
-                        pulled[child_idx] = true;
-                        queue.push(child_idx);
-                    }
+                    let child_idx = by_file_name.get(pos)?.1;
+                    push_module_edge(idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges)?;
+                    enqueue_module(child_idx, &mut pulled, &mut queue)?;
                 }
             }
         }
 
         // Expand fail-closed modules recursively through BOTH `child_files` AND owned re-exports!
         while g_head < glob_queue.len() {
-            let idx = glob_queue[g_head];
-            g_head += 1;
-            for &child_name in files[idx].child_files.iter() {
+            let idx = *glob_queue.get(g_head)?;
+            g_head = g_head.checked_add(1)?;
+            for &child_name in files.get(idx)?.child_files.iter() {
                 if let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm) {
-                    let child_idx = by_file_name[pos].1;
-                    push_edge(idx, child_idx, EdgeKind::GlobImport, &mut mod_edges);
-                    if !pulled[child_idx] {
-                        pulled[child_idx] = true;
-                        queue.push(child_idx);
-                    }
-                    if !glob_expanded[child_idx] {
-                        glob_expanded[child_idx] = true;
-                        glob_queue.push(child_idx);
-                    }
+                    let child_idx = by_file_name.get(pos)?.1;
+                    push_module_edge(idx, child_idx, EdgeKind::GlobImport, &mut mod_edges)?;
+                    enqueue_module(child_idx, &mut pulled, &mut queue)?;
+                    enqueue_module(child_idx, &mut glob_expanded, &mut glob_queue)?;
                 }
             }
             for &(owner_idx, _, target_idx, segs) in reexports.iter() {
                 if owner_idx == idx {
                     if let Some(target_idx) = target_idx {
-                        push_edge(idx, target_idx, EdgeKind::GlobImport, &mut mod_edges);
-                        if !pulled[target_idx] {
-                            pulled[target_idx] = true;
-                            queue.push(target_idx);
-                        }
-                        if !glob_expanded[target_idx] {
-                            glob_expanded[target_idx] = true;
-                            glob_queue.push(target_idx);
-                        }
+                        push_module_edge(idx, target_idx, EdgeKind::GlobImport, &mut mod_edges)?;
+                        enqueue_module(target_idx, &mut pulled, &mut queue)?;
+                        enqueue_module(target_idx, &mut glob_expanded, &mut glob_queue)?;
                     }
                     for &seg in segs.iter() {
-                        if mentioned_idents.insert(seg) {
-                            mentions_dirty = true;
-                        }
+                        let Ok(inserted) = mentioned_idents.try_insert(seg) else { return None };
+                        mentions_dirty |= inserted;
                     }
                 }
             }
@@ -1487,13 +1243,10 @@ where
         if mentions_dirty || child_scan_len != declared_children.len() {
             let start = if mentions_dirty { 0 } else { child_scan_len };
             child_scan_len = declared_children.len();
-            for &(owner_idx, mod_ident, child_idx) in &declared_children[start..] {
+            for &(owner_idx, mod_ident, child_idx) in declared_children.get(start..)? {
                 if mentioned_idents.contains(mod_ident) {
-                    push_edge(owner_idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                    if !pulled[child_idx] {
-                        pulled[child_idx] = true;
-                        queue.push(child_idx);
-                    }
+                    push_module_edge(owner_idx, child_idx, EdgeKind::ExplicitUse, &mut mod_edges)?;
+                    enqueue_module(child_idx, &mut pulled, &mut queue)?;
                 }
             }
         }
@@ -1503,16 +1256,12 @@ where
             for &(owner_idx, exported_ident, target_idx, segs) in reexports.iter() {
                 if mentioned_idents.contains(exported_ident) {
                     if let Some(target_idx) = target_idx {
-                        push_edge(owner_idx, target_idx, EdgeKind::ExplicitUse, &mut mod_edges);
-                        if !pulled[target_idx] {
-                            pulled[target_idx] = true;
-                            queue.push(target_idx);
-                        }
+                        push_module_edge(owner_idx, target_idx, EdgeKind::ExplicitUse, &mut mod_edges)?;
+                        enqueue_module(target_idx, &mut pulled, &mut queue)?;
                     }
                     for &seg in segs.iter() {
-                        if mentioned_idents.insert(seg) {
-                            mentions_dirty = true;
-                        }
+                        let Ok(inserted) = mentioned_idents.try_insert(seg) else { return None };
+                        mentions_dirty |= inserted;
                     }
                 }
             }
@@ -1520,11 +1269,32 @@ where
     }
 
     // Solve the unified CSR `LazyModuleGraph` to produce the canonical `DemandPlan`!
-    if u32::try_from(mod_edges.len()).is_err() {
-        return None;
-    }
     let graph = LazyModuleGraph::build(specs.as_slice(), &[], mod_edges.as_slice(), &[], frame);
     Some(graph.solve(DemandMode::ReachableFromEntry, frame))
+}
+
+// Mark on insertion so even cyclic imports schedule each module once per queue.
+fn enqueue_module(idx: usize, seen: &mut [bool], queue: &mut Vec<usize, &Frame>) -> Option<()> {
+    seen.get(idx)?;
+    enqueue_once(idx, seen, queue);
+    Some(())
+}
+
+fn push_module_edge(
+    from: usize,
+    to: usize,
+    kind: EdgeKind,
+    edges: &mut Vec<ModuleEdge, &Frame>,
+) -> Option<()> {
+    if u32::try_from(edges.len().checked_add(1)?).is_err() {
+        return None;
+    }
+    let (Ok(from), Ok(to)) = (u32::try_from(from), u32::try_from(to)) else { return None };
+    let edge = ModuleEdge { from: ModuleId(from), to: ModuleId(to), kind };
+    if edges.try_push(edge).is_err() {
+        return None;
+    }
+    Some(())
 }
 
 struct GlobResolveCtx<'a, 'b> {
@@ -1546,69 +1316,41 @@ fn pull_glob_targets<'a, 'f>(
     queue: &mut Vec<usize, &'f Frame>,
     glob_queue: &mut Vec<usize, &'f Frame>,
     mod_edges: &mut Vec<ModuleEdge, &'f Frame>,
-) -> bool {
+) -> Option<bool> {
     let mut hit = false;
     let leaf = path_ref.leaf;
-
-    let add_glob_edge = |target: usize, edges: &mut Vec<ModuleEdge, &'f Frame>| {
-        if let (Ok(f_u32), Ok(t_u32)) = (u32::try_from(ctx.origin_idx), u32::try_from(target)) {
-            edges.push(ModuleEdge {
-                from: ModuleId(f_u32),
-                to: ModuleId(t_u32),
-                kind: EdgeKind::GlobImport,
-            });
-        }
-    };
 
     // 1. Check `crate::*` / `super::*` (empty segments after stripping keyword prefix):
     //    always expand the origin crate's root module!
     if path_ref.has_crate_or_super_root && path_ref.segments.is_empty() {
         for &(_, root_idx) in range_in_sorted_by_u32(ctx.crate_root_by_id, ctx.origin_crate.0) {
             hit = true;
-            add_glob_edge(root_idx, mod_edges);
-            if !pulled[root_idx] {
-                pulled[root_idx] = true;
-                queue.push(root_idx);
-            }
-            if !glob_expanded[root_idx] {
-                glob_expanded[root_idx] = true;
-                glob_queue.push(root_idx);
-            }
+            push_module_edge(ctx.origin_idx, root_idx, EdgeKind::GlobImport, mod_edges)?;
+            enqueue_module(root_idx, pulled, queue)?;
+            enqueue_module(root_idx, glob_expanded, glob_queue)?;
         }
-        return hit;
+        return Some(hit);
     }
 
     // 2. Check crate roots & local `extern crate` aliases along the path.
     let mut target_crate: Option<CrateId> = None;
     for &seg in path_ref.segments.as_slice().iter() {
         for &(_, root_idx) in range_in_sorted_by_key(ctx.local_crate_aliases, seg) {
-            target_crate = Some(ctx.files[root_idx].crate_id);
-            if !pulled[root_idx] {
-                pulled[root_idx] = true;
-                queue.push(root_idx);
-            }
+            target_crate = Some(ctx.files.get(root_idx)?.crate_id);
+            enqueue_module(root_idx, pulled, queue)?;
             if seg == leaf {
                 hit = true;
-                add_glob_edge(root_idx, mod_edges);
-                if !glob_expanded[root_idx] {
-                    glob_expanded[root_idx] = true;
-                    glob_queue.push(root_idx);
-                }
+                push_module_edge(ctx.origin_idx, root_idx, EdgeKind::GlobImport, mod_edges)?;
+                enqueue_module(root_idx, glob_expanded, glob_queue)?;
             }
         }
         for &(_, root_idx) in range_in_sorted_by_key(ctx.crate_roots_by_name, seg) {
-            target_crate = Some(ctx.files[root_idx].crate_id);
-            if !pulled[root_idx] {
-                pulled[root_idx] = true;
-                queue.push(root_idx);
-            }
+            target_crate = Some(ctx.files.get(root_idx)?.crate_id);
+            enqueue_module(root_idx, pulled, queue)?;
             if seg == leaf {
                 hit = true;
-                add_glob_edge(root_idx, mod_edges);
-                if !glob_expanded[root_idx] {
-                    glob_expanded[root_idx] = true;
-                    glob_queue.push(root_idx);
-                }
+                push_module_edge(ctx.origin_idx, root_idx, EdgeKind::GlobImport, mod_edges)?;
+                enqueue_module(root_idx, glob_expanded, glob_queue)?;
             }
         }
     }
@@ -1620,28 +1362,16 @@ fn pull_glob_targets<'a, 'f>(
     for &seg in path_ref.segments.as_slice().iter() {
         for &(_, child_idx) in range_in_sorted_by_key(ctx.local_mod_map, seg) {
             hit = true;
-            add_glob_edge(child_idx, mod_edges);
-            if !pulled[child_idx] {
-                pulled[child_idx] = true;
-                queue.push(child_idx);
-            }
-            if !glob_expanded[child_idx] {
-                glob_expanded[child_idx] = true;
-                glob_queue.push(child_idx);
-            }
+            push_module_edge(ctx.origin_idx, child_idx, EdgeKind::GlobImport, mod_edges)?;
+            enqueue_module(child_idx, pulled, queue)?;
+            enqueue_module(child_idx, glob_expanded, glob_queue)?;
         }
         for &(_, cand) in range_in_sorted_by_key(ctx.mod_by_stem, seg) {
-            if ctx.files[cand].crate_id == want_crate {
+            if ctx.files.get(cand)?.crate_id == want_crate {
                 hit = true;
-                add_glob_edge(cand, mod_edges);
-                if !pulled[cand] {
-                    pulled[cand] = true;
-                    queue.push(cand);
-                }
-                if !glob_expanded[cand] {
-                    glob_expanded[cand] = true;
-                    glob_queue.push(cand);
-                }
+                push_module_edge(ctx.origin_idx, cand, EdgeKind::GlobImport, mod_edges)?;
+                enqueue_module(cand, pulled, queue)?;
+                enqueue_module(cand, glob_expanded, glob_queue)?;
             }
         }
     }
@@ -1651,19 +1381,13 @@ fn pull_glob_targets<'a, 'f>(
     if let Some(tc) = target_crate.filter(|_| !hit) {
         for &(_, root_idx) in range_in_sorted_by_u32(ctx.crate_root_by_id, tc.0) {
             hit = true;
-            add_glob_edge(root_idx, mod_edges);
-            if !pulled[root_idx] {
-                pulled[root_idx] = true;
-                queue.push(root_idx);
-            }
-            if !glob_expanded[root_idx] {
-                glob_expanded[root_idx] = true;
-                glob_queue.push(root_idx);
-            }
+            push_module_edge(ctx.origin_idx, root_idx, EdgeKind::GlobImport, mod_edges)?;
+            enqueue_module(root_idx, pulled, queue)?;
+            enqueue_module(root_idx, glob_expanded, glob_queue)?;
         }
     }
 
-    hit
+    Some(hit)
 }
 
 // ================================================================================================
@@ -1696,7 +1420,7 @@ enum UnitStatus {
     Done,
 }
 
-/// Error returned by [`StreamingCoordinator::new`] if the dependency graph contains a cycle.
+/// Error returned for a cyclic graph or work IDs that cannot uniquely identify its slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CycleError;
 
@@ -1718,10 +1442,9 @@ impl StreamingMetrics {
     /// wall time, independent of single-phase multi-core speedup!).
     pub fn stage_overlap_ratio_milli(self) -> u64 {
         let mut sum_stage_wall = 0u64;
-        for si in 0..4 {
-            if let Some(start) = self.stage_first_start_ns[si] {
-                sum_stage_wall =
-                    sum_stage_wall.saturating_add(self.stage_last_end_ns[si].saturating_sub(start));
+        for (first, last) in self.stage_first_start_ns.iter().zip(self.stage_last_end_ns.iter()) {
+            if let Some(start) = first {
+                sum_stage_wall = sum_stage_wall.saturating_add(last.saturating_sub(*start));
             }
         }
         pipeline_overlap_ratio_milli(sum_stage_wall, self.wall_ns)
@@ -1735,19 +1458,18 @@ pub struct StreamingCoordinator<A: Allocator> {
     /// Sorted `(WorkUnitId.0, slot_idx)` lookup so arbitrary/permuted `WorkUnitId`s resolve safely.
     id_to_slot: Vec<(u32, u32), A>,
     statuses: Vec<UnitStatus, A>,
-    remaining_deps: Vec<u32, A>,
+    remaining_deps: Vec<usize, A>,
     critical_height: Vec<u64, A>,
-    fwd_off: Vec<u32, A>,
-    fwd_to: Vec<u32, A>,
+    forward: Adjacency<u32, A>,
     ready_heap: Vec<u32, A>,
-    unfinished_by_stage: [u32; 4],
+    unfinished_by_stage: [usize; 4],
     first_start_ns: Option<u64>,
     last_end_ns: u64,
     metrics: StreamingMetrics,
 }
 
 impl<A: Allocator + Copy> StreamingCoordinator<A> {
-    /// Constructs a barrierless [`StreamingCoordinator`] in `O(V log V + E)`, mapping arbitrary
+    /// Constructs a barrierless [`StreamingCoordinator`] in `O((V + E) log(V + 1))`, mapping arbitrary
     /// [`WorkUnitId`]s cleanly and computing bottom-up critical-path heights for LPT dispatch.
     pub fn new(
         units_in: &[WorkUnit],
@@ -1758,65 +1480,52 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
         let mut units = Vec::with_capacity_in(n, alloc);
         units.extend_from_slice(units_in);
 
-        let mut id_to_slot: Vec<(u32, u32), A> = Vec::with_capacity_in(n, alloc);
+        let mut id_to_slot = Vec::with_capacity_in(n, alloc);
         for (slot, u) in units.iter().enumerate() {
-            if let Ok(slot_u32) = u32::try_from(slot) {
-                id_to_slot.push((u.id.0, slot_u32));
-            }
+            id_to_slot.push((u.id.0, u32::try_from(slot).map_err(|_| CycleError)?));
         }
         id_to_slot.sort_unstable_by_key(|&(id, _)| id);
-
-        let lookup = |id: WorkUnitId| -> Option<usize> {
-            id_to_slot
-                .binary_search_by_key(&id.0, |&(k, _)| k)
-                .ok()
-                .and_then(|pos| usize::try_from(id_to_slot[pos].1).ok())
-        };
-
-        let mut fwd_counts = Vec::from_elem_in(0u32, n, alloc);
-        let mut in_degree = Vec::from_elem_in(0u32, n, alloc);
-        let mut total_edges = 0usize;
-        for edge in edges_in.iter() {
-            if let (Some(from), Some(to)) = (lookup(edge.from), lookup(edge.to)) {
-                fwd_counts[from] = fwd_counts[from].saturating_add(1);
-                in_degree[to] = in_degree[to].saturating_add(1);
-                total_edges = total_edges.saturating_add(1);
-            }
+        // Two slots sharing an ID cannot be completed independently.
+        if id_to_slot.iter().zip(id_to_slot.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
+            return Err(CycleError);
         }
-        let fwd_off = prefix_sums(&fwd_counts, alloc);
-        let mut cursor = Vec::from_slice_in(&fwd_off[..n], alloc);
-        let mut fwd_to = Vec::from_elem_in(0u32, total_edges, alloc);
-        for edge in edges_in.iter() {
-            if let (Some(from), Some(to)) = (lookup(edge.from), lookup(edge.to)) {
-                let pos = usize::try_from(cursor[from]).unwrap_or(usize::MAX);
-                if pos < total_edges {
-                    fwd_to[pos] = u32::try_from(to).unwrap_or(u32::MAX);
-                    cursor[from] = cursor[from].saturating_add(1);
-                }
-            }
+
+        let lookup = |id: WorkUnitId| -> Option<u32> {
+            let pos = id_to_slot.binary_search_by_key(&id.0, |&(k, _)| k).ok()?;
+            Some(id_to_slot.get(pos)?.1)
+        };
+        let forward = Adjacency::new(
+            n,
+            edges_in.iter().filter_map(|edge| {
+                Some((usize::try_from(lookup(edge.from)?).ok()?, lookup(edge.to)?))
+            }),
+            0,
+            alloc,
+        );
+        let mut in_degree = Vec::from_elem_in(0usize, n, alloc);
+        for &to in forward.values.iter() {
+            let slot = usize::try_from(to).map_err(|_| CycleError)?;
+            let degree = in_degree.get_mut(slot).ok_or(CycleError)?;
+            *degree = degree.checked_add(1).ok_or(CycleError)?;
         }
 
         // Kahn topological sort to detect cycles and compute bottom-up critical heights.
         let mut deg_copy = Vec::from_slice_in(&in_degree, alloc);
-        let mut topo: Vec<u32, A> = Vec::with_capacity_in(n, alloc);
+        let mut topo = Vec::with_capacity_in(n, alloc);
         for (idx, &deg) in deg_copy.iter().enumerate() {
             if deg == 0 {
-                topo.push(u32::try_from(idx).unwrap_or(u32::MAX));
+                topo.push(idx);
             }
         }
         let mut head = 0usize;
-        while head < topo.len() {
-            let u = usize::try_from(topo[head]).unwrap_or(usize::MAX);
-            head += 1;
-            let start = usize::try_from(fwd_off[u]).unwrap_or(0);
-            let end = usize::try_from(fwd_off[u + 1]).unwrap_or(start);
-            for &v_u32 in fwd_to[start..end].iter() {
-                let v = usize::try_from(v_u32).unwrap_or(usize::MAX);
-                if v < n {
-                    deg_copy[v] = deg_copy[v].saturating_sub(1);
-                    if deg_copy[v] == 0 {
-                        topo.push(v_u32);
-                    }
+        while let Some(&u) = topo.get(head) {
+            head = head.saturating_add(1);
+            for &v_u32 in forward.row(u) {
+                let v = usize::try_from(v_u32).map_err(|_| CycleError)?;
+                let degree = deg_copy.get_mut(v).ok_or(CycleError)?;
+                *degree = degree.checked_sub(1).ok_or(CycleError)?;
+                if *degree == 0 {
+                    topo.push(v);
                 }
             }
         }
@@ -1825,24 +1534,23 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
         }
 
         let mut critical_height = Vec::from_elem_in(0u64, n, alloc);
-        for &u_u32 in topo.iter().rev() {
-            let u = usize::try_from(u_u32).unwrap_or(usize::MAX);
-            let start = usize::try_from(fwd_off[u]).unwrap_or(0);
-            let end = usize::try_from(fwd_off[u + 1]).unwrap_or(start);
-            let max_child = fwd_to[start..end]
-                .iter()
-                .filter_map(|&v_u32| {
-                    usize::try_from(v_u32).ok().and_then(|v| critical_height.get(v).copied())
-                })
-                .fold(0u64, u64::max);
-            critical_height[u] = u64::from(units[u].weight).saturating_add(max_child);
+        for &u in topo.iter().rev() {
+            let mut max_child = 0u64;
+            for &child in forward.row(u) {
+                let v = usize::try_from(child).map_err(|_| CycleError)?;
+                max_child = max_child.max(*critical_height.get(v).ok_or(CycleError)?);
+            }
+            let weight = units.get(u).ok_or(CycleError)?.weight;
+            *critical_height.get_mut(u).ok_or(CycleError)? =
+                u64::from(weight).saturating_add(max_child);
         }
 
-        let mut unfinished_by_stage = [0u32; 4];
+        let mut unfinished_by_stage = [0usize; 4];
         let statuses = Vec::from_elem_in(UnitStatus::Pending, n, alloc);
         for u in units.iter() {
             let si = u.stage.index();
-            unfinished_by_stage[si] = unfinished_by_stage[si].saturating_add(1);
+            let count = unfinished_by_stage.get_mut(si).ok_or(CycleError)?;
+            *count = count.saturating_add(1);
         }
 
         let mut coord = StreamingCoordinator {
@@ -1851,8 +1559,7 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
             statuses,
             remaining_deps: in_degree,
             critical_height,
-            fwd_off,
-            fwd_to,
+            forward,
             ready_heap: Vec::with_capacity_in(n, alloc),
             unfinished_by_stage,
             first_start_ns: None,
@@ -1861,11 +1568,9 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
         };
 
         for idx in 0..n {
-            if coord.remaining_deps[idx] == 0 {
-                coord.statuses[idx] = UnitStatus::Ready;
-                if let Ok(slot_u32) = u32::try_from(idx) {
-                    coord.heap_push(slot_u32);
-                }
+            if coord.remaining_deps.get(idx) == Some(&0) {
+                *coord.statuses.get_mut(idx).ok_or(CycleError)? = UnitStatus::Ready;
+                coord.heap_push(u32::try_from(idx).map_err(|_| CycleError)?);
             }
         }
         Ok(coord)
@@ -1873,10 +1578,8 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
 
     #[inline]
     fn slot_of(&self, id: WorkUnitId) -> Option<usize> {
-        self.id_to_slot
-            .binary_search_by_key(&id.0, |&(k, _)| k)
-            .ok()
-            .and_then(|pos| usize::try_from(self.id_to_slot[pos].1).ok())
+        let pos = self.id_to_slot.binary_search_by_key(&id.0, |&(k, _)| k).ok()?;
+        usize::try_from(self.id_to_slot.get(pos)?.1).ok()
     }
 
     /// Critical-path span `T_∞(G)` (maximum critical height across all units).
@@ -1905,9 +1608,10 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
     pub fn pop_next(&mut self, now_ns: u64) -> Option<WorkUnitId> {
         while let Some(slot_u32) = self.heap_pop() {
             let slot = usize::try_from(slot_u32).unwrap_or(usize::MAX);
-            if slot < self.units.len() && self.statuses[slot] == UnitStatus::Ready {
+            if self.statuses.get(slot) == Some(&UnitStatus::Ready) {
+                let id = self.units.get(slot)?.id;
                 self.mark_slot_in_flight(slot, now_ns);
-                return Some(self.units[slot].id);
+                return Some(id);
             }
         }
         None
@@ -1917,34 +1621,24 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
     /// [`LiveStreamingSession`] when `engine_check::one_phase` dispatches a batch).
     pub fn mark_in_flight(&mut self, id: WorkUnitId, now_ns: u64) {
         let Some(slot) = self.slot_of(id) else { return };
-        if matches!(self.statuses[slot], UnitStatus::Pending | UnitStatus::Ready) {
+        if matches!(self.statuses.get(slot), Some(UnitStatus::Pending | UnitStatus::Ready)) {
             self.mark_slot_in_flight(slot, now_ns);
         }
     }
 
     fn mark_slot_in_flight(&mut self, slot: usize, now_ns: u64) {
-        self.statuses[slot] = UnitStatus::InFlight;
+        let Some(unit) = self.units.get(slot) else { return };
+        let si = unit.stage.index();
+        let Some(first) = self.metrics.stage_first_start_ns.get_mut(si) else { return };
+        let Some(status) = self.statuses.get_mut(slot) else { return };
+        *status = UnitStatus::InFlight;
         if self.first_start_ns.is_none() {
             self.first_start_ns = Some(now_ns);
         }
-        let stage = self.units[slot].stage;
-        let si = stage.index();
-        if self.metrics.stage_first_start_ns[si].is_none() {
-            self.metrics.stage_first_start_ns[si] = Some(now_ns);
+        if first.is_none() {
+            *first = Some(now_ns);
         }
-        let has_earlier_unfinished = match stage {
-            StreamStage::Outline => false,
-            StreamStage::Names => self.unfinished_by_stage[StreamStage::Outline.index()] > 0,
-            StreamStage::Heads => {
-                self.unfinished_by_stage[StreamStage::Outline.index()] > 0
-                    || self.unfinished_by_stage[StreamStage::Names.index()] > 0
-            }
-            StreamStage::Bodies => {
-                self.unfinished_by_stage[StreamStage::Outline.index()] > 0
-                    || self.unfinished_by_stage[StreamStage::Names.index()] > 0
-                    || self.unfinished_by_stage[StreamStage::Heads.index()] > 0
-            }
-        };
+        let has_earlier_unfinished = self.unfinished_by_stage.iter().take(si).any(|&count| count > 0);
         if has_earlier_unfinished {
             self.metrics.overlap_events = self.metrics.overlap_events.saturating_add(1);
         }
@@ -1963,32 +1657,39 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
         let Some(u) = self.slot_of(id) else {
             return;
         };
-        if self.statuses[u] != UnitStatus::InFlight {
+        let Some(status) = self.statuses.get_mut(u) else { return };
+        if *status != UnitStatus::InFlight {
             return;
         }
-        self.statuses[u] = UnitStatus::Done;
-        let si = self.units[u].stage.index();
-        self.unfinished_by_stage[si] = self.unfinished_by_stage[si].saturating_sub(1);
-        self.metrics.sum_stage_cpu_ns[si] = self.metrics.sum_stage_cpu_ns[si].saturating_add(cpu_ns);
-        if now_ns > self.metrics.stage_last_end_ns[si] {
-            self.metrics.stage_last_end_ns[si] = now_ns;
-        }
+        let Some(unit) = self.units.get(u) else { return };
+        let si = unit.stage.index();
+        let Some(unfinished) = self.unfinished_by_stage.get_mut(si) else { return };
+        let Some(cpu) = self.metrics.sum_stage_cpu_ns.get_mut(si) else { return };
+        let Some(end) = self.metrics.stage_last_end_ns.get_mut(si) else { return };
+        *status = UnitStatus::Done;
+        *unfinished = unfinished.saturating_sub(1);
+        *cpu = cpu.saturating_add(cpu_ns);
+        *end = (*end).max(now_ns);
         if now_ns > self.last_end_ns {
             self.last_end_ns = now_ns;
         }
         let start = self.first_start_ns.unwrap_or(0);
         self.metrics.wall_ns = self.last_end_ns.saturating_sub(start);
 
-        let e_start = usize::try_from(self.fwd_off[u]).unwrap_or(0);
-        let e_end = usize::try_from(self.fwd_off[u + 1]).unwrap_or(e_start);
-        for &v_u32 in self.fwd_to[e_start..e_end].iter() {
-            let v = usize::try_from(v_u32).unwrap_or(usize::MAX);
-            if v < self.units.len() && self.statuses[v] == UnitStatus::Pending {
-                self.remaining_deps[v] = self.remaining_deps[v].saturating_sub(1);
-                if self.remaining_deps[v] == 0 {
-                    self.statuses[v] = UnitStatus::Ready;
+        // Keep each row borrow local so heap updates can borrow the whole coordinator.
+        let mut next = 0usize;
+        while let Some(&v_u32) = self.forward.row(u).get(next) {
+            next = next.saturating_add(1);
+            let Ok(v) = usize::try_from(v_u32) else { return };
+            let Some(status) = self.statuses.get_mut(v) else { return };
+            if *status == UnitStatus::Pending {
+                let Some(deps) = self.remaining_deps.get_mut(v) else { return };
+                *deps = deps.saturating_sub(1);
+                if *deps == 0 {
+                    let Some(child) = self.units.get(v) else { return };
+                    *status = UnitStatus::Ready;
+                    woken_out.push(child.id);
                     self.heap_push(v_u32);
-                    woken_out.push(self.units[v].id);
                 }
             }
         }
@@ -2001,20 +1702,18 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
 
     /// Total CPU time across all four stages (`sum_phase_cpu_ns`).
     pub fn sum_phase_cpu_ns(&self) -> u64 {
-        self.metrics.sum_stage_cpu_ns[0]
-            .saturating_add(self.metrics.sum_stage_cpu_ns[1])
-            .saturating_add(self.metrics.sum_stage_cpu_ns[2])
-            .saturating_add(self.metrics.sum_stage_cpu_ns[3])
+        self.metrics.sum_stage_cpu_ns.iter().copied().fold(0u64, u64::saturating_add)
     }
 
     #[inline]
     fn cmp_priority(&self, a: u32, b: u32) -> Ordering {
-        let ai = usize::try_from(a).unwrap_or(0);
-        let bi = usize::try_from(b).unwrap_or(0);
-        let ua = self.units[ai];
-        let ub = self.units[bi];
-        self.critical_height[ai]
-            .cmp(&self.critical_height[bi])
+        let ai = usize::try_from(a).unwrap_or(usize::MAX);
+        let bi = usize::try_from(b).unwrap_or(usize::MAX);
+        let (Some(ua), Some(ub)) = (self.units.get(ai), self.units.get(bi)) else {
+            return a.cmp(&b);
+        };
+        self.critical_height.get(ai)
+            .cmp(&self.critical_height.get(bi))
             .then_with(|| ua.weight.cmp(&ub.weight))
             .then_with(|| ua.stage.priority_rank().cmp(&ub.stage.priority_rank()))
             // Partition-invariant deterministic tie-breaker by `item_id` then `id`.
@@ -2026,9 +1725,10 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
         self.ready_heap.push(slot);
         let mut idx = self.ready_heap.len().saturating_sub(1);
         while idx > 0 {
-            let parent = (idx - 1) / 2;
-            if self.cmp_priority(self.ready_heap[idx], self.ready_heap[parent]) == Ordering::Greater
-            {
+            let parent = idx.saturating_sub(1) / 2;
+            let Some(&child_slot) = self.ready_heap.get(idx) else { break };
+            let Some(&parent_slot) = self.ready_heap.get(parent) else { break };
+            if self.cmp_priority(child_slot, parent_slot) == Ordering::Greater {
                 self.ready_heap.as_mut_slice().swap(idx, parent);
                 idx = parent;
             } else {
@@ -2039,14 +1739,11 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
 
     #[cfg(test)]
     fn heap_pop(&mut self) -> Option<u32> {
-        if self.ready_heap.is_empty() {
-            return None;
-        }
-        let top = self.ready_heap[0];
+        let top = *self.ready_heap.first()?;
         let last = self.ready_heap.pop()?;
         let new_len = self.ready_heap.len();
         if new_len > 0 {
-            self.ready_heap[0] = last;
+            *self.ready_heap.get_mut(0)? = last;
             let mut idx = 0usize;
             loop {
                 let left = idx.saturating_mul(2).saturating_add(1);
@@ -2056,12 +1753,12 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
                 let right = left.saturating_add(1);
                 let mut best = left;
                 if right < new_len
-                    && self.cmp_priority(self.ready_heap[right], self.ready_heap[left])
+                    && self.cmp_priority(*self.ready_heap.get(right)?, *self.ready_heap.get(left)?)
                         == Ordering::Greater
                 {
                     best = right;
                 }
-                if self.cmp_priority(self.ready_heap[best], self.ready_heap[idx])
+                if self.cmp_priority(*self.ready_heap.get(best)?, *self.ready_heap.get(idx)?)
                     == Ordering::Greater
                 {
                     self.ready_heap.as_mut_slice().swap(idx, best);
@@ -2133,7 +1830,7 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
         for &(file, body_uid) in file_bodies.iter() {
             let lo = file_heads.partition_point(|&(f, _)| f < file);
             let hi = file_heads.partition_point(|&(f, _)| f <= file);
-            if let Some(&(_, first_head)) = file_heads[lo..hi].first() {
+            if let Some(&(_, first_head)) = file_heads.get(lo..hi).and_then(|heads| heads.first()) {
                 edges.push(WorkEdge { from: first_head, to: body_uid });
             }
         }
@@ -2179,7 +1876,9 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
                 .name_to_unit
                 .binary_search_by_key(&task.planned.name, |&(n, _)| n)
             {
-                self.coord.mark_in_flight(self.name_to_unit[pos].1, now_ns);
+                if let Some(&(_, uid)) = self.name_to_unit.get(pos) {
+                    self.coord.mark_in_flight(uid, now_ns);
+                }
             }
         }
     }
@@ -2195,8 +1894,9 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
                 .name_to_unit
                 .binary_search_by_key(&task.planned.name, |&(n, _)| n)
             {
-                let uid = self.name_to_unit[pos].1;
-                self.coord.complete(uid, per_task_cpu, now_ns, &mut self.woken_scratch);
+                if let Some(&(_, uid)) = self.name_to_unit.get(pos) {
+                    self.coord.complete(uid, per_task_cpu, now_ns, &mut self.woken_scratch);
+                }
             }
         }
     }
@@ -2262,15 +1962,61 @@ pub fn format_profile_line(
 // Pure Internal Helpers (Zero IO, Zero `as` Casts, Zero Ambient Heap)
 // ================================================================================================
 
-fn prefix_sums<A: Allocator + Copy>(counts: &[u32], alloc: A) -> Vec<u32, A> {
-    let mut off = Vec::with_capacity_in(counts.len().saturating_add(1), alloc);
-    let mut acc = 0u32;
-    for &c in counts.iter() {
-        off.push(acc);
-        acc = acc.saturating_add(c);
+fn enqueue_once<A: Allocator>(slot: usize, seen: &mut [bool], queue: &mut Vec<usize, A>) -> bool {
+    let Some(flag) = seen.get_mut(slot) else { return false };
+    if *flag {
+        return false;
     }
-    off.push(acc);
-    off
+    *flag = true;
+    queue.push(slot);
+    true
+}
+
+/// Private CSR storage. Offsets count entries in a slice, independently of the u32 ID space.
+struct Adjacency<T, A: Allocator> {
+    offsets: Vec<usize, A>,
+    values: Vec<T, A>,
+}
+
+impl<T: Copy, A: Allocator + Copy> Adjacency<T, A> {
+    fn new(
+        rows: usize,
+        edges: impl Iterator<Item = (usize, T)> + Clone,
+        empty: T,
+        alloc: A,
+    ) -> Self {
+        let mut cursor = Vec::from_elem_in(0usize, rows, alloc);
+        for (from, _) in edges.clone() {
+            if let Some(count) = cursor.get_mut(from) {
+                *count = count.saturating_add(1);
+            }
+        }
+        let mut offsets = Vec::with_capacity_in(rows.saturating_add(1), alloc);
+        let mut total = 0usize;
+        for count in cursor.iter_mut() {
+            offsets.push(total);
+            let start = total;
+            total = total.saturating_add(*count);
+            *count = start;
+        }
+        offsets.push(total);
+        let mut values = Vec::from_elem_in(empty, total, alloc);
+        for (from, value) in edges {
+            if let Some(pos) = cursor.get_mut(from) {
+                if let Some(dest) = values.get_mut(*pos) {
+                    *dest = value;
+                    *pos = pos.saturating_add(1);
+                }
+            }
+        }
+        Self { offsets, values }
+    }
+
+    fn row(&self, slot: usize) -> &[T] {
+        let Some(&start) = self.offsets.get(slot) else { return &[] };
+        let Some(&end) = self.offsets.get(slot.saturating_add(1)) else { return &[] };
+        self.values.get(start..end).unwrap_or_default()
+    }
 }
 
 #[inline]
@@ -2297,14 +2043,14 @@ fn strip_string_literal_quotes(lit: &str) -> Option<&str> {
 fn range_in_sorted_by_key<'a, V>(slice: &'a [(&'a str, V)], key: &str) -> &'a [(&'a str, V)] {
     let lo = slice.partition_point(|&(k, _)| k < key);
     let hi = slice.partition_point(|&(k, _)| k <= key);
-    &slice[lo..hi]
+    slice.get(lo..hi).unwrap_or(&[])
 }
 
 #[inline]
 fn range_in_sorted_by_u32<V>(slice: &[(u32, V)], key: u32) -> &[(u32, V)] {
     let lo = slice.partition_point(|&(k, _)| k < key);
     let hi = slice.partition_point(|&(k, _)| k <= key);
-    &slice[lo..hi]
+    slice.get(lo..hi).unwrap_or(&[])
 }
 
 fn module_stem_from_path(path: &str) -> Option<&str> {
@@ -2383,83 +2129,67 @@ fn is_builtin_safe_macro(name: &str) -> bool {
     )
 }
 
-fn tokenize_non_ws<'a, 'f>(slice: &'a str, frame: &'f Frame) -> Vec<(TokenKind, &'a str), &'f Frame> {
+fn tokenize_non_ws<'a, 'f>(slice: &'a str, frame: &'f Frame) -> Option<Vec<(TokenKind, &'a str), &'f Frame>> {
+    // The lexer represents each token's byte length in u32.
+    if u32::try_from(slice.len()).is_err() {
+        return None;
+    }
     let mut tokens: Vec<(TokenKind, &'a str), &'f Frame> = Vec::new_in(frame);
     let mut pos = 0usize;
     for tok in tokenize(slice, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
-        let len = usize::try_from(tok.len).unwrap_or(0);
-        pos = pos.saturating_add(len);
+        let Ok(len) = usize::try_from(tok.len) else { return None };
+        pos = pos.checked_add(len)?;
         if matches!(
             tok.kind,
             TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
         ) {
             continue;
         }
-        if let Some(word) = slice.get(start..pos) {
-            tokens.push((tok.kind, word));
+        if tokens.try_push((tok.kind, slice.get(start..pos)?)).is_err() {
+            return None;
         }
     }
-    tokens
+    Some(tokens)
 }
 
 fn attr_inner_tokens<'a>(slice: &'a [(TokenKind, &'a str)]) -> &'a [(TokenKind, &'a str)] {
     let Some(open) = slice.iter().position(|&(k, _)| k == TokenKind::OpenBracket) else {
         return slice;
     };
-    let Some(close) = slice.iter().rposition(|&(k, _)| k == TokenKind::CloseBracket) else {
-        return &slice[open.saturating_add(1)..];
-    };
-    if close <= open {
-        return &[];
-    }
-    &slice[open.saturating_add(1)..close]
+    let close = slice.iter().rposition(|&(k, _)| k == TokenKind::CloseBracket)
+        .unwrap_or(slice.len());
+    slice.get(open.saturating_add(1)..close).unwrap_or(&[])
 }
 
-fn attr_is_macro_use(attr_text: &str, frame: &Frame) -> bool {
-    let tokens = tokenize_non_ws(attr_text, frame);
+fn attr_is_macro_use(attr_text: &str, frame: &Frame) -> Option<bool> {
+    let tokens = tokenize_non_ws(attr_text, frame)?;
     let inner = attr_inner_tokens(tokens.as_slice());
-    matches!(inner.first(), Some(&(TokenKind::Ident, "macro_use")))
+    Some(matches!(inner.first(), Some(&(TokenKind::Ident, "macro_use"))))
 }
 
 fn meta_list_requires_eager_pull(tokens: &[(TokenKind, &str)], remaining: u8) -> bool {
     use TokenKind::*;
     // Deeply nested attribute wrappers cannot establish that a file is safe to skip.
     let Some(next) = remaining.checked_sub(1) else { return true };
-    let mut start = 0usize;
-    let mut depth = 0u32;
-    let mut idx = 0usize;
-    while idx <= tokens.len() {
-        let at_split = if idx == tokens.len() {
-            true
-        } else {
-            match tokens[idx].0 {
-                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
-                    depth = depth.saturating_add(1);
-                    false
-                }
-                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                    depth = depth.saturating_sub(1);
-                    false
-                }
-                TokenKind::Comma if depth == 0 => true,
-                LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | Ident
-                    | InvalidIdent | RawIdent | ForcedKeywordIdent | UnknownPrefix
-                    | UnknownPrefixLifetime | RawLifetime | GuardedStrPrefix | Literal { .. }
-                    | Lifetime { .. } | Semi | Comma | Dot | At | Pound | Tilde | Question | Colon
-                    | Dollar | Eq | Bang | Lt | Gt | Minus | And | Or | Plus | Star | Slash | Caret
-                    | Percent | Unknown | Eof => false,
-            }
-        };
-        if at_split {
-            if meta_item_requires_eager_pull(&tokens[start..idx], next) {
-                return true;
-            }
-            start = idx.saturating_add(1);
+    let mut depth = 0usize;
+    tokens.split(|&(kind, _)| match kind {
+        OpenParen | OpenBracket | OpenBrace => {
+            depth = depth.saturating_add(1);
+            false
         }
-        idx = idx.saturating_add(1);
-    }
-    false
+        CloseParen | CloseBracket | CloseBrace => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        Comma => depth == 0,
+        LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | Ident
+            | InvalidIdent | RawIdent | ForcedKeywordIdent | UnknownPrefix
+            | UnknownPrefixLifetime | RawLifetime | GuardedStrPrefix | Literal { .. }
+            | Lifetime { .. } | Semi | Dot | At | Pound | Tilde | Question | Colon
+            | Dollar | Eq | Bang | Lt | Gt | Minus | And | Or | Plus | Star | Slash | Caret
+            | Percent | Unknown | Eof => false,
+    }).any(|item| meta_item_requires_eager_pull(item, next))
 }
 
 fn paren_body<'a>(item: &'a [(TokenKind, &'a str)], open_pos: usize) -> Option<&'a [(TokenKind, &'a str)]> {
@@ -2467,18 +2197,17 @@ fn paren_body<'a>(item: &'a [(TokenKind, &'a str)], open_pos: usize) -> Option<&
     if !matches!(item.get(open_pos), Some((TokenKind::OpenParen, _))) {
         return None;
     }
-    let inner_start = open_pos.saturating_add(1);
-    let mut depth = 1u32;
-    let mut scan = inner_start;
-    while scan < item.len() {
-        match item[scan].0 {
+    let tail = item.get(open_pos.checked_add(1)?..)?;
+    let mut depth = 1usize;
+    for (scan, &(kind, _)) in tail.iter().enumerate() {
+        match kind {
             TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
                 depth = depth.saturating_add(1);
             }
             TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Some(&item[inner_start..scan]);
+                    return tail.get(..scan);
                 }
             }
             LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | Ident
@@ -2487,7 +2216,6 @@ fn paren_body<'a>(item: &'a [(TokenKind, &'a str)], open_pos: usize) -> Option<&
                 | Dot | At | Pound | Tilde | Question | Colon | Dollar | Eq | Bang | Lt | Gt | Minus
                 | And | Or | Plus | Star | Slash | Caret | Percent | Unknown | Eof => {}
         }
-        scan = scan.saturating_add(1);
     }
     None
 }
@@ -2505,8 +2233,8 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)], remaining: u8) -> b
     let mut pos = 0usize;
     let mut last_seg: Option<&str> = None;
     let mut multi_seg = false;
-    while pos < item.len() {
-        match item[pos] {
+    while let Some(&token) = item.get(pos) {
+        match token {
             (TokenKind::Ident | TokenKind::RawIdent, word) => {
                 last_seg = Some(strip_raw_prefix(word));
                 pos = pos.saturating_add(1);
@@ -2536,27 +2264,17 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)], remaining: u8) -> b
             return true;
         };
         // Fail closed if any derive trait is not a built-in std/core derive.
-        let mut d_start = 0usize;
-        let mut idx = 0usize;
-        while idx <= inner.len() {
-            if idx == inner.len() || inner[idx].0 == TokenKind::Comma {
-                let segs = &inner[d_start..idx];
-                if !segs.is_empty() {
-                    let last = segs
-                        .iter()
-                        .rev()
-                        .find_map(|&(k, w)| {
-                            matches!(k, TokenKind::Ident | TokenKind::RawIdent)
-                                .then_some(strip_raw_prefix(w))
-                        });
-                    let has_path = segs.iter().any(|&(k, _)| k == TokenKind::Colon);
-                    if has_path || !last.is_some_and(is_builtin_derive) {
-                        return true;
-                    }
+        for segs in inner.split(|&(k, _)| k == TokenKind::Comma) {
+            if !segs.is_empty() {
+                let last = segs.iter().rev().find_map(|&(k, w)| {
+                    matches!(k, TokenKind::Ident | TokenKind::RawIdent)
+                        .then_some(strip_raw_prefix(w))
+                });
+                let has_path = segs.iter().any(|&(k, _)| k == TokenKind::Colon);
+                if has_path || !last.is_some_and(is_builtin_derive) {
+                    return true;
                 }
-                d_start = idx.saturating_add(1);
             }
-            idx = idx.saturating_add(1);
         }
         return false;
     }
@@ -2570,7 +2288,7 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)], remaining: u8) -> b
         let Some(inner) = paren_body(item, pos) else {
             return true;
         };
-        let mut pdepth = 0u32;
+        let mut pdepth = 0usize;
         for (at, &(kind, _)) in inner.iter().enumerate() {
             match kind {
                 TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
@@ -2580,7 +2298,8 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)], remaining: u8) -> b
                     pdepth = pdepth.saturating_sub(1);
                 }
                 TokenKind::Comma if pdepth == 0 => {
-                    return meta_list_requires_eager_pull(&inner[at.saturating_add(1)..], remaining);
+                    let Some(attrs) = inner.get(at.saturating_add(1)..) else { return true };
+                    return meta_list_requires_eager_pull(attrs, remaining);
                 }
                 LineComment { .. } | BlockComment { .. } | Whitespace | Frontmatter { .. } | Ident
                     | InvalidIdent | RawIdent | ForcedKeywordIdent | UnknownPrefix
@@ -2598,9 +2317,13 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)], remaining: u8) -> b
 }
 
 pub fn attr_requires_eager_pull(attr_text: &str, frame: &Frame) -> bool {
-    let tokens = tokenize_non_ws(attr_text, frame);
+    try_attr_requires_eager_pull(attr_text, frame).unwrap_or(true)
+}
+
+fn try_attr_requires_eager_pull(attr_text: &str, frame: &Frame) -> Option<bool> {
+    let tokens = tokenize_non_ws(attr_text, frame)?;
     let inner = attr_inner_tokens(tokens.as_slice());
-    meta_list_requires_eager_pull(inner, 64)
+    Some(meta_list_requires_eager_pull(inner, 64))
 }
 
 /// Returns `true` when an `impl` header is NOT unambiguously an impl whose head `SelfTy`
@@ -2609,15 +2332,15 @@ fn impl_header_needs_eager_pull<'a, 'f>(
     sig: &'a str,
     local_types: &BTreeSet<&'a str, &'f Frame>,
     frame: &'f Frame,
-) -> bool {
+) -> Option<bool> {
     use TokenKind::*;
-    let tokens = tokenize_non_ws(sig, frame);
+    let tokens = tokenize_non_ws(sig, frame)?;
     let slice = tokens.as_slice();
     let mut idx = 0usize;
-    let mut bracket_depth = 0u32;
+    let mut bracket_depth = 0usize;
     let mut found_impl = false;
-    while idx < slice.len() {
-        match slice[idx] {
+    while let Some(&token) = slice.get(idx) {
+        match token {
             (TokenKind::OpenBracket, _) => bracket_depth = bracket_depth.saturating_add(1),
             (TokenKind::CloseBracket, _) => bracket_depth = bracket_depth.saturating_sub(1),
             (TokenKind::Ident, "impl") if bracket_depth == 0 => {
@@ -2635,17 +2358,22 @@ fn impl_header_needs_eager_pull<'a, 'f>(
         idx = idx.saturating_add(1);
     }
     if !found_impl {
-        return true;
+        return Some(true);
     }
+    let ends_arrow = |at: usize| {
+        at.checked_sub(1)
+            .and_then(|prev| slice.get(prev))
+            .is_some_and(|&(kind, _)| matches!(kind, TokenKind::Minus | TokenKind::Eq))
+    };
     // Collect generic parameter names from `impl<T, U: ...>` so blanket `impl<T> Trait for T`
     // is never confused with a local `struct T;`.
     let mut generic_params: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
     if matches!(slice.get(idx), Some((TokenKind::Lt, _))) {
-        let mut depth = 0u32;
-        let mut pdepth = 0u32;
+        let mut depth = 0usize;
+        let mut pdepth = 0usize;
         let mut expect_param = true;
-        while idx < slice.len() {
-            match slice[idx] {
+        while let Some(&token) = slice.get(idx) {
+            match token {
                 (TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => {
                     pdepth = pdepth.saturating_add(1);
                 }
@@ -2658,11 +2386,7 @@ fn impl_header_needs_eager_pull<'a, 'f>(
                         expect_param = true;
                     }
                 }
-                (TokenKind::Gt, _)
-                    if pdepth == 0
-                        && !(idx > 0
-                            && matches!(slice[idx - 1].0, TokenKind::Minus | TokenKind::Eq)) =>
-                {
+                (TokenKind::Gt, _) if pdepth == 0 && !ends_arrow(idx) => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
                         idx = idx.saturating_add(1);
@@ -2678,7 +2402,9 @@ fn impl_header_needs_eager_pull<'a, 'f>(
                 {
                     let ident = strip_raw_prefix(word);
                     if ident != "const" {
-                        generic_params.push(ident);
+                        if generic_params.try_push(ident).is_err() {
+                            return None;
+                        }
                         expect_param = false;
                     }
                 }
@@ -2692,22 +2418,20 @@ fn impl_header_needs_eager_pull<'a, 'f>(
             idx = idx.saturating_add(1);
         }
         if depth != 0 || pdepth != 0 {
-            return true;
+            return Some(true);
         }
     }
 
     let mut for_at: Option<usize> = None;
     let mut head_end = slice.len();
-    let mut depth = 0u32;
+    let mut depth = 0usize;
     for (at, &(kind, word)) in slice.iter().enumerate().skip(idx) {
         match (kind, word) {
             (
                 TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace,
                 _,
             ) => depth = depth.saturating_add(1),
-            (TokenKind::Gt, _)
-                if !(at > 0 && matches!(slice[at - 1].0, TokenKind::Minus | TokenKind::Eq)) =>
-            {
+            (TokenKind::Gt, _) if !ends_arrow(at) => {
                 depth = depth.saturating_sub(1);
             }
             (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
@@ -2728,7 +2452,7 @@ fn impl_header_needs_eager_pull<'a, 'f>(
         }
     }
     if depth != 0 {
-        return true;
+        return Some(true);
     }
 
     // `self_slice` starts at the Self type (after `for` for trait impls, or right after `impl<...>`).
@@ -2738,17 +2462,17 @@ fn impl_header_needs_eager_pull<'a, 'f>(
     // (NOT preceded by `::`, `&`, `*`, `[`, `(`, `dyn`, etc.), NOT a generic parameter, and
     // present in top-level nominal `local_types`!
     let Some(&(TokenKind::Ident | TokenKind::RawIdent, head_word)) = self_slice.first() else {
-        return true;
+        return Some(true);
     };
     let is_qualified = matches!(self_slice.get(1), Some(&(TokenKind::Colon, _)));
     if is_qualified {
-        return true;
+        return Some(true);
     }
     let head_ident = strip_raw_prefix(head_word);
     if generic_params.iter().any(|&p| p == head_ident) {
-        return true;
+        return Some(true);
     }
-    !local_types.contains(head_ident)
+    Some(!local_types.contains(head_ident))
 }
 
 struct UsePathRef<'a, 'f> {
@@ -2764,12 +2488,12 @@ fn parse_use_paths<'a, 'f>(
     use_slice: &'a str,
     out: &mut Vec<UsePathRef<'a, 'f>, &'f Frame>,
     frame: &'f Frame,
-) {
+) -> Option<()> {
     use TokenKind::*;
-    let tokens = tokenize_non_ws(use_slice, frame);
+    let tokens = tokenize_non_ws(use_slice, frame)?;
     let slice = tokens.as_slice();
     let Some(use_pos) = slice.iter().position(|&(k, w)| k == TokenKind::Ident && w == "use") else {
-        return;
+        return Some(());
     };
     let mut prefix: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
     let mut group_stack: Vec<usize, &'f Frame> = Vec::new_in(frame);
@@ -2782,13 +2506,13 @@ fn parse_use_paths<'a, 'f>(
                       alias: Option<&'a str>,
                       is_glob: bool,
                       out: &mut Vec<UsePathRef<'a, 'f>, &'f Frame>,
-                      frame: &'f Frame| {
+                      frame: &'f Frame| -> Option<()> {
         if prefix.is_empty() && !is_glob {
-            return;
+            return Some(());
         }
         let has_crate_or_super_root =
             prefix.first().is_some_and(|&s| matches!(s, "crate" | "super"));
-        let mut segs = Vec::with_capacity_in(prefix.len(), frame);
+        let Ok(mut segs) = Vec::try_with_capacity_in(prefix.len(), frame) else { return None };
         let mut first_non_kw_mod = None;
         let mut leaf = "";
         for &seg in prefix.iter() {
@@ -2800,20 +2524,26 @@ fn parse_use_paths<'a, 'f>(
                     first_non_kw_mod = Some(seg);
                 }
                 leaf = seg;
-                segs.push(seg);
+                if segs.try_push(seg).is_err() {
+                    return None;
+                }
             }
         }
-        out.push(UsePathRef {
+        let path = UsePathRef {
             segments: segs,
             first_non_kw_mod,
             leaf,
             alias,
             is_glob,
             has_crate_or_super_root,
-        });
+        };
+        if out.try_push(path).is_err() {
+            return None;
+        }
+        Some(())
     };
 
-    for &(kind, word) in slice[use_pos.saturating_add(1)..].iter() {
+    for &(kind, word) in slice.iter().skip(use_pos.saturating_add(1)) {
         match kind {
             TokenKind::Ident | TokenKind::RawIdent => {
                 let ident = strip_raw_prefix(word);
@@ -2825,7 +2555,9 @@ fn parse_use_paths<'a, 'f>(
                 } else if ident == "as" {
                     saw_as = true;
                 } else {
-                    prefix.push(ident);
+                    if prefix.try_push(ident).is_err() {
+                        return None;
+                    }
                     seg_pushed_since_split = true;
                 }
             }
@@ -2834,7 +2566,9 @@ fn parse_use_paths<'a, 'f>(
                 seg_pushed_since_split = true;
             }
             TokenKind::OpenBrace => {
-                group_stack.push(prefix.len());
+                if group_stack.try_push(prefix.len()).is_err() {
+                    return None;
+                }
                 seg_pushed_since_split = false;
                 saw_as = false;
                 saw_star = false;
@@ -2842,7 +2576,7 @@ fn parse_use_paths<'a, 'f>(
             }
             TokenKind::Comma => {
                 if seg_pushed_since_split || saw_star {
-                    flush_path(prefix.as_slice(), alias, saw_star, out, frame);
+                    flush_path(prefix.as_slice(), alias, saw_star, out, frame)?;
                 }
                 let base = group_stack.last().copied().unwrap_or(0);
                 while prefix.len() > base {
@@ -2855,7 +2589,7 @@ fn parse_use_paths<'a, 'f>(
             }
             TokenKind::CloseBrace => {
                 if seg_pushed_since_split || saw_star {
-                    flush_path(prefix.as_slice(), alias, saw_star, out, frame);
+                    flush_path(prefix.as_slice(), alias, saw_star, out, frame)?;
                 }
                 let base = group_stack.pop().unwrap_or(0);
                 while prefix.len() > base {
@@ -2868,7 +2602,7 @@ fn parse_use_paths<'a, 'f>(
             }
             TokenKind::Semi => {
                 if seg_pushed_since_split || saw_star {
-                    flush_path(prefix.as_slice(), alias, saw_star, out, frame);
+                    flush_path(prefix.as_slice(), alias, saw_star, out, frame)?;
                 }
                 break;
             }
@@ -2879,46 +2613,55 @@ fn parse_use_paths<'a, 'f>(
                 | Bang | Lt | Gt | Minus | And | Or | Plus | Slash | Caret | Percent | Unknown | Eof => {}
         }
     }
+    Some(())
 }
 
 fn scan_idents_and_macros_in_slice<'a, 'f>(
     slice: &'a str,
     idents_out: &mut Vec<&'a str, &'f Frame>,
     macros_out: &mut Vec<&'a str, &'f Frame>,
-) {
+) -> Option<()> {
     use TokenKind::*;
+    if u32::try_from(slice.len()).is_err() {
+        return None;
+    }
     let mut pos = 0usize;
     let mut last_ident: Option<&'a str> = None;
     for tok in tokenize(slice, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
-        let len = usize::try_from(tok.len).unwrap_or(0);
-        pos = pos.saturating_add(len);
+        let Ok(len) = usize::try_from(tok.len) else { return None };
+        pos = pos.checked_add(len)?;
         match tok.kind {
             TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => {
                 continue;
             }
             TokenKind::Ident => {
-                if let Some(word) = slice.get(start..pos).filter(|word| !is_rust_keyword(word)) {
-                    idents_out.push(word);
+                let word = slice.get(start..pos)?;
+                if !is_rust_keyword(word) {
+                    if idents_out.try_push(word).is_err() {
+                        return None;
+                    }
                     last_ident = Some(word);
                 } else {
                     last_ident = None;
                 }
             }
             TokenKind::RawIdent => {
-                if let Some(word) = slice.get(start..pos) {
-                    let unraw = strip_raw_prefix(word);
-                    if !unraw.is_empty() {
-                        idents_out.push(unraw);
-                        last_ident = Some(unraw);
-                    } else {
-                        last_ident = None;
+                let unraw = strip_raw_prefix(slice.get(start..pos)?);
+                if !unraw.is_empty() {
+                    if idents_out.try_push(unraw).is_err() {
+                        return None;
                     }
+                    last_ident = Some(unraw);
+                } else {
+                    last_ident = None;
                 }
             }
             TokenKind::Bang => {
                 if let Some(mac) = last_ident.take() {
-                    macros_out.push(mac);
+                    if macros_out.try_push(mac).is_err() {
+                        return None;
+                    }
                 }
             }
             Frontmatter { .. } | InvalidIdent | ForcedKeywordIdent | UnknownPrefix
@@ -2931,6 +2674,7 @@ fn scan_idents_and_macros_in_slice<'a, 'f>(
             }
         }
     }
+    Some(())
 }
 
 // ================================================================================================
@@ -2952,15 +2696,27 @@ mod tests {
     }
 
     #[test]
+    fn nested_and_truncated_attribute_lists() {
+        let frame = test_frame();
+        assert!(!attr_requires_eager_pull(
+            "#[cfg_attr(any(a,b), derive(Clone, Copy), inline)]", &frame,
+        ));
+        assert!(attr_requires_eager_pull("#[cfg_attr(any(a,b), derive(名称))]", &frame));
+        assert!(attr_requires_eager_pull("#[derive(Clone, 名称", &frame));
+    }
+
+    #[test]
     fn contextual_names_survive_lazy_head_scans_and_imports() {
         let frame = test_frame();
         let mut idents = Vec::new_in(&frame);
         let mut macros = Vec::new_in(&frame);
-        scan_idents_and_macros_in_slice("union(async, await, dyn);", &mut idents, &mut macros);
+        scan_idents_and_macros_in_slice("union(async, await, dyn);", &mut idents, &mut macros)
+            .expect("scan contextual names");
         assert_eq!(idents.as_slice(), &["union", "async", "await", "dyn"]);
 
         let mut paths = Vec::new_in(&frame);
-        parse_use_paths("use async::dyn::union as await;", &mut paths, &frame);
+        parse_use_paths("use async::dyn::union as await;", &mut paths, &frame)
+            .expect("parse contextual names");
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].segments.as_slice(), &["async", "dyn", "union"]);
         assert_eq!(paths[0].alias, Some("await"));
@@ -2980,6 +2736,38 @@ mod tests {
 
     fn file_name(path: &str) -> Name {
         Name::file(path.as_bytes())
+    }
+
+    #[test]
+    fn sparse_crate_scope_only_pulls_its_members() {
+        let frame = test_frame();
+        let entry = ModuleSpec {
+            crate_id: CrateId(u32::MAX),
+            file_name: file_name("main.rs"),
+            is_entry_file: true,
+            has_soundness_root: false,
+            has_foreign_implicit_impl: false,
+            fail_closed: FailClosedScope::Crate,
+            head_count: 1,
+        };
+        let child = ModuleSpec { file_name: file_name("child.rs"), is_entry_file: false, ..entry };
+        let other = ModuleSpec { crate_id: CrateId(0), file_name: file_name("other.rs"), ..child };
+        let graph = LazyModuleGraph::build(&[entry, other, child], &[], &[], &[], &frame);
+        let plan = graph.solve(DemandMode::ReachableFromEntry, &frame);
+        assert_eq!(plan.pulled_modules.as_slice(), &[true, false, true]);
+    }
+
+    #[test]
+    fn duplicate_work_ids_cannot_be_dispatched_independently() {
+        let frame = test_frame();
+        let unit = WorkUnit {
+            id: WorkUnitId(u32::MAX),
+            stage: StreamStage::Heads,
+            item_id: ItemId(0),
+            weight: 1,
+        };
+        let other = WorkUnit { item_id: ItemId(1), ..unit };
+        assert!(matches!(StreamingCoordinator::new(&[unit, other], &[], &frame), Err(CycleError)));
     }
 
     /// Rule-23 Test 1a (Graph Core):

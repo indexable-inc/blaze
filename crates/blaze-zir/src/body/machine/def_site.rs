@@ -69,7 +69,7 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
     pub(super) fn macro_body(&self, name: Range, item: Range, macro2: bool) -> Option<MacroBody> {
         let raw = self.text().get(name.end as usize..item.end as usize)?;
         let trimmed = raw.trim_start();
-        let start = name.end + u32::try_from(raw.len() - trimmed.len()).ok()?;
+        let start = name.end.checked_add(u32::try_from(raw.len().checked_sub(trimmed.len())?).ok()?)?;
         let trimmed = trimmed.trim_end();
         let body = if macro2 { trimmed } else { trimmed.strip_suffix(';').map_or(trimmed, str::trim_end) };
         let end = start.checked_add(u32::try_from(body.len()).ok()?)?;
@@ -91,7 +91,7 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
             return Some(MacroBody::Written(Range::new(start, end)));
         }
         body.get(1..body.len().checked_sub(1)?)?;
-        Some(MacroBody::Written(Range::new(start + 1, end - 1)))
+        Some(MacroBody::Written(Range::new(start.checked_add(1)?, end.checked_sub(1)?)))
     }
 
     /// Build a visible definition once. Only the item's immutable text and the feed's
@@ -105,15 +105,19 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
     {
         use crate::body::{InputMarks, LocalForm, LocalMacro};
         use blaze_expand::origin_column::MARK;
-        let l = self.buffers.0.local_macros[index];
+        let invalid = || LocalMacro { name: "", form: LocalForm::Rules { text: "", marks: InputMarks::NONE } };
+        let Some(&l) = self.buffers.0.local_macros.get(index) else { return invalid() };
         match l.body {
             MacroBody::Written(r) => {
                 let first = starts.partition_point(|&s| s < r.start);
                 let past = starts.partition_point(|&s| s < r.end);
-                let marks = InputMarks::new(r.start, &starts[first..past], &bytes[first * MARK..past * MARK]);
-                let text = r.of(self.text);
+                let Some(starts) = starts.get(first..past) else { return invalid() };
+                let Some(bytes) = bytes.get(first.saturating_mul(MARK)..past.saturating_mul(MARK)) else { return invalid() };
+                let marks = InputMarks::new(r.start, starts, bytes);
+                let Some(text) = r.get(self.text) else { return invalid() };
+                let Some(name) = l.name.get(self.text) else { return invalid() };
                 let form = if l.macro2 { LocalForm::Macro2 { text, marks } } else { LocalForm::Rules { text, marks } };
-                LocalMacro { name: l.name.of(self.text), form }
+                LocalMacro { name, form }
             }
             MacroBody::Generated { expansion, start, end } => {
                 let form = if l.macro2 {
@@ -121,11 +125,14 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
                 } else {
                     LocalForm::RulesExpanded { expansion, start, end }
                 };
+                let Some(text) = l.name.get(self.text()) else { return invalid() };
+                let Some(mut appender) = generated.appender() else { return invalid() };
                 let slot = with alloc = self.scratch {
-                    let name = guard(cap::String::from_str(l.name.of(self.text())), self.scratch);
-                    generated.appender().expect("one macro feed").push(name)
+                    let name = guard(cap::String::from_str(text), self.scratch);
+                    appender.push(name)
                 };
-                LocalMacro { name: generated.get(slot).expect("name just appended").as_str(), form }
+                let Some(name) = generated.get(slot) else { return invalid() };
+                LocalMacro { name: name.as_str(), form }
             }
         }
     }
@@ -137,7 +144,7 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
     /// tokens and call-site substituted tokens (e.g. `matchit`'s `backtracker!` passing `'walk`
     /// and local idents into `macro_rules! try_backtrack`).
     pub(super) fn note_templates(&mut self, local: Option<usize>, words: &[blaze_expand::BodyWord]) {
-        let (locals, entries) = match local.map(|i| self.buffers.0.local_macros[i]) {
+        let (locals, entries) = match local.and_then(|i| self.buffers.0.local_macros.get(i)) {
             Some(l) => (l.locals, l.entries),
             None => (0, 0),
         };
@@ -166,8 +173,10 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
     }
 
     /// The name `name`'s hash and its local hygiene.
-    fn hash_and_hygiene(&self, name: NameIdx) -> (u64, u64) {
-        (self.out.buffers.0.names[name.0 as usize], self.hygiene_at(self.out.buffers.0.name_ranges[name.0 as usize].start))
+    fn hash_and_hygiene(&self, name: NameIdx) -> Option<(u64, u64)> {
+        let hash = *self.out.buffers.0.names.get(name.0 as usize)?;
+        let range = self.out.buffers.0.name_ranges.get(name.0 as usize)?;
+        Some((hash, self.hygiene_at(range.start)))
     }
 
     /// The innermost binding of key `key` among the first `below` of `locals`, inside the
@@ -181,15 +190,20 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
             if (at as usize) < below {
                 break;
             }
-            at = self.buffers.0.locals[at as usize].prev;
+            let prev = self.buffers.0.locals.get(at as usize)?.prev;
+            if prev >= at {
+                return None;
+            }
+            at = prev;
         }
-        (at >= self.barrier).then(|| PatId(self.buffers.0.locals[at as usize].pat))
+        let local = self.buffers.0.locals.get(at as usize)?;
+        (at >= self.barrier).then_some(PatId(local.pat))
     }
 
     /// The binding the local name `name` resolves to: its own hygiene's, else the one in
     /// scope at the definition that wrote it (the module's doc).
     pub(crate) fn lookup_name(&self, name: NameIdx) -> Option<PatId> {
-        let (hash, mut hygiene) = self.hash_and_hygiene(name);
+        let (hash, mut hygiene) = self.hash_and_hygiene(name)?;
         let mut below = self.buffers.0.locals.len();
         // Each step goes to an earlier definition's hygiene: at most one per site noted.
         for _ in 0..=self.buffers.0.template_sites.len() {
@@ -212,7 +226,7 @@ impl<'t, 's> Machine<'t, '_, '_, 's> {
     /// The entry the label `name` of a `break` or `continue` leaves: its own hygiene's, else
     /// one open at the definition that wrote it (the module's doc).
     pub(super) fn find_label(&self, name: NameIdx, want_loop: bool) -> Result<usize, DiagKind> {
-        let (hash, mut hygiene) = self.hash_and_hygiene(name);
+        let (hash, mut hygiene) = self.hash_and_hygiene(name).ok_or(DiagKind::UndeclaredLabel)?;
         let mut below = self.buffers.0.entries.len();
         for _ in 0..=self.buffers.0.template_sites.len() {
             match self.find_entry(keyed(hash, hygiene), want_loop, below) {

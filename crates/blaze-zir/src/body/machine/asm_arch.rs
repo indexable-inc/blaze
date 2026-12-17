@@ -19,10 +19,7 @@ impl Machine<'_, '_, '_, '_> {
     /// and the pass's result is not kept (`Need`), so `None` then is never filed.
     pub(crate) fn asm_arch(&mut self, r: Range) -> Option<crate::body::asm::AsmArch> {
         for (value, arch) in ARCHES {
-            let Some(cfg) = self.cfg.as_deref_mut() else {
-                unreachable!("the cfg set is lent only while a call expands, and no step runs then")
-            };
-            let answer = cfg.atom("target_arch", Some(value));
+            let answer = self.cfg.as_deref_mut().map_or(CfgAnswer::Need, |cfg| cfg.atom("target_arch", Some(value)));
             match answer {
                 CfgAnswer::Need => {
                     with alloc = self.alloc { self.needs.atoms.value_mut().push(r) };

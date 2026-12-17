@@ -64,12 +64,12 @@ impl<'a> TokenOutline<'a> {
 
     /// Every entry's outer attributes, each entry's together ([`TokenEntry::attrs`]).
     pub fn attrs(&self, entry: &TokenEntry) -> &[TokenRange] {
-        &self.attrs[entry.attrs.start as usize..entry.attrs.end as usize]
+        self.attrs.get(entry.attrs.start as usize..entry.attrs.end as usize).unwrap_or_default()
     }
 
     /// `entry`'s name in `tokens`, the record it is the outline of.
     pub fn name<'t>(&self, entry: &TokenEntry, tokens: Tokens<'t>) -> Option<&'t str> {
-        entry.name.map(|at| tokens.text(at as usize))
+        entry.name.filter(|&at| (at as usize) < tokens.len()).map(|at| tokens.text(at as usize))
     }
 
     /// The token before which each syntax error of the parse was found, in the order found.
@@ -120,7 +120,9 @@ pub fn outline_token_record<'a>(
     tokens: Tokens<'_>,
     verification: parser::VerificationEnabled,
 ) -> Result<TokenOutline<'a>, TokenOutlineRefused> using alloc: Alloc<'a> {
-    let count = u32::try_from(tokens.len()).expect("a token record counts its tokens in u32");
+    let count = u32::try_from(tokens.len()).map_err(|_| {
+        TokenOutlineRefused::Steps { read: 0, tokens: u32::MAX }
+    })?;
     let input = tokens
         .parser_tokens()
         .ok_or(TokenOutlineRefused::NotWhole { offset: tokens.offset(), tokens: count })?;
@@ -133,20 +135,21 @@ pub fn outline_token_record<'a>(
     let mut open = vector::<Open>(alloc);
     let mut at = 0u32;
     for step in output.iter() {
+        let refused = TokenOutlineRefused::Steps { read: at, tokens: count };
         let exits = match step {
             Step::Enter { kind } => {
                 let parent = open.last().copied();
                 let entry = match parent.is_some_and(|p| p.list) && !is_error_entry(kind) {
                     true => {
                         let index =
-                            u32::try_from(out.entries.len()).expect("entries counted in u32");
+                            u32::try_from(out.entries.len()).map_err(|_| refused)?;
                         let attrs =
-                            u32::try_from(out.attrs.len()).expect("attributes counted in u32");
+                            u32::try_from(out.attrs.len()).map_err(|_| refused)?;
                         out.entries.push(TokenEntry {
                             kind,
                             // An entry's direct parent is the source file or its owner's list.
-                            parent: open.len().checked_sub(2).and_then(|i| open[i].entry),
-                            end: index + 1,
+                            parent: open.len().checked_sub(2).and_then(|i| open.get(i).and_then(|node| node.entry)),
+                            end: index.checked_add(1).ok_or(refused)?,
                             extent: TokenRange::new(at, at),
                             attrs: TokenRange::new(attrs, attrs),
                             name: None,
@@ -163,12 +166,12 @@ pub fn outline_token_record<'a>(
             }
             Step::Exit => 1,
             Step::Token { n_input_tokens, .. } => {
-                at += u32::from(n_input_tokens);
+                at = at.checked_add(u32::from(n_input_tokens)).filter(|&n| n <= count).ok_or(refused)?;
                 0
             }
             // One record token ends one field in `x.0. y` and two in `x.0.1`.
             Step::FloatSplit { ends_in_dot } => {
-                at += 1;
+                at = at.checked_add(1).filter(|&n| n <= count).ok_or(refused)?;
                 if ends_in_dot { 1 } else { 2 }
             }
             Step::Error { .. } => {
@@ -185,18 +188,18 @@ pub fn outline_token_record<'a>(
             }
             let range = TokenRange::new(node.start, at);
             if let Some(index) = node.entry {
-                let ends = u32::try_from(out.entries.len()).expect("entries counted in u32");
-                let entry = &mut out.entries[index as usize];
+                let ends = u32::try_from(out.entries.len()).map_err(|_| refused)?;
+                let entry = out.entries.get_mut(index as usize).ok_or(refused)?;
                 entry.extent = range;
                 entry.end = ends;
             }
             // A node directly in an entry: its outer attribute, or its name.
             if let Some(owner) = open.last().and_then(|o| o.entry) {
-                let entry = &mut out.entries[owner as usize];
+                let entry = out.entries.get_mut(owner as usize).ok_or(refused)?;
                 if node.kind == ATTR {
                     out.attrs.push(range);
                     entry.attrs.end =
-                        u32::try_from(out.attrs.len()).expect("attributes counted in u32");
+                        u32::try_from(out.attrs.len()).map_err(|_| refused)?;
                 } else if is_name_child(entry.kind, node.kind) && !range.is_empty() {
                     entry.name.get_or_insert(range.start);
                 }

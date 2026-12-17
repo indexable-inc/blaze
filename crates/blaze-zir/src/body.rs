@@ -197,6 +197,15 @@ pub struct Need<'a> {
     pub atoms: crate::Guarded<'a, Vec<Range>>,
 }
 
+// Malformed input has no cfg or name whose answer could complete the pass.
+fn refused_input<'a>(alloc: Alloc<'a>) -> Need<'a> {
+    Need { atoms: crate::scratch::vector::<Range>(alloc).freeze() }
+}
+
+fn item_end<'a>(text: &str, alloc: Alloc<'a>) -> Result<u32, Need<'a>> {
+    u32::try_from(text.len()).map_err(|_| refused_input(alloc))
+}
+
 /// Lowers one item's signature from its text (from its first attribute to its last token).
 /// The text is parsed as an outline: a fn's body is never parsed, and the body of the item's
 /// `fn`, or of an `impl`'s or a `trait`'s, is never lexed either ([`parser::LexedStr::new_outline`]:
@@ -204,9 +213,7 @@ pub struct Need<'a> {
 /// pass over the tokens, so the feed takes each step's range from that column
 /// ([`feed::feed_input`]).
 ///
-/// # Panics
-///
-/// When `text` is longer than `u32::MAX` bytes.
+/// Returns an empty `Need` if the input cannot be represented by the parser.
 pub fn lower_signature<'a, 't>(
     text: &'t str,
     edition: Edition,
@@ -260,7 +267,7 @@ pub fn lower_signature_in_context_with_scratch<'a, 's, 't>(
 fn input_columns<'a>(
     lexed: &parser::LexedStr<'_>, pe: parser::Edition,
 ) -> (Guarded<'a, Vec<u32>>, Guarded<'a, Vec<Range>>) using alloc: Alloc<'a> {
-    let mut words = guard(Vec::<u32>::with_capacity(lexed.len() + parser::Tokens::PAD), alloc);
+    let mut words = guard(Vec::<u32>::with_capacity(lexed.len().saturating_add(parser::Tokens::PAD)), alloc);
     let mut ranges = guard(Vec::<Range>::with_capacity(lexed.len()), alloc);
     lexed.each_input_token(pe, &mut parser::Joiner::new(), |word, bytes, joins| {
         if joins {
@@ -271,7 +278,10 @@ fn input_columns<'a>(
         with alloc = alloc {
             words.push(word);
             // The text is under 4 GiB ([`lower_signature`]).
-            ranges.push(Range::new(bytes.start as u32, bytes.end as u32));
+            ranges.push(Range::new(
+                u32::try_from(bytes.start).unwrap_or(u32::MAX),
+                u32::try_from(bytes.end).unwrap_or(u32::MAX),
+            ));
         }
     });
     words.extend_from_slice(&[parser::Tokens::EOF_WORD; parser::Tokens::PAD]);
@@ -312,12 +322,12 @@ pub fn lower_signature_in_context_with_extensions_and_scratch<'a, 's, 't>(
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    let end = item_end(text, alloc)?;
     // A copied macro item spells `$crate` as one word regardless of its syntax gates.
     let spelled = with alloc = scratch { spelled_words(text, edition) };
     if let Some(w) = spelled {
         return lower_signature_from_words(text, w.item_words(), edition, context, extensions, cfg, alloc, scratch);
     }
-    let end = u32::try_from(text.len()).expect("an item of over 4 GiB: ranges are u32 pairs");
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new_outline(pe, text);
     let (words, ranges) = with alloc = scratch { input_columns(&lexed, pe) };
@@ -388,34 +398,37 @@ fn spelled_words<'a>(text: &str, edition: Edition) -> Option<SpelledWords<'a>> u
     let mut folded_any = false;
     // Compact places in the same order. Folding only consumes tokens, so
     // the next output slot never overtakes the unread input.
-    let mut i = 0;
-    while i < tokens.len() {
-        let t = tokens[i];
-        if let (blaze_expand::TokenKind::Punct { char: '$', .. }, Some(next)) = (t.kind, tokens.get(i + 1)) {
+    let mut i = 0usize;
+    while let Some(&t) = tokens.get(i) {
+        let place = *places.get(i)?;
+        let following = i.checked_add(1)?;
+        if let (blaze_expand::TokenKind::Punct { char: '$', .. }, Some(next)) = (t.kind, tokens.get(following)) {
             if let blaze_expand::TokenKind::Ident { raw: blaze_expand::Raw::No, .. } = next.kind {
-                if lexed.text_of(next) == "crate" && places[i].1 == places[i + 1].0 {
-                    places[folded.len()] = (places[i].0, places[i + 1].1);
+                let after = *places.get(following)?;
+                if lexed.text_of(next) == "crate" && place.1 == after.0 {
+                    *places.get_mut(folded.len())? = (place.0, after.1);
                     folded.push(next.kind, "$crate", t.ctx).ok()?;
                     folded_any = true;
-                    i += 2;
+                    i = following.checked_add(1)?;
                     continue;
                 }
             }
         }
         if folded.len() != i {
-            places[folded.len()] = places[i];
+            *places.get_mut(folded.len())? = place;
         }
         folded.push(t.kind, lexed.text_of(&t), t.ctx).ok()?;
-        i += 1;
+        i = following;
     }
     if !folded_any {
         return None;
     }
     let pw = blaze_expand::parser_words(&folded, alloc);
-    let n = pw.words.len().saturating_sub(parser::Tokens::PAD);
+    let n = pw.words.len().checked_sub(parser::Tokens::PAD)?;
     let mut ranges = guard(Vec::<Range>::with_capacity(n), alloc);
     for source in pw.source_tokens(&folded) {
-        ranges.push(Range::new(places[source.start].0, places[source.end - 1].1));
+        let span = places.get(..folded.len())?.get(source.start..source.end)?;
+        ranges.push(Range::new(span.first()?.0, span.last()?.1));
     }
     if ranges.len() != n {
         return None;
@@ -426,9 +439,7 @@ fn spelled_words<'a>(text: &str, edition: Edition) -> Option<SpelledWords<'a>> u
 /// Lowers one item's body: a fn's block, or a const's or static's value. An item with none
 /// (a trait method without a default) is represented by the item's head.
 ///
-/// # Panics
-///
-/// When `text` is longer than `u32::MAX` bytes.
+/// Returns an empty `Need` if the input cannot be represented by the parser.
 pub fn lower_body<'a, 't>(
     text: &'t str,
     edition: Edition,
@@ -560,6 +571,7 @@ fn lower_body_text<'a, 't>(
     expand: Option<&mut dyn Expand>,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    item_end(text, alloc)?;
     let spelled = with alloc = alloc { spelled_words(text, edition) };
     if let Some(w) = spelled {
         return lower_body_from_words(
@@ -594,6 +606,48 @@ fn lower_body_text<'a, 't>(
 pub struct ItemWords<'w> {
     pub words: &'w [u32],
     pub ranges: &'w [Range],
+}
+
+// Tokens::new asserts the field encodings. token_word checks both kinds and the
+// edition before reporting extension marks, which have their own validity rule.
+pub(crate) fn valid_word(word: u32) -> bool {
+    match parser::token_word(word) {
+        Ok(_) => {}
+        Err(parser::WordRefused::Kind | parser::WordRefused::Edition) => return false,
+        Err(parser::WordRefused::Extensions) => {
+            let shift = parser::FRAGMENT.trailing_zeros() + 1;
+            let Ok(bits) = u8::try_from(word >> shift) else { return false };
+            if parser::Extensions::from_bits(bits).is_none() {
+                return false;
+            }
+        }
+    }
+    // WHITESPACE is the last token before the syntax tree nodes.
+    let kind = parser::word_kind(word);
+    kind > parser::SyntaxKind::EOF && kind <= parser::SyntaxKind::WHITESPACE
+}
+
+impl ItemWords<'_> {
+    fn valid_for(self, text: &str) -> bool {
+        let Some(words) = self.words.strip_suffix(&[parser::Tokens::EOF_WORD; parser::Tokens::PAD]) else {
+            return false;
+        };
+        if words.len() != self.ranges.len() {
+            return false;
+        }
+        // A composite token joins the first start to the last end. Generated
+        // words can share a span, but neither endpoint may move backwards.
+        let mut previous = Range::new(0, 0);
+        for (&word, &range) in words.iter().zip(self.ranges) {
+            if range.start < previous.start || range.end < previous.end
+                || range.get(text).is_none() || !valid_word(word)
+            {
+                return false;
+            }
+            previous = range;
+        }
+        true
+    }
 }
 
 /// [`lower_signature`] of an item written by a macro, read from its words.
@@ -654,6 +708,10 @@ fn lower_signature_from_words<'a, 's, 't>(
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    item_end(text, alloc)?;
+    if !words.valid_for(text) {
+        return Err(refused_input(alloc));
+    }
     let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
     let tokens = parser::Tokens::new(words.words, false).with_extensions(extensions);
     let output = context.reparser().parse_outline(tokens.with_verification(m.verification()));
@@ -702,6 +760,10 @@ fn lower_body_from_words<'a, 't>(
     mut expand: Option<&mut dyn Expand>,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    item_end(text, alloc)?;
+    if !words.valid_for(text) {
+        return Err(refused_input(alloc));
+    }
     let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
     let tokens = parser::Tokens::new(words.words, false).with_extensions(extensions);
     let output = context.reparser().parse(tokens.with_verification(m.verification()));
@@ -726,7 +788,8 @@ pub fn lower_anon_const<'a, 't>(
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
     let pe = parser_edition(edition);
-    let sub = range.of(text);
+    item_end(text, alloc)?;
+    let sub = range.get(text).ok_or_else(|| refused_input(alloc))?;
     let lexed = parser::LexedStr::new(pe, sub);
     let input = lexed.to_input(pe);
     let mut m = machine::Machine::new(text, Mode::AnonConst, edition, cfg, Some(values), alloc);
@@ -762,7 +825,9 @@ pub fn lower_anon_const_expanding_with_marks<'a, 't>(
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
     let pe = parser_edition(edition);
-    let lexed = parser::LexedStr::new(pe, range.of(text));
+    item_end(text, alloc)?;
+    let sub = range.get(text).ok_or_else(|| refused_input(alloc))?;
+    let lexed = parser::LexedStr::new(pe, sub);
     let input = lexed.to_input(pe);
     let mut m = machine::Machine::new(text, Mode::AnonConst, edition, cfg, Some(values), alloc);
     let output = parser::TopEntryPoint::Expr.parse(input.tokens().with_verification(m.verification()));

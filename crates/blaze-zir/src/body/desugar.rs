@@ -115,12 +115,12 @@ impl Machine<'_, '_, '_, '_> {
 
     /// `for PAT in HEAD BODY`; the user's `break`s and `continue`s target `inner_loop`.
     pub(crate) fn for_loop(&mut self, pat: PatId, head: ExprId, body: ExprId, cost: LoopCost, r: Range) -> ForParts {
-        let head_r = self.out.buffers.0.expr_ranges[head.0 as usize];
+        let head_r = self.out.buffers.0.expr_ranges.get(head.ix()).copied().unwrap_or(r);
         // `None => break`
         let break_ = self.put_expr(Expr::Break { value: None, target: None }, r);
         let none = self.lang_variant_pat(LangItem::OptionNone, &[], r);
         // `Some(PAT) => BODY`
-        let pat_r = self.out.buffers.0.pat_ranges[pat.0 as usize];
+        let pat_r = self.out.buffers.0.pat_ranges.get(pat.ix()).copied().unwrap_or(r);
         let some = self.lang_variant_pat(LangItem::OptionSome, &[pat], pat_r);
         // `mut iter`
         let iter = self.hygienic_bind("iter", true, head_r);
@@ -135,8 +135,10 @@ impl Machine<'_, '_, '_, '_> {
         // ForIndices authorizes bounds elision. Only method resolution can prove
         // that indices() is the compiler-provided method on this container.
         let inner_loop = self.put_expr(Expr::Loop { body: loop_body, source: LoopSource::ForLoop, cost }, r);
-        if let Ok(Expr::Break { value, .. }) = Expr::decode(self.out.buffers.0.exprs[break_.0 as usize]) {
-            self.out.buffers.0.exprs[break_.0 as usize] = Expr::Break { value, target: Some(inner_loop) }.encode();
+        if let Some(slot) = self.out.buffers.0.exprs.get_mut(break_.ix()) {
+            *slot = Expr::Break { value: None, target: Some(inner_loop) }.encode();
+        } else {
+            self.parse_error();
         }
         // `match IntoIterator::into_iter(HEAD) { mut iter => loop { .. } }`
         let into_iter = self.lang_call(LangItem::IntoIterIntoIter, &[head], head_r);
@@ -153,7 +155,11 @@ impl Machine<'_, '_, '_, '_> {
         let if_ = self.put_expr(Expr::If { cond, then: body, else_: Some(else_) }, r);
         let block = self.block_of(&[], Some(if_), BlockKind::Plain, r);
         let lp = self.put_expr(Expr::Loop { body: block, source: LoopSource::While, cost }, r);
-        self.out.buffers.0.exprs[break_.0 as usize] = Expr::Break { value: None, target: Some(lp) }.encode();
+        if let Some(slot) = self.out.buffers.0.exprs.get_mut(break_.ix()) {
+            *slot = Expr::Break { value: None, target: Some(lp) }.encode();
+        } else {
+            self.parse_error();
+        }
         lp
     }
 
@@ -209,22 +215,15 @@ impl Machine<'_, '_, '_, '_> {
             }
         };
         let path = self.lang_path(lang, r);
-        let mut inits = [FieldInit { name: NameIdx(0), expr: ExprId(0), shorthand: false }; 2];
-        let mut n = 0;
+        let start = idx(self.out.buffers.0.rows.len());
         for (field, e) in [("start", lo), ("end", hi)] {
             if let Some(e) = e {
-                let er = self.out.buffers.0.expr_ranges[e.0 as usize];
-                inits[n] = FieldInit { name: self.synth_name(field, er), expr: e, shorthand: false };
-                n += 1;
+                let er = self.out.buffers.0.expr_ranges.get(e.ix()).copied().unwrap_or(r);
+                let init = FieldInit { name: self.synth_name(field, er), expr: e, shorthand: false };
+                self.put_row(init.encode(), r);
             }
         }
-        let start = idx(self.out.buffers.0.rows.len());
-        for init in &inits[..n] {
-            with alloc = self.allocator() {
-                self.out.buffers.0.rows.push(init.encode());
-                self.out.buffers.0.row_ranges.push(r);
-            }
-        }
+        let n = usize::from(lo.is_some()) + usize::from(hi.is_some());
         self.put_expr(Expr::Struct { path, fields: List { start, len: idx(n) }, base: StructBase::None }, r)
     }
 
@@ -281,7 +280,11 @@ impl Machine<'_, '_, '_, '_> {
     ///
     /// Pure ZIR desugaring into standard call / method-call nodes (zero new IR opcodes).
     pub(crate) fn pipe_op(&mut self, lhs: ExprId, rhs: ExprId, r: Range) -> Expr {
-        let expr = Expr::decode(self.out.buffers.0.exprs[rhs.ix()]);
+        let Some(&row) = self.out.buffers.0.exprs.get(rhs.ix()) else {
+            self.parse_error();
+            return Expr::Missing;
+        };
+        let expr = Expr::decode(row);
         let mut callee = rhs;
         let mut args = List::EMPTY;
         let mut method = None;
@@ -289,24 +292,39 @@ impl Machine<'_, '_, '_, '_> {
             callee = target;
             args = orig;
         } else if let Ok(Expr::MethodCall { row, scope }) = expr {
-            if let Ok(mc) = MethodCall::decode(self.out.buffers.0.rows[row.0 as usize]) {
-                args = mc.args;
-                method = Some((mc, scope));
-            }
+            let Some(mc) = self.out.buffers.0.rows.get(row.0 as usize)
+                .and_then(|&raw| MethodCall::decode(raw).ok()) else {
+                self.parse_error();
+                return Expr::Missing;
+            };
+            args = mc.args;
+            method = Some((mc, scope));
         }
         let start = idx(self.out.buffers.0.ids.len());
-        let orig_start = args.start as usize;
+        let (Some(end), Some(len)) = (args.start.checked_add(args.len), args.len.checked_add(1)) else {
+            self.parse_error();
+            return Expr::Missing;
+        };
+        if end > start || start.checked_add(len).is_none() {
+            self.parse_error();
+            return Expr::Missing;
+        }
         with alloc = self.allocator() {
             self.out.buffers.0.ids.push(lhs.0);
-            for i in orig_start..orig_start + args.len as usize {
-                let id = self.out.buffers.0.ids[i];
+            for i in args.start..end {
+                let Some(&id) = self.out.buffers.0.ids.get(i as usize) else {
+                    self.parse_error();
+                    return Expr::Missing;
+                };
                 self.out.buffers.0.ids.push(id);
             }
         }
-        let args = List { start, len: args.len + 1 };
+        let args = List { start, len };
         // The consumed inner call slot becomes a hole, as in builtin_format_args.
         if matches!(expr, Ok(Expr::Call { .. })) || method.is_some() {
-            self.out.buffers.0.exprs[rhs.ix()] = Expr::Missing.encode();
+            if let Some(slot) = self.out.buffers.0.exprs.get_mut(rhs.ix()) {
+                *slot = Expr::Missing.encode();
+            }
         }
         if let Some((mut mc, scope)) = method {
             mc.args = args;
@@ -543,7 +561,7 @@ impl Machine<'_, '_, '_, '_> {
             let val_ref = self.hygienic_local(val_pat, r);
             self.put_expr(
                 Expr::Block {
-                    stmts: List { start, len: idx(flags.len()) + 1 },
+                    stmts: List { start, len: idx(flags.len().saturating_add(1)) },
                     tail: Some(val_ref),
                     scope: self.scope(),
                     kind: BlockKind::Plain,
@@ -585,7 +603,7 @@ impl Machine<'_, '_, '_, '_> {
             let jump = self.put_expr(Expr::Break { value: Some(val_ref), target: None }, r);
             let outer = self.put_expr(
                 Expr::Block {
-                    stmts: List { start, len: idx(flags.len()) + 1 },
+                    stmts: List { start, len: idx(flags.len().saturating_add(1)) },
                     tail: Some(jump),
                     scope: self.scope(),
                     kind: BlockKind::Plain,
@@ -634,8 +652,14 @@ impl Machine<'_, '_, '_, '_> {
                 params.push(NONE);
                 continue;
             };
-            let pr = self.out.buffers.0.pat_ranges[orig.0 as usize];
-            let pat = Pat::decode(self.out.buffers.0.pats[orig.0 as usize]);
+            let (Some(&pr), Some(&row)) = (
+                self.out.buffers.0.pat_ranges.get(orig.ix()), self.out.buffers.0.pats.get(orig.ix()),
+            ) else {
+                self.parse_error();
+                params.push(NONE);
+                continue;
+            };
+            let pat = Pat::decode(row);
             let simple = if let Ok(Pat::Bind { ann: BindAnn { by_ref: None, .. }, name, sub: None, .. }) = pat {
                 Some(name)
             } else {
@@ -653,8 +677,11 @@ impl Machine<'_, '_, '_, '_> {
                 // `PAT: T` => `__argN: T`, then `let mut __argN = __argN; let PAT = __argN;`.
                 None => {
                     let mut text = crate::scratch::string(self.scratch_allocator());
-                    core::fmt::Write::write_fmt(&mut text, format_args!("__arg{n}"))
-                        .expect("format synthetic argument name");
+                    if core::fmt::Write::write_fmt(&mut text, format_args!("__arg{n}")).is_err() {
+                        self.parse_error();
+                        params.push(NONE);
+                        continue;
+                    }
                     let param = self.hygienic_bind(text.as_str(), false, pr);
                     let moved = self.hygienic_bind(text.as_str(), true, pr);
                     let init = self.hygienic_local(param, pr);
@@ -695,45 +722,59 @@ impl Machine<'_, '_, '_, '_> {
     /// walked breadth first (a node's children consecutive), the patterns made from the last
     /// node back, so every pattern is written after its children.
     pub(crate) fn destructuring_assign(&mut self, lhs: ExprId, rhs: ExprId) -> Expr {
-        with alloc = self.scratch_allocator() { self.destructuring_assign_in(lhs, rhs) }
+        let result = with alloc = self.scratch_allocator() { self.destructuring_assign_in(lhs, rhs) };
+        match result {
+            Some(expr) => expr,
+            None => {
+                self.parse_error();
+                Expr::Missing
+            }
+        }
     }
 
-    fn destructuring_assign_in(&mut self, lhs: ExprId, rhs: ExprId) -> Expr using alloc: Alloc<'_> {
+    fn destructuring_assign_in(&mut self, lhs: ExprId, rhs: ExprId) -> Option<Expr> using alloc: Alloc<'_> {
         let mut nodes = LinearGuard::new(Vec::new(), move |v: Vec<Assignee>| with alloc = alloc { v.free() });
-        nodes.push(self.assignee(lhs, Within::Other));
+        nodes.push(self.assignee(lhs, Within::Other)?);
         let mut i = 0;
         while i < nodes.len() {
-            let n = nodes[i];
+            let n = *nodes.get(i)?;
             let within = match n.shape {
                 Shape::Tuple | Shape::Slice | Shape::TupleStruct(_) => Within::Seq,
                 Shape::Place | Shape::Rest | Shape::Wild | Shape::Struct { .. } => Within::Other,
             };
-            let first = idx(nodes.len());
+            let first = u32::try_from(nodes.len()).ok()?;
+            // A written assignee is a tree, with at most one visit per expression.
+            if usize::try_from(first.checked_add(n.src.len)?).ok()? > self.out.buffers.0.exprs.len() {
+                return None;
+            }
             for k in 0..n.src.len {
-                let at = (n.src.start + k) as usize;
+                let at = usize::try_from(n.src.start.checked_add(k)?).ok()?;
                 let kid = match n.shape {
                     // The struct expression's field rows (`put_rows(f, ROW_FIELD_INIT)`): one that
                     // does not read back is a bug of the lowering, never a field skipped.
-                    Shape::Struct { .. } => FieldInit::decode(self.out.buffers.0.rows[at]).expect("a field initializer row the lowering wrote").expr,
+                    Shape::Struct { .. } => FieldInit::decode(*self.out.buffers.0.rows.get(at)?).ok()?.expr,
                     Shape::Place | Shape::Rest | Shape::Wild | Shape::Tuple | Shape::Slice
-                    | Shape::TupleStruct(_) => ExprId(self.out.buffers.0.ids[at]),
+                    | Shape::TupleStruct(_) => ExprId(*self.out.buffers.0.ids.get(at)?),
                 };
-                let mut a = self.assignee(kid, within);
+                let mut a = self.assignee(kid, within)?;
                 a.index = k;
                 nodes.push(a);
             }
-            nodes[i].first = first;
-            nodes[i].kids = idx(nodes.len()) - first;
+            let node = nodes.get_mut(i)?;
+            node.first = first;
+            node.kids = n.src.len;
             i += 1;
         }
         let mut pats = LinearGuard::new(Vec::new(), move |v: Vec<PatId>| with alloc = alloc { v.free() });
         pats.resize(nodes.len(), PatId(0));
         let mut kids = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
         for i in (0..nodes.len()).rev() {
-            let n = nodes[i];
-            let er = self.out.buffers.0.expr_ranges[n.expr.0 as usize];
-            let below = &nodes[n.first as usize..(n.first + n.kids) as usize];
-            let below_pats = &pats[n.first as usize..(n.first + n.kids) as usize];
+            let n = *nodes.get(i)?;
+            let er = *self.out.buffers.0.expr_ranges.get(n.expr.ix())?;
+            let first = usize::try_from(n.first).ok()?;
+            let end = usize::try_from(n.first.checked_add(n.kids)?).ok()?;
+            let below = nodes.get(first..end)?;
+            let below_pats = pats.get(first..end)?;
             kids.clear();
             let mut rest = None;
             for (k, p) in below.iter().zip(below_pats) {
@@ -742,7 +783,7 @@ impl Machine<'_, '_, '_, '_> {
                     // in its list, while tuples store only its position.
                     Shape::Rest => {
                         if rest.is_some() {
-                            let at = self.out.buffers.0.expr_ranges[k.expr.0 as usize];
+                            let at = *self.out.buffers.0.expr_ranges.get(k.expr.ix())?;
                             self.diag(DiagKind::Syntax, at);
                         } else {
                             rest = Some(idx(kids.len()));
@@ -774,34 +815,34 @@ impl Machine<'_, '_, '_, '_> {
                 Shape::Struct { path, rest } => {
                     let start = idx(self.out.buffers.0.rows.len());
                     for (k, p) in below.iter().zip(below_pats) {
-                        let init = FieldInit::decode(self.out.buffers.0.rows[(n.src.start + k.index) as usize])
-                            .expect("a field initializer row the lowering wrote");
-                        let kr = self.out.buffers.0.expr_ranges[k.expr.0 as usize];
+                        let at = usize::try_from(n.src.start.checked_add(k.index)?).ok()?;
+                        let init = FieldInit::decode(*self.out.buffers.0.rows.get(at)?).ok()?;
+                        let kr = *self.out.buffers.0.expr_ranges.get(k.expr.ix())?;
                         with alloc = self.allocator() {
                             self.out.buffers.0.rows.push(FieldPat { name: init.name, pat: *p, shorthand: false }.encode());
                             self.out.buffers.0.row_ranges.push(kr);
                         }
                     }
-                    let fields = List { start, len: idx(self.out.buffers.0.rows.len()) - start };
+                    let fields = List { start, len: u32::try_from(self.out.buffers.0.rows.len()).ok()?.checked_sub(start)? };
                     self.put_pat(Pat::Struct { path, fields, rest }, er)
                 }
             };
-            pats[i] = pat;
+            *pats.get_mut(i)? = pat;
         }
         // The `let`, then each place's assignment, in the order written: a preorder walk.
         let mut stmts = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
-        stmts.push(self.put_stmt(Stmt::Let { pat: pats[0], ty: None, init: Some(rhs), else_: None }).0);
+        stmts.push(self.put_stmt(Stmt::Let { pat: *pats.first()?, ty: None, init: Some(rhs), else_: None }).0);
         let mut stack = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
         stack.push(0);
         while let Some(i) = stack.pop() {
-            let n = nodes[i as usize];
+            let n = *nodes.get(i as usize)?;
             if let Shape::Place = n.shape {
-                let er = self.out.buffers.0.expr_ranges[n.expr.0 as usize];
-                let value = self.hygienic_local(pats[i as usize], er);
+                let er = *self.out.buffers.0.expr_ranges.get(n.expr.ix())?;
+                let value = self.hygienic_local(*pats.get(i as usize)?, er);
                 let assign = self.put_expr(Expr::Assign { lhs: n.expr, rhs: value }, er);
                 stmts.push(self.put_stmt(Stmt::Expr { expr: assign, semi: true }).0);
             }
-            stack.extend_from_iter((n.first..n.first + n.kids).rev());
+            stack.extend_from_iter((n.first..n.first.checked_add(n.kids)?).rev());
         }
         // The assignee is not a value (the Reference, "Assignee expressions"): its own nodes (the
         // tuple, the struct, a tuple struct's callee path, `_`, `..`, every parenthesis around a
@@ -814,29 +855,29 @@ impl Machine<'_, '_, '_, '_> {
                 if cur == n.expr {
                     break;
                 }
-                let Ok(Expr::Paren(inner)) = Expr::decode(self.out.buffers.0.exprs[cur.0 as usize]) else { break };
-                self.out.buffers.0.exprs[cur.0 as usize] = Expr::Missing.encode();
+                let Ok(Expr::Paren(inner)) = Expr::decode(*self.out.buffers.0.exprs.get(cur.ix())?) else { break };
+                *self.out.buffers.0.exprs.get_mut(cur.ix())? = Expr::Missing.encode();
                 cur = inner;
             }
             if matches!(n.shape, Shape::Place) {
                 continue;
             }
-            if let Ok(Expr::Call { callee, .. }) = Expr::decode(self.out.buffers.0.exprs[n.expr.0 as usize]) {
-                self.out.buffers.0.exprs[callee.0 as usize] = Expr::Missing.encode();
+            if let Ok(Expr::Call { callee, .. }) = Expr::decode(*self.out.buffers.0.exprs.get(n.expr.ix())?) {
+                *self.out.buffers.0.exprs.get_mut(callee.ix())? = Expr::Missing.encode();
             }
-            self.out.buffers.0.exprs[n.expr.0 as usize] = Expr::Missing.encode();
+            *self.out.buffers.0.exprs.get_mut(n.expr.ix())? = Expr::Missing.encode();
         }
         let stmts = self.put_ids_of(&stmts);
-        Expr::Block { stmts, tail: None, scope: self.scope(), kind: BlockKind::Plain }
+        Some(Expr::Block { stmts, tail: None, scope: self.scope(), kind: BlockKind::Plain })
     }
 
     /// What one node of an assignee is (parentheses looked through).
-    fn assignee(&mut self, e: ExprId, within: Within) -> Assignee {
+    fn assignee(&mut self, e: ExprId, within: Within) -> Option<Assignee> {
         let mut cur = e;
         let mut shape = Shape::Place;
         let mut src = List { start: 0, len: 0 };
         for _ in 0..=self.out.buffers.0.exprs.len() {
-            match Expr::decode(self.out.buffers.0.exprs[cur.0 as usize]) {
+            match Expr::decode(*self.out.buffers.0.exprs.get(cur.ix())?) {
                 Ok(Expr::Paren(inner)) => {
                     cur = inner;
                     continue;
@@ -844,13 +885,13 @@ impl Machine<'_, '_, '_, '_> {
                 Ok(Expr::Tuple { elems }) => (shape, src) = (Shape::Tuple, elems),
                 Ok(Expr::Array { elems }) => (shape, src) = (Shape::Slice, elems),
                 Ok(Expr::Call { callee, args }) => {
-                    if let Ok(Expr::Path(path)) = Expr::decode(self.out.buffers.0.exprs[callee.0 as usize]) {
+                    if let Ok(Expr::Path(path)) = Expr::decode(*self.out.buffers.0.exprs.get(callee.ix())?) {
                         (shape, src) = (Shape::TupleStruct(path), args);
                     }
                 }
                 Ok(Expr::Underscore) => shape = Shape::Wild,
                 Ok(Expr::Struct { path, fields, base }) => {
-                    let range_full = PathRef::decode(self.out.buffers.0.paths[path.0 as usize])
+                    let range_full = PathRef::decode(*self.out.buffers.0.paths.get(path.ix())?)
                         .is_ok_and(|p| p.lang == Some(LangItem::RangeFull));
                     if range_full && fields.len == 0 {
                         // `..`: a rest only among a tuple's, a slice's or a tuple struct's.
@@ -864,7 +905,7 @@ impl Machine<'_, '_, '_, '_> {
                             StructBase::Expr(b) => {
                                 // rustc: "functional record updates are not allowed in
                                 // destructuring assignments".
-                                let br = self.out.buffers.0.expr_ranges[b.0 as usize];
+                                let br = *self.out.buffers.0.expr_ranges.get(b.ix())?;
                                 self.diag(DiagKind::FruInDestructuringAssignment, br);
                                 true
                             }
@@ -902,7 +943,7 @@ impl Machine<'_, '_, '_, '_> {
             }
             break;
         }
-        Assignee { outer: e, expr: cur, shape, src, first: 0, kids: 0, index: 0 }
+        Some(Assignee { outer: e, expr: cur, shape, src, first: 0, kids: 0, index: 0 })
     }
 }
 

@@ -134,8 +134,8 @@ impl RangeU32 {
     pub fn as_range(self) -> core::ops::Range<usize> {
         self.start as usize..self.end as usize
     }
-    pub fn is_empty(self) -> bool { self.start == self.end }
-    pub fn len(self) -> u32 { self.end - self.start }
+    pub fn is_empty(self) -> bool { self.start >= self.end }
+    pub fn len(self) -> u32 { self.end.saturating_sub(self.start) }
 }
 
 blaze_format::record! {
@@ -340,17 +340,19 @@ pub struct MacroCallExtra {
 impl MacroCallExtra {
     pub const WORDS: usize = 6;
     pub fn decode(extra: &[u32]) -> Option<Self> {
-        let w = extra.get(..Self::WORDS)?;
+        let &[path, place, delim, tok_start, tok_len, hygiene_ctx] = extra.get(..Self::WORDS)? else {
+            return None;
+        };
+        tok_start.checked_add(tok_len)?;
         Some(Self {
-            path_inst: ZirInst(w[0]),
-            place: match w[1] {
+            path_inst: ZirInst(path),
+            place: match place {
                 0 => MacroPlace::Item, 1 => MacroPlace::Statement,
                 2 => MacroPlace::Expression, 3 => MacroPlace::Pattern,
                 4 => MacroPlace::Type, 5 => MacroPlace::Attribute,
                 6 => MacroPlace::Derive, _ => return None,
             },
-            delim: u8::try_from(w[2]).ok()?, tok_start: w[3], tok_len: w[4],
-            hygiene_ctx: w[5],
+            delim: u8::try_from(delim).ok()?, tok_start, tok_len, hygiene_ctx,
         })
     }
 }
@@ -424,7 +426,7 @@ impl ZirFile {
     pub fn item_name_text(&self, index: usize) -> &str { self.view().item_name_text(index) }
     pub fn item_count(&self) -> usize { self.item_kind.len() }
     pub fn inst_count(&self) -> usize { self.tags.len() }
-    pub fn item_metadata(&self, item: usize) -> ItemMetadata { self.item_metadata[item] }
+    pub fn item_metadata(&self, item: usize) -> ItemMetadata { self.item_metadata.get(item).copied().unwrap_or_default() }
 
     // The expander may provide holes in any order. Order them once when finalizing
     // rendered items. Eager fragments retain the expander's original sequence.
@@ -439,49 +441,69 @@ impl ZirFile {
     pub fn lower_body(&self, item: ItemIdx) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
         let i = item.0 as usize;
         if self.item_kind.get(i) != Some(&(ItemKind::Fn as u8))
-            || self.item_flags[i] & item_flags::LAZY_BODY == 0 {
+            || self.item_flags.get(i).copied().unwrap_or_default() & item_flags::LAZY_BODY == 0 {
             return Err(ParseError::NotBody(item));
         }
         let body = *self.item_body_range.get(i).ok_or(ParseError::NotBody(item))?;
         if body.is_empty() || self.tags.get(body.start as usize) != Some(&(ZirTag::LazyBody as u8)) {
             return Err(ParseError::NotBody(item));
         }
-        let tokens = self.inst_tokens[body.start as usize];
-        let lo = self.token_ranges[tokens.start as usize].start;
-        let hi = self.token_ranges[(tokens.end - 1) as usize].end;
+        let invalid = || ParseError::NotBody(item);
+        let tokens = *self.inst_tokens.get(body.start as usize).ok_or_else(invalid)?;
+        let ranges = self.token_ranges.get(tokens.as_range()).ok_or_else(invalid)?;
+        let words = self.raw_tokens.get(tokens.as_range()).ok_or_else(invalid)?;
+        let lo = ranges.first().ok_or_else(invalid)?.start;
+        let hi = ranges.last().ok_or_else(invalid)?.end;
+        let bytes = self.strings.get(lo as usize..hi as usize).ok_or_else(invalid)?;
+        let source = core::str::from_utf8(bytes).map_err(ParseError::Utf8)?;
+        if hi > self.source_len { return Err(invalid()); }
         let parent = self.view();
         if let Some(surface) = parent.file_items() {
             if let Some(error) = surface.errors().find(|error| {
                 error.origin == blaze_surface::ErrorOrigin::Lexer && (lo..hi).contains(&error.range.start)
             }) {
-                return Err(ParseError::Syntax { byte: error.range.start - lo,
+                return Err(ParseError::Syntax { byte: error.range.start.checked_sub(lo).ok_or_else(invalid)?,
                     message: parser::Message::Owned(surface.message(&error).into()) });
             }
         }
         let mut file = LinearGuard::new(Self::empty(self.edition, self.extensions), |f: ZirFile| f.drop_with(alloc));
         file.rendered_expansion = self.rendered_expansion;
         file.verification = self.verification;
-        file.source_len = hi - lo;
-        file.strings.extend_from_slice(&self.strings[lo as usize..hi as usize]);
-        file.raw_tokens.extend_from_slice(&self.raw_tokens[tokens.as_range()]);
-        file.token_ranges.extend_from_iter(self.token_ranges[tokens.as_range()].iter().map(|range| {
-            RangeU32 { start: range.start - lo, end: range.end - lo }
-        }));
+        file.source_len = hi.checked_sub(lo).ok_or_else(invalid)?;
+        let mut previous = 0;
+        for (range, &word) in ranges.iter().zip(words) {
+            let local = RangeU32 {
+                start: range.start.checked_sub(lo).ok_or_else(invalid)?,
+                end: range.end.checked_sub(lo).ok_or_else(invalid)?,
+            };
+            if local.start < previous || local.is_empty() || source.get(local.as_range()).is_none()
+                || !body::valid_word(word)
+                || parser::word_kind(word).is_trivia()
+            {
+                return Err(invalid());
+            }
+            previous = local.end;
+            file.token_ranges.push(local);
+        }
+        file.strings.extend_from_slice(bytes);
+        file.raw_tokens.extend_from_slice(words);
         if self.rendered_expansion {
             file.hygiene.extend_from_slice(&self.hygiene);
             // These indexes are relative to the original expansion stream. Keep that coordinate
             // space even though the body owns only its slice of parser words.
             file.token_contexts.extend_from_slice(&self.token_contexts);
             file.origin_map.extend_from_slice(&self.origin_map);
-            file.token_inputs.extend_from_iter(tokens.as_range().map(|token| {
-                parent.token_input(token as u32).expect("rendered expansion token has provenance")
-            }));
+            for token in tokens.start..tokens.end {
+                file.token_inputs.push(parent.token_input(token)
+                    .ok_or(ParseError::BadExpansion("missing body token provenance"))?);
+            }
             let first = self.holes.partition_point(|hole| hole.token < tokens.start);
             let end = self.holes.partition_point(|hole| hole.token < tokens.end);
-            file.holes.extend_from_iter(self.holes[first..end].iter().map(|hole| Hole {
-                token: hole.token - tokens.start,
-                ..*hole
-            }));
+            for hole in self.holes.get(first..end).ok_or_else(invalid)? {
+                if hole.token >= tokens.end { return Err(invalid()); }
+                let token = hole.token.checked_sub(tokens.start).ok_or_else(invalid)?;
+                file.holes.push(Hole { token, ..*hole });
+            }
         }
         let file = lower::lower_tokens(LinearGuard::dismiss(file), parser::TopEntryPoint::Expr, false)?;
         Ok(ZirSlab { file })
@@ -563,6 +585,7 @@ impl DropWith<Alloc<'_>> for ZirFile {
 /// The outlining entry point: function bodies stay token slices until requested.
 pub fn lower_file(bytes: &[u8], edition: Edition, ext: Extensions) -> Result<ZirFile, ParseError>
 using alloc: Alloc<'_> {
+    if u32::try_from(bytes.len()).is_err() { return Err(ParseError::TooLarge); }
     let text = core::str::from_utf8(bytes).map_err(ParseError::Utf8)?;
     lower::parse(text, edition, ext, detect_verification_enabled(text), true)
 }

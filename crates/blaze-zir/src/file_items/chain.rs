@@ -25,15 +25,19 @@ pub fn item_chain(outline: &Outline<'_>, item: &Item, text: &str) -> ContentId {
 
 /// The chain of the entry at `at`: [`item_chain`] by index.
 pub fn chain_at(outline: &Outline<'_>, at: ItemIndex, text: &str) -> ContentId {
-    chain_from(outline, Some(outline.item(at)), text)
+    chain_from(outline, outline.items.get(at.at()), text)
 }
 
 fn chain_from<'o>(outline: &'o Outline<'_>, at: Option<&'o Item>, text: &str) -> ContentId {
-    let chain = core::iter::successors(at, |entry| entry.parent.map(|up| outline.item(up)));
+    let chain = core::iter::successors(at, |entry| {
+        let parent = outline.items.get(entry.parent?.at())?;
+        (parent.end.0 >= entry.end.0 && parent.parent < entry.parent).then_some(parent)
+    });
     chain_digest(
         CHAIN_DOMAIN,
         chain.map(|entry| {
-            let name = entry.name.map_or("", |range| entry.text(text, range));
+            let name = entry.name.and_then(|range| entry.checked_in_file(range))
+                .and_then(|range| range.get(text)).unwrap_or_default();
             (
                 entry.kind().byte(),
                 name,
@@ -53,7 +57,10 @@ impl crate::ZirView<'_> {
 }
 
 pub(crate) fn file_chain<'a>(file: FileItemsView<'a>, entry: FileItem<'a>) -> ContentId {
-    let parents = core::iter::successors(Some(entry), |entry| file.item(entry.parent?));
+    let parents = core::iter::successors(Some(entry), |entry| {
+        let parent = file.item(entry.parent?)?;
+        (parent.parent < entry.parent).then_some(parent)
+    });
     chain_digest(
         CHAIN_DOMAIN,
         parents.map(|entry| {
@@ -74,7 +81,7 @@ pub fn chain_digest<'a>(
 ) -> ContentId {
     let mut hash = Hasher::new(domain);
     for (kind, name, disambiguator, head) in entries {
-        let len = u32::try_from(name.len()).expect("item names fit within a u32 source range");
+        let Ok(len) = u32::try_from(name.len()) else { return ContentId([0; 32]); };
         hash.update(&[kind])
             .update(&len.to_le_bytes())
             .update(name.as_bytes())

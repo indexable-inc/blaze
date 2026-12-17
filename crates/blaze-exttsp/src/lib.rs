@@ -47,59 +47,76 @@ pub fn exttsp_edge_score(dist: u64, forward: bool, weight: u64) -> u128 {
 }
 
 fn index(id: u32) -> usize {
-    usize::try_from(id).expect("function index fits usize")
+    // Unrepresentable IDs are out of range for every slice.
+    usize::try_from(id).unwrap_or(END)
 }
 
 // Stable counting passes keep even a multigraph with arbitrarily many
 // copies of a single call linear in input size. Duplicate weights saturate at u64::MAX.
 // Each edge occupies one bucket, so bucket counts, prefix sums, write cursors
 // and the compacted length are all bounded by the input length.
-fn canonical(n: usize, edges: &[CallEdge]) -> CapVec<CallEdge> using alloc: Alloc<'_> {
-    let mut sorted = CapVec::with_capacity(edges.len());
+fn counting_pass(src: &[CallEdge], dst: &mut [CallEdge], counts: &mut [usize], by_caller: bool) -> Option<()> {
+    let key = |e: CallEdge| index(if by_caller { e.caller } else { e.callee });
+    counts.fill(0);
+    for &e in src {
+        let count = counts.get_mut(key(e))?;
+        *count = count.checked_add(1)?;
+    }
+    let mut start = 0usize;
+    for count in counts.iter_mut() {
+        let len = *count;
+        *count = start;
+        start = start.checked_add(len)?;
+    }
+    for &e in src {
+        let cursor = counts.get_mut(key(e))?;
+        *dst.get_mut(*cursor)? = e;
+        *cursor = cursor.checked_add(1)?;
+    }
+    Some(())
+}
+
+fn canonical(n: usize, edges: &[CallEdge], sorted: &mut CapVec<CallEdge>) -> bool using alloc: Alloc<'_> {
+    if sorted.try_reserve_exact(edges.len()).is_err() {
+        return false;
+    }
     for &e in edges {
         if e.weight > 0 && e.caller != e.callee && index(e.caller) < n && index(e.callee) < n {
             sorted.push(e);
         }
     }
     if sorted.len() < 2 {
-        return sorted;
+        return true;
     }
-    let mut tmp = CapVec::from_slice(&sorted);
-    let mut counts = CapVec::from_elem(0usize, n);
-    for by_caller in [false, true] {
-        let key = |e: CallEdge| index(if by_caller { e.caller } else { e.callee });
-        counts.fill(0);
-        for &e in sorted.iter() {
-            counts[key(e)] += 1;
-        }
-        let mut start = 0;
-        for count in counts.iter_mut() {
-            let len = *count;
-            *count = start;
-            start += len;
-        }
-        for &e in sorted.iter() {
-            let cursor = &mut counts[key(e)];
-            tmp[*cursor] = e;
-            *cursor += 1;
-        }
-        blaze_own::swap_linear(&mut sorted, &mut tmp);
-    }
+    let Ok(mut tmp) = CapVec::try_from_slice(sorted) else { return false };
+    let Ok(mut counts) = CapVec::try_from_elem(0usize, n) else {
+        tmp.free();
+        return false;
+    };
+    let complete = counting_pass(sorted, &mut tmp, &mut counts, false).is_some()
+        && counting_pass(&tmp, sorted, &mut counts, true).is_some();
     counts.free();
     tmp.free();
+    if !complete {
+        return false;
+    }
     let mut len = 0usize;
     for i in 0..sorted.len() {
-        let e = sorted[i];
-        if len > 0 && sorted[len - 1].caller == e.caller && sorted[len - 1].callee == e.callee {
-            let prev = &mut sorted[len - 1];
-            prev.weight = prev.weight.saturating_add(e.weight);
-        } else {
-            sorted[len] = e;
-            len += 1;
+        let Some(&e) = sorted.get(i) else { return false };
+        if let Some(j) = len.checked_sub(1) {
+            let Some(prev) = sorted.get_mut(j) else { return false };
+            if prev.caller == e.caller && prev.callee == e.callee {
+                prev.weight = prev.weight.saturating_add(e.weight);
+                continue;
+            }
         }
+        let Some(slot) = sorted.get_mut(len) else { return false };
+        *slot = e;
+        // len <= i < sorted.len().
+        len += 1;
     }
     sorted.truncate(len);
-    sorted
+    true
 }
 
 fn reward(from: u64, to: u64, weight: u64) -> u128 {
@@ -107,30 +124,42 @@ fn reward(from: u64, to: u64, weight: u64) -> u128 {
 }
 
 /// Score a permutation of the functions, including calls across chain boundaries.
-/// Include any alignment padding in the sizes. Invalid permutations earn zero.
+/// Include any alignment padding in the sizes. Invalid permutations or unavailable scratch space earn zero.
 pub fn exttsp_score(sizes: &[u32], order: &[u32], edges: &[CallEdge]) -> u128 using alloc: Alloc<'_> {
     // At most u32::MAX bodies of u32::MAX bytes keep every end below
     // u64::MAX, which remains available as the unvisited sentinel.
     if sizes.len() < 2 || sizes.len() != order.len() || u32::try_from(sizes.len()).is_err() {
         return 0;
     }
-    let mut offsets = CapVec::from_elem(u64::MAX, sizes.len());
+    let Ok(mut offsets) = CapVec::try_from_elem(u64::MAX, sizes.len()) else { return 0 };
     let mut cursor = 0u64;
     for &id in order {
         let i = index(id);
-        if i >= offsets.len() || offsets[i] != u64::MAX {
+        let (Some(slot), Some(&size)) = (offsets.get_mut(i), sizes.get(i)) else {
+            offsets.free();
+            return 0;
+        };
+        if *slot != u64::MAX {
             offsets.free();
             return 0;
         }
-        offsets[i] = cursor;
-        cursor = cursor.saturating_add(u64::from(sizes[i]));
+        *slot = cursor;
+        cursor = cursor.saturating_add(u64::from(size));
     }
-    let calls = canonical(sizes.len(), edges);
+    let mut calls = CapVec::new();
     let mut score = 0u128;
-    for e in calls.iter() {
-        let u = index(e.caller);
-        let end = offsets[u].saturating_add(u64::from(sizes[u]));
-        score = score.saturating_add(reward(end, offsets[index(e.callee)], e.weight));
+    if canonical(sizes.len(), edges, &mut calls) {
+        for e in calls.iter() {
+            let u = index(e.caller);
+            let (Some(&start), Some(&size), Some(&to)) =
+                (offsets.get(u), sizes.get(u), offsets.get(index(e.callee)))
+            else {
+                score = 0;
+                break;
+            };
+            let end = start.saturating_add(u64::from(size));
+            score = score.saturating_add(reward(end, to, e.weight));
+        }
     }
     calls.free();
     offsets.free();
@@ -157,8 +186,10 @@ struct Chain {
 // The representative is always the lowest original index. At most 128
 // u64 weights and a u32 singleton or page-sized chain fit a u128 product.
 fn density(chains: &[Chain], a: usize, b: usize) -> Ordering {
-    let x = chains[a];
-    let y = chains[b];
+    let (Some(x), Some(y)) = (chains.get(a), chains.get(b)) else {
+        // Invalid indices sort after every valid representative.
+        return a.cmp(&b);
+    };
     (y.weight * u128::from(x.bytes.max(1)))
         .cmp(&(x.weight * u128::from(y.bytes.max(1))))
         .then_with(|| a.cmp(&b))
@@ -190,73 +221,75 @@ enum Orientation {
 impl Graph<'_> {
     // Bucket crossing edges by the other representative. Each crossing
     // edge occurs exactly once in this walk, including calls into A.
-    fn neighbors(&mut self, a: usize, heads: &mut [usize], touched: &mut CapVec<usize>) using alloc: Alloc<'_> {
+    fn neighbors(&mut self, a: usize, heads: &mut [usize], touched: &mut CapVec<usize>) -> Option<()> using alloc: Alloc<'_> {
         touched.clear();
-        let mut i = self.chains[a].head;
+        let mut i = self.chains.get(a)?.head;
         while i != END {
-            let mut k = self.nodes[i].incident;
+            let mut k = self.nodes.get(i)?.incident;
             while k != END {
-                let e = self.edges[k];
+                let e = self.edges.get(k)?;
                 let (other, next) = if index(e.caller) == i {
-                    (index(e.callee), self.links[k].outgoing)
+                    (index(e.callee), self.links.get(k)?.outgoing)
                 } else {
-                    (index(e.caller), self.links[k].incoming)
+                    (index(e.caller), self.links.get(k)?.incoming)
                 };
-                let b = self.nodes[other].owner;
-                if a != b && self.chains[b].weight > 0 {
-                    if heads[b] == END {
+                let b = self.nodes.get(other)?.owner;
+                if a != b && self.chains.get(b)?.weight > 0 {
+                    let head = heads.get_mut(b)?;
+                    if *head == END {
                         touched.push(b);
                     }
-                    self.links[k].cross = heads[b];
-                    heads[b] = k;
+                    self.links.get_mut(k)?.cross = *head;
+                    *head = k;
                 }
                 k = next;
             }
-            i = self.nodes[i].next;
+            i = self.nodes.get(i)?.next;
         }
+        Some(())
     }
 
     // Insert B before member rank in A. The two endpoint cuts preserve
     // all internal distances. Rank disambiguates zero-sized members.
-    fn crossing(&self, b: usize, rank: usize, cut: u64, mut k: usize) -> u128 {
-        let position = |i: usize| {
-            let node = self.nodes[i];
-            if node.owner == b {
+    fn crossing(&self, b: usize, rank: usize, cut: u64, mut k: usize) -> Option<u128> {
+        let position = |i: usize| -> Option<u64> {
+            let node = self.nodes.get(i)?;
+            Some(if node.owner == b {
                 cut.saturating_add(node.offset)
             } else if node.rank >= rank {
-                node.offset.saturating_add(self.chains[b].bytes)
+                node.offset.saturating_add(self.chains.get(b)?.bytes)
             } else {
                 node.offset
-            }
+            })
         };
         // A join spans at most 128 members with one canonical edge per
         // directed pair, so gain and split loss each fit in u128.
         let mut gain = 0u128;
         while k != END {
-            let e = self.edges[k];
+            let e = self.edges.get(k)?;
             let u = index(e.caller);
-            let end = position(u).saturating_add(u64::from(self.sizes[u]));
-            gain = gain.saturating_add(reward(end, position(index(e.callee)), e.weight));
-            k = self.links[k].cross;
+            let end = position(u)?.saturating_add(u64::from(*self.sizes.get(u)?));
+            gain = gain.saturating_add(reward(end, position(index(e.callee))?, e.weight));
+            k = self.links.get(k)?.cross;
         }
-        gain
+        Some(gain)
     }
 
     // Only internal edges straddling the cut can lose reward. Look them up
     // directly rather than rescanning a potentially unbounded hub fan-in.
-    fn split_loss(&self, a: usize, rank: usize, inserted: u64) -> u128 {
+    fn split_loss(&self, a: usize, rank: usize, inserted: u64) -> Option<u128> {
         let mut loss = 0u128;
-        let mut u = self.chains[a].head;
+        let mut u = self.chains.get(a)?.head;
         while u != END {
-            let from = self.nodes[u].offset.saturating_add(u64::from(self.sizes[u]));
-            let left = self.nodes[u].rank < rank;
-            let mut v = self.chains[a].head;
+            let from = self.nodes.get(u)?.offset.saturating_add(u64::from(*self.sizes.get(u)?));
+            let left = self.nodes.get(u)?.rank < rank;
+            let mut v = self.chains.get(a)?.head;
             while v != END {
-                if left != (self.nodes[v].rank < rank) {
+                if left != (self.nodes.get(v)?.rank < rank) {
                     let edge = self.edges.binary_search_by_key(&(u, v), |e| (index(e.caller), index(e.callee)));
                     if let Ok(k) = edge {
-                        let weight = self.edges[k].weight;
-                        let to = self.nodes[v].offset;
+                        let weight = self.edges.get(k)?.weight;
+                        let to = self.nodes.get(v)?.offset;
                         let (new_from, new_to) = if left {
                             (from, to.saturating_add(inserted))
                         } else {
@@ -266,32 +299,32 @@ impl Graph<'_> {
                         loss = loss.saturating_add(reward(from, to, weight).saturating_sub(after));
                     }
                 }
-                v = self.nodes[v].next;
+                v = self.nodes.get(v)?.next;
             }
-            u = self.nodes[u].next;
+            u = self.nodes.get(u)?.next;
         }
-        loss
+        Some(loss)
     }
 
-    fn best_join(&self, a: usize, b: usize, first: usize) -> (u128, Orientation) {
-        let mut gain = self.crossing(b, self.chains[a].len, self.chains[a].bytes, first);
+    fn best_join(&self, a: usize, b: usize, first: usize) -> Option<(u128, Orientation)> {
+        let mut gain = self.crossing(b, self.chains.get(a)?.len, self.chains.get(a)?.bytes, first)?;
         let mut how = Orientation::Forward;
-        let reverse = self.crossing(a, self.chains[b].len, self.chains[b].bytes, first);
+        let reverse = self.crossing(a, self.chains.get(b)?.len, self.chains.get(b)?.bytes, first)?;
         if reverse > gain {
             gain = reverse;
             how = Orientation::Reverse;
         }
         for (outer, inner) in [(a, b), (b, a)] {
-            let chain = self.chains[outer];
+            let chain = self.chains.get(outer)?;
             if chain.len > SPLIT_LIMIT {
                 continue;
             }
-            let mut right = self.nodes[chain.head].next;
+            let mut right = self.nodes.get(chain.head)?.next;
             while right != END {
-                let node = self.nodes[right];
-                let cross = self.crossing(inner, node.rank, node.offset, first);
+                let node = self.nodes.get(right)?;
+                let cross = self.crossing(inner, node.rank, node.offset, first)?;
                 if cross > gain {
-                    let loss = self.split_loss(outer, node.rank, self.chains[inner].bytes);
+                    let loss = self.split_loss(outer, node.rank, self.chains.get(inner)?.bytes)?;
                     let net = cross.saturating_sub(loss);
                     if net > gain {
                         gain = net;
@@ -301,56 +334,145 @@ impl Graph<'_> {
                 right = node.next;
             }
         }
-        (gain, how)
+        Some((gain, how))
     }
 
     // Splice two disjoint lists without copying any member. Retire exactly
     // one root, then refresh ownership and offsets over the bounded result.
-    fn join(&mut self, a: usize, b: usize, how: Orientation) {
+    fn join(&mut self, a: usize, b: usize, how: Orientation) -> Option<()> {
         let (outer, inner, rank) = match how {
-            Orientation::Forward => (a, b, self.chains[a].len),
-            Orientation::Reverse => (b, a, self.chains[b].len),
+            Orientation::Forward => (a, b, self.chains.get(a)?.len),
+            Orientation::Reverse => (b, a, self.chains.get(b)?.len),
             Orientation::SplitA(r) => (a, b, r),
             Orientation::SplitB(r) => (b, a, r),
         };
-        let x = self.chains[outer];
-        let y = self.chains[inner];
+        let x = *self.chains.get(outer)?;
+        let y = *self.chains.get(inner)?;
         let mut left = x.head;
         for _ in 1..rank {
-            left = self.nodes[left].next;
+            left = self.nodes.get(left)?.next;
         }
         let mut tail = y.head;
-        while self.nodes[tail].next != END {
-            tail = self.nodes[tail].next;
+        while self.nodes.get(tail)?.next != END {
+            tail = self.nodes.get(tail)?.next;
         }
-        self.nodes[tail].next = self.nodes[left].next;
-        self.nodes[left].next = y.head;
+        let suffix = self.nodes.get(left)?.next;
+        self.nodes.get_mut(tail)?.next = suffix;
+        self.nodes.get_mut(left)?.next = y.head;
         let root = a.min(b);
-        self.chains[a.max(b)].len = 0;
+        self.chains.get_mut(a.max(b))?.len = 0;
         // Candidate selection proved both sums fit the chain limits.
-        let merged_len = x.len + y.len;
-        self.chains[root] = Chain {
+        let merged_len = x.len.checked_add(y.len)?;
+        *self.chains.get_mut(root)? = Chain {
             head: x.head,
             len: merged_len,
-            bytes: x.bytes + y.bytes,
+            bytes: x.bytes.checked_add(y.bytes)?,
             weight: x.weight.saturating_add(y.weight),
         };
         let mut offset = 0u64;
         let mut i = x.head;
         for rank in 0..merged_len {
-            let node = &mut self.nodes[i];
+            let node = self.nodes.get_mut(i)?;
             node.owner = root;
             node.rank = rank;
             node.offset = offset;
-            offset = offset.saturating_add(u64::from(self.sizes[i]));
+            offset = offset.saturating_add(u64::from(*self.sizes.get(i)?));
             i = node.next;
         }
-        debug_assert_eq!(i, END);
+        (i == END).then_some(())
+    }
+
+    fn layout(
+        &mut self,
+        profile: bool,
+        page_cap: u64,
+        heads: &mut [usize],
+        touched: &mut CapVec<usize>,
+        hot: &mut CapVec<usize>,
+        order: &mut CapVec<u32>,
+    ) -> Option<()> using alloc: Alloc<'_> {
+        for (k, e) in self.edges.iter().enumerate() {
+            let u = index(e.caller);
+            let v = index(e.callee);
+            *self.links.get_mut(k)? = Links {
+                outgoing: self.nodes.get(u)?.incident,
+                incoming: self.nodes.get(v)?.incident,
+                cross: END,
+            };
+            self.nodes.get_mut(u)?.incident = k;
+            self.nodes.get_mut(v)?.incident = k;
+            if !profile {
+                for i in [u, v] {
+                    let chain = self.chains.get_mut(i)?;
+                    chain.weight = chain.weight.saturating_add(u128::from(e.weight)).min(u128::from(u64::MAX));
+                }
+            }
+        }
+        for (i, chain) in self.chains.iter().enumerate() {
+            if chain.weight > 0 {
+                hot.push(i);
+            }
+        }
+        hot.sort_unstable_by(|&a, &b| density(self.chains, a, b));
+        for &i in hot.iter() {
+            let a = self.nodes.get(i)?.owner;
+            let x = *self.chains.get(a)?;
+            if x.len >= MAX_CHAIN_LEN || x.bytes > page_cap {
+                continue;
+            }
+            self.neighbors(a, heads, touched)?;
+            let mut best = (0u128, END, Orientation::Forward);
+            for &b in touched.iter() {
+                let head = heads.get_mut(b)?;
+                let first = *head;
+                *head = END;
+                let y = self.chains.get(b)?;
+                if y.bytes > page_cap - x.bytes || y.len > MAX_CHAIN_LEN - x.len {
+                    continue;
+                }
+                let (gain, how) = self.best_join(a, b, first)?;
+                if gain > best.0 || (gain == best.0 && (b, how) < (best.1, best.2)) {
+                    best = (gain, b, how);
+                }
+            }
+            if best.0 > 0 {
+                self.join(a, best.1, best.2)?;
+            }
+        }
+        hot.retain_mut(|i| self.chains.get(*i).is_some_and(|chain| chain.len != 0));
+        hot.sort_unstable_by(|&a, &b| density(self.chains, a, b));
+        for &root in hot.iter() {
+            let chain = self.chains.get(root)?;
+            let mut i = chain.head;
+            for _ in 0..chain.len {
+                let node = self.nodes.get(i)?;
+                if order.len() >= self.sizes.len() {
+                    return None;
+                }
+                let Ok(id) = u32::try_from(i) else { return None };
+                order.push(id);
+                i = node.next;
+            }
+            if i != END {
+                return None;
+            }
+        }
+        for (i, chain) in self.chains.iter().enumerate() {
+            if chain.weight == 0 {
+                if order.len() >= self.sizes.len() {
+                    return None;
+                }
+                let Ok(id) = u32::try_from(i) else { return None };
+                order.push(id);
+            }
+        }
+        (order.len() == self.sizes.len()).then_some(())
     }
 }
 
 /// Return original indices in physical code order. Missing counts are zero.
-/// Function counts must fit u32. Duplicate edge counts saturate at u64::MAX.
+/// Returns an empty order if the function count exceeds u32 or allocation fails.
+/// Duplicate edge counts saturate at u64::MAX.
 /// With no profile, weighted in-degree plus out-degree estimates frequency.
 /// Isolated unprofiled functions retain their original relative order.
 ///
@@ -373,15 +495,20 @@ pub fn order_functions_with_cap(
 ) -> CapVec<u32> using alloc: Alloc<'_> {
     let page_cap = page.clamp(4096, MAX_CHAIN_BYTES);
     let n = sizes.len();
-    let count = u32::try_from(n).expect("function count exceeds u32");
-    let mut order = CapVec::with_capacity(n);
+    let Ok(count) = u32::try_from(n) else { return CapVec::new() };
+    let Ok(mut order) = CapVec::try_with_capacity(n) else { return CapVec::new() };
     if n < 2 {
         if n == 1 {
             order.push(0);
         }
         return order;
     }
-    let calls = canonical(n, edges);
+    let mut calls = CapVec::new();
+    if !canonical(n, edges, &mut calls) {
+        calls.free();
+        order.free();
+        return CapVec::new();
+    }
     let profile = hotness.iter().take(n).any(|&w| w != 0);
     if !profile && calls.is_empty() {
         for id in 0..count {
@@ -390,89 +517,48 @@ pub fn order_functions_with_cap(
         calls.free();
         return order;
     }
-    let mut nodes = CapVec::with_capacity(n);
-    let mut chains = CapVec::with_capacity(n);
-    let mut links = CapVec::with_capacity(calls.len());
-    for (i, &bytes) in sizes.iter().enumerate() {
-        nodes.push(Node { owner: i, next: END, offset: 0, rank: 0, incident: END });
-        chains.push(Chain {
-            head: i,
-            len: 1,
-            bytes: u64::from(bytes),
-            weight: u128::from(hotness.get(i).copied().unwrap_or(0)),
-        });
-    }
-    for (k, e) in calls.iter().enumerate() {
-        let u = index(e.caller);
-        let v = index(e.callee);
-        links.push(Links { outgoing: nodes[u].incident, incoming: nodes[v].incident, cross: END });
-        nodes[u].incident = k;
-        nodes[v].incident = k;
-        if !profile {
-            for i in [u, v] {
-                chains[i].weight = chains[i].weight.saturating_add(u128::from(e.weight)).min(u128::from(u64::MAX));
-            }
-        }
-    }
-    let mut hot = CapVec::with_capacity(n);
-    for i in 0..n {
-        if chains[i].weight > 0 {
-            hot.push(i);
-        }
-    }
-    hot.sort_unstable_by(|&a, &b| density(&chains, a, b));
-    let mut heads = CapVec::from_elem(END, n);
+    let mut nodes = CapVec::new();
+    let mut chains = CapVec::new();
+    let mut links = CapVec::new();
+    let mut hot = CapVec::new();
+    let mut heads = CapVec::new();
     let mut touched = CapVec::new();
+    // Reserve all scratch before clustering. Each representative appears
+    // at most once in hot and at most once per neighbors walk in touched.
+    let complete = if nodes.try_reserve_exact(n).is_err()
+        || chains.try_reserve_exact(n).is_err()
+        || links.try_resize(calls.len(), Links { outgoing: END, incoming: END, cross: END }).is_err()
+        || hot.try_reserve_exact(n).is_err()
+        || heads.try_resize(n, END).is_err()
+        || touched.try_reserve_exact(n).is_err()
     {
-        let mut graph = Graph { sizes, edges: &calls, nodes: &mut nodes, chains: &mut chains, links: &mut links };
-        for &i in hot.iter() {
-            let a = graph.nodes[i].owner;
-            let x = graph.chains[a];
-            if x.len >= MAX_CHAIN_LEN || x.bytes > page_cap {
-                continue;
-            }
-            graph.neighbors(a, &mut heads, &mut touched);
-            let mut best = (0u128, END, Orientation::Forward);
-            for &b in touched.iter() {
-                let first = heads[b];
-                heads[b] = END;
-                let y = graph.chains[b];
-                if y.bytes > page_cap - x.bytes || y.len > MAX_CHAIN_LEN - x.len {
-                    continue;
-                }
-                let (gain, how) = graph.best_join(a, b, first);
-                if gain > best.0 || (gain == best.0 && (b, how) < (best.1, best.2)) {
-                    best = (gain, b, how);
-                }
-            }
-            if best.0 > 0 {
-                graph.join(a, best.1, best.2);
-            }
+        false
+    } else {
+        for (i, &bytes) in sizes.iter().enumerate() {
+            nodes.push(Node { owner: i, next: END, offset: 0, rank: 0, incident: END });
+            chains.push(Chain {
+                head: i,
+                len: 1,
+                bytes: u64::from(bytes),
+                weight: u128::from(hotness.get(i).copied().unwrap_or(0)),
+            });
         }
-    }
+        let mut graph = Graph { sizes, edges: &calls, nodes: &mut nodes, chains: &mut chains, links: &mut links };
+        graph.layout(profile, page_cap, &mut heads, &mut touched, &mut hot, &mut order).is_some()
+    };
     touched.free();
     heads.free();
     links.free();
     calls.free();
-    hot.retain_mut(|i| chains[*i].len != 0);
-    hot.sort_unstable_by(|&a, &b| density(&chains, a, b));
-    for &root in hot.iter() {
-        let mut i = chains[root].head;
-        while i != END {
-            order.push(u32::try_from(i).expect("member in range"));
-            i = nodes[i].next;
-        }
-    }
-    for id in 0..count {
-        if chains[index(id)].weight == 0 {
-            order.push(id);
-        }
-    }
-    debug_assert_eq!(order.len(), n);
     hot.free();
     chains.free();
     nodes.free();
-    order
+    if complete {
+        order
+    } else {
+        order.free();
+        CapVec::new()
+    }
 }
 
 #[cfg(test)]

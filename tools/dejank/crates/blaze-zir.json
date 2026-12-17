@@ -2,7 +2,7 @@
   "crate": "blaze-zir",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3983,
+  "last_pr": 4060,
   "fixed": [
     {
       "pr": 3869,
@@ -111,6 +111,64 @@
         "crates/blaze-zir/src/syntax.rs",
         "crates/blaze-zir/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4060,
+      "lane": "H178",
+      "severity": "P1",
+      "summary": "Production panic-free untrusted-source and persisted-record sweep across 49 blaze-zir files (H178)",
+      "mechanism": "Eliminated reachable production panics (unwrap/expect, unchecked slice & UTF-8 slicing, integer overflow/underflow, narrowing casts, unbounded recursion/depth, and unvalidated parser words/spans/records) across body lowering, comptime/item_for, expansion, outlining/splitting/digests, nested scanning, headers, reprs, laws, fingerprints, and records; verified #![forbid(unsafe_code)], zero Stage-0 traps, and zero finite-enum wildcards.",
+      "files": [
+        "crates/blaze-zir/src/body.rs",
+        "crates/blaze-zir/src/body/asm.rs",
+        "crates/blaze-zir/src/body/block_uses.rs",
+        "crates/blaze-zir/src/body/by_name.rs",
+        "crates/blaze-zir/src/body/desugar.rs",
+        "crates/blaze-zir/src/body/expand.rs",
+        "crates/blaze-zir/src/body/feed.rs",
+        "crates/blaze-zir/src/body/fmt.rs",
+        "crates/blaze-zir/src/body/form.rs",
+        "crates/blaze-zir/src/body/lit.rs",
+        "crates/blaze-zir/src/body/machine.rs",
+        "crates/blaze-zir/src/body/machine/asm_arch.rs",
+        "crates/blaze-zir/src/body/machine/def_site.rs",
+        "crates/blaze-zir/src/body/mark_site.rs",
+        "crates/blaze-zir/src/body/resolve_local.rs",
+        "crates/blaze-zir/src/body/super_let.rs",
+        "crates/blaze-zir/src/body/type_text.rs",
+        "crates/blaze-zir/src/body/view.rs",
+        "crates/blaze-zir/src/body_paths.rs",
+        "crates/blaze-zir/src/bp_tree.rs",
+        "crates/blaze-zir/src/chunk_split.rs",
+        "crates/blaze-zir/src/comptime.rs",
+        "crates/blaze-zir/src/comptime_item_for.rs",
+        "crates/blaze-zir/src/expand.rs",
+        "crates/blaze-zir/src/file_items.rs",
+        "crates/blaze-zir/src/file_items/assembly.rs",
+        "crates/blaze-zir/src/file_items/chain.rs",
+        "crates/blaze-zir/src/file_items/digest.rs",
+        "crates/blaze-zir/src/file_items/flags.rs",
+        "crates/blaze-zir/src/file_items/parallel.rs",
+        "crates/blaze-zir/src/file_items/walk.rs",
+        "crates/blaze-zir/src/file_items/walk/rows.rs",
+        "crates/blaze-zir/src/file_items/walk/token_outline.rs",
+        "crates/blaze-zir/src/fingerprint.rs",
+        "crates/blaze-zir/src/fingerprint/persisted.rs",
+        "crates/blaze-zir/src/header.rs",
+        "crates/blaze-zir/src/laws.rs",
+        "crates/blaze-zir/src/lib.rs",
+        "crates/blaze-zir/src/lower.rs",
+        "crates/blaze-zir/src/names_digest.rs",
+        "crates/blaze-zir/src/nested.rs",
+        "crates/blaze-zir/src/opaque.rs",
+        "crates/blaze-zir/src/outline.rs",
+        "crates/blaze-zir/src/record.rs",
+        "crates/blaze-zir/src/record/opaque.rs",
+        "crates/blaze-zir/src/repr.rs",
+        "crates/blaze-zir/src/scratch.rs",
+        "crates/blaze-zir/src/split.rs",
+        "crates/blaze-zir/src/syntax.rs"
+      ]
     }
   ],
   "open": [
@@ -143,6 +201,7 @@
     "H31 closed 2 soundness P0s (unsafe #[may_dangle], syntactic .indices() bounds elision) and 46 P1s across 33 blaze-zir files (#3901).",
     "H68 closed the final two in-crate polish items (O(N) descendant by_bytes propagation in file_items/digest.rs + outline oracle/regression tests, and exhaustive closed-enum/SyntaxKind classifiers) and marked blaze-zir clean (#3937).",
     "H104 closed both H32 (#3927) (blaze-zir, blaze-lex) call-site items (edition-derived SkipOptions/skip_body_with in split/chunk_split/parallel outlining and nested-opaque interpolation scanning in body/fmt.rs synced with H93 #3952) and added canonical CheckedReprArgs in repr.rs synced with H82 #3967 (#3983).",
-    "Remaining follow-ups are strictly cross-crate P2 feature enhancements: type-directed ForIndices resolution in blaze-typeck, typed wildcards, loop contracts, guarded machine transitions, {1:.*} format specifiers, inline-asm ABI extensions, and migrating blaze-ladder/blaze-cli callers onto CheckedReprArgs and edition-aware split_top_level_with."
+    "Remaining follow-ups are strictly cross-crate P2 feature enhancements: type-directed ForIndices resolution in blaze-typeck, typed wildcards, loop contracts, guarded machine transitions, {1:.*} format specifiers, inline-asm ABI extensions, and migrating blaze-ladder/blaze-cli callers onto CheckedReprArgs and edition-aware split_top_level_with.",
+    "Wave-3 H178 (#4060) completed a full production panic-free untrusted-input sweep across all 49 modified blaze-zir files with #![forbid(unsafe_code)], zero Stage-0 mblaze traps, and zero finite-enum wildcards."
   ]
 }

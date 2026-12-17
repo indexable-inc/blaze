@@ -193,7 +193,7 @@ pub(crate) fn marks_in(
     (lo..column.len())
         .map(move |i| column.row(i))
         .take_while(move |row| row.end <= end)
-        .filter_map(move |row| row.mark.map(|mark| (row.start - from, mark)))
+        .filter_map(move |row| Some((row.start.checked_sub(from)?, row.mark?)))
 }
 
 /// The marks' column of `text`, a copy of an expansion's text out of a lowered body (blaze-ladder
@@ -210,19 +210,23 @@ pub fn column_of_copy(
 ) -> Result<Vec<u8>, blaze_expand::origin_column::ColumnError> using alloc: Alloc<'_> {
     let mut column = blaze_expand::origin_column::OriginColumn::new_in(alloc);
     for (i, &(start, mark)) in marked.iter().enumerate() {
+        let bad = blaze_expand::origin_column::ColumnError::Mark { mark: start };
         let next = marked.get(i + 1).map_or(text.len(), |n| n.0 as usize);
-        let rest = text.get(start as usize..).unwrap_or("");
+        let start = start as usize;
+        let rest = text.get(start..next).ok_or(bad)?;
         let lead = ["$", "r#", "'"].iter().find(|p| rest.starts_with(**p)).map_or(0, |p| p.len());
         // Adjacent marks may split one identifier. Scan each byte at most once.
-        let word = lead
-            + rest[lead..].bytes()
-                .take(next.saturating_sub(start as usize + lead))
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .count();
-        let word = if word == 0 { rest.chars().next().map_or(0, char::len_utf8) } else { word };
-        let end = (start as usize + word).min(next).min(text.len());
+        let body = rest.get(lead..).ok_or(bad)?.bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        let word = if lead == 0 && body == 0 {
+            rest.chars().next().ok_or(bad)?.len_utf8()
+        } else {
+            lead + body
+        };
+        let end = start + word; // word is a prefix of text[start..next].
         column.push(
-            start as usize,
+            start,
             end,
             blaze_expand::origin_column::TextOrigin::Made,
             Some(mark),

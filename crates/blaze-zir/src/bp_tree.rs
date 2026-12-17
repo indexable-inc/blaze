@@ -18,13 +18,14 @@ use crate::scratch::{Guarded, guard};
 
 const MAGIC: [u8; 4] = *b"BPT1";
 const HEADER: usize = 8;
+const EMPTY_FOREST: &[u8; HEADER] = b"BPT1\0\0\0\0";
 const BLOCK: usize = 16 * 64;
-const MAX_NODES: u32 = i32::MAX as u32 / 2;
+const MAX_NODES: u32 = (1 << 30) - 1;
 
 /// Why a balanced-parentheses forest could not be built or read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BpTreeError {
-    /// The encoded node count exceeds the format's excess limit.
+    /// The node count exceeds the format's excess limit or available storage.
     TooManyNodes,
     /// A close had no open node, or the stream ended with open nodes.
     Unbalanced,
@@ -60,14 +61,15 @@ impl Summary {
         }
     }
 
-    fn opens(self, bits: usize) -> u32 {
+    fn opens(self, bits: usize) -> Option<u32> {
         // Widen before adding two quantities that can each occupy an i32.
-        ((bits as i64 + i64::from(self.sum)) / 2) as u32
+        u32::try_from((i64::try_from(bits).ok()? + i64::from(self.sum)) / 2).ok()
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Layout {
+    nodes: u32,
     bits: usize,
     leaves: usize,
     internal: usize,
@@ -75,16 +77,21 @@ struct Layout {
 }
 
 impl Layout {
+    const EMPTY: Self = Self { nodes: 0, bits: 0, leaves: HEADER, internal: HEADER, len: HEADER };
+
     fn new(nodes: u32) -> Result<Self, BpTreeError> {
         if nodes > MAX_NODES {
             return Err(BpTreeError::TooManyNodes);
         }
-        let bits = nodes as usize * 2;
+        // At most 2^31 - 2 bits and 2^21 blocks. All offsets below fit
+        // even a 32-bit address space, and every excess fits i32.
+        let bits = usize::try_from(nodes).map_err(|_| BpTreeError::TooManyNodes)?
+            .checked_mul(2).ok_or(BpTreeError::TooManyNodes)?;
         let blocks = bits.div_ceil(BLOCK);
         let leaves = HEADER + bits.div_ceil(64) * 8;
         let internal = leaves + blocks * 6;
         let len = internal + blocks.saturating_sub(1) * 12;
-        Ok(Self { bits, leaves, internal, len })
+        Ok(Self { nodes, bits, leaves, internal, len })
     }
 
     fn root(self) -> Segment {
@@ -121,40 +128,38 @@ impl Segment {
         }
     }
 
-    fn summary(self, layout: Layout, bytes: &[u8]) -> Summary {
+    fn summary(self, layout: Layout, bytes: &[u8]) -> Option<Summary> {
         let at = self.summary_at(layout);
-        let field = |index: usize| {
+        let field = |index: usize| -> Option<i32> {
             if self.blocks == 1 {
                 let at = at + index * 2;
-                i32::from(i16::from_le_bytes([bytes[at], bytes[at + 1]]))
+                Some(i32::from(i16::from_le_bytes(*bytes.get(at..)?.first_chunk::<2>()?)))
             } else {
                 let at = at + index * 4;
-                i32::from_le_bytes(
-                    bytes[at..at + 4].try_into().expect("a summary field is four bytes"),
-                )
+                Some(i32::from_le_bytes(*bytes.get(at..)?.first_chunk::<4>()?))
             }
         };
-        Summary { sum: field(0), min: field(1), max: field(2) }
+        Some(Summary { sum: field(0)?, min: field(1)?, max: field(2)? })
     }
 
-    fn write(self, layout: Layout, bytes: &mut [u8]) -> Summary {
+    fn write(self, layout: Layout, bytes: &mut [u8]) -> Option<Summary> {
         let at = self.summary_at(layout);
         if self.blocks == 1 {
             let (start, end) = self.boundaries(layout);
             let summary = summarize(bytes, start, end);
             for (index, field) in [summary.sum, summary.min, summary.max].into_iter().enumerate() {
                 let at = at + index * 2;
-                bytes[at..at + 2].copy_from_slice(&(field as i16).to_le_bytes());
+                *bytes.get_mut(at..)?.first_chunk_mut::<2>()? = i16::try_from(field).ok()?.to_le_bytes();
             }
-            summary
+            Some(summary)
         } else {
             let (left, right) = self.split();
-            let summary = left.write(layout, bytes).followed_by(right.write(layout, bytes));
+            let summary = left.write(layout, bytes)?.followed_by(right.write(layout, bytes)?);
             for (index, field) in [summary.sum, summary.min, summary.max].into_iter().enumerate() {
                 let at = at + index * 4;
-                bytes[at..at + 4].copy_from_slice(&field.to_le_bytes());
+                *bytes.get_mut(at..)?.first_chunk_mut::<4>()? = field.to_le_bytes();
             }
-            summary
+            Some(summary)
         }
     }
 
@@ -166,7 +171,7 @@ impl Segment {
             let (left, right) = self.split();
             left.validate(layout, bytes)?.followed_by(right.validate(layout, bytes)?)
         };
-        if self.summary(layout, bytes) != expected {
+        if self.summary(layout, bytes) != Some(expected) {
             return Err(BpTreeError::InvalidEncoding);
         }
         Ok(expected)
@@ -174,7 +179,7 @@ impl Segment {
 }
 
 fn is_open(bytes: &[u8], bit: usize) -> bool {
-    bytes[HEADER + bit / 8] & (1 << (bit % 8)) != 0
+    bytes.get(HEADER + bit / 8).is_some_and(|byte| *byte & (1 << (bit % 8)) != 0)
 }
 
 fn step(bytes: &[u8], bit: usize) -> i32 {
@@ -202,23 +207,20 @@ pub struct BpTreeBuilder<'a> {
 impl<'a> BpTreeBuilder<'a> {
     /// Start an empty forest in the caller's allocator.
     pub fn new() -> Self using alloc: Alloc<'a> {
-        Self::with_capacity(Layout::new(0).expect("an empty forest fits"))
-    }
-
-    fn with_capacity(layout: Layout) -> Self using alloc: Alloc<'a> {
-        let mut bytes = guard(Vec::<u8>::with_capacity(layout.len), alloc);
-        bytes.extend_from_slice(&[0; HEADER]);
+        let bytes = guard(Vec::from_slice(EMPTY_FOREST), alloc);
         Self { bytes, bits: 0, nodes: 0, depth: 0 }
     }
 
-    fn push(&mut self, open: bool) {
+    fn push(&mut self, open: bool) -> Result<(), BpTreeError> {
         if self.bits % 8 == 0 {
-            with alloc = self.bytes.alloc() { self.bytes.push(0) }
+            let pushed = with alloc = self.bytes.alloc() { self.bytes.try_push(0) };
+            pushed.map_err(|_| BpTreeError::TooManyNodes)?;
         }
         if open {
-            self.bytes[HEADER + self.bits / 8] |= 1 << (self.bits % 8);
+            *self.bytes.last_mut().ok_or(BpTreeError::InvalidEncoding)? |= 1 << (self.bits % 8);
         }
         self.bits += 1;
+        Ok(())
     }
 
     /// Open a node and return its zero-based preorder ID.
@@ -227,7 +229,7 @@ impl<'a> BpTreeBuilder<'a> {
             return Err(BpTreeError::TooManyNodes);
         }
         let node = self.nodes;
-        self.push(true);
+        self.push(true)?;
         self.nodes += 1;
         self.depth += 1;
         Ok(node)
@@ -238,7 +240,7 @@ impl<'a> BpTreeBuilder<'a> {
         if self.depth == 0 {
             return Err(BpTreeError::Unbalanced);
         }
-        self.push(false);
+        self.push(false)?;
         self.depth -= 1;
         Ok(())
     }
@@ -249,11 +251,13 @@ impl<'a> BpTreeBuilder<'a> {
             return Err(BpTreeError::Unbalanced);
         }
         let layout = Layout::new(self.nodes)?;
-        self.bytes[..4].copy_from_slice(&MAGIC);
-        self.bytes[4..HEADER].copy_from_slice(&self.nodes.to_le_bytes());
-        with alloc = self.bytes.alloc() { self.bytes.resize(layout.len, 0) }
+        let header = self.bytes.get_mut(..HEADER).ok_or(BpTreeError::InvalidEncoding)?;
+        *header.first_chunk_mut::<4>().ok_or(BpTreeError::InvalidEncoding)? = MAGIC;
+        *header.last_chunk_mut::<4>().ok_or(BpTreeError::InvalidEncoding)? = self.nodes.to_le_bytes();
+        let resized = with alloc = self.bytes.alloc() { self.bytes.try_resize(layout.len, 0) };
+        resized.map_err(|_| BpTreeError::TooManyNodes)?;
         if self.nodes != 0 {
-            layout.root().write(layout, &mut self.bytes);
+            layout.root().write(layout, &mut self.bytes).ok_or(BpTreeError::InvalidEncoding)?;
         }
         Ok(BpTree { bytes: self.bytes, layout })
     }
@@ -267,26 +271,45 @@ pub struct BpTree<'a> {
 
 impl<'a> BpTree<'a> {
     /// Encode the topology of a preorder item slice whose subtree ends are exclusive.
+    /// Malformed or unrepresentable directories yield an empty forest, so a
+    /// nonempty directory cannot pass the topology length check.
     pub fn from_items(items: &[Item]) -> Self using alloc: Alloc<'a> {
-        let nodes = u32::try_from(items.len()).expect("outline item count fits in u32");
-        let layout = Layout::new(nodes).expect("outline item count fits in BP");
-        let mut builder = BpTreeBuilder::with_capacity(layout);
+        match Self::try_from_items(items) {
+            Ok(tree) => tree,
+            Err(BpTreeError::Unbalanced | BpTreeError::TooManyNodes | BpTreeError::InvalidEncoding) => {
+                Self { bytes: guard(Vec::from_slice(EMPTY_FOREST), alloc), layout: Layout::EMPTY }
+            }
+        }
+    }
+
+    fn try_from_items(items: &[Item]) -> Result<Self, BpTreeError> using alloc: Alloc<'a> {
+        let nodes = u32::try_from(items.len()).map_err(|_| BpTreeError::TooManyNodes)?;
+        let layout = Layout::new(nodes)?;
+        let mut bytes = guard(
+            Vec::<u8>::try_with_capacity(layout.len).map_err(|_| BpTreeError::TooManyNodes)?,
+            alloc,
+        );
+        bytes.extend_from_slice(EMPTY_FOREST);
+        let mut builder = BpTreeBuilder { bytes, bits: 0, nodes: 0, depth: 0 };
         let mut current: Option<usize> = None;
         for at in 0..=items.len() {
             while let Some(node) = current {
-                let item = &items[node];
+                let item = items.get(node).ok_or(BpTreeError::Unbalanced)?;
                 if item.end.at() != at {
                     break;
                 }
-                builder.close().expect("closing an open outline item");
+                builder.close()?;
                 current = item.parent.map(|parent| parent.at());
             }
-            if at < items.len() {
-                builder.open().expect("outline item count fits in BP");
+            if let Some(item) = items.get(at) {
+                if item.parent.map(|parent| parent.at()) != current || item.end.at() <= at || item.end.at() > items.len() {
+                    return Err(BpTreeError::Unbalanced);
+                }
+                builder.open()?;
                 current = Some(at);
             }
         }
-        builder.finish().expect("the outline's item ranges form a forest")
+        builder.finish()
     }
 
     /// Copy the encoded forest into the caller's allocator.
@@ -328,25 +351,34 @@ impl PartialEq for BpTreeView<'_> {
 impl Eq for BpTreeView<'_> {}
 
 impl<'a> BpTreeView<'a> {
+    pub(crate) fn empty() -> Self {
+        Self { bytes: EMPTY_FOREST, layout: Layout::EMPTY }
+    }
+
     /// Reborrow the encoding emitted by a finished builder in this process.
     pub(crate) fn from_built(bytes: &'a [u8], nodes: u32) -> Self {
-        let layout = Layout::new(nodes).expect("a built topology has a representable size");
-        Self { bytes, layout }
+        // Only the private builder-owned column takes this O(1) path.
+        // Persisted columns must pass from_bytes, including all summaries.
+        match Layout::new(nodes) {
+            Ok(layout) if bytes.len() == layout.len && bytes.starts_with(&MAGIC) => Self { bytes, layout },
+            Ok(_) | Err(_) => Self::empty(),
+        }
     }
 
     /// Validate the complete encoding once, including padding, balance and every summary.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, BpTreeError> {
-        if bytes.len() < HEADER || bytes[..4] != MAGIC {
+        if !bytes.starts_with(&MAGIC) {
             return Err(BpTreeError::InvalidEncoding);
         }
-        let nodes = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let header = bytes.get(..HEADER).ok_or(BpTreeError::InvalidEncoding)?;
+        let nodes = u32::from_le_bytes(*header.last_chunk::<4>().ok_or(BpTreeError::InvalidEncoding)?);
         let layout = Layout::new(nodes)?;
         if bytes.len() != layout.len {
             return Err(BpTreeError::InvalidEncoding);
         }
         if nodes != 0 {
             let tail = layout.bits % 64;
-            if tail != 0 && word(bytes, layout.bits / 64) >> tail != 0 {
+            if tail != 0 && word(bytes, layout.bits / 64).ok_or(BpTreeError::InvalidEncoding)? >> tail != 0 {
                 return Err(BpTreeError::InvalidEncoding);
             }
             let summary = layout.root().validate(layout, bytes)?;
@@ -359,7 +391,7 @@ impl<'a> BpTreeView<'a> {
 
     /// The number of nodes in the forest.
     pub fn len(self) -> u32 {
-        (self.layout.bits / 2) as u32
+        self.layout.nodes
     }
 
     /// Whether the forest contains no nodes.
@@ -372,22 +404,23 @@ impl<'a> BpTreeView<'a> {
         bit < self.layout.bits && is_open(self.bytes, bit)
     }
 
-    fn summary(self, segment: Segment) -> Summary {
+    fn summary(self, segment: Segment) -> Option<Summary> {
         segment.summary(self.layout, self.bytes)
     }
 
     // The start is a block boundary, hence also the start of a word.
-    fn block_rank(self, start: usize, boundary: usize) -> u32 {
-        let mut opens = 0;
+    fn block_rank(self, start: usize, boundary: usize) -> Option<u32> {
+        let mut opens = 0u32;
         for at in (start..boundary).step_by(64) {
             let width = (boundary - at).min(64);
-            opens += (word(self.bytes, at / 64) & (u64::MAX >> (64 - width))).count_ones();
+            opens += (word(self.bytes, at / 64)? & (u64::MAX >> (64 - width))).count_ones();
         }
-        opens
+        Some(opens)
     }
 
-    fn block_excess(self, start: usize, boundary: usize) -> i32 {
-        2 * self.block_rank(start, boundary) as i32 - (boundary - start) as i32
+    fn block_excess(self, start: usize, boundary: usize) -> Option<i32> {
+        let opens = i32::try_from(self.block_rank(start, boundary)?).ok()?;
+        Some(2 * opens - i32::try_from(boundary.checked_sub(start)?).ok()?)
     }
 
     /// Open position and excess just before it. Left-subtree counts come from their sums.
@@ -396,41 +429,44 @@ impl<'a> BpTreeView<'a> {
             return None;
         }
         let mut remaining = node;
-        let mut excess = 0;
+        let mut excess = 0i32;
         let mut segment = self.layout.root();
         while segment.blocks > 1 {
             let (left, right) = segment.split();
-            let summary = self.summary(left);
+            let summary = self.summary(left)?;
             let (start, end) = left.boundaries(self.layout);
-            let opens = summary.opens(end - start);
+            let opens = summary.opens(end - start)?;
             if remaining < opens {
                 segment = left;
             } else {
                 remaining -= opens;
-                excess += summary.sum;
+                excess = excess.checked_add(summary.sum)?;
                 segment = right;
             }
         }
         let (start, end) = segment.boundaries(self.layout);
         for at in (start..end).step_by(64) {
-            let mut bits = word(self.bytes, at / 64);
+            let mut bits = word(self.bytes, at / 64)?;
             let opens = bits.count_ones();
             if remaining < opens {
                 for _ in 0..remaining {
                     bits &= bits - 1;
                 }
                 let offset = bits.trailing_zeros();
-                return Some((at + offset as usize, excess + 2 * remaining as i32 - offset as i32));
+                let bit = at.checked_add(usize::try_from(offset).ok()?)?;
+                let delta = 2 * i32::try_from(remaining).ok()? - i32::try_from(offset).ok()?;
+                return Some((bit, excess.checked_add(delta)?));
             }
             remaining -= opens;
-            excess += 2 * opens as i32 - (end - at).min(64) as i32;
+            let delta = 2 * i32::try_from(opens).ok()? - i32::try_from((end - at).min(64)).ok()?;
+            excess = excess.checked_add(delta)?;
         }
-        unreachable!("the validated summaries count every open")
+        None
     }
 
     /// Number of opens strictly before a bit boundary.
-    fn rank1(self, boundary: usize) -> u32 {
-        let mut opens = 0;
+    fn rank1(self, boundary: usize) -> Option<u32> {
+        let mut opens = 0u32;
         let mut segment = self.layout.root();
         while segment.blocks > 1 {
             let (left, right) = segment.split();
@@ -438,12 +474,12 @@ impl<'a> BpTreeView<'a> {
             if boundary < end {
                 segment = left;
             } else {
-                opens += self.summary(left).opens(end - start);
+                opens = opens.checked_add(self.summary(left)?.opens(end - start)?)?;
                 segment = right;
             }
         }
         let (start, _) = segment.boundaries(self.layout);
-        opens + self.block_rank(start, boundary)
+        opens.checked_add(self.block_rank(start, boundary)?)
     }
 
     // At most two partially covered branches per tree level. A wholly covered segment
@@ -458,11 +494,11 @@ impl<'a> BpTreeView<'a> {
         visit: &mut impl FnMut(),
     ) -> Option<usize> {
         // Halving a segment leaves at most one deferred sibling per level.
-        let mut pending = [(segment, base); usize::BITS as usize];
-        let mut len = 1;
+        let mut pending = [(segment, base); 32];
+        let mut len = 1usize;
         while len != 0 {
             len -= 1;
-            let (segment, base) = pending[len];
+            let (segment, base) = *pending.get(len)?;
             visit();
             let (start, end) = segment.boundaries(self.layout);
             let lo = start.max(*range.start());
@@ -470,8 +506,8 @@ impl<'a> BpTreeView<'a> {
             if lo > hi {
                 continue;
             }
-            let summary = self.summary(segment);
-            if target < base + summary.min || target > base + summary.max {
+            let summary = self.summary(segment)?;
+            if target < base.checked_add(summary.min)? || target > base.checked_add(summary.max)? {
                 continue;
             }
             if segment.blocks == 1 {
@@ -481,12 +517,12 @@ impl<'a> BpTreeView<'a> {
                 continue;
             }
             let (left, right) = segment.split();
-            let middle = base + self.summary(left).sum;
+            let middle = base.checked_add(self.summary(left)?.sum)?;
             let left = (left, base);
             let right = (right, middle);
             let (first, second) = if backward { (right, left) } else { (left, right) };
-            pending[len] = second;
-            pending[len + 1] = first;
+            *pending.get_mut(len)? = second;
+            *pending.get_mut(len + 1)? = first;
             len += 2;
         }
         None
@@ -494,23 +530,23 @@ impl<'a> BpTreeView<'a> {
 
     fn search_block(self, start: usize, lo: usize, hi: usize, base: i32, target: i32, backward: bool) -> Option<usize> {
         if backward {
-            let mut excess = base + self.block_excess(start, hi);
+            let mut excess = base.checked_add(self.block_excess(start, hi)?)?;
             for at in (lo..=hi).rev() {
                 if excess == target {
                     return Some(at);
                 }
                 if at > lo {
-                    excess -= step(self.bytes, at - 1);
+                    excess = excess.checked_sub(step(self.bytes, at - 1))?;
                 }
             }
         } else {
-            let mut excess = base + self.block_excess(start, lo);
+            let mut excess = base.checked_add(self.block_excess(start, lo)?)?;
             for at in lo..=hi {
                 if excess == target {
                     return Some(at);
                 }
                 if at < hi {
-                    excess += step(self.bytes, at);
+                    excess = excess.checked_add(step(self.bytes, at))?;
                 }
             }
         }
@@ -525,42 +561,42 @@ impl<'a> BpTreeView<'a> {
         self.search(self.layout.root(), 0, &(0..=end), target, true, &mut || {})
     }
 
-    fn rmq(self, segment: Segment, base: i32, lo: usize, hi: usize) -> i32 {
-        let mut pending = [(segment, base); usize::BITS as usize];
-        let mut len = 1;
+    fn rmq(self, segment: Segment, base: i32, lo: usize, hi: usize) -> Option<i32> {
+        let mut pending = [(segment, base); 32];
+        let mut len = 1usize;
         let mut minimum = i32::MAX;
         while len != 0 {
             len -= 1;
-            let (segment, base) = pending[len];
+            let (segment, base) = *pending.get(len)?;
             let (start, end) = segment.boundaries(self.layout);
             if lo <= start && end <= hi {
-                minimum = minimum.min(base + self.summary(segment).min);
+                minimum = minimum.min(base.checked_add(self.summary(segment)?.min)?);
             } else if segment.blocks == 1 {
                 let lo = start.max(lo);
                 let hi = end.min(hi);
-                let excess = base + self.block_excess(start, lo);
-                minimum = minimum.min(excess + summarize(self.bytes, lo, hi).min);
+                let excess = base.checked_add(self.block_excess(start, lo)?)?;
+                minimum = minimum.min(excess.checked_add(summarize(self.bytes, lo, hi).min)?);
             } else {
                 let (left, right) = segment.split();
                 let (_, split) = left.boundaries(self.layout);
                 if hi > split {
-                    pending[len] = (right, base + self.summary(left).sum);
+                    *pending.get_mut(len)? = (right, base.checked_add(self.summary(left)?.sum)?);
                     len += 1;
                 }
                 if hi <= split || lo < split {
-                    pending[len] = (left, base);
+                    *pending.get_mut(len)? = (left, base);
                     len += 1;
                 }
             }
         }
-        minimum
+        Some(minimum)
     }
 
-    fn close_boundary(self, open: usize, depth: i32) -> usize {
+    fn close_boundary(self, open: usize, depth: i32) -> Option<usize> {
         if is_open(self.bytes, open + 1) {
-            self.fwd_search(open + 1, depth, &mut || {}).expect("a validated open has a close")
+            self.fwd_search(open + 1, depth, &mut || {})
         } else {
-            open + 2
+            (open + 2 <= self.layout.bits).then_some(open + 2)
         }
     }
 
@@ -570,8 +606,8 @@ impl<'a> BpTreeView<'a> {
         if depth == 0 {
             return None;
         }
-        let parent = self.bwd_search(open, depth - 1)?;
-        Some(self.rank1(parent))
+        let parent = self.bwd_search(open, depth.checked_sub(1)?)?;
+        self.rank1(parent)
     }
 
     /// The first child, if any.
@@ -583,20 +619,26 @@ impl<'a> BpTreeView<'a> {
     /// The next sibling, including adjacent roots of the forest.
     pub fn next_sibling(self, v: u32) -> Option<u32> {
         let (open, depth) = self.select1(v)?;
-        let after = self.close_boundary(open, depth);
-        (after < self.layout.bits && is_open(self.bytes, after))
-            .then(|| v + ((after - open) / 2) as u32)
+        let after = self.close_boundary(open, depth)?;
+        if !self.is_open_at(after) {
+            return None;
+        }
+        v.checked_add(u32::try_from(after.checked_sub(open)? / 2).ok()?)
     }
 
     /// The number of nodes in the subtree, including `v`.
     pub fn subtree_size(self, v: u32) -> u32 {
         self.select1(v)
-            .map_or(0, |(open, depth)| ((self.close_boundary(open, depth) - open) / 2) as u32)
+            .and_then(|(open, depth)| {
+                let bits = self.close_boundary(open, depth)?.checked_sub(open)?;
+                u32::try_from(bits / 2).ok()
+            })
+            .unwrap_or(0)
     }
 
     /// The number of ancestors of `v`. A root has depth zero.
     pub fn depth(self, v: u32) -> u32 {
-        self.select1(v).map_or(0, |(_, depth)| depth as u32)
+        self.select1(v).and_then(|(_, depth)| u32::try_from(depth).ok()).unwrap_or(0)
     }
 
     /// The lowest common ancestor, including either input when it encloses the other.
@@ -607,20 +649,20 @@ impl<'a> BpTreeView<'a> {
             return Some(u);
         }
         let (right, _) = self.select1(v)?;
-        let min = self.rmq(self.layout.root(), 0, left + 1, right);
+        let min = self.rmq(self.layout.root(), 0, left + 1, right)?;
         if min > depth {
             return Some(u);
         }
         if min == 0 {
             return None;
         }
-        self.bwd_search(left, min - 1).map(|open| self.rank1(open))
+        self.rank1(self.bwd_search(left, min.checked_sub(1)?)?)
     }
 }
 
-fn word(bytes: &[u8], index: usize) -> u64 {
-    let at = HEADER + index * 8;
-    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("the bitvector stores whole words"))
+fn word(bytes: &[u8], index: usize) -> Option<u64> {
+    let at = HEADER.checked_add(index.checked_mul(8)?)?;
+    Some(u64::from_le_bytes(*bytes.get(at..)?.first_chunk::<8>()?))
 }
 
 #[cfg(test)]

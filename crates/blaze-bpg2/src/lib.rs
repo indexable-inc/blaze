@@ -557,20 +557,38 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
 }
 
 impl Bpg2Profile {
-    fn guarded<'a>(alloc: Alloc<'a>) -> LinearGuard<Self, impl FnOnce(Self) + 'a> {
-        LinearGuard::new(Self { branches: Vec::new(), values: Vec::new() }, move |p| p.drop_with(alloc))
+    fn empty() -> Self {
+        Self { branches: Vec::new(), values: Vec::new() }
+    }
+
+    fn guarded<'a>(
+        branches: usize,
+        values: usize,
+        alloc: Alloc<'a>,
+    ) -> Result<LinearGuard<Self, impl FnOnce(Self) + 'a>, Bpg2Error> {
+        let mut profile = LinearGuard::new(Self::empty(), move |p| p.drop_with(alloc));
+        with alloc = alloc {
+            // Packed rows can fit the input slice while their aligned tables
+            // exceed isize::MAX or the allocation budget.
+            profile.branches.try_reserve_exact(branches).map_err(Bpg2Error::Allocation)?;
+            profile.values.try_reserve_exact(values).map_err(Bpg2Error::Allocation)?;
+        }
+        Ok(profile)
     }
 
     /// Builds a deterministically sorted and deduplicated `BPG2` profile table.
     ///
     /// Duplicate `(body, br_inst)` branch entries and `(body, param_idx, hot_value)` value
-    /// entries are coalesced by saturating addition.
+    /// entries are coalesced by saturating addition. If either table cannot be
+    /// allocated, return an empty profile so no partial hints are applied.
     pub fn new_in(
         raw_branches: &[BranchEntropyEntry],
         raw_values: &[ValueProfileEntry],
         alloc: Alloc<'_>,
     ) -> Self {
-        let mut profile: LinearGuard<Self, _> = Self::guarded(alloc);
+        let Ok(mut profile) = Self::guarded(raw_branches.len(), raw_values.len(), alloc) else {
+            return Self::empty();
+        };
         with alloc = alloc {
             profile.branches.extend_from_slice(raw_branches);
             profile.values.extend_from_slice(raw_values);
@@ -635,16 +653,23 @@ impl Bpg2Profile {
 
     /// Cross-run exponential moving decay merge (`old * decay_num / decay_den + fresh`),
     /// dropping entries whose decayed observation counts reach zero (Rule 86).
+    /// Returns an empty profile if the combined tables cannot be allocated.
     pub fn merge_decayed(&self, fresh: &Self, decay_num: u64, decay_den: u64, alloc: Alloc<'_>) -> Self {
         let den: u64 = decay_den.max(1);
         let decay = |val: u64| -> u64 {
             u64::try_from((u128::from(val) * u128::from(decay_num)) / u128::from(den))
                 .unwrap_or(u64::MAX)
         };
-        let mut merged: LinearGuard<Self, _> = Self::guarded(alloc);
+        let Some(branches) = self.branches.len().checked_add(fresh.branches.len()) else {
+            return Self::empty();
+        };
+        let Some(values) = self.values.len().checked_add(fresh.values.len()) else {
+            return Self::empty();
+        };
+        let Ok(mut merged) = Self::guarded(branches, values, alloc) else {
+            return Self::empty();
+        };
         with alloc = alloc {
-            merged.branches.reserve(self.branches.len() + fresh.branches.len());
-            merged.values.reserve(self.values.len() + fresh.values.len());
             for e in self.branches.iter() {
                 let taken: u64 = decay(e.taken);
                 let not_taken: u64 = decay(e.not_taken);
@@ -682,11 +707,19 @@ impl Bpg2Profile {
 
     /// Encodes this profile into a deterministic `BPG2` byte record sealed with a 32-byte
     /// domain-separated BLAKE3 integrity digest (Rule 25 & Rule 26).
+    /// Returns zero bytes (an invalid record) if the counts or byte length do
+    /// not fit or the output cannot be allocated.
     pub fn encode_bytes<'a>(&self, alloc: Alloc<'a>) -> blaze_own::Vec<u8, Alloc<'a>> {
-        let n_br = u32::try_from(self.branches.len()).expect("BPG2 branch count exceeds u32");
-        let n_val = u32::try_from(self.values.len()).expect("BPG2 value count exceeds u32");
-        let total = record_len(self.branches.len(), self.values.len()).expect("BPG2 byte length overflow");
-        let mut out: blaze_own::Vec<u8, Alloc<'a>> = blaze_own::Vec::with_capacity_in(total, alloc);
+        let (Ok(n_br), Ok(n_val), Some(total)) = (
+            u32::try_from(self.branches.len()),
+            u32::try_from(self.values.len()),
+            record_len(self.branches.len(), self.values.len()),
+        ) else {
+            return blaze_own::Vec::new_in(alloc);
+        };
+        let Ok(mut out) = blaze_own::Vec::<u8, _>::try_with_capacity_in(total, alloc) else {
+            return blaze_own::Vec::new_in(alloc);
+        };
         out.extend_from_slice(&BPG2_MAGIC);
         out.extend_from_slice(&BPG2_VERSION.to_le_bytes());
         out.extend_from_slice(&n_br.to_le_bytes());
@@ -749,12 +782,9 @@ impl Bpg2Profile {
             return Err(Bpg2Error::BadDigest);
         }
 
-        let mut profile: LinearGuard<Self, _> = Self::guarded(alloc);
+        let mut profile = Self::guarded(n_br, n_val, alloc)?;
         with alloc = alloc {
-            // Packed rows can fit the input slice while their aligned tables
-            // exceed isize::MAX or the decoder's allocation budget.
-            profile.branches.try_reserve_exact(n_br).map_err(Bpg2Error::Allocation)?;
-            profile.values.try_reserve_exact(n_val).map_err(Bpg2Error::Allocation)?;
+            // The checked record_len above bounds every row end by payload_len.
             let mut cur: usize = BPG2_HEADER_BYTES;
             for row in 0..n_br {
                 let body: [u8; 32] = read_bytes32(bytes, cur).ok_or(Bpg2Error::LengthMismatch)?;

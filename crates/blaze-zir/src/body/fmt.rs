@@ -36,12 +36,15 @@ impl TemplateValue<'_> {
     }
 
     pub(super) fn source_offset(&self, k: usize) -> u32 {
-        self.buffers.0.src[k].0
+        let src = &self.buffers.0.src;
+        src.get(k).or_else(|| src.last()).map_or(0, |span| span.0)
     }
 
     /// A continuation can separate the last included character from the next one.
     pub(super) fn source_end(&self, k: usize) -> u32 {
-        if k == 0 { 0 } else { self.buffers.0.src[k - 1].1 }
+        let Some(last) = k.checked_sub(1) else { return 0 };
+        let src = &self.buffers.0.src;
+        src.get(last).or_else(|| src.last()).map_or(0, |span| span.1)
     }
 }
 
@@ -67,6 +70,10 @@ pub(crate) fn template_value<'a>(contents: &str, raw: bool, alloc: blaze_own::Al
         (TemplateBuffers { value: cap::String::new(), src: cap::Vec::new() }, alloc),
         TemplateBuffers::release as for<'b> fn((TemplateBuffers, Alloc<'b>)),
     );
+    if u32::try_from(contents.len()).is_err() {
+        with alloc = alloc { buffers.0.src.push((0, 0)) };
+        return TemplateValue { buffers, bad: Some(0..contents.len()) };
+    }
     let mut bad = None;
     let mut each = |r: core::ops::Range<usize>, c: Result<char, parser::unescape::EscapeError>| match c {
         Ok(c) => {
@@ -109,18 +116,20 @@ fn interpolation(text: &str, start: usize, options: SkipOptions) -> Option<(Opti
     let mut joint = false;
     while pos < text.len() {
         let at = pos;
-        let rest = &text[at..];
+        let rest = text.get(at..)?;
         if let Some(literal) = crate::opaque::scan_nested(rest, options) {
             if literal.error.is_some() {
                 return None;
             }
-            pos += literal.len;
+            if literal.len == 0 { return None; }
+            pos = pos.checked_add(literal.len)?;
             label = false;
             joint = false;
             continue;
         }
         let token = crate::opaque::token(rest, options)?;
-        pos += token.len as usize;
+        if token.len == 0 { return None; }
+        pos = pos.checked_add(usize::try_from(token.len).ok()?)?;
         let kind = token.kind;
         if kind == K::OpenBrace {
             braces += 1;
@@ -134,13 +143,13 @@ fn interpolation(text: &str, start: usize, options: SkipOptions) -> Option<(Opti
         } else if matches!(kind, K::CloseBracket | K::CloseParen) {
             groups = groups.saturating_sub(1);
         } else if kind == K::Colon && braces == 0 && groups == 0 && !label && !joint
-            && !text[pos..].starts_with(':')
+            && !text.get(pos..)?.starts_with(':')
         {
             while pos < text.len() {
-                if text[pos..].starts_with('}') {
+                if text.get(pos..)?.starts_with('}') {
                     return Some((Some(at), pos));
                 }
-                let (_, rest) = spec_char(&text[pos..], true)?;
+                let (_, rest) = spec_char(text.get(pos..)?, true)?;
                 pos = text.len() - rest.len();
             }
             return None;
@@ -159,14 +168,17 @@ fn consumed(output: &parser::Output) -> usize {
     let mut n = 0usize;
     for step in output.steps() {
         match step {
-            OutlineStep::Step(Step::Token { n_input_tokens, .. }) => n += usize::from(n_input_tokens),
-            OutlineStep::Step(Step::FloatSplit { .. }) => n += 1,
-            OutlineStep::Lazy { n_input_tokens, .. } => n += n_input_tokens as usize,
+            OutlineStep::Step(Step::Token { n_input_tokens, .. }) => n = n.saturating_add(usize::from(n_input_tokens)),
+            OutlineStep::Step(Step::FloatSplit { .. }) => n = n.saturating_add(1),
+            OutlineStep::Lazy { n_input_tokens, .. } => n = n.saturating_add(usize::try_from(n_input_tokens).unwrap_or(usize::MAX)),
             OutlineStep::Step(Step::Enter { .. } | Step::Exit | Step::Error { .. }) => {}
         }
     }
     n
 }
+
+// Both entry points feed parsed expressions back into this machine on the native stack.
+const MAX_FORMAT_DEPTH: u32 = 32;
 
 impl Machine<'_, '_, '_, '_> {
     /// Lowers `builtin # format_args(template, args..)`, the form the expander's
@@ -181,10 +193,12 @@ impl Machine<'_, '_, '_, '_> {
         r: Range,
     ) -> Result<ExprId, Why> {
         let Some((t, tr)) = template else { return Err(Why::NonStringTemplate) };
-        if !matches!(Expr::decode(self.out.buffers.0.exprs[t.0 as usize]), Ok(Expr::Lit(_))) {
+        let index = usize::try_from(t.0).map_err(|_| Why::NonStringTemplate)?;
+        let node = *self.out.buffers.0.exprs.get(index).ok_or(Why::NonStringTemplate)?;
+        if !matches!(Expr::decode(node), Ok(Expr::Lit(_))) {
             return Err(Why::NonStringTemplate);
         }
-        let Some((cs, ce, raw)) = lit::str_contents(tr.of(self.text())) else { return Err(Why::NonStringTemplate) };
+        let Some((cs, ce, raw)) = lit::str_contents(tr.get(self.text()).ok_or(Why::NonStringTemplate)?) else { return Err(Why::NonStringTemplate) };
         let template = Range::new(tr.start + idx(cs), tr.start + idx(ce));
         with alloc = self.scratch_allocator() { self.format_args_of(template, raw, args, r) }
     }
@@ -192,6 +206,9 @@ impl Machine<'_, '_, '_, '_> {
     /// Lowers `format_args!(input)` (`input` the token tree's range, delimiters included).
     /// `Err` names why it is no builtin form: its template is not a string literal.
     pub(crate) fn format_args(&mut self, newline: bool, input: Range, r: Range) -> Result<ExprId, Why> {
+        if self.format_depth() >= MAX_FORMAT_DEPTH {
+            return Err(Why::TooDeep);
+        }
         with alloc = self.scratch_allocator() { self.format_args_in(newline, input, r) }
     }
 
@@ -205,19 +222,21 @@ impl Machine<'_, '_, '_, '_> {
     ) -> Option<(ExprId, Range)> {
         let base = self.open_container();
         crate::body::feed::feed(self, lexed, output, start);
-        let expr = self.vals.0[base..].iter().rev().find(|v| v.v == V::Expr).map(|v| (ExprId(v.id), v.range));
+        let expr = self.vals.0.get(base..).and_then(|vals| vals.iter().rev().find(|v| v.v == V::Expr)).map(|v| (ExprId(v.id), v.range));
         self.close_container(base);
         expr
     }
 
     fn format_args_in(&mut self, newline: bool, input: Range, r: Range) -> Result<ExprId, Why> using alloc: Alloc<'_> {
         let pe = crate::body::parser_edition(self.edition);
-        let inner = Range::new(input.start + 1, input.end.saturating_sub(1).max(input.start + 1));
+        let start = input.start.checked_add(1).ok_or(Why::NonStringTemplate)?;
+        let end = input.end.checked_sub(1).ok_or(Why::NonStringTemplate)?;
+        let inner = Range::new(start, end);
         // Parse the same builtin as the expander emits. One lexer pass gives both the
         // grammar's token stream and the source spans used by the feed. Only the grammar
         // decides which commas separate arguments (closures and turbofish can contain commas).
         use parser::SyntaxKind::{BUILTIN_KW, EOF, FORMAT_ARGS_KW, IDENT, L_PAREN, POUND, R_PAREN};
-        let lexed = LexedStr::new(pe, inner.of(self.text()));
+        let lexed = LexedStr::new(pe, inner.get(self.text()).ok_or(Why::NonStringTemplate)?);
         let Some(first) = non_trivia(&lexed, 0) else { return Err(Why::NonStringTemplate) };
         if lexed.kind(first) != SyntaxKind::STRING || lit::str_contents(lexed.text(first)).is_none() {
             return Err(Why::NonStringTemplate);
@@ -230,15 +249,19 @@ impl Machine<'_, '_, '_, '_> {
             }
         }
 
-        let mut words = guard(cap::Vec::with_capacity(lexed.len() + 5 + parser::Tokens::PAD), alloc);
-        let mut ranges = guard(cap::Vec::with_capacity(lexed.len() + 5), alloc);
+        let slots = lexed.len().checked_add(5).ok_or(Why::TooMany)?;
+        let padded = slots.checked_add(parser::Tokens::PAD).ok_or(Why::TooMany)?;
+        let mut words = guard(cap::Vec::with_capacity(padded), alloc);
+        let mut ranges = guard(cap::Vec::with_capacity(slots), alloc);
         for (kind, contextual) in [(IDENT, BUILTIN_KW), (POUND, EOF), (IDENT, FORMAT_ARGS_KW), (L_PAREN, EOF)] {
             words.push(parser::word(kind, contextual, pe));
             ranges.push(Range::new(r.start, r.start));
         }
         lexed.each_input_token(pe, &mut parser::Joiner::new(), |word, bytes, joins| {
             if joins {
-                *words.last_mut().expect("a joint token has a predecessor") |= parser::JOINT;
+                if let Some(previous) = words.last_mut() {
+                    *previous |= parser::JOINT;
+                }
             }
             with alloc = alloc {
                 words.push(word);
@@ -253,14 +276,17 @@ impl Machine<'_, '_, '_, '_> {
 
         let base = self.open_container();
         crate::body::feed::feed_words(self, &output, &ranges, None);
-        let expr = self.vals.0[base..].iter().rev().find(|v| v.v == V::Expr).map(|v| ExprId(v.id));
+        let expr = self.vals.0.get(base..).and_then(|vals| vals.iter().rev().find(|v| v.v == V::Expr)).map(|v| ExprId(v.id));
         self.close_container(base);
         let expr = expr.ok_or(Why::NonStringTemplate)?;
         if newline {
-            if let Ok(Expr::FormatArgs { row }) = Expr::decode(self.out.buffers.0.exprs[expr.0 as usize]) {
-                let slot = &mut self.out.buffers.0.rows[row.0 as usize];
+            let index = usize::try_from(expr.0).map_err(|_| Why::NonStringTemplate)?;
+            let node = *self.out.buffers.0.exprs.get(index).ok_or(Why::NonStringTemplate)?;
+            if let Ok(Expr::FormatArgs { row }) = Expr::decode(node) {
+                let index = usize::try_from(row.0).map_err(|_| Why::NonStringTemplate)?;
+                let slot = self.out.buffers.0.rows.get_mut(index).ok_or(Why::NonStringTemplate)?;
                 let mut format = FormatArgs::decode(*slot, crate::body::view::Lens::BUILDING)
-                    .expect("the builtin just wrote its format row");
+                    .map_err(|_| Why::NonStringTemplate)?;
                 format.newline = true;
                 *slot = format.encode();
             }
@@ -279,20 +305,23 @@ impl Machine<'_, '_, '_, '_> {
     }
 
     fn f_string_expr_in(&mut self, tok_range: Range, r: Range) -> ExprId using alloc: Alloc<'_> {
-        let tok_text = tok_range.of(self.text());
-        let Some(inner_len) = tok_text.len().checked_sub(3) else {
+        let Some(tok_text) = tok_range.get(self.text()) else {
             self.diag(DiagKind::Syntax, tok_range);
             return self.put_expr(Expr::Missing, r);
         };
-        if !tok_text.starts_with("f\"") || !tok_text.ends_with('"') {
+        if self.format_depth() >= MAX_FORMAT_DEPTH || tok_text.len() < 3 || !tok_text.starts_with("f\"") || !tok_text.ends_with('"') {
             self.diag(DiagKind::Syntax, tok_range);
             return self.put_expr(Expr::Missing, r);
         }
-        let template = Range::new(tok_range.start + 2, tok_range.start + 2 + idx(inner_len));
+        let template = Range::new(tok_range.start + 2, tok_range.end - 1);
         // Copy out of `self.text()` because lowering interpolated expressions may expand macros
         // and append to `self.text()`.
         let mut owned = LinearGuard::new(cap::String::new(), move |s: cap::String| with alloc = alloc { s.free() });
-        owned.push_str(template.of(self.text()));
+        let Some(contents) = template.get(self.text()) else {
+            self.diag(DiagKind::Syntax, tok_range);
+            return self.put_expr(Expr::Missing, r);
+        };
+        owned.push_str(contents);
         let pe = crate::body::parser_edition(self.edition);
         let options = crate::skip_options(self.edition);
         let bytes = owned.as_bytes();
@@ -304,8 +333,8 @@ impl Machine<'_, '_, '_, '_> {
         let mut names = guard(Map::<u64, u32>::new(), alloc);
         let mut i = 0usize;
         let mut run = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
+        while let Some(&byte) = bytes.get(i) {
+            match byte {
                 b'\\' => {
                     if bytes.get(i + 1..i + 3) == Some(b"u{") {
                         // Keep `\u{...}` unicode escapes intact inside literal text.
@@ -337,7 +366,10 @@ impl Machine<'_, '_, '_, '_> {
                         break;
                     };
                     let expr_end = colon_pos.unwrap_or(close);
-                    let raw_expr = &owned[i + 1..expr_end];
+                    let Some(raw_expr) = owned.as_str().get(i + 1..expr_end) else {
+                        self.diag(DiagKind::Syntax, template);
+                        return self.put_expr(Expr::Missing, r);
+                    };
                     let trimmed = raw_expr.trim();
                     let lead = raw_expr.len() - raw_expr.trim_start().len();
                     let es = i + 1 + lead;
@@ -365,7 +397,10 @@ impl Machine<'_, '_, '_, '_> {
                     };
                     let spec_range = match colon_pos {
                         Some(c) => {
-                            let spec_text = &owned[c + 1..close];
+                            let Some(spec_text) = owned.as_str().get(c + 1..close) else {
+                                self.diag(DiagKind::Syntax, template);
+                                return self.put_expr(Expr::Missing, r);
+                            };
                             if let Some(parsed) = fmt_spec(spec_text) {
                                 for count in [parsed.width, parsed.precision].into_iter().flatten() {
                                     if let Count::Name(word) = count {
@@ -415,7 +450,7 @@ impl Machine<'_, '_, '_, '_> {
     /// ranges in the template's SOURCE (front2 fmt_template.rs unescapes them), through the
     /// value's map back to the source.
     fn format_args_of(&mut self, template: Range, raw: bool, written: &[(Node, Range)], r: Range) -> Result<ExprId, Why> using alloc: Alloc<'_> {
-        let tv = template_value(template.of(self.text()), raw, alloc);
+        let tv = template_value(template.get(self.text()).ok_or(Why::NonStringTemplate)?, raw, alloc);
         let base = template.start;
         if let Some(bad) = &tv.bad {
             // The literal's rules refuse the escape (the Reference, "String literals"); its
@@ -435,7 +470,8 @@ impl Machine<'_, '_, '_, '_> {
         for &(node, range) in written {
             let arg = FmtArg::decode(node).map_err(|_| Why::NonStringTemplate)?;
             if let Some(name) = arg.name {
-                let hash = self.out.buffers.0.names[name.0 as usize];
+                let index = usize::try_from(name.0).map_err(|_| Why::NonStringTemplate)?;
+                let hash = *self.out.buffers.0.names.get(index).ok_or(Why::NonStringTemplate)?;
                 names.entry(hash).or_insert(idx(args.len()));
             }
             args.push((node, range));
@@ -443,8 +479,8 @@ impl Machine<'_, '_, '_, '_> {
         let mut next = 0u32;
         let mut i = 0usize;
         let mut run = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
+        while let Some(&byte) = bytes.get(i) {
+            match byte {
                 b'{' if bytes.get(i + 1) == Some(&b'{') => i += 2,
                 b'}' if bytes.get(i + 1) == Some(&b'}') => i += 2,
                 b'{' => {
@@ -452,20 +488,20 @@ impl Machine<'_, '_, '_, '_> {
                         let piece = BodyRange::building(Range::new(at(run), at(i)));
                         pieces.push((FmtPiece::Text(piece).encode(), template));
                     }
-                    let Some(close) = bytes[i + 1..].iter().position(|b| *b == b'}').map(|p| i + 1 + p) else {
+                    let Some(close) = bytes.get(i + 1..).ok_or(Why::NonStringTemplate)?.iter().position(|b| *b == b'}').map(|p| i + 1 + p) else {
                         self.diag(DiagKind::Syntax, Range::new(at(i), template.end));
                         run = bytes.len();
                         break;
                     };
-                    let inside = &text[i + 1..close];
+                    let inside = text.get(i + 1..close).ok_or(Why::NonStringTemplate)?;
                     let colon = inside.find(':');
                     // The spec by value offsets, and by its source range for the record.
                     let (arg, spec_v) = match colon {
-                        Some(c) => (&inside[..c], i + 2 + c..close),
+                        Some(c) => (inside.get(..c).ok_or(Why::NonStringTemplate)?, i + 2 + c..close),
                         None => (inside, close..close),
                     };
                     let spec = Range::new(at(spec_v.start), at(spec_v.end));
-                    let spec_text = &text[spec_v.clone()];
+                    let spec_text = text.get(spec_v.clone()).ok_or(Why::NonStringTemplate)?;
                     // `name$` and `n$` in the spec name arguments; `.*` takes a positional
                     // before the value's own. Parse with `fmt_spec` (one concept, one
                     // home) so zero-pad flags (`:0full$x`), alignment fills (`:0<full$`), and
@@ -478,7 +514,7 @@ impl Machine<'_, '_, '_, '_> {
                                     let (ws, we) = (spec_v.start + start, spec_v.start + start + word.len());
                                     self.fmt_named(&mut names, &mut args, word, Range::new(at(ws), at(we)));
                                 }
-                                Count::Star => next += 1,
+                                Count::Star => next = next.checked_add(1).ok_or(Why::TooMany)?,
                                 Count::Index(_) => {}
                             }
                         }
@@ -503,17 +539,18 @@ impl Machine<'_, '_, '_, '_> {
                             }
                         }
                         if spec_text.contains(".*") {
-                            next += 1;
+                            next = next.checked_add(1).ok_or(Why::TooMany)?;
                         }
                     }
                     let arg_text = arg.trim();
-                    let positional = |index: u32| (index as usize) < written.len();
+                    let positional = |index: u32| usize::try_from(index).is_ok_and(|n| n < written.len());
                     let index = if arg_text.is_empty() {
-                        next += 1;
-                        if !positional(next - 1) {
+                        let current = next;
+                        next = next.checked_add(1).ok_or(Why::TooMany)?;
+                        if !positional(current) {
                             self.diag(DiagKind::FormatArgMissing, Range::new(at(i), at(close + 1)));
                         }
-                        next - 1
+                        current
                     } else if let Ok(n) = arg_text.parse::<u32>() {
                         if !positional(n) {
                             self.diag(DiagKind::FormatArgMissing, Range::new(at(i), at(close + 1)));
@@ -522,7 +559,7 @@ impl Machine<'_, '_, '_, '_> {
                     } else {
                         let ws = i + 1 + (arg.len() - arg.trim_start().len());
                         let we = ws + arg_text.len();
-                        self.fmt_named(&mut names, &mut args, &text[ws..we], Range::new(at(ws), at(we)))
+                        self.fmt_named(&mut names, &mut args, arg_text, Range::new(at(ws), at(we)))
                     };
                     let piece = FmtPiece::Arg { arg: index, spec: BodyRange::building(spec) };
                     pieces.push((piece.encode(), Range::new(at(i), at(close + 1))));
@@ -564,7 +601,7 @@ impl Machine<'_, '_, '_, '_> {
         if let Some(&at) = names.get(&hash) {
             return at;
         }
-        let name = if wr.of(self.text()) == text { self.name(wr) } else { self.synth_name(spelled, wr) };
+        let name = if wr.get(self.text()) == Some(text) { self.name(wr) } else { self.synth_name(spelled, wr) };
         let seg = Segment {
             kind: SegKind::Ident,
             name: Some(name),
@@ -638,7 +675,7 @@ fn count_at(s: &str, escapes: bool) -> (Option<Count<'_>>, &str) {
         return (None, rest);
     }
     let end = s.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(s.len());
-    let (word, rest) = s.split_at(end);
+    let Some((word, rest)) = s.split_at_checked(end) else { return (None, s) };
     if let Some(('$', after)) = spec_char(rest, escapes) {
         if !word.is_empty() {
             return (Some(Count::Name(word)), after);
@@ -659,7 +696,7 @@ pub fn fmt_spec(spec: &str) -> Option<Spec<'_>> {
 fn spec_char(s: &str, escapes: bool) -> Option<(char, &str)> {
     let first = s.chars().next()?;
     if !escapes || first != '\\' {
-        return Some((first, &s[first.len_utf8()..]));
+        return Some((first, s.get(first.len_utf8()..)?));
     }
     let end = if s.starts_with("\\x") {
         4
@@ -669,7 +706,7 @@ fn spec_char(s: &str, escapes: bool) -> Option<(char, &str)> {
         2
     };
     match parser::unescape::unescape_char(s.get(..end)?) {
-        Ok(c) => Some((c, &s[end..])),
+        Ok(c) => Some((c, s.get(end..)?)),
         Err(_) => None,
     }
 }

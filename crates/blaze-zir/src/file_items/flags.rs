@@ -209,7 +209,7 @@ impl InAttr {
             }
         }
         if matches!(kind, L_PAREN | L_BRACK | L_CURLY) {
-            self.depth += 1;
+            self.depth = self.depth.saturating_add(1);
             if opens_cfg_attr {
                 match 1u64.checked_shl(self.depth) {
                     Some(bit) => self.heads |= bit,
@@ -225,7 +225,7 @@ impl InAttr {
             if let Some(bit) = 1u64.checked_shl(self.depth) {
                 self.heads &= !bit;
             }
-            self.depth -= 1;
+            self.depth = self.depth.saturating_sub(1);
         } else if kind == COMMA
             && 1u64.checked_shl(self.depth).is_some_and(|bit| self.heads & bit != 0)
         {
@@ -304,38 +304,45 @@ impl Scan {
                 self.attr = None;
             }
         }
-        let next = match (self.after, kind) {
-            (After::Bang { asm }, L_PAREN | L_BRACK | L_CURLY) => {
-                flags |= if asm { ItemFlags::ASM } else { ItemFlags::MACRO_CALL };
+        let next = match self.after {
+            After::Bang { asm } => {
+                if matches!(kind, L_PAREN | L_BRACK | L_CURLY) {
+                    flags |= if asm { ItemFlags::ASM } else { ItemFlags::MACRO_CALL };
+                }
                 None
             }
-            (After::Name { asm }, BANG) => Some(After::Bang { asm }),
-            (After::Extern { .. }, STRING) => {
-                Some(After::Extern { rust: Some(text == "\"Rust\"") })
+            After::Name { asm } => (kind == BANG).then_some(After::Bang { asm }),
+            After::Extern { rust } => {
+                if kind == STRING {
+                    Some(After::Extern { rust: Some(text == "\"Rust\"") })
+                } else if kind == FN_KW {
+                    Some(After::ExternFn { foreign: rust != Some(true) })
+                } else {
+                    if kind == L_CURLY {
+                        flags |= ItemFlags::FOREIGN;
+                    }
+                    None
+                }
             }
-            (After::Extern { .. }, L_CURLY) => {
-                flags |= ItemFlags::FOREIGN;
+            After::ExternFn { foreign } => {
+                if foreign && kind == IDENT {
+                    flags |= ItemFlags::FOREIGN;
+                }
                 None
             }
-            (After::Extern { rust }, FN_KW) => {
-                Some(After::ExternFn { foreign: rust != Some(true) })
-            }
-            (After::ExternFn { foreign: true }, IDENT) => {
-                flags |= ItemFlags::FOREIGN;
+            After::Static => {
+                if kind == MUT_KW && self.attr.is_none() {
+                    flags |= ItemFlags::UNSAFE;
+                }
                 None
             }
-            (After::Static, MUT_KW) if self.attr.is_none() => {
-                flags |= ItemFlags::UNSAFE;
-                None
+            After::Pound => {
+                if kind == L_BRACK && self.attr.is_none() {
+                    self.attr = Some(InAttr { depth: 1, heads: 0, head: Head::Expect });
+                }
+                (kind == BANG).then_some(After::Pound)
             }
-            (After::Pound, BANG) => Some(After::Pound),
-            // A `#[` inside an attribute's tokens is no attribute of the entry's.
-            (After::Pound, L_BRACK) if self.attr.is_none() => {
-                self.attr = Some(InAttr { depth: 1, heads: 0, head: Head::Expect });
-                None
-            }
-            (After::Nothing | After::Name { .. } | After::Bang { .. } | After::Extern { .. }
-            | After::ExternFn { .. } | After::Static | After::Pound, _) => None,
+            After::Nothing => None,
         };
         self.after = next.unwrap_or(if kind == IDENT {
             After::Name {

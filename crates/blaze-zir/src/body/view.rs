@@ -286,13 +286,13 @@ impl Lens {
 
     fn of(item_len: usize, expanded_len: usize) -> Lens {
         // An item's text and its expansions are each under 4 GiB: the lowering's ranges are
-        // `u32` pairs (asserted where it starts, `feed::run`).
+        // `u32` pairs, checked on entry to lowering.
         Lens { item_len: idx(item_len), expanded_len: idx(expanded_len) }
     }
 }
 
 fn idx(n: usize) -> u32 {
-    u32::try_from(n).expect("an item and its expansions are under 4 GiB")
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// A range of a lowering's record: of the item's own text, or past its length, of the text
@@ -583,12 +583,7 @@ impl<'b> ZirBodyView<'b> {
         &self,
         p: PathIdx,
     ) -> Result<Option<crate::body::mark_site::TextMark>, BadRow> {
-        use blaze_expand::origin_column::MARK;
-        let start = at("path_ranges", self.path_ranges, p.0)?.start;
-        let Ok(i) = self.mark_starts.binary_search(&start) else { return Ok(None) };
-        let bad = BadRow { column: "mark_bytes", tag: u16::MAX };
-        let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
-        crate::body::mark_site::TextMark::from_bytes(bytes).map(Some).ok_or(bad)
+        self.mark_at(at("path_ranges", self.path_ranges, p.0)?.start)
     }
 
     /// The mark of the word the expression `e` starts at, as [`ZirBodyView::mark_of_path`] for a
@@ -620,7 +615,7 @@ impl<'b> ZirBodyView<'b> {
         use blaze_expand::origin_column::MARK;
         let Ok(i) = self.mark_starts.binary_search(&start) else { return Ok(None) };
         let bad = BadRow { column: "mark_bytes", tag: u16::MAX };
-        let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
+        let bytes = self.mark_bytes.chunks_exact(MARK).nth(i).ok_or(bad)?;
         crate::body::mark_site::TextMark::from_bytes(bytes).map(Some).ok_or(bad)
     }
 
@@ -644,9 +639,10 @@ impl<'b> ZirBodyView<'b> {
         let mut out = guard(cap::Vec::with_capacity(past.saturating_sub(first)), alloc);
         for i in first..past {
             let bad = TextAt::Row(BadRow { column: "mark_bytes", tag: u16::MAX });
-            let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
+            let bytes = self.mark_bytes.chunks_exact(MARK).nth(i).ok_or(bad)?;
             let mark = crate::body::mark_site::TextMark::from_bytes(bytes).ok_or(bad)?;
-            out.push((self.mark_starts[i] - raw.start, mark));
+            let start = self.mark_starts.get(i).ok_or(bad)?.checked_sub(raw.start).ok_or(bad)?;
+            out.push((start, mark));
         }
         Ok(out.freeze())
     }
@@ -667,7 +663,7 @@ impl<'b> ZirBodyView<'b> {
         let mut out = guard(cap::Vec::<(u32, TextMark)>::with_capacity(self.mark_starts.len()), alloc);
         for (i, &start) in self.mark_starts.iter().enumerate() {
             let Some(rel) = start.checked_sub(item_len) else { continue };
-            let bytes = self.mark_bytes.get(i * MARK..(i + 1) * MARK).ok_or(bad)?;
+            let bytes = self.mark_bytes.chunks_exact(MARK).nth(i).ok_or(bad)?;
             let mark = TextMark::from_bytes(bytes).ok_or(bad)?;
             out.push((rel, mark));
         }
@@ -799,7 +795,9 @@ fn at<T: Copy>(column: &'static str, all: &[T], i: u32) -> Result<T, BadRow> {
 
 fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], BadRow> {
     let start = l.start as usize;
-    all.get(start..start + l.len as usize).ok_or(BadRow { column, tag: u16::MAX })
+    let bad = BadRow { column, tag: u16::MAX };
+    let end = start.checked_add(l.len as usize).ok_or(bad)?;
+    all.get(start..end).ok_or(bad)
 }
 
 impl<'b> ZirBodyView<'b> {
@@ -907,7 +905,7 @@ impl<'b> ZirBodyView<'b> {
         let bad = TextAt::Row(BadRow { column: "expansion_starts", tag: u16::MAX });
         let start = *self.expansion_starts.get(j as usize).ok_or(bad)? as usize;
         let end =
-            self.expansion_starts.get(j as usize + 1).map_or(self.expanded.len(), |e| *e as usize);
+            self.expansion_starts.get((j as usize).checked_add(1).ok_or(bad)?).map_or(self.expanded.len(), |e| *e as usize);
         let bytes = self.expanded.get(start..end).ok_or(bad)?;
         core::str::from_utf8(bytes).map_err(|_| bad)
     }
@@ -929,8 +927,8 @@ impl<'b> ZirBodyView<'b> {
         let held = self.expansion_starts.partition_point(|s| *s <= offset);
         let writer = held.checked_sub(1).filter(|w| *w < j as usize).ok_or(bad)?;
         Ok(CallAt::Expansion {
-            expansion: writer as u32,
-            start: offset - self.expansion_starts[writer],
+            expansion: u32::try_from(writer).map_err(|_| bad)?,
+            start: offset.checked_sub(*self.expansion_starts.get(writer).ok_or(bad)?).ok_or(bad)?,
         })
     }
 
@@ -970,11 +968,14 @@ impl<'b> ZirBodyView<'b> {
     }
 
     pub fn list(&self, word: usize) -> List {
-        List { start: self.head[word], len: self.head[word + 1] }
+        match self.head.get(word..) {
+            Some([start, len, ..]) => List { start: *start, len: *len },
+            Some([]) | Some([_]) | None => List::EMPTY,
+        }
     }
 
     pub fn head_opt(&self, word: usize) -> Option<u32> {
-        unopt(self.head[word])
+        unopt(*self.head.get(word)?)
     }
 
     /// A body's root expression and its parameters' patterns.
@@ -995,7 +996,8 @@ impl<'b> ZirBodyView<'b> {
     /// The item's visibility as written (`head::VIS`: a signature's; `Private` when none is
     /// written, and for a record with no item).
     pub fn vis(&self) -> Vis {
-        Vis::decode(self.head[head::VIS] as u16, self.head[head::VIS + 1])
+        let Ok(code) = u16::try_from(self.head[head::VIS]) else { return Vis::Private };
+        Vis::decode(code, self.head[head::VIS + 1])
     }
 
     /// Whether the item's own `cfg` turned it off.

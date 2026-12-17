@@ -325,7 +325,8 @@ impl PathAt {
     /// mark, and its `$crate` was refused as written outside an expansion.
     fn before(stream: &TokenStream<'_>, open: u32) -> PathAt {
         let tokens = stream.tokens();
-        let invisible = |i: usize| matches!(tokens[i].kind, TokenKind::Open(blaze_expand::Delim::Invisible) | TokenKind::Close(blaze_expand::Delim::Invisible));
+        let kind = |i: usize| tokens.get(i).map(|t| t.kind);
+        let invisible = |i| matches!(kind(i), Some(TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)));
         // The token before `i` that is no invisible delimiter.
         let prev = |mut i: usize| -> Option<usize> {
             while i > 0 {
@@ -336,12 +337,12 @@ impl PathAt {
             }
             None
         };
-        let colon = |i: usize| matches!(tokens[i].kind, TokenKind::Punct { char: ':', .. });
+        let colon = |i: usize| matches!(kind(i), Some(TokenKind::Punct { char: ':', .. }));
         // From the `!`; each step moves to an earlier token, so the walk ends.
-        let mut at = (open as usize).saturating_sub(1).min(tokens.len());
+        let mut at = usize::try_from(open).unwrap_or(tokens.len()).saturating_sub(1).min(tokens.len());
         let mut first = None;
         while let Some(word) = prev(at) {
-            if !matches!(tokens[word].kind, TokenKind::Ident { .. }) {
+            if !matches!(kind(word), Some(TokenKind::Ident { .. })) {
                 break;
             }
             first = Some(word);
@@ -457,6 +458,24 @@ enum Refused<'a> {
     Failed(Failure<'a>),
 }
 
+// TokenStream::copy_in indexes each source token directly. Validate the whole
+// range (including any delimiters) before stripping or copying any of it.
+fn token_range(
+    stream: &TokenStream<'_>, start: u32, end: u32, strip: bool,
+) -> Option<core::ops::Range<usize>> {
+    let start = usize::try_from(start).ok()?;
+    let end = usize::try_from(end).ok()?;
+    let tokens = stream.tokens().get(start..end)?;
+    if strip {
+        if tokens.len() < 2 {
+            return None;
+        }
+        Some(start + 1..end - 1)
+    } else {
+        Some(start..end)
+    }
+}
+
 impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     /// Resolving by last name over blaze-expand's builtins and `rules` ([`Lists`]).
     pub fn new(rules: &'d [(&'d str, Prepared<'d>)], builtin_at: DefAt, cx: C, alloc: Alloc<'a>) -> Self {
@@ -493,7 +512,8 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
 
     /// Joins an expansion's reads to the body's list, or names the bound it would pass.
     fn join_reads(&mut self, reads: &Reads<'_>) -> Result<(), ReadLimit> {
-        if self.reads.list().len() + reads.list().len() > self.read_cap as usize {
+        if self.reads.list().len().checked_add(reads.list().len())
+            .and_then(|n| u32::try_from(n).ok()).is_none_or(|n| n > self.read_cap) {
             return Err(ReadLimit::Cap(self.read_cap));
         }
         self.reads.extend(reads).map_err(ReadLimit::Table)
@@ -554,20 +574,8 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     /// from an earlier body expansion and seals them with that expansion's key.
     fn expanded_slice(&self, expansion: u32, start: u32, end: u32, strip_delims: bool) -> Result<TokenStream<'a>, Refused<'a>> {
         let (key, tokens) =
-            self.buffers.expansions.get(expansion as usize).ok_or(Refused::Failed(Failure::NoExpansion { expansion }))?;
-        let (s, e) = (
-            usize::try_from(start).map_err(|_| Refused::Failed(Failure::NoDelimiters))?,
-            usize::try_from(end).map_err(|_| Refused::Failed(Failure::NoDelimiters))?,
-        );
-        let range = match strip_delims {
-            true => {
-                if e < s.saturating_add(2) {
-                    return Err(Refused::Failed(Failure::NoDelimiters));
-                }
-                s + 1..e - 1
-            }
-            false => s..e,
-        };
+            usize::try_from(expansion).ok().and_then(|i| self.buffers.expansions.get(i)).ok_or(Refused::Failed(Failure::NoExpansion { expansion }))?;
+        let range = token_range(tokens, start, end, strip_delims).ok_or(Refused::Failed(Failure::NoDelimiters))?;
         let mut copy = tokens.copy_in(range, self.alloc).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
         copy.seal(*key);
         Ok(copy)
@@ -607,7 +615,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             // A call an expansion wrote: its path's mark from its first word, and the written
             // call it came from (`BodyCall::written`), where a call-site path is read.
             CallInput::Expanded { expansion, start, .. } => {
-                let at = self.buffers.expansions.get(expansion as usize).map_or(PathAt::default(), |(_, tokens)| PathAt::before(tokens, start));
+                let at = usize::try_from(expansion).ok().and_then(|i| self.buffers.expansions.get(i)).map_or(PathAt::default(), |(_, tokens)| PathAt::before(tokens, start));
                 PathAt { written: Some(call.written), ..at }
             }
         }
@@ -644,14 +652,9 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     .ok()
                     .and_then(|i| self.buffers.expansions.get(i))
                     .ok_or(Refused::Failed(Failure::NoExpansion { expansion }))?;
-                let (s, e) = (
-                    usize::try_from(start).map_err(|_| Refused::Failed(Failure::NoDelimiters))?,
-                    usize::try_from(end).map_err(|_| Refused::Failed(Failure::NoDelimiters))?,
-                );
-                if e < s.saturating_add(2) {
-                    return Err(Refused::Failed(Failure::NoDelimiters));
-                }
-                let mut copy = tokens.copy_in(s + 1..e - 1, self.alloc).map_err(|err| Refused::Failed(Failure::Stream(err)))?;
+                let range = token_range(tokens, start, end, true).ok_or(Refused::Failed(Failure::NoDelimiters))?;
+                let s = range.start - 1;
+                let mut copy = tokens.copy_in(range, self.alloc).map_err(|err| Refused::Failed(Failure::Stream(err)))?;
                 let site = CallSite::before_open(tokens, s, &mut copy, edition).map_err(|err| Refused::Failed(Failure::Stream(err)))?;
                 copy.seal(*key);
                 Ok((copy, site))
@@ -681,7 +684,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
         let mark = if depth == 0 { scope.call.path_mark.or(at.mark) } else { at.mark };
         let local = local_index(path, mark, scope.call.locals);
         let resolved = match local {
-            Some(i) => Resolved::Def(self.local(scope.call.locals[i], edition)?),
+            Some(i) => Resolved::Def(self.local(*scope.call.locals.get(i).ok_or(Refused::Unknown(NoMacro::NotListed))?, edition)?),
             None => {
                 // Resolve each path at its own site. The enclosing expansion
                 // stays available to eager children of absolute calls.
@@ -737,16 +740,16 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 if n.kind != NestedKind::FnLike {
                     return Err(Refused::Failed(Failure::EagerNotFnLike { kind: n.kind }));
                 }
-                let path_start = usize::try_from(n.path.start).unwrap_or(0);
-                let path_end = usize::try_from(n.path.end).unwrap_or(0);
+                let path = token_range(&current.input, n.path.start, n.path.end, false)
+                    .filter(|path| !path.is_empty()).ok_or(Refused::Unknown(NoMacro::NotAPath))?;
+                let (path_start, path_end) = (path.start, path.end);
                 let mut child_path = string(alloc);
                 with alloc = alloc { push_path_text(&current.input, path_start, path_end, &mut child_path) };
-                let inner = n.inner();
-                let inner_start = usize::try_from(inner.start).unwrap_or(0);
-                let inner_end = usize::try_from(inner.end).unwrap_or(0);
+                let inner = token_range(&current.input, n.args.start, n.args.end, true)
+                    .ok_or(Refused::Failed(Failure::NoDelimiters))?;
                 let mut args = current
                     .input
-                    .copy_in(inner_start..inner_end, self.alloc)
+                    .copy_in(inner, self.alloc)
                     .map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 let child_site = CallSite::from_path(&current.input, path_start..path_end, &mut args, edition)
                     .map_err(|e| Refused::Failed(Failure::Stream(e)))?;
@@ -866,7 +869,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                         return Ok((key, tokens, non_local, current.local));
                     }
                 }
-                Ok(Expanded::NeedsExpanded(nested)) if current.answers.is_empty() && current.depth < EAGER_DEPTH => {
+                Ok(Expanded::NeedsExpanded(nested)) if !nested.is_empty() && current.answers.is_empty() && current.depth < EAGER_DEPTH => {
                     current.pending = nested;
                 }
                 Ok(Expanded::NeedsExpanded(_)) => return Err(Refused::Failed(Failure::EagerAgain { depth: current.depth })),
@@ -915,12 +918,12 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                 (Place::Number(value), true) => {
                     use core::fmt::Write;
                     let mut text = FixedString::<13>::new();
-                    write!(text, "{value}u32").expect("ten decimal digits and the u32 suffix fit");
+                    write!(text, "{value}u32")
+                        .map_err(|_| Refused::Failed(Failure::Stream(StreamError::TooLarge { table: blaze_expand::Table::Text })))?;
                     let kind = TokenKind::Literal { kind: LitKind::Integer, suffix_len: 3, spacing: Spacing::Alone };
                     out.push(kind, text.as_str(), ctx).map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 }
                 (Place::Text(value), false) => {
-                    use core::fmt::Write;
                     // `TokenStream` stores the unquoted body of `LitKind::Str` and wraps it in
                     // `"` quotes on print (matching `blaze_expand::builtin::push_str_literal`).
                     let mut text = string(self.alloc);
@@ -934,7 +937,9 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                                 '\t' => text.push_str("\\t"),
                                 '\0' => text.push_str("\\0"),
                                 c if c.is_control() => {
-                                    write!(text, "\\u{{{:x}}}", u32::from(c)).expect("write escaped control character");
+                                    for escaped in c.escape_unicode() {
+                                        text.push(escaped);
+                                    }
                                 }
                                 c => text.push(c),
                             }
@@ -1074,7 +1079,7 @@ struct EagerCall {
 /// `lo..hi` of `stream` without the invisible groups around all of it.
 fn peeled(stream: &TokenStream<'_>, mut lo: usize, mut hi: usize) -> (usize, usize) {
     let tokens = stream.tokens();
-    while hi >= lo + 2
+    while hi.saturating_sub(lo) >= 2
         && tokens.get(lo).is_some_and(|t| t.kind == TokenKind::Open(Delim::Invisible))
         && stream.close_of(lo) == Some(hi - 1)
     {

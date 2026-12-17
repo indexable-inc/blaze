@@ -15,7 +15,7 @@ use crate::{MacroPlace, RangeU32, ZirFile, ZirInst, ZirTag, ZirView, inst_flags}
 use super::expand::{BodyCall, BodyOut, EXPANSION_BUDGET, EXPANSION_DEPTH, Expand, Expansion, LocalMacro};
 use super::form::Why;
 use super::machine::{Machine, Mode};
-use super::{Cfg, Need, ValueNames, ZirBody};
+use super::{Cfg, Need, ValueNames, ZirBody, valid_word};
 
 /// Where the feed is in the lexer's tokens.
 struct Cursor<'l, 't> {
@@ -26,30 +26,34 @@ struct Cursor<'l, 't> {
 }
 
 impl Cursor<'_, '_> {
-    fn len(&self, at: usize) -> u32 {
-        u32::try_from(self.lexed.text_len(at)).expect("a token of an item under 4 GiB")
+    fn advance(&mut self) -> Option<()> {
+        if self.pos >= self.lexed.len() {
+            return None;
+        }
+        let len = u32::try_from(self.lexed.text_len(self.pos)).ok()?;
+        self.offset = self.offset.checked_add(len)?;
+        self.pos += 1;
+        Some(())
     }
 
-    fn skip_trivia(&mut self) {
+    fn skip_trivia(&mut self) -> Option<()> {
         while self.pos < self.lexed.len() && self.lexed.kind(self.pos).is_trivia() {
-            self.offset += self.len(self.pos);
-            self.pos += 1;
+            self.advance()?;
         }
+        Some(())
     }
 
     /// Takes `n` input tokens (a composite token is several, joint): their range.
-    fn take(&mut self, n: u32) -> Range {
-        self.skip_trivia();
+    fn take(&mut self, n: u32) -> Option<Range> {
+        self.skip_trivia()?;
         let start = self.offset;
         for i in 0..n {
             if i > 0 {
-                self.skip_trivia();
+                self.skip_trivia()?;
             }
-            assert!(self.pos < self.lexed.len(), "the parser took a token past the lexer's last");
-            self.offset += self.len(self.pos);
-            self.pos += 1;
+            self.advance()?;
         }
-        Range::new(self.base + start, self.base + self.offset)
+        Range::new(start, self.offset).checked_shifted(self.base)
     }
 }
 
@@ -62,7 +66,6 @@ pub(crate) fn feed(m: &mut Machine<'_, '_, '_, '_>, lexed: &LexedStr<'_>, output
 
 /// The lexer's tokens of `lexed` from its first, their ranges shifted by `base`.
 fn lexed_toks<'l, 't, 's>(lexed: &'l LexedStr<'t>, base: u32) -> Toks<'l, 't, 's> {
-    assert!(u32::try_from(lexed.as_str().len()).is_ok(), "an item of over 4 GiB: ranges are u32 pairs");
     Toks::Lexed(Cursor { lexed, pos: 0, offset: 0, base })
 }
 
@@ -113,35 +116,23 @@ enum Toks<'l, 't, 'a> {
 }
 
 impl Toks<'_, '_, '_> {
-    fn take(&mut self, n: u32) -> Range {
+    fn take(&mut self, n: u32) -> Option<Range> {
         match self {
             Toks::Lexed(cursor) => cursor.take(n),
-            Toks::Supplied { ranges, pos } => take_words(ranges, pos, n),
-            Toks::Words { ranges, pos } => take_words(ranges, pos, n),
-            Toks::Input { ranges, pos, end } => {
-                let n = n as usize;
-                assert!(*pos + n <= ranges.len(), "the parser took a token past the lexer's last");
-                let range = match n {
-                    0 => ranges.get(*pos).map_or(Range::new(*end, *end), |r| Range::new(r.start, r.start)),
-                    _ => Range::new(ranges[*pos].start, ranges[*pos + n - 1].end),
-                };
-                *pos += n;
-                range
-            }
+            Toks::Supplied { ranges, pos } => take_words(ranges, pos, n, 0),
+            Toks::Words { ranges, pos } => take_words(ranges, pos, n, 0),
+            Toks::Input { ranges, pos, end } => take_words(ranges, pos, n, *end),
             Toks::Zir(cursor) => cursor.take(n),
         }
     }
 }
 
-fn take_words(ranges: &[Range], pos: &mut usize, n: u32) -> Range {
-    let n = n as usize;
-    assert!(*pos + n <= ranges.len(), "the parser took a word past an expansion's last");
-    let range = match n {
-        0 => ranges.get(*pos).map_or(Range::new(0, 0), |r| Range::new(r.start, r.start)),
-        _ => Range::new(ranges[*pos].start, ranges[*pos + n - 1].end),
-    };
-    *pos += n;
-    range
+fn take_words(ranges: &[Range], pos: &mut usize, n: u32, end: u32) -> Option<Range> {
+    let next = pos.checked_add(usize::try_from(n).ok()?)?;
+    let words = ranges.get(*pos..next)?;
+    let start = ranges.get(*pos).map_or(end, |r| r.start);
+    *pos = next;
+    Some(Range::new(start, words.last().map_or(start, |r| r.end)))
 }
 
 struct Level<'l, 't, 'a> {
@@ -160,7 +151,10 @@ fn run<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, mut toks: Toks<'_, 
     run_events(m, expand, |m| {
         let Some((step, next)) = output.step(at) else { return false };
         at = next;
-        apply(m, step, &mut toks);
+        if apply(m, step, &mut toks).is_none() {
+            m.parse_error();
+            return false;
+        }
         true
     });
 }
@@ -196,7 +190,10 @@ fn run_events<'s>(
                 continue;
             };
             *at = next;
-            apply(m, step, toks);
+            if apply(m, step, toks).is_none() {
+                m.parse_error();
+                return;
+            }
         } else if !base(m) {
             break;
         }
@@ -210,7 +207,7 @@ fn run_events<'s>(
             m.unexpanded(request, Why::Kind);
             continue;
         };
-        if levels.len() >= EXPANSION_DEPTH as usize {
+        if u32::try_from(levels.len()).unwrap_or(u32::MAX) >= EXPANSION_DEPTH {
             m.unexpanded(request, Why::TooDeep);
             continue;
         }
@@ -226,8 +223,13 @@ fn run_events<'s>(
             let added = m.local_macro(locals.len(), &generated, &starts, &bytes);
             with alloc = scratch { locals.push(added) };
         }
+        let Some(path) = request.path_range.get(m.text()) else {
+            m.return_cfg(cfg);
+            m.unexpanded(request, Why::ExpansionFailed);
+            continue;
+        };
         let call = BodyCall {
-            path: request.path_range.of(m.text()),
+            path,
             path_mark: m.mark_at(request.path_range.start),
             input: m.call_input(&request),
             input_marks: m.input_marks(&request),
@@ -243,7 +245,23 @@ fn run_events<'s>(
         m.return_cfg(cfg);
         match expansion {
             Expansion::Expanded => {
+                let words = &out.words.parser.words;
+                let Some(real) = words.len().checked_sub(Tokens::PAD) else {
+                    m.unexpanded(request, Why::ExpansionFailed);
+                    continue;
+                };
+                if real != out.words.words.len()
+                    || !words.get(real..).is_some_and(|pad| pad.iter().all(|&word| word == Tokens::EOF_WORD))
+                    || !words.iter().take(real).copied().all(valid_word)
+                {
+                    m.unexpanded(request, Why::ExpansionFailed);
+                    continue;
+                }
                 let mut ranges = m.append_expansion(&request, local, &out);
+                if ranges.len() != out.words.words.len() {
+                    m.unexpanded(request, Why::ExpansionFailed);
+                    continue;
+                }
                 if request.fragment == blaze_expand::Fragment::Expr && out.non_local {
                     strip_trailing_expr_semis(&mut out.words.parser, &mut ranges);
                 }
@@ -363,33 +381,36 @@ fn strip_trailing_expr_semis(parser: &mut blaze_expand::ParserWords<'_>, ranges:
 }
 
 /// One step to the machine.
-fn apply(m: &mut Machine<'_, '_, '_, '_>, step: OutlineStep<'_>, at: &mut Toks<'_, '_, '_>) {
+fn apply(m: &mut Machine<'_, '_, '_, '_>, step: OutlineStep<'_>, at: &mut Toks<'_, '_, '_>) -> Option<()> {
     match step {
         OutlineStep::Step(Step::Token { kind, n_input_tokens }) => {
-            let range = at.take(u32::from(n_input_tokens));
+            let range = at.take(u32::from(n_input_tokens))?;
+            range.get(m.text())?;
             m.token(kind, range);
         }
         // `x.0.1`: one float token, split into the inner field's name, the inner field's
         // exit, the dot and, past a second field, the outer field's name and exit.
         OutlineStep::Step(Step::FloatSplit { ends_in_dot }) => {
-            let whole = at.take(1);
-            float_split(m, whole, ends_in_dot);
+            let whole = at.take(1)?;
+            float_split(m, whole, ends_in_dot)?;
         }
         OutlineStep::Step(Step::Enter { kind }) => m.enter(kind),
         OutlineStep::Step(Step::Exit) => m.exit(),
         OutlineStep::Step(Step::Error { .. }) => m.parse_error(),
         OutlineStep::Lazy { kind, n_input_tokens } => {
-            let range = at.take(n_input_tokens);
+            let range = at.take(n_input_tokens)?;
+            range.get(m.text())?;
             m.lazy(kind, range);
         }
     }
+    Some(())
 }
 
-fn float_split(m: &mut Machine<'_, '_, '_, '_>, whole: Range, ends_in_dot: bool) {
-    let text = whole.of(m.text());
-    let left = text.find('.').map_or(text.len(), |i| i) as u32;
-    let dot_start = whole.start + left;
-    let dot = Range::new(dot_start, dot_start + u32::from(dot_start < whole.end));
+fn float_split(m: &mut Machine<'_, '_, '_, '_>, whole: Range, ends_in_dot: bool) -> Option<()> {
+    let text = whole.get(m.text())?;
+    let left = u32::try_from(text.find('.')?).ok()?;
+    let dot_start = whole.start.checked_add(left)?;
+    let dot = Range::new(dot_start, dot_start.checked_add(1)?);
     m.enter(SyntaxKind::NAME_REF);
     m.token(SyntaxKind::INT_NUMBER, Range::new(whole.start, dot.start));
     m.exit();
@@ -401,6 +422,7 @@ fn float_split(m: &mut Machine<'_, '_, '_, '_>, whole: Range, ends_in_dot: bool)
         m.exit();
         m.exit();
     }
+    Some(())
 }
 
 /// Positions in the raw token column, rebased to the outer item, including when
@@ -414,12 +436,13 @@ struct ZirTokens<'z> {
 }
 
 impl ZirTokens<'_> {
-    fn take(&mut self, n: u32) -> Range {
-        let next = self.at + n as usize;
+    fn take(&mut self, n: u32) -> Option<Range> {
+        let next = self.at.checked_add(usize::try_from(n).ok()?)?;
+        let words = self.ranges.get(self.at..next)?;
         let start = self.ranges.get(self.at).map_or(self.end, |r| r.start);
-        let end = if n == 0 { start } else { self.ranges[next - 1].end };
+        let end = words.last().map_or(start, |r| r.end);
         self.at = next;
-        Range::new(start - self.base, end - self.base)
+        Some(Range::new(start.checked_sub(self.base)?, end.checked_sub(self.base)?))
     }
 }
 
@@ -446,44 +469,56 @@ struct ZirFeed<'z, 's> {
     replay: Option<Replay<'z>>,
 }
 
+fn instruction_kind(data: u64) -> Option<SyntaxKind> {
+    let kind = u16::try_from(data & 0xffff).ok()?;
+    (kind < u16::from(SyntaxKind::__LAST)).then(|| SyntaxKind::from(kind))
+}
+
 impl<'z> ZirFeed<'z, '_> {
-    fn tokens(&self, range: RangeU32) -> ZirTokens<'z> {
-        let ranges = &self.zir.token_ranges[range.as_range()];
+    fn tokens(&self, range: RangeU32) -> Option<ZirTokens<'z>> {
+        let ranges = self.zir.token_ranges.get(range.as_range())?;
         let end = ranges.last().map_or_else(
             || self.zir.token_ranges.get(range.start as usize).map_or(self.zir.source_len, |r| r.start),
             |r| r.end,
         );
-        ZirTokens { ranges, raw: &self.zir.raw_tokens[range.as_range()], at: 0, base: self.base, end }
+        Some(ZirTokens { ranges, raw: self.zir.raw_tokens.get(range.as_range())?, at: 0, base: self.base, end })
     }
 
-    fn step(&mut self, m: &mut Machine<'_, '_, '_, '_>) -> bool {
+    fn step(&mut self, m: &mut Machine<'_, '_, '_, '_>) -> Option<bool> {
         match self.replay.as_mut() {
             Some(Replay::Opaque { events, tokens }) => {
                 if let Some(&word) = events.next() {
-                    match OpaqueEvent::decode(word).expect("checked opaque parser event") {
+                    match OpaqueEvent::decode(word)? {
                         OpaqueEvent::Enter(kind) => m.enter(kind),
-                        OpaqueEvent::Token(kind, width) => m.token(kind, tokens.take(u32::from(width))),
+                        OpaqueEvent::Token(kind, width) => {
+                            let range = tokens.take(u32::from(width))?;
+                            range.get(m.text())?;
+                            m.token(kind, range);
+                        }
                         OpaqueEvent::RawRun(len) => {
                             for _ in 0..len {
-                                let kind = parser::word_kind(tokens.raw[tokens.at]);
-                                m.token(kind, tokens.take(1));
+                                let raw = *tokens.raw.get(tokens.at)?;
+                                if !valid_word(raw) { return None; }
+                                let range = tokens.take(1)?;
+                                range.get(m.text())?;
+                                m.token(parser::word_kind(raw), range);
                             }
                         }
                         OpaqueEvent::Exit => m.exit(),
-                        OpaqueEvent::FloatSplit(ends_in_dot) => float_split(m, tokens.take(1), ends_in_dot),
+                        OpaqueEvent::FloatSplit(ends_in_dot) => float_split(m, tokens.take(1)?, ends_in_dot)?,
                         OpaqueEvent::Error => m.parse_error(),
                     }
                 } else {
                     self.replay = None;
                     m.exit();
                 }
-                return true;
+                return Some(true);
             }
             Some(Replay::Lazy { output, at, tokens }) => {
                 if let Some((step, next)) = output.step(*at) {
                     *at = next;
-                    apply(m, step, tokens);
-                    return true;
+                    apply(m, step, tokens)?;
+                    return Some(true);
                 }
                 if let Toks::Zir(tokens) = tokens {
                     if tokens.at != tokens.ranges.len() {
@@ -498,70 +533,85 @@ impl<'z> ZirFeed<'z, '_> {
         if self.closes.last().is_some_and(|close| close.at == self.at) {
             self.closes.pop();
             m.exit();
-            return true;
+            return Some(true);
         }
         if self.at == self.end {
-            debug_assert!(self.closes.is_empty());
-            return false;
+            return self.closes.is_empty().then_some(false);
         }
         let inst = self.at;
-        self.at += 1;
-        let tag = self.zir.tags[inst];
-        let data = self.zir.data[inst];
-        let span = self.zir.inst_tokens[inst];
+        self.at = self.at.checked_add(1)?;
+        let tag = *self.zir.tags.get(inst)?;
+        let data = *self.zir.data.get(inst)?;
+        let span = *self.zir.inst_tokens.get(inst)?;
         if tag == ZirTag::MacroCall as u8 {
-            let call = self.zir.macro_call(ZirInst(inst as u32)).expect("checked macro payload");
+            let call = self.zir.macro_call(ZirInst(u32::try_from(inst).ok()?))?;
             let kind = match call.place {
                 MacroPlace::Attribute | MacroPlace::Derive => SyntaxKind::ATTR,
                 MacroPlace::Item | MacroPlace::Statement | MacroPlace::Expression
                 | MacroPlace::Pattern | MacroPlace::Type => SyntaxKind::MACRO_CALL,
             };
-            let events = self.zir.macro_events(inst).expect("checked macro parser events").iter();
+            let events = self.zir.macro_events(inst)?.iter();
             m.enter(kind);
-            self.replay = Some(Replay::Opaque { events, tokens: self.tokens(span) });
-            return true;
+            self.replay = Some(Replay::Opaque { events, tokens: self.tokens(span)? });
+            return Some(true);
         }
 
-        let kind = SyntaxKind::from(data as u16);
-        if self.zir.flags[inst] & inst_flags::TOKEN != 0 {
-            let range = self.tokens(span).take(span.len());
+        let kind = instruction_kind(data)?;
+        let width = span.end.checked_sub(span.start)?;
+        if *self.zir.flags.get(inst)? & inst_flags::TOKEN != 0 {
+            let range = self.tokens(span)?.take(width)?;
+            range.get(m.text())?;
             if data & FLOAT_SPLIT == 0 {
                 m.token(kind, range);
             } else {
                 let ends_in_dot = data & ENDS_IN_DOT != 0;
                 for _ in 0..if ends_in_dot { 1 } else { 2 } {
-                    assert_eq!(self.closes.pop(), Some(Close { at: self.at, token_end: span.end, kind: SyntaxKind::FIELD_EXPR }),
-                        "a split ends its own field nodes");
+                    let expected = Close { at: self.at, token_end: span.end, kind: SyntaxKind::FIELD_EXPR };
+                    if self.closes.pop() != Some(expected) { return None; }
                 }
-                float_split(m, range, ends_in_dot);
+                float_split(m, range, ends_in_dot)?;
             }
         } else if data & PARSE_ERROR != 0 {
             m.parse_error();
         } else {
-            let end = inst + (data >> 32) as usize;
+            let end = inst.checked_add(usize::try_from(data >> 32).ok()?)?;
+            if end < self.at || end > self.end { return None; }
             if tag == ZirTag::LazyBody as u8 {
                 self.at = end;
-                let mut tokens = self.tokens(span);
-                if self.mode == Mode::Signature || self.zir.inst_item[inst] != self.item {
-                    m.lazy(kind, tokens.take(span.len()));
+                let mut tokens = self.tokens(span)?;
+                if self.mode == Mode::Signature || *self.zir.inst_item.get(inst)? != self.item {
+                    let range = tokens.take(width)?;
+                    range.get(m.text())?;
+                    m.lazy(kind, range);
                 } else {
                     let scratch = m.scratch_allocator();
+                    if kind != SyntaxKind::BLOCK_EXPR
+                        || !tokens.raw.iter().copied().all(valid_word)
+                        || parser::word_kind(*tokens.raw.first()?) != SyntaxKind::L_CURLY
+                        || parser::word_kind(*tokens.raw.last()?) != SyntaxKind::R_CURLY
+                    {
+                        return None;
+                    }
+                    let capacity = tokens.raw.len().checked_add(Tokens::PAD)?;
+                    core::alloc::Layout::array::<u32>(capacity).ok()?;
                     let words = with alloc = scratch {
-                        let mut words = guard(Vec::<u32>::with_capacity(span.len() as usize + Tokens::PAD), scratch);
-                        words.extend_from_slice(&self.zir.raw_tokens[span.as_range()]);
+                        let mut words = guard(Vec::<u32>::with_capacity(capacity), scratch);
+                        words.extend_from_slice(tokens.raw);
                         words.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
                         words
                     };
                     let input = Tokens::new(&words, true)
                         .with_extensions(self.zir.extensions)
                         .with_verification(m.verification());
-                    let output = Reparser::for_node(kind, None, None).expect("a deferred block has a parser").parse(input);
+                    let output = Reparser::for_node(kind, None, None)?.parse(input);
                     self.replay = Some(Replay::Lazy { output, at: 0, tokens: Toks::Zir(tokens) });
                 }
             } else if kind == SyntaxKind::TOKEN_TREE && end == self.at && !span.is_empty() {
                 // The writer omits the children of macro definitions' token trees.
                 // The machine consumes these as one skipped node holding the raw span.
-                m.lazy(kind, self.tokens(span).take(span.len()));
+                let range = self.tokens(span)?.take(width)?;
+                range.get(m.text())?;
+                m.lazy(kind, range);
             } else {
                 with alloc = self.closes.alloc() {
                     self.closes.push(Close { at: end, token_end: span.end, kind });
@@ -569,7 +619,7 @@ impl<'z> ZirFeed<'z, '_> {
                 m.enter(kind);
             }
         }
-        true
+        Some(true)
     }
 }
 
@@ -578,17 +628,18 @@ impl<'z> ZirFeed<'z, '_> {
 /// token ownership and implicit float exits, with scratch only for this item.
 fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut Vec<Close>) -> bool using alloc: Alloc<'_> {
     let mut at = start;
-    let mut token = zir.inst_tokens[start].start;
-    let last = zir.inst_tokens[start].end;
+    let Some(root) = zir.inst_tokens.get(start) else { return false };
+    let mut token = root.start;
+    let last = root.end;
     while at < end {
         while let Some(close) = ends.last() {
             if close.at > at { break; }
             if close.at != at || close.token_end != token { return false; }
             ends.pop();
         }
-        let tag = zir.tags[at];
-        let tokens = zir.inst_tokens[at];
-        let data = zir.data[at];
+        let (Some(&tag), Some(&tokens), Some(&data)) = (
+            zir.tags.get(at), zir.inst_tokens.get(at), zir.data.get(at),
+        ) else { return false };
         let limit = ends.last().map_or(end, |close| close.at);
         let token_limit = ends.last().map_or(last, |close| close.token_end);
         if tokens.start != token || tokens.end < token || tokens.end > token_limit {
@@ -607,11 +658,11 @@ fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut Vec<
                 }
             }
         } else if data & PARSE_ERROR == 0 {
-            let size = (data >> 32) as usize;
+            let Ok(size) = usize::try_from(data >> 32) else { return false };
             let Some(close) = (at - 1).checked_add(size).filter(|&close| close >= at && close <= limit) else {
                 return false;
             };
-            let kind = SyntaxKind::from(data as u16);
+            let Some(kind) = instruction_kind(data) else { return false };
             if tag == ZirTag::LazyBody as u8 || (kind == SyntaxKind::TOKEN_TREE && close == at) {
                 token = tokens.end;
                 at = close;
@@ -627,14 +678,23 @@ fn valid_item_events(zir: ZirView<'_>, start: usize, end: usize, ends: &mut Vec<
 fn feed_zir_item(
     m: &mut Machine<'_, '_, '_, '_>, zir: ZirView<'_>, item: usize, mode: Mode, expand: Option<&mut dyn Expand>,
 ) {
-    let start = zir.item_sig_range[item].start as usize;
-    let size = if zir.tags[start] == ZirTag::MacroCall as u8 {
-        1
-    } else {
-        // The root extent also includes any tokens after a nested body range.
-        (zir.data[start] >> 32) as usize
+    let (Some(sig), Some(&base), Ok(item)) = (
+        zir.item_sig_range.get(item), zir.item_file_starts.get(item), u32::try_from(item),
+    ) else {
+        m.parse_error();
+        return;
     };
-    let end = start + size;
+    let start = sig.start as usize;
+    // The root extent also includes any tokens after a nested body range.
+    let size = if zir.tags.get(start) == Some(&(ZirTag::MacroCall as u8)) {
+        Some(1)
+    } else {
+        zir.data.get(start).and_then(|&data| usize::try_from(data >> 32).ok())
+    };
+    let Some(end) = size.and_then(|size| start.checked_add(size)).filter(|&end| end > start && end <= zir.tags.len()) else {
+        m.parse_error();
+        return;
+    };
     let scratch = m.scratch_allocator();
     let mut ends = vector::<Close>(scratch);
     let valid = with alloc = scratch { valid_item_events(zir, start, end, &mut ends) };
@@ -645,12 +705,18 @@ fn feed_zir_item(
     // Reuse the preflight's stack as the replay stack.
     ends.clear();
     let mut cursor = ZirFeed {
-        zir, base: zir.item_file_starts[item], item: item as u32, at: start, end, mode,
+        zir, base, item, at: start, end, mode,
         closes: ends,
         replay: None,
     };
     m.expanding = expand.is_some();
-    run_events(m, expand, |m| cursor.step(m));
+    run_events(m, expand, |m| match cursor.step(m) {
+        Some(progress) => progress,
+        None => {
+            m.parse_error();
+            false
+        }
+    });
     m.expanding = false;
 }
 
@@ -701,19 +767,33 @@ impl<'z> ZirView<'z> {
         self, item: usize, mode: Mode, cfg: &'c mut dyn Cfg, values: Option<&'c mut dyn ValueNames>,
         expand: Option<&mut dyn Expand>, origins: Option<OriginsRef<'_>>, alloc: Alloc<'a>,
     ) -> Result<ZirBody<'a, 'z>, Need<'a>> {
-        let text = self.item_source_text(item).expect("item indexes the ZIR directory");
+        let source = self.item_tokens.get(item)
+            .filter(|tokens| tokens.start <= tokens.end)
+            .and_then(|_| self.item_source_range(item))
+            .and_then(|range| {
+                let text = core::str::from_utf8(self.strings.get(range.as_range())?).ok()?;
+                Some((range, text))
+            });
         let edition = match self.edition {
             parser::Edition::Edition2015 => super::Edition::E2015,
             parser::Edition::Edition2018 => super::Edition::E2018,
             parser::Edition::Edition2021 => super::Edition::E2021,
             parser::Edition::Edition2024 => super::Edition::E2024,
         };
+        let Some((range, text)) = source else {
+            let mut m = Machine::new("", mode, edition, cfg, values, alloc);
+            m.parse_error();
+            return m.finish();
+        };
         let mut m = Machine::new(text, mode, edition, cfg, values, alloc);
         // The item slice has lost the file's leading attributes. Replay the
         // same grammar that produced the slab, including in nested expansions.
-        m.out.head[super::view::head::VERIFICATION] = u32::from(self.verification.is_enabled());
+        let Some(verification) = m.out.head.get_mut(super::view::head::VERIFICATION) else {
+            m.parse_error();
+            return m.finish();
+        };
+        *verification = u32::from(self.verification.is_enabled());
         if let Some(origins) = origins {
-            let range = self.item_source_range(item).expect("item indexes the ZIR directory");
             m.mark_item_words(super::mark_site::marks_in(origins, range.start, range.end));
         }
         feed_zir_item(&mut m, self, item, mode, expand);

@@ -153,6 +153,7 @@ impl CheckedReprArgs {
     }
 
     pub fn merge_str(&mut self, args: &str) -> Result<(), ReprArgError> {
+        u32::try_from(args.len()).map_err(|_| ReprArgError::MalformedList)?;
         self.merge_tokens(words(args))
     }
 
@@ -169,7 +170,12 @@ impl CheckedReprArgs {
 
     pub fn parse_str_lossy(args: &str) -> Self {
         let mut out = Self::default();
-        out.collect_hints(words(args));
+        if u32::try_from(args.len()).is_err() {
+            out.flags |= repr_flags::OTHER;
+            out.first_error = Some(ReprArgError::MalformedList);
+        } else {
+            out.collect_hints(words(args));
+        }
         out
     }
 
@@ -274,20 +280,23 @@ fn walk<'a>(tokens: impl Iterator<Item = &'a str>, mut visit: impl FnMut(Result<
     // A valid hint takes at most four tokens. Saturate at five, still
     // walking nested groups so commas in an unknown hint cannot leak facts.
     let mut arg = [""; 5];
+    let parse = |arg: &[&str], len: usize| {
+        argument(arg.get(..len).ok_or(ReprArgError::MalformedList)?)
+    };
     let mut len = 0;
     let mut depth = 0usize;
     let mut trailing_comma = false;
     while let Some(token) = tokens.next() {
         if depth == 0 {
             if token == "," {
-                visit(argument(&arg[..len]));
+                visit(parse(&arg, len));
                 len = 0;
                 trailing_comma = true;
                 continue;
             }
             if token == ")" && wrapped {
                 if !trailing_comma {
-                    visit(if len == 0 { Ok(Hint::EmptyList) } else { argument(&arg[..len]) });
+                    visit(if len == 0 { Ok(Hint::EmptyList) } else { parse(&arg, len) });
                 }
                 if tokens.next().is_some() {
                     visit(Err(ReprArgError::MalformedList));
@@ -297,7 +306,11 @@ fn walk<'a>(tokens: impl Iterator<Item = &'a str>, mut visit: impl FnMut(Result<
         }
         trailing_comma = false;
         if matches!(token, "(" | "[" | "{") {
-            depth += 1;
+            let Some(next) = depth.checked_add(1) else {
+                visit(Err(ReprArgError::MalformedList));
+                return;
+            };
+            depth = next;
         } else if matches!(token, ")" | "]" | "}") {
             if depth == 0 {
                 visit(Err(ReprArgError::MalformedList));
@@ -305,8 +318,8 @@ fn walk<'a>(tokens: impl Iterator<Item = &'a str>, mut visit: impl FnMut(Result<
                 depth -= 1;
             }
         }
-        if len < arg.len() {
-            arg[len] = if len == 0 { strip_raw_ident(token) } else { token };
+        if let Some(slot) = arg.get_mut(len) {
+            *slot = if len == 0 { strip_raw_ident(token) } else { token };
             len += 1;
         }
     }
@@ -315,7 +328,7 @@ fn walk<'a>(tokens: impl Iterator<Item = &'a str>, mut visit: impl FnMut(Result<
     }
     // A missing outer ')' does not invalidate a complete final hint.
     if depth == 0 && !trailing_comma {
-        visit(argument(&arg[..len]));
+        visit(parse(&arg, len));
     }
 }
 
@@ -329,12 +342,12 @@ fn argument(arg: &[&str]) -> Result<Hint, ReprArgError> {
         ["simd"] => Ok(Hint::Flag(repr_flags::SIMD)),
         ["soa"] => Ok(Hint::Flag(repr_flags::SOA)),
         ["packed"] => Ok(Hint::Packed(1)),
-        ["align" | "packed", "(", raw, ")"] => {
+        [name @ ("align" | "packed"), "(", raw, ")"] => {
             let n = unsigned_digits(raw)?;
             if !n.is_power_of_two() {
                 return Err(InvalidAlignment);
             }
-            Ok(if arg[0] == "align" { Hint::Align(n) } else { Hint::Packed(n) })
+            Ok(if *name == "align" { Hint::Align(n) } else { Hint::Packed(n) })
         }
         ["align" | "packed", ..] => Err(InvalidAlignment),
         ["wire"] => Ok(Hint::Wire(WireRepr::Unversioned)),
@@ -350,7 +363,11 @@ fn argument(arg: &[&str]) -> Result<Hint, ReprArgError> {
 
 const fn shift(value: Option<u32>) -> Option<u8> {
     match value {
-        Some(n) => Some(n.trailing_zeros() as u8),
+        Some(n) => {
+            // A u32 has at most 32 trailing zeros.
+            let [count, ..] = n.trailing_zeros().to_le_bytes();
+            Some(count)
+        }
         None => None,
     }
 }
@@ -365,16 +382,19 @@ fn strip_raw_ident(text: &str) -> &str {
 fn words(args: &str) -> impl Iterator<Item = &str> {
     use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 
+    // Token lengths are u32. Reject oversized lists before starting the lexer.
     let mut offset = 0usize;
     tokenize(args, FrontmatterAllowed::No, Cpu::BASELINE).filter_map(move |token| {
         let start = offset;
-        offset += token.len as usize;
+        let Ok(len) = usize::try_from(token.len) else { return Some("") };
+        let Some(end) = offset.checked_add(len) else { return Some("") };
+        offset = end;
         if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { doc_style: None }
             | TokenKind::BlockComment { doc_style: None, terminated: true })
         {
             None
         } else {
-            Some(&args[start..offset])
+            Some(args.get(start..offset).unwrap_or(""))
         }
     })
 }
@@ -394,9 +414,9 @@ fn unsigned_digits(raw: &str) -> Result<u32, ReprArgError> {
     use ReprArgError::{AlignmentOutOfRange, InvalidAlignment};
 
     let (radix, digits) = match raw.get(..2) {
-        Some("0x") => (16, &raw[2..]),
-        Some("0b") => (2, &raw[2..]),
-        Some("0o") => (8, &raw[2..]),
+        Some("0x") => (16, raw.get(2..).ok_or(InvalidAlignment)?),
+        Some("0b") => (2, raw.get(2..).ok_or(InvalidAlignment)?),
+        Some("0o") => (8, raw.get(2..).ok_or(InvalidAlignment)?),
         Some(_) | None => (10, raw),
     };
     if !raw.as_bytes().first().is_some_and(u8::is_ascii_digit) {

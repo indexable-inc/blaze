@@ -21,7 +21,7 @@ use super::flags::Scan;
 use super::{Bodies, Compress, Outline};
 
 /// What an entry is before the walk closes it.
-const PLACEHOLDER: Item = Item {
+pub(super) const PLACEHOLDER: Item = Item {
     detail: ItemDetail::Error,
     parent: None,
     end: ItemIndex(0),
@@ -113,7 +113,7 @@ impl<'s> OutlineScratch<'s> {
 
     /// What it holds without growing: the outline's item column and the token columns.
     pub fn held(&self) -> usize {
-        self.out.items.capacity() + self.working.columns.held()
+        self.out.items.capacity().saturating_add(self.working.columns.held())
     }
 
     pub(super) fn into_outline(self) -> Outline<'s> using alloc: Alloc<'s> {
@@ -160,7 +160,8 @@ impl<'a> Working<'a> {
 /// A `const` right after `*` is a pointer type's, never an item's.
 fn may_hold_items(input: parser::Tokens<'_>, from: usize, len: usize) -> bool {
     let mut prev = EOF;
-    for at in from..from + len {
+    let Some(end) = from.checked_add(len).filter(|&end| end <= input.len()) else { return true };
+    for at in from..end {
         let kind = input.kind(at);
         let item = matches!(
             kind,
@@ -195,17 +196,23 @@ pub(super) fn push_error(
     origin: ErrorOrigin,
     message: &str,
 ) using alloc: Alloc<'_> {
-    let start = u32::try_from(messages.len()).expect("messages under 4 GiB");
-    let end = start.checked_add(u32::try_from(message.len()).expect("message under 4 GiB"))
-        .expect("messages under 4 GiB");
-    errors.reserve(1);
-    messages.extend_from_slice(message.as_bytes());
-    errors.push(SyntaxError { range, origin, message: Range::new(start, end) });
+    // Preserve the error location even if its message cannot fit the byte column.
+    let message = match (u32::try_from(messages.len()), u32::try_from(message.len())) {
+        (Ok(start), Ok(len)) => match start.checked_add(len) {
+            Some(end) => {
+                messages.extend_from_slice(message.as_bytes());
+                Range::new(start, end)
+            }
+            None => Range::new(0, 0),
+        },
+        (Err(_), _) | (Ok(_), Err(_)) => Range::new(0, 0),
+    };
+    errors.push(SyntaxError { range, origin, message });
 }
 
 /// `part`, a range of the file inside an item starting at `base`, relative to the item.
 fn relative(part: Range, base: u32) -> Range {
-    let at = |offset: u32| offset.checked_sub(base).expect("a part of an item is inside it");
+    let at = |offset: u32| offset.saturating_sub(base);
     Range::new(at(part.start), at(part.end))
 }
 
@@ -326,15 +333,17 @@ fn attr_of(kind: SyntaxKind, tokens: &[Tok], text: &str) -> (bool, AttrKind) {
     else {
         return (inner, AttrKind::Other);
     };
-    let name = first.range.of(text);
+    let Some(name) = text.get(first.range.start as usize..first.range.end as usize) else {
+        return (inner, AttrKind::Other);
+    };
     let attr = match name.strip_prefix("r#").unwrap_or(name) {
         "cfg" => AttrKind::Cfg,
         "cfg_attr" => AttrKind::CfgAttr,
         "doc" => AttrKind::Doc,
         "macro_export" => AttrKind::MacroExport,
-        "path" if is(at + 1, EQ) && is(at + 2, STRING) => {
-            AttrKind::Path { literal: tokens[at + 2].range }
-        }
+        "path" if is(at + 1, EQ) => tokens.get(at + 2)
+            .filter(|token| token.kind == STRING)
+            .map_or(AttrKind::Other, |token| AttrKind::Path { literal: token.range }),
         _ => AttrKind::Other,
     };
     (inner, attr)

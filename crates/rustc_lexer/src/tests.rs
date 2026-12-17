@@ -4,6 +4,17 @@ use test_utils::{Expect, expect};
 
 use super::*;
 
+#[test]
+fn guarded_string_after_guarded_prefix() {
+    let mut cursor = Cursor::new("###\"é\"#", FrontmatterAllowed::No);
+    assert_eq!(cursor.advance_token().kind, TokenKind::GuardedStrPrefix);
+    assert_eq!(
+        cursor.guarded_double_quoted_string(),
+        Some(GuardedStr { n_hashes: 1, terminated: true, token_len: 6 }),
+    );
+    assert!(cursor.as_str().is_empty());
+}
+
 fn check_raw_str(s: &str, expected: Result<u8, RawStrError>) {
     let s = &format!("r{}", s);
     let mut cursor = Cursor::new(s, FrontmatterAllowed::No);

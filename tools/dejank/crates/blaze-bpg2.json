@@ -1,8 +1,8 @@
 {
   "crate": "blaze-bpg2",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3915,
+  "wave": 3,
+  "last_pr": 4060,
   "fixed": [
     {
       "pr": 3900,
@@ -24,6 +24,16 @@
       "files": [
         "crates/blaze-bpg2/src/lib.rs"
       ]
+    },
+    {
+      "pr": 4060,
+      "lane": "H178",
+      "severity": "P1",
+      "summary": "Production panic-free corrupt-profile sweep in blaze-bpg2 (H178)",
+      "mechanism": "Removed encoding expect calls and added checked record lengths, counts, merge capacities, and fallible allocation handling (infallible APIs return empty results on failure) while keeping #![no_std] and #![forbid(unsafe_code)].",
+      "files": [
+        "crates/blaze-bpg2/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -34,6 +44,7 @@
   },
   "conclusions": [
     "blaze-bpg2 is extracted as a standalone #![no_std] crate shared by blaze-emit and blaze-cli (#3900).",
-    "BPG2 wire encode/decode validates exact checked lengths, BLAKE3 digests, strictly canonical unique keys, fallible reservations, and checked block terminator lookups with zero remaining P0/P1 findings (#3915)."
+    "BPG2 wire encode/decode validates exact checked lengths, BLAKE3 digests, strictly canonical unique keys, fallible reservations, and checked block terminator lookups with zero remaining P0/P1 findings (#3915).",
+    "Wave-3 H178 (#4060) eliminated remaining encoding expect paths and hardened corrupt-profile capacity/length/allocation checks in blaze-bpg2."
   ]
 }

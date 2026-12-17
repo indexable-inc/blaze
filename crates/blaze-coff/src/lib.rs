@@ -365,8 +365,7 @@ pub struct VerifiedCoff<'a> {
     section_count: u16,
     sym_table_offset: usize,
     sym_count: u32,
-    strtab_offset: usize,
-    strtab_len: usize,
+    strtab: &'a [u8],
 }
 
 // Distance from each block boundary to the first primary slot at or after it.
@@ -410,7 +409,7 @@ impl<'a> VerifiedCoff<'a> {
         let section_table_bytes = usize::from(raw_sec_count)
             .checked_mul(COFF_SECTION_HEADER_LEN)
             .ok_or(CoffError::Truncated { at: 2 })?;
-        check_range(bytes, section_table_offset, section_table_bytes, 2)?;
+        checked_range(bytes, section_table_offset, section_table_bytes, 2)?;
         let headers_end = section_table_offset + section_table_bytes;
 
         // Verify symbol table & string table bounds.
@@ -428,7 +427,7 @@ impl<'a> VerifiedCoff<'a> {
             let sym_table_bytes = sym_count_usize
                 .checked_mul(COFF_SYMBOL_LEN)
                 .ok_or(CoffError::Truncated { at: 12 })?;
-            check_range(bytes, sym_table_offset, sym_table_bytes, 8)?;
+            checked_range(bytes, sym_table_offset, sym_table_bytes, 8)?;
             let st_off = sym_table_offset
                 .checked_add(sym_table_bytes)
                 .ok_or(CoffError::Truncated { at: 12 })?;
@@ -440,37 +439,33 @@ impl<'a> VerifiedCoff<'a> {
                     return Err(CoffError::Malformed { what: "coff string table length < 4", at: at32(st_off) });
                 }
                 let st_len = usize::try_from(st_len_u32).map_err(|_| CoffError::Truncated { at: at32(st_off) })?;
-                check_range(bytes, st_off, st_len, at32(st_off))?;
                 (st_off, st_len)
             }
         };
 
-        let strtab = &bytes[strtab_offset..strtab_offset + strtab_len];
+        let strtab = checked_range(bytes, strtab_offset, strtab_len, at32(strtab_offset))?;
         // Every offset through the final NUL has a terminator. Avoid rescanning
         // a shared long suffix once per symbol and section during verification.
         let terminated = strtab.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1);
 
         // Walk symbol table once: validate names, section numbers, aux counts, and mark primary indices.
         // Small objects use the same storage as a direct primary-slot bitmap.
-        let bitmap = sym_count_usize <= PRIMARY_BLOCKS * 8;
-        let mut stride = 256;
-        while sym_count_usize > PRIMARY_BLOCKS * stride {
-            stride *= 2;
-        }
+        let bitmap = sym_count_usize.div_ceil(8) <= PRIMARY_BLOCKS;
+        let stride = sym_count_usize.div_ceil(PRIMARY_BLOCKS).max(256)
+            .checked_next_power_of_two().ok_or(CoffError::Truncated { at: 12 })?;
         let mut primary_offsets = [0u8; PRIMARY_BLOCKS];
         let mut has_aux = false;
         let mut sym_i: usize = 0;
         while sym_i < sym_count_usize {
             let at = sym_table_offset + sym_i * COFF_SYMBOL_LEN;
             // Validate symbol name (short or string-table offset).
-            let name_bytes = &bytes[at..at + 8];
-            if name_bytes[0] == 0 && name_bytes[1] == 0 && name_bytes[2] == 0 && name_bytes[3] == 0 {
-                let off = u32::from_le_bytes([name_bytes[4], name_bytes[5], name_bytes[6], name_bytes[7]]);
+            if u32_at(bytes, at)? == 0 {
+                let off = u32_at(bytes, at + 4)?;
                 verify_strtab_offset(terminated, off, at32(at))?;
             }
-            let sec_num = i16::from_le_bytes([bytes[at + 12], bytes[at + 13]]);
+            let sec_num = i16::from_le_bytes(u16_at(bytes, at + 12)?.to_le_bytes());
             let _ = decode_section_number(sec_num, raw_sec_count, at32(at + 12))?;
-            let aux_count = usize::from(bytes[at + 17]);
+            let aux_count = usize::from(*bytes.get(at + 17).ok_or(CoffError::Truncated { at: at32(at) })?);
             let next_i = sym_i
                 .checked_add(1)
                 .and_then(|v| v.checked_add(aux_count))
@@ -479,12 +474,13 @@ impl<'a> VerifiedCoff<'a> {
                 return Err(CoffError::Malformed { what: "symbol auxiliary records run past symbol table", at: at32(at + 17) });
             }
             if bitmap {
-                primary_offsets[sym_i >> 3] |= 1u8 << (sym_i & 7);
+                *primary_offsets.get_mut(sym_i >> 3).ok_or(CoffError::Truncated { at: at32(at) })? |= 1u8 << (sym_i & 7);
             } else if aux_count != 0 {
                 has_aux = true;
                 let boundary = (sym_i / stride + 1) * stride;
                 if boundary < next_i {
-                    primary_offsets[boundary / stride] = u8::try_from(next_i - boundary)
+                    let slot = primary_offsets.get_mut(boundary / stride).ok_or(CoffError::Truncated { at: at32(at) })?;
+                    *slot = u8::try_from(next_i - boundary)
                         .map_err(|_| CoffError::Malformed { what: "auxiliary run overflow", at: at32(at + 17) })?;
                 }
             }
@@ -495,7 +491,7 @@ impl<'a> VerifiedCoff<'a> {
         let mut remaining_relocs = bytes.len() / COFF_RELOC_LEN;
         for sec_idx in 0..usize::from(raw_sec_count) {
             let sh_at = section_table_offset + sec_idx * COFF_SECTION_HEADER_LEN;
-            let name_field = &bytes[sh_at..sh_at + 8];
+            let name_field = checked_range(bytes, sh_at, 8, at32(sh_at))?;
             verify_section_name(name_field, terminated, at32(sh_at))?;
 
             let size_of_raw = u32_at(bytes, sh_at + 16)?;
@@ -520,7 +516,7 @@ impl<'a> VerifiedCoff<'a> {
                 if raw_len != 0 && raw_off < headers_end {
                     return Err(CoffError::Malformed { what: "section data overlaps headers", at: at32(sh_at + 20) });
                 }
-                check_range(bytes, raw_off, raw_len, at32(sh_at + 20))?;
+                checked_range(bytes, raw_off, raw_len, at32(sh_at + 20))?;
             }
 
             // Extended relocation count (`IMAGE_SCN_LNK_NRELOC_OVFL`) handling.
@@ -536,7 +532,7 @@ impl<'a> VerifiedCoff<'a> {
                         at: at32(sh_at + 32),
                     });
                 }
-                check_range(bytes, base_off, COFF_RELOC_LEN, at32(sh_at + 24))?;
+                checked_range(bytes, base_off, COFF_RELOC_LEN, at32(sh_at + 24))?;
                 let total_entries = u32_at(bytes, base_off)?;
                 // The first entry counts itself in addition to at least 0xffff real entries.
                 if total_entries <= u32::from(u16::MAX) {
@@ -555,13 +551,13 @@ impl<'a> VerifiedCoff<'a> {
                 let total_bytes = total_usize
                     .checked_mul(COFF_RELOC_LEN)
                     .ok_or(CoffError::Truncated { at: at32(base_off) })?;
-                check_range(bytes, base_off, total_bytes, at32(base_off))?;
+                checked_range(bytes, base_off, total_bytes, at32(base_off))?;
                 (base_off + COFF_RELOC_LEN, total_entries - 1)
             } else if num_relocs_u16 > 0 {
                 let total_bytes = usize::from(num_relocs_u16)
                     .checked_mul(COFF_RELOC_LEN)
                     .ok_or(CoffError::Truncated { at: at32(sh_at + 32) })?;
-                check_range(bytes, base_off, total_bytes, at32(sh_at + 24))?;
+                checked_range(bytes, base_off, total_bytes, at32(sh_at + 24))?;
                 (base_off, u32::from(num_relocs_u16))
             } else {
                 (0, 0)
@@ -592,12 +588,14 @@ impl<'a> VerifiedCoff<'a> {
                 }
                 let r_sym_usize = usize::try_from(r_sym).map_err(|_| CoffError::Truncated { at: at32(r_at + 4) })?;
                 let primary = if bitmap {
-                    primary_offsets[r_sym_usize >> 3] & (1u8 << (r_sym_usize & 7)) != 0
+                    let mask = primary_offsets.get(r_sym_usize >> 3).ok_or(CoffError::Truncated { at: at32(r_at) })?;
+                    *mask & (1u8 << (r_sym_usize & 7)) != 0
                 } else if !has_aux {
                     true
                 } else {
                     let block = r_sym_usize / stride;
-                    let first = block * stride + usize::from(primary_offsets[block]);
+                    let skip = primary_offsets.get(block).ok_or(CoffError::Truncated { at: at32(r_at) })?;
+                    let first = block * stride + usize::from(*skip);
                     is_primary_symbol_scan(bytes, sym_table_offset, first, r_sym_usize)
                 };
                 if !primary {
@@ -624,8 +622,7 @@ impl<'a> VerifiedCoff<'a> {
             section_count: raw_sec_count,
             sym_table_offset,
             sym_count,
-            strtab_offset,
-            strtab_len,
+            strtab,
         })
     }
 
@@ -653,29 +650,21 @@ impl<'a> VerifiedCoff<'a> {
         self.bytes
     }
 
-    fn strtab(&self) -> &'a [u8] {
-        if self.strtab_len == 0 {
-            &[]
-        } else {
-            &self.bytes[self.strtab_offset..self.strtab_offset + self.strtab_len]
-        }
-    }
-
     /// Reads section header `index` (0-based). Returns `None` if `index >= section_count()`.
     pub fn section(&self, index: u16) -> Option<CoffSection<'a>> {
         if index >= self.section_count {
             return None;
         }
         let sh_at = self.section_table_offset + usize::from(index) * COFF_SECTION_HEADER_LEN;
-        let name_field = &self.bytes[sh_at..sh_at + 8];
-        let name = resolve_section_name_verified(name_field, self.strtab());
-        let virtual_size = read_u32_unchecked_inbounds(self.bytes, sh_at + 8);
-        let virtual_address = read_u32_unchecked_inbounds(self.bytes, sh_at + 12);
-        let size_of_raw_data = read_u32_unchecked_inbounds(self.bytes, sh_at + 16);
-        let ptr_to_raw = read_u32_unchecked_inbounds(self.bytes, sh_at + 20);
-        let ptr_to_relocs = read_u32_unchecked_inbounds(self.bytes, sh_at + 24);
-        let num_relocs_u16 = read_u16_unchecked_inbounds(self.bytes, sh_at + 32);
-        let characteristics = read_u32_unchecked_inbounds(self.bytes, sh_at + 36);
+        let name_field = self.bytes.get(sh_at..sh_at + 8)?;
+        let name = resolve_section_name_verified(name_field, self.strtab)?;
+        let virtual_size = u32::from_le_bytes(read_bytes(self.bytes, sh_at + 8)?);
+        let virtual_address = u32::from_le_bytes(read_bytes(self.bytes, sh_at + 12)?);
+        let size_of_raw_data = u32::from_le_bytes(read_bytes(self.bytes, sh_at + 16)?);
+        let ptr_to_raw = u32::from_le_bytes(read_bytes(self.bytes, sh_at + 20)?);
+        let ptr_to_relocs = u32::from_le_bytes(read_bytes(self.bytes, sh_at + 24)?);
+        let num_relocs_u16 = u16::from_le_bytes(read_bytes(self.bytes, sh_at + 32)?);
+        let characteristics = u32::from_le_bytes(read_bytes(self.bytes, sh_at + 36)?);
 
         let align_nibble = (characteristics & IMAGE_SCN_ALIGN_MASK) >> 20;
         // Legacy IMAGE_SCN_TYPE_NO_PAD requests byte alignment. Otherwise
@@ -685,24 +674,27 @@ impl<'a> VerifiedCoff<'a> {
         } else if align_nibble == 0 {
             4
         } else {
-            (align_nibble - 1).to_le_bytes()[0]
+            let Ok(log2) = u8::try_from(align_nibble - 1) else {
+                return None;
+            };
+            log2
         };
 
         let is_bss = (characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0;
         let raw_data = if is_bss || ptr_to_raw == 0 {
             &[]
         } else {
-            let off = u32_to_usize(ptr_to_raw);
-            let len = u32_to_usize(size_of_raw_data);
-            &self.bytes[off..off + len]
+            let off = u32_to_usize(ptr_to_raw)?;
+            let len = u32_to_usize(size_of_raw_data)?;
+            self.bytes.get(off..off.checked_add(len)?)?
         };
 
         let (reloc_offset, reloc_count) = if (characteristics & IMAGE_SCN_LNK_NRELOC_OVFL) != 0 {
-            let base = u32_to_usize(ptr_to_relocs);
-            let total = read_u32_unchecked_inbounds(self.bytes, base);
-            (base + COFF_RELOC_LEN, total - 1)
+            let base = u32_to_usize(ptr_to_relocs)?;
+            let total = u32::from_le_bytes(read_bytes(self.bytes, base)?);
+            (base.checked_add(COFF_RELOC_LEN)?, total.checked_sub(1)?)
         } else if num_relocs_u16 > 0 {
-            (u32_to_usize(ptr_to_relocs), u32::from(num_relocs_u16))
+            (u32_to_usize(ptr_to_relocs)?, u32::from(num_relocs_u16))
         } else {
             (0, 0)
         };
@@ -744,11 +736,11 @@ impl<'a> VerifiedCoff<'a> {
         if index >= self.sym_count {
             return None;
         }
-        let target = u32_to_usize(index);
+        let target = u32_to_usize(index)?;
         if !is_primary_symbol_scan(self.bytes, self.sym_table_offset, 0, target) {
             return None;
         }
-        Some(self.decode_symbol_at(index))
+        self.decode_symbol_at(index)
     }
 
     /// Iterates all primary symbols (skipping auxiliary record slots).
@@ -767,32 +759,31 @@ impl<'a> VerifiedCoff<'a> {
         }
     }
 
-    fn decode_symbol_at(&self, index: u32) -> CoffSymbol<'a> {
-        let idx = u32_to_usize(index);
+    fn decode_symbol_at(&self, index: u32) -> Option<CoffSymbol<'a>> {
+        let idx = u32_to_usize(index)?;
         let at = self.sym_table_offset + idx * COFF_SYMBOL_LEN;
-        let name_bytes = &self.bytes[at..at + 8];
-        let name = if name_bytes[0] == 0 && name_bytes[1] == 0 && name_bytes[2] == 0 && name_bytes[3] == 0 {
-            let off = u32::from_le_bytes([name_bytes[4], name_bytes[5], name_bytes[6], name_bytes[7]]);
-            read_strtab_cstr_verified(self.strtab(), off)
+        let name = if u32::from_le_bytes(read_bytes(self.bytes, at)?) == 0 {
+            let off = u32::from_le_bytes(read_bytes(self.bytes, at + 4)?);
+            read_strtab_cstr_verified(self.strtab, off)?
         } else {
-            trim_nul(name_bytes)
+            trim_nul(self.bytes.get(at..at + 8)?)
         };
-        let value = read_u32_unchecked_inbounds(self.bytes, at + 8);
-        let sec_num = i16::from_le_bytes([self.bytes[at + 12], self.bytes[at + 13]]);
+        let value = u32::from_le_bytes(read_bytes(self.bytes, at + 8)?);
+        let sec_num = i16::from_le_bytes(read_bytes(self.bytes, at + 12)?);
         let section = match sec_num {
             IMAGE_SYM_UNDEFINED => CoffSectionNumber::Undefined,
             IMAGE_SYM_ABSOLUTE => CoffSectionNumber::Absolute,
             IMAGE_SYM_DEBUG => CoffSectionNumber::Debug,
             n => CoffSectionNumber::Section(u16::from_le_bytes(n.to_le_bytes())),
         };
-        let sym_type = read_u16_unchecked_inbounds(self.bytes, at + 14);
-        let storage_class = self.bytes[at + 16];
-        let aux_count = self.bytes[at + 17];
+        let sym_type = u16::from_le_bytes(read_bytes(self.bytes, at + 14)?);
+        let storage_class = *self.bytes.get(at + 16)?;
+        let aux_count = *self.bytes.get(at + 17)?;
         let aux_start = at + COFF_SYMBOL_LEN;
         let aux_len = usize::from(aux_count) * COFF_SYMBOL_LEN;
-        let aux_bytes = &self.bytes[aux_start..aux_start + aux_len];
+        let aux_bytes = self.bytes.get(aux_start..aux_start.checked_add(aux_len)?)?;
 
-        CoffSymbol {
+        Some(CoffSymbol {
             index,
             name,
             value,
@@ -801,7 +792,7 @@ impl<'a> VerifiedCoff<'a> {
             storage_class,
             aux_count,
             aux_bytes,
-        }
+        })
     }
 }
 
@@ -839,9 +830,9 @@ impl<'a> Iterator for CoffRelocIter<'a> {
             return None;
         }
         let at = self.offset;
-        let virtual_address = read_u32_unchecked_inbounds(self.bytes, at);
-        let symbol_index = read_u32_unchecked_inbounds(self.bytes, at + 4);
-        let raw_type = read_u16_unchecked_inbounds(self.bytes, at + 8);
+        let virtual_address = u32::from_le_bytes(read_bytes(self.bytes, at)?);
+        let symbol_index = u32::from_le_bytes(read_bytes(self.bytes, at + 4)?);
+        let raw_type = u16::from_le_bytes(read_bytes(self.bytes, at + 8)?);
         let kind = match CoffRelocKind::from_raw(self.machine, raw_type, 0) {
             Ok(k) => k,
             Err(CoffError::UnsupportedReloc { .. })
@@ -877,7 +868,7 @@ impl<'a> Iterator for CoffSymbolIter<'a> {
         if self.next >= self.coff.sym_count {
             return None;
         }
-        let sym = self.coff.decode_symbol_at(self.next);
+        let sym = self.coff.decode_symbol_at(self.next)?;
         self.next += 1 + u32::from(sym.aux_count);
         Some(sym)
     }
@@ -908,17 +899,17 @@ impl<'a> Iterator for CoffAuxIter<'a> {
             && matches!(self.section, CoffSectionNumber::Section(_))
         {
             CoffAuxRecord::SectionDef(CoffAuxSectionDef {
-                length: read_u32_unchecked_inbounds(rec, 0),
-                number_of_relocations: read_u16_unchecked_inbounds(rec, 4),
-                number_of_linenumbers: read_u16_unchecked_inbounds(rec, 6),
-                checksum: read_u32_unchecked_inbounds(rec, 8),
-                number: read_u16_unchecked_inbounds(rec, 12),
-                selection: rec[14],
+                length: u32::from_le_bytes(read_bytes(rec, 0)?),
+                number_of_relocations: u16::from_le_bytes(read_bytes(rec, 4)?),
+                number_of_linenumbers: u16::from_le_bytes(read_bytes(rec, 6)?),
+                checksum: u32::from_le_bytes(read_bytes(rec, 8)?),
+                number: u16::from_le_bytes(read_bytes(rec, 12)?),
+                selection: *rec.get(14)?,
             })
         } else if self.storage_class == IMAGE_SYM_CLASS_WEAK_EXTERNAL {
             CoffAuxRecord::WeakExternal(CoffAuxWeakExternal {
-                tag_index: read_u32_unchecked_inbounds(rec, 0),
-                characteristics: read_u32_unchecked_inbounds(rec, 4),
+                tag_index: u32::from_le_bytes(read_bytes(rec, 0)?),
+                characteristics: u32::from_le_bytes(read_bytes(rec, 4)?),
             })
         } else if self.storage_class == IMAGE_SYM_CLASS_FILE {
             CoffAuxRecord::File(trim_nul(rec))
@@ -972,9 +963,7 @@ pub struct VerifiedShortImport<'a> {
 
 /// Returns `true` if `bytes` starts with the short import header signature (`Sig1 == 0x0000`, `Sig2 == 0xFFFF`).
 pub fn is_short_import(bytes: &[u8]) -> bool {
-    bytes.len() >= 4
-        && u16::from_le_bytes([bytes[0], bytes[1]]) == IMPORT_OBJECT_SIG1
-        && u16::from_le_bytes([bytes[2], bytes[3]]) == IMPORT_OBJECT_SIG2
+    bytes.starts_with(&[0, 0, 0xff, 0xff])
 }
 
 impl<'a> VerifiedShortImport<'a> {
@@ -1020,9 +1009,8 @@ impl<'a> VerifiedShortImport<'a> {
         };
 
         let payload_len = usize::try_from(size_of_data).map_err(|_| CoffError::Truncated { at: 12 })?;
-        check_range(bytes, IMPORT_OBJECT_HDR_LEN, payload_len, 12)?;
-        let payload = &bytes[IMPORT_OBJECT_HDR_LEN..];
-        if payload.len() != payload_len {
+        let payload = checked_range(bytes, IMPORT_OBJECT_HDR_LEN, payload_len, 12)?;
+        if bytes.len() != IMPORT_OBJECT_HDR_LEN + payload.len() {
             return Err(CoffError::Malformed { what: "bytes after short import payload", at: 12 });
         }
 
@@ -1108,7 +1096,7 @@ impl<'a> VerifiedShortImport<'a> {
             ImportNameType::NameUndecorate => {
                 let s = strip_leading_prefix(self.symbol_name);
                 match s.iter().position(|&b| b == b'@') {
-                    Some(pos) => Some(&s[..pos]),
+                    Some(pos) => s.get(..pos),
                     None => Some(s),
                 }
             }
@@ -1232,14 +1220,14 @@ impl<'a> Iterator for CoffLibIter<'a> {
         while self.at < self.bytes.len() {
             let cur = self.at;
             let Ok((raw_name, data, next_at)) = read_ar_header(self.bytes, cur) else {
-                unreachable!("verified archive header at byte {cur}");
+                return None;
             };
             self.at = next_at;
             if raw_name == b"/" || raw_name == b"/SYM64/" || raw_name == b"/<ECSYMBOLS>/" || raw_name == b"//" {
                 continue;
             }
-            let name = resolve_lib_member_name_verified(raw_name, self.long_names);
-            let member = decode_verified_archive_member(data);
+            let name = resolve_lib_member_name_verified(raw_name, self.long_names)?;
+            let member = decode_verified_archive_member(data)?;
             return Some(CoffLibEntry {
                 name,
                 offset: at32(cur),
@@ -1275,43 +1263,28 @@ pub fn apply_relocation(
     place_va: u64,
     target: RelocTarget,
 ) -> Result<(), CoffError> {
-    let width = reloc.kind.patch_width();
-    if width == 0 {
+    if reloc.kind == CoffRelocKind::Absolute {
         return Ok(());
     }
     let at_u32 = reloc.virtual_address;
     let at = usize::try_from(at_u32).map_err(|_| CoffError::RelocOutOfRange { at: at_u32 })?;
-    let width_usize = usize::try_from(width).map_err(|_| CoffError::RelocOutOfRange { at: at_u32 })?;
-    let end = at.checked_add(width_usize).ok_or(CoffError::RelocOutOfRange { at: at_u32 })?;
-    if end > section_bytes.len() {
-        return Err(CoffError::RelocOutOfRange { at: at_u32 });
-    }
-
-    // Check S + A before subtracting the place or image base. A small
-    // displacement can otherwise hide a target outside the address space.
+    let out_of_range = CoffError::RelocOutOfRange { at: at_u32 };
+    let patch = section_bytes.get_mut(at..).ok_or(out_of_range)?;
     let overflow = CoffError::RelocOverflow { at: at_u32 };
     let effective_va = |addend: i64| target.va.checked_add_signed(addend).ok_or(overflow);
     match reloc.kind {
         CoffRelocKind::Absolute => Ok(()),
         CoffRelocKind::Addr64 => {
-            let addend = i64::from_le_bytes([
-                section_bytes[at],
-                section_bytes[at + 1],
-                section_bytes[at + 2],
-                section_bytes[at + 3],
-                section_bytes[at + 4],
-                section_bytes[at + 5],
-                section_bytes[at + 6],
-                section_bytes[at + 7],
-            ]);
+            let field = patch.first_chunk_mut::<8>().ok_or(out_of_range)?;
+            let addend = i64::from_le_bytes(*field);
             let val = effective_va(addend)?;
-            section_bytes[at..at + 8].copy_from_slice(&val.to_le_bytes());
+            *field = val.to_le_bytes();
             Ok(())
         }
         CoffRelocKind::Addr32 | CoffRelocKind::Addr32Nb | CoffRelocKind::SecRel => {
             // The embedded addend is signed even though the result is unsigned.
-            let bits = read_u32_unchecked_inbounds(section_bytes, at);
-            let addend = i64::from(i32::from_le_bytes(bits.to_le_bytes()));
+            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let addend = i64::from(i32::from_le_bytes(*field));
             let value = if reloc.kind == CoffRelocKind::SecRel {
                 u64::from(target.section_offset).checked_add_signed(addend).ok_or(overflow)?
             } else if reloc.kind == CoffRelocKind::Addr32Nb {
@@ -1320,7 +1293,7 @@ pub fn apply_relocation(
                 effective_va(addend)?
             };
             let val = u32::try_from(value).map_err(|_| overflow)?;
-            section_bytes[at..at + 4].copy_from_slice(&val.to_le_bytes());
+            *field = val.to_le_bytes();
             Ok(())
         }
         CoffRelocKind::Rel32
@@ -1341,33 +1314,31 @@ pub fn apply_relocation(
                 | CoffRelocKind::Arm64PageBaseRel21 | CoffRelocKind::Arm64Rel21 | CoffRelocKind::Arm64PageOffset12A
                 | CoffRelocKind::Arm64PageOffset12L | CoffRelocKind::Arm64Branch19 | CoffRelocKind::Arm64Branch14 => 0,
             };
-            let existing = i32::from_le_bytes([
-                section_bytes[at],
-                section_bytes[at + 1],
-                section_bytes[at + 2],
-                section_bytes[at + 3],
-            ]);
+            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
+            let existing = i32::from_le_bytes(*field);
             let next_ip = place_va
                 .checked_add(4 + extra)
                 .ok_or(CoffError::RelocOverflow { at: at_u32 })?;
             let delta = i128::from(effective_va(i64::from(existing))?) - i128::from(next_ip);
             let val = i32::try_from(delta).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
-            section_bytes[at..at + 4].copy_from_slice(&val.to_le_bytes());
+            *field = val.to_le_bytes();
             Ok(())
         }
         CoffRelocKind::Section => {
-            let existing = u16::from_le_bytes([section_bytes[at], section_bytes[at + 1]]);
+            let field = patch.first_chunk_mut::<2>().ok_or(out_of_range)?;
+            let existing = u16::from_le_bytes(*field);
             let val = existing
                 .checked_add(target.section_index)
                 .ok_or(CoffError::RelocOverflow { at: at_u32 })?;
-            section_bytes[at..at + 2].copy_from_slice(&val.to_le_bytes());
+            *field = val.to_le_bytes();
             Ok(())
         }
         CoffRelocKind::Arm64Branch26 => {
+            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
             if (place_va & 3) != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
-            let insn = read_u32_unchecked_inbounds(section_bytes, at);
+            let insn = u32::from_le_bytes(*field);
             let addend_words = sign_extend_u32(insn & 0x03FF_FFFF, 26);
             let disp = i128::from(effective_va(i64::from(addend_words) * 4)?) - i128::from(place_va);
             if (disp & 3) != 0 {
@@ -1381,14 +1352,15 @@ pub fn apply_relocation(
             }
             let imm26_i32 = i32::try_from(imm26).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
             let encoded = (insn & 0xFC00_0000) | (i32_to_u32_bits(imm26_i32) & 0x03FF_FFFF);
-            section_bytes[at..at + 4].copy_from_slice(&encoded.to_le_bytes());
+            *field = encoded.to_le_bytes();
             Ok(())
         }
         CoffRelocKind::Arm64Branch19 => {
+            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
             if (place_va & 3) != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
-            let insn = read_u32_unchecked_inbounds(section_bytes, at);
+            let insn = u32::from_le_bytes(*field);
             let addend_words = sign_extend_u32((insn >> 5) & 0x0007_FFFF, 19);
             let disp = i128::from(effective_va(i64::from(addend_words) * 4)?) - i128::from(place_va);
             if (disp & 3) != 0 {
@@ -1403,14 +1375,15 @@ pub fn apply_relocation(
             let imm19_i32 = i32::try_from(imm19).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
             let bits = (i32_to_u32_bits(imm19_i32) & 0x0007_FFFF) << 5;
             let encoded = (insn & !(0x0007_FFFF << 5)) | bits;
-            section_bytes[at..at + 4].copy_from_slice(&encoded.to_le_bytes());
+            *field = encoded.to_le_bytes();
             Ok(())
         }
         CoffRelocKind::Arm64Branch14 => {
+            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
             if (place_va & 3) != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
-            let insn = read_u32_unchecked_inbounds(section_bytes, at);
+            let insn = u32::from_le_bytes(*field);
             let addend_words = sign_extend_u32((insn >> 5) & 0x3FFF, 14);
             let disp = i128::from(effective_va(i64::from(addend_words) * 4)?) - i128::from(place_va);
             if (disp & 3) != 0 {
@@ -1425,14 +1398,15 @@ pub fn apply_relocation(
             let imm14_i32 = i32::try_from(imm14).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
             let bits = (i32_to_u32_bits(imm14_i32) & 0x3FFF) << 5;
             let encoded = (insn & !(0x3FFF << 5)) | bits;
-            section_bytes[at..at + 4].copy_from_slice(&encoded.to_le_bytes());
+            *field = encoded.to_le_bytes();
             Ok(())
         }
         CoffRelocKind::Arm64PageBaseRel21 => {
+            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
             if place_va & 3 != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
-            let insn = read_u32_unchecked_inbounds(section_bytes, at);
+            let insn = u32::from_le_bytes(*field);
             let immlo = (insn >> 29) & 0x3;
             let immhi = (insn >> 5) & 0x0007_FFFF;
             let addend = sign_extend_u32((immhi << 2) | immlo, 21);
@@ -1450,14 +1424,15 @@ pub fn apply_relocation(
             let new_lo = (bits & 0x3) << 29;
             let new_hi = ((bits >> 2) & 0x0007_FFFF) << 5;
             let encoded = (insn & !((0x3 << 29) | (0x0007_FFFF << 5))) | new_lo | new_hi;
-            section_bytes[at..at + 4].copy_from_slice(&encoded.to_le_bytes());
+            *field = encoded.to_le_bytes();
             Ok(())
         }
         CoffRelocKind::Arm64Rel21 => {
+            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
             if place_va & 3 != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
-            let insn = read_u32_unchecked_inbounds(section_bytes, at);
+            let insn = u32::from_le_bytes(*field);
             let immlo = (insn >> 29) & 0x3;
             let immhi = (insn >> 5) & 0x0007_FFFF;
             let addend = sign_extend_u32((immhi << 2) | immlo, 21);
@@ -1472,14 +1447,15 @@ pub fn apply_relocation(
             let new_lo = (bits & 0x3) << 29;
             let new_hi = ((bits >> 2) & 0x0007_FFFF) << 5;
             let encoded = (insn & !((0x3 << 29) | (0x0007_FFFF << 5))) | new_lo | new_hi;
-            section_bytes[at..at + 4].copy_from_slice(&encoded.to_le_bytes());
+            *field = encoded.to_le_bytes();
             Ok(())
         }
         CoffRelocKind::Arm64PageOffset12A => {
+            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
             if place_va & 3 != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
-            let insn = read_u32_unchecked_inbounds(section_bytes, at);
+            let insn = u32::from_le_bytes(*field);
             if insn & (1 << 22) != 0 {
                 return Err(CoffError::Malformed { what: "shifted PAGEOFFSET_12A immediate", at: at_u32 });
             }
@@ -1487,14 +1463,15 @@ pub fn apply_relocation(
             let page_off = target.va.checked_add(existing_imm).ok_or(overflow)? & 0xFFF;
             let imm12 = u32::try_from(page_off).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
             let encoded = (insn & !(0xFFF << 10)) | (imm12 << 10);
-            section_bytes[at..at + 4].copy_from_slice(&encoded.to_le_bytes());
+            *field = encoded.to_le_bytes();
             Ok(())
         }
         CoffRelocKind::Arm64PageOffset12L => {
+            let field = patch.first_chunk_mut::<4>().ok_or(out_of_range)?;
             if place_va & 3 != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
             }
-            let insn = read_u32_unchecked_inbounds(section_bytes, at);
+            let insn = u32::from_le_bytes(*field);
             let scale = arm64_ldst_scale(insn);
             let existing_scaled = u64::from((insn >> 10) & 0xFFF);
             let existing_bytes = existing_scaled << scale;
@@ -1506,7 +1483,7 @@ pub fn apply_relocation(
             let scaled = u32::try_from((page_off >> scale) & 0xFFF)
                 .map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
             let encoded = (insn & !(0xFFF << 10)) | (scaled << 10);
-            section_bytes[at..at + 4].copy_from_slice(&encoded.to_le_bytes());
+            *field = encoded.to_le_bytes();
             Ok(())
         }
     }
@@ -1526,46 +1503,34 @@ fn arm64_ldst_scale(insn: u32) -> u32 {
 
 // ---- Internal Helpers (0 `as` casts, 0 `unsafe`, 0 allocations) ----
 
-fn u32_to_usize(v: u32) -> usize {
-    let b = v.to_le_bytes();
-    let lo = usize::from(u16::from_le_bytes([b[0], b[1]]));
-    let hi = usize::from(u16::from_le_bytes([b[2], b[3]]));
-    lo | (hi << 16)
+fn u32_to_usize(value: u32) -> Option<usize> {
+    let Ok(offset) = usize::try_from(value) else {
+        return None;
+    };
+    Some(offset)
 }
 
 fn at32(at: usize) -> u32 {
-    if at > u32_to_usize(u32::MAX) {
-        u32::MAX
-    } else {
-        let b = at.to_le_bytes();
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-    }
+    u32::try_from(at).unwrap_or(u32::MAX)
 }
 
-fn check_range(bytes: &[u8], start: usize, len: usize, field_at: u32) -> Result<(), CoffError> {
+fn checked_range(bytes: &[u8], start: usize, len: usize, field_at: u32) -> Result<&[u8], CoffError> {
     let end = start.checked_add(len).ok_or(CoffError::Truncated { at: field_at })?;
-    if end > bytes.len() {
-        return Err(CoffError::Truncated { at: field_at });
-    }
-    Ok(())
+    bytes.get(start..end).ok_or(CoffError::Truncated { at: field_at })
+}
+
+fn read_bytes<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..)?.first_chunk::<N>().copied()
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Result<u16, CoffError> {
-    check_range(bytes, at, 2, at32(at))?;
-    Ok(u16::from_le_bytes([bytes[at], bytes[at + 1]]))
+    let field = read_bytes(bytes, at).ok_or(CoffError::Truncated { at: at32(at) })?;
+    Ok(u16::from_le_bytes(field))
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Result<u32, CoffError> {
-    check_range(bytes, at, 4, at32(at))?;
-    Ok(u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]))
-}
-
-fn read_u16_unchecked_inbounds(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
-}
-
-fn read_u32_unchecked_inbounds(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    let field = read_bytes(bytes, at).ok_or(CoffError::Truncated { at: at32(at) })?;
+    Ok(u32::from_le_bytes(field))
 }
 
 fn sign_extend_u32(bits: u32, width: u32) -> i32 {
@@ -1578,33 +1543,30 @@ fn i32_to_u32_bits(value: i32) -> u32 {
 }
 
 fn trim_nul(bytes: &[u8]) -> &[u8] {
-    match bytes.iter().position(|&b| b == 0) {
-        Some(pos) => &bytes[..pos],
-        None => bytes,
-    }
+    bytes.split(|&b| b == 0).next().unwrap_or(bytes)
 }
 
-fn trim_end_byte(bytes: &[u8], pad: u8) -> &[u8] {
-    let mut end = bytes.len();
-    while end > 0 && bytes[end - 1] == pad {
-        end -= 1;
+fn trim_end_byte(mut bytes: &[u8], pad: u8) -> &[u8] {
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last != pad {
+            break;
+        }
+        bytes = rest;
     }
-    &bytes[..end]
+    bytes
 }
 
 fn strip_leading_prefix(name: &[u8]) -> &[u8] {
-    match name.first() {
-        Some(&b'?') | Some(&b'@') | Some(&b'_') => &name[1..],
+    match name.split_first() {
+        Some((&b'?', rest)) | Some((&b'@', rest)) | Some((&b'_', rest)) => rest,
         Some(_) | None => name,
     }
 }
 
 fn split_cstr<'a>(bytes: &'a [u8], at: u32) -> Result<(&'a [u8], &'a [u8]), CoffError> {
-    let nul = bytes
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or(CoffError::Malformed { what: "unterminated C string", at })?;
-    Ok((&bytes[..nul], &bytes[nul + 1..]))
+    let mut fields = bytes.splitn(2, |&b| b == 0);
+    let missing = CoffError::Malformed { what: "unterminated C string", at };
+    Ok((fields.next().ok_or(missing)?, fields.next().ok_or(missing)?))
 }
 
 fn verify_strtab_offset(terminated: usize, offset: u32, field_at: u32) -> Result<(), CoffError> {
@@ -1618,10 +1580,9 @@ fn verify_strtab_offset(terminated: usize, offset: u32, field_at: u32) -> Result
     Ok(())
 }
 
-fn read_strtab_cstr_verified<'a>(strtab: &'a [u8], offset: u32) -> &'a [u8] {
-    let off = u32_to_usize(offset);
-    let tail = &strtab[off..];
-    trim_nul(tail)
+fn read_strtab_cstr_verified<'a>(strtab: &'a [u8], offset: u32) -> Option<&'a [u8]> {
+    let off = u32_to_usize(offset)?;
+    Some(trim_nul(strtab.get(off..)?))
 }
 
 fn parse_decimal_u32(digits: &[u8]) -> Option<u32> {
@@ -1666,14 +1627,14 @@ fn verify_section_name(name_field: &[u8], terminated: usize, field_at: u32) -> R
     }
 }
 
-fn resolve_section_name_verified<'a>(name_field: &'a [u8], strtab: &'a [u8]) -> &'a [u8] {
+fn resolve_section_name_verified<'a>(name_field: &'a [u8], strtab: &'a [u8]) -> Option<&'a [u8]> {
     let trimmed = trim_nul(name_field);
     if let Some(rest) = trimmed.strip_prefix(b"/") {
         let digits = trim_end_byte(rest, b' ');
-        let offset = parse_decimal_u32(digits).unwrap_or(4);
+        let offset = parse_decimal_u32(digits)?;
         read_strtab_cstr_verified(strtab, offset)
     } else {
-        trimmed
+        Some(trimmed)
     }
 }
 
@@ -1695,8 +1656,13 @@ fn decode_section_number(raw: i16, section_count: u16, field_at: u32) -> Result<
 
 fn is_primary_symbol_scan(bytes: &[u8], sym_table_offset: usize, mut i: usize, target: usize) -> bool {
     while i < target {
-        let aux = usize::from(bytes[sym_table_offset + i * COFF_SYMBOL_LEN + 17]);
-        i += 1 + aux;
+        let Some(at) = i.checked_mul(COFF_SYMBOL_LEN).and_then(|v| sym_table_offset.checked_add(v)) else {
+            return false;
+        };
+        let Some(&aux) = bytes.get(at..).and_then(|tail| tail.get(17)) else {
+            return false;
+        };
+        i += 1 + usize::from(aux);
     }
     i == target
 }
@@ -1704,10 +1670,10 @@ fn is_primary_symbol_scan(bytes: &[u8], sym_table_offset: usize, mut i: usize, t
 fn read_ar_header<'a>(bytes: &'a [u8], at: usize) -> Result<(&'a [u8], &'a [u8], usize), CoffError> {
     let hdr_end = at.checked_add(AR_HEADER_LEN).ok_or(CoffError::Truncated { at: at32(at) })?;
     let header = bytes.get(at..hdr_end).ok_or(CoffError::Truncated { at: at32(at) })?;
-    if &header[58..60] != AR_FMAG {
+    if !header.ends_with(AR_FMAG) {
         return Err(CoffError::InvalidArchive { what: "ar_fmag is not `\\n", at: at32(at) });
     }
-    let size_digits = trim_end_byte(&header[48..58], b' ');
+    let size_digits = trim_end_byte(checked_range(header, 48, 10, at32(at))?, b' ');
     let size = parse_decimal_usize(size_digits)
         .ok_or(CoffError::InvalidArchive { what: "ar_size is not a decimal integer", at: at32(at) })?;
     let data_end = hdr_end.checked_add(size).ok_or(CoffError::Truncated { at: at32(at) })?;
@@ -1716,10 +1682,10 @@ fn read_ar_header<'a>(bytes: &'a [u8], at: usize) -> Result<(&'a [u8], &'a [u8],
     if next_at > bytes.len() {
         return Err(CoffError::Truncated { at: at32(data_end) });
     }
-    if size & 1 != 0 && bytes[data_end] != b'\n' {
+    if size & 1 != 0 && bytes.get(data_end) != Some(&b'\n') {
         return Err(CoffError::InvalidArchive { what: "invalid archive padding byte", at: at32(data_end) });
     }
-    let raw_name = trim_end_byte(&header[0..16], b' ');
+    let raw_name = trim_end_byte(checked_range(header, 0, 16, at32(at))?, b' ');
     Ok((raw_name, data, next_at))
 }
 
@@ -1732,7 +1698,7 @@ fn verify_long_names(table: &[u8], start: usize) -> Result<(), CoffError> {
             if entry == i && i + 1 == table.len() {
                 return Ok(());
             }
-            if i == entry || table[i - 1] != b'/' {
+            if i == entry || table.get(i - 1) != Some(&b'/') {
                 return Err(CoffError::InvalidArchive { what: "invalid // name terminator", at: at32(start + i) });
             }
         }
@@ -1758,103 +1724,66 @@ fn verify_lib_member_name(
         let off = parse_decimal_usize(rest)
             .ok_or(CoffError::InvalidArchive { what: "invalid /<offset> long member name", at })?;
         let table = long_names.ok_or(CoffError::InvalidArchive { what: "long member name without // table", at })?;
-        if off >= table.len() || (off != 0 && table[off - 1] != 0 && table[off - 1] != b'\n') {
-            return Err(CoffError::InvalidArchive { what: "invalid // entry offset", at });
+        let invalid = CoffError::InvalidArchive { what: "invalid // entry offset", at };
+        let tail = table.get(off..).ok_or(invalid)?;
+        if tail.is_empty() || (off != 0 && !matches!(table.get(off - 1), Some(&0) | Some(&b'\n'))) {
+            return Err(invalid);
         }
-        if table[off] == 0 || table[off] == b'\n' || table[off..].starts_with(b"/\n") {
+        if tail.starts_with(b"\0") || tail.starts_with(b"\n") || tail.starts_with(b"/\n") {
             return Err(CoffError::InvalidArchive { what: "empty // entry", at });
         }
     }
     Ok(())
 }
 
-fn resolve_lib_member_name_verified<'a>(raw_name: &'a [u8], long_names: Option<&'a [u8]>) -> &'a [u8] {
+fn resolve_lib_member_name_verified<'a>(raw_name: &'a [u8], long_names: Option<&'a [u8]>) -> Option<&'a [u8]> {
     if let Some(rest) = raw_name.strip_prefix(b"/") {
-        let off = parse_decimal_usize(rest).unwrap_or(0);
-        let table = long_names.unwrap_or(&[]);
-        let slice = &table[off..];
-        let end = slice.iter().position(|&b| b == 0 || b == b'\n').expect("verified // entry terminator");
-        if slice[end] == b'\n' {
-            &slice[..end - 1]
+        let off = parse_decimal_usize(rest)?;
+        let slice = long_names?.get(off..)?;
+        let end = slice.iter().position(|&b| b == 0 || b == b'\n')?;
+        let name = slice.get(..end)?;
+        if slice.get(end) == Some(&b'\n') {
+            name.strip_suffix(b"/")
         } else {
-            &slice[..end]
+            Some(name)
         }
     } else {
-        raw_name.strip_suffix(b"/").unwrap_or(raw_name)
+        Some(raw_name.strip_suffix(b"/").unwrap_or(raw_name))
     }
 }
 
-fn decode_verified_archive_member<'a>(bytes: &'a [u8]) -> CoffArchiveMember<'a> {
+fn decode_verified_archive_member<'a>(bytes: &'a [u8]) -> Option<CoffArchiveMember<'a>> {
     if is_short_import(bytes) {
-        let raw_machine = read_u16_unchecked_inbounds(bytes, 6);
-        let machine = match raw_machine {
-            IMAGE_FILE_MACHINE_ARM64 => CoffMachine::Arm64,
-            _ => CoffMachine::Amd64,
+        let Ok(import) = VerifiedShortImport::verify(bytes) else {
+            return None;
         };
-        let time_date_stamp = read_u32_unchecked_inbounds(bytes, 8);
-        let size_of_data = u32_to_usize(read_u32_unchecked_inbounds(bytes, 12));
-        let ordinal_or_hint = read_u16_unchecked_inbounds(bytes, 16);
-        let type_info = read_u16_unchecked_inbounds(bytes, 18);
-        let import_type = match type_info & 0x3 {
-            1 => ImportType::Data,
-            2 => ImportType::Const,
-            _ => ImportType::Code,
-        };
-        let name_type = match (type_info >> 2) & 0x7 {
-            0 => ImportNameType::Ordinal,
-            2 => ImportNameType::NameNoPrefix,
-            3 => ImportNameType::NameUndecorate,
-            4 => ImportNameType::NameExportAs,
-            _ => ImportNameType::Name,
-        };
-        let payload = &bytes[IMPORT_OBJECT_HDR_LEN..IMPORT_OBJECT_HDR_LEN + size_of_data];
-        let sym_end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
-        let symbol_name = &payload[..sym_end];
-        let rest = &payload[sym_end + 1..];
-        let dll_end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-        let dll_name = &rest[..dll_end];
-        let export_name = if name_type == ImportNameType::NameExportAs {
-            let tail = &rest[dll_end + 1..];
-            let exp_end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-            Some(&tail[..exp_end])
-        } else {
-            None
-        };
-        CoffArchiveMember::ShortImport(VerifiedShortImport {
-            machine,
-            time_date_stamp,
-            ordinal_or_hint,
-            import_type,
-            name_type,
-            symbol_name,
-            dll_name,
-            export_name,
-        })
+        Some(CoffArchiveMember::ShortImport(import))
     } else {
-        let raw_machine = read_u16_unchecked_inbounds(bytes, 0);
-        let machine = match raw_machine {
-            IMAGE_FILE_MACHINE_ARM64 => CoffMachine::Arm64,
-            _ => CoffMachine::Amd64,
+        let raw_machine = u16::from_le_bytes(read_bytes(bytes, 0)?);
+        let Ok(machine) = CoffMachine::from_raw(raw_machine) else {
+            return None;
         };
-        let section_count = read_u16_unchecked_inbounds(bytes, 2);
-        let time_date_stamp = read_u32_unchecked_inbounds(bytes, 4);
-        let sym_ptr = read_u32_unchecked_inbounds(bytes, 8);
-        let sym_count = read_u32_unchecked_inbounds(bytes, 12);
-        let opt_hdr_size = read_u16_unchecked_inbounds(bytes, 16);
-        let characteristics = read_u16_unchecked_inbounds(bytes, 18);
-        let section_table_offset = COFF_HEADER_LEN + usize::from(opt_hdr_size);
-        let sym_table_offset = u32_to_usize(sym_ptr);
-        let (strtab_offset, strtab_len) = if sym_ptr == 0 {
-            (bytes.len(), 0)
+        let section_count = u16::from_le_bytes(read_bytes(bytes, 2)?);
+        let time_date_stamp = u32::from_le_bytes(read_bytes(bytes, 4)?);
+        let sym_ptr = u32::from_le_bytes(read_bytes(bytes, 8)?);
+        let sym_count = u32::from_le_bytes(read_bytes(bytes, 12)?);
+        let opt_hdr_size = u16::from_le_bytes(read_bytes(bytes, 16)?);
+        let characteristics = u16::from_le_bytes(read_bytes(bytes, 18)?);
+        let section_table_offset = COFF_HEADER_LEN.checked_add(usize::from(opt_hdr_size))?;
+        let sym_table_offset = u32_to_usize(sym_ptr)?;
+        let strtab = if sym_ptr == 0 {
+            bytes.get(..0)?
         } else {
-            let st_off = sym_table_offset + u32_to_usize(sym_count) * COFF_SYMBOL_LEN;
-            if st_off == bytes.len() {
-                (st_off, 0)
+            let st_off = sym_table_offset.checked_add(u32_to_usize(sym_count)?.checked_mul(COFF_SYMBOL_LEN)?)?;
+            let tail = bytes.get(st_off..)?;
+            if tail.is_empty() {
+                tail
             } else {
-                (st_off, u32_to_usize(read_u32_unchecked_inbounds(bytes, st_off)))
+                let len = u32_to_usize(u32::from_le_bytes(read_bytes(tail, 0)?))?;
+                tail.get(..len)?
             }
         };
-        CoffArchiveMember::Object(VerifiedCoff {
+        Some(CoffArchiveMember::Object(VerifiedCoff {
             bytes,
             machine,
             time_date_stamp,
@@ -1863,9 +1792,8 @@ fn decode_verified_archive_member<'a>(bytes: &'a [u8]) -> CoffArchiveMember<'a> 
             section_count,
             sym_table_offset,
             sym_count,
-            strtab_offset,
-            strtab_len,
-        })
+            strtab,
+        }))
     }
 }
 
@@ -2257,6 +2185,25 @@ mod tests {
             assert!(u16::from_le_bytes([buf[44], buf[45]]) == 2);
         }
         counting.assert_empty();
+    }
+
+    #[test]
+    fn truncated_patch_leaves_bytes_unchanged() {
+        let target = RelocTarget { va: 0, image_base: 0, section_index: 0, section_offset: 0 };
+        for (kind, at) in [(CoffRelocKind::Section, 7), (CoffRelocKind::Arm64Branch26, 5), (CoffRelocKind::Addr64, 1)] {
+            let reloc = CoffReloc { virtual_address: at, symbol_index: 0, kind };
+            let mut bytes = [0x55; 8];
+            assert!(apply_relocation(&mut bytes, reloc, 0, target) == Err(CoffError::RelocOutOfRange { at }));
+            assert!(bytes == [0x55; 8]);
+        }
+    }
+
+    #[test]
+    fn invalid_archive_name_lookup_returns_none() {
+        assert!(resolve_lib_member_name_verified(b"/0", None).is_none());
+        assert!(resolve_lib_member_name_verified(b"/0", Some(b"unterminated")).is_none());
+        assert!(resolve_lib_member_name_verified(b"/0", Some(b"\n")).is_none());
+        assert!(resolve_lib_member_name_verified(b"/9", Some(b"x\0")).is_none());
     }
 
     #[test]

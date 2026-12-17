@@ -1,8 +1,8 @@
 {
   "crate": "blaze-coff",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3933,
+  "wave": 3,
+  "last_pr": 4060,
   "fixed": [
     {
       "pr": 3933,
@@ -12,6 +12,16 @@
       "mechanism": "Move object verification, short imports, Windows .lib archives and AMD64 and ARM64 relocations into a no_std crate with no runtime dependencies.",
       "files": [
         "crates/blaze-coff/Cargo.toml",
+        "crates/blaze-coff/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 4060,
+      "lane": "H178",
+      "severity": "P1",
+      "summary": "Production panic-free malformed COFF/archive sweep in blaze-coff (H178)",
+      "mechanism": "Replaced unchecked binary reads and relocation writes with bounded access; hardened symbol tables, archive long names, short imports, offset conversions, and bitmap sizing; removed iterator panic paths while keeping #![no_std] and #![forbid(unsafe_code)].",
+      "files": [
         "crates/blaze-coff/src/lib.rs"
       ]
     }
@@ -24,6 +34,7 @@
   },
   "conclusions": [
     "Consumers can read COFF objects and Windows import libraries without pulling in the native linker.",
-    "Both archive readers share AR_GLOBAL_HEADER."
+    "Both archive readers share AR_GLOBAL_HEADER.",
+    "Wave-3 H178 (#4060) eliminated reachable production panics on malformed COFF objects, short imports, relocations, and Windows .lib archives in blaze-coff."
   ]
 }

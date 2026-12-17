@@ -1,8 +1,8 @@
 {
   "crate": "blaze-lazy-demand",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3871,
+  "wave": 3,
+  "last_pr": 4060,
   "fixed": [
     {
       "pr": 3871,
@@ -14,6 +14,16 @@
         "crates/blaze-lazy-demand/Cargo.toml",
         "crates/blaze-lazy-demand/src/lib.rs"
       ]
+    },
+    {
+      "pr": 4060,
+      "lane": "H178",
+      "severity": "P1",
+      "summary": "Production panic-free untrusted-source and degenerate-graph sweep in blaze-lazy-demand (H178)",
+      "mechanism": "Hardened graph construction, sparse crate IDs, cycle handling, duplicate work ID rejection, scheduler indexing, arithmetic, UTF-8 slicing, token parsing, and fallible scratch allocation propagation while keeping #![no_std], #![forbid(unsafe_code)], zero Stage-0 traps, and exhaustive enum matches.",
+      "files": [
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -23,6 +33,7 @@
     "notes": "Extracted cleanly from blaze-cli as #![no_std] #![blaze::sans_io] in #3871."
   },
   "conclusions": [
-    "Pure #![no_std] #![blaze::sans_io] demand state machine with zero open P0/P1 issues and optimal crate boundary (#3871)."
+    "Pure #![no_std] #![blaze::sans_io] demand state machine with zero open P0/P1 issues and optimal crate boundary (#3871).",
+    "Wave-3 H178 (#4060) hardened blaze-lazy-demand against hostile Rust source and degenerate/cyclic demand graphs with zero remaining P0/P1s."
   ]
 }

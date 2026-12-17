@@ -237,6 +237,27 @@ impl Nested<'_> {
 }
 
 impl NestedKind {
+    // Preserve the digest's original discriminants without narrowing an enum.
+    fn digest_tag(self) -> u8 {
+        match self {
+            Self::Impl => 0,
+            Self::Use => 1,
+            Self::ExternCrate => 2,
+            Self::Fn => 3,
+            Self::Const => 4,
+            Self::Static => 5,
+            Self::Struct => 6,
+            Self::Enum => 7,
+            Self::Union => 8,
+            Self::Trait => 9,
+            Self::TypeAlias => 10,
+            Self::Mod => 11,
+            Self::MacroRules => 12,
+            Self::Macro => 13,
+            Self::ExternBlock => 14,
+        }
+    }
+
     /// Whether an item of this kind makes its block a scope record of the names library (an
     /// unnamed module of the item's module): an `impl` (it holds for its type in the whole
     /// program, and its header is read in the block), and a struct, enum, union or type alias
@@ -398,7 +419,8 @@ fn dollar_crate(rest: &str) -> bool {
 }
 
 fn offset(at: usize) -> u32 {
-    u32::try_from(at).expect("an item's text is counted in u32")
+    // Scan input and cfg ranges are bounded to u32 before tokenization.
+    u32::try_from(at).unwrap_or(u32::MAX)
 }
 
 /// Whether the text can write a block module or contain a statement macro call.
@@ -518,7 +540,8 @@ fn visit_cfg_gates(
             } else if kind == TokenKind::Comma && !matches!(part, Part::Leaf(_)) {
                 if let Part::Predicate(inner) = part {
                     // Keep the newline terminating a trailing line comment before the comma.
-                    if body[inner..start].trim().is_empty() {
+                    let Some(predicate) = body.get(inner..start) else { return };
+                    if predicate.trim().is_empty() {
                         part = Part::Predicate(at);
                         continue;
                     }
@@ -544,7 +567,8 @@ fn visit_cfg_gates(
                 part = if matches!(part, Part::Name)
                     && matches!(kind, TokenKind::Ident | TokenKind::RawIdent)
                 {
-                    match unraw_ident(&body[start..at]) {
+                    let Some(name) = body.get(start..at) else { return };
+                    match unraw_ident(name) {
                         "cfg" => Part::Cfg,
                         "cfg_attr" => Part::CfgAttr,
                         _ => Part::Ignore,
@@ -660,6 +684,9 @@ fn visit_cfg_gates(
 /// `ident!{...}` outside strings, comments, and `#[...]` / `#![...]` attributes. Does not
 /// match unary `!expr`, `!=`, `-> !`, or `if !(x)`.
 pub fn has_macro_call(text: &str) -> bool {
+    if u32::try_from(text.len()).is_err() {
+        return true;
+    }
     if !text.contains('!') {
         return false;
     }
@@ -737,6 +764,9 @@ pub fn has_macro_call(text: &str) -> bool {
 /// leading `struct`/`enum`/`union`/`type`/`trait`/`impl` keyword), this inspects only brace
 /// interiors and direct macro invocations so ordinary headers return `false`.
 pub fn has_writing_block(text: &str) -> bool {
+    if u32::try_from(text.len()).is_err() {
+        return true;
+    }
     if has_macro_call(text) {
         return true;
     }
@@ -775,6 +805,9 @@ pub fn has_writing_block(text: &str) -> bool {
 /// `[...]`, and `<...>` (ignoring `->` and `=>`), i.e. the container body of a `trait`,
 /// `struct`, `enum`, or `union`. `None` for tuple/unit structs, trait aliases, and bodyless items.
 fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
+    if u32::try_from(text.len()).is_err() {
+        return None;
+    }
     if !text.contains('{') {
         return None;
     }
@@ -831,8 +864,9 @@ fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
             TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
         ) {
             prev_arrow = matches!(kind, TokenKind::Minus | TokenKind::Eq);
-            prev_const = kind == TokenKind::Ident && text.get(at..at + len) == Some("const");
-            tail = tail.advance(kind, &text[at..at + len]);
+            let spelling = text.get(at..at.checked_add(len)?)?;
+            prev_const = kind == TokenKind::Ident && spelling == "const";
+            tail = tail.advance(kind, spelling);
         }
         at += len;
     }
@@ -1046,7 +1080,7 @@ fn std_expr_call_shape(
         }
         if stage == 1 {
             let (delim, close) = opening_delimiter(kind)?;
-            calls[0] = StdCallRec {
+            *calls.first_mut()? = StdCallRec {
                 macro_idx,
                 delim,
                 arg_count: 0,
@@ -1055,7 +1089,7 @@ fn std_expr_call_shape(
                 arg_brace_depth: 0,
             };
             call_count = 1;
-            stack[0] = ArgFrame::Call { call_idx: 0, close };
+            *stack.first_mut()? = ArgFrame::Call { call_idx: 0, close };
             sp = 1;
             stage = 2;
             continue;
@@ -1204,16 +1238,16 @@ fn feed_cfg_attrs(
 ) -> bool using alloc: Alloc<'_> {
     let mut emitted = false;
     visit_cfg_gates(text, range, alloc, |preds, shared, leaf| {
+        let Some(suffix) = preds.get(shared..) else { return };
         emitted = true;
         feed(&[1]);
         feed(&offset(shared).to_le_bytes());
-        feed(&offset(preds.len() - shared).to_le_bytes());
-        for &r in &preds[shared..] {
-            feed(&(r.end - r.start).to_le_bytes());
-            feed(r.of(text).as_bytes());
+        feed(&offset(suffix.len()).to_le_bytes());
+        for &r in suffix.iter().chain(core::iter::once(&leaf)) {
+            let Some(predicate) = r.get(text) else { return };
+            feed(&offset(predicate.len()).to_le_bytes());
+            feed(predicate.as_bytes());
         }
-        feed(&(leaf.end - leaf.start).to_le_bytes());
-        feed(leaf.of(text).as_bytes());
     });
     emitted
 }
@@ -1258,11 +1292,12 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
         let mut at = Some(start);
         for _ in 0..blocks_len {
             let Some(b) = at else { break };
-            let Some(slot) = written.get_mut(b as usize) else { break };
+            let Ok(index) = usize::try_from(b) else { break };
+            let Some(slot) = written.get_mut(index) else { break };
             if core::mem::replace(slot, true) {
                 break;
             }
-            at = nested.blocks.get(b as usize).and_then(|blk| blk.parent);
+            at = nested.blocks.get(index).and_then(|blk| blk.parent);
         }
     };
     for item in nested.items.iter() {
@@ -1274,7 +1309,10 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
         mark_block(call.block);
     }
 
-    let is_written = |b: u32| written.get(b as usize).copied().unwrap_or(false);
+    let is_written = |b: u32| {
+        let Ok(index) = usize::try_from(b) else { return false };
+        written.get(index).copied().unwrap_or(false)
+    };
     if nested.items.is_empty() && nested.calls.is_empty() && nested.head_calls.is_empty() {
         feed(&[0]);
         return false;
@@ -1290,43 +1328,38 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
 
     let mut events = vector::<(u32, DigestEvent)>(alloc);
     for (b, block) in nested.blocks.iter().enumerate() {
-        let Ok(b_u32) = u32::try_from(b) else { continue };
+        let Ok(b_u32) = u32::try_from(b) else { return true };
         if is_written(b_u32) {
             events.push((block.open, DigestEvent::Open(b_u32)));
             events.push((block.close, DigestEvent::Close));
         }
     }
     for (i, item) in nested.items.iter().enumerate() {
-        let Ok(i_u32) = u32::try_from(i) else { continue };
+        let Ok(i_u32) = u32::try_from(i) else { return true };
         if is_written(item.block) {
             events.push((item.range.start, DigestEvent::Item(i_u32)));
         }
     }
     for (i, call) in nested.calls.iter().enumerate() {
-        let Ok(i_u32) = u32::try_from(i) else { continue };
+        let Ok(i_u32) = u32::try_from(i) else { return true };
         if is_written(call.block) {
             events.push((call.range.start, DigestEvent::Call(i_u32)));
         }
     }
     events.sort_unstable();
 
-    let slice_of = |r: Range| -> &str {
-        usize::try_from(r.start)
-            .ok()
-            .zip(usize::try_from(r.end).ok())
-            .and_then(|(s, e)| text.get(s..e))
-            .unwrap_or("")
-    };
+    let Ok(event_count) = u32::try_from(events.len()) else { return true };
 
     // Tag `2`: body-elided structural surface digest (written blocks, items, calls, head calls,
     // and unwritten-block items, without raw byte offsets).
     feed(&[2]);
-    feed(&u32::try_from(events.len()).unwrap_or(u32::MAX).to_le_bytes());
+    feed(&event_count.to_le_bytes());
     for &(_, event) in events.iter() {
         match event {
             DigestEvent::Open(b) => {
                 feed(&[1]);
-                if let Some(block) = nested.blocks.get(b as usize) {
+                let Ok(index) = usize::try_from(b) else { return true };
+                if let Some(block) = nested.blocks.get(index) {
                     feed_cfg_slot(text, block.attrs, feed);
                     feed_cfg_slot(text, block.elem_attrs, feed);
                 }
@@ -1335,13 +1368,16 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
                 feed(&[2]);
             }
             DigestEvent::Item(i) => {
-                if let Some(item) = nested.items.get(i as usize) {
-                    feed(&[3, item.kind as u8, u8::from(item.body_writes), u8::from(item.surface)]);
-                    feed(slice_of(item.range).as_bytes());
+                let Ok(index) = usize::try_from(i) else { return true };
+                if let Some(item) = nested.items.get(index) {
+                    feed(&[3, item.kind.digest_tag(), u8::from(item.body_writes), u8::from(item.surface)]);
+                    let Some(own) = item.range.get(text) else { return true };
+                    feed(own.as_bytes());
                 }
             }
             DigestEvent::Call(i) => {
-                if let Some(&call) = nested.calls.get(i as usize) {
+                let Ok(index) = usize::try_from(i) else { return true };
+                if let Some(&call) = nested.calls.get(index) {
                     if let Some((recs, count)) = std_expr_call_shape(text, call) {
                         feed(&[4]);
                         feed_cfg_slot(text, call.attrs, feed);
@@ -1366,7 +1402,8 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
                         feed(&[5]);
                         feed_cfg_slot(text, call.attrs, feed);
                         feed_cfg_slot(text, call.elem_attrs, feed);
-                        feed(slice_of(call.range).as_bytes());
+                        let Some(own) = call.range.get(text) else { return true };
+                        feed(own.as_bytes());
                     }
                 }
             }
@@ -1379,7 +1416,8 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
     for &call in nested.head_calls.iter() {
         feed_cfg_slot(text, call.attrs, feed);
         feed_cfg_slot(text, call.elem_attrs, feed);
-        feed(slice_of(call.range).as_bytes());
+        let Some(own) = call.range.get(text) else { return true };
+        feed(own.as_bytes());
     }
 
     // Tag `7`: local items in unwritten blocks (`fn`, `const`, `static`, `use`, `macro_rules!`,
@@ -1395,7 +1433,14 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
     // through its parent's key so inserting an inert scope cannot move the digest.
     let mut inherited = vector::<[u8; 32]>(alloc);
     for block in nested.blocks.iter() {
-        let parent = block.parent.map_or([0; 32], |p| inherited[p as usize]);
+        let parent = match block.parent {
+            Some(p) => {
+                let Ok(index) = usize::try_from(p) else { return true };
+                let Some(&hash) = inherited.get(index) else { return true };
+                hash
+            }
+            None => [0; 32],
+        };
         if block.attrs.start == block.attrs.end && block.elem_attrs.start == block.elem_attrs.end {
             inherited.push(parent);
             continue;
@@ -1413,10 +1458,13 @@ pub fn digest_body_blocks(text: &str, feed: &mut impl FnMut(&[u8])) -> bool usin
         inherited.push(if stmt || elem { hash.finalize() } else { parent });
     }
     for item in nested.items.iter().filter(|i| !is_written(i.block)) {
-        feed(&[item.kind as u8, u8::from(item.body_writes), u8::from(item.surface)]);
-        feed(&inherited[item.block as usize]);
-        feed(&(item.range.end - item.range.start).to_le_bytes());
-        feed(slice_of(item.range).as_bytes());
+        feed(&[item.kind.digest_tag(), u8::from(item.body_writes), u8::from(item.surface)]);
+        let Ok(index) = usize::try_from(item.block) else { return true };
+        let Some(hash) = inherited.get(index) else { return true };
+        let Some(own) = item.range.get(text) else { return true };
+        feed(hash);
+        feed(&offset(own.len()).to_le_bytes());
+        feed(own.as_bytes());
     }
     false
 }
@@ -1462,6 +1510,9 @@ pub fn may_declare(text: &str) -> bool {
 /// When delimiters remain open at EOF, returns `Some(text)` conservatively so callers never
 /// skip a malformed call that might declare an item.
 pub fn after_first_top_level_comma(text: &str) -> Option<&str> {
+    if u32::try_from(text.len()).is_err() {
+        return Some(text);
+    }
     let mut depth: u32 = 0;
     let mut at = 0usize;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
@@ -1629,6 +1680,9 @@ pub fn effect_through<'t>(
     text: &'t str,
     callee: &mut dyn FnMut(&[&'t str]) -> MacroEffect,
 ) -> MacroEffect {
+    if u32::try_from(text.len()).is_err() {
+        return MacroEffect::ANY;
+    }
     let mut effect = MacroEffect::NONE;
     let mut segments: [&'t str; MAX_PATH_SEGMENTS] = [""; MAX_PATH_SEGMENTS];
     let mut state = Through::Idle;
@@ -1638,7 +1692,8 @@ pub fn effect_through<'t>(
             return effect;
         }
         let start = at;
-        at += token.len as usize;
+        let Ok(len) = usize::try_from(token.len) else { return MacroEffect::ANY };
+        at += len;
         let kind = token.kind;
         if matches!(
             kind,
@@ -1667,10 +1722,10 @@ pub fn effect_through<'t>(
                 Through::AttrPath { first, segments }
             }
             Through::AttrPath { first, segments } if word => {
-                Through::AttrPath { first, segments: segments + 1 }
+                Through::AttrPath { first, segments: segments.saturating_add(1) }
             }
             Through::AttrPath { first, segments } => {
-                if !inert_attr(&text[first.0..first.1], segments) {
+                if !text.get(first.0..first.1).is_some_and(|name| inert_attr(name, segments)) {
                     effect.emits_surface = true;
                 }
                 Through::Idle
@@ -1678,7 +1733,7 @@ pub fn effect_through<'t>(
             Through::Idle | Through::Word | Through::Bang | Through::Dollar | Through::Path(_)
             | Through::Colon(_) | Through::Sep(_) | Through::PathBang(_) | Through::Close
             | Through::CloseColon | Through::CloseSep if word => {
-                let w = &text[start..at];
+                let Some(w) = text.get(start..at) else { return MacroEffect::ANY };
                 effect.emits_surface |= SURFACE_WORDS.contains(&w);
                 effect.binds_at_top |= BINDING_WORDS.contains(&w);
                 let Some(next) = state.word(w, &mut segments) else {
@@ -1688,7 +1743,8 @@ pub fn effect_through<'t>(
             }
             Through::Bang if open || kind == TokenKind::Dollar => return MacroEffect::ANY,
             Through::PathBang(n) if open || kind == TokenKind::Dollar => {
-                effect = effect.or(callee(&segments[..n]));
+                let Some(path) = segments.get(..n) else { return MacroEffect::ANY };
+                effect = effect.or(callee(path));
                 if kind == TokenKind::Dollar { Through::Dollar } else { Through::Idle }
             }
             Through::Idle | Through::Word | Through::Bang | Through::Dollar | Through::Path(_)
@@ -1717,12 +1773,16 @@ pub fn effect_through<'t>(
 /// another path, or call `callee` answers true for; one read of the tokens, no recursion here
 /// (a callee that reads another definition is the caller's step, bounded there).
 pub fn may_declare_through<'t>(text: &'t str, callee: &mut dyn FnMut(&[&'t str]) -> bool) -> bool {
+    if u32::try_from(text.len()).is_err() {
+        return true;
+    }
     let mut segments: [&'t str; MAX_PATH_SEGMENTS] = [""; MAX_PATH_SEGMENTS];
     let mut state = Through::Idle;
     let mut at = 0usize;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = at;
-        at += token.len as usize;
+        let Ok(len) = usize::try_from(token.len) else { return true };
+        at += len;
         let kind = token.kind;
         if matches!(
             kind,
@@ -1737,7 +1797,7 @@ pub fn may_declare_through<'t>(text: &'t str, callee: &mut dyn FnMut(&[&'t str])
             | Through::Colon(_) | Through::Sep(_) | Through::PathBang(_) | Through::Close
             | Through::CloseColon | Through::CloseSep | Through::Pound | Through::AttrOpen
             | Through::AttrPath { .. } if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) => {
-                let w = &text[start..at];
+                let Some(w) = text.get(start..at) else { return true };
                 if ITEM_WORDS.contains(&w) {
                     return true;
                 }
@@ -1750,7 +1810,7 @@ pub fn may_declare_through<'t>(text: &'t str, callee: &mut dyn FnMut(&[&'t str])
             // holds its brackets): resolved at the call site, so it may write anything.
             Through::Bang if open || kind == TokenKind::Dollar => return true,
             Through::PathBang(n) if open || kind == TokenKind::Dollar => {
-                if callee(&segments[..n]) {
+                if segments.get(..n).is_none_or(|path| callee(path)) {
                     return true;
                 }
                 // `$crate::m! $args`: the `$` starts the fragment.
@@ -1811,8 +1871,7 @@ fn scan_at<'a>(text: &str, depth: u16) -> Nested<'a> using alloc: Alloc<'a> {
         {
             let top = &mut current;
             while let Some(item) = top.out.items.value_mut().get_mut(top.next) {
-                let Some(own) = top.text.get(item.range.start as usize..item.range.end as usize)
-                else {
+                let Some(own) = item.range.get(top.text) else {
                     // Never: the scan's ranges are of `text`. Taken to be seen outside, never inside.
                     item.surface = true;
                     top.next += 1;
@@ -1957,11 +2016,15 @@ enum AttrAt {
 /// stops at the first token after them. A `#` not followed by `[` is taken to emit (rule 3: a
 /// form not read is never taken to be inert).
 fn attrs_emit(item: &str) -> bool {
+    if u32::try_from(item.len()).is_err() {
+        return true;
+    }
     let mut state = AttrAt::Between;
     let mut at = 0usize;
     for token in tokenize(item, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = at;
-        at += token.len as usize;
+        let Ok(len) = usize::try_from(token.len) else { return true };
+        at += len;
         let kind = token.kind;
         if matches!(
             kind,
@@ -1985,10 +2048,10 @@ fn attrs_emit(item: &str) -> bool {
                 AttrAt::Path { first, segments }
             }
             AttrAt::Path { first, segments } if word => {
-                AttrAt::Path { first, segments: segments + 1 }
+                AttrAt::Path { first, segments: segments.saturating_add(1) }
             }
             AttrAt::Path { first, segments } => {
-                if !inert_attr(&item[first.0..first.1], segments) {
+                if !item.get(first.0..first.1).is_some_and(|name| inert_attr(name, segments)) {
                     return true;
                 }
                 if kind == TokenKind::CloseBracket {
@@ -2001,7 +2064,7 @@ fn attrs_emit(item: &str) -> bool {
                 }
             }
             AttrAt::Input(0) if kind == TokenKind::CloseBracket => AttrAt::Between,
-            AttrAt::Input(d) if open => AttrAt::Input(d + 1),
+            AttrAt::Input(d) if open => AttrAt::Input(d.saturating_add(1)),
             AttrAt::Input(d) if close => AttrAt::Input(d.saturating_sub(1)),
             AttrAt::Input(d) => AttrAt::Input(d),
         };
@@ -2015,7 +2078,8 @@ fn attrs_emit(item: &str) -> bool {
 /// statement's.
 fn outer_attrs(text: &str, stmt_start: Option<u32>, attrs_end: u32) -> Option<Range> {
     stmt_start
-        .filter(|&s| attrs_end > s && text[s as usize..].starts_with('#'))
+        .filter(|&s| attrs_end > s && (Range { start: s, end: attrs_end })
+            .get(text).is_some_and(|attrs| attrs.starts_with('#')))
         .map(|start| Range { start, end: attrs_end })
 }
 
@@ -2162,6 +2226,10 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
         end: NestedEnd::Whole,
         surface_by_text: false,
     };
+    if u32::try_from(text.len()).is_err() {
+        out.end = NestedEnd::Unbalanced;
+        return out;
+    }
     let ScanScratch { stack, heads, blocks_state } = scratch;
     stack.clear();
     heads.clear();
@@ -2223,7 +2291,15 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
     let mut at = 0usize;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = at;
-        at += token.len as usize;
+        let Ok(len) = usize::try_from(token.len) else {
+            out.end = NestedEnd::Unbalanced;
+            return out;
+        };
+        at += len;
+        let Some(spelling) = text.get(start..at) else {
+            out.end = NestedEnd::Unbalanced;
+            return out;
+        };
         let kind = token.kind;
         if matches!(
             kind,
@@ -2279,7 +2355,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 skip = None;
             } else {
                 if s.depth == 0 && s.body {
-                    s.tail = s.tail.advance(kind, &text[start..at]);
+                    s.tail = s.tail.advance(kind, spelling);
                 }
                 if kind == TokenKind::Semi && s.depth == 0 {
                     let done = *s;
@@ -2369,8 +2445,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                             let attrs = if bang_stmt {
                                 none
                             } else {
-                                blocks_state
-                                    .get(block as usize)
+                                block_state(blocks_state, block)
                                     .and_then(|s| s.attrs)
                                     .unwrap_or(none)
                             };
@@ -2425,13 +2500,17 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     let (attrs, elem_attrs) = match (block, parent) {
                         // A block statement: its own attributes; a new statement of the parent.
                         (Some(b), _) if fresh => {
-                            blocks_state[b as usize].attrs = None;
-                            blocks_state[b as usize].brace_ends_stmt = true;
+                            let Some(state) = block_state_mut(blocks_state, b) else {
+                                out.end = NestedEnd::Unbalanced;
+                                return out;
+                            };
+                            state.attrs = None;
+                            state.brace_ends_stmt = true;
                             (outer_attrs(text, stmt_start, attrs_end).unwrap_or(none), none)
                         }
                         // Inside a statement/variant of the parent, maybe within its parens.
                         (_, Some(p)) => (
-                            blocks_state[p as usize].attrs.unwrap_or(none),
+                            block_state(blocks_state, p).and_then(|s| s.attrs).unwrap_or(none),
                             head_attrs.unwrap_or(none),
                         ),
                         // Outside every block: may be inside a cfg-gated fn param, tuple field,
@@ -2558,10 +2637,21 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     return out;
                 }
                 Some(Open::Brace(b)) => {
-                    out.blocks.value_mut()[b as usize].close = offset(at);
+                    let Ok(index) = usize::try_from(b) else {
+                        out.end = NestedEnd::Unbalanced;
+                        return out;
+                    };
+                    let Some(closed_block) = out.blocks.value_mut().get_mut(index) else {
+                        out.end = NestedEnd::Unbalanced;
+                        return out;
+                    };
+                    closed_block.close = offset(at);
                     fresh = match stack.last() {
                         Some(Open::Brace(parent)) => {
-                            let st = &blocks_state[*parent as usize];
+                            let Some(st) = block_state(blocks_state, *parent) else {
+                                out.end = NestedEnd::Unbalanced;
+                                return out;
+                            };
                             if st.comma_entries {
                                 !st.is_adt_body && st.seen_fat_arrow
                             } else {
@@ -2621,7 +2711,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
         let Some(block) = block else {
             // Outside every block (the item's own header), or directly in a paren or square
             // group: track element attributes (`#[cfg(..)]`) and direct macro calls.
-            let word = matches!(kind, TokenKind::Ident).then_some(&text[start..at]);
+            let word = matches!(kind, TokenKind::Ident).then_some(spelling);
             if matches!(stack.last(), Some(Open::Other { stmt: true })) {
                 continue;
             }
@@ -2750,7 +2840,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 after_minus = kind == TokenKind::Minus;
             }
             after_ident = matches!(kind, TokenKind::Ident | TokenKind::RawIdent)
-                && !not_a_macro(&text[start..at]);
+                && !not_a_macro(spelling);
             match kind {
                 TokenKind::Pound => {
                     after_pound = true;
@@ -2786,13 +2876,14 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 }
                 TokenKind::Colon if was_sep == 1 => sep = 2,
                 TokenKind::Colon
-                    if text[start..].starts_with("::") && (path_start.is_some() || !was_ident) =>
+                    if text.get(start..).is_some_and(|rest| rest.starts_with("::"))
+                        && (path_start.is_some() || !was_ident) =>
                 {
                     sep = 1;
                     path_start.get_or_insert(offset(start));
                     call_start = path_start;
                 }
-                TokenKind::Dollar if dollar_crate(&text[at..]) => {
+                TokenKind::Dollar if text.get(at..).is_some_and(dollar_crate) => {
                     after_dollar = true;
                     path_start = Some(offset(start));
                     call_start = path_start;
@@ -2809,7 +2900,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             }
             continue;
         };
-        let word = matches!(kind, TokenKind::Ident).then_some(&text[start..at]);
+        let word = matches!(kind, TokenKind::Ident).then_some(spelling);
         after_dot = kind == TokenKind::Dot;
         after_eq = kind == TokenKind::Eq;
         after_minus = kind == TokenKind::Minus;
@@ -2864,14 +2955,17 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
         }
         // `async` keeps the statement fresh for a possible `fn`. A following
         // `move` belongs to the block prefix and must preserve its boundary.
+        let Some(st) = block_state_mut(blocks_state, block) else {
+            out.end = NestedEnd::Unbalanced;
+            return out;
+        };
         if fresh && !(lead == Lead::Qualifier && word == Some("move")) {
-            blocks_state[block as usize].brace_ends_stmt = matches!(
+            st.brace_ends_stmt = matches!(
                 word,
                 Some("if" | "else" | "match" | "loop" | "while" | "for" | "try" | "async" | "gen" | "with")
             ) || matches!(kind, TokenKind::Lifetime { .. } | TokenKind::RawLifetime);
         }
-        if blocks_state[block as usize].comma_entries {
-            let st = &mut blocks_state[block as usize];
+        if st.comma_entries {
             match kind {
                 TokenKind::Or => {
                     if st.in_closure_params {
@@ -2908,7 +3002,6 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
         }
         match kind {
             TokenKind::Semi => {
-                let st = &mut blocks_state[block as usize];
                 st.attrs = None;
                 st.in_closure_params = false;
                 st.angle_depth = 0;
@@ -2926,15 +3019,11 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             // turbofish ends the current arm/field so its outer attributes (`#[cfg(..)]`) do not
             // leak onto the next arm/field and the next arm/field's own `#[cfg(..)]` is read.
             TokenKind::Comma
-                if block_state(blocks_state, block).is_some_and(|st| {
-                    st.comma_entries && !st.in_closure_params && st.angle_depth == 0
-                }) =>
+                if st.comma_entries && !st.in_closure_params && st.angle_depth == 0 =>
             {
-                if let Some(st) = block_state_mut(blocks_state, block) {
-                    st.attrs = None;
-                    st.in_field_type = false;
-                    st.seen_fat_arrow = false;
-                }
+                st.attrs = None;
+                st.in_field_type = false;
+                st.seen_fat_arrow = false;
                 if let Some(top) = heads.last_mut() {
                     *top = GroupHead::default();
                 }
@@ -2945,9 +3034,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 call_start = None;
             }
             TokenKind::Pound if fresh && lead == Lead::None => {
-                if let Some(st) = block_state_mut(blocks_state, block) {
-                    st.seen_fat_arrow = false;
-                }
+                st.seen_fat_arrow = false;
                 stmt_start.get_or_insert(offset(start));
                 after_pound = true;
                 inner_attr = false;
@@ -2988,17 +3075,16 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             TokenKind::Literal { .. } if fresh && lead == Lead::Extern => {}
             TokenKind::Ident | TokenKind::RawIdent if fresh => {
                 // Both kinds are names. Only a plain identifier has a keyword spelling.
-                let spelling = &text[start..at];
                 let begin = stmt_start.unwrap_or(offset(start));
                 // Inside a `struct`/`enum`/`union` body `{ fields/variants }`, entries are fields
                 // or variants (not item declarations), so only `pub` stays a visibility lead.
-                if blocks_state[block as usize].is_adt_body {
+                if st.is_adt_body {
                     if word == Some("pub") {
                         after_pub = true;
                         stmt_start = Some(begin);
                         continue;
                     }
-                    blocks_state[block as usize].attrs = outer_attrs(text, stmt_start, attrs_end);
+                    st.attrs = outer_attrs(text, stmt_start, attrs_end);
                     fresh = false;
                     stmt_start = None;
                     let is_path = !not_a_macro(spelling);
@@ -3061,10 +3147,8 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     // statement/arm so it preserves the existing outer `#[cfg(..)]` and
                     // `seen_fat_arrow` state when it has no new attributes of its own.
                     if word != Some("else") || stmt_start.is_some() {
-                        if let Some(st) = block_state_mut(blocks_state, block) {
-                            st.attrs = outer_attrs(text, stmt_start, attrs_end);
-                            st.seen_fat_arrow = false;
-                        }
+                        st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                        st.seen_fat_arrow = false;
                     }
                     fresh = false;
                     stmt_start = None;
@@ -3083,7 +3167,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 lead = next;
             }
             TokenKind::Ident | TokenKind::RawIdent => {
-                after_ident = !not_a_macro(&text[start..at]);
+                after_ident = !not_a_macro(spelling);
                 // A word after `::` or `$` goes on the path; any other starts one: a call in an
                 // expression (`let read = tokio::select! { .. }`) is listed too.
                 if was_sep != 2 && !was_dollar {
@@ -3105,17 +3189,15 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             // `::dep::declare!(COUNT)` lost its declaration, and its methods the name), and a
             // `::` after a word goes on its path. A single `:` (`let x: T`) ends a path.
             TokenKind::Colon
-                if text[start..].starts_with("::")
+                if text.get(start..).is_some_and(|rest| rest.starts_with("::"))
                     && (path_start.is_some()
                         || (fresh && lead == Lead::None)
                         || (!fresh && !was_ident)) =>
             {
                 sep = 1;
                 if fresh {
-                    if let Some(st) = block_state_mut(blocks_state, block) {
-                        st.attrs = outer_attrs(text, stmt_start, attrs_end);
-                        st.seen_fat_arrow = false;
-                    }
+                    st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                    st.seen_fat_arrow = false;
                 }
                 if path_start.is_none() {
                     call_start = Some(stmt_start.take().unwrap_or(offset(start)));
@@ -3136,12 +3218,12 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             // that writes `{ mod __tokio_select_util { .. } .. }`. A `$` before any other
             // word starts no path: only `$crate` survives into an expansion's text. In an
             // expression too (`let x = $crate::m!()`), as the library's `crate::m!()` is.
-            TokenKind::Dollar if (!fresh || lead == Lead::None) && dollar_crate(&text[at..]) => {
+            TokenKind::Dollar
+                if (!fresh || lead == Lead::None) && text.get(at..).is_some_and(dollar_crate) =>
+            {
                 if fresh {
-                    if let Some(st) = block_state_mut(blocks_state, block) {
-                        st.attrs = outer_attrs(text, stmt_start, attrs_end);
-                        st.seen_fat_arrow = false;
-                    }
+                    st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                    st.seen_fat_arrow = false;
                 }
                 call_start = Some(stmt_start.take().unwrap_or(offset(start)));
                 path_start = Some(offset(start));
@@ -3157,10 +3239,8 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 // A statement starting with an operator or a literal (`#[cfg(x)] *p = m!();`):
                 // under way, under the outer attributes before it.
                 if fresh {
-                    if let Some(st) = block_state_mut(blocks_state, block) {
-                        st.attrs = outer_attrs(text, stmt_start, attrs_end);
-                        st.seen_fat_arrow = false;
-                    }
+                    st.attrs = outer_attrs(text, stmt_start, attrs_end);
+                    st.seen_fat_arrow = false;
                 }
                 after_dollar = kind == TokenKind::Dollar;
                 fresh = false;
@@ -3198,8 +3278,10 @@ impl TextualEffect {
     #[inline]
     pub const fn join(self, other: TextualEffect) -> TextualEffect {
         match (self, other) {
-            (TextualEffect::Always, _) | (_, TextualEffect::Always) => TextualEffect::Always,
-            (TextualEffect::IfInputMay, _) | (_, TextualEffect::IfInputMay) => {
+            (TextualEffect::Always, TextualEffect::Never | TextualEffect::IfInputMay | TextualEffect::Always)
+            | (TextualEffect::Never | TextualEffect::IfInputMay, TextualEffect::Always) => TextualEffect::Always,
+            (TextualEffect::IfInputMay, TextualEffect::Never | TextualEffect::IfInputMay)
+            | (TextualEffect::Never, TextualEffect::IfInputMay) => {
                 TextualEffect::IfInputMay
             }
             (TextualEffect::Never, TextualEffect::Never) => TextualEffect::Never,
@@ -3350,12 +3432,14 @@ fn is_textual_forbidden_ident(w: &str) -> bool {
 /// advancing `*cursor` past it. Returns `None` on EOF or overflow.
 fn next_non_trivia(text: &str, cursor: &mut usize) -> Option<(TokenKind, usize, usize)> {
     let rest = text.get(*cursor..)?;
-    let mut off = 0usize;
+    let mut end = *cursor;
     for tok in tokenize(rest, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let len = usize::try_from(tok.len).ok()?;
-        let start = *cursor + off;
-        let end = start.checked_add(len)?;
-        off += len;
+        let Ok(len) = usize::try_from(tok.len) else { return None };
+        let start = end;
+        end = start.checked_add(len)?;
+        if end == start || !text.is_char_boundary(end) {
+            return None;
+        }
         if !is_trivia(tok.kind) {
             *cursor = end;
             return Some((tok.kind, start, end));
@@ -3378,12 +3462,14 @@ fn skip_balanced_delim(
     let mut sp = 1usize;
     *stack.get_mut(0)? = open_close;
     let rest = text.get(*cursor..)?;
-    let mut off = 0usize;
+    let mut tok_end = *cursor;
     for tok in tokenize(rest, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let len = usize::try_from(tok.len).ok()?;
-        let tok_start = *cursor + off;
-        let tok_end = tok_start.checked_add(len)?;
-        off += len;
+        let Ok(len) = usize::try_from(tok.len) else { return None };
+        let tok_start = tok_end;
+        tok_end = tok_start.checked_add(len)?;
+        if tok_end == tok_start || !text.is_char_boundary(tok_end) {
+            return None;
+        }
         match tok.kind {
             TokenKind::OpenParen => {
                 *stack.get_mut(sp)? = TokenKind::CloseParen;
@@ -3577,7 +3663,7 @@ fn is_textual_inert_attr_body(body: &str) -> bool {
                     return false;
                 };
                 // Split top-level comma-separated arguments: arg 0 is predicate, args 1.. are attributes.
-                let mut arg_idx = 0usize;
+                let mut saw_predicate = false;
                 let mut arg_start = 0usize;
                 let mut depth = 0u32;
                 let mut off = 0usize;
@@ -3586,7 +3672,11 @@ fn is_textual_inert_attr_body(body: &str) -> bool {
                         return false;
                     };
                     let t_start = off;
-                    off += len;
+                    let Some(end) = off.checked_add(len) else { return false };
+                    if end == off || !inner.is_char_boundary(end) {
+                        return false;
+                    }
+                    off = end;
                     match tok.kind {
                         TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
                             depth = depth.saturating_add(1);
@@ -3599,14 +3689,14 @@ fn is_textual_inert_attr_body(body: &str) -> bool {
                         }
                         TokenKind::Comma if depth == 0 => {
                             let part = inner.get(arg_start..t_start).unwrap_or("").trim();
-                            if arg_idx >= 1 && !part.is_empty() {
+                            if saw_predicate && !part.is_empty() {
                                 let Some(slot) = work.get_mut(wp) else {
                                     return false;
                                 };
                                 *slot = part;
                                 wp += 1;
                             }
-                            arg_idx += 1;
+                            saw_predicate = true;
                             arg_start = off;
                         }
                         leaf_tokens!() => {}
@@ -3616,14 +3706,14 @@ fn is_textual_inert_attr_body(body: &str) -> bool {
                     return false;
                 }
                 let tail = inner.get(arg_start..).unwrap_or("").trim();
-                if arg_idx >= 1 && !tail.is_empty() {
+                if saw_predicate && !tail.is_empty() {
                     let Some(slot) = work.get_mut(wp) else {
                         return false;
                     };
                     *slot = tail;
                     wp += 1;
                 }
-                if arg_idx == 0 {
+                if !saw_predicate {
                     return false;
                 }
             } else if first_w == "unsafe" {
@@ -3729,12 +3819,20 @@ impl MetaKind {
                 | MetaKind::MatchedAttrMeta | MetaKind::NonHeadExpr | MetaKind::AlwaysSafe)
             | (MetaKind::MayEmit | MetaKind::BareMeta | MetaKind::MatchedAttrMeta
                 | MetaKind::NonHeadExpr | MetaKind::AlwaysSafe, splice @ MetaKind::MaySplice { .. }) => splice,
-            (MetaKind::MayEmit, _) | (_, MetaKind::MayEmit) => MetaKind::MayEmit,
-            (MetaKind::BareMeta, _) | (_, MetaKind::BareMeta) => MetaKind::BareMeta,
-            (MetaKind::MatchedAttrMeta, _) | (_, MetaKind::MatchedAttrMeta) => {
+            (MetaKind::MayEmit, MetaKind::MayEmit | MetaKind::BareMeta | MetaKind::MatchedAttrMeta
+                | MetaKind::NonHeadExpr | MetaKind::AlwaysSafe)
+            | (MetaKind::BareMeta | MetaKind::MatchedAttrMeta | MetaKind::NonHeadExpr
+                | MetaKind::AlwaysSafe, MetaKind::MayEmit) => MetaKind::MayEmit,
+            (MetaKind::BareMeta, MetaKind::BareMeta | MetaKind::MatchedAttrMeta
+                | MetaKind::NonHeadExpr | MetaKind::AlwaysSafe)
+            | (MetaKind::MatchedAttrMeta | MetaKind::NonHeadExpr | MetaKind::AlwaysSafe,
+                MetaKind::BareMeta) => MetaKind::BareMeta,
+            (MetaKind::MatchedAttrMeta, MetaKind::MatchedAttrMeta | MetaKind::NonHeadExpr | MetaKind::AlwaysSafe)
+            | (MetaKind::NonHeadExpr | MetaKind::AlwaysSafe, MetaKind::MatchedAttrMeta) => {
                 MetaKind::MatchedAttrMeta
             }
-            (MetaKind::NonHeadExpr, _) | (_, MetaKind::NonHeadExpr) => MetaKind::NonHeadExpr,
+            (MetaKind::NonHeadExpr, MetaKind::NonHeadExpr | MetaKind::AlwaysSafe)
+            | (MetaKind::AlwaysSafe, MetaKind::NonHeadExpr) => MetaKind::NonHeadExpr,
             (MetaKind::AlwaysSafe, MetaKind::AlwaysSafe) => MetaKind::AlwaysSafe,
         }
     }
@@ -4439,7 +4537,8 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                                 PendingKw::None,
                                 "struct" | "enum" | "union" | "static" | "type" | "use",
                             ) => PendingKw::Body,
-                            (cur, _) => cur,
+                            (PendingKw::None | PendingKw::Const | PendingKw::Extern
+                                | PendingKw::Item | PendingKw::Body, _) => pending_kw,
                         };
                     }
                     path = match path {
@@ -4555,6 +4654,9 @@ pub fn textual_effect_rules_for(
     rules: &str,
     _local_inner: bool,
 ) -> (TextualEffect, bool) {
+    if u32::try_from(rules.len()).is_err() {
+        return (TextualEffect::Always, false);
+    }
     let mut combined = TextualEffect::Never;
     let mut bare_self = false;
     let mut cursor = 0usize;
@@ -4624,6 +4726,9 @@ pub fn textual_effect_macro2_for(
 ) -> (TextualEffect, bool) {
     match params {
         Some(lhs) => {
+            if u32::try_from(lhs.len()).is_err() || u32::try_from(body.len()).is_err() {
+                return (TextualEffect::Always, false);
+            }
             let Some(metas) = parse_lhs_metas(lhs) else {
                 return (TextualEffect::Always, false);
             };
@@ -4643,6 +4748,9 @@ pub fn textual_effect_macro2(params: Option<&str>, body: &str) -> TextualEffect 
 /// call `!`, or any non-inert `#[...]` attribute) when transcribed into item position (even if
 /// nested inside `{ ... }` that a macro like `cfg_if!` strips).
 pub fn call_input_may_emit_textual(input: &str) -> bool {
+    if u32::try_from(input.len()).is_err() {
+        return true;
+    }
     let mut stack = [TokenKind::CloseParen; MAX_TEXTUAL_DEPTH];
     let mut sp = 0usize;
     let mut cursor = 0usize;
