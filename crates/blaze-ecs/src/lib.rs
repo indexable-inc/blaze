@@ -80,7 +80,7 @@ pub use id::{
     Builtins, ComponentId, Entity, Id, OnDeletePolicy, OnInstantiate, Parent, ParentDepth, TableId,
 };
 pub use observer::{
-    DEFAULT_OBSERVER_CAP, Event, EventKind, MonitorId, ObserverCallback, ObserverId,
+    DEFAULT_OBSERVER_CAP, Event, EventKind, MonitorId, ObserverId,
 };
 pub use pipeline::{Batch, Batches, Phase, PhaseSchedule, Pipeline, SystemDesc, SystemFn};
 pub use prefab::{TreeInstance, TreeSpawner};

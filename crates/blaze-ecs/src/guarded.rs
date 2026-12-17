@@ -72,7 +72,7 @@ pub fn guard_vec_linear<'a, T: DropWith<Alloc<'a>>>(
     fn release<'a, T: DropWith<Alloc<'a>>>(
         #[blaze::consumes] (value, alloc): (CapVec<T>, Alloc<'a>),
     ) {
-        value.drop_with_fn(alloc, |item| item.drop_with(alloc));
+        alloc.elements(value);
     }
     let release_fn: fn((CapVec<T>, Alloc<'a>)) = release::<'a, T>;
     LinearGuard::new((value, alloc), release_fn)
@@ -231,7 +231,19 @@ pub trait Release: Copy + sealed::Context {
     fn buffer<T, I: LenIdx>(self, items: VecIdx<T, I>);
 
     #[blaze::consumes]
-    fn drain<T, I: LenIdx>(self, items: VecIdx<T, I>, release: impl FnMut(T));
+    fn drain<T, I: LenIdx>(self, items: VecIdx<T, I>, release: impl FnMut(T)) {
+        // Pop before calling user teardown. If it unwinds, the guard resumes
+        // at the preceding element and returns the empty buffer to its context.
+        let mut pending = LinearGuard::new((items, release), |(mut items, mut release)| {
+            while let Some(item) = items.pop() {
+                release(item);
+            }
+            self.buffer(items);
+        });
+        while let Some(item) = pending.0.pop() {
+            (pending.1)(item);
+        }
+    }
 
     #[blaze::consumes]
     fn tree<K, V>(self, items: BTreeMap<K, V>);
@@ -306,12 +318,6 @@ impl Release for Bump<'_> {
 
     #[inline]
     #[blaze::consumes]
-    fn drain<T, I: LenIdx>(self, items: VecIdx<T, I>, release: impl FnMut(T)) {
-        items.drop_in_bump_fn(release);
-    }
-
-    #[inline]
-    #[blaze::consumes]
     fn tree<K, V>(self, items: BTreeMap<K, V>) {
         items.drop_with(self);
     }
@@ -336,12 +342,6 @@ impl Release for Arena<'_> {
     #[blaze::consumes]
     fn buffer<T, I: LenIdx>(self, items: VecIdx<T, I>) {
         items.drop_with(self);
-    }
-
-    #[inline]
-    #[blaze::consumes]
-    fn drain<T, I: LenIdx>(self, items: VecIdx<T, I>, release: impl FnMut(T)) {
-        items.drop_in_bump_fn(release);
     }
 
     #[inline]
@@ -437,4 +437,23 @@ pub fn f64_to_f32_no_cast(v: f64) -> Option<f32> {
         Ok(parsed) if parsed.is_finite() => Some(parsed),
         Ok(_) | Err(_) => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bump_and_arena_drain_each_element_once_in_reverse() -> Result<(), AllocFailure> {
+    blaze_own::testing::with_arena(|arena| {
+        with alloc = arena.alloc() {
+            let items = CapVec::try_from_slice(&[1, 2, 3])?;
+            let mut expected = [3, 2, 1].into_iter();
+            arena.bump().drain(items, |item| assert_eq!(expected.next(), Some(item)));
+            assert_eq!(expected.next(), None);
+
+            let items = VecIdx::<u8, u32>::try_from_slice(&[4, 5, 6])?;
+            let mut expected = [6, 5, 4].into_iter();
+            arena.drain(items, |item| assert_eq!(expected.next(), Some(item)));
+            assert_eq!(expected.next(), None);
+        }
+        Ok(())
+    })
 }

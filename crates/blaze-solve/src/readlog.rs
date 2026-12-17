@@ -18,7 +18,7 @@
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, Vec};
+use blaze_own::{Alloc, DropWith};
 
 use crate::guarded::{Guarded, guard};
 
@@ -76,7 +76,7 @@ impl<'a> SegLog<'a> {
         let i = crate::index(id);
         crate::error::row(i)?;
         if i >= columns.last.len() {
-            with alloc = alloc { columns.last.resize(i + 1, NONE) };
+            with alloc = alloc { columns.last.try_resize(i + 1, NONE).map_err(SolveError::Allocation)?; }
         }
         let last = columns.last.get_mut(i).ok_or(SolveError::Limit(crate::error::Limit::Table))?;
         let p = *last;
@@ -85,7 +85,8 @@ impl<'a> SegLog<'a> {
         }
         let at = crate::error::row(columns.log.len())?;
         with alloc = alloc {
-            columns.log.push(id);
+            columns.prev.try_reserve(1).map_err(SolveError::Allocation)?;
+            columns.log.try_push(id).map_err(|e| SolveError::Allocation(e.why))?;
             columns.prev.push(p);
         };
         *last = at;
@@ -166,17 +167,21 @@ impl<'a> ReadLog<'a> {
             return Ok(id);
         }
         let id = crate::error::row(self.rows.0.len())?;
-        with alloc = self.rows.1 { self.rows.0.push(r) };
+        self.ids.try_reserve(1).map_err(SolveError::Allocation)?;
+        with alloc = self.rows.1 {
+            self.rows.0.try_push(r).map_err(|e| SolveError::Allocation(e.why))?;
+        }
         self.ids.insert(r, id);
         Ok(id)
     }
 
     /// Appends the reads of the open segment from `lo` to `out`, as reads.
-    pub fn export(&self, lo: usize, out: &mut Vec<Read, Alloc<'_>>) {
+    pub fn export(&self, lo: usize, out: &mut impl Log) -> Result<(), SolveError> {
         for &id in self.seg.from(lo) {
-            let Some(read) = self.read(id) else { return };
-            out.push(read);
+            let read = self.read(id).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
+            out.note(read)?;
         }
+        Ok(())
     }
 }
 

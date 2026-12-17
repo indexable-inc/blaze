@@ -9,10 +9,10 @@
 use core::fmt::Write as _;
 
 use blaze_ecs::guarded::{CapStringWriter, Release, f64_to_f32_no_cast, guard};
-use blaze_ecs::{Entity, World};
+use blaze_ecs::{EcsError, Entity, World};
 use blaze_int::Int as _;
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// Client-side ECS component linking a UI entity to its server entity slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +175,7 @@ fn displayed_radius(radius: f32, selected: bool, hovered: bool) -> f32 {
 
 /// Advance the `World`-backed force-directed layout (or project live `SpatialBody` coordinates)
 /// and pack WebGPU instance buffers directly in WASM memory (zero unchecked indexing).
+/// On failure all output buffers are empty and allocation errors retain their cause.
 pub fn step_and_pack(
     world: &mut World<'_>,
     entries: &[NodeEntry],
@@ -187,7 +188,7 @@ pub fn step_and_pack(
     find_cur_slot: Option<u32>,
     light_theme: bool,
     out: &mut GraphBuffers,
-) using alloc: Alloc<'_> {
+) -> Result<(), EcsError> using alloc: Alloc<'_> {
     out.nodes.clear();
     out.edges.clear();
     out.labels.clear();
@@ -204,14 +205,15 @@ pub fn step_and_pack(
     let mut sim = guard(CapVec::<SimNode>::new(), alloc);
     let mut index = guard(CapVec::<(Entity, usize)>::new(), alloc);
     for (i, e) in entries.iter().enumerate() {
-        let Ok(Some(gb)) = world.get::<GraphNode>(e.entity) else { return };
-        if (mode == GraphMode::Relational
-            && ![gb.x, gb.y, gb.vx, gb.vy].iter().all(|&v| valid_position(v)))
-            || index.0.try_push((e.entity, i)).is_err()
+        let gb = world.get::<GraphNode>(e.entity)?
+            .ok_or(EcsError::InvalidSnapshot { reason: "missing graph node" })?;
+        if mode == GraphMode::Relational
+            && ![gb.x, gb.y, gb.vx, gb.vy].iter().all(|&v| valid_position(v))
         {
-            return;
+            return Err(EcsError::InvalidSnapshot { reason: "invalid graph position or velocity" });
         }
-        if sim.0.try_push(SimNode {
+        index.0.try_push((e.entity, i)).map_err(|r| r.why)?;
+        sim.0.try_push(SimNode {
             entity: e.entity,
             slot: e.slot,
             x: gb.x,
@@ -227,9 +229,7 @@ pub fn step_and_pack(
             py: gb.y,
             visible: true,
             neighbor: false,
-        }).is_err() {
-            return;
-        }
+        }).map_err(|r| r.why)?;
     }
 
     // Collect relational edges straight from `World` via real `ChildOf` and `IsA` pairs.
@@ -243,8 +243,8 @@ pub fn step_and_pack(
         ] {
             for source in sources {
                 if let Some((_, i)) = super::lookup_sorted(index.0.as_slice(), *source, |p| p.0) {
-                    if i != j && rel_edges.0.try_push((i, j, isa)).is_err() {
-                        return;
+                    if i != j {
+                        rel_edges.0.try_push((i, j, isa)).map_err(|r| r.why)?;
                     }
                 }
             }
@@ -252,12 +252,16 @@ pub fn step_and_pack(
     }
     // Reserve full records before publishing any element. Each spatial node adds at
     // most one velocity edge in addition to the relational edges.
-    let Some(node_words) = entries.len().checked_mul(8) else { return };
-    let Some(edge_words) = rel_edges.0.len().checked_mul(8)
-        .and_then(|n| n.checked_add(node_words)) else { return };
-    if out.nodes.try_reserve(node_words).is_err() || out.edges.try_reserve(edge_words).is_err() {
-        return;
-    }
+    let node_words = entries.len().checked_mul(8).ok_or(AllocFailure::CapacityOverflow {
+        what: "graph node records", len: 0, additional: entries.len(),
+    })?;
+    let velocity_edges = if mode == GraphMode::Spatial { entries.len() } else { 0 };
+    let edge_words = rel_edges.0.len().checked_add(velocity_edges)
+        .and_then(|n| n.checked_mul(8)).ok_or(AllocFailure::CapacityOverflow {
+            what: "graph edge records", len: rel_edges.0.len(), additional: velocity_edges,
+        })?;
+    out.nodes.try_reserve(node_words)?;
+    out.edges.try_reserve(edge_words)?;
 
     if mode == GraphMode::Relational && !sim.0.is_empty() {
         // Exact for small graphs. Sample evenly spaced pairs for large graphs,
@@ -330,12 +334,6 @@ pub fn step_and_pack(
                 s.x += s.vx * dt;
                 s.y += s.vy * dt;
             }
-            if let Ok(Some(gb)) = world.get_mut::<GraphNode>(s.entity) {
-                gb.x = s.x;
-                gb.y = s.y;
-                gb.vx = s.vx;
-                gb.vy = s.vy;
-            }
         }
     }
 
@@ -369,6 +367,13 @@ pub fn step_and_pack(
         }
     }
 
+    // Do not expose partial records or incomplete label JSON on a late failure.
+    let mut pending = LinearGuard::new(out, |frame: &mut GraphBuffers| {
+        frame.nodes.clear();
+        frame.edges.clear();
+        frame.labels.clear();
+    });
+    let out = &mut **pending;
     // Pack WebGPU edge instances
     if mode == GraphMode::Relational {
         for &(a, b, is_isa) in rel_edges.0.as_slice() {
@@ -401,10 +406,7 @@ pub fn step_and_pack(
             } else {
                 (0.75, 0.74, 0.72, 0.05)
             };
-            if out.edges.try_extend_from_slice(&[na.px, na.py, nb.px, nb.py, r, g, bl, al]).is_err() {
-                out.edges.clear();
-                return;
-            }
+            out.edges.try_extend_from_slice(&[na.px, na.py, nb.px, nb.py, r, g, bl, al])?;
         }
     } else {
         for &(a, b, is_isa) in rel_edges.0.as_slice() {
@@ -417,26 +419,20 @@ pub fn step_and_pack(
                 } else {
                     (0.80, 0.79, 0.77, 0.14)
                 };
-                if out.edges.try_extend_from_slice(&[na.px, na.py, nb.px, nb.py, r, g, bl, al]).is_err() {
-                    out.edges.clear();
-                    return;
-                }
+                out.edges.try_extend_from_slice(&[na.px, na.py, nb.px, nb.py, r, g, bl, al])?;
             }
         }
         for s in sim.0.as_slice() {
             if !s.visible {
                 continue;
             }
-            if let Ok(Some(sb)) = world.get::<SpatialBody>(s.entity) {
+            if let Some(sb) = world.get::<SpatialBody>(s.entity)? {
                 if sb.has_velocity && [sb.dx, sb.dy, sb.dz].iter().all(|&v| valid_position(v))
                     && (sb.dx * sb.dx + sb.dy * sb.dy + sb.dz * sb.dz) > 0.001 {
                     let vx_end = s.px + (sb.dx * 2.4 + sb.dz * 0.65) * 1.4;
                     let vy_end = s.py + (-sb.dy * 2.4 - sb.dz * 0.45) * 1.4;
                     let edge = [s.px, s.py, vx_end, vy_end, 0.878, 0.275, 0.102, 0.78];
-                    if out.edges.try_extend_from_slice(&edge).is_err() {
-                        out.edges.clear();
-                        return;
-                    }
+                    out.edges.try_extend_from_slice(&edge)?;
                 }
             }
         }
@@ -447,19 +443,18 @@ pub fn step_and_pack(
     let hits = if find_hits.iter().zip(find_hits.iter().skip(1)).all(|(a, b)| a <= b) {
         find_hits
     } else {
-        if sorted_hits.0.try_extend_from_slice(find_hits).is_err() {
-            out.edges.clear();
-            return;
-        }
+        sorted_hits.0.try_extend_from_slice(find_hits)?;
         sorted_hits.0.as_mut_slice().sort_unstable();
         sorted_hits.0.as_slice()
     };
     let mut lw = CapStringWriter::new(&mut out.labels, alloc);
-    // The writer retains the first allocation failure until finish(). Keep packing
-    // GPU records even when the optional label overlay runs out of memory.
+    // The writer retains the first allocation failure until finish().
     let mut labels_ok = lw.write_str("[").is_ok();
     let mut first_label = true;
     for (s, entry) in sim.0.as_slice().iter().zip(entries.iter()) {
+        if !labels_ok {
+            break;
+        }
         if !s.visible {
             continue;
         }
@@ -500,16 +495,8 @@ pub fn step_and_pack(
         };
 
         let node = [s.px, s.py, s.radius, flags, r, g, b, a];
-        if out.nodes.try_extend_from_slice(&node).is_err() {
-            out.nodes.clear();
-            out.edges.clear();
-            out.labels.clear();
-            return;
-        }
+        out.nodes.try_extend_from_slice(&node)?;
 
-        if !labels_ok {
-            continue;
-        }
         let label_flags: u8 = if is_sel {
             1
         } else if is_hov {
@@ -521,15 +508,30 @@ pub fn step_and_pack(
         };
         let separator = if first_label { "" } else { "," };
         first_label = false;
-        let label = entry_names.get(entry.name_start..entry.name_end).unwrap_or("");
+        let label = entry_names.get(entry.name_start..entry.name_end)
+            .ok_or(EcsError::InvalidSnapshot { reason: "invalid graph label range" })?;
         labels_ok = write!(lw, "{separator}[{},{:.2},{:.2},\"", s.slot, s.px, s.py).is_ok()
             && write_json_escaped(&mut lw, label).is_ok()
             && write!(lw, "\",{}]", label_flags).is_ok();
     }
     let complete = labels_ok && lw.write_str("]").is_ok();
-    if lw.finish().is_err() || !complete {
-        out.labels.clear();
+    lw.finish()?;
+    if !complete {
+        return Err(EcsError::InvalidSnapshot { reason: "graph label formatting failed" });
     }
+    // Commit motion only after all fallible writes have succeeded.
+    if mode == GraphMode::Relational {
+        for s in sim.0.as_slice() {
+            let gb = world.get_mut::<GraphNode>(s.entity)?
+                .ok_or(EcsError::InvalidSnapshot { reason: "missing graph node" })?;
+            gb.x = s.x;
+            gb.y = s.y;
+            gb.vx = s.vx;
+            gb.vy = s.vy;
+        }
+    }
+    let _frame = LinearGuard::dismiss(pending);
+    Ok(())
 }
 
 /// Hit-test graph nodes in world coordinates, returning the matching server entity slot.
@@ -635,7 +637,7 @@ mod tests {
         GraphBuffers, GraphMode, GraphNode, MAX_NODE_RADIUS, NodeEntry, SpatialBody,
         displayed_radius, fit_bounds, pick_highlighted, pick_node, step_and_pack,
     };
-    use blaze_ecs::World;
+    use blaze_ecs::{EcsError, World};
     use blaze_own::testing::heap;
 
     #[test]
@@ -667,14 +669,14 @@ mod tests {
             }];
             let mut gpu = GraphBuffers::new();
             let mode = GraphMode::Spatial;
-            step_and_pack(
+            assert_eq!(step_and_pack(
                 &mut world, &entries, "A", mode, 0.016, Some(42), None,
                 &[], None, false, &mut gpu,
-            );
+            ), Ok(()));
             assert_eq!(gpu.nodes.len(), 8);
-            assert_eq!(&gpu.nodes.as_slice()[..4], &[25.0, -33.0, 8.2, 1.0]);
+            assert!(gpu.nodes.as_slice().starts_with(&[25.0, -33.0, 8.2, 1.0]));
             assert_eq!(gpu.edges.len(), 8);
-            assert_eq!(&gpu.edges.as_slice()[..4], &[25.0, -33.0, 41.8, -33.0]);
+            assert!(gpu.edges.as_slice().starts_with(&[25.0, -33.0, 41.8, -33.0]));
             assert_eq!(fit_bounds(&world, &entries, mode), (25.0, -33.0, 240.0, 240.0));
             assert_eq!(pick_node(&world, &entries, mode, 33.0, -33.0, 0.0), None);
             assert_eq!(
@@ -683,12 +685,18 @@ mod tests {
             );
             assert_eq!(pick_node(&world, &entries, mode, 25.0, -33.0, f32::INFINITY), None);
             for hits in [[1, 42, 42], [42, 1, 1]] {
-                step_and_pack(
+                assert_eq!(step_and_pack(
                     &mut world, &entries, "A", mode, 0.016, None, None,
                     &hits, None, false, &mut gpu,
-                );
-                assert_eq!(gpu.nodes.as_slice()[3], 3.0);
+                ), Ok(()));
+                assert_eq!(gpu.nodes.as_slice().get(3), Some(&3.0));
             }
+            // A truncated label pool fails after writing the velocity edge and node.
+            assert!(matches!(step_and_pack(
+                &mut world, &entries, "", mode, 0.016, None, None,
+                &[], None, false, &mut gpu,
+            ), Err(EcsError::InvalidSnapshot { .. })));
+            assert!(gpu.nodes.is_empty() && gpu.edges.is_empty() && gpu.labels.as_str().is_empty());
             gpu.free();
             world.free();
         }

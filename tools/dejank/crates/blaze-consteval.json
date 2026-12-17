@@ -120,6 +120,51 @@
   ],
   "open": [
     {
+      "lane": "H419",
+      "severity": "P2",
+      "summary": "ConstRecord<A: Allocator> still owns init_masks: Vec<Vec<u64, A>, A>, mut_statics: Vec<ItemKey, A>, reads: Vec<ContentId, A>, fns: Vec<ConstFn, A>, vtables: Vec<ConstVtable, A> and type_ids: Vec<ConstTypeId, A>. Migrate constructors and record owners together. Memory::init_mask builds the nested mask for this exact type.",
+      "blocked_by": "blaze-bootstrap, blaze-ladder and blaze-build",
+      "callers": {
+        "crates/blaze-bootstrap/src/consteval.rs": [
+          "ConstStore::insert_record(&mut self, item: ItemKey, is_non_generic: bool, rec: ConstRecord<Alloc<'a>>)",
+          "scalar_record<'a>(bytes: &[u8], mask: u64, alloc: Alloc<'a>) -> ConstRecord<Alloc<'a>>",
+          "decode_static_addend<A: core::alloc::Allocator>(rec: &ConstRecord<A>, index: usize, at: usize) -> Option<i64>",
+          "initialized_scalar_bytes<A: core::alloc::Allocator>(rec: &ConstRecord<A>) -> Option<&[u8]>"
+        ],
+        "crates/blaze-bootstrap/src/front.rs": ["WorldLayoutFacts::record(&self, key: RecordKey) -> Fetch<&blaze_consteval::ConstRecord<Alloc<'_>>>"],
+        "crates/blaze-ladder/src/front2/consts.rs": [
+          "ConstsWorld::record(&self, key: RecordKey) -> Fetch<&ConstRecord<Alloc<'_>>>",
+          "Consts::insert_record(&mut self, alloc: Alloc<'static>, instance: blaze_build::Instance, record: ConstRecord<Alloc<'static>>, inputs: Option<super::heads::ConstInputs>) -> RecordKey",
+          "int_of(record: &ConstRecord<Alloc<'_>>) -> Option<u128>",
+          "int_of_requires_an_initialized_root() constructs all six columns with blaze_own::Vec"
+        ],
+        "crates/blaze-ladder/src/run.rs": ["FrontConsts::record(&self, key: RecordKey) -> Fetch<&ConstRecord<Alloc<'_>>>", "FrontConsts::store: Vec<ConstRecord<Alloc<'static>>, Global>"],
+        "crates/blaze-ladder/src/front2/const_at.rs": ["data_record(record: &ConstRecord<Alloc<'_>>) -> DataRecord<Global>"],
+        "crates/blaze-build/src/data.rs": ["DataRecord<A>::allocs: Vec<DataAlloc<A>, A>", "DataAlloc<A>::bytes: Vec<u8, A>", "DataAlloc<A>::relocs: Vec<DataReloc, A>"]
+      }
+    },
+    {
+      "lane": "H419",
+      "severity": "P2",
+      "summary": "Refusal::Cycle { chain: Vec<ItemKey, Alloc<'a>> }, Refusal::Panic { parts: Vec<PanicPart<'a>, Alloc<'a>> } and PanicPart::Str(Vec<u8, Alloc<'a>>) escape in ConstError. A linear representation needs teardown in error owners.",
+      "blocked_by": "blaze-ladder and out-of-scope examples",
+      "callers": {
+        "crates/blaze-ladder/src/run.rs": ["RunError::Const { constant: Named, error: ConstError<'static> }"],
+        "crates/blaze-ladder/src/front2/consts.rs": ["Consts::value_key<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, item: ItemKey, root: Root, build: Option<EvalBuild<'_>>, prechecked: Option<PrecheckedBody<'_, '_, 'n>>) -> Result<RecordKey, ConstFail> matches Refusal::Panic and Refusal::Cycle", "cycle_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, chain: &[ItemKey]) -> ConstFail"],
+        "crates/blaze-consteval/examples/census.rs": ["refusal_name(r: &blaze_consteval::Refusal<'_>) -> String using alloc: Alloc<'static>"]
+      }
+    },
+    {
+      "lane": "H419",
+      "severity": "P2",
+      "summary": "Fixture World::build(&mut self) panics on a failed declaration. World::try_build(&mut self) -> Vec<(ItemKey, Skip)> and World::declare_adt(&mut self, name: &str, is_enum: bool, sig: &View<'_>) -> Result<Vec<(ZirRange, ItemKey)>, Skip> use blaze_own::Vec<T, Alloc<'static>>. The examples live outside the permitted src directory.",
+      "blocked_by": "blaze-consteval examples",
+      "callers": {
+        "crates/blaze-consteval/examples/cost.rs": ["world() -> World calls build"],
+        "crates/blaze-consteval/examples/census.rs": ["census(cx: &Cx, out: Out, args: Args, clock: Clock, src: Dir<ReadOnly>, env: Env) -> Result<(), Error> using alloc: Alloc<'static> consumes declare_adt and try_build"]
+      }
+    },
+    {
       "severity": "P2",
       "summary": "DataRead::check assumes eight-byte relocations. CTFE rejects importing or publishing any 32-bit record containing relocations, even when padding leaves room for eight bytes.",
       "files": [
@@ -142,6 +187,9 @@
     "notes": "Constant evaluation, memory and validity remain together. H170 guards the evaluator boundary while retaining blaze-build as the owner of layout and drop facts. No known open in-crate P0/P1 findings after Wave 4."
   },
   "conclusions": [
+    "H419 audit. fixture::int_of rejects roots wider than 128 bits instead of silently truncating. Added boundary assertions for 16 and 17 bytes. Source review only.",
+    "H419 source review only. Memory::zero_unwritten returns Result<(), Refusal<'static>> for invalid, dead and oversized reads. fixture::int_of returns Result<u128, Refusal<'a>> and test-only World::read_back borrows the builder's slice through a callback, preserving evaluation, grounding and read failures. Updated the evaluator and local tests. No external callers found for these changes.",
+    "H419 replaced the parked workspace owner with guarded cap::Box and five reflected name buffers with guarded cap::Vec<u8>. Propagated allocation failures in name callbacks, record column growth, settlement and fixture evaluation. Memory and comptime builders already use cap::Vec. Remaining try_step! returns a register-sized Flow through Machine::fail and host! specializes the independent arithmetic oracle by integer width. No allow attributes or ignored Result bindings found. Builds and tests were not run.",
     "H237 reviewed blaze-typeck, blaze-ty, blaze-comptime, blaze-build, blaze-own, blaze-ids, blaze-hash and optional blaze-zir. Additional dev dependencies include blaze-consteval, blaze-sim, blaze-mem, blaze-expand, blaze-id, blaze-surface and blaze-std.",
     "H237 found sorted read keys and allocation numbering by first discovery. Let-chains in evaluator input strings exercise the language being evaluated. Source review only. No compilation or tests ran.",
     "H199 was source-only. The existing repr(u128) successor already crosses i128::MAX and rejects overflow at u128::MAX as in #4014. Added regression cases for these boundaries and wasm32. No compilation or tests ran.",

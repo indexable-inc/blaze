@@ -239,7 +239,7 @@ fn run_case<T: Tys>(case: &CaseA, decls: &[(u32, &DeclA)], tys: &mut T) -> Parse
             }
             CheckA::Orphan(a) => {
                 let da = *world.names.impls.get(a).ok_or_else(|| CaseError { line, what: format!("no impl @{a}") })?;
-                let r = coherence::orphan_check(tys, &Ask::new(&world), &mut reads, da);
+                let r = with alloc = alloc { coherence::orphan_check(tys, &Ask::new(&world), &mut reads, da) };
                 let want = match g.expect {
                     Expect::Ok => Orphan::Ok,
                     Expect::NotLocal => Orphan::NotLocal,

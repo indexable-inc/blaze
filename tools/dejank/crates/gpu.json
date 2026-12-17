@@ -146,6 +146,17 @@
         "crates/gpu/src/vec.rs",
         "crates/gpu/src/worklist.rs"
       ]
+    },
+    {
+      "lane": "H419",
+      "severity": "P2",
+      "summary": "Remove the private value! table and check worklist spawn outcomes in the cap and wave-limit tests.",
+      "mechanism": "Declare scalar Value and Varying implementations directly and derive the nine vector mappings from the existing vector declarations. Compare rejected child counts with dropped_on_cap and assert successful spawns below capacity.",
+      "files": [
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/vec.rs",
+        "crates/gpu/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -167,6 +178,7 @@
     "H265 after #4098. Replaced 12 unsigned div_ceil calls in compute, layout, emit, scheduling and mugraph. Preserved zero-axis handling and checked or saturating products. Qualified one size_of call. All 11 addr calls use blaze_silicon RootPtr and return GpuAddr. AIR lowering now propagates shared tile allocation errors and rejects missing region lists, loop inputs, functions or names before releasing the module. No signature drift found in GPU AIR, hardware profiles, silicon ABI, LIR, allocation, macros or simulation. Static source review against origin/main only. No compilation or tests ran.",
     "H298 static review. No hash-backed iteration found in shader emission, binding layout, scheduling or CPU evaluation. No mismatch found with GPU AIR, LIR, silicon or hardware schedules. No listed Stage-0 trap found. No compilation or tests ran.",
     "H321 after H298 (#4152). Audited production sources against all six rules. Remaining integer casts widen on supported hosts or follow explicit bounds checks. Shader source strings are separate from Rust indexing. No unbounded capacity requests, unordered output iteration, partial comparison unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No compilation or tests ran.",
-    "H375 static review. Removed 117 production casts, two vector macros and 52 lossy error mappings. The entries macro still needs the function address cast. Existing cap containers and allocator signatures are unchanged. No compilation or tests."
+    "H375 static review. Removed 117 production casts, two vector macros and 52 lossy error mappings. The entries macro still needs the function address cast. Existing cap containers and allocator signatures are unchanged. No compilation or tests.",
+    "H419 source review. MuGraph uses cap::Vec and CompiledGpuKernel uses cap::String. No public stored-allocator or runtime panic API requiring an external caller port found. The private value! macro had one invocation. Public trait constants and signatures are unchanged. Retained vector operator generation and the exported entries! syntax. No allow attributes or discarded Result bindings found. No compilation or tests."
   ]
 }

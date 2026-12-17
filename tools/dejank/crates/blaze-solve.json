@@ -1,6 +1,6 @@
 {
   "crate": "blaze-solve",
-  "status": "clean",
+  "status": "dirty",
   "wave": 3,
   "last_pr": 4129,
   "fixed": [
@@ -186,7 +186,164 @@
       ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "lane": "H419",
+      "severity": "P1",
+      "summary": "Port the shared solver buffers with blaze-typeck, blaze-cert and blaze-ladder. Vec below means blaze_own::Vec. The cost example is outside src ownership.",
+      "files": [
+        "crates/blaze-typeck/src/infer/terms.rs",
+        "crates/blaze-typeck/src/infer/mod.rs",
+        "crates/blaze-typeck/src/machine.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-typeck/src/infer/scratch.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/tests.rs",
+        "crates/blaze-solve/examples/cost.rs",
+        "crates/blaze-typeck/src/infer/facts.rs",
+        "crates/blaze-typeck/src/impl_tree.rs",
+        "crates/blaze-typeck/src/impl_tree/tests.rs",
+        "crates/blaze-ladder/src/front2/buckets.rs"
+      ],
+      "blocked_by": "External concrete buffers and test fixtures listed per signature. The ladder bucket stores Vec<Fingerprint, Alloc<'static>> in answer_fps and exposes slices from impl_fingerprints and impl_fingerprints_seen. It does not call the changed prefilter entry points.",
+      "external_apis": [
+        {
+          "signature": "Tys::unify(&mut self, a: Ty, b: Ty, how: Relate, deferred: &mut Vec<(Ty, Ty), Alloc<'_>>) -> Result<bool, SolveError>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/terms.rs": "impl Tys for Terms, wake_cursor_sees_interleaved_region_and_type_bindings, type_and_const_slots_are_distinct_in_terms_and_canonical_keys, rigid_regions_and_object_bounds_keep_their_scope_and_slot, higher_ranked_signatures_survive_canonical_decode_and_changed_children, free_variables_cannot_capture_a_signature_binder",
+            "crates/blaze-typeck/src/infer/mod.rs": "unify_at",
+            "crates/blaze-typeck/src/machine.rs": "normalization_reuses_scratch_after_projection_bindings_change",
+            "crates/blaze-cert/src/emit.rs": "match_header"
+          }
+        },
+        {
+          "signature": "fold::visit<T: Tys>(tys: &T, work: &mut Vec<(Ty, u32), Alloc<'_>>, root: Ty, f: impl FnMut(Ty, TyKind) -> bool) -> Result<(), SolveError>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "why_adopt, list_has_infer_since",
+            "crates/blaze-typeck/src/infer/scratch.rs": "visit_work: Vec<(STy, u32), Alloc<'f>>"
+          }
+        },
+        {
+          "signature": "Canon::term<T: Tys>(&mut self, tys: &T, out: &mut Vec<u32, Alloc<'_>>, root: Ty) -> Result<(), SolveError>",
+          "callers": {
+            "crates/blaze-cert/src/derivation.rs": "RowEncoder::encode",
+            "crates/blaze-typeck/src/infer/terms.rs": "rigid_round_trip, canonical_slots_decode_as_fresh_variables_of_their_original_sort"
+          }
+        },
+        {
+          "signature": "Canon::pred<T: Tys>(&mut self, tys: &T, out: &mut Vec<u32, Alloc<'_>>, p: Pred) -> Result<(), SolveError>",
+          "callers": {
+            "crates/blaze-cert/src/derivation.rs": "RowEncoder::encode"
+          }
+        },
+        {
+          "signature": "Canon<'a>::orig: Vec<Ty, Alloc<'a>>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/terms.rs": "canonical_slots_decode_as_fresh_variables_of_their_original_sort"
+          }
+        },
+        {
+          "signature": "coherence::fresh_for<'a, T: Tys>(tys: &mut T, s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result<Vec<Ty, Alloc<'a>>, SolveError>",
+          "callers": {
+            "crates/blaze-cert/src/emit.rs": "match_header"
+          }
+        },
+        {
+          "signature": "Solver::env<T: Tys, F: Facts>(&mut self, tys: &mut T, facts: &F, clauses: &[Clause], reads: &mut Vec<Read, Alloc<'a>>) -> Result<EnvId, Stop>",
+          "callers": {
+            "crates/blaze-cert/src/tests.rs": "fixture_with, chain_checks_and_costs_a_line",
+            "crates/blaze-solve/examples/cost.rs": "goals_per_sec, fulfill"
+          }
+        },
+        {
+          "signature": "Solver::evaluate<T: Tys, F: Facts>(&mut self, tys: &mut T, facts: &F, mode: TypingMode, goal: Goal, reads: &mut Vec<Read, Alloc<'a>>) -> Result<Answer, Stop>",
+          "callers": {
+            "crates/blaze-cert/src/tests.rs": "Fx::solve_with_reads",
+            "crates/blaze-solve/examples/cost.rs": "goals_per_sec"
+          }
+        },
+        {
+          "signature": "Solver::env_from<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, clauses: &[Clause], reads: &mut Vec<Read, Alloc<'a>>) -> Result<EnvId, Stop>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "env via pulled"
+          }
+        },
+        {
+          "signature": "Solver::evaluate_from_with_stall_reads<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, mode: TypingMode, goal: Goal, reads: &mut Vec<Read, Alloc<'a>>) -> Result<Answer, Stop>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "probe_answer via pulled"
+          }
+        },
+        {
+          "signature": "Solver::why_no<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, mode: TypingMode, goal: Goal, reads: &mut Vec<Read, Alloc<'a>>) -> Result<WhyNo<'a>, Stop>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "why_walk_in via pulled"
+          }
+        },
+        {
+          "signature": "Solver::why_maybe<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, mode: TypingMode, goal: Goal, reads: &mut Vec<Read, Alloc<'a>>) -> Result<WhyMaybe<'a>, Stop>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "why_maybe_in via pulled"
+          }
+        },
+        {
+          "signature": "WhyNo<'a>::steps: Vec<WhyStep, Alloc<'a>>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "why_walk_in"
+          }
+        },
+        {
+          "signature": "WhyMaybe<'a>::steps: Vec<WhyStep, Alloc<'a>>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "why_maybe_in"
+          }
+        },
+        {
+          "signature": "Fulfill<'a, S>::state: Vec<State, Alloc<'a>>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "fulfill_pending"
+          }
+        },
+        {
+          "signature": "Fulfill<'a, S>::resolved: Vec<u32, Alloc<'a>>",
+          "callers": {
+            "crates/blaze-typeck/src/infer/mod.rs": "fulfill_pending"
+          }
+        },
+        {
+          "signature": "Fulfill::select<T: Tys, F: Facts>(&mut self, solver: &mut Solver<'a>, tys: &mut T, facts: &F, mode: TypingMode, reads: &mut Vec<Read, Alloc<'a>>) -> Result<(), Stop>",
+          "callers": {
+            "crates/blaze-solve/examples/cost.rs": "fulfill"
+          }
+        },
+        {
+          "signature": "prefilter::columns_of(fps: &[Fingerprint], out: &mut Vec<u8, Alloc<'_>>) -> u32",
+          "callers": {
+            "crates/blaze-typeck/src/infer/facts.rs": "append_columns",
+            "crates/blaze-typeck/src/impl_tree.rs": "packed_candidates_match_source_order",
+            "crates/blaze-typeck/src/impl_tree/tests.rs": "sparse_probes_visit_only_matching_rows_in_source_order",
+            "crates/blaze-solve/examples/cost.rs": "prefilter_cost"
+          }
+        },
+        {
+          "signature": "prefilter::filter(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>)",
+          "callers": {
+            "crates/blaze-typeck/src/infer/facts.rs": "BucketIndex::filter",
+            "crates/blaze-typeck/src/impl_tree.rs": "ImplTree::filter",
+            "crates/blaze-solve/examples/cost.rs": "prefilter_cost"
+          }
+        },
+        {
+          "signature": "prefilter::filter_scalar(g: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>)",
+          "callers": {
+            "crates/blaze-typeck/src/impl_tree/tests.rs": "sparse_probes_visit_only_matching_rows_in_source_order",
+            "crates/blaze-solve/examples/cost.rs": "prefilter_cost"
+          }
+        }
+      ],
+      "remaining": "Canon::list, goal_input and Responses::make_for_input share the Canon::term/pred output type. Responses::apply still passes deferred pairs to Tys::unify. Solver::evaluate_from, DbspSolverState::evaluate and coherence::overlap still pass the concrete read buffer through the same evaluation path as Solver::evaluate. Read export reserves before applying inference and truncates on failure. Other infallible growth remains in caches and temporary tables."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -200,6 +357,8 @@
     "H247 (#4129) preserved first-seen order for wide DBSP sums, join results and conflicting impl additions; validated projection and impl item arities; separated lifetime and type/const ordinals across parent and GAT arguments; normalized nonrigid associated constants once and guarded canonical key bit widths; fixed nested auto-trait and struct-unsizing lifetime prefixes, TryAsDyn explicit lifetimes, and upcast dyn-compatibility; replaced is_none_or and div_ceil for Stage-0.",
     "H247 (#4129) verified blaze-own, blaze-hash, blaze-sim and downstream blaze-typeck/blaze-cert/blaze-ladder signature parity against origin/main with zero public signature or trait-default changes. Source-only audit and adversarial diff review clean; compilation and tests deferred per Horde directive.",
     "H296 found no listed Stage-0 traps or dependency and consumer signature mismatches in static review against origin/main. The public solver API is unchanged. Outside this crate, blaze-cert by_alias_bound lacks equivalent member arity checks. No compilation or tests ran.",
-    "H375 static review. Migrated private solver buffers and scratch storage to cap::Vec with explicit teardown. Replaced numeric casts and lossy error mappings while retaining public vector signatures. No compilation or tests ran."
+    "H375 static review. Migrated private solver buffers and scratch storage to cap::Vec with explicit teardown. Replaced numeric casts and lossy error mappings while retaining public vector signatures. No compilation or tests ran.",
+    "H419 static review only. Migrated Inputs::{words,success,overflow,on_stack,nested_pool,reads_pool}, Decode::slots, Fulfill::goal, Responses::apply goal output, prefilter::header_may_match and candidate buffers to cap storage. Solver evaluation and tests use alias::{assemble,assemble_alias_bounds,merge}, builtin::{assemble,assemble_object}, structural::{assemble_auto,assemble_wf}, trait_goals::{assemble,assemble_deferred_global_env,assemble_impls,merge}, coherence::unknowable and assembly::filter_specialized_impls with these buffers. Removed Cx::list/list_range, Responses::make, Fulfill::select_from, filter_width and stats_fields!. Canon::list, goal_input and Responses::apply are internal. Coherence orphan_check and permitted now take impl Log, with explicit allocation for orphan_check in testing/run.rs and tests/coherence.rs. Cx::{add,add_from,add_bound,add_bound_from,add_via} return Result<(), SolveError> to assembly, alias, async_fn, builtin, coherence, eval, structural and trait_goals. Canonical encoding, decoding, response pools, memo growth, environment construction, fold traversal, coherence queues and wake lists propagate allocation refusal. Propagated typed allocation failures and made ReadLog::export fallible. No ignored Result or allow attribute found in production. No builds or tests ran.",
+    "H419 adversarial review. Reserve pending goal and probe result buffers fallibly. Preflight marker storage for already-ground keys and export reads before committing inference. Discard speculative reads on refusal or a decisive stall-only answer. No stale external call sites found by source search. No compilation or tests ran."
   ]
 }

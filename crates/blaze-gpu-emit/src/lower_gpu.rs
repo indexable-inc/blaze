@@ -123,6 +123,8 @@ impl Default for GpuEmitOpts<'_> {
 /// Typed error returned by [`emit_msl`] and [`emit_wgsl`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LowerGpuError {
+    /// Backend scratch or output storage could not be allocated.
+    Allocation(blaze_own::AllocFailure),
     /// Verification proof belongs to different AIR module contents.
     ProofMismatch,
     /// Function index is out of bounds.
@@ -144,6 +146,7 @@ impl LowerGpuError {
     #[inline]
     pub const fn describe(&self) -> &'static str {
         match *self {
+            Self::Allocation(_) => "AIR->GPU: backend allocation failed",
             Self::ProofMismatch => "GPU AIR proof does not match module contents",
             Self::InvalidFuncIndex { .. } => "AIR->GPU: invalid function index",
             Self::UnfusedStreamNode { .. } => {

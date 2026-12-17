@@ -197,39 +197,33 @@ pub(crate) enum SmallTys<'a> {
 
 impl<'a> SmallTys<'a> {
     #[inline]
-    pub(crate) fn new_with_len(len: usize, alloc: Alloc<'a>) -> Self {
+    pub(crate) fn new_with_len(len: usize, alloc: Alloc<'a>) -> Result<Self, SolveError> {
         if len <= SMALL_TYS {
-            SmallTys::Inline { buf: [Ty::NONE; SMALL_TYS], len }
+            Ok(SmallTys::Inline { buf: [Ty::NONE; SMALL_TYS], len })
+        } else if len > crate::fold::MAX_WALK {
+            Err(SolveError::Limit(crate::error::Limit::Walk))
         } else {
             with alloc = alloc {
-                SmallTys::Heap(guard(CapVec::from_elem(Ty::NONE, len), alloc))
+                let items = CapVec::try_from_elem(Ty::NONE, len).map_err(SolveError::Allocation)?;
+                Ok(SmallTys::Heap(guard(items, alloc)))
             }
         }
     }
 
     #[inline]
-    pub(crate) fn from_list_range<T: Tys>(tys: &T, l: List, from: u32, to: u32, alloc: Alloc<'a>) -> Self {
+    pub(crate) fn from_list_range<T: Tys>(
+        tys: &T, l: List, from: u32, to: u32, alloc: Alloc<'a>,
+    ) -> Result<Self, SolveError> {
         let to = to.min(l.len);
-        let len = crate::index(to.saturating_sub(from));
-        if len <= SMALL_TYS {
-            let mut buf = [Ty::NONE; SMALL_TYS];
-            for (slot, i) in buf.iter_mut().zip(from..to) {
-                *slot = tys.list_get(l, i);
-            }
-            SmallTys::Inline { buf, len }
-        } else {
-            with alloc = alloc {
-                let mut v = guard(CapVec::with_capacity(len.min(crate::fold::MAX_WALK)), alloc);
-                for i in from..to {
-                    v.0.push(tys.list_get(l, i));
-                }
-                SmallTys::Heap(v)
-            }
+        let mut items = Self::new_with_len(crate::index(to.saturating_sub(from)), alloc)?;
+        for (slot, i) in items.as_mut_slice().iter_mut().zip(from..to) {
+            *slot = tys.list_get(l, i);
         }
+        Ok(items)
     }
 
     #[inline]
-    pub(crate) fn from_list<T: Tys>(tys: &T, l: List, alloc: Alloc<'a>) -> Self {
+    pub(crate) fn from_list<T: Tys>(tys: &T, l: List, alloc: Alloc<'a>) -> Result<Self, SolveError> {
         Self::from_list_range(tys, l, 0, l.len, alloc)
     }
 
@@ -287,6 +281,12 @@ pub struct Cx<'c, 'a, T: Tys, F: Facts> {
 }
 
 impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
+    pub(crate) fn push_candidate(&self, out: &mut CapVec<Cand>, candidate: Cand) -> Result<(), SolveError> {
+        with alloc = self.alloc {
+            out.try_push(candidate).map_err(|e| SolveError::Allocation(e.why))
+        }
+    }
+
     // Terms.
 
     /// `t` with a bound variable at its top replaced by its value.
@@ -308,31 +308,15 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         self.tys.list_get(l, i)
     }
 
-    /// The terms of `l`, in a vector of the solver's allocator.
-    pub fn list(&self, l: List) -> Vec<Ty, Alloc<'a>> {
-        self.list_range(l, 0, l.len)
-    }
-
-    /// Elements `from..to` of `l` (clamped to its length). A list is a handle the `Tys` made,
-    /// not a range to do arithmetic on: a sublist is read element by element and interned.
-    pub fn list_range(&self, l: List, from: u32, to: u32) -> Vec<Ty, Alloc<'a>> {
-        let to = to.min(l.len);
-        let mut v = Vec::with_capacity_in(crate::index(to.saturating_sub(from)).min(crate::fold::MAX_WALK), self.alloc);
-        for i in from..to {
-            v.push(self.tys.list_get(l, i));
-        }
-        v
-    }
-
     /// The terms of `l`, inline on the stack up to 8 elements.
     #[inline]
-    pub(crate) fn list_small(&self, l: List) -> SmallTys<'a> {
+    pub(crate) fn list_small(&self, l: List) -> Result<SmallTys<'a>, SolveError> {
         SmallTys::from_list(self.tys, l, self.alloc)
     }
 
     /// Elements `from..to` of `l` (clamped to its length), inline on the stack up to 8 elements.
     #[inline]
-    pub(crate) fn list_range_small(&self, l: List, from: u32, to: u32) -> SmallTys<'a> {
+    pub(crate) fn list_range_small(&self, l: List, from: u32, to: u32) -> Result<SmallTys<'a>, SolveError> {
         SmallTys::from_list_range(self.tys, l, from, to, self.alloc)
     }
 
@@ -358,7 +342,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
             return Err(Stop::Error(SolveError::Limit(crate::error::Limit::Arena)));
         }
         self.scratch.bound_vars.clear();
-        let mut buf = SmallTys::new_with_len(crate::index(n), self.alloc);
+        let mut buf = SmallTys::new_with_len(crate::index(n), self.alloc)?;
         for slot in buf.iter_mut() {
             *slot = self.tys.fresh(VarKind::Ty)?;
         }
@@ -386,7 +370,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         }
         *self.universe = self.universe.checked_add(1).ok_or(SolveError::Limit(crate::error::Limit::Arena))?;
         let u = *self.universe;
-        let mut buf = SmallTys::new_with_len(crate::index(n), self.alloc);
+        let mut buf = SmallTys::new_with_len(crate::index(n), self.alloc)?;
         for (i, slot) in (0..n).zip(buf.iter_mut()) {
             *slot = self.tys.mk(TyKind::Placeholder(u, i))?;
         }
@@ -450,7 +434,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 
     /// `l` with every term mapped by `f` (the same list when nothing changed).
     pub fn map_list(&mut self, l: List, f: &mut impl FnMut(&mut Self, Ty) -> Result<Ty, Stop>) -> Result<List, Stop> {
-        let mut buf = SmallTys::from_list(self.tys, l, self.alloc);
+        let mut buf = SmallTys::from_list(self.tys, l, self.alloc)?;
         let mut same = true;
         for x in buf.iter_mut() {
             let y = f(self, *x)?;
@@ -467,7 +451,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     #[track_caller]
     pub fn import(&mut self, p: Portable<'_>, t: Ty, args: List) -> Result<Ty, Stop> {
         let at = core::panic::Location::caller();
-        let v = SmallTys::from_list(self.tys, args, self.alloc);
+        let v = SmallTys::from_list(self.tys, args, self.alloc)?;
         Ok(fold::import_at(self.tys, self.scratch, p, t, Inst { args: &v, bound: &[] }, at)?)
     }
 
@@ -492,14 +476,14 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     #[track_caller]
     pub fn import_list(&mut self, p: Portable<'_>, l: List, args: List) -> Result<List, Stop> {
         let site = core::panic::Location::caller();
-        let v = SmallTys::from_list(self.tys, args, self.alloc);
+        let v = SmallTys::from_list(self.tys, args, self.alloc)?;
         Ok(fold::import_list_at(self.tys, self.scratch, p, l, Inst { args: &v, bound: &[] }, site)?)
     }
 
     /// The portable predicate `pred` of `p`, imported.
     #[track_caller]
     pub fn import_pred(&mut self, p: Portable<'_>, pred: Pred, args: List) -> Result<Pred, Stop> {
-        let v = SmallTys::from_list(self.tys, args, self.alloc);
+        let v = SmallTys::from_list(self.tys, args, self.alloc)?;
         import_pred(self.tys, self.scratch, p, pred, &v).map_err(Stop::Error)
     }
 
@@ -526,7 +510,10 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
                 VarKind::Ty
             };
             let fresh = self.tys.fresh(kind)?;
-            self.add(GoalSource::TypeRelating, Pred::Projection { alias, term: fresh });
+            if let Err(err) = self.add(GoalSource::TypeRelating, Pred::Projection { alias, term: fresh }) {
+                self.deferred.truncate(base);
+                return Err(Stop::Error(err));
+            }
             if !self.tys.unify(fresh, other, crate::tys::Relate::Lazy, self.deferred)? {
                 self.deferred.truncate(base);
                 return Ok(false);
@@ -559,36 +546,36 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
     }
 
     /// Adds a nested goal of the frame's param env.
-    pub fn add(&mut self, source: GoalSource, pred: Pred) {
-        self.add_bound(source, pred, 0);
+    pub fn add(&mut self, source: GoalSource, pred: Pred) -> Result<(), SolveError> {
+        self.add_bound(source, pred, 0)
     }
 
     /// [`Cx::add`] saying what the goal is of the goal the rule runs for (`reach`): a
     /// where-clause's index, a field's (why_no.rs).
-    pub fn add_from(&mut self, source: GoalSource, pred: Pred, reach: Reach) {
-        self.add_bound_from(source, pred, 0, reach);
+    pub fn add_from(&mut self, source: GoalSource, pred: Pred, reach: Reach) -> Result<(), SolveError> {
+        self.add_bound_from(source, pred, 0, reach)
     }
 
     /// [`Cx::add_from`] under `bound` higher-ranked bound variables (`for<'a, ..>`).
-    pub fn add_bound_from(&mut self, source: GoalSource, pred: Pred, bound: u32, reach: Reach) {
+    pub fn add_bound_from(&mut self, source: GoalSource, pred: Pred, bound: u32, reach: Reach) -> Result<(), SolveError> {
         with alloc = self.alloc {
-            self.added.push(Added { source, pred, bound, via_only: false, reach });
+            self.added.try_push(Added { source, pred, bound, via_only: false, reach }).map_err(|e| SolveError::Allocation(e.why))
         }
     }
 
     /// Adds a nested goal under `bound` bound variables.
-    pub fn add_bound(&mut self, source: GoalSource, pred: Pred, bound: u32) {
-        let reach = Reach::Nth(u32::try_from(self.added.len()).unwrap_or(u32::MAX));
-        self.add_bound_from(source, pred, bound, reach);
+    pub fn add_bound(&mut self, source: GoalSource, pred: Pred, bound: u32) -> Result<(), SolveError> {
+        let reach = Reach::Nth(crate::error::row(self.added.len())?);
+        self.add_bound_from(source, pred, bound, reach)
     }
 
     /// Adds a trait goal evaluated only to learn how it is proven: after `Step::Then`,
     /// [`Cx::via`] says (the reference computes the trait goal in a probe for its
     /// `TraitGoalProvenVia`).
-    pub fn add_via(&mut self, pred: Pred) {
-        let reach = Reach::Nth(u32::try_from(self.added.len()).unwrap_or(u32::MAX));
+    pub fn add_via(&mut self, pred: Pred) -> Result<(), SolveError> {
+        let reach = Reach::Nth(crate::error::row(self.added.len())?);
         with alloc = self.alloc {
-            self.added.push(Added { source: GoalSource::Misc, pred, bound: 0, via_only: true, reach });
+            self.added.try_push(Added { source: GoalSource::Misc, pred, bound: 0, via_only: true, reach }).map_err(|e| SolveError::Allocation(e.why))
         }
     }
 
@@ -770,7 +757,7 @@ pub fn filter_specialized_impls(
     m: &Merger<'_, '_>,
     mode: TypingMode,
     allow: InferenceConstraints,
-    cands: &mut Vec<Done, Alloc<'_>>,
+    cands: &mut CapVec<Done>,
     specializes: &mut dyn FnMut(Def, Def) -> Result<bool, Stop>,
 ) -> Result<(), Stop> {
     if mode == TypingMode::Coherence {
@@ -787,9 +774,13 @@ pub fn filter_specialized_impls(
     if cands.iter().filter(|d| matches!(d.cand.source, Source::Impl(_))).nth(1).is_none() {
         return Ok(());
     }
-    let storage = *cands.allocator();
+    let storage = m.resps.scratch.alloc;
     let mut maximal = guard(CapVec::<(usize, Def)>::new(), storage);
     let mut keep = guard(CapVec::<bool>::new(), storage);
+    with alloc = storage {
+        keep.0.try_reserve(cands.len()).map_err(SolveError::Allocation)?;
+        maximal.0.try_reserve(cands.len()).map_err(SolveError::Allocation)?;
+    }
     for (i, row) in cands.iter().enumerate() {
         let Source::Impl(a) = row.cand.source else {
             with alloc = storage { keep.0.push(true); }
@@ -827,7 +818,7 @@ pub fn filter_specialized_impls(
         }
     }
     let mut flags = keep.0.iter();
-    cands.retain(|_| flags.next().copied().unwrap_or(true));
+    cands.retain_mut(|_| flags.next().copied().unwrap_or(true));
     Ok(())
 }
 
@@ -964,26 +955,26 @@ mod tests {
         let mut resps = crate::canon::Responses::new_in(alloc);
         let resp = resps.no_constraints(0, Certainty::Yes, Via::None).expect("response");
         let m = Merger { resps: &mut resps, vars: 0, bail: None };
-        let mut rows = Vec::new_in(alloc);
+        let mut rows = guard(CapVec::new(), alloc);
         let row = |id| Done { cand: Cand::new(Source::Impl(Def(id)), Rule::Certain(Certainty::Yes)), resp };
         for id in 0..64 {
-            rows.push(row(id));
+            with alloc = alloc { rows.0.push(row(id)); }
         }
         let mut queries = 0;
-        filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::NotAllowed, &mut rows, &mut |a, b| {
+        filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::NotAllowed, &mut rows.0, &mut |a, b| {
             queries += 1;
             Ok(a.0 > b.0)
         }).expect("chain");
         assert_eq!(queries, 2 * 63);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].cand.source, Source::Impl(Def(63)));
+        assert_eq!(rows.0.len(), 1);
+        assert_eq!(rows.0[0].cand.source, Source::Impl(Def(63)));
 
-        rows.push(row(64));
-        filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::Allowed, &mut rows, &mut |_, _| {
+        with alloc = alloc { rows.0.push(row(64)); }
+        filter_specialized_impls(&m, TypingMode::Analysis, InferenceConstraints::Allowed, &mut rows.0, &mut |_, _| {
             Ok(true)
         }).expect("equivalent headers");
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].cand.source, Source::Impl(Def(63)));
-        assert_eq!(rows[1].cand.source, Source::Impl(Def(64)));
+        assert_eq!(rows.0.len(), 2);
+        assert_eq!(rows.0[0].cand.source, Source::Impl(Def(63)));
+        assert_eq!(rows.0[1].cand.source, Source::Impl(Def(64)));
     }
 }

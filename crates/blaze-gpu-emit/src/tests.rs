@@ -13,7 +13,7 @@ use crate::gpu::{
     NodeKind, NumericPolicy, RegionKind, ScalarTy, Uniformity,
 };
 use blaze_own::{
-    Alloc, Erased, cap::String,
+    Alloc, DropWith, Erased, cap::String,
     testing::{Counting, TestHeap},
 };
 
@@ -296,7 +296,7 @@ fn air_backends_emit_valid_wgsl_msl_spirv_and_ptx_zero_leaks() {
             .expect("compile_shader_blob");
             assert!(!blob.source_bytes.is_empty());
             assert!(blob.safety_cert == *cert);
-            blob.free();
+            blob.drop_with(erased.handle());
         }
 
         module.free();
@@ -337,7 +337,7 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() {
         ) {
             Err(err) => err,
             Ok(blob) => {
-                blob.free();
+                blob.drop_with(erased.handle());
                 f64_mod.free();
                 panic!("f64 must be refused under require_pod=true");
             }
@@ -416,7 +416,7 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() {
         let err = match compile_shader_blob(&dyn_mod, &verified_dyn, 0, zero_fuel_opts) {
             Err(err) => err,
             Ok(blob) => {
-                blob.free();
+                blob.drop_with(erased.handle());
                 dyn_mod.free();
                 panic!("zero fuel on dynamic loop must fail");
             }
@@ -434,7 +434,7 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() {
                 .expect("MSL text")
                 .contains("_bz_gpu_fuel")
         );
-        fueled.free();
+        fueled.drop_with(erased.handle());
         dyn_mod.free();
 
         // 3. Shared buffer accounting accepts the exact budget and refuses one byte less.
@@ -587,14 +587,15 @@ fn binary_archive_key_is_deterministic_and_device_and_target_sensitive_zero_leak
         let delta = diff_shader_blobs(
             core::slice::from_ref(&msl_v1),
             core::slice::from_ref(&msl_v2),
-        );
+        )
+        .expect("diff shader snapshots");
         assert_eq!(delta.shader_changes.len(), 1);
         assert!(matches!(delta.shader_changes.as_slice()[0].kind, ShaderChangeKind::HotSwapLive));
-        delta.free();
+        delta.drop_with(erased.handle());
 
-        wgsl_v1.free();
-        msl_v2.free();
-        msl_v1.free();
+        wgsl_v1.drop_with(erased.handle());
+        msl_v2.drop_with(erased.handle());
+        msl_v1.drop_with(erased.handle());
         m2.free();
         m1.free();
     }

@@ -9,12 +9,13 @@
 //! fingerprint prefilter (`prefilter.rs`, the reference's `DeepRejectCtxt::args_may_unify` in
 //! `assemble_impl_candidates`).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
 
 use crate::assembly::{AStep, BuiltinSource, Cand, Cx, Done, MergeInfo, Merger, Source, Step, Via};
 use crate::canon::RespId;
 use crate::error::{SolveError, Stop};
 use crate::facts::{Facts, ImplFlags, ImplHeader, ImplPolarity, TraitFlags};
+use crate::prefilter::LANES;
 use crate::term::{Certainty, Def, Flags, GoalSource, Lang, List, Polarity, Pred, Ty, TyKind, TypingMode, VarKind};
 use crate::tys::Tys;
 
@@ -91,7 +92,7 @@ pub fn assemble<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     stage: u8,
     st: &mut State,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut Vec<Cand>,
 ) -> Result<AStep, Stop> {
     let (trait_, args, _) = parts(cx.goal.pred)?;
     if args.len == 0 {
@@ -102,7 +103,7 @@ pub fn assemble<T: Tys, F: Facts>(
         st.self_ty = self_ty;
         if crate::alias::needs_normalizing(cx, self_ty)? {
             let v = cx.fresh_ty()?;
-            cx.add(GoalSource::NormalizeGoal, Pred::Projection { alias: self_ty, term: v });
+            cx.add(GoalSource::NormalizeGoal, Pred::Projection { alias: self_ty, term: v })?;
             st.self_ty = v;
             return Ok(AStep::Then(1));
         }
@@ -115,7 +116,7 @@ pub fn assemble<T: Tys, F: Facts>(
     // A self type that is still a type variable: forced ambiguity
     // (`try_assemble_bounds_via_registered_opaques`; no opaques are registered here).
     if matches!(cx.kind(g.self_ty), TyKind::Infer(v) if v.kind == VarKind::Ty) {
-        out.push(Cand::new(Source::Builtin(BuiltinSource::Misc), crate::assembly::Rule::Certain(Certainty::Ambiguous)));
+        cx.push_candidate(out, Cand::new(Source::Builtin(BuiltinSource::Misc), crate::assembly::Rule::Certain(Certainty::Ambiguous)))?;
         st.early = true;
         return Ok(AStep::Done);
     }
@@ -166,11 +167,10 @@ fn direct_self_match<T: Tys>(tys: &T, scratch: &mut crate::fold::Scratch<'_>, se
     if clause_self == self_ty {
         return Ok(true);
     }
-    let stack = &mut scratch.prematch_work;
-    let seen = &mut scratch.direct_pairs;
+    let (alloc, stack, seen) = scratch.prematch_buffers();
     stack.clear();
     seen.clear();
-    stack.push((self_ty, clause_self));
+    with alloc = alloc { stack.try_push((self_ty, clause_self)).map_err(|e| SolveError::Allocation(e.why))?; }
     let mut fuel = crate::fold::MAX_WALK;
     while let Some((a, b)) = stack.pop() {
         let (TyKind::Alias(_, k1, d1, l1), TyKind::Alias(_, k2, d2, l2)) = (tys.kind(a), tys.kind(b)) else {
@@ -185,8 +185,8 @@ fn direct_self_match<T: Tys>(tys: &T, scratch: &mut crate::fold::Scratch<'_>, se
             let next_b = tys.shallow_resolve(tys.list_get(l2, i));
             // Shared aliases can double the number of paths at every level.
             // Schedule each nontrivial pair once, independent of fanout.
-            if next_a != next_b && seen.insert((next_a, next_b)) {
-                stack.push((next_a, next_b));
+            if next_a != next_b && seen.insert((next_a, next_b))? {
+                with alloc = alloc { stack.try_push((next_a, next_b)).map_err(|e| SolveError::Allocation(e.why))?; }
             }
         }
     }
@@ -208,7 +208,7 @@ fn assemble_env<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     g: TraitGoal,
     skip_unquantified: bool,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut Vec<Cand>,
 ) -> Result<(), Stop> {
     let meta = cx.lang(Lang::MetaSized)? == Some(g.trait_);
     let sized = if meta { cx.lang(Lang::Sized)? } else { None };
@@ -251,7 +251,7 @@ fn assemble_env<T: Tys, F: Facts>(
             }
             let idx = crate::error::row(i)?;
             // The probe classifies the matched assumption in its parameter environment.
-            out.push(Cand::new(Source::ParamEnv { global: false }, crate::assembly::Rule::Trait(Rule::Env(idx))));
+            cx.push_candidate(out, Cand::new(Source::ParamEnv { global: false }, crate::assembly::Rule::Trait(Rule::Env(idx))))?;
         }
     }
     Ok(())
@@ -262,7 +262,7 @@ fn assemble_env<T: Tys, F: Facts>(
 pub fn assemble_deferred_global_env<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     st: &State,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut Vec<Cand>,
 ) -> Result<(), Stop> {
     let g = goal_of(cx, st)?;
     let meta = cx.lang(Lang::MetaSized)? == Some(g.trait_);
@@ -277,7 +277,7 @@ pub fn assemble_deferred_global_env<T: Tys, F: Facts>(
         if !same && !sizedness {
             continue;
         }
-        out.push(Cand::new(Source::ParamEnv { global: true }, crate::assembly::Rule::Trait(Rule::Env(crate::error::row(i)?))));
+        cx.push_candidate(out, Cand::new(Source::ParamEnv { global: true }, crate::assembly::Rule::Trait(Rule::Env(crate::error::row(i)?))))?;
     }
     Ok(())
 }
@@ -301,7 +301,7 @@ pub fn wants_impls(mode: TypingMode, st: &State, resps: &crate::canon::Responses
 
 /// `assemble_impl_candidates` and `assemble_object_bound_candidates`: the impls of the trait
 /// for the self type's shape that survive the prefilter, then the object candidates.
-pub fn assemble_impls<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, st: &State, out: &mut Vec<Cand, Alloc<'_>>) -> Result<(), Stop> {
+pub fn assemble_impls<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, st: &State, out: &mut Vec<Cand>) -> Result<(), Stop> {
     let g = goal_of(cx, st)?;
     // An object's impls are filed by its principal (object_shape.rs).
     let Some(shape) = crate::object_shape::shape_of_ty(&*cx.tys, g.self_ty) else {
@@ -310,28 +310,21 @@ pub fn assemble_impls<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, st: &State, o
     };
     let set = cx.impls(g.trait_, shape)?;
     let fp = crate::prefilter::fingerprint_goal(&*cx.tys, g.args);
-    let mut keep = core::mem::replace(&mut cx.scratch.impl_keep, Vec::new_in(cx.alloc));
-    keep.clear();
+    let mut emit = |i: u32| -> Result<(), Stop> {
+        let &d = set.impls.get(crate::index(i)).ok_or_else(malformed)?;
+        let mut c = Cand::new(Source::Impl(d), crate::assembly::Rule::Trait(Rule::Impl));
+        c.d = d;
+        cx.push_candidate(out, c)?;
+        Ok(())
+    };
     if crate::index(set.columns.len) == set.impls.len() {
-        crate::prefilter::filter(&fp, set.columns, &mut keep);
+        crate::prefilter::filter_n::<LANES, Stop>(&fp, set.columns, emit)?;
     } else {
         // The world gave no columns: every impl is a candidate.
         for i in 0..set.impls.len() {
-            keep.push(crate::error::row(i)?);
+            emit(crate::error::row(i)?)?;
         }
     }
-    let mut push_err = Ok(());
-    for &i in keep.iter() {
-        let Some(&d) = set.impls.get(crate::index(i)) else {
-            push_err = Err(malformed());
-            break;
-        };
-        let mut c = Cand::new(Source::Impl(d), crate::assembly::Rule::Trait(Rule::Impl));
-        c.d = d;
-        out.push(c);
-    }
-    cx.scratch.impl_keep = keep;
-    push_err?;
     let def = cx.trait_def(g.trait_)?;
     crate::builtin::assemble_object(cx, g, def, out)
 }
@@ -440,11 +433,11 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, impl_: Def) -> Result<
     // The header against the goal in place, before importing it: a rigid head that differs at
     // any depth fails the relation below anyway.
     if !cx.scratch.off.prematch {
-        let mut work = core::mem::replace(&mut cx.scratch.prematch_work, Vec::new_in(cx.alloc));
-        work.clear();
-        let matched = crate::prefilter::header_may_match(&*cx.tys, gargs, h.portable, h.args, &mut work);
-        cx.scratch.prematch_work = work;
-        if !matched? {
+        let (alloc, work, _) = cx.scratch.prematch_buffers();
+        let matched = with alloc = alloc {
+            crate::prefilter::header_may_match(&*cx.tys, gargs, h.portable, h.args, work)?
+        };
+        if !matched {
             cx.scratch.stats.impl_prematch_rejected += 1;
             return Ok(Step::No);
         }
@@ -462,7 +455,7 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, impl_: Def) -> Result<
         } else {
             *h.where_clause_bounds.get(i).ok_or_else(malformed)?
         };
-        cx.add_bound_from(GoalSource::ImplWhereBound, p, bound, crate::why_no::Reach::Clause(crate::error::row(i)?));
+        cx.add_bound_from(GoalSource::ImplWhereBound, p, bound, crate::why_no::Reach::Clause(crate::error::row(i)?))?;
     }
     Ok(Step::Done(max))
 }
@@ -517,7 +510,7 @@ pub fn merge(
     m: &mut Merger<'_, '_>,
     mode: TypingMode,
     st: &State,
-    cands: &mut Vec<Done, Alloc<'_>>,
+    cands: &mut Vec<Done>,
     specializes: &mut dyn FnMut(Def, Def) -> Result<bool, Stop>,
 ) -> Result<Option<(RespId, Via)>, Stop> {
     if cands.is_empty() {
@@ -530,18 +523,18 @@ pub fn merge(
         return Ok(Some((c.resp, Via::Misc)));
     }
     if st.prefer_alias_bounds && cands.iter().any(|c| c.cand.source == Source::AliasBound { self_bounds: true }) {
-        cands.retain(|c| matches!(c.cand.source, Source::AliasBound { .. }));
+        cands.retain_mut(|c| matches!(c.cand.source, Source::AliasBound { .. }));
         return Ok(Some(merge_or_bail(m, cands, Via::AliasBound)?));
     }
     if cands.iter().any(|c| c.cand.source == Source::ParamEnv { global: false }) {
-        cands.retain(|c| matches!(c.cand.source, Source::ParamEnv { .. }));
+        cands.retain_mut(|c| matches!(c.cand.source, Source::ParamEnv { .. }));
         return Ok(Some(match m.try_merge(cands) {
             Some((r, MergeInfo::AlwaysApplicable(_) | MergeInfo::EqualResponse)) => (r, Via::ParamEnv),
             None => (m.bail_with_ambiguity(cands)?, Via::None),
         }));
     }
     if cands.iter().any(|c| matches!(c.cand.source, Source::AliasBound { .. })) {
-        cands.retain(|c| matches!(c.cand.source, Source::AliasBound { .. }));
+        cands.retain_mut(|c| matches!(c.cand.source, Source::AliasBound { .. }));
         return Ok(Some(merge_or_bail(m, cands, Via::AliasBound)?));
     }
     crate::assembly::filter_specialized_impls(m, mode, crate::assembly::InferenceConstraints::NotAllowed, cands, specializes)?;
@@ -551,7 +544,7 @@ pub fn merge(
     if cands.iter().all(|c| c.cand.source == Source::ParamEnv { global: true }) {
         return Ok(Some(merge_or_bail(m, cands, Via::ParamEnv)?));
     }
-    cands.retain(|c| c.cand.source != Source::ParamEnv { global: true });
+    cands.retain_mut(|c| c.cand.source != Source::ParamEnv { global: true });
     Ok(Some(merge_impls_or_bail(m, st.marker, cands)?))
 }
 
@@ -570,7 +563,7 @@ fn direct_match_walks_shared_alias_pairs_once() {
         b = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Free, Def(1), right)).unwrap();
     }
     assert!(direct_self_match(&tys, &mut scratch, a, b).unwrap());
-    assert_eq!(scratch.direct_pairs.len(), 47);
+    assert_eq!(scratch.prematch_buffers().2.len(), 47);
     let other = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Free, Def(2), List::EMPTY)).unwrap();
     assert!(!direct_self_match(&tys, &mut scratch, a, other).unwrap());
 }
@@ -582,11 +575,11 @@ fn object_candidate_cannot_hide_a_competing_impl() {
     let mut resps = crate::canon::Responses::new_in(alloc);
     let resp = resps.no_constraints(0, Certainty::Yes, Via::None).unwrap();
     let mut m = Merger { resps: &mut resps, vars: 0, bail: None };
-    let mut rows = Vec::new_in(alloc);
+    let mut rows = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
     for source in [Source::Builtin(BuiltinSource::Object), Source::Impl(Def(1))] {
-        rows.push(Done { cand: Cand::new(source, crate::assembly::Rule::Certain(Certainty::Yes)), resp });
+        with alloc = alloc { rows.0.push(Done { cand: Cand::new(source, crate::assembly::Rule::Certain(Certainty::Yes)), resp }); }
     }
-    let (answer, via) = merge(&mut m, TypingMode::Analysis, &State::NEW, &mut rows, &mut |_, _| Ok(false))
+    let (answer, via) = merge(&mut m, TypingMode::Analysis, &State::NEW, &mut rows.0, &mut |_, _| Ok(false))
         .unwrap()
         .unwrap();
     assert_eq!(m.certainty(answer), Certainty::Ambiguous);

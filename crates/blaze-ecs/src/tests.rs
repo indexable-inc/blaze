@@ -1,7 +1,7 @@
 use core::cell::Cell;
 
 use blaze_own::cap::{FlatMap as CapFlatMap, Vec as CapVec};
-use blaze_own::{ABox, Alloc, format_in, testing::heap};
+use blaze_own::{Alloc, format_in, testing::heap};
 use blaze_sim::{Broke, Config};
 
 use super::{
@@ -487,12 +487,9 @@ fn observer_callback_invoked_synchronously() {
 
         let hit = OwnRc::new_in(Cell::new(0u32), a);
         let hit_cb = hit.share();
-        let cb: super::ObserverCallback<'static> = ABox::new_in(
-            move |_ev: Event| {
-                hit_cb.set(hit_cb.get().saturating_add(1));
-            },
-            a,
-        );
+        let cb = move |_ev: Event| {
+            hit_cb.set(hit_cb.get().saturating_add(1));
+        };
         let obs_id = w
             .observe_with_callback(EventKind::OnAdd, Id::Component(pos_id), cb)
             .expect("observe cb");

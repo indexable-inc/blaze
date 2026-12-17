@@ -8,7 +8,7 @@
 //! const evaluation, so the two can't number differently.
 
 use crate::usize_from_u32;
-use crate::vec::{IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
+use crate::vec::{UVec2, UVec3, Vec4};
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::ops::Deref;
@@ -630,30 +630,29 @@ pub trait Value: Copy {
     const TY: ValueTy;
 }
 
-macro_rules! value {
-    ($($t:ty => $v:ident),+) => {$(
-        impl Value for $t {
-            const TY: ValueTy = ValueTy::$v;
-        }
-        impl Varying for $t {
-            const KIND: FieldKind = FieldKind::Value { ty: ValueTy::$v, interp: Interp::Perspective };
-        }
-    )+};
+impl Value for f32 {
+    const TY: ValueTy = ValueTy::F32;
 }
-value!(
-    f32 => F32,
-    Vec2 => Vec2,
-    Vec3 => Vec3,
-    Vec4 => Vec4,
-    u32 => U32,
-    UVec2 => UVec2,
-    UVec3 => UVec3,
-    UVec4 => UVec4,
-    i32 => I32,
-    IVec2 => IVec2,
-    IVec3 => IVec3,
-    IVec4 => IVec4
-);
+
+impl Value for u32 {
+    const TY: ValueTy = ValueTy::U32;
+}
+
+impl Value for i32 {
+    const TY: ValueTy = ValueTy::I32;
+}
+
+impl Varying for f32 {
+    const KIND: FieldKind = FieldKind::Value { ty: Self::TY, interp: Interp::Perspective };
+}
+
+impl Varying for u32 {
+    const KIND: FieldKind = FieldKind::Value { ty: Self::TY, interp: Interp::Perspective };
+}
+
+impl Varying for i32 {
+    const KIND: FieldKind = FieldKind::Value { ty: Self::TY, interp: Interp::Perspective };
+}
 
 impl Output for Vec4 {
     const OUT: Out = Out::Color;

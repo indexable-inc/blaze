@@ -62,7 +62,17 @@ fn int(ty: &str, body: &str) -> Result<u128, String> {
 }
 
 fn eval_int(w: &mut World, name: &str) -> Result<u128, String> {
-    w.eval(name).map(int_of).map_err(|e| std::format!("{:?}", e.refusal))
+    w.eval(name).map_err(|e| e.refusal).and_then(int_of).map_err(|e| std::format!("{e:?}"))
+}
+
+#[test]
+fn fixture_integer_width_is_checked() {
+    let mut w = world();
+    w.konst("FULL", "[u8; 16]", "[255u8; 16]");
+    w.konst("WIDE", "[u8; 17]", "[255u8; 17]");
+    w.build();
+    assert_eq!(eval_int(&mut w, "FULL"), Ok(u128::MAX));
+    assert!(matches!(int_of(w.eval("WIDE").expect("17-byte array")), Err(Refusal::Malformed { .. })));
 }
 
 fn refusal(w: &mut World, name: &str) -> String {
@@ -251,7 +261,7 @@ fn wasm32_casts_use_target_pointer_width() {
     let mut ground = PortableTys::new_in(alloc);
     for (item, expected) in [(signed, u128::from(u64::MAX)), (narrow, 42)] {
         match crate::value_of(&w, &mut layouts, &mut codes, item, blaze_typeck::List::EMPTY, &mut ground, Limits::DEFAULT, alloc) {
-            Ok(Answer::Done(record)) => assert_eq!(int_of(&record), expected),
+            Ok(Answer::Done(record)) => assert_eq!(int_of(&record), Ok(expected)),
             Ok(Answer::Need(need)) => panic!("unexpected dependency for {item:?}: {need:?}"),
             Err(error) => panic!("wasm32 cast failed for {item:?}: {error:?}"),
         }
@@ -277,7 +287,7 @@ fn wasm32_references_work_locally_but_cannot_publish_fixed_width_relocations() {
     let mut ground = PortableTys::new_in(alloc);
     let mut eval = |item| crate::value_of(&w, &mut layouts, &mut codes, item, blaze_typeck::List::EMPTY, &mut ground, Limits::DEFAULT, alloc);
     match eval(local) {
-        Ok(Answer::Done(record)) => assert_eq!(int_of(&record), 0x1237),
+        Ok(Answer::Done(record)) => assert_eq!(int_of(&record), Ok(0x1237)),
         Ok(Answer::Need(need)) => panic!("unexpected dependency: {need:?}"),
         Err(error) => panic!("wasm32 local references failed: {error:?}"),
     }
@@ -482,7 +492,9 @@ fn const_param_is_the_instance_argument() {
     w.generic_konst("LAP", "usize", ("CAP", "usize"), "CAP + 1");
     w.generic_konst("WIDE", "usize", ("CAP", "usize"), "if CAP > 8 { CAP * 2 } else { 0 }");
     w.build();
-    let at = |w: &mut World, name: &str, cap: u64| w.eval_at(name, &[cap]).map(int_of).map_err(|e| std::format!("{:?}", e.refusal));
+    let at = |w: &mut World, name: &str, cap: u64| {
+        w.eval_at(name, &[cap]).map_err(|e| e.refusal).and_then(int_of).map_err(|e| std::format!("{e:?}"))
+    };
     assert_eq!(at(&mut w, "LAP", 31), Ok(32));
     assert_eq!(at(&mut w, "LAP", 7), Ok(8), "another instance, another value");
     assert_eq!(at(&mut w, "WIDE", 31), Ok(62));
@@ -1035,8 +1047,9 @@ fn emitted_code_reads_constants_back() {
     ];
     for (name, ty, want) in cases {
         let t = w.ty(ty);
-        let got = w.read_back(name, t).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert_eq!(got, want, "{name}: the emitted code reads what the evaluator wrote");
+        w.read_back(name, t, |got| {
+            assert_eq!(got, want.as_slice(), "{name}: the emitted code reads what the evaluator wrote");
+        }).unwrap_or_else(|e| panic!("{name}: {e:?}"));
     }
 }
 
@@ -1145,7 +1158,7 @@ fn eval_case(c: &Case, plant: Plant) -> Result<u128, String> {
     let mut layout = Layouts::new_in(alloc);
     let mut codes = Codes::new_in(alloc);
     match value_of_planted(&w, &mut layout, &mut codes, k, &mut ground, plant, alloc) {
-        Ok(Answer::Done(r)) => Ok(int_of(&r)),
+        Ok(Answer::Done(r)) => int_of(&r).map_err(|e| std::format!("{e:?}")),
         Ok(Answer::Need(n)) => Err(std::format!("need {n:?}")),
         Err(ConstError { refusal, .. }) => Err(std::format!("{refusal:?}")),
     }
@@ -1204,7 +1217,7 @@ fn control_pointer_comparison_answered_is_caught() {
         }
         match value_of_planted(&w, &mut layout, &mut codes, k, &mut ground, plant, alloc) {
             Err(ConstError { refusal: Refusal::PointerCompare, .. }) => Ok(()),
-            Ok(Answer::Done(r)) => Err(Broke::Oracle(std::format!("pointer comparison answered {}", int_of(&r)))),
+            Ok(Answer::Done(r)) => Err(Broke::Oracle(std::format!("pointer comparison answered {:?}", int_of(&r)))),
             other @ (Ok(Answer::Need(_)) | Err(_)) => Err(Broke::Harness(std::format!("{other:?}"))),
         }
     });
@@ -1311,7 +1324,7 @@ fn overlapping_memory_copy_preserves_init_and_relocs() {
     assert_eq!(mem.read(fp.at(2), 2), Ok(Scalar::Int(0x1234)));
     let mut out = [0xFFu8; 16];
     out.copy_from_slice(mem.bytes(fresh).unwrap());
-    mem.zero_unwritten(fresh, &mut out);
+    assert_eq!(mem.zero_unwritten(fresh, &mut out), Ok(()));
     assert_eq!(&out[0..4], &[0, 0, 0x34, 0x12]);
 }
 
@@ -2228,7 +2241,7 @@ fn dyn_trait_unsizing_coercions_produce_vtable_relocs() {
         let root = bb.block(&[init, discard], Some(n));
         let result = eval_case(c_load, &bb, root, "7u32", (&[n], &[Range { start: 0, end: 4 }]), false, &mut ground);
         if from == to {
-            assert_eq!(int_of(&result.expect("matching vtable")), 7);
+            assert_eq!(int_of(&result.expect("matching vtable")), Ok(7));
         } else {
             assert_eq!(result.expect_err("mismatched vtable"), Refusal::Malformed {
                 what: "trait-object metadata for a different vtable",
@@ -2738,7 +2751,7 @@ fn const_unstable_callee_denied_and_allowed_by_feature_or_attr() {
     let mut w = world();
     let unstable = w.const_fn("unstable_foo", &[], "u32", "{ 42 }");
     w.set_const_unstable(unstable, "foo", Some("bar"));
-    let caller = w.const_fn("caller", &[], "u32", "{ unstable_foo() }");
+    w.const_fn("caller", &[], "u32", "{ unstable_foo() }");
     w.konst("K", "u32", "caller()");
     w.build();
     let err = w.eval("K").expect_err("unstable const fn without feature must fail");
@@ -2794,7 +2807,6 @@ fn const_unstable_callee_denied_and_allowed_by_feature_or_attr() {
     w6.build();
     let err6 = w6.eval("K_NC").expect_err("non-const fn must fail with NotConstFn");
     assert!(err6.refusal == Refusal::NotConstFn { item: plain });
-    let _ = caller;
 }
 
 #[test]

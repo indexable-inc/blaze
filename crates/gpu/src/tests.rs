@@ -2033,21 +2033,26 @@ fn worklist_monoid_reduction_and_ray_bounce_simulation() {
     assert!((total_energy - 12.0).abs() < 1e-6);
 
     // Capped (CAP=6): wave 1 spawns 6/8 (drops 2), wave 2 spawns 6/12 (drops 6), wave 3 processes 6.
+    let mut rejected = 0u32;
     let capped = crate::run_worklist::<BounceRay, 6, _>(&primary, 8, |ray, spawn| {
         if ray.depth < 2 {
             let child = BounceRay { depth: ray.depth + 1, energy: ray.energy * 0.5 };
-            let _ = spawn(child);
-            let _ = spawn(child);
+            for _ in 0..2 {
+                if !spawn(child) {
+                    rejected += 1;
+                }
+            }
         }
     });
     assert_eq!(capped, WorklistStats { processed: 16, spawned: 12, waves: 3, dropped_on_cap: 8 });
+    assert_eq!(rejected, capped.dropped_on_cap);
 
     // Wave limit (max_waves=2) bounds execution cleanly without unbounded recursion.
     let bounded = crate::run_worklist::<BounceRay, 32, _>(&primary, 2, |ray, spawn| {
         if ray.depth < 2 {
             let child = BounceRay { depth: ray.depth + 1, energy: ray.energy * 0.5 };
-            let _ = spawn(child);
-            let _ = spawn(child);
+            assert!(spawn(child));
+            assert!(spawn(child));
         }
     });
     assert_eq!(bounded, WorklistStats { processed: 12, spawned: 24, waves: 2, dropped_on_cap: 0 });

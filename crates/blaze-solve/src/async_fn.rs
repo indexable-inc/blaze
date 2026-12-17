@@ -43,7 +43,7 @@
 //! terms, so the lending form and the non-lending form are the same term; borrowck of the
 //! call (blaze-flow) is what keeps two lent futures from being live at once.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
 
 use crate::assembly::{BuiltinSource, Cand, Cx, Rule as CandRule, Step};
 use crate::builtin::{self, Callable, ClosureKind, Rule};
@@ -126,7 +126,7 @@ pub(crate) fn assemble_async_fn_trait<T: Tys, F: Facts>(
     g: TraitGoal,
     self_ty: Ty,
     goal_kind: ClosureKind,
-    out: &mut Vec<Cand, Alloc<'_>>,
+    out: &mut Vec<Cand>,
 ) -> Result<(), Stop> {
     if g.polarity != Polarity::Positive {
         return Ok(());
@@ -136,7 +136,7 @@ pub(crate) fn assemble_async_fn_trait<T: Tys, F: Facts>(
     }
     match builtin::callable(cx, self_ty, goal_kind)? {
         Callable::No => {}
-        Callable::Ambiguous => out.push(builtin::certain(Certainty::Ambiguous)),
+        Callable::Ambiguous => cx.push_candidate(out, builtin::certain(Certainty::Ambiguous))?,
         Callable::Sig(inputs, output) => {
             let packed = builtin::pack_args(cx, g.args, self_ty)?;
             let io = cx.mk_list(&[inputs, output])?;
@@ -147,7 +147,7 @@ pub(crate) fn assemble_async_fn_trait<T: Tys, F: Facts>(
                 packed,
                 g.trait_,
             );
-            out.push(Cand { c, ..row });
+            cx.push_candidate(out, Cand { c, ..row })?;
         }
     }
     Ok(())
@@ -169,7 +169,7 @@ pub(crate) fn step_async_fn_trait<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, c
     }
     let future = builtin::require_lang(cx, Lang::Future)?;
     let p = builtin::trait_pred(cx, future, &[output])?;
-    cx.add(GoalSource::ImplWhereBound, p);
+    cx.add(GoalSource::ImplWhereBound, p)?;
     Ok(Step::Done(Certainty::Yes))
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn normalize<T: Tys, F: Facts>(
     }
     let future = builtin::require_lang(cx, Lang::Future)?;
     let p = builtin::trait_pred(cx, future, &[output])?;
-    cx.add(GoalSource::ImplWhereBound, p);
+    cx.add(GoalSource::ImplWhereBound, p)?;
     Ok(Step::Done(Certainty::Yes))
 }
 

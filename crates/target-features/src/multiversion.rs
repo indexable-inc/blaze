@@ -18,10 +18,10 @@
 //! Pure data and pure functions: the front end names the levels (the attribute), the code
 //! generator the unit's features, std's detection the CPU's.
 
-use core::{alloc::Allocator, fmt};
+use core::fmt;
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AllocFailure, FixedVec, String as OwnString};
+use blaze_own::FixedVec;
 
 use crate::{TargetArch, TargetFeature, TargetFeatureSet, cpus};
 
@@ -61,10 +61,10 @@ pub fn default_levels(arch: TargetArch) -> &'static [&'static str] {
 
 /// One clone of a multiversioned function: the level it was named by and what it is compiled
 /// with.
-#[derive(Debug)]
-pub struct Level<A: Allocator> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Level<'a> {
     /// The level as the attribute (or [`default_levels`]) wrote it.
-    pub name: OwnString<A>,
+    pub name: &'a str,
     /// Every feature the clone's code may use: the unit's and the level's, with what each
     /// implies. Part of the clone's code identity.
     pub features: TargetFeatureSet,
@@ -73,31 +73,9 @@ pub struct Level<A: Allocator> {
     pub added: TargetFeatureSet,
 }
 
-impl<A: Allocator + Clone> Clone for Level<A> {
-    fn clone(&self) -> Self {
-        Level {
-            name: OwnString::from_str_in(self.name.as_str(), self.name.allocator().clone()),
-            features: self.features,
-            added: self.added,
-        }
-    }
-}
-
-impl<A: Allocator, B: Allocator> PartialEq<Level<B>> for Level<A> {
-    fn eq(&self, other: &Level<B>) -> bool {
-        self.name.as_str() == other.name.as_str()
-            && self.features == other.features
-            && self.added == other.added
-    }
-}
-
-impl<A: Allocator> Eq for Level<A> {}
-
 /// Why a function's levels are no plan.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal<'a> {
-    /// Storage for the plan or a level name could not be allocated.
-    Allocation(AllocFailure),
     /// The requested feature table disagrees with the target triple.
     ArchMismatch { triple: &'a str, arch: TargetArch },
     /// A feature in the baseline belongs to another architecture.
@@ -117,7 +95,6 @@ pub enum Refusal<'a> {
 impl fmt::Display for Refusal<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Refusal::Allocation(error) => write!(f, "cannot store multiversion plan: {error}"),
             Refusal::ArchMismatch { triple, arch } => write!(
                 f,
                 "target `{triple}` cannot use the {arch:?} feature table for `#[blaze::multiversion]`"
@@ -172,42 +149,24 @@ pub enum Selected {
 
 /// The clones of one multiversioned function in one unit, in the order its levels were declared:
 /// least preferred first.
-#[derive(Debug)]
-pub struct Plan<A: Allocator> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan<'a> {
     arch: TargetArch,
     /// The unit's features with what they imply: the baseline's set.
     unit: TargetFeatureSet,
-    clones: FixedVec<Level<A>, MOST_LEVELS>,
+    clones: FixedVec<Level<'a>, MOST_LEVELS>,
 }
 
-impl<A: Allocator + Clone> Clone for Plan<A> {
-    fn clone(&self) -> Self {
-        Plan { arch: self.arch, unit: self.unit, clones: self.clones.clone() }
-    }
-}
-
-impl<A: Allocator, B: Allocator> PartialEq<Plan<B>> for Plan<A> {
-    fn eq(&self, other: &Plan<B>) -> bool {
-        self.arch == other.arch
-            && self.unit == other.unit
-            && self.clones.len() == other.clones.len()
-            && self.clones.iter().zip(other.clones.iter()).all(|(a, b)| a == b)
-    }
-}
-
-impl<A: Allocator> Eq for Plan<A> {}
-
-impl<A: Allocator + Clone> Plan<A> {
-    /// The plan of `levels` (the attribute's list; [`default_levels`] of `arch` when it is
-    /// empty) for a unit of target `triple` compiled with `unit`, storing clone names in `alloc` and
-    /// the bounded level table inline.
-    pub fn new_in<'a>(
+impl<'a> Plan<'a> {
+    /// Resolve the attribute's levels or the architecture defaults for an empty list.
+    /// The inline table borrows name strings, so constructing and cloning plans never
+    /// allocates storage for them.
+    pub fn new(
         triple: &'a str,
         arch: TargetArch,
         unit: &TargetFeatureSet,
         levels: &[&'a str],
-        alloc: A,
-    ) -> Result<Plan<A>, Refusal<'a>> {
+    ) -> Result<Self, Refusal<'a>> {
         // Explicit lists bypass CPU lookup, and some CPU models (Wasm mvp) have
         // no features to resolve. Check the table before either path. A custom
         // target with an unrecognized prefix can still supply its own arch.
@@ -248,8 +207,7 @@ impl<A: Allocator + Clone> Plan<A> {
                 return Err(Refusal::UnitFeature { triple, name: feature.name() });
             }
         }
-        let mut clones: FixedVec<Level<A>, MOST_LEVELS> = FixedVec::new();
-        let mut names: FixedVec<&'a str, MOST_LEVELS> = FixedVec::new();
+        let mut clones: FixedVec<Level<'a>, MOST_LEVELS> = FixedVec::new();
         for (at, &name) in levels.iter().enumerate() {
             let named = level_features(triple, cpus, arch, at, name)?;
             let features = unit.union(&named.implied_in(arch));
@@ -271,26 +229,18 @@ impl<A: Allocator + Clone> Plan<A> {
                 // The unit already has the level: its clone would be the baseline again.
                 continue;
             }
-            for (clone, &first) in clones.iter().zip(names.iter()) {
-                if clone.features == features {
-                    return Err(Refusal::Same { first, second: name });
-                }
+            if let Some(first) = clones.iter().find(|level| level.features == features) {
+                return Err(Refusal::Same { first: first.name, second: name });
             }
-            if let Err(_) = names.push(name) {
-                return Err(Refusal::TooMany { levels: levels.len() });
-            }
-            let name = OwnString::try_from_str_in(name, alloc.clone()).map_err(Refusal::Allocation)?;
-            if let Err(_) = clones.push(Level { name, features, added }) {
-                return Err(Refusal::TooMany { levels: levels.len() });
-            }
+            clones
+                .push(Level { name, features, added })
+                .map_err(|_| Refusal::TooMany { levels: levels.len() })?;
         }
         Ok(Plan { arch, unit, clones })
     }
-}
 
-impl<A: Allocator> Plan<A> {
     /// The clones, least preferred first. Empty when the unit has every level already.
-    pub fn clones(&self) -> &[Level<A>] {
+    pub fn clones(&self) -> &[Level<'a>] {
         &self.clones
     }
 
@@ -372,7 +322,7 @@ fn level_features<'a>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Alloc, CollectIn, format_in};
+    use blaze_own::{Alloc, FixedString, String as OwnString, format_in};
     use blaze_sim::{Config, Tape};
 
     use super::*;
@@ -402,14 +352,14 @@ mod tests {
     }
 
     /// `mask`'s features as a level: a comma-separated list.
-    fn level(mask: u8) -> String {
+    fn level(mask: u8) -> FixedString<64> {
         let names = UNIVERSE.iter().enumerate().filter(|(at, _)| mask & (1 << at) != 0);
-        let mut level = String::new_in(a());
+        let mut level = FixedString::new();
         for (at, (_, name)) in names.enumerate() {
             if at > 0 {
-                level.push(',');
+                assert!(level.try_push(',').is_ok());
             }
-            level.push_str(name);
+            assert!(level.try_push_str(name).is_ok());
         }
         level
     }
@@ -419,15 +369,15 @@ mod tests {
         ["fxsr", "sse", "sse2", "x87"].into_iter().map(feature).collect()
     }
 
-    fn plan<'a>(unit: &TargetFeatureSet, levels: &[&'a str]) -> Result<Plan<H>, Refusal<'a>> {
-        Plan::new_in(LINUX, TargetArch::X86, unit, levels, a())
+    fn plan<'a>(unit: &TargetFeatureSet, levels: &[&'a str]) -> Result<Plan<'a>, Refusal<'a>> {
+        Plan::new(LINUX, TargetArch::X86, unit, levels)
     }
 
     /// The oracle, from the plan's public data alone: `selected` is a clone every added feature
     /// of which `has` holds, and no later clone is one; the baseline only when no clone is.
-    fn check(plan: &Plan<H>, has: &TargetFeatureSet, selected: Selected) -> Result<(), String> {
-        let supported = |level: &Level<H>| level.added.iter().all(|it| has.contains(it));
-        let best = plan.clones().iter().rposition(supported);
+    fn check(plan: &Plan<'_>, has: &TargetFeatureSet, selected: Selected) -> Result<(), String> {
+        let supported = |level: &Level<'_>| level.added.iter().all(|it| has.contains(it));
+        let best = plan.clones().iter().enumerate().rev().find(|(_, level)| supported(level));
         match selected {
             Selected::Clone(at) => {
                 let Some(clone) = plan.clones().get(at) else {
@@ -442,20 +392,20 @@ mod tests {
                     ));
                 }
                 match best {
-                    Some(best) if best > at => Err(format_in!(
+                    Some((index, best)) if index > at => Err(format_in!(
                         a(),
                         "clone `{}` was selected though `{}`, declared after it, is supported",
                         clone.name,
-                        plan.clones()[best].name
+                        best.name
                     )),
                     Some(_) | None => Ok(()),
                 }
             }
             Selected::Baseline => match best {
-                Some(best) => Err(format_in!(
+                Some((_, best)) => Err(format_in!(
                     a(),
                     "the baseline was selected though clone `{}` is supported",
-                    plan.clones()[best].name
+                    best.name
                 )),
                 None => Ok(()),
             },
@@ -463,7 +413,7 @@ mod tests {
     }
 
     /// A planted bug: the most preferred clone, whatever the CPU has.
-    fn select_without_asking(plan: &Plan<H>, _has: &TargetFeatureSet) -> Selected {
+    fn select_without_asking(plan: &Plan<'_>, _has: &TargetFeatureSet) -> Selected {
         match plan.clones().len() {
             0 => Selected::Baseline,
             clones => Selected::Clone(clones - 1),
@@ -471,26 +421,28 @@ mod tests {
     }
 
     /// A planted bug: never a clone.
-    fn select_the_baseline(_plan: &Plan<H>, _has: &TargetFeatureSet) -> Selected {
+    fn select_the_baseline(_plan: &Plan<'_>, _has: &TargetFeatureSet) -> Selected {
         Selected::Baseline
     }
 
     /// A drawn case: a unit past the baseline, up to four levels, and what the CPU has (closed
-    /// by what it implies, as a CPU's features are). `None` when the levels are no plan.
-    fn drawn(tape: &Tape) -> Option<(Plan<H>, TargetFeatureSet)> {
+    /// by what it implies, as a CPU's features are). Check valid plans while the names live.
+    fn drawn(tape: &Tape, inspect: impl FnOnce(&Plan<'_>, TargetFeatureSet)) {
         let unit = baseline().union(&subset(tape.int_in(0..=127u8, "unit mask")));
-        let masks = tape.vec(0..=4, "level masks", |tape| tape.int_in(0..=126u8, "level mask"));
-        // A level names at least one feature: masks from 1.
-        let levels = masks.iter().map(|&mask| level(mask + 1)).collect_in(a());
-        let levels = levels.iter().map(String::as_str).collect_in(a());
+        // A level names at least one feature, so masks start at one.
+        let names = tape.vec(0..=4, "level masks", |tape| {
+            level(tape.int_in(0..=126u8, "level mask") + 1)
+        });
         // No levels would ask for the defaults: a drawn plan names its own.
-        if levels.is_empty() {
-            return None;
+        if names.is_empty() {
+            return;
         }
+        let mut levels: FixedVec<&str, MOST_LEVELS> = FixedVec::new();
+        assert!(levels.try_extend(names.iter().map(|name| name.as_str())).is_ok());
         let has = subset(tape.int_in(0..=127u8, "cpu mask")).implied_in(TargetArch::X86);
         match plan(&unit, &levels) {
-            Ok(plan) => Some((plan, has)),
-            Err(Refusal::Same { .. }) => None,
+            Ok(plan) => inspect(&plan, has),
+            Err(Refusal::Same { .. }) => {}
             Err(other) => panic!("levels {levels:?}: {other}"),
         }
     }
@@ -501,10 +453,11 @@ mod tests {
     #[test]
     fn the_selected_clone_is_supported_and_the_best() {
         blaze_sim::check(Config::DEFAULT, |tape| {
-            let Some((plan, has)) = drawn(tape) else { return };
-            if let Err(why) = check(&plan, &has, plan.select(&has)) {
-                panic!("{plan:?} on {has:?}: {why}");
-            }
+            drawn(tape, |plan, has| {
+                if let Err(why) = check(plan, &has, plan.select(&has)) {
+                    panic!("{plan:?} on {has:?}: {why}");
+                }
+            });
         });
     }
 
@@ -567,15 +520,16 @@ mod tests {
     #[test]
     fn clones_never_share_a_feature_set() {
         blaze_sim::check(Config::DEFAULT, |tape| {
-            let Some((plan, _)) = drawn(tape) else { return };
-            if let Err(why) = distinct(plan.unit(), plan.clones()) {
-                panic!("{plan:?}: {why}");
-            }
+            drawn(tape, |plan, _| {
+                if let Err(why) = distinct(plan.unit(), plan.clones()) {
+                    panic!("{plan:?}: {why}");
+                }
+            });
         });
     }
 
     /// The oracle of [`clones_never_share_a_feature_set`].
-    fn distinct(unit: &TargetFeatureSet, clones: &[Level<H>]) -> Result<(), String> {
+    fn distinct(unit: &TargetFeatureSet, clones: &[Level<'_>]) -> Result<(), String> {
         for (at, clone) in clones.iter().enumerate() {
             if clone.features == *unit || clone.added.is_empty() {
                 return Err(format_in!(a(), "clone `{}` is compiled as the baseline is", clone.name));
@@ -583,7 +537,7 @@ mod tests {
             if !clone.features.is_superset(unit) {
                 return Err(format_in!(a(), "clone `{}` lacks a feature of its unit", clone.name));
             }
-            if let Some(same) = clones[..at].iter().find(|it| it.features == clone.features) {
+            if let Some(same) = clones.iter().take(at).find(|it| it.features == clone.features) {
                 return Err(format_in!(a(), "clones `{}` and `{}` have one set", same.name, clone.name));
             }
         }
@@ -595,14 +549,14 @@ mod tests {
         let plan = plan(&baseline(), &["avx2", "avx512f"]).expect("two levels");
         assert_eq!(distinct(plan.unit(), plan.clones()), Ok(()), "the plan as it is passes");
         // The planted bug: a plan that kept a level twice, and one that kept the unit's own.
-        let twice = [plan.clones()[0].clone(), plan.clones()[1].clone(), plan.clones()[0].clone()];
+        let [first, second] = plan.clones() else { panic!("{plan:?}") };
+        let twice = [*first, *second, *first];
         let why = distinct(plan.unit(), &twice).expect_err("the oracle missed a set kept twice");
         assert!(why.contains("clones `avx2` and `avx2` have one set"), "{why}");
         // The `avx512f` clone alone: beside it the `avx2` clone, a subset of this unit, would
         // be caught first, as lacking a feature of its unit.
-        let unit = plan.clones()[1].features;
-        let why =
-            distinct(&unit, &plan.clones()[1..]).expect_err("the oracle missed the unit's own set");
+        let why = distinct(&second.features, &[*second])
+            .expect_err("the oracle missed the unit's own set");
         assert!(why.contains("clone `avx512f` is compiled as the baseline is"), "{why}");
     }
 
@@ -619,15 +573,13 @@ mod tests {
         }
         // A unit that has a level already keeps no clone of it: a dev build for this machine.
         let unit = baseline().union(&subset(0b10));
-        let kept =
-            super::Plan::new_in(LINUX, TargetArch::X86, &unit, &["avx", "avx2", "avx512f"], a());
-        let kept = kept.expect("three levels");
-        assert_eq!(*kept.clones().iter().map(|it| it.name.as_str()).collect_in(a()), ["avx512f"]);
+        let kept = plan_of(&unit, &["avx", "avx2", "avx512f"]);
+        assert!(kept.clones().iter().map(|it| it.name).eq(["avx512f"]));
         let all = baseline().union(&subset(127));
         assert!(plan_of(&all, &["avx2", "avx512f"]).clones().is_empty());
     }
 
-    fn plan_of(unit: &TargetFeatureSet, levels: &[&str]) -> Plan<H> {
+    fn plan_of<'a>(unit: &TargetFeatureSet, levels: &[&'a str]) -> Plan<'a> {
         plan(unit, levels).unwrap_or_else(|why| panic!("{levels:?}: {why}"))
     }
 
@@ -635,8 +587,8 @@ mod tests {
     fn the_defaults_are_the_targets_levels() {
         // x86: the three levels, as the CPU table has them, each past the one before.
         let x86 = plan_of(&baseline(), &[]);
-        let names = x86.clones().iter().map(|it| it.name.as_str()).collect_in(a());
-        assert_eq!(*names, ["x86-64-v2", "x86-64-v3", "x86-64-v4"]);
+        let names = x86.clones().iter().map(|it| it.name);
+        assert!(names.eq(["x86-64-v2", "x86-64-v3", "x86-64-v4"]));
         let [v2, v3, v4] = x86.clones() else { panic!("{x86:?}") };
         assert!(v2.features.contains(feature("sse4.2")) && !v2.features.contains(feature("avx")));
         assert!(v3.features.contains(feature("avx2")) && v3.features.is_superset(&v2.features));
@@ -646,23 +598,23 @@ mod tests {
         assert_eq!(x86.select(&baseline()), Selected::Baseline);
         // AArch64 and a target with no table: no level, so no clone.
         let neon: TargetFeatureSet = [feature("neon")].into_iter().collect();
-        let arm = Plan::new_in("aarch64-apple-darwin", TargetArch::AArch64, &neon, &[], a());
+        let arm = Plan::new("aarch64-apple-darwin", TargetArch::AArch64, &neon, &[]);
         assert!(arm.expect("no levels").clones().is_empty());
-        let other = Plan::new_in("avr-none", TargetArch::Avr, &TargetFeatureSet::EMPTY, &[], a());
+        let other = Plan::new("avr-none", TargetArch::Avr, &TargetFeatureSet::EMPTY, &[]);
         assert!(other.expect("no levels").clones().is_empty());
     }
 
     #[test]
     fn cpu_levels_require_arch_features_but_ignore_crt_linkage() {
         let musl = "x86_64-unknown-linux-musl";
-        let defaults = Plan::new_in(musl, TargetArch::X86, &baseline(), &[], a()).unwrap();
+        let defaults = Plan::new(musl, TargetArch::X86, &baseline(), &[]).unwrap();
         assert_eq!(defaults, plan_of(&baseline(), &[]));
         for name in ["crt-static", "avx2,crt-static"] {
-            let result = Plan::new_in(musl, TargetArch::X86, &baseline(), &[name], a());
+            let result = Plan::new(musl, TargetArch::X86, &baseline(), &[name]);
             assert!(matches!(result, Err(Refusal::Unknown { name: "crt-static", .. })));
         }
         let wrong_arch =
-            Plan::new_in(LINUX, TargetArch::AArch64, &TargetFeatureSet::EMPTY, &["x86-64-v3"], a());
+            Plan::new(LINUX, TargetArch::AArch64, &TargetFeatureSet::EMPTY, &["x86-64-v3"]);
         assert!(matches!(wrong_arch, Err(Refusal::ArchMismatch { .. })));
     }
 
@@ -675,11 +627,11 @@ mod tests {
             (TargetArch::Xtensa, "windowed"),
             (TargetArch::AArch64, "fp-armv8"),
         ] {
-            let result = Plan::new_in("custom", arch, &TargetFeatureSet::EMPTY, &[name], a());
+            let result = Plan::new("custom", arch, &TargetFeatureSet::EMPTY, &[name]);
             assert!(matches!(result, Err(Refusal::InternalOnly { name: bad, .. }) if bad == name));
         }
         // The restriction belongs to the architecture's entry, not the global feature name.
-        let arm = Plan::new_in("custom", TargetArch::Arm, &TargetFeatureSet::EMPTY, &["fp-armv8"], a());
+        let arm = Plan::new("custom", TargetArch::Arm, &TargetFeatureSet::EMPTY, &["fp-armv8"]);
         assert!(arm.is_ok());
         let unit = baseline().with(feature("retpoline-indirect-calls"));
         assert!(plan(&unit, &["retpoline-indirect-calls,avx2"]).is_ok());
@@ -694,14 +646,15 @@ mod tests {
             ("wasm32-unknown-unknown", TargetArch::Wasm, "zba"),
         ] {
             let unit = TargetFeatureSet::of(&[feature(foreign)]);
-            let result = Plan::new_in(triple, arch, &unit, &[], a());
+            let result = Plan::new(triple, arch, &unit, &[]);
             assert_eq!(result.unwrap_err(), Refusal::UnitFeature { triple, name: foreign });
         }
         for switches in ["+avx,-avx", "-avx,+avx", "avx,-avx"] {
             assert!(matches!(plan(&baseline(), &[switches]), Err(Refusal::Unknown { .. })));
         }
         let reversed = plan_of(&baseline(), &["avx2", "avx,avx"]);
-        assert_eq!(reversed.select(&reversed.clones()[0].features), Selected::Clone(1));
+        let [first, _] = reversed.clones() else { panic!("{reversed:?}") };
+        assert_eq!(reversed.select(&first.features), Selected::Clone(1));
         assert_eq!(reversed.select(&subset(2)), Selected::Baseline);
     }
 
@@ -743,7 +696,7 @@ mod tests {
             key(&base, &["x86-64-v3"]),
         ];
         for (at, one) in keys.iter().enumerate() {
-            assert!(keys[..at].iter().all(|it| it != one), "key {at} is another's");
+            assert!(keys.iter().take(at).all(|it| it != one), "key {at} is another's");
         }
     }
 }

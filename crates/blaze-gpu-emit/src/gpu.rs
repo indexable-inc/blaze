@@ -13,7 +13,7 @@ use core::ops::{BitAnd, BitOr};
 
 use blaze_ids::Hasher;
 use blaze_own::cap::{CompactString, CompactVec, Soa};
-use blaze_own::{Alloc, DropWith};
+use blaze_own::{Alloc, AllocFailure, DropWith};
 
 use crate::numeric::{
     u8_to_usize, u32_to_usize, u64_from_u32, u64_low_u32, usize_to_u16_sat, usize_to_u32_sat,
@@ -183,14 +183,20 @@ impl EventArray {
         &mut self,
         producer_node: NodeId,
         proc_kind: ProcKind,
-    ) -> EventId using alloc: Alloc<'_> {
-        let event = EventId(self.next_event);
-        self.next_event = self.next_event.saturating_add(1);
-        self.push_op(EventOp::Signal { event, producer_node, proc_kind });
-        if self.next_event == u32::MAX {
-            return EventId(u32::MAX);
+    ) -> Result<EventId, AllocFailure> using alloc: Alloc<'_> {
+        // The verifier reserves MAX as an invalid count. Publish the new count
+        // only after the signal has been appended.
+        if self.next_event >= u32::MAX - 1 {
+            return Err(AllocFailure::CapacityOverflow {
+                what: "GPU AIR event IDs",
+                len: u32_to_usize(self.next_event),
+                additional: 1,
+            });
         }
-        event
+        let event = EventId(self.next_event);
+        self.push_op(EventOp::Signal { event, producer_node, proc_kind })?;
+        self.next_event += 1;
+        Ok(event)
     }
 
     /// Records `EventOp::Wait` making `consumer_node` await `event` on `proc_kind`.
@@ -199,15 +205,13 @@ impl EventArray {
         event: EventId,
         consumer_node: NodeId,
         proc_kind: ProcKind,
-    ) using alloc: Alloc<'_> {
-        self.push_op(EventOp::Wait { event, consumer_node, proc_kind });
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        self.push_op(EventOp::Wait { event, consumer_node, proc_kind })
     }
 
-    /// Appends a raw [`EventOp`] directly. On allocation failure, poison the count for verification.
-    pub fn push_op(&mut self, op: EventOp) using alloc: Alloc<'_> {
-        if self.ops.try_push(op).is_err() {
-            self.next_event = u32::MAX;
-        }
+    /// Appends a raw event without changing the number of allocated IDs.
+    pub fn push_op(&mut self, op: EventOp) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        self.ops.try_push(op).map_err(|refused| refused.why)
     }
 
     /// Frees the underlying event buffer in `alloc`.
@@ -1855,7 +1859,7 @@ impl AirGpuModule {
         &mut self,
         producer_node: NodeId,
         proc_kind: ProcKind,
-    ) -> EventId using alloc: Alloc<'_> {
+    ) -> Result<EventId, AllocFailure> using alloc: Alloc<'_> {
         self.events.push_signal(producer_node, proc_kind)
     }
 
@@ -1866,8 +1870,8 @@ impl AirGpuModule {
         event: EventId,
         consumer_node: NodeId,
         proc_kind: ProcKind,
-    ) using alloc: Alloc<'_> {
-        self.events.push_wait(event, consumer_node, proc_kind);
+    ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        self.events.push_wait(event, consumer_node, proc_kind)
     }
 
     /// Recorded asynchronous signal and wait operations, in insertion order.

@@ -59,7 +59,7 @@ impl fmt::Debug for MonitorId {
 }
 
 /// Non-reentrant observer callback invoked synchronously with the matching [`Event`].
-pub type ObserverCallback<'a> = OwnBox<dyn FnMut(Event) + 'a, Alloc<'a>>;
+pub(crate) type ObserverCallback<'a> = OwnBox<dyn FnMut(Event) + 'a, Alloc<'a>>;
 
 // Full buffers still deliver callbacks. Allocation failures abort delivery.
 fn deliver(

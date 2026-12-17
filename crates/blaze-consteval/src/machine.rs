@@ -462,7 +462,7 @@ pub struct Settle<'a> {
     ancestors: cap::Vec<Need>,
     alloc: Alloc<'a>,
     depth: u32,
-    parked: Option<blaze_own::Box<Parked<'a>, Alloc<'a>>>,
+    parked: Option<cap::Box<Parked<'a>>>,
 }
 
 /// Only the root may stay live across a miss. All its dependencies reuse the
@@ -476,6 +476,9 @@ struct Parked<'a> {
 
 impl Drop for Settle<'_> {
     fn drop(&mut self) {
+        if let Some(p) = self.parked.take() {
+            p.drop_with(self.alloc);
+        }
         blaze_own::replace_linear(&mut self.ancestors, cap::Vec::new()).drop_with(self.alloc);
     }
 }
@@ -509,11 +512,15 @@ impl<'a> Settle<'a> {
             return value_of(world, layout, codes, item, args, ground, limits, alloc);
         }
         let Codes { table, work } = codes;
-        let mut parked = self.parked.take().filter(|p| p.limits == limits);
+        // Discard an incompatible prefix, and release the resumed one on
+        // completion or refusal. Only another retry transfers it back.
+        let mut parked = self.parked.take()
+            .map(|p| LinearGuard::new(p, move |p| p.drop_with(alloc)))
+            .filter(|p| p.limits == limits);
         let mut m = match parked.as_mut() {
             None => Machine::new(world, layout, ground, limits, alloc, work),
             Some(p) => {
-                let Parked { work, steps, result_align, .. } = &mut **p;
+                let Parked { work, steps, result_align, .. } = &mut ***p;
                 let mut m = Machine::with_work(world, layout, ground, limits, alloc, work);
                 m.steps = *steps;
                 m.result_align = *result_align;
@@ -534,10 +541,17 @@ impl<'a> Settle<'a> {
                         refusal: Refusal::Malformed { what: "a retry without a charged instruction" },
                     })?;
                     let result_align = m.result_align;
-                    let mut p = parked.unwrap_or_else(|| blaze_own::Box::new_in(Parked {
-                        work: core::mem::replace(work, Work::new_in(alloc)),
-                        limits, steps, result_align,
-                    }, alloc));
+                    let mut p = match parked {
+                        Some(p) => LinearGuard::dismiss(p),
+                        None => {
+                            let prefix = Parked {
+                                work: core::mem::replace(work, Work::new_in(alloc)),
+                                limits, steps, result_align,
+                            };
+                            let slot = with alloc = alloc { cap::Box::try_new(prefix) };
+                            slot.map_err(|err| ConstError { constant: item, at: None, refusal: scratch_failure(err.why) })?
+                        }
+                    };
                     p.steps = steps;
                     p.result_align = result_align;
                     self.parked = Some(p);
@@ -1137,10 +1151,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// relocation, so the bytes are searched: an id found by a chance match of other bytes is
     /// still the true id of its type (the bits are the type's hash), so naming it is never
     /// wrong, only one row more.
-    fn type_ids_named(&self, data: &DataRecord<Alloc<'a>>) -> Vec<ConstTypeId, Alloc<'a>> {
+    fn type_ids_named(&self, data: &DataRecord<Alloc<'a>>) -> R<'a, Vec<ConstTypeId, Alloc<'a>>> {
         let mut named: Vec<ConstTypeId, Alloc<'a>> = Vec::new_in(self.alloc);
         if self.work.type_ids.is_empty() {
-            return named;
+            return Ok(named);
         }
         for a in data.allocs.iter() {
             for window in a.bytes.windows(16) {
@@ -1148,11 +1162,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let bits = u128::from_le_bytes(arr);
                 let Some(&target) = self.work.type_ids.get(&bits) else { continue };
                 if let Err(at) = named.binary_search_by_key(&bits, |t| t.bits) {
+                    named.try_reserve(1)?;
                     named.insert_shift(at, ConstTypeId { bits, target });
                 }
             }
         }
-        named
+        Ok(named)
     }
 
     /// The instance of each fn word of `data` ([`ConstFn`]), sorted by key, each once: every
@@ -1165,6 +1180,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let DataTarget::Fn(key) = r.target else { continue };
                 let Err(at) = fns.binary_search_by_key(&key, |f| f.key) else { continue };
                 let &(instance, _) = self.work.fns.get(&key).ok_or(malformed("a fn word whose instance the evaluation did not make"))?;
+                fns.try_reserve(1)?;
                 fns.insert_shift(at, ConstFn { key, instance });
             }
         }
@@ -1181,6 +1197,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let DataTarget::Vtable(key) = r.target else { continue };
                 let Err(at) = vtables.binary_search_by_key(&key, |v| v.key) else { continue };
                 let &(vtable, _) = self.work.vtables.get(&key).ok_or(malformed("a vtable word whose table the evaluation did not make"))?;
+                vtables.try_reserve(1)?;
                 vtables.insert_shift(at, vtable);
             }
         }
@@ -3627,7 +3644,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Intrinsic::BlazeVariantName => {
                 let t = t0.ok_or(malformed("`blaze_variant_name` with no type"))?;
                 let raw_idx = int(0)?;
-                let mut text = blaze_own::String::new_in(self.alloc);
+                let mut text = scratch_vec(self.alloc);
                 if let Some(PNode::Adt(adt_key, _)) = self.ground.view().get(t).copied() {
                     if let Ok(v_idx) = u32::try_from(raw_idx) {
                         let adt = self
@@ -3639,13 +3656,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                                 .world
                                 .type_names()
                                 .ok_or(unsupported("`blaze_variant_name` in a world that names no items (`ConstWorld::type_names`)"))?;
-                            if !names.variant_name(adt_key, v_idx, &mut |s| text.push_str(s)) {
+                            if !collect_name(&mut text, self.alloc, |out| names.variant_name(adt_key, v_idx, out))? {
                                 return Err(Stop::Refused(Refusal::Missing { what: "variant name", item: adt_key }));
                             }
                         }
                     }
                 }
-                self.static_str(text.as_bytes())
+                self.static_str(&text)
             }
             Intrinsic::BlazeFieldName => {
                 let t = t0.ok_or(malformed("`blaze_field_name` with no type"))?;
@@ -3872,7 +3889,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     fn intrinsic_blaze_field_name(&mut self, t: PTy, raw_variant: u128, raw_field: u128) -> R<'a, Val> {
-        let mut text = blaze_own::String::new_in(self.alloc);
+        let mut text = scratch_vec(self.alloc);
         if let (Ok(v_idx), Ok(f_idx)) = (u32::try_from(raw_variant), u32::try_from(raw_field)) {
             match self.ground.view().get(t).copied().map(reflected_fields) {
                 Some(ReflectedFields::Adt(adt_key)) => {
@@ -3883,13 +3900,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         .ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: adt_key }))?;
                     if let Some(v) = adt.variants.get(host_index(v_idx)).filter(|v| f_idx < v.fields.len) {
                         if v.ctor == blaze_typeck::CtorKind::Tuple {
-                            push_decimal_u32(&mut text, f_idx);
+                            push_decimal_u32(&mut text, self.alloc, f_idx)?;
                         } else {
                             let names = self
                                 .world
                                 .type_names()
                                 .ok_or(unsupported("`blaze_field_name` in a world that names no items (`ConstWorld::type_names`)"))?;
-                            if !names.field_name(adt_key, v_idx, f_idx, &mut |s| text.push_str(s)) {
+                            if !collect_name(&mut text, self.alloc, |out| names.field_name(adt_key, v_idx, f_idx, out))? {
                                 return Err(Stop::Refused(Refusal::Missing { what: "field name", item: adt_key }));
                             }
                         }
@@ -3897,13 +3914,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 Some(ReflectedFields::Tuple(l)) => {
                     if v_idx == 0 && f_idx < l.len {
-                        push_decimal_u32(&mut text, f_idx);
+                        push_decimal_u32(&mut text, self.alloc, f_idx)?;
                     }
                 }
                 None | Some(ReflectedFields::Record(_) | ReflectedFields::None) => {}
             }
         }
-        self.static_str(text.as_bytes())
+        self.static_str(&text)
     }
 
     /// Ground the resolved declaration in the evaluator's table before asking for layouts.
@@ -4265,19 +4282,19 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             ReflectedFields::None => return Err(malformed("a field name of a type with no fields")),
         };
         let Some(key) = named else {
-            let mut text = blaze_own::String::new_in(self.alloc);
-            push_decimal_u32(&mut text, field);
-            return self.static_str(text.as_bytes());
+            let mut text = scratch_vec(self.alloc);
+            push_decimal_u32(&mut text, self.alloc, field)?;
+            return self.static_str(&text);
         };
         let world = self.world;
         let names = world
             .type_names()
             .ok_or(unsupported("`field_representing_type_name` in a world that names no items (`ConstWorld::type_names`)"))?;
-        let mut text = blaze_own::String::new_in(self.alloc);
-        if !names.field_name(key, variant, field, &mut |s| text.push_str(s)) {
+        let mut text = scratch_vec(self.alloc);
+        if !collect_name(&mut text, self.alloc, |out| names.field_name(key, variant, field, out))? {
             return Err(Stop::Refused(Refusal::Missing { what: "the name of a field `field_representing_type_name` gives", item: key }));
         }
-        self.static_str(text.as_bytes())
+        self.static_str(&text)
     }
 
     /// The identifier of variant `variant` of the enum `ty`, as a `&'static str`
@@ -4298,11 +4315,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let names = world
             .type_names()
             .ok_or(unsupported("`type_id_variant_name` in a world that names no items (`ConstWorld::type_names`)"))?;
-        let mut text = blaze_own::String::new_in(self.alloc);
-        if !names.variant_name(key, variant, &mut |s| text.push_str(s)) {
+        let mut text = scratch_vec(self.alloc);
+        if !collect_name(&mut text, self.alloc, |out| names.variant_name(key, variant, out))? {
             return Err(Stop::Refused(Refusal::Missing { what: "the name of a variant `type_id_variant_name` gives", item: key }));
         }
-        self.static_str(text.as_bytes())
+        self.static_str(&text)
     }
 
     /// The index of the field written `name` of the struct `t` (a core reflection struct whose
@@ -4637,7 +4654,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             bytes.extend_from_slice(source);
             // Bytes never written (padding) are zero in the record.
             init_masks.try_push(self.work.mem.init_mask(id, self.alloc)?)?;
-            self.work.mem.zero_unwritten(id, &mut bytes);
+            self.work.mem.zero_unwritten(id, &mut bytes)?;
             let a = self.work.mem.get(id)?;
             let mut relocs = alloc::vec::Vec::new_in(self.alloc);
             relocs.try_reserve_exact(slots).map_err(|_| Refusal::MemoryLimit { limit })?;
@@ -4663,6 +4680,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 };
                 relocs.push(DataReloc { offset: u32::try_from(off).map_err(|_| unsupported("a pointer past 4 GiB in a constant"))?, target });
             }
+            allocs.try_reserve(1).map_err(|_| Refusal::MemoryLimit { limit })?;
             allocs.push(DataAlloc { bytes, align: align_log2, mutable: false, relocs });
         }
         if let Held::Static(_) = self.held {
@@ -4678,7 +4696,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         reads.sort_unstable();
         let fns = self.fns_named(&data)?;
         let vtables = self.vtables_named(&data)?;
-        let type_ids = self.type_ids_named(&data);
+        let type_ids = self.type_ids_named(&data)?;
         Ok(ConstRecord { key, data, init_masks, mut_statics, reads, fns, vtables, type_ids })
     }
 
@@ -4894,7 +4912,23 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 }
 
-fn push_decimal_u32(out: &mut blaze_own::String<Alloc<'_>>, mut n: u32) {
+// TypeNames accepts an infallible sink. Keep the first failed write even
+// when the producer supplies more fragments or reports a missing name.
+fn collect_name(
+    out: &mut cap::Vec<u8>,
+    alloc: Alloc<'_>,
+    visit: impl FnOnce(&mut dyn FnMut(&str)) -> bool,
+) -> Result<bool, AllocFailure> {
+    let mut written = Ok(());
+    let found = visit(&mut |s| {
+        if written.is_ok() {
+            written = with alloc = alloc { out.try_extend_from_slice(s.as_bytes()) };
+        }
+    });
+    written.map(|()| found)
+}
+
+fn push_decimal_u32(out: &mut cap::Vec<u8>, alloc: Alloc<'_>, mut n: u32) -> Result<(), AllocFailure> {
     // u32::MAX has ten digits. Collect least significant digits first.
     let mut digits = [0u8; 10];
     let mut len = 0;
@@ -4908,8 +4942,9 @@ fn push_decimal_u32(out: &mut blaze_own::String<Alloc<'_>>, mut n: u32) {
         }
     }
     for &digit in digits.iter().take(len).rev() {
-        out.push_str(char::from(digit).encode_utf8(&mut [0; 4]));
+        with alloc = alloc { out.try_push(digit).map_err(|e| e.why)?; }
     }
+    Ok(())
 }
 
 struct ResolvedSchemaAdt {
@@ -5905,4 +5940,6 @@ fn record_readers_reject_invalid_masks_layout_and_metadata_order() {
     assert!(matches!(len_of(&record, 4), Err(Refusal::Malformed { .. })));
     record.init_masks.clear();
     assert!(matches!(len_of(&record, 4), Err(Refusal::Malformed { .. })));
+    record.data.allocs.clear();
+    assert!(matches!(crate::fixture::int_of(&record), Err(Refusal::Malformed { .. })));
 }

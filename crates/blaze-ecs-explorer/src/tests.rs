@@ -636,8 +636,13 @@ fn explorer_inspects_sparse_query_rows_and_preserves_parent_storage() {
         w.add_pair(child, tag, next).expect("pair");
         let score = w.inspect_component_value(child, cid).expect("inspect").expect("value");
         assert_eq!(score.as_u64(), Some(17));
-        let batch = w.entities_to_values(&[parent, child, next]).expect("batch");
-        assert_eq!(batch.as_slice()[1], w.entity_to_value(child).expect("single"));
+        let mut batch = blaze_ecs::guarded::guard(blaze_own::cap::Vec::new(), a);
+        w.for_each_entity_value(&[parent, child, next], |row| {
+            batch.0.try_push(row).map_err(|r| ReflectError::Alloc(r.why))
+        }).expect("batch");
+        assert_eq!(batch.0.as_slice().get(1), Some(&w.entity_to_value(child).expect("single")));
+        let stopped = w.for_each_entity_value(&[parent, child], |_| Err(ReflectError::NotFinite));
+        assert_eq!(stopped, Err(ReflectError::NotFinite));
         assert!(w.is_reserved(w.child_of()));
         assert!(!w.is_reserved(child));
         let query = handle_request(&mut w, "GET", "/api/query?with=Score,Tracked", b"").expect("query");

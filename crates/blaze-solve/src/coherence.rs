@@ -29,7 +29,7 @@
 //! - The leak check and `involves_placeholder` of `overlap`, and its intercrate ambiguity causes.
 //! - `impls_are_allowed_to_overlap`'s rule that impls referencing an error may overlap.
 
-use blaze_hash::{FixedState, Set, SetOpts};
+use blaze_hash::cap::Set;
 use blaze_own::{Alloc, Vec, cap};
 use crate::guarded::{Guarded, guard};
 
@@ -209,7 +209,7 @@ fn has_ty_var<T: Tys>(
     let mut found = false;
     fold::visit_with_fuel(tys, work, t, fuel, |_, k, depth| {
         if found {
-            return false;
+            return Ok(false);
         }
         // A slot owned by an inner binder cannot make the alias normalize
         // to a caller's type variable. Const slots share the same IR kinds.
@@ -217,7 +217,7 @@ fn has_ty_var<T: Tys>(
             && (matches!(k, TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Int | VarKind::Float, .. })
                 | TyKind::Placeholder(..))
                 || matches!(k, TyKind::Bound(d, _) if d >= depth));
-        !found
+        Ok(!found)
     })?;
     Ok(found)
 }
@@ -257,7 +257,9 @@ fn orphan_walk_inner<T: Tys, F: Facts, L: Log + ?Sized>(
     // Charge before expanding each batch. A wide fundamental ADT can leave
     // siblings pending at every level, even when the input is a small DAG.
     let mut fuel = fold::WalkFuel(fold::MAX_WALK);
-    fuel.charge(crate::index(args.len.max(1)))?;
+    let initial = crate::index(args.len.max(1));
+    fuel.charge(initial)?;
+    stack.try_reserve(initial).map_err(SolveError::Allocation)?;
     for i in (1..args.len).rev() {
         stack.push(tys.list_get(args, i));
     }
@@ -322,7 +324,7 @@ fn orphan_walk_inner<T: Tys, F: Facts, L: Log + ?Sized>(
             // Fundamental types: look inside.
             TyKind::Ref(_, pointee, _) | TyKind::OutRef(_, pointee) => {
                 fuel.charge(1)?;
-                stack.push(pointee);
+                stack.try_push(pointee).map_err(|e| SolveError::Allocation(e.why))?;
             }
             TyKind::Adt(d, l) => {
                 if local(reads, d)? {
@@ -334,10 +336,11 @@ fn orphan_walk_inner<T: Tys, F: Facts, L: Log + ?Sized>(
                         // `Box<T, A>`: only `T` (the `OwnedBox` lang item's special case).
                         if l.len > 0 {
                             fuel.charge(1)?;
-                            stack.push(tys.list_get(l, 0));
+                            stack.try_push(tys.list_get(l, 0)).map_err(|e| SolveError::Allocation(e.why))?;
                         }
                     } else {
                         fuel.charge(crate::index(l.len))?;
+                        stack.try_reserve(crate::index(l.len)).map_err(SolveError::Allocation)?;
                         for i in (0..l.len).rev() {
                             stack.push(tys.list_get(l, i));
                         }
@@ -416,7 +419,7 @@ fn trait_ref_is_knowable<T: Tys, F: Facts, L: Log + ?Sized>(
 /// before the probe, so such a goal has no candidate (no solution). The two differ only where
 /// an impl of the trait applies to a type its supertrait does not hold for, which the impl's
 /// own well-formedness check refuses.
-pub fn unknowable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, g: TraitGoal, out: &mut Vec<Cand, Alloc<'_>>) -> Result<bool, Stop> {
+pub fn unknowable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, g: TraitGoal, out: &mut blaze_own::cap::Vec<Cand>) -> Result<bool, Stop> {
     if cx.mode != TypingMode::Coherence {
         return Ok(false);
     }
@@ -427,7 +430,7 @@ pub fn unknowable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, g: TraitGoal, out
     let mut cand = Cand::new(Source::CoherenceUnknowable, crate::assembly::Rule::Coherence(Rule::Unknowable));
     cand.a = g.self_ty;
     cand.d = g.trait_;
-    out.push(cand);
+    cx.push_candidate(out, cand)?;
     Ok(true)
 }
 
@@ -449,15 +452,16 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
             if polarity == Polarity::Negative {
                 return Ok(Step::Done(Certainty::Ambiguous));
             }
-            let mut items = cx.list_small(args);
+            let mut items = cx.list_small(args)?;
             *items.first_mut().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))? = cand.a;
             let args = cx.mk_list(&items)?;
             let root = Pred::Trait { trait_: cand.d, args, polarity };
-            let mut seen: Set<Pred, FixedState, Alloc<'_>> =
-                Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: None });
+            let mut seen = guard(Set::<Pred>::new(), cx.alloc);
             let mut queue = guard(cap::Vec::new(), cx.alloc);
-            seen.insert(root);
-            with alloc = cx.alloc { queue.0.push(root); }
+            with alloc = cx.alloc {
+                seen.0.try_insert(root).map_err(|e| SolveError::Allocation(e.why))?;
+                queue.0.try_push(root).map_err(|e| SolveError::Allocation(e.why))?;
+            }
             let mut i = 0;
             while let Some(&p) = queue.0.get(i) {
                 i += 1;
@@ -465,17 +469,20 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
                 let def = cx.trait_def(trait_)?;
                 for &s in def.supertraits {
                     let q = cx.import_pred(def.portable, s, args)?;
-                    if !seen.insert(q) {
+                    let inserted = with alloc = cx.alloc {
+                        seen.0.try_insert(q).map_err(|e| SolveError::Allocation(e.why))?
+                    };
+                    if !inserted {
                         continue;
                     }
                     if queue.0.len() >= MAX_ELABORATED {
                         return Err(Stop::Error(SolveError::Limit(Limit::Table)));
                     }
-                    with alloc = cx.alloc { queue.0.push(q); }
+                    with alloc = cx.alloc { queue.0.try_push(q).map_err(|e| SolveError::Allocation(e.why))?; }
                 }
             }
             for &q in queue.0.iter().skip(1) {
-                cx.add(GoalSource::Misc, q);
+                cx.add(GoalSource::Misc, q)?;
             }
             Ok(Step::Done(Certainty::Ambiguous))
         }
@@ -494,7 +501,7 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
 /// what was checked before it (tests/front2_order.rs in blaze-ladder).
 pub fn fresh_for<'a, T: Tys>(tys: &mut T, s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result<Vec<Ty, Alloc<'a>>, SolveError> {
     let (regions, is_const) = impl_params(s, h, alloc)?;
-    let mut v = Vec::with_capacity_in(crate::index(h.generics.min(crate::canon::MAX_VARS)), alloc);
+    let mut v = Vec::try_with_capacity_in(crate::index(h.generics), alloc).map_err(SolveError::Allocation)?;
     for kind in param_kinds(regions, &is_const.0) {
         v.push(tys.fresh(kind)?);
     }
@@ -520,7 +527,7 @@ pub(crate) fn fresh_for_impl<'a, T: Tys>(
 ) -> Result<crate::assembly::SmallTys<'a>, SolveError> {
     if h.generics > 64 {
         let (regions, is_const) = impl_params(s, h, alloc)?;
-        let mut args = crate::assembly::SmallTys::new_with_len(crate::index(h.generics), alloc);
+        let mut args = crate::assembly::SmallTys::new_with_len(crate::index(h.generics), alloc)?;
         for (slot, kind) in args.iter_mut().zip(param_kinds(regions, &is_const.0)) {
             *slot = tys.fresh(kind)?;
         }
@@ -536,11 +543,11 @@ pub(crate) fn fresh_for_impl<'a, T: Tys>(
                     m |= 1 << (crate::index(regions) + i);
                 }
             }
-            s.keep_param_layout(impl_, h.digest, (m, regions));
+            s.keep_param_layout(impl_, h.digest, (m, regions))?;
             (m, regions)
         }
     };
-    let mut v = crate::assembly::SmallTys::new_with_len(crate::index(h.generics), alloc);
+    let mut v = crate::assembly::SmallTys::new_with_len(crate::index(h.generics), alloc)?;
     for (i, slot) in v.iter_mut().enumerate() {
         let kind = if i < crate::index(regions) {
             VarKind::Region
@@ -585,7 +592,7 @@ fn impl_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) ->
         });
         let end = l.start.checked_add(l.len).ok_or_else(bad)?;
         let slice = p.lists.get(crate::index(l.start)..crate::index(end)).ok_or_else(bad)?;
-        with alloc = scratch_alloc { roots.extend_from_slice(slice); }
+        with alloc = scratch_alloc { roots.try_extend_from_slice(slice).map_err(SolveError::Allocation)?; }
         Ok(())
     };
     list(h.args, roots)?;
@@ -595,7 +602,7 @@ fn impl_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) ->
             Pred::Trait { args, .. } | Pred::HostEffect { args, .. } | Pred::ConstHolds { args, .. } => list(args, roots)?,
             Pred::ForFields { container, args_after_self, .. } => {
                 room(roots.len(), 1)?;
-                with alloc = scratch_alloc { roots.push(container); }
+                with alloc = scratch_alloc { roots.try_push(container).map_err(|e| SolveError::Allocation(e.why))?; }
                 list(args_after_self, roots)?;
             }
             Pred::Projection { alias: a, term: b }
@@ -606,19 +613,25 @@ fn impl_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) ->
             | Pred::Coerce { a, b }
             | Pred::ConstArgHasType { ct: a, ty: b } => {
                 room(roots.len(), 2)?;
-                with alloc = scratch_alloc { roots.extend([a, b]); }
+                with alloc = scratch_alloc { roots.try_extend_from_slice(&[a, b]).map_err(SolveError::Allocation)?; }
             }
             Pred::WellFormed(a) | Pred::ConstEvaluatable(a) => {
                 room(roots.len(), 1)?;
-                with alloc = scratch_alloc { roots.push(a); }
+                with alloc = scratch_alloc { roots.try_push(a).map_err(|e| SolveError::Allocation(e.why))?; }
             }
             Pred::DynCompatible(_) => {}
             Pred::Eq { .. } => return Err(SolveError::Malformed(crate::error::bad_pred())),
         }
     }
     room(roots.len(), h.assoc.len())?;
-    with alloc = scratch_alloc { roots.extend(h.assoc.iter().filter(|a| a.own_generics == 0).map(|a| a.value)); }
-    let mut is_const = with alloc = alloc { guard(cap::Vec::from_elem(false, crate::index(h.generics)), alloc) };
+    with alloc = scratch_alloc {
+        for item in h.assoc.iter().filter(|a| a.own_generics == 0) {
+            roots.try_push(item.value).map_err(|e| SolveError::Allocation(e.why))?;
+        }
+    }
+    let mut is_const = with alloc = alloc {
+        guard(cap::Vec::try_from_elem(false, crate::index(h.generics)).map_err(SolveError::Allocation)?, alloc)
+    };
     // A GAT can extend either namespace. Each value must fit its combined
     // arity, and only the excess over its own slots constrains the impl.
     let check = |arity: u32, lifetimes: u32, terms: u32| {
@@ -660,7 +673,7 @@ fn impl_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) ->
         }
         let arity = crate::index(h.generics + item.own_generics);
         if arity > is_const.0.len() {
-            with alloc = alloc { is_const.0.resize(arity, false); }
+            with alloc = alloc { is_const.0.try_resize(arity, false).map_err(SolveError::Allocation)?; }
         }
         let marks = is_const.0.get_mut(..arity).ok_or(SolveError::Limit(Limit::Arena))?;
         scan(&[item.value], item.own_generics, marks)?;
@@ -698,7 +711,9 @@ fn fresh_header<'a, T: Tys>(
 /// impl's parameters become fresh variables and its trait ref is walked, and an uncovered
 /// variable is mapped back to the first impl parameter met in it (`UncoveredTyParamCollector`).
 /// Leaves `tys` as it found it.
-pub fn orphan_check<T: Tys, F: Facts>(tys: &mut T, facts: &Ask<'_, F>, reads: &mut Vec<Read, Alloc<'_>>, impl_: Def) -> Result<Orphan, Stop> {
+pub fn orphan_check<T: Tys, F: Facts>(
+    tys: &mut T, facts: &Ask<'_, F>, reads: &mut impl Log, impl_: Def,
+) -> Result<Orphan, Stop> using alloc: Alloc<'_> {
     let h = facts.impl_header(reads, impl_)?;
     if h.flags.has(ImplFlags::SCOPED) {
         if is_coherent_or_intrinsic(facts, reads, h.trait_)? {
@@ -711,7 +726,6 @@ pub fn orphan_check<T: Tys, F: Facts>(tys: &mut T, facts: &Ask<'_, F>, reads: &m
     if facts.is_local(reads, h.trait_)? {
         return Ok(Orphan::Ok);
     }
-    let alloc = *reads.allocator();
     let snap = tys.snapshot();
     let r = orphan_check_inner(tys, facts, reads, &h, alloc);
     tys.rollback_to(snap);
@@ -721,7 +735,7 @@ pub fn orphan_check<T: Tys, F: Facts>(tys: &mut T, facts: &Ask<'_, F>, reads: &m
 fn orphan_check_inner<T: Tys, F: Facts>(
     tys: &mut T,
     facts: &Ask<'_, F>,
-    reads: &mut Vec<Read, Alloc<'_>>,
+    reads: &mut impl Log,
     h: &ImplHeader<'_>,
     alloc: Alloc<'_>,
 ) -> Result<Orphan, Stop> {
@@ -841,7 +855,10 @@ fn overlap_inner<'a, T: Tys, F: Facts>(
                 VarKind::Ty
             };
             let fresh = tys.fresh(kind)?;
-            with alloc = alloc { goals.0.push((Pred::Projection { alias, term: fresh }, 0)); }
+            with alloc = alloc {
+                goals.0.try_push((Pred::Projection { alias, term: fresh }, 0))
+                    .map_err(|e| SolveError::Allocation(e.why))?;
+            }
             if !tys.unify(fresh, other, Relate::Lazy, &mut deferred)? {
                 return Ok(Overlap::Disjoint);
             }
@@ -849,11 +866,13 @@ fn overlap_inner<'a, T: Tys, F: Facts>(
     }
     for (i, &wc) in ha.where_clauses.iter().enumerate() {
         let bound = ha.where_clause_bounds.get(i).copied().unwrap_or(0);
-        with alloc = alloc { goals.0.push((crate::assembly::import_pred(tys, &mut s, ha.portable, wc, &va)?, bound)); }
+        let pred = crate::assembly::import_pred(tys, &mut s, ha.portable, wc, &va)?;
+        with alloc = alloc { goals.0.try_push((pred, bound)).map_err(|e| SolveError::Allocation(e.why))?; }
     }
     for (i, &wc) in hb.where_clauses.iter().enumerate() {
         let bound = hb.where_clause_bounds.get(i).copied().unwrap_or(0);
-        with alloc = alloc { goals.0.push((crate::assembly::import_pred(tys, &mut s, hb.portable, wc, &vb)?, bound)); }
+        let pred = crate::assembly::import_pred(tys, &mut s, hb.portable, wc, &vb)?;
+        with alloc = alloc { goals.0.try_push((pred, bound)).map_err(|e| SolveError::Allocation(e.why))?; }
     }
     let env = solver.env(tys, facts, &[], reads)?;
     let mut pending = goals;
@@ -865,7 +884,9 @@ fn overlap_inner<'a, T: Tys, F: Facts>(
             match solver.evaluate(tys, facts, TypingMode::Coherence, Goal { env, pred, bound }, reads)? {
                 Answer::No => return Ok(Overlap::Disjoint),
                 Answer::Yes => {}
-                Answer::Maybe(_) => with alloc = alloc { next.0.push((pred, bound)); },
+                Answer::Maybe(_) => with alloc = alloc {
+                    next.0.try_push((pred, bound)).map_err(|e| SolveError::Allocation(e.why))?;
+                },
             }
         }
         if next.0.is_empty() {
@@ -884,7 +905,7 @@ fn overlap_inner<'a, T: Tys, F: Facts>(
 /// `TyCtxt::impls_are_allowed_to_overlap`, not vendored, from memory): a reservation impl
 /// overlaps with anything; a positive and a negative impl never; two impls of a `#[marker]`
 /// trait of one polarity may. `None`: an overlap of the two is an error.
-pub fn permitted<F: Facts>(ask: &Ask<'_, F>, reads: &mut Vec<Read, Alloc<'_>>, a: Def, b: Def) -> Result<Option<Permit>, Stop> {
+pub fn permitted<F: Facts>(ask: &Ask<'_, F>, reads: &mut impl Log, a: Def, b: Def) -> Result<Option<Permit>, Stop> {
     let ha = ask.impl_header(reads, a)?;
     let hb = ask.impl_header(reads, b)?;
     match (ha.polarity, hb.polarity) {

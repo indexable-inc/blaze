@@ -145,6 +145,24 @@
         "crates/blaze-gpu-emit/src/lower_spirv.rs",
         "crates/blaze-gpu-emit/src/numeric.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H419",
+      "severity": "P1",
+      "summary": "Propagate allocation failures from shader hot reload, SPIR-V emission, event construction and expression traversal.",
+      "mechanism": "UniformLayoutSnapshot::from_spec, ComptimeConstBlob::from_bytes, diff_shader_blobs and diff_shader_and_const_blobs return Result with AllocFailure. Replace impl_shader_drop and nine free methods with direct DropWith for UniformFieldOwned, UniformLayoutSnapshot, CompiledShaderBlob, ComptimeConstBlob, UniformFieldDiff, UniformLayoutChange, ShaderChangeKind, ShaderDeltaEntry and ShaderDelta. Guard partially initialized owners, including refused ShaderDeltaEntry. Add EmitError::Allocation and LowerGpuError::Allocation. Check each instruction reservation, cache insert, worklist growth and SPIR-V ID allocation before publication. EventArray::{push_signal,push_wait,push_op} and AirGpuModule::{signal_event,wait_event} return Result through annotate_cypress_events and lower_verified. AbstractExprPool::{collect_var_mask,collect_op_mask,collect_non_var_subexprs} and PrefixPruner::{new,check_prefix} return Result with ExprWalkError on invalid references or failed scratch allocation.",
+      "files": [
+        "crates/blaze-gpu-emit/src/compute_lower.rs",
+        "crates/blaze-gpu-emit/src/egraph.rs",
+        "crates/blaze-gpu-emit/src/gpu.rs",
+        "crates/blaze-gpu-emit/src/hot_gpu.rs",
+        "crates/blaze-gpu-emit/src/lib.rs",
+        "crates/blaze-gpu-emit/src/lower_gpu.rs",
+        "crates/blaze-gpu-emit/src/lower_spirv.rs",
+        "crates/blaze-gpu-emit/src/tests.rs",
+        "crates/blaze-gpu-emit/src/verify.rs"
+      ]
     }
   ],
   "open": [],
@@ -169,6 +187,10 @@
     "H265 after #4098. Replaced 25 unsigned div_ceil calls across dispatch (16), placement (8) and ANE stride (1). A private macro evaluates operands once and increments the quotient only for a remainder, including in const code. No API drift found in LIR builders and verification, hardware profiles, allocator and teardown traits, IDs, BLAKE3 or simulation. Static source review against origin/main only. No compilation or tests ran.",
     "H298 static review. Replaced the remaining chunk_by in snapshot pairing. No hash-order leak found in shader emission, layouts or planning. GPU AIR is local. No mismatch found with LIR or hardware schedules. No compilation or tests ran.",
     "H321 static review after H298 (#4152) covered 22 production Rust files. No listed runtime panic constructs, narrowing casts, unbounded Vec::with_capacity calls, unordered output iteration, unwrapped partial comparisons, finite-enum wildcard arms or listed Stage-0 traps remain. The SPIR-V operand assertion runs at compile time. Public declarations are unchanged. No builds, tests or device execution ran.",
-    "H375 static review. Replaced the ceiling division macro with typed const functions and handled 94 production error mappings plus one test sink. AIR allocation failures retain their cause. Existing cap vectors retain their teardown. No compilation or tests."
+    "H375 static review. Replaced the ceiling division macro with typed const functions and handled 94 production error mappings plus one test sink. AIR allocation failures retain their cause. Existing cap vectors retain their teardown. No compilation or tests.",
+    "H419 source review only. No public stored-allocator containers found. Hot reload callers are compile_shader_blob, diff_shader_blobs and local tests. No external callers of the changed constructors, teardown methods, event builders or expression walks were found. PrefixPruner now compares exact usize counts and reports them in PruneDecision and PruneReason. No external users of those fields were found. Added unexecuted rejection tests for partial uniform snapshots, missing expression children and 256 operators against a 255-operation budget. No builds, tests or device execution.",
+    "H419 preserved AIR builder signatures due to crates/blaze-tts/src/gpu_vocoder.rs build_stage_air(m: &mut AirGpuModule, stage: VocoderStage) -> Result<(), TtsError> using alloc: Alloc<'_>. AirGpuModule methods take &mut self and using alloc: Alloc<'_> throughout. create_region(kind: RegionKind, param_specs: &[(AirGpuTy, Uniformity, EffectMask)]) -> RegionId at 476,548. push_node(kind: NodeKind, effects: EffectMask, uniformity: Uniformity, policy: NumericPolicy, out_specs: &[(AirGpuTy, Uniformity, EffectMask)]) -> NodeId at 482,489,496,503,511,519,531,540,556,566. seal_region(region: RegionId, nodes: &[NodeId], results: &[ValId]) -> () at 563,581. push_val_list(vals: &[ValId]) -> RangeU32 at 565. push_func(name: &str, root_region: RegionId, is_gpu_kernel: bool, workgroup_size: [u32; 3]) -> usize at 586. These encode failure in IDs or ranges and verification. Also used in crates/gpu/src/emit_lir.rs lower_bound_kernel_to_gpu_air(kernel: &BoundKernel, entry_name: &'static str) -> Result<AirGpuModule, LowerGpuError> and SharedSwizzleOperands::emit_index(self, module: &mut AirGpuModule, index: ValId, uniformity: Uniformity) -> Result<(ValId, [NodeId; 3]), LowerGpuError>, both using alloc: Alloc<'_>.",
+    "H419 preserved emit_wgsl and emit_msl(module: &AirGpuModule, verified: &VerifiedGpuAir, func_idx: usize, opts: GpuEmitOpts<'_>) -> Result<String, LowerGpuError> using alloc: Alloc<'_>. crates/blaze-tts/src/gpu_vocoder.rs emit_verified_stage_shaders(stage: VocoderStage, max_gpu_fuel: u32) -> Result<EmittedStageShaders, TtsError> using alloc: Alloc<'_> calls both at 647 and 649. Text emitters still use infallible string growth internally.",
+    "H419 preserved compute builders consumed outside the allowed source paths by crates/gpu/examples/silicon_bench.rs. ComputeGraph methods take &mut self and using alloc: Alloc<'_>. input(slot: u16, shape: Shape, ty: ScalarTy, policy: NumericPolicy) -> ComputeNodeId, matmul(lhs: ComputeNodeId, rhs: ComputeNodeId, transpose_rhs: bool, policy: NumericPolicy) -> ComputeNodeId, set_output(id: ComputeNodeId) -> () and optimize_graph(graph: &mut ComputeGraph) -> RewriteStats using alloc: Alloc<'_> occur in run_agx_archive_benchmark (572–577), run_matmul_benchmark (714–719), run_flash_attention_benchmark (989–999), run_msl41_matmul_benchmark (1415–1420), run_msl41_flash_attn_benchmark (1807–1817) and run_large_ane_matmul_benchmark (2063–2068). Both attention benchmarks also call scale(input: ComputeNodeId, factor: f32, policy: NumericPolicy) -> ComputeNodeId and softmax(input: ComputeNodeId, axis: u8, policy: NumericPolicy) -> ComputeNodeId. Builders defer errors to verify. optimize_graph can return default statistics when scratch allocation fails."
   ]
 }
