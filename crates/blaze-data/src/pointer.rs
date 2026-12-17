@@ -1384,7 +1384,7 @@ mod tests {
     use core::alloc::Allocator;
 
     use blaze_own::testing::{FailAt, heap};
-    use blaze_own::{String as OwnString, Vec as OwnVec, format_in};
+    use blaze_own::{String as OwnString, Vec as OwnVec, text::format};
     use blaze_sim::{Broke, Config, Tape};
 
     use crate::{Int, Map, Value};
@@ -1749,63 +1749,52 @@ mod tests {
         //    and the underlying map stores the exact unescaped key.
         let mut ptr = OwnString::from_str_in("/", alloc);
         escape_token_into(key, &mut ptr).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "escape failed: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("escape failed: {e}")))
         })?;
 
         let mut doc = Value::Map(Map::new_in(alloc));
         // Also insert a decoy `"/"` key so swapped unescape order collides visibly when key == "~1".
         if key != "/" {
             set(&mut doc, "/~1", text("decoy", alloc), alloc).map_err(|e| {
-                Broke::Oracle(format_in!(alloc, "decoy set failed: {e}").as_str().into())
+                Broke::oracle(format(alloc, format_args!("decoy set failed: {e}")))
             })?;
         }
         set(&mut doc, ptr.as_str(), int(777), alloc).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "set failed for {key:?}: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("set failed for {key:?}: {e}")))
         })?;
 
         let got = get_planted(&doc, ptr.as_str(), plant_wrong_unescape_order).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "get failed for {key:?}: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("get failed for {key:?}: {e}")))
         })?;
         if got != Some(&int(777)) {
-            return Err(Broke::Oracle(
-                format_in!(
-                    alloc,
-                    "round-trip mismatch for key={key:?} ptr={:?}: got {got:?}",
-                    ptr.as_str()
-                )
-                .as_str()
-                .into(),
-            ));
+            return Err(Broke::oracle(format(
+                alloc,
+                format_args!("round-trip mismatch for key={key:?} ptr={:?}: got {got:?}", ptr.as_str()),
+            )));
         }
 
         // 2. Verify direct map lookup matches the exact unescaped key.
         if doc.get(key) != Some(&int(777)) {
-            return Err(Broke::Oracle(
-                format_in!(alloc, "map did not contain unescaped key {key:?}")
-                    .as_str()
-                    .into(),
-            ));
+            return Err(Broke::oracle(format(
+                alloc,
+                format_args!("map did not contain unescaped key {key:?}"),
+            )));
         }
 
         // 3. Verify RFC 7396 merge_patch with `{ key: null }` deletes `key` while keeping siblings.
         let mut patch_map = Map::new_in(alloc);
         put(&mut patch_map, key, Value::Null, alloc);
         let patched = merge_patch(doc, Value::Map(patch_map), 8, alloc).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "merge_patch failed: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("merge_patch failed: {e}")))
         })?;
         if patched.get(key).is_some() {
-            return Err(Broke::Oracle(
-                format_in!(alloc, "RFC 7396 null patch did not delete key {key:?}")
-                    .as_str()
-                    .into(),
-            ));
+            return Err(Broke::oracle(format(
+                alloc,
+                format_args!("RFC 7396 null patch did not delete key {key:?}"),
+            )));
         }
         if key != "/" && patched.get("/") != Some(&text("decoy", alloc)) {
-            return Err(Broke::Oracle(
-                format_in!(alloc, "RFC 7396 null patch corrupted sibling key `/`")
-                    .as_str()
-                    .into(),
-            ));
+            return Err(Broke::oracle("RFC 7396 null patch corrupted sibling key `/`"));
         }
 
         Ok(())

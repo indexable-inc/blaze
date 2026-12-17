@@ -2,6 +2,7 @@
 //! (including `root_mark` for cross-crate `$crate`) across single- and multi-stage `KEEP_ITEM`
 //! expansions, while preserving `SemiOpaque` marks on plain `crate` (negative control).
 
+use blaze_own::blaze_int::idx;
 use blaze_expand::origin_column::{InputShape, Mapped, input_places, map_range};
 use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, Transparency};
 use blaze_id::{ContentId, CrateItemKey};
@@ -157,10 +158,10 @@ fn kept_item_preserves_parent_dollar_crate_and_nested_marks_with_plain_crate_con
     let parent_made = user.expansions.get(&node_parent).and_then(|e| e.made).unwrap_or_else(|| panic!("parent expansion exists"));
     let parent_entry = parent_made.outline.item(node_view.item);
     let input_at = parent_entry.range.start + node_view.input_start;
-    let written = &parent_made.text[input_at as usize..(input_at + node_view.input_len) as usize];
+    let written = &parent_made.text[idx(input_at)..idx(input_at + node_view.input_len)];
     let written_places = input_places(written, InputShape::Whole, Edition::E2021, alloc).unwrap_or_else(|e| panic!("written lexes: {e:?}"));
-    let (ws, we) = (input_at + written_places[first as usize].0, input_at + written_places[last as usize].1);
-    assert_eq!(&parent_made.text[ws as usize..we as usize], "NonMaxU32");
+    let (ws, we) = (input_at + written_places[idx(first)].0, input_at + written_places[idx(last)].1);
+    assert_eq!(&parent_made.text[idx(ws)..idx(we)], "NonMaxU32");
 
     // 2. Positive 2: chained multi-stage KEEP_ITEM (two derives + two helper attrs interleaved).
     let (_, _, _, nested_made, nested_view) = find_struct_expansion("NestedId");

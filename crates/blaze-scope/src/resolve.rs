@@ -2146,6 +2146,11 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             index,
             key: input.key,
             edition,
+            blaze_edition: input
+                .implicit
+                .std
+                .blaze_edition()
+                .or_else(|| edition::is_bl_file(input.root).then_some(edition::BlazeEdition::LATEST)),
             defaults: edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
             shown_from: input.shown_from,
             #[cfg(feature = "build-script")]
@@ -2444,6 +2449,11 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         let in_body = names.made.get(&site.module).map_or(false, |it| it.in_body);
         Host {
             cfg: &names.cfg,
+            blaze_edition: input
+                .implicit
+                .std
+                .blaze_edition()
+                .or_else(|| edition::is_bl_file(input.root).then_some(edition::BlazeEdition::LATEST)),
             file: ExpansionFile::new(file, site.loc.offset),
             package: input.shown_from,
             included: None,
@@ -2459,7 +2469,9 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     };
     #[cfg(feature = "build-script")]
     let values = match input.script {
-        Some(out) => crate::attr_values::value_rows(&names, built, &cuts, &|site: &crate::attr_values::ValueSite<'a>| ScriptCx { inner: host_of(site), out }, bump),
+        Some(out) => crate::attr_values::value_rows(&names, built, &cuts, &|site: &crate::attr_values::ValueSite<'a>| {
+            crate::refused::Watched::new(host_of(site), None).script(out)
+        }, bump),
         None => crate::attr_values::value_rows(&names, built, &cuts, &host_of, bump),
     };
     #[cfg(not(feature = "build-script"))]
@@ -2732,6 +2744,11 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         index: source,
         key: c.key,
         edition: c.edition,
+        blaze_edition: input
+            .implicit
+            .std
+            .blaze_edition()
+            .or_else(|| edition::is_bl_file(input.root).then_some(edition::BlazeEdition::LATEST)),
         defaults: edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
         shown_from: input.shown_from,
         #[cfg(feature = "build-script")]
@@ -3240,10 +3257,17 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
             None => base_ext,
         }
     };
+    let blaze_edition = host.items.std_is().blaze_edition().or_else(|| {
+        host.files
+            .first()
+            .is_some_and(|root| edition::is_bl_file(root.path))
+            .then_some(edition::BlazeEdition::LATEST)
+    });
     let base = Base {
         index: source,
         key: krate_key,
         edition,
+        blaze_edition,
         defaults,
         shown_from: input.shown_from,
         #[cfg(feature = "build-script")]
@@ -4184,6 +4208,7 @@ struct Base<'r, 'a, S> {
     index: usize,
     key: CrateItemKey,
     edition: Edition,
+    blaze_edition: Option<edition::BlazeEdition>,
     defaults: blaze_zir::Extensions,
     shown_from: &'a str,
     /// The crate's build-script outputs, laid over the expansion host.
@@ -5155,6 +5180,7 @@ impl<'a> ExpansionFile<'a> {
 /// so Phase 3 re-runs that single call sequentially on the main thread with the full [`Host`].
 struct ParHost<'r, 's, 'a, S> {
     cfg: &'r Cfg<'a, 'a>,
+    blaze_edition: Option<edition::BlazeEdition>,
     crate_env: Option<&'r crate::crate_env::CrateEnv<'a>>,
     file: ExpansionFile<'a>,
     krate: usize,
@@ -5198,6 +5224,11 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
 
     fn cfg_version_enabled(&self) -> bool {
         self.cfg.cfg_version_enabled()
+    }
+
+    fn blaze_edition(&self) -> Option<edition::BlazeEdition> {
+        self.blaze_edition
+            .or_else(|| edition::is_bl_file(self.file.path).then_some(edition::BlazeEdition::LATEST))
     }
 
     fn include(&self, _written: &str, _how: IncludeAs) -> Result<Included<'_>, HostError> {
@@ -5382,6 +5413,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                 index: self.base.index,
                 key: self.base.key,
                 edition: self.base.edition,
+                blaze_edition: self.base.blaze_edition,
                 #[cfg(feature = "build-script")]
                 script: self.base.script,
                 cfg: self.base.cfg,
@@ -5609,6 +5641,7 @@ struct ParExpansionCx<'r, 'a, S> {
     index: usize,
     key: CrateItemKey,
     edition: Edition,
+    blaze_edition: Option<edition::BlazeEdition>,
     #[cfg(feature = "build-script")]
     script: Option<OutputsRef<'a>>,
     cfg: &'r Cfg<'a, 'a>,
@@ -5798,6 +5831,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
     let needs_serial = core::cell::Cell::new(false);
     let par_host = || ParHost {
         cfg: base.cfg,
+        blaze_edition: base.blaze_edition,
         crate_env,
         file: in_call.file,
         krate: base.index,
@@ -5809,6 +5843,10 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
     };
     let mut found = None;
     if let Some(key) = call_key {
+        // A cache hit skips expand_prepared, including its caller-edition check.
+        if let Err(error) = blaze_expand::check_macro_allowed(def.def(), par_host().blaze_edition()) {
+            return fail_with(ExpandNote::Expand { macro_name: mac.name, error }, &mut notes, &mut last, eager_checked_cell.into_inner());
+        }
         match base.kept.lookup(key, mac.name, cfg_atom, |expansion| {
             expansion.reads.askable().ok()?;
             #[cfg(feature = "build-script")]
@@ -5851,16 +5889,14 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
         keep: par_bump,
         alloc,
     };
+    let watched = crate::refused::Watched::new(par_host(), Some(&refused_env));
     #[cfg(feature = "build-script")]
     let expanded = match base.script {
-        Some(out) => {
-            let script_host = ScriptCx { inner: par_host(), out };
-            eager.expand(def, &call_of, &crate::refused::Watched { inner: &script_host, env: &refused_env })
-        }
-        None => eager.expand(def, &call_of, &crate::refused::Watched { inner: &par_host(), env: &refused_env }),
+        Some(out) => eager.expand(def, &call_of, &watched.script(out)),
+        None => eager.expand(def, &call_of, &watched),
     };
     #[cfg(not(feature = "build-script"))]
-    let expanded = eager.expand(def, &call_of, &crate::refused::Watched { inner: &par_host(), env: &refused_env });
+    let expanded = eager.expand(def, &call_of, &watched);
     if needs_serial.get() {
         return ParCallResult::Serial;
     }
@@ -6144,6 +6180,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
 /// The outside of an expansion: the crate's cfg, environment, source reads and proc macros.
 struct Host<'r, 'a, S> {
     cfg: &'r Cfg<'a, 'a>,
+    blaze_edition: Option<edition::BlazeEdition>,
     file: ExpansionFile<'a>,
     /// Capture the exact token source, never an eager string or a virtual script output.
     included: Option<&'r core::cell::Cell<Option<crate::included::TokenSource<'a>>>>,
@@ -6183,6 +6220,11 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
 
     fn cfg_version_enabled(&self) -> bool {
         self.cfg.cfg_version_enabled()
+    }
+
+    fn blaze_edition(&self) -> Option<edition::BlazeEdition> {
+        self.blaze_edition
+            .or_else(|| edition::is_bl_file(self.file.path).then_some(edition::BlazeEdition::LATEST))
     }
 
     /// The Reference ("Macros", built-in `include!`; core's `include_str!`): "The file is
@@ -7459,6 +7501,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     let in_body = made_info.map_or(false, |(_, in_body)| in_body);
     let host = || Host {
         cfg: base.cfg,
+        blaze_edition: base.blaze_edition,
         file: ExpansionFile::new(file, src.loc.offset),
         package: base.shown_from,
         included: matches!(mac.body, MacroBody::BuiltinFn("include")).then_some(&included),
@@ -7678,6 +7721,11 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     let mut found: Option<blaze_expand::Expansion<'_>> = None;
     if let Some(key) = call_key {
         use crate::expansions::Lookup;
+        // A cache hit skips expand_prepared, including its caller-edition check.
+        if let Err(error) = blaze_expand::check_macro_allowed(def.def(), host().blaze_edition()) {
+            note(ExpandNote::Expand { macro_name: mac.name, error });
+            return None;
+        }
         match kept.lookup(key, mac.name, cfg_atom, |expansion| {
             #[cfg(feature = "build-script")]
             let held = match base.script {
@@ -7734,14 +7782,15 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         MacroBody::Proc { .. } => ExpandPart::RunProc,
     };
     part(run_part, mac.name, input_tokens);
+    let watched = crate::refused::Watched::new(host(), Some(refused_env));
     #[cfg(feature = "build-script")]
     let expanded = match base.script {
         // Each refused `env!` read is noted: the cause a refusal names (`crate::refused`).
-        Some(out) => eager.expand(def, &call_of, &crate::refused::Watched { inner: &ScriptCx { inner: host(), out }, env: refused_env }),
-        None => eager.expand(def, &call_of, &crate::refused::Watched { inner: &host(), env: refused_env }),
+        Some(out) => eager.expand(def, &call_of, &watched.script(out)),
+        None => eager.expand(def, &call_of, &watched),
     };
     #[cfg(not(feature = "build-script"))]
-    let expanded = eager.expand(def, &call_of, &crate::refused::Watched { inner: &host(), env: refused_env });
+    let expanded = eager.expand(def, &call_of, &watched);
     let expansion = match expanded {
         Ok(expansion) => expansion,
         // A proc macro's run the host refused: the runner says why its module cannot run it
@@ -9303,6 +9352,25 @@ pub(crate) mod parallel_determinism_tests {
         assert_eq!(std::rc::Rc::strong_count(&local), 1);
     }
 
+    fn stage_index(stage: Stage) -> usize {
+        Stage::ALL.iter().position(|&s| s == stage).expect("stage in Stage::ALL")
+    }
+
+    fn part_index(part: NamesPart) -> usize {
+        match part {
+            NamesPart::Walk => 0,
+            NamesPart::Outline => 1,
+            NamesPart::TreeAgain => 2,
+            NamesPart::Blocks => 3,
+            NamesPart::Load => 4,
+            NamesPart::Outside => 5,
+            NamesPart::Run => 6,
+            NamesPart::Scopes => 7,
+            NamesPart::Groups => 8,
+            NamesPart::Records => 9,
+        }
+    }
+
     pub(crate) struct ThreadPar {
         workers: usize,
         scopes: BlockScopes,
@@ -9325,8 +9393,8 @@ pub(crate) mod parallel_determinism_tests {
                 reverse: false,
                 in_map: AtomicUsize::new(0),
                 map_calls: AtomicUsize::new(0),
-                stage: AtomicUsize::new(crate::task::Stage::Try as usize),
-                part: AtomicUsize::new(NamesPart::Walk as usize),
+                stage: AtomicUsize::new(stage_index(Stage::Try)),
+                part: AtomicUsize::new(part_index(NamesPart::Walk)),
                 mapped_stages: AtomicUsize::new(0),
                 mapped_parts: AtomicUsize::new(0),
                 par_waves: AtomicUsize::new(0),
@@ -9341,11 +9409,11 @@ pub(crate) mod parallel_determinism_tests {
         }
 
         fn names_part(&self, part: NamesPart) {
-            self.part.store(part as usize, Ordering::Relaxed);
+            self.part.store(part_index(part), Ordering::Relaxed);
         }
 
         fn stage(&self, stage: crate::task::Stage) {
-            self.stage.store(stage as usize, Ordering::Relaxed);
+            self.stage.store(stage_index(stage), Ordering::Relaxed);
         }
 
         fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut GuardedVec<'_, T>) {
@@ -9358,10 +9426,10 @@ pub(crate) mod parallel_determinism_tests {
             self.map_calls.fetch_add(1, Ordering::Relaxed);
             let stage = self.stage.load(Ordering::Relaxed);
             self.mapped_stages.fetch_or(1 << stage, Ordering::Relaxed);
-            if stage == Stage::Solve as usize {
+            if stage == stage_index(Stage::Solve) {
                 self.mapped_parts.fetch_or(1 << self.part.load(Ordering::Relaxed), Ordering::Relaxed);
             }
-            if stage == Stage::Expand as usize {
+            if stage == stage_index(Stage::Expand) {
                 self.par_waves.fetch_add(1, Ordering::Relaxed);
                 if n == 2 {
                     self.two_call_waves.fetch_add(1, Ordering::Relaxed);
@@ -9686,10 +9754,10 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                     ).expect("parallel resolve");
                     // A second expansion wave must never mask a missing parallel phase.
                     for stage in [Stage::Lower, Stage::Decls, Stage::Expand, Stage::Write] {
-                        assert_ne!(par.mapped_stages.load(Ordering::Relaxed) & (1 << stage as usize), 0, "{scopes:?} missed {stage:?}");
+                        assert_ne!(par.mapped_stages.load(Ordering::Relaxed) & (1 << stage_index(stage)), 0, "{scopes:?} missed {stage:?}");
                     }
                     for part in [NamesPart::Blocks, NamesPart::Scopes] {
-                        assert_ne!(par.mapped_parts.load(Ordering::Relaxed) & (1 << part as usize), 0, "{scopes:?} missed {part:?}");
+                        assert_ne!(par.mapped_parts.load(Ordering::Relaxed) & (1 << part_index(part)), 0, "{scopes:?} missed {part:?}");
                     }
                     assert_eq!(got.record[..], serial.record[..], "exports");
                     if write_inner {

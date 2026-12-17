@@ -548,7 +548,7 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
     fn group(&mut self, lex: &mut Lex<'t, J>, d: &Dirs<'_>, mention: bool) -> R<'a, usize> {
         let mut nested = [0u8; MOST_DEPTH];
         let mut depth = 0usize;
-        let mut last = [Tok::Lit; 2];
+        let mut last = (Tok::Lit, Tok::Lit);
         loop {
             let (at, tok) = self.want(lex, d)?;
             match tok {
@@ -565,15 +565,15 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
                         .ok_or_else(|| ScanError::Text { file: d.file_in(self.alloc), at })?;
                     self.check_close(d, open, close, at)?;
                 }
-                Tok::Str(name) if mention && last == [Tok::Ident("feature"), Tok::Punct(b'=')] => {
+                Tok::Str(name) if mention && last == (Tok::Ident("feature"), Tok::Punct(b'=')) => {
                     with alloc = self.alloc { self.out.mentioned.push(name) }
                 }
-                Tok::Punct(b';') if mention && matches!(last, [Tok::Ident("mod"), Tok::Ident(_)]) => {
+                Tok::Punct(b';') if mention && matches!(last, (Tok::Ident("mod"), Tok::Ident(_))) => {
                     return Err(ScanError::Unfollowed { file: d.file_in(self.alloc), at });
                 }
                 Tok::Ident(_) | Tok::Str(_) | Tok::Lit | Tok::Punct(_) => {}
             }
-            last = [last[1], tok];
+            last = (last.1, tok);
         }
     }
 
@@ -660,7 +660,7 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
                     }
                     name if STABILITY.contains(&name) => {
                         let mut depth = 1usize;
-                        let mut last = [Tok::Lit; 2];
+                        let mut last = (Tok::Lit, Tok::Lit);
                         loop {
                             let tok = self.want(lex, d)?.1;
                             match tok {
@@ -671,12 +671,12 @@ impl<'w, 't, 'a, T: FeatureSources<'t> + ?Sized, C: FeatureCfg + ?Sized, J: Jump
                                         break;
                                     }
                                 }
-                                Tok::Str(feature) if depth == 1 && last == [Tok::Ident("feature"), Tok::Punct(b'=')] => {
+                                Tok::Str(feature) if depth == 1 && last == (Tok::Ident("feature"), Tok::Punct(b'=')) => {
                                     with alloc = self.alloc { self.out.pending.push(feature) }
                                 }
                                 Tok::Ident(_) | Tok::Str(_) | Tok::Lit | Tok::Punct(_) => {}
                             }
-                            last = [last[1], tok];
+                            last = (last.1, tok);
                         }
                     }
                     _ => {

@@ -122,7 +122,7 @@ fn resolved(crates: UnitCrates<'static>) -> Names<'static> {
 /// What `::dep::Elem` names from `user`: the crate it is in, or why it names nothing.
 fn elem(names: &Names<'static>) -> Result<usize, Why> {
     let written = Written { kind: PathKind::Plain, segments: &["{{root}}", "dep", "Elem"] };
-    names.item_at(names.root(0), Namespace::Types, written, a()).map(|found| found.krate as usize).map_err(|e| e.why)
+    names.item_at(names.root(0), Namespace::Types, written, a()).map(|found| found.krate).map_err(|e| e.why)
 }
 
 /// Expected line: `test units::script_tests::a_scripts_key_value_cfg_is_in_its_crates_cfg ... ok`.

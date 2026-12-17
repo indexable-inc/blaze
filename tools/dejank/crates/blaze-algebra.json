@@ -1,5 +1,7 @@
 {
   "crate": "blaze-algebra",
+  "edition_2026_11_ready": true,
+  "edition_blockers": [],
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
@@ -121,6 +123,10 @@
         "crates/blaze-algebra/src/solve.rs",
         "crates/blaze-algebra/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H439",
+      "summary": "Removed test std linkage and replaced simulation casts with Tape::index and checked conversions. Static review verified the draw ranges and workspace dependencies."
     }
   ],
   "open": [],

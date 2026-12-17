@@ -1,14 +1,14 @@
 //! Every pair of the table, made from the same rows as the impls, at its edges: the source's
 //! minimum and maximum and one inside each, 0, 1 and its wrap of -1, its middle, and the
-//! target's minimum and maximum and one past each where the source holds them. Against std as
-//! the oracle: `narrow` agrees with `TryFrom`, `truncate` and `widen` with `as`, a widening
+//! target's minimum and maximum and one past each where the source holds them. Against core as
+//! the oracle: `narrow` and `widen` agree with `TryFrom`, `truncate` takes the low bytes, a widening
 //! round-trips through `TryFrom`, `saturate` is `TryFrom` clamped, `narrow_or_stop` is
 //! `narrow` where it fits, and a narrowing of two
 //! fixed-width types fails at some edge (else it would be a widening the table missed). The
 //! table names each other type once per source, and `truncate`'s targets are `narrow`'s with
 //! no more bits.
 
-use std::{panic, string::String};
+use core::fmt::{self, Write};
 
 use crate::{Cast, Int, Narrowed, Value, len32};
 
@@ -16,7 +16,8 @@ use crate::{Cast, Int, Narrowed, Value, len32};
 const TYPES: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
 
 /// The source edges and arithmetic depend only on the primitive, not on the pair.
-trait Primitive: Int + core::fmt::Debug + Ord {
+pub(super) trait Primitive: Int + fmt::Debug + Ord {
+    type Bytes: AsRef<[u8]>;
     const NAME: &'static str;
     const MIN: Self;
     const MAX: Self;
@@ -24,6 +25,7 @@ trait Primitive: Int + core::fmt::Debug + Ord {
     const CASES: [Self; 9];
 
     fn neighbors(self) -> [Self; 3];
+    fn big_endian(self) -> Self::Bytes;
 }
 
 fn edges<S: Primitive + TryFrom<T>, T: Primitive>() -> impl Iterator<Item = S> {
@@ -35,20 +37,21 @@ fn edges<S: Primitive + TryFrom<T>, T: Primitive>() -> impl Iterator<Item = S> {
     )
 }
 
-fn check_widen<S, T>(widen: fn(S) -> T, oracle: fn(S) -> T)
+pub(super) fn check_widen<S, T>(widen: fn(S) -> T)
 where
     S: Primitive + TryFrom<T> + crate::Widen<T>,
-    T: Primitive,
+    T: Primitive + TryFrom<S>,
 {
     for v in edges::<S, T>() {
         let wide = widen(v);
-        assert_eq!(wide, oracle(v), "{} -> {} widen of {v:?}", S::NAME, T::NAME);
+        let Ok(expected) = T::try_from(v) else { panic!("{} -> {} rejects {v:?}", S::NAME, T::NAME) };
+        assert_eq!(wide, expected, "{} -> {} widen of {v:?}", S::NAME, T::NAME);
         assert_eq!(S::try_from(wide).ok(), Some(v), "{} -> {} lost {v:?}", S::NAME, T::NAME);
         assert_eq!(v.widen_to::<T>(), wide);
     }
 }
 
-fn check_narrow<S, T>(narrow: fn(S) -> Result<T, Narrowed>, saturate: fn(S) -> T, stop: fn(S) -> T)
+pub(super) fn check_narrow<S, T>(narrow: fn(S) -> Result<T, Narrowed>, saturate: fn(S) -> T, stop: fn(S) -> T)
 where
     S: Primitive + TryFrom<T> + crate::Narrow<T> + crate::Saturate<T>,
     T: Primitive + TryFrom<S>,
@@ -88,63 +91,26 @@ where
     assert!(failed || pointer, "{from} -> {to} never fails at its edges: it is a widening");
 }
 
-fn check_truncate<S, T>(truncate: fn(S) -> T, oracle: fn(S) -> T)
+pub(super) fn check_truncate<S, T>(truncate: fn(S) -> T)
 where
     S: Primitive + TryFrom<T> + crate::Truncate<T>,
     T: Primitive,
 {
     assert!(core::mem::size_of::<T>() <= core::mem::size_of::<S>(), "{} -> {} grows", S::NAME, T::NAME);
     for v in edges::<S, T>() {
-        assert_eq!(truncate(v), oracle(v), "{} -> {} truncate of {v:?}", S::NAME, T::NAME);
-        assert_eq!(v.truncate_to::<T>(), oracle(v));
+        let low = truncate(v);
+        assert!(
+            v.big_endian().as_ref().ends_with(low.big_endian().as_ref()),
+            "{} -> {} truncate of {v:?}",
+            S::NAME,
+            T::NAME,
+        );
+        assert_eq!(v.truncate_to::<T>(), low);
     }
 }
 
-macro_rules! check_pairs {
-    ($(
-        $s:ident $sign:ident: widen [$($w:ident),*] widen_ptr [$($p:ident),*]
-            narrow [$($n:ident),*] truncate [$($t:ident),*];
-    )*) => {
-        $(
-            impl Primitive for $s {
-                const NAME: &'static str = stringify!($s);
-                const MIN: Self = <$s>::MIN;
-                const MAX: Self = <$s>::MAX;
-                const ZERO: Self = 0;
-                const CASES: [Self; 9] = [
-                    Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-                    0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
-                ];
-
-                fn neighbors(self) -> [Self; 3] {
-                    [self, self.wrapping_add(1), self.wrapping_sub(1)]
-                }
-            }
-        )*
-
-        fn check_all_pairs() {
-            $(
-                $( check_widen(Cast::<$s, $w>::widen, |v| v as $w); )*
-                $(
-                    #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
-                    check_widen(Cast::<$s, $p>::widen, |v| v as $p);
-                )*
-                $( check_narrow(Cast::<$s, $n>::narrow, Cast::<$s, $n>::saturate, Cast::<$s, $n>::narrow_or_stop); )*
-                $( check_truncate(Cast::<$s, $t>::truncate, |v| v as $t); )*
-                let named: &[&str] = &[$(stringify!($w),)* $(stringify!($p),)* $(stringify!($n),)*];
-                let narrowed: &[&str] = &[$(stringify!($n),)*];
-                let truncated: &[&str] = &[$(stringify!($t),)*];
-                each_other_once(stringify!($s), named);
-                for it in truncated {
-                    assert!(narrowed.contains(it), "{} -> {it} truncates but is no narrowing", stringify!($s));
-                }
-            )*
-        }
-    };
-}
-
 /// `named`, a source's targets, are the 11 other types, each once.
-fn each_other_once(source: &str, named: &[&str]) {
+pub(super) fn each_other_once(source: &str, named: &[&str]) {
     for it in TYPES {
         let times = named.iter().filter(|n| **n == it).count();
         let want = usize::from(it != source);
@@ -153,24 +119,29 @@ fn each_other_once(source: &str, named: &[&str]) {
     assert_eq!(named.len(), TYPES.len() - 1, "the table's row {source}: {named:?}");
 }
 
-table!(check_pairs);
-
 #[test]
-fn every_pair_at_its_edges() {
-    check_all_pairs();
+#[should_panic(expected = "the u64 5000000000 does not fit in u32")]
+fn narrow_or_stop_names_the_value_and_both_types() {
+    5_000_000_000u64.narrow_or_stop::<u32>();
 }
 
 #[test]
-fn narrow_or_stop_names_the_value_and_both_types() {
-    let caught = panic::catch_unwind(|| 5_000_000_000u64.narrow_or_stop::<u32>());
-    let payload = caught.expect_err("5000000000 does not fit in u32");
-    let said = payload.downcast_ref::<String>().expect("a formatted message");
-    assert!(said.contains("the u64 5000000000 does not fit in u32"), "{said}");
-    // The `const` form names the types; it cannot format the value.
-    let caught = panic::catch_unwind(|| Cast::<i32, u8>::narrow_or_stop(-1));
-    let payload = caught.expect_err("-1 does not fit in u8");
-    let said = payload.downcast_ref::<&str>().expect("a literal message");
-    assert!(said.contains("a i32 value does not fit in u8"), "{said}");
+#[should_panic(expected = "a i32 value does not fit in u8")]
+fn const_narrow_or_stop_names_both_types() {
+    Cast::<i32, u8>::narrow_or_stop(-1);
+}
+
+fn assert_message(error: Narrowed, expected: &str) {
+    struct Remaining<'a>(&'a str);
+    impl Write for Remaining<'_> {
+        fn write_str(&mut self, part: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(part).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+    let mut remaining = Remaining(expected);
+    assert!(write!(remaining, "{error}").is_ok(), "unexpected message {error}");
+    assert_eq!(remaining.0, "");
 }
 
 #[test]
@@ -190,24 +161,30 @@ fn conversions_are_const() {
     {
         let e = MAX_LEN.expect_err("usize::MAX is longer than u32::MAX");
         assert_eq!(e, Narrowed { value: Value::Unsigned(u128::from(u64::MAX)), from: "usize", to: "u32" });
-        assert_eq!(std::format!("{e}"), "the usize 18446744073709551615 does not fit in u32");
+        assert_message(e, "the usize 18446744073709551615 does not fit in u32");
     }
     #[cfg(not(target_pointer_width = "64"))]
     assert_eq!(MAX_LEN, Ok(u32::try_from(usize::MAX).unwrap()));
     assert_eq!(len32(5), Ok(5));
     let negative = (-3i64).narrow::<u16>().expect_err("-3 is not a u16");
-    assert_eq!(std::format!("{negative}"), "the i64 -3 does not fit in u16");
+    assert_message(negative, "the i64 -3 does not fit in u16");
     let min = i64::MIN.narrow::<u64>().expect_err("i64::MIN is negative");
-    assert_eq!(std::format!("{min}"), "the i64 -9223372036854775808 does not fit in u64");
+    assert_message(min, "the i64 -9223372036854775808 does not fit in u64");
 }
 
 /// What `as` does in one step across a sign and a width is two named steps: sign-extend then
 /// reinterpret, or reinterpret then zero-extend.
 #[test]
 fn a_cast_across_sign_and_width_is_two_steps() {
-    for v in [i32::MIN, -1, 0, 1, i32::MAX] {
-        assert_eq!(u64::from_ne_bytes(v.widen_to::<i64>().to_ne_bytes()), v as u64);
-        assert_eq!(u32::from_ne_bytes(v.to_ne_bytes()).widen_to::<u64>(), u64::from(v as u32));
+    for (v, signed, unsigned) in [
+        (i32::MIN, 0xffff_ffff_8000_0000u64, 0x8000_0000u64),
+        (-1, u64::MAX, 0xffff_ffff),
+        (0, 0, 0),
+        (1, 1, 1),
+        (i32::MAX, 0x7fff_ffff, 0x7fff_ffff),
+    ] {
+        assert_eq!(u64::from_ne_bytes(v.widen_to::<i64>().to_ne_bytes()), signed);
+        assert_eq!(u32::from_ne_bytes(v.to_ne_bytes()).widen_to::<u64>(), unsigned);
     }
 }
 

@@ -43,10 +43,6 @@
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
-// The tests compare rows as std text.
-#[cfg(test)]
-extern crate std;
-
 use core::fmt;
 
 use blaze_columns::ColumnError;

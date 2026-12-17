@@ -4615,7 +4615,7 @@ mod twins {
     fn rejects_unrepresentable_section_padding() {
         assert_eq!(super::aligned_len(super::ALIGN - 1).expect("fits"), super::ALIGN);
         assert!(matches!(super::aligned_len(usize::MAX), Err(super::ItemsRecordError::TooBig { .. })));
-        assert!(matches!(super::aligned_len(isize::MAX as usize), Err(super::ItemsRecordError::TooBig { .. })));
+        assert!(matches!(super::aligned_len(usize::MAX >> 1), Err(super::ItemsRecordError::TooBig { .. })));
     }
 
     #[test]
@@ -4752,7 +4752,7 @@ extern "system" { pub fn host_call(); }
         let bump = erased.bump();
         let alloc = bump.alloc();
         let (solved, _) = resolve_by_records(
-            &[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), bump,
+            &[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), bump,
         ).expect("solve multi-file crate");
         let names = solved[0].names;
         let linear = |scanned| scanned <= 2 * source.len();
@@ -4970,7 +4970,7 @@ extern "system" { pub fn host_call(); }
                 let mut at = 0;
                 while at < text.len() {
                     let take = match tape.below(3, "piece kind") {
-                        0 => tape.range(0..70, "a block or so") as usize,
+                        0 => tape.index(70, "a block or so"),
                         1 => (1usize << tape.below(5, "chunks")) * 1024,
                         _ => text.len() - at,
                     }
@@ -5035,7 +5035,7 @@ extern "system" { pub fn host_call(); }
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let g = bump.alloc();
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), bump)
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), bump)
             .expect("solve multi-file crate");
         let bytes = super::encode(solved[0].names, g).expect("encode items record");
         let aligned_bytes = aligned(&bytes, bump);
@@ -5172,7 +5172,7 @@ extern "system" { pub fn host_call(); }
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
         let solve_bump = solve_erased.bump();
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_bump)
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_bump)
             .expect("solve large crate");
         let krate = solved.first().expect("one solved crate").names;
         assert_eq!(krate.values.len(), LONG_ATTRS * 2 + 1, "all long macro-expanded export_name/link_name attrs recorded");
@@ -5314,7 +5314,7 @@ extern "system" { pub fn host_call(); }
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_erased.bump())
             .expect("solve long strings crate");
         let krate = solved.first().expect("solved crate").names;
 
@@ -5418,7 +5418,7 @@ extern "system" { pub fn host_call(); }
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_erased.bump())
             .expect("solve repeated strings crate");
         let krate = solved.first().expect("solved crate").names;
         let enc_frame = blaze_mem::Frame::with_reserve(8 << 20, blaze_mem::Tag::Nameres).expect("encode frame");

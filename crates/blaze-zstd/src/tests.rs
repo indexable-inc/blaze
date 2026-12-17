@@ -1,6 +1,6 @@
 use core::ops::Deref;
 
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec as OwnVec, cap, format_in, testing::heap};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec as OwnVec, cap, testing::heap, text::format};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use crate::decode::decompress_in_inner;
@@ -467,18 +467,19 @@ fn property_zstd_round_trip_and_hostile_bytes_never_panic() {
         let opts = CompressOpts { level, checksum };
 
         let compressed = compress_in(data.as_slice(), opts, alloc).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "compress_in failed: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("compress_in failed: {e}")))
         })?;
         let expected_fcs = u64::try_from(data.len()).unwrap_or(0);
         let actual = frame_content_size(compressed.as_slice());
         if actual != Ok(Some(expected_fcs)) {
-            return Err(Broke::Oracle(
-                format_in!(alloc, "frame_content_size mismatch: {actual:?}").as_str().into(),
-            ));
+            return Err(Broke::oracle(format(
+                alloc,
+                format_args!("frame_content_size mismatch: {actual:?}"),
+            )));
         }
         let decoded =
             decompress_in(compressed.as_slice(), ZstdLimits::SHIPPED, alloc).map_err(|e| {
-                Broke::Oracle(format_in!(alloc, "decompress_in failed: {e}").as_str().into())
+                Broke::oracle(format(alloc, format_args!("decompress_in failed: {e}")))
             })?;
         if decoded.as_slice() != data.as_slice() {
             return Err(Broke::Oracle("round-trip payload mismatch".into()));
@@ -507,7 +508,7 @@ fn property_zstd_round_trip_and_hostile_bytes_never_panic() {
         let header = frame_content_size(hostile.as_slice());
         if let Ok(output) = decompress_in(hostile.as_slice(), tiny_limits, alloc) {
             let first = header.map_err(|e| {
-                Broke::Oracle(format_in!(alloc, "decoded frame has invalid header: {e}").as_str().into())
+                Broke::oracle(format(alloc, format_args!("decoded frame has invalid header: {e}")))
             })?;
             // Later concatenated frames can add output beyond the first declared size.
             if let Some(size) = first {
@@ -529,7 +530,7 @@ fn the_oracle_catches_skipped_checksum() {
         let data = draw_payload(tape, 1, 512, alloc);
         let opts = CompressOpts { level: Level::Default, checksum: true };
         let mut corrupted = compress_in(data.as_slice(), opts, alloc).map_err(|e| {
-            Broke::Oracle(format_in!(alloc, "compress_in failed: {e}").as_str().into())
+            Broke::oracle(format(alloc, format_args!("compress_in failed: {e}")))
         })?;
 
         // Flip a bit in the trailing 4-byte XXH64 content checksum.
@@ -545,9 +546,10 @@ fn the_oracle_catches_skipped_checksum() {
             Ok(_) => Err(Broke::Oracle(
                 "corrupted content checksum was accepted without ChecksumMismatch".into(),
             )),
-            Err(other) => Err(Broke::Oracle(
-                format_in!(alloc, "expected ChecksumMismatch, got {other}").as_str().into(),
-            )),
+            Err(other) => Err(Broke::oracle(format(
+                alloc,
+                format_args!("expected ChecksumMismatch, got {other}"),
+            ))),
         }
     });
 }

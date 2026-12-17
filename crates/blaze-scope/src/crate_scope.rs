@@ -1670,15 +1670,12 @@ pub fn resolve_members<'a, S: SourceTexts<'a>, P: Par>(
     let prepares = Prepares::new_in(bump);
     let par = OfMembers { par, members };
     let kept = crate::expansions::KeptExpansions::none(alloc);
-    let members_of = |mut names: CrateNames<'a>, _: &Built<'_, 'a>| {
+    let members_of = |names: CrateNames<'a>, _: &Built<'_, 'a>| {
+        // As in the full solve, the bump owns the tables. Dropping them here would
+        // walk the whole crate for a one-group solve. Only the groups move out.
+        let names = bump.alloc_val(names);
         let groups = core::mem::replace(&mut names.groups, GuardedVec::new_in(alloc));
-        // In `alloc`: it outlives `names`.
-        let tree: &'a [u8] = names.tree_record;
-        // The rest lives in `alloc`, which frees it whole (as a crate solve's names are leaked
-        // there): walking every module's tables to drop them is the cost of the crate, not of
-        // the members (2.7 ms of a 2,000-module crate's one-group solve, 2026-11-17).
-        core::mem::forget(names);
-        Ok(crate::cells::Solved { groups, tree })
+        Ok(crate::cells::Solved { groups, tree: names.tree_record })
     };
     let (solved, _) = with_names(input, &decoded, sysroot, sources, source, &par, prepares, &kept, ResolveOpts::default(), bump, members_of)?;
     Ok(solved)

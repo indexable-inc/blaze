@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(fields.len(), 4);
         assert_eq!(
             fields.get(3).and_then(|f| f.get("offset")).and_then(|v| v.as_int()).and_then(|n| n.as_u64()),
-            Some(core::mem::offset_of!(Particle, id) as u64),
+            Some(u64::try_from(core::mem::offset_of!(Particle, id)).unwrap()),
         );
         assert_eq!(
             fields.get(2).and_then(|f| f.get("tag")).and_then(|v| v.as_str()),

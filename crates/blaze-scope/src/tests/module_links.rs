@@ -396,7 +396,7 @@ fn a_crate_is_judged_after_its_dependencies() {
 
 /// The drawn crate 1, one line a module or call: what a disagreement is read against.
 fn drawn(w: &World) -> std::string::String {
-    use std::fmt::Write;
+    use core::fmt::Write;
     let id = |k: ItemKey| u16::from_be_bytes([k.0.0[9], k.0.0[10]]);
     let mut out = std::string::String::new();
     for (&k, d) in w.decls.iter().filter(|(k, _)| k.0.0[0] == 1) {

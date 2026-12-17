@@ -26,9 +26,6 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
-extern crate std;
-
-#[cfg(test)]
 mod tests;
 
 pub mod path;

@@ -1,17 +1,14 @@
-use std::{
-    hash::{DefaultHasher, Hash, Hasher},
-    sync::Arc,
-};
+use core::fmt::{self, Write};
 
 use blaze_alloc_count::assert_at_most;
 use blaze_ids::rng::SplitMix64;
 
-use crate::{Bytes, Text, ascii_prefix, check, text_of};
+use crate::{Arc, Bytes, String, Text, ascii_prefix, check, text_of};
 
-/// The check against std's on bytes weighted to where it could differ: long ASCII runs that
+/// The check against core's on bytes weighted to where it could differ: long ASCII runs that
 /// cross 64-byte chunks, then a multibyte char, a bad byte, or a char cut by the end.
 #[test]
-fn the_check_is_stds() {
+fn the_check_matches_core() {
     const PIECES: [&[u8]; 10] = [
         b"a",
         b"fn x() {}\n",
@@ -49,7 +46,7 @@ fn the_check_is_stds() {
             len += piece.len();
         }
         let bytes = &buffer[..len];
-        assert_eq!(check(bytes), std::str::from_utf8(bytes).map(drop), "{bytes:?}");
+        assert_eq!(check(bytes), core::str::from_utf8(bytes).map(drop), "{bytes:?}");
         let ascii = ascii_prefix(bytes);
         assert!(ascii % 64 == 0 && bytes[..ascii].iter().all(|&byte| byte < 0x80));
     }
@@ -78,6 +75,19 @@ fn utf8_errors_keep_their_absolute_offset_at_chunk_boundaries() {
         bytes[at + 1] = 0xa9;
         assert_eq!(check(&bytes[..at + 2]), Ok(()));
     }
+}
+
+fn assert_text(value: fmt::Arguments<'_>, expected: &str) {
+    struct Remaining<'a>(&'a str);
+    impl Write for Remaining<'_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(text).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+    let mut remaining = Remaining(expected);
+    remaining.write_fmt(value).expect("formatting matches the expected prefix");
+    assert_eq!(remaining.0, "");
 }
 
 fn heap(bytes: &[u8]) -> (Arc<[u8]>, Bytes) {
@@ -117,13 +127,12 @@ fn a_heap_text_is_shared_as_its_own_arc() {
     assert_eq!(text, other);
     assert!(!text.ptr_eq(&other));
     assert_eq!(text, "fn é() {}\n");
-    let hash = |it: &dyn Fn(&mut DefaultHasher)| {
-        let mut hasher = DefaultHasher::new();
-        it(&mut hasher);
-        hasher.finish()
-    };
-    assert_eq!(hash(&|h| text.hash(h)), hash(&|h| "fn é() {}\n".hash(h)));
-    assert_eq!(format!("{text}|{text:?}"), "fn é() {}\n|\"fn é() {}\\n\"");
+    const DOMAIN: &str = "blaze bytes text hash test";
+    assert_eq!(
+        blaze_ids::Hasher::new(DOMAIN).std(&text).finish(),
+        blaze_ids::Hasher::new(DOMAIN).std("fn é() {}\n").finish(),
+    );
+    assert_text(format_args!("{text}|{text:?}"), "fn é() {}\n|\"fn é() {}\\n\"");
     assert_eq!(text.as_str(), "fn é() {}\n");
 }
 
@@ -163,13 +172,14 @@ fn bytes_that_are_not_utf8_say_where() {
 fn held_bytes_keep_their_owner() {
     let owner = Arc::new(*b"head fn f() {} tail");
     let range: *const [u8] = &owner[5..14];
+    let held: Arc<dyn Send + Sync> = owner.clone();
     // SAFETY: the array is never written or dropped while `owner`'s counts live, and the
     // `Bytes` holds one.
-    let bytes = unsafe { Bytes::held(range, Arc::clone(&owner) as Arc<dyn Send + Sync>) };
+    let bytes = unsafe { Bytes::held(range, held) };
     assert_eq!(Arc::strong_count(&owner), 2);
     assert_eq!(&*bytes, b"fn f() {}");
     assert!(bytes.shared().is_none());
-    assert_eq!(format!("{bytes:?}"), "Bytes(9 bytes, held)");
+    assert_text(format_args!("{bytes:?}"), "Bytes(9 bytes, held)");
     let text = assert_at_most(0, "text_of held bytes", || text_of(bytes.clone())).expect("UTF-8");
     assert!(text.shared().is_none(), "no `Arc<str>` holds a range");
     assert_eq!(text, "fn f() {}");
@@ -183,7 +193,7 @@ fn static_bytes_are_neither_shared_nor_held() {
     const TEXT: Text = Text::from_static("const C: u8 = 1;");
     assert_eq!(TEXT, "const C: u8 = 1;");
     assert!(TEXT.shared().is_none());
-    assert_eq!(format!("{:?}", TEXT.bytes()), "Bytes(16 bytes, static)");
+    assert_text(format_args!("{:?}", TEXT.bytes()), "Bytes(16 bytes, static)");
     assert_eq!(Text::default(), "");
     assert_eq!(Bytes::default(), Bytes::from_static(b""));
 }
@@ -203,26 +213,22 @@ fn kept_bytes_hold_what_was_written_and_a_failed_write_frees_its_block() {
     use blaze_mem::Tag;
     // `Vfs`: no other test of the crate counts to it.
     let live = || blaze_mem::tag::snapshot().get(Tag::Vfs).live;
-    std::thread::spawn(move || {
-        let before = live();
-        let written = Bytes::kept(Tag::Vfs, 5000, |place| {
-            place.iter_mut().enumerate().for_each(|(at, byte)| *byte = at.to_le_bytes()[0]);
-            Ok::<(), ()>(())
-        })
-        .expect("the write succeeds");
-        assert!(
-            written.iter().enumerate().all(|(at, &byte)| byte == at.to_le_bytes()[0]),
-            "the bytes as written"
-        );
-        assert!(written.shared().is_none(), "not a global-heap `Arc<[u8]>`");
-        assert!(live() >= before + 5000, "counted to the tag");
-        let failed = Bytes::kept(Tag::Vfs, 4000, |_| Err("short read"));
-        assert_eq!(failed.err(), Some("short read"));
-        assert_at_most(0, "a warm kept copy", || drop(Bytes::copy_kept(Tag::Vfs, &written)));
-        drop(written);
-        before
+    let before = live();
+    let written = Bytes::kept(Tag::Vfs, 5000, |place| {
+        place.iter_mut().enumerate().for_each(|(at, byte)| *byte = at.to_le_bytes()[0]);
+        Ok::<(), ()>(())
     })
-    .join()
-    .map(|before| assert_eq!(live(), before, "every block freed, the failed one too"))
-    .expect("the thread ran");
+    .expect("the write succeeds");
+    assert!(
+        written.iter().enumerate().all(|(at, &byte)| byte == at.to_le_bytes()[0]),
+        "the bytes as written"
+    );
+    assert!(written.shared().is_none(), "not a global-heap `Arc<[u8]>`");
+    assert!(live() >= before + 5000, "counted to the tag");
+    let failed = Bytes::kept(Tag::Vfs, 4000, |_| Err("short read"));
+    assert_eq!(failed.err(), Some("short read"));
+    assert_at_most(0, "a warm kept copy", || drop(Bytes::copy_kept(Tag::Vfs, &written)));
+    drop(written);
+    // snapshot folds this thread's pending frees into the tag counters.
+    assert_eq!(live(), before, "every block freed, the failed one too");
 }

@@ -27,6 +27,7 @@
 //! blaze-scope test an_impl_question_is_one_search`:
 //! `test tests::items_buckets::an_impl_question_is_one_search ... ok`.
 
+use blaze_own::blaze_int::idx;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use crate::guarded::GuardedVec;
 use blaze_own::Alloc;
@@ -163,7 +164,7 @@ fn an_impl_question_is_one_search() {
         unfiled.push((row.trait_path, why));
         i += 1;
     }
-    unfiled.sort_by_key(|u| u.1 as u8);
+    unfiled.sort_by_key(|u| u.1.byte());
     assert!(
         unfiled[..] == [(Some("Missing"), NotFiled::TraitNotFound), (Some("T"), NotFiled::SelfOther)],
         "`impl Missing for S` (its trait names nothing) and `impl T for dyn T` (no head read) are the unfiled list: {unfiled:?}"
@@ -209,7 +210,7 @@ fn an_impl_question_is_one_search() {
         "a missing negative impl must invalidate the record");
 
     // PLANTED BUG 2: an unfiled row's why is no reason.
-    let at = u32::from_le_bytes(bytes[8 + 4 * F_UNFILED_AT..][..4].try_into().expect("four bytes")) as usize;
+    let at = idx(u32::from_le_bytes(bytes[8 + 4 * F_UNFILED_AT..][..4].try_into().expect("four bytes")));
     let planted = ItemsRecord::open(with_u32(bytes, at + 4, 200), g).unwrap_or_else(|e| panic!("open the second planted record: {e:?}"));
     assert!(
         matches!(planted.unfiled_at(0), Err(ItemsRecordError::Byte { what: "why an impl is unfiled", byte: 200 })),

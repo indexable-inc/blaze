@@ -1,35 +1,23 @@
 //! Little-endian integers at a byte offset: the one copy of the `u32_at`/`u64_at` helpers that
 //! read fixed-layout records and headers in place (a store's records, an image's tables, an
-//! object file's headers). It is here, in a crate with no dependencies, so the crates below
+//! object file's headers). It is here so the crates below
 //! `blaze-format` (`blaze-core`, the runtimes linked into a patched program, the syntax tree)
 //! read with it too; a sequence of fields is `blaze_format::cursor::Reader`'s.
 //!
 //! [`get_u32`] and its kin are checked: `None` when the bytes end first, at any offset (no
-//! overflow). [`u32`] and its kin are for bytes already checked to hold the record, and panic
-//! on a read past the end.
+//! overflow).
 
-// Keep the public const API on Stage-0 without split_at_checked or first_chunk.
 #[inline]
 const fn word<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     if at > bytes.len() || bytes.len() - at < N {
         return None;
     }
+    // Both splits are in bounds, and the prefix has exactly N bytes.
+    let (_, tail) = bytes.split_at(at);
+    let (prefix, _) = tail.split_at(N);
     let mut value = [0; N];
-    let mut i = 0;
-    while i < N {
-        // i < N <= bytes.len() - at bounds both indices and the addition.
-        value[i] = bytes[at + i];
-        i += 1;
-    }
+    value.copy_from_slice(prefix);
     Some(value)
-}
-
-#[inline]
-#[track_caller]
-fn required<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
-    let value = word::<N>(bytes, at);
-    assert!(value.is_some(), "a {}-byte read at {} of {} bytes", N, at, bytes.len());
-    value.unwrap_or([0; N])
 }
 
 /// The little-endian `u16` at `at`, or `None` when fewer than 2 bytes start there.
@@ -41,13 +29,6 @@ pub const fn get_u16(bytes: &[u8], at: usize) -> Option<u16> {
     }
 }
 
-/// The little-endian `u16` at `at`. Panics when fewer than 2 bytes start there.
-#[inline]
-#[track_caller]
-pub fn u16(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(required::<2>(bytes, at))
-}
-
 /// The little-endian `u32` at `at`, or `None` when fewer than 4 bytes start there.
 #[inline]
 pub const fn get_u32(bytes: &[u8], at: usize) -> Option<u32> {
@@ -55,13 +36,6 @@ pub const fn get_u32(bytes: &[u8], at: usize) -> Option<u32> {
         Some(value) => Some(u32::from_le_bytes(value)),
         None => None,
     }
-}
-
-/// The little-endian `u32` at `at`. Panics when fewer than 4 bytes start there.
-#[inline]
-#[track_caller]
-pub fn u32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(required::<4>(bytes, at))
 }
 
 /// The little-endian `u64` at `at`, or `None` when fewer than 8 bytes start there.
@@ -73,13 +47,6 @@ pub const fn get_u64(bytes: &[u8], at: usize) -> Option<u64> {
     }
 }
 
-/// The little-endian `u64` at `at`. Panics when fewer than 8 bytes start there.
-#[inline]
-#[track_caller]
-pub fn u64(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(required::<8>(bytes, at))
-}
-
 /// The little-endian `u128` at `at`, or `None` when fewer than 16 bytes start there.
 #[inline]
 pub const fn get_u128(bytes: &[u8], at: usize) -> Option<u128> {
@@ -87,13 +54,6 @@ pub const fn get_u128(bytes: &[u8], at: usize) -> Option<u128> {
         Some(value) => Some(u128::from_le_bytes(value)),
         None => None,
     }
-}
-
-/// The little-endian `u128` at `at`. Panics when fewer than 16 bytes start there.
-#[inline]
-#[track_caller]
-pub fn u128(bytes: &[u8], at: usize) -> u128 {
-    u128::from_le_bytes(required::<16>(bytes, at))
 }
 
 #[cfg(test)]
@@ -114,18 +74,6 @@ mod tests {
         for len in 0..=bytes.len() {
             let bytes = &bytes[..len];
             for at in (0..len + 10).chain([usize::MAX - 3, usize::MAX]) {
-                if let Some(value) = get_u16(bytes, at) {
-                    assert_eq!(u16(bytes, at), value);
-                }
-                if let Some(value) = get_u32(bytes, at) {
-                    assert_eq!(u32(bytes, at), value);
-                }
-                if let Some(value) = get_u64(bytes, at) {
-                    assert_eq!(u64(bytes, at), value);
-                }
-                if let Some(value) = get_u128(bytes, at) {
-                    assert_eq!(u128(bytes, at), value);
-                }
                 assert_eq!(get_u16(bytes, at), reference(bytes, at).map(u16::from_le_bytes), "u16 at {at} of {len}");
                 assert_eq!(get_u32(bytes, at), reference(bytes, at).map(u32::from_le_bytes), "u32 at {at} of {len}");
                 assert_eq!(get_u64(bytes, at), reference(bytes, at).map(u64::from_le_bytes), "u64 at {at} of {len}");
@@ -145,9 +93,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a 4-byte read at 2 of 5 bytes")]
-    fn a_read_past_the_end_panics() {
-        u32(&[0; 5], 2);
+    fn a_read_past_the_end_returns_none() {
+        assert_eq!(get_u32(&[0; 5], 2), None);
     }
 
     #[test]

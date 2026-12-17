@@ -1527,7 +1527,7 @@ mod sizing_tests {
         assert_eq!(record_end(1, usize::MAX, 1), None);
         assert_eq!(record_end(0, usize::MAX, ROW), None);
         assert_eq!(aligned_end(HEADER, 1, ENUM_ROW).unwrap(), HEADER + 48);
-        assert!(aligned_end(0, u32::MAX as usize, 1).is_err());
+        assert!(aligned_end(0, wide(u32::MAX), 1).is_err());
     }
 
     #[test]
@@ -1580,7 +1580,7 @@ mod sizing_tests {
             #[cfg(feature = "build-script")]
             script: None,
         };
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), bump)
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), bump)
             .expect("solve enums");
         let bytes = encode(Arena::of(bump), solved.first().expect("solved crate").names).expect("encode enums");
         let head = Verified::check(aligned(&bytes, bump)).expect("valid enum runs").head;
@@ -1711,7 +1711,7 @@ mod sizing_tests {
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_erased.bump())
             .expect("solve deep chain crate");
         let krate = solved.first().expect("solved crate").names;
 
@@ -1795,7 +1795,7 @@ mod sizing_tests {
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_erased.bump())
             .expect("solve long blob crate");
         let krate = solved.first().expect("solved crate").names;
 
@@ -1856,7 +1856,7 @@ mod sizing_tests {
         };
         let solve_frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("solve frame");
         let solve_erased = blaze_own::Erased::new(&solve_frame);
-        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), solve_erased.bump())
+        let (solved, _) = resolve_by_records(&[input], Sysroot::default(), &texts, &Serial, &Ready::serial(core::time::Duration::from_secs(60)), solve_erased.bump())
             .expect("solve broom tree crate");
         let krate = solved.first().expect("solved crate").names;
         assert_eq!(krate.chains.len(), 1 + TRUNK + LEAVES);

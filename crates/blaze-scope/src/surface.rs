@@ -982,8 +982,8 @@ mod tests {
         let shifted = std::format!("{}// preceding comment\n{original}", "\n".repeat(100));
         let edited = shifted.replace("Type", "Next");
         let keyed = |text: &str| {
-            let start = text.find('{').expect("body start") as u32;
-            let body = BodyAt { range: Range::new(start, text.len() as u32), module: root };
+            let start = u32::try_from(text.find('{').expect("body start")).expect("body offset");
+            let body = BodyAt { range: Range::new(start, u32::try_from(text.len()).expect("fixture length")), module: root };
             surface_key(root, text, &[body])
         };
         assert_eq!(keyed(&original), keyed(&shifted));

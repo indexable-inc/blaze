@@ -72,6 +72,15 @@
         "crates/blaze-bzip2/src/testing.rs",
         "crates/blaze-bzip2/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H439",
+      "summary": "Remove the unused test std import and express the three simulation controls through Plant.",
+      "mechanism": "Preserve every planted fault and its typed failure pattern without user macros. Static review found only workspace dependencies, no build.rs or integration tests and no remaining source blockers.",
+      "files": [
+        "crates/blaze-bzip2/src/lib.rs",
+        "crates/blaze-bzip2/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -88,5 +97,7 @@
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static audit covered decoder, CRC, Huffman and fixture access and conversions.",
     "H408 static audit. crates/blaze-std/src/lib.rs:511 re-exports blaze_bzip2 as bzip2. Restored decompress with independent scratch and Vec<u8, B> output allocators and testing::encode_in with allocator-generic Vec<u8, A> output. crates/blaze-fetch/src/native/tests.rs:30 calls testing::encode_in in tar_bz2. crates/blaze-fetch/src/native.rs:284 uses Decoder directly. No external direct decompress call found."
-  ]
+  ],
+  "edition_2026_11_ready": true,
+  "edition_blockers": []
 }

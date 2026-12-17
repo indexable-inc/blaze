@@ -32,6 +32,16 @@
       "files": [
         "crates/blaze-bitflags/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H439",
+      "severity": "P2",
+      "summary": "Remove test std and fold __flags! into a shared arm of bitflags!.",
+      "mechanism": "Format into a fixed core::fmt::Write buffer. Render simulator diagnostics only on failure via Broke::oracle.",
+      "files": [
+        "crates/blaze-bitflags/src/lib.rs",
+        "crates/blaze-bitflags/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -57,6 +67,14 @@
     {
       "lane": "H408",
       "summary": "Static review found no production Vec, Frame types or panicking entry points. crates/blaze-std/src/lib.rs re-exports bitflags! and __flags! through bstd::bitflags. crates/blaze-bstd-convert/src/catalog.rs rewrites bitflags::bitflags to blaze_bitflags::bitflags. Both expansion forms call $crate::__flags!. No private macros remain."
+    },
+    {
+      "lane": "H439",
+      "summary": "Static search found no external __flags! calls or direct workspace Rust invocations of bitflags! outside its crate. Converted source requires the public macro. No build script, separate tests or registry dependencies."
     }
+  ],
+  "edition_2026_11_ready": false,
+  "edition_blockers": [
+    "Exported bitflags! is the rewrite target for generated callers in crates/blaze-bstd-convert/src/catalog.rs:473 and is re-exported by crates/blaze-std/src/lib.rs:937."
   ]
 }

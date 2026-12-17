@@ -540,7 +540,7 @@ mod tests {
     #[test]
     fn sysroot_bit_does_not_wrap_to_zero() {
         assert!(sysroot_before(0, 0));
-        assert!(!sysroot_before(0, (u32::MAX as usize).saturating_add(1)));
+        assert!(!sysroot_before(0, idx(u32::MAX).saturating_add(1)));
     }
 
     /// A Rust 2024 library's implicit crates and prelude.

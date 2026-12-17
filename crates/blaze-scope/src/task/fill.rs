@@ -276,7 +276,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    /// Every stage, in [`Stage`]'s order: `ALL[s as usize] == s`.
+    /// Every stage in discriminant order.
     pub const ALL: [Stage; 14] = [
         Stage::Try,
         Stage::Files,
@@ -341,7 +341,7 @@ pub enum ExpandPart {
 }
 
 impl ExpandPart {
-    /// Every part, in [`ExpandPart`]'s order: `ALL[p as usize] == p`.
+    /// Every part in discriminant order.
     pub const ALL: [ExpandPart; 18] = [
         ExpandPart::Find,
         ExpandPart::Kept,

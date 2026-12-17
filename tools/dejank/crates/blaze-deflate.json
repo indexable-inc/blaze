@@ -79,6 +79,15 @@
         "crates/blaze-deflate/src/zlib.rs",
         "crates/blaze-deflate/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H439",
+      "summary": "Port DEFLATE tests to no_std with allocator-backed fixtures, checked counts and explicit low bytes.",
+      "mechanism": "Use blaze-own for buffers and diagnostics and implement Plant and Point directly. Static review found only workspace normal dependencies, no build.rs or integration tests. miniz_oxide is dev-only. Readiness covers src, excluding the std example examples/cost.rs.",
+      "files": [
+        "crates/blaze-deflate/src/lib.rs",
+        "crates/blaze-deflate/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -101,5 +110,7 @@
     "H408 zlib callers include crates/blaze-cad-out/src/png.rs, crates/blaze-cad-out/src/tests.rs, crates/blaze-cli/src/fetch_tests.rs, crates/blaze-cli/src/tests/engine_script_reads_tests.rs, crates/blaze-fetch/src/local.rs, crates/blaze-fetch/src/tests/sim.rs, crates/blaze-git-fetch/src/store.rs, crates/blaze-git-fetch/src/tests.rs, crates/blaze-std/src/image/png.rs, crates/blaze-std/src/tests/image.rs, tools/bfind/src/tests.rs and tools/bfind/crates/bfind-extract/src/tests.rs. ZlibEncoder::write and ZlibEncoder::finish are used by crates/blaze-git/src/pack_write.rs.",
     "H408 unzlib callers include crates/blaze-cad-out/src/png.rs, crates/blaze-cad-out/src/tests.rs, tools/bfind/src/gpu_search.rs and tools/bfind/crates/bfind-extract/src/media.rs. unzlib_prefix callers are crates/blaze-git/src/pack_write.rs and tools/bfind/crates/bfind-extract/src/pdf.rs. ZlibDecoder::feed is used by crates/blaze-git-fetch/src/store.rs.",
     "H408 gzip callers include crates/blaze-cli/src/fetch_tests.rs, crates/blaze-cli/src/peer.rs, crates/blaze-cli/src/tests/engine_body_reads_memory_tests.rs, crates/blaze-fetch/src/native/tests.rs, crates/blaze-fetch/src/tests.rs, crates/blaze-fetch/src/tests/local_step.rs, crates/blaze-fetch/src/tests/sim.rs, crates/blaze-http/src/driver/tests.rs, crates/blaze-http/src/tests.rs, crates/blaze-std/src/bridge.rs and crates/blaze-std/src/tests/forms.rs. gunzip callers are crates/bgit/src/remote_transport.rs and crates/blaze-std/src/bridge.rs. PlantedGzipDecoder::feed via GzipDecoder::feed is used by crates/blaze-fetch/src/unpack.rs and crates/blaze-http/src/gzip.rs."
-  ]
+  ],
+  "edition_2026_11_ready": true,
+  "edition_blockers": []
 }

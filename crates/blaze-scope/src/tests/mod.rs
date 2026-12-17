@@ -2,7 +2,7 @@
 //! the names records' one writer, over a whole world, crate by crate, given a tape its items
 //! pushed in a drawn order), the rule tests, and the records' tests.
 
-use std::cell::RefCell;
+use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::String;
 use std::vec::Vec;
@@ -98,6 +98,7 @@ mod names_groups_lazy_deps;
 mod names_groups_lazy_textual;
 mod name_rules;
 mod oracle;
+
 /// The reference solver's seam a solver core is compared through (oracle.rs).
 pub(crate) use oracle::{B, Imp, reference_imports, reference_world};
 mod per_crate;
@@ -119,6 +120,14 @@ mod scope_record;
 mod statement_origins;
 mod tests_record;
 mod waits_on;
+
+/// Convert test counters for reporting without losing the upper half of a large count.
+pub(crate) fn count_f64(count: u64) -> f64 {
+    use blaze_own::Int;
+
+    let high = (count >> 32).truncate_to::<u32>();
+    f64::from(high) * 4_294_967_296.0 + f64::from(count.truncate_to::<u32>())
+}
 
 pub(crate) type N = &'static str;
 

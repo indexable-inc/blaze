@@ -241,7 +241,7 @@ pub fn id(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }
 
     // Positive: `extern crate proc_macro;` resolves `proc_macro::TokenStream` cleanly.
     let pos = run(WITH_EXTERN);
-    let pos_ext = pos.graph().externs(crate::graph::CrateId(app as u32), crate::graph::RootAttrs { no_std: true, ..crate::graph::RootAttrs::default() });
+    let pos_ext = pos.graph().externs(crate::graph::CrateId(u32::try_from(app).expect("fixture fits u32")), crate::graph::RootAttrs { no_std: true, ..crate::graph::RootAttrs::default() });
     assert!(pos_ext.prelude.iter().all(|d| d.name != "proc_macro"), "proc_macro must NOT be in Externs::prelude");
     assert!(pos_ext.deps.iter().any(|d| d.name == "proc_macro" && d.krate.index() == target_pm), "proc_macro must be in Externs::deps");
     assert_eq!(imported(&pos, app), Some(target_pm), "`extern crate proc_macro;` resolves `proc_macro::TokenStream` to target `proc_macro`");

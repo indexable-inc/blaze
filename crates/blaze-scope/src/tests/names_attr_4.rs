@@ -21,7 +21,7 @@ use crate::resolve::{CrateInput, CrateNames, aligned};
 use crate::task::{MacroBody, Serial};
 use crate::{CallShape, ScopeError, Unresolved};
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 /// The attribute calls of `names`' root named `path`, by call.
 fn attr_calls(names: &CrateNames<'_>, path: &str) -> Vec<ItemKey> {

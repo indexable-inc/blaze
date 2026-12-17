@@ -8,6 +8,7 @@
 //! reader must refuse it as stale. Planted: an impl row dropped, a member list cut by one (in
 //! the encoder), a text's digest not checked (in the reader); each must be caught.
 
+use blaze_own::blaze_int::idx;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -30,7 +31,7 @@ use crate::resolve::{At, CrateInput, CrateNames, Names, RecordHost, aligned, res
 use crate::surface::BlockScopes;
 use crate::task::{Par, Serial};
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 const CRATES: [&str; 4] = ["k0", "k1", "k2", "k3"];
 
 /// What every drawn crate has: one struct, one trait with a member of each kind.
@@ -135,7 +136,7 @@ impl LoadItems<'static> for Loaded {
     }
 
     fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _: blaze_id::ContentId, edition: blaze_surface::Edition, blaze: Option<edition::BlazeEdition>, alloc: blaze_own::Bump<'static>) -> Result<Option<CurrentFile<'static>>, ItemsRecordError> {
-        let Some(file) = self.names.get(krate).and_then(|names| names.files.get(index as usize)) else { return Ok(None) };
+        let Some(file) = self.names.get(krate).and_then(|names| names.files.get(idx(index))) else { return Ok(None) };
         assert_eq!(file.package, path);
         if let Some((k, p, text)) = self.changed {
             if k == krate && p == file.path {
@@ -185,18 +186,19 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
         // Question 19: every text, whole.
         same(n.files.len(), r.files(), &format!("`{c}`'s files"))?;
         for (i, f) in n.files.iter().enumerate() {
-            let row = rec(r.file_surface(i as u32), "a file row")?.ok_or_else(|| differs(format!("`{c}` file {i}: no row")))?;
+            let i = u32::try_from(i).expect("fixture file index");
+            let row = rec(r.file_surface(i), "a file row")?.ok_or_else(|| differs(format!("`{c}` file {i}: no row")))?;
             let digest = blaze_id::ContentId::of("blaze v2 vfs file 1", f.text.as_bytes());
             same((f.package, f.shown, f.outline.surface()), (row.path, row.shown, row.surface), &format!("`{c}` file {i}'s surface"))?;
-            let now = rec(read.whole(k, At::File(i as u32)), "a file's text")?;
+            let now = rec(read.whole(k, At::File(i)), "a file's text")?;
             same((digest, f.text.len()), (blaze_id::ContentId::of("blaze v2 vfs file 1", now.as_bytes()), now.len()), &format!("`{c}` file {i}"))?;
-            same(f.text, rec(read.whole(k, At::File(i as u32)), "a file's text")?, &format!("`{c}` file {i}'s text"))?;
+            same(f.text, rec(read.whole(k, At::File(i)), "a file's text")?, &format!("`{c}` file {i}'s text"))?;
         }
         let mut made = 0;
         for (call, e) in crate::resolve::by_item_key(&n.expansions, n.files.allocator()) {
             let Some(m) = e.made else { continue };
             made += 1;
-            same(Some(m.text.len()), r.expansion(*call).map(|x| x.len as usize), &format!("`{c}`: the expansion of {call:?}"))?;
+            same(Some(m.text.len()), r.expansion(*call).map(|x| idx(x.len)), &format!("`{c}`: the expansion of {call:?}"))?;
             same(m.text, rec(read.whole(k, At::Expansion(*call)), "an expansion's text")?, &format!("`{c}`: the text of the expansion of {call:?}"))?;
         }
         same(made, r.expansions(), &format!("`{c}`'s expansions"))?;
@@ -289,7 +291,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
             }
             let item = rec(read.item(row.key), "an impl's item")?;
             if let Some(item) = item {
-                same(Some(i as u32), item.impl_row, &format!("{what}: the item row's impl row"))?;
+                same(Some(u32::try_from(i).expect("fixture fits u32")), item.impl_row, &format!("{what}: the item row's impl row"))?;
             }
             let sort = (row.trait_path.unwrap_or(""), row.module, row.key);
             if before.map_or(false, |b| (b.0.as_bytes(), b.1, b.2) > (sort.0.as_bytes(), sort.1, sort.2)) {
@@ -346,15 +348,16 @@ fn stale(tape: &Tape, records: &[&'static [u8]], all: &[&'static CrateNames<'sta
     let n = all[k];
     let file = tape.index(n.files.len(), "changed file");
     let f = n.files[file];
+    let file = u32::try_from(file).expect("fixture file index");
     // A new outline entry changes the file's surface and must refuse the old names record.
     let now = leak(format!("{}\nfn added_after_solve() {{}}\n", f.text));
     let read = RecordItems::new(keys, Loaded { records: records.to_vec(), names: all.to_vec(), changed: Some((k, f.path, now)) }, bump);
-    let mut items: Vec<ItemKey> = n.tables.texts.iter().filter(|(_, t)| t.1 == At::File(file as u32)).map(|(key, _)| *key).collect();
+    let mut items: Vec<ItemKey> = n.tables.texts.iter().filter(|(_, t)| t.1 == At::File(file)).map(|(key, _)| *key).collect();
     items.sort_unstable();
     let Some(&item) = items.first() else { return Ok(()) };
     for round in 0..2 {
         match read.item_text(item) {
-            Err(ItemsRecordError::Stale { file: Some(at), saw, found, .. }) if at == file as u32 && saw == f.outline.surface() && found != f.outline.surface() => {}
+            Err(ItemsRecordError::Stale { file: Some(at), saw, found, .. }) if at == file && saw == f.outline.surface() && found != f.outline.surface() => {}
             Ok(text) => return Err(Broke::Oracle(format!("a changed file was read through the stale record (ask {round}): `{}` gave {text:?}", f.path))),
             Err(e) => return Err(Broke::Oracle(format!("a changed file was read through the stale record (ask {round}): not refused as stale but as {e:?}"))),
         }
@@ -818,7 +821,7 @@ fn after() -> u8 { let x = value!(); x }
             assert_eq!(scope.mark(body), Some(len));
             let cut = record.scope(c.root).expect("root").mark(body);
             assert_eq!(cut, Some(len));
-            let expected = scope.textual[len as usize - 1].def;
+            let expected = scope.textual[idx(len) - 1].def;
             assert_eq!(names.macro_at_cut(c.root, plain, cut, alloc).expect("solved").def.key, expected);
             assert_eq!(crate::names::body_macro_path(&record, c.root, cut, plain, alloc).expect("record").def.key, expected);
         }
@@ -873,7 +876,7 @@ write_body!();
     let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
     let items_bytes = encode(c, alloc).expect("encode ItemsRecord");
     let items_rec = ItemsRecord::open_with_files(aligned(&items_bytes, bump), alloc, move |index, _, _, _, _| {
-        let Some(file) = c.files.get(index as usize) else { return Ok(None) };
+        let Some(file) = c.files.get(idx(index)) else { return Ok(None) };
         CurrentFile::from_outline(index, file.text, &file.outline, bump).map(Some)
     }).expect("open ItemsRecord");
     let Inventory::Complete(inventory) = c.code_unit(alloc) else { panic!("held file and expansion bodies") };

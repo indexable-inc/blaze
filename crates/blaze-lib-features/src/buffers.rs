@@ -16,7 +16,7 @@ impl<'t, 'a> FeatureNames<'t, 'a> {
     }
 
     pub(crate) fn exclude(&mut self, declared: &Self) {
-        self.0.retain_mut(|name| declared.binary_search(name).is_err());
+        self.0.retain_mut(|name| declared.as_slice().binary_search(name).is_err());
     }
 
     pub fn as_slice(&self) -> &[&'t str] {
@@ -32,14 +32,6 @@ impl<'t, 'a> FeatureNames<'t, 'a> {
 impl Drop for FeatureNames<'_, '_> {
     fn drop(&mut self) {
         with alloc = self.1 { self.0.clear_and_free(); }
-    }
-}
-
-impl<'t> Deref for FeatureNames<'t, '_> {
-    type Target = [&'t str];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
     }
 }
 

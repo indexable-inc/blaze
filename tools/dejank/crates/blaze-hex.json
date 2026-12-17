@@ -1,9 +1,21 @@
 {
   "crate": "blaze-hex",
+  "edition_2026_11_ready": true,
+  "edition_blockers": [],
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
   "fixed": [
+    {
+      "lane": "H439",
+      "severity": "P2",
+      "summary": "Removed test std imports and numeric casts.",
+      "mechanism": "Use bounded arrays, Blaze strings, core formatting and checked integer conversions. Static review found only compile-time array size assertions in production and no build script, integration tests or external normal dependencies.",
+      "files": [
+        "crates/blaze-hex/src/lib.rs",
+        "crates/blaze-hex/src/tests.rs"
+      ]
+    },
     {
       "pr": 4066,
       "lane": "H188",

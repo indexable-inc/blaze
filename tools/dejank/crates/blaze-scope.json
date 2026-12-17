@@ -1,6 +1,13 @@
 {
   "crate": "blaze-scope",
   "status": "dirty",
+  "edition_2026_11_ready": false,
+  "edition_blockers": [
+    "Unit tests depend on std collections, allocations, formatting, filesystem access, Instant, thread_local!, threads, mutexes and unwind handling. The package also has a tests/ directory.",
+    "ItemRow fields are read through Deref at blaze-ladder/src/front2/item_shown.rs:205. SourceFile and ExpansionText expose text at blaze-ladder/src/front2/source.rs:845,908. ModuleChains and ModuleChain supply get and iter at blaze-bootstrap/src/scope.rs:282.",
+    "GuardedVec supplies slice methods at blaze-ladder/src/front2/body_host.rs:336. Guarded and GuardedVec also use DerefMut throughout the solver.",
+    "Unsafe operations include Guarded::drop, NamesRecord decoding and Send/Sync implementations in resolve.rs and crate_env.rs. Production indexing includes CrateGraph::get and Names::krate."
+  ],
   "wave": 4,
   "last_pr": 4122,
   "fixed": [
@@ -527,6 +534,7 @@
     "notes": "H172 moved the library feature walk into blaze-lib-features. Scope adapts SourceTexts and Cfg and retains its existing scanner methods and listing types."
   },
   "conclusions": [
+    "H439 static review found only fixture and documentation macro_rules! text. Removed numeric casts throughout src, moved test durations, atomics and formatting traits to core, handed one-group solve tables to the bump instead of mem::forget, and wired ExpandCx::blaze_edition on Watched, ParHost, and Host (honoring StdIs::blaze_edition and .bl files) for the blaze-2026.11+ macro ban. ParExpansionCx carries the edition into workers, Watched preserves it across build-script overlays, and both kept lookups check macro eligibility before reuse. No build.rs or external normal dependencies.",
     "H408 supersedes earlier compression notes. Scope now writes via ZstdEncoder::compress_to. ScratchBump::decode retains blaze_zstd::decompress_in for Vec::into_bump_slice. The other callers are crates/blaze-fetch/src/native.rs:329, crates/blaze-pack/src/pack.rs:956, crates/blaze-git/src/slab.rs:596, crates/blaze-cli/src/store/record_codec.rs:363 via bstd::zstd and crates/blaze-std/src/tests/forms.rs:599 via crate::zstd.",
     "H408 found no external CrateGraph::wave callers. CrateGraph::get remains indexed for crates/blaze-scope/examples/crates.rs:1167 and externs. Source fixtures still contain Rust macro syntax and test-only std vectors. Production frame containers are gone. Static review only.",
     "Unit key collisions, trait glob visibility, and record/scanner P0s were closed in H9 (#3876).",

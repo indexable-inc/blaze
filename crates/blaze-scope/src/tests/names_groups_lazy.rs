@@ -23,7 +23,7 @@ use crate::graph::Sysroot;
 use crate::task::{Par, Serial};
 use crate::NameGroup;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 const MODULES: usize = 500;
 
 /// The serial crate solve of the members named alone, their groups asked for.

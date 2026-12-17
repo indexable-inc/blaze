@@ -19,7 +19,7 @@
 use core::fmt;
 
 use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
-use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
+use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Planted, Plants, Tape, check, controls};
 
 use crate::{
     At, Bzip2Error, Bzip2Plant, DecoderOpts, Limits, PlantedDecoder, Status, Why, crc32_msb, decode::BLOCK_MAGIC,
@@ -375,13 +375,35 @@ impl fmt::Display for TripBroken {
     }
 }
 
-blaze_sim::plants! {
-    /// The bugs planted in the round trip, each with the invariant that must catch it.
-    enum TripPlant breaks TripBroken {
-        /// The decoder as it is.
-        None,
-        /// The move-to-front list kept for index 1: other bytes, which the block's CRC refuses.
-        MtfOneKept => TripBroken::Refused { why: Why::BlockCrc { .. }, .. } | TripBroken::Differs { .. },
+/// The bugs planted in the round trip, each with the invariant that must catch it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TripPlant {
+    /// The decoder as it is.
+    None,
+    /// The move-to-front list kept for index 1: other bytes, which the block's CRC refuses.
+    MtfOneKept,
+}
+
+impl Plants for TripPlant {}
+
+impl Plant<TripBroken> for TripPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::MtfOneKept];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::MtfOneKept => "MtfOneKept",
+        }
+    }
+
+    fn breaks(self) -> Expect<TripBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::MtfOneKept => Expect::new("wrong bytes or invalid block CRC", |broken| {
+                matches!(broken, TripBroken::Refused { why: Why::BlockCrc { .. }, .. } | TripBroken::Differs { .. })
+            }),
+        }
     }
 }
 
@@ -522,11 +544,33 @@ impl fmt::Display for BombBroken {
     }
 }
 
-blaze_sim::plants! {
-    enum BombPlant breaks BombBroken {
-        None,
-        /// The output is never held to the bound.
-        OutputUnbounded => BombBroken::NotRefused { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BombPlant {
+    None,
+    /// The output is never held to the bound.
+    OutputUnbounded,
+}
+
+impl Plants for BombPlant {}
+
+impl Plant<BombBroken> for BombPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::OutputUnbounded];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::OutputUnbounded => "OutputUnbounded",
+        }
+    }
+
+    fn breaks(self) -> Expect<BombBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::OutputUnbounded => Expect::new("BombBroken::NotRefused { .. }", |broken| {
+                matches!(broken, BombBroken::NotRefused { .. })
+            }),
+        }
     }
 }
 
@@ -578,11 +622,33 @@ impl fmt::Display for CrcBroken {
     }
 }
 
-blaze_sim::plants! {
-    enum CrcPlant breaks CrcBroken {
-        None,
-        /// The block's CRC is never compared.
-        BlockCrcUnchecked => CrcBroken::Accepted,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CrcPlant {
+    None,
+    /// The block's CRC is never compared.
+    BlockCrcUnchecked,
+}
+
+impl Plants for CrcPlant {}
+
+impl Plant<CrcBroken> for CrcPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::BlockCrcUnchecked];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::BlockCrcUnchecked => "BlockCrcUnchecked",
+        }
+    }
+
+    fn breaks(self) -> Expect<CrcBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::BlockCrcUnchecked => Expect::new("CrcBroken::Accepted", |broken| {
+                matches!(broken, CrcBroken::Accepted)
+            }),
+        }
     }
 }
 

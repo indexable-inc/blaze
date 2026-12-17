@@ -26,7 +26,7 @@ use crate::names_record::{LoadNames, RecordNames, encode};
 use crate::resolve::{CrateInput, CrateNames, Names, aligned};
 use crate::task::Serial;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const WAIT: core::time::Duration = core::time::Duration::from_secs(60);
 
 const CORE: &str = "#![no_core]
 pub mod option { pub enum Option { None } }

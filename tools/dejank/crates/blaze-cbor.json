@@ -80,6 +80,15 @@
         "crates/blaze-cbor/src/value.rs",
         "crates/blaze-cbor/src/write.rs"
       ]
+    },
+    {
+      "lane": "H439",
+      "summary": "Remove test-only std and imported user macros from CBOR.",
+      "mechanism": "Build RFC vectors with ToValue, return typed round-trip failures and implement Plant and Point directly. The million-level case runs on the test runner stack without the old 64 KiB thread limit. Static review only.",
+      "files": [
+        "crates/blaze-cbor/src/lib.rs",
+        "crates/blaze-cbor/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -100,5 +109,7 @@
     "H408 retained to_vec_in returning Vec<u8, B> for crates/blaze-ctx/src/tree.rs and crates/blaze-ctx/src/tests.rs, crates/blaze-report/src/tests.rs, crates/blaze-state/src/diff.rs and crates/blaze-state/src/root.rs, and crates/blaze-std/src/tests/forms.rs. read_in constructs the existing Value::Bytes(Vec<u8, A>) payload from crates/blaze-data/src/value.rs.",
     "H408 retained Vec writers called from crates/blaze-std/src/guest.rs and crates/blaze-std/src/hosting.rs (array, uint, text, bytes), crates/blaze-std/src/tests/hold.rs (array, uint), crates/blaze-std/src/telemetry/encode.rs (array, boolean, null, text, uint), crates/blaze-std/src/telemetry/rpc.rs (array, boolean, int, null, text, uint), and crates/blaze-std/src/telemetry/sampler.rs (array, null, text, uint). crates/blaze-std/src/lib.rs re-exports blaze_cbor::* through bstd::cbor, used by crates/blaze-cli/src/journal_wire/helper.rs (array, uint, bytes, text).",
     "H408 crates/harness/harness-proto/src/cbor.rs uses write::{null, boolean, int, float, text, bytes, array, map} with legacy Vec. Its write_into reference is documentation only. No local macro_rules! definitions. Output growth in these legacy calls and scratch allocations in blaze_data::Walk remain infallible."
-  ]
+  ],
+  "edition_2026_11_ready": true,
+  "edition_blockers": []
 }

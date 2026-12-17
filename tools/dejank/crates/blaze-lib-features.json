@@ -1,9 +1,23 @@
 {
   "crate": "blaze-lib-features",
+  "edition_2026_11_ready": false,
+  "edition_blockers": [
+    "GuardedString Deref supplies str::strip_prefix in crates/blaze-scope/src/include_place.rs and coerces &place.path to &str in crates/blaze-ladder/src/front2/body_left.rs (file_body_left_includes)."
+  ],
   "status": "clean",
   "wave": 4,
   "last_pr": 4122,
   "fixed": [
+    {
+      "lane": "H439",
+      "summary": "Removed FeatureNames Deref, replaced token history indexing with tuple fields and replaced the plants! invocation with explicit lexer test controls.",
+      "mechanism": "Use as_slice for binary search. Static review confirmed blaze-scope transfers feature lists via into_parts and macro_rules! appears only in comments and scanner fixtures.",
+      "files": [
+        "crates/blaze-lib-features/src/buffers.rs",
+        "crates/blaze-lib-features/src/jump_tests.rs",
+        "crates/blaze-lib-features/src/lib.rs"
+      ]
+    },
     {
       "pr": 4052,
       "lane": "H191",

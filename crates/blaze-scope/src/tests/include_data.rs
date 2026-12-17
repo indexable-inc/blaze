@@ -5,6 +5,7 @@
 //! read every include as a module file; blaze-cli names.rs then wanted the `Surface` of a JSON
 //! file and stopped (`Unlisted`: tempo's `crates/node/tests/assets/test-genesis.json`).
 
+use blaze_own::blaze_int::idx;
 use std::string::String;
 use std::sync::Mutex;
 use std::vec::Vec;
@@ -276,7 +277,7 @@ fn repeated_includes_distinguish_items_and_preserve_nested_call_coordinates() {
         let key = names.item_at(names.root(0), Namespace::Values, path, bump.alloc()).unwrap().def.key;
         let place = names.place(key).unwrap();
         let At::File(file) = place.at else { panic!("expected an external file for {module}::child::f") };
-        assert_eq!(solved.files[file as usize].path, CHILD_PATH);
+        assert_eq!(solved.files[idx(file)].path, CHILD_PATH);
         assert_eq!(names.key_at(place.krate, place.at, place.item), Some(key));
         (key, place)
     });
@@ -336,7 +337,7 @@ fn nested_includes_follow_the_writing_file_across_package_boundaries() {
         for (path, spelling) in [(deep, r#"include!("expr/start.in")"#), (start, r#"include!("next.in")"#)] {
             let offset = byte_of(path, spelling);
             let src = solved.tables.calls.values().find(|src| {
-                src.name == "include" && src.loc.offset == offset && solved.files[src.loc.file as usize].path == path
+                src.name == "include" && src.loc.offset == offset && solved.files[idx(src.loc.file)].path == path
             }).unwrap_or_else(|| panic!("missing call in {path} at {offset}"));
             let crate::nested_input::CallTokens::Expansion(input) = src.tokens else {
                 panic!("lost include tokens in {path} at {offset}");
@@ -350,7 +351,7 @@ fn nested_includes_follow_the_writing_file_across_package_boundaries() {
             assert!((0..column.len()).any(|i| column.mark(i).is_some()), "lost block marks in {path}");
         }
         let (&probe, src) = solved.tables.calls.iter().find(|(_, src)| src.name == "probe").unwrap();
-        assert_eq!(solved.files[src.loc.file as usize].path, inc);
+        assert_eq!(solved.files[idx(src.loc.file)].path, inc);
         let at = src.place.unwrap().text.unwrap();
         let At::Expansion(owner) = at else { panic!("probe! was written by include!") };
         assert_eq!(solved.expansions[&owner].made.unwrap().text, INC);

@@ -1,5 +1,7 @@
 {
   "crate": "blaze-glob",
+  "edition_2026_11_ready": true,
+  "edition_blockers": [],
   "status": "clean",
   "wave": 4,
   "last_pr": 4066,
@@ -89,6 +91,7 @@
     "notes": "Self-contained #![no_std] glob matcher and path-glob engine; zero P0/P1 issues remain after H43 (#3925) and H92 (#3947) (only P2 v1 tape fixture refresh queued for unified test pass)."
   },
   "conclusions": [
+    "H439 static review. Replaced host paths and IO errors with sorted borrowed Tree fixtures and a local error enum. Tests use blaze_sim::Root, FixedString, guarded cap::String and kept::File directly. No std imports, user macros, casts, unsafe, Deref implementations, build script, external tests or third-party dependencies. No builds or tests run.",
     "Recursive wildcard collapse, linear-time bracket-class parsing, and iterative worklist literal-path expansion are fixed by construction (#3925, #3947).",
     "Legacy v1 crates/blaze-glob/sim-kept.tapes fixture needs v4 PRIMITIVES refresh during the unified test pass (tracked as P2 in open, matching tools/dejank/crates/blaze-sim.json).",
     "Wave-3 H188 audit eliminated overlapping globstar blowup and quadratic suffix scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",

@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn the_once_derived_domain_gives_the_same_key() {
         for (ns, name) in [(Namespace::Types, "Vec"), (Namespace::Values, ""), (Namespace::Macros, "println"), (Namespace::Types, "a\u{e9}b")] {
-            let fresh: ContentId = Hasher::new(CELL_DOMAIN).update(&[ns as u8]).part(name.as_bytes()).finish();
+            let fresh: ContentId = Hasher::new(CELL_DOMAIN).update(&[ns.byte()]).part(name.as_bytes()).finish();
             assert_eq!(&cell_key(ns, name).0[..], &fresh.0[..16], "the once-derived domain differs for {name:?}");
         }
     }
