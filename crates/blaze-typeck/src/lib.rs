@@ -94,7 +94,7 @@ pub mod fixture;
 #[cfg(test)]
 mod toy;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 pub(crate) use blaze_own::blaze_int::idx as u32_to_usize;
 
 fn table_index(n: usize) -> Result<u32, CheckError> {
@@ -112,6 +112,26 @@ fn scratch_vec<'a, T>(
 ) -> blaze_own::LinearGuard<blaze_own::cap::Vec<T>, impl FnOnce(blaze_own::cap::Vec<T>) + 'a> {
     use blaze_own::DropWith;
     blaze_own::LinearGuard::new(blaze_own::cap::Vec::<T>::new(), move |v| v.drop_with(alloc))
+}
+
+/// Keep the outer buffer and each row's owned allocations under one cleanup.
+fn guard_nested_vec<'a, T: blaze_own::DropWith<Alloc<'a>>>(
+    #[blaze::consumes] rows: blaze_own::cap::Vec<T>,
+    alloc: Alloc<'a>,
+) -> blaze_own::LinearGuard<blaze_own::cap::Vec<T>, impl FnOnce(blaze_own::cap::Vec<T>) + 'a> {
+    blaze_own::LinearGuard::new(rows, move |rows| rows.drop_with_alloc_elems(alloc))
+}
+
+/// An unsuccessful push leaves ownership of the row with the caller.
+fn push_linear<'a, T: blaze_own::DropWith<Alloc<'a>>>(
+    rows: &mut blaze_own::cap::Vec<T>,
+    #[blaze::consumes] row: T,
+    alloc: Alloc<'a>,
+) -> Result<(), CheckError> {
+    with alloc = alloc { rows.try_push(row) }.map_err(|r| {
+        r.value.drop_with(alloc);
+        error::table_alloc(r.why)
+    })
 }
 
 pub use infer::{InferCtx, InferCtxIn, InferScratch, InferSnapshot};
@@ -196,9 +216,9 @@ pub use rules::dispatch::{ActiveLintMask, TypedLintFinding};
 pub use blaze_lint_defs::{Level as TypedLintLevel, LintId as TypedLintId};
 
 #[cfg(feature = "typed-lints")]
-type LintRunOpt<'s, 'a> = Option<rules::dispatch::LintRun<'s, 'a>>;
+type LintRunOpt<'s> = Option<rules::dispatch::LintRun<'s>>;
 #[cfg(not(feature = "typed-lints"))]
-type LintRunOpt<'s, 'a> = Option<core::marker::PhantomData<(&'s (), &'a ())>>;
+type LintRunOpt<'s> = Option<core::marker::PhantomData<&'s ()>>;
 
 /// What a check gives: the record, or the questions it needed and the world could not answer.
 pub enum Outcome<'a> {
@@ -210,28 +230,26 @@ pub enum Outcome<'a> {
 
 impl Checked<'_> {
     /// Lowers this checked body directly to structural Stage A ownership AIR.
-    pub fn emit_borrow_air<A, F>(
+    pub fn emit_borrow_air<'m, F>(
         &self,
         body: &BodyView<'_>,
         facts: &F,
-        alloc: A,
-    ) -> Result<borrow_air::EmittedBorrowAir<A>, blaze_flow::flow::FlowError>
+        alloc: Alloc<'m>,
+    ) -> Result<zir::Guarded<'m, borrow_air::EmittedBorrowAir<'m>>, borrow_air::BorrowAirError>
     where
-        A: core::alloc::Allocator + Copy,
         F: borrow_air::Facts,
     {
-        borrow_air::emit_structural_air(body, self, facts, alloc)
+        with alloc = alloc { borrow_air::emit_structural_air(body, self, facts) }
     }
 
     /// Lowers the checked body and consumes the checked record.
-    pub fn into_borrow_air<A, F>(
+    pub fn into_borrow_air<'m, F>(
         self,
         body: &BodyView<'_>,
         facts: &F,
-        alloc: A,
-    ) -> Result<borrow_air::EmittedBorrowAir<A>, blaze_flow::flow::FlowError>
+        alloc: Alloc<'m>,
+    ) -> Result<zir::Guarded<'m, borrow_air::EmittedBorrowAir<'m>>, borrow_air::BorrowAirError>
     where
-        A: core::alloc::Allocator + Copy,
         F: borrow_air::Facts,
     {
         let emitted = self.emit_borrow_air(body, facts, alloc);
@@ -294,7 +312,7 @@ pub fn check_logged<'a, 'w, W: World, C: TypeCtx>(
     hints: &Needs<'_>,
     clock: &'w dyn Clock,
     alloc: Alloc<'a>,
-) -> Result<(Outcome<'a>, AskLog<'a>), CheckError> {
+) -> Result<(Outcome<'a>, crate::zir::Guarded<'a, AskLog>), CheckError> {
     let reads = Reads::logged_in(world, clock, alloc);
     let (o, log) = run(body, reads, ty, hints, Plant::None, stalled::Interior::Gap, alloc)?;
     let log = log.ok_or(CheckError::Malformed(Malformed::HoleInAnswer))?;
@@ -332,13 +350,14 @@ fn run<'a, 'w, W: World, C: TypeCtx>(
     plant: Plant,
     interior: stalled::Interior,
     alloc: Alloc<'a>,
-) -> Result<(Outcome<'a>, Option<AskLog<'a>>), CheckError> {
+) -> Result<(Outcome<'a>, Option<crate::zir::Guarded<'a, AskLog>>), CheckError> {
     run_with_lints(body, reads, ty, hints, plant, interior, None, alloc)
 }
 
 /// Checks one body and returns the late lint findings separately from the checked record.
 /// `source`, when available, starts at the same item origin as the body's ranges.
 /// A check that needs outside facts returns no findings until it finishes.
+/// Release the returned findings with `drop_with(alloc)`.
 #[cfg(feature = "typed-lints")]
 pub fn check_with_typed_lints<'a, W: World, C: TypeCtx>(
     body: &BodyView<'_>,
@@ -348,8 +367,8 @@ pub fn check_with_typed_lints<'a, W: World, C: TypeCtx>(
     active: ActiveLintMask,
     source: Option<&str>,
     alloc: Alloc<'a>,
-) -> Result<(Outcome<'a>, Vec<TypedLintFinding, Alloc<'a>>), CheckError> {
-    let mut findings = Vec::new_in(alloc);
+) -> Result<(Outcome<'a>, blaze_own::cap::Vec<TypedLintFinding>), CheckError> {
+    let mut findings = scratch_vec(alloc);
     let lints = rules::dispatch::LintRun { active, source, findings: &mut findings };
     let reads = Reads::new_in(world, alloc);
     let (outcome, _) = run_with_lints(
@@ -358,7 +377,7 @@ pub fn check_with_typed_lints<'a, W: World, C: TypeCtx>(
     if matches!(&outcome, Outcome::Need(_)) {
         findings.clear();
     }
-    Ok((outcome, findings))
+    Ok((outcome, blaze_own::LinearGuard::dismiss(findings)))
 }
 
 fn run_with_lints<'a, 'w, W: World, C: TypeCtx>(
@@ -368,9 +387,9 @@ fn run_with_lints<'a, 'w, W: World, C: TypeCtx>(
     hints: &Needs<'_>,
     plant: Plant,
     interior: stalled::Interior,
-    lints: LintRunOpt<'_, 'a>,
+    lints: LintRunOpt<'_>,
     alloc: Alloc<'a>,
-) -> Result<(Outcome<'a>, Option<AskLog<'a>>), CheckError> {
+) -> Result<(Outcome<'a>, Option<crate::zir::Guarded<'a, AskLog>>), CheckError> {
     if hints.questions.is_empty() {
         // A body with no record: one round of syntactic prefetches before the walk.
         reads.prefetch_syntactic(body, alloc);
@@ -424,7 +443,8 @@ fn machine_boxed<'b, 'w, 'c, 'a, W: World, C: TypeCtx>(
     plant: Plant,
     alloc: Alloc<'a>,
 ) -> Result<blaze_own::Box<Machine<'b, 'w, 'c, 'a, W, C>, Alloc<'a>>, CheckError> {
-    Ok(blaze_own::Box::new_in(Machine::new_in(body, reads, ty, plant, alloc)?, alloc))
+    blaze_own::Box::try_new_in(Machine::new_in(body, reads, ty, plant, alloc)?, alloc)
+        .map_err(|r| error::table_alloc(r.why))
 }
 
 /// [`Machine::writeback`] of a boxed machine, moved out in this frame, not [`run`]'s.
@@ -456,7 +476,7 @@ pub(crate) fn check_hole_plant<'a, W: World, C: TypeCtx>(
 /// The walk and the end sequence (typeck.md, "The walk: a work stack in rustc's order").
 fn walk<'a, W: World, C: TypeCtx>(
     m: &mut Machine<'_, '_, '_, 'a, W, C>,
-    lints: LintRunOpt<'_, 'a>,
+    lints: LintRunOpt<'_>,
 ) -> Result<(), Stop> {
     let output = m.start_body()?;
     m.run()?;

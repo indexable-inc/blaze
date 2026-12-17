@@ -4,6 +4,7 @@
 //! It is owned by the FactCache row whose ordered columns it indexes. It
 //! never reads a header, changes a read witness or outlives those columns.
 
+use crate::error::{CheckError, table_alloc};
 use blaze_own::blaze_int::idx;
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, Vec};
@@ -165,6 +166,10 @@ impl Iterator for Candidates<'_> {
 }
 
 impl<'a> ImplTree<'a> {
+    pub(crate) fn alloc(&self) -> Alloc<'a> {
+        self.alloc
+    }
+
     /// First branch. The returned row borrows the world's exact bucket.
     /// A second-branch fingerprint tree cannot see the other bucket.
     fn ground_row<'w, W: World>(
@@ -187,7 +192,7 @@ impl<'a> ImplTree<'a> {
         (idx(slot >> 6), 1u64 << (slot & 63))
     }
 
-    fn from_sorted(rows: &[(u32, u32)], lane: usize, alloc: Alloc<'a>) -> Self {
+    fn from_sorted(rows: &[(u32, u32)], lane: usize, alloc: Alloc<'a>) -> Result<Self, CheckError> {
         let (blankets, rigid) = rows.split_at(rows.partition_point(|row| row.0 == 0));
         // Count first so no allocation grows or retains spare capacity.
         let runs = || {
@@ -223,40 +228,40 @@ impl<'a> ImplTree<'a> {
         let mut tree = empty();
         // An empty index delegates to the full scan. Never truncate a tagged offset.
         if words > idx(POSTING) {
-            return tree;
+            return Ok(tree);
         }
         with alloc = alloc {
-            tree.keys.reserve_exact(keys);
-            tree.entries.reserve_exact(keys);
-            tree.postings.reserve_exact(words);
-            tree.wildcards.reserve_exact(blankets.len());
+            tree.keys.try_reserve_exact(keys).map_err(table_alloc)?;
+            tree.entries.try_reserve_exact(keys).map_err(table_alloc)?;
+            tree.postings.try_reserve_exact(words).map_err(table_alloc)?;
+            tree.wildcards.try_reserve_exact(blankets.len()).map_err(table_alloc)?;
             for &(_, row) in blankets {
-                tree.wildcards.push(row);
+                tree.wildcards.try_push(row).map_err(|r| table_alloc(r.why))?;
             }
             for (key, first, run) in runs() {
                 let (word, flag) = Self::presence_bit(key);
                 let [lo, hi] = &mut tree.present_mask;
                 let mask = if word == 0 { lo } else { hi };
                 *mask |= flag;
-                tree.keys.push(key);
+                tree.keys.try_push(key).map_err(|r| table_alloc(r.why))?;
                 if inline(run) {
-                    tree.entries.push(first);
+                    tree.entries.try_push(first).map_err(|r| table_alloc(r.why))?;
                 } else {
                     let (Ok(at), Ok(count)) = (u32::try_from(tree.postings.len()), u32::try_from(run.len())) else {
-                        return empty();
+                        return Ok(empty());
                     };
-                    tree.entries.push(POSTING | at);
-                    tree.postings.push(count);
+                    tree.entries.try_push(POSTING | at).map_err(|r| table_alloc(r.why))?;
+                    tree.postings.try_push(count).map_err(|r| table_alloc(r.why))?;
                     for &(_, row) in run {
-                        tree.postings.push(row);
+                        tree.postings.try_push(row).map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
-            tree
+            Ok(tree)
         }
     }
 
-    pub(crate) fn compile(cols: Columns<'_>, alloc: Alloc<'a>) -> Self {
+    pub(crate) fn compile(cols: Columns<'_>, alloc: Alloc<'a>) -> Result<Self, CheckError> {
         // The index is optional. Above one million rows use the streaming
         // filter instead of reserving proportional scratch and posting buffers.
         const MAX_INDEX_ROWS: u32 = 1 << 20;
@@ -304,14 +309,14 @@ impl<'a> ImplTree<'a> {
             return Self::from_sorted(&[], lane, alloc);
         }
         let mut rows = crate::scratch_vec(alloc);
-        with alloc = alloc { rows.reserve_exact(len); }
+        with alloc = alloc { rows.try_reserve_exact(len) }.map_err(table_alloc)?;
         for i in 0..cols.len {
             let at = lane * stride + idx(i);
             let Some(bytes @ [first, ..]) = cols.bytes.get(at..) else {
                 return Self::from_sorted(&[], DEEP, alloc);
             };
             let key = if lane == DEEP { deep_key(bytes, stride) } else { u32::from(*first) };
-            with alloc = alloc { rows.push((key, i)); }
+            with alloc = alloc { rows.try_push((key, i)) }.map_err(|r| table_alloc(r.why))?;
         }
         // Ordinal is the tie-breaker, including within the wildcard run.
         rows.sort_unstable();
@@ -346,12 +351,12 @@ impl<'a> ImplTree<'a> {
         Some(Candidates { exact: self.exact(key), blanket: self.wildcards.as_slice() })
     }
 
-    pub(crate) fn filter(&self, goal: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) {
-        if !cols.valid_layout() {
-            return prefilter::filter(goal, cols, out);
-        }
-        let Some(rows) = self.candidates(goal) else {
-            return prefilter::filter(goal, cols, out);
+    pub(crate) fn filter(&self, goal: &Fingerprint, cols: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>) -> Result<(), CheckError> {
+        let Some(rows) = cols.valid_layout().then(|| self.candidates(goal)).flatten() else {
+            // The external SIMD filter appends each ordinal at most once.
+            out.try_reserve(idx(cols.len)).map_err(table_alloc)?;
+            prefilter::filter(goal, cols, out);
+            return Ok(());
         };
         // Check every remaining lane too. Hash collisions can only add work.
         for row in rows {
@@ -362,9 +367,10 @@ impl<'a> ImplTree<'a> {
                 let at = p * idx(cols.stride) + idx(row);
                 g == 0 || cols.bytes.get(at).map_or(true, |&b| b == 0 || b == g)
             }) {
-                out.push(row);
+                out.try_push(row).map_err(|r| table_alloc(r.why))?;
             }
         }
+        Ok(())
     }
 }
 
@@ -377,7 +383,7 @@ mod packed_tests {
     use blaze_own::testing::heap;
 
     #[test]
-    fn packed_candidates_match_source_order() -> Result<(), core::num::TryFromIntError> {
+    fn packed_candidates_match_source_order() -> Result<(), crate::CheckError> {
         let alloc = heap().alloc();
         for &heads in &[&[][..], &[0, 0], &[7], &[7, 7], &[0, 7, 9, 0, 7, 2, 0, 7, 0]] {
             let mut fps = Vec::new_in(alloc);
@@ -388,13 +394,13 @@ mod packed_tests {
             }
             let mut bytes = Vec::new_in(alloc);
             let stride = prefilter::columns_of(&fps, &mut bytes);
-            let cols = Columns { bytes: &bytes, stride, len: u32::try_from(heads.len())? };
-            let tree = ImplTree::compile(cols, alloc);
+            let cols = Columns { bytes: &bytes, stride, len: crate::table_index(heads.len())? };
+            let tree = ImplTree::compile(cols, alloc)?;
             for key in [0, 2, 7, 9, 11] {
                 let mut goal = [0; prefilter::WIDTH];
                 goal[DEEP..].fill(key);
                 let mut actual = Vec::new_in(alloc);
-                tree.filter(&goal, cols, &mut actual);
+                tree.filter(&goal, cols, &mut actual)?;
                 let expected = (0u32..).zip(heads).filter_map(|(i, &h)| {
                     (key == 0 || h == 0 || h == key).then_some(i)
                 });
@@ -405,12 +411,12 @@ mod packed_tests {
     }
 
     #[test]
-    fn inline_boundary_and_repeated_keys() {
+    fn inline_boundary_and_repeated_keys() -> Result<(), crate::CheckError> {
         let tree = ImplTree::from_sorted(
             &[(0, 1), (2, POSTING - 1), (3, POSTING), (4, 0), (4, u32::MAX)],
             0,
             heap().alloc(),
-        );
+        )?;
         assert_eq!(tree.keys.as_slice(), &[2, 3, 4]);
         assert_eq!(tree.entries.as_slice(), &[POSTING - 1, POSTING, POSTING | 2]);
         assert_eq!(tree.postings.as_slice(), &[1, POSTING, 2, 0, u32::MAX]);
@@ -418,6 +424,7 @@ mod packed_tests {
         assert_eq!(tree.exact(3), &[POSTING]);
         let mut goal = [0; prefilter::WIDTH];
         goal[0] = 4;
-        assert!(tree.candidates(&goal).unwrap().eq([0, 1, u32::MAX]));
+        assert!(tree.candidates(&goal).is_some_and(|rows| rows.eq([0, 1, u32::MAX])));
+        Ok(())
     }
 }

@@ -33,7 +33,6 @@
 //! replay includes the target and every object predicate. A foreign coroutine record can
 //! still contain a provisional witness when its defining body's flow lowering was refused.
 
-use blaze_own::{Alloc, Vec};
 
 use super::async_fn::Witness;
 use crate::diag::{At, Because, DiagCode, PendingDiag, PendingGoal, UnmetGoal};
@@ -172,8 +171,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// async block's `Future`, another body's `CoroutineOf`, or an opaque type (its hidden type
     /// is read by the solver, not here, and may be either).
     fn holds_fixed_interior(&mut self, t: Ty) -> Result<bool, Stop> {
-        let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-        work.push(t);
+        let mut work = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { work.try_push(t) }.map_err(|r| table_alloc(r.why))?;
         let mut remaining = crate::u32_to_usize(MOST_NODES);
         while let Some(x) = work.pop() {
             remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
@@ -192,7 +191,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let mut available = remaining.checked_sub(work.len()).ok_or(CheckError::Limit(Limit::Steps))?;
             if let Some((_, Some(env))) = self.closure_witness(v) {
                 available = available.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
-                work.push(env);
+                with alloc = self.alloc { work.try_push(env) }.map_err(|r| table_alloc(r.why))?;
             }
             self.bounded_ty_children(v, &mut work, available)?;
         }

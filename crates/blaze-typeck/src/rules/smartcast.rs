@@ -31,11 +31,11 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 use blaze_ty::lit_union::{LiteralAtom, LiteralUnionSet};
 
 use crate::body::{BinOp, Expr, Pat, UnOp};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, Mutbl, Name, PatId};
 use crate::machine::{Lower, Machine};
 use crate::ty::{Cause, Ty, TyView, TypeCtx};
@@ -170,6 +170,7 @@ impl PlaceEligibility {
 /// Typed reason why a requested smartcast narrowing was soundly refused.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum NarrowRefusal {
+    Allocation(crate::AllocationCause),
     InteriorMutability(InteriorMutKind),
     SharedMutableStatic,
     AliasedMutRef,
@@ -180,6 +181,7 @@ pub enum NarrowRefusal {
 impl fmt::Display for NarrowRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::Allocation(cause) => fmt::Display::fmt(&cause, f),
             Self::InteriorMutability(kind) => {
                 write!(f, "cannot smartcast through interior-mutable type `{kind}`")
             }
@@ -211,9 +213,10 @@ pub enum KillReason {
 
 /// Original declared type domain of a registered [`PlaceKey`].
 #[derive(Debug)]
+#[blaze::linear]
 pub enum PlaceDomain<'a, 's> {
     /// Structural union `A | B | C` (canonicalized member list, `len >= 2`).
-    Union(Vec<Ty, Alloc<'a>>),
+    Union(Vec<Ty>),
     /// `Option<inner_ty>`.
     Option { option_ty: Ty, inner_ty: Ty },
     /// `Result<ok_ty, err_ty>`.
@@ -224,17 +227,25 @@ pub enum PlaceDomain<'a, 's> {
     Other(Ty),
 }
 
+impl DropWith<Alloc<'_>> for PlaceDomain<'_, '_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        if let Self::Union(members) = self {
+            members.drop_with(alloc);
+        }
+    }
+}
+
 impl<'a, 's> PlaceDomain<'a, 's> {
     /// Constructs a structural union domain, deduplicating members in deterministic ascending order.
-    pub fn union(members: &[Ty], alloc: Alloc<'a>) -> Self {
-        let mut out = Vec::with_capacity_in(members.len().min(MAX_COND_STEPS), alloc);
-        out.extend_from_slice(members);
+    pub fn union(members: impl IntoIterator<Item = Ty>) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        let mut out = crate::scratch_vec::<Ty>(alloc);
+        out.try_extend_from_iter(members)?;
         out.sort_unstable();
         out.dedup();
         if let [only] = out.as_slice() {
-            Self::Other(*only)
+            Ok(Self::Other(*only))
         } else {
-            Self::Union(out)
+            Ok(Self::Union(LinearGuard::dismiss(out)))
         }
     }
 
@@ -288,11 +299,12 @@ impl<'a, 's> PlaceDomain<'a, 's> {
 
 /// Active narrowed static type/variant fact proven true for a [`PlaceKey`] at the current CFG point.
 #[derive(Debug)]
+#[blaze::linear]
 pub enum NarrowFact<'a, 's> {
     /// Narrowed to one concrete [`Ty`] (e.g. `User` from `User | NotFound | Timeout`).
     Exact(Ty),
     /// Narrowed to a residual structural union of 2+ remaining members (sorted, deduplicated).
-    UnionResidual(Vec<Ty, Alloc<'a>>),
+    UnionResidual(Vec<Ty>),
     /// `Option<T>` proven to hold `Some(inner_ty)`.
     OptionSome { option_ty: Ty, inner_ty: Ty },
     /// `Option<T>` proven to hold `None`.
@@ -307,15 +319,21 @@ pub enum NarrowFact<'a, 's> {
     Never,
 }
 
+impl DropWith<Alloc<'_>> for NarrowFact<'_, '_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        if let Self::UnionResidual(members) = self {
+            members.drop_with(alloc);
+        }
+    }
+}
+
 impl<'a, 's> NarrowFact<'a, 's> {
     /// Clones this fact into allocator `alloc`.
-    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> NarrowFact<'b, 's> {
-        match self {
+    pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> Result<NarrowFact<'b, 's>, AllocFailure> {
+        Ok(match self {
             Self::Exact(t) => NarrowFact::Exact(*t),
             Self::UnionResidual(members) => {
-                let mut out = Vec::with_capacity_in(members.len().min(MAX_COND_STEPS), alloc);
-                out.extend_from_slice(members.as_slice());
-                NarrowFact::UnionResidual(out)
+                NarrowFact::UnionResidual(with alloc = alloc { Vec::try_from_slice(members.as_slice()) }?)
             }
             Self::OptionSome { option_ty, inner_ty } => {
                 NarrowFact::OptionSome { option_ty: *option_ty, inner_ty: *inner_ty }
@@ -329,7 +347,7 @@ impl<'a, 's> NarrowFact<'a, 's> {
             }
             Self::LiteralUnion(set) => NarrowFact::LiteralUnion(set.clone_in(alloc)),
             Self::Never => NarrowFact::Never,
-        }
+        })
     }
 
     /// Returns the narrowed single type if this fact resolves to a concrete single type
@@ -440,39 +458,37 @@ pub enum CondNode<'s> {
 }
 
 /// Flat arena storing condition AST nodes without heap-per-node `Box` allocations.
-pub struct CondArena<'a, 's> {
-    nodes: Vec<CondNode<'s>, Alloc<'a>>,
+#[blaze::linear]
+pub struct CondArena<'s> {
+    nodes: blaze_own::cap::Vec<CondNode<'s>>,
 }
 
-impl<'a, 's> CondArena<'a, 's> {
-    /// Creates an empty condition arena backed by `alloc`.
+impl blaze_own::DropWith<Alloc<'_>> for CondArena<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        blaze_own::DropWith::drop_with(self.nodes, alloc);
+    }
+}
+
+impl<'s> CondArena<'s> {
     #[inline]
-    pub fn new_in(alloc: Alloc<'a>) -> Self {
-        Self { nodes: Vec::new_in(alloc) }
+    pub const fn new() -> Self {
+        Self { nodes: blaze_own::cap::Vec::new() }
     }
 
-    /// Pushes one [`CondNode`]. Beyond the budget the returned ID reads as unknown.
-    #[inline]
-    pub fn push(&mut self, node: CondNode<'s>) -> CondId {
-        // Reserve an out-of-range ID for conditions beyond the evaluation budget.
+    /// Store a node, refusing work beyond the evaluation budget.
+    pub fn push(&mut self, node: CondNode<'s>) -> Result<CondId, CheckError> using alloc: Alloc<'_> {
         if self.nodes.len() >= MAX_COND_STEPS {
-            return CondId(u32::MAX);
+            return Err(CheckError::Limit(Limit::Steps));
         }
-        let Ok(idx) = u32::try_from(self.nodes.len()) else {
-            return CondId(u32::MAX);
-        };
-        self.nodes.push(node);
-        CondId(idx)
+        let id = CondId(crate::table_index(self.nodes.len())?);
+        self.nodes.try_push(node).map_err(|r| crate::error::table_alloc(r.why))?;
+        Ok(id)
     }
 
-    /// Reads the [`CondNode`] at `id`, returning [`CondNode::Unknown`] if out of range.
+    /// Invalid references cannot establish a narrowing.
     #[inline]
     pub fn get(&self, id: CondId) -> CondNode<'s> {
-        usize::try_from(id.0)
-            .ok()
-            .and_then(|i| self.nodes.get(i))
-            .copied()
-            .unwrap_or(CondNode::Unknown)
+        self.nodes.get(crate::u32_to_usize(id.0)).copied().unwrap_or(CondNode::Unknown)
     }
 }
 
@@ -491,88 +507,105 @@ struct NarrowEntry<'a, 's> {
 
 /// Sparse map from [`PlaceKey`] to active [`NarrowFact`], allocated in the task arena.
 struct NarrowMap<'a, 's> {
-    entries: Vec<NarrowEntry<'a, 's>, Alloc<'a>>,
+    entries: Vec<NarrowEntry<'a, 's>>,
     alloc: Alloc<'a>,
+}
+
+impl Drop for NarrowMap<'_, '_> {
+    fn drop(&mut self) {
+        self.clear();
+        with alloc = self.alloc { self.entries.clear_and_free() }
+    }
 }
 
 impl<'a, 's> NarrowMap<'a, 's> {
     #[inline]
     fn new_in(alloc: Alloc<'a>) -> Self {
-        Self { entries: Vec::new_in(alloc), alloc }
+        Self { entries: Vec::new(), alloc }
     }
 
-    fn clone_in<'b>(&self, alloc: Alloc<'b>) -> NarrowMap<'b, 's> {
-        let mut entries = Vec::with_capacity_in(self.entries.len().min(MAX_COND_STEPS), alloc);
-        for entry in self.entries.iter() {
-            entries.push(NarrowEntry {
-                place: entry.place,
-                fact: entry.fact.clone_in(alloc),
-            });
+    fn clear(&mut self) {
+        while let Some(entry) = self.entries.pop() {
+            entry.fact.drop_with(self.alloc);
         }
-        NarrowMap { entries, alloc }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&NarrowEntry<'a, 's>) -> bool) {
+        let alloc = self.alloc;
+        self.entries.retain_mut(|entry| {
+            if keep(entry) {
+                return true;
+            }
+            core::mem::replace(&mut entry.fact, NarrowFact::Never).drop_with(alloc);
+            false
+        });
+    }
+
+    fn append(&mut self, place: PlaceKey, #[blaze::consumes] fact: NarrowFact<'a, 's>) -> Result<(), AllocFailure> {
+        with alloc = self.alloc { self.entries.try_push(NarrowEntry { place, fact }) }.map_err(|r| {
+            r.value.fact.drop_with(self.alloc);
+            r.why
+        })
+    }
+
+    fn clone_in<'b>(&self, alloc: Alloc<'b>) -> Result<NarrowMap<'b, 's>, AllocFailure> {
+        let mut copy = NarrowMap::new_in(alloc);
+        with alloc = alloc { copy.entries.try_reserve(self.entries.len()) }?;
+        for entry in self.entries.iter() {
+            copy.append(entry.place, entry.fact.clone_in(alloc)?)?;
+        }
+        Ok(copy)
     }
 
     #[inline]
     fn get(&self, place: PlaceKey) -> Option<&NarrowFact<'a, 's>> {
-        let idx = self.entries.binary_search_by_key(&place, |e| e.place).ok()?;
+        let Ok(idx) = self.entries.binary_search_by_key(&place, |e| e.place) else { return None };
         self.entries.get(idx).map(|e| &e.fact)
     }
 
-    fn set(&mut self, place: PlaceKey, fact: NarrowFact<'a, 's>) {
-        match self.entries.binary_search_by_key(&place, |e| e.place) {
+    fn set(&mut self, place: PlaceKey, #[blaze::consumes] fact: NarrowFact<'a, 's>) -> Result<(), AllocFailure> {
+        let idx = match self.entries.binary_search_by_key(&place, |e| e.place) {
             Ok(idx) => {
                 if let Some(entry) = self.entries.get_mut(idx) {
-                    entry.fact = fact;
+                    core::mem::replace(&mut entry.fact, fact).drop_with(self.alloc);
+                    return Ok(());
                 }
+                idx
             }
-            Err(idx) => self.entries.insert_shift(idx, NarrowEntry { place, fact }),
-        }
+            Err(idx) => idx,
+        };
+        with alloc = self.alloc { self.entries.try_insert_shift(idx, NarrowEntry { place, fact }) }.map_err(|r| {
+            r.value.fact.drop_with(self.alloc);
+            r.why
+        })
     }
 
     fn kill_root(&mut self, root: LocalId) {
-        self.entries.retain(|e| e.place.root_local() != root);
+        self.retain(|e| e.place.root_local() != root);
     }
 
     #[blaze::max_complexity(O(N))]
-    fn refine_with(&mut self, delta: &NarrowMap<'a, 's>) {
+    fn refine_with(&mut self, delta: &NarrowMap<'a, 's>) -> Result<(), AllocFailure> {
         if delta.entries.is_empty() {
-            return;
+            return Ok(());
         }
-        if self.entries.is_empty() {
-            self.entries = delta.clone_in(self.alloc).entries;
-            return;
-        }
-        let old = core::mem::replace(&mut self.entries, Vec::new_in(self.alloc));
-        let mut merged = Vec::with_capacity_in(old.len().saturating_add(delta.entries.len()).min(MAX_COND_STEPS), self.alloc);
-        let mut old_iter = old.into_iter().peekable();
-        let mut j = 0usize;
-        while let Some(d) = delta.entries.get(j) {
-            match old_iter.peek() {
-                Some(o) if o.place < d.place => {
-                    if let Some(o) = old_iter.next() {
-                        merged.push(o);
-                    }
-                }
-                Some(o) if o.place == d.place => {
-                    if let Some(o) = old_iter.next() {
-                        let fact = meet_facts(&o.fact, &d.fact, self.alloc);
-                        merged.push(NarrowEntry { place: o.place, fact });
-                    }
-                    j += 1;
-                }
-                Some(_) | None => {
-                    merged.push(NarrowEntry {
-                        place: d.place,
-                        fact: d.fact.clone_in(self.alloc),
-                    });
-                    j += 1;
-                }
+        let mut merged = NarrowMap::new_in(self.alloc);
+        let mut old = self.entries.iter().peekable();
+        for d in delta.entries.iter() {
+            while let Some(o) = old.next_if(|o| o.place < d.place) {
+                merged.append(o.place, o.fact.clone_in(self.alloc)?)?;
             }
+            let fact = match old.next_if(|o| o.place == d.place) {
+                Some(o) => meet_facts(&o.fact, &d.fact, self.alloc)?,
+                None => d.fact.clone_in(self.alloc)?,
+            };
+            merged.append(d.place, fact)?;
         }
-        for o in old_iter {
-            merged.push(o);
+        for o in old {
+            merged.append(o.place, o.fact.clone_in(self.alloc)?)?;
         }
-        self.entries = merged;
+        *self = merged;
+        Ok(())
     }
 }
 
@@ -613,16 +646,34 @@ struct BlockFrame<'a, 's> {
 /// Flow-sensitive borrowck-safe narrowing environment for one function body.
 pub struct NarrowEnv<'a, 's> {
     alloc: Alloc<'a>,
-    places: Vec<PlaceMeta<'a, 's>, Alloc<'a>>,
+    places: Vec<PlaceMeta<'a, 's>>,
     active: NarrowMap<'a, 's>,
-    refusals: Vec<(PlaceKey, NarrowRefusal), Alloc<'a>>,
-    kills: Vec<(LocalId, KillReason), Alloc<'a>>,
-    if_stack: Vec<IfBranchFrame<'a, 's>, Alloc<'a>>,
-    shortcircuit_stack: Vec<ShortCircuitFrame<'a, 's>, Alloc<'a>>,
-    block_stack: Vec<BlockFrame<'a, 's>, Alloc<'a>>,
-    loop_stack: Vec<BlockFrame<'a, 's>, Alloc<'a>>,
-    cond_kills_stack: Vec<KillMark, Alloc<'a>>,
+    refusals: Vec<(PlaceKey, NarrowRefusal)>,
+    kills: Vec<(LocalId, KillReason)>,
+    if_stack: Vec<IfBranchFrame<'a, 's>>,
+    shortcircuit_stack: Vec<ShortCircuitFrame<'a, 's>>,
+    block_stack: Vec<BlockFrame<'a, 's>>,
+    loop_stack: Vec<BlockFrame<'a, 's>>,
+    cond_kills_stack: Vec<KillMark>,
     alias_writes: u64,
+}
+
+impl Drop for NarrowEnv<'_, '_> {
+    fn drop(&mut self) {
+        while let Some(meta) = self.places.pop() {
+            meta.domain.drop_with(self.alloc);
+        }
+        with alloc = self.alloc {
+            self.places.clear_and_free();
+            self.refusals.clear_and_free();
+            self.kills.clear_and_free();
+            self.if_stack.clear_and_free();
+            self.shortcircuit_stack.clear_and_free();
+            self.block_stack.clear_and_free();
+            self.loop_stack.clear_and_free();
+            self.cond_kills_stack.clear_and_free();
+        }
+    }
 }
 
 impl<'a, 's> NarrowEnv<'a, 's> {
@@ -630,15 +681,15 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
             alloc,
-            places: Vec::new_in(alloc),
+            places: Vec::new(),
             active: NarrowMap::new_in(alloc),
-            refusals: Vec::new_in(alloc),
-            kills: Vec::new_in(alloc),
-            if_stack: Vec::new_in(alloc),
-            shortcircuit_stack: Vec::new_in(alloc),
-            block_stack: Vec::new_in(alloc),
-            loop_stack: Vec::new_in(alloc),
-            cond_kills_stack: Vec::new_in(alloc),
+            refusals: Vec::new(),
+            kills: Vec::new(),
+            if_stack: Vec::new(),
+            shortcircuit_stack: Vec::new(),
+            block_stack: Vec::new(),
+            loop_stack: Vec::new(),
+            cond_kills_stack: Vec::new(),
             alias_writes: 0,
         }
     }
@@ -649,18 +700,21 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     }
 
     /// Registers (or updates) a place's borrowck eligibility and declared type domain.
+    /// Construct structural union members using this environment's allocation grant.
     pub fn register_place(
         &mut self,
         place: PlaceKey,
         eligibility: PlaceEligibility,
-        domain: PlaceDomain<'a, 's>,
-    ) {
+        #[blaze::consumes] domain: PlaceDomain<'a, 's>,
+    ) -> Result<(), AllocFailure> {
+        let alloc = self.alloc;
+        let domain = LinearGuard::new(domain, |domain: PlaceDomain<'a, 's>| domain.drop_with(alloc));
         match self.places.binary_search_by_key(&place, |m| m.place) {
             Ok(idx) => {
                 // Registration metadata is shared by every branch. No snapshot may
                 // restore a proof made under the old domain or eligibility.
                 let root = place.root_local();
-                self.invalidate_on_assign(root);
+                self.invalidate_on_assign(root)?;
                 for frame in self.if_stack.iter_mut() {
                     frame.else_entry.kill_root(root);
                     if let Some(exit) = frame.then_exit.as_mut() {
@@ -668,13 +722,19 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                     }
                 }
                 if let Some(meta) = self.places.get_mut(idx) {
-                    *meta = PlaceMeta { place, eligibility, domain };
+                    meta.eligibility = eligibility;
+                    core::mem::replace(&mut meta.domain, LinearGuard::dismiss(domain)).drop_with(alloc);
                 }
             }
             Err(idx) => {
-                self.places.insert_shift(idx, PlaceMeta { place, eligibility, domain });
+                let meta = PlaceMeta { place, eligibility, domain: LinearGuard::dismiss(domain) };
+                with alloc = alloc { self.places.try_insert_shift(idx, meta) }.map_err(|r| {
+                    r.value.domain.drop_with(alloc);
+                    r.why
+                })?;
             }
         }
+        Ok(())
     }
 
     /// Returns `true` iff `place` has already been registered with its original declared domain.
@@ -711,66 +771,75 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     }
 
     /// Attempts to narrow `place` directly, enforcing borrowck & interior-mutability eligibility.
+    /// Allocate any residual union members with this environment's grant.
     pub fn try_narrow_place(
         &mut self,
         place: PlaceKey,
-        fact: NarrowFact<'a, 's>,
+        #[blaze::consumes] fact: NarrowFact<'a, 's>,
     ) -> Result<(), NarrowRefusal> {
+        let alloc = self.alloc;
+        let fact = LinearGuard::new(fact, |fact: NarrowFact<'a, 's>| fact.drop_with(alloc));
+        let failure = |cause: AllocFailure| NarrowRefusal::Allocation(cause.into());
         let Some(meta) = self.place_index(place).and_then(|idx| self.places.get(idx)) else {
-            self.refusals.push((place, NarrowRefusal::UnknownPlace));
+            with alloc = alloc { self.refusals.try_push((place, NarrowRefusal::UnknownPlace)) }.map_err(|r| failure(r.why))?;
             return Err(NarrowRefusal::UnknownPlace);
         };
         if let Err(refusal) = meta.eligibility.check() {
-            self.refusals.push((place, refusal));
+            with alloc = alloc { self.refusals.try_push((place, refusal)) }.map_err(|r| failure(r.why))?;
             return Err(refusal);
         }
         if !meta.domain.accepts(&fact) {
-            self.refusals.push((place, NarrowRefusal::IncompatibleNarrowing));
+            with alloc = alloc { self.refusals.try_push((place, NarrowRefusal::IncompatibleNarrowing)) }.map_err(|r| failure(r.why))?;
             return Err(NarrowRefusal::IncompatibleNarrowing);
         }
         if meta.domain.covers_whole_domain(&fact) {
             return Ok(());
         }
         if let Some(existing) = self.active.get(place) {
-            let merged = meet_facts(existing, &fact, self.alloc);
-            self.active.set(place, merged);
+            let merged = meet_facts(existing, &fact, alloc).map_err(failure)?;
+            self.active.set(place, merged).map_err(failure)?;
         } else {
-            self.active.set(place, fact);
+            self.active.set(place, LinearGuard::dismiss(fact)).map_err(failure)?;
         }
         Ok(())
     }
 
     /// Kill-set invalidation: immediately clears `local` AND all projections rooted at `local`.
-    pub fn kill_local(&mut self, local: LocalId, reason: KillReason) {
+    pub fn kill_local(&mut self, local: LocalId, reason: KillReason) -> Result<(), AllocFailure> {
+        with alloc = self.alloc { self.kills.try_push((local, reason)) }.map_err(|r| r.why)?;
         self.active.kill_root(local);
-        self.kills.push((local, reason));
+        Ok(())
     }
 
     /// Invalidates all narrowings rooted at `local` due to reassignment (`x = ...`).
     #[inline]
-    pub fn invalidate_on_assign(&mut self, local: LocalId) {
-        self.kill_local(local, KillReason::Reassignment);
+    pub fn invalidate_on_assign(&mut self, local: LocalId) -> Result<(), AllocFailure> {
+        self.kill_local(local, KillReason::Reassignment)?;
+        Ok(())
     }
 
     /// Invalidates all narrowings rooted at `local` due to `&mut x` / `&out x` borrow.
     #[inline]
-    pub fn invalidate_on_mut_borrow(&mut self, local: LocalId) {
-        self.kill_local(local, KillReason::MutBorrow);
+    pub fn invalidate_on_mut_borrow(&mut self, local: LocalId) -> Result<(), AllocFailure> {
+        self.kill_local(local, KillReason::MutBorrow)?;
+        Ok(())
     }
 
     /// Invalidates all narrowings rooted at `local` due to a move.
     #[inline]
-    pub fn invalidate_on_move(&mut self, local: LocalId) {
-        self.kill_local(local, KillReason::Move);
+    pub fn invalidate_on_move(&mut self, local: LocalId) -> Result<(), AllocFailure> {
+        self.kill_local(local, KillReason::Move)?;
+        Ok(())
     }
 
     /// Records the kill-set watermark before evaluating an `if` condition or `&&`/`||` LHS so
     /// any mutation performed inside the condition (`if x.is_some() && { x = None; true }`)
     /// strips stale narrowings from the branch deltas.
     #[inline]
-    pub fn begin_cond(&mut self) {
+    pub fn begin_cond(&mut self) -> Result<(), AllocFailure> {
         let mark = self.kill_mark();
-        self.cond_kills_stack.push(mark);
+        with alloc = self.alloc { self.cond_kills_stack.try_push(mark) }.map_err(|r| r.why)?;
+        Ok(())
     }
 
     fn kill_mark(&self) -> KillMark {
@@ -778,74 +847,79 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     }
 
     pub(super) fn invalidate_aliases(&mut self) {
-        self.active.entries.clear();
+        self.active.clear();
         self.alias_writes = self.alias_writes.saturating_add(1);
     }
 
-    fn strip_kills(&self, mark: KillMark, map: &mut NarrowMap<'a, 's>) {
+    fn strip_kills(&self, mark: KillMark, map: &mut NarrowMap<'a, 's>) -> Result<(), AllocFailure> {
         if mark.aliases != self.alias_writes || mark.aliases == u64::MAX {
-            map.entries.clear();
-            return;
+            map.clear();
+            return Ok(());
         }
         if map.entries.is_empty() || mark.locals == self.kills.len() {
-            return;
+            return Ok(());
         }
         let Some(killed) = self.kills.get(mark.locals..) else {
-            map.entries.clear();
-            return;
+            map.clear();
+            return Ok(());
         };
         if let [(root, _)] = killed {
             map.kill_root(*root);
-            return;
+            return Ok(());
         }
         let mut roots = blaze_hash::HashSet::new_in(self.alloc);
+        roots.try_reserve(killed.len())?;
         for &(local, _) in killed {
             roots.insert(local);
         }
-        map.entries.retain(|e| !roots.contains(&e.place.root_local()));
+        map.retain(|e| !roots.contains(&e.place.root_local()));
+        Ok(())
     }
 
     /// Enters a loop body: drops narrowings on mutable owned locals (which could be reassigned on
     /// a later iteration) while soundly preserving immutable-local and freeze-`&T` narrowings,
     /// and saves a loop-exit frame for `break` joining.
-    pub fn enter_loop(&mut self) {
-        let mut to_kill: Vec<LocalId, Alloc<'a>> =
-            Vec::with_capacity_in(self.active.entries.len().min(MAX_COND_STEPS), self.alloc);
+    pub fn enter_loop(&mut self) -> Result<(), AllocFailure> {
+        with alloc = self.alloc { self.loop_stack.try_reserve(1) }?;
+        let mut to_kill = crate::scratch_vec::<LocalId>(self.alloc);
         for entry in self.active.entries.iter() {
             let survives = self
                 .place_index(entry.place)
                 .and_then(|i| self.places.get(i))
                 .is_some_and(|meta| meta.eligibility.survives_loop_backedge());
             if !survives {
-                to_kill.push(entry.place.root_local());
+                with alloc = self.alloc { to_kill.try_push(entry.place.root_local()) }.map_err(|r| r.why)?;
             }
         }
         if !to_kill.is_empty() {
             to_kill.sort_unstable();
             to_kill.dedup();
-            self.active.entries.retain(|e| to_kill.binary_search(&e.place.root_local()).is_err());
+            with alloc = self.alloc { self.kills.try_reserve(to_kill.len()) }?;
+            self.active.retain(|e| to_kill.binary_search(&e.place.root_local()).is_err());
             for &local in to_kill.iter() {
-                self.kills.push((local, KillReason::LoopBackedge));
+                with alloc = self.alloc { self.kills.try_push((local, KillReason::LoopBackedge)) }.map_err(|r| r.why)?;
             }
         }
-        let pre_block = self.active.clone_in(self.alloc);
+        let pre_block = self.active.clone_in(self.alloc)?;
         let kills_mark = self.kill_mark();
-        self.loop_stack.push(BlockFrame { pre_block, kills_mark });
+        with alloc = self.alloc { self.loop_stack.try_push(BlockFrame { pre_block, kills_mark }) }.map_err(|r| r.why)?;
+        Ok(())
     }
 
     /// Exits a loop body: when the loop can `break` (`may_break == true`), restores the pre-loop
     /// environment minus any locals killed inside the loop so post-`break` guard clauses inside
     /// the loop body never leak past the loop.
-    pub fn exit_loop(&mut self, may_break: bool) {
+    pub fn exit_loop(&mut self, may_break: bool) -> Result<(), AllocFailure> {
         let Some(mut frame) = self.loop_stack.pop() else {
-            return;
+            return Ok(());
         };
         if !may_break {
             self.active = NarrowMap::new_in(self.alloc);
-            return;
+            return Ok(());
         }
-        self.strip_kills(frame.kills_mark, &mut frame.pre_block);
+        self.strip_kills(frame.kills_mark, &mut frame.pre_block)?;
         self.active = frame.pre_block;
+        Ok(())
     }
 
     /// Enters the `then` branch of `if cond { then } [else { else_ }]`.
@@ -854,23 +928,25 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     /// narrowings (`when_false(cond)`) on the `if` stack for `else` or guard-clause exit.
     /// Any local killed during `cond` evaluation (since [`Self::begin_cond`]) is stripped from
     /// both `then` and `else` deltas.
-    pub fn enter_if_then(&mut self, arena: &CondArena<'_, 's>, cond: CondId) {
+    pub fn enter_if_then(&mut self, arena: &CondArena<'s>, cond: CondId) -> Result<(), AllocFailure> {
+        with alloc = self.alloc { self.if_stack.try_reserve(1) }?;
         let cond_kills_mark = self.cond_kills_stack.pop();
-        let base = self.active.clone_in(self.alloc);
+        let base = self.active.clone_in(self.alloc)?;
         let mut fuel = MAX_COND_STEPS;
-        let (mut then_delta, mut else_delta) = self.eval_cond_in(&base, arena, cond, 0, &mut fuel);
+        let (mut then_delta, mut else_delta) = self.eval_cond_in(&base, arena, cond, 0, &mut fuel)?;
         if let Some(mark) = cond_kills_mark {
-            self.strip_kills(mark, &mut then_delta);
-            self.strip_kills(mark, &mut else_delta);
+            self.strip_kills(mark, &mut then_delta)?;
+            self.strip_kills(mark, &mut else_delta)?;
         }
         let mut else_entry = base;
-        Self::apply_delta_with(&self.places, &mut else_entry, &else_delta);
-        Self::apply_delta_with(&self.places, &mut self.active, &then_delta);
-        self.if_stack.push(IfBranchFrame {
+        Self::apply_delta_with(&self.places, &mut else_entry, &else_delta)?;
+        Self::apply_delta_with(&self.places, &mut self.active, &then_delta)?;
+        with alloc = self.alloc { self.if_stack.try_push(IfBranchFrame {
             else_entry,
             then_exit: None,
             then_diverges: false,
-        });
+        }) }.map_err(|r| r.why)?;
+        Ok(())
     }
 
     /// Finishes the `then` branch and switches `self.active` to the complement-narrowed `else`
@@ -879,7 +955,7 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         let Some(frame) = self.if_stack.last_mut() else {
             return;
         };
-        let else_entry = frame.else_entry.clone_in(self.alloc);
+        let else_entry = core::mem::replace(&mut frame.else_entry, NarrowMap::new_in(self.alloc));
         let then_exit = core::mem::replace(&mut self.active, else_entry);
         frame.then_exit = Some(then_exit);
         frame.then_diverges = then_diverges;
@@ -891,16 +967,17 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     ///   narrowing persists into the enclosing block (guard-clause narrowing!).
     /// - Otherwise, takes the exact CFG lattice intersection of `then_exit` and `else_entry` so
     ///   branch-local narrowings never leak and mutations inside `then` clear pre-`if` narrowings.
-    pub fn finish_if_no_else(&mut self, then_diverges: bool) {
+    pub fn finish_if_no_else(&mut self, then_diverges: bool) -> Result<(), AllocFailure> {
         let Some(frame) = self.if_stack.pop() else {
-            return;
+            return Ok(());
         };
         let then_exit = core::mem::replace(&mut self.active, NarrowMap::new_in(self.alloc));
         if then_diverges {
             self.active = frame.else_entry;
         } else {
-            self.active = self.join_maps(&then_exit, &frame.else_entry);
+            self.active = self.join_maps(&then_exit, &frame.else_entry)?;
         }
+        Ok(())
     }
 
     /// Finishes an `if cond { then } else { else_ }` at the CFG join point.
@@ -908,9 +985,9 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     /// - If `then` diverged and `else` did not: `else`'s surviving narrowings persist.
     /// - If `else` diverged and `then` did not: `then`'s surviving narrowings persist.
     /// - If neither diverged: exact CFG lattice intersection of `then_exit` and `else_exit`.
-    pub fn finish_if_with_else(&mut self, else_diverges: bool) {
+    pub fn finish_if_with_else(&mut self, else_diverges: bool) -> Result<(), AllocFailure> {
         let Some(frame) = self.if_stack.pop() else {
-            return;
+            return Ok(());
         };
         let else_exit = core::mem::replace(&mut self.active, NarrowMap::new_in(self.alloc));
         let then_exit = frame
@@ -928,26 +1005,28 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                 self.active = then_exit;
             }
             (false, false) => {
-                self.active = self.join_maps(&then_exit, &else_exit);
+                self.active = self.join_maps(&then_exit, &else_exit)?;
             }
         }
+        Ok(())
     }
 
     /// Enters the RHS of a short-circuit `lhs && rhs` (assuming `when_true(lhs)`) or
     /// `lhs || rhs` (assuming `when_false(lhs)`).
-    pub fn enter_shortcircuit_rhs(&mut self, op: BinOp, arena: &CondArena<'_, 's>, lhs: CondId) {
+    pub fn enter_shortcircuit_rhs(&mut self, op: BinOp, arena: &CondArena<'s>, lhs: CondId) -> Result<(), AllocFailure> {
+        with alloc = self.alloc { self.shortcircuit_stack.try_reserve(1) }?;
         let lhs_kills_mark = self.cond_kills_stack.pop();
-        let pre_rhs = self.active.clone_in(self.alloc);
+        let pre_rhs = self.active.clone_in(self.alloc)?;
         let kills_mark = self.kill_mark();
         let mut fuel = MAX_COND_STEPS;
-        let (mut when_true, mut when_false) = self.eval_cond_in(&pre_rhs, arena, lhs, 0, &mut fuel);
+        let (mut when_true, mut when_false) = self.eval_cond_in(&pre_rhs, arena, lhs, 0, &mut fuel)?;
         if let Some(mark) = lhs_kills_mark {
-            self.strip_kills(mark, &mut when_true);
-            self.strip_kills(mark, &mut when_false);
+            self.strip_kills(mark, &mut when_true)?;
+            self.strip_kills(mark, &mut when_false)?;
         }
         match op {
-            BinOp::And => Self::apply_delta_with(&self.places, &mut self.active, &when_true),
-            BinOp::Or => Self::apply_delta_with(&self.places, &mut self.active, &when_false),
+            BinOp::And => Self::apply_delta_with(&self.places, &mut self.active, &when_true)?,
+            BinOp::Or => Self::apply_delta_with(&self.places, &mut self.active, &when_false)?,
             BinOp::Add
             | BinOp::Sub
             | BinOp::Mul
@@ -965,25 +1044,27 @@ impl<'a, 's> NarrowEnv<'a, 's> {
             | BinOp::Gt
             | BinOp::Ge => {}
         }
-        self.shortcircuit_stack
-            .push(ShortCircuitFrame { pre_rhs, kills_mark });
+        with alloc = self.alloc { self.shortcircuit_stack.try_push(ShortCircuitFrame { pre_rhs, kills_mark }) }.map_err(|r| r.why)?;
+        Ok(())
     }
 
     /// Exits the RHS of `&&` / `||`, restoring the pre-RHS environment minus any locals killed
     /// while evaluating the RHS.
-    pub fn exit_shortcircuit_rhs(&mut self) {
+    pub fn exit_shortcircuit_rhs(&mut self) -> Result<(), AllocFailure> {
         let Some(mut frame) = self.shortcircuit_stack.pop() else {
-            return;
+            return Ok(());
         };
-        self.strip_kills(frame.kills_mark, &mut frame.pre_rhs);
+        self.strip_kills(frame.kills_mark, &mut frame.pre_rhs)?;
         self.active = frame.pre_rhs;
+        Ok(())
     }
 
     /// Saves the pre-block narrowing state before entering `{ stmts; tail }`.
-    pub fn enter_block(&mut self) {
-        let pre_block = self.active.clone_in(self.alloc);
+    pub fn enter_block(&mut self) -> Result<(), AllocFailure> {
+        let pre_block = self.active.clone_in(self.alloc)?;
         let kills_mark = self.kill_mark();
-        self.block_stack.push(BlockFrame { pre_block, kills_mark });
+        with alloc = self.alloc { self.block_stack.try_push(BlockFrame { pre_block, kills_mark }) }.map_err(|r| r.why)?;
+        Ok(())
     }
 
     /// Exits a block `{ stmts; tail }`.
@@ -991,15 +1072,16 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     /// If the block had an early `break` (`may_break == true`), joins `self.active` with
     /// `pre_block` (minus any locals killed inside the block) so guard clauses occurring after a
     /// `break` never leak past the labeled block.
-    pub fn exit_block(&mut self, may_break: bool) {
+    pub fn exit_block(&mut self, may_break: bool) -> Result<(), AllocFailure> {
         let Some(mut frame) = self.block_stack.pop() else {
-            return;
+            return Ok(());
         };
         if may_break {
-            self.strip_kills(frame.kills_mark, &mut frame.pre_block);
+            self.strip_kills(frame.kills_mark, &mut frame.pre_block)?;
             let exit_env = core::mem::replace(&mut self.active, NarrowMap::new_in(self.alloc));
-            self.active = self.join_maps(&exit_env, &frame.pre_block);
+            self.active = self.join_maps(&exit_env, &frame.pre_block)?;
         }
+        Ok(())
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1009,50 +1091,50 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     fn eval_cond_in(
         &mut self,
         base: &NarrowMap<'a, 's>,
-        arena: &CondArena<'_, 's>,
+        arena: &CondArena<'s>,
         cond: CondId,
         depth: u32,
         fuel: &mut usize,
-    ) -> (NarrowMap<'a, 's>, NarrowMap<'a, 's>) {
+    ) -> Result<(NarrowMap<'a, 's>, NarrowMap<'a, 's>), AllocFailure> {
         if depth >= MAX_COND_DEPTH || *fuel == 0 {
-            return (NarrowMap::new_in(self.alloc), NarrowMap::new_in(self.alloc));
+            return Ok((NarrowMap::new_in(self.alloc), NarrowMap::new_in(self.alloc)));
         }
         *fuel -= 1;
         match arena.get(cond) {
-            CondNode::Unknown => (NarrowMap::new_in(self.alloc), NarrowMap::new_in(self.alloc)),
+            CondNode::Unknown => Ok((NarrowMap::new_in(self.alloc), NarrowMap::new_in(self.alloc))),
             CondNode::Not(inner) => {
-                let (t, f) = self.eval_cond_in(base, arena, inner, depth + 1, fuel);
-                (f, t)
+                let (t, f) = self.eval_cond_in(base, arena, inner, depth + 1, fuel)?;
+                Ok((f, t))
             }
             CondNode::And(lhs, rhs) => {
-                let (lt, lf) = self.eval_cond_in(base, arena, lhs, depth + 1, fuel);
+                let (lt, lf) = self.eval_cond_in(base, arena, lhs, depth + 1, fuel)?;
                 // Short-circuit: `rhs` runs only when `lhs` is true!
-                let mut rhs_base = base.clone_in(self.alloc);
-                Self::apply_delta_with(&self.places, &mut rhs_base, &lt);
-                let (rt, rf) = self.eval_cond_in(&rhs_base, arena, rhs, depth + 1, fuel);
+                let mut rhs_base = base.clone_in(self.alloc)?;
+                Self::apply_delta_with(&self.places, &mut rhs_base, &lt)?;
+                let (rt, rf) = self.eval_cond_in(&rhs_base, arena, rhs, depth + 1, fuel)?;
 
                 // `when_true(a && b) = meet(lt, rt)`
                 let mut both_true = lt;
-                both_true.refine_with(&rt);
+                both_true.refine_with(&rt)?;
 
                 // De Morgan: `!(a && b) == (!a || !b)` -> `when_false = join(lf, rf)`
-                let either_false = self.join_maps(&lf, &rf);
-                (both_true, either_false)
+                let either_false = self.join_maps(&lf, &rf)?;
+                Ok((both_true, either_false))
             }
             CondNode::Or(lhs, rhs) => {
-                let (lt, lf) = self.eval_cond_in(base, arena, lhs, depth + 1, fuel);
+                let (lt, lf) = self.eval_cond_in(base, arena, lhs, depth + 1, fuel)?;
                 // Short-circuit: `rhs` runs only when `lhs` is false!
-                let mut rhs_base = base.clone_in(self.alloc);
-                Self::apply_delta_with(&self.places, &mut rhs_base, &lf);
-                let (rt, rf) = self.eval_cond_in(&rhs_base, arena, rhs, depth + 1, fuel);
+                let mut rhs_base = base.clone_in(self.alloc)?;
+                Self::apply_delta_with(&self.places, &mut rhs_base, &lf)?;
+                let (rt, rf) = self.eval_cond_in(&rhs_base, arena, rhs, depth + 1, fuel)?;
 
                 // `when_true(a || b) = join(lt, rt)`
-                let either_true = self.join_maps(&lt, &rt);
+                let either_true = self.join_maps(&lt, &rt)?;
 
                 // De Morgan: `!(a || b) == (!a && !b)` -> `when_false = meet(lf, rf)`
                 let mut both_false = lf;
-                both_false.refine_with(&rf);
-                (either_true, both_false)
+                both_false.refine_with(&rf)?;
+                Ok((either_true, both_false))
             }
             CondNode::IsType { place, target_ty } => {
                 self.eval_is_type(base, place, target_ty)
@@ -1066,17 +1148,17 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         }
     }
 
-    fn check_eligible_place(&mut self, place: PlaceKey) -> Option<&PlaceMeta<'a, 's>> {
+    fn check_eligible_place(&mut self, place: PlaceKey) -> Result<Option<&PlaceMeta<'a, 's>>, AllocFailure> {
         let Some(meta) = self.place_index(place).and_then(|idx| self.places.get(idx)) else {
-            self.refusals.push((place, NarrowRefusal::UnknownPlace));
-            return None;
+            with alloc = self.alloc { self.refusals.try_push((place, NarrowRefusal::UnknownPlace)) }.map_err(|r| r.why)?;
+            return Ok(None);
         };
         let eligibility = meta.eligibility;
         if let Err(refusal) = eligibility.check() {
-            self.refusals.push((place, refusal));
-            return None;
+            with alloc = self.alloc { self.refusals.try_push((place, refusal)) }.map_err(|r| r.why)?;
+            return Ok(None);
         }
-        Some(meta)
+        Ok(Some(meta))
     }
 
     fn eval_is_type(
@@ -1084,27 +1166,22 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         base: &NarrowMap<'a, 's>,
         place: PlaceKey,
         target_ty: Ty,
-    ) -> (NarrowMap<'a, 's>, NarrowMap<'a, 's>) {
+    ) -> Result<(NarrowMap<'a, 's>, NarrowMap<'a, 's>), AllocFailure> {
         let alloc = self.alloc;
         let mut when_true = NarrowMap::new_in(alloc);
         let mut when_false = NarrowMap::new_in(alloc);
-        let Some(meta) = self.check_eligible_place(place) else {
-            return (when_true, when_false);
+        let Some(meta) = self.check_eligible_place(place)? else {
+            return Ok((when_true, when_false));
         };
 
         // Determine current candidate member list from active narrowing or declared domain.
-        let mut current: Vec<Ty, Alloc<'a>> = Vec::new_in(alloc);
-        match base.get(place) {
-            Some(NarrowFact::UnionResidual(members)) => {
-                current.extend_from_slice(members.as_slice());
-            }
-            Some(NarrowFact::Exact(t)) => {
-                current.push(*t);
-            }
+        let current: &[Ty] = match base.get(place) {
+            Some(NarrowFact::UnionResidual(members)) => members.as_slice(),
+            Some(NarrowFact::Exact(t)) => core::slice::from_ref(t),
             Some(NarrowFact::Never) => {
-                when_true.set(place, NarrowFact::Never);
-                when_false.set(place, NarrowFact::Never);
-                return (when_true, when_false);
+                when_true.set(place, NarrowFact::Never)?;
+                when_false.set(place, NarrowFact::Never)?;
+                return Ok((when_true, when_false));
             }
             Some(
                 NarrowFact::OptionSome { .. }
@@ -1114,41 +1191,39 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                 | NarrowFact::LiteralUnion(_),
             )
             | None => match &meta.domain {
-                PlaceDomain::Union(members) => current.extend_from_slice(members.as_slice()),
-                PlaceDomain::Other(t) => current.push(*t),
-                PlaceDomain::Option { option_ty, .. } => current.push(*option_ty),
-                PlaceDomain::Result { result_ty, .. } => current.push(*result_ty),
-                PlaceDomain::LiteralUnion(_) => {}
+                PlaceDomain::Union(members) => members.as_slice(),
+                PlaceDomain::Other(t) => core::slice::from_ref(t),
+                PlaceDomain::Option { option_ty, .. } => core::slice::from_ref(option_ty),
+                PlaceDomain::Result { result_ty, .. } => core::slice::from_ref(result_ty),
+                PlaceDomain::LiteralUnion(_) => &[],
             },
-        }
+        };
 
         if current.is_empty() {
-            self.refusals.push((place, NarrowRefusal::IncompatibleNarrowing));
-            return (when_true, when_false);
+            with alloc = self.alloc { self.refusals.try_push((place, NarrowRefusal::IncompatibleNarrowing)) }.map_err(|r| r.why)?;
+            return Ok((when_true, when_false));
         }
 
         let contains_target = current.binary_search(&target_ty).is_ok();
         if contains_target {
-            when_true.set(place, NarrowFact::Exact(target_ty));
+            when_true.set(place, NarrowFact::Exact(target_ty))?;
         } else {
-            when_true.set(place, NarrowFact::Never);
+            when_true.set(place, NarrowFact::Never)?;
         }
 
-        let mut residual: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(current.len().min(MAX_COND_STEPS), alloc);
-        for &m in current.iter() {
-            if m != target_ty {
-                residual.push(m);
-            }
-        }
+        let mut residual = crate::scratch_vec::<Ty>(alloc);
+        with alloc = alloc { residual.try_extend_from_iter(current.iter().copied().filter(|m| *m != target_ty)) }?;
         let complement = match residual.as_slice() {
             [] => NarrowFact::Never,
             [only] => NarrowFact::Exact(*only),
-            [_, _, ..] => NarrowFact::UnionResidual(residual),
+            [_, _, ..] => NarrowFact::UnionResidual(LinearGuard::dismiss(residual)),
         };
         if !meta.domain.covers_whole_domain(&complement) {
-            when_false.set(place, complement);
+            when_false.set(place, complement)?;
+        } else {
+            complement.drop_with(alloc);
         }
-        (when_true, when_false)
+        Ok((when_true, when_false))
     }
 
     fn eval_is_option(
@@ -1156,27 +1231,25 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         _base: &NarrowMap<'a, 's>,
         place: PlaceKey,
         positive_is_some: bool,
-    ) -> (NarrowMap<'a, 's>, NarrowMap<'a, 's>) {
+    ) -> Result<(NarrowMap<'a, 's>, NarrowMap<'a, 's>), AllocFailure> {
         let alloc = self.alloc;
         let mut when_true = NarrowMap::new_in(alloc);
         let mut when_false = NarrowMap::new_in(alloc);
-        let Some(meta) = self.check_eligible_place(place) else {
-            return (when_true, when_false);
+        let Some(meta) = self.check_eligible_place(place)? else {
+            return Ok((when_true, when_false));
         };
         let PlaceDomain::Option { option_ty, inner_ty } = meta.domain else {
-            self.refusals.push((place, NarrowRefusal::IncompatibleNarrowing));
-            return (when_true, when_false);
+            with alloc = self.alloc { self.refusals.try_push((place, NarrowRefusal::IncompatibleNarrowing)) }.map_err(|r| r.why)?;
+            return Ok((when_true, when_false));
         };
-        let some_fact = NarrowFact::OptionSome { option_ty, inner_ty };
-        let none_fact = NarrowFact::OptionNone { option_ty };
-        if positive_is_some {
-            when_true.set(place, some_fact);
-            when_false.set(place, none_fact);
+        let (some, none) = if positive_is_some {
+            (&mut when_true, &mut when_false)
         } else {
-            when_true.set(place, none_fact);
-            when_false.set(place, some_fact);
-        }
-        (when_true, when_false)
+            (&mut when_false, &mut when_true)
+        };
+        some.set(place, NarrowFact::OptionSome { option_ty, inner_ty })?;
+        none.set(place, NarrowFact::OptionNone { option_ty })?;
+        Ok((when_true, when_false))
     }
 
     fn eval_is_result(
@@ -1184,27 +1257,25 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         _base: &NarrowMap<'a, 's>,
         place: PlaceKey,
         positive_is_ok: bool,
-    ) -> (NarrowMap<'a, 's>, NarrowMap<'a, 's>) {
+    ) -> Result<(NarrowMap<'a, 's>, NarrowMap<'a, 's>), AllocFailure> {
         let alloc = self.alloc;
         let mut when_true = NarrowMap::new_in(alloc);
         let mut when_false = NarrowMap::new_in(alloc);
-        let Some(meta) = self.check_eligible_place(place) else {
-            return (when_true, when_false);
+        let Some(meta) = self.check_eligible_place(place)? else {
+            return Ok((when_true, when_false));
         };
         let PlaceDomain::Result { result_ty, ok_ty, err_ty } = meta.domain else {
-            self.refusals.push((place, NarrowRefusal::IncompatibleNarrowing));
-            return (when_true, when_false);
+            with alloc = self.alloc { self.refusals.try_push((place, NarrowRefusal::IncompatibleNarrowing)) }.map_err(|r| r.why)?;
+            return Ok((when_true, when_false));
         };
-        let ok_fact = NarrowFact::ResultOk { result_ty, ok_ty, err_ty };
-        let err_fact = NarrowFact::ResultErr { result_ty, ok_ty, err_ty };
-        if positive_is_ok {
-            when_true.set(place, ok_fact);
-            when_false.set(place, err_fact);
+        let (ok, err) = if positive_is_ok {
+            (&mut when_true, &mut when_false)
         } else {
-            when_true.set(place, err_fact);
-            when_false.set(place, ok_fact);
-        }
-        (when_true, when_false)
+            (&mut when_false, &mut when_true)
+        };
+        ok.set(place, NarrowFact::ResultOk { result_ty, ok_ty, err_ty })?;
+        err.set(place, NarrowFact::ResultErr { result_ty, ok_ty, err_ty })?;
+        Ok((when_true, when_false))
     }
 
     fn eval_literal_cmp(
@@ -1213,20 +1284,20 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         place: PlaceKey,
         atom: LiteralAtom<'s>,
         is_eq: bool,
-    ) -> (NarrowMap<'a, 's>, NarrowMap<'a, 's>) {
+    ) -> Result<(NarrowMap<'a, 's>, NarrowMap<'a, 's>), AllocFailure> {
         let alloc = self.alloc;
         let mut when_true = NarrowMap::new_in(alloc);
         let mut when_false = NarrowMap::new_in(alloc);
-        let Some(meta) = self.check_eligible_place(place) else {
-            return (when_true, when_false);
+        let Some(meta) = self.check_eligible_place(place)? else {
+            return Ok((when_true, when_false));
         };
 
         let current_set = match base.get(place) {
             Some(NarrowFact::LiteralUnion(set)) => set.clone_in(alloc),
             Some(NarrowFact::Never) => {
-                when_true.set(place, NarrowFact::Never);
-                when_false.set(place, NarrowFact::Never);
-                return (when_true, when_false);
+                when_true.set(place, NarrowFact::Never)?;
+                when_false.set(place, NarrowFact::Never)?;
+                return Ok((when_true, when_false));
             }
             Some(
                 NarrowFact::Exact(_)
@@ -1242,8 +1313,8 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                 | PlaceDomain::Option { .. }
                 | PlaceDomain::Result { .. }
                 | PlaceDomain::Other(_) => {
-                    self.refusals.push((place, NarrowRefusal::IncompatibleNarrowing));
-                    return (when_true, when_false);
+                    with alloc = self.alloc { self.refusals.try_push((place, NarrowRefusal::IncompatibleNarrowing)) }.map_err(|r| r.why)?;
+                    return Ok((when_true, when_false));
                 }
             },
         };
@@ -1253,6 +1324,12 @@ impl<'a, 's> NarrowEnv<'a, 's> {
         } else {
             NarrowFact::Never
         };
+        let (equal, other) = if is_eq {
+            (&mut when_true, &mut when_false)
+        } else {
+            (&mut when_false, &mut when_true)
+        };
+        equal.set(place, eq_fact)?;
         let remaining = current_set.subtract_atom(atom, alloc);
         let ne_fact = if remaining.is_empty() {
             NarrowFact::Never
@@ -1260,34 +1337,29 @@ impl<'a, 's> NarrowEnv<'a, 's> {
             NarrowFact::LiteralUnion(remaining)
         };
 
-        if is_eq {
-            when_true.set(place, eq_fact);
-            if !meta.domain.covers_whole_domain(&ne_fact) {
-                when_false.set(place, ne_fact);
-            }
+        if !meta.domain.covers_whole_domain(&ne_fact) {
+            other.set(place, ne_fact)?;
         } else {
-            if !meta.domain.covers_whole_domain(&ne_fact) {
-                when_true.set(place, ne_fact);
-            }
-            when_false.set(place, eq_fact);
+            ne_fact.drop_with(alloc);
         }
-        (when_true, when_false)
+        Ok((when_true, when_false))
     }
 
     fn apply_delta_with(
         places: &[PlaceMeta<'a, 's>],
         target: &mut NarrowMap<'a, 's>,
         delta: &NarrowMap<'a, 's>,
-    ) {
-        target.refine_with(delta);
+    ) -> Result<(), AllocFailure> {
+        target.refine_with(delta)?;
         // Normalize away any fact that widened back to the place's entire declared domain in one O(E log P) pass.
-        target.entries.retain(|entry| {
+        target.retain(|entry| {
             !places
                 .binary_search_by_key(&entry.place, |m| m.place)
                 .ok()
                 .and_then(|idx| places.get(idx))
                 .is_some_and(|meta| meta.domain.covers_whole_domain(&entry.fact))
         });
+        Ok(())
     }
 
     /// Exact CFG join-point lattice intersection of two branch environments.
@@ -1295,22 +1367,23 @@ impl<'a, 's> NarrowEnv<'a, 's> {
     /// A place survives in the joined environment ONLY if it is narrowed in BOTH `lhs` and `rhs`,
     /// and the lattice join `fact_lhs ∨ fact_rhs` stays strictly narrower than the place's
     /// declared domain. Runs in O(|lhs| + |rhs|) sorted merge.
-    fn join_maps(&self, lhs: &NarrowMap<'a, 's>, rhs: &NarrowMap<'a, 's>) -> NarrowMap<'a, 's> {
-        let mut entries =
-            Vec::with_capacity_in(lhs.entries.len().min(rhs.entries.len()).min(MAX_COND_STEPS), self.alloc);
+    fn join_maps(&self, lhs: &NarrowMap<'a, 's>, rhs: &NarrowMap<'a, 's>) -> Result<NarrowMap<'a, 's>, AllocFailure> {
+        let mut joined = NarrowMap::new_in(self.alloc);
         let (mut i, mut j) = (0usize, 0usize);
         while let (Some(le), Some(re)) = (lhs.entries.get(i), rhs.entries.get(j)) {
             match le.place.cmp(&re.place) {
                 core::cmp::Ordering::Less => i += 1,
                 core::cmp::Ordering::Greater => j += 1,
                 core::cmp::Ordering::Equal => {
-                    if let Some(merged) = join_facts(&le.fact, &re.fact, self.alloc) {
+                    if let Some(merged) = join_facts(&le.fact, &re.fact, self.alloc)? {
                         let covers_all = self
                             .place_index(le.place)
                             .and_then(|idx| self.places.get(idx))
                             .is_some_and(|meta| meta.domain.covers_whole_domain(&merged));
                         if !covers_all {
-                            entries.push(NarrowEntry { place: le.place, fact: merged });
+                            joined.append(le.place, merged)?;
+                        } else {
+                            merged.drop_with(self.alloc);
                         }
                     }
                     i += 1;
@@ -1318,7 +1391,7 @@ impl<'a, 's> NarrowEnv<'a, 's> {
                 }
             }
         }
-        NarrowMap { entries, alloc: self.alloc }
+        Ok(joined)
     }
 }
 
@@ -1327,8 +1400,8 @@ fn meet_facts<'a, 's>(
     a: &NarrowFact<'_, 's>,
     b: &NarrowFact<'_, 's>,
     alloc: Alloc<'a>,
-) -> NarrowFact<'a, 's> {
-    match (a, b) {
+) -> Result<NarrowFact<'a, 's>, AllocFailure> {
+    Ok(match (a, b) {
         (
             NarrowFact::Never,
             NarrowFact::Exact(_)
@@ -1358,14 +1431,14 @@ fn meet_facts<'a, 's>(
             if rem.binary_search(t).is_ok() { NarrowFact::Exact(*t) } else { NarrowFact::Never }
         }
         (NarrowFact::UnionResidual(m1), NarrowFact::UnionResidual(m2)) => {
-            let mut inter = Vec::with_capacity_in(m1.len().min(m2.len()).min(MAX_COND_STEPS), alloc);
+            let mut inter = crate::scratch_vec::<Ty>(alloc);
             let (mut i, mut j) = (0usize, 0usize);
             while let (Some(&t1), Some(&t2)) = (m1.get(i), m2.get(j)) {
                 match t1.cmp(&t2) {
                     core::cmp::Ordering::Less => i += 1,
                     core::cmp::Ordering::Greater => j += 1,
                     core::cmp::Ordering::Equal => {
-                        inter.push(t1);
+                        with alloc = alloc { inter.try_push(t1) }.map_err(|r| r.why)?;
                         i += 1;
                         j += 1;
                     }
@@ -1374,7 +1447,7 @@ fn meet_facts<'a, 's>(
             match inter.as_slice() {
                 [] => NarrowFact::Never,
                 [only] => NarrowFact::Exact(*only),
-                [_, _, ..] => NarrowFact::UnionResidual(inter),
+                [_, _, ..] => NarrowFact::UnionResidual(LinearGuard::dismiss(inter)),
             }
         }
         (
@@ -1434,7 +1507,7 @@ fn meet_facts<'a, 's>(
             | NarrowFact::ResultErr { .. }
             | NarrowFact::LiteralUnion(_),
         ) => NarrowFact::Never,
-    }
+    })
 }
 
 /// Lattice join (`a ∨ b`, disjunction / CFG merge) of two [`NarrowFact`]s for the same place.
@@ -1444,72 +1517,72 @@ fn join_facts<'a, 'b, 's>(
     a: &NarrowFact<'b, 's>,
     b: &NarrowFact<'b, 's>,
     alloc: Alloc<'a>,
-) -> Option<NarrowFact<'a, 's>> {
-    match (a, b) {
-        (NarrowFact::Never, other) | (other, NarrowFact::Never) => Some(other.clone_in(alloc)),
+) -> Result<Option<NarrowFact<'a, 's>>, AllocFailure> {
+    Ok(match (a, b) {
+        (NarrowFact::Never, other) | (other, NarrowFact::Never) => Some(other.clone_in(alloc)?),
         (NarrowFact::Exact(t1), NarrowFact::Exact(t2)) => {
             if *t1 == *t2 {
                 Some(NarrowFact::Exact(*t1))
             } else {
-                let mut merged = Vec::with_capacity_in(2, alloc);
+                let mut merged = crate::scratch_vec::<Ty>(alloc);
                 if *t1 < *t2 {
-                    merged.push(*t1);
-                    merged.push(*t2);
+                    with alloc = alloc { merged.try_push(*t1) }.map_err(|r| r.why)?;
+                    with alloc = alloc { merged.try_push(*t2) }.map_err(|r| r.why)?;
                 } else {
-                    merged.push(*t2);
-                    merged.push(*t1);
+                    with alloc = alloc { merged.try_push(*t2) }.map_err(|r| r.why)?;
+                    with alloc = alloc { merged.try_push(*t1) }.map_err(|r| r.why)?;
                 }
-                Some(NarrowFact::UnionResidual(merged))
+                Some(NarrowFact::UnionResidual(LinearGuard::dismiss(merged)))
             }
         }
         (NarrowFact::Exact(t), NarrowFact::UnionResidual(rem))
         | (NarrowFact::UnionResidual(rem), NarrowFact::Exact(t)) => {
             match rem.binary_search(t) {
                 Ok(_) => {
-                    let mut merged = Vec::with_capacity_in(rem.len().min(MAX_COND_STEPS), alloc);
-                    merged.extend_from_slice(rem.as_slice());
-                    Some(NarrowFact::UnionResidual(merged))
+                    let mut merged = crate::scratch_vec::<Ty>(alloc);
+                    with alloc = alloc { merged.try_extend_from_slice(rem.as_slice()) }?;
+                    Some(NarrowFact::UnionResidual(LinearGuard::dismiss(merged)))
                 }
                 Err(pos) => {
-                    let mut merged = Vec::with_capacity_in(rem.len().saturating_add(1).min(MAX_COND_STEPS), alloc);
+                    let mut merged = crate::scratch_vec::<Ty>(alloc);
                     if let Some(head) = rem.get(..pos) {
-                        merged.extend_from_slice(head);
+                        with alloc = alloc { merged.try_extend_from_slice(head) }?;
                     }
-                    merged.push(*t);
+                    with alloc = alloc { merged.try_push(*t) }.map_err(|r| r.why)?;
                     if let Some(tail) = rem.get(pos..) {
-                        merged.extend_from_slice(tail);
+                        with alloc = alloc { merged.try_extend_from_slice(tail) }?;
                     }
-                    Some(NarrowFact::UnionResidual(merged))
+                    Some(NarrowFact::UnionResidual(LinearGuard::dismiss(merged)))
                 }
             }
         }
         (NarrowFact::UnionResidual(m1), NarrowFact::UnionResidual(m2)) => {
-            let mut merged = Vec::with_capacity_in(m1.len().saturating_add(m2.len()).min(MAX_COND_STEPS), alloc);
+            let mut merged = crate::scratch_vec::<Ty>(alloc);
             let (mut i, mut j) = (0usize, 0usize);
             while let (Some(&t1), Some(&t2)) = (m1.get(i), m2.get(j)) {
                 match t1.cmp(&t2) {
                     core::cmp::Ordering::Less => {
-                        merged.push(t1);
+                        with alloc = alloc { merged.try_push(t1) }.map_err(|r| r.why)?;
                         i += 1;
                     }
                     core::cmp::Ordering::Greater => {
-                        merged.push(t2);
+                        with alloc = alloc { merged.try_push(t2) }.map_err(|r| r.why)?;
                         j += 1;
                     }
                     core::cmp::Ordering::Equal => {
-                        merged.push(t1);
+                        with alloc = alloc { merged.try_push(t1) }.map_err(|r| r.why)?;
                         i += 1;
                         j += 1;
                     }
                 }
             }
             if let Some(rest) = m1.get(i..) {
-                merged.extend_from_slice(rest);
+                with alloc = alloc { merged.try_extend_from_slice(rest) }?;
             }
             if let Some(rest) = m2.get(j..) {
-                merged.extend_from_slice(rest);
+                with alloc = alloc { merged.try_extend_from_slice(rest) }?;
             }
-            Some(NarrowFact::UnionResidual(merged))
+            Some(NarrowFact::UnionResidual(LinearGuard::dismiss(merged)))
         }
         (
             NarrowFact::OptionSome { option_ty: o1, inner_ty: i1 },
@@ -1553,7 +1626,7 @@ fn join_facts<'a, 'b, 's>(
             | NarrowFact::ResultErr { .. }
             | NarrowFact::LiteralUnion(_),
         ) => None,
-    }
+    })
 }
 
 // =================================================================================================
@@ -1562,11 +1635,12 @@ fn join_facts<'a, 'b, 's>(
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Marks the start of evaluating an `if` condition or `&&`/`||` LHS (`rules/control.rs`, `rules/op.rs`).
-    pub(crate) fn smartcast_begin_cond(&mut self) {
+    pub(crate) fn smartcast_begin_cond(&mut self) -> Result<(), Stop> {
         if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
-            return;
+            return Ok(());
         }
-        self.smartcast_env.begin_cond();
+        self.smartcast_env.begin_cond().map_err(table_alloc)?;
+        Ok(())
     }
 
     /// Enters the `then` branch of `if cond { then } [else { else_ }]` (`rules/control.rs`).
@@ -1574,9 +1648,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return Ok(());
         }
-        let mut arena = CondArena::new_in(self.alloc);
-        let root = self.extract_smartcast_cond(cond, &mut arena, 0)?;
-        self.smartcast_env.enter_if_then(&arena, root);
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), self.alloc);
+        let root = self.extract_smartcast_cond(cond, arena.value_mut(), 0)?;
+        self.smartcast_env.enter_if_then(&arena, root).map_err(table_alloc)?;
         Ok(())
     }
 
@@ -1590,35 +1664,39 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Completes an `if` with no `else`, propagating complement narrowings when `then` diverged
     /// (`rules/control.rs`).
-    pub(crate) fn smartcast_finish_if_no_else(&mut self, then_diverges: bool) {
+    pub(crate) fn smartcast_finish_if_no_else(&mut self, then_diverges: bool) -> Result<(), Stop> {
         if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
-            return;
+            return Ok(());
         }
-        self.smartcast_env.finish_if_no_else(then_diverges);
+        self.smartcast_env.finish_if_no_else(then_diverges).map_err(table_alloc)?;
+        Ok(())
     }
 
     /// Completes an `if/else` at the CFG join point (`rules/control.rs`).
-    pub(crate) fn smartcast_finish_if_with_else(&mut self, else_diverges: bool) {
+    pub(crate) fn smartcast_finish_if_with_else(&mut self, else_diverges: bool) -> Result<(), Stop> {
         if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
-            return;
+            return Ok(());
         }
-        self.smartcast_env.finish_if_with_else(else_diverges);
+        self.smartcast_env.finish_if_with_else(else_diverges).map_err(table_alloc)?;
+        Ok(())
     }
 
     /// Enters a loop body, clearing mutable-local narrowings and saving a loop-exit frame (`rules/control.rs`).
-    pub(crate) fn smartcast_enter_loop(&mut self) {
+    pub(crate) fn smartcast_enter_loop(&mut self) -> Result<(), Stop> {
         if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
-            return;
+            return Ok(());
         }
-        self.smartcast_env.enter_loop();
+        self.smartcast_env.enter_loop().map_err(table_alloc)?;
+        Ok(())
     }
 
     /// Exits a loop body, restoring pre-loop narrowings minus loop kills when `may_break` (`rules/control.rs`).
-    pub(crate) fn smartcast_exit_loop(&mut self, may_break: bool) {
+    pub(crate) fn smartcast_exit_loop(&mut self, may_break: bool) -> Result<(), Stop> {
         if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
-            return;
+            return Ok(());
         }
-        self.smartcast_env.exit_loop(may_break);
+        self.smartcast_env.exit_loop(may_break).map_err(table_alloc)?;
+        Ok(())
     }
 
     /// Enters the RHS of a short-circuit `&&` or `||` (`rules/op.rs`).
@@ -1626,34 +1704,37 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return Ok(());
         }
-        let mut arena = CondArena::new_in(self.alloc);
-        let lhs_cond = self.extract_smartcast_cond(lhs, &mut arena, 0)?;
-        self.smartcast_env.enter_shortcircuit_rhs(op, &arena, lhs_cond);
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), self.alloc);
+        let lhs_cond = self.extract_smartcast_cond(lhs, arena.value_mut(), 0)?;
+        self.smartcast_env.enter_shortcircuit_rhs(op, &arena, lhs_cond).map_err(table_alloc)?;
         Ok(())
     }
 
     /// Exits the RHS of a short-circuit `&&` or `||` (`rules/op.rs`).
-    pub(crate) fn smartcast_exit_shortcircuit_rhs(&mut self) {
+    pub(crate) fn smartcast_exit_shortcircuit_rhs(&mut self) -> Result<(), Stop> {
         if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
-            return;
+            return Ok(());
         }
-        self.smartcast_env.exit_shortcircuit_rhs();
+        self.smartcast_env.exit_shortcircuit_rhs().map_err(table_alloc)?;
+        Ok(())
     }
 
     /// Saves smartcast scope before a block (`rules/block.rs`).
-    pub(crate) fn smartcast_enter_block(&mut self) {
+    pub(crate) fn smartcast_enter_block(&mut self) -> Result<(), Stop> {
         if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
-            return;
+            return Ok(());
         }
-        self.smartcast_env.enter_block();
+        self.smartcast_env.enter_block().map_err(table_alloc)?;
+        Ok(())
     }
 
     /// Restores/joins smartcast scope on block exit (`rules/block.rs`).
-    pub(crate) fn smartcast_exit_block(&mut self, may_break: bool) {
+    pub(crate) fn smartcast_exit_block(&mut self, may_break: bool) -> Result<(), Stop> {
         if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
-            return;
+            return Ok(());
         }
-        self.smartcast_env.exit_block(may_break);
+        self.smartcast_env.exit_block(may_break).map_err(table_alloc)?;
+        Ok(())
     }
 
     /// Invalidates narrowings rooted at `lhs` on assignment or compound assignment (`rules/op.rs`).
@@ -1662,7 +1743,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         if let Some(root) = self.extract_root_local(lhs)? {
-            self.smartcast_env.invalidate_on_assign(root);
+            self.smartcast_env.invalidate_on_assign(root).map_err(table_alloc)?;
         } else if !matches!(self.body.expr(lhs)?, Expr::Underscore) {
             self.smartcast_env.invalidate_aliases();
         }
@@ -1676,7 +1757,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         if let Some(root) = self.extract_root_local(operand)? {
-            self.smartcast_env.invalidate_on_mut_borrow(root);
+            self.smartcast_env.invalidate_on_mut_borrow(root).map_err(table_alloc)?;
         } else {
             self.smartcast_env.invalidate_aliases();
         }
@@ -1689,7 +1770,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         if let Some(root) = self.extract_root_local(operand)? {
-            self.smartcast_env.invalidate_on_move(root);
+            self.smartcast_env.invalidate_on_move(root).map_err(table_alloc)?;
         } else {
             self.smartcast_env.invalidate_aliases();
         }
@@ -1851,7 +1932,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let eligibility = self.classify_place_eligibility(root, root_ty, place_ty)?;
         let domain = self.classify_place_domain(place_ty)?;
-        self.smartcast_env.register_place(place, eligibility, domain);
+        self.smartcast_env.register_place(place, eligibility, domain).map_err(table_alloc)?;
         Ok(())
     }
 
@@ -1998,10 +2079,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if count > MAX_COND_STEPS {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
-                let mut members = crate::scratch_vec::<Ty>(self.alloc);
-                with alloc = self.alloc { members.try_extend_from_iter((0..n).map(|i| self.ty.list_get(list, i))) }
-                    .map_err(crate::error::table_alloc)?;
-                Ok(PlaceDomain::union(&members, self.alloc))
+                let domain = with alloc = self.alloc {
+                    PlaceDomain::union((0..n).map(|i| self.ty.list_get(list, i)))
+                };
+                Ok(domain.map_err(table_alloc)?)
             }
             TyView::Adt(k, args) => {
                 let Some(adt) = self.reads.adt(k)? else {
@@ -2099,11 +2180,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// (`TypeAttrs::is_interior_mut()`), failing CLOSED on unconstrained generics, opaques,
     /// trait objects, closures, foreign types, or missing ADT definitions (Rule 18).
     fn ty_has_interior_mut(&mut self, root_ty: Ty) -> Result<Option<InteriorMutKind>, Stop> {
-        let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut work = crate::scratch_vec::<Ty>(self.alloc);
         // Key cycle/DAG deduplication by full instantiated `Ty` (including generic args), never
         // bare `ItemKey`, so `(Wrapper<u32>, Wrapper<Cell<u32>>)` never skips `Wrapper<Cell<u32>>`!
         let mut seen_tys = blaze_hash::HashSet::new_in(self.alloc);
-        work.push(root_ty);
+        with alloc = self.alloc { work.try_push(root_ty) }.map_err(|r| table_alloc(r.why))?;
         let mut steps = 0u32;
         while let Some(cur) = work.pop() {
             steps += 1;
@@ -2116,6 +2197,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if self.reads.attrs(k)?.is_interior_mut() {
                         return Ok(Some(InteriorMutKind::UnsafeCell));
                     }
+                    seen_tys.try_reserve(1).map_err(table_alloc)?;
                     if !seen_tys.insert(r) {
                         continue;
                     }
@@ -2129,7 +2211,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                     for field in adt.fields {
                         let fty = self.lower(adt.types, field.ty, Lower::Args(args), Cause::Body)?;
-                        work.push(fty);
+                        with alloc = self.alloc { work.try_push(fty) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 TyView::Tuple(l) | TyView::Record(_, l) | TyView::Union(l) => {
@@ -2139,11 +2221,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         return Ok(Some(InteriorMutKind::UnsafeCell));
                     }
                     for i in 0..n {
-                        work.push(self.ty.list_get(l, i));
+                        with alloc = self.alloc { work.try_push(self.ty.list_get(l, i)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 TyView::Array(elem, _) | TyView::Slice(elem) | TyView::Pat(elem, _) => {
-                    work.push(elem);
+                    with alloc = self.alloc { work.try_push(elem) }.map_err(|r| table_alloc(r.why))?;
                 }
                 // Known-`Freeze` primitives, pointers/references (checked at ref-chain level), fn items/ptrs, consts.
                 TyView::Bool
@@ -2211,11 +2293,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn extract_smartcast_cond(
         &mut self,
         mut cond: ExprId,
-        arena: &mut CondArena<'a, 'static>,
+        arena: &mut CondArena<'static>,
         depth: u32,
     ) -> Result<CondId, Stop> {
         if depth >= MAX_COND_DEPTH || arena.nodes.len() >= MAX_COND_STEPS {
-            return Ok(arena.push(CondNode::Unknown));
+            return Err(CheckError::Limit(Limit::Steps).into());
         }
         for _ in 0..MAX_PLACE_PEEL_DEPTH {
             if let Expr::Paren(inner) = self.body.expr(cond)? {
@@ -2230,26 +2312,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     .ok_or(crate::error::CheckError::Malformed(crate::error::Malformed::Expr(operand)))?;
                 let operand_ty = self.try_structurally_resolve(raw)?;
                 if !matches!(self.view(operand_ty), TyView::Bool) {
-                    return Ok(arena.push(CondNode::Unknown));
+                    return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                 }
                 let inner = self.extract_smartcast_cond(operand, arena, depth + 1)?;
-                Ok(arena.push(CondNode::Not(inner)))
+                Ok(with alloc = self.alloc { arena.push(CondNode::Not(inner)) }?)
             }
             Expr::Binary { op: BinOp::And, lhs, rhs } => {
                 let l = self.extract_smartcast_cond(lhs, arena, depth + 1)?;
                 let r = self.extract_smartcast_cond(rhs, arena, depth + 1)?;
-                Ok(arena.push(CondNode::And(l, r)))
+                Ok(with alloc = self.alloc { arena.push(CondNode::And(l, r)) }?)
             }
             Expr::Binary { op: BinOp::Or, lhs, rhs } => {
                 let l = self.extract_smartcast_cond(lhs, arena, depth + 1)?;
                 let r = self.extract_smartcast_cond(rhs, arena, depth + 1)?;
-                Ok(arena.push(CondNode::Or(l, r)))
+                Ok(with alloc = self.alloc { arena.push(CondNode::Or(l, r)) }?)
             }
             // PartialEq, Not on non-bools, and methods named is_some / is_ok
             // can have arbitrary implementations. Only typed patterns prove a tag.
             Expr::Let { pat, init } => {
                 let Some(place) = self.extract_place_key(init)? else {
-                    return Ok(arena.push(CondNode::Unknown));
+                    return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                 };
                 self.ensure_place_registered(place, init)?;
                 match self.body.pat(pat)? {
@@ -2260,10 +2342,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             .find(|&&(p, _)| p == pat)
                             .map(|&(_, kind)| kind);
                         let Some(crate::columns::UnionPat::Variant(v)) = tag else {
-                            return Ok(arena.push(CondNode::Unknown));
+                            return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                         };
                         let Some(&raw) = self.pat_ty.get(pat.ix()) else {
-                            return Ok(arena.push(CondNode::Unknown));
+                            return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                         };
                         let mut ty = self.try_structurally_resolve(raw)?;
                         for _ in 0..MAX_PLACE_PEEL_DEPTH {
@@ -2276,45 +2358,45 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if let TyView::Union(members) = self.view(ty) {
                             if v < self.ty.list_len(members) {
                                 let target_ty = self.ty.list_get(members, v);
-                                return Ok(arena.push(CondNode::IsType { place, target_ty }));
+                                return Ok(with alloc = self.alloc { arena.push(CondNode::IsType { place, target_ty }) }?);
                             }
                         }
                     }
                     Pat::Path(_) | Pat::TupleStruct { .. } => {
                         if let Pat::TupleStruct { elems, .. } = self.body.pat(pat)? {
                             if !self.all_subpats_irrefutable(elems)? {
-                                return Ok(arena.push(CondNode::Unknown));
+                                return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                             }
                         }
                         let ctor = self.defs.iter().rev()
                             .find(|&&(at, _)| at == crate::diag::At::Pat(pat))
                             .map(|&(_, def)| def);
                         let Some(Def::Ctor { adt: key, variant, .. }) = ctor else {
-                            return Ok(arena.push(CondNode::Unknown));
+                            return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                         };
                         // A same-named constructor from another enum proves nothing.
                         let Some(meta) = self.smartcast_env.place_index(place)
                             .and_then(|idx| self.smartcast_env.places.get(idx)) else {
-                            return Ok(arena.push(CondNode::Unknown));
+                            return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                         };
                         let declared = match &meta.domain {
                             PlaceDomain::Option { option_ty, .. } => *option_ty,
                             PlaceDomain::Result { result_ty, .. } => *result_ty,
                             PlaceDomain::Union(_) | PlaceDomain::LiteralUnion(_) | PlaceDomain::Other(_) => {
-                                return Ok(arena.push(CondNode::Unknown));
+                                return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                             }
                         };
                         if !matches!(self.view(declared), TyView::Adt(k, _) if k == key) {
-                            return Ok(arena.push(CondNode::Unknown));
+                            return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                         }
                         let Some(adt) = self.reads.adt(key)? else {
-                            return Ok(arena.push(CondNode::Unknown));
+                            return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                         };
                         let Ok(index) = usize::try_from(variant) else {
-                            return Ok(arena.push(CondNode::Unknown));
+                            return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                         };
                         let Some(v) = adt.variants.get(index) else {
-                            return Ok(arena.push(CondNode::Unknown));
+                            return Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?);
                         };
                         let node = if v.name == Name::of("Some") {
                             CondNode::IsSome { place }
@@ -2327,7 +2409,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         } else {
                             CondNode::Unknown
                         };
-                        return Ok(arena.push(node));
+                        return Ok(with alloc = self.alloc { arena.push(node) }?);
                     }
                     Pat::Missing
                     | Pat::Wild
@@ -2344,7 +2426,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     | Pat::Range { .. }
                     | Pat::Regex { .. } => {}
                 }
-                Ok(arena.push(CondNode::Unknown))
+                Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?)
             }
             Expr::Missing
             | Expr::Lit(_)
@@ -2404,7 +2486,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             | Expr::RawRef { .. }
             | Expr::OutRef { .. }
             | Expr::ConstBlock { .. }
-            | Expr::Asm { .. } => Ok(arena.push(CondNode::Unknown)),
+            | Expr::Asm { .. } => Ok(with alloc = self.alloc { arena.push(CondNode::Unknown) }?),
         }
     }
 }
@@ -2421,6 +2503,31 @@ mod tests {
     const ERR_TY: Ty = Ty(31);
 
     #[test]
+    fn union_narrowing_releases_partial_frames_on_allocation_failure() {
+        use blaze_own::testing::{TestHeap, every_failure};
+        let alloc = blaze_own::testing::heap().alloc();
+        let x = PlaceKey::Local(PatId(1));
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let cond = with alloc = alloc {
+            arena.value_mut().push(CondNode::IsType { place: x, target_ty: TIMEOUT })
+        }.expect("condition");
+        let events = every_failure(&TestHeap, |failing| {
+            let erased = blaze_own::Erased::new(failing);
+            let alloc = erased.handle();
+            let mut env = NarrowEnv::new_in(alloc);
+            let domain = with alloc = alloc { PlaceDomain::union([USER, NOT_FOUND, TIMEOUT]) }?;
+            env.register_place(x, PlaceEligibility::ImmutableLocal, domain)?;
+            env.enter_if_then(&arena, cond)?;
+            env.finish_if_no_else(true)?;
+            assert!(matches!(env.lookup(x), Some(NarrowFact::UnionResidual(m)) if m.as_slice() == [USER, NOT_FOUND]));
+            env.enter_block()?;
+            env.invalidate_on_assign(PatId(1))?;
+            env.exit_block(true)
+        });
+        assert!(matches!(events, Ok(n) if n >= 3), "{events:?}");
+    }
+
+    #[test]
     fn guard_clause_narrowing_steps_union_down_to_single_member() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
@@ -2428,27 +2535,24 @@ mod tests {
         env.register_place(
             x,
             PlaceEligibility::ImmutableLocal,
-            PlaceDomain::union(&[USER, NOT_FOUND, TIMEOUT], alloc),
-        );
+            with alloc = alloc { PlaceDomain::union([USER, NOT_FOUND, TIMEOUT]) }.expect("union"),
+        ).expect("register place");
 
-        let mut arena = CondArena::new_in(alloc);
-        let c_timeout = arena.push(CondNode::IsType { place: x, target_ty: TIMEOUT });
-        let c_not_found = arena.push(CondNode::IsType { place: x, target_ty: NOT_FOUND });
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let c_timeout = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: TIMEOUT }) }.expect("condition");
+        let c_not_found = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: NOT_FOUND }) }.expect("condition");
 
         // `if x is Timeout { return retry(); }`
-        env.enter_if_then(&arena, c_timeout);
+        env.enter_if_then(&arena, c_timeout).expect("narrowing");
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(TIMEOUT)));
-        env.finish_if_no_else(true); // then diverges -> complement persists!
+        env.finish_if_no_else(true).expect("narrowing"); // then diverges -> complement persists!
 
-        let mut expected_rem = Vec::with_capacity_in(2, alloc);
-        expected_rem.push(USER);
-        expected_rem.push(NOT_FOUND);
-        assert_eq!(env.lookup(x), Some(&NarrowFact::UnionResidual(expected_rem)));
+        assert!(matches!(env.lookup(x), Some(NarrowFact::UnionResidual(m)) if m.as_slice() == [USER, NOT_FOUND]));
 
         // `if x is NotFound { return default_user(); }`
-        env.enter_if_then(&arena, c_not_found);
+        env.enter_if_then(&arena, c_not_found).expect("narrowing");
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(NOT_FOUND)));
-        env.finish_if_no_else(true); // then diverges -> collapses to Exact(USER)!
+        env.finish_if_no_else(true).expect("narrowing"); // then diverges -> collapses to Exact(USER)!
 
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(USER)));
         assert_eq!(env.active_narrowed_ty(x, TIMEOUT), USER);
@@ -2462,21 +2566,18 @@ mod tests {
         env.register_place(
             x,
             PlaceEligibility::ImmutableLocal,
-            PlaceDomain::union(&[USER, NOT_FOUND, TIMEOUT], alloc),
-        );
+            with alloc = alloc { PlaceDomain::union([USER, NOT_FOUND, TIMEOUT]) }.expect("union"),
+        ).expect("register place");
 
         // `if x is Timeout || x is NotFound { return; }`
-        let mut arena = CondArena::new_in(alloc);
-        let c_t = arena.push(CondNode::IsType { place: x, target_ty: TIMEOUT });
-        let c_nf = arena.push(CondNode::IsType { place: x, target_ty: NOT_FOUND });
-        let c_or = arena.push(CondNode::Or(c_t, c_nf));
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let c_t = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: TIMEOUT }) }.expect("condition");
+        let c_nf = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: NOT_FOUND }) }.expect("condition");
+        let c_or = with alloc = alloc { arena.value_mut().push(CondNode::Or(c_t, c_nf)) }.expect("condition");
 
-        env.enter_if_then(&arena, c_or);
-        let mut expected_err = Vec::with_capacity_in(2, alloc);
-        expected_err.push(NOT_FOUND);
-        expected_err.push(TIMEOUT);
-        assert_eq!(env.lookup(x), Some(&NarrowFact::UnionResidual(expected_err)));
-        env.finish_if_no_else(true);
+        env.enter_if_then(&arena, c_or).expect("narrowing");
+        assert!(matches!(env.lookup(x), Some(NarrowFact::UnionResidual(m)) if m.as_slice() == [NOT_FOUND, TIMEOUT]));
+        env.finish_if_no_else(true).expect("narrowing");
 
         // After the guard clause, x is statically `User`!
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(USER)));
@@ -2492,19 +2593,19 @@ mod tests {
             opt,
             PlaceEligibility::ImmutableLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        );
+        ).expect("register place");
         env.register_place(
             res,
             PlaceEligibility::ImmutableLocal,
             PlaceDomain::Result { result_ty: RES_USER_ERR, ok_ty: USER, err_ty: ERR_TY },
-        );
+        ).expect("register place");
 
-        let mut arena = CondArena::new_in(alloc);
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
         // `if opt is None { return; }` -> opt is statically `User` after!
-        let c_none = arena.push(CondNode::IsNone { place: opt });
-        env.enter_if_then(&arena, c_none);
+        let c_none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: opt }) }.expect("condition");
+        env.enter_if_then(&arena, c_none).expect("narrowing");
         assert_eq!(env.lookup(opt), Some(&NarrowFact::OptionNone { option_ty: OPT_USER }));
-        env.finish_if_no_else(true);
+        env.finish_if_no_else(true).expect("narrowing");
         assert_eq!(
             env.lookup(opt),
             Some(&NarrowFact::OptionSome { option_ty: OPT_USER, inner_ty: USER })
@@ -2512,9 +2613,9 @@ mod tests {
         assert_eq!(env.active_narrowed_ty(opt, OPT_USER), USER);
 
         // `if !(res is Err) { /* Ok(User) */ } else { /* Err(ERR_TY) */ }`
-        let c_err = arena.push(CondNode::IsErr { place: res });
-        let c_not_err = arena.push(CondNode::Not(c_err));
-        env.enter_if_then(&arena, c_not_err);
+        let c_err = with alloc = alloc { arena.value_mut().push(CondNode::IsErr { place: res }) }.expect("condition");
+        let c_not_err = with alloc = alloc { arena.value_mut().push(CondNode::Not(c_err)) }.expect("condition");
+        env.enter_if_then(&arena, c_not_err).expect("narrowing");
         assert_eq!(
             env.lookup(res),
             Some(&NarrowFact::ResultOk { result_ty: RES_USER_ERR, ok_ty: USER, err_ty: ERR_TY })
@@ -2528,7 +2629,7 @@ mod tests {
         );
         assert_eq!(env.active_narrowed_ty(res, RES_USER_ERR), ERR_TY);
 
-        env.finish_if_with_else(false);
+        env.finish_if_with_else(false).expect("narrowing");
         // After join of Ok and Err, `res` returns to un-narrowed `Result<User, Err>`!
         assert_eq!(env.lookup(res), None);
 
@@ -2539,15 +2640,15 @@ mod tests {
             opt2,
             PlaceEligibility::ImmutableLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        );
-        let c_some = arena.push(CondNode::IsSome { place: opt2 });
-        let c_unk = arena.push(CondNode::Unknown);
-        let c_and = arena.push(CondNode::And(c_some, c_unk));
-        env.enter_if_then(&arena, c_and);
+        ).expect("register place");
+        let c_some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: opt2 }) }.expect("condition");
+        let c_unk = with alloc = alloc { arena.value_mut().push(CondNode::Unknown) }.expect("condition");
+        let c_and = with alloc = alloc { arena.value_mut().push(CondNode::And(c_some, c_unk)) }.expect("condition");
+        env.enter_if_then(&arena, c_and).expect("narrowing");
         assert_eq!(env.active_narrowed_ty(opt2, OPT_USER), USER);
         env.switch_to_else(false);
         assert_eq!(env.lookup(opt2), None);
-        env.finish_if_with_else(false);
+        env.finish_if_with_else(false).expect("narrowing");
         assert_eq!(env.lookup(opt2), None);
     }
 
@@ -2562,41 +2663,41 @@ mod tests {
             x,
             PlaceEligibility::UnmutatedOwnedLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        );
+        ).expect("register place");
         env.register_place(
             x_field,
             PlaceEligibility::UnmutatedOwnedLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        );
+        ).expect("register place");
 
-        let mut arena = CondArena::new_in(alloc);
-        let c_none_x = arena.push(CondNode::IsNone { place: x });
-        let c_none_f = arena.push(CondNode::IsNone { place: x_field });
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let c_none_x = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: x }) }.expect("condition");
+        let c_none_f = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: x_field }) }.expect("condition");
 
         // Narrow both `x` and `x.data` via guard clauses.
-        env.enter_if_then(&arena, c_none_x);
-        env.finish_if_no_else(true);
-        env.enter_if_then(&arena, c_none_f);
-        env.finish_if_no_else(true);
+        env.enter_if_then(&arena, c_none_x).expect("narrowing");
+        env.finish_if_no_else(true).expect("narrowing");
+        env.enter_if_then(&arena, c_none_f).expect("narrowing");
+        env.finish_if_no_else(true).expect("narrowing");
         assert_eq!(env.active_narrowed_ty(x, OPT_USER), USER);
         assert_eq!(env.active_narrowed_ty(x_field, OPT_USER), USER);
 
         // Reassignment `x = other` MUST clear BOTH `x` and `x.data`!
-        env.invalidate_on_assign(local_x);
+        env.invalidate_on_assign(local_x).expect("narrowing");
         assert_eq!(env.lookup(x), None);
         assert_eq!(env.lookup(x_field), None);
 
         // Re-narrow, then `&mut x` MUST clear narrowing!
-        env.enter_if_then(&arena, c_none_x);
-        env.finish_if_no_else(true);
+        env.enter_if_then(&arena, c_none_x).expect("narrowing");
+        env.finish_if_no_else(true).expect("narrowing");
         assert_eq!(env.active_narrowed_ty(x, OPT_USER), USER);
-        env.invalidate_on_mut_borrow(local_x);
+        env.invalidate_on_mut_borrow(local_x).expect("narrowing");
         assert_eq!(env.lookup(x), None);
 
         // Re-narrow, then move of `x` MUST clear narrowing!
-        env.enter_if_then(&arena, c_none_x);
-        env.finish_if_no_else(true);
-        env.invalidate_on_move(local_x);
+        env.enter_if_then(&arena, c_none_x).expect("narrowing");
+        env.finish_if_no_else(true).expect("narrowing");
+        env.invalidate_on_move(local_x).expect("narrowing");
         assert_eq!(env.lookup(x), None);
 
         // Interior mutability (`Cell` field) MUST be refused and NEVER narrowed!
@@ -2610,11 +2711,11 @@ mod tests {
             cell_place,
             PlaceEligibility::InteriorMutable(InteriorMutKind::Cell),
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        );
-        let c_cell_some = arena.push(CondNode::IsSome { place: cell_place });
-        env.enter_if_then(&arena, c_cell_some);
+        ).expect("register place");
+        let c_cell_some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: cell_place }) }.expect("condition");
+        env.enter_if_then(&arena, c_cell_some).expect("narrowing");
         assert_eq!(env.lookup(cell_place), None);
-        env.finish_if_no_else(false);
+        env.finish_if_no_else(false).expect("narrowing");
         assert!(
             env.refusals()
                 .contains(&(cell_place, NarrowRefusal::InteriorMutability(InteriorMutKind::Cell)))
@@ -2629,42 +2730,42 @@ mod tests {
         env.register_place(
             x,
             PlaceEligibility::UnmutatedOwnedLocal,
-            PlaceDomain::union(&[USER, NOT_FOUND, TIMEOUT], alloc),
-        );
+            with alloc = alloc { PlaceDomain::union([USER, NOT_FOUND, TIMEOUT]) }.expect("union"),
+        ).expect("register place");
 
-        let mut arena = CondArena::new_in(alloc);
-        let c_unk = arena.push(CondNode::Unknown);
-        let c_user = arena.push(CondNode::IsType { place: x, target_ty: USER });
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let c_unk = with alloc = alloc { arena.value_mut().push(CondNode::Unknown) }.expect("condition");
+        let c_user = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: x, target_ty: USER }) }.expect("condition");
 
         // Outer `if flag { if x is User { ... } } else { /* no narrowing */ }`
-        env.enter_if_then(&arena, c_unk);
+        env.enter_if_then(&arena, c_unk).expect("narrowing");
         assert_eq!(env.try_narrow_place(x, NarrowFact::Exact(USER)), Ok(()));
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(USER)));
         env.switch_to_else(false);
         assert_eq!(env.lookup(x), None);
-        env.finish_if_with_else(false);
+        env.finish_if_with_else(false).expect("narrowing");
         // Narrowing only in `then` MUST NOT leak past the join!
         assert_eq!(env.lookup(x), None);
 
         // Narrowing to `User` in BOTH branches DOES survive the join!
-        env.enter_if_then(&arena, c_unk);
+        env.enter_if_then(&arena, c_unk).expect("narrowing");
         assert_eq!(env.try_narrow_place(x, NarrowFact::Exact(USER)), Ok(()));
         env.switch_to_else(false);
         assert_eq!(env.try_narrow_place(x, NarrowFact::Exact(USER)), Ok(()));
-        env.finish_if_with_else(false);
+        env.finish_if_with_else(false).expect("narrowing");
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(USER)));
 
         // Reassigning `x` inside only one branch of a subsequent `if flag { x = ...; }`
         // MUST invalidate the pre-`if` narrowing at the join!
-        env.enter_if_then(&arena, c_unk);
-        env.invalidate_on_assign(PatId(20));
-        env.finish_if_no_else(false);
+        env.enter_if_then(&arena, c_unk).expect("narrowing");
+        env.invalidate_on_assign(PatId(20)).expect("narrowing");
+        env.finish_if_no_else(false).expect("narrowing");
         assert_eq!(env.lookup(x), None);
 
         // Narrowing via `if x is User { ... } else { return; }` (else diverges -> positive persists!)
-        env.enter_if_then(&arena, c_user);
+        env.enter_if_then(&arena, c_user).expect("narrowing");
         env.switch_to_else(false);
-        env.finish_if_with_else(true);
+        env.finish_if_with_else(true).expect("narrowing");
         assert_eq!(env.lookup(x), Some(&NarrowFact::Exact(USER)));
     }
 
@@ -2680,25 +2781,25 @@ mod tests {
             method,
             PlaceEligibility::ImmutableLocal,
             PlaceDomain::LiteralUnion(all_methods),
-        );
+        ).expect("register place");
 
-        let mut arena = CondArena::new_in(alloc);
-        let c_get = arena.push(CondNode::EqLiteral {
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let c_get = with alloc = alloc { arena.value_mut().push(CondNode::EqLiteral {
             place: method,
             atom: LiteralAtom::Str("GET"),
-        });
-        let c_post = arena.push(CondNode::EqLiteral {
+        }) }.expect("condition");
+        let c_post = with alloc = alloc { arena.value_mut().push(CondNode::EqLiteral {
             place: method,
             atom: LiteralAtom::Str("POST"),
-        });
+        }) }.expect("condition");
 
         // `if method == "GET" { return; }`
-        env.enter_if_then(&arena, c_get);
+        env.enter_if_then(&arena, c_get).expect("narrowing");
         assert_eq!(
             env.lookup(method).and_then(NarrowFact::literal_union).and_then(LiteralUnionSet::sole_atom),
             Some(LiteralAtom::Str("GET"))
         );
-        env.finish_if_no_else(true);
+        env.finish_if_no_else(true).expect("narrowing");
 
         // After guard: method is `"POST" | "DELETE"`!
         let Ok(post_or_delete) = LiteralUnionSet::from_strs(&["POST", "DELETE"], alloc) else {
@@ -2710,17 +2811,17 @@ mod tests {
         );
 
         // `if method == "POST" { return; }` -> collapses to singleton `"DELETE"`!
-        env.enter_if_then(&arena, c_post);
-        env.finish_if_no_else(true);
+        env.enter_if_then(&arena, c_post).expect("narrowing");
+        env.finish_if_no_else(true).expect("narrowing");
         assert_eq!(
             env.lookup(method).and_then(NarrowFact::literal_union).and_then(LiteralUnionSet::sole_atom),
             Some(LiteralAtom::Str("DELETE"))
         );
 
         // Incompatible `IsType` predicate on a `LiteralUnion` place MUST be refused!
-        let c_bad = arena.push(CondNode::IsType { place: method, target_ty: USER });
-        env.enter_if_then(&arena, c_bad);
-        env.finish_if_no_else(false);
+        let c_bad = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: method, target_ty: USER }) }.expect("condition");
+        env.enter_if_then(&arena, c_bad).expect("narrowing");
+        env.finish_if_no_else(false).expect("narrowing");
         assert!(env.refusals().contains(&(method, NarrowRefusal::IncompatibleNarrowing)));
     }
 
@@ -2730,25 +2831,25 @@ mod tests {
         let mut env = NarrowEnv::new_in(alloc);
         let x = PlaceKey::Local(PatId(1));
         env.register_place(x, PlaceEligibility::ImmutableLocal,
-            PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER });
-        let mut arena = CondArena::new_in(alloc);
-        let cond = arena.push(CondNode::IsSome { place: x });
-        env.enter_if_then(&arena, cond);
+            PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER }).expect("register place");
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let cond = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: x }) }.expect("condition");
+        env.enter_if_then(&arena, cond).expect("narrowing");
         env.switch_to_else(false);
         assert!(env.lookup(x).is_some());
-        env.register_place(x, PlaceEligibility::MutRefAliased, PlaceDomain::Other(OPT_USER));
+        env.register_place(x, PlaceEligibility::MutRefAliased, PlaceDomain::Other(OPT_USER)).expect("register place");
         assert_eq!(env.lookup(x), None);
-        env.finish_if_with_else(true);
+        env.finish_if_with_else(true).expect("narrowing");
         assert_eq!(env.lookup(x), None);
 
         // Replacing metadata in the then arm must also invalidate the implicit
         // else path, even if the then arm subsequently diverges.
         env.register_place(x, PlaceEligibility::ImmutableLocal,
-            PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER });
-        env.enter_if_then(&arena, cond);
+            PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER }).expect("register place");
+        env.enter_if_then(&arena, cond).expect("narrowing");
         assert!(env.lookup(x).is_some());
-        env.register_place(x, PlaceEligibility::MutRefAliased, PlaceDomain::Other(OPT_USER));
-        env.finish_if_no_else(true);
+        env.register_place(x, PlaceEligibility::MutRefAliased, PlaceDomain::Other(OPT_USER)).expect("register place");
+        env.finish_if_no_else(true).expect("narrowing");
         assert_eq!(env.lookup(x), None);
     }
 
@@ -2756,32 +2857,32 @@ mod tests {
     fn alias_write_clears_saved_facts_and_condition_deltas() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
-        let mut arena = CondArena::new_in(alloc);
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
         let x = PlaceKey::Local(PatId(20));
         let field = PlaceKey::TupleField { root: PatId(20), index: 0 };
         for place in [x, field] {
             env.register_place(place, PlaceEligibility::ImmutableLocal,
-                PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER });
+                PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER }).expect("register place");
         }
-        let some = arena.push(CondNode::IsSome { place: x });
-        let none = arena.push(CondNode::IsNone { place: field });
-        env.enter_if_then(&arena, some);
-        env.enter_loop();
-        env.enter_block();
-        env.begin_cond();
-        env.begin_cond();
-        env.enter_shortcircuit_rhs(BinOp::Or, &arena, none);
+        let some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: x }) }.expect("condition");
+        let none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: field }) }.expect("condition");
+        env.enter_if_then(&arena, some).expect("narrowing");
+        env.enter_loop().expect("narrowing");
+        env.enter_block().expect("narrowing");
+        env.begin_cond().expect("narrowing");
+        env.begin_cond().expect("narrowing");
+        env.enter_shortcircuit_rhs(BinOp::Or, &arena, none).expect("narrowing");
         assert_eq!(env.active_narrowed_ty(field, OPT_USER), USER);
         env.invalidate_aliases();
-        env.exit_shortcircuit_rhs();
-        env.enter_if_then(&arena, none);
+        env.exit_shortcircuit_rhs().expect("narrowing");
+        env.enter_if_then(&arena, none).expect("narrowing");
         assert_eq!(env.lookup(field), None);
-        env.finish_if_no_else(true);
+        env.finish_if_no_else(true).expect("narrowing");
         assert_eq!(env.lookup(field), None);
-        env.exit_block(true);
-        env.exit_loop(true);
+        env.exit_block(true).expect("narrowing");
+        env.exit_loop(true).expect("narrowing");
         assert_eq!(env.lookup(x), None);
-        env.finish_if_no_else(false);
+        env.finish_if_no_else(false).expect("narrowing");
     }
 
     #[test]
@@ -2817,17 +2918,19 @@ mod tests {
             .expect("checker");
         let empty = m.common.empty;
         let ty = m.mk(TyView::Adt(open, empty)).expect("enum");
-        assert!(matches!(m.classify_place_domain(ty), Ok(PlaceDomain::Other(_))));
+        let domain = m.classify_place_domain(ty).expect("enum domain");
+        let domain = LinearGuard::new(domain, |domain: PlaceDomain<'_, '_>| domain.drop_with(alloc));
+        assert!(matches!(&*domain, PlaceDomain::Other(_)));
         let field = PlaceKey::Field { root: x, field: Name::of("data") };
         m.smartcast_env.register_place(field, PlaceEligibility::UnmutatedOwnedLocal,
-            PlaceDomain::union(&[USER, TIMEOUT], alloc));
+            with alloc = alloc { PlaceDomain::union([USER, TIMEOUT]) }.expect("union")).expect("register place");
         for target in [indirect, deep] {
             m.smartcast_env.try_narrow_place(field, NarrowFact::Exact(USER)).expect("narrow");
             m.smartcast_on_assign(target).expect("write");
             assert_eq!(m.smartcast_env.lookup(field), None);
         }
-        let mut arena = CondArena::new_in(alloc);
-        let id = m.extract_smartcast_cond(fake, &mut arena, 0).expect("condition");
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let id = m.extract_smartcast_cond(fake, arena.value_mut(), 0).expect("condition");
         assert!(matches!(arena.get(id), CondNode::Unknown));
     }
 
@@ -2866,13 +2969,13 @@ mod tests {
         m.pat_ty[pat.ix()] = union;
         m.union_pats.push((pat, crate::columns::UnionPat::Variant(0)));
         let place = PlaceKey::Local(x);
-        m.smartcast_enter_block();
-        m.smartcast_begin_cond();
+        m.smartcast_enter_block().expect("narrowing");
+        m.smartcast_begin_cond().expect("narrowing");
         m.smartcast_enter_if_then(cond).expect("pattern guard");
         assert_eq!(m.smartcast_env.lookup(place), Some(&NarrowFact::Exact(selected)));
-        m.smartcast_finish_if_no_else(true);
+        m.smartcast_finish_if_no_else(true).expect("narrowing");
         assert_eq!(m.smartcast_env.lookup(place), Some(&NarrowFact::Exact(other)));
-        m.smartcast_exit_block(true);
+        m.smartcast_exit_block(true).expect("narrowing");
         assert_eq!(m.smartcast_env.lookup(place), None);
     }
 
@@ -2880,14 +2983,14 @@ mod tests {
     fn repeated_condition_dag_has_a_total_work_bound() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut env = NarrowEnv::new_in(alloc);
-        let mut arena = CondArena::new_in(alloc);
-        let mut root = arena.push(CondNode::Unknown);
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let mut root = with alloc = alloc { arena.value_mut().push(CondNode::Unknown) }.expect("condition");
         for _ in 0..20 {
-            root = arena.push(CondNode::Or(root, root));
+            root = with alloc = alloc { arena.value_mut().push(CondNode::Or(root, root)) }.expect("condition");
         }
         let base = NarrowMap::new_in(alloc);
         let mut fuel = 24;
-        let (yes, no) = env.eval_cond_in(&base, &arena, root, 0, &mut fuel);
+        let (yes, no) = env.eval_cond_in(&base, &arena, root, 0, &mut fuel).expect("narrowing");
         assert_eq!(fuel, 0);
         assert!(yes.entries.is_empty() && no.entries.is_empty());
     }
@@ -2904,43 +3007,43 @@ mod tests {
             mut_x,
             PlaceEligibility::UnmutatedOwnedLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        );
+        ).expect("register place");
         env.register_place(
             imm_y,
             PlaceEligibility::ImmutableLocal,
             PlaceDomain::Option { option_ty: OPT_USER, inner_ty: USER },
-        );
+        ).expect("register place");
 
-        let mut arena = CondArena::new_in(alloc);
-        let c_x_some = arena.push(CondNode::IsSome { place: mut_x });
-        let c_x_none = arena.push(CondNode::IsNone { place: mut_x });
-        let c_y_none = arena.push(CondNode::IsNone { place: imm_y });
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let c_x_some = with alloc = alloc { arena.value_mut().push(CondNode::IsSome { place: mut_x }) }.expect("condition");
+        let c_x_none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: mut_x }) }.expect("condition");
+        let c_y_none = with alloc = alloc { arena.value_mut().push(CondNode::IsNone { place: imm_y }) }.expect("condition");
 
         // `if x.is_some() && { x = None; true } { ... }`: mutation inside `cond` strips `x` from `then`!
-        env.begin_cond();
-        env.invalidate_on_assign(mut_x_id);
-        env.enter_if_then(&arena, c_x_some);
+        env.begin_cond().expect("narrowing");
+        env.invalidate_on_assign(mut_x_id).expect("narrowing");
+        env.enter_if_then(&arena, c_x_some).expect("narrowing");
         assert_eq!(env.lookup(mut_x), None);
-        env.finish_if_no_else(false);
+        env.finish_if_no_else(false).expect("narrowing");
 
         // Pre-loop narrow both `mut_x` and `imm_y`:
-        env.enter_if_then(&arena, c_x_none);
-        env.finish_if_no_else(true);
-        env.enter_if_then(&arena, c_y_none);
-        env.finish_if_no_else(true);
+        env.enter_if_then(&arena, c_x_none).expect("narrowing");
+        env.finish_if_no_else(true).expect("narrowing");
+        env.enter_if_then(&arena, c_y_none).expect("narrowing");
+        env.finish_if_no_else(true).expect("narrowing");
         assert_eq!(env.active_narrowed_ty(mut_x, OPT_USER), USER);
         assert_eq!(env.active_narrowed_ty(imm_y, OPT_USER), USER);
 
         // Entering a loop drops `mut_x` (mutable), keeps `imm_y` (immutable).
-        env.enter_loop();
+        env.enter_loop().expect("narrowing");
         assert_eq!(env.lookup(mut_x), None);
         assert_eq!(env.active_narrowed_ty(imm_y, OPT_USER), USER);
 
         // Post-`break` guard inside loop narrows `mut_x` inside the loop body, but MUST NOT leak on `exit_loop(true)`!
-        env.enter_if_then(&arena, c_x_none);
-        env.finish_if_no_else(true);
+        env.enter_if_then(&arena, c_x_none).expect("narrowing");
+        env.finish_if_no_else(true).expect("narrowing");
         assert_eq!(env.active_narrowed_ty(mut_x, OPT_USER), USER);
-        env.exit_loop(true);
+        env.exit_loop(true).expect("narrowing");
         assert_eq!(env.lookup(mut_x), None);
         assert_eq!(env.active_narrowed_ty(imm_y, OPT_USER), USER);
     }
@@ -2956,28 +3059,28 @@ mod tests {
         let mut env = NarrowEnv::new_in(alloc);
         let p2 = PlaceKey::Local(PatId(52));
         let p1 = PlaceKey::Local(PatId(51));
-        env.register_place(p2, PlaceEligibility::ImmutableLocal, PlaceDomain::union(&[d, b, c, a], alloc));
-        env.register_place(p1, PlaceEligibility::ImmutableLocal, PlaceDomain::union(&[c, a, b], alloc));
+        env.register_place(p2, PlaceEligibility::ImmutableLocal, with alloc = alloc { PlaceDomain::union([d, b, c, a]) }.expect("union")).expect("register place");
+        env.register_place(p1, PlaceEligibility::ImmutableLocal, with alloc = alloc { PlaceDomain::union([c, a, b]) }.expect("union")).expect("register place");
 
-        let mut arena = CondArena::new_in(alloc);
-        let c_p1_a = arena.push(CondNode::IsType { place: p1, target_ty: a });
-        let c_p2_b = arena.push(CondNode::IsType { place: p2, target_ty: b });
-        let c_p2_c = arena.push(CondNode::IsType { place: p2, target_ty: c });
-        let c_not_a = arena.push(CondNode::Not(c_p1_a));
+        let mut arena = crate::zir::Guarded::new(CondArena::new(), alloc);
+        let c_p1_a = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: p1, target_ty: a }) }.expect("condition");
+        let c_p2_b = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: p2, target_ty: b }) }.expect("condition");
+        let c_p2_c = with alloc = alloc { arena.value_mut().push(CondNode::IsType { place: p2, target_ty: c }) }.expect("condition");
+        let c_not_a = with alloc = alloc { arena.value_mut().push(CondNode::Not(c_p1_a)) }.expect("condition");
 
         // Out-of-order narrowing and branch join on sorted `NarrowMap` & `UnionResidual`.
-        env.enter_if_then(&arena, c_not_a);
+        env.enter_if_then(&arena, c_not_a).expect("narrowing");
         assert!(matches!(
             env.lookup(p1),
             Some(NarrowFact::UnionResidual(ms)) if ms.as_slice() == [b, c]
         ));
-        env.finish_if_no_else(false);
+        env.finish_if_no_else(false).expect("narrowing");
         // Joining `{b, c}` with `{a}` widens back to full domain `{a, b, c}` -> cleared!
         assert_eq!(env.lookup(p1), None);
 
         // `if p2 is b || p2 is c { ... }`: join produces sorted `[b, c]`, complement produces `[a, d]`.
-        let c_b_or_c = arena.push(CondNode::Or(c_p2_b, c_p2_c));
-        env.enter_if_then(&arena, c_b_or_c);
+        let c_b_or_c = with alloc = alloc { arena.value_mut().push(CondNode::Or(c_p2_b, c_p2_c)) }.expect("condition");
+        env.enter_if_then(&arena, c_b_or_c).expect("narrowing");
         assert!(matches!(
             env.lookup(p2),
             Some(NarrowFact::UnionResidual(ms)) if ms.as_slice() == [b, c]
@@ -2987,7 +3090,7 @@ mod tests {
             env.lookup(p2),
             Some(NarrowFact::UnionResidual(ms)) if ms.as_slice() == [a, d]
         ));
-        env.finish_if_with_else(false);
+        env.finish_if_with_else(false).expect("narrowing");
         // Full join `[b, c] ∪ [a, d] == [a, b, c, d]` covers whole domain -> cleared!
         assert_eq!(env.lookup(p2), None);
     }

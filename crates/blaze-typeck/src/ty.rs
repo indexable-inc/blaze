@@ -319,9 +319,9 @@ pub trait TypeCtx {
     /// Appends the goal of every obligation still pending (neither proved nor failed), in the
     /// order registered: what an E0282 names as waiting on its variable (rules/writeback.rs
     /// `undecided_of`).
-    fn pending_goals(&self, out: &mut blaze_own::Vec<Goal, blaze_own::Alloc<'_>>);
+    fn pending_goals(&self, out: &mut blaze_own::cap::Vec<Goal>, alloc: blaze_own::Alloc<'_>) -> Result<(), CheckError>;
     /// Appends every obligation still pending (goal + cause), in registration order.
-    fn pending_obligations(&self, out: &mut blaze_own::Vec<Obligation, blaze_own::Alloc<'_>>);
+    fn pending_obligations(&self, out: &mut blaze_own::cap::Vec<Obligation>, alloc: blaze_own::Alloc<'_>) -> Result<(), CheckError>;
     /// Whether `goal` may hold, evaluated in a probe (`predicate_may_hold`): nothing is bound.
     fn may_hold<W: World>(
         &mut self,
@@ -337,8 +337,9 @@ pub trait TypeCtx {
     fn why_chain<W: World>(
         &mut self,
         goal: Goal,
-        steps: &mut blaze_own::Vec<crate::diag::PendingWhyStep, blaze_own::Alloc<'_>>,
+        steps: &mut blaze_own::cap::Vec<crate::diag::PendingWhyStep>,
         reads: &mut Reads<'_, '_, W>,
+        steps_alloc: blaze_own::Alloc<'_>,
     ) -> Result<Option<crate::diag::WhyLeaf>, Stop>;
     /// Why `goal` is still undecided (blaze-solve `Solver::why_maybe`), in a probe: nothing is
     /// bound. The steps from `goal` down to the first goal under it that is undecided by itself
@@ -349,8 +350,9 @@ pub trait TypeCtx {
     fn why_maybe_chain<W: World>(
         &mut self,
         goal: Goal,
-        steps: &mut blaze_own::Vec<crate::diag::PendingWhyStep, blaze_own::Alloc<'_>>,
+        steps: &mut blaze_own::cap::Vec<crate::diag::PendingWhyStep>,
         reads: &mut Reads<'_, '_, W>,
+        steps_alloc: blaze_own::Alloc<'_>,
     ) -> Result<Option<crate::diag::WhyLeaf>, Stop>;
     /// The typed cause of an undecided `goal` that stalled on an opaque type: the first opaque
     /// its evaluation read whose hidden type the world does not give this body, `skip`'s aside
@@ -445,9 +447,12 @@ pub trait TypeCtx {
         shape: crate::world::Shape,
         name: Name,
         reads: &mut Reads<'_, '_, W>,
-        out: &mut blaze_own::Vec<crate::world::AssocItem, blaze_own::Alloc<'_>>,
+        out: &mut blaze_own::cap::Vec<crate::world::AssocItem>,
+        alloc: blaze_own::Alloc<'_>,
     ) -> Result<(), Stop> {
-        out.extend_from_slice(reads.inherent(shape, name)?);
+        with alloc = alloc {
+            out.try_extend_from_slice(reads.inherent(shape, name)?).map_err(crate::error::table_alloc)?;
+        }
         Ok(())
     }
 }

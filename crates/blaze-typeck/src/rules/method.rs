@@ -37,12 +37,14 @@
 //! autoderef reaches.
 
 use blaze_hash::HashSet;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+#[cfg(test)]
+use blaze_own::Vec;
 
 use crate::body::Segment;
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode, PendingDiag, PendingGoal, PendingWhyStep, WhyReached};
-use crate::error::{CheckError, Malformed, Stop};
+use crate::error::{CheckError, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, List, Mutbl, Name, ScopeId};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, NAME_HASH_THRESHOLD, Step, Then};
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
@@ -195,7 +197,8 @@ fn picking_a_method_only_evaluates_each_matched_candidate_once() {
     let reads = crate::world::Reads::new_in(&fx, alloc);
     let mut machine = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, crate::machine::Plant::None, alloc).unwrap();
     let recv = machine.common.u8_;
-    let pick = machine.probe_method(recv, Name::of("pick"), ScopeId(0)).unwrap();
+    let (mut steps, limit) = machine.autoderef(recv, false).unwrap();
+    let pick = machine.probe_method(steps.value_mut(), limit, Name::of("pick"), ScopeId(0)).unwrap();
     assert!(matches!(pick, Ok(pick) if pick.cand.item == good_item && pick.cand.item != bad_item));
     let mut solve = crate::asks::Solve::default();
     machine.ty.add_solver_counts(&mut solve);
@@ -207,7 +210,7 @@ fn picking_a_method_only_evaluates_each_matched_candidate_once() {
 /// The probe's answer.
 struct Pick<'a> {
     cand: Cand,
-    steps: Vec<Step, Alloc<'a>>,
+    steps: &'a [Step],
     step: usize,
     autoref: Autoref,
     unsize: bool,
@@ -245,7 +248,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return self.start_args(f, e, arg_ids, errs, self.common.err, 2, false);
                 }
                 let seg = Segment { name, generic_args, has_args: generic_args.len > 0 };
-                match self.probe_method(recv, name, scope)? {
+                let (mut steps, limit) = self.autoderef(recv, false)?;
+                match self.probe_method(steps.value_mut(), limit, name, scope)? {
                     Ok(pick) => {
                         let Some((inputs, output)) = self.confirm(e, receiver, &pick, seg)? else {
                             self.diag(DiagCode::NoMethod, At::Expr(e), About::found_named(recv, name));
@@ -292,7 +296,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             Some((goal, leaf)) => {
                                 let at = self.body.method_name_range(e).map_or(At::Expr(e), At::Written);
                                 self.errors = self.errors.saturating_add(1);
-                                self.diags.push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(recv), goal, leaf).with_name(Some(name)));
+                                self.diags.try_push(PendingDiag::unmet(DiagCode::NoMethod, at, Some(recv), goal, leaf).with_name(Some(name)))
+                                    .map_err(|r| table_alloc(r.why))?;
                             }
                             None => self.diag(code, At::Expr(e), About::found_named(recv, name)),
                         }
@@ -432,22 +437,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// `probe_op` in `Mode::MethodCall`: the pick, or the code of the error.
-    fn probe_method(&mut self, recv: Ty, name: Name, scope: ScopeId) -> Result<Result<Pick<'a>, Miss>, Stop> {
-        let (mut steps, limit) = self.autoderef(recv, false)?;
+    fn probe_method<'s>(
+        &mut self, steps: &'s mut blaze_own::cap::Vec<Step>, limit: bool, name: Name, scope: ScopeId,
+    ) -> Result<Result<Pick<'s>, Miss>, Stop> {
         let mut unsize_at = None;
         if let Some(last) = steps.last().copied() {
             if let TyView::Array(elem, _) = self.view(last.ty) {
                 let slice = self.mk(TyView::Slice(elem))?;
                 unsize_at = Some(steps.len());
-                steps.push(Step { ty: slice, overloaded: false });
+                with alloc = self.alloc { steps.try_push(Step { ty: slice, overloaded: false }) }
+                    .map_err(|r| table_alloc(r.why))?;
             }
         }
         // The extension candidates: one per trait in scope with an item of this name.
-        let mut ext: Vec<Cand, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut ext = crate::scratch_vec::<Cand>(self.alloc);
         for &tr in self.reads.traits_in_scope(scope)? {
             if let Some(it) = self.reads.assoc_item(tr, name)? {
                 if let AssocKind::Fn { self_param } = it.kind {
-                    ext.push(Cand { container: tr, item: it.item, is_trait: true, is_method: self_param, on: None, denied: false });
+                    let c = Cand { container: tr, item: it.item, is_trait: true, is_method: self_param, on: None, denied: false };
+                    with alloc = self.alloc { ext.try_push(c) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
         }
@@ -458,7 +466,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let Some(tr) = self.current_impl_trait()?.filter(|tr| !ext.iter().any(|c| c.container == *tr)) {
             if let Some(it) = self.reads.assoc_item(tr, name)? {
                 if let AssocKind::Fn { self_param } = it.kind {
-                    ext.push(Cand { container: tr, item: it.item, is_trait: true, is_method: self_param, on: None, denied: false });
+                    let c = Cand { container: tr, item: it.item, is_trait: true, is_method: self_param, on: None, denied: false };
+                    with alloc = self.alloc { ext.try_push(c) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
         }
@@ -467,7 +476,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // an inherent `fn m(&self)` of `Foo` is found by value at the `&Foo` step, before any
         // extension candidate of `&Foo`.
         let mut not_method = false;
-        let mut inh: Vec<Cand, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut inh = crate::scratch_vec::<Cand>(self.alloc);
         // The inherent candidates the body may not name (the Reference, "Visibility and
         // privacy"): set aside, never tried, as rustc's probe.rs `push_candidate` puts an
         // inaccessible candidate in `private_candidates`. So a visible method of the name
@@ -475,14 +484,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // `impl Tx<RW> { fn put<T>(&self, kind: PutKind, key, value) }` beside the trait
         // method `DbTxMut::put<T>(&self, key, value)` that `tx.put::<T>(k, v)` calls from
         // another crate. Only when nothing visible applies is it E0624.
-        let mut private: Vec<Cand, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut private = crate::scratch_vec::<Cand>(self.alloc);
         let mut seen = HashSet::new_in(self.alloc);
-        let mut bounds: Vec<ItemKey, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut inh_buf: Vec<crate::world::AssocItem, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut bounds = crate::scratch_vec::<ItemKey>(self.alloc);
+        let mut inh_buf = crate::scratch_vec(self.alloc);
         for &step in steps.iter() {
             if let Some(shape) = self.shape(step.ty) {
                 inh_buf.clear();
-                self.ty.inherent_into(shape, name, &mut self.reads, &mut inh_buf)?;
+                self.ty.inherent_into(shape, name, &mut self.reads, &mut inh_buf, self.alloc)?;
                 for it in inh_buf.as_slice() {
                     if let AssocKind::Fn { self_param } = it.kind {
                         let c = Cand { container: it.container, item: it.item, is_trait: false, is_method: self_param, on: None, denied: false };
@@ -491,9 +500,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         if self.reads.member_visible(it.container, name)? {
                             let denied = self.reads.member_unstable(it.container, name)?;
-                            inh.push(Cand { denied, ..c });
+                            with alloc = self.alloc { inh.try_push(Cand { denied, ..c }) }.map_err(|r| table_alloc(r.why))?;
                         } else {
-                            private.push(c);
+                            with alloc = self.alloc { private.try_push(c) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
                 }
@@ -509,7 +518,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.param_bound_traits(p, &mut bounds)?;
             } else if let TyView::Dynamic(l) = view {
                 if let Some((k, _)) = self.principal_args(l) {
-                    bounds.push(k);
+                    with alloc = self.alloc { bounds.try_push(k) }.map_err(|r| table_alloc(r.why))?;
                     self.elaborate_bound_traits(&mut bounds, 0)?;
                 }
             } else {
@@ -520,7 +529,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if let AssocKind::Fn { self_param } = it.kind {
                         let c = Cand { container: tr, item: it.item, is_trait: true, is_method: self_param, on: Some(step.ty), denied: false };
                         if first_candidate(&mut seen, &inh, &private, c) {
-                            inh.push(c);
+                            with alloc = self.alloc { inh.try_push(c) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
                 }
@@ -656,8 +665,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// that case, when the goal does not fail under the walk, and when the step's goal names
     /// a variable the walk made or is not a positive trait goal ([`TypeCtx::why_chain`]).
     fn failed_impl_clause(&mut self, trait_: ItemKey, args: TyList) -> Result<Option<(ItemKey, TyList)>, Stop> {
-        let mut steps: Vec<PendingWhyStep, Alloc<'a>> = Vec::new_in(self.alloc);
-        if self.ty.why_chain(Goal::Trait { trait_, args }, &mut steps, &mut self.reads)?.is_none() {
+        let mut steps = crate::scratch_vec::<PendingWhyStep>(self.alloc);
+        if self.ty.why_chain(Goal::Trait { trait_, args }, &mut steps, &mut self.reads, self.alloc)?.is_none() {
             return Ok(None);
         }
         let Some(&PendingWhyStep { goal, reached: WhyReached::ImplClause { .. } }) = steps.get(1) else {
@@ -741,7 +750,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// `ConfirmContext::confirm`: the inputs after `self` and the output.
-    fn confirm(&mut self, e: ExprId, receiver: ExprId, pick: &Pick<'a>, seg: Segment) -> Result<Option<(TyList, Ty)>, Stop> {
+    fn confirm(&mut self, e: ExprId, receiver: ExprId, pick: &Pick<'_>, seg: Segment) -> Result<Option<(TyList, Ty)>, Stop> {
         let bad_receiver = CheckError::Malformed(Malformed::Expr(receiver));
         let step_ty = pick.steps.get(pick.step).ok_or(bad_receiver)?.ty;
         let Some(adjusted) = self.autoref_ty(step_ty, pick.autoref, pick.unsize)? else {
@@ -754,7 +763,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // The receiver's adjustments: derefs to the step (to the array before an unsize), the
         // autoref, the unsize.
         let last_deref = if pick.unsize { pick.step.checked_sub(1).ok_or(bad_receiver)? } else { pick.step };
-        self.adjust_autoderef(receiver, &pick.steps, last_deref);
+        self.adjust_autoderef(receiver, pick.steps, last_deref);
         // A by-value pick at a `&T` or `&mut T` step reborrows: one more deref and the borrow
         // again (probe.rs `pick_by_value_method`; Relax's `pick_all_method`, adjustment 0).
         if pick.autoref == Autoref::ByValue && !pick.unsize {
@@ -789,7 +798,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.register_trait(tr, parent, Cause::Expr(e))?;
         }
         let Some((all, output)) = self.fn_def_sig(pick.cand.item, args, Cause::Expr(e))? else { return Ok(None) };
-        let all = self.list(all);
+        let all = self.list(all)?;
         let using_len = self.check_item_call(e, pick.cand.item)?;
         let bad_call = CheckError::Malformed(Malformed::Expr(e));
         let explicit_end = all.len().checked_sub(using_len).ok_or(bad_call)?;

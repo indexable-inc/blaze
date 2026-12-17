@@ -175,18 +175,32 @@ struct AssocRow {
 /// Solver-only reads never pay to compile the ground-selection index.
 #[derive(Default)]
 struct BucketIndex<'a> {
-    tree: OnceCell<blaze_own::Box<ImplTree<'a>, Alloc<'a>>>,
+    tree: OnceCell<blaze_own::LinearGuard<TreeBox<'a>, fn(TreeBox<'a>)>>,
 }
 
+type TreeBox<'a> = blaze_own::cap::Box<ImplTree<'a>>;
+
 impl<'a> BucketIndex<'a> {
-    fn filter(&self, goal: &Fingerprint, columns: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>, alloc: Alloc<'a>) {
+    fn filter(&self, goal: &Fingerprint, columns: Columns<'_>, out: &mut Vec<u32, Alloc<'_>>, alloc: Alloc<'a>) -> Result<(), CheckError> {
         out.clear();
         if crate::u32_to_usize(columns.len) <= crate::machine::NAME_HASH_THRESHOLD {
+            out.try_reserve(crate::u32_to_usize(columns.len)).map_err(crate::error::table_alloc)?;
             prefilter::filter(goal, columns, out);
-        } else {
-            let tree = self.tree.get_or_init(|| blaze_own::Box::new_in(ImplTree::compile(columns, alloc), alloc));
-            tree.filter(goal, columns, out);
+            return Ok(());
         }
+        if self.tree.get().is_none() {
+            let tree = ImplTree::compile(columns, alloc)?;
+            let owned = with alloc = alloc { blaze_own::cap::Box::try_new(tree) }
+                .map_err(|r| crate::error::table_alloc(r.why))?;
+            // The tree and its box share this allocator. A noncapturing
+            // teardown keeps the lazy index within the ImplsRow size bound.
+            let release: fn(TreeBox<'a>) = |tree| {
+                let alloc = tree.alloc();
+                blaze_own::DropWith::drop_with(tree, alloc);
+            };
+            self.tree.set(blaze_own::LinearGuard::new(owned, release)).map_err(|_| CheckError::Limit(Limit::Table))?;
+        }
+        self.tree.get().ok_or(CheckError::Limit(Limit::Table))?.filter(goal, columns, out)
     }
 }
 
@@ -453,9 +467,9 @@ pub struct FactCache<'a> {
     /// The call's erased region, once a node needed it.
     erased: Option<STy>,
     /// `ty`'s work list: a node and whether its children were pushed.
-    work: Vec<(u32, bool), Alloc<'a>>,
+    work: crate::zir::Guarded<'a, blaze_own::cap::Vec<(u32, bool)>>,
     /// `ty`'s scratch: one node's children.
-    kids: Vec<u32, Alloc<'a>>,
+    kids: crate::zir::Guarded<'a, blaze_own::cap::Vec<u32>>,
     /// A planted bug (`suite::control_first_impl_taken`): an impl bucket keeps only its first impl.
     #[cfg(test)]
     pub(crate) first_impl_only: bool,
@@ -1038,8 +1052,8 @@ impl<'a> FactCache<'a> {
             seen: HashMap::new_in(alloc),
             memo: HashMap::new_in(alloc),
             erased: None,
-            work: Vec::new_in(alloc),
-            kids: Vec::new_in(alloc),
+            work: crate::zir::Guarded::new(blaze_own::cap::Vec::new(), alloc),
+            kids: crate::zir::Guarded::new(blaze_own::cap::Vec::new(), alloc),
             #[cfg(test)]
             first_impl_only: false,
             #[cfg(test)]
@@ -1123,8 +1137,8 @@ impl<'a> FactCache<'a> {
         self.cached_reads.clear();
         self.round_snap = RoundSnap::default();
         self.erased = None;
-        self.work.clear();
-        self.kids.clear();
+        self.work.value_mut().clear();
+        self.kids.value_mut().clear();
     }
 
     /// A round has one world. Delay validation until its first read because
@@ -1651,22 +1665,22 @@ impl<'a> FactCache<'a> {
             self.counted.reached = self.counted.reached.saturating_add(1);
             return Ok(s);
         }
-        self.work.clear();
-        self.work.push((root.0, false));
-        while let Some((n, expanded)) = self.work.pop() {
+        self.work.value_mut().clear();
+        with alloc = self.alloc { self.work.value_mut().try_push((root.0, false)).map_err(|r| crate::error::table_alloc(r.why))?; }
+        while let Some((n, expanded)) = self.work.value_mut().pop() {
             if self.memo.contains_key(&(c.tab, n)) {
                 continue;
             }
             let node = c.t.node(PTy(n)).map_err(Stop::from)?;
             if !expanded {
-                self.work.push((n, true));
-                self.kids.clear();
-                crate::portable::node_children(c.t, node, &mut self.kids)?;
-                for &ch in &self.kids {
+                with alloc = self.alloc { self.work.value_mut().try_push((n, true)).map_err(|r| crate::error::table_alloc(r.why))?; }
+                self.kids.value_mut().clear();
+                with alloc = self.alloc { crate::portable::node_children(c.t, node, self.kids.value_mut())?; }
+                for &ch in self.kids.iter() {
                     if ch >= n {
                         return Err(CheckError::Malformed(Malformed::TypeOrder { node: n, child: ch }).into());
                     }
-                    self.work.push((ch, false));
+                    with alloc = self.alloc { self.work.value_mut().try_push((ch, false)).map_err(|r| crate::error::table_alloc(r.why))?; }
                 }
                 continue;
             }
@@ -1952,7 +1966,7 @@ impl<'a> FactCache<'a> {
                             let Some(&r) = own_slots.first() else { return Err(unbalanced()) };
                             let r = self.region_term(r, depth, scope).ok_or_else(unbalanced)?;
                             // The object lifetime is outside the existential predicates' binder.
-                            scope.path.enter(depth);
+                            scope.path.enter(depth)?;
                             work.push(RegWork::Build(RegBuild::Dynamic(r, l.len)));
                             push_list(&mut work, l, depth)?;
                         }
@@ -1998,7 +2012,7 @@ impl<'a> FactCache<'a> {
                             push_list(&mut work, l, depth)?;
                         }
                         PNode::FnPtr(l, h) => {
-                            scope.path.enter(depth);
+                            scope.path.enter(depth)?;
                             work.push(RegWork::Build(RegBuild::FnPtr(h, l.len)));
                             push_list(&mut work, l, depth + 1)?;
                         }
@@ -2982,7 +2996,9 @@ impl<'a> FactCache<'a> {
         bodies: &mut blaze_hash::IndexSet<Question, Alloc<'a>>,
         reads: &mut Reads<'w, '_, W>,
     ) -> Result<(), Stop> {
-        for (q, h) in super::hidden_body_nodes(q, h, reads, self.alloc)? {
+        let mut ordered = crate::scratch_vec(self.alloc);
+        with alloc = self.alloc { super::hidden_body_nodes(q, h, reads, &mut ordered)?; }
+        for &(q, h) in ordered.iter() {
             let c = self.table(q, h.types);
             let n = h.ty.0;
             let (which, owner, ordinal, args) = match h.types.node(h.ty)? {
@@ -3174,7 +3190,8 @@ impl<'a> FactCache<'a> {
         terms: &crate::infer::Terms<'_>,
         goal_args: SList,
         reads: &mut Reads<'_, '_, W>,
-        out: &mut Vec<ItemKey, Alloc<'_>>,
+        out: &mut blaze_own::cap::Vec<ItemKey>,
+        out_alloc: Alloc<'_>,
     ) -> Result<(), crate::instance::ResolveError> {
         self.bind_scope(reads);
         if bucket.is_empty() {
@@ -3209,17 +3226,17 @@ impl<'a> FactCache<'a> {
                 self.touch_row(&r.touched_gen, r.reads);
                 r.recorded_by.set(run);
                 let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
-                r.index.filter(&goal_fp, columns, &mut self.survivor_scratch, self.alloc);
+                r.index.filter(&goal_fp, columns, &mut self.survivor_scratch, self.alloc)?;
                 for &idx in self.survivor_scratch.iter() {
                     let imp = impls.get(crate::u32_to_usize(idx))
                         .ok_or(CheckError::Malformed(Malformed::NoRecord(Question::ImplsOf(trait_, shape))))?;
-                    out.push(ItemKey(imp.0));
+                    with alloc = out_alloc { out.try_push(ItemKey(imp.0)).map_err(|r| crate::error::table_alloc(r.why))?; }
                 }
                 return Ok(());
             }
         }
         if !wide {
-            out.extend_from_slice(bucket);
+            with alloc = out_alloc { out.try_extend_from_slice(bucket).map_err(crate::error::table_alloc)?; }
             return Ok(());
         }
         // These columns have no replay log, so even a second recorder over
@@ -3241,8 +3258,8 @@ impl<'a> FactCache<'a> {
                     continue;
                 }
                 let fp = fingerprint_portable_impl(h.types, h.self_ty, h.trait_args.list());
-                self.header_impl_defs.push(imp);
-                self.fp_scratch.push(fp);
+                self.header_impl_defs.try_push(imp).map_err(|r| crate::error::table_alloc(r.why))?;
+                self.fp_scratch.try_push(fp).map_err(|r| crate::error::table_alloc(r.why))?;
             }
             let (span, at, stride) = append_columns(
                 &mut self.header_columns, &mut self.col_scratch, &self.fp_scratch, def_start,
@@ -3253,11 +3270,11 @@ impl<'a> FactCache<'a> {
             let impls = span.get(&self.header_impl_defs).ok_or(CheckError::Limit(Limit::Table))?;
             if let Some(columns) = bucket_columns(&self.header_columns, *at, *stride, impls.len()) {
                 let goal_fp = prefilter::fingerprint_goal(terms, goal_args);
-                index.filter(&goal_fp, columns, &mut self.survivor_scratch, self.alloc);
+                index.filter(&goal_fp, columns, &mut self.survivor_scratch, self.alloc)?;
                 for &idx in self.survivor_scratch.iter() {
                     let imp = impls.get(crate::u32_to_usize(idx))
                         .ok_or(CheckError::Malformed(Malformed::NoRecord(Question::ImplsOf(trait_, shape))))?;
-                    out.push(*imp);
+                    with alloc = out_alloc { out.try_push(*imp).map_err(|r| crate::error::table_alloc(r.why))?; }
                 }
                 return Ok(());
             }
@@ -3574,11 +3591,11 @@ mod fingerprint_tests {
             if reuse {
                 cache.begin_body_reuse(ItemKey(999));
             }
-            let mut out = blaze_own::Vec::new_in(alloc);
+            let mut out = crate::scratch_vec(alloc);
             for _ in 0..2 {
                 let bucket = reads.impls_of(tr, Shape::Slice)?;
                 out.clear();
-                cache.prefilter_impls(tr, Shape::Slice, bucket, &terms, goal, &mut reads, &mut out)?;
+                cache.prefilter_impls(tr, Shape::Slice, bucket, &terms, goal, &mut reads, &mut out, alloc)?;
                 assert_eq!(&out[..], &expected[..]);
             }
             assert_eq!(reads.finish(alloc).0, baseline);
@@ -3587,7 +3604,7 @@ mod fingerprint_tests {
             let mut next = Reads::new_in(&world, alloc);
             let bucket = next.impls_of(tr, Shape::Slice)?;
             out.clear();
-            cache.prefilter_impls(tr, Shape::Slice, bucket, &terms, goal, &mut next, &mut out)?;
+            cache.prefilter_impls(tr, Shape::Slice, bucket, &terms, goal, &mut next, &mut out, alloc)?;
             assert_eq!(&out[..], &expected[..]);
             assert_eq!(next.finish(alloc).0, baseline);
             if reuse {
@@ -3630,8 +3647,8 @@ mod fingerprint_tests {
                 cache.fill(SQ::Impls(SDef(tr.0), SShape::Slice), &mut reads)?;
             } else {
                 let bucket = reads.impls_of(tr, Shape::Slice)?;
-                let mut out = blaze_own::Vec::new_in(alloc);
-                cache.prefilter_impls(tr, Shape::Slice, bucket, &terms, goal, &mut reads, &mut out)?;
+                let mut out = crate::scratch_vec(alloc);
+                cache.prefilter_impls(tr, Shape::Slice, bucket, &terms, goal, &mut reads, &mut out, alloc)?;
                 assert_eq!(&out[..], &[imp]);
                 assert!(!cache.has_replayed_reads());
             }
@@ -3667,10 +3684,10 @@ mod fingerprint_tests {
 
         cache.begin_body_reuse(ItemKey(101));
         let terms = crate::infer::Terms::new_in(alloc);
-        let mut out = blaze_own::Vec::new_in(alloc);
+        let mut out = crate::scratch_vec(alloc);
         for _ in 0..2 {
             out.clear();
-            cache.prefilter_impls(tr, Shape::Bool, &[imp], &terms, SList::EMPTY, &mut reads, &mut out)?;
+            cache.prefilter_impls(tr, Shape::Bool, &[imp], &terms, SList::EMPTY, &mut reads, &mut out, alloc)?;
             assert_eq!(&out[..], &[imp]);
         }
         let mut hits = 0;

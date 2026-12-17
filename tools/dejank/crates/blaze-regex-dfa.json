@@ -33,6 +33,16 @@
       "files": [
         "crates/blaze-regex-dfa/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H420",
+      "severity": "P1",
+      "summary": "Remove stored allocators from returned matches and suffix scratch.",
+      "mechanism": "MatchedArm<'t>.captures is a cap::Vec with DropWith on the linear result. CompiledMultiDfa::match_and_capture now uses an Alloc capability and guards captures through all fallible steps. extract_pure_suffix_literal fills one reusable guarded cap::String per trie build. The pattern byte budget fixture uses guarded cap::String too.",
+      "files": [
+        "crates/blaze-regex-dfa/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -46,6 +56,8 @@
     "The regex feature of blaze-typeck enables this dependency and re-exports it as regex_dfa.",
     "H281 reviewed parser, allocator and matcher signatures and the typeck re-export. No cap teardown sites found. Static review only.",
     "H307 applies absolute limits even when callers request larger budgets. Static review only.",
-    "H374 adds an allocation refusal test for scratch teardown. Source review only."
+    "H374 adds an allocation refusal test for scratch teardown. Source review only.",
+    "H420 searched crates, scripts and tools. No external MatchedArm or match_and_capture callers. No production push, unwrap, expect or unchecked indexing sites found. Added capture refusal and multibyte suffix cases. Static review only.",
+    "H420 retained check_regex_match and its shared planted variant's allocator-generic output. blaze-build/src/body_lower/expr.rs calls check_regex_match via blaze_typeck::regex_dfa with RegexArm and RegexDfaLimits, reads report.arm_captures, bindings and compiled, and uses CompiledMultiDfa, CompleteDfa, MintermTable, ReverseSuffixTrie and NO_ARM. It relies on automatic report teardown. This also retains RegexMatchReport.dead_arms and missing_witness, DeadArm.witness, CaptureBinding.name, ArmCaptures.bindings, CompiledMultiDfa.capture_extractors, CompleteDfa.transitions and accept, MintermTable.ranges and ReverseSuffixTrie.nodes and edges. Subset construction can return its DFA unchanged from minimization."
   ]
 }

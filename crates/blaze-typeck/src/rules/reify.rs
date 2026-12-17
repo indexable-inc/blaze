@@ -71,8 +71,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let Some((inputs, output)) = self.fn_def_sig(k, args, cause)? else {
             return Ok(Reify::NoSig);
         };
-        let mut all = self.list(inputs);
-        all.push(output);
+        let mut all = self.list(inputs)?;
+        with alloc = self.alloc { all.value_mut().try_push(output) }
+            .map_err(|r| crate::error::table_alloc(r.why))?;
         let list = self.mk_list(&all)?;
         let ty = self.mk(TyView::FnPtr(list, header))?;
         Ok(Reify::Ptr { ty, list, header, gated })

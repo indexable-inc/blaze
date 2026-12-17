@@ -19,11 +19,11 @@
 //! different `ItemKey`s and field layouts) would type-check internally against its own signature
 //! while callers type-check against the trait signature, silently generating mismatched-layout code.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 
 use crate::diag::{About, At, DiagCode, PendingDiag, PendingGoal};
 use crate::error::{CheckError, Limit, Stop, table_alloc};
-use crate::ids::{ItemKey, Name};
+use crate::ids::ItemKey;
 use crate::machine::{Lower, Machine};
 use crate::portable::{PNode, PTy, PTys};
 use crate::ty::{Cause, Goal, Ty, TyFlags, TyList, TyView, TypeCtx};
@@ -35,6 +35,7 @@ const MOST_OUTPUT_NODES: usize = 1 << 16;
 /// Maximum normalization rounds for nested associated-type projections when comparing signatures.
 const MAX_NORM_ROUNDS: usize = 8;
 
+#[derive(Clone, Copy)]
 enum ImplSigFinding {
     Types { at: At, expected: Ty, found: Ty },
     Unmet { at: At, found: Option<Ty>, goal: PendingGoal },
@@ -164,7 +165,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         // Collect all findings inside a clean probe so none of the temporary trait-derived
         // assumptions, obligations, or probe-local inference variables leak into the body walk.
-        let mut findings: Vec<ImplSigFinding, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut findings = crate::scratch_vec::<ImplSigFinding>(self.alloc);
+        let alloc = self.alloc;
+        let mut record = |finding| {
+            with alloc = alloc { findings.try_push(finding) }.map_err(|r| table_alloc(r.why))
+        };
         let probe_res: Result<(), Stop> = self.probe(|m| {
             // 1. Assume the impl header's predicates (e.g. `B: DirectFsBackend`).
             for clause in impl_preds.clauses {
@@ -266,11 +271,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let expected = m.lower(trait_consts.types, tt, Lower::NormalizedArgs(trait_subst), Cause::Body)?;
                     let found = m.lower(impl_consts.types, it, Lower::NormalizedArgs(impl_ident), Cause::Body)?;
                     if !m.impl_sig_types_equal(expected, found)? {
-                        findings.push(ImplSigFinding::Types {
+                        record(ImplSigFinding::Types {
                             at: root_at,
                             expected: m.probe_safe_ty(expected, trait_consts.types, tt, trait_subst)?,
                             found: m.probe_safe_ty(found, impl_consts.types, it, impl_ident)?,
-                        });
+                        })?;
                     }
                 }
             }
@@ -281,29 +286,28 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let found = m.lower_fully_normalized(impl_sig.types, impl_in, impl_ident)?;
                 if !m.impl_sig_types_equal(expected, found)? {
                     let at = m.body.params.get(i).copied().map_or(root_at, At::Pat);
-                    findings.push(ImplSigFinding::Types {
+                    record(ImplSigFinding::Types {
                         at,
                         expected: m.probe_safe_ty(expected, trait_sig.types, trait_in, trait_subst)?,
                         found: m.probe_safe_ty(found, impl_sig.types, impl_in, impl_ident)?,
-                    });
+                    })?;
                 }
             }
 
             // 6. Compare output type (E0053), respecting RPITIT synthetic opaques in the trait's
             //    output (`-> impl Trait` / `async fn` in traits) and blaze's `-> _` / `-> Result<T, _>`.
             if !Self::ptys_has_infer(impl_sig.types, impl_sig.output, m.alloc)? {
-                let rpitit_rows = m.impl_rpitit_rows(trait_, trait_sig.types, trait_sig.output)?;
-                let prev_rpitit = core::mem::replace(&mut m.rpitit, rpitit_rows);
-                let expected_res = m.lower_fully_normalized(trait_sig.types, trait_sig.output, trait_subst);
-                m.rpitit = prev_rpitit;
-                let expected = expected_res?;
+                let expected = m.with_rpitit_rows(
+                    super::rpitit_use::RpititSite::Impl(trait_), trait_sig.types, trait_sig.output,
+                    |m| m.lower_fully_normalized(trait_sig.types, trait_sig.output, trait_subst),
+                )?;
                 let found = m.lower_fully_normalized(impl_sig.types, impl_sig.output, impl_ident)?;
                 if !m.impl_sig_types_equal(expected, found)? {
-                    findings.push(ImplSigFinding::Types {
+                    record(ImplSigFinding::Types {
                         at: root_at,
                         expected: m.probe_safe_ty(expected, trait_sig.types, trait_sig.output, trait_subst)?,
                         found: m.probe_safe_ty(found, impl_sig.types, impl_sig.output, impl_ident)?,
-                    });
+                    })?;
                 }
             }
 
@@ -323,26 +327,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     match goal {
                         Goal::Trait { trait_, args } => {
                             let found = (m.ty.list_len(args) > 0).then(|| m.ty.list_get(args, 0));
-                            findings.push(ImplSigFinding::Unmet {
+                            record(ImplSigFinding::Unmet {
                                 at,
                                 found,
                                 goal: PendingGoal::Trait { trait_, args },
-                            });
+                            })?;
                         }
                         Goal::Projection { trait_, args, name, term } => {
                             let found = (m.ty.list_len(args) > 0).then(|| m.ty.list_get(args, 0));
-                            findings.push(ImplSigFinding::Unmet {
+                            record(ImplSigFinding::Unmet {
                                 at,
                                 found,
                                 goal: PendingGoal::Projection { trait_, args, name, term },
-                            });
+                            })?;
                         }
                         Goal::ConstHolds { cond, args } => {
                             let found = (m.ty.list_len(args) > 0).then(|| m.ty.list_get(args, 0));
-                            findings.push(ImplSigFinding::UnmetConst { at, cond, found });
+                            record(ImplSigFinding::UnmetConst { at, cond, found })?;
                         }
                         Goal::ForFields { container, .. } => {
-                            findings.push(ImplSigFinding::UnmetForFields { at, container });
+                            record(ImplSigFinding::UnmetForFields { at, container })?;
                         }
                         Goal::WellFormed(_) => {}
                     }
@@ -354,24 +358,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         probe_res?;
 
         // Emit collected findings outside the rolled-back probe.
-        for f in findings {
+        for f in findings.iter().copied() {
             match f {
                 ImplSigFinding::Types { at, expected, found } => {
                     self.diag(DiagCode::MethodSignatureMismatch, at, About::types(expected, found));
                 }
                 ImplSigFinding::Unmet { at, found, goal } => {
                     self.errors = self.errors.saturating_add(1);
-                    self.diags.push(PendingDiag::unmet(DiagCode::StricterImplRequirement, at, found, goal, None));
+                    self.diags.try_push(PendingDiag::unmet(DiagCode::StricterImplRequirement, at, found, goal, None)).map_err(|r| table_alloc(r.why))?;
                 }
                 ImplSigFinding::UnmetConst { at, cond, found } => {
                     self.errors = self.errors.saturating_add(1);
-                    self.diags.push(PendingDiag::because(
+                    self.diags.try_push(PendingDiag::because(
                         DiagCode::StricterImplRequirement,
                         at,
                         crate::diag::Because::False(cond),
                         found,
                         None,
-                    ));
+                    )).map_err(|r| table_alloc(r.why))?;
                 }
                 ImplSigFinding::UnmetForFields { at, container } => {
                     self.diag(DiagCode::StricterImplRequirement, at, About::found(container));
@@ -500,7 +504,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let mut done: blaze_hash::HashMap<Ty, Ty, Alloc<'a>> = blaze_hash::HashMap::new_in(self.alloc);
         let mut stack = crate::scratch_vec::<(Ty, bool)>(self.alloc);
-        let mut kids: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut kids = crate::scratch_vec::<Ty>(self.alloc);
         let mut items = crate::scratch_vec::<Ty>(self.alloc);
         with alloc = self.alloc { stack.try_push((root, false)) }.map_err(|r| table_alloc(r.why))?;
         let mut steps = 0usize;
@@ -689,37 +693,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Goal::WellFormed(t) => self.ty.ty_flags(t).has(TyFlags::HAS_INFER),
         }
-    }
-
-    /// RPITIT rows `(opaque, trait_, synthetic_name)` for any return-position `impl Trait`
-    /// opaques in `trait_`'s method output, so `lower_fully_normalized` projects them through
-    /// this impl's synthetic associated types (matching concrete or `async fn` return types).
-    fn impl_rpitit_rows(
-        &mut self,
-        trait_: ItemKey,
-        types: PTys<'_>,
-        output: PTy,
-    ) -> Result<Vec<(ItemKey, ItemKey, Name), Alloc<'a>>, Stop> {
-        let mut rows: Vec<(ItemKey, ItemKey, Name), Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut opaques = blaze_hash::HashSet::new_in(self.alloc);
-        let mut work = crate::selected::TypeStack::new(&[output], self.alloc)?;
-        while let Some(t) = work.pop() {
-            let node = types.node(t)?;
-            if let PNode::Opaque(o, _) = node {
-                opaques.insert(o);
-            }
-            work.children(types, t, node)?;
-        }
-        if opaques.is_empty() {
-            return Ok(rows);
-        }
-        let Some(def) = self.reads.trait_def(trait_)? else {
-            return Ok(rows);
-        };
-        for a in def.assoc_types.iter().filter(|a| opaques.contains(&a.item)) {
-            rows.push((a.item, trait_, a.name));
-        }
-        Ok(rows)
     }
 
     /// Picks the best diagnostic place for a stricter impl-method predicate: if the clause's

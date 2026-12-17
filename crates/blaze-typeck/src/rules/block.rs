@@ -34,7 +34,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             f.b = 0;
             self.breaks.push(BreakCtx { target: e, coerce: Some(f.a), may_break: false });
             self.soa_block_borrow_marks.push(self.soa_let_borrows.len());
-            self.smartcast_enter_block();
+            self.smartcast_enter_block()?;
             f.state = 1;
         }
         if f.state == 1 {
@@ -60,7 +60,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         let ctx = self.breaks.pop();
         let may_break = ctx.is_some_and(|c| c.may_break);
-        self.smartcast_exit_block(may_break);
+        self.smartcast_exit_block(may_break)?;
         if let Some(mark) = self.soa_block_borrow_marks.pop() {
             self.soa_let_borrows.truncate(mark);
         }

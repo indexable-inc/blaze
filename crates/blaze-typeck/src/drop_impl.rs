@@ -86,7 +86,7 @@ pub fn drop_with_impls<'a, W: World>(
         if let Some(q) = reads.first_hole() {
             return Err(ResolveError::Missing(q));
         }
-        out.push(imp);
+        out.try_push(imp).map_err(|r| crate::error::table_alloc(r.why))?;
     }
     Ok(out)
 }

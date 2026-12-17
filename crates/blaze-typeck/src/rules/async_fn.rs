@@ -22,11 +22,11 @@
 //!    corresponding point". A local moved before every suspension contributes no storage.
 //!    The flow layer computes this from the same saved locals it uses for the state layout.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::body::{Capture, Expr};
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, PatId};
 use crate::machine::{Lower, Machine};
 use crate::portable::{PNode, PTy, PTys};
@@ -44,31 +44,33 @@ const MOST_TYPE_NODES: usize = 65_536;
 /// Append at most `remaining` children, preserving portable declaration order.
 /// Stop the iterator on the first excess child before a large list can reserve scratch.
 pub(super) fn bounded_portable_children(
-    table: PTys<'_>, node: PNode, out: &mut Vec<PTy, Alloc<'_>>, remaining: usize, limit: Limit,
+    table: PTys<'_>, node: PNode, out: &mut Vec<PTy>, mut remaining: usize, limit: Limit, alloc: Alloc<'_>,
 ) -> Result<(), CheckError> {
-    struct Children<'r, 'a> {
-        rows: &'r mut Vec<PTy, Alloc<'a>>,
-        remaining: usize,
-        exceeded: bool,
-    }
-    impl Extend<PTy> for Children<'_, '_> {
+    struct Children<F>(F);
+    impl<F: FnMut(PTy) -> bool> Extend<PTy> for Children<F> {
         fn extend<I: IntoIterator<Item = PTy>>(&mut self, iter: I) {
             for child in iter {
-                if self.remaining == 0 {
-                    self.exceeded = true;
+                if !(self.0)(child) {
                     break;
                 }
-                self.remaining -= 1;
-                self.rows.push(child);
             }
         }
     }
-    let mut kids = Children { rows: out, remaining, exceeded: false };
-    table.children_of(node, &mut kids)?;
-    if kids.exceeded {
-        return Err(CheckError::Limit(limit));
-    }
-    Ok(())
+    let mut result = Ok(());
+    // children_of may call extend several times. Preserve the first refusal.
+    table.children_of(node, &mut Children(|child| {
+        if result.is_err() {
+            return false;
+        }
+        if remaining == 0 {
+            result = Err(CheckError::Limit(limit));
+            return false;
+        }
+        remaining -= 1;
+        result = with alloc = alloc { out.try_push(child) }.map_err(|r| table_alloc(r.why));
+        result.is_ok()
+    }))?;
+    result
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,19 +113,19 @@ pub(crate) fn superset_record<'w, W: World>(
     from: SupersetFrom<'w>,
     alloc: Alloc<'_>,
 ) -> Result<Option<(ItemKey, u32)>, Stop> {
-    let mut work: Vec<(PTy, PTys<'w>), Alloc<'_>> = Vec::new_in(alloc);
-    let mut kids = Vec::new_in(alloc);
+    let mut work = crate::scratch_vec(alloc);
+    let mut kids = crate::scratch_vec::<PTy>(alloc);
     let mut seen = blaze_hash::HashSet::new_in(alloc);
     let importing = matches!(from, SupersetFrom::Import(_));
     match from {
-        SupersetFrom::Type(t, types) => work.push((t, types)),
-        SupersetFrom::Import(h) => work.push((h.ty, h.types)),
+        SupersetFrom::Type(t, types) => with alloc = alloc { work.try_push((t, types)) }.map_err(|r| table_alloc(r.why))?,
+        SupersetFrom::Import(h) => with alloc = alloc { work.try_push((h.ty, h.types)) }.map_err(|r| table_alloc(r.why))?,
         SupersetFrom::Record(owner, ordinal) => {
             if let Some(f) = reads.coroutine_record(owner, ordinal)? {
                 if f.is == crate::world::InteriorIs::Superset {
                     return Ok(Some((owner, ordinal)));
                 }
-                work.push((f.interior, f.types));
+                with alloc = alloc { work.try_push((f.interior, f.types)) }.map_err(|r| table_alloc(r.why))?;
             }
         }
     }
@@ -138,7 +140,7 @@ pub(crate) fn superset_record<'w, W: World>(
         match node {
             PNode::Opaque(k, _) if !importing => {
                 if let Some(h) = reads.opaque_record(k)? {
-                    work.push((h.ty, h.types));
+                    with alloc = alloc { work.try_push((h.ty, h.types)) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
             PNode::Coroutine { owner, ordinal, .. } => {
@@ -146,19 +148,19 @@ pub(crate) fn superset_record<'w, W: World>(
                     if f.is == crate::world::InteriorIs::Superset {
                         return Ok(Some((owner, ordinal)));
                     }
-                    work.push((f.interior, f.types));
+                    with alloc = alloc { work.try_push((f.interior, f.types)) }.map_err(|r| table_alloc(r.why))?;
                     if importing {
-                        work.push((f.output, f.types));
+                        with alloc = alloc { work.try_push((f.output, f.types)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
             PNode::Closure { owner, ordinal, .. } => {
                 if let Some((f, env)) = reads.closure(owner, ordinal)? {
                     if let Some(env) = env {
-                        work.push((env, f.types));
+                        with alloc = alloc { work.try_push((env, f.types)) }.map_err(|r| table_alloc(r.why))?;
                     }
                     if importing {
-                        work.push((f.sig, f.types));
+                        with alloc = alloc { work.try_push((f.sig, f.types)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
@@ -178,9 +180,9 @@ pub(crate) fn superset_record<'w, W: World>(
         }
         kids.clear();
         let remaining = MOST_TYPE_NODES.checked_sub(work.len()).ok_or(CheckError::Limit(Limit::Steps))?;
-        bounded_portable_children(table, node, &mut kids, remaining, Limit::Steps)?;
+        bounded_portable_children(table, node, &mut kids, remaining, Limit::Steps, alloc)?;
         for &c in kids.iter() {
-            work.push((c, table));
+            with alloc = alloc { work.try_push((c, table)) }.map_err(|r| table_alloc(r.why))?;
         }
     }
     Ok(None)
@@ -213,10 +215,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         self.probe(|m| {
             let first = m.lower(hidden.types, hidden.ty, Lower::Args(subst), obligation.cause)?;
-            let mut work = Vec::new_in(m.alloc);
+            let mut work = crate::scratch_vec(m.alloc);
             let mut seen = blaze_hash::HashSet::new_in(m.alloc);
             let mut unresolved = None;
-            work.push((first, trait_));
+            with alloc = m.alloc { work.try_push((first, trait_)) }.map_err(|r| table_alloc(r.why))?;
             while let Some((ty, required)) = work.pop() {
                 let ty = m.ty.shallow_resolve(ty);
                 if !seen.insert((ty, required)) {
@@ -236,12 +238,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if let Some((item, ordinal)) = superset_record(&mut m.reads, SupersetFrom::Import(h), m.alloc)? {
                             return Ok(CheckError::ForeignWitness { gap: EXTERNAL_WITNESS_GAP, item, ordinal: Some(ordinal), at: range });
                         }
-                        work.push((m.lower(h.types, h.ty, Lower::Args(args), obligation.cause)?, required));
+                        with alloc = m.alloc { work.try_push((m.lower(h.types, h.ty, Lower::Args(args), obligation.cause)?, required)) }.map_err(|r| table_alloc(r.why))?;
                     }
-                    TyView::Future(_, _, interior) | TyView::CoroutineOf { interior, .. } => work.push((interior, required)),
+                    TyView::Future(_, _, interior) | TyView::CoroutineOf { interior, .. } => with alloc = m.alloc { work.try_push((interior, required)) }.map_err(|r| table_alloc(r.why))?,
                     view @ (TyView::Closure(..) | TyView::ClosureOf { .. }) => {
                         if let Some((_, Some(env))) = m.closure_witness(view) {
-                            work.push((env, required));
+                            with alloc = m.alloc { work.try_push((env, required)) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
                     TyView::Tuple(fields) => {
@@ -249,15 +251,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             return Err(CheckError::Limit(Limit::Steps).into());
                         }
                         for i in (0..m.ty.list_len(fields)).rev() {
-                            work.push((m.ty.list_get(fields, i), required));
+                            with alloc = m.alloc { work.try_push((m.ty.list_get(fields, i), required)) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
-                    TyView::Slice(element) | TyView::Array(element, _) => work.push((element, required)),
+                    TyView::Slice(element) | TyView::Array(element, _) => with alloc = m.alloc { work.try_push((element, required)) }.map_err(|r| table_alloc(r.why))?,
                     TyView::Ref(Mutbl::Not, target) if send == Some(required) => {
                         let sync = sync.ok_or(CheckError::Malformed(crate::error::Malformed::NoRecord(crate::world::Question::Lang(LangItem::Sync))))?;
-                        work.push((target, sync));
+                        with alloc = m.alloc { work.try_push((target, sync)) }.map_err(|r| table_alloc(r.why))?;
                     }
-                    TyView::Ref(_, target) => work.push((target, required)),
+                    TyView::Ref(_, target) => with alloc = m.alloc { work.try_push((target, required)) }.map_err(|r| table_alloc(r.why))?,
                     TyView::Adt(item, _) | TyView::Alias { trait_: item, .. } => {
                         if unresolved.is_none() && m.ambiguous_constituent(ty, required, obligation.cause)? {
                             unresolved = Some((item, required));
@@ -294,7 +296,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Record what the future holds before its first poll. Capture analysis has
     /// already combined the enclosing and nested owners' uses.
     pub(crate) fn analyze_coroutine_captures(&mut self) -> Result<(), Stop> {
-        let mut held = Vec::new_in(self.alloc);
+        let mut held = crate::scratch_vec(self.alloc);
         for i in 0..self.futures.len() {
             let f = *self.futures.get(i).ok_or(CheckError::Limit(Limit::Table))?;
             let malformed = CheckError::Malformed(crate::error::Malformed::Expr(f.expr));
@@ -302,7 +304,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let Expr::Closure { params, .. } = self.body.expr(f.expr)? {
                 // Every argument is moved into the call future, even if unused.
                 for &p in self.body.pat_list(params)? {
-                    held.push(self.checked_pat_ty(p)?);
+                    with alloc = self.alloc { held.try_push(self.checked_pat_ty(p)?) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
             if let Some(env) = f.initial {
@@ -316,11 +318,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
                 for k in 0..n {
-                    held.push(self.ty.list_get(env, k));
+                    with alloc = self.alloc { held.try_push(self.ty.list_get(env, k)) }.map_err(|r| table_alloc(r.why))?;
                 }
             } else if f.witness != crate::CoroutineWitness::NeedsCapturePlaces {
                 for row in self.capture_rows(f.expr) {
-                    held.push(self.stored_capture(row)?);
+                    with alloc = self.alloc { held.try_push(self.stored_capture(row)?) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
             if f.witness == crate::CoroutineWitness::Complete || !held.is_empty() {
@@ -333,7 +335,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if f.witness != crate::CoroutineWitness::Complete {
                 // analyze_futures writes the types it found here. Keep the solver's
                 // variable open until the precision of that tuple has been established.
-                self.pending_witnesses.push((i, f.interior));
+                self.pending_witnesses.try_push((i, f.interior)).map_err(|r| table_alloc(r.why))?;
                 let interior = self.fresh()?;
                 self.futures.get_mut(i).ok_or(malformed)?.interior = interior;
                 // Discarding the result of a sole await adds no suspended state.
@@ -429,8 +431,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Whether `t` is, or holds anywhere inside, an async block's future.
     fn reaches_future(&mut self, t: Ty) -> Result<bool, Stop> {
-        let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-        work.push(t);
+        let mut work = crate::scratch_vec(self.alloc);
+        with alloc = self.alloc { work.try_push(t) }.map_err(|r| table_alloc(r.why))?;
         let mut steps = 0usize;
         while let Some(x) = work.pop() {
             steps += 1;
@@ -468,11 +470,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     fn stored_witness_source(&mut self, source: Ty) -> Result<Witness, Stop> {
-        let mut work = Vec::new_in(self.alloc);
-        let mut children = Vec::new_in(self.alloc);
+        let mut work = crate::scratch_vec(self.alloc);
+        let mut children = crate::scratch_vec(self.alloc);
         let mut seen = blaze_hash::HashSet::new_in(self.alloc);
         let mut witness = Witness::Fixed;
-        work.push((source, false));
+        with alloc = self.alloc { work.try_push((source, false)) }.map_err(|r| table_alloc(r.why))?;
         while let Some((t, may_project)) = work.pop() {
             let t = self.ty.shallow_resolve(t);
             if !seen.insert((t, may_project)) {
@@ -484,7 +486,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let view = self.view(t);
             if let Some((sig, env)) = self.closure_witness(view) {
                 if let Some(env) = env {
-                    work.push((env, false));
+                    with alloc = self.alloc { work.try_push((env, false)) }.map_err(|r| table_alloc(r.why))?;
                 }
                 // Buffered<Map<_, F>> also stores F::Output. Replaying the
                 // entire failed ADT goal determines whether this future mattered.
@@ -493,7 +495,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         let last = self.ty.list_len(io).checked_sub(1).ok_or(CheckError::Malformed(
                             crate::error::Malformed::Unreadable { node: sig.0, what: crate::error::Unreadable::ClosureArgs },
                         ))?;
-                        work.push((self.ty.list_get(io, last), false));
+                        with alloc = self.alloc { work.try_push((self.ty.list_get(io, last), false)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 continue;
@@ -511,7 +513,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 }
                             } else {
                                 let ty = self.lower(hidden.types, hidden.ty, Lower::Args(args), Cause::Body)?;
-                                work.push((ty, may_project));
+                                with alloc = self.alloc { work.try_push((ty, may_project)) }.map_err(|r| table_alloc(r.why))?;
                             }
                         }
                         // Not revealed: an outside witness, unless a superset gap was found already.
@@ -532,14 +534,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 witness = Witness::ForeignSuperset(owner, ordinal);
                             }
                         }
-                        Some(_) | None => work.push((interior, false)),
+                        Some(_) | None => with alloc = self.alloc { work.try_push((interior, false)) }.map_err(|r| table_alloc(r.why))?,
                     }
                     continue;
                 }
                 TyView::Future(e, _, interior) => {
                     match self.futures.iter().find(|f| f.expr == e) {
                         Some(f) if f.witness != crate::CoroutineWitness::Complete => return Ok(Witness::LocalFlow),
-                        Some(_) => work.push((interior, false)),
+                        Some(_) => with alloc = self.alloc { work.try_push((interior, false)) }.map_err(|r| table_alloc(r.why))?,
                         None if witness == Witness::Fixed => witness = Witness::External,
                         None => {}
                     }
@@ -557,7 +559,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             children.clear();
             self.bounded_ty_children(view, &mut children, MOST_TYPE_NODES.saturating_sub(work.len()))?;
             let may_project = may_project || matches!(view, TyView::Adt(..) | TyView::Alias { .. });
-            work.extend(children.iter().map(|&child| (child, may_project)));
+            with alloc = self.alloc { work.try_extend_from_iter(children.iter().map(|&child| (child, may_project))) }.map_err(table_alloc)?;
         }
         Ok(witness)
     }

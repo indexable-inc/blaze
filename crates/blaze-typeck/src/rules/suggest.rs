@@ -341,15 +341,15 @@ pub(crate) fn collect<'a>(f: &Facts<'_, 'a>) -> Result<Suggests<'a>, CheckError>
     with alloc = f.alloc { parent.try_resize(n, NONE) }.map_err(table_alloc)?;
     let mut used = crate::scratch_vec::<bool>(f.alloc);
     with alloc = f.alloc { used.try_resize(f.body.pats.len(), false) }.map_err(table_alloc)?;
-    let mut kids: Vec<ExprId, Alloc<'_>> = Vec::new_in(f.alloc);
+    let mut kids = crate::scratch_vec::<ExprId>(f.alloc);
     for (i, &e) in f.body.exprs.iter().enumerate() {
         steps = steps.checked_add(1).ok_or(step_limit)?;
         if let Expr::Local(p) = e {
             *used.get_mut(p.ix()).ok_or(CheckError::Malformed(Malformed::Pat(p)))? = true;
         }
         kids.clear();
-        f.body.children(e, &mut kids)?;
-        for k in &kids {
+        f.body.children(e, &mut kids, f.alloc)?;
+        for k in kids.iter() {
             let slot = parent.get_mut(k.ix()).ok_or(CheckError::Malformed(Malformed::Expr(*k)))?;
             *slot = crate::table_index(i)?;
         }

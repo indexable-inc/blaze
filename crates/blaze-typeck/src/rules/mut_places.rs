@@ -48,12 +48,12 @@
 //! Linear in the body: each expression joins a mutable chain at most once, and the
 //! adjustments are scanned once. No recursion: work lists.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
 
 use crate::body::{Expr, Pat, Stmt, UnOp};
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, PatId, UintTy};
 use crate::machine::Machine;
 use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx};
@@ -85,9 +85,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         let n = self.body.exprs.len();
-        let mut mutable = Vec::new_in(self.alloc);
-        mutable.resize(n, false);
-        let mut roots: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut mutable = crate::scratch_vec::<bool>(self.alloc);
+        with alloc = self.alloc { mutable.try_resize(n, false) }.map_err(table_alloc)?;
+        let mut roots = crate::scratch_vec::<ExprId>(self.alloc);
         self.mutable_roots(&mut roots)?;
         while let Some(root) = roots.pop() {
             self.body.expr(root)?;
@@ -122,7 +122,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
         }
-        let adjusted = self.mut_derefs(&mutable)?;
+        let mut adjusted = crate::scratch_vec::<Option<Ty>>(self.alloc);
+        with alloc = self.alloc { adjusted.try_resize(n, None) }.map_err(table_alloc)?;
+        self.mut_derefs(&mutable, &mut adjusted)?;
         if any_index {
             self.mut_indexes(&mutable, &adjusted)?;
         }
@@ -131,15 +133,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// The overloaded dereferences of the mutable places become `DerefMut` (the module doc).
     /// Gives each expression's type after its adjustments, when it has any.
-    fn mut_derefs(&mut self, mutable: &[bool]) -> Result<Vec<Option<Ty>, Alloc<'a>>, Stop> {
+    fn mut_derefs(&mut self, mutable: &[bool], last: &mut [Option<Ty>]) -> Result<(), Stop> {
         let shared_deref = AdjustKind::Deref { overloaded: Some(Mutbl::Not) };
-        let n = self.body.exprs.len();
         // Each expression's adjustments, in order: the type an adjustment starts from is the
         // expression's own for its first, else the one the adjustment before it made.
-        let mut last: Vec<Option<Ty>, Alloc<'a>> = Vec::new_in(self.alloc);
-        for _ in 0..n {
-            last.push(None);
-        }
         // The `DerefMut` lang item, read only when a mutable place meets an overloaded deref.
         let mut deref_mut: Option<Option<ItemKey>> = None;
         for i in 0..self.adjust.len() {
@@ -173,7 +170,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.adjust.set_kind(i, AdjustKind::Deref { overloaded: Some(Mutbl::Mut) });
             }
         }
-        Ok(last)
+        Ok(())
     }
 
     /// Each overloaded index that is a mutable place calls `IndexMut::index_mut` where `Self:
@@ -223,7 +220,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let args = self.mk_list(&[self_ty, idx_ty])?;
             if self.ty.may_hold(Goal::Trait { trait_: tr, args }, &mut self.reads)? {
                 self.register_trait(tr, args, Cause::Expr(e))?;
-                self.index_mut.push(e);
+                self.index_mut.try_push(e).map_err(|r| table_alloc(r.why))?;
             } else {
                 self.diag(DiagCode::IndexNotMut, At::Expr(e), About::found(self_ty));
             }
@@ -232,37 +229,37 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// The expressions used as mutable places (the module doc's roots), into `roots`.
-    pub(crate) fn mutable_roots(&mut self, roots: &mut Vec<ExprId, Alloc<'a>>) -> Result<(), Stop> {
+    pub(crate) fn mutable_roots(&mut self, roots: &mut Vec<ExprId>) -> Result<(), Stop> {
         let body = self.body;
         let (es, ks) = (self.adjust.column::<0>(), self.adjust.column::<1>());
         for (&expr, &kind) in es.iter().zip(ks.iter()) {
             if matches!(kind, AdjustKind::Borrow { mutbl: Mutbl::Mut, .. }) {
-                roots.push(expr);
+                with alloc = self.alloc { roots.try_push(expr) }.map_err(|r| table_alloc(r.why))?;
             }
         }
-        let mut lhs: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut pats: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut lhs = crate::scratch_vec::<ExprId>(self.alloc);
+        let mut pats = crate::scratch_vec::<PatId>(self.alloc);
         for &node in body.exprs {
             if let Expr::Ref { mutbl: Mutbl::Mut, operand } | Expr::RawRef { mutbl: Mutbl::Mut, operand }
                 | Expr::OutRef { operand } = node
             {
-                roots.push(operand);
+                with alloc = self.alloc { roots.try_push(operand) }.map_err(|r| table_alloc(r.why))?;
             } else if let Expr::Assign { lhs: l, .. } | Expr::AssignOp { lhs: l, .. } = node {
-                lhs.push(l);
+                with alloc = self.alloc { lhs.try_push(l) }.map_err(|r| table_alloc(r.why))?;
             } else if let Expr::Asm { operands, .. } = node {
                 for operand in body.asm_operand_list(operands)? {
                     if operand.kind.is_output() {
-                        roots.push(operand.out_expr.unwrap_or(operand.expr));
+                        with alloc = self.alloc { roots.try_push(operand.out_expr.unwrap_or(operand.expr)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
             } else if let Expr::Let { pat, init } = node {
                 if self.binds_ref_mut(pat, &mut pats)? {
-                    roots.push(init);
+                    with alloc = self.alloc { roots.try_push(init) }.map_err(|r| table_alloc(r.why))?;
                 }
             } else if let Expr::Match { scrutinee, arms } = node {
                 for arm in body.arm_list(arms)? {
                     if self.binds_ref_mut(arm.pat, &mut pats)? {
-                        roots.push(scrutinee);
+                        with alloc = self.alloc { roots.try_push(scrutinee) }.map_err(|r| table_alloc(r.why))?;
                         break;
                     }
                 }
@@ -271,7 +268,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for &stmt in body.stmts {
             if let Stmt::Let { pat, init: Some(init), .. } = stmt {
                 if self.binds_ref_mut(pat, &mut pats)? {
-                    roots.push(init);
+                    with alloc = self.alloc { roots.try_push(init) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
         }
@@ -285,17 +282,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             let node = body.expr(l)?;
             if let Expr::Paren(inner) = node {
-                lhs.push(inner);
+                with alloc = self.alloc { lhs.try_push(inner) }.map_err(|r| table_alloc(r.why))?;
             } else if let Expr::Tuple { elems } | Expr::Array { elems } = node {
-                lhs.extend_from_slice(body.expr_list(elems)?);
+                with alloc = self.alloc { lhs.try_extend_from_slice(body.expr_list(elems)?) }.map_err(table_alloc)?;
             } else if let Expr::Call { args, .. } = node {
-                lhs.extend_from_slice(body.expr_list(args)?);
+                with alloc = self.alloc { lhs.try_extend_from_slice(body.expr_list(args)?) }.map_err(table_alloc)?;
             } else if let Expr::Struct { fields, .. } | Expr::Record { fields, .. } = node {
                 for fi in body.field_init_list(fields)? {
-                    lhs.push(fi.expr);
+                    with alloc = self.alloc { lhs.try_push(fi.expr) }.map_err(|r| table_alloc(r.why))?;
                 }
             } else if !matches!(node, Expr::Underscore) {
-                roots.push(l);
+                with alloc = self.alloc { roots.try_push(l) }.map_err(|r| table_alloc(r.why))?;
             }
         }
         Ok(())
@@ -303,10 +300,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Whether pattern `p` holds an explicit `ref mut` binding anywhere (rustc's
     /// `contains_explicit_ref_binding` giving `Mut`). `work` is scratch.
-    pub(crate) fn binds_ref_mut(&self, p: PatId, work: &mut Vec<PatId, Alloc<'a>>) -> Result<bool, Stop> {
+    pub(crate) fn binds_ref_mut(&self, p: PatId, work: &mut Vec<PatId>) -> Result<bool, Stop> {
         let body = self.body;
         work.clear();
-        work.push(p);
+        with alloc = self.alloc { work.try_push(p) }.map_err(|r| table_alloc(r.why))?;
         let mut remaining = body.pats.len();
         while let Some(p) = work.pop() {
             if remaining == 0 || work.len() >= remaining {
@@ -319,17 +316,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         return Ok(true);
                     }
                     if let Some(s) = sub {
-                        work.push(s);
+                        with alloc = self.alloc { work.try_push(s) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
-                    work.extend_from_slice(body.pat_list(elems)?)
+                    with alloc = self.alloc { work.try_extend_from_slice(body.pat_list(elems)?) }.map_err(table_alloc)?
                 }
-                Pat::Or { alts } => work.extend_from_slice(body.pat_list(alts)?),
-                Pat::Ref { inner, .. } => work.push(inner),
+                Pat::Or { alts } => with alloc = self.alloc { work.try_extend_from_slice(body.pat_list(alts)?) }.map_err(table_alloc)?,
+                Pat::Ref { inner, .. } => with alloc = self.alloc { work.try_push(inner) }.map_err(|r| table_alloc(r.why))?,
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     for fp in body.field_pat_list(fields)? {
-                        work.push(fp.pat);
+                        with alloc = self.alloc { work.try_push(fp.pat) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}

@@ -25,8 +25,9 @@
 
 use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Vec};
-use blaze_ty::GuardedVec;
+use crate::error::table_alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec};
+use crate::zir::Guarded;
 use core::mem::DropGuard;
 
 use crate::body::{BodyView, Expr};
@@ -244,19 +245,19 @@ fn decide<'a, 's, W: World>(
     let record = checked.types.view();
     // Rows store IDs into both tables. Equal root nodes can still name different
     // children through the list column. Check only the reachable graph, once.
-    let mut verified = blaze_hash::HashSet::new_in(alloc);
-    let mut pending = Vec::new_in(alloc);
-    let mut children = Vec::new_in(alloc);
+    let mut verified = LinearGuard::new(blaze_hash::cap::Set::<PTy>::new(), |v| v.drop_with(alloc));
+    let mut pending = crate::scratch_vec::<PTy>(alloc);
+    let mut children = crate::scratch_vec::<PTy>(alloc);
     let mut remaining = MAX_TYPE_STEPS;
     for row in checked.stalled.iter() {
         let mismatch = StalledError::TableNotExtended { ty: row.ty };
-        pending.push(row.ty);
+        with alloc = alloc { pending.try_push(row.ty) }.map_err(|r| table_alloc(r.why))?;
         if let Some(Because::Unmet { goal, leaf }) = row.diag.because {
             for g in core::iter::once(goal).chain(leaf) {
                 let args = match g {
                     UnmetGoal::Trait { args, .. } => args,
                     UnmetGoal::Projection { args, term, .. } => {
-                        pending.push(term);
+                        with alloc = alloc { pending.try_push(term) }.map_err(|r| table_alloc(r.why))?;
                         args
                     }
                 };
@@ -267,12 +268,13 @@ fn decide<'a, 's, W: World>(
                 if original.len() > remaining.saturating_sub(pending.len()) {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
-                pending.extend_from_slice(original);
+                with alloc = alloc { pending.try_extend_from_slice(original) }.map_err(table_alloc)?;
             }
         }
         while let Some(t) = pending.pop() {
             remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
-            if !verified.insert(t) {
+            let first = with alloc = alloc { verified.try_insert(t) }.map_err(|r| table_alloc(r.why))?;
+            if !first {
                 continue;
             }
             if idx(t.0) >= record.len() {
@@ -290,15 +292,21 @@ fn decide<'a, 's, W: World>(
                 }
             }
             let start = pending.len();
-            record.children_of(node, &mut pending)?;
+            with alloc = alloc { record.collect_children(node, &mut pending) }?;
             if pending.len() > remaining {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             children.clear();
             // The same node and child count already passed the record walk.
             // A missing list in the supplied table breaks the prefix contract.
-            if types.children_of(node, &mut children).is_err()
-                || pending.get(start..) != Some(children.as_slice())
+            let supplied = with alloc = alloc { types.collect_children(node, &mut children) };
+            if let Err(error) = supplied {
+                if let CheckError::Malformed(Malformed::List { .. }) = error {
+                    return Err(mismatch);
+                }
+                return Err(error.into());
+            }
+            if pending.get(start..) != Some(children.as_slice())
                 || children.iter().any(|c| c.0 >= t.0)
             {
                 return Err(mismatch);
@@ -318,7 +326,7 @@ fn decide<'a, 's, W: World>(
                 superset_open: false,
                 in_foreign: false,
                 first_superset: None,
-                open_interiors: GuardedVec::with_capacity_in(0, alloc),
+                open_interiors: Guarded::new(CapVec::new(), alloc),
                 remaining: MAX_TYPE_STEPS,
             };
             let g = import_row(row, &mut cx, &mut src, record, body.owner)?;
@@ -354,7 +362,7 @@ fn decide<'a, 's, W: World>(
                         Some(c) => export_as(&mut cx.exporter(), found_ty, c.table, Keep::Owner, 0)?,
                         None => None,
                     };
-                    out.push(diag);
+                    out.try_push(diag).map_err(|r| table_alloc(r.why))?;
                     continue;
                 }
             }
@@ -372,8 +380,8 @@ fn decide<'a, 's, W: World>(
             // What it rests on (rule 19): the solver's undecided walk on the same goal, in a
             // probe (nothing is bound). It is bounded by the solver's `MAX_WHY_ROWS` and
             // `MAX_WHY_DEPTH`.
-            let mut steps: Vec<PendingWhyStep, Alloc<'_>> = Vec::new_in(alloc);
-            let undecided = cx.why_maybe_chain(goal, &mut steps, reads)?.map(|leaf| crate::error::UndecidedLeaf {
+            let mut steps = crate::scratch_vec::<PendingWhyStep>(alloc);
+            let undecided = cx.why_maybe_chain(goal, &mut steps, reads, alloc)?.map(|leaf| crate::error::UndecidedLeaf {
                 trait_: steps.iter().rev().find_map(|s| s.goal.map(|(t, _)| t)),
                 depth: u32::try_from(steps.len().saturating_sub(1)).unwrap_or(u32::MAX),
                 leaf,
@@ -416,9 +424,9 @@ fn decide<'a, 's, W: World>(
                 None => row.diag,
             };
             if let Some((block, field)) = stored {
-                with alloc = alloc { fields.push((diag, block, field)); }
+                with alloc = alloc { fields.try_push((diag, block, field)) }.map_err(|r| table_alloc(r.why))?;
             }
-            out.push(diag);
+            out.try_push(diag).map_err(|r| table_alloc(r.why))?;
         }
     }
     drop_implied_projections(&mut out, fields, record)?;
@@ -463,8 +471,8 @@ fn ambiguous_foreign_witness<W: World>(
     if let Some(opaque) = cx.hidden_unknown(goal, &|_| false, reads)? {
         return Ok(Some(opaque_witness_gap(opaque, row, reads, alloc)?));
     }
-    let mut steps: Vec<PendingWhyStep, Alloc<'_>> = Vec::new_in(alloc);
-    match cx.why_maybe_chain(goal, &mut steps, reads)? {
+    let mut steps = crate::scratch_vec::<PendingWhyStep>(alloc);
+    match cx.why_maybe_chain(goal, &mut steps, reads, alloc)? {
         Some(WhyLeaf::InteriorUnknown { coroutine: WhyDef::Of { owner, ordinal } }) => {
             return Ok(Some(CheckError::ForeignWitness {
                 gap: crate::EXTERNAL_WITNESS_GAP, item: owner, ordinal: Some(ordinal), at: row.diag.at,
@@ -530,7 +538,7 @@ fn verify_without_superset<'a, W: World>(
         superset_open: true,
         in_foreign: false,
         first_superset: None,
-        open_interiors: GuardedVec::with_capacity_in(0, alloc),
+        open_interiors: Guarded::new(CapVec::new(), alloc),
         remaining: MAX_TYPE_STEPS,
     };
     let goal2 = import_row(row, &mut cx2, &mut src, record, body.owner)?;
@@ -574,12 +582,10 @@ fn drop_implied_projections(
         return Ok(());
     }
     let alloc = *out.allocator();
-    let mut trait_head: blaze_hash::Map<(crate::ids::Range, ItemKey), usize, blaze_hash::FixedState, Alloc<'_>> =
-        blaze_hash::Map::new(blaze_hash::MapOpts {
-            hasher: blaze_hash::FixedState,
-            alloc,
-            capacity: None,
-        });
+    let mut trait_head = LinearGuard::new(
+        blaze_hash::cap::Map::<(crate::ids::Range, ItemKey), usize>::new(),
+        |v| v.drop_with(alloc),
+    );
     let mut trait_entries = crate::scratch_vec::<(crate::ids::List, usize)>(alloc);
     for o in out.iter() {
         if let (
@@ -588,8 +594,9 @@ fn drop_implied_projections(
         ) = (o.code, o.because)
         {
             let idx = trait_entries.len();
-            let prev = trait_head.insert((o.at, trait_), idx).unwrap_or(usize::MAX);
-            with alloc = alloc { trait_entries.push((args, prev)); }
+            let prev = with alloc = alloc { trait_head.try_insert((o.at, trait_), idx) }
+                .map_err(|r| table_alloc(r.why))?.unwrap_or(usize::MAX);
+            with alloc = alloc { trait_entries.try_push((args, prev)) }.map_err(|r| table_alloc(r.why))?;
         }
     }
     if trait_entries.is_empty() {
@@ -684,8 +691,9 @@ impl Stalled {
         &self, goal: Goal, cx: &mut InferCtx<'_>, reads: &mut Reads<'_, '_, W>, exact: LocalWitnesses<'_, '_>,
         c: &mut Chains<'_, '_, '_>,
     ) -> Result<Diag, StalledError> {
-        let mut steps: Vec<PendingWhyStep, Alloc<'_>> = Vec::new_in(cx.alloc());
-        let Some(leaf) = cx.why_chain(goal, &mut steps, reads)? else { return Ok(self.diag) };
+        let alloc = cx.alloc();
+        let mut steps = crate::scratch_vec::<PendingWhyStep>(alloc);
+        let Some(leaf) = cx.why_chain(goal, &mut steps, reads, alloc)? else { return Ok(self.diag) };
         let limit = |_| CheckError::Limit(Limit::Steps);
         let start = u32::try_from(c.why.len()).map_err(limit)?;
         let len = u32::try_from(steps.len()).map_err(limit)?;
@@ -708,7 +716,7 @@ impl Stalled {
                 | WhyReached::Captures { .. } | WhyReached::Interior { .. } | WhyReached::Phantom
                 | WhyReached::Hidden { .. } | WhyReached::Other { .. } => step.reached,
             };
-            c.why.push(WhyStep { goal, reached });
+            c.why.try_push(WhyStep { goal, reached }).map_err(|r| table_alloc(r.why))?;
         }
         let mut diag = self.diag;
         diag.why = Some(Why { start, len, leaf });
@@ -737,7 +745,7 @@ fn unsize_storage<W: World>(
     // rules/coerce_nested.rs walks to the object).
     let mut autos = crate::scratch_vec::<ItemKey>(alloc);
     let mut work = crate::scratch_vec::<Ty>(alloc);
-    work.push(cx.list_get(args, 1));
+    work.try_push(cx.list_get(args, 1)).map_err(|r| table_alloc(r.why))?;
     let mut steps = 0u32;
     while let Some(t) = work.pop() {
         steps += 1;
@@ -748,16 +756,16 @@ fn unsize_storage<W: World>(
             TyView::Dynamic(rows) => {
                 for i in 0..cx.list_len(rows) {
                     if let TyView::ExAuto(k) = cx.view(cx.list_get(rows, i)) {
-                        autos.push(k);
+                        autos.try_push(k).map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
             TyView::Adt(_, l) => {
                 for i in 0..cx.list_len(l) {
-                    work.push(cx.list_get(l, i));
+                    work.try_push(cx.list_get(l, i)).map_err(|r| table_alloc(r.why))?;
                 }
             }
-            TyView::Ref(_, p) | TyView::Ptr(_, p) => work.push(p),
+            TyView::Ref(_, p) | TyView::Ptr(_, p) => work.try_push(p).map_err(|r| table_alloc(r.why))?,
             TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)
             | TyView::Str | TyView::Never | TyView::Tuple(_) | TyView::Record(..) | TyView::Union(_)
             | TyView::OutRef(_) | TyView::Array(..) | TyView::Slice(_) | TyView::Pat(..)
@@ -773,8 +781,8 @@ fn unsize_storage<W: World>(
     }
     // The local futures of the source, by the record's nodes; another fn's future is its
     // record's, not a value this body stores.
-    let mut nodes: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    nodes.push(row.ty);
+    let mut nodes = crate::scratch_vec::<PTy>(alloc);
+    nodes.try_push(row.ty).map_err(|r| table_alloc(r.why))?;
     steps = 0;
     while let Some(t) = nodes.pop() {
         steps += 1;
@@ -795,7 +803,7 @@ fn unsize_storage<W: World>(
                             superset_open: true,
                             in_foreign: false,
                             first_superset: None,
-                            open_interiors: GuardedVec::with_capacity_in(0, alloc),
+                            open_interiors: Guarded::new(CapVec::new(), alloc),
                             remaining: MAX_TYPE_STEPS,
                         };
                         import(cx, &mut src, types, field, &[], 0)?
@@ -815,7 +823,7 @@ fn unsize_storage<W: World>(
             | PNode::Pat(..) | PNode::Adt(..) | PNode::Closure { .. } | PNode::Param(_)
             | PNode::Alias { .. } | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
             | PNode::ConstParam(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
-            | PNode::ExAuto(_) | PNode::Foreign(_)) => crate::machine::children(n, types, &mut nodes)?,
+            | PNode::ExAuto(_) | PNode::Foreign(_)) => types.collect_children(n, &mut nodes)?,
         }
     }
     Ok(None)
@@ -865,12 +873,12 @@ fn projection_found<W: World>(
         // also normalizes cleanly; otherwise the failure is an unmet nested trait bound (E0277),
         // not a type mismatch (E0271).
         let mut work = crate::scratch_vec::<Ty>(alloc);
-        let mut seen = blaze_hash::HashSet::new_in(alloc);
-        work.push(value);
+        let mut seen = LinearGuard::new(blaze_hash::cap::Set::<Ty>::new(), |v| v.drop_with(alloc));
+        work.try_push(value).map_err(|r| table_alloc(r.why))?;
         let mut steps = 0u32;
         while let Some(t) = work.pop() {
             let t = probe.0.shallow_resolve(t);
-            if !seen.insert(t) {
+            if !seen.try_insert(t).map_err(|r| table_alloc(r.why))? {
                 continue;
             }
             steps += 1;
@@ -914,7 +922,7 @@ fn projection_found<W: World>(
                     if probe.0.list_has_infer_since(list, mark) {
                         return Ok(None);
                     }
-                    work.push(inner);
+                    work.try_push(inner).map_err(|r| table_alloc(r.why))?;
                 }
                 TyView::Tuple(l)
                 | TyView::Record(_, l)
@@ -928,29 +936,29 @@ fn projection_found<W: World>(
                 | TyView::ExProj { args_term: l, .. }
                 | TyView::ClosureOf { args: l, .. } => {
                     for i in 0..probe.0.list_len(l) {
-                        work.push(probe.0.list_get(l, i));
+                        work.try_push(probe.0.list_get(l, i)).map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 TyView::CoroutineOf { args: l, output, interior, .. } => {
-                    work.push(output);
-                    work.push(interior);
+                    work.try_push(output).map_err(|r| table_alloc(r.why))?;
+                    work.try_push(interior).map_err(|r| table_alloc(r.why))?;
                     for i in 0..probe.0.list_len(l) {
-                        work.push(probe.0.list_get(l, i));
+                        work.try_push(probe.0.list_get(l, i)).map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 TyView::Ref(_, c)
                 | TyView::Ptr(_, c)
                 | TyView::Slice(c)
                 | TyView::Closure(_, c)
-                | TyView::ConstValue { ty: c, .. } => work.push(c),
+                | TyView::ConstValue { ty: c, .. } => work.try_push(c).map_err(|r| table_alloc(r.why))?,
                 TyView::Future(_, a, b) | TyView::Array(a, b) => {
-                    work.push(a);
-                    work.push(b);
+                    work.try_push(a).map_err(|r| table_alloc(r.why))?;
+                    work.try_push(b).map_err(|r| table_alloc(r.why))?;
                 }
                 TyView::Pat(b, l) => {
-                    work.push(b);
+                    work.try_push(b).map_err(|r| table_alloc(r.why))?;
                     for i in 0..probe.0.list_len(l) {
-                        work.push(probe.0.list_get(l, i));
+                        work.try_push(probe.0.list_get(l, i)).map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 TyView::OutRef(_) | TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)
@@ -1051,7 +1059,7 @@ struct Exact<'s, 'r, 'w, 'a, 'b, 'c, 'p, 'o, W: World> {
     first_superset: Option<(ItemKey, u32)>,
     /// Memoized open interior variables per `(owner, ordinal, args)` when `superset_open` is true,
     /// so repeated occurrences of the same foreign `Superset` coroutine unify identically.
-    open_interiors: GuardedVec<'o, ((ItemKey, u32, TyList), Ty)>,
+    open_interiors: Guarded<'o, CapVec<((ItemKey, u32, TyList), Ty)>>,
     /// Shared across nested imports, which each have a fresh local worklist.
     remaining: usize,
 }
@@ -1067,7 +1075,7 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
             };
             let mut subst = crate::scratch_vec::<Ty>(cx.alloc());
             with alloc = cx.alloc() {
-                subst.extend_from_iter((0..cx.list_len(args)).map(|i| cx.list_get(args, i)));
+                subst.try_extend_from_iter((0..cx.list_len(args)).map(|i| cx.list_get(args, i))).map_err(table_alloc)?;
             }
             let prev_foreign = self.in_foreign;
             self.in_foreign = true;
@@ -1104,7 +1112,7 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
         let env = *checked.closures.column::<3>().get(row).ok_or(refused)?;
         let mut subst = crate::scratch_vec::<Ty>(cx.alloc());
         with alloc = cx.alloc() {
-            subst.extend_from_iter((0..cx.list_len(args)).map(|i| cx.list_get(args, i)));
+            subst.try_extend_from_iter((0..cx.list_len(args)).map(|i| cx.list_get(args, i))).map_err(table_alloc)?;
         }
         // An async closure's result is itself a future of this body.
         let record = checked.types.view();
@@ -1143,7 +1151,7 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
         }
         let mut subst = crate::scratch_vec::<Ty>(cx.alloc());
         with alloc = cx.alloc() {
-            subst.extend_from_iter((0..cx.list_len(args)).map(|i| cx.list_get(args, i)));
+            subst.try_extend_from_iter((0..cx.list_len(args)).map(|i| cx.list_get(args, i))).map_err(table_alloc)?;
         }
         let nested = |e: StalledError| -> StalledError {
             match e {
@@ -1163,8 +1171,9 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
                 } else {
                     match cx.fresh(crate::ty::VarKind::Ty) {
                         Ok(v) => {
-                            self.open_interiors.push(((owner, ordinal, args), v));
-                            Ok(v)
+                            with alloc = cx.alloc() {
+                                self.open_interiors.value_mut().try_push(((owner, ordinal, args), v))
+                            }.map(|()| v).map_err(|r| StalledError::Check(table_alloc(r.why)))
                         }
                         Err(e) => Err(StalledError::Check(e.into())),
                     }

@@ -16,7 +16,6 @@
 //! - Bodies marked `#[rustc_do_not_const_check]` (`core::panicking::panic_fmt`, intrinsic
 //!   fallbacks) skip const-checking, matching rustc.
 
-use blaze_own::{Alloc, Vec};
 
 use crate::body::Expr;
 use crate::diag::{About, At, ConstCallOp, DiagCode};
@@ -62,7 +61,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         let mut stack = crate::scratch_vec::<(ExprId, bool)>(alloc);
         with alloc = alloc { stack.try_reserve(64) }.map_err(table_alloc)?;
-        let mut kids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
+        let mut kids = crate::scratch_vec::<ExprId>(alloc);
         with alloc = alloc { stack.try_push((body.root, owner_is_const)) }.map_err(|r| table_alloc(r.why))?;
 
         let mut remaining = body.exprs.len().saturating_mul(4).saturating_add(64);
@@ -111,7 +110,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 with alloc = alloc { stack.try_push((elem, ctx)) }.map_err(|r| table_alloc(r.why))?;
             } else {
                 kids.clear();
-                body.children(x, &mut kids)?;
+                body.children(x, &mut kids, alloc)?;
                 if kids.len() > remaining.saturating_sub(stack.len()) {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }

@@ -785,6 +785,7 @@ fn record_schema_and_infer_non_unification() {
 /// Minimal allocator-backed world for unit-testing union coercions, union pattern narrowing,
 /// and structural records without `Global`.
 struct SigWorld<'a> {
+    nominal: Option<crate::comptime_types::ComptimeAlias<'a>>,
     owner: ItemKey,
     types: crate::portable::PortableTys<'a>,
     inputs: blaze_own::Vec<crate::portable::PTy, Alloc<'a>>,
@@ -801,11 +802,29 @@ impl<'a> SigWorld<'a> {
     ) -> SigWorld<'a> {
         let mut ins = blaze_own::Vec::with_capacity_in(inputs.len(), alloc);
         ins.extend_from_slice(inputs);
-        SigWorld { owner, types, inputs: ins, output }
+        SigWorld { owner, types, inputs: ins, output, nominal: None }
     }
 }
 
+pub(crate) fn nominal_world<'a>(
+    owner: ItemKey,
+    alias: crate::comptime_types::ComptimeAlias<'a>,
+    alloc: Alloc<'a>,
+) -> impl crate::world::World + 'a {
+    let mut types = crate::portable::PortableTys::new_in(alloc);
+    let output = types.intern(crate::portable::PNode::Bool).unwrap();
+    let mut world = SigWorld::new(owner, types, &[], output, alloc);
+    world.nominal = Some(alias);
+    world
+}
+
 impl crate::world::World for SigWorld<'_> {
+    fn comptime_type_nominal(
+        &self, _: crate::world::Seal, item: ItemKey,
+    ) -> crate::world::Fetch<Option<crate::comptime_types::ComptimeAlias<'_>>> {
+        Ok(self.nominal.filter(|_| item == self.owner))
+    }
+
     fn fn_sig(&self, _: crate::world::Seal, item: ItemKey) -> crate::world::Fetch<Option<crate::world::FnSig<'_>>> {
         if item != self.owner {
             return Ok(None);
@@ -2218,7 +2237,7 @@ fn regex_match_exhaustiveness_shadowing_and_witnesses() {
 /// export, `O(log C)` `closure_ordinal`, `PatEpochSet` O(1) clears, and intrusive per-root
 /// capture buckets produce exact clean output.
 #[test]
-fn large_body_expr_buckets_and_linear_closure_analysis() {
+fn large_body_expr_buckets_and_linear_closure_analysis() -> Result<(), crate::CheckError> {
     use crate::expr_buckets::{ExprArchetype, ExprBuckets};
     use crate::fixture::Fx;
     use crate::ids::Mutbl;
@@ -2313,7 +2332,7 @@ fn large_body_expr_buckets_and_linear_closure_analysis() {
     bv.stmt_lists = &stmt_list;
 
     // 1. Verify `ExprBuckets` Enum-SoA batch partitioning directly.
-    let buckets = ExprBuckets::build(&bv, alloc);
+    let buckets = ExprBuckets::build(&bv, alloc)?;
     assert!(!buckets.has(ExprArchetype::Do), "O(1) empty archetype check for Do");
     assert!(!buckets.has(ExprArchetype::Index), "O(1) empty archetype check for Index");
     assert_eq!(buckets.of(ExprArchetype::Closure).len(), N_CLOSURES);
@@ -2326,7 +2345,7 @@ fn large_body_expr_buckets_and_linear_closure_analysis() {
 
     // 2. End-to-end `blaze_typeck::check` completes cleanly with exact types and closure ordinals.
     let mut ctx = crate::InferCtx::new_in(alloc);
-    let checked = match crate::check(&bv, &fx, &mut ctx, &crate::Needs::new_in(alloc), alloc).expect("check") {
+    let checked = match crate::check(&bv, &fx, &mut ctx, &crate::Needs::new_in(alloc), alloc)? {
         crate::Outcome::Done(c) => c,
         crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
     };
@@ -2341,4 +2360,5 @@ fn large_body_expr_buckets_and_linear_closure_analysis() {
             _ => assert!(matches!(view.node(pty), Ok(PNode::Char))),
         }
     }
+    Ok(())
 }

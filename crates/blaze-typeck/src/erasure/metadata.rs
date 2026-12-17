@@ -6,6 +6,8 @@ use blaze_hash::HashMap;
 use blaze_own::{Alloc, Soa, Vec};
 
 use super::Remap;
+use crate::error::table_alloc;
+use blaze_own::cap::Vec as Column;
 use crate::body::{BodyView, Expr};
 use crate::columns::{Checked, SigFrom, SupertraitOrigin, UsingPassMode};
 use crate::coroutine_id::CLOSURE_BASE;
@@ -16,7 +18,7 @@ use crate::portable::{PNode, PTy, PTys, PortableTys};
 use crate::selected::Selected;
 use crate::world::{Needs, ReadList};
 
-fn signature(map: &Remap<'_>, mut from: SigFrom) -> Result<SigFrom, CheckError> {
+fn signature(map: &Remap, mut from: SigFrom) -> Result<SigFrom, CheckError> {
     match &mut from {
         SigFrom::Clause { expr, .. }
         | SigFrom::Supertrait { origin: SupertraitOrigin::Clause { expr, .. }, .. }
@@ -35,32 +37,32 @@ fn signature(map: &Remap<'_>, mut from: SigFrom) -> Result<SigFrom, CheckError> 
 struct Types<'a, 's> {
     owner: ItemKey,
     exprs: &'s [Option<ExprId>],
-    closures: Vec<Option<u32>, Alloc<'a>>,
-    blocks: Vec<Option<u32>, Alloc<'a>>,
+    closures: &'s mut Column<Option<u32>>,
+    blocks: &'s mut Column<Option<u32>>,
     src: PTys<'s>,
     dst: PortableTys<'a>,
     // An overlay can share a very large base. Cache only the reachable rows.
     mapped: HashMap<PTy, PTy, Alloc<'a>>,
-    stack: Vec<(PTy, bool), Alloc<'a>>,
-    children: Vec<PTy, Alloc<'a>>,
-    args: Vec<PTy, Alloc<'a>>,
+    stack: &'s mut Column<(PTy, bool)>,
+    children: &'s mut Column<PTy>,
+    args: &'s mut Column<PTy>,
 }
 
 impl Types<'_, '_> {
-    fn ty(&mut self, root: PTy) -> Result<PTy, CheckError> {
-        self.stack.push((root, false));
+    fn ty(&mut self, root: PTy) -> Result<PTy, CheckError> using alloc: Alloc<'_> {
+        self.stack.try_push((root, false)).map_err(|r| table_alloc(r.why))?;
         while let Some((at, expanded)) = self.stack.pop() {
             let mut node = self.src.node(at)?;
             if !self.mapped.contains_key(&at) {
                 self.children.clear();
-                self.src.children_of(node, &mut self.children)?;
+                self.src.collect_children(node, self.children)?;
                 if !expanded && !self.children.is_empty() {
-                    self.stack.push((at, true));
+                    self.stack.try_push((at, true)).map_err(|r| table_alloc(r.why))?;
                     for &child in self.children.iter().rev() {
                         if child.0 >= at.0 {
                             return Err(CheckError::Malformed(Malformed::TypeOrder { node: at.0, child: child.0 }));
                         }
-                        self.stack.push((child, false));
+                        self.stack.try_push((child, false)).map_err(|r| table_alloc(r.why))?;
                     }
                 } else {
                     for child in self.children.iter_mut() {
@@ -96,8 +98,8 @@ impl Types<'_, '_> {
                         }
                     }
                     let tag = self.src.record_defaults_tag(at);
-                    let ty = self.dst.rebuild(node, &self.children, tag)?;
-                    self.mapped.insert(at, ty);
+                    let ty = self.dst.rebuild(node, self.children, tag)?;
+                    self.mapped.try_get_or_insert_with(&at, |&key| (key, ty)).map_err(table_alloc)?;
                 }
             }
         }
@@ -105,17 +107,17 @@ impl Types<'_, '_> {
             .ok_or(CheckError::Malformed(Malformed::UnseenBodyType { node: root.0 }))
     }
 
-    fn list(&mut self, old: List) -> Result<List, CheckError> {
+    fn list(&mut self, old: List) -> Result<List, CheckError> using alloc: Alloc<'_> {
         self.args.clear();
         let src = self.src;
         for &ty in src.list(old)? {
             let new = self.ty(ty)?;
-            self.args.push(new);
+            self.args.try_push(new).map_err(|r| table_alloc(r.why))?;
         }
-        self.dst.intern_list(&self.args)
+        self.dst.intern_list(self.args)
     }
 
-    fn goal(&mut self, goal: &mut UnmetGoal) -> Result<(), CheckError> {
+    fn goal(&mut self, goal: &mut UnmetGoal) -> Result<(), CheckError> using alloc: Alloc<'_> {
         match goal {
             UnmetGoal::Trait { args, .. } => *args = self.list(*args)?,
             UnmetGoal::Projection { args, term, .. } => {
@@ -130,19 +132,24 @@ impl Types<'_, '_> {
 pub(super) fn compact<'a>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
-    map: &Remap<'_>,
+    map: &Remap,
 ) -> Result<Checked<'a>, CheckError> using alloc: Alloc<'a> {
+    let mut closure_map = crate::scratch_vec(alloc);
+    let mut block_map = crate::scratch_vec(alloc);
+    let mut stack = crate::scratch_vec(alloc);
+    let mut children = crate::scratch_vec(alloc);
+    let mut args = crate::scratch_vec(alloc);
     let mut types: Types<'a, '_> = Types {
         owner: body.owner,
         exprs: &map.exprs,
-        closures: Vec::new_in(alloc),
-        blocks: Vec::new_in(alloc),
+        closures: &mut closure_map,
+        blocks: &mut block_map,
         src: checked.types.view(),
         dst: PortableTys::new_in(alloc),
         mapped: HashMap::new_in(alloc),
-        stack: Vec::new_in(alloc),
-        children: Vec::new_in(alloc),
-        args: Vec::new_in(alloc),
+        stack: &mut stack,
+        children: &mut children,
+        args: &mut args,
     };
     let mut closures = 0u32;
     let mut blocks = 0u32;
@@ -150,11 +157,11 @@ pub(super) fn compact<'a>(
     for (expr, mapped) in body.exprs.iter().zip(map.exprs.iter()) {
         let kept = mapped.is_some();
         if matches!(expr, Expr::Closure { .. }) {
-            types.closures.push(kept.then_some(closures));
+            types.closures.try_push(kept.then_some(closures)).map_err(|r| table_alloc(r.why))?;
             closures += u32::from(kept);
         }
         if matches!(expr, Expr::AsyncBlock { .. }) {
-            types.blocks.push(kept.then_some(blocks));
+            types.blocks.try_push(kept.then_some(blocks)).map_err(|r| table_alloc(r.why))?;
             blocks += u32::from(kept);
         }
         suspends |= kept && matches!(expr, Expr::Do(_));
@@ -197,8 +204,8 @@ pub(super) fn compact<'a>(
         local_region_owners: Vec::new_in(alloc),
         // These are source-range diagnostics, independent of runtime numbering.
         // Owned publication must not silence lints or unresolved safety checks.
-        findings: Vec::from_slice_in(&checked.findings, alloc),
-        undecided: Vec::from_slice_in(&checked.undecided, alloc),
+        findings: checked.findings.try_clone_in(alloc).map_err(table_alloc)?,
+        undecided: checked.undecided.try_clone_in(alloc).map_err(table_alloc)?,
         inferred_output: checked.inferred_output.map(|t: PTy| types.ty(t)).transpose()?,
         suspends,
     };
@@ -210,59 +217,59 @@ pub(super) fn compact<'a>(
             } else {
                 types.ty(*checked.expr_ty.get(i).ok_or(CheckError::Malformed(Malformed::Expr(old)))?)?
             };
-            out.expr_ty.push(ty);
+            out.expr_ty.try_push(ty).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (i, pat) in map.pats.iter().enumerate() {
         if pat.is_some() {
             let old = PatId(crate::table_index(i)?);
-            out.pat_ty.push(types.ty(*checked.pat_ty.get(i).ok_or(CheckError::Malformed(Malformed::Pat(old)))?)?);
-            out.local_ty.push(types.ty(*checked.local_ty.get(i).ok_or(CheckError::Malformed(Malformed::Pat(old)))?)?);
+            out.pat_ty.try_push(types.ty(*checked.pat_ty.get(i).ok_or(CheckError::Malformed(Malformed::Pat(old)))?)?).map_err(|r| table_alloc(r.why))?;
+            out.local_ty.try_push(types.ty(*checked.local_ty.get(i).ok_or(CheckError::Malformed(Malformed::Pat(old)))?)?).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &kind, &ty) in checked.adjusts.iter() {
         if let Some(e) = map.operation(old)? {
-            out.adjusts.push((e, kind, types.ty(ty)?));
+            out.adjusts.try_push((e, kind, types.ty(ty)?)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &key, &args) in checked.callees.iter() {
         if let Some(e) = map.operation(old)? {
-            out.callees.push((e, key, types.list(args)?));
+            out.callees.try_push((e, key, types.list(args)?)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &def) in checked.expr_defs.iter() {
         if let Some(e) = map.operation(old)? {
-            out.expr_defs.push((e, def));
+            out.expr_defs.try_push((e, def)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &args) in checked.const_args.iter() {
         if let Some(e) = map.operation(old)? {
-            out.const_args.push((e, types.list(args)?));
+            out.const_args.try_push((e, types.list(args)?)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &args) in checked.pat_const_args.iter() {
         if let Some(p) = map.pat(old)? {
-            out.pat_const_args.push((p, types.list(args)?));
+            out.pat_const_args.try_push((p, types.list(args)?)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &def) in checked.pat_defs.iter() {
         if let Some(p) = map.pat(old)? {
-            out.pat_defs.push((p, def));
+            out.pat_defs.try_push((p, def)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &kind) in checked.union_pats.iter() {
         if let Some(p) = map.pat(old)? {
-            out.union_pats.push((p, kind));
+            out.union_pats.try_push((p, kind)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &variant, &index) in checked.fields.iter() {
         if let Some(e) = map.operation(old)? {
-            out.fields.push((e, variant, index));
+            out.fields.try_push((e, variant, index)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &binding, &kind) in checked.captures.iter() {
         if let (Some(e), Some(p)) = (map.operation(old)?, map.pat(binding)?) {
-            out.captures.push((e, p, kind));
+            out.captures.try_push((e, p, kind)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &binding, &start, &len, &kind, &ty) in checked.capture_places.iter() {
@@ -273,23 +280,23 @@ pub(super) fn compact<'a>(
             let end = start.checked_add(len).ok_or(bad)?;
             for i in start..end {
                 let (&proj, &variant, &field, &after) = checked.capture_projs.get(idx(i)).ok_or(bad)?;
-                out.capture_projs.push((proj, variant, field, types.ty(after)?));
+                out.capture_projs.try_push((proj, variant, field, types.ty(after)?)).map_err(|r| table_alloc(r.why))?;
             }
-            out.capture_places.push((e, p, new_start, len, kind, types.ty(ty)?));
+            out.capture_places.try_push((e, p, new_start, len, kind, types.ty(ty)?)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &kind, &sig, &env, &from) in checked.closures.iter() {
         if let Some(e) = map.operation(old)? {
             let env = env.map(|t: PTy| types.ty(t)).transpose()?;
-            out.closures.push((e, kind, types.ty(sig)?, env, signature(map, from)?));
+            out.closures.try_push((e, kind, types.ty(sig)?, env, signature(map, from)?)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for &(key, ty) in checked.hidden.iter() {
-        out.hidden.push((key, types.ty(ty)?));
+        out.hidden.try_push((key, types.ty(ty)?)).map_err(|r| table_alloc(r.why))?;
     }
     for &old in checked.promoted.iter() {
         if let Some(e) = map.operation(old)? {
-            out.promoted.push(e);
+            out.promoted.try_push(e).map_err(|r| table_alloc(r.why))?;
         }
     }
     for mut row in checked.stalled.iter().copied() {
@@ -314,17 +321,17 @@ pub(super) fn compact<'a>(
                     types.goal(term)?;
                 }
             }
-            out.stalled.push(row);
+            out.stalled.try_push(row).map_err(|r| table_alloc(r.why))?;
         }
     }
     for &(old, witness) in checked.coroutine_witnesses.iter() {
         if let Some(e) = map.operation(old)? {
-            out.coroutine_witnesses.push((e, witness));
+            out.coroutine_witnesses.try_push((e, witness)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for &(old, ty) in checked.awaited.iter() {
         if let Some(e) = map.operation(old)? {
-            out.awaited.push((e, types.ty(ty)?));
+            out.awaited.try_push((e, types.ty(ty)?)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for mut row in checked.selected.iter().copied() {
@@ -334,27 +341,27 @@ pub(super) fn compact<'a>(
             if let Selected::Impl { args, .. } = &mut row.selected {
                 *args = types.list(*args)?;
             }
-            out.selected.push(row);
+            out.selected.try_push(row).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &field, &ty) in checked.fru_fields.iter() {
         if let Some(e) = map.operation(old)? {
-            out.fru_fields.push((e, field, types.ty(ty)?));
+            out.fru_fields.try_push((e, field, types.ty(ty)?)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for (&old, &field, &key) in checked.default_fields.iter() {
         if let Some(e) = map.operation(old)? {
-            out.default_fields.push((e, field, key));
+            out.default_fields.try_push((e, field, key)).map_err(|r| table_alloc(r.why))?;
         }
     }
     for &old in checked.index_mut.iter() {
         if let Some(e) = map.operation(old)? {
-            out.index_mut.push(e);
+            out.index_mut.try_push(e).map_err(|r| table_alloc(r.why))?;
         }
     }
     for &old in checked.bounds_elided.iter() {
         if let Some(e) = map.operation(old)? {
-            out.bounds_elided.push(e);
+            out.bounds_elided.try_push(e).map_err(|r| table_alloc(r.why))?;
         }
     }
     for mut arg in checked.call_using_args.iter().copied() {
@@ -364,12 +371,12 @@ pub(super) fn compact<'a>(
                 arg.binding = map.pat(arg.binding)?.ok_or(CheckError::Malformed(Malformed::Pat(arg.binding)))?;
             }
             arg.target_ty = types.ty(arg.target_ty)?;
-            out.call_using_args.push(arg);
+            out.call_using_args.try_push(arg).map_err(|r| table_alloc(r.why))?;
         }
     }
     for &(value, region) in checked.local_region_owners.iter() {
         if let (Some(v), Some(r)) = (map.pat(value)?, map.pat(region)?) {
-            out.local_region_owners.push((v, r));
+            out.local_region_owners.try_push((v, r)).map_err(|r| table_alloc(r.why))?;
         }
     }
     out.types = types.dst;

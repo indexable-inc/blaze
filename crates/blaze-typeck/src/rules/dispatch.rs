@@ -1,7 +1,7 @@
 //! Late lint routing over settled inference and the body's item-relative columns.
 
 use blaze_lint_defs::{Level, LintId};
-use blaze_own::{Alloc, Vec};
+use blaze_own::AllocFailure;
 use blaze_own::blaze_int::{Cast, idx};
 use blaze_own::cap::Vec as Column;
 
@@ -344,10 +344,10 @@ pub(super) fn method_tag(name: Name) -> Option<MethodTag> {
     (*METHOD_IDS.get(i)? == name.0).then_some(*METHOD_TAGS.get(i)?)
 }
 
-pub(crate) struct LintRun<'s, 'a> {
+pub(crate) struct LintRun<'s> {
     pub active: ActiveLintMask,
     pub source: Option<&'s str>,
-    pub findings: &'s mut Vec<TypedLintFinding, Alloc<'a>>,
+    pub findings: &'s mut Column<TypedLintFinding>,
 }
 
 #[derive(Clone, Copy)]
@@ -396,7 +396,7 @@ pub(super) fn visit<E>(
 
 pub(crate) fn run<'a, W: World, C: TypeCtx>(
     machine: &mut Machine<'_, '_, '_, 'a, W, C>,
-    lints: LintRun<'_, 'a>,
+    lints: LintRun<'_>,
 ) -> Result<(), Stop> {
     if lints.active.is_empty() || !machine.diags.is_empty() {
         return Ok(());
@@ -416,6 +416,7 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
         machine,
         source: lints.source,
         findings: lints.findings,
+        failure: None,
         used: &mut used,
         alt_patterns: false,
         read_callees: lints.active.0 & (METHOD_RULES | LenZero.bit() | CastAbsToUnsigned.bit() | CmpOwned.bit()
@@ -461,12 +462,13 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
     // available once the expression walk finishes.
     for &(stmts, tail, mask) in pending_blocks.as_slice() {
         pass.lint_local_block(stmts, tail, mask)?;
+        pass.finish_reports()?;
     }
     // Alternate arms may store one binding more than once. The lowering resolves uses to one
     // representative; suppress unused-binding findings until the equivalence classes are known.
     if pass.alt_patterns {
         let id = UnusedVariables.id();
-        pass.findings.retain(|finding| finding.lint != id);
+        pass.findings.retain_mut(|finding| finding.lint != id);
     }
     Ok(())
 }
@@ -509,8 +511,9 @@ fn lint_row_preserves_full_payload_and_reserves_missing() {
 pub(super) struct Pass<'s, 'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub machine: &'s mut Machine<'b, 'w, 'c, 'a, W, C>,
     source: Option<&'s str>,
-    findings: &'s mut Vec<TypedLintFinding, Alloc<'a>>,
+    findings: &'s mut Column<TypedLintFinding>,
     pub used: &'s mut Column<u32>,
+    failure: Option<AllocFailure>,
     alt_patterns: bool,
     read_callees: bool,
     ints: &'s mut Column<LintRow>,
@@ -573,11 +576,25 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             Node::Pat(p, pat) => self.dispatch_pat(p, pat),
             Node::Stmt(_, stmt) => self.dispatch_stmt(stmt, mask)?,
         }
-        Ok(())
+        self.finish_reports()
+    }
+
+    // Rules report synchronously inside a node or deferred block. Propagate the first
+    // allocation failure at that boundary before visiting any more nodes.
+    fn finish_reports(&self) -> Result<(), Stop> {
+        match self.failure {
+            None => Ok(()),
+            Some(cause) => Err(table_alloc(cause).into()),
+        }
     }
 
     pub fn report(&mut self, rule: Rule, at: Range) {
-        self.findings.push(TypedLintFinding { lint: rule.id(), at });
+        if self.failure.is_none() {
+            let row = TypedLintFinding { lint: rule.id(), at };
+            if let Err(r) = (with alloc = self.machine.alloc { self.findings.try_push(row) }) {
+                self.failure = Some(r.why);
+            }
+        }
     }
 
     pub fn report_expr(&mut self, rule: Rule, expr: ExprId) {

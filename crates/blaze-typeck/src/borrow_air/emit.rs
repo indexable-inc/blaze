@@ -4,8 +4,9 @@ use blaze_flow::flow::{
     Block, BorrowKind, Flow, FlowBuilder, FlowError, Local, Operand, Place, PlaceMark,
     Proj, Span, StmtKind,
 };
-use blaze_own::cap::BrandedVec;
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec};
+use blaze_own::cap::{BrandedVec, Vec};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, LinearGuard};
+use crate::zir::Guarded;
 use core::alloc::Allocator;
 
 use crate::body::RhsEvaluation;
@@ -20,29 +21,46 @@ use super::{AdtCopyArgs, ClosureCopy, CopyWalk, Facts, Identity, Role, pty_is_co
 /// The structural accesses and control flow from a checked body.
 ///
 /// The production region lowering supplies the lifetime relations separately.
-pub struct EmittedBorrowAir<A: Allocator> {
-    pub air: Flow<A>,
-    pub locals_by_pat: Vec<(PatId, Local), A>,
-    pub identities: Vec<Identity, A>,
+#[blaze::linear]
+pub struct EmittedBorrowAir<'m> {
+    pub air: Flow<Alloc<'m>>,
+    pub locals_by_pat: Vec<(PatId, Local)>,
+    pub identities: Vec<Identity>,
+}
+
+impl DropWith<Alloc<'_>> for EmittedBorrowAir<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.locals_by_pat.drop_with(alloc);
+        self.identities.drop_with(alloc);
+        drop(self.air);
+    }
+}
+
+/// Keep allocation failures distinct from malformed input and flow builder errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorrowAirError {
+    Allocation(AllocFailure),
+    Column(CheckError),
+    Flow(FlowError),
 }
 
 /// A checked body, its diagnostics, or the questions needed to finish checking.
-pub enum BorrowAirOutcome<'a, A: Allocator> {
-    Done { checked: Checked<'a>, air: Result<EmittedBorrowAir<A>, FlowError> },
+pub enum BorrowAirOutcome<'a, 'm> {
+    Done { checked: Checked<'a>, air: Result<Guarded<'m, EmittedBorrowAir<'m>>, BorrowAirError> },
     Diagnosed(Checked<'a>),
     Need(Needs<'a>),
 }
 
 /// Emits structural AIR for a clean check and retains the checked record if emission fails.
-pub fn check_with_borrow_air<'a, W: World, C: TypeCtx, F: Facts, A: Allocator + Copy>(
+pub fn check_with_borrow_air<'a, 'm, W: World, C: TypeCtx, F: Facts>(
     body: &BodyView<'_>,
     world: &W,
     ty: &mut C,
     hints: &Needs<'_>,
     alloc: Alloc<'a>,
     facts: &F,
-    air_alloc: A,
-) -> Result<BorrowAirOutcome<'a, A>, CheckError> {
+    air_alloc: Alloc<'m>,
+) -> Result<BorrowAirOutcome<'a, 'm>, CheckError> {
     Ok(match crate::check(body, world, ty, hints, alloc)? {
         Outcome::Done(checked) if checked.diags.is_empty() => {
             let air = checked.emit_borrow_air(body, facts, air_alloc);
@@ -53,14 +71,8 @@ pub fn check_with_borrow_air<'a, W: World, C: TypeCtx, F: Facts, A: Allocator + 
     })
 }
 
-const INVALID: FlowError = FlowError::InvalidStageA;
-type Emit<T> = Result<T, FlowError>;
-
-// The public flow protocol has one variant for malformed Stage A input,
-// including invalid type/body columns and indices outside its u32 ID space.
-fn invalid_column(_: CheckError) -> FlowError {
-    INVALID
-}
+const INVALID: BorrowAirError = BorrowAirError::Flow(FlowError::InvalidStageA);
+type Emit<T> = Result<T, BorrowAirError>;
 
 fn flow_index(n: usize) -> Emit<u32> {
     u32::try_from(n).map_err(|_: core::num::TryFromIntError| INVALID)
@@ -78,12 +90,11 @@ fn with_operands<A: Allocator>(
     })
 }
 
-pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
+pub fn emit_structural_air<'m, F: Facts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     facts: &F,
-    alloc: A,
-) -> Result<EmittedBorrowAir<A>, FlowError> {
+) -> Result<Guarded<'m, EmittedBorrowAir<'m>>, BorrowAirError> using alloc: Alloc<'m> {
     let args = flow_index(body.params.len())?;
     // Bound both the call stack and expansion of shared or cyclic input graphs.
     let nodes = body.exprs.len().saturating_add(body.pats.len()).saturating_add(body.stmts.len());
@@ -91,6 +102,11 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
         return Err(INVALID);
     }
     let steps = nodes.saturating_mul(16).saturating_add(1024);
+    let mut locals_by_pat = crate::scratch_vec(alloc);
+    let mut identities = crate::scratch_vec(alloc);
+    let mut bindings = crate::scratch_vec(alloc);
+    let mut cleanup = crate::scratch_vec(alloc);
+    let mut loops = crate::scratch_vec(alloc);
     let mut lower = Lower {
         depth: 0,
         steps,
@@ -100,19 +116,18 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
         body,
         ck,
         facts,
-        alloc,
         builder: FlowBuilder::new_in(args.checked_add(1).ok_or(INVALID)?, args, alloc),
-        locals_by_pat: Vec::new_in(alloc),
-        identities: Vec::new_in(alloc),
-        bindings: Vec::new_in(alloc),
-        cleanup: Vec::new_in(alloc),
-        loops: Vec::new_in(alloc),
+        locals_by_pat: &mut locals_by_pat,
+        identities: &mut identities,
+        bindings: &mut bindings,
+        cleanup: &mut cleanup,
+        loops: &mut loops,
         open: false,
     };
-    lower.bindings.resize(body.pats.len(), None);
-    lower.identities.push(Identity::Return);
+    lower.bindings.try_resize(body.pats.len(), None).map_err(BorrowAirError::Allocation)?;
+    lower.identities.try_push(Identity::Return).map_err(|r| BorrowAirError::Allocation(r.why))?;
     for arg in 1..=args {
-        lower.identities.push(Identity::Arg(arg));
+        lower.identities.try_push(Identity::Arg(arg)).map_err(|r| BorrowAirError::Allocation(r.why))?;
     }
     let entry = lower.builder.block();
     lower.start(entry);
@@ -130,15 +145,15 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
             // records the references removed before type checking the product.
             let sig = facts.sig(body.owner).map_err(|_: crate::region_facts::RegionsUnread| INVALID)?;
             let heads = facts.region_tys().unwrap_or_else(|| ck.types.view());
-            let PNode::FnPtr(list, _) = heads.node(sig.regions().col.ty()).map_err(invalid_column)? else {
+            let PNode::FnPtr(list, _) = heads.node(sig.regions().col.ty()).map_err(BorrowAirError::Column)? else {
                 return Err(INVALID);
             };
-            let inputs = heads.list(list).map_err(invalid_column)?;
+            let inputs = heads.list(list).map_err(BorrowAirError::Column)?;
             if !sig.well_formed() || sig.inputs() != args || inputs.len().checked_sub(1) != Some(body.params.len()) {
                 return Err(INVALID);
             }
             let mut input = *inputs.get(index).ok_or(INVALID)?;
-            while let PNode::Ref(mutbl, inner) = heads.node(input).map_err(invalid_column)? {
+            while let PNode::Ref(mutbl, inner) = heads.node(input).map_err(BorrowAirError::Column)? {
                 if inner.0 >= input.0 {
                     return Err(INVALID);
                 }
@@ -148,7 +163,7 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
             }
         }
         let span = lower.pat_span(pat);
-        lower.cleanup.push(Cleanup::Local(local, span, false));
+        lower.cleanup.try_push(Cleanup::Local(local, span, false)).map_err(|r| BorrowAirError::Allocation(r.why))?;
         lower.bind(pat, Some((place, ty)), false)?;
     }
     let ret = lower.builder.local(0);
@@ -156,11 +171,12 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
     if lower.open {
         lower.return_(lower.expr_span(body.root))?;
     }
-    Ok(EmittedBorrowAir {
-        air: lower.builder.finish()?,
-        locals_by_pat: lower.locals_by_pat,
-        identities: lower.identities,
-    })
+    let air = lower.builder.finish().map_err(BorrowAirError::Flow)?;
+    Ok(Guarded::new(EmittedBorrowAir {
+        air,
+        locals_by_pat: LinearGuard::dismiss(locals_by_pat),
+        identities: LinearGuard::dismiss(identities),
+    }, alloc))
 }
 
 #[derive(Clone, Copy)]
@@ -180,24 +196,23 @@ struct LoopTarget {
     has_break: bool,
 }
 
-struct Lower<'a, 'b, 'c, A: Allocator + Copy, F: Facts> {
+struct Lower<'a, 'b, 'c, 'm, F: Facts> {
     body: &'a BodyView<'b>,
     ck: &'a Checked<'c>,
     facts: &'a F,
-    alloc: A,
-    builder: FlowBuilder<A>,
-    locals_by_pat: Vec<(PatId, Local), A>,
-    identities: Vec<Identity, A>,
-    bindings: Vec<Option<Local>, A>,
-    cleanup: Vec<Cleanup, A>,
-    loops: Vec<LoopTarget, A>,
+    builder: FlowBuilder<Alloc<'m>>,
+    locals_by_pat: &'a mut Vec<(PatId, Local)>,
+    identities: &'a mut Vec<Identity>,
+    bindings: &'a mut Vec<Option<Local>>,
+    cleanup: &'a mut Vec<Cleanup>,
+    loops: &'a mut Vec<LoopTarget>,
     open: bool,
     depth: u32,
     steps: usize,
     exit_budget: Option<usize>,
 }
 
-impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
+impl<'m, F: Facts> Lower<'_, '_, '_, 'm, F> {
     fn expr_span(&self, e: ExprId) -> Span {
         span(self.body.expr_ranges.get(e.ix()))
     }
@@ -215,10 +230,10 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
     }
 
     fn node(&self, ty: PTy) -> Emit<PNode> {
-        self.ck.types.view().node(ty).map_err(invalid_column)
+        self.ck.types.view().node(ty).map_err(BorrowAirError::Column)
     }
 
-    fn operand(&self, place: Place, ty: PTy) -> Emit<Operand> {
+    fn operand(&self, place: Place, ty: PTy) -> Emit<Operand> using alloc: Alloc<'m> {
         let types = self.ck.types.view();
         let copy = pty_is_copy(
             CopyWalk {
@@ -231,7 +246,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     cap_offsets: &[],
                     cap_rows: &[],
                 },
-                alloc: self.alloc,
+                alloc,
             },
             ty,
             |ty| types.node(ty).ok(),
@@ -241,17 +256,17 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         Ok(if copy { Operand::Copy(place) } else { Operand::Move(place) })
     }
 
-    fn local(&mut self, identity: Identity, span: Span) -> Local {
+    fn local(&mut self, identity: Identity, span: Span) -> Emit<Local> using alloc: Alloc<'m> {
         let local = self.builder.add_local();
-        self.identities.push(identity);
+        self.identities.try_push(identity).map_err(|r| BorrowAirError::Allocation(r.why))?;
         self.builder.stmt(StmtKind::StorageLive(local), span);
-        self.cleanup.push(Cleanup::Local(local, span, true));
-        local
+        self.cleanup.try_push(Cleanup::Local(local, span, true)).map_err(|r| BorrowAirError::Allocation(r.why))?;
+        Ok(local)
     }
 
-    fn temp(&mut self, e: ExprId, role: Role) -> Place {
-        let local = self.local(Identity::Temp(e, role), self.expr_span(e));
-        self.builder.local(local.0)
+    fn temp(&mut self, e: ExprId, role: Role) -> Emit<Place> using alloc: Alloc<'m> {
+        let local = self.local(Identity::Temp(e, role), self.expr_span(e))?;
+        Ok(self.builder.local(local.0))
     }
 
     fn binding(&self, p: PatId) -> Emit<Place> {
@@ -283,7 +298,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         self.open = false;
     }
 
-    fn clean(&mut self, mark: usize) -> Emit<()> {
+    fn clean(&mut self, mark: usize) -> Emit<()> using alloc: Alloc<'m> {
         for index in (mark..self.cleanup.len()).rev() {
             if !self.open {
                 break;
@@ -317,7 +332,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         Ok(())
     }
 
-    fn leave(&mut self, mark: usize) -> Emit<()> {
+    fn leave(&mut self, mark: usize) -> Emit<()> using alloc: Alloc<'m> {
         self.clean(mark)?;
         self.cleanup.truncate(mark);
         Ok(())
@@ -325,7 +340,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
 
     // While exit_budget is None, steps holds the shared cleanup balance.
     // Nested exits spend it directly. Only the outer exit restores the body walk.
-    fn clean_exit(&mut self, mark: usize) -> Emit<()> {
+    fn clean_exit(&mut self, mark: usize) -> Emit<()> using alloc: Alloc<'m> {
         let Some(budget) = self.exit_budget.take() else {
             return self.clean(mark);
         };
@@ -335,7 +350,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         result
     }
 
-    fn return_(&mut self, span: Span) -> Emit<()> {
+    fn return_(&mut self, span: Span) -> Emit<()> using alloc: Alloc<'m> {
         self.clean_exit(0)?;
         if self.open {
             self.builder.ret(span);
@@ -390,7 +405,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             .is_some_and(|def| matches!(def, Def::Static(..)))
     }
 
-    fn base_place(&mut self, e: ExprId) -> Emit<Option<(Place, PTy)>> {
+    fn base_place(&mut self, e: ExprId) -> Emit<Option<(Place, PTy)>> using alloc: Alloc<'m> {
         let ty = self.expr_ty(e)?;
         let expr = *self.body.exprs.get(e.ix()).ok_or(INVALID)?;
         let place = match expr {
@@ -435,7 +450,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. }
             | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. }
             | Expr::Asm { .. } => {
-                let place = self.temp(e, Role::Value);
+                let place = self.temp(e, Role::Value)?;
                 self.raw_expr(e, place)?;
                 place
             }
@@ -457,7 +472,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         Ok(())
     }
 
-    fn place(&mut self, e: ExprId) -> Emit<Option<(Place, PTy)>> {
+    fn place(&mut self, e: ExprId) -> Emit<Option<(Place, PTy)>> using alloc: Alloc<'m> {
         self.enter()?;
         let base = self.base_place(e);
         self.depth -= 1;
@@ -468,7 +483,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             place = match *self.ck.adjusts.column::<1>().get(row).ok_or(INVALID)? {
                 AdjustKind::Deref { .. } => self.deref(place, ty)?,
                 AdjustKind::Borrow { mutbl, raw, .. } => {
-                    let dest = self.temp(e, Role::Borrow);
+                    let dest = self.temp(e, Role::Borrow)?;
                     if raw {
                         self.builder.mention(place, span);
                         self.builder.assign(dest, Operand::Const, span);
@@ -482,7 +497,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 | AdjustKind::MutToConstPointer | AdjustKind::Unsize
                 | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden
                 | AdjustKind::RecordProject | AdjustKind::UniformityWiden => {
-                    let dest = self.temp(e, Role::Value);
+                    let dest = self.temp(e, Role::Value)?;
                     self.builder.assign(dest, self.operand(place, ty)?, span);
                     dest
                 }
@@ -492,7 +507,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         Ok(Some((place, ty)))
     }
 
-    fn expr(&mut self, e: ExprId, dest: Place) -> Emit<()> {
+    fn expr(&mut self, e: ExprId, dest: Place) -> Emit<()> using alloc: Alloc<'m> {
         if !self.open {
             return Ok(());
         }
@@ -518,41 +533,41 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         result
     }
 
-    fn discard(&mut self, e: ExprId) -> Emit<()> {
+    fn discard(&mut self, e: ExprId) -> Emit<()> using alloc: Alloc<'m> {
         let mark = self.cleanup.len();
-        let dest = self.temp(e, Role::Value);
+        let dest = self.temp(e, Role::Value)?;
         self.expr(e, dest)?;
         self.leave(mark)
     }
 
     fn inputs<'id>(
-        &mut self, cx: &BrandedAlloc<'id, A>, exprs: &[ExprId], ops: &mut BrandedVec<'id, Operand>,
-    ) -> Emit<()> {
+        &mut self, cx: &BrandedAlloc<'id, Alloc<'m>>, exprs: &[ExprId], ops: &mut BrandedVec<'id, Operand>,
+    ) -> Emit<()> using alloc: Alloc<'m> {
         for &e in exprs {
             if !self.open {
                 break;
             }
-            let dest = self.temp(e, Role::Value);
+            let dest = self.temp(e, Role::Value)?;
             self.expr(e, dest)?;
-            ops.push(cx, Operand::Move(dest));
+            ops.try_push(cx, Operand::Move(dest)).map_err(|r| BorrowAirError::Allocation(r.why))?;
         }
         Ok(())
     }
 
     fn using_inputs<'id>(
-        &mut self, cx: &BrandedAlloc<'id, A>, call: ExprId, ops: &mut BrandedVec<'id, Operand>, span: Span,
-    ) -> Emit<()> {
+        &mut self, cx: &BrandedAlloc<'id, Alloc<'m>>, call: ExprId, ops: &mut BrandedVec<'id, Operand>, span: Span,
+    ) -> Emit<()> using alloc: Alloc<'m> {
         let ck = self.ck;
         for arg in ck.call_using_args_of(call) {
             if let UsingPassMode::CanonicalDefault { by_ref, .. } = arg.pass {
                 if by_ref {
-                    let witness = self.temp(call, Role::Value);
+                    let witness = self.temp(call, Role::Value)?;
                     self.builder.assign(witness, Operand::Const, span);
-                    let dest = self.temp(call, Role::Borrow);
+                    let dest = self.temp(call, Role::Borrow)?;
                     self.borrow(dest, witness, BorrowKind::Shared, span);
-                    ops.push(cx, Operand::Move(dest));
+                    ops.try_push(cx, Operand::Move(dest)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                 } else {
-                    ops.push(cx, Operand::Const);
+                    ops.try_push(cx, Operand::Const).map_err(|r| BorrowAirError::Allocation(r.why))?;
                 }
                 continue;
             }
@@ -560,7 +575,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             let ty = *ck.local_ty.get(arg.binding.ix()).ok_or(INVALID)?;
             let (reborrow, mutbl) = match arg.pass {
                 UsingPassMode::CopyLocal => {
-                    ops.push(cx, self.operand(place, ty)?);
+                    ops.try_push(cx, self.operand(place, ty)?).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     continue;
                 }
                 UsingPassMode::Borrow { mutbl } => (false, mutbl),
@@ -573,25 +588,25 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             if reborrow {
                 place = self.deref(place, ty)?;
             }
-            let mut dest = self.temp(call, Role::Borrow);
+            let mut dest = self.temp(call, Role::Borrow)?;
             self.borrow(dest, place, borrow_kind(mutbl), span);
             if matches!(arg.pass, UsingPassMode::Convert { .. }) {
-                let result = self.temp(call, Role::Result);
+                let result = self.temp(call, Role::Result)?;
                 self.builder.call(&[Operand::Copy(dest)], result, span);
                 dest = result;
             }
-            ops.push(cx, Operand::Move(dest));
+            ops.try_push(cx, Operand::Move(dest)).map_err(|r| BorrowAirError::Allocation(r.why))?;
         }
         Ok(())
     }
 
-    fn bind(&mut self, root: PatId, root_source: Option<(Place, PTy)>, guarded: bool) -> Emit<()> {
-        BrandedAlloc::scope(self.alloc, |cx| self.bind_in(cx, root, root_source, guarded))
+    fn bind(&mut self, root: PatId, root_source: Option<(Place, PTy)>, guarded: bool) -> Emit<()> using alloc: Alloc<'m> {
+        BrandedAlloc::scope(alloc, |cx| self.bind_in(cx, root, root_source, guarded))
     }
 
     fn bind_in(
-        &mut self, cx: &BrandedAlloc<'_, A>, root: PatId, root_source: Option<(Place, PTy)>, guarded: bool,
-    ) -> Emit<()> {
+        &mut self, cx: &BrandedAlloc<'_, Alloc<'m>>, root: PatId, root_source: Option<(Place, PTy)>, guarded: bool,
+    ) -> Emit<()> using alloc: Alloc<'m> {
         enum Task {
             Bind(PatId, Option<Place>, PTy),
             Start(Block),
@@ -599,11 +614,11 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         }
         // The pattern checker unifies same-name bindings in or-patterns.
         // Each alternative initializes that local on its own CFG predecessor.
-        let mut named: blaze_hash::HashMap<crate::Name, Local, A> = blaze_hash::HashMap::new_in(self.alloc);
+        let mut named = Guarded::new(blaze_hash::cap::Map::<crate::Name, Local>::new(), alloc);
         let mut alternatives = false;
         let mut work = LinearGuard::new(BrandedVec::<Task>::new(), |v| v.free(cx));
         let incoming = root_source.map_or(self.pat_ty(root)?, |s| s.1);
-        work.push(cx, Task::Bind(root, root_source.map(|s| s.0), incoming));
+        work.try_push(cx, Task::Bind(root, root_source.map(|s| s.0), incoming)).map_err(|r| BorrowAirError::Allocation(r.why))?;
         while let Some(task) = work.pop() {
             self.steps = self.steps.checked_sub(1).ok_or(INVALID)?;
             if work.len() > self.steps {
@@ -632,13 +647,13 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         None => {
                             let local = if let Some(local) = *self.bindings.get(p.ix()).ok_or(INVALID)? {
                                 self.builder.stmt(StmtKind::StorageLive(local), span);
-                                self.cleanup.push(Cleanup::Local(local, span, true));
+                                self.cleanup.try_push(Cleanup::Local(local, span, true)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                                 local
                             } else {
-                                self.local(Identity::Binding(p), span)
+                                self.local(Identity::Binding(p), span)?
                             };
                             if alternatives {
-                                named.insert(name, local);
+                                let _ = named.value_mut().try_insert(name, local).map_err(|r| BorrowAirError::Allocation(r.why))?;
                             }
                             local
                         }
@@ -646,7 +661,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     let slot = self.bindings.get_mut(p.ix()).ok_or(INVALID)?;
                     if slot.is_none() {
                         *slot = Some(local);
-                        self.locals_by_pat.push((p, local));
+                        self.locals_by_pat.try_push((p, local)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     }
                     let dest = self.builder.local(local.0);
                     let binding_ty = *self.ck.local_ty.get(p.ix()).ok_or(INVALID)?;
@@ -669,13 +684,13 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         }
                     }
                     if let Some(sub) = sub {
-                        work.push(cx, Task::Bind(sub, source, incoming));
+                        work.try_push(cx, Task::Bind(sub, source, incoming)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     }
                 }
                 Pat::Ref { inner, .. } => {
                     let source = source.map(|place| self.deref(place, ty)).transpose()?;
                     let PNode::Ref(_, referent) = self.node(ty)? else { return Err(INVALID) };
-                    work.push(cx, Task::Bind(inner, source, referent));
+                    work.try_push(cx, Task::Bind(inner, source, referent)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                 }
                 Pat::Tuple { elems, rest } | Pat::TupleStruct { elems, rest, .. } => {
                     let (source, ty) = self.pattern_base(source, incoming)?;
@@ -691,7 +706,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     } else {
                         return Err(INVALID);
                     };
-                    let elems = self.body.pat_list(elems).map_err(invalid_column)?;
+                    let elems = self.body.pat_list(elems).map_err(BorrowAirError::Column)?;
                     let base = work.len();
                     if elems.len() > self.steps.saturating_sub(base) {
                         return Err(INVALID);
@@ -705,14 +720,14 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         let place =
                             source.map(|place| self.field(place, ty, field)).transpose()?;
                         let field_ty = self.field_pat_ty(ty, variant, field, child)?;
-                        work.push(cx, Task::Bind(child, place, field_ty));
+                        work.try_push(cx, Task::Bind(child, place, field_ty)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     }
                     work.get_mut(base..).ok_or(INVALID)?.reverse();
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let (source, ty) = self.pattern_base(source, incoming)?;
                     let (source, variant) = self.variant(p, source, ty)?;
-                    let fields = self.body.field_pat_list(fields).map_err(invalid_column)?;
+                    let fields = self.body.field_pat_list(fields).map_err(BorrowAirError::Column)?;
                     let base = work.len();
                     if fields.len() > self.steps.saturating_sub(base) {
                         return Err(INVALID);
@@ -728,7 +743,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         let index = index.ok_or(INVALID)?;
                         let place = source.map(|place| self.field(place, ty, index)).transpose()?;
                         let field_ty = self.field_pat_ty(ty, variant, index, field.pat)?;
-                        work.push(cx, Task::Bind(field.pat, place, field_ty));
+                        work.try_push(cx, Task::Bind(field.pat, place, field_ty)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     }
                     work.get_mut(base..).ok_or(INVALID)?.reverse();
                 }
@@ -738,7 +753,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     let (PNode::Array(element, _) | PNode::Slice(element)) = self.node(ty)? else {
                         return Err(INVALID);
                     };
-                    let elems = self.body.pat_list(elems).map_err(invalid_column)?;
+                    let elems = self.body.pat_list(elems).map_err(BorrowAirError::Column)?;
                     let len = flow_index(elems.len())?;
                     if rest.is_some_and(|r| r >= len) {
                         return Err(INVALID);
@@ -764,13 +779,13 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         let place =
                             source.map(|place| self.builder.project_in(place, proj, mark));
                         let ty = if rest == Some(i) { self.pat_ty(child)? } else { element };
-                        work.push(cx, Task::Bind(child, place, ty));
+                        work.try_push(cx, Task::Bind(child, place, ty)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     }
                     work.get_mut(base..).ok_or(INVALID)?.reverse();
                 }
                 Pat::Or { alts } => {
                     alternatives = true;
-                    let alts = self.body.pat_list(alts).map_err(invalid_column)?;
+                    let alts = self.body.pat_list(alts).map_err(BorrowAirError::Column)?;
                     let on = source.ok_or(INVALID)?;
                     if alts.is_empty() || alts.len() > self.steps.saturating_sub(work.len()).saturating_sub(1) / 3 {
                         return Err(INVALID);
@@ -778,14 +793,14 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     let join = self.builder.block();
                     let mut targets = LinearGuard::new(BrandedVec::<Block>::new(), |v| v.free(cx));
                     for _ in alts {
-                        targets.push(cx, self.builder.block());
+                        targets.try_push(cx, self.builder.block()).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     }
                     self.switch(on, &targets, span);
-                    work.push(cx, Task::Start(join));
+                    work.try_push(cx, Task::Start(join)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     for (&alt, &block) in alts.iter().zip(targets.iter()).rev() {
-                        work.push(cx, Task::Finish(join, span));
-                        work.push(cx, Task::Bind(alt, source, incoming));
-                        work.push(cx, Task::Start(block));
+                        work.try_push(cx, Task::Finish(join, span)).map_err(|r| BorrowAirError::Allocation(r.why))?;
+                        work.try_push(cx, Task::Bind(alt, source, incoming)).map_err(|r| BorrowAirError::Allocation(r.why))?;
+                        work.try_push(cx, Task::Start(block)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     }
                 }
                 Pat::Lit(_)
@@ -810,7 +825,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         let tys = self.ck.types.view();
         let node = self.node(ty)?;
         if let PNode::Tuple(l) | PNode::Record(_, l) = node {
-            return tys.list(l).map_err(invalid_column)?.get(crate::u32_to_usize(field)).copied().ok_or(INVALID);
+            return tys.list(l).map_err(BorrowAirError::Column)?.get(crate::u32_to_usize(field)).copied().ok_or(INVALID);
         }
         let PNode::Adt(k, args) = node else { return Err(INVALID) };
         if matches!(self.body.pats.get(child.ix()), Some(Pat::Bind { sub: None, .. } | Pat::Wild)) {
@@ -819,7 +834,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         match self.facts.field_lead(k, variant, field) {
             Some(super::FieldLead::Plain) => self.pat_ty(child),
             Some(super::FieldLead::Param(i)) => {
-                tys.list(args).map_err(invalid_column)?.get(crate::u32_to_usize(i)).copied().ok_or(INVALID)
+                tys.list(args).map_err(BorrowAirError::Column)?.get(crate::u32_to_usize(i)).copied().ok_or(INVALID)
             }
             Some(super::FieldLead::Ref { .. } | super::FieldLead::Unread) | None => Err(INVALID),
         }
@@ -861,7 +876,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         Ok((source, 0))
     }
 
-    fn init_pattern(&mut self, p: PatId, init: Option<ExprId>, else_: Option<ExprId>) -> Emit<()> {
+    fn init_pattern(&mut self, p: PatId, init: Option<ExprId>, else_: Option<ExprId>) -> Emit<()> using alloc: Alloc<'m> {
         let source = match init {
             Some(e) => self.place(e)?,
             None => None,
@@ -884,9 +899,9 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         self.bind(p, source, false)
     }
 
-    fn block(&mut self, stmts: List, tail: Option<ExprId>, dest: Place, span: Span) -> Emit<()> {
+    fn block(&mut self, stmts: List, tail: Option<ExprId>, dest: Place, span: Span) -> Emit<()> using alloc: Alloc<'m> {
         let mark = self.cleanup.len();
-        for &id in self.body.stmt_list(stmts).map_err(invalid_column)? {
+        for &id in self.body.stmt_list(stmts).map_err(BorrowAirError::Column)? {
             if !self.open {
                 break;
             }
@@ -894,7 +909,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 Stmt::Let { pat, init, else_, .. } => self.init_pattern(pat, init, else_)?,
                 Stmt::Expr { expr, .. } => {
                     if let Some(Expr::Defer(body)) = self.body.exprs.get(expr.ix()) {
-                        self.cleanup.push(Cleanup::Defer(*body));
+                        self.cleanup.try_push(Cleanup::Defer(*body)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     } else {
                         self.discard(expr)?;
                     }
@@ -920,7 +935,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         other: Option<ExprId>,
         dest: Place,
         span: Span,
-    ) -> Emit<()> {
+    ) -> Emit<()> using alloc: Alloc<'m> {
         let mark = self.cleanup.len();
         let (on, binding) = if let Expr::Let { pat, init } = *self.body.exprs.get(cond.ix()).ok_or(INVALID)? {
             let Some((on, ty)) = self.place(init)? else { return self.leave(mark) };
@@ -957,10 +972,10 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         self.leave(mark)
     }
 
-    fn match_expr(&mut self, scrutinee: ExprId, arms: List, dest: Place, span: Span) -> Emit<()> {
+    fn match_expr(&mut self, scrutinee: ExprId, arms: List, dest: Place, span: Span) -> Emit<()> using alloc: Alloc<'m> {
         let mark = self.cleanup.len();
         let Some((on, ty)) = self.place(scrutinee)? else { return self.leave(mark) };
-        let arms = self.body.arm_list(arms).map_err(invalid_column)?;
+        let arms = self.body.arm_list(arms).map_err(BorrowAirError::Column)?;
         let join = self.builder.block();
         let mut live = false;
         for arm in arms {
@@ -994,11 +1009,11 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         self.leave(mark)
     }
 
-    fn loop_expr(&mut self, e: ExprId, body: ExprId, dest: Place, span: Span) -> Emit<()> {
+    fn loop_expr(&mut self, e: ExprId, body: ExprId, dest: Place, span: Span) -> Emit<()> using alloc: Alloc<'m> {
         let head = self.builder.block();
         let exit = self.builder.block();
         let scope = self.cleanup.len();
-        self.loops.push(LoopTarget { expr: e, head, exit, dest, scope, has_break: false });
+        self.loops.try_push(LoopTarget { expr: e, head, exit, dest, scope, has_break: false }).map_err(|r| BorrowAirError::Allocation(r.why))?;
         self.goto(head, span);
         self.start(head);
         self.discard(body)?;
@@ -1011,9 +1026,9 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         Ok(())
     }
 
-    fn captures(&mut self, e: ExprId, dest: Place, span: Span) -> Emit<()> {
+    fn captures(&mut self, e: ExprId, dest: Place, span: Span) -> Emit<()> using alloc: Alloc<'m> {
         let ck = self.ck;
-        with_operands(self.alloc, |cx, ops| {
+        with_operands(alloc, |cx, ops| {
             for capture in ck.env_fields_by::<Places>(e) {
                 let mut place = self.binding(capture.base)?;
                 for i in 0..capture.len {
@@ -1032,17 +1047,17 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 }
                 match capture.how {
                     CaptureKind::ByValue => {
-                        ops.push(cx, self.operand(place, capture.place_ty(ck).ok_or(INVALID)?)?)
+                        ops.try_push(cx, self.operand(place, capture.place_ty(ck).ok_or(INVALID)?)?).map_err(|r| BorrowAirError::Allocation(r.why))?
                     }
                     how @ (CaptureKind::ByRef | CaptureKind::ByMutRef) => {
-                        let temp = self.temp(e, Role::Borrow);
+                        let temp = self.temp(e, Role::Borrow)?;
                         let kind = if how == CaptureKind::ByRef {
                             BorrowKind::Shared
                         } else {
                             BorrowKind::Mut
                         };
                         self.borrow(temp, place, kind, span);
-                        ops.push(cx, Operand::Move(temp));
+                        ops.try_push(cx, Operand::Move(temp)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                     }
                 }
             }
@@ -1051,7 +1066,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         })
     }
 
-    fn raw_expr(&mut self, e: ExprId, dest: Place) -> Emit<()> {
+    fn raw_expr(&mut self, e: ExprId, dest: Place) -> Emit<()> using alloc: Alloc<'m> {
         let span = self.expr_span(e);
         let expr = *self.body.exprs.get(e.ix()).ok_or(INVALID)?;
         match expr {
@@ -1116,7 +1131,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     }
                     return Ok(());
                 }
-                let rhs_place = self.temp(rhs, Role::Value);
+                let rhs_place = self.temp(rhs, Role::Value)?;
                 self.expr(rhs, rhs_place)?;
                 if !self.open {
                     return Ok(());
@@ -1134,8 +1149,8 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 self.builder.assign(dest, Operand::Const, span);
             }
             Expr::Call { callee, args } | Expr::MethodCall { receiver: callee, args, .. } => {
-                let args = self.body.expr_list(args).map_err(invalid_column)?;
-                with_operands(self.alloc, |cx, ops| {
+                let args = self.body.expr_list(args).map_err(BorrowAirError::Column)?;
+                with_operands(alloc, |cx, ops| {
                     self.inputs(cx, &[callee], ops)?;
                     self.inputs(cx, args, ops)?;
                     if self.open {
@@ -1151,12 +1166,12 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             Expr::Tuple { elems }
             | Expr::Array { elems }
             | Expr::FormatArgs { args: elems, .. } => {
-                let elems = self.body.expr_list(elems).map_err(invalid_column)?;
+                let elems = self.body.expr_list(elems).map_err(BorrowAirError::Column)?;
                 self.aggregate(elems, dest, span)?;
             }
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
-                with_operands(self.alloc, |cx, ops| {
-                    for field in self.body.field_init_list(fields).map_err(invalid_column)? {
+                with_operands(alloc, |cx, ops| {
+                    for field in self.body.field_init_list(fields).map_err(BorrowAirError::Column)? {
                         self.inputs(cx, &[field.expr], ops)?;
                     }
                     if let Some(base) = base.expr() {
@@ -1165,7 +1180,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                             let (fields, types) = self.ck.fru_fields_of(e);
                             for (&field, &field_ty) in fields.iter().zip(types) {
                                 let field = self.field(place, ty, field)?;
-                                ops.push(cx, self.operand(field, field_ty)?);
+                                ops.try_push(cx, self.operand(field, field_ty)?).map_err(|r| BorrowAirError::Allocation(r.why))?;
                             }
                         }
                     }
@@ -1203,7 +1218,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             | Expr::Cast { operand, .. }
             | Expr::Repeat { elem: operand, .. } => self.aggregate(&[operand], dest, span)?,
             Expr::Await(operand) | Expr::Do(operand) => {
-                with_operands(self.alloc, |cx, ops| {
+                with_operands(alloc, |cx, ops| {
                     self.inputs(cx, &[operand], ops)?;
                     if self.open {
                         self.builder.call(ops, dest, span);
@@ -1213,7 +1228,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             }
             Expr::Closure { .. } | Expr::AsyncBlock { .. } => self.captures(e, dest, span)?,
             Expr::Defer(body) => {
-                self.cleanup.push(Cleanup::Defer(body));
+                self.cleanup.try_push(Cleanup::Defer(body)).map_err(|r| BorrowAirError::Allocation(r.why))?;
                 self.builder.assign(dest, Operand::Const, span);
             }
             Expr::Let { init, .. } => {
@@ -1239,8 +1254,8 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         Ok(())
     }
 
-    fn aggregate(&mut self, exprs: &[ExprId], dest: Place, span: Span) -> Emit<()> {
-        with_operands(self.alloc, |cx, ops| {
+    fn aggregate(&mut self, exprs: &[ExprId], dest: Place, span: Span) -> Emit<()> using alloc: Alloc<'m> {
+        with_operands(alloc, |cx, ops| {
             self.inputs(cx, exprs, ops)?;
             if self.open {
                 self.builder.aggregate(dest, ops, span);
@@ -1266,7 +1281,6 @@ mod tests {
     use std::vec;
 
     use blaze_flow::flow::{BorrowKind, Local, Operand, Proj, StmtKind, Value};
-    use blaze_own::Alloc;
 
     use super::{BorrowAirOutcome, EmittedBorrowAir, Facts, check_with_borrow_air};
     use crate::borrow_air::{
@@ -1370,11 +1384,11 @@ mod tests {
         }
     }
 
-    fn emit(fx: &Fx, body: &BodyView<'_>) -> EmittedBorrowAir<Alloc<'static>> {
+    fn emit(fx: &Fx, body: &BodyView<'_>) -> crate::zir::Guarded<'static, EmittedBorrowAir<'static>> {
         emit_with(fx, body, &StructuralFacts::default())
     }
 
-    fn emit_with(fx: &Fx, body: &BodyView<'_>, facts: &StructuralFacts) -> EmittedBorrowAir<Alloc<'static>> {
+    fn emit_with(fx: &Fx, body: &BodyView<'_>, facts: &StructuralFacts) -> crate::zir::Guarded<'static, EmittedBorrowAir<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut cx = InferCtx::new_in(alloc);
         let result = check_with_borrow_air(
@@ -1398,10 +1412,12 @@ mod tests {
         let direct =
             checked.into_borrow_air(body, facts, alloc).expect("direct emission");
         assert_eq!(&integrated.air.stmts[..], &direct.air.stmts[..]);
+        assert_eq!(integrated.locals_by_pat.as_slice(), direct.locals_by_pat.as_slice());
+        assert_eq!(integrated.identities.as_slice(), direct.identities.as_slice());
         integrated
     }
 
-    fn binding(emitted: &EmittedBorrowAir<Alloc<'_>>, pat: PatId) -> Local {
+    fn binding(emitted: &EmittedBorrowAir<'_>, pat: PatId) -> Local {
         emitted.locals_by_pat.iter().find(|&&(p, _)| p == pat).expect("binding").1
     }
 

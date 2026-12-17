@@ -50,14 +50,16 @@ fn unpredictable_function_pointer_comparisons() {
 #[path = "dispatch_wave2_tests.rs"]
 mod wave2;
 
-fn check(fx: &Fx, view: BodyView<'_>, active: ActiveLintMask, source: Option<&str>) -> blaze_own::Vec<TypedLintFinding, blaze_own::Alloc<'static>> {
+fn check(fx: &Fx, view: BodyView<'_>, active: ActiveLintMask, source: Option<&str>) -> std::vec::Vec<TypedLintFinding> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut tys = InferCtx::new_in(alloc);
     let (outcome, findings) =
         check_with_typed_lints(&view, fx, &mut tys, &Needs::new_in(alloc), active, source, alloc).unwrap();
+    use blaze_own::DropWith;
+    let findings = blaze_own::LinearGuard::new(findings, |v| v.drop_with(alloc));
     let Outcome::Done(checked) = outcome else { panic!("fixture world should answer every question") };
     assert!(checked.diags.is_empty(), "{:?}", checked.diags);
-    findings
+    std::vec::Vec::from(findings.as_slice())
 }
 
 fn pair(

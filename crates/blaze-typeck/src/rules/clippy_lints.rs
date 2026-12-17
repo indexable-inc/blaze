@@ -329,7 +329,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                     if name != Name::of("push") || args.len != 1
                         || body.expr(receiver)? != Expr::Local(pat)
                         || !self.inherent_on_adt(receiver, name, expr)?
-                        || !matches!(self.view(expr), TyView::Tuple(items) if self.machine.list(items).is_empty())
+                        || !matches!(self.view(expr), TyView::Tuple(items) if self.machine.ty.list_len(items) == 0)
                     {
                         break;
                     }

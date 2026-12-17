@@ -17,7 +17,9 @@
 //! portable table.
 
 use blaze_own::blaze_int::idx;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
+use crate::zir::Guarded;
 
 use crate::error::{CheckError, Limit, Malformed};
 use crate::portable::{PNode, PTy};
@@ -33,7 +35,7 @@ const MAX_STEPS: u32 = 1 << 16;
 /// A work list over the header's nodes (no recursion): every node with children pushes them,
 /// leaves stop. A `ConstParam(i)` with `i` past `h.generics` is malformed: `Malformed::Sort`
 /// on that node.
-pub(crate) fn impl_var_kinds<'a>(h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result<Vec<VarKind, Alloc<'a>>, CheckError> {
+pub(crate) fn impl_var_kinds<'a>(h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result<Guarded<'a, Vec<VarKind>>, CheckError> {
     let check = |node: PTy, done: u32, pending: usize| -> Result<(), CheckError> {
         let steps = done.saturating_add(u32::try_from(pending).unwrap_or(u32::MAX));
         if steps > MAX_STEPS {
@@ -42,12 +44,10 @@ pub(crate) fn impl_var_kinds<'a>(h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result
         Ok(())
     };
     check(h.self_ty, h.generics, 0)?;
-    let mut kinds = Vec::try_with_capacity_in(idx(h.generics), alloc).map_err(crate::error::table_alloc)?;
-    for _ in 0..h.generics {
-        kinds.push(VarKind::Ty);
-    }
+    let mut kinds = Guarded::new(Vec::new(), alloc);
     let mut type_params = crate::scratch_vec(alloc);
     with alloc = alloc {
+        kinds.value_mut().try_resize(idx(h.generics), VarKind::Ty).map_err(crate::error::table_alloc)?;
         type_params.try_resize(idx(h.generics), false).map_err(crate::error::table_alloc)?;
     }
     let mut work = crate::scratch_vec(alloc);
@@ -91,7 +91,7 @@ pub(crate) fn impl_var_kinds<'a>(h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result
                 None if from_assoc => {}
                 Some(_) | None => return Err(CheckError::Malformed(Malformed::Sort { node: t.0 })),
             },
-            PNode::ConstParam(i) => match kinds.get_mut(idx(i)) {
+            PNode::ConstParam(i) => match kinds.value_mut().get_mut(idx(i)) {
                 Some(k) if type_params.get(idx(i)) == Some(&false) => *k = VarKind::Const,
                 Some(_) => return Err(CheckError::Malformed(Malformed::Sort { node: t.0 })),
                 None if from_assoc => {}

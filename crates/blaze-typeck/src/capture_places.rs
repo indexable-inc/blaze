@@ -51,8 +51,11 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::mem::DropGuard;
 
-use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{Alloc, Vec};
+use blaze_hash::cap::{Map, Set};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::Vec;
+use crate::error::table_alloc;
+use crate::zir::Guarded;
 
 use crate::asm::AsmKind;
 use crate::body::{BinOp, Expr, Pat, Stmt, UnOp};
@@ -274,53 +277,89 @@ struct Cap {
 
 
 /// The analysis's indices and scratch, made once per body, and every owner's finished places.
+#[blaze::linear]
 pub(crate) struct CapturePlaces<'a> {
     /// `(expression, adjustment row)`, sorted: an expression's rows in order.
-    adjust_ix: Vec<(ExprId, u32), Alloc<'a>>,
+    adjust_ix: Vec<(ExprId, u32)>,
     /// `(field expression, variant, field index)`, sorted by expression.
-    field_ix: Vec<(ExprId, u32, u32), Alloc<'a>>,
+    field_ix: Vec<(ExprId, u32, u32)>,
     /// Each pattern's resolution, sorted.
-    pat_defs: Vec<(PatId, Def), Alloc<'a>>,
+    pat_defs: Vec<(PatId, Def)>,
     /// Struct updates' taken fields, sorted by expression, each in declaration order.
-    fru_ix: Vec<(ExprId, u32, Ty), Alloc<'a>>,
+    fru_ix: Vec<(ExprId, u32, Ty)>,
     /// Calls with a selected `Fn*` method, sorted.
-    calls: Vec<ExprId, Alloc<'a>>,
-    copy_cache: Map<Ty, Copyness, FixedState, Alloc<'a>>,
+    calls: Vec<ExprId>,
+    copy_cache: Map<Ty, Copyness>,
     owned_box: Option<ItemKey>,
     copy_trait: Option<ItemKey>,
     drop_trait: Option<ItemKey>,
     drop_with_trait: Option<ItemKey>,
-    destructors: Map<ItemKey, bool, FixedState, Alloc<'a>>,
+    destructors: Map<ItemKey, bool>,
     bound: crate::rules::closure::PatEpochSet<'a>,
     mentioned: crate::rules::closure::PatEpochSet<'a>,
-    sweep: Vec<(ExprId, bool), Alloc<'a>>,
-    exprs: Vec<ExprId, Alloc<'a>>,
-    pats: Vec<PatId, Alloc<'a>>,
-    tasks: Vec<Task, Alloc<'a>>,
-    needs: Vec<Mutbl, Alloc<'a>>,
-    chain: Vec<ExprId, Alloc<'a>>,
-    pat_stack: Vec<(PatId, PlaceRef, u32), Alloc<'a>>,
-    arena: Vec<Proj, Alloc<'a>>,
+    sweep: Vec<(ExprId, bool)>,
+    exprs: Vec<ExprId>,
+    pats: Vec<PatId>,
+    tasks: Vec<Task>,
+    needs: Vec<Mutbl>,
+    chain: Vec<ExprId>,
+    pat_stack: Vec<(PatId, PlaceRef, u32)>,
+    arena: Vec<Proj>,
     /// The scrutinee expression currently being matched by [`Machine::walk_pat`], if any.
     pat_ctx: Option<ExprId>,
-    uses: Vec<(PlaceRef, PlaceMode, Option<ExprId>), Alloc<'a>>,
+    uses: Vec<(PlaceRef, PlaceMode, Option<ExprId>)>,
     /// The owner's places a pattern is matched against.
-    scrutinees: Vec<PlaceRef, Alloc<'a>>,
+    scrutinees: Vec<PlaceRef>,
     /// The owner's places a pattern binding moves out (not a plain `let x = place;`).
-    pat_moves: Vec<PlaceRef, Alloc<'a>>,
+    pat_moves: Vec<PlaceRef>,
     /// The owner's places a pattern binding borrows by `ref`/`ref mut` (could escape the match).
-    pat_ref_borrows: Vec<PlaceRef, Alloc<'a>>,
-    caps: Vec<Cap, Alloc<'a>>,
+    pat_ref_borrows: Vec<PlaceRef>,
+    caps: Vec<Cap>,
     /// Generation-stamped `PatId -> first use` for root order.
-    root_slot_epoch: Vec<u32, Alloc<'a>>,
-    root_slot: Vec<u32, Alloc<'a>>,
+    root_slot_epoch: Vec<u32>,
+    root_slot: Vec<u32>,
     root_gen: u32,
     /// Every widening of the body's owners, in the order made: owner, binding, why.
-    widened: Vec<(ExprId, PatId, CaptureWiden), Alloc<'a>>,
-    done_arena: Vec<Proj, Alloc<'a>>,
-    done_places: Vec<CapturedPlace, Alloc<'a>>,
+    widened: Vec<(ExprId, PatId, CaptureWiden)>,
+    done_arena: Vec<Proj>,
+    done_places: Vec<CapturedPlace>,
     /// Each analysed owner's result, keyed by owner for `O(1)` lookup and insert.
-    done: Map<ExprId, Result<Precise, CaptureGap>, FixedState, Alloc<'a>>,
+    done: Map<ExprId, Result<Precise, CaptureGap>>,
+}
+
+impl DropWith<Alloc<'_>> for CapturePlaces<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.copy_cache.drop_with(alloc);
+        self.destructors.drop_with(alloc);
+        self.done.drop_with(alloc);
+        self.adjust_ix.drop_with(alloc);
+        self.field_ix.drop_with(alloc);
+        self.pat_defs.drop_with(alloc);
+        self.fru_ix.drop_with(alloc);
+        self.calls.drop_with(alloc);
+        self.sweep.drop_with(alloc);
+        self.exprs.drop_with(alloc);
+        self.pats.drop_with(alloc);
+        self.tasks.drop_with(alloc);
+        self.needs.drop_with(alloc);
+        self.chain.drop_with(alloc);
+        self.pat_stack.drop_with(alloc);
+        self.arena.drop_with(alloc);
+        self.uses.drop_with(alloc);
+        self.scrutinees.drop_with(alloc);
+        self.pat_moves.drop_with(alloc);
+        self.pat_ref_borrows.drop_with(alloc);
+        self.caps.drop_with(alloc);
+        self.root_slot_epoch.drop_with(alloc);
+        self.root_slot.drop_with(alloc);
+        self.widened.drop_with(alloc);
+        self.done_arena.drop_with(alloc);
+        self.done_places.drop_with(alloc);
+    }
+}
+
+fn append<T: Copy>(out: &mut Vec<T>, value: T, alloc: Alloc<'_>) -> Result<(), CheckError> {
+    with alloc = alloc { out.try_push(value) }.map_err(|r| table_alloc(r.why))
 }
 
 fn projections(arena: &[Proj], start: u32, len: u32) -> Option<&[Proj]> {
@@ -378,7 +417,7 @@ impl<'a> CapturePlaces<'a> {
 
     /// `place` with one more projection. The run is copied when another place was made after
     /// it, so every place stays one contiguous run.
-    fn extend(&mut self, place: PlaceRef, kind: ProjKind, ty: Ty, limit: usize) -> Result<PlaceRef, Halt> {
+    fn extend(&mut self, place: PlaceRef, kind: ProjKind, ty: Ty, limit: usize, alloc: Alloc<'_>) -> Result<PlaceRef, Halt> {
         if self.arena.len().saturating_add(idx(place.len)) >= limit {
             return Err(CheckError::Limit(Limit::Steps).into());
         }
@@ -388,11 +427,11 @@ impl<'a> CapturePlaces<'a> {
             let start = crate::table_index(self.arena.len())?;
             for i in 0..place.len {
                 let p = self.proj(place, i)?;
-                self.arena.push(p);
+                append(&mut self.arena, p, alloc)?;
             }
             start
         };
-        self.arena.push(Proj { kind, ty });
+        append(&mut self.arena, Proj { kind, ty }, alloc)?;
         Ok(PlaceRef { base: place.base, base_ty: place.base_ty, start, len: place.len.checked_add(1).ok_or(CheckError::Limit(Limit::Steps))? })
     }
 
@@ -447,81 +486,79 @@ fn sub_index(i: usize, len: usize, rest: Option<u32>, n: usize) -> Option<usize>
 
 impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// The indices the analysis reads, once per body, after selection.
-    pub(crate) fn capture_places_new(&mut self) -> Result<CapturePlaces<'a>, Stop> {
+    pub(crate) fn capture_places_new(&mut self) -> Result<Guarded<'a, CapturePlaces<'a>>, Stop> {
         let alloc = self.alloc;
         self.call_using_args.sort_unstable_by_key(|&(call, ordinal, ..)| (call, ordinal));
+        let owned_box = self.lang(LangItem::OwnedBox)?;
+        let copy_trait = self.lang(LangItem::Copy)?;
+        let drop_trait = self.lang(LangItem::Drop)?;
+        let drop_with_trait = self.lang(LangItem::DropWith)?;
         let rows = self.adjust.column::<0>();
         if [rows.len(), self.fields.len(), self.fru_fields.len(), self.callees.len()]
             .into_iter().any(|n| n > MAX_BODY_NODES)
         {
             return Err(CheckError::Limit(Limit::Table).into());
         }
-        let mut adjust_ix = Vec::with_capacity_in(rows.len(), alloc);
-        for (row, &e) in rows.iter().enumerate() {
-            adjust_ix.push((e, crate::table_index(row)?));
-        }
-        adjust_ix.sort_unstable();
-        let mut field_ix = Vec::with_capacity_in(self.fields.len(), alloc);
-        field_ix.extend_from_slice(&self.fields);
-        field_ix.sort_unstable_by_key(|r| r.0);
-        let mut pat_defs = Vec::new_in(alloc);
-        for &(at, def) in self.defs.iter() {
-            if let At::Pat(p) = at {
-                pat_defs.push((p, def));
-            }
-        }
-        pat_defs.sort_unstable_by_key(|r| r.0);
-        let mut fru_ix = Vec::with_capacity_in(self.fru_fields.len(), alloc);
-        fru_ix.extend_from_slice(&self.fru_fields);
-        // Within one struct update, by field index: declaration order.
-        fru_ix.sort_unstable_by_key(|r| (r.0, r.1));
-        let mut calls = Vec::with_capacity_in(self.callees.len(), alloc);
-        calls.extend(self.callees.iter().map(|r| r.0));
-        calls.sort_unstable();
-        Ok(CapturePlaces {
-            adjust_ix,
-            field_ix,
-            pat_defs,
-            fru_ix,
-            calls,
-            copy_cache: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            owned_box: self.lang(LangItem::OwnedBox)?,
-            copy_trait: self.lang(LangItem::Copy)?,
-            drop_trait: self.lang(LangItem::Drop)?,
-            drop_with_trait: self.lang(LangItem::DropWith)?,
-            destructors: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        let mut owner = Guarded::new(CapturePlaces {
+            adjust_ix: Vec::new(),
+            field_ix: Vec::new(),
+            pat_defs: Vec::new(),
+            fru_ix: Vec::new(),
+            calls: Vec::new(),
+            copy_cache: Map::new(),
+            owned_box,
+            copy_trait,
+            drop_trait,
+            drop_with_trait,
+            destructors: Map::new(),
             bound: crate::rules::closure::PatEpochSet::new_in(self.body.pats.len(), alloc),
             mentioned: crate::rules::closure::PatEpochSet::new_in(self.body.pats.len(), alloc),
-            sweep: Vec::new_in(alloc),
-            exprs: Vec::new_in(alloc),
-            pats: Vec::new_in(alloc),
-            tasks: Vec::new_in(alloc),
-            needs: Vec::new_in(alloc),
-            chain: Vec::new_in(alloc),
-            pat_stack: Vec::new_in(alloc),
-            arena: Vec::new_in(alloc),
+            sweep: Vec::new(),
+            exprs: Vec::new(),
+            pats: Vec::new(),
+            tasks: Vec::new(),
+            needs: Vec::new(),
+            chain: Vec::new(),
+            pat_stack: Vec::new(),
+            arena: Vec::new(),
             pat_ctx: None,
-            uses: Vec::new_in(alloc),
-            scrutinees: Vec::new_in(alloc),
-            pat_moves: Vec::new_in(alloc),
-            pat_ref_borrows: Vec::new_in(alloc),
-            caps: Vec::new_in(alloc),
-            root_slot_epoch: {
-                let mut v = Vec::with_capacity_in(self.body.pats.len(), alloc);
-                v.resize(self.body.pats.len(), 0u32);
-                v
-            },
-            root_slot: {
-                let mut v = Vec::with_capacity_in(self.body.pats.len(), alloc);
-                v.resize(self.body.pats.len(), 0u32);
-                v
-            },
+            uses: Vec::new(),
+            scrutinees: Vec::new(),
+            pat_moves: Vec::new(),
+            pat_ref_borrows: Vec::new(),
+            caps: Vec::new(),
+            root_slot_epoch: Vec::new(),
+            root_slot: Vec::new(),
             root_gen: 1,
-            widened: Vec::new_in(alloc),
-            done_arena: Vec::new_in(alloc),
-            done_places: Vec::new_in(alloc),
-            done: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-        })
+            widened: Vec::new(),
+            done_arena: Vec::new(),
+            done_places: Vec::new(),
+            done: Map::new(),
+        }, alloc);
+        let cp = owner.value_mut();
+        with alloc = alloc {
+            cp.adjust_ix.try_reserve_exact(rows.len()).map_err(table_alloc)?;
+            for (row, &e) in rows.iter().enumerate() {
+                append(&mut cp.adjust_ix, (e, crate::table_index(row)?), alloc)?;
+            }
+            cp.adjust_ix.sort_unstable();
+            cp.field_ix.try_extend_from_slice(&self.fields).map_err(table_alloc)?;
+            cp.field_ix.sort_unstable_by_key(|r| r.0);
+            for &(at, def) in self.defs.iter() {
+                if let At::Pat(p) = at {
+                    append(&mut cp.pat_defs, (p, def), alloc)?;
+                }
+            }
+            cp.pat_defs.sort_unstable_by_key(|r| r.0);
+            cp.fru_ix.try_extend_from_slice(&self.fru_fields).map_err(table_alloc)?;
+            // Within one struct update, by field index in declaration order.
+            cp.fru_ix.sort_unstable_by_key(|r| (r.0, r.1));
+            cp.calls.try_extend_from_iter(self.callees.iter().map(|r| r.0)).map_err(table_alloc)?;
+            cp.calls.sort_unstable();
+            cp.root_slot_epoch.try_resize(self.body.pats.len(), 0).map_err(table_alloc)?;
+            cp.root_slot.try_resize(self.body.pats.len(), 0).map_err(table_alloc)?;
+        }
+        Ok(owner)
     }
 
     /// The captured places of `owner` (a closure or `async` block whose nested owners were
@@ -538,7 +575,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Err(Halt::Gap(g)) => Err(g),
             Err(Halt::Stop(s)) => return Err(s),
         };
-        let _ = cp.done.insert(owner, got);
+        let _ = with alloc = self.alloc { cp.done.try_insert(owner, got) }.map_err(|r| table_alloc(r.why))?;
         Ok(got)
     }
 
@@ -550,10 +587,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// counts it when that row moves it. Answers whether every row is exactly one whole-binding
     /// place in the row's mode.
     #[blaze::max_complexity(O(N log N))]
-    pub(crate) fn rows_from_places(&mut self, cp: &CapturePlaces<'a>, owner: ExprId, first: usize, p: Precise) -> bool {
+    pub(crate) fn rows_from_places(&mut self, cp: &CapturePlaces<'a>, owner: ExprId, first: usize, p: Precise) -> Result<bool, CheckError> {
         let places = cp.places(p);
-        let mut strongest: Map<PatId, CaptureKind, FixedState, Alloc<'a>> =
-            Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: Some(places.len()) });
+        let alloc = self.alloc;
+        let mut strongest = LinearGuard::new(Map::<PatId, CaptureKind>::new(), |m| m.drop_with(alloc));
+        with alloc = alloc { strongest.try_reserve(places.len()) }.map_err(table_alloc)?;
         let mut whole = true;
         for c in places {
             if c.len != 0 {
@@ -567,34 +605,33 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     }
                 }
                 None => {
-                    let _ = strongest.insert(c.base, row_mode);
+                    let _ = with alloc = alloc { strongest.try_insert(c.base, row_mode) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
         }
         let existing = self.captures.len().saturating_sub(first);
-        let mut seen: Set<PatId, FixedState, Alloc<'a>> = Set::new(SetOpts {
-            hasher: FixedState,
-            alloc: self.alloc,
-            capacity: Some(existing.saturating_add(strongest.len()).min(MAX_BODY_NODES)),
-        });
-        let Some(rows) = self.captures.get_mut(first..) else { return false };
+        let mut seen = LinearGuard::new(Set::<PatId>::new(), |s| s.drop_with(alloc));
+        with alloc = alloc { seen.try_reserve(existing.saturating_add(strongest.len()).min(MAX_BODY_NODES)) }
+            .map_err(table_alloc)?;
+        let rows = self.captures.get_mut(first..).ok_or(CheckError::Limit(Limit::Table))?;
         for (_, pat, kind) in rows {
             let pat = *pat;
-            let _ = seen.insert(pat);
+            let _ = with alloc = alloc { seen.try_insert(pat) }.map_err(|r| table_alloc(r.why))?;
             match strongest.get(&pat).copied() {
                 Some(mode) => *kind = mode,
                 None => whole = false,
             }
         }
         for c in places {
-            if seen.insert(c.base) {
+            let fresh = with alloc = alloc { seen.try_insert(c.base) }.map_err(|r| table_alloc(r.why))?;
+            if fresh {
                 let mode = strongest.get(&c.base).copied().unwrap_or_else(|| c.mode.row());
-                self.captures.push((owner, c.base, mode));
+                self.captures.try_push((owner, c.base, mode)).map_err(|r| table_alloc(r.why))?;
             }
         }
-        let Some(rows) = self.captures.get_mut(first..) else { return false };
+        let rows = self.captures.get_mut(first..).ok_or(CheckError::Limit(Limit::Table))?;
         rows.sort_unstable_by_key(|r| r.1);
-        whole
+        Ok(whole)
     }
 
     /// The environment's witness tuple: the places' stored types in capture order (the
@@ -607,13 +644,14 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// only on such an extra is the layout's, not the Reference's (owed with the layout).
     pub(crate) fn places_tuple(&mut self, cp: &CapturePlaces<'a>, first: usize, p: Precise) -> Result<Ty, Stop> {
         let places = cp.places(p);
-        let mut tys: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(places.len(), self.alloc);
-        let mut whole_moves: Set<PatId, FixedState, Alloc<'a>> =
-            Set::new(SetOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
+        let mut tys = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { tys.try_reserve_exact(places.len()) }.map_err(table_alloc)?;
+        let alloc = self.alloc;
+        let mut whole_moves = LinearGuard::new(Set::<PatId>::new(), |s| s.drop_with(alloc));
         for c in places {
-            tys.push(c.stored);
+            append(&mut tys, c.stored, self.alloc)?;
             if c.len == 0 && c.mode == PlaceMode::ByValue {
-                let _ = whole_moves.insert(c.base);
+                let _ = with alloc = alloc { whole_moves.try_insert(c.base) }.map_err(|r| table_alloc(r.why))?;
             }
         }
         for &(_, base, kind) in self.captures.get(first..).ok_or(CheckError::Limit(Limit::Table))? {
@@ -621,7 +659,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 continue;
             }
             if !whole_moves.contains(&base) {
-                tys.push(*self.local_ty.get(base.ix()).ok_or(CheckError::Malformed(Malformed::Pat(base)))?);
+                append(&mut tys, *self.local_ty.get(base.ix()).ok_or(CheckError::Malformed(Malformed::Pat(base)))?, self.alloc)?;
             }
         }
         let list = self.mk_list(&tys)?;
@@ -632,7 +670,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// (`capture_place_rows`, `capture_proj_rows`; written back as `Checked::capture_places` and
     /// `Checked::capture_projs`): one row per place in capture order, the environment's field
     /// order (the Reference, "Closure types": one field per captured place).
-    pub(crate) fn file_places(&mut self, cp: &CapturePlaces<'a>, owner: ExprId, p: Precise) {
+    pub(crate) fn file_places(&mut self, cp: &CapturePlaces<'a>, owner: ExprId, p: Precise) -> Result<(), CheckError> {
         for c in cp.places(p) {
             // finish checks the destination offset and copies each run into
             // the append-only arena in the same order that it is filed here.
@@ -642,10 +680,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     ProjKind::Field { variant, field } => (1u8, variant, field),
                     ProjKind::Index => (2u8, 0, 0),
                 };
-                self.capture_proj_rows.push((k, v, f, pr.ty));
+                self.capture_proj_rows.try_push((k, v, f, pr.ty)).map_err(|r| table_alloc(r.why))?;
             }
-            self.capture_place_rows.push((owner, c.base, c.start, c.len, c.mode.row(), c.stored));
+            self.capture_place_rows.try_push((owner, c.base, c.start, c.len, c.mode.row(), c.stored)).map_err(|r| table_alloc(r.why))?;
         }
+        Ok(())
     }
 
     fn places_of(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId, async_fn_root: bool) -> Result<Precise, Halt> {
@@ -679,7 +718,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
         } else {
             // `consume_body`: the parameters are the owner's own; its value is consumed.
-            cp.tasks.push(Task::Consume(body));
+            append(&mut cp.tasks, Task::Consume(body), self.alloc)?;
             self.run_tasks(cp)?;
             kind = self.settle_uses(cp, is_move)?;
             if whole {
@@ -696,7 +735,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn mark_owner_bound(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId, whole: bool) -> Result<bool, Halt> {
         cp.bound.clear();
         cp.sweep.clear();
-        cp.sweep.push((owner, false));
+        append(&mut cp.sweep, (owner, false), self.alloc)?;
         let mut suspends = false;
         let mut steps = 0usize;
         while let Some((e, nested)) = cp.sweep.pop() {
@@ -717,7 +756,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             self.expr_children(e, &mut cp.exprs, &mut cp.pats)?;
             self.mark_bound(&mut cp.pats, &mut cp.bound)?;
             for &c in cp.exprs.iter().rev() {
-                cp.sweep.push((c, inner));
+                append(&mut cp.sweep, (c, inner), self.alloc)?;
             }
         }
         Ok(suspends)
@@ -729,7 +768,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn whole_bindings(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId, is_move: bool) -> Result<(), Halt> {
         cp.mentioned.clear();
         cp.sweep.clear();
-        cp.sweep.push((owner, false));
+        append(&mut cp.sweep, (owner, false), self.alloc)?;
         let mode = if is_move { PlaceMode::ByValue } else { PlaceMode::ImmBorrow };
         let mut steps = 0usize;
         while let Some((e, _)) = cp.sweep.pop() {
@@ -751,7 +790,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             cp.pats.clear();
             self.expr_children(e, &mut cp.exprs, &mut cp.pats)?;
             for &c in cp.exprs.iter().rev() {
-                cp.sweep.push((c, false));
+                append(&mut cp.sweep, (c, false), self.alloc)?;
             }
         }
         Ok(())
@@ -794,7 +833,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
                 Task::Pat { pat, init, guard, plain_let } => {
                     if let Some(place) = self.cat(cp, init, true)? {
-                        cp.scrutinees.push(place);
+                        append(&mut cp.scrutinees, place, self.alloc)?;
                         cp.pat_ctx = Some(init);
                         let res = self.walk_pat(cp, pat, place, guard, plain_let);
                         cp.pat_ctx = None;
@@ -820,80 +859,80 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Expr::Lit(_) | Expr::Local(_) | Expr::Path(_) | Expr::Continue { .. } | Expr::Underscore | Expr::OffsetOf { .. } => {}
             // An inline constant sees no local of the body.
             Expr::ConstBlock { .. } => {}
-            Expr::Paren(i) => cp.tasks.push(Task::Walk(i, need)),
-            Expr::Field { base, .. } | Expr::TupleField { base, .. } => cp.tasks.push(Task::Walk(base, need)),
+            Expr::Paren(i) => append(&mut cp.tasks, Task::Walk(i, need), self.alloc)?,
+            Expr::Field { base, .. } | Expr::TupleField { base, .. } => append(&mut cp.tasks, Task::Walk(base, need), self.alloc)?,
             Expr::Unary { op: UnOp::Deref, operand } => {
                 // Writing through a raw pointer only reads the pointer, including
                 // when the pointer is itself obtained by overloaded indexing.
                 let &operand_ty = self.expr_ty.get(operand.ix()).ok_or(CheckError::Malformed(Malformed::Expr(operand)))?;
                 let ty = self.try_structurally_resolve(operand_ty)?;
                 let operand_need = if matches!(self.view(ty), TyView::Ptr(..)) { Mutbl::Not } else { need };
-                cp.tasks.push(Task::Walk(operand, operand_need));
+                append(&mut cp.tasks, Task::Walk(operand, operand_need), self.alloc)?;
             }
             Expr::Unary { operand, .. } | Expr::Cast { operand, .. } | Expr::Await(operand) | Expr::Do(operand) | Expr::Defer(operand) | Expr::Loop { body: operand } => {
-                cp.tasks.push(Task::Consume(operand));
+                append(&mut cp.tasks, Task::Consume(operand), self.alloc)?;
             }
-            Expr::Repeat { elem, .. } => cp.tasks.push(Task::Consume(elem)),
-            Expr::Break { value, .. } | Expr::Return { value } => cp.tasks.extend(value.map(Task::Consume)),
-            Expr::Become { value } => cp.tasks.push(Task::Consume(value)),
+            Expr::Repeat { elem, .. } => append(&mut cp.tasks, Task::Consume(elem), self.alloc)?,
+            Expr::Break { value, .. } | Expr::Return { value } => with alloc = self.alloc { cp.tasks.try_extend_from_iter(value.map(Task::Consume)) }.map_err(table_alloc)?,
+            Expr::Become { value } => append(&mut cp.tasks, Task::Consume(value), self.alloc)?,
             // A comparison takes its operands by reference (rustc's autoref of `PartialEq` and
             // `PartialOrd`, present when the closure is analysed); the others by value.
             Expr::Binary { op, lhs, rhs } => {
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
-                    cp.tasks.push(Task::Borrow(rhs, PlaceMode::ImmBorrow));
-                    cp.tasks.push(Task::Borrow(lhs, PlaceMode::ImmBorrow));
+                    append(&mut cp.tasks, Task::Borrow(rhs, PlaceMode::ImmBorrow), self.alloc)?;
+                    append(&mut cp.tasks, Task::Borrow(lhs, PlaceMode::ImmBorrow), self.alloc)?;
                 } else {
-                    cp.tasks.push(Task::Consume(rhs));
-                    cp.tasks.push(Task::Consume(lhs));
+                    append(&mut cp.tasks, Task::Consume(rhs), self.alloc)?;
+                    append(&mut cp.tasks, Task::Consume(lhs), self.alloc)?;
                 }
             }
             Expr::Assign { lhs, rhs } => {
                 // `_ = rhs` is `let _ = rhs;`: the right side is walked, not consumed.
                 let dest = b.expr(lhs)?;
                 if matches!(dest, Expr::Underscore) {
-                    cp.tasks.push(Task::Walk(rhs, Mutbl::Not));
+                    append(&mut cp.tasks, Task::Walk(rhs, Mutbl::Not), self.alloc)?;
                 } else if matches!(dest, Expr::Tuple { .. } | Expr::Array { .. } | Expr::Struct { .. } | Expr::Record { .. } | Expr::Call { .. }) {
                     return Err(gap(At::Expr(e), CaptureGapKind::DestructuringAssign));
                 } else {
-                    cp.tasks.push(Task::Consume(rhs));
-                    cp.tasks.push(Task::Borrow(lhs, PlaceMode::MutBorrow));
+                    append(&mut cp.tasks, Task::Consume(rhs), self.alloc)?;
+                    append(&mut cp.tasks, Task::Borrow(lhs, PlaceMode::MutBorrow), self.alloc)?;
                 }
             },
             // Builtin: the place is mutated; overloaded: borrowed `&mut` by the operator's autoref.
             Expr::AssignOp { lhs, rhs, .. } => {
-                cp.tasks.push(Task::Consume(rhs));
-                cp.tasks.push(Task::Borrow(lhs, PlaceMode::MutBorrow));
+                append(&mut cp.tasks, Task::Consume(rhs), self.alloc)?;
+                append(&mut cp.tasks, Task::Borrow(lhs, PlaceMode::MutBorrow), self.alloc)?;
             }
-            Expr::Ref { mutbl, operand } | Expr::RawRef { mutbl, operand } => cp.tasks.push(Task::Borrow(operand, PlaceMode::of(mutbl))),
-            Expr::OutRef { operand } => cp.tasks.push(Task::Borrow(operand, PlaceMode::MutBorrow)),
+            Expr::Ref { mutbl, operand } | Expr::RawRef { mutbl, operand } => append(&mut cp.tasks, Task::Borrow(operand, PlaceMode::of(mutbl)), self.alloc)?,
+            Expr::OutRef { operand } => append(&mut cp.tasks, Task::Borrow(operand, PlaceMode::MutBorrow), self.alloc)?,
             Expr::Tuple { elems } | Expr::Array { elems } => {
                 for &x in b.expr_list(elems)?.iter().rev() {
-                    cp.tasks.push(Task::Consume(x));
+                    append(&mut cp.tasks, Task::Consume(x), self.alloc)?;
                 }
             }
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                 if let Some(base) = base.expr() {
-                    cp.tasks.push(Task::Walk(base, Mutbl::Not));
-                    cp.tasks.push(Task::Fru { expr: e, base });
+                    append(&mut cp.tasks, Task::Walk(base, Mutbl::Not), self.alloc)?;
+                    append(&mut cp.tasks, Task::Fru { expr: e, base }, self.alloc)?;
                 }
                 for fi in b.field_init_list(fields)?.iter().rev() {
-                    cp.tasks.push(Task::Consume(fi.expr));
+                    append(&mut cp.tasks, Task::Consume(fi.expr), self.alloc)?;
                 }
             }
             Expr::Index { base, index } => {
-                cp.tasks.push(Task::Consume(index));
+                append(&mut cp.tasks, Task::Consume(index), self.alloc)?;
                 if self.place_index_is_builtin(cp, base, index)? {
-                    cp.tasks.push(Task::Walk(base, need));
+                    append(&mut cp.tasks, Task::Walk(base, need), self.alloc)?;
                 } else {
                     // `Index::index(&base, i)`: the base is borrowed, mutably where the place is
                     // used mutably (`IndexMut`).
-                    cp.tasks.push(Task::Borrow(base, PlaceMode::of(need)));
+                    append(&mut cp.tasks, Task::Borrow(base, PlaceMode::of(need)), self.alloc)?;
                 }
             }
             Expr::Call { callee, args } => {
                 self.capture_using_args_places(cp, e)?;
                 for &x in b.expr_list(args)?.iter().rev() {
-                    cp.tasks.push(Task::Consume(x));
+                    append(&mut cp.tasks, Task::Consume(x), self.alloc)?;
                 }
                 let t = self.ty.resolve(*self.expr_ty.get(callee.ix()).ok_or(CheckError::Malformed(Malformed::Expr(callee)))?)?;
                 let task = if cp.calls.binary_search(&e).is_ok() || matches!(self.view(t), TyView::FnDef(..) | TyView::FnPtr(..)) {
@@ -907,17 +946,17 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         None => return Err(gap(At::Expr(e), CaptureGapKind::CallMode)),
                     }
                 };
-                cp.tasks.push(task);
+                append(&mut cp.tasks, task, self.alloc)?;
             }
             Expr::MethodCall { receiver, args, .. } => {
                 self.capture_using_args_places(cp, e)?;
                 for &x in b.expr_list(args)?.iter().rev() {
-                    cp.tasks.push(Task::Consume(x));
+                    append(&mut cp.tasks, Task::Consume(x), self.alloc)?;
                 }
-                cp.tasks.push(Task::Consume(receiver));
+                append(&mut cp.tasks, Task::Consume(receiver), self.alloc)?;
             }
             Expr::Block { stmts, tail, .. } => {
-                cp.tasks.extend(tail.map(Task::Consume));
+                with alloc = self.alloc { cp.tasks.try_extend_from_iter(tail.map(Task::Consume)) }.map_err(table_alloc)?;
                 for &s in b.stmt_list(stmts)?.iter().rev() {
                     if b.ghost_let(s) {
                         continue;
@@ -926,25 +965,25 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         // `walk_local`: the initializer is walked, its place matched, then the
                         // `else` block.
                         Stmt::Let { pat, init: Some(init), else_, .. } => {
-                            cp.tasks.extend(else_.map(Task::Consume));
-                            cp.tasks.push(Task::Pat { pat, init, guard: false, plain_let: true });
+                            with alloc = self.alloc { cp.tasks.try_extend_from_iter(else_.map(Task::Consume)) }.map_err(table_alloc)?;
+                            append(&mut cp.tasks, Task::Pat { pat, init, guard: false, plain_let: true }, self.alloc)?;
                             let need = if self.binds_ref_mut(pat, &mut cp.pats)? { Mutbl::Mut } else { Mutbl::Not };
-                            cp.tasks.push(Task::Walk(init, need));
+                            append(&mut cp.tasks, Task::Walk(init, need), self.alloc)?;
                         }
                         Stmt::Let { init: None, .. } | Stmt::Item => {}
-                        Stmt::Expr { expr, .. } => cp.tasks.push(Task::Consume(expr)),
+                        Stmt::Expr { expr, .. } => append(&mut cp.tasks, Task::Consume(expr), self.alloc)?,
                     }
                 }
             }
             Expr::If { cond, then, else_ } => {
-                cp.tasks.extend(else_.map(Task::Consume));
-                cp.tasks.push(Task::Consume(then));
-                cp.tasks.push(Task::Consume(cond));
+                with alloc = self.alloc { cp.tasks.try_extend_from_iter(else_.map(Task::Consume)) }.map_err(table_alloc)?;
+                append(&mut cp.tasks, Task::Consume(then), self.alloc)?;
+                append(&mut cp.tasks, Task::Consume(cond), self.alloc)?;
             }
             Expr::Let { pat, init } => {
-                cp.tasks.push(Task::Pat { pat, init, guard: false, plain_let: false });
+                append(&mut cp.tasks, Task::Pat { pat, init, guard: false, plain_let: false }, self.alloc)?;
                 let need = if self.binds_ref_mut(pat, &mut cp.pats)? { Mutbl::Mut } else { Mutbl::Not };
-                cp.tasks.push(Task::Walk(init, need));
+                append(&mut cp.tasks, Task::Walk(init, need), self.alloc)?;
             }
             Expr::Match { scrutinee, arms } => {
                 let mut need = Mutbl::Not;
@@ -952,28 +991,28 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     if need == Mutbl::Not && self.binds_ref_mut(arm.pat, &mut cp.pats)? {
                         need = Mutbl::Mut;
                     }
-                    cp.tasks.push(Task::Consume(arm.body));
-                    cp.tasks.extend(arm.guard.map(Task::Consume));
-                    cp.tasks.push(Task::Pat { pat: arm.pat, init: scrutinee, guard: arm.guard.is_some(), plain_let: false });
+                    append(&mut cp.tasks, Task::Consume(arm.body), self.alloc)?;
+                    with alloc = self.alloc { cp.tasks.try_extend_from_iter(arm.guard.map(Task::Consume)) }.map_err(table_alloc)?;
+                    append(&mut cp.tasks, Task::Pat { pat: arm.pat, init: scrutinee, guard: arm.guard.is_some(), plain_let: false }, self.alloc)?;
                 }
-                cp.tasks.push(Task::Walk(scrutinee, need));
+                append(&mut cp.tasks, Task::Walk(scrutinee, need), self.alloc)?;
             }
             // `format_args!` takes each argument by shared reference.
             Expr::FormatArgs { args, .. } => {
                 for &x in b.expr_list(args)?.iter().rev() {
-                    cp.tasks.push(Task::Borrow(x, PlaceMode::ImmBorrow));
+                    append(&mut cp.tasks, Task::Borrow(x, PlaceMode::ImmBorrow), self.alloc)?;
                 }
             }
             Expr::Asm { operands, .. } => {
                 for o in b.asm_operand_list(operands)?.iter().rev() {
                     match (o.kind, o.out_expr) {
-                        (AsmKind::In | AsmKind::Label, _) => cp.tasks.push(Task::Consume(o.expr)),
+                        (AsmKind::In | AsmKind::Label, _) => append(&mut cp.tasks, Task::Consume(o.expr), self.alloc)?,
                         (AsmKind::InOut | AsmKind::InLateOut, Some(out)) => {
-                            cp.tasks.push(Task::Borrow(out, PlaceMode::MutBorrow));
-                            cp.tasks.push(Task::Consume(o.expr));
+                            append(&mut cp.tasks, Task::Borrow(out, PlaceMode::MutBorrow), self.alloc)?;
+                            append(&mut cp.tasks, Task::Consume(o.expr), self.alloc)?;
                         }
                         (AsmKind::Out | AsmKind::LateOut | AsmKind::InOut | AsmKind::InLateOut, _) => {
-                            cp.tasks.push(Task::Borrow(o.expr, PlaceMode::MutBorrow));
+                            append(&mut cp.tasks, Task::Borrow(o.expr, PlaceMode::MutBorrow), self.alloc)?;
                         }
                         (AsmKind::Sym | AsmKind::Const, _) => {}
                     }
@@ -1042,7 +1081,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             let start = crate::table_index(cp.arena.len())?;
             let run = projections(&cp.done_arena, c.start, c.len)
                 .ok_or(CheckError::Malformed(Malformed::Expr(child)))?;
-            cp.arena.extend_from_slice(run);
+            with alloc = self.alloc { cp.arena.try_extend_from_slice(run) }.map_err(table_alloc)?;
             let place = PlaceRef { base: c.base, base_ty: c.base_ty, start, len: c.len };
             match c.mode {
                 PlaceMode::ByValue => self.consume_or_copy(cp, Some(place), At::Expr(child))?,
@@ -1085,7 +1124,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             if cp.chain.len() > self.body.exprs.len() {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            cp.chain.push(x);
+            append(&mut cp.chain, x, self.alloc)?;
             let node = self.body.expr(x)?;
             if let Expr::Local(p) = node {
                 break p;
@@ -1113,7 +1152,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         return Err(gap(At::Expr(x), CaptureGapKind::FieldRow));
                     };
                     let ty = self.ty.resolve(*self.expr_ty.get(x.ix()).ok_or(CheckError::Malformed(Malformed::Expr(x)))?)?;
-                    place = cp.extend(place, ProjKind::Field { variant, field }, ty, limit)?;
+                    place = cp.extend(place, ProjKind::Field { variant, field }, ty, limit, self.alloc)?;
                 } else if matches!(node, Expr::Unary { op: UnOp::Deref, .. }) {
                     // An overloaded `*` is already applied as the operand's last row.
                     let rows = cp.rows(child);
@@ -1121,14 +1160,14 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         && matches!(self.capture_adjustment(cp, child, rows.end - 1)?.0, AdjustKind::Deref { overloaded: Some(_) });
                     if !overloaded {
                         let ty = self.ty.resolve(*self.expr_ty.get(x.ix()).ok_or(CheckError::Malformed(Malformed::Expr(x)))?)?;
-                        place = cp.extend(place, ProjKind::Deref, ty, limit)?;
+                        place = cp.extend(place, ProjKind::Deref, ty, limit, self.alloc)?;
                     }
                 } else if let Expr::Index { index, .. } = node {
                     if !self.place_index_is_builtin(cp, child, index)? {
                         return Ok(None);
                     }
                     let ty = self.ty.resolve(*self.expr_ty.get(x.ix()).ok_or(CheckError::Malformed(Malformed::Expr(x)))?)?;
-                    place = cp.extend(place, ProjKind::Index, ty, limit)?;
+                    place = cp.extend(place, ProjKind::Index, ty, limit, self.alloc)?;
                 } else if !matches!(node, Expr::Paren(_)) {
                     return Err(CheckError::Malformed(Malformed::Expr(x)).into());
                 }
@@ -1155,10 +1194,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 AdjustKind::Deref { overloaded } => match (self.view(before), self.view(target), overloaded) {
                     // The slice step of an array (rules/field.rs): the same place, unsized.
                     (TyView::Array(..), TyView::Slice(_), None) => {}
-                    (TyView::Ref(..) | TyView::OutRef(_) | TyView::Ptr(..), _, None) => place = cp.extend(place, ProjKind::Deref, target, limit)?,
+                    (TyView::Ref(..) | TyView::OutRef(_) | TyView::Ptr(..), _, None) => place = cp.extend(place, ProjKind::Deref, target, limit, self.alloc)?,
                     // `Box`'s deref is builtin (the place `*b`), whatever the row says.
                     (TyView::Adt(k, _), _, Some(_)) if Some(k) == cp.owned_box => {
-                        place = cp.extend(place, ProjKind::Deref, target, limit)?;
+                        place = cp.extend(place, ProjKind::Deref, target, limit, self.alloc)?;
                     }
                     (_, _, Some(_)) => return Ok(None),
                     (_, _, None) => return Err(CheckError::Malformed(Malformed::Expr(x)).into()),
@@ -1195,7 +1234,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         cp.needs.clear();
         let mut cur = need;
         for r in rows.clone().rev() {
-            cp.needs.push(cur);
+            append(&mut cp.needs, cur, self.alloc)?;
             cur = match self.capture_adjustment(cp, e, r)?.0 {
                 AdjustKind::Borrow { mutbl, .. } => mutbl,
                 AdjustKind::Deref { .. } => cur,
@@ -1236,7 +1275,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     };
                     match (builtin, place) {
                         (None, _) | (_, None) => {}
-                        (Some(true), Some(p)) => place = Some(cp.extend(p, ProjKind::Deref, target, limit)?),
+                        (Some(true), Some(p)) => place = Some(cp.extend(p, ProjKind::Deref, target, limit, self.alloc)?),
                         (Some(false), Some(p)) => {
                             // `Deref::deref(&place)` (or `deref_mut` where the result is used
                             // mutably): an autoref of the place.
@@ -1264,7 +1303,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let t = cp.place_ty(place)?;
         match self.copy_of(cp, t)? {
             Copyness::Copy => self.borrow(cp, place, PlaceMode::ImmBorrow)?,
-            Copyness::NotCopy => cp.uses.push((place, PlaceMode::ByValue, cp.pat_ctx)),
+            Copyness::NotCopy => append(&mut cp.uses, (place, PlaceMode::ByValue, cp.pat_ctx), self.alloc)?,
             Copyness::Undecided => return Err(gap(at, CaptureGapKind::CopyUndecided)),
         }
         Ok(())
@@ -1280,7 +1319,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 break;
             }
         }
-        cp.uses.push((place, mode, cp.pat_ctx));
+        append(&mut cp.uses, (place, mode, cp.pat_ctx), self.alloc)?;
         Ok(())
     }
 
@@ -1313,7 +1352,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
             }
         };
-        let _ = cp.copy_cache.insert(t, answer);
+        let _ = with alloc = self.alloc { cp.copy_cache.try_insert(t, answer) }.map_err(|r| table_alloc(r.why))?;
         Ok(answer)
     }
 
@@ -1349,7 +1388,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         for i in start..end {
             let (_, field, ty) = *cp.fru_ix.get(i).ok_or(CheckError::Malformed(Malformed::Expr(expr)))?;
             let ty = self.ty.resolve(ty)?;
-            let p = cp.extend(place, ProjKind::Field { variant: 0, field }, ty, limit)?;
+            let p = cp.extend(place, ProjKind::Field { variant: 0, field }, ty, limit, self.alloc)?;
             self.consume_or_copy(cp, Some(p), At::Expr(base))?;
         }
         Ok(())
@@ -1398,7 +1437,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn walk_pat(&mut self, cp: &mut CapturePlaces<'a>, pat: PatId, place: PlaceRef, guard: bool, plain_let: bool) -> Result<(), Halt> {
         let limit = self.arena_cap();
         cp.pat_stack.clear();
-        cp.pat_stack.push((pat, place, 0));
+        append(&mut cp.pat_stack, (pat, place, 0), self.alloc)?;
         let mut steps = 0usize;
         while let Some((p, mut place, mut mode)) = cp.pat_stack.pop() {
             steps += 1;
@@ -1416,7 +1455,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     return Err(gap(At::Pat(p), CaptureGapKind::PatternType));
                 }
                 let inner = self.ty.resolve(inner)?;
-                place = cp.extend(place, ProjKind::Deref, inner, limit)?;
+                place = cp.extend(place, ProjKind::Deref, inner, limit, self.alloc)?;
                 mode = peeled_mode(mode, m);
                 t = inner;
             }
@@ -1440,7 +1479,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     };
                     match by_ref {
                         Some(m) => {
-                            cp.pat_ref_borrows.push(place);
+                            append(&mut cp.pat_ref_borrows, place, self.alloc)?;
                             self.borrow(cp, place, PlaceMode::of(m))?;
                         }
                         None => {
@@ -1448,19 +1487,19 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                             self.consume_or_copy(cp, Some(place), At::Pat(p))?;
                             let moved = cp.uses.len() > before && cp.uses.last().is_some_and(|u| u.1 == PlaceMode::ByValue);
                             if moved && !(plain_let && p == pat && sub.is_none()) {
-                                cp.pat_moves.push(place);
+                                append(&mut cp.pat_moves, place, self.alloc)?;
                             }
                         }
                     }
                     if let Some(s) = sub {
-                        cp.pat_stack.push((s, place, mode));
+                        append(&mut cp.pat_stack, (s, place, mode), self.alloc)?;
                     }
                 }
                 Pat::Ref { inner, .. } => {
                     let TyView::Ref(_, it) = self.view(t) else { return Err(gap(At::Pat(p), CaptureGapKind::PatternType)) };
                     let it = self.ty.resolve(it)?;
-                    let sub = cp.extend(place, ProjKind::Deref, it, limit)?;
-                    cp.pat_stack.push((inner, sub, 0));
+                    let sub = cp.extend(place, ProjKind::Deref, it, limit, self.alloc)?;
+                    append(&mut cp.pat_stack, (inner, sub, 0), self.alloc)?;
                 }
                 Pat::Tuple { elems, rest } => {
                     let TyView::Tuple(l) = self.view(t) else { return Err(gap(At::Pat(p), CaptureGapKind::PatternType)) };
@@ -1472,8 +1511,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         };
                         let field = crate::table_index(at)?;
                         let ty = self.ty.resolve(self.ty.list_get(l, field))?;
-                        let sub = cp.extend(place, ProjKind::Field { variant: 0, field }, ty, limit)?;
-                        cp.pat_stack.push((c, sub, mode));
+                        let sub = cp.extend(place, ProjKind::Field { variant: 0, field }, ty, limit, self.alloc)?;
+                        append(&mut cp.pat_stack, (c, sub, mode), self.alloc)?;
                     }
                 }
                 Pat::TupleStruct { elems, rest, .. } => {
@@ -1488,8 +1527,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                             return Err(gap(At::Pat(c), CaptureGapKind::PatternType));
                         };
                         let ty = self.variant_field_ty(adt, declared, at, args, c)?;
-                        let sub = cp.extend(place, ProjKind::Field { variant, field: crate::table_index(at)? }, ty, limit)?;
-                        cp.pat_stack.push((c, sub, mode));
+                        let sub = cp.extend(place, ProjKind::Field { variant, field: crate::table_index(at)? }, ty, limit, self.alloc)?;
+                        append(&mut cp.pat_stack, (c, sub, mode), self.alloc)?;
                     }
                 }
                 Pat::Struct { fields, .. } => {
@@ -1505,8 +1544,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                             return Err(gap(At::Pat(fp.pat), CaptureGapKind::PatternField));
                         };
                         let ty = self.variant_field_ty(adt, declared, idx(field), args, fp.pat)?;
-                        let sub = cp.extend(place, ProjKind::Field { variant, field }, ty, limit)?;
-                        cp.pat_stack.push((fp.pat, sub, mode));
+                        let sub = cp.extend(place, ProjKind::Field { variant, field }, ty, limit, self.alloc)?;
+                        append(&mut cp.pat_stack, (fp.pat, sub, mode), self.alloc)?;
                     }
                 }
                 Pat::Record { fields, .. } => {
@@ -1519,13 +1558,13 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                             return Err(gap(At::Pat(fp.pat), CaptureGapKind::PatternField));
                         };
                         let ty = self.ty.resolve(self.ty.list_get(field_tys, at))?;
-                        let sub = cp.extend(place, ProjKind::Field { variant: 0, field: at }, ty, limit)?;
-                        cp.pat_stack.push((fp.pat, sub, mode));
+                        let sub = cp.extend(place, ProjKind::Field { variant: 0, field: at }, ty, limit, self.alloc)?;
+                        append(&mut cp.pat_stack, (fp.pat, sub, mode), self.alloc)?;
                     }
                 }
                 Pat::Or { alts } => {
                     for &a in self.body.pat_list(alts)?.iter().rev() {
-                        cp.pat_stack.push((a, place, mode));
+                        append(&mut cp.pat_stack, (a, place, mode), self.alloc)?;
                     }
                 }
                 Pat::Slice { elems, rest } => {
@@ -1547,8 +1586,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         } else {
                             elem
                         };
-                        let sub = cp.extend(place, ProjKind::Index, ty, limit)?;
-                        cp.pat_stack.push((c, sub, mode));
+                        let sub = cp.extend(place, ProjKind::Index, ty, limit, self.alloc)?;
+                        append(&mut cp.pat_stack, (c, sub, mode), self.alloc)?;
                     }
                 }
                 // A literal, range, or regex is compared with the place: a read.
@@ -1604,7 +1643,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 break;
             }
         }
-        let _ = cp.destructors.insert(k, answer);
+        let _ = with alloc = self.alloc { cp.destructors.try_insert(k, answer) }.map_err(|r| table_alloc(r.why))?;
         Ok(answer)
     }
 
@@ -1701,7 +1740,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             *epoch = cp.root_gen;
             *cp.root_slot.get_mut(pix).ok_or(bad)? = crate::table_index(cp.caps.len())?;
         }
-        cp.caps.push(Cap { place, mode });
+        append(&mut cp.caps, Cap { place, mode }, self.alloc)?;
         Ok(())
     }
 
@@ -1753,7 +1792,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     }
                     *cp.caps.get_mut(first).ok_or(bad)? = Cap { place: PlaceRef { len: 0, ..cap.place }, mode };
                     written = first + 1;
-                    cp.widened.push((owner, root, why));
+                    append(&mut cp.widened, (owner, root, why), self.alloc)?;
                     break;
                 }
             }
@@ -1836,16 +1875,16 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             start.checked_add(cap.place.len).ok_or(CheckError::Limit(Limit::Table))?;
             for j in 0..cap.place.len {
                 let proj = cp.proj(cap.place, j)?;
-                cp.done_arena.push(proj);
+                append(&mut cp.done_arena, proj, self.alloc)?;
             }
-            cp.done_places.push(CapturedPlace {
+            append(&mut cp.done_places, CapturedPlace {
                 base: cap.place.base,
                 base_ty: cap.place.base_ty,
                 start,
                 len: cap.place.len,
                 mode: cap.mode,
                 stored,
-            });
+            }, self.alloc)?;
         }
         Ok(Precise { first, end: crate::table_index(cp.done_places.len())?, kind, suspends })
     }

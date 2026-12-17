@@ -17,8 +17,6 @@
 //! Error>` written `R::<u8>::f()`): each default over the arguments before it (the Reference,
 //! "Generic parameters": "a default ... may refer to earlier parameters").
 
-use blaze_own::{Alloc, Vec};
-
 use crate::body::Segment;
 use crate::diag::{About, At, DiagCode};
 use crate::error::{CheckError, Limit, Stop};
@@ -58,13 +56,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return self.explicit_args(at, Some(seg), k, 0, n);
         }
         let given = self.explicit_args(at, Some(seg), k, 0, w)?;
-        let mut v: Vec<Ty, Alloc<'a>> = self.list(given);
-        for i in w..n {
-            let Some(&Some(d)) = def.defaults.get(crate::u32_to_usize(i)) else {
-                return self.explicit_args(at, Some(seg), k, 0, n);
-            };
-            let before = self.mk_list(&v)?;
-            v.push(self.lower(def.types, d, Lower::Args(before), cause)?);
+        let mut v = self.list(given)?;
+        with alloc = self.alloc {
+            for i in w..n {
+                let Some(&Some(d)) = def.defaults.get(crate::u32_to_usize(i)) else {
+                    return self.explicit_args(at, Some(seg), k, 0, n);
+                };
+                let before = self.mk_list(&v)?;
+                v.value_mut().try_push(self.lower(def.types, d, Lower::Args(before), cause)?)
+                    .map_err(|r| crate::error::table_alloc(r.why))?;
+            }
         }
         self.mk_list(&v)
     }

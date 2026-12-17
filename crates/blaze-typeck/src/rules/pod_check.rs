@@ -11,7 +11,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_ty::pod_ty::{
     ByteRange, LayoutByteMap, NoPaddingProof, PodProof, PodViolation, SafeTransmuteProof,
     TransmuteViolation, ValidByteRanges, ZeroableProof, check_no_padding_layout, check_pod_layout,
@@ -245,7 +245,7 @@ struct SubstNode<'w> {
 }
 
 /// One frame on the explicit iterative layout-construction work stack.
-enum BuildFrame<'a, 'w> {
+enum BuildFrame<'w> {
     Struct {
         types: PTys<'w>,
         fields: &'w [Field],
@@ -257,7 +257,6 @@ enum BuildFrame<'a, 'w> {
         has_interior_mut: bool,
         valid_range_restricted: bool,
         valid_range_nonzero: bool,
-        built: Vec<LayoutByteMap<'a>, Alloc<'a>>,
         subst: Option<usize>,
         pushed_subst: bool,
     },
@@ -265,7 +264,6 @@ enum BuildFrame<'a, 'w> {
         types: PTys<'w>,
         elems: &'w [PTy],
         next_elem: usize,
-        built: Vec<LayoutByteMap<'a>, Alloc<'a>>,
         subst: Option<usize>,
     },
     Array {
@@ -305,9 +303,12 @@ fn build_layout_iter<'a, 'w, W: World>(
     seed: Seed<'w>,
     alloc: Alloc<'a>,
 ) -> Result<Result<LayoutByteMap<'a>, PodCheckError>, Stop> {
-    let mut stack: Vec<BuildFrame<'a, 'w>, Alloc<'a>> = Vec::new_in(alloc);
-    let mut substs: Vec<SubstNode<'w>, Alloc<'a>> = Vec::new_in(alloc);
-    let mut active_adts: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+    let mut stack = crate::scratch_vec::<BuildFrame<'w>>(alloc);
+    let mut substs = crate::scratch_vec::<SubstNode<'w>>(alloc);
+    let mut active_adts = crate::scratch_vec::<ItemKey>(alloc);
+    // Postorder traversal leaves each aggregate's completed children at the
+    // end of one shared stack. Ancestors retain their earlier siblings.
+    let mut built = crate::scratch_vec::<LayoutByteMap<'a>>(alloc);
     let mut steps: usize = 0;
 
     let mut completed: Option<LayoutByteMap<'a>> = match seed {
@@ -361,8 +362,8 @@ fn build_layout_iter<'a, 'w, W: World>(
         if let Some(child_map) = completed.take() {
             let mut finished_frame = false;
             match stack.last_mut() {
-                Some(BuildFrame::Struct { built, .. } | BuildFrame::Tuple { built, .. }) => {
-                    if let Err(r) = built.try_push(child_map) {
+                Some(BuildFrame::Struct { .. } | BuildFrame::Tuple { .. }) => {
+                    if let Err(r) = (with alloc = alloc { built.try_push(child_map) }) {
                         return Ok(Err(PodCheckError::Allocation(r.why.into())));
                     }
                 }
@@ -448,6 +449,21 @@ fn build_layout_iter<'a, 'w, W: World>(
         let Some(done) = stack.pop() else {
             break;
         };
+        let child_count = match &done {
+            BuildFrame::Struct { fields, .. } => fields.len(),
+            BuildFrame::Tuple { elems, .. } => elems.len(),
+            BuildFrame::Array { .. } | BuildFrame::Pat { .. } => {
+                return Ok(Err(PodCheckError::MissingWorldData { adt: None }));
+            }
+        };
+        let Some(start) = built.len().checked_sub(child_count) else {
+            return Ok(Err(PodCheckError::MissingWorldData { adt: None }));
+        };
+        let mut refs = crate::scratch_vec(alloc);
+        let collected = with alloc = alloc { refs.try_extend_from_iter(built.iter().skip(start)) };
+        if let Err(cause) = collected {
+            return Ok(Err(PodCheckError::Allocation(cause.into())));
+        }
         let assembled = match done {
             BuildFrame::Struct {
                 packed_max_align,
@@ -457,23 +473,12 @@ fn build_layout_iter<'a, 'w, W: World>(
                 has_interior_mut,
                 valid_range_restricted,
                 valid_range_nonzero,
-                built,
                 pushed_subst,
                 ..
             } => {
                 let _ = active_adts.pop();
                 if pushed_subst {
                     let _ = substs.pop();
-                }
-                let mut refs: Vec<&LayoutByteMap<'a>, Alloc<'a>> =
-                    match Vec::try_with_capacity_in(built.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
-                        Ok(v) => v,
-                        Err(cause) => return Ok(Err(PodCheckError::Allocation(cause.into()))),
-                    };
-                for m in built.iter() {
-                    if let Err(r) = refs.try_push(m) {
-                        return Ok(Err(PodCheckError::Allocation(r.why.into())));
-                    }
                 }
                 let mut map = match LayoutByteMap::from_fields_with_repr(
                     refs.as_slice(),
@@ -498,17 +503,7 @@ fn build_layout_iter<'a, 'w, W: World>(
                 }
                 map
             }
-            BuildFrame::Tuple { built, .. } => {
-                let mut refs: Vec<&LayoutByteMap<'a>, Alloc<'a>> =
-                    match Vec::try_with_capacity_in(built.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
-                        Ok(v) => v,
-                        Err(cause) => return Ok(Err(PodCheckError::Allocation(cause.into()))),
-                    };
-                for m in built.iter() {
-                    if let Err(r) = refs.try_push(m) {
-                        return Ok(Err(PodCheckError::Allocation(r.why.into())));
-                    }
-                }
+            BuildFrame::Tuple { .. } => {
                 match LayoutByteMap::from_fields(refs.as_slice(), false, false, alloc) {
                     Ok(m) => m,
                     Err(v) => return Ok(Err(PodCheckError::Pod(v))),
@@ -518,6 +513,8 @@ fn build_layout_iter<'a, 'w, W: World>(
                 return Ok(Err(PodCheckError::MissingWorldData { adt: None }));
             }
         };
+        drop(refs);
+        built.truncate(start);
         completed = Some(assembled);
     }
 
@@ -532,9 +529,9 @@ fn dispatch_pty<'a, 'w, W: World>(
     mut types: PTys<'w>,
     mut ty: PTy,
     mut subst: Option<usize>,
-    stack: &mut Vec<BuildFrame<'a, 'w>, Alloc<'a>>,
-    substs: &mut Vec<SubstNode<'w>, Alloc<'a>>,
-    active_adts: &mut Vec<ItemKey, Alloc<'a>>,
+    stack: &mut Vec<BuildFrame<'w>>,
+    substs: &mut Vec<SubstNode<'w>>,
+    active_adts: &mut Vec<ItemKey>,
     steps: &mut usize,
     alloc: Alloc<'a>,
 ) -> Result<Result<Option<LayoutByteMap<'a>>, PodCheckError>, Stop> {
@@ -642,13 +639,8 @@ fn dispatch_pty<'a, 'w, W: World>(
                 if stack.len() >= MAX_WALK_DEPTH {
                     return Ok(Err(PodCheckError::DepthLimitExceeded { adt: None }));
                 }
-                let built = match Vec::try_with_capacity_in(elems.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
-                    Ok(v) => v,
-                    Err(cause) => return Ok(Err(PodCheckError::Allocation(cause.into()))),
-                };
-                if let Err(r) = stack
-                    .try_push(BuildFrame::Tuple { types, elems, next_elem: 0, built, subst })
-                {
+                let frame = BuildFrame::Tuple { types, elems, next_elem: 0, subst };
+                if let Err(r) = (with alloc = alloc { stack.try_push(frame) }) {
                     return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 return Ok(Ok(None));
@@ -663,7 +655,7 @@ fn dispatch_pty<'a, 'w, W: World>(
                 if stack.len() >= MAX_WALK_DEPTH {
                     return Ok(Err(PodCheckError::DepthLimitExceeded { adt: None }));
                 }
-                if let Err(r) = stack.try_push(BuildFrame::Array { count }) {
+                if let Err(r) = (with alloc = alloc { stack.try_push(BuildFrame::Array { count }) }) {
                     return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 // Continue iteratively to dispatch `elem_ty` as the child of `BuildFrame::Array`.
@@ -676,7 +668,7 @@ fn dispatch_pty<'a, 'w, W: World>(
                 if stack.len() >= MAX_WALK_DEPTH {
                     return Ok(Err(PodCheckError::DepthLimitExceeded { adt: None }));
                 }
-                if let Err(r) = stack.try_push(BuildFrame::Pat { types, ranges, base_node }) {
+                if let Err(r) = (with alloc = alloc { stack.try_push(BuildFrame::Pat { types, ranges, base_node }) }) {
                     return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 ty = base_ty;
@@ -729,9 +721,9 @@ fn open_adt_node<'a, 'w, W: World>(
     caller_types: PTys<'w>,
     args: &'w [PTy],
     parent_subst: Option<usize>,
-    stack: &mut Vec<BuildFrame<'a, 'w>, Alloc<'a>>,
-    substs: &mut Vec<SubstNode<'w>, Alloc<'a>>,
-    active_adts: &mut Vec<ItemKey, Alloc<'a>>,
+    stack: &mut Vec<BuildFrame<'w>>,
+    substs: &mut Vec<SubstNode<'w>>,
+    active_adts: &mut Vec<ItemKey>,
     alloc: Alloc<'a>,
 ) -> Result<Result<Option<LayoutByteMap<'a>>, PodCheckError>, Stop> {
     // Check `PhantomData<T>` lang item: always ZST align 1 with no runtime fields.
@@ -791,14 +783,13 @@ fn open_adt_node<'a, 'w, W: World>(
                 }
                 return Ok(Ok(Some(z)));
             }
-            if let Err(r) = active_adts.try_push(adt) {
+            if let Err(r) = (with alloc = alloc { active_adts.try_push(adt) }) {
                 return Ok(Err(PodCheckError::Allocation(r.why.into())));
             }
             let (child_subst, pushed_subst) = if !args.is_empty() {
                 let idx = substs.len();
-                if let Err(r) = substs
-                    .try_push(SubstNode { caller_types, args, parent: parent_subst })
-                {
+                let node = SubstNode { caller_types, args, parent: parent_subst };
+                if let Err(r) = (with alloc = alloc { substs.try_push(node) }) {
                     let _ = active_adts.pop();
                     return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
@@ -806,33 +797,21 @@ fn open_adt_node<'a, 'w, W: World>(
             } else {
                 (None, false)
             };
-            let built = match Vec::try_with_capacity_in(fields.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
-                Ok(v) => v,
-                Err(cause) => {
-                    let _ = active_adts.pop();
-                    if pushed_subst {
-                        let _ = substs.pop();
-                    }
-                    return Ok(Err(PodCheckError::Allocation(cause.into())));
-                }
+            let frame = BuildFrame::Struct {
+                types: def.types,
+                fields,
+                next_field: 0,
+                packed_max_align,
+                min_align,
+                invalid_repr,
+                has_drop,
+                has_interior_mut,
+                valid_range_restricted,
+                valid_range_nonzero,
+                subst: child_subst,
+                pushed_subst,
             };
-            if let Err(r) = stack
-                .try_push(BuildFrame::Struct {
-                    types: def.types,
-                    fields,
-                    next_field: 0,
-                    packed_max_align,
-                    min_align,
-                    invalid_repr,
-                    has_drop,
-                    has_interior_mut,
-                    valid_range_restricted,
-                    valid_range_nonzero,
-                    built,
-                    subst: child_subst,
-                    pushed_subst,
-                })
-            {
+            if let Err(r) = (with alloc = alloc { stack.try_push(frame) }) {
                 let _ = active_adts.pop();
                 if pushed_subst {
                     let _ = substs.pop();
@@ -1077,7 +1056,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// [`TypedFinding::PodInvariant`] for any violated layout or bit-validity requirement.
     pub(crate) fn pod_zeroable_adts(&mut self) -> Result<(), Stop> {
         let alloc = self.alloc;
-        let mut checked = blaze_hash::HashSet::new_in(alloc);
+        let mut checked = crate::zir::Guarded::new(blaze_hash::cap::Set::<ItemKey>::new(), alloc);
 
         // 1. Check ADTs named in parameter patterns (even if unused in the body).
         for &p in self.body.params {
@@ -1085,7 +1064,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
             };
-            if !checked.insert(adt) {
+            let fresh = with alloc = alloc { checked.value_mut().try_insert(adt) }
+                .map_err(|r| crate::error::table_alloc(r.why))?;
+            if !fresh {
                 continue;
             }
             let at = self.range_of(At::Pat(p));
@@ -1099,7 +1080,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
             };
-            if !checked.insert(adt) {
+            let fresh = with alloc = alloc { checked.value_mut().try_insert(adt) }
+                .map_err(|r| crate::error::table_alloc(r.why))?;
+            if !fresh {
                 continue;
             }
             let at = self.range_of(At::Expr(e));
@@ -1147,7 +1130,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Err(violation) => Err(*violation),
             };
             if let Err(violation) = verdict {
-                self.typed_findings.push(TypedFinding::PodInvariant { adt, kind, violation, at });
+                self.typed_findings.try_push(TypedFinding::PodInvariant { adt, kind, violation, at })
+                    .map_err(|r| crate::error::table_alloc(r.why))?;
             }
         }
         Ok(())

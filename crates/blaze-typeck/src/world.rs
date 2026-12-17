@@ -1537,6 +1537,12 @@ pub trait World {
         let (_, _, _) = (seal, trait_, name);
         Ok(None)
     }
+    /// A synthesized alias takes precedence over ordinary aliases. Both are
+    /// one TypeAlias question, including when replaying a checked record.
+    fn comptime_type_nominal(&self, _: Seal, _: ItemKey) -> Fetch<Option<crate::comptime_types::ComptimeAlias<'_>>> {
+        Ok(None)
+    }
+
     /// The definition of type alias `item` ([`AliasDef`], `Question::TypeAlias`): `None` when
     /// `item` is no type alias. The default is the gap (`Missing`): only a world that answers a
     /// path with [`Def::Alias`] is asked it, and that world answers it (blaze-ladder front2).
@@ -1823,8 +1829,8 @@ pub(crate) struct Hashes<'a> {
     seen: HashMap<crate::portable::MemoIdentity, u32, Alloc<'a>>,
     memo: HashMap<(u32, u32), u64, Alloc<'a>>,
     roots: Vec<Root, Alloc<'a>>,
-    work: Vec<(u32, bool), Alloc<'a>>,
-    kids: Vec<u32, Alloc<'a>>,
+    work: crate::zir::Guarded<'a, blaze_own::cap::Vec<(u32, bool)>>,
+    kids: crate::zir::Guarded<'a, blaze_own::cap::Vec<u32>>,
 }
 
 impl<'a> Hashes<'a> {
@@ -1834,8 +1840,8 @@ impl<'a> Hashes<'a> {
             seen: HashMap::new_in(alloc),
             memo: HashMap::new_in(alloc),
             roots: Vec::new_in(alloc),
-            work: Vec::new_in(alloc),
-            kids: Vec::new_in(alloc),
+            work: crate::zir::Guarded::new(blaze_own::cap::Vec::new(), alloc),
+            kids: crate::zir::Guarded::new(blaze_own::cap::Vec::new(), alloc),
         }
     }
 
@@ -1846,29 +1852,30 @@ impl<'a> Hashes<'a> {
         if let Some(&d) = self.memo.get(&(tab, root)) {
             return Ok(d);
         }
-        self.work.clear();
-        self.work.push((root, false));
-        while let Some((n, expanded)) = self.work.pop() {
+        let work = self.work.value_mut();
+        let kids = self.kids.value_mut();
+        work.clear();
+        with alloc = self.alloc { work.try_push((root, false)) }.map_err(|r| crate::error::table_alloc(r.why))?;
+        while let Some((n, expanded)) = work.pop() {
             if self.memo.contains_key(&(tab, n)) {
                 continue;
             }
             let node = t.node(PTy(n))?;
-            self.kids.clear();
-            crate::portable::node_children(t, node, &mut self.kids)?;
+            kids.clear();
+            with alloc = self.alloc { crate::portable::node_children(t, node, kids) }?;
             // A future's output and interior are terms too, though conversion does not walk
             // them (a head never holds a future: infer/facts.rs refuses one): its digest covers
             // them, by content like every other child.
             if let crate::portable::PNode::Future(_, o, i) = node {
-                self.kids.push(o.0);
-                self.kids.push(i.0);
+                with alloc = self.alloc { kids.try_extend_from_slice(&[o.0, i.0]) }.map_err(crate::error::table_alloc)?;
             }
             if !expanded {
-                self.work.push((n, true));
-                for &c in &self.kids {
+                with alloc = self.alloc { work.try_push((n, true)) }.map_err(|r| crate::error::table_alloc(r.why))?;
+                for &c in kids.iter() {
                     if c >= n {
                         return Err(CheckError::Malformed(Malformed::TypeOrder { node: n, child: c }));
                     }
-                    self.work.push((c, false));
+                    with alloc = self.alloc { work.try_push((c, false)) }.map_err(|r| crate::error::table_alloc(r.why))?;
                 }
                 continue;
             }
@@ -1877,7 +1884,7 @@ impl<'a> Hashes<'a> {
             if matches!(node, crate::portable::PNode::Record(..)) {
                 h.u64(t.record_defaults_tag(PTy(n)));
             }
-            for c in &self.kids {
+            for c in kids.iter() {
                 let d = self.memo.get(&(tab, *c)).copied().ok_or(CheckError::Malformed(Malformed::TypeOrder { node: n, child: *c }))?;
                 h.u64(d);
             }
@@ -1919,7 +1926,7 @@ impl<'a> Hashes<'a> {
 
 /// The ask log being written, with the clock it reads and where the walk is.
 pub(crate) struct AskRecorder<'w, 'a> {
-    pub asks: Vec<Ask, Alloc<'a>>,
+    log: crate::zir::Guarded<'a, AskLog>,
     pub clock: &'w dyn Clock,
     pub start_ns: u64,
     pub cursor: Cursor,
@@ -2570,7 +2577,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     /// The recorder for one run that also writes the ask log, reading `clock`.
     pub(crate) fn logged_in(world: &'w W, clock: &'w dyn Clock, alloc: Alloc<'a>) -> Reads<'w, 'a, W> {
         let start_ns = clock.now_ns();
-        let log = AskRecorder { asks: Vec::new_in(alloc), clock, start_ns, cursor: Cursor::default() };
+        let log = AskRecorder {
+            log: crate::zir::Guarded::new(AskLog {
+                asks: blaze_own::cap::Vec::new(), end_step: 0, end_ns: 0,
+            }, alloc),
+            clock, start_ns, cursor: Cursor::default(),
+        };
         Self::made(world, Some(log), None, alloc)
     }
 
@@ -2588,10 +2600,12 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     }
 
     /// The ask log of the run, with its end.
-    pub(crate) fn take_log(&mut self) -> Option<AskLog<'a>> {
-        let l = self.log.take()?;
+    pub(crate) fn take_log(&mut self) -> Option<crate::zir::Guarded<'a, AskLog>> {
+        let mut l = self.log.take()?;
         let end_ns = l.clock.now_ns().saturating_sub(l.start_ns);
-        Some(AskLog { asks: l.asks, end_step: l.cursor.step, end_ns })
+        l.log.value_mut().end_step = l.cursor.step;
+        l.log.value_mut().end_ns = end_ns;
+        Some(l.log)
     }
 
     fn seal() -> Seal {
@@ -2649,7 +2663,7 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
             self.heard.insert(q);
         }
         if let Some(l) = &mut self.log {
-            l.asks.push(Ask {
+            let ask = Ask {
                 question: q,
                 kind: q.record_kind(),
                 step: l.cursor.step,
@@ -2657,7 +2671,10 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
                 state_bytes: l.cursor.state_bytes,
                 missing: got.is_err(),
                 ground_goal: l.cursor.ground_goal,
-            });
+            };
+            with alloc = self.hashes.alloc {
+                l.log.value_mut().asks.try_push(ask).map_err(|r| crate::error::table_alloc(r.why))?;
+            }
         }
         match got {
             Ok(v) => {
@@ -3024,8 +3041,22 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     /// A type alias's definition ([`World::type_alias`]).
     pub fn type_alias(&mut self, item: ItemKey) -> Result<Option<AliasDef<'w>>, Stop> {
         let asked_at = self.ask(Question::TypeAlias(item));
-        let got = self.world.type_alias(Self::seal(), item);
-        self.record_tabled(Question::TypeAlias(item), got, asked_at)
+        let question = Question::TypeAlias(item);
+        let got = match self.world.comptime_type_nominal(Self::seal(), item) {
+            Ok(None) => self.world.type_alias(Self::seal(), item),
+            Err(Missing) => Err(Missing),
+            Ok(Some(alias)) => {
+                let Some(digest) = alias.digest() else {
+                    return self.record_tabled(question, Err(Missing), asked_at);
+                };
+                return self.record_with(question, Ok(Some(alias.definition)), asked_at, |hashes, def| {
+                    let mut hash = StableHasher::new("comptime alias v1").bytes(&digest.0);
+                    hash.u64(hashes.rooted(def)?);
+                    Ok(Some(hash.finish()))
+                });
+            }
+        };
+        self.record_tabled(question, got, asked_at)
     }
 
     /// The default value of each field of ADT `adt` ([`World::field_defaults`]).
