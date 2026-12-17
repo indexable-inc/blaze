@@ -226,6 +226,9 @@ impl Path {
             if branches.len() == max {
                 return Err(format!("schedule exceeds the configured limit of {max} branches"));
             }
+            if branches.len() == u32::MAX as usize {
+                return Err(String::from("schedule length exceeds the u32 position range"));
+            }
             let branch = match char {
                 '0'..='7' | '.' => {
                     let mut threads = [Mark::Skip; MAX_THREADS];
@@ -328,9 +331,9 @@ impl Path {
             self.mode = Mode::Invalid;
             return Err(Stuck::BadReplay(self.pos, String::from("schedule ended early")));
         }
-        if self.branches.len() >= self.max {
+        if self.branches.len() >= self.max || self.branches.len() >= u32::MAX as usize {
             self.limit = Limit::Reached;
-            return Err(Stuck::TooLong(self.max));
+            return Err(Stuck::TooLong(self.branches.len()));
         }
         self.branches.push(branch);
         Ok(())
@@ -376,13 +379,21 @@ impl Path {
                 active = chosen;
             } else if active.is_none() {
                 if let Some(at) = threads.iter().position(|&it| it == Mark::Yield) {
+                    // With no ready thread every yielder is eligible. Keep the
+                    // alternatives visible to both DFS and DPOR backtracking.
+                    for mark in &mut threads {
+                        if *mark == Mark::Yield {
+                            *mark = Mark::Skip;
+                        }
+                    }
                     threads[at] = Mark::Active;
                     active = Some(at);
                 }
             }
             // Thread zero starts the model. Even the first branch may follow a block.
             let current = prev.map_or(Some(0), |at| self.schedule(at).active());
-            let initial = active.filter(|&it| Some(it) == current).map(|it| it as u8);
+            let initial = active.filter(|&it| Some(it) == current && marks[it] == Mark::Active)
+                .map(|it| it as u8);
             let preemptions = prev.map_or(0, |prev| self.schedule(prev).preemptions());
             let start = run_start(&self.branches, self.branches.len() as u32, active, prev);
             self.push(Branch::Schedule(Schedule {
@@ -429,7 +440,10 @@ impl Path {
 
     /// Which of `len` candidate stores a load reads.
     pub(crate) fn branch_load(&mut self, len: u16) -> Result<usize, Stuck> {
-        if len <= 1 {
+        if len == 0 {
+            return Err(Stuck::Nondeterministic(self.pos, "a read with no eligible store"));
+        }
+        if len == 1 {
             return Ok(0);
         }
         if self.traversed() {
@@ -581,7 +595,7 @@ impl Path {
 /// The enabled thread of highest priority, after this step's priority drop. A thread that
 /// yielded runs only when no other can, so a spin loop lets the others on.
 fn pct_choose(pct: &mut Pct, eligible: u8) -> Option<Tid> {
-    pct.steps += 1;
+    pct.steps = pct.steps.checked_add(1).expect("blaze-check: PCT step counter exhausted");
     let best = |pct: &Pct| {
         (0..MAX_THREADS)
             .filter(|&at| eligible & (1 << at) != 0)

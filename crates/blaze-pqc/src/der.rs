@@ -16,7 +16,7 @@ pub(crate) fn read_der_tlv<const MAX: usize>(
         if count == 0 || count == 127 || count > MAX || count > core::mem::size_of::<usize>() {
             return None;
         }
-        let (len_bytes, rest) = rest.split_at_checked(count)?;
+        let (len_bytes, rest) = (rest.get(..count)?, rest.get(count..)?);
         if *len_bytes.first()? == 0 {
             return None;
         }
@@ -29,7 +29,7 @@ pub(crate) fn read_der_tlv<const MAX: usize>(
         }
         (val, rest)
     };
-    rest.split_at_checked(len)
+    Some((rest.get(..len)?, rest.get(len..)?))
 }
 
 /// Accept exactly the attribute-free PKCS#8 v0 form for the given DER AlgorithmIdentifier.

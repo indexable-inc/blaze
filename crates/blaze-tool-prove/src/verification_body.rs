@@ -154,7 +154,7 @@ enum Visit<'src> {
 
 struct Session<'s, 'items, 'src, 'id, 'a> {
     module: &'s VerificationModule<'items, 'src>,
-    symbols: &'s mut lower::Symbols<'src>,
+    symbols: &'s lower::Symbols<'src>,
     ir: &'s mut VerifyIr<'id>,
     env: &'s SpecEnv<'id>,
     db: &'s mut ProofDb<'id>,
@@ -214,7 +214,6 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
         let mut report = ObligationReport {
             name: body.name, outcome: VerificationOutcome::Verified, failing_vc: None, key: key(&[]),
         };
-        let lookup = if blocked.is_some() { Ok(None) } else { self.lookup(&contract, &key) };
         let conflict_fuel = u64::from(self.ir.limits().max_branches);
         let exhausted = |used: u32, limit: u32| VerificationOutcome::Unknown(ProofHint::fuel_exhausted(
             u64::from(used), u64::from(limit), 0, conflict_fuel, body.name,
@@ -223,23 +222,6 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
             report.outcome = VerificationOutcome::Unknown(ProofHint::missing_callee_contract(
                 name, "Prove the called lemma before using its postcondition.",
             ));
-        } else if let Err(VerificationError::Ir(VerifyError::StepBudgetExhausted { used, limit })) = lookup {
-            report.outcome = exhausted(used, limit);
-        } else if let Some(hit) = lookup? {
-            report.outcome = VerificationOutcome::Cached;
-            report.key = hit;
-            // A cached integer certificate carries no evidence about overflow.
-            if let Some(width) = width {
-                // With no specs, lookup skips VC generation. Replay can be
-                // the first walk of the body under this request's step cap.
-                match self.check_bitvectors(&contract, width, &mut report) {
-                    Ok(()) => {}
-                    Err(VerificationError::Ir(VerifyError::StepBudgetExhausted { used, limit })) => {
-                        report.outcome = exhausted(used, limit);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
         } else {
             let result = match verify_contract_with_specs(self.ir, &contract, env, self.budget, a) {
                 Ok(result) => result,
@@ -260,10 +242,12 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
                 let cert = ProofKernel::check_contract(
                     body.body_digest, digests.0.as_slice(), &result,
                 ).map_err(VerificationError::Kernel)?;
-                if !self.db.get(cert.proof_key()).is_some_and(|existing|
-                    existing.witness_kind_tag() == blaze_verify::witness_tags::CONTRACT)
-                {
-                    self.db.insert(cert, a).map_err(VerificationError::Cache)?;
+                // A caller-supplied body digest and a witness tag alone cannot
+                // establish that the certificate covers these statements.
+                // Only report reuse after the exact kernel seal replays.
+                match self.db.insert(cert, a).map_err(VerificationError::Cache)? {
+                    blaze_verify::InsertOutcome::Inserted => {}
+                    blaze_verify::InsertOutcome::AlreadyCached => report.outcome = VerificationOutcome::Cached,
                 }
             }
         }
@@ -300,38 +284,6 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
             ));
         }
         Ok(())
-    }
-
-    /// Reconstruct the ordered dependencies without solving. A mixed-fuel
-    /// proof may miss both probes. Its exact key is still checked on insertion.
-    fn lookup(
-        &mut self, contract: &blaze_verify::FnContract, key: impl Fn(&[SpecDigest]) -> ProofKey,
-    ) -> Result<Option<ProofKey>, VerificationError> {
-        use blaze_verify::{StepBudget, instantiate_spec_definitions};
-        if self.db.is_empty() { return Ok(None); }
-        let cached = |k| self.db.get(k)
-            .filter(|c| c.witness_kind_tag() == blaze_verify::witness_tags::CONTRACT)
-            .map(|_| k);
-        if self.module.specs.is_empty() { return Ok(cached(key(&[]))); }
-        let a = self.alloc;
-        let vcs = blaze_verify::vc::generate_vcs_with_specs(self.ir, contract, self.env, a)?;
-        let vcs = LinearGuard::new(vcs, |v: blaze_verify::VcSet<'id>| v.free(a));
-        for fuel in [UnfoldFuel::One, UnfoldFuel::Two] {
-            let mut defs = guard(CompactVec::new(), *a.alloc());
-            for vc in vcs.obligations() {
-                let mut steps = StepBudget::new(self.ir.limits().max_steps);
-                let inst = instantiate_spec_definitions(self.ir, vc.pred, self.env, fuel, &mut steps, a)?;
-                let inst = LinearGuard::new(inst, |i: blaze_verify::SpecInstantiation<'id>| i.free(a));
-                for &digest in inst.unfolded_spec_digests.as_slice() {
-                    if !defs.0.as_slice().contains(&digest) {
-                        lower::push(&mut defs.0, digest, *a.alloc())?;
-                    }
-                }
-            }
-            if let Some(hit) = cached(key(defs.0.as_slice())) { return Ok(Some(hit)); }
-            if defs.0.is_empty() { break; }
-        }
-        Ok(None)
     }
 }
 
@@ -402,7 +354,7 @@ pub fn prove_verification_module<'src, 'id>(
     budget: ProveBudget,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<CompactVec<ObligationReport<'src>>, VerificationError> {
-    // Cache probes, recursion checks and BV regeneration all read the arena's caps.
+    // Certificate replay, recursion checks and BV regeneration all read the arena's caps.
     let limits = VerifyLimits::SHIPPED.with_budget(budget);
     let mut ir = LinearGuard::new(VerifyIr::new(limits), |ir: VerifyIr<'id>| ir.free(alloc));
     let mut env = LinearGuard::new(SpecEnv::new(), |env: SpecEnv<'id>| env.free(alloc));
@@ -437,7 +389,7 @@ pub fn prove_verification_module<'src, 'id>(
         lower::push(&mut visits.0, Visit::Pending, *alloc.alloc())?;
     }
     let mut session = Session {
-        module, symbols: &mut symbols.0, ir: &mut ir, env: &env, db,
+        module, symbols: &symbols.0, ir: &mut ir, env: &env, db,
         visits: visits.0.as_mut_slice(), budget, alloc,
     };
     for index in 0..module.bodies.len() {

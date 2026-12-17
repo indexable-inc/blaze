@@ -72,6 +72,7 @@ pub struct ThreadSpec<'a> {
 pub struct ConcurrentProgram<'a> {
     pub var_count: u16,
     pub init: &'a [OctConstraint],
+    /// At least one thread must be present.
     pub threads: &'a [ThreadSpec<'a>],
 }
 
@@ -178,6 +179,9 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
     let thread_count =
         u16::try_from(program.threads.len()).map_err(|_| RgError::Domain(FormalError::SizeOverflow))?;
 
+    if thread_count == 0 {
+        return Err(RgError::Domain(FormalError::DimensionMismatch { lhs: 0, rhs: 1 }));
+    }
     let init_oct = LinearGuard::new(
         build_state_oct(n, program.init, alloc).map_err(RgError::Domain)?,
         move |o: Octagon<'id>| o.drop_with(alloc),
@@ -238,7 +242,7 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
         );
 
         // 2a. Global init entails P_i.
-        if !init_oct.leq(&pre_oct).map_err(RgError::Domain)? {
+        if init_oct.is_bottom() || !init_oct.leq(&pre_oct).map_err(RgError::Domain)? {
             return Err(RgError::InitViolatesPrecondition { thread: tid });
         }
 
@@ -262,7 +266,8 @@ pub fn verify_rely_guarantee_planted<'id, A: Allocator>(
                 move |o: Octagon<'id>| o.drop_with(alloc),
             );
 
-            if !step_rel.is_bottom() && !step_rel.leq(&guar_oct).map_err(RgError::Domain)? {
+            // A disabled step cannot witness a guarantee or count as verified.
+            if step_rel.is_bottom() || !step_rel.leq(&guar_oct).map_err(RgError::Domain)? {
                 return Err(RgError::StepViolatesGuarantee { thread: tid, step: step_id });
             }
 

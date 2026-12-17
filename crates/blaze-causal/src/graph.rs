@@ -2,7 +2,7 @@
 //!
 //! All traversals are strictly iterative and bounded by `E = rows.len()` (Rule 18: bounded
 //! progress). Invalid, out-of-range, self-referential, or cyclic parent edges are deterministically
-//! broken into clean forest roots so downstream queries never loop or overflow the stack.
+//! broken into diagnostic roots and mark the graph invalid for export.
 
 use core::alloc::Allocator;
 use core::fmt;
@@ -50,11 +50,12 @@ fn valid_parent(parent_idx: i32, node: usize, len: usize) -> Option<usize> {
 /// Attributed causal forest over one build request's executed tasks.
 pub struct CausalGraph<A: Allocator> {
     rows: Vec<CausalRow<A>, A>,
+    valid: bool,
 }
 
 impl<A: Allocator> CausalRow<A> {
     pub(super) fn is_root_at(&self, index: usize) -> bool {
-        self.parent_idx < 0
+        self.parent_idx == -1
             && self.task_idx.widen_to::<usize>() == index
             && self.depth == 0
             && self.root_idx == self.task_idx
@@ -63,13 +64,13 @@ impl<A: Allocator> CausalRow<A> {
 
 impl<A: Allocator + Clone> Clone for CausalGraph<A> {
     fn clone(&self) -> Self {
-        CausalGraph { rows: self.rows.clone() }
+        CausalGraph { rows: self.rows.clone(), valid: self.valid }
     }
 }
 
 impl<A: Allocator> PartialEq for CausalGraph<A> {
     fn eq(&self, other: &Self) -> bool {
-        self.rows.as_slice() == other.rows.as_slice()
+        self.valid == other.valid && self.rows.as_slice() == other.rows.as_slice()
     }
 }
 
@@ -77,14 +78,25 @@ impl<A: Allocator> Eq for CausalGraph<A> {}
 
 impl<A: Allocator> fmt::Debug for CausalGraph<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CausalGraph").field("rows", &self.rows.as_slice()).finish()
+        f.debug_struct("CausalGraph").field("valid", &self.valid).field("rows", &self.rows.as_slice()).finish()
     }
 }
 
 impl<A: Allocator> CausalGraph<A> {
-    /// Wraps pre-attributed rows (e.g. deserialized from Parquet via [`crate::read_causal_parquet`]).
+    /// Checks pre-attributed rows, retaining invalid input for diagnostics only.
     pub fn from_rows(rows: Vec<CausalRow<A>, A>) -> Self {
-        CausalGraph { rows }
+        let valid = crate::parquet::validate_forest(rows.as_slice(), rows.allocator()).is_ok();
+        CausalGraph { rows, valid }
+    }
+
+    pub(super) fn from_validated_rows(rows: Vec<CausalRow<A>, A>) -> Self {
+        CausalGraph { rows, valid: true }
+    }
+
+    /// False after an edge repair, inconsistent import, or unrepresentable totals.
+    /// Queries on invalid data are diagnostic only and may report saturated totals.
+    pub fn is_valid(&self) -> bool {
+        self.valid
     }
 
     /// Every attributed row in dense `task_idx` order (`0..self.len()`).
@@ -455,9 +467,8 @@ impl<A: Allocator + Copy> CausalGraph<A> {
 /// Attributes a slice of raw [`TaskInput`] observations into a normalized, cycle-free
 /// [`CausalGraph`] in `O(E)` time and `O(E)` space.
 ///
-/// # Panics
-/// Every input position must fit in a `u32` task index. The graph cannot
-/// represent more than 2^32 observations.
+/// Counts beyond `u32::MAX` return an invalid empty graph. Check
+/// [`CausalGraph::is_valid`] before relying on the attribution.
 pub fn attribute_causal_forest<A: Allocator + Copy>(
     inputs: &[TaskInput<'_>],
     alloc: A,
@@ -474,15 +485,24 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
 ) -> CausalGraph<A> {
     let n = inputs.len();
     if n == 0 {
-        return CausalGraph { rows: Vec::new_in(alloc) };
+        return CausalGraph::from_validated_rows(Vec::new_in(alloc));
+    }
+    if u32::try_from(n).is_err() {
+        return CausalGraph { rows: Vec::new_in(alloc), valid: false };
     }
 
     // Pass 1: validate parent pointers, deterministically break cycles/invalid edges,
     // and compute `root_idx` + `depth` in O(E) using an iterative 3-color walk.
     let mut parents = Vec::with_capacity_in(n, alloc);
+    // Every reported duration sum is a subset of this nonnegative total.
+    let mut valid = true;
+    let mut total = Some(0u64);
     for input in inputs {
+        total = total.and_then(|sum| sum.checked_add(input.dur_ns));
+        valid &= input.start_ns.checked_add(input.dur_ns).is_some();
         parents.push(input.parent_idx);
     }
+    valid &= total.is_some();
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Visit {
@@ -518,6 +538,7 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
                 }
             }
             // A missing, invalid, self, or cycle-closing edge ends this path.
+            valid &= parents[cur] == -1;
             parents[cur] = -1;
             root_idx[cur] = cur.narrow_or_stop::<u32>();
             state[cur] = Visit::Resolved;
@@ -593,5 +614,5 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
         });
     }
 
-    CausalGraph { rows }
+    CausalGraph { rows, valid: valid && !skip_parent && !ignore_identical }
 }

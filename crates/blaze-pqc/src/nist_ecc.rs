@@ -25,7 +25,7 @@ use crate::limb::{compute_n0_inv, u128_hi, u128_lo};
 // Generic const-N Constant-Time Montgomery Arithmetic (N = 4 for P-256, N = 6 for P-384)
 // ---------------------------------------------------------------------------
 
-/// Constant-time `a >= b` for little-endian `N`-limb integers (const-compatible).
+/// Compare public curve constants during Montgomery parameter generation.
 const fn ge_const<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
     let mut i = N;
     while i > 0 {
@@ -101,7 +101,7 @@ impl<const N: usize> MontParams<N> {
     }
 
     #[inline]
-    fn ct_cond_sub(&self, a: [u64; N], extra_carry: u64) -> [u64; N] {
+    fn ct_cond_sub(&self, a: &[u64; N], extra_carry: u64) -> [u64; N] {
         let mut diff = [0u64; N];
         let mut borrow = 0u64;
         let mut i = 0usize;
@@ -119,6 +119,7 @@ impl<const N: usize> MontParams<N> {
             out[j] = sub_mask.select_u64(diff[j], a[j]);
             j += 1;
         }
+        zeroize_u64(&mut diff);
         out
     }
 
@@ -134,7 +135,9 @@ impl<const N: usize> MontParams<N> {
             carry = u128_hi(total);
             i += 1;
         }
-        self.ct_cond_sub(sum, carry)
+        let reduced = self.ct_cond_sub(&sum, carry);
+        zeroize_u64(&mut sum);
+        reduced
     }
 
     /// Constant-time `(a - b) mod m` (inputs `< m`).
@@ -161,6 +164,7 @@ impl<const N: usize> MontParams<N> {
             carry = u128_hi(total);
             j += 1;
         }
+        zeroize_u64(&mut diff);
         out
     }
 
@@ -171,7 +175,7 @@ impl<const N: usize> MontParams<N> {
 
         let mut i = 0usize;
         while i < N {
-            // 1. t += a[i] * b
+            // Each multiply-add fits: (2^64 - 1)^2 + 2*(2^64 - 1) = 2^128 - 1.
             let ai = u128::from(a[i]);
             let mut carry = 0u64;
             let mut j = 0usize;
@@ -198,10 +202,14 @@ impl<const N: usize> MontParams<N> {
             }
             let hi_sum = u128::from(t_n) + u128::from(red_carry);
             t[N - 1] = u128_lo(hi_sum);
-            t_hi = t_n1.wrapping_add(u128_hi(hi_sum));
+            // Both summands are single carry bits. For reduced inputs the
+            // next accumulator is < b + m <= 2m, so one subtraction suffices.
+            t_hi = t_n1 + u128_hi(hi_sum);
             i += 1;
         }
-        self.ct_cond_sub(t, t_hi)
+        let reduced = self.ct_cond_sub(&t, t_hi);
+        zeroize_u64(&mut t);
+        reduced
     }
 
     #[inline]
@@ -232,8 +240,9 @@ impl<const N: usize> MontParams<N> {
             acc = self.mont_sq(acc);
             let limb = self.m_minus_2[bit >> 6];
             let b = Choice::from_u64_nz((limb >> (bit & 63)) & 1);
-            let mul = self.mont_mul(acc, a_mont);
+            let mut mul = self.mont_mul(acc, a_mont);
             acc = ct_select_limbs(b, mul, acc);
+            zeroize_u64(&mut mul);
         }
         acc
     }
@@ -251,9 +260,8 @@ impl<const N: usize> MontParams<N> {
         Choice::from_u64_nz(borrow)
     }
 
-    /// Reduce any `N`-limb integer `< 2^(64*N)` modulo `m` (at most 2 subtractions for P-256/P-384).
-    fn reduce_limbs(&self, mut x: [u64; N]) -> [u64; N] {
-        x = self.ct_cond_sub(x, 0);
+    /// Both curves' primes and orders have the high bit set, so x < 2m.
+    fn reduce_limbs(&self, x: &[u64; N]) -> [u64; N] {
         self.ct_cond_sub(x, 0)
     }
 }
@@ -300,8 +308,10 @@ fn limbs_from_be_slice<const N: usize>(bytes: &[u8]) -> Option<[u64; N]> {
     while i < N {
         let start = (N - 1 - i) * 8;
         let chunk = bytes.get(start..start + 8)?;
-        let arr: [u8; 8] = chunk.try_into().ok()?;
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(chunk);
         limbs[i] = u64::from_be_bytes(arr);
+        zeroize_bytes(&mut arr);
         i += 1;
     }
     Some(limbs)
@@ -335,6 +345,14 @@ struct Point<const N: usize> {
     x: [u64; N], // Montgomery form mod p
     y: [u64; N], // Montgomery form mod p
     z: [u64; N], // Montgomery form mod p
+}
+
+impl<const N: usize> Point<N> {
+    fn wipe(&mut self) {
+        zeroize_u64(&mut self.x);
+        zeroize_u64(&mut self.y);
+        zeroize_u64(&mut self.z);
+    }
 }
 
 impl<const N: usize> Curve<N> {
@@ -389,43 +407,52 @@ impl<const N: usize> Curve<N> {
 
     /// Complete prime-order projective addition (Renes–Costello–Batina 2015, `a = -3`).
     /// Branchless and valid for ALL inputs (`P == Q`, `P == -Q`, `P == O`, `Q == O`).
-    fn add(&self, p1: Point<N>, p2: Point<N>) -> Point<N> {
+    fn add(&self, mut p1: Point<N>, mut p2: Point<N>) -> Point<N> {
         let fp = &self.fp;
         let b3 = self.b3_mont();
 
-        let x_prod = fp.mont_mul(p1.x, p2.x);
-        let y_prod = fp.mont_mul(p1.y, p2.y);
-        let z_prod = fp.mont_mul(p1.z, p2.z);
+        let mut x_prod = fp.mont_mul(p1.x, p2.x);
+        let mut y_prod = fp.mont_mul(p1.y, p2.y);
+        let mut z_prod = fp.mont_mul(p1.z, p2.z);
 
-        let xy = fp.sub(
+        let mut xy = fp.sub(
             fp.mont_mul(fp.add(p1.x, p1.y), fp.add(p2.x, p2.y)),
             fp.add(x_prod, y_prod),
         );
-        let yz = fp.sub(
+        let mut yz = fp.sub(
             fp.mont_mul(fp.add(p1.y, p1.z), fp.add(p2.y, p2.z)),
             fp.add(y_prod, z_prod),
         );
-        let xz = fp.sub(
+        let mut xz = fp.sub(
             fp.mont_mul(fp.add(p1.x, p1.z), fp.add(p2.x, p2.z)),
             fp.add(x_prod, z_prod),
         );
 
-        let xz3 = fp.add(fp.add(xz, xz), xz);
-        let b3_z = fp.mont_mul(b3, z_prod);
-        let a_plus = fp.add(fp.sub(y_prod, xz3), b3_z);
-        let a_minus = fp.sub(fp.add(y_prod, xz3), b3_z);
+        let mut xz3 = fp.add(fp.add(xz, xz), xz);
+        let mut b3_z = fp.mont_mul(b3, z_prod);
+        let mut a_plus = fp.add(fp.sub(y_prod, xz3), b3_z);
+        let mut a_minus = fp.sub(fp.add(y_prod, xz3), b3_z);
 
-        let x3_term = fp.add(fp.add(x_prod, x_prod), x_prod);
-        let z3_term = fp.add(fp.add(z_prod, z_prod), z_prod);
-        let z9_term = fp.add(fp.add(z3_term, z3_term), z3_term);
-        let b3_xz = fp.mont_mul(b3, xz);
-        let b_term = fp.sub(fp.sub(b3_xz, x3_term), z9_term);
-        let c_term = fp.sub(x3_term, z3_term);
+        let mut x3_term = fp.add(fp.add(x_prod, x_prod), x_prod);
+        let mut z3_term = fp.add(fp.add(z_prod, z_prod), z_prod);
+        let mut z9_term = fp.add(fp.add(z3_term, z3_term), z3_term);
+        let mut b3_xz = fp.mont_mul(b3, xz);
+        let mut b_term = fp.sub(fp.sub(b3_xz, x3_term), z9_term);
+        let mut c_term = fp.sub(x3_term, z3_term);
 
         let x3 = fp.sub(fp.mont_mul(xy, a_minus), fp.mont_mul(yz, b_term));
         let y3 = fp.add(fp.mont_mul(a_plus, a_minus), fp.mont_mul(c_term, b_term));
         let z3 = fp.add(fp.mont_mul(yz, a_plus), fp.mont_mul(xy, c_term));
 
+        p1.wipe();
+        p2.wipe();
+        for scratch in [
+            &mut x_prod, &mut y_prod, &mut z_prod, &mut xy, &mut yz, &mut xz,
+            &mut xz3, &mut b3_z, &mut a_plus, &mut a_minus, &mut x3_term,
+            &mut z3_term, &mut z9_term, &mut b3_xz, &mut b_term, &mut c_term,
+        ] {
+            zeroize_u64(scratch);
+        }
         Point { x: x3, y: y3, z: z3 }
     }
 
@@ -446,8 +473,9 @@ impl<const N: usize> Curve<N> {
             bit -= 1;
             acc = self.add(acc, acc);
             let b = Choice::from_u64_nz((scalar[bit >> 6] >> (bit & 63)) & 1);
-            let added = self.add(acc, point);
+            let mut added = self.add(acc, point);
             acc = Self::ct_select_point(b, added, acc);
+            added.wipe();
         }
         acc
     }
@@ -474,13 +502,16 @@ impl<const N: usize> Curve<N> {
     }
 
     /// Convert non-identity projective point to affine `(x, y)` in standard integer limbs.
-    fn to_affine(&self, pt: Point<N>) -> Option<([u64; N], [u64; N])> {
+    fn to_affine(&self, mut pt: Point<N>) -> Option<([u64; N], [u64; N])> {
         if ct_is_zero_limbs(&pt.z).declassify_bool() {
+            pt.wipe();
             return None;
         }
-        let z_inv = self.fp.mont_inv(pt.z);
+        let mut z_inv = self.fp.mont_inv(pt.z);
         let x = self.fp.from_mont(self.fp.mont_mul(pt.x, z_inv));
         let y = self.fp.from_mont(self.fp.mont_mul(pt.y, z_inv));
+        zeroize_u64(&mut z_inv);
+        pt.wipe();
         Some((x, y))
     }
 
@@ -501,7 +532,7 @@ impl<const N: usize> Curve<N> {
 
     /// Validate that scalar `s` satisfies `1 <= s < n`.
     fn is_valid_scalar(&self, s: &[u64; N]) -> bool {
-        !ct_is_zero_limbs(s).declassify_bool() && self.fq.ct_lt_m(s).declassify_bool()
+        ct_is_zero_limbs(s).not().and(self.fq.ct_lt_m(s)).declassify_bool()
     }
 
     /// Verify an ASN.1 DER ECDSA signature `(r, s)` over pre-truncated/padded hash scalar `z`.
@@ -515,7 +546,7 @@ impl<const N: usize> Curve<N> {
         if !self.is_valid_scalar(&r) || !self.is_valid_scalar(&s) {
             return false;
         }
-        let z = self.fq.reduce_limbs(z_limbs);
+        let z = self.fq.reduce_limbs(&z_limbs);
         let z_m = self.fq.to_mont(z);
         let r_m = self.fq.to_mont(r);
         let s_m = self.fq.to_mont(s);
@@ -528,7 +559,7 @@ impl<const N: usize> Curve<N> {
         let Some((x_aff, _)) = self.to_affine(pt) else {
             return false;
         };
-        let v = self.fq.reduce_limbs(x_aff);
+        let v = self.fq.reduce_limbs(&x_aff);
         ct_eq_limbs(&v, &r).declassify_bool()
     }
 }
@@ -771,19 +802,24 @@ impl fmt::Display for InvalidEccInput {
 impl core::error::Error for InvalidEccInput {}
 
 impl<const N: usize> Curve<N> {
-    fn scalar_from_random<const B: usize>(&self, rand: &mut [u8; B]) -> [u8; B] {
-        let raw = limbs_from_be_slice(rand).unwrap_or([0; N]);
-        zeroize_bytes(rand);
-        // Reduce mod n; if 0, substitute 1.
-        let mut s = self.fq.reduce_limbs(raw);
-        let is_zero = ct_is_zero_limbs(&s);
-        if let Some(low) = s.first_mut() {
-            *low = is_zero.select_u64(1, *low);
+    fn scalar_from_random<const B: usize>(
+        &self,
+        rand: &mut [u8; B],
+        mac: impl Fn(&[u8], &[&[u8]]) -> [u8; B],
+    ) -> [u8; B] {
+        // The caller supplies only one seed. Expand rejected inputs with a
+        // domain-separated PRF instead of folding them onto small scalars.
+        loop {
+            let mut scalar = limbs_from_be_slice::<N>(rand).expect("curve scalar width");
+            let valid = self.is_valid_scalar(&scalar);
+            zeroize_u64(&mut scalar);
+            if valid {
+                let out = *rand;
+                zeroize_bytes(rand);
+                return out;
+            }
+            *rand = mac(rand, &[b"blaze-pqc ECDHE scalar retry"]);
         }
-        let mut out = [0u8; B];
-        limbs_to_be_bytes(&s, &mut out);
-        zeroize_u64(&mut s);
-        out
     }
 
     fn checked_mul(&self, scalar: &[u8], peer: Option<&[u8]>) -> Result<Point<N>, InvalidEccInput> {
@@ -810,8 +846,10 @@ impl<const N: usize> Curve<N> {
     }
 
     fn ecdh<const B: usize>(&self, scalar: &[u8; B], peer_pub: &[u8]) -> Result<[u8; B], InvalidEccInput> {
-        let shared = self.checked_mul(scalar, Some(peer_pub))?;
-        let (mut x, mut y) = self.to_affine(shared).ok_or(InvalidEccInput)?;
+        let mut shared = self.checked_mul(scalar, Some(peer_pub))?;
+        let affine = self.to_affine(shared);
+        shared.wipe();
+        let (mut x, mut y) = affine.ok_or(InvalidEccInput)?;
         let mut out = [0u8; B];
         limbs_to_be_bytes(&x, &mut out);
         zeroize_u64(&mut x);
@@ -823,13 +861,13 @@ impl<const N: usize> Curve<N> {
 /// Derive a valid P-256 ephemeral scalar in `[1, n-1]` from 32 uniform random bytes.
 #[must_use]
 pub fn p256_scalar_from_random(mut rand: [u8; 32]) -> [u8; 32] {
-    P256.scalar_from_random(&mut rand)
+    P256.scalar_from_random(&mut rand, hmac_sha256_parts)
 }
 
 /// Derive a valid P-384 ephemeral scalar in `[1, n-1]` from 48 uniform random bytes.
 #[must_use]
 pub fn p384_scalar_from_random(mut rand: [u8; 48]) -> [u8; 48] {
-    P384.scalar_from_random(&mut rand)
+    P384.scalar_from_random(&mut rand, hmac_sha384_parts)
 }
 
 /// Compute the 65-byte uncompressed SEC1 P-256 public key for `scalar` (`1 <= scalar < n`).
@@ -899,82 +937,86 @@ pub fn p384_verify_ecdsa_sha256(public_key: &[u8], message: &[u8], sig_der: &[u8
 // ---------------------------------------------------------------------------
 
 impl<const N: usize> Curve<N> {
-    /// RFC 6979 §3.2 for curves whose order and HMAC tag both occupy B bytes.
-    fn rfc6979_k<const B: usize>(
+    fn sign_candidate(
         &self,
-        priv_be: &[u8; B],
-        h1_reduced_be: &[u8; B],
-        extra_attempt: u32,
-        mac: &impl Fn(&[u8], &[&[u8]]) -> [u8; B],
-    ) -> [u64; N] {
-        let mut v = [0x01u8; B];
-        let mut k = [0x00u8; B];
-
-        k = mac(&k, &[&v, &[0x00], priv_be, h1_reduced_be]);
-        v = mac(&k, &[&v]);
-        k = mac(&k, &[&v, &[0x01], priv_be, h1_reduced_be]);
-        v = mac(&k, &[&v]);
-
-        let mut skips = extra_attempt;
-        loop {
-            v = mac(&k, &[&v]);
-            let candidate = limbs_from_be_slice::<N>(&v).unwrap_or([0; N]);
-            if self.is_valid_scalar(&candidate) {
-                if skips == 0 {
-                    zeroize_bytes(&mut v);
-                    zeroize_bytes(&mut k);
-                    return candidate;
-                }
-                skips -= 1;
-            }
-            k = mac(&k, &[&v, &[0x00]]);
-            v = mac(&k, &[&v]);
+        nonce: &[u64; N],
+        d_m: &[u64; N],
+        z_m: &[u64; N],
+    ) -> Option<([u8; 104], usize)> {
+        if !self.is_valid_scalar(nonce) {
+            return None;
         }
+        let mut point = self.scalar_mul_ct(nonce, self.generator());
+        let affine = self.to_affine(point);
+        point.wipe();
+        let (mut x, mut y) = affine?;
+        let mut r = self.fq.reduce_limbs(&x);
+        zeroize_u64(&mut x);
+        zeroize_u64(&mut y);
+
+        let mut k_m = self.fq.to_mont(*nonce);
+        let mut inv = self.fq.mont_inv(k_m);
+        zeroize_u64(&mut k_m);
+        let mut rd = self.fq.mont_mul(self.fq.to_mont(r), *d_m);
+        let mut numerator = self.fq.add(*z_m, rd);
+        zeroize_u64(&mut rd);
+        let mut s_m = self.fq.mont_mul(inv, numerator);
+        zeroize_u64(&mut inv);
+        zeroize_u64(&mut numerator);
+        let mut s = self.fq.from_mont(s_m);
+        zeroize_u64(&mut s_m);
+
+        let signature = if ct_is_zero_limbs(&r).or(ct_is_zero_limbs(&s)).declassify_bool() {
+            None
+        } else {
+            let mut out = [0u8; 104];
+            let len = encode_ecdsa_der_sig(&r, &s, &mut out);
+            Some((out, len))
+        };
+        zeroize_u64(&mut r);
+        zeroize_u64(&mut s);
+        signature
     }
 
+    /// RFC 6979 §3.2 for curves whose order and HMAC tag both occupy B bytes.
     fn sign_digest<const B: usize>(
         &self,
         scalar: &[u64; N],
         scalar_be: &[u8; B],
-        digest: [u8; B],
+        mut digest: [u8; B],
         mac: impl Fn(&[u8], &[&[u8]]) -> [u8; B],
     ) -> ([u8; 104], usize) {
-        let z_raw = limbs_from_be_slice::<N>(&digest).unwrap_or([0; N]);
-        let z = self.fq.reduce_limbs(z_raw);
-        let mut z_be = [0u8; B];
-        limbs_to_be_bytes(&z, &mut z_be);
+        let mut raw = limbs_from_be_slice::<N>(&digest).expect("curve digest width");
+        let mut z = self.fq.reduce_limbs(&raw);
+        zeroize_u64(&mut raw);
+        limbs_to_be_bytes(&z, &mut digest);
+        let mut d_m = self.fq.to_mont(*scalar);
+        let mut z_m = self.fq.to_mont(z);
+        zeroize_u64(&mut z);
 
-        let d_m = self.fq.to_mont(*scalar);
-        let z_m = self.fq.to_mont(z);
+        let mut v = [0x01u8; B];
+        let mut k = [0x00u8; B];
+        k = mac(&k, &[&v, &[0x00], scalar_be, &digest]);
+        v = mac(&k, &[&v]);
+        k = mac(&k, &[&v, &[0x01], scalar_be, &digest]);
+        v = mac(&k, &[&v]);
+        zeroize_bytes(&mut digest);
 
-        let mut attempt = 0u32;
         loop {
-            let mut k = self.rfc6979_k(scalar_be, &z_be, attempt, &mac);
-            attempt = attempt.wrapping_add(1);
-
-            let r_pt = self.scalar_mul_ct(&k, self.generator());
-            let Some((x_aff, _)) = self.to_affine(r_pt) else {
-                zeroize_u64(&mut k);
-                continue;
-            };
-            let r = self.fq.reduce_limbs(x_aff);
-            if ct_is_zero_limbs(&r).declassify_bool() {
-                zeroize_u64(&mut k);
-                continue;
+            v = mac(&k, &[&v]);
+            let mut nonce = limbs_from_be_slice::<N>(&v).expect("curve nonce width");
+            let signature = self.sign_candidate(&nonce, &d_m, &z_m);
+            zeroize_u64(&mut nonce);
+            if let Some(result) = signature {
+                zeroize_bytes(&mut v);
+                zeroize_bytes(&mut k);
+                zeroize_u64(&mut d_m);
+                zeroize_u64(&mut z_m);
+                return result;
             }
-            let k_m = self.fq.to_mont(k);
-            zeroize_u64(&mut k);
-            let k_inv_m = self.fq.mont_inv(k_m);
-            let r_m = self.fq.to_mont(r);
-            let rd_m = self.fq.mont_mul(r_m, d_m);
-            let z_plus_rd = self.fq.add(z_m, rd_m);
-            let s = self.fq.from_mont(self.fq.mont_mul(k_inv_m, z_plus_rd));
-            if ct_is_zero_limbs(&s).declassify_bool() {
-                continue;
-            }
-            let mut out = [0u8; 104];
-            let len = encode_ecdsa_der_sig(&r, &s, &mut out);
-            return (out, len);
+            // §3.2.h.3 advances the current state for every rejected nonce.
+            k = mac(&k, &[&v, &[0x00]]);
+            v = mac(&k, &[&v]);
         }
     }
 }
@@ -1002,8 +1044,10 @@ macro_rules! signing_key {
             pub fn from_scalar_be(bytes: &[u8; $bytes]) -> Result<Self, InvalidEccInput> {
                 // Public-key derivation checks the scalar range before multiplication.
                 let public_key = $curve.public_key::<$public>(bytes)?;
-                let scalar = limbs_from_be_slice::<$limbs>(bytes).ok_or(InvalidEccInput)?;
-                Ok(Self { scalar, scalar_be: *bytes, public_key })
+                let mut scalar = limbs_from_be_slice::<$limbs>(bytes).ok_or(InvalidEccInput)?;
+                let key = Self { scalar, scalar_be: *bytes, public_key };
+                zeroize_u64(&mut scalar);
+                Ok(key)
             }
 
             /// Parse a SEC1 DER `ECPrivateKey`.
@@ -1012,7 +1056,7 @@ macro_rules! signing_key {
                     .ok_or(InvalidEccInput)?;
                 let key = Self::from_scalar_be(raw)?;
                 if let Some(point) = embedded {
-                    if !crate::ct_eq(point, &key.public_key) {
+                    if !crate::ct::ct_eq_bytes(point, &key.public_key).declassify_bool() {
                         return Err(InvalidEccInput);
                     }
                 }
@@ -1057,8 +1101,7 @@ impl P256SigningKey {
     /// Sign `message` with ECDSA P-256 / SHA-256 (RFC 6979), returning `(der_bytes, len)`.
     #[must_use]
     pub fn sign_sha256_der(&self, message: &[u8]) -> ([u8; 104], usize) {
-        let digest = blaze_sha256::digest(message);
-        P256.sign_digest(&self.scalar, &self.scalar_be, digest, hmac_sha256_parts)
+        P256.sign_digest(&self.scalar, &self.scalar_be, blaze_sha256::digest(message), hmac_sha256_parts)
     }
 }
 
@@ -1066,8 +1109,7 @@ impl P384SigningKey {
     /// Sign `message` with ECDSA P-384 / SHA-384 (RFC 6979), returning `(der_bytes, len)`.
     #[must_use]
     pub fn sign_sha384_der(&self, message: &[u8]) -> ([u8; 104], usize) {
-        let digest = sha512::hash_384(message);
-        P384.sign_digest(&self.scalar, &self.scalar_be, digest, hmac_sha384_parts)
+        P384.sign_digest(&self.scalar, &self.scalar_be, sha512::hash_384(message), hmac_sha384_parts)
     }
 }
 
@@ -1075,6 +1117,33 @@ impl P384SigningKey {
 mod tests {
     use super::*;
     use crate::decode_hex;
+
+    #[test]
+    fn scalar_and_coordinate_boundaries() {
+        let mut order = [0u8; 32];
+        limbs_to_be_bytes(&P256.fq.m, &mut order);
+        assert_eq!(p256_public_key(&order), Err(InvalidEccInput));
+        assert_eq!(p256_public_key(&[0; 32]), Err(InvalidEccInput));
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        assert_eq!(p256_scalar_from_random(one), one);
+        for seed in [order, [0; 32]] {
+            let sampled = p256_scalar_from_random(seed);
+            assert_ne!(sampled, one);
+            assert!(p256_public_key(&sampled).is_ok());
+        }
+        let mut point = p256_public_key(&one).expect("generator");
+        limbs_to_be_bytes(&P256.fp.m, &mut point[1..33]);
+        assert_eq!(p256_ecdh(&one, &point), Err(InvalidEccInput));
+
+        let mut order384 = [0u8; 48];
+        limbs_to_be_bytes(&P384.fq.m, &mut order384);
+        assert_eq!(p384_public_key(&order384), Err(InvalidEccInput));
+        let scalar = p384_scalar_from_random(order384);
+        let mut point384 = p384_public_key(&scalar).expect("valid resampled scalar");
+        limbs_to_be_bytes(&P384.fp.m, &mut point384[49..]);
+        assert_eq!(p384_ecdh(&scalar, &point384), Err(InvalidEccInput));
+    }
 
     #[test]
     fn sec1_requires_fixed_width_and_matching_public_key() {

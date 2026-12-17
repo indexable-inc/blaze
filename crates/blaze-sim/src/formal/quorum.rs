@@ -678,7 +678,7 @@ impl QuorumSystem {
             while wj < writes.len() {
                 let w2 = writes[wj];
                 let overlap = w1.intersect(w2).len();
-                if overlap < required {
+                if overlap <= max_byzantine {
                     return Err(ByzantineQuorumViolation::InsufficientWriteWriteOverlap {
                         w1_index: wi,
                         w2_index: wj,
@@ -700,7 +700,7 @@ impl QuorumSystem {
             while ri < reads.len() {
                 let r = reads[ri];
                 let overlap = w.intersect(r).len();
-                if overlap < required {
+                if overlap <= max_byzantine {
                     return Err(ByzantineQuorumViolation::InsufficientWriteReadOverlap {
                         w_index: wi2,
                         r_index: ri,
@@ -790,8 +790,8 @@ fn generate_k_subsets(
         let mut found = false;
         while pos > 0 {
             pos -= 1;
-            let limit = n - (k - u8::try_from(pos).unwrap_or(k));
-            if combo[pos] < limit {
+            let limit = usize::from(n - k) + pos;
+            if usize::from(combo[pos]) < limit {
                 combo[pos] += 1;
                 let mut fill = pos + 1;
                 while fill < k_usize {

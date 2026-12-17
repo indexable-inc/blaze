@@ -81,10 +81,10 @@ impl Drop for Access {
             let me = rt.current();
             let (reads, writes) = &mut rt.cell_mut(self.obj).active[me];
             if self.write {
-                *writes -= 1;
+                *writes = writes.checked_sub(1).expect("blaze-check: unmatched cell write");
                 rt.cell_write(self.obj, self.at)
             } else {
-                *reads -= 1;
+                *reads = reads.checked_sub(1).expect("blaze-check: unmatched cell read");
                 rt.cell_read(self.obj, self.at)
             }
         });
@@ -107,13 +107,16 @@ impl<T: ?Sized> UnsafeCell<T> {
                     ));
                 }
             }
-            if write {
+            let count = if write {
                 rt.cell_write(obj, at)?;
-                rt.cell_mut(obj).active[me].1 += 1;
+                &mut rt.cell_mut(obj).active[me].1
             } else {
                 rt.cell_read(obj, at)?;
-                rt.cell_mut(obj).active[me].0 += 1;
-            }
+                &mut rt.cell_mut(obj).active[me].0
+            };
+            *count = count.checked_add(1).ok_or_else(|| {
+                format!("blaze-check: cell callback count exhausted at {at} by thread {me}")
+            })?;
             Ok(Access { obj, at, write })
         })?;
         match checked {

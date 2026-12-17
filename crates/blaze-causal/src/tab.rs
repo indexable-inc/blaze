@@ -3,6 +3,9 @@
 //! Each helper builds a structured [`blaze_data::Value`] shaped for automatic homogeneous
 //! columnar table compression (`[[col1 col2 ...]; [row1] ...]`), minimizing token count while
 //! staying 100% losslessly parseable by `blaze_tab::read`.
+//!
+//! Invalid requests produce an error document with `error` and `certified = false` only.
+//! The renderers' `WriteError` describes serialization errors, not request validity.
 
 use core::alloc::Allocator;
 
@@ -13,7 +16,7 @@ use blaze_own::{Alloc, String, Vec};
 use blaze_tab::{KeyOrder, Limits, Style, TableMode, WriteError, WriteOptions};
 
 use crate::graph::CausalGraph;
-use crate::model::{CausalMeta, StageCutoffStats};
+use crate::model::{CAUSAL_SCHEMA, CausalMeta, StageCutoffStats};
 
 /// Default row cap for top-roots and overbroad-cells tables inside [`render_summary_tab`].
 pub const DEFAULT_SUMMARY_TOP: usize = 10;
@@ -33,6 +36,13 @@ fn text<'a>(value: &str) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
     Value::Text(String::from_str_in(value, alloc))
 }
 
+fn report_error<'a>(reason: &str) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
+    let mut map = Map::with_capacity_in(2, alloc);
+    map.insert(key("error"), text(reason));
+    map.insert(key("certified"), Value::Bool(false));
+    Value::Map(map)
+}
+
 fn u64_val<'a>(value: u64) -> Value<Alloc<'a>> {
     Value::Int(DataInt::from_u64(value))
 }
@@ -49,14 +59,12 @@ fn digest_val<'a>(digest: u64) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
 
 /// Computes `numerator / denominator` as a percentage rounded to one decimal place without `as`.
 fn pct_tenths(numerator: u32, denominator: u32) -> f64 {
-    if denominator == 0 {
-        return 0.0;
-    }
+    // Callers emit only nonempty groups; counts are subsets of the group.
+    assert!(denominator != 0 && numerator <= denominator);
     let num = u64::from(numerator);
     let den = u64::from(denominator);
-    let tenths = num.saturating_mul(1000).saturating_add(den / 2) / den;
-    let clamped = tenths.min(1000).narrow_or_stop::<u16>();
-    f64::from(clamped) / 10.0
+    let tenths = (num * 1000 + den / 2) / den;
+    f64::from(tenths.narrow_or_stop::<u16>()) / 10.0
 }
 
 fn stage_cutoffs_value<'a>(stats: &[StageCutoffStats]) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
@@ -105,6 +113,9 @@ pub fn top_roots_to_value<'a, A: Allocator + Copy>(
     graph: &CausalGraph<A>,
     limit: usize,
 ) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
+    if !graph.is_valid() {
+        return report_error("invalid causal forest");
+    }
     let roots = graph.top_roots(limit);
     let mut list = Vec::with_capacity_in(roots.len(), alloc);
     for root in roots.iter() {
@@ -140,6 +151,9 @@ pub fn wasted_to_value<'a, A: Allocator + Copy>(
     graph: &CausalGraph<A>,
     limit: usize,
 ) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
+    if !graph.is_valid() {
+        return report_error("invalid causal forest");
+    }
     let stages = graph.stage_cutoffs();
     let mut map = Map::with_capacity_in(2, alloc);
     map.insert(key("stages"), stage_cutoffs_value(&stages));
@@ -162,7 +176,13 @@ pub fn path_to_value<'a, A: Allocator + Copy>(
     graph: &CausalGraph<A>,
     task_idx: u32,
 ) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
+    if !graph.is_valid() {
+        return report_error("invalid causal forest");
+    }
     let hops = graph.shortest_path_to(task_idx);
+    if hops.is_empty() {
+        return report_error("no rooted path for requested task index");
+    }
     let mut list = Vec::with_capacity_in(hops.len(), alloc);
     for hop in hops.iter() {
         let mut row = Map::with_capacity_in(12, alloc);
@@ -200,6 +220,16 @@ pub fn summary_to_value<'a, A: Allocator + Copy>(
     meta: &CausalMeta,
     top_limit: usize,
 ) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
+    if !graph.is_valid() {
+        return report_error("invalid causal forest");
+    }
+    if meta.schema != CAUSAL_SCHEMA {
+        return report_error("unsupported causal schema");
+    }
+    if graph.len() > meta.total_tasks.widen_to::<usize>() {
+        return report_error("causal row count exceeds total_tasks");
+    }
+    // A valid forest bounds both the row count and the sum of all durations.
     let mut root_count = 0u32;
     let mut identical_count = 0u32;
     let mut failed_count = 0u32;
@@ -208,16 +238,16 @@ pub fn summary_to_value<'a, A: Allocator + Copy>(
 
     for (index, row) in graph.rows().iter().enumerate() {
         if row.is_root_at(index) {
-            root_count = root_count.saturating_add(1);
+            root_count += 1;
         }
         if row.identical {
-            identical_count = identical_count.saturating_add(1);
-            wasted_dur_ns = wasted_dur_ns.saturating_add(row.dur_ns);
+            identical_count += 1;
+            wasted_dur_ns += row.dur_ns;
         }
         if row.failed {
-            failed_count = failed_count.saturating_add(1);
+            failed_count += 1;
         }
-        total_dur_ns = total_dur_ns.saturating_add(row.dur_ns);
+        total_dur_ns += row.dur_ns;
     }
 
     let stages = graph.stage_cutoffs();

@@ -16,22 +16,22 @@
 //!     `GF(2^12)` elements instead of Benes network control bits for clean, auditable,
 //!     zero-`unsafe` `#![no_std]` decoding while keeping the `mceliece348864` public key `T`,
 //!     96-byte ciphertext `C`, and binary Goppa security properties intact.
+//!     Key generation, sampling domains and the zero-padded rejection secret are Blaze-specific.
 //! - **Stack safety**: keygen operates in a caller-owned [`KeygenScratch`] and writes the 261 KiB
 //!   public key directly into `&mut [u8; MCELIECE_348864_PK_LEN]`; neither keygen, encapsulation,
 //!   nor decapsulation places the public key or parity-check matrix on the stack.
 //! - **Constant-time operations**: `GF(2^12)` multiplication/squaring/inversion, Bitonic support
-//!   sorting, Gaussian elimination, Berlekamp-Massey, Chien search, weight/syndrome verification,
+//!   sorting, Berlekamp-Massey, Chien search, weight/syndrome verification,
 //!   and implicit rejection execute without secret-dependent branches or secret-indexed memory
-//!   lookups.
+//!   lookups. Key generation and fixed-weight sampling can retry.
 //! - **Hygiene**: secret keys and keygen scratch wipe their backing storage on `Drop`, secret keys
 //!   redact themselves in `Debug`, and every randomness input is passed explicitly.
 
 use core::fmt;
 
-use crate::ct::{zeroize_u16, zeroize_u64};
+use crate::ct::{Choice, zeroize_bytes, zeroize_u16, zeroize_u64};
 use crate::ml_kem::SharedSecret;
 use crate::sha3::{Shake256, shake256_parts};
-use crate::zeroize_bytes;
 
 /// Code length `n` in bits (`mceliece348864`).
 pub const MCELIECE_348864_N: usize = 3488;
@@ -93,6 +93,8 @@ const MAX_KEYGEN_ATTEMPTS: u32 = 1024;
 pub enum McElieceError {
     /// Byte slice length did not match the fixed wire size.
     InvalidLength { expected: usize, got: usize },
+    /// A serialized Goppa coefficient or support element had nonzero padding bits.
+    InvalidSecretKey,
     /// Deterministic keygen exhausted its bounded retry budget without finding an invertible matrix.
     KeygenExhausted,
 }
@@ -104,6 +106,9 @@ impl fmt::Display for McElieceError {
                 f,
                 "blaze-pqc::mceliece: invalid byte length (expected {expected}, got {got})"
             ),
+            McElieceError::InvalidSecretKey => {
+                f.write_str("blaze-pqc::mceliece: non-canonical secret key field element")
+            }
             McElieceError::KeygenExhausted => {
                 f.write_str("blaze-pqc::mceliece: keygen exhausted retry bound")
             }
@@ -179,7 +184,31 @@ impl McEliece348864SecretKey {
         Self { bytes: [0u8; MCELIECE_348864_SK_LEN] }
     }
 
-    wire_codec!(MCELIECE_348864_SK_LEN, McElieceError);
+    /// Check the expanded key's length and 12-bit field encodings. This does not
+    /// establish that the support is distinct or that the polynomial is irreducible.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, McElieceError> {
+        let bytes: &[u8; MCELIECE_348864_SK_LEN] =
+            bytes.try_into().map_err(|_| McElieceError::InvalidLength {
+                expected: MCELIECE_348864_SK_LEN,
+                got: bytes.len(),
+            })?;
+        // Only g and alpha contain little-endian GF(2^12) elements. The seed is unrestricted.
+        let mut high = 0u8;
+        for &byte in bytes.iter().skip(SK_G_OFFSET + 1).step_by(2) {
+            high |= byte;
+        }
+        if Choice::from_u8_nz(high & 0xf0).declassify_bool() {
+            return Err(McElieceError::InvalidSecretKey);
+        }
+        Ok(Self { bytes: *bytes })
+    }
+
+    /// Borrow the expanded secret key encoding.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; MCELIECE_348864_SK_LEN] {
+        &self.bytes
+    }
 }
 
 impl Default for McEliece348864SecretKey {
@@ -191,8 +220,14 @@ impl Default for McEliece348864SecretKey {
 redacted_debug!(McEliece348864SecretKey, wipe bytes);
 
 /// Classic McEliece `mceliece348864` ciphertext (`96` bytes — the 768-bit syndrome `C = H * e`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Eq, Debug)]
 pub struct McEliece348864Ciphertext([u8; MCELIECE_348864_CT_LEN]);
+
+impl PartialEq for McEliece348864Ciphertext {
+    fn eq(&self, other: &Self) -> bool {
+        crate::ct_eq(&self.0, &other.0)
+    }
+}
 
 impl McEliece348864Ciphertext {
     /// Decode a 96-byte `mceliece348864` ciphertext.
@@ -248,14 +283,6 @@ fn ct_le_mask_u16(a: u16, b: u16) -> u16 {
 fn ct_eq_mask_usize(a: usize, b: usize) -> u64 {
     let diff = core::hint::black_box(a ^ b);
     let (_, borrow) = 0usize.overflowing_sub(diff);
-    core::hint::black_box(u64::from(borrow).wrapping_sub(1))
-}
-
-/// Constant-time mask: `!0u64` if `a == b`, else `0u64`.
-#[inline]
-fn ct_eq_mask_u64(a: u64, b: u64) -> u64 {
-    let diff = core::hint::black_box(a ^ b);
-    let (_, borrow) = 0u64.overflowing_sub(diff);
     core::hint::black_box(u64::from(borrow).wrapping_sub(1))
 }
 
@@ -386,6 +413,7 @@ fn ext_mul(
     if let Some(low) = prod.get(..MCELIECE_348864_T) {
         out.copy_from_slice(low);
     }
+    zeroize_u16(&mut prod);
     out
 }
 
@@ -484,11 +512,11 @@ fn eval_poly(coeffs: &[u16], x: u16, mut acc: u16) -> u16 {
 }
 
 fn gf_elements(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
-    bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair) & GF_MASK)
+    bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]) & GF_MASK)
 }
 
 // ---------------------------------------------------------------------------
-// Constant-time Bitonic sort (N = 4096) and binary Gaussian elimination
+// Bitonic sort (N = 4096) and binary Gaussian elimination
 // ---------------------------------------------------------------------------
 
 /// Constant-time Bitonic sort of `4096` `u64` values in ascending order.
@@ -697,13 +725,13 @@ pub fn keygen_into(
         bitonic_sort_4096(&mut scratch.perm);
 
         // Reject if any two sort keys collided (guarantees exact uniformity).
-        let mut collision_mask = 0u64;
+        let mut collision = Choice::FALSE;
         for pair in scratch.perm.windows(2) {
             let a = pair.first().copied().unwrap_or(0) >> GF_BITS;
             let b = pair.get(1).copied().unwrap_or(0) >> GF_BITS;
-            collision_mask |= ct_eq_mask_u64(a, b);
+            collision = collision.or(Choice::from_u64_eq(a, b));
         }
-        if collision_mask != 0 {
+        if collision.declassify_bool() {
             continue;
         }
 
@@ -745,10 +773,8 @@ pub fn keygen_into(
             .iter()
             .zip(pk_out.chunks_exact_mut(PK_ROW_BYTES))
         {
-            if let (Some((pk_head, pk_tail)), Some(t_words)) = (
-                pk_row.split_at_mut_checked(T_FULL_WORDS * 8),
-                mat_row.get(LEFT_WORDS..(LEFT_WORDS + T_FULL_WORDS)),
-            ) {
+            let (pk_head, pk_tail) = pk_row.split_at_mut(T_FULL_WORDS * 8);
+            if let Some(t_words) = mat_row.get(LEFT_WORDS..(LEFT_WORDS + T_FULL_WORDS)) {
                 for (dst, &w) in pk_head.chunks_exact_mut(8).zip(t_words.iter()) {
                     dst.copy_from_slice(&w.to_le_bytes());
                 }
@@ -813,13 +839,11 @@ fn sample_fixed_weight_positions(rand: &[u8; MCELIECE_348864_SEED_LEN]) -> [u16;
         if usize::from(cand) >= MCELIECE_348864_N {
             continue;
         }
-        let mut dup_mask = 0u16;
-        if let Some(chosen) = pos.get(..count) {
-            for &prev in chosen {
-                dup_mask |= ct_zero_mask_u16(prev ^ cand);
-            }
+        let mut duplicate = Choice::FALSE;
+        for &prev in pos.iter().take(count) {
+            duplicate = duplicate.or(Choice::from_u16_eq(prev, cand));
         }
-        if dup_mask != 0 {
+        if duplicate.declassify_bool() {
             continue;
         }
         if let Some(slot) = pos.get_mut(count) {
@@ -858,16 +882,10 @@ pub fn encapsulate(
 
     // Serialize `e` to 436 bytes (54 full u64 words + low 4 bytes of word 54).
     let mut e_bytes = [0u8; E_BYTES];
-    if let Some((full_bytes, tail_bytes)) = e_bytes.split_at_mut_checked((ROW_WORDS - 1) * 8) {
-        for (dst, &w) in full_bytes.chunks_exact_mut(8).zip(e_words.iter()) {
-            dst.copy_from_slice(&w.to_le_bytes());
-        }
-        if let Some(&last_word) = e_words.get(ROW_WORDS - 1) {
-            let last_le = last_word.to_le_bytes();
-            if let Some(low4) = last_le.get(..4) {
-                tail_bytes.copy_from_slice(low4);
-            }
-        }
+    for (dst, &word) in e_bytes.chunks_mut(8).zip(e_words.iter()) {
+        let mut bytes = word.to_le_bytes();
+        dst.copy_from_slice(&bytes[..dst.len()]);
+        zeroize_bytes(&mut bytes);
     }
 
     // Compute syndrome C = [I_768 | T] * e (96 bytes).
@@ -883,14 +901,13 @@ pub fn encapsulate(
     let mut ct = [0u8; MCELIECE_348864_CT_LEN];
     for (r, pk_row) in pk.chunks_exact(PK_ROW_BYTES).enumerate() {
         let mut acc = 0u64;
-        if let Some((head, tail)) = pk_row.split_at_checked(T_FULL_WORDS * 8) {
-            for (chunk, &ew) in head.chunks_exact(8).zip(e_tail_full.iter()) {
-                let bytes: [u8; 8] = chunk.try_into().unwrap_or([0u8; 8]);
-                acc ^= u64::from_le_bytes(bytes) & ew;
-            }
-            let tail_arr: [u8; 4] = tail.try_into().unwrap_or([0u8; 4]);
-            acc ^= u64::from(u32::from_le_bytes(tail_arr)) & e_tail_last;
+        let (head, tail) = pk_row.split_at(T_FULL_WORDS * 8);
+        for (chunk, &ew) in head.chunks_exact(8).zip(e_tail_full.iter()) {
+            let bytes: [u8; 8] = chunk.try_into().unwrap_or([0u8; 8]);
+            acc ^= u64::from_le_bytes(bytes) & ew;
         }
+        let tail_arr: [u8; 4] = tail.try_into().unwrap_or([0u8; 4]);
+        acc ^= u64::from(u32::from_le_bytes(tail_arr)) & e_tail_last;
         let t_bit = (acc.count_ones() & 1).to_le_bytes()[0];
         let e0_word = e_words.get(r >> 6).copied().unwrap_or(0);
         let e0_bit = ((e0_word >> (r & 63)) & 1).to_le_bytes()[0];
@@ -913,7 +930,7 @@ pub fn encapsulate(
 fn decapsulate_inner(
     sk: &McEliece348864SecretKey,
     ct: &McEliece348864Ciphertext,
-    skip_validation: bool,
+    _skip_validation: bool,
 ) -> SharedSecret {
     let s_secret = sk.bytes.get(..SK_S_LEN).unwrap_or(&[]);
     let g_bytes = sk.bytes.get(SK_G_OFFSET..SK_ALPHA_OFFSET).unwrap_or(&[]);
@@ -979,15 +996,12 @@ fn decapsulate_inner(
     for &d in &delta {
         delta_or |= core::hint::black_box(d);
     }
-    let syndrome_ok = ct_zero_mask_u16(delta_or);
-    let weight_ok = ct_zero_mask_u16(usize_low_u16(weight ^ MCELIECE_348864_T));
-    let valid_mask_u16 = if skip_validation {
-        0xffff
-    } else {
-        core::hint::black_box(weight_ok & syndrome_ok)
-    };
-    let valid_mask_u8 = core::hint::black_box(valid_mask_u16.to_le_bytes()[0]); // 0xFF or 0x00
-    let prefix = valid_mask_u8 & 1; // 0x01 if valid else 0x00
+    let syndrome_ok = Choice::from_u16_eq(delta_or, 0);
+    let weight_ok = Choice::from_u16_eq(usize_low_u16(weight), usize_low_u16(MCELIECE_348864_T));
+    let valid = weight_ok.and(syndrome_ok);
+    #[cfg(test)]
+    let valid = if _skip_validation { Choice::TRUE } else { valid };
+    let prefix = valid.select_u8(1, 0);
 
     // 5. Constant-time implicit rejection: always absorb 1 + 436 + 96 = 533 bytes into SHAKE256.
     //    When valid:  SHAKE256(0x01 || e' (436 B) || C (96 B))
@@ -999,7 +1013,7 @@ fn decapsulate_inner(
         } else {
             0
         };
-        *dst = (eb & valid_mask_u8) | (sb & !valid_mask_u8);
+        *dst = valid.select_u8(eb, sb);
     }
 
     let mut ss = shake256_parts(&[&[prefix], &payload, &ct.0]);
@@ -1151,6 +1165,14 @@ mod tests {
 
         // Secret key serialization round-trip and length error checks.
         let sk_rt = McEliece348864SecretKey::from_bytes(sk.as_bytes()).expect("valid sk bytes");
+        for offset in [super::SK_G_OFFSET + 1, MCELIECE_348864_SK_LEN - 1] {
+            let mut malformed = *sk.as_bytes();
+            malformed[offset] |= 0x10;
+            assert_eq!(
+                McEliece348864SecretKey::from_bytes(&malformed).err(),
+                Some(McElieceError::InvalidSecretKey)
+            );
+        }
         assert_eq!(
             McEliece348864SecretKey::from_bytes(&[0u8; 16]).err(),
             Some(McElieceError::InvalidLength { expected: MCELIECE_348864_SK_LEN, got: 16 })

@@ -16,6 +16,16 @@
         "crates/blaze-qtt/src/termination.rs",
         "crates/blaze-qtt/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H198",
+      "summary": "Reject incomplete QTT programs, inconsistent call layouts, invalid evaluator inputs and incomplete proof evidence.",
+      "mechanism": "Retain QTT capacity failures and rejected termination graph insertions so truncated inputs cannot pass. Check parameter multiplicities across calls, evaluator bindings and arithmetic, and ghost byte totals. Reject truncated counterexamples, propagate unknown operands and solver exhaustion through compound predicates and temporary measure queries, and require natural-number guards on weak as well as strict recursive comparisons. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-qtt/src/qtt.rs",
+        "crates/blaze-qtt/src/refine.rs",
+        "crates/blaze-qtt/src/termination.rs"
+      ]
     }
   ],
   "open": [],

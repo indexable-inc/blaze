@@ -5,9 +5,8 @@
 
 use core::fmt;
 
-use crate::ct::{Choice, zeroize_u64};
+use crate::ct::{Choice, ct_eq_bytes, zeroize_bytes, zeroize_u64};
 use crate::limb::u128_lo;
-use crate::{ct_eq, zeroize_bytes};
 
 /// Canonical RFC 7748 X25519 basepoint (`u = 9`).
 pub const X25519_BASEPOINT: [u8; 32] = [
@@ -42,6 +41,10 @@ const fn u128_low51(x: u128) -> u64 {
 }
 
 impl Fe {
+    pub(crate) fn wipe(&mut self) {
+        zeroize_u64(&mut self.0);
+    }
+
     pub(crate) const ZERO: Self = Self([0, 0, 0, 0, 0]);
     pub(crate) const ONE: Self = Self([1, 0, 0, 0, 0]);
 
@@ -215,20 +218,27 @@ impl Fe {
 
     /// Compute `self^(p - 2) mod p` (multiplicative inverse in `GF(2^255 - 19)`).
     pub(crate) fn invert(self) -> Self {
-        let t0 = self.sq();
-        let t1 = t0.sq().sq();
-        let t2 = self.mul(t1);
-        let t3 = t0.mul(t2);
-        let t4 = t3.sq();
-        let t5 = t2.mul(t4);
-        let t6 = t5.pow2k(5).mul(t5);
-        let t7 = t6.pow2k(10).mul(t6);
-        let t8 = t7.pow2k(20).mul(t7);
-        let t9 = t8.pow2k(10).mul(t6);
-        let t10 = t9.pow2k(50).mul(t9);
-        let t11 = t10.pow2k(100).mul(t10);
-        let t12 = t11.pow2k(50).mul(t9);
-        t12.pow2k(5).mul(t3)
+        let mut t0 = self.sq();
+        let mut t1 = t0.sq().sq();
+        let mut t2 = self.mul(t1);
+        let mut t3 = t0.mul(t2);
+        let mut t4 = t3.sq();
+        let mut t5 = t2.mul(t4);
+        let mut t6 = t5.pow2k(5).mul(t5);
+        let mut t7 = t6.pow2k(10).mul(t6);
+        let mut t8 = t7.pow2k(20).mul(t7);
+        let mut t9 = t8.pow2k(10).mul(t6);
+        let mut t10 = t9.pow2k(50).mul(t9);
+        let mut t11 = t10.pow2k(100).mul(t10);
+        let mut t12 = t11.pow2k(50).mul(t9);
+        let inverse = t12.pow2k(5).mul(t3);
+        for value in [
+            &mut t0, &mut t1, &mut t2, &mut t3, &mut t4, &mut t5, &mut t6, &mut t7, &mut t8,
+            &mut t9, &mut t10, &mut t11, &mut t12,
+        ] {
+            value.wipe();
+        }
+        inverse
     }
 
     /// Canonical little-endian encoding modulo `2^255 - 19`.
@@ -326,29 +336,34 @@ fn ladder(scalar: &mut [u8; 32], u_coord: [u8; 32]) -> [u8; 32] {
         cswap(swap, &mut z_2, &mut z_3);
         swap = k_t;
 
-        let a = x_2.add_loose(z_2);
-        let aa = a.sq();
-        let b = x_2.sub(z_2);
-        let bb = b.sq();
-        let e = aa.sub(bb);
-        let c = x_3.add_loose(z_3);
-        let d = x_3.sub(z_3);
-        let da = d.mul(a);
-        let cb = c.mul(b);
+        let mut a = x_2.add_loose(z_2);
+        let mut aa = a.sq();
+        let mut b = x_2.sub(z_2);
+        let mut bb = b.sq();
+        let mut e = aa.sub(bb);
+        let mut c = x_3.add_loose(z_3);
+        let mut d = x_3.sub(z_3);
+        let mut da = d.mul(a);
+        let mut cb = c.mul(b);
         x_3 = da.add_loose(cb).sq();
         z_3 = x_1.mul(da.sub(cb).sq());
         x_2 = aa.mul(bb);
         z_2 = e.mul(aa.add_loose(e.mul_a24()));
+        for value in [&mut a, &mut aa, &mut b, &mut bb, &mut e, &mut c, &mut d, &mut da, &mut cb] {
+            value.wipe();
+        }
     }
 
     cswap(swap, &mut x_2, &mut x_3);
     cswap(swap, &mut z_2, &mut z_3);
 
     zeroize_bytes(scalar);
-    let mut affine = x_2.mul(z_2.invert());
+    let mut inverse = z_2.invert();
+    let mut affine = x_2.mul(inverse);
+    inverse.wipe();
     let out = affine.to_bytes();
     for coord in [&mut x_2, &mut z_2, &mut x_3, &mut z_3, &mut affine] {
-        zeroize_u64(&mut coord.0);
+        coord.wipe();
     }
     out
 }
@@ -367,8 +382,9 @@ pub fn x25519_checked(
     mut scalar: [u8; 32],
     peer_public: [u8; 32],
 ) -> Result<[u8; 32], WeakSharedSecret> {
-    let shared = ladder(&mut scalar, peer_public);
-    if ct_eq(&shared, &[0u8; 32]) {
+    let mut shared = ladder(&mut scalar, peer_public);
+    if ct_eq_bytes(&shared, &[0u8; 32]).declassify_bool() {
+        zeroize_bytes(&mut shared);
         return Err(WeakSharedSecret);
     }
     Ok(shared)

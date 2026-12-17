@@ -794,6 +794,10 @@ impl<'id> VerifyIr<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<VarId, VerifyError> {
         let count = self.var_count();
+        // An empty sort would add contradictory background edges to every query.
+        if matches!(sort, IntSort::Range { min, max } if min > max) {
+            return Err(VerifyError::InvalidVar { var: VarId(count), count });
+        }
         if count >= self.limits.max_vars {
             return Err(VerifyError::TooManyVars { count, limit: self.limits.max_vars });
         }
@@ -925,6 +929,32 @@ impl<'id> VerifyIr<'id> {
 
     pub fn contract_params(&self, contract: &FnContract) -> &[VarId] {
         pool_slice(self.contract_params.as_slice(), contract.params_start, contract.params_len)
+    }
+
+    pub(crate) fn validate_contract(&self, contract: &FnContract) -> Result<(), VerifyError> {
+        let params = self.contract_params(contract);
+        let expected = usize::from(contract.params_len);
+        if params.len() != expected {
+            return Err(VerifyError::SubstitutionArity { params: expected, args: params.len() });
+        }
+        let mut checks = StepBudget::new(self.limits.max_steps);
+        for (i, &param) in params.iter().enumerate() {
+            let cost = u32::try_from(i).map_err(|_| VerifyError::TooManyArguments { count: expected })?;
+            checks.charge(cost).map_err(|(used, limit)| VerifyError::StepBudgetExhausted { used, limit })?;
+            if params[..i].contains(&param) {
+                return Err(VerifyError::InvalidVar { var: param, count: self.var_count() });
+            }
+        }
+        if let Some(func) = contract.self_symbol {
+            self.check_arity(func, expected)?;
+        }
+        if let Some(measure) = contract.decreases {
+            self.expr(measure)?;
+        }
+        if self.name_str(contract.name_offset, contract.name_len).len() != usize::from(contract.name_len) {
+            return Err(VerifyError::NameTooLong { len: usize::from(contract.name_len) });
+        }
+        Ok(())
     }
 
     /// Returns metadata for `var`.

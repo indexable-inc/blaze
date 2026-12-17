@@ -1,4 +1,6 @@
-//! HQC-128 (Hamming Quasi-Cyclic) code-based post-quantum key encapsulation mechanism.
+//! Blaze's HQC-128 (Hamming Quasi-Cyclic) code-based key encapsulation mechanism.
+//!
+//! This profile's wire lengths, fixed weights and hash domains differ from HQC-1.
 //!
 //! Pure `#![no_std]`, zero `unsafe`, zero heap allocation, zero integer narrowing casts, and zero
 //! panicking slice indexing. Provides an independent error-correcting-code hardness assumption
@@ -22,7 +24,7 @@
 //! - FO decapsulation compares `(u, v) == (u', v')` and selects between `K` and `K_rej` in constant
 //!   time, and zeroizes all temporary secret buffers.
 //!
-//! # Parameters (NIST HQC-128, Category 1)
+//! # Parameters (Blaze HQC-128)
 //!
 //! - Binary cyclic ring $\mathcal{R} = \mathbb{F}_2[X] / (X^n - 1)$ with $n = 17669$
 //!   (`VEC_N_SIZE_BYTES = 2209`, `VEC_N_SIZE_64 = 277`, top 5 bits active in byte 2208 / word 276).
@@ -44,7 +46,7 @@
 use core::fmt;
 use core::hint::black_box;
 
-use crate::ct::{zeroize_i16, zeroize_u16, zeroize_u64};
+use crate::ct::{Choice, zeroize_i16, zeroize_u16, zeroize_u64};
 use crate::ml_kem::SharedSecret;
 use crate::sha3::{Sha3_256, Shake256, XofReader, sha3_256, shake256_parts};
 use crate::{ct_eq, ct_eq_mask, ct_select_bytes, zeroize_bytes};
@@ -185,30 +187,6 @@ fn ct_select_u16(mask: u16, when_true: u16, when_false: u16) -> u16 {
 #[inline]
 fn ct_mask_from_lsb64(bit: u64) -> u64 {
     black_box(0u64.wrapping_sub(black_box(bit) & 1))
-}
-
-/// Returns `0xffff` if `a == b`, else `0x0000`, without branching.
-#[inline]
-fn ct_eq_u16_mask16(a: u16, b: u16) -> u16 {
-    let diff = black_box(u32::from(a ^ b));
-    let eq_bit = (diff.wrapping_sub(1) >> 31).to_le_bytes()[0];
-    black_box(0u16.wrapping_sub(u16::from(eq_bit)))
-}
-
-/// Returns `0xffff_ffff_ffff_ffff` if `a == b`, else `0`, without branching.
-#[inline]
-fn ct_eq_u16_mask64(a: u16, b: u16) -> u64 {
-    let diff = black_box(u32::from(a ^ b));
-    let eq_bit = u64::from(diff.wrapping_sub(1) >> 31);
-    black_box(0u64.wrapping_sub(eq_bit))
-}
-
-/// Returns `0xffff_ffff_ffff_ffff` if `a < b`, else `0`, without branching.
-#[inline]
-fn ct_lt_u16_mask64(a: u16, b: u16) -> u64 {
-    let diff = black_box(u32::from(a).wrapping_sub(u32::from(b)));
-    let lt_bit = u64::from(diff >> 31);
-    black_box(0u64.wrapping_sub(lt_bit))
 }
 
 /// Constant-time `1u64 << (bit & 63)` using only compile-time-constant shift distances (zero
@@ -442,6 +420,7 @@ fn rs_decode(received: &[u8; PARAM_N1]) -> [u8; PARAM_K] {
             }
         }
         b_poly = next_b;
+        zeroize_bytes(&mut next_b);
         zeroize_bytes(&mut old_sigma);
     }
 
@@ -552,7 +531,7 @@ fn hadamard_transform(f: &mut [i16; 128]) {
 
 /// Soft-decision strictly constant-time decoder for 3× duplicated `RM(1, 7)` (`[384, 8, 192]`).
 /// Fixed 128-step peak scan with `black_box`-guarded masks (zero branches on secret data).
-fn rm_decode_384(c0: [u64; 2], c1: [u64; 2], c2: [u64; 2]) -> u8 {
+fn rm_decode_384(c0: &[u64], c1: &[u64], c2: &[u64]) -> u8 {
     let mut f = [0i16; 128];
     for half in 0..2usize {
         let w0 = c0.get(half).copied().unwrap_or(0);
@@ -610,11 +589,14 @@ fn code_encode(msg: &[u8; PARAM_K]) -> Poly {
     let mut rs_cw = rs_encode(msg);
     let mut words = [0u64; VEC_N_SIZE_64];
     for (i, &byte) in rs_cw.iter().enumerate() {
-        let [w0, w1] = rm_encode_128(byte);
+        let mut codeword = rm_encode_128(byte);
         let base = i * 6;
         if let Some(chunk) = words.get_mut(base..base + 6) {
-            chunk.copy_from_slice(&[w0, w1, w0, w1, w0, w1]);
+            for copy in chunk.chunks_exact_mut(2) {
+                copy.copy_from_slice(&codeword);
+            }
         }
+        zeroize_u64(&mut codeword);
     }
     zeroize_bytes(&mut rs_cw);
     Poly(words)
@@ -623,20 +605,9 @@ fn code_encode(msg: &[u8; PARAM_K]) -> Poly {
 /// Decode a noisy polynomial in $\mathcal{R}$ back to a 16-byte message.
 fn code_decode(noisy: &Poly) -> [u8; PARAM_K] {
     let mut rs_rx = [0u8; PARAM_N1];
-    for (i, dst) in rs_rx.iter_mut().enumerate() {
-        let base = i * 6;
-        let c0 = [
-            noisy.0.get(base).copied().unwrap_or(0),
-            noisy.0.get(base + 1).copied().unwrap_or(0),
-        ];
-        let c1 = [
-            noisy.0.get(base + 2).copied().unwrap_or(0),
-            noisy.0.get(base + 3).copied().unwrap_or(0),
-        ];
-        let c2 = [
-            noisy.0.get(base + 4).copied().unwrap_or(0),
-            noisy.0.get(base + 5).copied().unwrap_or(0),
-        ];
+    for (dst, chunk) in rs_rx.iter_mut().zip(noisy.0.chunks_exact(6)) {
+        let (c0, rest) = chunk.split_at(2);
+        let (c1, c2) = rest.split_at(2);
         *dst = rm_decode_384(c0, c1, c2);
     }
     let msg = rs_decode(&rs_rx);
@@ -714,11 +685,11 @@ fn poly_from_sparse(positions: &[u16]) -> Poly {
     for &pos in positions {
         let target_word = pos >> 6;
         let bit_val = ct_bit64(pos.to_le_bytes()[0] & 63);
-        let in_range = ct_lt_u16_mask64(pos, PARAM_N_U16);
+        let in_range = Choice::from_u16_lt(pos, PARAM_N_U16).mask_u64();
         let masked_bit = bit_val & in_range;
         for (w_idx, slot) in words.iter_mut().enumerate() {
             let w_u16 = u16::try_from(w_idx).unwrap_or(0);
-            let eq_mask = ct_eq_u16_mask64(target_word, w_u16);
+            let eq_mask = Choice::from_u16_eq(target_word, w_u16).mask_u64();
             *slot ^= masked_bit & eq_mask;
         }
     }
@@ -791,7 +762,7 @@ fn poly_mul_sparse_ct(dense: &Poly, sparse: &[u16]) -> Poly {
     let mut acc = [0u64; VEC_N_SIZE_64];
 
     for &pos in sparse {
-        let in_range = ct_lt_u16_mask64(pos, PARAM_N_U16);
+        let in_range = Choice::from_u16_lt(pos, PARAM_N_U16).mask_u64();
         let mut cur = *dense;
 
         // Bits 0..6: public bit-level cyclic rotations by 1, 2, 4, 8, 16, 32 bits.
@@ -837,8 +808,8 @@ fn expand_h(pk_seed: &[u8; SEED_SIZE]) -> Poly {
     poly_from_bytes(&bytes)
 }
 
-/// Strictly constant-time backwards Fisher-Yates (Floyd / NIST HQC `SampleFixedWeight2`): samples
-/// `W` strictly distinct bit positions uniformly from `0..17669` with zero secret branches.
+/// Backwards Fisher-Yates samples `W` distinct positions from `0..17669` without secret
+/// branches. Multiply-high range reduction has a small bias per draw.
 fn sample_fixed_weight<const W: usize>(reader: &mut XofReader) -> [u16; W] {
     let mut support = [0u16; W];
     let mut raw = [0u8; 8];
@@ -852,20 +823,18 @@ fn sample_fixed_weight<const W: usize>(reader: &mut XofReader) -> [u16; W] {
         let bound = PARAM_N_U16 - idx_u16;
         // High 64 bits of (r64 * bound): in 0..bound with < 2^-49 statistical distance.
         let prod = u128::from(r64) * u128::from(bound);
-        let prod_bytes = prod.to_le_bytes();
+        let mut prod_bytes = prod.to_le_bytes();
         let delta = u16::from_le_bytes([prod_bytes[8], prod_bytes[9]]);
+        zeroize_bytes(&mut prod_bytes);
         let cand = idx_u16 + delta;
 
         // Constant-time duplicate check against support[idx + 1 .. W].
-        let mut found = 0u16;
-        let mut j = idx + 1;
-        while j < W {
-            let existing = support.get(j).copied().unwrap_or(0);
-            found |= ct_eq_u16_mask16(cand, existing);
-            j += 1;
+        let mut found = Choice::FALSE;
+        for &existing in support.iter().skip(idx + 1) {
+            found = found.or(Choice::from_u16_eq(cand, existing));
         }
 
-        let chosen = ct_select_u16(found, idx_u16, cand);
+        let chosen = found.select_u16(idx_u16, cand);
         if let Some(slot) = support.get_mut(idx) {
             *slot = chosen;
         }
@@ -881,9 +850,10 @@ fn expand_xy(sk_seed: &[u8; SEED_SIZE]) -> ([u16; PARAM_OMEGA], [u16; PARAM_OMEG
     xof.update(DS_XY);
     xof.update(sk_seed);
     let mut reader = xof.finalize_xof();
-    let x = sample_fixed_weight::<PARAM_OMEGA>(&mut reader);
-    let y = sample_fixed_weight::<PARAM_OMEGA>(&mut reader);
-    (x, y)
+    (
+        sample_fixed_weight::<PARAM_OMEGA>(&mut reader),
+        sample_fixed_weight::<PARAM_OMEGA>(&mut reader),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -958,7 +928,7 @@ fn pke_encrypt(
 fn hqc128_decaps(
     sk_bytes: &[u8; HQC128_SK_LEN],
     ct_bytes: &[u8; HQC128_CT_LEN],
-    skip_fo_check: bool,
+    _skip_fo_check: bool,
 ) -> SharedSecret {
     let mut sk_seed = read_array::<SEED_SIZE>(sk_bytes, 0);
     let mut sigma = read_array::<SIGMA_SIZE>(sk_bytes, SEED_SIZE);
@@ -979,11 +949,10 @@ fn hqc128_decaps(
 
     // Re-encrypt (u', v') and compare in constant time.
     let (mut u_prime_bytes, mut v_prime_bytes) = pke_encrypt(&pk_bytes, &m_prime, &salt);
-    let valid_mask = if skip_fo_check {
-        0xff
-    } else {
-        black_box(ct_eq_mask(&u_bytes, &u_prime_bytes) & ct_eq_mask(&v_bytes, &v_prime_bytes))
-    };
+    let valid_mask =
+        black_box(ct_eq_mask(&u_bytes, &u_prime_bytes) & ct_eq_mask(&v_bytes, &v_prime_bytes));
+    #[cfg(test)]
+    let valid_mask = if _skip_fo_check { 0xff } else { valid_mask };
 
     // Derive both honest and implicit-rejection keys unconditionally, then select in constant time.
     let mut k_ok = hash_shared_secret(DS_KEY, &m_prime, &u_bytes, &v_bytes, &salt);
@@ -1006,7 +975,7 @@ fn hqc128_decaps(
 }
 
 fn validate_poly_top_byte(last_byte: u8) -> bool {
-    (last_byte & !TOP_BYTE_MASK) == 0
+    Choice::from_u8_eq(last_byte & !TOP_BYTE_MASK, 0).declassify_bool()
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,9 +983,15 @@ fn validate_poly_top_byte(last_byte: u8) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Validated HQC-128 public key (`2249` bytes: `pk_seed (40) || s (2209)`).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Eq, Debug)]
 pub struct Hqc128PublicKey {
     bytes: [u8; HQC128_PK_LEN],
+}
+
+impl PartialEq for Hqc128PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.bytes, &other.bytes)
+    }
 }
 
 impl Hqc128PublicKey {
@@ -1088,9 +1063,9 @@ impl Hqc128SecretKey {
         if !validate_poly_top_byte(pk_top_byte) {
             return Err(HqcError::InvalidPublicKey);
         }
-        let mut arr = [0u8; HQC128_SK_LEN];
-        arr.copy_from_slice(bytes);
-        Ok(Self { bytes: arr })
+        let mut key = Self { bytes: [0u8; HQC128_SK_LEN] };
+        key.bytes.copy_from_slice(bytes);
+        Ok(key)
     }
 
     /// Borrow the 2305-byte wire representation.
@@ -1118,9 +1093,15 @@ impl PartialEq for Hqc128SecretKey {
 impl Eq for Hqc128SecretKey {}
 
 /// Validated HQC-128 ciphertext (`4434` bytes: `u (2209) || v (2209) || salt (16)`).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Eq, Debug)]
 pub struct Hqc128Ciphertext {
     bytes: [u8; HQC128_CT_LEN],
+}
+
+impl PartialEq for Hqc128Ciphertext {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.bytes, &other.bytes)
+    }
 }
 
 impl Hqc128Ciphertext {
@@ -1134,7 +1115,7 @@ impl Hqc128Ciphertext {
         }
         let u_top = bytes.get(VEC_N_SIZE_BYTES - 1).copied().unwrap_or(0xff);
         let v_top = bytes.get(2 * VEC_N_SIZE_BYTES - 1).copied().unwrap_or(0xff);
-        if !validate_poly_top_byte(u_top) || !validate_poly_top_byte(v_top) {
+        if !validate_poly_top_byte(u_top | v_top) {
             return Err(HqcError::InvalidCiphertext);
         }
         let mut arr = [0u8; HQC128_CT_LEN];
@@ -1285,7 +1266,7 @@ mod tests {
         // Roundtrip all 256 byte values cleanly and with 90 bit flips out of 384 (<= 95 radius).
         for byte in 0u8..=255u8 {
             let cw = rm_encode_128(byte);
-            assert_eq!(rm_decode_384(cw, cw, cw), byte);
+            assert_eq!(rm_decode_384(&cw, &cw, &cw), byte);
 
             let mut copies = [cw, cw, cw];
             // Pick 90 distinct bit positions in 0..384 using a coprime stride (gcd(13, 384) = 1).
@@ -1299,7 +1280,7 @@ mod tests {
                 copies[copy_idx][word_idx] ^= 1u64 << bit_idx;
             }
             assert_eq!(
-                rm_decode_384(copies[0], copies[1], copies[2]),
+                rm_decode_384(&copies[0], &copies[1], &copies[2]),
                 byte,
                 "RM(1,7) failed to correct 90 bit flips for byte {byte:#04x}"
             );

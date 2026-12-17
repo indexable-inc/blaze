@@ -172,6 +172,35 @@ pub fn write_causal_parquet_with_options<'a, A: Allocator>(
     meta: &CausalMeta,
     options: Options,
 ) -> Result<Vec<u8, Alloc<'a>>, CausalParquetError> using alloc: Alloc<'a> {
+    if meta.schema != CAUSAL_SCHEMA {
+        return Err(CausalParquetError::UnsupportedSchema);
+    }
+    if graph.len() > meta.total_tasks.widen_to::<usize>() {
+        return Err(CausalParquetError::InvalidMeta { key: META_TOTAL_TASKS });
+    }
+    if !graph.is_valid() {
+        return Err(ParquetError::Corrupt {
+            column: blaze_parquet::column_name("task_idx"),
+            what: "cannot serialize an invalid causal forest",
+        }.into());
+    }
+    encode_rows(graph, meta, options)
+}
+
+#[cfg(test)]
+pub(super) fn encode_causal_parquet<'a, A: Allocator>(
+    graph: &CausalGraph<A>,
+    meta: &CausalMeta,
+    options: Options,
+) -> Result<Vec<u8, Alloc<'a>>, CausalParquetError> using alloc: Alloc<'a> {
+    encode_rows(graph, meta, options)
+}
+
+fn encode_rows<'a, A: Allocator>(
+    graph: &CausalGraph<A>,
+    meta: &CausalMeta,
+    options: Options,
+) -> Result<Vec<u8, Alloc<'a>>, CausalParquetError> using alloc: Alloc<'a> {
     let rows = graph.rows();
 
     let fields = causal_fields(alloc);
@@ -244,14 +273,16 @@ fn require_meta<'a>(file: &'a File<'_, Alloc<'_>>, key: &'static str) -> Result<
 }
 
 fn parse_u64_meta(file: &File<'_, Alloc<'_>>, key: &'static str) -> Result<u64, CausalParquetError> {
-    require_meta(file, key)?
-        .parse::<u64>()
-        .map_err(|_| CausalParquetError::InvalidMeta { key })
+    let text = require_meta(file, key)?;
+    if !text.bytes().all(|b| b.is_ascii_digit()) || (text.len() > 1 && text.starts_with('0')) {
+        return Err(CausalParquetError::InvalidMeta { key });
+    }
+    text.parse::<u64>().map_err(|_| CausalParquetError::InvalidMeta { key })
 }
 
 fn parse_u32_meta(file: &File<'_, Alloc<'_>>, key: &'static str) -> Result<u32, CausalParquetError> {
-    require_meta(file, key)?
-        .parse::<u32>()
+    parse_u64_meta(file, key)?
+        .narrow::<u32>()
         .map_err(|_| CausalParquetError::InvalidMeta { key })
 }
 
@@ -266,27 +297,33 @@ fn parse_bool_meta(file: &File<'_, Alloc<'_>>, key: &'static str) -> Result<bool
 // Strictly decreasing depth proves acyclicity. Thus each child's stored
 // totals can be used in its parent's local equation, even in arbitrary
 // topological order. Checking every equation proves the totals by induction.
-fn validate_forest<'a>(
-    rows: &[CausalRow<Alloc<'a>>],
-    alloc: Alloc<'a>,
+pub(super) fn validate_forest<A: Allocator, B: Allocator + Copy>(
+    rows: &[CausalRow<A>],
+    alloc: B,
 ) -> Result<(), CausalParquetError> {
     let corrupt = |name: &str| ParquetError::Corrupt {
         column: blaze_parquet::column_name(name),
         what: "inconsistent causal forest",
     };
+    if rows.len() > u32::MAX.widen_to::<usize>() {
+        return Err(corrupt("task_idx").into());
+    }
     let mut sums = Vec::try_with_capacity_in(rows.len(), alloc)
         .map_err(|_| ParquetError::TooLarge {
             column: blaze_parquet::column_name("fanout_total"),
             what: "causal totals exceed available memory",
         })?;
+    let mut total_ns = 0u64;
     for row in rows {
+        total_ns = total_ns.checked_add(row.dur_ns).ok_or_else(|| corrupt("dur_ns"))?;
+        row.start_ns.checked_add(row.dur_ns).ok_or_else(|| corrupt("start_ns"))?;
         sums.push((0u32, 0u32, 0u32, row.dur_ns));
     }
     for (i, row) in rows.iter().enumerate() {
         if row.task_idx.widen_to::<usize>() != i {
             return Err(corrupt("task_idx").into());
         }
-        if row.parent_idx < 0 {
+        if row.parent_idx == -1 {
             if row.depth != 0 {
                 return Err(corrupt("depth").into());
             }
@@ -309,10 +346,13 @@ fn validate_forest<'a>(
                 return Err(corrupt("root_label").into());
             }
             let sum = &mut sums[p];
-            sum.0 = sum.0.saturating_add(1);
-            sum.1 = sum.1.saturating_add(1u32.saturating_add(row.fanout_total));
-            sum.2 = sum.2.saturating_add(row.wasted_descendants.saturating_add(u32::from(row.identical)));
-            sum.3 = sum.3.saturating_add(row.subtree_dur_ns);
+            sum.0 = sum.0.checked_add(1).ok_or_else(|| corrupt("fanout_direct"))?;
+            sum.1 = sum.1.checked_add(row.fanout_total).and_then(|v| v.checked_add(1))
+                .ok_or_else(|| corrupt("fanout_total"))?;
+            sum.2 = sum.2.checked_add(row.wasted_descendants)
+                .and_then(|v| v.checked_add(u32::from(row.identical)))
+                .ok_or_else(|| corrupt("wasted_descendants"))?;
+            sum.3 = sum.3.checked_add(row.subtree_dur_ns).ok_or_else(|| corrupt("subtree_dur_ns"))?;
         }
     }
     for (i, row) in rows.iter().enumerate() {
@@ -378,23 +418,45 @@ pub fn read_causal_parquet<'a>(
         return Err(CausalParquetError::InvalidMeta { key: META_TOTAL_TASKS });
     }
     let mut remaining = file.num_rows();
+    let mut previous_end = 4i64;
     for group in file.meta().row_groups.iter() {
-        if group.num_rows < 0 || group.num_rows > remaining {
+        if group.columns.len() != fields.len() {
+            return Err(CausalParquetError::UnsupportedSchema);
+        }
+        if group.num_rows <= 0 || group.num_rows > remaining {
             return Err(CausalParquetError::InvalidMeta { key: "num_rows" });
         }
         remaining -= group.num_rows;
+        let mut compressed = 0i64;
+        let mut uncompressed = 0i64;
         for (i, chunk) in group.columns.iter().enumerate() {
             let name = file.fields()[i].name();
             let chunk_meta = chunk.meta.as_ref().ok_or(CausalParquetError::UnsupportedSchema)?;
+            let start = chunk_meta.start();
             if chunk.file_path.is_some()
                 || chunk_meta.path.len() != 1 || chunk_meta.path[0].as_str() != name
                 || chunk_meta.num_values != group.num_rows
+                || start < previous_end
+                || chunk_meta.dictionary_page_offset.is_some_and(|offset| offset != start)
+                || chunk_meta.total_compressed_size <= 0 || chunk_meta.total_uncompressed_size <= 0
+                || chunk_meta.statistics.as_ref().is_some_and(|s| s.null_count.is_some_and(|n| n != 0))
             {
                 return Err(ParquetError::Corrupt {
                     column: blaze_parquet::column_name(name),
-                    what: "an external causal chunk or a wrong path or value count",
+                    what: "invalid causal chunk location, path, size, or value count",
                 }.into());
             }
+            previous_end = start.checked_add(chunk_meta.total_compressed_size)
+                .ok_or(CausalParquetError::InvalidMeta { key: "chunk_end" })?;
+            compressed = compressed.checked_add(chunk_meta.total_compressed_size)
+                .ok_or(CausalParquetError::InvalidMeta { key: "total_compressed_size" })?;
+            uncompressed = uncompressed.checked_add(chunk_meta.total_uncompressed_size)
+                .ok_or(CausalParquetError::InvalidMeta { key: "total_byte_size" })?;
+        }
+        if group.total_byte_size != uncompressed
+            || group.total_compressed_size.is_some_and(|v| v != compressed)
+        {
+            return Err(CausalParquetError::InvalidMeta { key: "row_group_size" });
         }
     }
     if remaining != 0 {
@@ -481,6 +543,9 @@ pub fn read_causal_parquet<'a>(
         }
     }
 
+    if rows.len() != total_rows.widen_to::<usize>() {
+        return Err(CausalParquetError::InvalidMeta { key: "num_rows" });
+    }
     validate_forest(rows.as_slice(), alloc)?;
-    Ok((meta, CausalGraph::from_rows(rows)))
+    Ok((meta, CausalGraph::from_validated_rows(rows)))
 }

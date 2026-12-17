@@ -124,7 +124,11 @@ impl BodyDigest {
                 Stmt::Seq { start, len } => {
                     w.write_u8(2);
                     w.write_u32(len);
-                    for &child in ir.seq_items(start, len).iter().rev() {
+                    let children = ir.seq_items(start, len);
+                    if u32::try_from(children.len()) != Ok(len) {
+                        return Err(VerifyError::InvalidStmt { stmt: stmt_id, count: ir.stmt_count() });
+                    }
+                    for &child in children.iter().rev() {
                         with alloc = *alloc.alloc() { work.try_push(child) }
                             .map_err(|_| VerifyError::AllocFailure)?;
                     }
@@ -590,10 +594,11 @@ pub enum KernelReject {
     ZeroUnsatCoreDigest,
 }
 
-/// Rule-74 sealed proof certificate minted ONLY by [`ProofKernel`] (or restored
-/// through integrity-checked [`ProofDb::decode`]).
+/// Only the kernel can supply evidence. Decoded records retain their wire data
+/// for comparison but cannot discharge obligations until replayed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ProofCert {
+    replayed: bool,
     cert_digest: CertDigest,
     proof_key: ProofKey,
     checked_rules_mask: u32,
@@ -655,6 +660,7 @@ impl ProofCert {
         w.write_u8(witness_kind_tag);
         w.write_digest(&witness_commitment);
         ProofCert {
+            replayed: true,
             cert_digest: CertDigest(w.finish()),
             proof_key,
             checked_rules_mask,
@@ -956,7 +962,8 @@ fn check_refinement_witness(
             covered_max: data.verified_max,
         });
     }
-    if data.checked_points < domain_point_count(data.verified_min, data.verified_max) {
+    // Compare against the span so even a full i128 domain cannot overflow.
+    if u128::from(data.checked_points) <= data.verified_max.abs_diff(data.verified_min) {
         return Err(KernelReject::InsufficientRefinementPoints { checked: data.checked_points });
     }
     if data.equivalence_proof.vc_count() == 0 {
@@ -1016,7 +1023,7 @@ fn check_unsafe_discharge_witness(
 }
 
 fn check_smt_unsat_core_witness(
-    proof_key: ProofKey,
+    _proof_key: ProofKey,
     query_digest: QueryDigest,
     logic: SmtLogic,
     min_core_clauses: u32,
@@ -1048,13 +1055,9 @@ fn check_smt_unsat_core_witness(
         return Err(KernelReject::DigestMismatch { component: DigestComponent::SmtCommitment });
     }
 
-    let mut w = TaggedHasher::new(DOMAIN_PROOF_CERT);
-    w.write_digest(&data.query_digest.0);
-    w.write_u32(data.core_clause_count);
-    w.write_digest(&data.unsat_core_digest);
-    w.write_digest(&data.contradiction_commitment);
-
-    Ok(ProofCert::seal(proof_key, rule_bits::SMT_UNSAT_CORE, witness_tags::SMT_UNSAT_CORE, w.finish()))
+    // Anyone can compute this commitment for a satisfiable query. The wire
+    // witness contains neither clauses nor a refutation to replay.
+    Err(KernelReject::MissingSolverProof)
 }
 
 // ============================================================================
@@ -1142,9 +1145,11 @@ impl<'id> ProofDb<'id> {
         self.entries.is_empty()
     }
 
-    #[inline]
+    /// A complete snapshot is unavailable until every decoded entry has been
+    /// replayed. Use `get` for individual verified entries during replay.
     pub fn entries(&self) -> &[ProofCert] {
-        self.entries.as_slice()
+        let entries = self.entries.as_slice();
+        if entries.iter().all(|cert| cert.replayed) { entries } else { &[] }
     }
 
     /// Inserts a verified [`ProofCert`], refusing key collisions with differing certificates.
@@ -1153,11 +1158,20 @@ impl<'id> ProofDb<'id> {
         cert: ProofCert,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<InsertOutcome, ProofDbError> {
+        if !cert.replayed {
+            return Err(ProofDbError::InvalidCertRecord);
+        }
         let key = cert.proof_key();
         match self.entries.as_slice().binary_search_by_key(&key, ProofCert::proof_key) {
-            Ok(idx) => match self.entries.as_slice().get(idx) {
-                Some(&existing) if existing == cert => Ok(InsertOutcome::AlreadyCached),
-                Some(&existing) => Err(ProofDbError::ConflictingCertForKey {
+            Ok(idx) => match self.entries.as_mut_slice().get_mut(idx) {
+                Some(existing) if *existing == cert => Ok(InsertOutcome::AlreadyCached),
+                Some(existing) if !existing.replayed && existing.cert_digest == cert.cert_digest
+                    && existing.checked_rules_mask == cert.checked_rules_mask
+                    && existing.witness_kind_tag == cert.witness_kind_tag => {
+                    *existing = cert;
+                    Ok(InsertOutcome::Inserted)
+                }
+                Some(existing) => Err(ProofDbError::ConflictingCertForKey {
                     key,
                     existing: existing.cert_digest(),
                     incoming: cert.cert_digest(),
@@ -1184,7 +1198,7 @@ impl<'id> ProofDb<'id> {
     pub fn get(&self, key: ProofKey) -> Option<ProofCert> {
         let slice = self.entries.as_slice();
         match slice.binary_search_by_key(&key, ProofCert::proof_key) {
-            Ok(idx) => slice.get(idx).copied(),
+            Ok(idx) => slice.get(idx).copied().filter(|cert| cert.replayed),
             Err(_) => None,
         }
     }
@@ -1334,11 +1348,11 @@ impl<'id> ProofDb<'id> {
                     mask == (rule_bits::REFINEMENT_DOMAIN | rule_bits::REFINEMENT_EQUIV)
                 }
                 witness_tags::UNSAFE_DISCHARGE => mask != 0 && mask & !rule_bits::UNSAFE_RULES == 0,
-                witness_tags::SMT_UNSAT_CORE => mask == rule_bits::SMT_UNSAT_CORE,
+                witness_tags::SMT_UNSAT_CORE => false,
                 witness_tags::CONTRACT => mask == rule_bits::CONTRACT,
                 _ => return Err(ProofDbError::InvalidCertRecord),
             };
-            if !valid_rules {
+            if !valid_rules || key_bytes == [0; 32] || cert_bytes == [0; 32] {
                 return Err(ProofDbError::InvalidCertRecord);
             }
 
@@ -1351,6 +1365,7 @@ impl<'id> ProofDb<'id> {
             prev_key = Some(proof_key);
 
             let cert = ProofCert {
+                replayed: false,
                 cert_digest: CertDigest(cert_bytes),
                 proof_key,
                 checked_rules_mask: mask,

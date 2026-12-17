@@ -78,20 +78,20 @@ pub(crate) fn join_components<const A: usize, const B: usize, const N: usize>(
 }
 
 /// Expand a 32-byte X-Wing seed via SHAKE256(seed, 96) per spec §5.2.
-fn expand_xwing_seed(seed: &[u8; XWING_SEED_LEN]) -> (MlKem768KeyPair, [u8; 32]) {
+fn expand_xwing_seed(seed: &[u8; XWING_SEED_LEN], sk_x: &mut [u8; 32]) -> MlKem768KeyPair {
     let mut xof = Shake256::new();
     xof.update(seed);
     let mut reader = xof.finalize_xof();
     let mut d = [0u8; 32];
     let mut z = [0u8; 32];
-    let mut sk_x = [0u8; 32];
     reader.read(&mut d);
     reader.read(&mut z);
-    reader.read(&mut sk_x);
+    reader.read(sk_x);
+    drop(reader);
     let kp_m = MlKem768KeyPair::generate(d, z);
     zeroize_bytes(&mut d);
     zeroize_bytes(&mut z);
-    (kp_m, sk_x)
+    kp_m
 }
 
 /// X-Wing combiner: `SHA3-256(ss_M || ss_X || ct_X || pk_X || XWING_LABEL)`.
@@ -145,21 +145,20 @@ impl XWingPublicKey {
 
         let mut m = [0u8; 32];
         let mut ek_x = [0u8; 32];
-        if let Some((a, b)) = rand.split_at_checked(32) {
-            m.copy_from_slice(a);
-            ek_x.copy_from_slice(b);
-        }
+        let (a, b) = rand.split_at(32);
+        m.copy_from_slice(a);
+        ek_x.copy_from_slice(b);
         zeroize_bytes(&mut rand);
 
         let (ct_m, ss_m) = encapsulate_768_prevalidated(ek_slice, &mut m);
 
         let ct_x = x25519_public_key(ek_x);
-        let ss_x_res = x25519_checked(ek_x, *pk_x);
+        let mut ss_x_res = x25519_checked(ek_x, *pk_x);
         zeroize_bytes(&mut ek_x);
-        let mut ss_x = ss_x_res.map_err(|_| XWingError::WeakClassicalShare)?;
+        let ss_x = ss_x_res.as_mut().map_err(|_| XWingError::WeakClassicalShare)?;
 
-        let ss = xwing_combiner(ss_m.as_bytes(), &ss_x, &ct_x, pk_x);
-        zeroize_bytes(&mut ss_x);
+        let ss = xwing_combiner(ss_m.as_bytes(), ss_x, &ct_x, pk_x);
+        zeroize_bytes(ss_x);
 
         let ct_bytes = join_components(ct_m.as_bytes(), &ct_x);
         Ok((XWingCiphertext { bytes: ct_bytes }, ss))
@@ -190,15 +189,16 @@ impl XWingSecretKey {
         let ct_m = MlKem768Ciphertext::from_bytes(ct_m_slice).map_err(|_| {
             XWingError::InvalidLength { expected: MLKEM768_CT_LEN, got: ct_m_slice.len() }
         })?;
-        let (kp_m, mut sk_x) = expand_xwing_seed(&self.seed);
+        let mut sk_x = [0u8; 32];
+        let kp_m = expand_xwing_seed(&self.seed, &mut sk_x);
         let pk_x = x25519_public_key(sk_x);
         let ss_m = kp_m.decap_key().decapsulate(&ct_m);
-        let ss_x_res = x25519_checked(sk_x, *ct_x);
+        let mut ss_x_res = x25519_checked(sk_x, *ct_x);
         zeroize_bytes(&mut sk_x);
-        let mut ss_x = ss_x_res.map_err(|_| XWingError::WeakClassicalShare)?;
+        let ss_x = ss_x_res.as_mut().map_err(|_| XWingError::WeakClassicalShare)?;
 
-        let ss = xwing_combiner(ss_m.as_bytes(), &ss_x, ct_x, &pk_x);
-        zeroize_bytes(&mut ss_x);
+        let ss = xwing_combiner(ss_m.as_bytes(), ss_x, ct_x, &pk_x);
+        zeroize_bytes(ss_x);
         Ok(ss)
     }
 }
@@ -224,12 +224,15 @@ pub struct XWingKeyPair {
 impl XWingKeyPair {
     /// Deterministically generate an X-Wing key pair from a 32-byte seed (`SHAKE256(seed, 96)`).
     #[must_use]
-    pub fn generate(seed: [u8; XWING_SEED_LEN]) -> Self {
-        let (kp_m, mut sk_x) = expand_xwing_seed(&seed);
+    pub fn generate(mut seed: [u8; XWING_SEED_LEN]) -> Self {
+        let mut sk_x = [0u8; 32];
+        let kp_m = expand_xwing_seed(&seed, &mut sk_x);
         let pk_x = x25519_public_key(sk_x);
         zeroize_bytes(&mut sk_x);
         let pk_bytes = join_components(kp_m.encap_key().as_bytes(), &pk_x);
-        Self { pk: XWingPublicKey { bytes: pk_bytes }, sk: XWingSecretKey { seed } }
+        let sk = XWingSecretKey { seed };
+        zeroize_bytes(&mut seed);
+        Self { pk: XWingPublicKey { bytes: pk_bytes }, sk }
     }
 
     /// Borrow the 1216-byte X-Wing public key.
@@ -374,11 +377,15 @@ impl HybridVerifyingKey {
         ctx: &[u8],
         sig: &HybridSignature,
     ) -> Result<(), HybridSignError> {
-        let digest = hybrid_sign_digest(ctx, msg);
-        blaze_ed25519::verify(&self.ed25519, &digest, &sig.ed25519)
-            .map_err(|_| HybridSignError::Ed25519Invalid)?;
-        self.slh_dsa.verify(&digest, ctx, &sig.slh_dsa)?;
-        Ok(())
+        if ctx.len() > 255 {
+            return Err(SlhDsaError::ContextTooLong { len: ctx.len() }.into());
+        }
+        let mut digest = hybrid_sign_digest(ctx, msg);
+        let result = blaze_ed25519::verify(&self.ed25519, &digest, &sig.ed25519)
+            .map_err(|_| HybridSignError::Ed25519Invalid)
+            .and_then(|()| self.slh_dsa.verify(&digest, ctx, &sig.slh_dsa).map_err(HybridSignError::from));
+        zeroize_bytes(&mut digest);
+        result
     }
 }
 

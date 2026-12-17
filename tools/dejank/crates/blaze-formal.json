@@ -30,6 +30,20 @@
         "crates/blaze-formal/src/cegar.rs",
         "crates/blaze-formal/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H198",
+      "severity": "P0",
+      "summary": "Reject incomplete translation walks, invalid proof domains and exhausted state budgets.",
+      "mechanism": "Check SSA instruction ownership and folded branch successors, propagate symbolic depth exhaustion, refuse unrepresentable octagon endpoints and check CEGAR state and proof counts. Reject empty thread, function and initial-state sets in rely-guarantee, SCT and stuttering checks, reject infeasible guarantee steps and check proof digest lengths. Static review only. No compilation or tests.",
+      "files": [
+        "crates/blaze-formal/src/cegar.rs",
+        "crates/blaze-formal/src/octagon.rs",
+        "crates/blaze-formal/src/rely_guarantee.rs",
+        "crates/blaze-formal/src/sct.rs",
+        "crates/blaze-formal/src/stutter.rs",
+        "crates/blaze-formal/src/tv.rs"
+      ]
     }
   ],
   "open": [],

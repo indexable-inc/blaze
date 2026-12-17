@@ -11,7 +11,7 @@ use core::fmt;
 
 use blaze_ed25519::sha512::Sha512;
 
-use crate::ct::{Choice, zeroize_bytes, zeroize_u64};
+use crate::ct::{Choice, ct_eq_bytes, zeroize_bytes, zeroize_u64};
 use crate::der::read_der_tlv;
 use crate::limb::u128_lo;
 use crate::x25519::Fe;
@@ -46,12 +46,20 @@ impl Fe {
 // Extended Twisted Edwards Point (X : Y : Z : T) — complete unified addition
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
 struct ExtPoint {
     x: Fe,
     y: Fe,
     z: Fe,
     t: Fe,
+}
+
+impl Drop for ExtPoint {
+    fn drop(&mut self) {
+        self.x.wipe();
+        self.y.wipe();
+        self.z.wipe();
+        self.t.wipe();
+    }
 }
 
 impl ExtPoint {
@@ -65,32 +73,40 @@ impl ExtPoint {
 
     /// Unified complete addition (Hisil–Wong–Carter–Dawson 2008, `add-2008-hwcd-3`, a = -1).
     /// Valid for all points including `P == Q`, `P == -Q`, and identity.
-    fn add(self, other: Self) -> Self {
-        let a = self.y.sub(self.x).mul(other.y.sub(other.x));
-        let b = self.y.add(self.x).mul(other.y.add(other.x));
-        let c = self.t.mul(Fe::D2).mul(other.t);
-        let d = self.z.add(self.z).mul(other.z);
-        let e = b.sub(a);
-        let f = d.sub(c);
-        let g = d.add(c);
-        let h = b.add(a);
-        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+    fn add(&self, other: &Self) -> Self {
+        let mut a = self.y.sub(self.x).mul(other.y.sub(other.x));
+        let mut b = self.y.add(self.x).mul(other.y.add(other.x));
+        let mut c = self.t.mul(Fe::D2).mul(other.t);
+        let mut d = self.z.add(self.z).mul(other.z);
+        let mut e = b.sub(a);
+        let mut f = d.sub(c);
+        let mut g = d.add(c);
+        let mut h = b.add(a);
+        let result = Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) };
+        for value in [&mut a, &mut b, &mut c, &mut d, &mut e, &mut f, &mut g, &mut h] {
+            value.wipe();
+        }
+        result
     }
 
     /// Dedicated doubling (`dbl-2008-hwcd`, a = -1).
-    fn double(self) -> Self {
-        let a = self.x.sq();
-        let b = self.y.sq();
-        let c = self.z.sq();
-        let c2 = c.add(c);
-        let g = b.add(a);
-        let f = b.sub(a);
-        let e = self.x.add(self.y).sq().sub(g);
-        let h = c2.sub(f);
-        Self { x: e.mul(h), y: g.mul(f), z: f.mul(h), t: e.mul(g) }
+    fn double(&self) -> Self {
+        let mut a = self.x.sq();
+        let mut b = self.y.sq();
+        let mut c = self.z.sq();
+        let mut c2 = c.add(c);
+        let mut g = b.add(a);
+        let mut f = b.sub(a);
+        let mut e = self.x.add(self.y).sq().sub(g);
+        let mut h = c2.sub(f);
+        let result = Self { x: e.mul(h), y: g.mul(f), z: f.mul(h), t: e.mul(g) };
+        for value in [&mut a, &mut b, &mut c, &mut c2, &mut e, &mut f, &mut g, &mut h] {
+            value.wipe();
+        }
+        result
     }
 
-    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+    fn ct_select(cond: Choice, if_true: &Self, if_false: &Self) -> Self {
         Self {
             x: Fe::ct_select(cond, if_true.x, if_false.x),
             y: Fe::ct_select(cond, if_true.y, if_false.y),
@@ -109,18 +125,20 @@ impl ExtPoint {
             acc = acc.double();
             let byte = scalar.get(bit >> 3).copied().unwrap_or(0);
             let b = Choice::from_u8_nz((byte >> (bit & 7)) & 1);
-            let added = acc.add(base);
-            acc = Self::ct_select(b, added, acc);
+            let added = acc.add(&base);
+            acc = Self::ct_select(b, &added, &acc);
         }
         acc
     }
 
     /// Canonical RFC 8032 §5.1.2 compressed encoding: `y_le` with bit 255 = `x & 1`.
     fn encode(self) -> [u8; 32] {
-        let z_inv = self.z.invert();
-        let x_bytes = self.x.mul(z_inv).to_bytes();
+        let mut z_inv = self.z.invert();
+        let mut x_bytes = self.x.mul(z_inv).to_bytes();
         let mut y_bytes = self.y.mul(z_inv).to_bytes();
+        z_inv.wipe();
         y_bytes[31] |= (x_bytes[0] & 1) << 7;
+        zeroize_bytes(&mut x_bytes);
         y_bytes
     }
 }
@@ -173,9 +191,10 @@ fn scalar_reduce_512(wide: &[u8; 64]) -> [u64; 4] {
 fn scalar_from_le_32(bytes: &[u8; 32]) -> [u64; 4] {
     let mut out = [0u64; 4];
     for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(8)) {
-        if let Ok(arr) = <[u8; 8]>::try_from(chunk) {
-            *dst = u64::from_le_bytes(arr);
-        }
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        *dst = u64::from_le_bytes(word);
+        zeroize_bytes(&mut word);
     }
     out
 }
@@ -183,7 +202,9 @@ fn scalar_from_le_32(bytes: &[u8; 32]) -> [u64; 4] {
 fn scalar_to_le_32(limbs: &[u64; 4]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (dst, &w) in out.chunks_exact_mut(8).zip(limbs.iter()) {
-        dst.copy_from_slice(&w.to_le_bytes());
+        let mut word = w.to_le_bytes();
+        dst.copy_from_slice(&word);
+        zeroize_bytes(&mut word);
     }
     out
 }
@@ -207,20 +228,17 @@ fn scalar_mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u64; 4] {
             *slot += u128::from(ri);
         }
     }
-    let mut wide_limbs = [0u64; 8];
+    let mut wide_bytes = [0u8; 64];
     let mut carry = 0u128;
-    for (dst, &p) in wide_limbs.iter_mut().zip(prod.iter()) {
+    for (dst, &p) in wide_bytes.chunks_exact_mut(8).zip(prod.iter()) {
         let total = p + carry;
-        *dst = u128_lo(total);
+        let mut word = u128_lo(total).to_le_bytes();
+        dst.copy_from_slice(&word);
+        zeroize_bytes(&mut word);
         carry = total >> 64;
     }
     crate::ct::zeroize_u128(&mut prod);
-    let mut wide_bytes = [0u8; 64];
-    for (dst, &w) in wide_bytes.chunks_exact_mut(8).zip(wide_limbs.iter()) {
-        dst.copy_from_slice(&w.to_le_bytes());
-    }
     let res = scalar_reduce_512(&wide_bytes);
-    zeroize_u64(&mut wide_limbs);
     zeroize_bytes(&mut wide_bytes);
     res
 }
@@ -255,19 +273,20 @@ impl Ed25519SigningKey {
     /// Construct an Ed25519 signing key from a 32-byte seed (RFC 8032 §5.1.5).
     #[must_use]
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        let mut h = blaze_ed25519::sha512::hash(seed);
-        let mut scalar = [0u8; 32];
-        let mut prefix = [0u8; 32];
-        scalar.copy_from_slice(&h[..32]);
-        prefix.copy_from_slice(&h[32..]);
+        let mut hash = Sha512::new();
+        hash.update(seed);
+        let mut h = hash.finalize_and_clear();
+        let mut key = Self { scalar: [0; 32], prefix: [0; 32], public: [0; 32] };
+        key.scalar.copy_from_slice(&h[..32]);
+        key.prefix.copy_from_slice(&h[32..]);
         zeroize_bytes(&mut h);
 
-        scalar[0] &= 248;
-        scalar[31] &= 127;
-        scalar[31] |= 64;
+        key.scalar[0] &= 248;
+        key.scalar[31] &= 127;
+        key.scalar[31] |= 64;
 
-        let public = ExtPoint::mul_basepoint_ct(&scalar).encode();
-        Self { scalar, prefix, public }
+        key.public = ExtPoint::mul_basepoint_ct(&key.scalar).encode();
+        key
     }
 
     /// Parse an RFC 8410 PKCS#8 v1 or v2 DER-encoded Ed25519 private key.
@@ -301,7 +320,7 @@ impl Ed25519SigningKey {
             if pub_bits.len() != 33 || pub_bits[0] != 0x00 {
                 return Err(InvalidEd25519Key);
             }
-            if pub_bits[1..] != key.public {
+            if !ct_eq_bytes(&pub_bits[1..], &key.public).declassify_bool() {
                 return Err(InvalidEd25519Key);
             }
         }
@@ -329,7 +348,7 @@ impl Ed25519SigningKey {
         for &part in parts {
             h_r.update(part);
         }
-        let mut r_wide = h_r.finalize();
+        let mut r_wide = h_r.finalize_and_clear();
         let mut r_limbs = scalar_reduce_512(&r_wide);
         zeroize_bytes(&mut r_wide);
         let mut r_bytes = scalar_to_le_32(&r_limbs);
@@ -345,19 +364,23 @@ impl Ed25519SigningKey {
         for &part in parts {
             h_k.update(part);
         }
-        let k_wide = h_k.finalize();
-        let k_limbs = scalar_reduce_512(&k_wide);
+        let mut k_wide = h_k.finalize_and_clear();
+        let mut k_limbs = scalar_reduce_512(&k_wide);
+        zeroize_bytes(&mut k_wide);
 
         // 4. S = (r + k * a) mod L
         let mut a_limbs = scalar_from_le_32(&self.scalar);
-        let s_limbs = scalar_mul_add_mod_l(&r_limbs, &k_limbs, &a_limbs);
+        let mut s_limbs = scalar_mul_add_mod_l(&r_limbs, &k_limbs, &a_limbs);
         zeroize_u64(&mut r_limbs);
+        zeroize_u64(&mut k_limbs);
         zeroize_u64(&mut a_limbs);
-        let s_bytes = scalar_to_le_32(&s_limbs);
+        let mut s_bytes = scalar_to_le_32(&s_limbs);
+        zeroize_u64(&mut s_limbs);
 
         let mut sig = [0u8; 64];
         sig[..32].copy_from_slice(&big_r);
         sig[32..].copy_from_slice(&s_bytes);
+        zeroize_bytes(&mut s_bytes);
         sig
     }
 }

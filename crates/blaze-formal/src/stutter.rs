@@ -38,7 +38,7 @@ pub struct ObsLabel(pub u32);
 pub struct Lts<'a> {
     /// Total number of states `StateId(0)..StateId(state_count)`.
     pub state_count: u16,
-    /// Initial state set.
+    /// Nonempty initial state set.
     pub initial: &'a [StateId],
     /// Observable label of each state (must have length `state_count`).
     pub labels: &'a [ObsLabel],
@@ -160,6 +160,9 @@ fn validate_lts(lts: &Lts<'_>) -> Result<(), StutterError> {
             expected: lts.state_count,
             actual: lts.labels.len(),
         });
+    }
+    if lts.initial.is_empty() {
+        return Err(StutterError::Domain(FormalError::DimensionMismatch { lhs: 0, rhs: 1 }));
     }
     for &s in lts.initial {
         if s.0 >= lts.state_count {
@@ -346,7 +349,7 @@ pub fn verify_stuttering_simulation(
     }
     let relation_size = u32::try_from(rel.as_slice().iter().filter(|&&b| b).count())
         .map_err(|_| StutterError::Domain(FormalError::SizeOverflow))?;
-    let digest = seal_stutter_proof(impl_lts, spec_lts, relation_size, max_stutter_rank);
+    let digest = seal_stutter_proof(impl_lts, spec_lts, relation_size, max_stutter_rank)?;
     Ok(StutterOutcome::Refines(StutteringRefinementProof {
         relation_size,
         max_stutter_rank,
@@ -421,27 +424,29 @@ fn seal_stutter_proof(
     spec_lts: &Lts<'_>,
     relation_size: u32,
     max_stutter_rank: u32,
-) -> ProofDigest {
+) -> Result<ProofDigest, StutterError> {
     let mut h = Hasher::new_derive_key(DOMAIN_STUTTER_PROOF);
-    hash_lts(&mut h, impl_lts);
-    hash_lts(&mut h, spec_lts);
+    hash_lts(&mut h, impl_lts)?;
+    hash_lts(&mut h, spec_lts)?;
     h.update(&relation_size.to_le_bytes());
     h.update(&max_stutter_rank.to_le_bytes());
-    ProofDigest(h.finalize())
+    Ok(ProofDigest(h.finalize()))
 }
 
-fn hash_lts(h: &mut Hasher, lts: &Lts<'_>) {
+fn hash_lts(h: &mut Hasher, lts: &Lts<'_>) -> Result<(), StutterError> {
+    let overflow = StutterError::Domain(FormalError::SizeOverflow);
     h.update(&lts.state_count.to_le_bytes());
-    h.update(&(u64::try_from(lts.initial.len()).unwrap_or(u64::MAX)).to_le_bytes());
+    h.update(&(u64::try_from(lts.initial.len()).map_err(|_| overflow)?).to_le_bytes());
     for &s in lts.initial {
         h.update(&s.0.to_le_bytes());
     }
     for &l in lts.labels {
         h.update(&l.0.to_le_bytes());
     }
-    h.update(&(u64::try_from(lts.edges.len()).unwrap_or(u64::MAX)).to_le_bytes());
+    h.update(&(u64::try_from(lts.edges.len()).map_err(|_| overflow)?).to_le_bytes());
     for &(u, v) in lts.edges {
         h.update(&u.0.to_le_bytes());
         h.update(&v.0.to_le_bytes());
     }
+    Ok(())
 }

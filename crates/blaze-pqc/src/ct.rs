@@ -104,9 +104,11 @@ pub trait CtSelectable: Sized {
 
 impl<const N: usize> CtSelectable for [u8; N] {
     #[inline]
-    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+    fn ct_select(cond: Choice, mut if_true: Self, mut if_false: Self) -> Self {
         let mut out = [0u8; N];
         cond.select_bytes(&if_true, &if_false, &mut out);
+        zeroize_bytes(&mut if_true);
+        zeroize_bytes(&mut if_false);
         out
     }
 }
@@ -173,7 +175,9 @@ macro_rules! ct_int {
             #[must_use]
             pub fn $select(self, if_true: $word, if_false: $word) -> $word {
                 let m = self.$mask();
-                (if_true & m) | (if_false & !m)
+                // Mirror ct_select_bytes: obscure the relation between the masks.
+                let inv = black_box(!m);
+                (if_true & m) | (if_false & inv)
             }
         }
 

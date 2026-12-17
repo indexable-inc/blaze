@@ -60,6 +60,7 @@ pub struct CallSpec<'a> {
 /// Program description for Size-Change Termination analysis.
 #[derive(Clone, Copy, Debug)]
 pub struct SctProgram<'a> {
+    /// At least one function must be present.
     /// Parameter arity for each function `FuncId(0)..FuncId(arities.len())`.
     pub arities: &'a [u16],
     /// Direct call-site size-change graphs.
@@ -220,6 +221,9 @@ pub fn verify_termination_planted(
     plant: impl Planted<FormalPlant>,
 ) -> Result<TerminatingLoopProof, SctFailure> using alloc: Alloc<'_> {
     let func_count = u16::try_from(program.arities.len()).map_err(|_| SctFailure::SizeOverflow)?;
+    if func_count == 0 {
+        return Err(SctFailure::InvalidFunc { func: FuncId(0) });
+    }
     let max_graphs = program.max_closure_graphs;
     // A graph-count limit alone admits a four-GiB matrix and 2^48 inner iterations.
     // Bound dense work independently of allocator behaviour, including zero-arity calls.
@@ -360,7 +364,7 @@ pub fn verify_termination_planted(
     }
 
     let direct_hdrs = &headers.as_slice()[..direct_count];
-    let digest = seal_sct_proof(program, direct_hdrs, cells.as_slice());
+    let digest = seal_sct_proof(program, direct_hdrs, cells.as_slice())?;
     Ok(TerminatingLoopProof {
         func_count,
         closure_size: u32::try_from(headers.len()).map_err(|_| SctFailure::SizeOverflow)?,
@@ -479,13 +483,15 @@ fn seal_sct_proof(
     program: &SctProgram<'_>,
     direct: &[GraphHeader],
     cells: &[EdgeCell],
-) -> ProofDigest {
+) -> Result<ProofDigest, SctFailure> {
     let mut h = Hasher::new_derive_key(DOMAIN_SCT_PROOF);
-    h.update(&(u32::try_from(program.arities.len()).unwrap_or(u32::MAX)).to_le_bytes());
+    let functions = u32::try_from(program.arities.len()).map_err(|_| SctFailure::SizeOverflow)?;
+    h.update(&functions.to_le_bytes());
     for &a in program.arities {
         h.update(&a.to_le_bytes());
     }
-    h.update(&(u32::try_from(direct.len()).unwrap_or(u32::MAX)).to_le_bytes());
+    let count = u32::try_from(direct.len()).map_err(|_| SctFailure::SizeOverflow)?;
+    h.update(&count.to_le_bytes());
     for &hdr in direct {
         h.update(&hdr.from.0.to_le_bytes());
         h.update(&hdr.to.0.to_le_bytes());
@@ -495,5 +501,5 @@ fn seal_sct_proof(
             h.update(&[c.tag()]);
         }
     }
-    ProofDigest(h.finalize())
+    Ok(ProofDigest(h.finalize()))
 }

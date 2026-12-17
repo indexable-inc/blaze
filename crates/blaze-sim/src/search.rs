@@ -282,6 +282,23 @@ pub enum Ended {
     Discarded,
 }
 
+impl Ended {
+    pub(crate) fn check_record(&self, record: &Record, most: u32) {
+        assert!(
+            record.choices.len() <= usize::try_from(most).expect("a choice bound fits usize"),
+            "blaze-sim: record exceeds the configured choice bound"
+        );
+        assert!(
+            !record.overran || matches!(self, Ended::Failed(_)),
+            "blaze-sim: a choice overrun must be reported as a failure"
+        );
+        assert!(
+            !record.discarded || !matches!(self, Ended::Passed),
+            "blaze-sim: a discarded case cannot pass"
+        );
+    }
+}
+
 /// A case's failure: where it came from and what it said.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -556,6 +573,7 @@ pub struct Search {
     /// Cases the run has: one for a given seed or tape.
     count: u32,
     stage: Stage,
+    proposed: bool,
     /// Cases run so far, before any failure.
     ran: u32,
     passed: u32,
@@ -597,6 +615,7 @@ impl Search {
             first_seed,
             count,
             stage,
+            proposed: false,
             ran: 0,
             passed: 0,
             discarded: 0,
@@ -725,6 +744,7 @@ impl Search {
         if self.stage == Stage::Shrink {
             self.step_shrink();
         }
+        self.proposed = self.stage != Stage::Done;
         match self.stage {
             Stage::Given => {
                 let prefix = self
@@ -787,6 +807,9 @@ impl Search {
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn ran(&mut self, record: &Record, ended: Ended) {
+        assert!(self.proposed, "blaze-sim: Search::ran without a pending proposal");
+        ended.check_record(record, self.config.most_choices);
+        self.proposed = false;
         match self.stage {
             Stage::Given => self.ran_given(record, ended),
             Stage::Generate => self.ran_case(record, ended),
@@ -847,6 +870,7 @@ impl Search {
     }
 
     fn ran_given(&mut self, record: &Record, ended: Ended) {
+        record.check_prefix(self.config.given.tape.as_deref().expect("a given tape"));
         if record.clamped > 0 || record.unused > 0 {
             self.done(Verdict::Misfit { clamped: record.clamped, unused: record.unused, ended });
             return;
@@ -928,7 +952,7 @@ impl Search {
         let shrink_runs = shrinker.runs();
         let exact = record.unused == 0 && record.clamped == 0 && record.choices == self.expected;
         let verdict = match ended {
-            Ended::Failed(failure) if exact && failure.origin == found.failure.origin => {
+            Ended::Failed(failure) if exact && failure == found.failure => {
                 #[cfg(test)]
                 let least = {
                     let mut least = record.clone();

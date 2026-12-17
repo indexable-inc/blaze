@@ -30,7 +30,7 @@
 use core::fmt;
 use core::hint::black_box;
 
-use crate::ct::{Choice, zeroize_bytes};
+use crate::ct::{Choice, ct_eq_bytes, zeroize_bytes};
 use crate::sha3::{Shake128, Shake256, shake256};
 use crate::ct_eq;
 
@@ -612,6 +612,7 @@ fn sample_in_ball(c_tilde: &[u8; C_TILDE_LEN], out: &mut Poly) {
     let mut sign_bytes = [0u8; 8];
     reader.read(&mut sign_bytes);
     let mut signs = u64::from_le_bytes(sign_bytes);
+    zeroize_bytes(&mut sign_bytes);
 
     let mut byte_buf = [0u8; 1];
     for i in (N - TAU)..N {
@@ -632,6 +633,7 @@ fn sample_in_ball(c_tilde: &[u8; C_TILDE_LEN], out: &mut Poly) {
         }
         signs >>= 1;
     }
+    zeroize_bytes(&mut byte_buf);
 }
 
 // ---------------------------------------------------------------------------
@@ -640,21 +642,25 @@ fn sample_in_ball(c_tilde: &[u8; C_TILDE_LEN], out: &mut Poly) {
 
 /// `SimpleBitPack(t1, 1023)`: packs 256 10-bit coefficients into 320 bytes (4 coeffs -> 5 bytes).
 fn pack_t1(poly: &Poly, out: &mut [u8]) {
-    for (&src, dst) in poly.0.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<5>().0) {
+    for (chunk, dst) in poly.0.chunks_exact(4).zip(out.chunks_exact_mut(5)) {
+        let mut src = [0i32; 4];
+        src.copy_from_slice(chunk);
         let [c0, c1, c2, c3] = src.map(|c| i32_to_u32_bits(c) & 0x3ff);
-        *dst = [
+        dst.copy_from_slice(&[
             c0,
             (c0 >> 8) | (c1 << 2),
             (c1 >> 6) | (c2 << 4),
             (c2 >> 4) | (c3 << 6),
             c3 >> 2,
-        ].map(u32_low_u8);
+        ].map(u32_low_u8));
     }
 }
 
 /// `SimpleBitUnpack(t1, 1023)`: unpacks 320 bytes into 256 10-bit coefficients in `[0, 1023]`.
 fn unpack_t1(bytes: &[u8], out: &mut Poly) {
-    for (&src, coeffs) in bytes.as_chunks::<5>().0.iter().zip(out.0.as_chunks_mut::<4>().0) {
+    for (chunk, coeffs) in bytes.chunks_exact(5).zip(out.0.chunks_exact_mut(4)) {
+        let mut src = [0u8; 5];
+        src.copy_from_slice(chunk);
         let [b0, b1, b2, b3, b4] = src.map(u32::from);
 
         let c0 = (b0 | (b1 << 8)) & 0x3ff;
@@ -662,7 +668,7 @@ fn unpack_t1(bytes: &[u8], out: &mut Poly) {
         let c2 = ((b2 >> 4) | (b3 << 4)) & 0x3ff;
         let c3 = ((b3 >> 6) | (b4 << 2)) & 0x3ff;
 
-        *coeffs = [c0, c1, c2, c3].map(|c| i32::from_le_bytes(c.to_le_bytes()));
+        coeffs.copy_from_slice(&[c0, c1, c2, c3].map(|c| i32::from_le_bytes(c.to_le_bytes())));
     }
 }
 
@@ -670,7 +676,9 @@ fn unpack_t1(bytes: &[u8], out: &mut Poly) {
 fn pack_t0(poly: &Poly, out: &mut [u8]) {
     const HALF_TWO_D: i32 = 1 << (D - 1); // 4096
     let mut packed = [0u8; 13];
-    for (&src, dst) in poly.0.as_chunks::<8>().0.iter().zip(out.as_chunks_mut::<13>().0) {
+    for (chunk, dst) in poly.0.chunks_exact(8).zip(out.chunks_exact_mut(13)) {
+        let mut src = [0i32; 8];
+        src.copy_from_slice(chunk);
         let [t0, t1, t2, t3, t4, t5, t6, t7] =
             src.map(|c| i32_to_u32_bits(HALF_TWO_D - c) & 0x1fff);
 
@@ -697,10 +705,12 @@ fn pack_t0(poly: &Poly, out: &mut [u8]) {
 /// `BitUnpack(t0, 2^12 - 1, 2^12)`: unpacks 416 bytes into 256 coefficients in `(-4096, 4096]`.
 fn unpack_t0(bytes: &[u8], out: &mut Poly) {
     const HALF_TWO_D: i32 = 1 << (D - 1); // 4096
-    for (&src, coeffs) in bytes.as_chunks::<13>().0.iter().zip(out.0.as_chunks_mut::<8>().0) {
+    for (chunk, coeffs) in bytes.chunks_exact(13).zip(out.0.chunks_exact_mut(8)) {
+        let mut src = [0u8; 13];
+        src.copy_from_slice(chunk);
         let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12] = src.map(u32::from);
 
-        let ts = [
+        let mut ts = [
             (b0 | (b1 << 8)) & 0x1fff,
             ((b1 >> 5) | (b2 << 3) | (b3 << 11)) & 0x1fff,
             ((b3 >> 2) | (b4 << 6)) & 0x1fff,
@@ -713,6 +723,7 @@ fn unpack_t0(bytes: &[u8], out: &mut Poly) {
         for (dst, &t) in coeffs.iter_mut().zip(ts.iter()) {
             *dst = HALF_TWO_D - i32::from_le_bytes(t.to_le_bytes());
         }
+        crate::ct::zeroize_u32(&mut ts);
     }
 }
 
@@ -722,7 +733,10 @@ fn pack_eta(poly: &Poly, out: &mut [u8]) {
 }
 
 fn pack_nibbles(poly: &Poly, out: &mut [u8], encode: impl Fn(i32) -> i32) {
-    for (&[a, b], dst) in poly.0.as_chunks::<2>().0.iter().zip(out) {
+    for (chunk, dst) in poly.0.chunks_exact(2).zip(out) {
+        let mut src = [0i32; 2];
+        src.copy_from_slice(chunk);
+        let [a, b] = src;
         let lo = i32_to_u32_bits(encode(a)) & 0x0f;
         let hi = i32_to_u32_bits(encode(b)) & 0x0f;
         *dst = u32_low_u8(lo | (hi << 4));
@@ -731,8 +745,8 @@ fn pack_nibbles(poly: &Poly, out: &mut [u8], encode: impl Fn(i32) -> i32) {
 
 /// `BitUnpack(s, eta, eta)` for `eta = 4`: unpacks 128 bytes into 256 coefficients in `[-4, 4]`.
 fn unpack_eta(bytes: &[u8], out: &mut Poly) {
-    for (&byte, coeffs) in bytes.iter().zip(out.0.as_chunks_mut::<2>().0) {
-        *coeffs = [ETA - i32::from(byte & 0x0f), ETA - i32::from(byte >> 4)];
+    for (&byte, coeffs) in bytes.iter().zip(out.0.chunks_exact_mut(2)) {
+        coeffs.copy_from_slice(&[ETA - i32::from(byte & 0x0f), ETA - i32::from(byte >> 4)]);
     }
 }
 
@@ -751,7 +765,9 @@ fn validate_eta_packed_ct(bytes: &[u8]) -> Choice {
 /// `BitPack(z, gamma1 - 1, gamma1)` for `gamma1 = 2^19`: packs 256 20-bit values (`gamma1 - z[i]`)
 /// into 640 bytes (2 coeffs -> 5 bytes).
 fn pack_z(poly: &Poly, out: &mut [u8]) {
-    for (&src, dst) in poly.0.as_chunks::<2>().0.iter().zip(out.as_chunks_mut::<5>().0) {
+    for (chunk, dst) in poly.0.chunks_exact(2).zip(out.chunks_exact_mut(5)) {
+        let mut src = [0i32; 2];
+        src.copy_from_slice(chunk);
         let [t0, t1] = src.map(|c| i32_to_u32_bits(GAMMA1 - c) & 0x0f_ffff);
 
         let packed = [
@@ -768,13 +784,15 @@ fn pack_z(poly: &Poly, out: &mut [u8]) {
 /// `BitUnpack(z, gamma1 - 1, gamma1)` for `gamma1 = 2^19`: unpacks 640 bytes into 256 coefficients
 /// in `[-gamma1 + 1, gamma1]`.
 fn unpack_z(bytes: &[u8], out: &mut Poly) {
-    for (&src, coeffs) in bytes.as_chunks::<5>().0.iter().zip(out.0.as_chunks_mut::<2>().0) {
+    for (chunk, coeffs) in bytes.chunks_exact(5).zip(out.0.chunks_exact_mut(2)) {
+        let mut src = [0u8; 5];
+        src.copy_from_slice(chunk);
         let [b0, b1, b2, b3, b4] = src.map(u32::from);
 
         let t0 = (b0 | (b1 << 8) | (b2 << 16)) & 0x0f_ffff;
         let t1 = ((b2 >> 4) | (b3 << 4) | (b4 << 12)) & 0x0f_ffff;
 
-        *coeffs = [t0, t1].map(|t| GAMMA1 - i32::from_le_bytes(t.to_le_bytes()));
+        coeffs.copy_from_slice(&[t0, t1].map(|t| GAMMA1 - i32::from_le_bytes(t.to_le_bytes())));
     }
 }
 
@@ -827,9 +845,7 @@ fn unpack_hints(bytes: &[u8]) -> Option<[[u8; N]; K]> {
                     return None;
                 }
             }
-            if let Some(slot) = poly_h.get_mut(pos) {
-                *slot = 1;
-            }
+            *poly_h.get_mut(pos)? = 1;
             index += 1;
         }
     }
@@ -846,9 +862,15 @@ fn unpack_hints(bytes: &[u8]) -> Option<[[u8; N]; K]> {
 // ---------------------------------------------------------------------------
 
 /// FIPS 204 `ML-DSA-65` public (verifying) key (`1952` bytes).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Eq, Debug)]
 pub struct MlDsa65PublicKey {
     bytes: [u8; ML_DSA_65_PK_LEN],
+}
+
+impl PartialEq for MlDsa65PublicKey {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.bytes, &other.bytes)
+    }
 }
 
 impl MlDsa65PublicKey {
@@ -887,16 +909,15 @@ impl MlDsa65SecretKey {
                 got: bytes.len(),
             })?;
         let eta_slice = encoded.get(S1_OFFSET..T0_OFFSET).ok_or(MlDsaError::InvalidSecretKey)?;
-        if !validate_eta_packed_ct(eta_slice).declassify_bool() {
-            return Err(MlDsaError::InvalidSecretKey);
-        }
+        // Even invalid nibbles decode into [-11, 4], within the NTT input bound.
+        let eta_valid = validate_eta_packed_ct(eta_slice);
         // The public key commits only to the high bits. Rebuild both redundant
         // fields in the owned buffer and compare against the original encoding.
         let mut sk = Self { bytes: *encoded };
         let pk = Self::derive_from_bytes(encoded, Some(&mut sk.bytes));
         let tr = sk.bytes.get_mut(TR_OFFSET..S1_OFFSET).ok_or(MlDsaError::InvalidSecretKey)?;
         shake256(pk.as_bytes(), tr);
-        if !ct_eq(encoded, &sk.bytes) {
+        if !eta_valid.and(ct_eq_bytes(encoded, &sk.bytes)).declassify_bool() {
             return Err(MlDsaError::InvalidSecretKey);
         }
         Ok(sk)
@@ -1081,15 +1102,15 @@ pub fn ml_dsa_65_keygen(seed: &[u8; ML_DSA_65_SEED_LEN]) -> (MlDsa65PublicKey, M
 
     let mut rho = [0u8; 32];
     let mut rho_prime = [0u8; 64];
-    let mut key = [0u8; 32];
+    let mut sk = MlDsa65SecretKey { bytes: [0u8; ML_DSA_65_SK_LEN] };
     if let Some(src) = expanded.get(0..32) {
         rho.copy_from_slice(src);
     }
     if let Some(src) = expanded.get(32..96) {
         rho_prime.copy_from_slice(src);
     }
-    if let Some(src) = expanded.get(96..128) {
-        key.copy_from_slice(src);
+    if let (Some(src), Some(dst)) = (expanded.get(96..128), sk.bytes.get_mut(KEY_OFFSET..TR_OFFSET)) {
+        dst.copy_from_slice(src);
     }
     zeroize_bytes(&mut expanded);
 
@@ -1098,28 +1119,23 @@ pub fn ml_dsa_65_keygen(seed: &[u8; ML_DSA_65_SEED_LEN]) -> (MlDsa65PublicKey, M
     expand_s(&rho_prime, &mut s1, &mut s2);
     zeroize_bytes(&mut rho_prime);
 
-    let mut sk_bytes = [0u8; ML_DSA_65_SK_LEN];
-    let pk = compute_public_key_from_secrets(&rho, &s1, &s2, Some(&mut sk_bytes));
-    if let Some(dst) = sk_bytes.get_mut(..KEY_OFFSET) {
+    let pk = compute_public_key_from_secrets(&rho, &s1, &s2, Some(&mut sk.bytes));
+    if let Some(dst) = sk.bytes.get_mut(..KEY_OFFSET) {
         dst.copy_from_slice(&rho);
     }
-    if let Some(dst) = sk_bytes.get_mut(KEY_OFFSET..TR_OFFSET) {
-        dst.copy_from_slice(&key);
-    }
-    if let Some(dst) = sk_bytes.get_mut(TR_OFFSET..S1_OFFSET) {
+    if let Some(dst) = sk.bytes.get_mut(TR_OFFSET..S1_OFFSET) {
         shake256(pk.as_bytes(), dst);
     }
-    if let Some(bytes) = sk_bytes.get_mut(S1_OFFSET..T0_OFFSET) {
+    if let Some(bytes) = sk.bytes.get_mut(S1_OFFSET..T0_OFFSET) {
         for (poly, dst) in s1.iter().chain(&s2).zip(bytes.chunks_exact_mut(POLY_ETA_PACKED_LEN)) {
             pack_eta(poly, dst);
         }
     }
 
-    zeroize_bytes(&mut key);
     zeroize_polys(&mut s1);
     zeroize_polys(&mut s2);
 
-    (pk, MlDsa65SecretKey { bytes: sk_bytes })
+    (pk, sk)
 }
 
 fn hash_message(tr: &[u8; 64], msg_parts: &[&[u8]], mu: &mut [u8; 64]) {
@@ -1138,13 +1154,10 @@ fn sign_internal_parts(
     rnd: &[u8; ML_DSA_65_RND_LEN],
 ) -> Result<MlDsa65Signature, MlDsaError> {
     let mut rho = [0u8; 32];
-    let mut key = [0u8; 32];
+    let key = sk.bytes.get(KEY_OFFSET..TR_OFFSET).ok_or(MlDsaError::InvalidSecretKey)?;
     let mut tr = [0u8; 64];
     if let Some(src) = sk.bytes.get(..KEY_OFFSET) {
         rho.copy_from_slice(src);
-    }
-    if let Some(src) = sk.bytes.get(KEY_OFFSET..TR_OFFSET) {
-        key.copy_from_slice(src);
     }
     if let Some(src) = sk.bytes.get(TR_OFFSET..S1_OFFSET) {
         tr.copy_from_slice(src);
@@ -1175,7 +1188,7 @@ fn sign_internal_parts(
     // rho'' = SHAKE256(K || rnd || mu, 64)
     let mut rho_pp = [0u8; 64];
     let mut rpp_xof = Shake256::new();
-    rpp_xof.update(&key);
+    rpp_xof.update(key);
     rpp_xof.update(rnd);
     rpp_xof.update(&mu);
     rpp_xof.finalize_xof().read(&mut rho_pp);
@@ -1308,7 +1321,6 @@ fn sign_internal_parts(
         break Ok(MlDsa65Signature { bytes: sig_bytes });
     };
 
-    zeroize_bytes(&mut key);
     zeroize_bytes(&mut mu);
     zeroize_bytes(&mut rho_pp);
     zeroize_bytes(&mut w1_packed);
@@ -1366,13 +1378,6 @@ fn verify_internal_parts(
         .ok_or(MlDsaError::VerificationFailed)?;
     let hints = unpack_hints(hint_slice).ok_or(MlDsaError::VerificationFailed)?;
 
-    // tr = SHAKE256(pk, 64), mu = SHAKE256(tr || M', 64)
-    let mut tr = [0u8; 64];
-    shake256(&pk.bytes, &mut tr);
-
-    let mut mu = [0u8; 64];
-    hash_message(&tr, msg_parts, &mut mu);
-
     let mut c_hat = Poly::ZERO;
     sample_in_ball(&c_tilde, &mut c_hat);
     c_hat.ntt();
@@ -1421,13 +1426,21 @@ fn verify_internal_parts(
     let mut w1_packed = [0u8; K * POLY_W1_PACKED_LEN];
     pack_w1(&w1_prime, &mut w1_packed);
 
+    // Compute the message digest after the last fallible decode.
+    let mut tr = [0u8; 64];
+    shake256(&pk.bytes, &mut tr);
+    let mut mu = [0u8; 64];
+    hash_message(&tr, msg_parts, &mut mu);
     let mut c_tilde_prime = [0u8; C_TILDE_LEN];
     let mut c_xof = Shake256::new();
     c_xof.update(&mu);
+    zeroize_bytes(&mut mu);
     c_xof.update(&w1_packed);
     c_xof.finalize_xof().read(&mut c_tilde_prime);
 
-    if ct_eq(&c_tilde, &c_tilde_prime) {
+    let valid = ct_eq(&c_tilde, &c_tilde_prime);
+    zeroize_bytes(&mut c_tilde_prime);
+    if valid {
         Ok(())
     } else {
         Err(MlDsaError::VerificationFailed)

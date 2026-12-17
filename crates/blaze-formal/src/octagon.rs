@@ -1047,16 +1047,16 @@ impl<'id> Octagon<'id> {
         }
         let lower = self.raw(var.pos_idx(), var.neg_idx());
         let upper = self.raw(var.neg_idx(), var.pos_idx());
-        // An endpoint beyond the public integer range has no exact i64 view.
-        let lo = if lower == INF || -lower.div_euclid(2) < i128::from(i64::MIN) {
+        // A finite endpoint outside i64 is neither infinite nor an i64 extremum.
+        let lo = if lower == INF {
             None
         } else {
-            Some(i64::try_from(-lower.div_euclid(2)).unwrap_or(i64::MAX))
+            Some(i64::try_from(-lower.div_euclid(2)).map_err(|_| FormalError::SizeOverflow)?)
         };
-        let hi = if upper == INF || upper.div_euclid(2) > i128::from(i64::MAX) {
+        let hi = if upper == INF {
             None
         } else {
-            Some(i64::try_from(upper.div_euclid(2)).unwrap_or(i64::MIN))
+            Some(i64::try_from(upper.div_euclid(2)).map_err(|_| FormalError::SizeOverflow)?)
         };
         Ok((lo, hi))
     }

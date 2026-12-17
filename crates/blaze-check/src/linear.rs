@@ -233,6 +233,7 @@ impl<S: Spec> Memo<S> {
         (done, &state).hash(&mut mix);
         let hash = mix.finish();
         let at = u32::try_from(self.seen.len()).expect("a memo of fewer than 2^32 states");
+        assert_ne!(at, NONE, "blaze-check: linearization memo indices exhausted");
         match self.first.entry(hash) {
             Entry::Occupied(mut head) => {
                 let mut cursor = *head.get();

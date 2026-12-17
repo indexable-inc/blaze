@@ -121,6 +121,21 @@ impl<A: Allocator + Clone> RecordIn<A> {
 }
 
 impl<A: Allocator> RecordIn<A> {
+    /// A driver must return the choices of its pending proposal, including the
+    /// exact number of lowered and unused values when a mutation changes shape.
+    pub(crate) fn check_prefix(&self, prefix: &[u64]) {
+        let mut lowered = 0usize;
+        for (choice, &value) in self.choices.iter().zip(prefix) {
+            lowered += usize::from(value > choice.most);
+            assert_eq!(choice.value, value.min(choice.most), "blaze-sim: replay value changed");
+        }
+        assert_eq!(self.clamped, count(lowered), "blaze-sim: incorrect clamped count");
+        assert_eq!(
+            self.unused, count(prefix.len().saturating_sub(self.choices.len())),
+            "blaze-sim: incorrect unused count"
+        );
+    }
+
     /// The values of `choices`, trailing zeros cut, into `out` (cleared first), a list in the
     /// caller's allocator.
     #[blaze::pure]

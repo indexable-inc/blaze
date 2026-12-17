@@ -21,6 +21,7 @@ pub(crate) enum Value {
 pub(crate) const HISTORY: usize = 128;
 
 const UNSEEN: u32 = u32::MAX;
+const _: () = assert!(MAX_THREADS <= u8::BITS as usize, "weak CAS needs one bit per thread");
 
 #[derive(Clone, Debug)]
 pub(crate) struct Store {
@@ -248,6 +249,9 @@ impl Runtime {
             }
         }
         let len = success + self.candidates.len();
+        if len == 0 {
+            return Err(format!("atomic {obj} has no coherent read choice"));
+        }
         let len = u16::try_from(len).map_err(|_| {
             format!("atomic {obj} has {len} read choices, exceeding the replay format")
         })?;

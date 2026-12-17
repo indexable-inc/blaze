@@ -30,6 +30,32 @@
         "crates/blaze-pqc/src/slh_dsa.rs",
         "crates/blaze-pqc/src/x25519.rs"
       ]
+    },
+    {
+      "lane": "H198",
+      "severity": "P0",
+      "summary": "Deep constant-time, zeroization, canonical-encoding, and Stage-0 hardening across all classical and post-quantum primitives",
+      "mechanism": "Hardened ct.rs barriers and input wipes; eliminated temporary HMAC key copies; enforced canonical private/public coefficient validation and CT equality in ML-KEM, hint/sk validation and CT equality in ML-DSA, 24-byte unsalted FrodoKEM encryption seed and CT checks, canonical field padding and CT checks in McEliece/HQC/SLH-DSA; restricted rejection-bypass plant hooks to #[cfg(test)]; added automatic secret integer/point/scalar/AEAD/X25519/Ed25519/hybrid/channel scratch zeroization, RSA CRT consistency and fault checks, strict DER/Ed25519/channel frame validation, and Stage-0-compatible slicing (zero split_at_checked or as_chunks).",
+      "files": [
+        "crates/blaze-pqc/src/aes_gcm.rs",
+        "crates/blaze-pqc/src/channel.rs",
+        "crates/blaze-pqc/src/ct.rs",
+        "crates/blaze-pqc/src/der.rs",
+        "crates/blaze-pqc/src/ed25519_sign.rs",
+        "crates/blaze-pqc/src/frodokem.rs",
+        "crates/blaze-pqc/src/hmac.rs",
+        "crates/blaze-pqc/src/hqc.rs",
+        "crates/blaze-pqc/src/hybrid.rs",
+        "crates/blaze-pqc/src/hybrid_sig.rs",
+        "crates/blaze-pqc/src/mceliece.rs",
+        "crates/blaze-pqc/src/ml_kem.rs",
+        "crates/blaze-pqc/src/mldsa65.rs",
+        "crates/blaze-pqc/src/nist_ecc.rs",
+        "crates/blaze-pqc/src/rsa.rs",
+        "crates/blaze-pqc/src/sha3.rs",
+        "crates/blaze-pqc/src/slh_dsa.rs",
+        "crates/blaze-pqc/src/x25519.rs"
+      ]
     }
   ],
   "open": [],

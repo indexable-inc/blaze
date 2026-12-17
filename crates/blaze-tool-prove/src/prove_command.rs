@@ -25,7 +25,7 @@ use blaze_cert::bv_lrat::{
     prove_bv,
 };
 use blaze_cert::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp};
-use blaze_cert::cic_solver::{ProveOpts, ProveVerdict, prove_fn};
+use blaze_cert::cic_solver::{ProveOpts, ProveVerdict};
 use blaze_cert::cic_world::{WorldMachineSpec, prove_world_machine};
 use blaze_cert::coind_cegis::{
     BoundedRetryMachine, CegisOpts, CoindVerdict, CountdownProgressMachine, KIndVerdict,
@@ -375,7 +375,7 @@ impl SummaryCounts {
     }
 
     fn all_proved(&self) -> bool {
-        self.refuted == 0 && self.vacuous == 0 && self.open == 0 && self.refused == 0
+        self.total > 0 && self.proved == self.total
     }
 }
 
@@ -421,7 +421,8 @@ fn parse_prove_args<'a, 'f>(
     })?;
     let color = parsed.opt("color").map_or(Ok(Choice::Auto), crate::choice)?;
 
-    let positionals = parsed.pre_passthrough_positionals();
+    // This tool has no child command. Paths after the option terminator are targets too.
+    let positionals = parsed.positionals();
     let mut paths: Scratch<'f, &'a str> =
         with alloc = Alloc::of(frame) { Scratch::with_capacity(positionals.len()) };
     with alloc = Alloc::of(frame) { paths.extend_from_iter(positionals.iter().copied()) };
@@ -673,6 +674,7 @@ struct CicToBvLowerer<'r, 's, 'a> {
     result_val: Option<LoweredBv>,
     safety_goals: Scratch<'a, PredId>,
     check_overflow: bool,
+    remaining_visits: u32,
     branch_conds: Scratch<'a, (Option<PredId>, PredId)>,
     alloc: Alloc<'a>,
 }
@@ -822,6 +824,7 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
         if depth >= MAX_EXPR_DEPTH {
             return None;
         }
+        self.remaining_visits = self.remaining_visits.checked_sub(1)?;
         let expr = self.func.expr(id)?;
         match expr {
             CicExpr::Param(idx_u32) => {
@@ -844,6 +847,9 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                     Some(LoweredBv::Bool(p))
                 }
                 CicUnOp::BitNot => {
+                    if expected_ty.is_none() && self.is_int_literal(arg) {
+                        return None;
+                    }
                     let inner =
                         self.lower_expr(arg, expected_ty, in_requires, path_cond, depth + 1)?;
                     match inner {
@@ -862,7 +868,10 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                         self.lower_expr(arg, expected_ty, in_requires, path_cond, depth + 1)?;
                     match inner {
                         LoweredBv::Bv { id: bv, width, signed } => {
-                            if self.check_overflow && !in_requires && signed && (1..=64).contains(&width) {
+                            if !signed {
+                                return None;
+                            }
+                            if self.check_overflow && !in_requires && (1..=64).contains(&width) {
                                 let min_bits = 1u64 << (width - 1);
                                 let min_c = self.b.bv_const(min_bits, width);
                                 let not_min = self.b.cmp(BvCmp::Ne, bv, min_c);
@@ -982,6 +991,13 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
         let lhs_is_lit = self.is_int_literal(lhs);
         let rhs_is_lit = self.is_int_literal(rhs);
 
+        // CIC literals have no width. Never infer the width of arithmetic
+        // from a shift count or from a second widthless literal.
+        if operand_hint.is_none() && !op.is_comparison() && lhs_is_lit
+            && (rhs_is_lit || matches!(op, CicBinOp::Shl | CicBinOp::Shr))
+        {
+            return None;
+        }
         let (lv, rv) = if lhs_is_lit && !rhs_is_lit {
             let rv = self.lower_expr(rhs, operand_hint, in_requires, path_cond, depth + 1)?;
             let lv = self.lower_expr(lhs, Some(rv.cic_ty()), in_requires, path_cond, depth + 1)?;
@@ -1185,6 +1201,8 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
             result_val: None,
             safety_goals: with alloc = alloc { Scratch::new() },
             check_overflow: false,
+            // Shared let expressions can expand exponentially even at shallow depth.
+            remaining_visits: 65_536,
             branch_conds: with alloc = alloc { Scratch::new() },
             alloc,
         }
@@ -1233,7 +1251,8 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
             CicTy::Bool | CicTy::Uint(_) | CicTy::Int(_) => Some(self.func.ret_ty),
             CicTy::Nat | CicTy::Unit => None,
         };
-        self.lower_expr(self.func.body, hint, false, None, 0)
+        let body = self.lower_expr(self.func.body, hint, false, None, 0)?;
+        (body.cic_ty() == self.func.ret_ty).then_some(body)
     }
 
     fn lower_ct_run(&mut self, run: u8) -> Result<(), Guarded<'a, CapString>> {
@@ -1284,6 +1303,8 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                 None => obligation,
             });
         }
+        // The CT property compares both runs' trap branches, including
+        // division by zero. A shared public trap is not a timing leak.
         let combined = goal.unwrap_or_else(|| self.b.pred_const(true));
         self.b.set_goal(combined);
         Ok(self.b)
@@ -1319,7 +1340,7 @@ fn lower_cic_fn_to_bv_mode<'a>(
     if func.is_theorem && func.ret_ty != CicTy::Bool {
         return None;
     }
-    if !func.is_theorem && func.ensures.is_empty() {
+    if !vacuity_check && !func.is_theorem && func.ensures.is_empty() {
         return None;
     }
 
@@ -1360,7 +1381,7 @@ fn lower_cic_fn_to_bv_mode<'a>(
 
 /// Lowers a fixed-width `CicFn` (`Uint(w)` / `Int(w)` / `Bool`) into a `BvBuilder` for
 /// exact 2's-complement bitvector CDCL+LRAT proving, returning `None` when the function uses
-/// unbounded `Nat` or an operator outside `bv_lrat` so callers fall through to CIC.
+/// unbounded `Nat` or an operator outside `bv_lrat`.
 pub(crate) fn lower_cic_fn_to_bv<'a>(func: &CicFn<'_>, alloc: Alloc<'a>) -> Option<BvBuilder<'a>> {
     lower_cic_fn_to_bv_mode(func, false, alloc)
 }
@@ -1461,7 +1482,36 @@ fn bv_refutation<'a>(
     }
 }
 
-/// Return None only if this obligation needs the CIC kernel instead of BV.
+/// Refuting `requires => false` witnesses a feasible input for every BV proof mode.
+fn check_bv_preconditions<'a>(
+    qual: &str,
+    kind: ObligationKind,
+    func: &CicFn<'_>,
+    opts: ProveSettings,
+    alloc: Alloc<'a>,
+) -> Result<(), ObligationReport<'a>> {
+    if func.requires.is_empty() {
+        return Ok(());
+    }
+    let Some(vacuity) = lower_cic_fn_to_bv_mode(func, true, alloc) else {
+        return Err(report_refused(qual, kind, copy_text("cannot check BV preconditions", alloc), alloc));
+    };
+    match prove_bv(&vacuity, bv_options(opts.budget, opts.round_trip), alloc) {
+        BvVerdict::Refuted(_) => Ok(()),
+        BvVerdict::Proved(_) => Err(ObligationReport {
+            reason: Some(copy_text("unsatisfiable BV preconditions", alloc)),
+            ..ObligationReport::new(qual, kind, ProveStatus::Vacuous, alloc)
+        }),
+        BvVerdict::BudgetExceeded { conflicts } => Err(bv_budget_report(
+            qual, kind, opts.budget, conflicts, first_param(func),
+            format_args!("precondition check exceeded conflict budget"), alloc,
+        )),
+        BvVerdict::Refused { reason } => Err(report_refused(
+            qual, kind, copy_text(reason.as_str(), alloc), alloc,
+        )),
+    }
+}
+
 fn try_bv_proof<'a>(
     qual: &str,
     kind: ObligationKind,
@@ -1475,23 +1525,8 @@ fn try_bv_proof<'a>(
         qual, kind, opts.budget, conflicts, first_param(func),
         format_args!("exact bitvector check exceeded CDCL conflict budget ({conflicts})"), alloc,
     );
-    if opts.cic().check_vacuity && !func.requires.is_empty() {
-        let vacuity = lower_cic_fn_to_bv_mode(func, true, alloc)?;
-        match prove_bv(&vacuity, bv_opts, alloc) {
-            BvVerdict::Proved(_) => {
-                let reason = format_scratch(alloc, format_args!(
-                    "preconditions of `{}` are provably unsatisfiable (exact BV SAT)",
-                    func.name.as_str(),
-                ));
-                return Some(ObligationReport {
-                    reason: Some(reason),
-                    ..ObligationReport::new(qual, kind, ProveStatus::Vacuous, alloc)
-                });
-            }
-            BvVerdict::Refuted(_) => {}
-            BvVerdict::BudgetExceeded { conflicts } => return Some(exhausted(conflicts)),
-            BvVerdict::Refused { .. } => return None,
-        }
+    if let Err(report) = check_bv_preconditions(qual, kind, func, opts, alloc) {
+        return Some(report);
     }
 
     match prove_bv(&builder, bv_opts, alloc) {
@@ -1502,26 +1537,25 @@ fn try_bv_proof<'a>(
             qual, kind, func, None, &ce, "exact bitvector CDCL counterexample", alloc,
         )),
         BvVerdict::BudgetExceeded { conflicts } => Some(exhausted(conflicts)),
-        BvVerdict::Refused { .. } => None,
+        BvVerdict::Refused { reason } => Some(report_refused(
+            qual, kind, copy_text(reason.as_str(), alloc), alloc,
+        )),
     }
 }
 
-/// Verifies a lowered `CicFn` via the 2040 Bitvector CDCL+LRAT kernel first when possible,
-/// sealing proved LRAT certificates into canonical `BLAZE-PCC-V1` envelopes, and falling
-/// through cleanly to the CIC kernel (`prove_fn`) when the formula is outside the bitvector fragment.
+/// Keep fixed-width source obligations in the exact BV kernel. CIC's total
+/// operations cannot replace a missing division or shift safety obligation.
 fn prove_cic_fn_bv_or_cic<'a, 's>(
     qual: &str,
     kind: ObligationKind,
     cic_fn: &CicFn<'s>,
     opts: ProveSettings,
     alloc: Alloc<'a>,
-    cic_alloc: Alloc<'s>,
+    _cic_alloc: Alloc<'s>,
 ) -> ObligationReport<'a> {
-    if let Some(report) = try_bv_proof(qual, kind, cic_fn, opts, alloc) {
-        return report;
-    }
-    let verdict = prove_fn(cic_fn, opts.cic(), cic_alloc);
-    report_from_verdict(qual, kind, verdict, opts.budget, first_param(cic_fn), alloc)
+    try_bv_proof(qual, kind, cic_fn, opts, alloc).unwrap_or_else(|| report_refused(
+        qual, kind, copy_text("exact BV proof refused or lowering limit exceeded", alloc), alloc,
+    ))
 }
 
 /// Safety checks cannot fall back to CIC. Keep budget exhaustion distinct from refusal.
@@ -1553,6 +1587,12 @@ fn prove_bv_safety<'a>(
             Some(mask),
         ),
     };
+    if secrets.is_some_and(|mask| mask.len() != func.params.len()) {
+        return report_refused(qual, kind, copy_text("secret mask length mismatch", alloc), alloc);
+    }
+    if let Err(report) = check_bv_preconditions(qual, kind, func, opts, alloc) {
+        return report;
+    }
     let mut lowerer = CicToBvLowerer::new(func, alloc);
     let params_2 = match lowerer.bind_params(secrets) {
         Ok(values) => values,
@@ -1654,6 +1694,9 @@ impl<'s, 'a> CstTree<'s, 'a> {
 
     /// Parses `source` with an arbitrary `TopEntryPoint` into a flat arena CST (skipping trivia).
     fn parse_with_entry(source: &'s str, entry: TopEntryPoint, alloc: Alloc<'a>) -> Self {
+        if u32::try_from(source.len()).is_err() {
+            return Self { source, nodes: with alloc = alloc { Scratch::new() }, parse_errors: 1 };
+        }
         let lexed = LexedStr::new(Edition::CURRENT, source);
         let input = lexed.to_input(Edition::CURRENT);
         let output = entry.parse(&input);
@@ -1663,9 +1706,15 @@ impl<'s, 'a> CstTree<'s, 'a> {
         let mut parse_errors = lexed.errors().count();
         let mut offset = 0usize;
 
-        lexed.intersperse_trivia(&output, &mut |step| match step {
+        let complete = lexed.intersperse_trivia(&output, &mut |step| match step {
             StrStep::Enter { kind } => {
-                let Ok(id) = u32::try_from(nodes.len()) else {
+                if kind == SyntaxKind::ERROR || (stack.is_empty() && !nodes.is_empty())
+                    || u32::try_from(stack.len()).unwrap_or(u32::MAX) >= MAX_EXPR_DEPTH - 1
+                {
+                    parse_errors += 1;
+                }
+                let Some(id) = u32::try_from(nodes.len()).ok().filter(|&id| id != NO_NODE) else {
+                    parse_errors += 1;
                     return;
                 };
                 let start_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
@@ -1695,10 +1744,17 @@ impl<'s, 'a> CstTree<'s, 'a> {
                 {
                     return;
                 }
-                let Ok(id) = u32::try_from(nodes.len()) else {
+                if stack.is_empty() || kind == SyntaxKind::ERROR {
+                    parse_errors += 1;
+                }
+                let Some(id) = u32::try_from(nodes.len()).ok().filter(|&id| id != NO_NODE) else {
+                    parse_errors += 1;
                     return;
                 };
-                let slice: &'s str = source.get(start..end).unwrap_or("");
+                let Some(slice) = source.get(start..end).filter(|&slice| slice == text) else {
+                    parse_errors += 1;
+                    return;
+                };
                 with alloc = alloc { nodes.push(CstNode {
                     kind,
                     text: slice,
@@ -1713,9 +1769,11 @@ impl<'s, 'a> CstTree<'s, 'a> {
                 }
             }
             StrStep::Exit => {
-                let Some(popped) = stack.pop() else { return };
-                let Ok(p_idx) = usize::try_from(popped) else { return };
-                let Some(n) = nodes.get_mut(p_idx) else { return };
+                let Some(n) = stack.pop().and_then(|id| usize::try_from(id).ok())
+                    .and_then(|idx| nodes.get_mut(idx)) else {
+                    parse_errors += 1;
+                    return;
+                };
                 n.end = u32::try_from(offset).unwrap_or(u32::MAX);
             }
             StrStep::Error { .. } => {
@@ -1723,6 +1781,9 @@ impl<'s, 'a> CstTree<'s, 'a> {
             }
         });
 
+        if !complete || !stack.is_empty() || offset != source.len() || nodes.is_empty() {
+            parse_errors += 1;
+        }
         CstTree { source, nodes, parse_errors }
     }
 
@@ -2205,6 +2266,7 @@ fn is_type_kind(kind: SyntaxKind) -> bool {
             | SyntaxKind::IMPL_TRAIT_TYPE
             | SyntaxKind::DYN_TRAIT_TYPE
             | SyntaxKind::PATTERN_TYPE
+            | SyntaxKind::REFINED_TYPE
             | SyntaxKind::UNION_TYPE
             | SyntaxKind::RECORD_TYPE
     )
@@ -2312,6 +2374,43 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         }
     }
 
+    fn lower_clause(
+        &mut self,
+        node: u32,
+        ensures: bool,
+        signed: bool,
+    ) -> Result<(), Guarded<'a, CapString>> {
+        let mut children = self.tree.children(node);
+        let keyword = children.next().and_then(|id| self.tree.get(id)).map(|n| n.kind);
+        if keyword != Some(SyntaxKind::WHERE_KW) && keyword != Some(if ensures {
+            SyntaxKind::ENSURES_KW
+        } else {
+            SyntaxKind::REQUIRES_KW
+        }) {
+            return Err(copy_text("unsupported predicate clause", self.alloc));
+        }
+        let mut found = false;
+        for child in children {
+            if self.tree.get(child).is_some_and(|n| n.kind == SyntaxKind::COMMA) {
+                continue;
+            }
+            let (id, ty) = self.lower_expr(child, ensures, signed, 0)?;
+            if ty != CicTy::Bool {
+                return Err(copy_text("expected boolean contract predicate", self.alloc));
+            }
+            if ensures {
+                self.cic_fn.add_ensures(id);
+            } else {
+                self.cic_fn.add_requires(id);
+            }
+            found = true;
+        }
+        if !found {
+            return Err(copy_text("missing contract predicate", self.alloc));
+        }
+        Ok(())
+    }
+
     fn lower_literal(
         &mut self,
         node_id: u32,
@@ -2332,6 +2431,12 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             }
             SyntaxKind::INT_NUMBER => {
                 let (val, suffix_ty) = parse_int_literal(tok.text, self.alloc)?;
+                if let Some(suffix) = suffix_ty {
+                    let width = suffix.bit_width().ok_or_else(|| copy_text("invalid integer suffix", self.alloc))?;
+                    if val > bv_mask_u64(if suffix.is_signed() { width - 1 } else { width }) {
+                        return Err(copy_text("integer literal exceeds suffix width", self.alloc));
+                    }
+                }
                 let ty = suffix_ty.filter(|ty| ty.is_word()).unwrap_or(
                     if prefer_signed { CicTy::Int(64) } else { CicTy::Uint(64) }
                 );
@@ -2426,7 +2531,10 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             .filter(|tok| tok.kind == SyntaxKind::INT_NUMBER)
         {
             let (val, suffix_ty) = parse_int_literal(tok.text, self.alloc)?;
-            let ty = suffix_ty.filter(|ty| ty.is_signed()).unwrap_or(CicTy::Int(64));
+            let ty = suffix_ty.unwrap_or(CicTy::Int(64));
+            if !ty.is_signed() || val > 1u64 << (ty.bit_width().unwrap_or(64) - 1) {
+                return Err(copy_text("invalid or overflowing negative literal", self.alloc));
+            }
             let id = self.cic_fn.push_expr(CicExpr::IntLit(-i128::from(val)));
             return Ok((id, ty));
         }
@@ -2547,7 +2655,10 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         else {
             return Err(copy_text("`if` expression without `else` branch is unsupported in theorem/contract", self.alloc));
         };
-        let (cond, _) = self.lower_expr(test, allow_result, self.default_signed, depth + 1)?;
+        let (cond, cond_ty) = self.lower_expr(test, allow_result, self.default_signed, depth + 1)?;
+        if cond_ty != CicTy::Bool {
+            return Err(copy_text("expected boolean condition", self.alloc));
+        }
         let (then_val, then_ty) = self.lower_expr(yes, allow_result, prefer_signed, depth + 1)?;
         let (else_val, _) = self.lower_expr(no, allow_result, prefer_signed, depth + 1)?;
         let id = self.cic_fn.push_expr(CicExpr::Select { cond, then_val, else_val });
@@ -2694,6 +2805,9 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                     saw_eq = true;
                 }
                 kind if !saw_eq && is_type_kind(kind) => {
+                    if kind == SyntaxKind::PATTERN_TYPE {
+                        return Err(copy_text("unsupported refined let binding", self.alloc));
+                    }
                     annotated_ty = Some(lower_type(self.tree, c, self.alloc)?);
                 }
                 kind if saw_eq && is_expr_kind(kind) => {
@@ -2739,6 +2853,20 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
             }
         }
         let ty = annotated_ty.unwrap_or(inferred_ty);
+        if self.untyped_integer(init_id) {
+            let fits = if let (CicTy::Uint(w), Some(CicExpr::UintLit(n))) = (ty, self.cic_fn.expr(init_id)) {
+                n <= bv_mask_u64(w)
+            } else if let (CicTy::Int(w), Some(CicExpr::IntLit(n))) = (ty, self.cic_fn.expr(init_id)) {
+                n >= min_signed_i128(w) && n <= max_signed_i128(w)
+            } else {
+                false
+            };
+            if !fits {
+                return Err(copy_text("cannot preserve integer let type", self.alloc));
+            }
+        } else if ty != inferred_ty && (!ty.is_word() || !inferred_ty.is_word()) {
+            return Err(copy_text("incompatible let binding type", self.alloc));
+        }
         if name != "_" {
             with alloc = self.alloc {
                 let previous = self.locals.0.insert(name, (init_id, ty));
@@ -2777,7 +2905,7 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         allow_result: bool,
     ) -> Result<Option<CicExprId>, Guarded<'a, CapString>> {
         let Some(node) = self.tree.get(pat_ty_node) else {
-            return Ok(None);
+            return Err(copy_text("missing pattern type node", self.alloc));
         };
         if node.kind != SyntaxKind::PATTERN_TYPE {
             return Ok(None);
@@ -2793,6 +2921,9 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         for c in self.tree.children(pat_ty_node) {
             let Some(n) = self.tree.get(c) else { continue };
             if !saw_is {
+                if n.kind == SyntaxKind::PATTERN_TYPE {
+                    return Err(copy_text("unsupported nested pattern refinement", self.alloc));
+                }
                 saw_is = n.kind == SyntaxKind::IS_KW;
                 continue;
             }
@@ -2804,14 +2935,18 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                 let prev_self = self.self_binding.replace(binding);
                 let res = self.lower_expr(c, allow_result, prefer_signed, 0);
                 self.self_binding = prev_self;
-                return res.map(|(id, _)| Some(id));
+                let (id, ty) = res?;
+                if ty != CicTy::Bool {
+                    return Err(copy_text("expected boolean pattern refinement", self.alloc));
+                }
+                return Ok(Some(id));
             }
             if !saw_where && Self::is_refinement_pattern(n.kind) {
                 let (target, _) = self.push_binding(binding);
                 return self.lower_pat_pred(c, target, prefer_signed, 0).map(Some);
             }
         }
-        Ok(None)
+        Err(copy_text("unsupported or missing pattern type predicate", self.alloc))
     }
 
     fn is_refinement_pattern(kind: SyntaxKind) -> bool {
@@ -2876,13 +3011,15 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                 let paren = node.kind == SyntaxKind::PAREN_PAT;
                 let mut acc = None;
                 for c in self.tree.children(pat_node) {
-                    if !self.tree.get(c).is_some_and(|n| Self::is_refinement_pattern(n.kind)) {
+                    if self.tree.get(c).is_some_and(|n| matches!(
+                        n.kind, SyntaxKind::L_PAREN | SyntaxKind::R_PAREN | SyntaxKind::PIPE
+                    )) {
                         continue;
                     }
-                    let pred = self.lower_pat_pred(c, target, prefer_signed, depth + 1)?;
-                    if paren {
-                        return Ok(pred);
+                    if paren && acc.is_some() {
+                        return Err(copy_text("multiple predicates in parenthesized pattern", self.alloc));
                     }
+                    let pred = self.lower_pat_pred(c, target, prefer_signed, depth + 1)?;
                     acc = Some(match acc {
                         Some(prev) => self.push_binary(CicBinOp::Or, prev, pred),
                         None => pred,
@@ -2916,7 +3053,9 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                         proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions)
                         | proof_syntax!(literals) | SyntaxKind::PAREN_PAT | SyntaxKind::OR_PAT
                         | SyntaxKind::RANGE_PAT | proof_syntax!(statements) | proof_syntax!(declarations)
-                        | proof_syntax!(remaining) => {}
+                        | proof_syntax!(remaining) => return Err(copy_text(
+                            "unsupported range endpoint in pattern type", self.alloc,
+                        )),
                     }
                 }
                 let upper = if op_kind == Some(SyntaxKind::DOT2) { CicBinOp::Lt } else { CicBinOp::Le };
@@ -3055,6 +3194,9 @@ fn lower_fn_node_with_options<'s, 'a>(
         }
     }
 
+    if ret_node_opt.is_some() && ret_ty_node_opt.is_none() {
+        return (kind, Err(copy_text("missing or unsupported return type", alloc)));
+    }
     if is_theorem && ret_ty != CicTy::Bool {
         return (
             kind,
@@ -3150,6 +3292,11 @@ fn lower_fn_node_with_options<'s, 'a>(
     let default_signed = any_signed && !any_unsigned;
 
     params.sort_unstable_by_key(|&(name, idx, _)| (name, idx));
+    if params.as_slice().windows(2).any(|pair| pair[0].0 != "_" && pair[0].0 == pair[1].0)
+        || params.as_slice().iter().any(|entry| Some(entry.0) == ret_name)
+    {
+        return (kind, Err(copy_text("ambiguous parameter or result binding", alloc)));
+    }
     let mut lowerer = ExprLowerer {
         tree,
         cic_fn,
@@ -3178,13 +3325,8 @@ fn lower_fn_node_with_options<'s, 'a>(
             if pn.kind != SyntaxKind::SPEC_CLAUSE {
                 continue;
             }
-            for expr_node in tree.children(pc) {
-                if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
-                    match lowerer.lower_expr(expr_node, false, p_signed, 0) {
-                        Ok((id, _)) => lowerer.cic_fn.add_requires(id),
-                        Err(reason) => return (kind, Err(reason)),
-                    }
-                }
+            if let Err(reason) = lowerer.lower_clause(pc, false, p_signed) {
+                return (kind, Err(reason));
             }
         }
         lowerer.self_binding = None;
@@ -3207,13 +3349,8 @@ fn lower_fn_node_with_options<'s, 'a>(
             if rn.kind != SyntaxKind::SPEC_CLAUSE {
                 continue;
             }
-            for expr_node in tree.children(rc) {
-                if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
-                    match lowerer.lower_expr(expr_node, true, r_signed, 0) {
-                        Ok((id, _)) => lowerer.cic_fn.add_ensures(id),
-                        Err(reason) => return (kind, Err(reason)),
-                    }
-                }
+            if let Err(reason) = lowerer.lower_clause(rc, true, r_signed) {
+                return (kind, Err(reason));
             }
         }
         lowerer.self_binding = None;
@@ -3225,48 +3362,13 @@ fn lower_fn_node_with_options<'s, 'a>(
         if n.kind != SyntaxKind::SPEC_CLAUSE {
             continue;
         }
-        let Some(kw_id) = tree.children(c).next() else {
-            continue;
-        };
-        let Some(kw_kind) = tree.get(kw_id).map(|k| k.kind) else {
-            continue;
-        };
-        match kw_kind {
-            SyntaxKind::REQUIRES_KW => {
-                for expr_node in tree.children(c) {
-                    if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
-                        match lowerer.lower_expr(expr_node, false, default_signed, 0) {
-                            Ok((id, _)) => lowerer.cic_fn.add_requires(id),
-                            Err(reason) => return (kind, Err(reason)),
-                        }
-                    }
-                }
-            }
-            SyntaxKind::ENSURES_KW => {
-                for expr_node in tree.children(c) {
-                    if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
-                        match lowerer.lower_expr(expr_node, true, default_signed, 0) {
-                            Ok((id, _)) => lowerer.cic_fn.add_ensures(id),
-                            Err(reason) => return (kind, Err(reason)),
-                        }
-                    }
-                }
-            }
-            SyntaxKind::RECOMMENDS_KW => {
-                return (
-                    kind,
-                    Err(copy_text("unsupported spec clause `recommends` in CIC prover", alloc)),
-                );
-            }
-            SyntaxKind::DECREASES_KW => {
-                return (
-                    kind,
-                    Err(copy_text("unsupported spec clause `decreases` in CIC prover", alloc)),
-                );
-            }
-            proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(literals)
-            | proof_syntax!(patterns) | proof_syntax!(statements) | SyntaxKind::SELF_PARAM | SyntaxKind::PARAM
-            | SyntaxKind::EXTERN_BLOCK | SyntaxKind::IMPL | SyntaxKind::FN | proof_syntax!(remaining) => {}
+        let keyword = tree.children(c).next().and_then(|id| tree.get(id)).map(|n| n.kind);
+        let ensures = keyword == Some(SyntaxKind::ENSURES_KW);
+        if !ensures && keyword != Some(SyntaxKind::REQUIRES_KW) {
+            return (kind, Err(copy_text("unsupported or missing contract keyword", alloc)));
+        }
+        if let Err(reason) = lowerer.lower_clause(c, ensures, default_signed) {
+            return (kind, Err(reason));
         }
     }
 
@@ -3484,6 +3586,7 @@ struct LocalBinding<'s> {
 
 /// Concrete unsafe operation extracted from inside an `unsafe { ... }` block.
 enum ExtractedUnsafeOp<'s, 'a> {
+    Unsupported(&'static str),
     /// Call to a local `unsafe fn` with `requires(...)` safety preconditions.
     CalleeRequires {
         callee_idx: usize,
@@ -3582,20 +3685,23 @@ fn collect_arg_slices<'s, 'a>(
     tree: &CstTree<'s, 'a>,
     call_or_method: u32,
     alloc: Alloc<'a>,
-) -> Scratch<'a, &'s str> {
+) -> Result<Scratch<'a, &'s str>, &'static str> {
     let mut args: Scratch<'a, &'s str> = with alloc = alloc { Scratch::new() };
     let Some(arg_list) = tree.first_child_of_kind(call_or_method, SyntaxKind::ARG_LIST) else {
-        return args;
+        return Err("missing unsafe call argument list");
     };
     for c in tree.children(arg_list) {
-        if tree.get(c).is_some_and(|nd| is_expr_kind(nd.kind)) {
-            let s = node_source(tree, c);
-            if !s.is_empty() {
-                with alloc = alloc { args.push(s) };
-            }
+        let kind = tree.get(c).ok_or("missing unsafe argument node")?.kind;
+        if matches!(kind, SyntaxKind::L_PAREN | SyntaxKind::R_PAREN | SyntaxKind::COMMA) {
+            continue;
         }
+        let s = node_source(tree, c);
+        if !is_expr_kind(kind) || s.is_empty() {
+            return Err("unsupported unsafe call argument");
+        }
+        with alloc = alloc { args.push(s) };
     }
-    args
+    Ok(args)
 }
 
 /// Returns the final path segment (e.g. `core::ptr::read` -> `"read"`).
@@ -3645,15 +3751,37 @@ fn extract_unsafe_ops_rec<'s, 'a>(
     }
     let span_offset = nd.start.saturating_sub(fn_start);
 
+    if matches!(nd.kind, SyntaxKind::MACRO_CALL | SyntaxKind::ASM_EXPR | SyntaxKind::FIELD_EXPR)
+        || (nd.kind == SyntaxKind::BIN_EXPR && tree.first_child_of_kind(node, SyntaxKind::EQ).is_some())
+    {
+        with alloc = alloc { out.push(ExtractedUnsafeOp::Unsupported("unsupported macro, assembly, field access or assignment in unsafe block")) };
+    }
     match nd.kind {
         SyntaxKind::CALL_EXPR => {
             if let Some(callee_expr) = tree.first_expr(node)
             {
                 let callee_raw = node_source(tree, callee_expr);
                 let callee_seg = last_path_segment(callee_raw);
-                let args = collect_arg_slices(tree, node, alloc);
+                let args = collect_arg_slices(tree, node, alloc)?;
 
-                if let Some(callee_idx) = callee_index(callees, callee_seg) {
+                let local = callee_index(callees, callee_seg);
+                if local.is_none() {
+                    let arity = match callee_seg {
+                        "unreachable_unchecked" => 0,
+                        "transmute" | "assume" | "read" | "read_unaligned" | "read_volatile"
+                        | "from_ref" | "from_mut" | "get" => 1,
+                        "from_ptr" if callee_raw.contains("Atomic") => 1,
+                        "from" if callee_raw.ends_with("NonNull::from") => 1,
+                        "from_raw_parts" | "from_raw_parts_mut" | "write" | "write_unaligned"
+                        | "write_volatile" => 2,
+                        "copy" | "copy_nonoverlapping" => 3,
+                        _ => usize::MAX,
+                    };
+                    if args.len() != arity {
+                        with alloc = alloc { out.push(ExtractedUnsafeOp::Unsupported("unknown or malformed call inside unsafe block")) };
+                    }
+                }
+                if let Some(callee_idx) = local {
                     with alloc = alloc {
                         out.push(ExtractedUnsafeOp::CalleeRequires {
                             callee_idx,
@@ -3732,6 +3860,8 @@ fn extract_unsafe_ops_rec<'s, 'a>(
                         };
                     }
                 }
+            } else {
+                return Err("missing callee in unsafe block");
             }
         }
         SyntaxKind::METHOD_CALL_EXPR => {
@@ -3742,8 +3872,19 @@ fn extract_unsafe_ops_rec<'s, 'a>(
                 .first_child_of_kind(node, SyntaxKind::NAME_REF)
                 .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))
                 .unwrap_or("");
-            let args = collect_arg_slices(tree, node, alloc);
+            let args = collect_arg_slices(tree, node, alloc)?;
 
+            let arity = match method {
+                "read" | "read_unaligned" | "read_volatile" | "as_ref" | "as_mut"
+                | "get" | "as_ptr" | "as_mut_ptr" | "len" | "is_null" | "is_aligned" => 0,
+                "get_unchecked" | "get_unchecked_mut" | "write" | "write_unaligned"
+                | "write_volatile" | "add" | "offset" | "sub" => 1,
+                "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping" => 2,
+                _ => usize::MAX,
+            };
+            if recv_expr.is_empty() || args.len() != arity {
+                with alloc = alloc { out.push(ExtractedUnsafeOp::Unsupported("unknown or malformed method inside unsafe block")) };
+            }
             if !recv_expr.is_empty() {
                 match method {
                     "get_unchecked" | "get_unchecked_mut" => {
@@ -3851,6 +3992,11 @@ fn extract_unsafe_ops_rec<'s, 'a>(
     }
 
     for c in tree.children(node) {
+        if tree.get(c).is_some_and(|child| child.kind == SyntaxKind::BLOCK_EXPR)
+            && tree.first_child_of_kind(c, SyntaxKind::UNSAFE_KW).is_some()
+        {
+            with alloc = alloc { out.push(ExtractedUnsafeOp::Unsupported("nested unsafe block")) };
+        }
         extract_unsafe_ops_rec(tree, c, fn_start, callees, depth + 1, alloc, out)?;
     }
     Ok(())
@@ -3927,6 +4073,22 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
     {
         let (proof_pred, trust) = unsafe_attributes(tree, node, parent, alloc);
         let has_trust = trust.is_some();
+        let statement = parent.filter(|&p| {
+            tree.get(p).is_some_and(|pn| matches!(pn.kind, SyntaxKind::EXPR_STMT | SyntaxKind::LET_STMT))
+        });
+        let mut saw_proof = false;
+        for owner in core::iter::once(node).chain(statement) {
+            for attr in tree.children(owner) {
+                if tree.get(attr).is_some_and(|nd| nd.kind == SyntaxKind::ATTR)
+                    && compact_text(tree, attr, alloc).0.as_str().starts_with("#[blaze::proof")
+                {
+                    if saw_proof || has_trust || proof_pred.is_none() {
+                        return Err("duplicate, conflicting or malformed unsafe proof attribute");
+                    }
+                    saw_proof = true;
+                }
+            }
+        }
         let mut snapped_guards = with alloc = alloc { Scratch::with_capacity(guards.len()) };
         let mut snapped_locals = with alloc = alloc { Scratch::with_capacity(locals.len()) };
         with alloc = alloc {
@@ -4139,7 +4301,7 @@ fn build_fn_verify_params<'id, 's, 'a>(
 
             match kind {
                 EntryParamKind::Scalar => {
-                    let sort = opt_sort.unwrap_or(IntSort::Int);
+                    let sort = opt_sort?;
                     let val_var = ir.add_var(pname, sort, branded).ok()?;
                     with alloc = alloc {
                         models.push(FnParamModel {
@@ -4722,16 +4884,20 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
         alloc,
     };
 
-    let mut conjoin_clause = |clause| {
+    let unsupported_context = || report_refused(
+        item_name, ObligationKind::UnsafeProof,
+        copy_text("unsupported or over-budget unsafe proof context", alloc), alloc,
+    );
+    let mut conjoin_clause = |clause| -> Option<()> {
+        let mut found = false;
         for expr_node in tree.children(clause) {
             if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
-                if let Some(p) = lower.lower_pred_src(node_source(tree, expr_node), None, 0) {
-                    if let Ok(next) = lower.ir.and(caller_ctx, p, branded) {
-                        caller_ctx = next;
-                    }
-                }
+                let p = lower.lower_pred_src(node_source(tree, expr_node), None, 0)?;
+                caller_ctx = lower.ir.and(caller_ctx, p, branded).ok()?;
+                found = true;
             }
         }
+        found.then_some(())
     };
     if let Some(param_list) = tree.first_child_of_kind(fn_node, SyntaxKind::PARAM_LIST) {
         with alloc = caller_spec_buf.1 { caller_spec_buf.0.push_str(node_source(tree, param_list)) };
@@ -4741,7 +4907,9 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
             }
             for pc in tree.children(c) {
                 if tree.get(pc).is_some_and(|nd| nd.kind == SyntaxKind::SPEC_CLAUSE) {
-                    conjoin_clause(pc);
+                    if conjoin_clause(pc).is_none() {
+                        return unsupported_context();
+                    }
                 }
             }
         }
@@ -4753,12 +4921,17 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
             if tree.children(c).next().and_then(|id| tree.get(id))
                 .is_some_and(|k| k.kind == SyntaxKind::REQUIRES_KW)
             {
-                conjoin_clause(c);
+                if conjoin_clause(c).is_none() {
+                    return unsupported_context();
+                }
             }
         }
     }
     // Conjoin scalar local `let x = expr;` equalities (e.g. `let n = s.len();`).
     for lb in blk.locals.as_slice() {
+        if lower.resolve_ptr_param(lb.name, 0).is_some_and(|p| p.entry_facts.is_some()) {
+            continue;
+        }
         if let Some(rhs) = lower.lower_expr_src(lb.init_src, None, 0) {
             if let Ok(var) = lower.ir.add_var(lb.name, IntSort::Int, branded) {
                 with alloc = alloc { let _ = lower.vars.0.insert(lb.name, var); };
@@ -4767,24 +4940,23 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
                     .and_then(|eq| lower.ir.and(caller_ctx, eq, branded));
                 if let Ok(next) = next {
                     caller_ctx = next;
-                }
-            }
-        }
-    }
-    // Conjoin dominating `if` / early-return path guards.
-    for g in blk.path_guards.as_slice() {
-        if let Some(mut p) = lower.lower_pred_src(g.cond_src, None, 0) {
-            if g.negated {
-                if let Ok(np) = lower.ir.not(p, branded) {
-                    p = np;
-                } else {
                     continue;
                 }
             }
-            if let Ok(next) = lower.ir.and(caller_ctx, p, branded) {
-                caller_ctx = next;
-            }
         }
+        return unsupported_context();
+    }
+    // Conjoin dominating `if` / early-return path guards.
+    for g in blk.path_guards.as_slice() {
+        let Some(mut p) = lower.lower_pred_src(g.cond_src, None, 0) else {
+            return unsupported_context();
+        };
+        if g.negated {
+            let Ok(negated) = lower.ir.not(p, branded) else { return unsupported_context() };
+            p = negated;
+        }
+        let Ok(next) = lower.ir.and(caller_ctx, p, branded) else { return unsupported_context() };
+        caller_ctx = next;
     }
 
     // 2. Keep insertion order stable: the obligation index participates in the proof key.
@@ -4808,6 +4980,9 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
 
     for op in blk.ops.as_slice() {
         match op {
+            ExtractedUnsafeOp::Unsupported(reason) => {
+                return report_refused(item_name, ObligationKind::UnsafeProof, copy_text(reason, alloc), alloc);
+            }
             ExtractedUnsafeOp::CalleeRequires { callee_idx, args, span_offset } => {
                 let Some(callee) = callees.get(*callee_idx) else {
                     return report_refused(
@@ -4992,6 +5167,19 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
         }
     }
 
+    // Keep a concrete counterexample ahead of the diagnostic for an empty proof.
+    if blk.proof_pred.is_some_and(is_vacuous_proof_pred) {
+        push(PendingObligation {
+            kind: CustomInvariant,
+            span_offset: blk.span_offset,
+            goal: None,
+            label: copy_text("empty or vacuous unsafe proof", alloc),
+            callee_spec: None,
+        });
+    }
+    if pending.is_empty() {
+        return report_refused(item_name, ObligationKind::UnsafeProof, copy_text("no unsafe obligations", alloc), alloc);
+    }
     // 3. Discharge every pending obligation through `blaze-verify`'s solver + `ProofKernel` + `ProofDb`.
     let caller_spec_digest = SpecDigest::from_bytes(caller_spec_buf.0.as_bytes());
     let mut body_key_buf = bytes_to_hex(&caller_body.0, alloc);
@@ -5159,7 +5347,10 @@ fn lower_unsafe_proof_obligation<'s, 'a>(
         default_signed,
         alloc,
     };
-    let (pred_id, _) = pred_lowerer.lower_expr(pred_root, false, default_signed, 0)?;
+    let (pred_id, ty) = pred_lowerer.lower_expr(pred_root, false, default_signed, 0)?;
+    if !matches!(ty, CicTy::Bool) {
+        return Err(copy_text("unsafe proof predicate must be boolean", alloc));
+    }
     pred_lowerer.cic_fn.set_body(pred_id);
     Ok(pred_lowerer.cic_fn)
 }
@@ -5192,9 +5383,6 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
     telemetry: &mut UnsafeProveTelemetry,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
-    if fn_has_trust {
-        return;
-    }
     let fn_start = tree.get(fn_node).map_or(0, |n| n.start);
     let mut guards: Scratch<'a, PathGuard<'s>> = with alloc = alloc { Scratch::new() };
     let mut locals: Scratch<'a, LocalBinding<'s>> = with alloc = alloc { Scratch::new() };
@@ -5250,7 +5438,8 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
             with alloc = item_name.1 { format_into(&mut item_name.0, format_args!("#{idx}")); }
         }
 
-        if blk.has_trust {
+        // Trust covers the boundary, but never discards an explicit proof request.
+        if blk.has_trust || (fn_has_trust && blk.proof_pred.is_none()) {
             continue;
         }
 
@@ -5319,7 +5508,7 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
                     )) };
                 }
             }
-        } else if crate_has_blaze_verify && !fn_has_contract {
+        } else if crate_has_blaze_verify {
             with alloc = alloc { reports.push(report_refused(
                 item_name.0.as_str(),
                 ObligationKind::UnsafeProof,
@@ -5414,6 +5603,8 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
             }
             let word = bytes.get(start..i).unwrap_or_default();
             if (word == b"fn" && matches!(previous, b"spec" | b"proof"))
+                || (matches!(previous, b"law" | b"proof")
+                    && matches!(before_previous, b"{" | b";" | b"}" | b"]"))
                 || (previous == b"ghost"
                     && matches!(before_previous, b"" | b"{" | b"}" | b";" | b"(" | b"," | b"]" | b"let" | b"pub")
                     && !matches!(word, b"as" | b"in" | b"if" | b"where"))
@@ -5425,6 +5616,7 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
             if matches!(
                 word,
                 b"blaze_verify" | b"requires" | b"ensures" | b"recommends" | b"decreases" | b"is"
+                    | b"invariant" | b"where"
             ) {
                 return true;
             }
@@ -5433,10 +5625,17 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
                 while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                     j += 1;
                 }
+                // Comments and Unicode whitespace can separate attribute path segments.
+                if bytes.get(j).is_some_and(|c| *c == b'/' || !c.is_ascii()) {
+                    return true;
+                }
                 if bytes.get(j) == Some(&b':') && bytes.get(j + 1) == Some(&b':') {
                     j += 2;
                     while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
                         j += 1;
+                    }
+                    if bytes.get(j).is_some_and(|c| *c == b'/' || !c.is_ascii()) {
+                        return true;
                     }
                     if bytes.get(j).is_some_and(|&c| is_ident_start(j, c)) {
                         let s2 = j;
@@ -5516,12 +5715,69 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
 ) where
     'a: 's,
 {
-    if !source_may_have_verification_obligations(source) {
-        return;
-    }
     let cic_alloc: Alloc<'s> = alloc;
     let tree = CstTree::parse(source, alloc);
-    let _ = tree.parse_errors;
+    if tree.parse_errors != 0 || tree.nodes.is_empty() {
+        with alloc = alloc { reports.push(report_refused(
+            display_path, ObligationKind::Contract,
+            copy_text("source is incomplete, malformed or exceeds the parser depth limit", alloc), alloc,
+        )) };
+        return;
+    }
+    if opts.budget.step_fuel == 0 {
+        with alloc = alloc { reports.push(report_refused(
+            display_path, ObligationKind::Contract, copy_text("source proof fuel exhausted", alloc), alloc,
+        )) };
+        return;
+    }
+    // Only function clauses and inline parameter/result refinements have a lowering
+    // below. In particular, loop clauses and trait laws share SPEC_CLAUSE with them.
+    let unsupported = tree.nodes.as_slice().iter().enumerate().any(|(idx, n)| {
+        if matches!(n.kind, SyntaxKind::PROOF_KW | SyntaxKind::GHOST_KW | SyntaxKind::SPEC_KW) {
+            return true;
+        }
+        let Ok(owner) = u32::try_from(idx) else { return true };
+        tree.children(owner).any(|id| {
+            let Some(child) = tree.get(id) else { return true };
+            if child.kind == SyntaxKind::SPEC_CLAUSE {
+                return !matches!(n.kind, SyntaxKind::FN | SyntaxKind::PARAM | SyntaxKind::RET_TYPE);
+            }
+            if child.kind != SyntaxKind::ATTR {
+                return false;
+            }
+            let attr = compact_text(&tree, id, alloc);
+            let text = attr.0.as_str();
+            if text.starts_with("#[blaze::proof") {
+                let site = if n.kind == SyntaxKind::BLOCK_EXPR {
+                    Some(owner)
+                } else if matches!(n.kind, SyntaxKind::EXPR_STMT | SyntaxKind::LET_STMT) {
+                    tree.first_child_of_kind(owner, SyntaxKind::BLOCK_EXPR)
+                } else {
+                    None
+                };
+                return site.and_then(|block| tree.first_child_of_kind(block, SyntaxKind::UNSAFE_KW)).is_none()
+                    || extract_blaze_proof_pred(&tree, id, alloc).is_none_or(str::is_empty);
+            }
+            if text.starts_with("#[blaze::secret") {
+                return n.kind != SyntaxKind::PARAM || text != "#[blaze::secret]";
+            }
+            if text.starts_with("#[blaze::theorem") || text.starts_with("#[blaze::synthesize")
+                || text.starts_with("#[blaze::constant_time")
+            {
+                return n.kind != SyntaxKind::FN || !matches!(
+                    text, "#[blaze::theorem]" | "#[blaze::synthesize]" | "#[blaze::constant_time]"
+                );
+            }
+            false
+        })
+    });
+    if unsupported {
+        with alloc = alloc { reports.push(report_refused(
+            display_path, ObligationKind::Contract,
+            copy_text("unsupported specification, proof construct or misplaced verification attribute", alloc), alloc,
+        )) };
+        return;
+    }
     let callees = collect_unsafe_callees(&tree, alloc);
 
     // Detect crate-level `#![deny(blaze::implicit_overflow)]` and `#![feature(blaze_verify)]`.
@@ -5543,7 +5799,10 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
             continue;
         }
         let Ok(fn_id) = u32::try_from(idx) else {
-            continue;
+            with alloc = alloc { reports.push(report_refused(
+                display_path, ObligationKind::Contract, copy_text("function index overflow", alloc), alloc,
+            )) };
+            return;
         };
 
         let mut is_theorem = false;
@@ -5628,6 +5887,15 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
 
         // 1. Inline `#[blaze::synthesize]` CEGIS spec-to-code synthesis.
         if is_synthesize {
+            if is_theorem || has_ct_attr || has_secret_param || fn_deny_overflow
+                || tree.find_token(fn_id, SyntaxKind::UNSAFE_KW, 0).is_some()
+            {
+                with alloc = alloc { reports.push(report_refused(
+                    qual.0.as_str(), ObligationKind::Synthesized,
+                    copy_text("synthesis cannot discharge additional body obligations", alloc), alloc,
+                )) };
+                continue;
+            }
             let (_, lowered) = lower_fn_node_with_options(
                 &tree,
                 fn_id,
@@ -5685,6 +5953,12 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
         }
 
         let Some(body_node) = tree.first_child_of_kind(fn_id, SyntaxKind::BLOCK_EXPR) else {
+            if has_secret_param || has_ct_attr {
+                with alloc = alloc { reports.push(report_refused(
+                    qual.0.as_str(), ObligationKind::ConstantTime,
+                    copy_text("constant-time verification requires a body", alloc), alloc,
+                )) };
+            }
             continue;
         };
 
@@ -6075,12 +6349,21 @@ fn report_verified_lrat<'a>(
     verified: &VerifiedArtifact<'a>,
     alloc: Alloc<'a>,
 ) -> ObligationReport<'a> {
+    if verified.envelope_blake3() != envelope.envelope_blake3 {
+        return report_refused(item, kind, copy_text("LRAT envelope differs from verified proof", alloc), alloc);
+    }
     let wire = with alloc = alloc { copy_text(serialize_envelope(envelope).as_str(), alloc) };
     let mut proof_steps = cert.num_proof_steps;
     let mut fuel_used = cert.conflicts;
     for base in bases {
-        proof_steps = proof_steps.saturating_add(base.num_proof_steps);
-        fuel_used = fuel_used.saturating_add(base.conflicts);
+        let Some(steps) = proof_steps.checked_add(base.num_proof_steps) else {
+            return report_refused(item, kind, copy_text("LRAT step count overflow", alloc), alloc);
+        };
+        let Some(conflicts) = fuel_used.checked_add(base.conflicts) else {
+            return report_refused(item, kind, copy_text("LRAT conflict count overflow", alloc), alloc);
+        };
+        proof_steps = steps;
+        fuel_used = conflicts;
     }
     ObligationReport {
         round_trip_verified: true,
@@ -6399,6 +6682,14 @@ fn push_suite_report<'a>(
     alloc: Alloc<'a>,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
+    let control = matches!(kind, ObligationKind::LanguageControl | ObligationKind::FlowControl
+        | ObligationKind::BackendControl | ObligationKind::MemoryControl | ObligationKind::CertifiedOptControl);
+    if passed && !control && (verified.is_none() || pcc_wire.is_none()) {
+        with alloc = alloc { reports.push(report_refused(
+            item, kind, copy_text("missing verified suite certificate or wire", alloc), alloc,
+        )) };
+        return;
+    }
     let status = if passed {
         ProveStatus::Proved
     } else if counterexample.is_some() {
@@ -7092,7 +7383,14 @@ fn collect_tcb_unsafe_blocks_rec<'a>(
     block_counter: &mut usize,
     depth: u32,
 ) {
-    if depth >= MAX_EXPR_DEPTH {
+    if depth >= MAX_EXPR_DEPTH || tree.get(node).is_none() {
+        audit.record(
+            copy_text(fn_name, audit.alloc),
+            TcbEntryKind::UnprovenUnsafeBlock,
+            copy_text("incomplete unsafe block traversal", audit.alloc),
+            node_source(tree, node),
+            tree.get(node).map_or(0, |n| n.start),
+        );
         return;
     }
     let Some(n) = tree.get(node) else {
@@ -7108,7 +7406,6 @@ fn collect_tcb_unsafe_blocks_rec<'a>(
         *block_counter += 1;
         let item = format_scratch(audit.alloc, format_args!("{fn_name}::unsafe#{idx}"));
         audit.unsafe_site(tree, node, parent, item, covered);
-        return;
     }
     for c in tree.children(node) {
         collect_tcb_unsafe_blocks_rec(
@@ -7129,8 +7426,17 @@ pub(crate) fn collect_tcb_audit_entries<'a>(
         return;
     }
     let tree = CstTree::parse(source, alloc);
-    let _ = tree.parse_errors;
     let mut audit = TcbAudit { file: display_path, alloc, out };
+    if tree.parse_errors != 0 || tree.nodes.is_empty() {
+        audit.record(
+            copy_text("<source>", alloc),
+            TcbEntryKind::UnprovenUnsafeBlock,
+            copy_text("could not parse source for unsafe audit", alloc),
+            source,
+            0,
+        );
+        return;
+    }
 
     // CST nodes are appended on entry in nondecreasing start order. Among extern
     // blocks starting at or before a function, only the greatest end matters.
@@ -7533,13 +7839,18 @@ impl<'r, 'f> VerifyScan<'r, 'f> {
             return self.oversized(display, len, receipt);
         }
 
+        if !matches!(pre_stamp, Some((expected, _)) if usize::try_from(expected) == Ok(len)) {
+            return Err(CliError::Text { what: "missing source metadata or source length changed during verification" });
+        }
         let text = core::str::from_utf8(self.scratch.as_slice()).map_err(|_| CliError::Text {
             what: "source file is not valid UTF-8",
         })?;
         if let Some(audit_out) = self.tcb_audit.as_deref_mut() {
             collect_tcb_audit_entries(display, text, self.alloc, audit_out);
         }
-        if source_may_have_verification_obligations(text) {
+        if self.size_policy == SizeLimitPolicy::FailLoudly || self.tcb_audit.is_some()
+            || source_may_have_verification_obligations(text)
+        {
             self.stats.files_parsed += 1;
             prove_source_text(display, text, self.prove_opts, self.alloc, self.reports);
         }
@@ -7573,6 +7884,7 @@ impl<'r, 'f> VerifyScan<'r, 'f> {
 
         let mut rs_files: Scratch<'f, (Path, Look)> = with alloc = Alloc::of(frame) { Scratch::new() };
         let mut visited_dirs: Scratch<'f, (Path, Look)> = with alloc = Alloc::of(frame) { Scratch::new() };
+        let mut incomplete = false;
         dir.walk(self.cx, start_rel, WALK_LIMITS, frame, |entries, enter| {
             for (i, (name, kind)) in entries.iter().enumerate() {
                 match kind {
@@ -7587,8 +7899,9 @@ impl<'r, 'f> VerifyScan<'r, 'f> {
                         let path = entries.path(i)?;
                         with alloc = Alloc::of(frame) { rs_files.push((path, entries.look(i))) };
                     }
-                    EntryKind::Dir | EntryKind::File | EntryKind::Link | EntryKind::Other
-                    | EntryKind::Gone | EntryKind::Unknown => {}
+                    EntryKind::Gone | EntryKind::Unknown => incomplete = true,
+                    EntryKind::Link | EntryKind::Other if name.ends_with(".rs") => incomplete = true,
+                    EntryKind::Dir | EntryKind::File | EntryKind::Link | EntryKind::Other => {}
                 }
             }
             Ok::<(), bstd::path::PathError>(())
@@ -7605,6 +7918,9 @@ impl<'r, 'f> VerifyScan<'r, 'f> {
             },
         })?;
 
+        if incomplete {
+            return Err(CliError::Text { what: "incomplete or unsupported source directory entry" });
+        }
         if let Some(rec) = receipt.as_deref_mut() {
             for (dpath, look) in visited_dirs.iter() {
                 rec.record_meta(dpath.as_str(), ReceiptEntryKind::SubDir, stamp_from_look(*look), frame);
@@ -7791,14 +8107,10 @@ fn read_manifest_pkg_name<'f>(
 }
 
 /// Resolves a manifest table index from `units.manifests` without unchecked casts or silent drops.
-fn manifest_str<'a>(units: &'a LayoutUnits<'a>, id: u32) -> &'a str {
-    match usize::try_from(id) {
-        Ok(idx) => units.manifests.get(idx).map(|s| s.as_str()).unwrap_or(""),
-        Err(e) => {
-            bstd::error::ignored(e, VerifyIgnore::ManifestIndexOverflow);
-            ""
-        }
-    }
+fn manifest_str<'a>(units: &'a LayoutUnits<'a>, id: u32) -> Result<&'a str, CliError> {
+    let idx = usize::try_from(id).map_err(|_| CliError::Text { what: "manifest index overflow" })?;
+    units.manifests.get(idx).map(|s| s.as_str()).filter(|s| !s.is_empty())
+        .ok_or(CliError::Text { what: "missing verification manifest" })
 }
 
 /// Runs `blaze_manifest::layout::Layout` starting at `start` beneath `root`, invoking `select`
@@ -7945,6 +8257,7 @@ fn resolve_check_verify_scope<'a, 'f>(
     let mut is_workspace = false;
     let mut has_root_pkg = false;
     let mut root_pkg_name: Option<&'f str> = None;
+    let mut malformed_members = false;
     let mut root_bytes = Bytes::new_in(frame, "verify root manifest");
     match root.read_all(cx, &Path::new(manifest_rel)?, &mut root_bytes) {
         Ok(_) => match core::str::from_utf8(root_bytes.as_slice()) {
@@ -7960,9 +8273,16 @@ fn resolve_check_verify_scope<'a, 'f>(
                     if let Some(ws) = tbl.get("workspace") {
                         is_workspace = true;
                         has_exclude = ws.get("exclude").is_some();
-                        if let Some(members) = ws.get("members").filter(|m| m.is_array()) {
+                        if let Some(members) = ws.get("members") {
+                            if !members.is_array() {
+                                malformed_members = true;
+                                return;
+                            }
                             for item in members.children() {
-                                let Some(raw) = item.as_str() else { continue };
+                                let Some(raw) = item.as_str().filter(|s| !s.is_empty()) else {
+                                    malformed_members = true;
+                                    return;
+                                };
                                 if !is_glob_member(raw) {
                                     let joined = join_rel(ws_start, raw, frame);
                                     with alloc = Alloc::of(frame) { literal_members.push(&*frame.alloc_str(joined.0.as_str())) };
@@ -7981,12 +8301,15 @@ fn resolve_check_verify_scope<'a, 'f>(
                         }
                     }
                 }) {
-                    bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback);
+                    return Err(CliError::Program(crate::ManifestRefused::of(&e, frame)));
                 }
             }
-            Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
+            Err(_) => return Err(CliError::Text { what: "verification manifest is not UTF-8" }),
         },
-        Err(e) => bstd::error::ignored(e, VerifyIgnore::FastManifestProbeFallback),
+        Err(e) => return Err(CliError::Fs(e)),
+    }
+    if malformed_members {
+        return Err(CliError::Text { what: "malformed verification workspace member list" });
     }
 
     let mut target_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::with_capacity(requested.len()) };
@@ -8022,14 +8345,14 @@ fn resolve_check_verify_scope<'a, 'f>(
                     };
                     if !pending[slot].1 {
                         pending[slot].1 = true;
-                        let dir_name = parent_rel(manifest_str(units, member.manifest.0));
+                        let dir_name = parent_rel(manifest_str(units, member.manifest.0)?);
                         selected_root |= dir_name == ws_start;
                         with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(dir_name)) };
                     }
                 }
                 if selected_root && is_workspace {
                     for member in units.members.iter() {
-                        let dir_name = parent_rel(manifest_str(units, member.manifest.0));
+                        let dir_name = parent_rel(manifest_str(units, member.manifest.0)?);
                         if !dir_name.is_empty() && dir_name != ws_start {
                             with alloc = Alloc::of(frame) { excluded_dirs.push(frame.alloc_str(dir_name)) };
                         }
@@ -8044,6 +8367,9 @@ fn resolve_check_verify_scope<'a, 'f>(
                 }
             }
         }
+        if pending.iter().any(|&(_, found)| !found) {
+            return Err(CliError::Text { what: "requested package missing from verification scope" });
+        }
     } else if !is_workspace {
         with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(ws_start)) };
     } else if !has_globs && !has_exclude && !has_root_pkg && !literal_members.is_empty() {
@@ -8051,7 +8377,7 @@ fn resolve_check_verify_scope<'a, 'f>(
     } else {
         with_verify_layout(cx, &root, ws_start, frame, |units| {
             for member in units.members.iter() {
-                let path = manifest_str(units, member.manifest.0);
+                let path = manifest_str(units, member.manifest.0)?;
                 with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(parent_rel(path))) };
             }
             Ok(())
@@ -8105,18 +8431,18 @@ fn compute_raw_verify_scope_hex<'a>(
     let mut buf = guard(CapString::new(), Alloc::of(frame));
     with alloc = buf.1 { buf.0.push_str(VERIFY_RECEIPT_HEADER) };
     with alloc = buf.1 { buf.0.push('\n') };
-    with alloc = buf.1 { buf.0.push_str("D:") };
+    with alloc = buf.1 { format_into(&mut buf.0, format_args!("D:{:?}:", dir.map(str::len))) };
     if let Some(d) = dir {
         with alloc = buf.1 { buf.0.push_str(d) };
     }
     with alloc = buf.1 { buf.0.push('\n') };
-    with alloc = buf.1 { buf.0.push_str("M:") };
+    with alloc = buf.1 { format_into(&mut buf.0, format_args!("M:{:?}:", manifest_path.map(str::len))) };
     if let Some(m) = manifest_path {
         with alloc = buf.1 { buf.0.push_str(m) };
     }
     with alloc = buf.1 { buf.0.push('\n') };
     for &p in sorted.as_slice() {
-        with alloc = buf.1 { buf.0.push_str("P:") };
+        with alloc = buf.1 { format_into(&mut buf.0, format_args!("P:{}:", p.len())) };
         with alloc = buf.1 { buf.0.push_str(p) };
         with alloc = buf.1 { buf.0.push('\n') };
     }
@@ -8186,8 +8512,13 @@ fn process_moved_dir_listing<'f>(
                     )?;
                 }
             }
-            EntryKind::Dir | EntryKind::File | EntryKind::Link | EntryKind::Other
-            | EntryKind::Gone | EntryKind::Unknown => {}
+            EntryKind::Gone | EntryKind::Unknown => {
+                return Err(CliError::Text { what: "incomplete incremental directory listing" });
+            }
+            EntryKind::Link | EntryKind::Other if name.ends_with(".rs") => {
+                return Err(CliError::Text { what: "unsupported incremental source directory entry" });
+            }
+            EntryKind::Dir | EntryKind::File | EntryKind::Link | EntryKind::Other => {}
         }
     }
     Ok(())
@@ -8238,7 +8569,14 @@ fn try_incremental_verify_from_receipt<'f>(
     let Ok(text) = core::str::from_utf8(raw.as_slice()) else {
         return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
     };
-    let mut lines = text.lines();
+    // A prefix ending exactly at a record boundary must never qualify as a clean walk.
+    let Some((body, digest)) = text.strip_suffix('\n').and_then(|s| s.rsplit_once("\nblake3 ")) else {
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+    };
+    if digest != blake3_hex(body.as_bytes(), Alloc::of(frame)).0.as_str() || body.contains('\r') {
+        return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+    }
+    let mut lines = body.lines();
     if lines.next() != Some(VERIFY_RECEIPT_HEADER) {
         return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
     }
@@ -8255,17 +8593,22 @@ fn try_incremental_verify_from_receipt<'f>(
 
     for line in lines {
         if line.is_empty() {
-            continue;
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
         }
         if let Some(hex) = line.strip_prefix("root_entries ") {
-            if expected_root_entries.is_some() || hex.len() != 64 {
+            if expected_root_entries.is_some() || !excluded_dirs.is_empty() || !entries.is_empty()
+                || hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
                 return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
             }
             expected_root_entries = Some(hex);
             continue;
         }
         if let Some(excl) = line.strip_prefix("X\t") {
-            if excl.is_empty() {
+            if excl.is_empty() || excl.contains('\t') || Path::new(excl).is_err()
+                || excluded_dirs.len() >= MAX_RECEIPT_ENTRIES || !entries.is_empty()
+                || excluded_dirs.as_slice().last().is_some_and(|previous| *previous >= excl)
+            {
                 return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
             }
             with alloc = Alloc::of(frame) { excluded_dirs.push(excl) };
@@ -8304,7 +8647,12 @@ fn try_incremental_verify_from_receipt<'f>(
         ) else {
             return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
         };
-        if ino == 0 || rel_path.is_empty() || entries.len() >= MAX_RECEIPT_ENTRIES {
+        if ino == 0 || rel_path.is_empty() || rel_path.contains('\t') || entries.len() >= MAX_RECEIPT_ENTRIES
+            || (kind == ReceiptEntryKind::SourceFile && !rel_path.ends_with(".rs"))
+            || entries.as_slice().last().is_some_and(|prev| {
+                (prev.kind.tag(), prev.path.as_str()) >= (kind.tag(), rel_path)
+            })
+        {
             return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
         }
         let Ok(path) = Path::new(rel_path) else {
@@ -8323,7 +8671,9 @@ fn try_incremental_verify_from_receipt<'f>(
         }) };
     }
 
-    if entries.is_empty() {
+    if !entries.iter().any(|e| e.kind == ReceiptEntryKind::Manifest)
+        || (expected_root_entries.is_none() && !entries.iter().any(|e| e.kind == ReceiptEntryKind::TargetDir))
+    {
         return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
     }
 
@@ -8335,7 +8685,6 @@ fn try_incremental_verify_from_receipt<'f>(
         return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
     }
 
-    excluded_dirs.sort_unstable();
     let mut kept = ReceiptCollector::new(frame);
     for &ex in excluded_dirs.as_slice() {
         kept.record_excluded(ex, frame);
@@ -8430,6 +8779,10 @@ fn try_incremental_verify_from_receipt<'f>(
         let Ok(own) = root.own_entries(cx) else {
             return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
         };
+        if own.iter().any(|(name, kind)| matches!(kind, EntryKind::Gone | EntryKind::Unknown)
+            || (name.ends_with(".rs") && matches!(kind, EntryKind::Link | EntryKind::Other))) {
+            return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
+        }
         let live_hex = compute_root_entries_hex(&own, excluded_dirs.as_slice(), frame);
         let root_moved = live_hex.0.as_str() != expected_hex;
         kept.set_root_entries_hex(live_hex);
@@ -8476,7 +8829,7 @@ fn try_incremental_verify_from_receipt<'f>(
     // 1. Re-verify ONLY the `.rs` files whose live stamp moved.
     for &(file_idx, look) in dirty_files.as_slice() {
         let Some(file_entry) = entries.get(file_idx) else {
-            continue;
+            return Err(CliError::Text { what: "missing incremental source receipt entry" });
         };
         scan.source_file(root, &file_entry.path, file_entry.path.as_str(), Some(look), None)?;
     }
@@ -8542,8 +8895,6 @@ fn try_incremental_verify_from_receipt<'f>(
 enum VerifyIgnore {
     /// Fast manifest probe failed to parse; falls through to canonical `blaze_manifest::Layout`.
     FastManifestProbeFallback,
-    /// Manifest index did not fit `usize` (only possible on 16-bit targets).
-    ManifestIndexOverflow,
     /// Clean-verify cache receipt write or invalidation is purely an optimization; failure leaves
     /// verification sound (next run simply re-verifies).
     ReceiptCacheBestEffort,
@@ -8554,9 +8905,6 @@ impl bstd::error::Why for VerifyIgnore {
         match self {
             VerifyIgnore::FastManifestProbeFallback => {
                 "fast-manifest-probe-fallback: falls through to canonical blaze_manifest::Layout"
-            }
-            VerifyIgnore::ManifestIndexOverflow => {
-                "manifest-index-overflow: u32 manifest index could not fit usize"
             }
             VerifyIgnore::ReceiptCacheBestEffort => {
                 "receipt-cache-best-effort: verify clean receipt is a warm-skip cache; IO refusal simply re-verifies next run"
@@ -8573,7 +8921,10 @@ fn write_clean_verify_receipt(
     collector: &mut ReceiptCollector<'_>,
     frame: &Frame,
 ) {
-    if !collector.complete || collector.entries.is_empty() {
+    if !collector.complete || collector.entries.is_empty()
+        || collector.entries.iter().any(|entry| entry.rel_path.0.as_str().contains(['\r', '\n', '\t']))
+        || collector.excluded_dirs.iter().any(|dir| dir.0.as_str().contains(['\r', '\n', '\t']))
+    {
         remove_clean_verify_receipt(cx, root);
         return;
     }
@@ -8615,6 +8966,12 @@ fn write_clean_verify_receipt(
             ));
         }
     }
+    let Some(payload) = body.0.as_str().strip_suffix('\n') else {
+        remove_clean_verify_receipt(cx, root);
+        return;
+    };
+    let digest = blake3_hex(payload.as_bytes(), Alloc::of(frame));
+    with alloc = body.1 { format_into(&mut body.0, format_args!("blake3 {}\n", digest.0.as_str())) };
     if body.0.len() > MAX_RECEIPT_BYTES {
         remove_clean_verify_receipt(cx, root);
         return;
@@ -8773,10 +9130,17 @@ fn write_certificates(
         // A .export can be a plain CIC export or a proof envelope.
         let is_envelope = matches!(format, CertificateFormat::Pcc)
             || text.0.as_str().starts_with("BLAZE-");
-        if is_envelope && verify_any_pcc_wire(text.0.as_str(), &policy, alloc).is_err() {
-            return Err(CliError::Text {
-                what: "emitted proof envelope failed load-time verification audit",
-            });
+        if is_envelope {
+            let digest = match verify_any_pcc_wire(text.0.as_str(), &policy, alloc) {
+                Ok(VerifiedWire::Pcc(v)) => v.envelope_blake3(),
+                Ok(VerifiedWire::KInduction(v)) => v.envelope_blake3(),
+                Err(_) => {
+                    return Err(CliError::Text { what: "emitted proof envelope failed load-time verification audit" });
+                }
+            };
+            if rep.cert_blake3.as_ref().map(|hex| hex.0.as_str()) != Some(bytes_to_hex(&digest, alloc).0.as_str()) {
+                return Err(CliError::Text { what: "emitted envelope differs from the verified report" });
+            }
         }
         let fname = sanitized_filename_with_ext(rep.item.0.as_str(), ext, frame);
         let path = Path::new(fname.0.as_str())?;
@@ -9221,6 +9585,11 @@ pub(crate) fn run(
         }
     }
 
+    if cli.budget.step_fuel == 0 && (cli.verify_all || cli.verify_language
+        || cli.validate_lir || cli.validate_worlds || cli.synthesize)
+    {
+        return Err(CliError::Text { what: "verification suite fuel exhausted" });
+    }
     if cli.verify_all {
         if cli.budget.conflict_fuel == DEFAULT_BUDGET.conflict_fuel {
             run_all_verification_suites(prove_opts.cic(), cert_opts, alloc, &mut reports);
@@ -9303,7 +9672,10 @@ pub(crate) fn run(
         )?;
     }
 
-    if counts.all_proved() {
+    if tcb_entries.as_slice().iter().any(|entry| entry.kind.is_unproven()) {
+        return Ok(Status(1));
+    }
+    if counts.all_proved() || (cli.tcb_audit && reports.is_empty()) {
         Ok(Status::OK)
     } else {
         Ok(Status(1))
@@ -9328,19 +9700,14 @@ fn finish_verify_after_check(
     frame: &Frame,
 ) -> Result<VerifyCheckOutcome, CliError> {
     scan_stats.obligations = reports.len();
+    if scan_stats.skipped_oversized > 0 {
+        err.line(cx, format_args!(
+            "verification incomplete, {} oversized source file(s) skipped", scan_stats.skipped_oversized,
+        ))?;
+    }
     if reports.is_empty() {
-        if stats && scan_stats.skipped_oversized > 0 {
-            let mut msg = guard(CapString::new(), Alloc::of(frame));
-            with alloc = msg.1 {
-                format_into(&mut msg.0, format_args!(
-                    "prove stats: 0 obligations ({} oversized source file(s) > {MAX_SOURCE_FILE_BYTES} bytes skipped; pass `--verify` to enforce limit)\n",
-                    scan_stats.skipped_oversized,
-                ));
-            }
-            err.write_all(cx, msg.0.as_bytes())?;
-        }
         return Ok(VerifyCheckOutcome {
-            status: Status::OK,
+            status: if scan_stats.skipped_oversized == 0 { Status::OK } else { Status(1) },
             stats: scan_stats,
         });
     }
@@ -9364,7 +9731,7 @@ fn finish_verify_after_check(
         frame,
     )?;
 
-    let status = if counts.all_proved() {
+    let status = if counts.all_proved() && scan_stats.skipped_oversized == 0 {
         Status::OK
     } else {
         Status(1)
@@ -9493,9 +9860,8 @@ pub(crate) fn run_verify_after_check_with_stats(
 
     match scope {
         ResolvedVerifyScope::Skip => {
-            return Ok(VerifyCheckOutcome {
-                status: Status::OK,
-                stats: scan_stats,
+            return Err(CliError::Text {
+                what: "verification scope could not be resolved to local targets",
             });
         }
         ResolvedVerifyScope::SingleFile(script_path) => {
@@ -9573,32 +9939,19 @@ pub(crate) fn run_verify_after_check_with_stats(
                 collector.record_excluded(excl, frame);
             }
             // Pin the workspace manifest so edits to `[workspace].members` always bust the receipt.
-            match Path::new(manifest_rel) {
-                Ok(mp) => collector.record_path(&cx, &root, &mp, ReceiptEntryKind::Manifest, frame),
-                Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
-            }
+            collector.record_path(&cx, &root, &Path::new(manifest_rel)?, ReceiptEntryKind::Manifest, frame);
             // Pin parent directories of any `[workspace].members` globs (e.g. `crates` for
             // `crates/*`) so adding a brand-new member crate busts the receipt cleanly.
             for &gdir in glob_parent_dirs.as_slice() {
-                match Path::new(gdir) {
-                    Ok(gp) => collector.record_path(&cx, &root, &gp, ReceiptEntryKind::GlobParent, frame),
-                    Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
-                }
+                collector.record_path(&cx, &root, &Path::new(gdir)?, ReceiptEntryKind::GlobParent, frame);
             }
             for &target_dir in target_dirs.as_slice() {
                 if !target_dir.is_empty() {
                     let pkg_manifest = join_rel(target_dir, "Cargo.toml", frame);
                     if pkg_manifest.0.as_str() != manifest_rel {
-                        match Path::new(pkg_manifest.0.as_str()) {
-                            Ok(mp) => collector.record_path(
-                                &cx,
-                                &root,
-                                &mp,
-                                ReceiptEntryKind::Manifest,
-                                frame,
-                            ),
-                            Err(e) => bstd::error::ignored(e, VerifyIgnore::ReceiptCacheBestEffort),
-                        }
+                        collector.record_path(
+                            &cx, &root, &Path::new(pkg_manifest.0.as_str())?, ReceiptEntryKind::Manifest, frame,
+                        );
                     }
                 }
                 let start = if target_dir.is_empty() { None } else { Some(Path::new(target_dir)?) };
@@ -10877,10 +11230,10 @@ pub fn ordinary(x: u32) -> (u32, u32) {
             Ok(_) => panic!("explicit --verify on oversized pkg_b must fail loudly"),
         }
 
-        // 3. Default auto-verify on `-p pkg_b` (without `--verify`) skips the oversized file cleanly.
+        // 3. Auto-verification counts the skip but must report incomplete verification.
         let skip_b = fixture.verify(&["pkg_b"], false)
             .expect("default auto-verify must not crash on oversized generated file");
-        bstd::test::assert_eq!(skip_b.status, Status::OK);
+        bstd::test::assert_eq!(skip_b.status, Status(1));
         bstd::test::assert_eq!(skip_b.stats.skipped_oversized, 1);
         bstd::test::assert_eq!(skip_b.stats.files_read, 0, "oversized file must be caught via stat before read");
 

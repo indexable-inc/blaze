@@ -17,6 +17,18 @@
         "crates/blaze-ifc/src/taint.rs",
         "crates/blaze-ifc/src/tenant.rs"
       ]
+    },
+    {
+      "lane": "H198",
+      "summary": "Tighten compartment isolation, typed sink validation, tenant checks, proof consumption and PQC suite selection.",
+      "mechanism": "Restrict raw guest reads, reject incompatible memory layouts and wipe call scratch on exit. Validate path components and HTML contexts, check SQL counters and enforce tenant identity and storage bounds. Mark proof and nonce consumption as linear, reject backdated authorization and separate signature strength ranking from hash-based policy requirements. The trusted adapter must isolate relative handles and meter execution. Callers must authenticate tenant scopes, bind credentials to the intended authority and resources, and use one nonce generator per key with key rotation before counter restart. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-ifc/src/compartment.rs",
+        "crates/blaze-ifc/src/linear_proofs.rs",
+        "crates/blaze-ifc/src/pqc_policy.rs",
+        "crates/blaze-ifc/src/taint.rs",
+        "crates/blaze-ifc/src/tenant.rs"
+      ]
     }
   ],
   "open": [],

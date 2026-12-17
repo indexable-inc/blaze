@@ -90,7 +90,8 @@ impl Bounded {
     /// (the prefix it replayed).
     pub(crate) fn absorb(&mut self, path: &Path) {
         let mut preemptions = self.frames.iter().rev().find_map(Frame::after).unwrap_or(0);
-        for branch in &path.branches[self.frames.len().min(path.pos)..path.pos] {
+        assert!(path.pos >= self.frames.len(), "blaze-check: incomplete DFS prefix");
+        for branch in &path.branches[self.frames.len()..path.pos] {
             let frame = match branch {
                 Branch::Schedule(schedule) => {
                     let chosen = schedule.active().map(|it| it as u8);

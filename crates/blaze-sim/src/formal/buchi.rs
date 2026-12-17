@@ -695,7 +695,10 @@ impl<S> ProductGraph<S> {
         }
 
         let red = self.red_stack.as_slice();
-        let cycle_cap = (blue.len().saturating_sub(entry_pos)).saturating_add(red.len());
+        // The two DFS paths share the accepting node. Count it only once.
+        let cycle_cap = (blue.len() - entry_pos)
+            .checked_add(red.len() - 1)
+            .ok_or(BuchiError::AllocFailure)?;
         let mut cycle = LinearGuard::new(
             CompactVec::try_with_capacity(cycle_cap)
                 .map_err(|_| BuchiError::AllocFailure)?,

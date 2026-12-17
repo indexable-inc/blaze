@@ -176,7 +176,7 @@ pub enum LinearizabilityOutcome {
     Linearizable(LinearizableProof),
     /// The history is NOT linearizable, with a minimal violating sub-history.
     NonLinearizable(NonLinearizableWitness),
-    /// Search reached [`LinearizabilityConfig::max_steps`] before deciding.
+    /// Search or requested minimization exhausted its step budget or counter.
     BoundExceeded { steps: u64 },
 }
 
@@ -201,8 +201,7 @@ impl OpMask {
 
     #[inline]
     fn bit(index: usize) -> OpMask {
-        let shift = u32::try_from(index).unwrap_or(0);
-        OpMask(1u128 << shift)
+        OpMask(1u128 << index)
     }
 
     #[inline]
@@ -412,7 +411,7 @@ fn solve_wing_gong<S: SequentialSpec>(
             if steps >= max_steps {
                 return Ok(SolveResult::BudgetExceeded { steps });
             }
-            steps = steps.saturating_add(1);
+            steps += 1;
 
             let Some((next_state, expected_ret)) =
                 spec.apply(&stack.as_slice()[top].state, op.arg)
@@ -535,15 +534,15 @@ pub fn check_linearizability<S: SequentialSpec>(
         SolveResult::Unsat { mut steps } => {
             let mut minimal = all_active;
             if config.minimize_witness {
-                // Single-pass 1-minimal delta shrinking: drop any operation whose removal leaves
-                // the sub-history provably non-linearizable.
+                // Deleting a later operation can make an earlier one removable.
+                // Restart after each deletion to establish single-deletion minimality.
                 let mut cand = 0usize;
                 while cand < ops.len() {
                     if minimal.contains(cand) {
                         let mut trial = minimal;
                         trial.remove(cand);
                         if !trial.intersect(completed).is_empty() {
-                            match solve_wing_gong(
+                            let (probe_steps, removed) = match solve_wing_gong(
                                 spec,
                                 ops.as_slice(),
                                 trial,
@@ -551,17 +550,25 @@ pub fn check_linearizability<S: SequentialSpec>(
                                 config.minimize_steps_per_probe,
                                 config.max_visited,
                             )? {
-                                SolveResult::Unsat { steps: probe_steps } => {
-                                    steps = steps.saturating_add(probe_steps);
-                                    minimal = trial;
-                                }
-                                SolveResult::Found { order, steps: probe_steps } => {
+                                SolveResult::Unsat { steps } => (steps, true),
+                                SolveResult::Found { order, steps } => {
                                     order.drop_with(alloc);
-                                    steps = steps.saturating_add(probe_steps);
+                                    (steps, false)
                                 }
                                 SolveResult::BudgetExceeded { steps: probe_steps } => {
-                                    steps = steps.saturating_add(probe_steps);
+                                    return Ok(LinearizabilityOutcome::BoundExceeded {
+                                        steps: steps.saturating_add(probe_steps),
+                                    });
                                 }
+                            };
+                            let Some(total) = steps.checked_add(probe_steps) else {
+                                return Ok(LinearizabilityOutcome::BoundExceeded { steps: u64::MAX });
+                            };
+                            steps = total;
+                            if removed {
+                                minimal = trial;
+                                cand = 0;
+                                continue;
                             }
                         }
                     }

@@ -26,6 +26,19 @@
         "crates/blaze-tool-prove/src/verification_body/ackermann.rs",
         "crates/blaze-tool-prove/src/verification_body/lower.rs"
       ]
+    },
+    {
+      "lane": "H198",
+      "severity": "P0",
+      "summary": "Refuse incomplete verification, malformed source and unsupported lowering.",
+      "mechanism": "Check parse completeness, fixed-width safety and vacuity, unsafe operations, recursion, symbol resolution, word literals and application arity. Replay typed certificates before reuse, bind exported digests, verify scan coverage and receipt integrity, and fail on skipped targets, unproven sites and empty proof runs. Static review only. No compilation or tests.",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs",
+        "crates/blaze-tool-prove/src/verification_body.rs",
+        "crates/blaze-tool-prove/src/verification_body/ackermann.rs",
+        "crates/blaze-tool-prove/src/verification_body/lower.rs"
+      ]
     }
   ],
   "open": [],
