@@ -269,19 +269,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(output)
     }
 
-    /// Check after numeric fallback so an unsuffixed literal is an integer measure.
+    /// Type checking a clause supplies no evidence of progress. The effect
+    /// pass must still verify the parameter order against every recursive edge.
     pub(crate) fn check_decreases(&mut self) -> Result<(), Stop> {
         for &e in self.body.decreases {
             let expr_ty = self.checked_expr_ty(e)?;
             let ty = self.ty.resolve(expr_ty)?;
             let view = self.ty.view(ty);
+            let integer = |component| {
+                let base = if let TyView::Pat(inner, _) = component { self.ty.view(inner) } else { component };
+                matches!(base, TyView::Int(_) | TyView::Uint(_))
+            };
             let valid = if let TyView::Tuple(parts) = view {
                 let len = self.ty.list_len(parts);
-                len != 0 && (0..len).all(|i| {
-                    matches!(self.ty.view(self.ty.list_get(parts, i)), TyView::Int(_) | TyView::Uint(_))
-                })
+                len != 0 && (0..len).all(|i| integer(self.ty.view(self.ty.list_get(parts, i))))
             } else {
-                matches!(view, TyView::Int(_) | TyView::Uint(_) | TyView::Error)
+                integer(view) || matches!(view, TyView::Error)
             };
             if !valid {
                 self.diag(DiagCode::InvalidDecreases, At::Expr(e), About::found(ty));

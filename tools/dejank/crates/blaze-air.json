@@ -1,5 +1,8 @@
 {
   "crate": "blaze-air",
+  "notes": [
+    "H551 requires an operation for overflow mode queries. Entries and tables preserve method-specific traps and panic effects, with a separate panic witness display. Recognized strict methods can trap. Wrapping and overflowing division and remainder, plus saturating division, trap on zero divisors. Static review only."
+  ],
   "status": "clean",
   "wave": 3,
   "last_pr": null,

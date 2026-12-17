@@ -27,10 +27,17 @@ pub enum CheckedArithPolicy {
     DenyUnproved,
 }
 
+/// Explicit traps have no failed interval proof (for example, strict_pow).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArithmeticWitness {
+    Overflow(OverflowWitness),
+    Explicit { name: Name, kind: IntKind },
+}
+
 #[blaze::linear]
 pub struct CheckedArithReport {
     pub table: CheckedArithTable,
-    pub witnesses: Vec<(ExprId, OverflowWitness)>,
+    pub witnesses: Vec<(ExprId, ArithmeticWitness)>,
 }
 
 impl CheckedArithReport {
@@ -45,6 +52,10 @@ impl DropWith<Alloc<'_>> for CheckedArithReport {
         self.table.drop_with(alloc);
         self.witnesses.drop_with(alloc);
     }
+}
+
+fn is_trapping_explicit_method_name(name: Name) -> bool {
+    blaze_air::checked_arith::TRAPPING_EXPLICIT_METHODS.iter().any(|&m| Name::of(m) == name)
 }
 
 fn operation(op: BinOp) -> Option<CheckedArithOp> {
@@ -66,6 +77,27 @@ fn operation(op: BinOp) -> Option<CheckedArithOp> {
 // integers, the sign bit for signed integers). At most one pair splits there.
 const MAX_INTERVALS: usize = crate::portable::MAX_PATTERN_RANGES + 1;
 
+/// Recorded in expression order, only for builtin unsigned operations.
+#[derive(Clone, Copy)]
+pub(super) struct StrictDecrease {
+    expr: ExprId,
+    local: crate::ids::PatId,
+}
+
+impl StrictDecrease {
+    pub(super) fn proves(facts: &[Self], expr: ExprId, local: crate::ids::PatId) -> bool {
+        facts.binary_search_by_key(&expr, |fact| fact.expr)
+            .is_ok_and(|i| facts.get(i).is_some_and(|fact| fact.local == local))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Parent {
+    Root,
+    Unique(ExprId),
+    Shared,
+}
+
 fn hull(a: IntInterval, b: IntInterval) -> IntInterval {
     IntInterval { lo: a.lo.min(b.lo), hi: a.hi.max(b.hi) }
 }
@@ -74,6 +106,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     fn arithmetic_kind(&mut self, ty: Ty) -> Option<IntKind> {
         let view = self.view(ty);
         let base = if let TyView::Pat(t, _) = view { self.view(t) } else { view };
+        Self::integer_kind(base)
+    }
+
+    fn integer_kind(base: TyView) -> Option<IntKind> {
         if let TyView::Int(i) = base {
             Some(match i {
                 IntTy::I8 => IntKind::I8,
@@ -165,9 +201,77 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         Ok(self.arithmetic_ranges(ty, kind, &mut buf)?.iter().copied().reduce(hull))
     }
 
+    // Only unique parent edges carry branch facts. A shared expression may
+    // also execute outside the guarded arm.
+    fn index_guard_parents(&self, parents: &mut Vec<Parent>) -> Result<(), Stop> {
+        if !self.expr_buckets.has(ExprArchetype::If) { return Ok(()) }
+        let body = self.body;
+        let alloc = self.alloc;
+        with alloc = alloc { parents.try_resize(body.exprs.len(), Parent::Root) }.map_err(table_alloc)?;
+        let mut children = crate::scratch_vec(alloc);
+        for (i, &expr) in body.exprs.iter().enumerate() {
+            if !self.reached.get(i).copied().ok_or(CheckError::Limit(crate::error::Limit::Table))? {
+                continue;
+            }
+            let parent = ExprId(crate::table_index(i)?);
+            children.clear();
+            body.children(expr, &mut children, alloc)?;
+            for &child in children.iter() {
+                let edge = parents.get_mut(child.ix()).ok_or(CheckError::Malformed(Malformed::Expr(child)))?;
+                *edge = match *edge {
+                    Parent::Root => Parent::Unique(parent),
+                    Parent::Unique(_) | Parent::Shared => Parent::Shared,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn guarded_nonzero(&mut self, mut child: ExprId, p: crate::ids::PatId, parents: &[Parent]) -> Result<bool, Stop> {
+        if parents.is_empty() || !self.body.params.contains(&p)
+            || !matches!(self.body.pat(p)?, Pat::Bind { ann, sub: None, .. }
+                if !ann.mutable && ann.by_ref.is_none())
+        {
+            return Ok(false);
+        }
+        for _ in 0..parents.len() {
+            let Some(&Parent::Unique(parent)) = parents.get(child.ix()) else { return Ok(false) };
+            let node = self.body.expr(parent)?;
+            if matches!(node, Expr::Closure { .. } | Expr::AsyncBlock { .. }) { return Ok(false) }
+            if let Expr::If { cond, then, else_ } = node
+                && (then == child || else_ == Some(child))
+            {
+                let cond = self.unparen(cond)?;
+                if let Expr::Binary { op, lhs, rhs } = self.body.expr(cond)? {
+                    let on_left = self.measure_local(lhs)? == Some(p);
+                    let on_right = self.measure_local(rhs)? == Some(p);
+                    let literal = self.measure_literal(if on_left { rhs } else { lhs })?;
+                    let strict = on_left && op == BinOp::Gt || on_right && op == BinOp::Lt;
+                    let inclusive = on_left && op == BinOp::Ge || on_right && op == BinOp::Le;
+                    let excludes_zero = if then == child {
+                        strict && literal.is_some() || inclusive && literal.is_some_and(|k| k >= 1)
+                            || op == BinOp::Ne && literal == Some(0)
+                    } else {
+                        op == BinOp::Eq && literal == Some(0)
+                    };
+                    if (on_left || on_right) && excludes_zero {
+                        if let Some((_, args)) = self.last_callee(cond)
+                            && !self.operator_settled_builtin(cond, args)?
+                        {
+                            return Ok(false);
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+            child = parent;
+        }
+        Err(CheckError::Limit(crate::error::Limit::Steps).into())
+    }
+
     fn check_integer_op(
         &mut self, e: ExprId, op: CheckedArithOp, lhs: Option<ExprId>, rhs: ExprId,
-        facts: &[Option<IntInterval>],
+        facts: &[Option<IntInterval>], parents: &[Parent], descent: &mut Vec<StrictDecrease>,
     ) -> Result<Option<IntInterval>, Stop> {
         if let Some((_, args)) = self.last_callee(e) {
             if !self.operator_settled_builtin(e, args)? {
@@ -213,7 +317,27 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // Keep the proof only if every constituent operation succeeds.
         let prove = |input| prove_no_overflow_for_expr(e.0, op, kind, target, input, right_range);
         let contained = |out: IntInterval| ranges.iter().any(|r| r.contains(out.lo) && r.contains(out.hi));
-        let input = lhs.map_or(IntInterval::signed(0, 0), |id| interval(id, kind));
+        let mut input = lhs.map_or(IntInterval::signed(0, 0), |id| interval(id, kind));
+        // A successful checked subtraction strictly decreases even when the
+        // check may trap. Division and shifts additionally need a positive
+        // dividend, since zero is a fixed point of both operations.
+        if !kind.is_signed() && matches!(self.body.expr(e)?, Expr::Binary { .. })
+            && matches!(op, CheckedArithOp::Sub | CheckedArithOp::Div | CheckedArithOp::Shr)
+            && let Some(id) = lhs && let Some(p) = self.measure_local(id)?
+            && let Some(k) = self.measure_literal(rhs)?
+            && k > 0 && k <= right_kind.max_u128()
+        {
+            let zero = IntVal::from(0_u128);
+            if input.lo == zero && input.hi > zero && self.guarded_nonzero(e, p, parents)? {
+                input.lo = IntVal::from(1_u128);
+            }
+            if op == CheckedArithOp::Sub || input.lo > zero && (
+                op == CheckedArithOp::Div && k >= 2
+                || op == CheckedArithOp::Shr && k < u128::from(kind.bit_width())
+            ) {
+                with alloc = self.alloc { descent.try_push(StrictDecrease { expr: e, local: p }) }.map_err(|r| table_alloc(r.why))?;
+            }
+        }
         let result = match prove(ranges.first().copied().unwrap_or(input)) {
             Ok((token, out)) if ranges.len() > 1 => {
                 let malformed = CheckError::Malformed(Malformed::Expr(e));
@@ -240,7 +364,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             Ok((token, out, fits)) => (Some(CheckedArithEntry::proven(token)), Some(out), fits),
             Err(witness) => {
                 with alloc = self.alloc {
-                    self.arith_report.value_mut().witnesses.try_push((e, witness))
+                    self.arith_report.value_mut().witnesses.try_push((e, ArithmeticWitness::Overflow(witness)))
                 }.map_err(|r| table_alloc(r.why))?;
                 if self.arith_policy == CheckedArithPolicy::DenyUnproved {
                     self.diag(DiagCode::UnprovedIntArithOverflow, At::Expr(e), About::Types {
@@ -263,15 +387,64 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         Ok(out)
     }
 
-    pub(crate) fn check_checked_integer_arithmetic(&mut self) -> Result<(), Stop> {
+    pub(super) fn check_checked_integer_arithmetic(&mut self, descent: &mut Vec<StrictDecrease>) -> Result<(), Stop> {
         let table = CheckedArithTable::new_for_target(self.target_ptr_bits);
         core::mem::replace(&mut self.arith_report.value_mut().table, table).drop_with(self.alloc);
-        if !self.expr_buckets.has(ExprArchetype::Binary) && !self.expr_buckets.has(ExprArchetype::AssignOp)
-            && !self.expr_buckets.has(ExprArchetype::Unary)
+        if self.expr_buckets.has(ExprArchetype::Binary) || self.expr_buckets.has(ExprArchetype::AssignOp)
+            || self.expr_buckets.has(ExprArchetype::Unary)
         {
-            return Ok(());
+            self.check_integer_operators(descent)?;
         }
+        Ok(())
+    }
+
+    /// The effect pass visits each resolved call once to record explicit witnesses,
+    /// including in bodies that do not track effect rows.
+    pub(super) fn is_trapping_integer_call(&mut self, site: super::named_args::CallSite) -> Result<bool, Stop> {
+        use crate::portable::PNode;
+        let e = site.call;
+        if !self.reached.get(e.ix()).copied().ok_or(CheckError::Malformed(Malformed::Expr(e)))? {
+            return Ok(false);
+        }
+        let expr = self.body.expr(e)?;
+        let spelling = if let Expr::MethodCall { name, .. } = expr {
+            if !is_trapping_explicit_method_name(name) { return Ok(false) }
+            Some(name)
+        } else if let Expr::Call { .. } = expr {
+            None
+        } else {
+            return Ok(false);
+        };
+        let Some(parent) = self.reads.assoc_parent(site.callee)? else { return Ok(false) };
+        let name = parent.name;
+        if !matches!(parent.kind, crate::world::AssocKind::Fn { self_param: true })
+            || !spelling.map_or_else(|| is_trapping_explicit_method_name(name), |n| n == name)
+        {
+            return Ok(false);
+        }
+        let Some(header) = self.reads.impl_header(parent.container)? else { return Ok(false) };
+        if header.trait_.is_some() { return Ok(false) }
+        // Autoderef can resolve a wrapper's call to an inherent integer method.
+        let owner = header.types.node(header.self_ty)?;
+        let base = if let PNode::Pat(t, _) = owner { header.types.node(t)? } else { owner };
+        let kind = if let PNode::Int(i) = base {
+            Self::integer_kind(TyView::Int(i))
+        } else if let PNode::Uint(u) = base {
+            Self::integer_kind(TyView::Uint(u))
+        } else {
+            None
+        };
+        let Some(kind) = kind else { return Ok(false) };
+        with alloc = self.alloc {
+            self.arith_report.value_mut().witnesses.try_push((e, ArithmeticWitness::Explicit { name, kind }))
+        }.map_err(|r| table_alloc(r.why))?;
+        Ok(true)
+    }
+
+    fn check_integer_operators(&mut self, descent: &mut Vec<StrictDecrease>) -> Result<(), Stop> {
         let body = self.body;
+        let mut parents = crate::scratch_vec(self.alloc);
+        self.index_guard_parents(&mut parents)?;
         let mut initializers = crate::scratch_vec::<Option<ExprId>>(self.alloc);
         with alloc = self.alloc { initializers.try_resize(body.pats.len(), None) }.map_err(table_alloc)?;
         for &stmt in body.stmts {
@@ -296,10 +469,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             let mut range = None;
             if let Expr::Binary { op, lhs, rhs } | Expr::AssignOp { op, lhs, rhs } = expr {
                 if let Some(op) = operation(op) {
-                    range = self.check_integer_op(e, op, Some(lhs), rhs, facts.as_slice())?;
+                    range = self.check_integer_op(e, op, Some(lhs), rhs, facts.as_slice(), &parents, descent)?;
                 }
             } else if let Expr::Unary { op: UnOp::Neg, operand } = expr {
-                range = self.check_integer_op(e, CheckedArithOp::Sub, None, operand, facts.as_slice())?;
+                range = self.check_integer_op(e, CheckedArithOp::Sub, None, operand, facts.as_slice(), &parents, descent)?;
             } else {
                 let ty = self.checked_expr_ty(e)?;
                 if let Some(kind) = self.arithmetic_kind(ty) {
@@ -329,12 +502,26 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use blaze_air::checked_arith::{ArithOverflowMode, OverflowReason, is_explicit_overflow_method};
+    use super::{ArithmeticWitness, CheckedArithPolicy, CheckedArithReport, operation};
+    use blaze_air::checked_arith::{
+        ArithOverflowMode, CheckedArithOp, IntInterval, IntKind, OverflowReason, TargetPtrBits,
+        UNPROVED_ARITH_PANIC_WITNESS, is_explicit_overflow_method,
+    };
+    use blaze_own::DropWith;
+    use blaze_ty::effect_ty::{EffectRow, EffectSet};
     use crate::fixture::{Bb, Fx};
-    use crate::ids::ItemKey;
     use crate::portable::PNode;
-    use crate::{ArithmeticCheckError, Checked, InferCtx, world::Needs};
+    use crate::{
+        ArithmeticCheckError, Because, BinOp, CheckError, Checked, DiagCode, Expr, ExprId, InferCtx,
+        IntTy, ItemKey, Malformed, Node, UintTy, UnOp, world::Needs,
+    };
+
+    fn overflows(report: &CheckedArithReport) -> impl Iterator<Item = (ExprId, blaze_air::checked_arith::OverflowWitness)> + '_ {
+        report.witnesses.iter().filter_map(|&(id, witness)| match witness {
+            ArithmeticWitness::Overflow(w) => Some((id, w)),
+            ArithmeticWitness::Explicit { .. } => None,
+        })
+    }
 
     fn inspect(
         world: &Fx, b: &Bb, owner: ItemKey, root: ExprId, policy: CheckedArithPolicy,
@@ -366,6 +553,8 @@ mod tests {
         let i32_ty = fx.ty(PNode::Int(IntTy::I32));
         let digits = fx.func("digits", 0, &[i32_ty, i32_ty], i32_ty, [].into());
         let caller = fx.func("caller", 0, &[], i32_ty, [].into());
+        fx.set_effect_row(digits, EffectRow::concrete(EffectSet::PANIC));
+        fx.set_effect_row(caller, EffectRow::concrete(EffectSet::PANIC));
         fx.finish();
 
         let mut b = safe_body();
@@ -431,14 +620,222 @@ mod tests {
         let rhs = b.int_valued(None, 2);
         let mul = b.e(Expr::Binary { op: BinOp::Mul, lhs, rhs });
         let root = b.block(&[stmt], Some(mul));
-        inspect(&fx, &b, owner, root, CheckedArithPolicy::DenyUnproved, |c, r| {
+        inspect(&fx, &b, owner, root, CheckedArithPolicy::RecordAndWitness, |c, r| {
             assert!(c.diags.is_empty(), "{:?}", c.diags);
             assert!(r.witnesses.is_empty());
+            assert!(!r.table.requires_panic_effect());
             for id in [add, mul] {
                 assert!(r.table.lookup(id.0).is_some_and(|entry|
-                    entry.mode() == ArithOverflowMode::ProvenNoOverflow && entry.proven_no_overflow()));
+                    entry.mode() == ArithOverflowMode::ProvenNoOverflow && entry.proven_no_overflow()
+                    && !entry.traps_in_all_builds() && !entry.requires_panic_effect()));
             }
         })
+    }
+
+    #[test]
+    fn unproved_add_in_pure_body_reports_one_effect_witness() -> Result<(), CheckError> {
+        let mut fx = Fx::new();
+        let base = fx.u32();
+        let owner = fx.func("increment", 0, &[base], base, [].into());
+        fx.finish();
+        let mut b = safe_body();
+        let p = b.param("n");
+        let lhs = b.local(p);
+        let rhs = b.int_valued(None, 1);
+        let add = b.e(Expr::Binary { op: BinOp::Add, lhs, rhs });
+        inspect(&fx, &b, owner, add, CheckedArithPolicy::RecordAndWitness, |checked, report| {
+            assert_eq!(checked.diags.len(), 1, "{:?}", checked.diags);
+            assert!(checked.diags.iter().all(|d| {
+                d.node == Some(Node::Expr(add)) && d.code == DiagCode::EffectRowViolation
+                    && d.because == Some(Because::Reference {
+                        rule: "checked-arith-panic", says: UNPROVED_ARITH_PANIC_WITNESS,
+                    })
+            }));
+            assert!(report.table.lookup(add.0).is_some_and(|e|
+                e.mode() == ArithOverflowMode::CheckedByDefault && e.traps_in_all_builds()
+                    && e.requires_panic_effect()));
+        })
+    }
+
+    #[test]
+    fn explicit_integer_calls_charge_only_trapping_methods() -> Result<(), CheckError> {
+        let mut fx = Fx::new();
+        let uint = fx.u32();
+        let param = fx.param(0);
+        let (option, _) = fx.enum_("Option", 1, &[("None", &[]), ("Some", &[param])]);
+        let checked = fx.adt(option, &[uint]);
+        let imp = fx.imp("Unsigned", 0, uint, None, &[], [].into());
+        let methods = [
+            ("wrapping_div", uint, true), ("strict_mul", uint, true),
+            ("wrapping_add", uint, false), ("saturating_add", uint, false),
+            ("checked_add", checked, false), ("checked_div", checked, false),
+        ];
+        for (name, output, _) in methods {
+            let method = fx.impl_fn(imp, name, true, &[uint, uint], output);
+            if name == "strict_mul" {
+                fx.set_effect_row(method, EffectRow::concrete(EffectSet::PANIC));
+            }
+        }
+        let pure = fx.func("pure", 0, &[uint, uint], uint, [].into());
+        let optional = fx.func("optional", 0, &[uint, uint], checked, [].into());
+        let trapping = fx.func("trapping", 0, &[uint, uint], uint, [].into());
+        fx.set_effect_row(trapping, EffectRow::concrete(EffectSet::PANIC));
+        fx.finish();
+        for (name, output, traps) in methods {
+            for ufcs in [false, true] {
+                let mut b = safe_body();
+                let x = b.param("x");
+                let y = b.param("y");
+                let lhs = b.local(x);
+                let rhs = b.local(y);
+                let call = if ufcs {
+                    let ty = b.ty(PNode::Uint(UintTy::U32));
+                    let callee = b.qpath(ty, &[name]);
+                    b.call(callee, &[lhs, rhs])
+                } else {
+                    b.method(lhs, name, &[rhs])
+                };
+                let owner = if output == checked { optional } else { pure };
+                inspect(&fx, &b, owner, call, CheckedArithPolicy::RecordAndWitness, |c, report| {
+                    assert_eq!(report.witnesses.len(), usize::from(traps));
+                    assert!(report.table.lookup(call.0).is_none());
+                    assert_eq!(c.diags.len(), usize::from(traps), "{name} ufcs={ufcs} {:?}", c.diags);
+                    assert!(c.diags.iter().all(|d| d.node == Some(Node::Expr(call))
+                        && d.code == DiagCode::EffectRowViolation
+                        && d.because == Some(Because::Reference {
+                            rule: "checked-arith-panic", says: UNPROVED_ARITH_PANIC_WITNESS,
+                        })));
+                })?;
+                if traps {
+                    inspect(&fx, &b, trapping, call, CheckedArithPolicy::RecordAndWitness, |c, _| {
+                        assert!(c.diags.is_empty(), "{name} ufcs={ufcs} {:?}", c.diags);
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn autoderef_to_wrapping_div_requires_panic() -> Result<(), CheckError> {
+        use crate::ids::{LangItem, Mutbl, Name};
+        let mut fx = Fx::new();
+        let uint = fx.u32();
+        let wrapper = fx.strukt("Wrapper", 0, &[("value", uint)]);
+        let wrapper = fx.adt(wrapper, &[]);
+        let deref = fx.tr("Deref", 1, [].into(), &["Target"]);
+        fx.lang(LangItem::Deref, deref);
+        let self_ty = fx.param(0);
+        let self_ref = fx.r(Mutbl::Not, self_ty);
+        let target = fx.alias(deref, "Target", &[self_ty]);
+        let target_ref = fx.r(Mutbl::Not, target);
+        fx.trait_fn(deref, "deref", true, &[self_ref], target_ref);
+        fx.imp("wrapper_deref", 0, wrapper, Some((deref, &[])), &[("Target", uint)], [].into());
+        let imp = fx.imp("Unsigned", 0, uint, None, &[], [].into());
+        fx.impl_fn(imp, "wrapping_div", true, &[uint, uint], uint);
+        let pure = fx.func("pure", 0, &[wrapper], uint, [].into());
+        let trapping = fx.func("trapping", 0, &[wrapper], uint, [].into());
+        fx.set_effect_row(trapping, EffectRow::concrete(EffectSet::PANIC));
+        fx.finish();
+
+        let mut b = safe_body();
+        let param = b.param("wrapper");
+        let receiver = b.local(param);
+        let zero = b.int_valued(None, 0);
+        let call = b.method(receiver, "wrapping_div", &[zero]);
+        inspect(&fx, &b, pure, call, CheckedArithPolicy::RecordAndWitness, |c, report| {
+            assert!(report.witnesses.iter().copied().eq([(call, ArithmeticWitness::Explicit {
+                name: Name::of("wrapping_div"), kind: IntKind::U32,
+            })]));
+            assert_eq!(c.diags.len(), 1, "{:?}", c.diags);
+            assert!(c.diags.iter().all(|d| d.node == Some(Node::Expr(call))
+                && d.code == DiagCode::EffectRowViolation
+                && d.because == Some(Because::Reference {
+                    rule: "checked-arith-panic", says: UNPROVED_ARITH_PANIC_WITNESS,
+                })));
+        })?;
+        inspect(&fx, &b, trapping, call, CheckedArithPolicy::RecordAndWitness, |c, _| {
+            assert!(c.diags.is_empty(), "{:?}", c.diags);
+        })
+    }
+
+    #[test]
+    fn wrapping_div_and_denied_add_report_once_per_site() -> Result<(), CheckError> {
+        for row in [EffectRow::PURE, EffectRow::concrete(EffectSet::PANIC)] {
+            let mut fx = Fx::new();
+            let uint = fx.u32();
+            let imp = fx.imp("Unsigned", 0, uint, None, &[], [].into());
+            let div = fx.impl_fn(imp, "wrapping_div", true, &[uint, uint], uint);
+            fx.set_effect_row(div, row);
+            let pure = fx.func("pure", 0, &[uint, uint], uint, [].into());
+            fx.finish();
+            for ufcs in [false, true] {
+                let mut b = safe_body();
+                let x = b.param("x");
+                let y = b.param("y");
+                let lhs = b.local(x);
+                let rhs = b.local(y);
+                let call = if ufcs {
+                    let ty = b.ty(PNode::Uint(UintTy::U32));
+                    let callee = b.qpath(ty, &["wrapping_div"]);
+                    b.call(callee, &[lhs, rhs])
+                } else {
+                    b.method(lhs, "wrapping_div", &[rhs])
+                };
+                let rhs = b.int_valued(None, 1);
+                let add = b.e(Expr::Binary { op: BinOp::Add, lhs: call, rhs });
+                inspect(&fx, &b, pure, add, CheckedArithPolicy::DenyUnproved, |c, report| {
+                    assert_eq!(report.witnesses.len(), 2);
+                    assert_eq!(c.diags.len(), 2, "row={row:?} ufcs={ufcs} {:?}", c.diags);
+                    assert!(c.diags.iter().any(|d| d.node == Some(Node::Expr(add))
+                        && d.code == DiagCode::UnprovedIntArithOverflow));
+                    assert!(c.diags.iter().any(|d| d.node == Some(Node::Expr(call))
+                        && d.code == DiagCode::EffectRowViolation
+                        && d.because == Some(Because::Reference {
+                            rule: "checked-arith-panic", says: UNPROVED_ARITH_PANIC_WITNESS,
+                        })));
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closure_arithmetic_charges_only_the_invocation() -> Result<(), CheckError> {
+        let mut fx = Fx::new();
+        let base = fx.u32();
+        let unit = fx.unit();
+        let pure = fx.func("pure", 0, &[base], unit, [].into());
+        let trapping = fx.func("trapping", 0, &[base], unit, [].into());
+        fx.set_effect_row(trapping, EffectRow::concrete(EffectSet::PANIC));
+        fx.finish();
+        for (owner, invoked) in [(pure, false), (pure, true), (trapping, true)] {
+            let mut b = safe_body();
+            let p = b.param("n");
+            let lhs = b.local(p);
+            let rhs = b.int_valued(None, 1);
+            let sum = b.e(Expr::Binary { op: BinOp::Add, lhs, rhs });
+            let closure = b.closure(&[], sum);
+            let cb = b.bind("cb");
+            let binding = b.let_(cb, None, closure);
+            let call = invoked.then(|| {
+                let callee = b.local(cb);
+                b.call(callee, &[])
+            });
+            let root = if let Some(id) = call {
+                let stmt = b.semi(id);
+                b.block(&[binding, stmt], None)
+            } else {
+                b.block(&[binding], None)
+            };
+            inspect(&fx, &b, owner, root, CheckedArithPolicy::RecordAndWitness, |checked, report| {
+                assert!(report.table.requires_panic_effect());
+                assert_eq!(checked.diags.len(), usize::from(invoked && owner == pure), "{:?}", checked.diags);
+                assert!(checked.diags.iter().all(|d| d.code == DiagCode::EffectRowViolation
+                    && d.node == call.map(Node::Expr)));
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -447,6 +844,7 @@ mod tests {
         let base = fx.u32();
         let step = fx.t.pattern(base, base, 32, &[(1, 10)])?;
         let owner = fx.func("sum", 0, &[base, step], base, [].into());
+        fx.set_effect_row(owner, EffectRow::concrete(EffectSet::PANIC));
         fx.finish();
         let mut b = safe_body();
         let a = b.param("a");
@@ -459,8 +857,9 @@ mod tests {
                 assert_eq!(c.diags.len(), usize::from(policy == CheckedArithPolicy::DenyUnproved));
                 assert!(c.diags.iter().all(|d| d.code == DiagCode::UnprovedIntArithOverflow));
                 assert!(r.table.lookup(root.0).is_some_and(|entry|
-                    entry.mode() == ArithOverflowMode::CheckedByDefault && !entry.proven_no_overflow()));
-                let [(id, witness)] = r.witnesses.as_slice() else { panic!("expected one witness") };
+                    entry.mode() == ArithOverflowMode::CheckedByDefault && !entry.proven_no_overflow()
+                    && entry.traps_in_all_builds() && entry.requires_panic_effect()));
+                let [(id, ArithmeticWitness::Overflow(witness))] = r.witnesses.as_slice() else { panic!("expected one witness") };
                 assert_eq!(*id, root);
                 assert_eq!(std::format!("{witness}"),
                     "lhs in 0..=u32::MAX, rhs in 1..=10 -> sum may overflow u32::MAX");
@@ -475,6 +874,7 @@ mod tests {
         let base = fx.u32();
         let unit = fx.unit();
         let owner = fx.func("update", 0, &[base, base], unit, [].into());
+        fx.set_effect_row(owner, EffectRow::concrete(EffectSet::PANIC));
         fx.finish();
         let mut b = safe_body();
         let a = b.param_mut("a");
@@ -520,6 +920,7 @@ mod tests {
         let max = u128::from(u32::MAX);
         let bound = fx.t.pattern(base, base, 64, &[(max, max)])?;
         let owner = fx.func("increment", 0, &[bound], base, [].into());
+        fx.set_effect_row(owner, EffectRow::concrete(EffectSet::PANIC));
         fx.finish();
         let mut b = safe_body();
         let x = b.param("x");
@@ -553,6 +954,7 @@ mod tests {
             let mut fx = Fx::new();
             let base = fx.ty(ty);
             let owner = fx.func("add", 0, &[base, base], base, [].into());
+            fx.set_effect_row(owner, EffectRow::concrete(EffectSet::PANIC));
             fx.finish();
             let mut b = safe_body();
             let a = b.param("a");
@@ -611,7 +1013,7 @@ mod tests {
         inspect(&fx, &b, owner, root, CheckedArithPolicy::DenyUnproved, |c, r| {
             assert!(c.diags.iter().any(|d| d.code == DiagCode::UnprovedIntArithOverflow));
             assert_eq!(r.table.lookup(root.0).map(|entry| entry.mode()), Some(ArithOverflowMode::CheckedByDefault));
-            assert!(r.witnesses.iter().map(|&(id, w)| (id, w.lhs)).eq([(root, IntInterval::unsigned(max, max))]));
+            assert!(overflows(r).map(|(id, w)| (id, w.lhs)).eq([(root, IntInterval::unsigned(max, max))]));
         })
     }
 
@@ -631,7 +1033,7 @@ mod tests {
         inspect(&fx, &b, full, root, CheckedArithPolicy::DenyUnproved, |c, r| {
             assert!(c.diags.iter().map(|d| d.code).eq([DiagCode::UnprovedIntArithOverflow]));
             assert_eq!(r.table.lookup(root.0).map(|entry| entry.mode()), Some(ArithOverflowMode::CheckedByDefault));
-            assert!(r.witnesses.iter().map(|&(id, w)| (id, w.op, w.lhs, w.rhs)).eq([
+            assert!(overflows(r).map(|(id, w)| (id, w.op, w.lhs, w.rhs)).eq([
                 (root, CheckedArithOp::Sub, IntInterval::signed(0, 0), IntInterval::full(IntKind::I32)),
             ]));
         })?;
@@ -660,7 +1062,7 @@ mod tests {
             inspect(&fx, &b, owner, root, CheckedArithPolicy::DenyUnproved, |c, r| {
                 assert!(c.diags.iter().map(|d| d.code).eq([DiagCode::UnprovedIntArithOverflow]));
                 assert!(r.table.lookup(min.0).is_none());
-                assert!(r.witnesses.iter().map(|&(id, w)| (id, w.rhs)).eq([(root, IntInterval::signed(-128, -128))]));
+                assert!(overflows(r).map(|(id, w)| (id, w.rhs)).eq([(root, IntInterval::signed(-128, -128))]));
             })?;
         }
         Ok(())
@@ -673,6 +1075,7 @@ mod tests {
         let min_bits = 1u128 << 31;
         let min = fx.t.pattern(signed, signed, 32, &[(min_bits, min_bits)])?;
         let owner = fx.func("edge", 0, &[min], signed, [].into());
+        fx.set_effect_row(owner, EffectRow::concrete(EffectSet::PANIC));
         fx.finish();
         for (op, magnitude, reason) in [
             (BinOp::Div, 1, OverflowReason::SignedMinDivNegOne),
@@ -689,7 +1092,7 @@ mod tests {
             let root = b.e(Expr::Binary { op, lhs, rhs });
             inspect(&fx, &b, owner, root, CheckedArithPolicy::RecordAndWitness, |c, r| {
                 assert!(c.diags.is_empty(), "{:?}", c.diags);
-                assert_eq!(r.witnesses.first().map(|(e, w)| (*e, w.reason)), Some((root, reason)));
+                assert_eq!(overflows(r).next().map(|(e, w)| (e, w.reason)), Some((root, reason)));
             })?;
         }
         Ok(())
@@ -714,9 +1117,11 @@ mod tests {
             let lhs = b.local(p);
             let rhs = b.local(q);
             let call = b.method(lhs, name, &[rhs]);
-            inspect(&fx, &b, owner, call, CheckedArithPolicy::DenyUnproved, |c, r| {
+            inspect(&fx, &b, owner, call, CheckedArithPolicy::RecordAndWitness, |c, r| {
                 assert!(c.diags.is_empty(), "{:?}", c.diags);
                 assert!(r.table.lookup(call.0).is_none());
+                assert!(!r.table.requires_panic_effect());
+                assert!(!r.table.entries().iter().any(|e| e.traps_in_all_builds()));
                 assert!(r.witnesses.is_empty());
             })?;
         }

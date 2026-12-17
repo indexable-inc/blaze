@@ -93,8 +93,9 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         self.select_all()?;
         if self.body.blaze_edition.is_some_and(edition::BlazeEdition::is_blaze_safe_by_default) {
             self.check_named_arguments()?;
-            self.check_checked_integer_arithmetic()?;
-            self.check_effect_rows()?;
+            let mut descent = crate::scratch_vec(self.alloc);
+            self.check_checked_integer_arithmetic(&mut descent)?;
+            self.check_effect_rows(&descent)?;
         }
         Ok(())
     }

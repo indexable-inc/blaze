@@ -23,8 +23,7 @@
 //!   pointer, a transmute between two types that may hold pointers): `state` (global);
 //! - an `Assert` the body keeps (not one whose condition is a constant that holds), and
 //!   `terminate`: `panic`;
-//! - a cycle of the control-flow graph: `diverge` (no loop is proved to end yet:
-//!   effects.md's counted-`while` rule is the next one);
+//! - a reachable cycle without a termination proof: `diverge`;
 //! - inline assembly, and a call the facts call [`Target::Unseen`]: every host word.
 //!
 //! A write through a raw pointer read out of a parameter is taken as the parameter's owned
@@ -32,6 +31,12 @@
 //! ownership, so a library that shares raw-pointer memory without an `UnsafeCell` is not seen
 //! (effect-check.md, "Not seen").
 #![blaze::sans_io]
+
+mod air;
+mod iterator;
+mod loops;
+mod recursion;
+mod termination;
 
 use blaze_air::{
     AggregateKind, AirBodyView, AirTy, BinOp, Block, Callee, CalleeId, CastKind, ConstKind, Local,
@@ -155,6 +160,18 @@ pub struct Sub {
     pub floor: Mode,
 }
 
+/// Evidence carried by a call edge until the solver knows its component.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum RecursionMeasure {
+    None,
+    /// The caller's single verified body ranking, valid only for self-calls.
+    ExplicitDecreases,
+    /// A verified ranking identified consistently across all certified edges.
+    SharedMeasure(u8),
+    /// Bit j proves strict descent from the caller's entry parameter j.
+    StrictlySmallerParams(u16),
+}
+
 /// A call whose callee has a summary: the callee, and the substitutions of its arguments
 /// (`subs[subs_start..subs_end]` of the scan).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -163,6 +180,7 @@ pub struct Call<I> {
     pub target: I,
     /// An `Allocator` method: its `state` is its own bookkeeping, not the caller's.
     pub allocator: bool,
+    pub measure: RecursionMeasure,
     pub subs_start: u32,
     pub subs_end: u32,
 }
@@ -225,7 +243,9 @@ impl<I: Copy> Scan<I> {
             }
             (c.subs_start == end && c.subs_end > end).then_some(c.subs_end)
         });
-        self.calls.sort_unstable_by_key(|c| (c.at.lo, c.at.hi, c.target, c.allocator));
+        self.calls.sort_unstable_by_key(|c| {
+            (c.at.lo, c.at.hi, c.target, c.allocator, c.measure, c.subs_start, c.subs_end)
+        });
         if covered.map(idx) != Some(self.subs.len()) {
             // Preserve row dependencies and recursion. With the mapping
             // lost, any non-allocator call may reach global state.
@@ -1013,6 +1033,13 @@ fn scan_inner<F: EffectFacts>(
     let ssa = guard(build_ssa_consts::<F>(body)?, alloc);
     let cfg = guard(compute_reachable(body, facts, &ssa)?, alloc);
     w.settle(&cfg.reachable)?;
+    let summary = guard(air::summarize::<F>(body)?, alloc);
+    let recursion = guard(recursion::RecursionCtx::new::<F>(body, &ssa, &cfg, &summary)?, alloc);
+    let Ok(safe) = Vec::try_from_elem(false, body.blocks.len()) else {
+        return Err(Exit::LIMIT);
+    };
+    let mut safe = guard(safe, alloc);
+    let cycle = loops::unproved_cycle(body, facts, &cfg, &mut safe, &summary)?;
 
     let mut drops = w.drops.iter().copied();
     let Ok(via_slots) = Vec::try_from_elem(None, hops.len()) else {
@@ -1039,11 +1066,12 @@ fn scan_inner<F: EffectFacts>(
         bound_args: Vec::new(),
     }, alloc);
 
-    for (block, &is_reachable) in body.blocks.iter().zip(cfg.reachable.iter()) {
+    for (b, (block, &is_reachable)) in body.blocks.iter().zip(cfg.reachable.iter()).enumerate() {
         if !is_reachable {
             continue;
         }
-        for row in body.statements.get(block.stmts.range()).ok_or(Exit::LIMIT)? {
+        let rows = body.statements.get(block.stmts.range()).ok_or(Exit::LIMIT)?;
+        for row in rows {
             let at = row.span;
             if let Some((_, value)) = assignment(body, row.kind)? {
                 value_events(&w, value, at, &mut out, &mut via_slots, &mut subs.remaining)?;
@@ -1056,7 +1084,7 @@ fn scan_inner<F: EffectFacts>(
                         contextual: using_args,
                         explicit: args,
                     };
-                    call_events(&w, callee, args, at, &mut subs, &mut out)?;
+                    call_events(&w, callee, args, at, &mut subs, &mut out, &recursion, b)?;
                 }
                 StmtKind::Intrinsic { callee, args, .. } | StmtKind::TailCall { callee, args } => {
                     let args = CallOperands {
@@ -1064,7 +1092,7 @@ fn scan_inner<F: EffectFacts>(
                         contextual: Range::EMPTY,
                         explicit: args,
                     };
-                    call_events(&w, callee, args, at, &mut subs, &mut out)?;
+                    call_events(&w, callee, args, at, &mut subs, &mut out, &recursion, b)?;
                 }
                 StmtKind::DropPlace { place, .. } => {
                     let target = drops.next().ok_or(Exit::LIMIT)?;
@@ -1077,7 +1105,9 @@ fn scan_inner<F: EffectFacts>(
                 StmtKind::Assert { cond, expected, msg, .. } => {
                     operand_events(&w, cond, at, &mut out)?;
                     let holds = eval_const_bool(body, facts, &ssa, cond, 0)?
-                        .is_some_and(|v| v == expected);
+                        .is_some_and(|v| v == expected)
+                        || *safe.get(b).ok_or(Exit::LIMIT)?
+                        || recursion::safe_sub_assert(&recursion, facts, b);
                     if !holds {
                         for op in operands(body, msg)? {
                             operand_events(&w, op, at, &mut out)?;
@@ -1133,7 +1163,7 @@ fn scan_inner<F: EffectFacts>(
         }
     }
 
-    if let Some(at) = first_cycle::<F>(body, &cfg)? {
+    if let Some(at) = cycle {
         out.word(EffectSet::DIVERGE, Witness { at, cause: Cause::Op(Op::Loop) });
     }
 
@@ -1154,6 +1184,8 @@ fn call_events<F: EffectFacts>(
     at: Span,
     subs: &mut SubBuf,
     out: &mut Scan<F::Inst>,
+    recursion: &recursion::RecursionCtx<'_>,
+    block: usize,
 ) -> Step<(), F> using alloc: Alloc<'_> {
     let callee = *w.body.callees.get(callee.index()).ok_or(Exit::LIMIT)?;
     let target = match callee {
@@ -1193,6 +1225,22 @@ fn call_events<F: EffectFacts>(
             arg_subs_of(w, op, 0, subs)?;
         }
     }
+    // Recovering a function item for callback bounds does not turn a value
+    // call into a direct call covered by the caller's termination proof.
+    let direct = needs_subs && matches!(callee, Callee::FnItem { .. } | Callee::Method { .. });
+    let measure = if !direct {
+        RecursionMeasure::None
+    } else if let Some(id) = w.facts.shared_termination_measure()
+        .filter(|_| w.facts.is_terminating_call(callee))
+    {
+        RecursionMeasure::SharedMeasure(id)
+    } else if w.facts.has_termination_measure() {
+        RecursionMeasure::ExplicitDecreases
+    } else {
+        RecursionMeasure::None
+    };
+    let infer_params = direct && offsets == (0..=0) && measure == RecursionMeasure::None;
+    let mut smaller = 0u16;
     let contextual = operands(w.body, args.contextual)?.map(|op| (op, None));
     let explicit = operands(w.body, args.explicit)?.zip(0u32..).map(|(op, i)| (op, Some(i)));
     for (index, (op, explicit_arg)) in contextual.chain(explicit).enumerate() {
@@ -1206,6 +1254,9 @@ fn call_events<F: EffectFacts>(
                 arg_subs_of(w, op, arg, subs)?;
             }
         }
+        if infer_params && param < u16::BITS && recursion::smaller(recursion, w.facts, block, op, param)? {
+            smaller |= 1u16 << param;
+        }
         if let Some(arg) = explicit_arg {
             if let Some(bound) = need_or(w.facts.bound(bound_callee, arg))? {
                 let value = need_or(w.facts.callable(operand_ty(w.body, op).ok_or(Exit::LIMIT)?))?;
@@ -1213,8 +1264,9 @@ fn call_events<F: EffectFacts>(
             }
         }
     }
+    let measure = if smaller == 0 { measure } else { RecursionMeasure::StrictlySmallerParams(smaller) };
     subs.rows.sort_unstable();
-    record_target(target, at, &subs.rows, out).map_err(Exit::Err)
+    record_target(target, at, measure, &subs.rows, out).map_err(Exit::Err)
 }
 
 fn drop_events<F: EffectFacts>(
@@ -1228,7 +1280,7 @@ fn drop_events<F: EffectFacts>(
 ) -> Step<(), F> using alloc: Alloc<'_> {
     if let Some(target) = target {
         if matches!(target, Target::Row { .. } | Target::Unseen(_)) {
-            return record_target(target, at, &[], out).map_err(Exit::Err);
+            return record_target(target, at, RecursionMeasure::None, &[], out).map_err(Exit::Err);
         }
         let address = w.places.get(place.index()).copied().flatten().ok_or(Exit::LIMIT)?.address;
         subs.rows.clear();
@@ -1238,7 +1290,7 @@ fn drop_events<F: EffectFacts>(
             subs_from_facts(w, w.values(local.index())?, 1, hop, subs)?;
         }
         subs.rows.sort_unstable();
-        record_target(target, at, &subs.rows, out).map_err(Exit::Err)?;
+        record_target(target, at, RecursionMeasure::None, &subs.rows, out).map_err(Exit::Err)?;
     }
     Ok(())
 }
@@ -1247,6 +1299,7 @@ fn drop_events<F: EffectFacts>(
 fn record_target<I: Copy, E>(
     target: Target<I>,
     at: Span,
+    measure: RecursionMeasure,
     arg_subs: &[Sub],
     out: &mut Scan<I>,
 ) -> Result<(), ScanError<E>> using alloc: Alloc<'_> {
@@ -1263,7 +1316,7 @@ fn record_target<I: Copy, E>(
                 return Err(ScanError::TooManySubs);
             }
             let allocator = matches!(target, Target::Allocator(_));
-            out.calls.push(Call { at, target: i, allocator, subs_start, subs_end });
+            out.calls.push(Call { at, target: i, allocator, measure, subs_start, subs_end });
         }
         Target::Row { row, from } => out.word(row, Witness { at, cause: Cause::Row(from) }),
         Target::Unseen(why) => {
@@ -1624,90 +1677,6 @@ fn compute_reachable<F: EffectFacts>(
         status?;
     }
     Ok(LinearGuard::dismiss(cfg))
-}
-
-/// The first statement of the block a reachable back edge returns to.
-/// Unwinding can loop in cleanup or return through a catch to retry the operation.
-fn first_cycle<F: EffectFacts>(
-    body: AirBodyView<'_>,
-    cfg: &Reachable,
-) -> Step<Option<Span>, F> using alloc: Alloc<'_> {
-    // Iterative depth-first search: 0 unseen, 1 on the path, 2 done.
-    let blocks = body.blocks.len();
-    let Ok(color) = Vec::try_from_elem(0u8, blocks) else {
-        return Err(Exit::LIMIT);
-    };
-    let mut color = guard(color, alloc);
-    let Ok(table) = Vec::<Vec<usize>>::try_with_capacity(blocks) else {
-        return Err(Exit::LIMIT);
-    };
-    let mut succs = LinearGuard::new(table, |v| {
-        v.drop_with_alloc_elems(alloc);
-    });
-    for (b, row) in body.blocks.iter().enumerate() {
-        let mut next = guard(Vec::new(), alloc);
-        if *cfg.reachable.get(b).ok_or(Exit::LIMIT)? {
-            let rows = body.statements.get(row.stmts.range()).ok_or(Exit::LIMIT)?;
-            if let Some(chosen) = *cfg.selected.get(b).ok_or(Exit::LIMIT)? {
-                append(&mut next, chosen.index())?;
-            } else {
-                let term = rows.last().ok_or(Exit::LIMIT)?.kind;
-                let mut status: Step<(), F> = Ok(());
-                air_stmt_succs(body.cases, term, |id, _| {
-                    if status.is_ok() {
-                        status = append(&mut next, idx(id));
-                    }
-                });
-                status?;
-            }
-            // Defer is a nonterminator. Its cleanup can return to the
-            // registering block even when the terminator has no successors.
-            for stmt in rows {
-                if let StmtKind::Defer(target) = stmt.kind {
-                    append(&mut next, target.index())?;
-                }
-            }
-        }
-        succs.push(LinearGuard::dismiss(next));
-    }
-    let mut stack = guard(Vec::<(usize, usize)>::new(), alloc);
-    for (start, &reachable) in cfg.reachable.iter().enumerate() {
-        let start_color = color.get_mut(start).ok_or(Exit::LIMIT)?;
-        if !reachable || *start_color != 0 {
-            continue;
-        }
-        *start_color = 1;
-        append(&mut stack, (start, 0))?;
-        while let Some((block, cursor)) = stack.last_mut() {
-            let b = *block;
-            let next = succs.get(b).ok_or(Exit::LIMIT)?.get(*cursor).copied();
-            match next {
-                Some(to) => {
-                    *cursor += 1;
-                    let target = color.get_mut(to).ok_or(Exit::LIMIT)?;
-                    match *target {
-                        0 => {
-                            *target = 1;
-                            append(&mut stack, (to, 0))?;
-                        }
-                        1 => {
-                            let first = body.blocks.get(to)
-                                .and_then(|block| body.statements.get(block.stmts.range()))
-                                .and_then(|rows| rows.first())
-                                .ok_or(Exit::LIMIT)?;
-                            return Ok(Some(first.span));
-                        }
-                        2.. => {}
-                    }
-                }
-                None => {
-                    *color.get_mut(b).ok_or(Exit::LIMIT)? = 2;
-                    stack.pop().ok_or(Exit::LIMIT)?;
-                }
-            }
-        }
-    }
-    Ok(None)
 }
 
 /// Maximum recursion depth when folding single-assignment constant assert conditions (rule 18).

@@ -41,6 +41,7 @@ pub(crate) mod coerce_interior;
 pub mod comptime_types;
 pub mod checked_arith;
 pub mod effect_row;
+mod termination;
 pub mod named_args;
 pub mod compute_contracts;
 pub(crate) mod const_check;

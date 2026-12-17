@@ -214,9 +214,44 @@ pub trait EffectFacts {
         None
     }
 
+    /// Return true only for alias-independent finite iterators whose progress
+    /// state lives exclusively in the iterator local. Repeated `next` calls must
+    /// reach `None` even if aliases mutate the underlying elements. Examples
+    /// include integer `Range`, `RangeInclusive`, and slice or array iterators.
+    /// Shared interior-mutable progress state such as `Rc<Cell<_>>` is excluded.
+    fn is_finite_iterator(&self, _ty: AirTy) -> bool {
+        false
+    }
+
+    /// The resolved method is `Iterator::next` and its `Option::None` discriminant is zero.
+    /// A finite receiver type alone cannot distinguish `next` from a method that resets it.
+    fn is_iterator_next(&self, _callee: Callee) -> bool {
+        false
+    }
+
+    /// One verified `decreases` ranking covers this body's loops and every
+    /// direct self-call. It cannot certify indirect calls or mutual recursion.
+    fn has_termination_measure(&self) -> bool {
+        false
+    }
+
+    /// Identifies the verified ranking used by all direct calls certified by
+    /// `is_terminating_call`. Equal IDs within a recursive component must denote
+    /// the same well-founded ranking across bodies. Return `None` if unknown.
+    fn shared_termination_measure(&self) -> Option<u8> {
+        None
+    }
+
+    /// Every direct call to this callee in the current body strictly decreases
+    /// the ranking identified by `shared_termination_measure`. Without an ID
+    /// this fact supplies no evidence to the solver.
+    fn is_terminating_call(&self, _callee: Callee) -> bool {
+        false
+    }
+
     /// Scalar bit pattern of a `const` item (`ConstKind::Item`) if statically known, for folding
     /// provably-non-panicking constant asserts and dead constant branches (e.g. `Self::BITS - 1`,
-    /// `i32::MIN as i128 <= u16::MIN as i128`, `EMULATE_ATOMIC_BOOL`).
+    /// `i128::from(i32::MIN) <= i128::from(u16::MIN)`, `EMULATE_ATOMIC_BOOL`).
     fn const_item_scalar(
         &self,
         _item: ItemId,

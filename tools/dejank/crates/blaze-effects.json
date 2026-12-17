@@ -118,6 +118,10 @@
     "split_candidates": [],
     "notes": "Effect inference and checking consume verified bodies directly from blaze-air."
   },
+  "notes": [
+    "H551 requires one ranking across recursive edges. A body ranking covers direct self-calls only. Per-call proofs require a shared ranking ID. Indirect calls retain divergence on recursive cycles. Downcasts alone do not establish descent. Loop and recursion proofs share one per-local write and address summary. Finite iterators require exclusively owned progress state and a single next borrow. Nested cycle proofs stop after 32 levels. Static review only.",
+    "H551 requires a length guard covering the entire slice trim and limits usize right shifts to 1–31 bits. Only direct calls qualify for recursion proofs. Shared rankings take priority over body rankings. The solver intersects masks of decreasing parameters 0–15 across all calls within each SCC. Static review only."
+  ],
   "conclusions": [
     "Float equality folding respects NaN/-0.0 semantics in scan.rs (#3879).",
     "SubBuf dense indexing removes push_sub quadratic cliff (#3902).",

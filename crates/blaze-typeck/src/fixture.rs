@@ -6,7 +6,7 @@
 //! contract (`World::impls_of`): the impls whose self type has the shape, then the blanket ones,
 //! in key order, which is declaration order here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::format;
 use std::string::String;
 use std::vec::Vec;
@@ -35,7 +35,10 @@ pub mod ranged;
 
 /// Fixture builders use the same checked table offsets as the type checker.
 pub(crate) fn ordinal(n: usize) -> u32 {
-    crate::table_index(n).expect("fixture index fits u32")
+    match crate::table_index(n) {
+        Ok(index) => index,
+        Err(error) => panic!("fixture index {n} does not fit u32: {error:?}"),
+    }
 }
 
 struct FnRow {
@@ -161,6 +164,7 @@ pub struct Fx {
     /// Declared `using` capability parameters per fn ([`Fx::set_using_params`]).
     fn_using: HashMap<ItemKey, Vec<crate::world::UsingParam>>,
     param_names: HashMap<ItemKey, Vec<Option<Name>>>,
+    param_positional_opt_out: BTreeMap<ItemKey, Vec<bool>>,
     tracks_effect_rows: bool,
     effect_rows: HashMap<ItemKey, EffectRow>,
     tracks_using_caps: bool,
@@ -240,7 +244,10 @@ fn index_key(shape: Shape) -> SelfShapeKey {
             IntTy::I32 => I::I32,
             IntTy::I64 => I::I64,
             IntTy::I128 => I::I128,
-            IntTy::Bits(w) => return K::sub_byte_int(SubByteInt::signed(w.get()).expect("signed impl width")),
+            IntTy::Bits(w) => {
+                let Some(int) = SubByteInt::signed(w.get()) else { panic!("invalid signed impl width {w:?}") };
+                return K::sub_byte_int(int);
+            }
         }),
         Shape::Uint(u) => K::uint(match u {
             UintTy::Usize => U::Usize,
@@ -249,7 +256,10 @@ fn index_key(shape: Shape) -> SelfShapeKey {
             UintTy::U32 => U::U32,
             UintTy::U64 => U::U64,
             UintTy::U128 => U::U128,
-            UintTy::Bits(w) => return K::sub_byte_int(SubByteInt::unsigned(w.get()).expect("unsigned impl width")),
+            UintTy::Bits(w) => {
+                let Some(int) = SubByteInt::unsigned(w.get()) else { panic!("invalid unsigned impl width {w:?}") };
+                return K::sub_byte_int(int);
+            }
         }),
         Shape::Float(f) => K::float(match f {
             FloatTy::F16 => F::F16,
@@ -303,7 +313,10 @@ fn impl_index_keeps_exact_heads_and_numeric_families_before_blankets() {
     let out = add("out", PNode::OutRef(unit));
     fx.finish();
     let mut reads = crate::world::Reads::new_in(&fx, blaze_own::testing::heap().alloc());
-    let mut lookup = |s| reads.impls_of(tr, s).expect("complete fixture");
+    let mut lookup = |s| match reads.impls_of(tr, s) {
+        Ok(items) => items,
+        Err(error) => panic!("incomplete fixture for {s:?}: {error:?}"),
+    };
     assert_eq!(lookup(Shape::Param), &[blanket]);
     assert_eq!(lookup(Shape::Int(IntTy::I32)), &[signed, blanket]);
     assert_eq!(lookup(Shape::AnyInt), &[signed, byte, blanket]);
@@ -356,6 +369,7 @@ impl Fx {
             param_views: Vec::new(),
             fn_using: HashMap::new(),
             param_names: HashMap::new(),
+            param_positional_opt_out: BTreeMap::new(),
             tracks_effect_rows: true,
             effect_rows: HashMap::new(),
             tracks_using_caps: true,
@@ -612,11 +626,17 @@ impl Fx {
     // Types in the world's table.
 
     pub fn ty(&mut self, n: PNode) -> PTy {
-        self.t.intern(n).expect("intern")
+        match self.t.intern(n) {
+            Ok(ty) => ty,
+            Err(error) => panic!("intern fixture type {n:?}: {error:?}"),
+        }
     }
 
     pub fn list(&mut self, ts: &[PTy]) -> List {
-        self.t.intern_list(ts).expect("intern")
+        match self.t.intern_list(ts) {
+            Ok(list) => list,
+            Err(error) => panic!("intern fixture type list {ts:?}: {error:?}"),
+        }
     }
 
     pub fn param(&mut self, i: u32) -> PTy {
@@ -637,7 +657,10 @@ impl Fx {
 
     /// `[elem; n]`.
     pub fn array(&mut self, elem: PTy, n: u64) -> PTy {
-        self.t.array_n(elem, n).expect("intern")
+        match self.t.array_n(elem, n) {
+            Ok(ty) => ty,
+            Err(error) => panic!("intern fixture array of length {n}: {error:?}"),
+        }
     }
 
     pub fn u16(&mut self) -> PTy {
@@ -748,7 +771,8 @@ impl Fx {
 
     pub fn union_(&mut self, name: &str, fields: &[(&str, PTy)]) -> ItemKey {
         let key = self.strukt(name, 0, fields);
-        self.adts.last_mut().expect("just added the union").kind = AdtKind::Union;
+        let Some(row) = self.adts.last_mut() else { panic!("missing new union {name}") };
+        row.kind = AdtKind::Union;
         key
     }
 
@@ -954,7 +978,10 @@ impl Fx {
 
     /// The item declared as `name` (the first one).
     pub fn key_of(&self, name: &str) -> ItemKey {
-        self.names.iter().find(|(_, n)| n == name).map(|&(k, _)| k).expect("no item of that name")
+        let Some(&(key, _)) = self.names.iter().find(|(_, n)| n == name) else {
+            panic!("no fixture item named {name}");
+        };
+        key
     }
 
     /// Marks `trait_` as the lang item `l`.
@@ -986,7 +1013,7 @@ impl Fx {
     }
 
     pub fn set_fn_mode(&mut self, key: ItemKey, mode: crate::FnMode) {
-        self.fns.iter_mut().find(|f| f.key == key).expect("unknown fixture fn").fn_mode = mode;
+        self.fn_row_mut(key).fn_mode = mode;
     }
 
     fn implied_sized(&mut self, from: u32, to: u32, clauses: &mut Vec<PClause>) {
@@ -1066,18 +1093,27 @@ impl Fx {
         let mut self_outside_receiver = false;
         let mut kids: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
         while let Some(t) = rest.pop() {
-            let n = view.node(t).expect("the fixture's types");
+            let n = match view.node(t) {
+                Ok(node) => node,
+                Err(error) => panic!("read fixture type {t:?}: {error:?}"),
+            };
             if n == PNode::Param(0) {
                 self_outside_receiver = true;
                 break;
             }
             if let PNode::Alias { args, .. } = n {
-                if view.list(args).expect("the fixture's types").first().is_some_and(|&s| is_self(s)) {
+                let inputs = match view.list(args) {
+                    Ok(inputs) => inputs,
+                    Err(error) => panic!("read fixture alias arguments {args:?}: {error:?}"),
+                };
+                if inputs.first().is_some_and(|&s| is_self(s)) {
                     continue;
                 }
             }
             kids.clear();
-            crate::machine::children(n, view, &mut kids).expect("the fixture's types");
+            if let Err(error) = crate::machine::children(n, view, &mut kids) {
+                panic!("read children of fixture type {t:?}: {error:?}");
+            }
             rest.extend_from_slice(&kids);
         }
         let where_self_sized = match self.lang.iter().find(|(l, _)| *l == LangItem::Sized) {
@@ -1100,20 +1136,21 @@ impl Fx {
 
     /// Adds a member's facts to trait `tr` (an associated const, an `async fn`, ..).
     pub fn trait_member(&mut self, tr: ItemKey, m: crate::dyn_compat::MemberFacts) {
-        let row = self.traits.iter_mut().find(|t| t.key == tr).expect("the trait");
+        let Some(row) = self.traits.iter_mut().find(|t| t.key == tr) else {
+            panic!("unknown fixture trait {tr:?}");
+        };
         row.dyn_members.push(m);
     }
 
     /// Gives fn `f` the header `h`: `unsafe fn`, `extern "C" fn`.
     pub fn set_header(&mut self, f: ItemKey, h: FnPtrHeader) {
-        let row = self.fns.iter_mut().find(|r| r.key == f).expect("the fn");
-        row.header = h;
+        self.fn_row_mut(f).header = h;
     }
 
     /// Makes the last `n` of fn `f`'s own parameters anonymous: `fn f<T>(a: T, b: impl Show)`
     /// has one declared and one anonymous parameter.
     pub fn anon_params(&mut self, f: ItemKey, n: u32) {
-        let row = self.fns.iter_mut().find(|r| r.key == f).expect("the fn");
+        let row = self.fn_row_mut(f);
         assert!(n <= row.own, "more anonymous parameters than own ones");
         row.anon = n;
     }
@@ -1123,8 +1160,7 @@ impl Fx {
         let Some(&(_, sized)) = self.lang.iter().find(|(l, _)| *l == LangItem::Sized) else { return };
         let p = self.param(i);
         let c = self.bound(sized, &[p]);
-        let row = self.fns.iter_mut().find(|r| r.key == f).expect("the fn");
-        row.clauses.retain(|x| *x != c);
+        self.fn_row_mut(f).clauses.retain(|x| *x != c);
     }
 
     /// The world's answers to `adt` and `fn_sig`, for a consumer outside the checker that
@@ -1134,7 +1170,21 @@ impl Fx {
     }
 
     pub fn set_param_names(&mut self, item: ItemKey, names: &[Option<Name>]) {
+        self.param_positional_opt_out.remove(&item);
         self.param_names.insert(item, names.to_vec());
+    }
+
+    pub fn set_param_positional_opt_out(&mut self, item: ItemKey, flags: &[bool]) {
+        self.param_positional_opt_out.insert(item, flags.to_vec());
+    }
+
+    pub fn set_param_name_texts(&mut self, item: ItemKey, names: &[Option<&str>]) {
+        let (keys, flags) = names.iter().map(|&name| (
+            name.map(|text| Name::of(crate::named_args::parameter_text(text))),
+            name.is_some_and(crate::named_args::is_positional_opt_out_name),
+        )).unzip();
+        self.param_names.insert(item, keys);
+        self.param_positional_opt_out.insert(item, flags);
     }
 
     pub fn set_effect_row(&mut self, item: ItemKey, row: EffectRow) {
@@ -1189,8 +1239,7 @@ impl Fx {
         let Some(&(_, sized)) = self.lang.iter().find(|(l, _)| *l == LangItem::Sized) else { return };
         let p = self.param(i);
         let c = self.bound(sized, &[p]);
-        let row = self.impls.iter_mut().find(|r| r.key == imp).expect("the impl");
-        row.clauses.retain(|x| *x != c);
+        self.impl_row_mut(imp).clauses.retain(|x| *x != c);
     }
 
     /// An impl: `generics`, self type, the trait and its arguments after `Self` (or an inherent
@@ -1212,7 +1261,11 @@ impl Fx {
                 with_self.push(self_ty);
                 with_self.extend_from_slice(a);
                 let with_self = self.list(&with_self);
-                (Some(t), ArgsAfterSelf::split(self.t.view(), with_self, self_ty).expect("a trait reference with `Self` first"))
+                let args = match ArgsAfterSelf::split(self.t.view(), with_self, self_ty) {
+                    Ok(args) => args,
+                    Err(error) => panic!("invalid Self argument for fixture trait {t:?}: {error:?}"),
+                };
+                (Some(t), args)
             }
             None => (None, ArgsAfterSelf::NONE),
         };
@@ -1224,20 +1277,22 @@ impl Fx {
     /// Makes impl `imp` negative (`impl !Trait for T`) or a reservation, as its `!` or
     /// `#[rustc_reservation_impl]` says in the source.
     pub fn set_polarity(&mut self, imp: ItemKey, polarity: crate::world::ImplPolarity) {
-        let row = self.impls.iter_mut().find(|r| r.key == imp).expect("an impl of this world");
-        row.polarity = polarity;
+        self.impl_row_mut(imp).polarity = polarity;
     }
 
     /// Makes impl `imp`'s header answer its trait's arguments with `Self` first: the front
     /// end's old mistake, for the test that the checker refuses it by name.
     pub fn answer_self_first(&mut self, imp: ItemKey) {
-        let row = self.impls.iter().find(|r| r.key == imp).expect("the impl");
+        let row = self.impl_row_mut(imp);
         let (self_ty, rest) = (row.self_ty, row.trait_args.list());
         let mut with_self = Vec::with_capacity(crate::u32_to_usize(rest.len) + 1);
         with_self.push(self_ty);
-        with_self.extend_from_slice(self.t.view().list(rest).expect("in the table"));
+        match self.t.view().list(rest) {
+            Ok(args) => with_self.extend_from_slice(args),
+            Err(error) => panic!("read arguments of fixture impl {imp:?}: {error:?}"),
+        }
         let wrong = ArgsAfterSelf::unchecked(self.list(&with_self));
-        self.impls.iter_mut().find(|r| r.key == imp).expect("the impl").trait_args = wrong;
+        self.impl_row_mut(imp).trait_args = wrong;
     }
 
     /// A method of impl `imp` (the impl's parameters first); its predicates are the impl's.
@@ -1289,7 +1344,7 @@ impl Fx {
         own_clauses: Vec<PClause>,
     ) -> ItemKey {
         let key = self.key(name);
-        let row = self.impls.iter().find(|i| i.key == imp).expect("the impl");
+        let row = self.impl_row_mut(imp);
         let (parent, mut clauses) = (row.generics, row.clauses.clone());
         clauses.extend(own_clauses);
         self.fns.push(FnRow { fn_mode: crate::FnMode::Exec, key, name: Name::of(name), container: Some(imp), parent, own, anon: 0, self_param,
@@ -1375,6 +1430,21 @@ impl Fx {
         }
     }
 
+    // Builder mutations precede finish(), when the lookup index becomes available.
+    fn fn_row_mut(&mut self, key: ItemKey) -> &mut FnRow {
+        let Some(row) = self.fns.iter_mut().find(|row| row.key == key) else {
+            panic!("unknown fixture fn {key:?}");
+        };
+        row
+    }
+
+    fn impl_row_mut(&mut self, key: ItemKey) -> &mut ImplRow {
+        let Some(row) = self.impls.iter_mut().find(|row| row.key == key) else {
+            panic!("unknown fixture impl {key:?}");
+        };
+        row
+    }
+
     fn fn_row(&self, k: ItemKey) -> Option<&FnRow> {
         self.ix.get(&k).and_then(|&i| self.fns.get(i)).filter(|f| f.key == k)
     }
@@ -1416,6 +1486,10 @@ impl World for Fx {
 
     fn fn_param_names(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
         Ok(self.param_names.get(&item).map(Vec::as_slice))
+    }
+
+    fn fn_param_positional_opt_out(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[bool]>> {
+        Ok(self.param_positional_opt_out.get(&item).map(Vec::as_slice))
     }
 
     fn tracks_effect_rows(&self, _: Seal) -> bool {
@@ -1637,7 +1711,10 @@ impl World for Fx {
 
     fn const_holds(&self, _: Seal, cond: ItemKey, args: &[PTy], types: PTys<'_>) -> Fetch<ConstHolds> {
         let &(_, value) = self.conditions.iter().find(|(k, _)| *k == cond).ok_or(Missing)?;
-        let nodes: Vec<PNode> = args.iter().map(|&a| *types.get(a).expect("a condition's argument in its table")).collect();
+        let nodes: Vec<PNode> = args.iter().map(|&a| {
+            let Some(&node) = types.get(a) else { panic!("unknown argument {a:?} of condition {cond:?}") };
+            node
+        }).collect();
         Ok(value(&nodes))
     }
 
@@ -1772,7 +1849,9 @@ impl Bb {
             let mut names: Vec<Name> = fields.iter().map(|&(n, _)| Name::of(n)).collect();
             names.sort_unstable();
             let schema = crate::ids::RecordSchema::of_sorted_names(&names);
-            self.t.register_record_schema(schema, &names).expect("register a record schema");
+            if let Err(error) = self.t.register_record_schema(schema, &names) {
+                panic!("register fixture record schema: {error:?}");
+            }
             self.record_expr_schemas.push((e, schema));
         }
         e
@@ -1910,13 +1989,19 @@ impl Bb {
 
     /// A written type in the body's table.
     pub fn ty(&mut self, n: PNode) -> PTy {
-        self.t.intern(n).expect("intern")
+        match self.t.intern(n) {
+            Ok(ty) => ty,
+            Err(error) => panic!("intern written body type {n:?}: {error:?}"),
+        }
     }
 
     /// A const argument naming variant `variant` of the enum `adt`, as the front end makes it
     /// ([`crate::PortableTys::variant_value`]).
     pub fn variant_value(&mut self, adt: ItemKey, variant: u32) -> PTy {
-        self.t.variant_value(adt, variant).expect("intern")
+        match self.t.variant_value(adt, variant) {
+            Ok(value) => value,
+            Err(error) => panic!("intern variant {variant} of {adt:?}: {error:?}"),
+        }
     }
 
     pub fn int(&mut self, suffix: Option<IntSuffix>) -> ExprId {
@@ -2111,7 +2196,10 @@ impl Bb {
 
     /// `[elem; len]`.
     pub fn repeat(&mut self, elem: ExprId, len: u64) -> ExprId {
-        let len = self.t.usize_value(len).expect("intern");
+        let len = match self.t.usize_value(len) {
+            Ok(value) => value,
+            Err(error) => panic!("intern fixture length {len}: {error:?}"),
+        };
         self.e(Expr::Repeat { elem, len, count: None })
     }
 
@@ -2447,7 +2535,15 @@ fn edition_runs<I: Ord + Copy>(marks: &[(I, Edition)], body: Edition, after: imp
 /// the owner as `P<i>`).
 pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
     use core::fmt::Write as _;
-    match *t.get(p).expect("a shown type in its table") {
+    let shown_type = |ty| {
+        let Some(&node) = t.get(ty) else { panic!("unknown fixture type {ty:?}") };
+        node
+    };
+    let shown_list = |list| match t.list(list) {
+        Ok(entries) => entries,
+        Err(error) => panic!("read fixture type list {list:?}: {error:?}"),
+    };
+    match shown_type(p) {
         PNode::Bool => return String::from("bool"),
         PNode::Char => return String::from("char"),
         PNode::Int(i) => {
@@ -2524,7 +2620,7 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
                 let _ = write!(out, "{n:x}");
             }
             Task::List { list, next, end, sep } => {
-                let all = t.list(list).expect("a shown list in its table");
+                let all = shown_list(list);
                 let limit = end.unwrap_or(all.len());
                 if let Some(&x) = all.get(next).filter(|_| next < limit) {
                     if next + 1 < limit {
@@ -2536,7 +2632,7 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
                     }
                 }
             }
-            Task::Ty(cur) => match *t.get(cur).expect("a shown type in its table") {
+            Task::Ty(cur) => match shown_type(cur) {
                 PNode::Bool => out.push_str("bool"),
                 PNode::Char => out.push_str("char"),
                 PNode::Int(i) => match i {
@@ -2655,7 +2751,7 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
                     }
                     out.push_str("fn(");
                     // The list is the inputs, then the output.
-                    let all = t.list(l).expect("a shown list in its table");
+                    let all = shown_list(l);
                     let ins_len = all.len().saturating_sub(1);
                     if let Some(&o) = all.get(ins_len) {
                         stack.push(Task::Ty(o));
