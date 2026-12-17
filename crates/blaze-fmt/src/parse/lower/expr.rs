@@ -4,7 +4,7 @@
 //! operand's first outer attribute (`mk_expr_sp`).
 
 use syntax::view::{self as ra, AstNode, HasArgList as _, HasGenericArgs as _, HasLoopBody as _};
-use syntax::{NodeOrToken, T};
+use syntax::{NodeOrToken, SyntaxKind};
 
 use super::Lower;
 use crate::ast::token::Delimiter;
@@ -186,8 +186,8 @@ impl Lower<'_> {
             ra::Expr::IndexExpr(i) => {
                 // The syntax tree also uses INDEX_EXPR for compute binders and tensor
                 // accesses. The AST can only represent one index expression.
-                if i.syntax().child_token(T![:]).is_some()
-                    || i.syntax().child_token(T![,]).is_some()
+                if i.syntax().child_token(SyntaxKind::COLON).is_some()
+                    || i.syntax().child_token(SyntaxKind::COMMA).is_some()
                 {
                     self.unsupported(span, "a compute binder or multi-index access");
                 }
@@ -340,7 +340,7 @@ impl Lower<'_> {
                 let Some(token) = range_op(r.syntax()) else {
                     return self.expr_err(span);
                 };
-                let limits = if token.kind() == T![..=] {
+                let limits = if token.kind() == SyntaxKind::DOT2EQ {
                     ast::RangeLimits::Closed
                 } else {
                     ast::RangeLimits::HalfOpen
@@ -363,7 +363,7 @@ impl Lower<'_> {
             }
             ra::Expr::RecordExpr(r) => self.struct_expr(r, span),
             ra::Expr::RefExpr(r) => {
-                if let Some(t) = r.syntax().child_token(T![out]) {
+                if let Some(t) = r.syntax().child_token(SyntaxKind::OUT_KW) {
                     self.unsupported(self.tsp(t), "an `&out` borrow");
                 }
                 let mutbl = super::mutability(r.mut_token());
@@ -561,7 +561,7 @@ impl Lower<'_> {
                 }
                 let mut tokens = node.children_with_tokens().filter_map(NodeOrToken::into_token);
                 if let Some(comma) = tokens.find(|t| {
-                    t.kind() == T![,] && t.text_range().start() > dots.text_range().start()
+                    t.kind() == SyntaxKind::COMMA && t.text_range().start() > dots.text_range().start()
                 }) {
                     self.unsupported(self.tsp(comma), "a comma after a struct update");
                 }
@@ -650,7 +650,7 @@ impl Lower<'_> {
             Some(t) => ast::CaptureBy::Value {
                 move_kw: self.tsp(t),
             },
-            None => match c.syntax().child_token(T![use]) {
+            None => match c.syntax().child_token(SyntaxKind::USE_KW) {
                 Some(t) => ast::CaptureBy::Use {
                     use_kw: self.tsp(t),
                 },
@@ -824,7 +824,7 @@ impl Lower<'_> {
         let tail = list.tail_expr();
         for child in list.syntax().children_with_tokens() {
             match child {
-                NodeOrToken::Token(t) if t.kind() == T![;] => stmts.push(ast::Stmt {
+                NodeOrToken::Token(t) if t.kind() == SyntaxKind::SEMICOLON => stmts.push(ast::Stmt {
                     id: DUMMY_NODE_ID,
                     kind: ast::StmtKind::Empty,
                     span: self.tsp(t),
@@ -999,7 +999,7 @@ impl Lower<'_> {
 pub(super) fn range_op(node: ra::Node<'_>) -> Option<ra::Token<'_>> {
     node.children_with_tokens()
         .filter_map(NodeOrToken::into_token)
-        .find(|t| matches!(t.kind(), T![..] | T![..=] | T![...]))
+        .find(|t| matches!(t.kind(), SyntaxKind::DOT2 | SyntaxKind::DOT2EQ | SyntaxKind::DOT3))
 }
 
 fn bin_op(op: ra::BinaryOp) -> Option<ast::BinOpKind> {

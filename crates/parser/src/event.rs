@@ -47,7 +47,7 @@ pub(crate) enum Event {
     /// The events for it would look like this:
     ///
     /// ```text
-    /// START(PATH) IDENT('foo') FINISH START(PATH) T![::] IDENT('bar') FINISH
+    /// START(PATH) IDENT('foo') FINISH START(PATH) COLON2 IDENT('bar') FINISH
     ///       |                          /\
     ///       |                          |
     ///       +------forward-parent------+

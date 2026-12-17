@@ -5,7 +5,7 @@
 use syntax::view::{
     self as ra, AstNode, HasGenericParams, HasName as _, HasTypeBounds as _, HasVisibility as _,
 };
-use syntax::{NodeOrToken, T};
+use syntax::{NodeOrToken, SyntaxKind};
 
 use super::{Lower, first_token, last_token, prev_real_token};
 use crate::ast::{self, DUMMY_NODE_ID, ThinVec};
@@ -60,7 +60,7 @@ impl Lower<'_> {
         for child in list.children_with_tokens() {
             let kind = child.kind();
             if super::is_trivia(kind)
-                || (open.is_some() && kind == T!['{'])
+                || (open.is_some() && kind == SyntaxKind::L_CURLY)
                 || super::is_attr_node(kind)
             {
                 continue;
@@ -96,18 +96,18 @@ impl Lower<'_> {
             let part = child.kind();
             // These can occur on both sides of `default` or `impl`, while the
             // typed accessor only returns the first occurrence.
-            let repeated = matches!(part, T![unsafe] | T![async] | T![const])
+            let repeated = matches!(part, SyntaxKind::UNSAFE_KW | SyntaxKind::ASYNC_KW | SyntaxKind::CONST_KW)
                 && child.into_token() != node.child_token(part);
-            if matches!(part, T![pure] | IMPL_RESTRICTION)
-                || (part == T![final] && owner != FN)
+            if matches!(part, SyntaxKind::PURE_KW | IMPL_RESTRICTION)
+                || (part == SyntaxKind::FINAL_KW && owner != FN)
                 || repeated
                 || (part == VISIBILITY && vis.is_none())
                 || (part == ABI && !matches!(owner, FN | EXTERN_BLOCK))
-                || (matches!(part, T![async] | T![gen]) && owner != FN)
-                || (part == T![safe] && !matches!(owner, FN | STATIC))
-                || (part == T![mut] && owner != STATIC)
-                || (part == T![const] && !matches!(owner, CONST | FN | IMPL | TRAIT))
-                || (part == T![unsafe]
+                || (matches!(part, SyntaxKind::ASYNC_KW | SyntaxKind::GEN_KW) && owner != FN)
+                || (part == SyntaxKind::SAFE_KW && !matches!(owner, FN | STATIC))
+                || (part == SyntaxKind::MUT_KW && owner != STATIC)
+                || (part == SyntaxKind::CONST_KW && !matches!(owner, CONST | FN | IMPL | TRAIT))
+                || (part == SyntaxKind::UNSAFE_KW
                     && !matches!(owner, FN | STATIC | TRAIT | IMPL | MODULE | EXTERN_BLOCK))
             {
                 self.unsupported(self.nsp(node), format!("an unsupported {part:?} on {owner:?}"));
@@ -245,7 +245,7 @@ impl Lower<'_> {
             }
             ra::Item::Module(m) => {
                 let ident = self.item_name(m.name(), span);
-                let safety = self.safety(m.syntax().child_token(T![unsafe]), None);
+                let safety = self.safety(m.syntax().child_token(SyntaxKind::UNSAFE_KW), None);
                 let kind = match m.item_list() {
                     Some(list) => {
                         inner = self.inner_attrs(list.syntax());
@@ -405,13 +405,13 @@ impl Lower<'_> {
             decl: Box::new(decl),
             span: lo.to(sig_hi),
         };
-        let defaultness = match node.child_token(T![final]) {
+        let defaultness = match node.child_token(SyntaxKind::FINAL_KW) {
             Some(token) => {
                 let in_trait = node
                     .parent()
                     .and_then(ra::AssocItemList::cast)
                     .and_then(|list| list.syntax().parent())
-                    .is_some_and(|parent| parent.kind() == syntax::SyntaxKind::TRAIT);
+                    .is_some_and(|parent| parent.kind() == SyntaxKind::TRAIT);
                 if !in_trait || f.default_token().is_some() {
                     self.unsupported(self.tsp(token), "an invalid `final` function modifier");
                 }
@@ -499,7 +499,7 @@ impl Lower<'_> {
                 self.unsupported(span, "an `unsafe` or `auto` trait alias");
             }
             let generics = self.item_generics(t, ident.span, before_where);
-            let constness = match t.syntax().child_token(T![const]) {
+            let constness = match t.syntax().child_token(SyntaxKind::CONST_KW) {
                 Some(c) => ast::Const::Yes(self.tsp(c)),
                 None => ast::Const::No,
             };
@@ -539,7 +539,7 @@ impl Lower<'_> {
         };
         let tr = ast::Trait {
             impl_restriction,
-            constness: match t.syntax().child_token(T![const]) {
+            constness: match t.syntax().child_token(SyntaxKind::CONST_KW) {
                 Some(c) => ast::Const::Yes(self.tsp(c)),
                 None => ast::Const::No,
             },

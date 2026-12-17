@@ -1,6 +1,6 @@
 //! Types, with rustc's `parse_ty_common` span: the type's first token to its last.
 
-use syntax::T;
+use syntax::SyntaxKind;
 use syntax::view::{self as ra, AstNode};
 
 use super::Lower;
@@ -81,10 +81,10 @@ impl Lower<'_> {
             }
             ra::Type::RefType(t) => {
                 // A field view can have its own `mut` tokens directly on the reference.
-                if t.syntax().child_token(T!['{']).is_some() {
+                if t.syntax().child_token(SyntaxKind::L_CURLY).is_some() {
                     self.unsupported(span, "a reference with a field view");
                 }
-                if t.syntax().child_token(T![out]).is_some() {
+                if t.syntax().child_token(SyntaxKind::OUT_KW).is_some() {
                     self.unsupported(span, "an output reference");
                 }
                 let mutbl = super::mutability(t.mut_token());
@@ -144,7 +144,7 @@ impl Lower<'_> {
         if let Some(c) = t.const_token().or(t.async_token()) {
             self.unsupported(self.tsp(c), "a `const` or `async` function pointer");
         }
-        if let Some(pure) = t.syntax().child_token(T![pure]) {
+        if let Some(pure) = t.syntax().child_token(SyntaxKind::PURE_KW) {
             self.unsupported(self.tsp(pure), "a `pure` function pointer");
         }
         Box::new(ast::FnPtrTy {

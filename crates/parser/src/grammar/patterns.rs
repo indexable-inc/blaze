@@ -2,30 +2,30 @@ use super::*;
 
 pub(super) const PATTERN_FIRST: TokenSet =
     expressions::LITERAL_FIRST.union(paths::PATH_FIRST).union(TokenSet::new(&[
-        T![box],
-        T![ref],
-        T![mut],
-        T![const],
-        T!['('],
-        T!['['],
-        T![&],
-        T![_],
-        T![-],
-        T![.],
-        T![!],
+        BOX_KW,
+        REF_KW,
+        MUT_KW,
+        CONST_KW,
+        L_PAREN,
+        L_BRACK,
+        AMP,
+        UNDERSCORE,
+        MINUS,
+        DOT,
+        BANG,
     ]));
 
-const PAT_TOP_FIRST: TokenSet = PATTERN_FIRST.union(TokenSet::new(&[T![|]]));
+const PAT_TOP_FIRST: TokenSet = PATTERN_FIRST.union(TokenSet::new(&[PIPE]));
 
 /// Whether the parser is at a record pattern `{ a, b: x, .. }` (`#![blaze::records]`), which
 /// [`PATTERN_FIRST`] cannot say: a `{` starts a pattern only under the extension.
 pub(super) fn at_record_pat<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at(T!['{']) && p.records_gate()
+    p.at(L_CURLY) && p.records_gate()
 }
 
 /// Set of possible tokens at the start of a range pattern's end bound.
 const RANGE_PAT_END_FIRST: TokenSet =
-    expressions::LITERAL_FIRST.union(paths::PATH_FIRST).union(TokenSet::new(&[T![-], T![const]]));
+    expressions::LITERAL_FIRST.union(paths::PATH_FIRST).union(TokenSet::new(&[MINUS, CONST_KW]));
 
 /// Parses a pattern list separated by pipes `|`.
 pub(crate) fn pattern<S: Sink>(p: &mut Parser<'_, S>) {
@@ -53,13 +53,13 @@ pub(super) fn pattern_top_r<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenS
 /// loop's pattern. A match arm's guard is the arm's, not its pattern's.
 pub(crate) fn pattern_top_guard<S: Sink>(p: &mut Parser<'_, S>) {
     let pat = pattern_r(p, PAT_RECOVERY_SET);
-    if p.at(T![if]) {
+    if p.at(IF_KW) {
         let m = match pat {
             Some(pat) => pat.precede(p),
             None => p.start(),
         };
         let guard = p.start();
-        p.bump(T![if]);
+        p.bump(IF_KW);
         expressions::expr(p);
         guard.complete(p, MATCH_GUARD);
         m.complete(p, GUARD_PAT);
@@ -79,15 +79,15 @@ pub(crate) fn pattern_top_guard<S: Sink>(p: &mut Parser<'_, S>) {
 /// given `recovery_set`.
 fn pattern_r<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<CompletedMarker> {
     let m = p.start();
-    let has_leading_pipe = p.eat(T![|]);
+    let has_leading_pipe = p.eat(PIPE);
 
     let (first, _) = pattern_single_r(p, recovery_set);
 
-    if !p.at(T![|]) && !has_leading_pipe {
+    if !p.at(PIPE) && !has_leading_pipe {
         m.abandon(p);
         return first;
     }
-    while p.eat(T![|]) {
+    while p.eat(PIPE) {
         pattern_single_r(p, recovery_set);
     }
     Some(m.complete(p, OR_PAT))
@@ -154,11 +154,11 @@ fn pattern_single_r_here<S: Sink>(
     //
     // }
 
-    if p.at(T![..=]) {
+    if p.at(DOT2EQ) {
         let m = p.start();
-        p.bump(T![..=]);
+        p.bump(DOT2EQ);
         atom_pat(p, recovery_set);
-        return (Some(m.complete(p, RANGE_PAT)), Some(T![..=]));
+        return (Some(m.complete(p, RANGE_PAT)), Some(DOT2EQ));
     }
 
     // test exclusive_range_pat
@@ -195,18 +195,18 @@ fn pattern_single_r_here<S: Sink>(
     //     let [head, .., mid, tail @ ..] = ();
     //     let [head, .., mid, .., cons] = ();
     // }
-    if p.at(T![..]) {
+    if p.at(DOT2) {
         let m = p.start();
-        p.bump(T![..]);
+        p.bump(DOT2);
         if p.at_ts(RANGE_PAT_END_FIRST) {
             atom_pat(p, recovery_set);
-            return (Some(m.complete(p, RANGE_PAT)), Some(T![..]));
+            return (Some(m.complete(p, RANGE_PAT)), Some(DOT2));
         }
         return (Some(m.complete(p, REST_PAT)), None);
     }
 
     let Some(lhs) = atom_pat(p, recovery_set) else { return (None, None) };
-    for range_op in [T![...], T![..=], T![..]] {
+    for range_op in [DOT3, DOT2EQ, DOT2] {
         if p.at(range_op) {
             let m = lhs.precede(p);
             p.bump(range_op);
@@ -231,10 +231,10 @@ fn pattern_single_r_here<S: Sink>(
             // `0 .. | _`
             //       ^
             // A `::` starts the path the range ends at, where a `:` ends the pattern.
-            if !p.at(T![::])
+            if !p.at(COLON2)
                 && matches!(
                     p.current(),
-                    T![=] | T![,] | T![:] | T![')'] | T!['}'] | T![']'] | T![if] | T![|] | EOF
+                    EQ | COMMA | COLON | R_PAREN | R_CURLY | R_BRACK | IF_KW | PIPE | EOF
                 )
             {
                 // test half_open_range_pat
@@ -266,29 +266,29 @@ fn pattern_single_r_here<S: Sink>(
 /// rustc's `ban_pat_range_if_ambiguous`, after `&` or `box`: a range pattern but one written
 /// with `...` needs parentheses. The error is at the end of the range pattern.
 fn ban_pat_range_if_ambiguous<S: Sink>(p: &mut Parser<'_, S>, range_op: Option<SyntaxKind>) {
-    if matches!(range_op, Some(T![..=] | T![..])) {
+    if matches!(range_op, Some(DOT2EQ | DOT2)) {
         p.error("the range pattern here has ambiguous interpretation");
     }
 }
 
 fn builtin_pat<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
     let m = p.start();
-    p.bump_remap(T![builtin]);
-    p.bump(T![#]);
-    if p.eat_contextual_kw(T![deref]) {
+    p.bump_remap(BUILTIN_KW);
+    p.bump(POUND);
+    if p.eat_contextual_kw(DEREF_KW) {
         // test deref_pat
         // fn foo() { let builtin # deref(_) = 1; }
-        p.expect_token(T!['(']);
+        p.expect_token(L_PAREN);
         pattern_top_guard(p);
-        p.expect_token(T![')']);
+        p.expect_token(R_PAREN);
         Some(m.complete(p, DEREF_PAT))
-    } else if p.eat_contextual_kw(T![cfg]) {
+    } else if p.eat_contextual_kw(CFG_KW) {
         // test cfg_pred_pat
         // fn foo() { let builtin # cfg(any(true, x = "y")) = true; }
-        p.expect_token(T!['(']);
+        p.expect_token(L_PAREN);
         attributes::cfg_predicate(p);
-        p.eat(T![,]);
-        p.expect_token(T![')']);
+        p.eat(COMMA);
+        p.expect_token(R_PAREN);
         Some(m.complete(p, CFG_PRED_PAT))
     } else {
         // Even a truncated `builtin #` must own its tokens when parsed as a root pattern.
@@ -299,34 +299,34 @@ fn builtin_pat<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
 }
 
 const PAT_RECOVERY_SET: TokenSet = TokenSet::new(&[
-    T![let],
-    T![if],
-    T![while],
-    T![loop],
-    T![match],
-    T![')'],
-    T![']'],
-    T!['}'],
-    T![,],
-    T![=],
-    T![&],
+    LET_KW,
+    IF_KW,
+    WHILE_KW,
+    LOOP_KW,
+    MATCH_KW,
+    R_PAREN,
+    R_BRACK,
+    R_CURLY,
+    COMMA,
+    EQ,
+    AMP,
 ]);
 
 fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<CompletedMarker> {
-    if p.at_contextual_kw(T![builtin]) && p.nth_at(1, T![#]) {
+    if p.at_contextual_kw(BUILTIN_KW) && p.nth_at(1, POUND) {
         return builtin_pat(p);
     }
 
     let kind = p.current();
-    let m = if kind == T![box] {
+    let m = if kind == BOX_KW {
         box_pat(p)
-    } else if matches!(kind, T![ref] | T![mut]) {
+    } else if matches!(kind, REF_KW | MUT_KW) {
         ident_pat(p, true)
-    } else if kind == T![const] {
+    } else if kind == CONST_KW {
         const_block_pat(p)
     } else if kind == IDENT
-        && !matches!(p.nth(1), T!['('] | T!['{'] | T![!])
-        && !p.nth_at(1, T![::])
+        && !matches!(p.nth(1), L_PAREN | L_CURLY | BANG)
+        && !p.nth_at(1, COLON2)
     {
         ident_pat(p, true)
     } else if paths::is_path_start(p) {
@@ -337,23 +337,23 @@ fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<Co
         regex_pat(p)
     } else if is_literal_pat_start(p) {
         literal_pat(p)
-    } else if kind == T![_] {
+    } else if kind == UNDERSCORE {
         wildcard_pat(p)
-    } else if kind == T![&] {
+    } else if kind == AMP {
         ref_pat(p)
-    } else if kind == T!['{'] && p.records_gate() {
+    } else if kind == L_CURLY && p.records_gate() {
         // blaze, under `#![blaze::records]`: `fn f() { let { a, b: x, .. } = r; }`
         let m = p.start();
         record_pat_field_list(p);
         m.complete(p, RECORD_PAT)
-    } else if kind == T![.] && p.nth(1) == IDENT && p.enum_literals_gate() {
+    } else if kind == DOT && p.nth(1) == IDENT && p.enum_literals_gate() {
         // Leading `..` and `..=` were handled in `pattern_single_r_here`.
         inferred_variant_pat(p)
-    } else if kind == T!['('] {
+    } else if kind == L_PAREN {
         tuple_pat(p)
-    } else if kind == T!['['] {
+    } else if kind == L_BRACK {
         slice_pat(p)
-    } else if kind == T![!] {
+    } else if kind == BANG {
         not_null_pat(p)
     } else {
         p.err_recover("expected pattern", recovery_set);
@@ -364,7 +364,7 @@ fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<Co
 }
 
 fn is_literal_pat_start<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at(T![-]) && (p.nth(1) == INT_NUMBER || p.nth(1) == FLOAT_NUMBER)
+    p.at(MINUS) && (p.nth(1) == INT_NUMBER || p.nth(1) == FLOAT_NUMBER)
         || p.at_ts(expressions::LITERAL_FIRST)
 }
 
@@ -380,7 +380,7 @@ fn is_literal_pat_start<S: Sink>(p: &Parser<'_, S>) -> bool {
 fn literal_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(is_literal_pat_start(p));
     let m = p.start();
-    p.eat(T![-]);
+    p.eat(MINUS);
     if p.at_f_string() {
         p.error("interpolated string literals (`f\"...\"`) are not valid in pattern position");
     }
@@ -407,9 +407,9 @@ fn regex_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let Bar(..) = ();
 // }
 fn inferred_variant_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(p.at(T![.]) && p.nth(1) == IDENT);
+    assert!(p.at(DOT) && p.nth(1) == IDENT);
     let m = p.start();
-    p.bump(T![.]);
+    p.bump(DOT);
     name_ref(p);
     finish_path_pat(p, m)
 }
@@ -418,7 +418,7 @@ fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(paths::is_path_start(p));
     let m = p.start();
     paths::expr_path(p);
-    if p.at(T![!]) {
+    if p.at(BANG) {
         // test marco_pat
         // fn main() {
         //     let m!(x) = 0;
@@ -430,10 +430,10 @@ fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 }
 
 fn finish_path_pat<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> CompletedMarker {
-    let kind = if p.at(T!['(']) {
+    let kind = if p.at(L_PAREN) {
         tuple_pat_fields(p);
         TUPLE_STRUCT_PAT
-    } else if p.at(T!['{']) {
+    } else if p.at(L_CURLY) {
         record_pat_field_list(p);
         RECORD_PAT
     } else {
@@ -451,10 +451,10 @@ fn finish_path_pat<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> CompletedMarker
 //     let S(| a) = ();
 // }
 fn tuple_pat_fields<S: Sink>(p: &mut Parser<'_, S>) {
-    assert!(p.at(T!['(']));
-    p.bump(T!['(']);
-    pat_list(p, T![')']);
-    p.expect_token(T![')']);
+    assert!(p.at(L_PAREN));
+    p.bump(L_PAREN);
+    pat_list(p, R_PAREN);
+    p.expect_token(R_PAREN);
 }
 
 // test record_pat_field
@@ -465,13 +465,13 @@ fn tuple_pat_fields<S: Sink>(p: &mut Parser<'_, S>) {
 // }
 fn record_pat_field<S: Sink>(p: &mut Parser<'_, S>) {
     let field = matches!(p.current(), IDENT | INT_NUMBER);
-    if field && p.nth(1) == T![:] {
+    if field && p.nth(1) == COLON {
         name_ref_or_index(p);
-        p.bump(T![:]);
+        p.bump(COLON);
         // test record_field_pat_leading_or
         // fn foo() { let R { a: | 1 | 2 } = 0; }
         pattern_top_guard(p);
-    } else if field && p.nth(1) == T![=] {
+    } else if field && p.nth(1) == EQ {
         // test_err record_pat_field_eq_recovery
         // fn main() {
         //     let S { field = foo };
@@ -479,12 +479,12 @@ fn record_pat_field<S: Sink>(p: &mut Parser<'_, S>) {
         name_ref_or_index(p);
         p.err_and_bump("expected `:`");
         pattern(p);
-    } else if p.at(T![box]) {
+    } else if p.at(BOX_KW) {
         // FIXME: not all box patterns should be allowed
         box_pat(p);
-    } else if matches!(p.current(), T![ref] | T![mut] | IDENT) {
+    } else if matches!(p.current(), REF_KW | MUT_KW | IDENT) {
         ident_pat(p, false);
-    } else if p.at(T!['}']) {
+    } else if p.at(R_CURLY) {
         p.error("expected identifier");
     } else {
         p.err_and_bump("expected identifier");
@@ -500,39 +500,39 @@ fn record_pat_field<S: Sink>(p: &mut Parser<'_, S>) {
 //     let S { #[cfg(any())] .. } = ();
 // }
 fn record_pat_field_list<S: Sink>(p: &mut Parser<'_, S>) {
-    assert!(p.at(T!['{']));
+    assert!(p.at(L_CURLY));
     let m = p.start();
-    p.bump(T!['{']);
-    while !p.at(EOF) && !p.at(T!['}']) {
+    p.bump(L_CURLY);
+    while !p.at(EOF) && !p.at(R_CURLY) {
         let m = p.start();
         attributes::outer_attrs(p);
 
         // A trailing `..` is *not* treated as a REST_PAT.
-        if p.at(T![..]) {
-            p.bump(T![..]);
+        if p.at(DOT2) {
+            p.bump(DOT2);
             m.complete(p, REST_PAT);
-        } else if p.at(T!['{']) {
+        } else if p.at(L_CURLY) {
             error_block(p, "expected ident");
             m.abandon(p);
         } else {
             record_pat_field(p);
             m.complete(p, RECORD_PAT_FIELD);
         }
-        if !p.at(T!['}']) {
-            p.expect_token(T![,]);
+        if !p.at(R_CURLY) {
+            p.expect_token(COMMA);
         }
     }
-    p.expect_token(T!['}']);
+    p.expect_token(R_CURLY);
     m.complete(p, RECORD_PAT_FIELD_LIST);
 }
 
 // test placeholder_pat
 // fn main() { let _ = (); }
 fn wildcard_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(p.at(T![_]));
+    assert!(p.at(UNDERSCORE));
     let m = p.start();
-    p.bump(T![_]);
-    if p.typed_pat_gate() && p.at(T![:]) && !p.at(T![::]) {
+    p.bump(UNDERSCORE);
+    if p.typed_pat_gate() && p.at(COLON) && !p.at(COLON2) {
         p.with_unions(false, |p| types::ascription(p));
     }
     m.complete(p, WILDCARD_PAT)
@@ -562,17 +562,17 @@ fn wildcard_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 /// `&pat`, `&mut pat`, `&pin const pat` and `&pin mut pat` (rustc's `parse_pat_deref`, with
 /// `parse_pin_and_mut`), and under `#![blaze::uniq]` `&uniq pat`.
 fn ref_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(p.at(T![&]));
+    assert!(p.at(AMP));
     let m = p.start();
-    p.bump(T![&]);
-    if p.at_contextual_kw(T![pin]) && matches!(p.nth(1), T![mut] | T![const]) {
-        p.bump_remap(T![pin]);
-        if !p.eat(T![mut]) {
-            p.bump(T![const]);
+    p.bump(AMP);
+    if p.at_contextual_kw(PIN_KW) && matches!(p.nth(1), MUT_KW | CONST_KW) {
+        p.bump_remap(PIN_KW);
+        if !p.eat(MUT_KW) {
+            p.bump(CONST_KW);
         }
-    } else if !p.eat(T![mut]) && uniq::at_ref_pat(p) {
+    } else if !p.eat(MUT_KW) && uniq::at_ref_pat(p) {
         // `&uniq pat` (`#![blaze::uniq]`): the `mut` of `&mut pat`, spelled `uniq`.
-        p.bump_remap(T![mut]);
+        p.bump_remap(MUT_KW);
     }
     let (_, range_op) = pattern_single_r(p, PAT_RECOVERY_SET);
     ban_pat_range_if_ambiguous(p, range_op);
@@ -584,9 +584,9 @@ fn ref_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let (!a | !&0) = ();
 // }
 fn not_null_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(p.at(T![!]));
+    assert!(p.at(BANG));
     let m = p.start();
-    p.bump(T![!]);
+    p.bump(BANG);
     pattern_single(p);
     m.complete(p, NOT_NULL)
 }
@@ -600,9 +600,9 @@ fn not_null_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let (| a | a, | b) = ((),());
 // }
 fn tuple_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(p.at(T!['(']));
+    assert!(p.at(L_PAREN));
     let m = p.start();
-    p.bump(T!['(']);
+    p.bump(L_PAREN);
     let mut has_comma = false;
     let mut has_pat = false;
     let mut has_rest = false;
@@ -611,25 +611,25 @@ fn tuple_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     // fn foo() {
     //     let (,);
     // }
-    if p.eat(T![,]) {
+    if p.eat(COMMA) {
         p.error("expected pattern");
         has_comma = true;
     }
 
-    while !p.at(EOF) && !p.at(T![')']) {
+    while !p.at(EOF) && !p.at(R_PAREN) {
         has_pat = true;
         if !p.at_ts(PAT_TOP_FIRST) && !at_record_pat(p) {
             p.error("expected a pattern");
             break;
         }
-        has_rest |= !p.at(T![..=]) && p.at(T![..]) && !RANGE_PAT_END_FIRST.contains(p.nth(2));
+        has_rest |= !p.at(DOT2EQ) && p.at(DOT2) && !RANGE_PAT_END_FIRST.contains(p.nth(2));
         p.with_typed_pats(true, pattern_top_guard);
-        if !p.at(T![')']) {
+        if !p.at(R_PAREN) {
             has_comma = true;
-            p.expect_token(T![,]);
+            p.expect_token(COMMA);
         }
     }
-    p.expect_token(T![')']);
+    p.expect_token(R_PAREN);
 
     m.complete(p, if !has_comma && !has_rest && has_pat { PAREN_PAT } else { TUPLE_PAT })
 }
@@ -640,21 +640,21 @@ fn tuple_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let [| a, ..] = [];
 // }
 fn slice_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(p.at(T!['[']));
+    assert!(p.at(L_BRACK));
     let m = p.start();
-    p.bump(T!['[']);
-    pat_list(p, T![']']);
-    p.expect_token(T![']']);
+    p.bump(L_BRACK);
+    pat_list(p, R_BRACK);
+    p.expect_token(R_BRACK);
     m.complete(p, SLICE_PAT)
 }
 
 fn pat_list<S: Sink>(p: &mut Parser<'_, S>, ket: SyntaxKind) {
     while !p.at(EOF) && !p.at(ket) {
         p.with_typed_pats(true, pattern_top_guard);
-        if !p.eat(T![,]) {
+        if !p.eat(COMMA) {
             if p.at_ts(PAT_TOP_FIRST) || at_record_pat(p) {
                 // alloc: error path only, the message names the token found
-                p.error(format!("expected {:?}, got {:?}", T![,], p.current()));
+                p.error(format!("expected {:?}, got {:?}", COMMA, p.current()));
             } else {
                 break;
             }
@@ -672,18 +672,18 @@ fn pat_list<S: Sink>(p: &mut Parser<'_, S>, ket: SyntaxKind) {
 //     let ref mut f @ g @ _ = ();
 // }
 fn ident_pat<S: Sink>(p: &mut Parser<'_, S>, with_at: bool) -> CompletedMarker {
-    assert!(matches!(p.current(), T![ref] | T![mut] | IDENT));
+    assert!(matches!(p.current(), REF_KW | MUT_KW | IDENT));
     let m = p.start();
-    if p.eat(T![ref]) && uniq::at_ref_binding(p) {
+    if p.eat(REF_KW) && uniq::at_ref_binding(p) {
         // `ref uniq x` (`#![blaze::uniq]`): the `mut` of `ref mut x`, spelled `uniq`.
-        p.bump_remap(T![mut]);
+        p.bump_remap(MUT_KW);
     } else {
-        p.eat(T![mut]);
+        p.eat(MUT_KW);
     }
     name_r(p, PAT_RECOVERY_SET);
-    if with_at && p.eat(T![@]) {
+    if with_at && p.eat(AT) {
         pattern_single(p);
-    } else if p.typed_pat_gate() && p.at(T![:]) && !p.at(T![::]) {
+    } else if p.typed_pat_gate() && p.at(COLON) && !p.at(COLON2) {
         p.with_unions(false, |p| types::ascription(p));
     }
     m.complete(p, IDENT_PAT)
@@ -696,9 +696,9 @@ fn ident_pat<S: Sink>(p: &mut Parser<'_, S>, with_at: bool) -> CompletedMarker {
 //     let box ref mut i = ();
 // }
 fn box_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(p.at(T![box]));
+    assert!(p.at(BOX_KW));
     let m = p.start();
-    p.bump(T![box]);
+    p.bump(BOX_KW);
     let (_, range_op) = pattern_single_r(p, PAT_RECOVERY_SET);
     ban_pat_range_if_ambiguous(p, range_op);
     m.complete(p, BOX_PAT)
@@ -718,9 +718,9 @@ fn box_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let (const { () },) = ();
 // }
 fn const_block_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(p.at(T![const]));
+    assert!(p.at(CONST_KW));
     let m = p.start();
-    p.bump(T![const]);
+    p.bump(CONST_KW);
     expressions::block_expr(p);
     m.complete(p, CONST_BLOCK_PAT)
 }

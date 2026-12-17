@@ -8,7 +8,10 @@
 //! invalidates exactly the items that read it; no machine path enters a key (rule 25).
 
 use crate::outputs::{OutputsRef, StoredWhy};
-use blaze_expand::{BlazeEdition, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
+use blaze_expand::{
+    BlazeEdition, CrateItemKey, ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included,
+    MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream,
+};
 use blaze_own::Alloc;
 
 /// `inner` with the outputs of the crate's build script `out` laid over it, read in place from
@@ -40,6 +43,10 @@ impl<C: ExpandCx> ExpandCx for ScriptCx<'_, C> {
 
     fn blaze_edition(&self) -> Option<BlazeEdition> {
         self.inner.blaze_edition()
+    }
+
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        self.inner.allows_library_macros(krate)
     }
 
     fn include(&self, path: &str, how: IncludeAs) -> Result<Included<'_>, HostError> {

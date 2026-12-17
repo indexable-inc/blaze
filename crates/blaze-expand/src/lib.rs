@@ -95,6 +95,7 @@ mod failed;
 mod frame;
 mod guarded;
 pub use guarded::GuardedVec;
+pub use blaze_id::CrateItemKey;
 pub use parser::BlazeEdition;
 mod global_allocator;
 mod item;

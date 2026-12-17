@@ -3,20 +3,20 @@ use super::*;
 // test const_item
 // const C: u32 = 92;
 pub(super) fn konst<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
-    p.eat(T![type]);
-    p.bump(T![const]);
+    p.eat(TYPE_KW);
+    p.bump(CONST_KW);
     const_or_static(p, m, true);
 }
 
 pub(super) fn static_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
-    p.bump(T![static]);
+    p.bump(STATIC_KW);
     const_or_static(p, m, false);
 }
 
 fn const_or_static<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_const: bool) {
-    p.eat(T![mut]);
+    p.eat(MUT_KW);
 
-    if is_const && p.eat(T![_]) {
+    if is_const && p.eat(UNDERSCORE) {
         // test anonymous_const
         // const _: u32 = 0;
     } else if is_const {
@@ -28,7 +28,7 @@ fn const_or_static<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_const: bool) {
     }
 
     // FIXME: Recover on statics with generic params/where clause.
-    if !is_const && p.at(T![<]) {
+    if !is_const && p.at(L_ANGLE) {
         // test_err generic_static
         // static C<i32>: u32 = 0;
         p.error("`static` may not have generic parameters");
@@ -40,7 +40,7 @@ fn const_or_static<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_const: bool) {
     // }
     generic_params::opt_generic_param_list(p);
 
-    if p.at(T![:]) {
+    if p.at(COLON) {
         types::ascription(p);
     } else if is_const {
         // test_err missing_const_type
@@ -51,7 +51,7 @@ fn const_or_static<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_const: bool) {
         // static C = 0;
         p.error("missing type for `static`");
     }
-    if p.eat(T![=]) {
+    if p.eat(EQ) {
         p.without_comptime_for(|p| {
             expressions::expr(p);
         });
@@ -70,6 +70,6 @@ fn const_or_static<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_const: bool) {
     // static C: u32 = 0
     // where i32: Copy;
 
-    p.expect_token(T![;]);
+    p.expect_token(SEMICOLON);
     m.complete(p, if is_const { CONST } else { STATIC });
 }

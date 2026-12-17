@@ -20,7 +20,7 @@ use core::cell::RefCell;
 use std::collections::HashMap;
 
 use syntax::view::{self as ra, AstNode, HasGenericArgs as _, HasName as _, HasTypeBounds as _};
-use syntax::{NodeOrToken, SyntaxKind, T, TextRange};
+use syntax::{NodeOrToken, SyntaxKind, TextRange};
 
 use crate::ast::token::{self, Delimiter, Token, TokenKind};
 use crate::ast::tokenstream::{DelimSpan, TokenStream, TokenTree};
@@ -363,7 +363,7 @@ impl<'a> Lower<'a> {
             AttrStyle::Outer
         };
         let span = self.sp(node.text_range());
-        let Some(open) = node.child_token(T!['[']) else {
+        let Some(open) = node.child_token(SyntaxKind::L_BRACK) else {
             self.unsupported(span, "an attribute without brackets");
             return None;
         };
@@ -515,7 +515,7 @@ impl<'a> Lower<'a> {
         let mut segments = ThinVec::new();
         let mut qself = None;
         for (n, p) in chain.enumerate() {
-            if let Some(dot) = p.syntax().child_token(T![.]) {
+            if let Some(dot) = p.syntax().child_token(SyntaxKind::DOT) {
                 self.unsupported(self.tsp(dot), "a field projection in a type path");
             }
             let Some(seg) = p.segment() else {
@@ -1013,7 +1013,7 @@ impl<'a> Lower<'a> {
     /// rustc's `parse_param_general`: the span starts before the parameter's attributes.
     pub(crate) fn param(&self, p: ra::Param<'_>) -> ast::Param {
         let span = self.nsp_with_attrs(p.syntax());
-        if p.syntax().child_token(T!['{']).is_some() {
+        if p.syntax().child_token(SyntaxKind::L_CURLY).is_some() {
             self.unsupported(span, "a field view on a parameter");
         }
         let attrs = self.outer_attrs(p.syntax());
@@ -1034,7 +1034,7 @@ impl<'a> Lower<'a> {
                         self.ty_err(span)
                     }
                 };
-                (ty, p.syntax().child_token(T![const]).is_some())
+                (ty, p.syntax().child_token(SyntaxKind::CONST_KW).is_some())
             }
         };
         self.typed_param(p.pat(), attrs, span, ty, has_const_keyword)
@@ -1072,7 +1072,7 @@ impl<'a> Lower<'a> {
     fn self_param(&self, sp: ra::SelfParam<'_>) -> ast::Param {
         let attrs = self.outer_attrs(sp.syntax());
         let all = self.nsp(sp.syntax());
-        if sp.syntax().child_token(T!['{']).is_some() {
+        if sp.syntax().child_token(SyntaxKind::L_CURLY).is_some() {
             self.unsupported(all, "a field view on a receiver");
         }
         let self_tok = sp.name().and_then(|n| n.syntax().first_token());
@@ -1128,7 +1128,7 @@ impl<'a> Lower<'a> {
                 .collect();
             return ast::GenericBound::Use(args, span);
         }
-        let parens = if b.syntax().child_token(T!['(']).is_some() {
+        let parens = if b.syntax().child_token(SyntaxKind::L_PAREN).is_some() {
             ast::Parens::Yes
         } else {
             ast::Parens::No
