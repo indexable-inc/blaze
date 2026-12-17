@@ -1,6 +1,6 @@
 //! Labels must follow the resolved value parameters, excluding a method receiver.
 
-use super::check::check;
+use super::check::{check, check_borrows};
 use edition::BlazeEdition;
 use blaze_typeck::DiagCode;
 
@@ -80,9 +80,6 @@ fn label_errors_come_from_the_resolved_signature() {
 
 #[test]
 fn named_calls_evaluate_in_source_order_and_borrow_by_parameter() {
-    use super::assertions::{must_ok, must_some};
-    use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
-    use blaze_ladder::refusal::SourceFile;
     let source = r#"#![feature(no_core, lang_items)]
 #![no_core]
 #![no_main]
@@ -103,28 +100,13 @@ fn moved(x: Token) { take(b: x, a: inspect(&x)); }
 fn read_first(x: Token) { consume(b: inspect(&x), a: x); }
 fn borrowed(x: Token) { hold(b: &x, a: x); }
 "#;
-    super::check::with_names(BLAZE, source, |names| {
-        let files = [SourceFile { path: "src/main.rs", text: source }];
-        let alloc = blaze_own::testing::heap().alloc();
-        let frame = must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "inference frame");
-        let mut world = must_ok(ProjectWorld::new(names, &frame, &files, alloc), "front2");
-        for (name, expected) in [
-            ("escapes", Some("E0515")),
-            ("stays", None),
-            ("moved", Some("E0382")),
-            ("read_first", None),
-            ("borrowed", Some("E0505")),
-        ] {
-            let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key));
-            let (types, borrows) = world.check_borrows(BodyRef::Free(must_some(key, name)), alloc);
-            assert!(types.is_clean() && borrows.refused.is_none(), "{name}: {types:?} {borrows:?}");
-            if let Some(code) = expected {
-                assert!(borrows.findings.iter().any(|d| d.code == code), "{name}: {borrows:?}");
-            } else {
-                assert!(borrows.is_clean(), "{name}: {borrows:?}");
-            }
-        }
-    });
+    check_borrows(BLAZE, source, &[
+        ("escapes", Some("E0515")),
+        ("stays", None),
+        ("moved", Some("E0382")),
+        ("read_first", None),
+        ("borrowed", Some("E0505")),
+    ]);
 }
 
 #[cfg(all(target_arch = "aarch64", target_pointer_width = "64", any(target_os = "macos", target_os = "linux")))]

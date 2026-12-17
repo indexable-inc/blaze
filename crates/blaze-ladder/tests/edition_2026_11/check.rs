@@ -37,3 +37,23 @@ pub(super) fn check(edition: &str, source: &str, function: &str, inspect: impl F
         inspect(&world.check(must_some(target, function), alloc));
     });
 }
+
+pub(super) fn check_borrows(edition: &str, source: &str, cases: &[(&str, Option<&str>)]) {
+    with_names(edition, source, |names| {
+        let files = [SourceFile { path: ROOT, text: source }];
+        let alloc = blaze_own::testing::heap().alloc();
+        let frame = must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "inference frame");
+        let mut world = must_ok(ProjectWorld::new(names, &frame, &files, alloc), "front2");
+        for &(name, expected) in cases {
+            let key = names.items(0).find_map(|(key, _, _)| (names.item_text(key)?.name == Some(name)).then_some(key));
+            let (types, borrows) = world.check_borrows(BodyRef::Free(must_some(key, name)), alloc);
+            assert!(types.is_clean() && types.undecided.is_empty() && borrows.refused.is_none(),
+                "{edition} {name}: {types:?} {borrows:?}");
+            if let Some(code) = expected {
+                assert!(borrows.findings.iter().any(|d| d.code == code), "{edition} {name}: {borrows:?}");
+            } else {
+                assert!(borrows.is_clean(), "{edition} {name}: {borrows:?}");
+            }
+        }
+    });
+}

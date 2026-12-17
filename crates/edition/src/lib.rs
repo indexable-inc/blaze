@@ -209,6 +209,34 @@ impl Edition {
         }
     }
 
+    /// Whether `pub fn` infers unambiguous field views, lifetimes and `Result<T, _>` error unions.
+    pub const fn allows_pub_signature_inference(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether `const N: T` and `comptime N: T` share pure compile-time evaluation.
+    pub const fn unifies_const_comptime_params(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether pattern bounds and `TargetLayout` can prove lossless integer widening.
+    pub const fn allows_pattern_widening(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
+    /// Whether parameters can declare variance with `out T`, `in T` or `inv T`.
+    pub const fn allows_explicit_variance(self) -> bool {
+        match self {
+            Self::Edition2015 | Self::Edition2018 | Self::Edition2021 | Self::Edition2024 => false,
+        }
+    }
+
     /// Decode a syntax-context discriminant. Unknown values use the default
     /// edition so they cannot enable newer syntax.
     pub fn from_u32(u32: u32) -> Edition {
@@ -552,6 +580,34 @@ impl BlazeEdition {
         }
     }
 
+    /// See [`Edition::allows_pub_signature_inference`].
+    pub const fn allows_pub_signature_inference(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// See [`Edition::unifies_const_comptime_params`].
+    pub const fn unifies_const_comptime_params(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// See [`Edition::allows_pattern_widening`].
+    pub const fn allows_pattern_widening(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
+    /// See [`Edition::allows_explicit_variance`].
+    pub const fn allows_explicit_variance(self) -> bool {
+        match self {
+            Self::Blaze2026_11 | Self::Blaze2027 => true,
+        }
+    }
+
     /// Whether functions in this edition have closed (declared) effects by default.
     pub const fn closed_effects_by_default(self) -> bool {
         match self {
@@ -816,6 +872,38 @@ impl PackageEdition {
         match self.blaze {
             Some(blaze) => blaze.forces_witness_diagnostics(),
             None => self.syntax.forces_witness_diagnostics(),
+        }
+    }
+
+    /// See [`Edition::allows_pub_signature_inference`].
+    pub const fn allows_pub_signature_inference(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_pub_signature_inference(),
+            None => self.syntax.allows_pub_signature_inference(),
+        }
+    }
+
+    /// See [`Edition::unifies_const_comptime_params`].
+    pub const fn unifies_const_comptime_params(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.unifies_const_comptime_params(),
+            None => self.syntax.unifies_const_comptime_params(),
+        }
+    }
+
+    /// See [`Edition::allows_pattern_widening`].
+    pub const fn allows_pattern_widening(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_pattern_widening(),
+            None => self.syntax.allows_pattern_widening(),
+        }
+    }
+
+    /// See [`Edition::allows_explicit_variance`].
+    pub const fn allows_explicit_variance(self) -> bool {
+        match self.blaze {
+            Some(blaze) => blaze.allows_explicit_variance(),
+            None => self.syntax.allows_explicit_variance(),
         }
     }
 
@@ -1198,6 +1286,31 @@ mod blaze_edition_tests {
             let package = PackageEdition::of_manifest(blaze.manifest())?;
             assert_eq!(blaze_policy(blaze), [true; 8], "{blaze:?}");
             assert_eq!(package_policy(package), [true; 8], "{package:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_blaze_editions_enable_signature_and_type_capabilities() -> Result<(), NoEdition> {
+        for syntax in Edition::iter() {
+            assert!(!syntax.allows_pub_signature_inference(), "{syntax:?}");
+            assert!(!syntax.unifies_const_comptime_params(), "{syntax:?}");
+            assert!(!syntax.allows_pattern_widening(), "{syntax:?}");
+            assert!(!syntax.allows_explicit_variance(), "{syntax:?}");
+        }
+        for blaze in BlazeEdition::ALL {
+            assert!(blaze.allows_pub_signature_inference(), "{blaze:?}");
+            assert!(blaze.unifies_const_comptime_params(), "{blaze:?}");
+            assert!(blaze.allows_pattern_widening(), "{blaze:?}");
+            assert!(blaze.allows_explicit_variance(), "{blaze:?}");
+        }
+        for manifest in ["2015", "2018", "2021", "2024", "blaze-2026.11", "blaze-2027"] {
+            let package = PackageEdition::of_manifest(manifest)?;
+            let enabled = package.is_blaze();
+            assert_eq!(package.allows_pub_signature_inference(), enabled, "{package:?}");
+            assert_eq!(package.unifies_const_comptime_params(), enabled, "{package:?}");
+            assert_eq!(package.allows_pattern_widening(), enabled, "{package:?}");
+            assert_eq!(package.allows_explicit_variance(), enabled, "{package:?}");
         }
         Ok(())
     }
