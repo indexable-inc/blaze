@@ -298,7 +298,7 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
 /// modules outside the body it made (the profile's "modules made for body solves": a body's
 /// chain and reads, never its crate's tree).
 pub(crate) struct BodyCells<'a> {
-    pub(crate) scopes: GuardedVec<'a, (ItemKey, Guarded<'a, ScopeBuilder<&'a str>>)>,
+    pub(crate) scopes: GuardedVec<'a, (ItemKey, Guarded<'a, ScopeBuilder<'a, &'a str>>)>,
     pub(crate) made_outside: usize,
 }
 

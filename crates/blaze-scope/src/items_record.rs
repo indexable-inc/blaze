@@ -2427,7 +2427,7 @@ fn impl_out<'n, 'x: 'n, H: buckets::HeadNames>(heads: &H, krate: CrateItemKey, e
             // (a reader trims each segment). Measured 2026-11-16 (front2_records, 70 crates):
             // 8,774 of 28,719 impls had their trait unread here and were filed from their
             // header's text.
-            if plain_path(path) || crate::task::parse_path(path, krate, alloc).map(|parsed| guard(parsed, alloc)).is_some() {
+            if plain_path(path) || crate::task::parse_path(path, krate, alloc).is_some() {
                 (path, HAS_TRAIT | if bare { BARE } else { 0 })
             } else {
                 ("", HAS_TRAIT | TRAIT_UNREAD)

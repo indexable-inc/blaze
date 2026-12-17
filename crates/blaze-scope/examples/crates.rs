@@ -247,7 +247,7 @@ type Target = blaze_scope::task::Target<'static>;
 // ---------------------------------------------------------------------------------------------
 // Paths.
 
-fn show_path(path: &Path<N>) -> String {
+fn show_path(path: &Path<'_, N>) -> String {
     let start = match path.kind {
         PathKind::Plain => String::new(),
         PathKind::Crate => "crate::".to_string(),
@@ -914,7 +914,7 @@ fn note_text(c: &CrateNames<'static>, note: &NamesNote<'static>) -> (String, Str
 /// The counts of a finished crate; `std_absent`: it uses Rust's std, which the graph lacks.
 fn count(c: &CrateNames<'static>, std_absent: bool) -> Counts {
     let mut n = Counts { modules: c.tree.modules.len() + c.made.len(), ..Counts::default() };
-    let mut tally = |d: &DeclsBuilder<N>| {
+    let mut tally = |d: &DeclsBuilder<'_, N>| {
         n.decls += d.items.len() + d.mods.len() + d.extern_crates.len() + d.macro_rules.len();
         n.imports += d.uses.len();
         n.macro_paths += d.calls.len();

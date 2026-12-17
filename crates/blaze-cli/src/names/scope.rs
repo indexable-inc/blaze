@@ -1404,7 +1404,7 @@ fn item_path<'n, 'a: 'n>(names: &'n blaze_scope::resolve::CrateNames<'a>, def: b
     if def.kind == blaze_surface::DefKind::Module {
         return Some((names.path_of(def.key)?, ""));
     }
-    let declares = |decls: &blaze_surface::DeclsBuilder<&'a str>| -> Option<&'a str> {
+    let declares = |decls: &blaze_surface::DeclsBuilder<'_, &'a str>| -> Option<&'a str> {
         decls.items.iter().find(|item| item.def.key == def.key).map(|item| item.name)
             .or_else(|| decls.macro_rules.iter().find(|m| m.def == def.key).map(|m| m.name))
     };
@@ -1429,7 +1429,7 @@ fn item_path<'n, 'a: 'n>(names: &'n blaze_scope::resolve::CrateNames<'a>, def: b
 /// The module whose text, or whose call's expansion, holds macro call `call` (expansions
 /// nest at most [`blaze_scope::MAX_EXPANSIONS`] deep: the walk is bounded by it, rule 18).
 fn call_module<'a>(names: &blaze_scope::resolve::CrateNames<'a>, mut call: blaze_id::ItemKey) -> Option<blaze_id::ItemKey> {
-    let holds = |decls: &blaze_surface::DeclsBuilder<&'a str>, call: blaze_id::ItemKey| decls.calls.iter().any(|c| c.call == call);
+    let holds = |decls: &blaze_surface::DeclsBuilder<'_, &'a str>, call: blaze_id::ItemKey| decls.calls.iter().any(|c| c.call == call);
     for _ in 0..blaze_scope::MAX_EXPANSIONS {
         if let Some((module, _)) = names.decls.iter().find(|(_, (_, decls))| holds(decls.as_ref(), call)) {
             return Some(*module);

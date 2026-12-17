@@ -78,7 +78,7 @@ pub struct BlockRow<'a> {
     /// then the names its `extern crate`s bind.
     pub declared: GuardedVec<'a, (Namespace, &'a str, Def)>,
     /// Its whole scope, as the cell core wrote it.
-    pub scope: Guarded<'a, ScopeBuilder<&'a str>>,
+    pub scope: Guarded<'a, ScopeBuilder<'a, &'a str>>,
 }
 
 /// One `impl` written anywhere in the body (a block's, or in a module a block's call wrote).
@@ -581,7 +581,7 @@ impl<'a> BodyScope<'a> {
     }
 
     /// The scope of block `module`; `None` when it is no block of this body.
-    pub fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<&'a str>> {
+    pub fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<'a, &'a str>> {
         let i = self.blocks.binary_search_by_key(&module, |b| b.module).ok()?;
         self.blocks.get(i).map(|b| &b.scope.0)
     }

@@ -572,7 +572,7 @@ fn format_scope_error(
     out: &mut Text<'_>,
     c: &CrateNames<'_>,
     module: ItemKey,
-    error: &ScopeError<&str, blaze_surface::Path<&str>>,
+    error: &ScopeError<&str, blaze_surface::Path<'_, &str>>,
 ) -> core::fmt::Result {
     let site = match error {
         ScopeError::Import { site, .. } | ScopeError::WiderReexport { site, .. } => Some(Site::Import(*site)),

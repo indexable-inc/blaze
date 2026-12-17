@@ -96,7 +96,7 @@ pub use crate::crate_graph::{
     GRAPH_SCHEMA, GraphError, MAX_CRATES, MAX_EXTERN_NAME, Members, build_crate_graph,
 };
 pub use crate::crate_root::{
-    CrateRootBuilder, CrateRootHead, CrateRootView, DEFAULT_RECURSION_LIMIT, Dep, MacroUseCrate,
+    CrateRootBuilder, CrateRootHead, CrateRootView, DEFAULT_RECURSION_LIMIT, Dep, MacroUseCrate, MacroUsePrelude,
 };
 pub use crate::error::{BuildError, NotBuilt, SurfaceError};
 pub use crate::file_items::{
@@ -139,7 +139,7 @@ pub use crate::module_scope::{
     Unresolved, UseSite, globs_digest, textual_digest, GLOBS_DOMAIN, TEXTUAL_DOMAIN,
 };
 pub use crate::names::{ModuleFile, ModuleFileView, TextualEntry, TextualEntryView};
-pub use crate::path::{ExternTarget, MacroUse, NameListView, Path, PathKind, PathView, Rename, UseForm};
+pub use crate::path::{ExternTarget, MacroUse, NameList, NameListView, Path, PathKind, PathView, Rename, UseForm};
 pub use crate::proof::HasText;
 pub use crate::shape::{
     FloatWidth, IntWidth, Mutability, SelfShape, Shape, ShapeError, UintWidth,

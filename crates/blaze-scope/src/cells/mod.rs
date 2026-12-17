@@ -1986,7 +1986,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 self.outer.macro_use = !r.macro_use.is_empty();
                 let alloc = self.alloc;
                 for (idx, entry) in r.macro_use.iter().enumerate() {
-                    let only = entry.only.as_ref().map(|names| GuardedVec::from_slice_in(names, alloc));
+                    let only = entry.only.map(|names| GuardedVec::from_slice_in(names, alloc));
                     self.macro_use.push(MacroUseSlot {
                         root: entry.root,
                         only,
@@ -2050,7 +2050,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// Adds one fragment of module `m` (its text, or the expansion of the call at `up`): its
     /// entries, imports, `macro_rules!` and calls. Its child modules are made already.
-    fn read_fragment(&mut self, m: ModId, d: &DeclsBuilder<N>, up: Option<(FragId, u32)>) -> Result<FragId, CellError> {
+    fn read_fragment(&mut self, m: ModId, d: &DeclsBuilder<'_, N>, up: Option<(FragId, u32)>) -> Result<FragId, CellError> {
         let alloc = self.alloc;
         let module = self.modules[idx(m)].key;
         let limit = |method: &'static str| CellError::Facts {
@@ -2367,7 +2367,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         &mut self,
         target: ExternTarget<N>,
         rename: Rename<N>,
-        restriction: &crate::WrittenVis<crate::Path<N>>,
+        restriction: &crate::WrittenVis<crate::Path<'_, N>>,
         macro_use: blaze_surface::MacroUse<&[N]>,
         pos: u32,
         at: vis::VisAt,
@@ -6112,15 +6112,15 @@ mod textual_transparency_tests {
             self.world.module_with_origin(module)
         }
 
-        fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<N>) -> R) -> Result<R, SurfaceError> {
+        fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<'_, N>) -> R) -> Result<R, SurfaceError> {
             self.world.with_decls(module, f)
         }
 
-        fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<N>) -> R) -> Result<R, SurfaceError> {
+        fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<'_, N>) -> R) -> Result<R, SurfaceError> {
             self.world.with_crate_root(krate, f)
         }
 
-        fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&ExpandedDecls<N>>) -> R) -> Result<R, SurfaceError> {
+        fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&ExpandedDecls<'_, N>>) -> R) -> Result<R, SurfaceError> {
             self.world.with_expansion(call, f)
         }
 

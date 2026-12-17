@@ -31,7 +31,7 @@ use blaze_own::{Alloc, Bump, Int};
 use blaze_surface::{
     AttrKind, BuiltinAttr, BuiltinDerive, CallRole, CallShape, ChildModDecl, CrateRootBuilder, CrateRootHead, DeclaredItem,
     DeclsBuilder, Def, DefKind, Dep, Edition, ExternCrateDecl, ExternTarget, Item, ItemDetail, ItemIndex, ItemKind,
-    MacroCallDecl, MacroRulesDecl, MacroShapes, MacroUse, MacroUseCrate, Namespace, Path, PathKind, ProcKind, Range,
+    MacroCallDecl, MacroRulesDecl, MacroShapes, MacroUse, NameList, Namespace, Path, PathKind, ProcKind, Range,
     Rename, UseDecl, UseForm, WrittenVis,
 };
 
@@ -39,7 +39,7 @@ use blaze_surface::builtin_attrs::{BUILTIN_ATTRS, PRELUDE_ATTR_MACROS, read_by_t
 use blaze_surface::tool_attrs::TOOLS;
 
 use crate::blocks::ModuleOrigin;
-use crate::guarded::{Guarded, GuardedString, GuardedVec, dedup_sorted, guard};
+use crate::guarded::{Guarded, GuardedString, GuardedVec, guard};
 
 use super::Variant;
 use super::attr_value::{AttrCall, AttrValueRefusal, attr_string, read_call};
@@ -1867,19 +1867,17 @@ fn path_tokens<'t, 'a>(text: &'t str) -> Option<Guarded<'a, Vec<PTok<'t>>>> usin
 
 /// The path of `segments` as written (`abs` for a leading `::`) in the crate `krate`, its first
 /// segment written by no expansion ([`to_path_marked`] with no mark).
-pub fn to_path<'t>(abs: bool, segments: &[&'t str], krate: CrateItemKey, alloc: Alloc<'_>) -> Path<&'t str> {
+pub fn to_path<'t, 'a>(abs: bool, segments: &[&'t str], krate: CrateItemKey, alloc: Alloc<'a>) -> Path<'a, &'t str> {
     to_path_marked(abs, segments, None, krate, alloc)
 }
 
 /// The path of `segments` as written in the crate `krate`; `first_mark` is the mark of its first
 /// segment's token in an expansion's text (token-mark-2): a `$crate` or `crate` root is read by it
 /// through the one resolver, [`crate::crate_roots::root_by_mark`].
-pub fn to_path_marked<'t>(abs: bool, segments: &[&'t str], first_mark: Option<blaze_expand::origin_column::TextMark>, krate: CrateItemKey, alloc: Alloc<'_>) -> Path<&'t str> {
+pub fn to_path_marked<'t, 'a>(abs: bool, segments: &[&'t str], first_mark: Option<blaze_expand::origin_column::TextMark>, krate: CrateItemKey, alloc: Alloc<'a>) -> Path<'a, &'t str> {
     let (kind, taken) = to_path_head(abs, segments, first_mark, krate);
     let rest = segments.iter().skip(taken);
-    let mut path = with alloc = alloc { Vec::with_capacity(rest.len()) };
-    with alloc = alloc { path.extend_from_iter(rest.copied()); }
-    Path { kind, segments: path }
+    with alloc = alloc { Path::from_segments(kind, rest.copied()) }
 }
 
 /// The kind of the path of `segments` as written in the crate `krate`, and how many of its
@@ -1943,43 +1941,43 @@ pub fn to_fn_macro_path_head(
 }
 
 /// A simple path (`a::b`, `crate::a`, `$crate::a`, `::a`); `None` for anything else.
-pub fn parse_path<'t>(text: &'t str, krate: CrateItemKey, alloc: Alloc<'_>) -> Option<Path<&'t str>> {
+pub fn parse_path<'t, 'a>(text: &'t str, krate: CrateItemKey, alloc: Alloc<'a>) -> Option<Path<'a, &'t str>> {
     parse_path_marked(text, krate, &|_| None, alloc)
 }
 
 /// [`parse_path`] in an expansion's text: `mark_of` gives a segment's token's mark, read for the
 /// first segment ([`to_path_marked`]).
-pub fn parse_path_marked<'t>(
+pub fn parse_path_marked<'t, 'a>(
     text: &'t str,
     krate: CrateItemKey,
     mark_of: &dyn Fn(&'t str) -> Option<blaze_expand::origin_column::TextMark>,
-    alloc: Alloc<'_>,
-) -> Option<Path<&'t str>> {
+    alloc: Alloc<'a>,
+) -> Option<Path<'a, &'t str>> {
     parse_path_marked_in(text, krate, mark_of, alloc, alloc)
 }
 
 /// [`parse_path_marked`] keeping the temporary segment buffer in `scratch` and only writing the
 /// final [`Path`] into `alloc`.
-fn parse_path_marked_in<'t>(
+fn parse_path_marked_in<'t, 'a>(
     text: &'t str,
     krate: CrateItemKey,
     mark_of: &dyn Fn(&'t str) -> Option<blaze_expand::origin_column::TextMark>,
     scratch: Alloc<'_>,
-    alloc: Alloc<'_>,
-) -> Option<Path<&'t str>> {
+    alloc: Alloc<'a>,
+) -> Option<Path<'a, &'t str>> {
     parse_path_marked_with(text, krate, mark_of, false, scratch, alloc)
 }
 
 /// Like [`parse_path_marked_in`], applying `#[macro_export(local_inner_macros)]` token hygiene
 /// when `fn_macro` is true (function-like macro calls only).
-fn parse_path_marked_with<'t>(
+fn parse_path_marked_with<'t, 'a>(
     text: &'t str,
     krate: CrateItemKey,
     mark_of: &dyn Fn(&'t str) -> Option<blaze_expand::origin_column::TextMark>,
     fn_macro: bool,
     scratch: Alloc<'_>,
-    alloc: Alloc<'_>,
-) -> Option<Path<&'t str>> {
+    alloc: Alloc<'a>,
+) -> Option<Path<'a, &'t str>> {
     let mut tokens = (PLex { text, at: 0 }).peekable();
     let mut abs = false;
     let mut segments = GuardedVec::new_in(scratch);
@@ -2005,7 +2003,7 @@ fn parse_path_marked_with<'t>(
         false => to_path_head(abs, &segments, first_mark, krate),
     };
     let rest = segments.get(taken..)?;
-    Some(Path { kind, segments: with alloc = alloc { Vec::from_slice(rest) } })
+    Some(with alloc = alloc { Path::from_segments(kind, rest.iter().copied()) })
 }
 
 /// One leaf of a `use` tree.
@@ -3061,7 +3059,7 @@ pub struct MacroUseImport<'t, 'a> {
 /// One fragment lowered: a module's own text, or one call's expansion.
 #[derive(Debug)]
 pub struct Lowered<'t, 'a, 's> {
-    pub decls: Guarded<'a, DeclsBuilder<&'t str>>,
+    pub decls: Guarded<'a, DeclsBuilder<'a, &'t str>>,
     pub macros: GuardedVec<'s, (ItemKey, MacroSrc<'t>)>,
     pub calls: GuardedVec<'s, (ItemKey, CallSrc<'t>)>,
     pub enums: GuardedVec<'s, (ItemKey, GuardedVec<'a, Variant<&'t str>>)>,
@@ -3611,7 +3609,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         self.failed_import(to_path_marked(leaf.abs, &leaf.segments, mark, self.krate, self.alloc), at);
     }
 
-    fn failed_import(&mut self, mut path: Path<&'t str>, at: u32) {
+    fn failed_import(&mut self, mut path: Path<'a, &'t str>, at: u32) {
         let pos = self.next_pos();
         with alloc = self.alloc {
             path.segments.push("*");
@@ -3724,7 +3722,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         self.marks.and_then(|marks| marks.mark_of(segment).ok().flatten())
     }
 
-    fn vis(&self, item: &Item) -> WrittenVis<Path<&'t str>> {
+    fn vis(&self, item: &Item) -> WrittenVis<Path<'a, &'t str>> {
         let path = |r| {
             let text = item.text(self.text, r);
             match parse_path_marked_in(text, self.krate, &|s| self.mark_of(s), self.scratch, self.alloc) {
@@ -3743,7 +3741,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         }
     }
 
-    fn declare(&mut self, name: &'t str, ns: Namespace, key: ItemKey, kind: DefKind, vis: WrittenVis<Path<&'t str>>) {
+    fn declare(&mut self, name: &'t str, ns: Namespace, key: ItemKey, kind: DefKind, vis: WrittenVis<Path<'a, &'t str>>) {
         with alloc = self.alloc { self.out.decls.0.items.push(DeclaredItem { name, ns, def: Def { key, kind }, vis }); }
     }
 
@@ -3773,7 +3771,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             self.note(LowerNoteKind::ItemNotRead, item.range.start, "item outside fragment text");
             return false;
         };
-        let attrs = self.attrs(item);
+        let mut attrs = self.attrs(item);
         if attrs.cfg_version_gated {
             self.note(LowerNoteKind::UnstableCfgVersion, item.range.start, "cfg(version(..))");
         }
@@ -4103,10 +4101,10 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 } else if attrs.macro_use_all {
                     MacroUse::All
                 } else {
-                    let mut names = with alloc = self.alloc { Vec::from_slice(&attrs.macro_use_names) };
+                    let names = &mut attrs.macro_use_names;
                     names.sort_unstable();
-                    dedup_sorted(&mut names);
-                    MacroUse::Only(names)
+                    names.dedup();
+                    MacroUse::Only(NameList::from_iter_in(names.iter().copied(), self.alloc))
                 };
                 if let ExternTarget::Dep(written) = target {
                     match &macro_use {
@@ -4440,7 +4438,7 @@ pub struct RootInput<'r, 't, 'a> {
     /// The root's `#[prelude_import]`.
     pub prelude_import: Option<&'r PreludeImport<'t, 'a>>,
     /// The root's `extern crate` items (the injected one included).
-    pub extern_crates: &'r [ExternCrateDecl<&'t str, Path<&'t str>, Vec<&'t str>>],
+    pub extern_crates: &'r [ExternCrateDecl<&'t str, Path<'a, &'t str>, NameList<'a, &'t str>>],
     /// The root's `#[macro_use] extern crate` items, in order.
     pub macro_use: &'r [MacroUseImport<'t, 'a>],
     /// Every `#[macro_export]` `macro_rules!` of the crate's text, in module order.
@@ -4491,7 +4489,7 @@ pub fn crate_root<'t, 'a>(
     plan: &RootPlan<'t, '_>,
     notes: &mut GuardedVec<'_, RootNote<'t, 'a>>,
     alloc: Alloc<'a>,
-) -> CrateRootBuilder<&'t str> {
+) -> CrateRootBuilder<'a, &'t str> {
     let attrs = input.attrs;
     let tree = input.tree;
     let root = tree.modules.first().map_or_else(|| root_key(input.krate), |module| module.key);
@@ -4549,7 +4547,7 @@ pub fn crate_root<'t, 'a>(
         prelude,
     };
     with alloc = alloc {
-        let mut cr = CrateRootBuilder::new(head);
+        let mut cr = CrateRootBuilder::new(head, alloc);
         // The root's language features plus any edition defaults (deduplicated; the record sorts them).
         cr.features.extend_from_slice(&attrs.features);
         for &feat in input.default_features {
@@ -4597,14 +4595,14 @@ pub fn crate_root<'t, 'a>(
         // The `#[macro_use]` prelude: the injected crate's, then the root's `#[macro_use] extern
         // crate` items in order.
         if let Some(injected) = plan.macro_use {
-            cr.macro_use.push(MacroUseCrate::all(injected));
+            cr.macro_use.push_all(injected);
         }
         for entry in input.macro_use {
             match plan.deps.iter().find(|d| d.name == entry.name) {
-                Some(d) => {
-                    let only = entry.only.as_ref().map(|names| Vec::from_slice(names));
-                    cr.macro_use.push(MacroUseCrate { root: d.root, only });
-                }
+                Some(d) => match &entry.only {
+                    Some(names) => cr.macro_use.push_only(d.root, names.iter().copied()),
+                    None => cr.macro_use.push_all(d.root),
+                },
                 None => notes.push(RootNote::MacroUseNotInGraph { name: entry.name }),
             }
         }
@@ -4686,8 +4684,7 @@ mod tests {
         path.push_str("X");
         let limit = &path["super::".len()..];
         assert!(use_leaves(limit, alloc).is_some());
-        let parsed = super::guard(super::parse_path(limit, krate, alloc).expect("255 steps"), alloc);
-        assert_eq!(parsed.0.kind, super::PathKind::Super(255));
+        assert_eq!(super::parse_path(limit, krate, alloc).map(|path| path.kind), Some(super::PathKind::Super(255)));
         assert!(use_leaves(&path, alloc).is_none());
         assert!(super::parse_path(&path, krate, alloc).is_none());
     }

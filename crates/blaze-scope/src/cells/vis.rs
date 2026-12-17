@@ -53,7 +53,7 @@ enum VisOf {
 }
 
 /// The written path of a visibility, for its error: `super` alone for `pub(super)`.
-fn written_path<'v, N>(v: &'v WrittenVis<Path<N>>) -> (PathKind, &'v [N]) {
+fn written_path<'v, N>(v: &'v WrittenVis<Path<'_, N>>) -> (PathKind, &'v [N]) {
     match v {
         WrittenVis::In(p) | WrittenVis::WithoutIn(p) => (p.kind, &p.segments[..]),
         WrittenVis::Super => (PathKind::Super(1), &[]),
@@ -76,7 +76,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// The walk of `v` down module `m`'s own chain by the modules' names (Reference
     /// `vis.scoped.in`): it reads no entries.
-    fn walk_written(&self, m: ModId, v: &WrittenVis<Path<N>>) -> VisOf {
+    fn walk_written(&self, m: ModId, v: &WrittenVis<Path<'_, N>>) -> VisOf {
         let at = match v {
             WrittenVis::Pub => return VisOf::Known(Visibility::Public),
             WrittenVis::Crate => return VisOf::Known(Visibility::Crate(self.krate)),
@@ -119,7 +119,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         VisOf::Known(self.vis_at(at))
     }
 
-    fn record_bad(&mut self, at: VisAt, v: &WrittenVis<Path<N>>) {
+    fn record_bad(&mut self, at: VisAt, v: &WrittenVis<Path<'_, N>>) {
         let (kind, segments) = written_path(v);
         let segments = GuardedVec::from_slice_in(segments, self.alloc);
         self.bad_vis.push(BadVisAt { at, kind, segments });
@@ -133,7 +133,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         ns: Namespace,
         name: N,
         def: Def,
-        v: &WrittenVis<Path<N>>,
+        v: &WrittenVis<Path<'_, N>>,
         fid: FragId,
         ord: (u8, u32),
     ) -> Result<(), CellError> {
@@ -142,7 +142,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         self.add_explicit(m, ns, name, (def, vis, Origin::Declared, fid))
     }
 
-    pub(super) fn written_vis(&mut self, at: VisAt, v: &WrittenVis<Path<N>>) -> Visibility {
+    pub(super) fn written_vis(&mut self, at: VisAt, v: &WrittenVis<Path<'_, N>>) -> Visibility {
         let m = at.module;
         match self.walk_written(m, v) {
             VisOf::Known(vis) => vis,
@@ -160,7 +160,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         &self,
         bad_vis: &[usize],
         call_of: &[Option<ItemKey>],
-        out: &mut ScopeBuilder<N>,
+        out: &mut ScopeBuilder<'o, N>,
     ) using alloc: Alloc<'o> {
         let mut storage = guard(Vec::<(Option<ItemKey>, (u8, u32), PathKind, &[N])>::new(), alloc);
         let found = &mut storage.0;
@@ -171,7 +171,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // (call, place) is one declaration's own: no two rows share it.
         found.as_mut_slice().sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
         for &(_, _, kind, segments) in found.as_slice() {
-            out.errors.push(ScopeError::RestrictedNotAncestor { path: Path { kind, segments: Vec::from_slice(segments) } });
+            out.errors.push(ScopeError::RestrictedNotAncestor { path: Path::from_segments(kind, segments.iter().copied()) });
         }
     }
 }

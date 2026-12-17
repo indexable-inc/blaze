@@ -61,42 +61,83 @@ pub struct Dep<N> {
 // SAFETY: keys, and a name that is `Portable` when `N` is.
 unsafe impl<N: Portable> Portable for Dep<N> {}
 
-/// One crate in the `#[macro_use]` prelude: its root module and an optional allowlist of macro
-/// names (`None` = bare `#[macro_use]`, every exported macro; `Some(names)` =
-/// `#[macro_use(name1, name2, ...)]`).
-#[blaze::linear]
-#[derive(PartialEq, Eq, Debug)]
-pub struct MacroUseCrate<N> {
+/// One source-ordered macro import. A bare import admits every name.
+/// An explicitly empty allowlist admits none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MacroUseCrate<'a, N> {
     pub root: ItemKey,
-    pub only: Option<Vec<N>>,
+    pub only: Option<&'a [N]>,
 }
 
-impl<N> DropWith<Alloc<'_>> for MacroUseCrate<N> {
-    fn drop_with(self, alloc: Alloc<'_>) {
-        if let Some(only) = self.only {
-            only.drop_with(alloc);
+/// The prelude can outlive the solve that produced it. Keep one grant for
+/// both private columns and store allowlists as ranges, never owned vectors.
+#[derive(Debug)]
+pub struct MacroUsePrelude<'a, N> {
+    entries: Vec<(ItemKey, Option<core::ops::Range<usize>>)>,
+    names: Vec<N>,
+    alloc: Alloc<'a>,
+}
+
+impl<N: PartialEq> PartialEq for MacroUsePrelude<'_, N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl<N> Drop for MacroUsePrelude<'_, N> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.entries.clear_and_free();
+            self.names.clear_and_free();
         }
     }
 }
 
-impl<N> MacroUseCrate<N> {
-    /// Bare `#[macro_use]`: every exported macro of `root`.
-    pub fn all(root: ItemKey) -> MacroUseCrate<N> {
-        MacroUseCrate { root, only: None }
+impl<'a, N> MacroUsePrelude<'a, N> {
+    pub fn new(alloc: Alloc<'a>) -> Self {
+        Self { entries: Vec::new(), names: Vec::new(), alloc }
     }
 
-    /// Selective `#[macro_use(names..)]`: only the named exported macros of `root`.
-    pub fn only(root: ItemKey, names: impl IntoIterator<Item = N>) -> MacroUseCrate<N> using alloc: Alloc<'_> {
-        let mut only = LinearGuard::new(Vec::new(), |only: Vec<N>| only.drop_with(alloc));
-        only.extend_from_iter(names);
-        MacroUseCrate { root, only: Some(LinearGuard::dismiss(only)) }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn push_all(&mut self, root: ItemKey) {
+        with alloc = self.alloc { self.entries.push((root, None)); }
+    }
+
+    pub fn push_only(&mut self, root: ItemKey, names: impl IntoIterator<Item = N>) {
+        let start = self.names.len();
+        with alloc = self.alloc {
+            self.names.extend_from_iter(names);
+            self.entries.push((root, Some(start..self.names.len())));
+        }
+    }
+
+    fn entry(&self, row: &(ItemKey, Option<core::ops::Range<usize>>)) -> MacroUseCrate<'_, N> {
+        // Only push_only records ranges. Both endpoints are lengths of
+        // this append-only column, with start <= end <= its current length.
+        let only = row.1.as_ref().map(|range| self.names.split_at(range.end).0.split_at(range.start).1);
+        MacroUseCrate { root: row.0, only }
+    }
+
+    pub fn get(&self, index: usize) -> Option<MacroUseCrate<'_, N>> {
+        self.entries.get(index).map(|row| self.entry(row))
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = MacroUseCrate<'_, N>> {
+        self.entries.iter().map(move |row| self.entry(row))
     }
 }
 
-impl<N: AsRef<str>> MacroUseCrate<N> {
+impl<N: AsRef<str>> MacroUseCrate<'_, N> {
     /// Whether this entry admits the macro `name` (under Rust's Unicode canonical equivalence).
     pub fn allows(&self, name: &str) -> bool {
-        match &self.only {
+        match self.only {
             None => true,
             Some(names) => names.iter().any(|n| blaze_unicode::eq_canonical(n.as_ref(), name)),
         }
@@ -106,11 +147,11 @@ impl<N: AsRef<str>> MacroUseCrate<N> {
 /// One crate's root record as a working form. [`CrateRootBuilder::write`] writes it as a
 /// [`CrateRoot`] record and [`CrateRootBuilder::from`] reads it back, equal when its lists were
 /// sorted as the record sorts them.
-/// Grow and release every field with the same live allocator, including each
-/// `MacroUseCrate::only` vector supplied by a caller.
+/// Grow and release the plain columns with one live allocator. The macro
+/// prelude retains its own grant across moves and replacement.
 #[blaze::linear]
 #[derive(PartialEq, Debug)]
-pub struct CrateRootBuilder<N> {
+pub struct CrateRootBuilder<'alloc, N> {
     pub head: CrateRootHead,
     /// The extern prelude, sorted by name: the `--extern` crates and the root's `extern crate`
     /// items (`extern crate self as name` too), each to its root module.
@@ -119,7 +160,7 @@ pub struct CrateRootBuilder<N> {
     pub deps: Vec<Dep<N>>,
     /// The crates under `#[macro_use] extern crate` (std's or core's injected one included),
     /// each with its optional allowlist, in expanded source order.
-    pub macro_use: Vec<MacroUseCrate<N>>,
+    pub macro_use: MacroUsePrelude<'alloc, N>,
     /// The crate's `#[macro_export]` `macro_rules!` written in source (not macro-expanded),
     /// sorted by name: they are bindings of the root's scope, each with its call shapes.
     pub macro_exports: Vec<(N, ItemKey, MacroShapes)>,
@@ -135,11 +176,11 @@ pub struct CrateRootBuilder<N> {
     pub features: Vec<N>,
 }
 
-impl<N> DropWith<Alloc<'_>> for CrateRootBuilder<N> {
+impl<N> DropWith<Alloc<'_>> for CrateRootBuilder<'_, N> {
     fn drop_with(self, alloc: Alloc<'_>) {
         self.extern_prelude.drop_with(alloc);
         self.deps.drop_with(alloc);
-        self.macro_use.drop_with_each(alloc, alloc);
+        drop(self.macro_use);
         self.macro_exports.drop_with(alloc);
         self.tools.drop_with(alloc);
         self.builtin_attrs.drop_with(alloc);
@@ -147,14 +188,14 @@ impl<N> DropWith<Alloc<'_>> for CrateRootBuilder<N> {
     }
 }
 
-impl<N> CrateRootBuilder<N> {
+impl<'alloc, N> CrateRootBuilder<'alloc, N> {
     /// A crate of `head` with empty lists.
-    pub fn new(head: CrateRootHead) -> CrateRootBuilder<N> {
+    pub fn new(head: CrateRootHead, alloc: Alloc<'alloc>) -> Self {
         CrateRootBuilder {
             head,
             extern_prelude: Vec::new(),
             deps: Vec::new(),
-            macro_use: Vec::new(),
+            macro_use: MacroUsePrelude::new(alloc),
             macro_exports: Vec::new(),
             tools: Vec::new(),
             builtin_attrs: Vec::new(),
@@ -262,7 +303,7 @@ fn sorted_order<'id, T>(
     Ok(())
 }
 
-impl<N: AsRef<str>> CrateRootBuilder<N> {
+impl<N: AsRef<str>> CrateRootBuilder<'_, N> {
     /// The [`CrateRoot`] record of this crate, in `alloc`. Two names of the extern prelude or
     /// of the dependencies that name different crates are refused; an exact repeat is kept once.
     pub fn write<'b>(&self, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, BuildError> {
@@ -307,7 +348,7 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
         let mut macro_use = scoped_vec(cx, self.macro_use.len());
         let mut macro_use_names = scoped_vec(cx, 0);
         for entry in self.macro_use.iter() {
-            match &entry.only {
+            match entry.only {
                 None => macro_use.push(cx, MacroUseRow {
                     root: entry.root.0,
                     names: Range::new(0, 0),
@@ -369,17 +410,19 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
     }
 }
 
-impl<'a> CrateRootBuilder<&'a str> {
+impl<'alloc, 'a> CrateRootBuilder<'alloc, &'a str> {
     /// The working form of a [`CrateRoot`] record, its names borrowed from the record, in
     /// `alloc`.
-    pub fn from(view: &CrateRootView<'a>) -> CrateRootBuilder<&'a str> using alloc: Alloc<'_> {
-        let mut out = LinearGuard::new(CrateRootBuilder::new(view.head()), |builder| builder.drop_with(alloc));
+    pub fn from(view: &CrateRootView<'a>) -> Self using alloc: Alloc<'alloc> {
+        let mut out = LinearGuard::new(CrateRootBuilder::new(view.head(), alloc), |builder| builder.drop_with(alloc));
         out.extern_prelude.extend_from_iter(view.externs());
         out.deps.extend_from_iter(view.deps());
-        out.macro_use.extend_from_iter(view.macro_use_entries().map(|(root, only)| match only {
-            Some(list) => with alloc = alloc { MacroUseCrate::only(root, list.iter()) },
-            None => MacroUseCrate::all(root),
-        }));
+        for (root, only) in view.macro_use_entries() {
+            match only {
+                Some(list) => out.macro_use.push_only(root, list.iter()),
+                None => out.macro_use.push_all(root),
+            }
+        }
         out.macro_exports.extend_from_iter(view.macro_exports());
         out.tools.extend_from_iter(view.tools());
         out.builtin_attrs.extend_from_iter(view.builtin_attrs());

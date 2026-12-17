@@ -72,7 +72,7 @@ pub struct LazyDep<'a> {
     /// The modules of the crate's tree record, sorted ([`Held::modules`]).
     modules: &'a [ItemKey],
     /// Each solved group's members' scopes, read from the group's record.
-    scopes: &'a HashMap<ItemKey, &'a ScopeBuilder<&'a str>, Alloc<'a>>,
+    scopes: &'a HashMap<ItemKey, &'a ScopeBuilder<'a, &'a str>, Alloc<'a>>,
     wants: &'a (dyn WantSink + 'a),
 }
 
@@ -99,7 +99,7 @@ impl<'a> LazyDep<'a> {
         is_module_of(self.modules, self.solves, key)
     }
 
-    pub(crate) fn scope(&self, module: ItemKey) -> Option<&'a ScopeBuilder<&'a str>> {
+    pub(crate) fn scope(&self, module: ItemKey) -> Option<&'a ScopeBuilder<'a, &'a str>> {
         if let Some(&s) = self.scopes.get(&module) {
             return Some(s);
         }
@@ -140,7 +140,7 @@ struct Held<'a> {
     edition: Edition,
     proc_key: Option<CrateItemKey>,
     solves: GuardedVec<'a, &'a CrateNames<'a>>,
-    scopes: HashMap<ItemKey, &'a ScopeBuilder<&'a str>, Alloc<'a>>,
+    scopes: HashMap<ItemKey, &'a ScopeBuilder<'a, &'a str>, Alloc<'a>>,
     /// The groups of the crate's [`Demanded`] whose scopes are in `scopes`.
     groups_held: usize,
     /// The crate's module tree record, from its walk (or a solve that walked again): handed
@@ -404,7 +404,7 @@ impl<'a, S: SourceTexts<'a>> Ctx<'_, 'a, S> {
                 let solves: &'a [&'a CrateNames<'a>] = bump.alloc_slice_copy(&h.solves[..]);
                 let mut scopes = HashMap::new_in(alloc);
                 scopes.extend(h.scopes.iter().map(|(&m, &s)| (m, s)));
-                let scopes: &'a HashMap<ItemKey, &'a ScopeBuilder<&'a str>, Alloc<'a>> = bump.alloc_val(scopes);
+                let scopes: &'a HashMap<ItemKey, &'a ScopeBuilder<'a, &'a str>, Alloc<'a>> = bump.alloc_val(scopes);
                 let root = crate::task::root_key(h.key);
                 let l = LazyDep { name: h.name, key: h.key, root, edition: h.edition, proc_key: h.proc_key, krate, solves, modules: h.modules, scopes, wants: sink };
                 Some(Dep::Lazy(bump.alloc_val(l)))

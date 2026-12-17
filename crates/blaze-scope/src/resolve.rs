@@ -43,7 +43,7 @@ use blaze_hash::cap::{Map, Set};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::blaze_int::idx as u32_to_usize;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Arena, Bump, LinearGuard, replace_linear};
+use blaze_own::{Alloc, Arena, Bump, LinearGuard};
 pub use blaze_own::found::{Found, Unread};
 use blaze_surface::{
     Binding, BindingState, BuildError, BuiltinFn, CallShape, CrateRootBuilder, CrateRootView,
@@ -577,7 +577,7 @@ impl<'a> Tables<'a> {
 pub struct MadeModule<'a> {
     pub origin: ModuleOrigin,
     pub info: ModuleInfo<&'a str>,
-    pub decls: Guarded<'a, DeclsBuilder<&'a str>>,
+    pub decls: Guarded<'a, DeclsBuilder<'a, &'a str>>,
     /// Inherited when a module is made, before the final chains are packed.
     in_body: bool,
     pub path: &'a str,
@@ -638,7 +638,7 @@ pub struct ExpansionRefusal<'a> {
 pub struct Expansion<'a> {
     /// `None` when the call wrote no declarations (a refused call, a block module's outer shell,
     /// a derive of a cfg-off item, a statement call that declares nothing).
-    decls: Option<&'a DeclsBuilder<&'a str>>,
+    decls: Option<&'a DeclsBuilder<'a, &'a str>>,
     /// `None` when no text was made.
     pub made: Option<&'a ExpansionText<'a>>,
     /// `Some` only when the call's expansion was refused.
@@ -646,7 +646,7 @@ pub struct Expansion<'a> {
 }
 
 impl<'a> Expansion<'a> {
-    fn from_decls(decls: Guarded<'a, DeclsBuilder<&'a str>>, made: Option<&'a ExpansionText<'a>>, bump: Bump<'a>) -> Expansion<'a> {
+    fn from_decls(decls: Guarded<'a, DeclsBuilder<'a, &'a str>>, made: Option<&'a ExpansionText<'a>>, bump: Bump<'a>) -> Expansion<'a> {
         let empty = decls.0.items.is_empty()
             && decls.0.mods.is_empty()
             && decls.0.uses.is_empty()
@@ -665,7 +665,7 @@ impl<'a> Expansion<'a> {
     }
 
     #[inline]
-    pub fn decls(&self) -> Option<&'a DeclsBuilder<&'a str>> {
+    pub fn decls(&self) -> Option<&'a DeclsBuilder<'a, &'a str>> {
         self.decls
     }
 
@@ -1039,9 +1039,9 @@ pub struct CrateNames<'a> {
     /// The root module.
     pub root: ItemKey,
     /// Each walked module's place and declarations, read back from its record.
-    pub decls: HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<&'a str>>), Alloc<'a>>,
+    pub decls: HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<'a, &'a str>>), Alloc<'a>>,
     /// The `CrateRoot` record, read back.
-    pub crate_root: Guarded<'a, CrateRootBuilder<&'a str>>,
+    pub crate_root: Guarded<'a, CrateRootBuilder<'a, &'a str>>,
     /// Each module's chain up to the root, itself first (walked and made).
     pub chains: ModuleChains<'a>,
     pub tables: Tables<'a>,
@@ -1478,15 +1478,15 @@ impl ItemAt<'_> {
 
 impl<'a> World<&'a str> for Names<'a> {
     type Scope<'w>
-        = &'w ScopeBuilder<&'a str>
+        = &'w ScopeBuilder<'a, &'a str>
     where
         Self: 'w;
     type Root<'w>
-        = &'w CrateRootBuilder<&'a str>
+        = &'w CrateRootBuilder<'a, &'a str>
     where
         Self: 'w;
 
-    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<&'a str>> {
+    fn scope(&self, module: ItemKey) -> Option<&ScopeBuilder<'a, &'a str>> {
         self.crates.get(self.crate_of(module)?)?.done.get(&module).map(|r| &r.scope.0)
     }
 
@@ -1494,11 +1494,11 @@ impl<'a> World<&'a str> for Names<'a> {
         self.crates.get(self.crate_of(module)?)?.chains.get(&module).map(|c| c.as_slice())
     }
 
-    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+    fn root_of(&self, key: ItemKey) -> Option<&CrateRootBuilder<'a, &'a str>> {
         Some(&self.crates.get(self.crate_of(key)?)?.crate_root.0)
     }
 
-    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<&'a str>> {
+    fn root(&self, krate: CrateItemKey) -> Option<&CrateRootBuilder<'a, &'a str>> {
         let c = self.crates.get(*self.by_prefix.get(&krate.prefix())?)?;
         (c.key == krate).then_some(&c.crate_root.0)
     }
@@ -2017,7 +2017,7 @@ pub fn aligned<'a>(bytes: &[u8], alloc: Bump<'a>) -> &'a [u8] {
 /// What the lowering of the walked modules gives.
 struct Lowering<'a> {
     /// What each lowered module's record is written from, by its place in `at`.
-    decls: GuardedVec<'a, Guarded<'a, DeclsBuilder<&'a str>>>,
+    decls: GuardedVec<'a, Guarded<'a, DeclsBuilder<'a, &'a str>>>,
     /// The index in the tree of each module lowered, ascending (the root's first when it is).
     at: GuardedVec<'a, usize>,
     tables: Tables<'a>,
@@ -2107,7 +2107,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     par.stage(crate::task::Stage::Decls);
     let at = low.at.as_slice();
     let krate = input.key;
-    let validate = |i: usize, d: &DeclsBuilder<&'a str>, home: Bump<'a>| {
+    let validate = |i: usize, d: &DeclsBuilder<'_, &'a str>, home: Bump<'a>| {
         let Some((module, info)) = module_info(krate, &tree, i) else {
             return Err(RecordError::NotRead(FormatError::Invalid { at: 0, what: "invalid module or parent index" }));
         };
@@ -2119,8 +2119,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         })
     };
     // Preserve every refusal in module order, including the first one, as in serial.
-    let mut decls: HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<&'a str>>), Alloc<'a>> = HashMap::new_in(alloc);
-    let mut commit = |i: usize, d: Guarded<'a, DeclsBuilder<&'a str>>, result: Result<ModuleInfo<&'a str>, RecordError>| {
+    let mut decls: HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<'a, &'a str>>), Alloc<'a>> = HashMap::new_in(alloc);
+    let mut commit = |i: usize, d: Guarded<'a, DeclsBuilder<'a, &'a str>>, result: Result<ModuleInfo<&'a str>, RecordError>| {
         let module = tree.modules.get(i).ok_or(NamesError::TreeRecord {
             krate: input.name,
             error: TreeRecordError::Malformed { what: "declaration module index" },
@@ -2177,7 +2177,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let run = Run::with_tables_in(set, prepares, low.tables, alloc);
     let mut done;
     let added_externs: GuardedVec<'a, (&'a str, ItemKey)>;
-    let final_macro_use: Option<Vec<blaze_surface::MacroUseCrate<&'a str>>>;
+    let final_macro_use: Option<blaze_surface::MacroUsePrelude<'a, &'a str>>;
     let shapes: GuardedVec<'a, crate::GroupShape<'a>>;
     let cuts: GuardedVec<'a, ((ItemKey, u32), u32)>;
     let used_dep_prefixes: GuardedVec<'a, [u8; 8]>;
@@ -2294,7 +2294,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     // (e.g. reqwest's `if_hyper! { #[macro_use] extern crate doc_comment; }`), so downstream
     // lexical lookups, body solves, and incremental one-group solves all see them.
     if let Some(macro_use) = final_macro_use {
-        replace_linear(&mut crate_root_record.0.macro_use, macro_use).drop_with_each(alloc, alloc);
+        crate_root_record.0.macro_use = macro_use;
         root_changed = true;
     }
     let root_differs = root_changed || record.as_ref().map_or(false, |(_, rec)| rec.crate_root != root_bytes);
@@ -2525,7 +2525,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
 #[derive(Debug)]
 pub struct BodySolved<'a> {
     /// Each module the body's blocks made, its scope, by key.
-    pub scopes: GuardedVec<'a, (ItemKey, Guarded<'a, ScopeBuilder<&'a str>>)>,
+    pub scopes: GuardedVec<'a, (ItemKey, Guarded<'a, ScopeBuilder<'a, &'a str>>)>,
     /// How many of the crate's modules outside the body the solve made (its module's chain,
     /// their `#[macro_use]` children, and what its lookups reached): the profile's "modules
     /// made for body solves". Bounded by what the body reads, not by its crate's modules.
@@ -2756,7 +2756,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     let asked = crate::asked::Asked::new_in(bump);
     let built = deps.built(at, &asked)?;
     let kept = crate::expansions::KeptExpansions::none(alloc);
-    let no_decls: HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<&'a str>>), Alloc<'a>> = HashMap::new_in(alloc);
+    let no_decls: HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<'a, &'a str>>), Alloc<'a>> = HashMap::new_in(alloc);
     // The crate's files in place, indexed once per crate (`ReadTree::files`); the planted
     // control (`ReachPlant::WholeTree`) copies and indexes every one for each body, as before.
     let whole_tree = sources.reach_plant() == ReachPlant::WholeTree;
@@ -3287,7 +3287,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
     let asked = crate::asked::Asked::new_in(bump);
     let built = deps.built(at, &asked)?;
     let kept = crate::expansions::KeptExpansions::none(alloc);
-    let no_decls: HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<&'a str>>), Alloc<'a>> = HashMap::new_in(alloc);
+    let no_decls: HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<'a, &'a str>>), Alloc<'a>> = HashMap::new_in(alloc);
     let whole_tree = sources.reach_plant() == ReachPlant::WholeTree;
     let files = if whole_tree {
         let mut files = FileSet::new_in(alloc);
@@ -3946,7 +3946,7 @@ fn macros_by_module<'a, 'b>(macros: &HashMap<ItemKey, MacroSrc<'a>, Alloc<'a>>) 
 fn tree_record_of<'a>(
     set: &FileSet<'a>,
     tree: &Tree<'a, 'a>,
-    decls: &HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<&'a str>>), Alloc<'a>>,
+    decls: &HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<'a, &'a str>>), Alloc<'a>>,
     macros: &HashMap<ItemKey, MacroSrc<'a>, Alloc<'a>>,
     enums: &HashMap<ItemKey, GuardedVec<'a, Variant<&'a str>>, Alloc<'a>>,
     cfg: &Cfg<'a, 'a>,
@@ -4015,7 +4015,7 @@ fn tree_record_of<'a>(
 /// The enums module `d`'s own text declares (its `ModuleDecls` read back), in declaration
 /// order, with their variants as the lowering made them (`enums`, the lowered table). The
 /// callers sort them by key and keep each once, the tree record's form.
-fn module_enums<'d, 'a>(d: &'d DeclsBuilder<&'a str>, enums: &'d HashMap<ItemKey, GuardedVec<'a, Variant<&'a str>>, Alloc<'a>>) -> impl Iterator<Item = (ItemKey, &'d [Variant<&'a str>])> + 'd {
+fn module_enums<'d, 'a>(d: &'d DeclsBuilder<'a, &'a str>, enums: &'d HashMap<ItemKey, GuardedVec<'a, Variant<&'a str>>, Alloc<'a>>) -> impl Iterator<Item = (ItemKey, &'d [Variant<&'a str>])> + 'd {
     d.items.iter().filter(|it| it.def.kind == DefKind::Enum).filter_map(move |it| enums.get(&it.def.key).map(|v| (it.def.key, v.as_slice())))
 }
 
@@ -4186,7 +4186,6 @@ fn bind_blaze_prelude<'a>(
     part: &mut Lowered<'a, 'a, '_>,
     module_loc: Loc,
 ) -> Result<(), TreeRecordError> {
-    use blaze_own::DropWith;
     use blaze_surface::{PathKind, UseDecl, UseForm};
 
     const BINDINGS: [(&str, &str); 15] = [
@@ -4236,14 +4235,7 @@ fn bind_blaze_prelude<'a>(
         kept += 1;
     }
     part.use_locs.truncate(kept);
-    while decls.uses.len() > kept {
-        let removed = decls.uses.pop().ok_or(TreeRecordError::Malformed { what: "Blaze prelude use" })?;
-        removed.path.drop_with(alloc);
-        if let WrittenVis::In(path) | WrittenVis::WithoutIn(path) = removed.vis {
-            path.drop_with(alloc);
-        }
-    }
-    // Only public declarations with path-free visibility are removed here.
+    decls.uses.truncate(kept);
     decls.items.retain_mut(|item| {
         !(matches!(item.vis, WrittenVis::Pub) && item.ns == Namespace::Macros
             && matches!(item.name, "vec" | "print" | "println" | "format"))
@@ -4264,7 +4256,7 @@ fn bind_blaze_prelude<'a>(
     Ok(())
 }
 
-fn use_binds(u: &blaze_surface::UseDecl<&str, blaze_surface::Path<&str>>, name: &str) -> bool {
+fn use_binds(u: &blaze_surface::UseDecl<&str, blaze_surface::Path<'_, &str>>, name: &str) -> bool {
     match u.leaf {
         blaze_surface::UseForm::Named { rename: Rename::Same, .. } => u.path.segments.last().copied() == Some(name),
         blaze_surface::UseForm::Named { rename: Rename::To(to), .. } => to == name,
@@ -4275,7 +4267,7 @@ fn use_binds(u: &blaze_surface::UseDecl<&str, blaze_surface::Path<&str>>, name: 
 /// Whether the root's own text binds `name` in the type namespace: an item, a `mod`, a named
 /// `use` (as its last segment or its rename) or an `extern crate` (the injected one is added
 /// after this is asked).
-fn root_binds_type(root: &DeclsBuilder<&str>, name: &str) -> bool {
+fn root_binds_type(root: &DeclsBuilder<'_, &str>, name: &str) -> bool {
     root.items.iter().any(|item| item.ns == Namespace::Types && item.name == name)
         || root.mods.iter().any(|m| m.name == name)
         || root.uses.iter().any(|u| use_binds(u, name))
@@ -4375,8 +4367,8 @@ struct Base<'r, 'a, S> {
     /// Crate-level definitions read on demand by the serial record-backed body solve.
     #[cfg(feature = "records")]
     record_macros: Option<&'r RecordMacros<'r, 'a>>,
-    decls: &'r HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<&'a str>>), Alloc<'a>>,
-    root: &'r CrateRootBuilder<&'a str>,
+    decls: &'r HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<'a, &'a str>>), Alloc<'a>>,
+    root: &'r CrateRootBuilder<'a, &'a str>,
     /// A one-group solve's module tree record: the place and `mod` lines of every module
     /// whose text it does not lower.
     record: Option<&'r TreeRecord<'a>>,
@@ -5069,7 +5061,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
         self.run.tables.get_call(call).map_or(0, |src| src.depth)
     }
 
-    fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<Self::Name>) -> R) -> Result<R, SurfaceError> {
+    fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<'_, Self::Name>) -> R) -> Result<R, SurfaceError> {
         if let Some(it) = self.base.decls.get(&module) {
             return Ok(f(&it.1.0));
         }
@@ -5081,7 +5073,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
             .ok_or(SurfaceError::NoRecord { fact: "ModuleDecls", item: module })
     }
 
-    fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<Self::Name>) -> R) -> Result<R, SurfaceError> {
+    fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<'_, Self::Name>) -> R) -> Result<R, SurfaceError> {
         if krate == self.base.key {
             Ok(f(self.base.root))
         } else {
@@ -5089,7 +5081,7 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
         }
     }
 
-    fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&DeclsBuilder<Self::Name>>) -> R) -> Result<R, SurfaceError> {
+    fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&DeclsBuilder<'_, Self::Name>>) -> R) -> Result<R, SurfaceError> {
         Ok(self.run.expansions.with_opt(shard_of_item_key(call), &call, |opt| match opt {
             Some(e) => match e.decls() {
                 Some(d) => f(Some(d)),
@@ -5288,7 +5280,7 @@ enum ParCallResult<'a> {
     Ready {
         kept: crate::expansions::KeptPar<'a>,
         src: CallSrc<'a>,
-        decls: Guarded<'a, DeclsBuilder<&'a str>>,
+        decls: Guarded<'a, DeclsBuilder<'a, &'a str>>,
         made: &'a ExpansionText<'a>,
         column: Option<blaze_expand::origin_column::OriginsRef<'a>>,
         out: Lowered<'a, 'a, 'a>,
@@ -7536,7 +7528,7 @@ fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     refused_env: &crate::refused::EnvRefusal<'a>,
     last: &core::cell::Cell<Option<ExpandNote<'a>>>,
     parallel: Option<(&P, Bump<'a>)>,
-) -> Option<(Guarded<'a, DeclsBuilder<&'a str>>, Option<&'a ExpansionText<'a>>)> {
+) -> Option<(Guarded<'a, DeclsBuilder<'a, &'a str>>, Option<&'a ExpansionText<'a>>)> {
     // A single call or a serial replay can itself produce a whole body wave.
     // End the call's scratch loan before workers acquire their own scratch.
     let mut pending = None;
@@ -7585,7 +7577,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     refused_env: &crate::refused::EnvRefusal<'a>,
     last: &core::cell::Cell<Option<ExpandNote<'a>>>,
     discover: DiscoverBodies<'_, 'a>,
-) -> Option<(Guarded<'a, DeclsBuilder<&'a str>>, Option<&'a ExpansionText<'a>>)> {
+) -> Option<(Guarded<'a, DeclsBuilder<'a, &'a str>>, Option<&'a ExpansionText<'a>>)> {
     // `home` keeps what outlives the call; `arena` is the call's work. The kept entry's bytes
     // are the one arena-lived output (`kept::write_entry`); every other callee is still
     // allocator-general and takes the downgrade (`alloc`), until it converts with the scope
@@ -8411,7 +8403,7 @@ fn keep_item<'a, S: SourceTexts<'a>>(
     keep: KeepAs,
     note: &dyn Fn(ExpandNote<'a>),
     discover: DiscoverBodies<'_, 'a>,
-) -> Option<(Guarded<'a, DeclsBuilder<&'a str>>, Option<&'a ExpansionText<'a>>)> {
+) -> Option<(Guarded<'a, DeclsBuilder<'a, &'a str>>, Option<&'a ExpansionText<'a>>)> {
     let alloc = base.alloc;
     let bump = base.bump;
     let text = src.input;

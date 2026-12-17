@@ -353,17 +353,17 @@ impl<N, P> ScopeError<N, P> {
 ///
 /// `bindings` is sorted by namespace then name, one entry per pair; `marks` by child. `errors`
 /// is in the order the module's text and expansions are written in.
-/// Grow and release all fields with the same live allocator, including paths
-/// transferred into `errors`.
+/// Grow and release the outer columns with one allocator. Error paths retain
+/// their own grants.
 #[blaze::linear]
 #[derive(PartialEq, Debug)]
-pub struct ScopeBuilder<N> {
+pub struct ScopeBuilder<'alloc, N> {
     pub module: ItemKey,
     /// The module's own bindings: no name reached through a glob is here.
     pub bindings: Vec<ScopeEntry<N>>,
     /// The module's glob edges, sorted by source, one per source.
     pub globs: Vec<GlobEdge>,
-    pub errors: Vec<ScopeError<N, Path<N>>>,
+    pub errors: Vec<ScopeError<N, Path<'alloc, N>>>,
     /// The `macro_rules!` defined in this module and in its `#[macro_use]` children, in the
     /// order they are visible: what a `#[macro_use]` on this module carries out to the parent
     /// (its `TextualOut`), and, by [`ScopeBuilder::marks`], each child's textual entry.
@@ -380,13 +380,11 @@ pub struct ScopeBuilder<N> {
     pub macro_exports: Vec<TextualDef<N>>,
 }
 
-impl<N> DropWith<Alloc<'_>> for ScopeBuilder<N> {
+impl<N> DropWith<Alloc<'_>> for ScopeBuilder<'_, N> {
     fn drop_with(self, alloc: Alloc<'_>) {
         self.bindings.drop_with(alloc);
         self.globs.drop_with(alloc);
-        self.errors.drop_with_fn(alloc, |error| {
-            error.map_path(|path| path.drop_with(alloc));
-        });
+        self.errors.drop_with(alloc);
         self.textual.drop_with(alloc);
         self.marks.drop_with(alloc);
         self.traits.drop_with(alloc);
@@ -394,9 +392,9 @@ impl<N> DropWith<Alloc<'_>> for ScopeBuilder<N> {
     }
 }
 
-impl<N> ScopeBuilder<N> {
+impl<N> ScopeBuilder<'_, N> {
     /// The empty scope of `module`.
-    pub fn new(module: ItemKey) -> ScopeBuilder<N> {
+    pub fn new(module: ItemKey) -> Self {
         ScopeBuilder {
             module,
             bindings: Vec::new(),
@@ -410,7 +408,7 @@ impl<N> ScopeBuilder<N> {
     }
 }
 
-impl<N: Ord + Copy> ScopeBuilder<N> {
+impl<N: Ord + Copy> ScopeBuilder<'_, N> {
     /// The binding of `name` in `ns`, by one binary search.
     pub fn get(&self, ns: Namespace, name: N) -> Option<&Binding> {
         self.bindings
@@ -855,7 +853,7 @@ pub fn textual_digest<N: AsRef<str>>(defs: &[TextualDef<N>], alloc: Alloc<'_>) -
     })
 }
 
-impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
+impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
     /// Serialized byte length of [`Self::write`] with zero heap allocation (exact for up to 64
     /// distinct restricted visibility targets; a proven upper bound above 64).
     pub fn encoded_len(&self) -> usize {
@@ -1137,7 +1135,7 @@ fn textual_rows<'id, N: AsRef<str>>(
 
 fn error_row<'id, N: AsRef<str>>(
     cx: &BrandedAlloc<'id, Alloc<'_>>,
-    error: &ScopeError<N, Path<N>>,
+    error: &ScopeError<N, Path<'_, N>>,
     paths: &mut PathTable<'id>,
     strings: &mut Strings<'_>,
 ) -> Result<ErrorRow, BuildError> {
@@ -1212,10 +1210,10 @@ fn error_row<'id, N: AsRef<str>>(
     })
 }
 
-impl<'a> ScopeBuilder<&'a str> {
+impl<'alloc, 'a> ScopeBuilder<'alloc, &'a str> {
     /// The working form of a [`ModuleScope`] record, its names borrowed from the record, in
     /// `alloc`: equal to the scope that wrote it.
-    pub fn from(view: &ScopeView<'a>) -> ScopeBuilder<&'a str> using alloc: Alloc<'_> {
+    pub fn from(view: &ScopeView<'a>) -> Self using alloc: Alloc<'alloc> {
         let mut out = LinearGuard::new(ScopeBuilder::new(view.module()), |builder| builder.drop_with(alloc));
         out.bindings.extend_from_iter(view.bindings());
         out.globs.extend_from_iter(view.globs());

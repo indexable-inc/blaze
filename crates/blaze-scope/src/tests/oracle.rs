@@ -885,7 +885,7 @@ impl<'w> Ref<'w> {
 
     /// Every `mod` declared in `m`, in its text or in a resolved call's expansion: name, key,
     /// written visibility.
-    fn children(&self, m: ItemKey) -> Vec<(N, ItemKey, &'w WrittenVis<crate::Path<N>>)> {
+    fn children(&self, m: ItemKey) -> Vec<(N, ItemKey, &'w WrittenVis<crate::Path<'static, N>>)> {
         let mut out = Vec::new();
         for f in self.frags(m) {
             out.extend(self.w.decls[&f].0.mods.iter().map(|c| (c.name, c.module, &c.vis)));
@@ -894,14 +894,14 @@ impl<'w> Ref<'w> {
     }
 
     /// A written visibility as a value; restricted to the root is the whole crate.
-    fn vis_of(&self, m: ItemKey, v: &WrittenVis<crate::Path<N>>) -> Visibility {
+    fn vis_of(&self, m: ItemKey, v: &WrittenVis<crate::Path<'_, N>>) -> Visibility {
         match self.vis_written(m, v) {
             Visibility::Restricted(a) if a == self.root => Visibility::Crate(self.krate),
             other => other,
         }
     }
 
-    fn vis_written(&self, m: ItemKey, v: &WrittenVis<crate::Path<N>>) -> Visibility {
+    fn vis_written(&self, m: ItemKey, v: &WrittenVis<crate::Path<'_, N>>) -> Visibility {
         match v {
             WrittenVis::Private | WrittenVis::SelfOnly => Visibility::Restricted(m),
             WrittenVis::WithoutIn(_) => unreachable!("the generator writes no `pub(path)`"),
@@ -1043,7 +1043,7 @@ impl<'w> Ref<'w> {
     /// Every `use` standing in `m`: (its fragment, its index there, the declaration). An import
     /// an expansion wrote is `m`'s from the moment the call expanded (planted
     /// `ExpansionImportsIgnored`: only `m`'s own text).
-    fn uses_of(&self, m: ItemKey) -> Vec<(ItemKey, u32, &'w crate::UseDecl<N, crate::Path<N>>)> {
+    fn uses_of(&self, m: ItemKey) -> Vec<(ItemKey, u32, &'w crate::UseDecl<N, crate::Path<'static, N>>)> {
         let w: &'w World = self.w;
         let mut out = Vec::new();
         for f in self.frags(m) {
@@ -1657,23 +1657,23 @@ struct Records<'s> {
 
 impl crate::names::World<N> for Records<'_> {
     type Scope<'w>
-        = &'w crate::ScopeBuilder<N>
+        = &'w crate::ScopeBuilder<'static, N>
     where
         Self: 'w;
     type Root<'w>
-        = &'w crate::CrateRootBuilder<N>
+        = &'w crate::CrateRootBuilder<'static, N>
     where
         Self: 'w;
-    fn scope(&self, module: ItemKey) -> Option<&crate::ScopeBuilder<N>> {
+    fn scope(&self, module: ItemKey) -> Option<&crate::ScopeBuilder<'static, N>> {
         self.s.by.get(&module).map(|r| &r.scope.0)
     }
     fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
         self.s.chain.get(&module).map(|c| &c[..])
     }
-    fn root_of(&self, key: ItemKey) -> Option<&crate::CrateRootBuilder<N>> {
+    fn root_of(&self, key: ItemKey) -> Option<&crate::CrateRootBuilder<'static, N>> {
         self.w.roots.values().map(|r| &r.0).find(|r| r.head.root_module.crate_prefix() == key.crate_prefix())
     }
-    fn root(&self, krate: CrateItemKey) -> Option<&crate::CrateRootBuilder<N>> {
+    fn root(&self, krate: CrateItemKey) -> Option<&crate::CrateRootBuilder<'static, N>> {
         self.w.roots.get(&krate).map(|r| &r.0)
     }
     fn variant(&self, _owner: ItemKey, _name: N) -> Option<Option<crate::names::VariantHit>> {
@@ -1799,7 +1799,7 @@ fn compare_known(w: &World, root: ItemKey, s: &Solved, bug: Option<Bug>) -> Resu
     // (an expansion's import is the module's, `UseSite { expansion: Some(call) }`).
     for &m in live.iter() {
         let errors = s.errors(m);
-        let uses: Vec<(ItemKey, usize, &crate::UseDecl<N, crate::Path<N>>)> =
+        let uses: Vec<(ItemKey, usize, &crate::UseDecl<N, crate::Path<'_, N>>)> =
             r.frags(m).into_iter().flat_map(|f| w.decls[&f].0.uses.iter().enumerate().map(move |(i, u)| (f, i, u))).collect();
         for (f, i, u) in uses {
             let i = u32::try_from(i).expect("fixture import index");
@@ -1899,7 +1899,7 @@ fn compare_known(w: &World, root: ItemKey, s: &Solved, bug: Option<Bug>) -> Resu
                 return Err(format!("R9: `{BUILTIN}` in type position in {m:x}: the reference {want:?}, the solver {got:?}"));
             }
         }
-        let calls: Vec<&crate::MacroCallDecl<crate::Path<N>>> = r.frags(m).into_iter().flat_map(|f| w.decls[&f].0.calls.iter()).collect();
+        let calls: Vec<&crate::MacroCallDecl<crate::Path<'_, N>>> = r.frags(m).into_iter().flat_map(|f| w.decls[&f].0.calls.iter()).collect();
         for c in calls {
             let got = errors.iter().find_map(|e| match e {
                 ScopeError::Macro { call, why, .. } if *call == c.call => Some(*why),
@@ -2033,7 +2033,7 @@ fn rust_of(w: &World, root: ItemKey) -> String {
         Body(ItemKey),
         Line(String),
     }
-    let vis = |v: &WrittenVis<crate::Path<N>>| -> String {
+    let vis = |v: &WrittenVis<crate::Path<'_, N>>| -> String {
         match v {
             WrittenVis::Private => String::new(),
             WrittenVis::SelfOnly => "pub(self) ".to_string(),

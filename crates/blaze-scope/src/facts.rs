@@ -45,7 +45,7 @@ pub trait ScopeFacts {
     }
 
     /// Borrow the module's own declarations from its `ModuleDecls` record.
-    fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<Self::Name>) -> R) -> Result<R, SurfaceError>;
+    fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<'_, Self::Name>) -> R) -> Result<R, SurfaceError>;
 
     /// Depth of a call in a detached block whose creating expansion is outside
     /// this solve. Ordinary source text starts at depth zero.
@@ -54,10 +54,10 @@ pub trait ScopeFacts {
     }
 
     /// Borrow the crate's `CrateRoot` record.
-    fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<Self::Name>) -> R) -> Result<R, SurfaceError>;
+    fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<'_, Self::Name>) -> R) -> Result<R, SurfaceError>;
 
     /// What the call's expansion adds to its module, or `None` while it is not expanded.
-    fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&ExpandedDecls<Self::Name>>) -> R) -> Result<R, SurfaceError>;
+    fn with_expansion<R>(&self, call: ItemKey, f: impl FnOnce(Option<&ExpandedDecls<'_, Self::Name>>) -> R) -> Result<R, SurfaceError>;
 
     /// The helper attributes derive `derive` declares (`#[proc_macro_derive(D, attributes(h))]`),
     /// pushed to `out` in any order. The cells ask it only of a derive call that a one-segment
@@ -111,19 +111,19 @@ impl<'a, I: Items> ScopeFacts for RecordFacts<'a, '_, I> {
         Ok(self.items.decls(module)?.info())
     }
 
-    fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<Self::Name>) -> R) -> Result<R, SurfaceError> {
+    fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<'_, Self::Name>) -> R) -> Result<R, SurfaceError> {
         let view = self.items.decls(module)?;
         let decls = with alloc = self.alloc { guard(DeclsBuilder::from(&view), self.alloc) };
         Ok(f(&decls.0))
     }
 
-    fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<Self::Name>) -> R) -> Result<R, SurfaceError> {
+    fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<'_, Self::Name>) -> R) -> Result<R, SurfaceError> {
         let view = self.items.crate_root(krate)?;
         let root = with alloc = self.alloc { guard(CrateRootBuilder::from(&view), self.alloc) };
         Ok(f(&root.0))
     }
 
-    fn with_expansion<R>(&self, call: ItemKey, _f: impl FnOnce(Option<&ExpandedDecls<Self::Name>>) -> R) -> Result<R, SurfaceError> {
+    fn with_expansion<R>(&self, call: ItemKey, _f: impl FnOnce(Option<&ExpandedDecls<'_, Self::Name>>) -> R) -> Result<R, SurfaceError> {
         Err(NotBuilt { method: "expansion", item: call }.into())
     }
 }

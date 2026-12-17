@@ -1,7 +1,7 @@
 {
   "crate": "blaze-surface",
   "edition_2026_11_ready": false,
-  "status": "dirty",
+  "status": "clean",
   "wave": 3,
   "last_pr": 4170,
   "fixed": [
@@ -137,27 +137,31 @@
         "crates/blaze-surface/src/through_scratch/borrow_tests.rs",
         "crates/blaze-surface/src/through_scratch/tests.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "pr": null,
+      "lane": "H565a",
       "severity": "P0",
-      "summary": "H286: Six drop_with_fn calls and one drop_with_each on public builder vectors still depend on the original allocator, including nested paths and macro allowlists.",
+      "summary": "H286: Remove seven nested teardown callbacks from crate roots, module declarations and scope diagnostics.",
+      "mechanism": "MacroUsePrelude stores allowlists in a flat names column. Movable paths and selective extern imports retain their own allocation grant in NameList. Ordinary element destruction releases them on replacement, truncation and builder teardown. Added counting-allocator regressions for cross-allocator moves and replacement. Static review only.",
       "files": [
         "crates/blaze-surface/src/crate_root.rs",
+        "crates/blaze-surface/src/lib.rs",
         "crates/blaze-surface/src/module_decls.rs",
         "crates/blaze-surface/src/module_scope.rs",
-        "crates/blaze-surface/src/path.rs"
-      ],
-      "blocked_by": "blaze-scope constructs Path.segments and MacroUseCrate.only from cap::Vec and stores builders outside the creating call. Thread a fresh brand through construction, growth and teardown across callers together. A fresh scope at drop cannot prove the origin of a live allocation."
+        "crates/blaze-surface/src/path.rs",
+        "crates/blaze-surface/src/tests/scope_records.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
     "notes": "H45 (#3902) and H69 (#3943) cleared all P0/P1 issues; crate boundary is clean."
   },
   "conclusions": [
+    "H565a closes the H286 teardown finding. Builders and paths now track the allocator lifetime separately from borrowed text. Record layouts are unchanged. Static review only.",
     "through::merge and Visibility lattice ops are order-independent and ThroughScratch runs in O(N+E) via reverse-CSR worklist (#3902).",
     "crate_graph, file_items, impl_index, and lang_items readers enforce fail-closed checked bounds, non-overlapping layouts, strict ordering, and valid invariants up front (#3943).",
     "H183 source review found no remaining P0/P1 issues. Compact table constructors now return Result. A crates-wide search found only internal test callers, which were adapted. Infallible graph accessors require indices from the same validated graph. No compilation or runtime checks ran.",
