@@ -90,12 +90,8 @@ impl<T: Eq> Eq for Guarded<'_, T> {}
 pub type Text<'a> = Guarded<'a, String>;
 
 impl<'a> Guarded<'a, String> {
-    fn try_from_str(value: &str) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
+    pub fn try_from_str(value: &str) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
         Ok(Self::guard(String::try_from_str(value)?))
-    }
-
-    pub fn from_str(value: &str) -> Self using alloc: Alloc<'a> {
-        Self::guard(String::from_str(value))
     }
 }
 
@@ -107,11 +103,8 @@ impl<'a, T> Guarded<'a, Vec<T>> {
         Self::guard(Vec::<T>::new())
     }
 
-    fn try_push(&mut self, #[blaze::consumes] value: T) -> Result<(), AllocFailure> {
+    /// Drops the rejected entry and leaves the list unchanged on allocation failure.
+    pub fn try_push(&mut self, #[blaze::consumes] value: T) -> Result<(), AllocFailure> {
         with alloc = self.alloc() { self.data_mut().try_push(value).map_err(|refused| refused.why) }
-    }
-
-    pub fn push(&mut self, #[blaze::consumes] value: T) {
-        with alloc = self.alloc() { self.data_mut().push(value) }
     }
 }

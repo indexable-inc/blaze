@@ -12,7 +12,7 @@ use core::{fmt, time::Duration};
 use core::net::SocketAddr;
 
 use blaze_h1::valid_authority;
-use blaze_own::{BTreeMap, SharedAlloc, String, Vec, format_in};
+use blaze_own::{DropWith, FixedString, LinearGuard, SharedAlloc, String, Vec, cap::BTreeMap, replace_linear};
 use blaze_quic::{ConnectionError, Dir, Side, StreamId, TransportErrorCode};
 
 use crate::Scratch;
@@ -27,7 +27,7 @@ use super::{
         },
         varint,
     },
-    Conn, Cx, End, Endpoint, Event, Kind, Stream, error, h3_code,
+    Conn, Cx, End, Endpoint, Event, Kind, Stream, error, h3_code, next_matching,
 };
 
 /// The TLS alert `no_application_protocol` (RFC 8446, 6.2) as QUIC carries it: the server
@@ -181,7 +181,7 @@ pub(super) fn valid_response(fields: &qpack::Section<'_, '_>) -> Option<(u16, Op
 
 #[cfg(test)]
 mod field_tests {
-    use super::{Vec, qpack, valid_request, valid_response, valid_trailers};
+    use super::{Scratch, qpack, valid_request, valid_response, valid_trailers};
     use crate::h3::tests::alloc;
 
     #[test]
@@ -197,9 +197,9 @@ mod field_tests {
                 ("etag", "\"one\"", "\"two\""), ("host", "a", "a"),
                 ("location", "/a", "/b"), ("range", "bytes=0-", "bytes=1-"),
             ] {
-                let mut lines = Vec::from_slice_in(prefix, alloc());
+                let mut lines = Scratch::from_slice_in(prefix, alloc());
                 lines.extend_from_slice(&[(name, first), ("x", "ok"), (name, second)]);
-                let mut block = Vec::new_in(alloc());
+                let mut block = Scratch::new(alloc());
                 qpack::encode(lines.as_slice(), &mut block);
                 let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
                 let rejected = if prefix.is_empty() {
@@ -217,11 +217,11 @@ mod field_tests {
     #[test]
     fn representation_and_trailer_fields_belong_in_the_head() {
         for field in [("content-type", "text/plain"), ("content-encoding", "gzip"), ("trailer", "etag")] {
-            let mut block = Vec::new_in(alloc());
+            let mut block = Scratch::new(alloc());
             qpack::encode(&[field], &mut block);
             let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
             assert!(!valid_trailers(&fields, false), "{field:?}");
-            let mut head = Vec::new_in(alloc());
+            let mut head = Scratch::new(alloc());
             qpack::encode(&[(":status", "200"), field], &mut head);
             assert!(valid_response(&qpack::decode(head.as_slice(), alloc()).unwrap()).is_some());
         }
@@ -229,7 +229,7 @@ mod field_tests {
 
     #[test]
     fn trailers_can_supply_but_cannot_replace_an_etag() {
-        let mut block = Vec::new_in(alloc());
+        let mut block = Scratch::new(alloc());
         qpack::encode(&[("etag", "\"v1\"")], &mut block);
         let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
         assert!(valid_trailers(&fields, false));
@@ -244,7 +244,7 @@ mod field_tests {
             ("keep-alive", "1", false), ("transfer-encoding", "chunked", false),
             ("content-length", "1, 1", false), ("content-length", "1, 2", false),
         ] {
-            let mut block = Vec::new_in(alloc());
+            let mut block = Scratch::new(alloc());
             qpack::encode(&[
                 (":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"),
                 (name, value),
@@ -257,7 +257,7 @@ mod field_tests {
             ("205", "0", Some((205, Some(0)))), ("304", "9", Some((304, Some(9)))),
             ("200", "1, 1", None), ("200", "1, 2", None),
         ] {
-            let mut block = Vec::new_in(alloc());
+            let mut block = Scratch::new(alloc());
             qpack::encode(&[(":status", status), ("content-length", length)], &mut block);
             let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
             assert_eq!(valid_response(&fields), expected);
@@ -267,14 +267,15 @@ mod field_tests {
 
 /// A connection's requests, either side's.
 pub(super) struct Requests<'a> {
+    grant: SharedAlloc<'a>,
     /// Whether requests that are not a WebTransport CONNECT are the asker's (a server's).
     pub(super) serves: bool,
     /// The next request's number.
     next: u64,
     /// A client's requests not yet ended, by number.
-    gets: BTreeMap<u64, Get<'a>, SharedAlloc<'a>>,
+    gets: BTreeMap<u64, Get<'a>>,
     /// A server's requests not yet answered, by number: their streams.
-    served: BTreeMap<u64, Incoming<'a>, SharedAlloc<'a>>,
+    served: BTreeMap<u64, Incoming<'a>>,
     /// Highest request stream with response HEADERS, including informational responses.
     answered: Option<u64>,
     /// The stream ID the server's GOAWAY carried: requests on it and past it were not started.
@@ -287,17 +288,26 @@ pub(super) struct Requests<'a> {
     pub(super) plant: Plant,
     /// Each request's HEADERS as it was put on a stream, and whether in early data.
     #[cfg(test)]
-    pub(super) sent: Vec<(u64, bool), SharedAlloc<'a>>,
+    pub(super) sent: Scratch<'a, (u64, bool)>,
+}
+
+impl Drop for Requests<'_> {
+    fn drop(&mut self) {
+        let grant = self.grant.local();
+        let _gets = LinearGuard::new(replace_linear(&mut self.gets, BTreeMap::new()), |v| v.drop_with(grant));
+        replace_linear(&mut self.served, BTreeMap::new()).drop_with(grant);
+    }
 }
 
 impl<'a> Requests<'a> {
     /// A connection's requests, their tables in `alloc`.
     pub(super) fn new(serves: bool, alloc: SharedAlloc<'a>) -> Requests<'a> {
         Requests {
+            grant: alloc,
             serves,
             next: 0,
-            gets: BTreeMap::new_in(alloc),
-            served: BTreeMap::new_in(alloc),
+            gets: BTreeMap::new(),
+            served: BTreeMap::new(),
             answered: None,
             goaway: None,
             goaway_sent: None,
@@ -305,7 +315,7 @@ impl<'a> Requests<'a> {
             #[cfg(test)]
             plant: Plant::None,
             #[cfg(test)]
-            sent: Vec::new_in(alloc),
+            sent: Scratch::new(alloc),
         }
     }
 
@@ -353,7 +363,8 @@ struct Get<'a> {
     /// Whether it may go before the handshake completes (it came as an [`Early`]).
     may_go_early: bool,
     responded: bool,
-    head: Option<ResponseHead<'a>>,
+    /// None until final HEADERS arrive. A trailer cannot replace the head's ETag.
+    head_has_etag: Option<bool>,
     framing: Framing,
     /// Body bytes delivered.
     body: u64,
@@ -457,10 +468,10 @@ impl<'a> Endpoint<'a> {
 
     /// Each request's sends on connection `conn` so far: its number, and whether it went early.
     #[cfg(test)]
-    pub(crate) fn sent_log(&self, conn: super::ConnId) -> Vec<(u64, bool), SharedAlloc<'a>> {
+    pub(crate) fn sent_log(&self, conn: super::ConnId) -> Scratch<'a, (u64, bool)> {
         match self.conns.get(&conn) {
-            Some(it) => Vec::from_slice_in(it.reqs.sent.as_slice(), self.alloc),
-            None => Vec::new_in(self.alloc),
+            Some(it) => it.reqs.sent.clone(),
+            None => Scratch::new(self.alloc),
         }
     }
 
@@ -515,13 +526,14 @@ impl<'a> Endpoint<'a> {
                 stream: None,
                 may_go_early,
                 responded: false,
-                head: None,
+                head_has_etag: None,
                 framing: Framing::default(),
                 body: 0,
                 most: 0,
                 exact: None,
             };
-            conn.reqs.gets.insert(n, get);
+            let inserted = with alloc = conn.alloc.local() { conn.reqs.gets.try_insert(n, get) };
+            inserted.map_err(|err| fail(format_args!("cannot store request {n}: {:?}", err.why)))?;
             if let Some(last) = conn.reqs.goaway {
                 let why = NotStarted::GoAway { last };
                 conn.end_get(n, RequestEnd::NotStarted { why }, cx);
@@ -561,8 +573,9 @@ impl<'a> Endpoint<'a> {
     #[cfg(test)]
     pub(crate) fn raw_response(&mut self, request: RequestId, fields: &[(&str, &str)]) -> StreamId {
         self.with(request.conn, |conn, cx| {
-            let id = conn.reqs.served[&request.n].id;
-            let mut head = Vec::new_in(conn.alloc);
+            let id = conn.reqs.served.get(&request.n)
+                .ok_or_else(|| conn.error(Step::Request, format_args!("unknown test request {}", request.n)))?.id;
+            let mut head = Scratch::new(conn.alloc);
             qpack::encode(fields, &mut head);
             conn.send_frame(id, frame::HEADERS, &head, cx);
             Ok(id)
@@ -644,13 +657,23 @@ impl<'a> Endpoint<'a> {
             {
                 return Err(conn.error(Step::Request, format_args!("invalid response body length")));
             }
-            conn.reqs.served.remove(&request.n);
-            let status = format_in!(alloc, "{status}");
-            let mut fields = Scratch::with_capacity_in(headers.len().saturating_add(1), alloc);
-            fields.push((":status", status.as_str()));
+            let peer = conn.peer;
+            let reserve = |why| request_error(alloc, peer, format_args!("cannot buffer response on {id}: {why:?}"));
+            let mut digits = FixedString::<3>::new();
+            fmt::write(&mut digits, format_args!("{status}")).map_err(|why|
+                request_error(alloc, peer, format_args!("cannot encode response status: {why}")))?;
+            let mut fields = Scratch::new(alloc);
+            fields.try_reserve(headers.len().saturating_add(1)).map_err(reserve)?;
+            fields.push((":status", digits.as_str()));
             fields.extend_from_slice(headers);
             let mut head = Scratch::new(alloc);
+            head.try_reserve(size.saturating_add(2)).map_err(reserve)?;
             qpack::encode(fields.as_slice(), &mut head);
+            // A HEADERS frame and one frame per DATA chunk. Each carries two QUIC integers.
+            let overhead = body.len().div_ceil(DATA_FRAME).saturating_add(1).saturating_mul(16);
+            stream.out.try_reserve(head.len().saturating_add(body.len()).saturating_add(overhead))
+                .map_err(reserve)?;
+            with alloc = conn.alloc.local() { conn.reqs.served.remove(&request.n); }
             frame::put(&mut stream.out, frame::HEADERS, &head);
             for chunk in body.chunks(DATA_FRAME) {
                 frame::put(&mut stream.out, frame::DATA, chunk);
@@ -685,8 +708,14 @@ impl<'a> Endpoint<'a> {
                 );
             };
             let mut payload = Scratch::new(conn.alloc);
-            conn.reqs.goaway_sent = Some(last);
+            let reserve = |why| request_error(conn.alloc, conn.peer, format_args!("cannot buffer GOAWAY: {why:?}"));
+            payload.try_reserve(varint::len(last)).map_err(reserve)?;
             varint::put(&mut payload, last);
+            let Some(stream) = conn.streams.get_mut(&control) else {
+                return Err(conn.error(Step::Request, format_args!("control stream disappeared")));
+            };
+            stream.out.try_reserve(payload.len().saturating_add(16)).map_err(reserve)?;
+            conn.reqs.goaway_sent = Some(last);
             conn.send_frame(control, frame::GOAWAY, &payload, cx);
             Ok(())
         })
@@ -721,7 +750,12 @@ impl<'a> Conn<'a> {
         let early = !self.connected;
         let request = &get.request;
         let range = request.range.map(|it| it.header());
-        let mut fields = Scratch::with_capacity_in(6, alloc);
+        let mut fields = Scratch::new(alloc);
+        if let Err(why) = fields.try_reserve(6) {
+            drop(fields);
+            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                format_args!("cannot buffer request {n} fields: {why:?}"), cx);
+        }
         fields.push((":method", request.method.as_str()));
         fields.push((":scheme", "https"));
         fields.push((":authority", request.authority.as_str()));
@@ -731,12 +765,27 @@ impl<'a> Conn<'a> {
         }
         fields.push(("user-agent", USER_AGENT));
         let mut head = Scratch::new(alloc);
+        let size = fields.iter().fold(2usize, |len, (name, value)|
+            len.saturating_add(name.len()).saturating_add(value.len()).saturating_add(32));
+        if let Err(why) = head.try_reserve(size) {
+            drop(fields);
+            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                format_args!("cannot encode request {n}: {why:?}"), cx);
+        }
         qpack::encode(fields.as_slice(), &mut head);
         drop(fields);
         let mut stream = Stream::new(Kind::Get(n), alloc);
+        if let Err(why) = stream.out.try_reserve(head.len().saturating_add(16)) {
+            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                format_args!("cannot queue request {n}: {why:?}"), cx);
+        }
         frame::put(&mut stream.out, frame::HEADERS, &head);
         stream.fin = true;
-        self.streams.insert(id, stream);
+        let inserted = with alloc = self.alloc.local() { self.streams.try_insert(id, stream) };
+        if let Err(err) = inserted {
+            return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                format_args!("cannot store request stream {id}: {:?}", err.why), cx);
+        }
         if let Some(get) = self.reqs.gets.get_mut(&n) {
             get.stream = Some(id);
         }
@@ -748,20 +797,13 @@ impl<'a> Conn<'a> {
     /// Sends the requests that wait, in the order asked, as far as the peer allows streams
     /// and the handshake allows them (only those that may go early go before it).
     pub(super) fn send_waiting(&mut self, cx: &mut Cx<'_, 'a>) {
-        let waiting = Scratch::from_iter_in(
-            self.reqs
-                .gets
-                .iter()
-                .filter(|(_, it)| {
-                    it.stream.is_none()
-                        && (self.connected || (it.may_go_early && self.quic.has_0rtt()))
-                })
-                .map(|(n, _)| *n),
-            self.alloc,
-        );
-        for n in waiting.iter().copied() {
+        let mut after = None;
+        while let Some(n) = next_matching(&self.reqs.gets, after, |get| {
+            get.stream.is_none() && (self.connected || (get.may_go_early && self.quic.has_0rtt()))
+        }) {
+            after = Some(n);
             self.send_get(n, cx);
-            if self.reqs.gets.get(&n).is_some_and(|it| it.stream.is_none()) {
+            if self.failed.is_some() || self.reqs.gets.get(&n).is_some_and(|it| it.stream.is_none()) {
                 // No stream allowed: the rest wait for StreamsAvailable.
                 return;
             }
@@ -778,7 +820,7 @@ impl<'a> Conn<'a> {
             return;
         }
         let side = self.side;
-        self.streams.retain(|id, _| id.initiator() != side);
+        with alloc = self.alloc.local() { self.streams.retain(|id, _| id.initiator() != side); }
         for get in self.reqs.gets.values_mut() {
             // connected() rejects duplicate handshake completion before this transition.
             get.stream = None;
@@ -792,8 +834,11 @@ impl<'a> Conn<'a> {
     }
 
     fn finish_get(&mut self, n: u64, end: RequestEnd<'a>, reason: u64, cx: &mut Cx<'_, 'a>) {
-        let Some(get) = self.reqs.gets.remove(&n) else { return };
-        if let Some((id, stream)) = get.stream.and_then(|id| self.streams.remove(&id).map(|s| (id, s))) {
+        let removed = with alloc = self.alloc.local() { self.reqs.gets.remove(&n) };
+        let Some(get) = removed else { return };
+        if let Some(id) = get.stream
+            && let Some(stream) = (with alloc = self.alloc.local() { self.streams.remove(&id) })
+        {
             let cancelled = h3_code(reason);
             if stream.recv_open {
                 self.stop_recv(id, cancelled);
@@ -802,7 +847,7 @@ impl<'a> Conn<'a> {
                 self.reset_send(id, cancelled);
             }
         }
-        cx.events.push_back(Event::RequestEnded { request: RequestId { conn: cx.id, n }, end });
+        cx.emit(Event::RequestEnded { request: RequestId { conn: cx.id, n }, end });
     }
 
     /// The connection is over: each request still in flight ends, as not started when it was
@@ -812,9 +857,7 @@ impl<'a> Conn<'a> {
         if self.reqs.plant == Plant::NoOutcomeOnClose {
             return;
         }
-        let numbers = Scratch::from_iter_in(self.reqs.gets.keys().copied(), self.alloc);
-        for n in numbers.iter().copied() {
-            let Some(get) = self.reqs.gets.get(&n) else { continue };
+        while let Some((&n, get)) = self.reqs.gets.first_key_value() {
             let end = match (get.stream, self.reqs.goaway) {
                 (None, Some(_) | None) => RequestEnd::NotStarted { why: NotStarted::Unsent(error.clone()) },
                 (Some(id), Some(last)) if !get.responded && u64::from(id) >= last => {
@@ -824,16 +867,14 @@ impl<'a> Conn<'a> {
             };
             self.end_get(n, end, cx);
         }
-        self.reqs.served.clear();
+        with alloc = self.alloc.local() { self.reqs.served.clear(); }
     }
 
     /// Ends each request whose deadline is past.
     pub(super) fn request_deadlines(&mut self, cx: &mut Cx<'_, 'a>) {
-        let due = Scratch::from_iter_in(
-            self.reqs.gets.iter().filter(|(_, it)| it.request.deadline <= cx.now).map(|(n, _)| *n),
-            self.alloc,
-        );
-        for n in due.iter().copied() {
+        let mut after = None;
+        while let Some(n) = next_matching(&self.reqs.gets, after, |get| get.request.deadline <= cx.now) {
+            after = Some(n);
             self.end_get(n, RequestEnd::TimedOut, cx);
         }
     }
@@ -862,15 +903,11 @@ impl<'a> Conn<'a> {
             // A client's GOAWAY names push IDs, and no push is ever allowed here.
             return;
         }
-        let excluded = Scratch::from_iter_in(
-            self.reqs
-                .gets
-                .iter()
-                .filter(|(_, it)| it.stream.map_or(true, |id| u64::from(id) >= last))
-                .map(|(n, _)| *n),
-            self.alloc,
-        );
-        for n in excluded.iter().copied() {
+        let mut after = None;
+        while let Some(n) = next_matching(&self.reqs.gets, after, |get| {
+            get.stream.map_or(true, |id| u64::from(id) >= last)
+        }) {
+            after = Some(n);
             self.end_get(n, RequestEnd::NotStarted { why: NotStarted::GoAway { last } }, cx);
         }
     }
@@ -880,7 +917,7 @@ impl<'a> Conn<'a> {
     fn message_frames(&mut self, id: StreamId, n: u64, cx: &mut Cx<'_, 'a>) {
         let (alloc, peer) = (self.alloc, self.peer);
         let Some(stream) = self.streams.get_mut(&id) else { return };
-        let mut input = core::mem::replace(&mut stream.inbuf, Vec::new_in(alloc));
+        let mut input = core::mem::replace(&mut stream.inbuf, Scratch::new(alloc));
         let mut at = 0usize;
         while at < input.len() && self.failed.is_none() {
             let Some(stream) = self.streams.get_mut(&id) else { return };
@@ -920,11 +957,16 @@ impl<'a> Conn<'a> {
                     return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
                         format_args!("response event queue full"), cx);
                 }
+                let mut payload = Vec::new_in(alloc);
+                if let Err(why) = payload.try_extend_from_slice(bytes) {
+                    return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                        format_args!("cannot buffer response on stream {id}: {why:?}"), cx);
+                }
                 get.body = get.body.saturating_add(count);
                 stream.unconsumed = stream.unconsumed.saturating_add(take);
-                cx.events.push_back(Event::ResponseData {
+                cx.emit(Event::ResponseData {
                     request: RequestId { conn: cx.id, n },
-                    bytes: Vec::from_slice_in(bytes, alloc),
+                    bytes: payload,
                 });
                 continue;
             }
@@ -969,7 +1011,14 @@ impl<'a> Conn<'a> {
                                     return self.reject_message(id, n, cx);
                                 }
                             }
-                            Err(why) => return self.fail(code::QPACK_DECOMPRESSION_FAILED,
+                            Err(why) if why.code() == code::H3_MESSAGE_ERROR => {
+                                self.reject_stream(id, why.code());
+                                with alloc = self.alloc.local() { self.reqs.served.remove(&n); }
+                                let error = self.error(Step::Request, format_args!("stream {id}: {why}"));
+                                cx.emit(Event::Refused { peer: self.peer, error });
+                                return;
+                            }
+                            Err(why) => return self.fail(why.code(),
                                 Step::Request, format_args!("{why}"), cx),
                         }
                     }
@@ -983,7 +1032,7 @@ impl<'a> Conn<'a> {
                 match self.side {
                     Side::Client => {
                         let Some(get) = self.reqs.gets.get(&n) else { return };
-                        if get.head.is_none() {
+                        if get.head_has_etag.is_none() {
                             return self.fail(code::H3_FRAME_UNEXPECTED, Step::Request,
                                 format_args!("DATA before final HEADERS on stream {id}"), cx);
                         }
@@ -1012,7 +1061,7 @@ impl<'a> Conn<'a> {
             }
         }
         if let Some(stream) = self.streams.get_mut(&id) {
-            input.drain(..at);
+            input.discard_prefix(at);
             stream.inbuf = input;
         }
     }
@@ -1027,9 +1076,13 @@ impl<'a> Conn<'a> {
         let (alloc, peer) = (self.alloc, self.peer);
         let fields = match qpack::decode(block, alloc) {
             Ok(it) => it,
+            Err(why) if why.code() == code::H3_MESSAGE_ERROR => {
+                let error = request_error(alloc, peer, format_args!("request {n}: malformed response headers: {why}"));
+                return self.finish_get(n, RequestEnd::Failed(error), why.code(), cx);
+            }
             Err(why) => {
                 return self.fail(
-                    code::QPACK_DECOMPRESSION_FAILED,
+                    why.code(),
                     Step::Request,
                     format_args!("{why}"),
                     cx,
@@ -1039,8 +1092,8 @@ impl<'a> Conn<'a> {
         let Some(get) = self.reqs.gets.get_mut(&n) else { return };
         get.responded = true;
         self.reqs.answered = self.reqs.answered.max(get.stream.map(u64::from));
-        if let Some(head) = &get.head {
-            if !valid_trailers(&fields, head.etag.is_some()) {
+        if let Some(has_etag) = get.head_has_etag {
+            if !valid_trailers(&fields, has_etag) {
                 let error = request_error(alloc, peer,
                     format_args!("{}: invalid trailers", get.request.object()));
                 return self.finish_get(n, RequestEnd::Failed(error), code::H3_MESSAGE_ERROR, cx);
@@ -1048,7 +1101,6 @@ impl<'a> Conn<'a> {
             get.framing.trailers = true;
             return;
         }
-        let field = |name: &str| fields.get(name);
         let Some((status, mut content_length)) = valid_response(&fields) else {
             let error = request_error(alloc, peer,
                 format_args!("{}: malformed response headers", get.request.object()));
@@ -1057,16 +1109,23 @@ impl<'a> Conn<'a> {
         if status < 200 {
             return;
         }
-        let owned = |text: &str| String::from_str_in(text, alloc);
-        let head = ResponseHead {
-            status,
-            content_length,
-            content_range: field("content-range").map(owned),
-            etag: field("etag").map(owned),
+        let field = |name: &str| fields.get(name).map(|text| String::try_from_str_in(text, alloc)).transpose();
+        let build = || -> Result<ResponseHead<'a>, blaze_own::AllocFailure> {
+            Ok(ResponseHead {
+                status,
+                content_length,
+                content_range: field("content-range")?,
+                etag: field("etag")?,
+            })
+        };
+        let head = match build() {
+            Ok(head) => head,
+            Err(why) => return self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                format_args!("cannot store response fields for request {n}: {why:?}"), cx),
         };
         let request = RequestId { conn: cx.id, n };
-        get.head = Some(head.clone());
-        cx.events.push_back(Event::ResponseHead { request, head });
+        get.head_has_etag = Some(head.etag.is_some());
+        cx.emit(Event::ResponseHead { request, head });
         if !(200..=299).contains(&status) {
             // Its body is not read: the status is the answer.
             return self.end_get(n, RequestEnd::Done, cx);
@@ -1126,7 +1185,7 @@ impl<'a> Conn<'a> {
                 RequestEnd::NotStarted { why: NotStarted::Rejected }
             }
             End::Reset(code) => RequestEnd::Reset { code },
-            End::Fin => match (&get.head, get.exact) {
+            End::Fin => match (get.head_has_etag, get.exact) {
                 (None, Some(_) | None) => {
                     failed(format_args!("{object}: the stream ended before the answer's head"))
                 }
@@ -1154,7 +1213,7 @@ impl<'a> Conn<'a> {
             return false;
         }
         let alloc = self.alloc;
-        let field = |name: &str| fields.get(name).map(|it| String::from_str_in(it, alloc));
+        let field = |name: &str| fields.get(name);
         let (Some(method), Some(_), Some(authority), Some(path)) =
             (field(":method"), field(":scheme"), field(":authority").or_else(|| field("host")), field(":path"))
         else {
@@ -1172,36 +1231,60 @@ impl<'a> Conn<'a> {
                 format_args!("request IDs exhausted"), cx);
             return true;
         };
+        let owned = |text: &str| String::try_from_str_in(text, alloc);
+        let build = || -> Result<Served<'a>, blaze_own::AllocFailure> {
+            Ok(Served {
+                peer: self.peer,
+                method: owned(method)?,
+                authority: owned(authority)?,
+                path: owned(path)?,
+                range: field("range").map(owned).transpose()?,
+                early: !self.connected,
+            })
+        };
+        let served = match build() {
+            Ok(served) => served,
+            Err(why) => {
+                self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                    format_args!("cannot store request fields on stream {id}: {why:?}"), cx);
+                return true;
+            }
+        };
+        // The application only sees the request after FIN. A sender waiting for
+        // permission to send its body needs an interim response before then.
+        let mut interim = Scratch::new(alloc);
+        if remaining != Some(0)
+            && self.streams.get(&id).is_some_and(|stream| stream.recv_open)
+            && fields.iter().any(|(name, value)| name == "expect" && value.eq_ignore_ascii_case("100-continue"))
+        {
+            // Two prefix bytes and at most two bytes for the static table index.
+            if let Err(why) = interim.try_reserve(4) {
+                self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                    format_args!("cannot buffer 100 Continue on stream {id}: {why:?}"), cx);
+                return true;
+            }
+            qpack::encode(&[(":status", "100")], &mut interim);
+        }
+        let incoming = Incoming {
+            id,
+            head_etag: fields.get("etag").is_some(),
+            pending: Some(served),
+            head: method == "HEAD",
+            remaining,
+            framing: Framing::default(),
+        };
+        let inserted = with alloc = self.alloc.local() { self.reqs.served.try_insert(n, incoming) };
+        if let Err(err) = inserted {
+            self.fail(code::H3_EXCESSIVE_LOAD, Step::Request,
+                format_args!("cannot store request on stream {id}: {:?}", err.why), cx);
+            return true;
+        }
         self.reqs.next = next;
         if let Some(stream) = self.streams.get_mut(&id) {
             stream.kind = Kind::Serve(n);
             stream.inbuf.clear();
         }
-        let head = method.as_str() == "HEAD";
-        let served = Served {
-            peer: self.peer,
-            method,
-            authority,
-            path,
-            range: field("range"),
-            early: !self.connected,
-        };
-        self.reqs.served.insert(n, Incoming {
-            id,
-            head_etag: fields.get("etag").is_some(),
-            pending: Some(served),
-            head,
-            remaining,
-            framing: Framing::default(),
-        });
-        // The application only sees the request after FIN. A sender waiting for
-        // permission to send its body needs an interim response before then.
-        if remaining != Some(0)
-            && self.streams.get(&id).is_some_and(|stream| stream.recv_open)
-            && fields.iter().any(|(name, value)| name == "expect" && value.eq_ignore_ascii_case("100-continue"))
-        {
-            let mut interim = Scratch::new(alloc);
-            qpack::encode(&[(":status", "100")], &mut interim);
+        if !interim.is_empty() {
             self.send_frame(id, frame::HEADERS, &interim, cx);
         }
         true
@@ -1209,9 +1292,9 @@ impl<'a> Conn<'a> {
 
     fn reject_message(&mut self, id: StreamId, n: u64, cx: &mut Cx<'_, 'a>) {
         self.reject_stream(id, code::H3_MESSAGE_ERROR);
-        self.reqs.served.remove(&n);
+        with alloc = self.alloc.local() { self.reqs.served.remove(&n); }
         let error = self.error(Step::Request, format_args!("malformed request on stream {id}"));
-        cx.events.push_back(Event::Refused { peer: self.peer, error });
+        cx.emit(Event::Refused { peer: self.peer, error });
     }
 
     /// The server API has no request-body event. Drain DATA without storing it and
@@ -1225,8 +1308,10 @@ impl<'a> Conn<'a> {
         let Some(end) = stream.ended else { return };
         if let End::Reset(_) = end {
             self.reset_send(id, h3_code(code::H3_REQUEST_CANCELLED));
-            self.reqs.served.remove(&n);
-            self.streams.remove(&id);
+            with alloc = self.alloc.local() {
+                self.reqs.served.remove(&n);
+                self.streams.remove(&id);
+            }
             return;
         }
         let Some(incoming) = self.reqs.served.get_mut(&n) else { return };
@@ -1238,7 +1323,7 @@ impl<'a> Conn<'a> {
             return self.reject_message(id, n, cx);
         }
         if let Some(served) = incoming.pending.take() {
-            cx.events.push_back(Event::Request { request: RequestId { conn: cx.id, n }, served });
+            cx.emit(Event::Request { request: RequestId { conn: cx.id, n }, served });
         }
     }
 
@@ -1251,8 +1336,10 @@ impl<'a> Conn<'a> {
     pub(super) fn forget_served(&mut self, id: StreamId, n: u64) {
         let Some(stream) = self.streams.get(&id) else { return };
         if stream.finished && !stream.recv_open {
-            self.streams.remove(&id);
-            self.reqs.served.remove(&n);
+            with alloc = self.alloc.local() {
+                self.streams.remove(&id);
+                self.reqs.served.remove(&n);
+            }
         }
     }
 }

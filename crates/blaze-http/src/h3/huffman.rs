@@ -6,8 +6,8 @@
 
 use core::fmt;
 
-#[cfg(test)]
-use blaze_own::Vec;
+use blaze_own::AllocFailure;
+use crate::Scratch;
 
 /// The codes of RFC 7541's Appendix B, by length: each length's (code, symbol) pairs sorted by
 /// code, symbol 256 being EOS. Generated from the RFC's table; a test checks it is prefix-free
@@ -541,6 +541,7 @@ pub(super) const CODES: [(u32, u8); 257] = [
 /// Why bytes are not a Huffman string (RFC 7541, 5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HuffmanError {
+    Allocation(AllocFailure),
     /// A code ran past 30 bits, the longest the table has.
     CodePast30Bits,
     /// The string holds EOS, which only padding may begin.
@@ -554,6 +555,7 @@ pub(crate) enum HuffmanError {
 impl fmt::Display for HuffmanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            HuffmanError::Allocation(why) => return write!(f, "allocating Huffman output: {why}"),
             HuffmanError::CodePast30Bits => "a Huffman code is longer than 30 bits",
             HuffmanError::Eos => "a Huffman string holds EOS",
             HuffmanError::LongPadding => "a Huffman string's padding is longer than 7 bits",
@@ -567,7 +569,7 @@ impl core::error::Error for HuffmanError {}
 /// Appends the decoding of `input` to `out`, or says why it is not a Huffman string: EOS inside
 /// it, a code longer than 30 bits, or padding that is longer than 7 bits or not all ones
 /// (RFC 7541, 5.2). On an error, `out` holds the symbols decoded before it.
-pub(crate) fn decode(input: &[u8], out: &mut impl super::Bytes) -> Result<(), HuffmanError> {
+pub(crate) fn decode(input: &[u8], out: &mut Scratch<'_, u8>) -> Result<(), HuffmanError> {
     let mut code: u32 = 0;
     let mut len = 0u8;
     for &byte in input {
@@ -579,7 +581,7 @@ pub(crate) fn decode(input: &[u8], out: &mut impl super::Bytes) -> Result<(), Hu
             if let Ok(at) = codes.binary_search_by_key(&code, |&(it, _)| it) {
                 let symbol = codes.get(at).ok_or(HuffmanError::CodePast30Bits)?.1;
                 let Ok(byte) = u8::try_from(symbol) else { return Err(HuffmanError::Eos) };
-                out.push(byte);
+                out.try_push(byte).map_err(HuffmanError::Allocation)?;
                 code = 0;
                 len = 0;
             }
@@ -597,23 +599,25 @@ pub(crate) fn decode(input: &[u8], out: &mut impl super::Bytes) -> Result<(), Hu
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::{Alloc, testing};
+    use blaze_own::{SharedAlloc, testing};
 
     use super::*;
 
-    fn encode(input: &[u8], alloc: Alloc<'static>) -> Vec<u8, Alloc<'static>> {
-        let (mut acc, mut bits, mut out) = (0u64, 0u32, Vec::new_in(alloc));
+    fn encode(input: &[u8], alloc: SharedAlloc<'static>) -> Scratch<'static, u8> {
+        let (mut acc, mut bits, mut out) = (0u64, 0u32, Scratch::new(alloc));
         for byte in input {
             let (code, len) = CODES[usize::from(*byte)];
             acc = (acc << len) | u64::from(code);
             bits += u32::from(len);
             while bits >= 8 {
                 bits -= 8;
-                out.push((acc >> bits) as u8);
+                let [byte, ..] = (acc >> bits).to_le_bytes();
+                out.push(byte);
             }
         }
         if bits > 0 {
-            out.push(((acc << (8 - bits)) as u8) | (0xff >> bits));
+            let [byte, ..] = (acc << (8 - bits)).to_le_bytes();
+            out.push(byte | (0xff >> bits));
         }
         out
     }
@@ -629,22 +633,22 @@ mod tests {
             (&[0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf], "no-cache"),
             (&[0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xa9, 0x7d, 0x7f], "custom-key"),
         ];
-        let alloc = testing::heap().alloc();
+        let alloc = testing::heap().shared();
         for (bytes, text) in cases {
-            let mut out = Vec::new_in(alloc);
+            let mut out = Scratch::new(alloc);
             decode(bytes, &mut out).unwrap();
-            assert_eq!(out, text.as_bytes());
-            assert_eq!(encode(text.as_bytes(), alloc), bytes);
+            assert_eq!(out.as_slice(), text.as_bytes());
+            assert_eq!(encode(text.as_bytes(), alloc).as_slice(), bytes);
         }
     }
 
     #[test]
     fn every_byte_round_trips_and_the_table_is_prefix_free() {
-        let alloc = testing::heap().alloc();
-        let all: [u8; 256] = core::array::from_fn(|it| it as u8);
-        let mut out = Vec::new_in(alloc);
+        let alloc = testing::heap().shared();
+        let all: [u8; 256] = core::array::from_fn(|it| u8::try_from(it).expect("byte index"));
+        let mut out = Scratch::new(alloc);
         decode(&encode(&all, alloc), &mut out).unwrap();
-        assert_eq!(out, all);
+        assert_eq!(out.as_slice(), all);
         for (a, &(code_a, len_a)) in CODES.iter().enumerate() {
             for &(code_b, len_b) in &CODES[a + 1..] {
                 let shorter = len_a.min(len_b);
@@ -659,7 +663,7 @@ mod tests {
 
     #[test]
     fn bad_padding_and_eos_are_refused() {
-        let mut out = Vec::new_in(testing::heap().alloc());
+        let mut out = Scratch::new(testing::heap().shared());
         // '0' is 00000; padded with zeros instead of ones.
         assert_eq!(decode(&[0b0000_0000], &mut out), Err(HuffmanError::PaddingNotOnes));
         // Eight bits of ones past a whole symbol: padding longer than 7 bits (no code is all

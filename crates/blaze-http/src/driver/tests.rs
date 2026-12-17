@@ -490,6 +490,46 @@ fn a_request_asked_after_a_long_wait_is_timed_from_its_start() {
     }
 }
 
+#[test]
+fn denied_request_index_rolls_back_queued_entry() {
+    use blaze_own::{Erased, testing::FailAt};
+
+    let grant = Erased::new(FailAt::never(a()));
+    let tls = crate::roots::with_roots(crate::roots::empty_roots()).unwrap();
+    let config = Config::new(ConfigOpts {
+        tls, user_agent: "blaze-test", timeout: TIMEOUT, alloc: grant.shared(),
+    });
+    let mut core = Loop::new(Client::new(config), 0, 1);
+    // Make the ID index the only allocation in ask.
+    let reserved = with alloc = grant.shared().local() { core.queued.try_reserve(1) };
+    reserved.unwrap();
+    grant.inner().fail_at(grant.inner().seen());
+    core.ask(RequestId(1), Request::get("http://127.0.0.1/", a()), None);
+    assert!(core.failure().is_some());
+    assert_eq!(core.requests(), 0);
+    assert!(!core.queued_ids.contains(&RequestId(1)));
+}
+
+#[test]
+fn queued_cancellation_and_expiry_preserve_fifo_and_release_ids() {
+    let mut core = Loop::new(client(), 0, 1);
+    let request = || Request::get("http://127.0.0.1/", a());
+    for id in 0..6 {
+        let until = (id == 1 || id == 4).then_some(TIMEOUT);
+        core.ask(RequestId(id), request(), until);
+    }
+    core.cancel(RequestId(2));
+    core.advance(TIMEOUT);
+    assert!(matches!(core.next_told(), Some(Told::TimedOut(RequestId(1)))));
+    assert!(matches!(core.next_told(), Some(Told::TimedOut(RequestId(4)))));
+    for id in [2, 1, 4] {
+        core.ask(RequestId(id), request(), None);
+    }
+    assert!(core.failure().is_none());
+    assert!(core.next_told().is_none());
+    assert!(core.queued.iter().map(|(id, ..)| id.0).eq([0, 3, 5, 2, 1, 4]));
+}
+
 /// Past `most` requests the rest wait in order, and an asker's deadline ends a request that
 /// was never answered: [`Told::TimedOut`], once, at that deadline, and nothing after.
 #[test]

@@ -10,7 +10,7 @@
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::time::Duration;
 
-use blaze_own::{Arc, SharedAlloc, Vec, testing::heap};
+use blaze_own::{Arc, SharedAlloc, testing::heap};
 use blaze_pqc::nist_ecc::{P256SigningKey, p256_scalar_from_random};
 use blaze_tls::{
     CertVerifier, OwnedPublicKey, QuicTicketData, ServerName, TlsClientConfig,
@@ -18,7 +18,7 @@ use blaze_tls::{
 };
 
 use crate::{
-    ClientConfig, Connection, ConnectionError, DatagramEvent, Dir, Endpoint, EndpointConfig, Event,
+    Buffer, ClientConfig, Connection, ConnectionError, DatagramEvent, Dir, Endpoint, EndpointConfig, Event,
     ReadError, ServerConfig, StreamEvent, TransportConfig, TransportParams, VARINT_MAX, VarInt,
 };
 
@@ -127,8 +127,8 @@ struct LoopbackPair {
     client_handle: crate::ConnectionHandle,
     client_conn: Connection<'static>,
     now: Duration,
-    server_events: Vec<Event<'static>, SharedAlloc<'static>>,
-    client_events: Vec<Event<'static>, SharedAlloc<'static>>,
+    server_events: Buffer<'static, Event<'static>>,
+    client_events: Buffer<'static, Event<'static>>,
 }
 
 impl LoopbackPair {
@@ -173,8 +173,8 @@ impl LoopbackPair {
             client_handle,
             client_conn,
             now: Duration::ZERO,
-            server_events: Vec::new_in(alloc()),
-            client_events: Vec::new_in(alloc()),
+            server_events: Buffer::new(alloc()),
+            client_events: Buffer::new(alloc()),
         }
     }
 
@@ -200,7 +200,7 @@ impl LoopbackPair {
     fn route_to_server(&mut self, packet: &[u8]) -> Option<crate::ConnectionEvent<'static>> {
         match self.server_ep.handle(self.now, CLIENT_ADDR, packet)? {
             DatagramEvent::NewConnection(inc) => {
-                let mut resp = Vec::new_in(alloc());
+                let mut resp = Buffer::new(alloc());
                 let (sh, sc) = self
                     .server_ep
                     .accept(inc, self.now, [0x44; 64], NOW_UNIX_S, &mut resp)
@@ -227,7 +227,7 @@ impl LoopbackPair {
 
             // Client -> Server
             loop {
-                let mut buf = Vec::new_in(alloc());
+                let mut buf = Buffer::new(alloc());
                 let Some(tx) = self.client_conn.poll_transmit(self.now, 1, &mut buf) else {
                     break;
                 };
@@ -270,7 +270,7 @@ impl LoopbackPair {
             // Server -> Client
             if let Some(sc) = self.server_conn.as_mut() {
                 loop {
-                    let mut buf = Vec::new_in(alloc());
+                    let mut buf = Buffer::new(alloc());
                     let Some(tx) = sc.poll_transmit(self.now, 1, &mut buf) else {
                         break;
                     };
@@ -296,11 +296,11 @@ impl LoopbackPair {
             }
 
             while let Some(ev) = self.client_conn.poll() {
-                self.client_events.push(ev);
+                assert!(self.client_events.try_push(ev).is_ok());
             }
             if let Some(sc) = self.server_conn.as_mut() {
                 while let Some(ev) = sc.poll() {
-                    self.server_events.push(ev);
+                    assert!(self.server_events.try_push(ev).is_ok());
                 }
             }
             if !moved {
@@ -347,6 +347,17 @@ fn varint_roundtrip_all_widths() {
         assert_eq!(used, expected_len);
     }
     assert!(VarInt::from_u64(VARINT_MAX + 1).is_err());
+}
+
+#[test]
+fn failed_frame_writes_preserve_prior_output() {
+    let mut bytes = Buffer::new(alloc());
+    assert_eq!(crate::wire::put_varint(&mut bytes, 1), Ok(()));
+    // The highest ACK range fits, but the next range overlaps it.
+    let invalid = crate::TransportErrorCode::FRAME_ENCODING_ERROR;
+    assert_eq!(bytes.put_ack(&[(2, 4), (4, 6)], 0), Err(invalid.into()));
+    assert_eq!(bytes.put_max_data(VARINT_MAX + 1), Err(invalid.into()));
+    assert_eq!(bytes.as_slice(), &[1]);
 }
 
 #[test]
@@ -415,7 +426,7 @@ fn failed_authentication_does_not_consume_datagram_packet_number() {
     let mut pair = LoopbackPair::new();
     pair.pump();
     pair.client_conn.datagrams().send(b"once").unwrap();
-    let mut packet = Vec::new_in(alloc());
+    let mut packet = Buffer::new(alloc());
     let tx = pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
     packet.truncate(tx.size);
     let server = pair.server_conn.as_mut().unwrap();
@@ -443,7 +454,7 @@ fn closing_before_server_flight_sends_one_datagram_per_level() {
     use crate::wire::{LongPacketType, PacketHeader, inspect_packet};
 
     let mut pair = LoopbackPair::new();
-    let mut buf = Vec::new_in(alloc());
+    let mut buf = Buffer::new(alloc());
     while let Some(tx) = pair.client_conn.poll_transmit(pair.now, 1, &mut buf) {
         if let Some(ev) = pair.route_to_server(&buf[..tx.size]) {
             pair.server_conn.as_mut().unwrap().handle_event(ev);
@@ -483,7 +494,10 @@ fn loopback_handshake_streams_datagrams_and_close() {
 
     // 1. Bidirectional stream echo (multi-packet 8 KiB payload).
     let sid = pair.client_conn.streams().open(Dir::Bi).expect("open bi stream");
-    let payload: std::vec::Vec<u8> = (0..8_192usize).map(|i| (i * 13 + 5) as u8).collect();
+    let payload: [u8; 8192] = core::array::from_fn(|i| {
+        let [byte, ..] = (i * 13 + 5).to_le_bytes();
+        byte
+    });
     let mut off = 0;
     while off < payload.len() {
         off += pair.client_conn.send_stream(sid).write(&payload[off..]).unwrap();
@@ -514,7 +528,7 @@ fn loopback_handshake_streams_datagrams_and_close() {
         }
         let _ = chunks.finalize();
     }
-    assert_eq!(received, payload);
+    assert_eq!(received.as_slice(), payload.as_slice());
     assert!(got_fin);
     assert!(
         pair.client_events
@@ -635,7 +649,10 @@ fn loss_recovery_delivers_stream_under_packet_drops() {
     pair.pump();
 
     let sid = pair.client_conn.streams().open(Dir::Uni).expect("open uni stream");
-    let data: std::vec::Vec<u8> = (0..12_000usize).map(|i| (i * 7) as u8).collect();
+    let data: [u8; 12000] = core::array::from_fn(|i| {
+        let [byte, ..] = (i * 7).to_le_bytes();
+        byte
+    });
     pair.client_conn.send_stream(sid).write(&data).unwrap();
     pair.client_conn.send_stream(sid).finish().unwrap();
 
@@ -665,14 +682,14 @@ fn loss_recovery_delivers_stream_under_packet_drops() {
         }
         let _ = chunks.finalize();
     }
-    assert_eq!(got, data);
+    assert_eq!(got.as_slice(), data.as_slice());
     assert!(fin);
 }
 
 #[test]
 fn initial_padding_and_exhausted_clock() {
     let mut pair = LoopbackPair::new();
-    let mut packet = Vec::new_in(alloc());
+    let mut packet = Buffer::new(alloc());
     assert!(pair.client_conn.poll_transmit(pair.now, 0, &mut packet).is_none());
     assert!(packet.is_empty());
     let tx = pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
@@ -728,7 +745,7 @@ fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
     };
 
     let mut pair = LoopbackPair::new();
-    let mut packet = Vec::new_in(alloc());
+    let mut packet = Buffer::new(alloc());
     let mut hello = std::vec::Vec::new();
     let mut next_pn = 0;
     let mut ids = None;
@@ -762,7 +779,7 @@ fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
             let (Frame::Crypto { offset, data }, _) = decode_frame(payload, alloc()).unwrap() else {
                 panic!("expected ClientHello CRYPTO");
             };
-            assert_eq!(offset, flight.len() as u64);
+            assert_eq!(offset, u64::try_from(flight.len()).unwrap());
             flight.extend_from_slice(data);
         }
         assert!(!flight.is_empty());
@@ -804,7 +821,7 @@ fn authenticated_server_initial_precludes_retry_even_with_matching_scid() {
     };
 
     let mut pair = LoopbackPair::new();
-    let mut packet = Vec::new_in(alloc());
+    let mut packet = Buffer::new(alloc());
     pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
     let PacketHeader::Long { dcid: original, scid: local, .. } = inspect_packet(&packet, 0).unwrap()
     else {
@@ -813,10 +830,10 @@ fn authenticated_server_initial_precludes_retry_even_with_matching_scid() {
     let server = crate::ConnectionId::from_slice(b"serverid").unwrap();
     let keys = blaze_tls::derive_initial_keys(original.as_bytes(), false);
     packet.clear();
-    write_long_packet(
-        LongPacketType::Initial, &local, &server, 0, &[FRAME_PING as u8], 1200,
+    assert_eq!(write_long_packet(
+        LongPacketType::Initial, &local, &server, 0, &[u8::try_from(FRAME_PING).unwrap()], 1200,
         &keys.local, &mut packet,
-    );
+    ), Ok(()));
     pair.deliver_to_client(&packet);
     pair.deliver_to_client(&retry_packet(
         original.as_bytes(), local.as_bytes(), server.as_bytes(), b"late",

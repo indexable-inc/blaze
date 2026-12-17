@@ -16,8 +16,9 @@ use core::{
 // Third-party boundary: quinn-proto counts from an `Instant`.
 use std::time::Instant;
 
-use blaze_own::{FixedVec, SharedAlloc, String, Vec, format_in, testing::heap};
+use blaze_own::{FixedVec, SharedAlloc, String, format_in, testing::heap};
 use blaze_quic::{DatagramEvent, EndpointConfig};
+use crate::Scratch;
 
 use super::{
     ClientConfig, Closed, Direction, Endpoint, Event, Identity, SETTINGS_WAIT, ServerConfig,
@@ -157,7 +158,7 @@ impl Peer for Mute {
     }
 
     fn transmit(&mut self) -> Option<std::vec::Vec<u8>> {
-        let mut buf = Vec::new_in(alloc());
+        let mut buf = blaze_quic::Buffer::new(alloc());
         let transmit = self.conn.poll_transmit(self.now, 1, &mut buf)?;
         Some(std::vec::Vec::from(&buf[..transmit.size]))
     }
@@ -182,8 +183,8 @@ struct Pair<C: Peer> {
     server: Endpoint<'static>,
     client: C,
     now: Duration,
-    server_events: Vec<Event<'static>, Shared>,
-    client_events: Vec<Event<'static>, Shared>,
+    server_events: Scratch<'static, Event<'static>>,
+    client_events: Scratch<'static, Event<'static>>,
 }
 
 impl<C: Peer> Pair<C> {
@@ -193,8 +194,8 @@ impl<C: Peer> Pair<C> {
             server,
             client,
             now: Duration::ZERO,
-            server_events: Vec::new_in(alloc()),
-            client_events: Vec::new_in(alloc()),
+            server_events: Scratch::new(alloc()),
+            client_events: Scratch::new(alloc()),
         }
     }
 
@@ -220,7 +221,8 @@ impl<C: Peer> Pair<C> {
     }
 
     fn drain(&mut self) {
-        self.server_events.extend(core::iter::from_fn(|| self.server.next_event()));
+        self.server_events.try_extend_from_iter(core::iter::from_fn(|| self.server.next_event()))
+            .expect("record server events");
     }
 
     fn set(&mut self, now: Duration) {
@@ -261,7 +263,8 @@ impl Pair<Endpoint<'static>> {
 
     fn settle(&mut self) {
         self.pump();
-        self.client_events.extend(core::iter::from_fn(|| self.client.next_event()));
+        self.client_events.try_extend_from_iter(core::iter::from_fn(|| self.client.next_event()))
+            .expect("record client events");
     }
 
     /// A session the server accepted: its ID on each side.
@@ -287,8 +290,8 @@ impl Pair<Endpoint<'static>> {
     }
 }
 
-fn data_of(events: &[Event<'_>], stream: StreamRef) -> Vec<u8, Shared> {
-    let mut out = Vec::new_in(alloc());
+fn data_of(events: &[Event<'_>], stream: StreamRef) -> Scratch<'static, u8> {
+    let mut out = Scratch::new(alloc());
     for event in events {
         let Event::StreamData { stream: at, bytes } = event else { continue };
         if *at == stream {
@@ -437,7 +440,7 @@ fn writes_queue_behind_a_blocked_webtransport_send() {
     let (_, client) = pair.open();
     let stream = pair.client.open(client, Direction::Uni).unwrap().unwrap();
     // Exceed QUIC's 512 KiB send buffer without pumping the peer.
-    let bytes = Vec::from_iter_in(core::iter::repeat(0u8).take(513 << 10), alloc());
+    let bytes = Scratch::from_iter_in(core::iter::repeat(0u8).take(513 << 10), alloc());
     pair.client.send(stream, &bytes).unwrap();
     pair.client.send(stream, b"tail").unwrap();
     pair.client.finish(stream).unwrap();
@@ -545,7 +548,8 @@ fn a_closed_session_tells_the_peer_its_code_and_reason() {
 
     // Then the connection closes, cleanly, and is forgotten by both.
     pair.run_until(pair.now + Duration::from_secs(5));
-    pair.client_events.extend(core::iter::from_fn(|| pair.client.next_event()));
+    pair.client_events.try_extend_from_iter(core::iter::from_fn(|| pair.client.next_event()))
+        .expect("record client events");
     for (side, events) in [("server", &pair.server_events), ("client", &pair.client_events)] {
         assert!(
             events.iter().any(|it| matches!(it, Event::ConnectionClosed { error: None, .. })),
@@ -623,7 +627,7 @@ fn a_second_connect_is_refused_for_an_unknown_protocol_or_a_full_session_limit()
         pair.open();
         pair.server_events.clear();
         let conn = super::ConnId(0);
-        let mut head = Vec::new_in(alloc());
+        let mut head = Scratch::new(alloc());
         super::qpack::encode(
             &[
                 (":method", "CONNECT"),
@@ -634,7 +638,7 @@ fn a_second_connect_is_refused_for_an_unknown_protocol_or_a_full_session_limit()
             ],
             &mut head,
         );
-        let mut bytes = Vec::new_in(alloc());
+        let mut bytes = Scratch::new(alloc());
         frame::put(&mut bytes, frame::HEADERS, &head);
         pair.client.raw_request(conn, &bytes);
         pair.settle();
@@ -670,7 +674,10 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
     pair.server_events.clear();
     pair.client_events.clear();
     // More than one packet's worth, so the FIN rides behind data that must come first.
-    let answer = Vec::from_iter_in((0..5_000u32).map(|it| it as u8), alloc());
+    let answer = Scratch::from_iter_in((0..5_000u32).map(|it| {
+        let [byte, ..] = it.to_le_bytes();
+        byte
+    }), alloc());
     pair.server.send(at, &answer).unwrap();
     pair.server.finish(at).unwrap();
     pair.drain();
@@ -679,14 +686,15 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
     }
     // The answer's packets leave the server and reach the client; the client's own packets
     // (its acknowledgements) are held.
-    let mut held = Vec::new_in(alloc());
+    let mut held = Scratch::new(alloc());
     while let Some(transmit) = pair.server.next_transmit() {
         held.push(transmit.bytes);
     }
     for bytes in held.iter() {
         pair.client.received(SERVER, bytes);
     }
-    pair.client_events.extend(core::iter::from_fn(|| pair.client.next_event()));
+    pair.client_events.try_extend_from_iter(core::iter::from_fn(|| pair.client.next_event()))
+        .map_err(shown)?;
     if data_of(&pair.client_events, stream) != answer || !finished(&pair.client_events, stream) {
         return Err(why(format_args!(
             "the client did not read the whole answer and its FIN: {:?}",

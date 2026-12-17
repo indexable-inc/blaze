@@ -7,12 +7,10 @@
 
 use core::{fmt, str};
 
-use blaze_own::{DropWith, LinearGuard, SharedAlloc, String, cap, replace_linear};
+use blaze_own::{AllocFailure, DropWith, SharedAlloc, cap, replace_linear};
 use crate::Scratch;
-#[cfg(test)]
-use blaze_own::Vec;
 
-use super::frame::MOST_FRAME;
+use super::frame::{MOST_FRAME, code};
 use super::huffman::{self, HuffmanError};
 
 /// The most fields one section may hold.
@@ -124,7 +122,7 @@ pub(crate) const STATIC: [(&str, &str); 99] = [
 /// Appends the field section of `fields`, names lowercase: each field as the static table's
 /// entry when it has the pair, as a literal with the table's name when it has the name, and as
 /// a literal otherwise. Required Insert Count and Base are 0.
-pub(crate) fn encode(fields: &[(&str, &str)], out: &mut impl super::Bytes) {
+pub(crate) fn encode(fields: &[(&str, &str)], out: &mut Scratch<'_, u8>) {
     out.extend_from_slice(&[0, 0]);
     for &(name, value) in fields {
         if let Some(at) = STATIC.iter().position(|&pair| pair == (name, value)) {
@@ -148,6 +146,7 @@ pub(crate) fn encode(fields: &[(&str, &str)], out: &mut impl super::Bytes) {
 /// Why a field section is not one this endpoint reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QpackError {
+    Allocation(AllocFailure),
     /// The section references QPACK's dynamic table, which this endpoint advertised as empty.
     Dynamic(DynamicRef),
     /// The section has more than [`MOST_FIELDS`] fields.
@@ -190,6 +189,7 @@ pub(crate) enum DynamicRef {
 impl fmt::Display for QpackError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            QpackError::Allocation(why) => write!(f, "allocating the field section: {why}"),
             QpackError::Dynamic(what) => {
                 f.write_str(match what {
                     DynamicRef::RequiredInsertCount => "its Required Insert Count is not 0",
@@ -232,6 +232,24 @@ impl fmt::Display for QpackError {
 
 impl core::error::Error for QpackError {}
 
+impl QpackError {
+    /// Only malformed QPACK representations are decompression failures.
+    pub(super) fn code(self) -> u64 {
+        match self {
+            Self::Allocation(_) | Self::Huffman(HuffmanError::Allocation(_))
+            | Self::InvalidRange { .. } => code::H3_INTERNAL_ERROR,
+            Self::TooManyFields | Self::SectionTooLarge => code::H3_EXCESSIVE_LOAD,
+            Self::UppercaseName { .. } | Self::NotUtf8 { .. } => code::H3_MESSAGE_ERROR,
+            Self::Dynamic(_) | Self::NegativeBase | Self::StaticIndex { .. }
+            | Self::CutInteger | Self::IntegerPast64Bits | Self::StringPastSection { .. }
+            | Self::Huffman(HuffmanError::CodePast30Bits | HuffmanError::Eos
+                | HuffmanError::LongPadding | HuffmanError::PaddingNotOnes) => {
+                code::QPACK_DECOMPRESSION_FAILED
+            }
+        }
+    }
+}
+
 /// One name or value of a decoded section: borrowed from the block (a literal written as it
 /// is) or the static table, or at `at..at + len` of the section's own decoded text (a literal
 /// written with Huffman).
@@ -261,12 +279,15 @@ pub(crate) struct Section<'b, 'a> {
     lines: cap::Vec<(Text<'b>, Text<'b>)>,
     /// Every Huffman-coded string, decoded, back to back: each a whole UTF-8 string, so each
     /// [`Text::Decoded`]'s range is on character boundaries.
-    decoded: String<SharedAlloc<'a>>,
+    decoded: cap::String,
+    grant: SharedAlloc<'a>,
 }
 
 impl Drop for Section<'_, '_> {
     fn drop(&mut self) {
-        replace_linear(&mut self.lines, cap::Vec::new()).drop_with(self.decoded.allocator().local());
+        let lines = replace_linear(&mut self.lines, cap::Vec::new());
+        let decoded = replace_linear(&mut self.decoded, cap::String::new());
+        (lines, decoded).drop_with(self.grant.local());
     }
 }
 
@@ -318,13 +339,10 @@ pub(crate) fn decode<'b, 'a>(
         limit,
         // A Huffman string's bytes before they are checked as UTF-8: reused for each.
         scratch: Scratch::new(alloc),
-        decoded: String::new_in(alloc),
+        section: Section { lines: cap::Vec::new(), decoded: cap::String::new(), grant: alloc },
     };
-    // The decoded string owns the same grant after we transfer the lines.
-    let grant = alloc.local();
-    let mut lines = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(grant));
     while at < block.len() {
-        let line = lines.len();
+        let line = strings.section.lines.len();
         if line == MOST_FIELDS {
             return Err(QpackError::TooManyFields);
         }
@@ -346,7 +364,7 @@ pub(crate) fn decode<'b, 'a>(
             (Text::Borrowed(name), value)
         } else if first & 0b0010_0000 != 0 {
             let name = strings.get(&mut at, 3, line)?;
-            let text = name.of(&strings.decoded).ok_or(QpackError::InvalidRange { line })?;
+            let text = name.of(&strings.section.decoded).ok_or(QpackError::InvalidRange { line })?;
             if text.bytes().any(|it| it.is_ascii_uppercase()) {
                 return Err(QpackError::UppercaseName { line });
             }
@@ -356,16 +374,19 @@ pub(crate) fn decode<'b, 'a>(
             return Err(QpackError::Dynamic(DynamicRef::PostBase));
         };
         // RFC 9114 §4.2.2 counts both decoded strings and 32 bytes per field.
-        let name = field.0.of(&strings.decoded).ok_or(QpackError::InvalidRange { line })?;
-        let value = field.1.of(&strings.decoded).ok_or(QpackError::InvalidRange { line })?;
+        let decoded = strings.section.decoded.as_str();
+        let name = field.0.of(decoded).ok_or(QpackError::InvalidRange { line })?;
+        let value = field.1.of(decoded).ok_or(QpackError::InvalidRange { line })?;
         remaining = remaining
             .checked_sub(32)
             .and_then(|left| left.checked_sub(name.len()))
             .and_then(|left| left.checked_sub(value.len()))
             .ok_or(QpackError::SectionTooLarge)?;
-        with alloc = grant { lines.push(field) };
+        with alloc = strings.section.grant.local() {
+            strings.section.lines.try_push(field).map_err(|e| QpackError::Allocation(e.why))?;
+        }
     }
-    Ok(Section { lines: LinearGuard::dismiss(lines), decoded: strings.decoded })
+    Ok(strings.section)
 }
 
 fn entry(index: u64) -> Result<(&'static str, &'static str), QpackError> {
@@ -376,7 +397,7 @@ fn entry(index: u64) -> Result<(&'static str, &'static str), QpackError> {
 
 /// Appends `value` as an integer with an `n`-bit prefix (RFC 7541, 5.1), `flags` in the
 /// first byte's high bits.
-fn put_int(out: &mut impl super::Bytes, n: u32, flags: u8, value: u64) {
+fn put_int(out: &mut Scratch<'_, u8>, n: u32, flags: u8, value: u64) {
     // A full byte prefix has no flag bits.
     let most = !u8::MAX.checked_shl(n).unwrap_or(0);
     let Some(mut rest) = value.checked_sub(u64::from(most)) else {
@@ -429,13 +450,13 @@ struct Strings<'b, 'a> {
     block: &'b [u8],
     limit: usize,
     scratch: Scratch<'a, u8>,
-    decoded: String<SharedAlloc<'a>>,
+    section: Section<'b, 'a>,
 }
 
 impl<'b, 'a> Strings<'b, 'a> {
     /// The string of field line `line` with an `n`-bit length prefix at `*at`, its Huffman bit
     /// just above the prefix: borrowed from the block when it is written as it is, else decoded
-    /// onto [`Strings::decoded`].
+    /// onto [`Section::decoded`].
     fn get(&mut self, at: &mut usize, n: u32, line: usize) -> Result<Text<'b>, QpackError> {
         let block = self.block;
         let (flags, len) = get_int(block, at, n)?;
@@ -452,11 +473,13 @@ impl<'b, 'a> Strings<'b, 'a> {
         // Each symbol takes at least five bits. Grow scratch only for emitted symbols.
         huffman::decode(raw, &mut self.scratch).map_err(QpackError::Huffman)?;
         let text = str::from_utf8(self.scratch.as_slice()).map_err(invalid)?;
-        let start = self.decoded.len();
+        let start = self.section.decoded.len();
         if text.len() > self.limit.saturating_sub(start) {
             return Err(QpackError::SectionTooLarge);
         }
-        self.decoded.push_str(text);
+        with alloc = self.section.grant.local() {
+            self.section.decoded.try_push_str(text).map_err(QpackError::Allocation)?;
+        }
         Ok(Text::Decoded { at: start, len: text.len() })
     }
 }
@@ -468,9 +491,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn field_errors_distinguish_message_limits_and_wire_corruption() {
+        let alloc = testing::heap().shared();
+        let failure = |bytes: &[u8]| decode(bytes, alloc).unwrap_err().code();
+        assert_eq!(failure(&[0, 0, 0x21, b'A', 0]), code::H3_MESSAGE_ERROR);
+        assert_eq!(failure(&[0, 0, 0x50, 0x81, 0]), code::QPACK_DECOMPRESSION_FAILED);
+        assert_eq!(QpackError::SectionTooLarge.code(), code::H3_EXCESSIVE_LOAD);
+    }
+
+    #[test]
+    fn failed_decode_releases_partial_lines_and_huffman_text() {
+        use blaze_own::{Erased, testing::{Counting, FailAt}};
+
+        // Static :status 200, then :authority with the Huffman encoding of "0".
+        let block = [0, 0, 0xd9, 0x50, 0x81, 0x07];
+        let counted = Counting::new(testing::heap().shared());
+        let clean = Erased::new(FailAt::never(&counted));
+        let fields = decode(&block, clean.shared()).expect("valid Huffman section");
+        assert_eq!(fields.get(":authority"), Some("0"));
+        drop(fields);
+        counted.assert_empty();
+        for at in 0..clean.inner().seen() {
+            let failing = Erased::new(FailAt::at(&counted, at));
+            let error = decode(&block, failing.shared()).expect_err("allocation refused");
+            assert_eq!(error.code(), code::H3_INTERNAL_ERROR);
+            assert!(matches!(
+                error,
+                QpackError::Allocation(AllocFailure::Refused { .. })
+                | QpackError::Huffman(HuffmanError::Allocation(AllocFailure::Refused { .. }))
+            ), "allocation {at}: {error}");
+            counted.assert_empty();
+        }
+    }
+
+    #[test]
     fn integer_high_bit_and_base_underflow() {
         let alloc = testing::heap().shared();
-        let mut block = Vec::new_in(alloc);
+        let mut block = Scratch::new(alloc);
         put_int(&mut block, 6, 0, u64::MAX);
         let mut at = 0;
         assert_eq!(get_int(&block, &mut at, 6), Ok((0, u64::MAX)));
@@ -484,13 +541,13 @@ mod tests {
     #[test]
     fn section_limit_includes_per_field_overhead() {
         let alloc = testing::heap().shared();
-        let mut block = Vec::new_in(alloc);
+        let mut block = Scratch::new(alloc);
         for extra in [0usize, 1] {
             block.clear();
             block.extend_from_slice(&[0, 0, 0x21, b'x']);
             let len = usize::try_from(MOST_FRAME).expect("the frame limit fits usize") - 33 + extra;
-            put_int(&mut block, 7, 0, len as u64);
-            block.resize(block.len() + len, b'a');
+            put_int(&mut block, 7, 0, u64::try_from(len).expect("frame length fits u64"));
+            block.try_resize(block.len() + len, b'a').expect("allocate the field section");
             let result = decode(&block, alloc);
             if extra == 0 {
                 assert_eq!(result.unwrap().get("x").unwrap().len(), len);
@@ -512,16 +569,16 @@ mod tests {
             ("origin", "https://ix.dev"),
             ("sec-webtransport-http3-draft02", "1"),
         ];
-        let mut block = Vec::new_in(alloc);
+        let mut block = Scratch::new(alloc);
         encode(&fields, &mut block);
         let back = decode(&block, alloc).unwrap();
         assert!(back.iter().eq(fields.iter().copied()), "{back:?}");
         assert_eq!(back.get(":path"), Some("/explore/v1"));
         assert_eq!(back.get("content-type"), None);
-        let mut ok = Vec::new_in(alloc);
+        let mut ok = Scratch::new(alloc);
         encode(&[(":status", "200")], &mut ok);
-        assert_eq!(ok, [0, 0, 0xd9], "`:status 200` is static entry 25");
-        let mut forbidden = Vec::new_in(alloc);
+        assert_eq!(ok.as_slice(), [0, 0, 0xd9], "`:status 200` is static entry 25");
+        let mut forbidden = Scratch::new(alloc);
         encode(&[(":status", "403")], &mut forbidden);
         let back = decode(&forbidden, alloc).unwrap();
         assert!(back.iter().eq([(":status", "403")]), "{back:?}");
@@ -532,7 +589,7 @@ mod tests {
     #[test]
     fn huffman_values_and_long_indexes_are_read() {
         let alloc = testing::heap().shared();
-        let mut block = Vec::<u8, _>::from_slice_in(&[0, 0, 0x50, 0x80 | 12], alloc);
+        let mut block = Scratch::from_slice_in(&[0, 0, 0x50, 0x80 | 12], alloc);
         block.extend_from_slice(&[
             0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
         ]);

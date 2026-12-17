@@ -444,11 +444,11 @@ fn decode_payload<'a>(
                 .map_err(FrameError::Allocation)?;
             let mut items = List::guard(storage);
             for _ in 0..count {
-                items.push(RemoteCompletion {
+                items.try_push(RemoteCompletion {
                     label: c.string()?,
                     detail: c.string()?,
                     is_dir: c.flag()?,
-                });
+                }).map_err(FrameError::Allocation)?;
             }
             Message::CompleteResp { req_id, items }
         }

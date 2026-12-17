@@ -5,7 +5,7 @@
 use core::net::SocketAddr;
 use core::time::Duration;
 
-use blaze_own::{BTreeMap, BTreeSet, SharedAlloc, Vec};
+use blaze_own::{BTreeMap, BTreeSet, SharedAlloc};
 use blaze_tls::{HandshakeError, QuicTicketData, TlsError, derive_initial_keys};
 
 use crate::Buffer;
@@ -17,7 +17,7 @@ use crate::types::{
     TransportError, TransportErrorCode,
 };
 use crate::wire::{
-    FrameSink, LongPacketType, PacketHeader, QUIC_VERSION_1, StatelessResetToken, inspect_packet,
+    LongPacketType, PacketHeader, QUIC_VERSION_1, StatelessResetToken, inspect_packet,
     write_long_packet,
 };
 
@@ -193,12 +193,13 @@ impl<'a> Endpoint<'a> {
             Ok(PacketHeader::Long { dcid, .. } | PacketHeader::Short { dcid, .. }) => self.cid_map.get(&dcid),
             Err(()) => None,
         };
-        fn copy_datagram<B: FrameSink>(mut bytes: B, datagram: &[u8]) -> Option<B> {
+        let copy_datagram = || {
+            let mut bytes = Buffer::new(self.alloc);
             match bytes.try_extend_from_slice(datagram) {
                 Ok(()) => Some(bytes),
                 Err(_) => None,
             }
-        }
+        };
         // A reset can be too short for header protection and has a random prefix.
         // Prefer normal CID routing. Connection verifies the full token after
         // packet processing fails, so a digest hit alone never closes a connection.
@@ -211,7 +212,7 @@ impl<'a> Endpoint<'a> {
                 ConnectionEvent::Datagram {
                     now,
                     remote,
-                    bytes: copy_datagram(Vec::new_in(self.alloc), datagram)?,
+                    bytes: copy_datagram()?,
                 },
             ));
         }
@@ -230,18 +231,18 @@ impl<'a> Endpoint<'a> {
             remote,
             dcid,
             scid,
-            bytes: copy_datagram(Buffer::new(self.alloc), datagram)?,
+            bytes: copy_datagram()?,
         }))
     }
 
     /// Accept an [`Incoming`] connection using this endpoint's [`ServerConfig`].
-    pub fn accept<A: core::alloc::Allocator>(
+    pub fn accept(
         &mut self,
         incoming: Incoming<'a>,
         now: Duration,
         conn_seed: [u8; 64],
         now_unix_secs: u64,
-        response_out: &mut Vec<u8, A>,
+        response_out: &mut Buffer<'_, u8>,
     ) -> Result<(ConnectionHandle, Connection<'a>), ConnectionRefused> {
         if incoming.refusal_budget.get().is_none() {
             return Err(ConnectionRefused {
@@ -359,10 +360,10 @@ impl<'a> Endpoint<'a> {
 
     /// Refuse an [`Incoming`] connection by emitting an Initial `CONNECTION_CLOSE(CONNECTION_REFUSED)`.
     /// A zero size means the response was already issued or could not be sent.
-    pub fn refuse<A: core::alloc::Allocator>(
+    pub fn refuse(
         &mut self,
         incoming: &Incoming<'a>,
-        response_out: &mut Vec<u8, A>,
+        response_out: &mut Buffer<'_, u8>,
     ) -> Transmit {
         let Some(budget) = incoming.refusal_budget.get() else {
             return Transmit { destination: incoming.remote, size: 0 };
@@ -370,15 +371,14 @@ impl<'a> Endpoint<'a> {
         let start = response_out.len();
         let keys = derive_initial_keys(incoming.dcid.as_bytes(), false);
         let mut payload = Buffer::new(self.alloc);
-        payload.put_connection_close_transport(
+        if payload.put_connection_close_transport(
             TransportErrorCode::CONNECTION_REFUSED,
             b"connection refused",
-        );
-        if payload.is_empty() {
+        ).is_err() {
             return Transmit { destination: incoming.remote, size: 0 };
         }
         let local_cid = self.cids.next_cid(b'R');
-        write_long_packet(
+        if write_long_packet(
             LongPacketType::Initial,
             &incoming.scid,
             &local_cid,
@@ -387,7 +387,9 @@ impl<'a> Endpoint<'a> {
             0,
             &keys.local,
             response_out,
-        );
+        ).is_err() {
+            return Transmit { destination: incoming.remote, size: 0 };
+        }
         let Some(size) = response_out.len().checked_sub(start).filter(|&n| n != 0 && n <= budget) else {
             response_out.truncate(start);
             return Transmit { destination: incoming.remote, size: 0 };

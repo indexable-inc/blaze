@@ -1,7 +1,7 @@
 {
   "crate": "blaze-compute-quic",
   "status": "clean",
-  "lane": "H365",
+  "lane": "H397",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -61,6 +61,15 @@
         "crates/blaze-compute-quic/src/sim_tests.rs",
         "crates/blaze-compute-quic/src/unmanaged.rs"
       ]
+    },
+    {
+      "lane": "H397",
+      "severity": "P1",
+      "summary": "Redact the KeyedBlake3Verifier key table in Debug output.",
+      "mechanism": "Format only the key count. Retain the Debug, Eq, PartialEq, ResponseVerifier and DropWith implementations and all public signatures.",
+      "files": [
+        "crates/blaze-compute-quic/src/protocol.rs"
+      ]
     }
   ],
   "open": [],
@@ -70,6 +79,8 @@
     "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] compute RPC framing and LPT work scheduler; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189). H365 confirmed all vector storage uses cap::Vec."
   },
   "conclusions": [
+    "H397 bstd Packs 3–4. No blaze-std dependency. The verifier uses ct_eq_32 and still stores raw digest keys without guaranteed erasure. blaze-remote in crates/blaze-remote/src/compute_driver.rs calls KeyedBlake3Verifier::try_insert_key with Digest. Vectors already use cap::Vec and nested teardown uses LinearGuard and DropWith. Fixed-width framing and sans-IO scheduling have no URL, LEB128, EINTR retry or additional scope guard sites.",
+    "H397 static audit/refactor only; no local builds or tests ran.",
     "Wire framing enforces checked aggregate lengths, exact trailing-byte consumption, and constant-time tag validation (#3913).",
     "Indexed heap-based LPT scheduler rolls back atomically on allocation failure and bounds registries/quarantine/deadlines (#3913).",
     "All production modules hold zero panics, zero unchecked indexing/slicing, fallible bounded allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",

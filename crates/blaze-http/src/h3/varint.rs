@@ -4,11 +4,11 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-#[cfg(test)]
-use blaze_own::Vec;
+use blaze_quic::VarInt;
+use crate::Scratch;
 
 /// The largest value a variable-length integer holds.
-pub(crate) const MAX: u64 = (1 << 62) - 1;
+pub(crate) const MAX: u64 = VarInt::MAX.into_inner();
 
 /// How many bytes `value` takes.
 pub(crate) fn len(value: u64) -> usize {
@@ -22,7 +22,7 @@ pub(crate) fn len(value: u64) -> usize {
 
 /// Appends `value`, which is at most [`MAX`]: every value the core writes is a `u32`, a stream
 /// ID or a length, all below it.
-pub(crate) fn put(out: &mut impl super::Bytes, value: u64) {
+pub(crate) fn put(out: &mut Scratch<'_, u8>, value: u64) {
     // Stream IDs have passed QUIC's VarInt check, and lengths are bounded by
     // the frame and datagram limits. Select whole bytes without narrowing.
     let [a, b, c, d, e, f, g, h] = value.to_be_bytes();
@@ -37,14 +37,7 @@ pub(crate) fn put(out: &mut impl super::Bytes, value: u64) {
 /// The integer at the start of `bytes` and how many bytes it took; `None` while it is not all
 /// there.
 pub(crate) fn get(bytes: &[u8]) -> Option<(u64, usize)> {
-    let first = *bytes.first()?;
-    let n = 1usize.checked_shl(u32::from(first.checked_shr(6)?))?;
-    let tail = bytes.get(1..n)?;
-    let mut value = u64::from(first & 0x3f);
-    for byte in tail {
-        value = value.checked_mul(256)?.checked_add(u64::from(*byte))?;
-    }
-    Some((value, n))
+    VarInt::decode(bytes).map(|(value, n)| (value.into_inner(), n))
 }
 
 #[cfg(test)]
@@ -65,9 +58,14 @@ mod tests {
         ];
         for (bytes, value) in cases {
             assert_eq!(get(bytes), Some((value, bytes.len())));
-            let mut out = Vec::new_in(testing::heap().alloc());
+            for end in 0..bytes.len() {
+                assert_eq!(get(&bytes[..end]), None);
+            }
+            let mut out = Scratch::new(testing::heap().shared());
             put(&mut out, value);
-            assert_eq!(out, bytes);
+            assert_eq!(out.as_slice(), bytes);
+            out.push(0);
+            assert_eq!(get(&out), Some((value, bytes.len())));
         }
         assert_eq!(get(&[0x40, 0x25]), Some((37, 2)), "a longer encoding than needed still reads");
         assert_eq!(get(&[0x9d, 0x7f]), None, "a cut integer waits for the rest");

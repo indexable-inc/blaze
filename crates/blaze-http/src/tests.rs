@@ -454,7 +454,10 @@ fn a_request_past_its_redirects_fails() {
 fn an_https_only_redirect_to_plain_http_is_refused() {
     let from = blaze_url::Url::parse("https://github.com/o/r/releases/download/v1/a.tar.gz").unwrap();
     let to = |location: &str, https_only: bool| {
-        redirect_to(&from, location, https_only, alloc()).map(|it| s(it.as_str()))
+        redirect_to(&from, location, https_only, alloc()).map(|(url, joined)| {
+            assert_eq!(url.as_str(), joined.as_str());
+            joined
+        })
     };
     // A relative path is not followed; a user part is refused like any address naming one.
     assert!(matches!(to("b", true), Err(Kind::Url(_))));
@@ -806,6 +809,43 @@ fn proxy(kind: ProxyKind, host: &str, port: u16, auth: Option<(&str, &str)>) -> 
     Proxy { kind, host: s(host), port, auth }
 }
 
+#[test]
+fn connect_releases_partial_messages_on_allocation_failure() {
+    use blaze_own::{AllocFailure, Erased, testing::{Counting, FailAt}};
+
+    let through = proxy(ProxyKind::Http, "proxy.test", 3128, Some(("user", "password")));
+    let counted = Counting::new(alloc());
+    let clean = Erased::new(FailAt::never(&counted));
+    let mut handshake = Handshake::new(&through, "example.test", 443, clean.shared()).unwrap();
+    assert!(handshake.outgoing().ends_with(b"\r\n\r\n"));
+    drop(handshake);
+    counted.assert_empty();
+    for at in 0..clean.inner().seen() {
+        let failing = Erased::new(FailAt::at(&counted, at));
+        assert!(matches!(
+            Handshake::new(&through, "example.test", 443, failing.shared()),
+            Err(crate::TunnelWhy::Alloc(AllocFailure::Refused { .. }))
+        ), "allocation {at}");
+        counted.assert_empty();
+    }
+}
+
+#[test]
+fn refused_event_slot_does_not_start_a_request() {
+    use blaze_own::{AllocFailure, Erased, testing::FailAt};
+
+    let grant = Erased::new(FailAt::at(alloc(), 0));
+    let mut client = Client::new(Config::new(ConfigOpts {
+        tls: no_roots(), user_agent: "blaze-test", timeout: TIMEOUT, alloc: grant.shared(),
+    }));
+    let error = client.request(RequestId(1), get("http://example.test/")).unwrap_err();
+    assert!(matches!(error.kind, Kind::Io { why: IoWhy::Alloc(AllocFailure::Refused { .. }), .. }));
+    assert!(client.next_io().is_none());
+    assert!(client.next_event().is_none());
+    client.request(RequestId(1), get("http://example.test/")).unwrap();
+    assert!(matches!(client.next_io(), Some(Io::Connect { .. })));
+}
+
 /// The connect `client` asks first, to `host:port`: its connection, connected.
 fn connected(client: &mut Client<'static>, host: &str, port: u16) -> ConnId {
     let asked = ios(client);
@@ -863,6 +903,15 @@ fn an_address_the_client_does_not_ask_fails_by_name_before_any_io() {
 
 #[test]
 fn control_bytes_are_refused_before_a_request_or_tunnel_is_written() {
+    let socks = Proxy {
+        kind: ProxyKind::Socks4 { remote_dns: true },
+        auth: Some(Credentials { user: s("a\0b"), password: None }),
+        ..proxy(ProxyKind::Http, "proxy.test", 1080, None)
+    };
+    assert!(matches!(
+        Handshake::new(&socks, "example.test", 443, alloc()),
+        Err(crate::TunnelWhy::Credentials(crate::ProxyWhy::Socks4Nul))
+    ));
     let through = proxy(ProxyKind::Http, "proxy.test", 3128, None);
     for invalid in ["a\rb", "a\nb", "a\0b"] {
         assert!(Handshake::new(&through, invalid, 443, alloc()).is_err());
@@ -882,8 +931,9 @@ fn control_bytes_are_refused_before_a_request_or_tunnel_is_written() {
 fn connect_preserves_tunnel_bytes_after_the_final_head() {
     let through = proxy(ProxyKind::Http, "proxy.test", 3128, None);
     let mut tunnel = Handshake::new(&through, "example.test", 443, alloc()).unwrap();
-    let mut written = Vec::new_in(alloc());
-    tunnel.outgoing(&mut written);
+    let written = tunnel.outgoing();
+    assert!(written.starts_with(b"CONNECT example.test:443 HTTP/1.1\r\n"));
+    assert!(tunnel.outgoing().is_empty());
     assert!(tunnel.received(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r").unwrap().is_none());
     let rest = tunnel.received(b"\nContent-Length: 999\r\n\r\n\x16\x03\x01").unwrap().unwrap();
     assert_eq!(rest.as_slice(), b"\x16\x03\x01");
@@ -949,7 +999,7 @@ fn socks5_opens_a_tunnel_by_name_or_by_address() {
     let asked = ios(&mut client);
     let Some(Io::Resolve { conn, host }) = asked.first().cloned() else { panic!("{asked:?}") };
     assert_eq!(host, "example.test");
-    let mut addresses = Vec::new_in(alloc());
+    let mut addresses = crate::Scratch::new(alloc());
     addresses.push("10.0.0.1".parse().unwrap());
     client.complete(Completion::Resolved { conn, addresses });
     assert_eq!(connected(&mut client, "127.0.0.1", 1080), conn);

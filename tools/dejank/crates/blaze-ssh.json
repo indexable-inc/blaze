@@ -1,7 +1,7 @@
 {
   "crate": "blaze-ssh",
   "status": "clean",
-  "lane": "H365",
+  "lane": "H397",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
@@ -71,6 +71,18 @@
         "crates/blaze-ssh/src/proto.rs",
         "crates/blaze-ssh/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H397",
+      "severity": "P1",
+      "summary": "Expose Text::try_from_str and List::try_push in place of their panicking counterparts. Return AllocFailure from SshConfig::resolve.",
+      "mechanism": "Propagate completion insertion errors as FrameError::Allocation. Port all in-tree callers and add refusal coverage for text, guarded list insertion and resolution using FailAt and Counting.",
+      "files": [
+        "crates/blaze-ssh/src/config.rs",
+        "crates/blaze-ssh/src/lib.rs",
+        "crates/blaze-ssh/src/proto.rs",
+        "crates/blaze-ssh/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -80,6 +92,9 @@
     "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] SSH config, known_hosts, and BSH1 wire protocol crate; hardened in #3913 (H47), verified clean in #3957 (H79), and panic-free/DoS hardened in #4057 (H189). H365 confirmed that List already guards cap::Vec and uses the same allocator for growth and cleanup."
   },
   "conclusions": [
+    "H397 retained shell-facing behavior. blaze-shell in crates/blaze-shell/src/editor.rs (collect_ssh_hosts) calls ConfigLoader::new, poll, feed_files, SshConfig::list_hosts and parse_known_hosts. crates/blaze-shell/src/agent_hub.rs (refresh) calls parse_config and SshConfig::list_hosts. Those signatures cannot propagate allocation failures without changing the shell.",
+    "H397 bstd Packs 3–4. blaze-std is test-only. The production Guarded wrapper pairs cap::Vec and cap::String with their original Alloc via LinearGuard and DropWith. SSH aliases and Include paths are not URLs. Public host keys need no secret wrapper. BSH1 uses fixed-width lengths and the sans-IO parser has no EINTR retries or unguarded cleanup.",
+    "H397 static audit/refactor only; no local builds or tests ran.",
     "BSH1 framing enforces incremental header validation, bounded buffering, exact payload consumption, and terminal codec errors (#3913).",
     "SSH config and known_hosts parsers bound Include depth/traversal, %h expansion, and run Unicode-safe linear-space glob matching (#3913).",
     "All production paths hold zero panics, zero direct indexing, zero narrowing casts, bounded fallible allocations, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
