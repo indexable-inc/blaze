@@ -1325,9 +1325,8 @@ impl ImageAtlas {
             apply_circle_mask_rgba(&mut first_rgba, w_px, h_px);
         }
         let slot = self.alloc_slot(w_px, h_px)?;
-        self.pending.push((slot, first_rgba.clone()));
-
         if count == 1 || circle {
+            self.pending.push((slot, first_rgba));
             return Some(AtlasEntry { slot, anim: None });
         }
 
@@ -1342,30 +1341,34 @@ impl ImageAtlas {
         let cache_enabled = capped <= 48 && w_px.checked_mul(h_px)? <= 1024 * 600;
         let backend = if cache_enabled {
             let mut frames = vec![None; capped];
-            *frames.first_mut()? = Some(first_rgba);
+            *frames.first_mut()? = Some(first_rgba.clone());
             AnimBackend::Cached { src, frames }
         } else {
             let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<usize>(2);
             let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(2);
-            let dw = slot.w;
-            let dh = slot.h;
-            let _ = std::thread::Builder::new()
+            if let Err(error) = std::thread::Builder::new()
                 .name("blaze-shell-anim".to_owned())
                 .spawn(move || {
-                    let owned_src = src;
                     while let Ok(mut target_idx) = req_rx.recv() {
                         while let Ok(newer) = req_rx.try_recv() {
                             target_idx = newer;
                         }
-                        if let Some(rgba) = decode_frame_rgba(&owned_src, target_idx, dw, dh) {
+                        if let Some(rgba) = decode_frame_rgba(&src, target_idx, w_px, h_px) {
                             if frame_tx.send((target_idx, rgba)).is_err() {
                                 break;
                             }
                         }
                     }
-                });
+                })
+            {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "blaze-shell: could not start animation decoder: {error}");
+                self.pending.push((slot, first_rgba));
+                return Some(AtlasEntry { slot, anim: None });
+            }
             AnimBackend::Streamed { req_tx, frame_rx, in_flight: None }
         };
+        self.pending.push((slot, first_rgba));
         Some(AtlasEntry {
             slot,
             anim: Some(AnimatedSource {

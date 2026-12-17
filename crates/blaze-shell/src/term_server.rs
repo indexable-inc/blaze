@@ -662,7 +662,9 @@ fn accept_loop(listener: UnixListener, server: Weak<TermServer>, stop: Arc<Atomi
                     .name("blaze-term-api-conn".to_owned())
                     .spawn(move || {
                         let _lease = lease;
-                        handle_client(stream, &srv);
+                        if let Err(error) = handle_client(stream, &srv) {
+                            let _ = writeln!(std::io::stderr(), "blaze-shell: terminal client I/O: {error}");
+                        }
                     })
                 {
                     eprintln!("blaze-shell: failed to start terminal client: {e}");
@@ -681,14 +683,10 @@ fn accept_loop(listener: UnixListener, server: Weak<TermServer>, stop: Arc<Atomi
     }
 }
 
-fn handle_client(stream: UnixStream, server: &Weak<TermServer>) {
-    if let Err(e) = stream.set_nonblocking(false)
-        .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(2))))
-        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(2))))
-    {
-        eprintln!("blaze-shell: failed configuring terminal client: {e}");
-        return;
-    }
+fn handle_client(stream: UnixStream, server: &Weak<TermServer>) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut writer = &stream;
     let mut reader = BufReader::new(&stream);
     let mut line = Vec::new();
@@ -697,40 +695,34 @@ fn handle_client(stream: UnixStream, server: &Weak<TermServer>) {
         line.clear();
         // Reserve both CRLF bytes. EOF without LF never commits a partial request.
         let mut frame = reader.by_ref().take(MESSAGE_READ_LIMIT + 2);
-        if frame.read_until(b'\n', &mut line).is_err() {
-            return;
-        }
+        frame.read_until(b'\n', &mut line)?;
         let body = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n"));
         if body.unwrap_or(&line).len() > MAX_MESSAGE_BYTES {
             // Close instead of interpreting a suffix of this frame as another request.
-            let _ = writer.write_all(
+            return writer.write_all(
                 b"{\"ok\":false,\"code\":\"too_large\",\"error\":\"request exceeds 4 MiB limit\"}\n",
             );
-            return;
         }
-        let Some(body) = body else { return };
+        let Some(body) = body else { break };
         if body.contains(&b'\r') {
-            let _ = writer.write_all(
+            return writer.write_all(
                 b"{\"ok\":false,\"code\":\"invalid_frame\",\"error\":\"embedded CR in request\"}\n",
             );
-            return;
         }
         if body.is_empty() {
             continue;
         }
-        let Some(live) = server.upgrade() else { return };
+        let Some(live) = server.upgrade() else { break };
         if live.stop.load(Ordering::Acquire) {
-            return;
+            break;
         }
         let reply = live.handle_json(body);
         drop(live);
-        if writer.write_all(reply.as_bytes()).is_err()
-            || writer.write_all(b"\n").is_err()
-            || writer.flush().is_err()
-        {
-            return;
-        }
+        writer.write_all(reply.as_bytes())?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
     }
+    Ok(())
 }
 
 /// Client helper: send one JSON-RPC request over a `blaze-shell` Unix-domain socket and return
@@ -1539,7 +1531,7 @@ mod tests {
             "--color".into(),
             "#ff6b35".into(),
         ];
-        let _ = exec_term_command(&srv, &dir.to_string_lossy(), &bind_args).unwrap();
+        exec_term_command(&srv, &dir.to_string_lossy(), &bind_args).unwrap();
 
         // 4. Rename the folder on disk! Its (dev, ino) stays identical so lookup MUST follow it!
         fs::rename(&folder_a, &folder_b).unwrap();
@@ -1579,6 +1571,6 @@ mod tests {
         assert_eq!(after_restart.display_name.as_deref(), Some("Alpha Launchpad"));
 
         srv2.shutdown();
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).expect("remove terminal test directory");
     }
 }

@@ -1123,29 +1123,30 @@ fn hash_crate_snapshot(snap: &CrateSnapshot<'_>, is_excluded: bool) -> [u8; 32] 
     hasher.finalize()
 }
 
+fn drain_sorted_text<'a>(set: &mut BTreeSet<Text<'a>>) -> Scratch<'a, Text<'a>> using alloc: Alloc<'a> {
+    let mut out = Scratch::with_capacity(set.len().min(MAX_CACHE_RESERVE));
+    while let Some(value) = set.pop_first() {
+        out.push(value);
+    }
+    out
+}
+
 fn parse_crate<'a>(
     snap: &CrateSnapshot<'_>,
     is_excluded: bool,
     hash: [u8; 32],
 ) -> CrateNode<'a> using alloc: Alloc<'a> {
     let fallback_name = snap.dir.rsplit('/').next().unwrap_or(snap.dir);
-    let mut name = Text::from_str(fallback_name);
     let mut description = Text::new();
     let mut deps = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
     let mut design_docs = LinearGuard::new(BTreeSet::<Text<'a>>::new(), |v| v.drop_with(alloc));
 
-    if let Ok(toml_text) = core::str::from_utf8(snap.cargo_toml) {
+    // Index source even while a manifest is being edited. Only a complete parse
+    // can override the directory name or contribute package metadata.
+    let name = if let Ok(toml_text) = core::str::from_utf8(snap.cargo_toml) {
         extract_doc_paths_from_text(toml_text, &mut design_docs);
-        let _ = blaze_toml::Document::with_parsed(toml_text, blaze_toml::Limits::CARGO, alloc, |doc| {
+        match blaze_toml::Document::with_parsed(toml_text, blaze_toml::Limits::CARGO, alloc, |doc| {
             let root = doc.root();
-            if let Some(pkg) = root.get("package") {
-                if let Some(n) = pkg.get("name").and_then(|v| v.as_str()) {
-                    name = Text::from_str(n);
-                }
-                if let Some(d) = pkg.get("description").and_then(|v| v.as_str()) {
-                    description = clean_single_line(d, 220);
-                }
-            }
             if let Some(dep_tbl) = root.get("dependencies") {
                 for child in dep_tbl.children() {
                     let k = child.key();
@@ -1154,8 +1155,19 @@ fn parse_crate<'a>(
                     }
                 }
             }
-        });
-    }
+            let pkg = root.get("package")?;
+            if let Some(d) = pkg.get("description").and_then(|v| v.as_str()) {
+                description = clean_single_line(d, 220);
+            }
+            let n = pkg.get("name")?.as_str()?;
+            Some(Text::from_str(n))
+        }) {
+            Ok(Some(name)) => name,
+            Ok(None) | Err(_) => Text::from_str(fallback_name),
+        }
+    } else {
+        Text::from_str(fallback_name)
+    };
 
     let status = if contains_ascii_ci(description.as_bytes(), b"experimental")
         || contains_ascii_ci(name.as_bytes(), b"hvbox")
@@ -1212,15 +1224,6 @@ fn parse_crate<'a>(
     let domain = Text::from_str(classify_domain(name.as_str()));
     let id = Text::formatted(format_args!("crate:{}", name.as_str()));
 
-    let mut deps_vec = Scratch::with_capacity(deps.len().min(MAX_CACHE_RESERVE));
-    while let Some(d) = deps.pop_first() {
-        deps_vec.push(d);
-    }
-    let mut docs_vec = Scratch::with_capacity(design_docs.len().min(MAX_CACHE_RESERVE));
-    while let Some(d) = design_docs.pop_first() {
-        docs_vec.push(d);
-    }
-
     CrateNode {
         id,
         name,
@@ -1230,8 +1233,8 @@ fn parse_crate<'a>(
         status,
         domain,
         summary,
-        design_docs: docs_vec,
-        deps: deps_vec,
+        design_docs: drain_sorted_text(&mut design_docs),
+        deps: drain_sorted_text(&mut deps),
         exports,
         hash,
     }
@@ -1481,10 +1484,6 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
         }
     }
 
-    let mut crates_vec = Scratch::with_capacity(mentioned_crates.len().min(MAX_CACHE_RESERVE));
-    while let Some(c) = mentioned_crates.pop_first() {
-        crates_vec.push(c);
-    }
     let mut linked_vec = Scratch::with_capacity(linked_docs.len().min(MAX_CACHE_RESERVE));
     while let Some(l) = linked_docs.pop_first() {
         if l.as_str() != snap.path {
@@ -1505,7 +1504,7 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
         summary,
         line_count,
         headings,
-        mentioned_crates: crates_vec,
+        mentioned_crates: drain_sorted_text(&mut mentioned_crates),
         linked_docs: linked_vec,
         body_terms,
         hash,
@@ -1654,11 +1653,7 @@ pub fn collect_kb_anchor_paths<'a>(jsonl_files: &[&[u8]], alloc: Alloc<'a>) -> S
                 }
             }
         }
-        let mut out = Scratch::with_capacity(unique.len().min(MAX_CACHE_RESERVE));
-        while let Some(p) = unique.pop_first() {
-            out.push(p);
-        }
-        out
+        drain_sorted_text(&mut unique)
     }
 }
 
@@ -1853,19 +1848,6 @@ fn parse_kb_jsonl<'a>(
             dom = classify_domain(summary.as_str());
         }
 
-        let mut tags = Scratch::with_capacity(tags_set.len().min(MAX_CACHE_RESERVE));
-        while let Some(t) = tags_set.pop_first() {
-            tags.push(t);
-        }
-        let mut paths = Scratch::with_capacity(paths_set.len().min(MAX_CACHE_RESERVE));
-        while let Some(p) = paths_set.pop_first() {
-            paths.push(p);
-        }
-        let mut symbols = Scratch::with_capacity(symbols_set.len().min(MAX_CACHE_RESERVE));
-        while let Some(s) = symbols_set.pop_first() {
-            symbols.push(s);
-        }
-
         out.push(AgentNoteNode {
             id: Text::formatted(format_args!("note:{}:{}", kind.as_str(), note_id.as_str())),
             path: Text::from_str(snap.path),
@@ -1877,10 +1859,10 @@ fn parse_kb_jsonl<'a>(
             domain: Text::from_str(dom),
             summary,
             detail,
-            tags,
+            tags: drain_sorted_text(&mut tags_set),
             fresh,
-            paths,
-            symbols,
+            paths: drain_sorted_text(&mut paths_set),
+            symbols: drain_sorted_text(&mut symbols_set),
             line: u32::try_from(line_no).unwrap_or(u32::MAX),
             hash: file_hash,
         });

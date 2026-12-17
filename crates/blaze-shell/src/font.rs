@@ -213,7 +213,7 @@ fn advance_of(f: &CTFont, g: u16) -> f64 {
     adv.width.max(1.0).min(f64::from(count_f32(ATLAS)))
 }
 
-fn measure_face_metrics(f: &CTFont, mono_cell_h: usize, mono_baseline: f64) -> FaceMetrics {
+fn measure_face_metrics(f: &CTFont, mono_baseline: f64) -> FaceMetrics {
     // SAFETY: plain metric getters on a live `CTFont`.
     let (ascent, descent, leading) = unsafe { (f.ascent(), f.descent(), f.leading()) };
     let h = pixel_count((ascent + descent + leading).ceil().max(1.0)).min(ATLAS);
@@ -223,7 +223,6 @@ fn measure_face_metrics(f: &CTFont, mono_cell_h: usize, mono_baseline: f64) -> F
         .unwrap_or(count_f32(h) * 0.25);
     // Align proportional UI text optically onto the primary monospace cell's vertical baseline.
     let y_nudge_px = finite_f32(mono_baseline - baseline);
-    let _ = mono_cell_h;
     FaceMetrics { h, baseline, space_adv, y_nudge_px }
 }
 
@@ -305,7 +304,7 @@ impl Fonts {
             pick_font(&[mono_small_bold_name.as_str(), "SFMono-Bold", "Menlo-Bold"], mono_small_px),
         ];
         let [small_regular, _] = &mono_small;
-        let mono_small_m = measure_face_metrics(small_regular, cell_h, baseline);
+        let mono_small_m = measure_face_metrics(small_regular, baseline);
         let mono_small_cell_w = glyph_of(small_regular, 'M')
             .map(|gm| pixel_count(advance_of(small_regular, gm).round().max(1.0)))
             .unwrap_or_else(|| pixel_count((f64::from(count_f32(cell_w)) * 0.84).round().max(1.0)));
@@ -321,15 +320,15 @@ impl Fonts {
         let [regular, bold] = &ui;
         let [small_ui, _] = &ui_small;
         let [chrome_regular, _] = &chrome;
-        let ui_m = measure_face_metrics(regular, cell_h, baseline);
-        let ui_small_m = measure_face_metrics(small_ui, cell_h, baseline);
+        let ui_m = measure_face_metrics(regular, baseline);
+        let ui_small_m = measure_face_metrics(small_ui, baseline);
         let heading_m = FaceMetrics {
             y_nudge_px: 0.0,
-            ..measure_face_metrics(&heading, cell_h, baseline)
+            ..measure_face_metrics(&heading, baseline)
         };
         let chrome_m = FaceMetrics {
             y_nudge_px: 0.0,
-            ..measure_face_metrics(chrome_regular, cell_h, baseline)
+            ..measure_face_metrics(chrome_regular, baseline)
         };
 
         let mut ui_adv_px = [0.0f32; 95];

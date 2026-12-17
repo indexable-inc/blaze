@@ -968,10 +968,6 @@ impl<'s, 't> Parser<'s, 't> {
         self.toks.get(self.pos).copied()
     }
 
-    fn peek_at(&self, offset: usize) -> Option<Tok<'s>> {
-        self.toks.get(self.pos + offset).copied()
-    }
-
     fn bump(&mut self) -> Option<Tok<'s>> {
         let t = self.toks.get(self.pos).copied()?;
         self.pos += 1;
@@ -1036,9 +1032,9 @@ pub fn eval_pipeline<H: PipelineHost>(
 
     // Optional `let [mut] <ident> = <expr>` binding.
     let bind_name: Option<&str> = if parser.peek().is_some_and(|t| t.kind == TokKind::Ident && t.text == "let") {
-        let _ = parser.bump();
+        parser.pos += 1;
         if parser.peek().is_some_and(|t| t.kind == TokKind::Ident && t.text == "mut") {
-            let _ = parser.bump();
+            parser.pos += 1;
         }
         let Some(id) = parser.bump().filter(|t| t.kind == TokKind::Ident) else {
             toks.free();
@@ -1599,7 +1595,7 @@ fn eval_cmp<H: PipelineHost>(
     let lhs = eval_unary(p, ctx)?;
     let op = match p.peek() {
         Some(t) if t.kind == TokKind::Punct && matches!(t.text, "==" | "!=" | "<" | "<=" | ">" | ">=") => {
-            let _ = p.bump();
+            p.pos += 1;
             t.text
         }
         Some(_) | None => return Ok(lhs),
@@ -1634,7 +1630,7 @@ fn eval_unary<H: PipelineHost>(
                     .eq("9223372036854775808".bytes())
         });
     let mut value = if min_literal {
-        let _ = p.bump();
+        p.pos += 1;
         PipelineValue::Int(i64::MIN)
     } else {
         eval_postfix(p, ctx)?
@@ -1663,50 +1659,8 @@ fn eval_postfix<H: PipelineHost>(
     p: &mut Parser<'_, '_>,
     ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
-    // Special case: field/method access directly on a local CrateIdx or TableRow (`c.is_proc_macro`,
-    // `c.name.starts_with("blaze-")`, `a.depends_on(b)`).
-    if let Some(tok) = p.peek().filter(|t| {
-        t.kind == TokKind::Ident
-            && p.peek_at(1).is_some_and(|n| n.kind == TokKind::Punct && n.text == ".")
-    }) {
-        if let Some(local) = ctx.lookup_local(tok.text) {
-            match local {
-                LocalValue::CrateIdx(idx) => {
-                    let crate_idx = *idx;
-                    let _ = p.bump(); // ident
-                    let _ = p.bump(); // '.'
-                    let Some(member) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
-                        return Err(PipelineError::new_in("expected field or method name after `.`"));
-                    };
-                    let mut val = if p.peek().is_some_and(|t| t.text == "(") {
-                        eval_crate_method(crate_idx, member.text, p, ctx)?
-                    } else {
-                        eval_crate_field(crate_idx, member.text, ctx.catalog)?
-                    };
-                    while p.peek().is_some_and(|t| t.kind == TokKind::Punct && t.text == ".") {
-                        val = eval_dot_step(val, p, ctx)?;
-                    }
-                    return Ok(val);
-                }
-                LocalValue::TableRow { .. } => {
-                    let _ = p.bump(); // ident
-                    let _ = p.bump(); // '.'
-                    let Some(member) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
-                        return Err(PipelineError::new_in("expected column name after `.`"));
-                    };
-                    let mut val = eval_row_field(tok.text, member.text, ctx)?;
-                    while p.peek().is_some_and(|t| t.kind == TokKind::Punct && t.text == ".") {
-                        val = eval_dot_step(val, p, ctx)?;
-                    }
-                    return Ok(val);
-                }
-                LocalValue::Pipeline(_) => {}
-            }
-        }
-    }
-
     let mut val = eval_primary(p, ctx)?;
-    while p.peek().is_some_and(|t| t.kind == TokKind::Punct && t.text == ".") {
+    while p.eat_punct(".") {
         val = eval_dot_step(val, p, ctx)?;
     }
     Ok(val)
@@ -1716,13 +1670,12 @@ fn eval_primary<H: PipelineHost>(
     p: &mut Parser<'_, '_>,
     ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
-    let Some(tok) = p.peek() else {
+    let Some(tok) = p.bump() else {
         return Err(PipelineError::new_in("unexpected end of pipeline expression"));
     };
 
     // Parenthesized expression.
     if tok.kind == TokKind::OpenDelim && tok.text == "(" {
-        let _ = p.bump();
         let inner = eval_expr(p, ctx)?;
         if let Err(e) = p.expect_delim(")") {
             inner.free();
@@ -1732,8 +1685,7 @@ fn eval_primary<H: PipelineHost>(
     }
 
     // Anonymous structural record literal `.{ key: val, ... }`.
-    if tok.kind == TokKind::Punct && tok.text == "." && p.peek_at(1).is_some_and(|t| t.text == "{") {
-        let _ = p.bump();
+    if tok.kind == TokKind::Punct && tok.text == "." && p.peek().is_some_and(|t| t.text == "{") {
         return parse_record_body(None, p, ctx);
     }
 
@@ -1741,9 +1693,8 @@ fn eval_primary<H: PipelineHost>(
     // `.Standalone`, `.Standalone(.{ link: .Full, lto: .Full })`, `.Thin`, `.Full`, `.Release`, ...).
     if tok.kind == TokKind::Punct
         && tok.text == "."
-        && p.peek_at(1).is_some_and(|t| t.kind == TokKind::Ident)
+        && p.peek().is_some_and(|t| t.kind == TokKind::Ident)
     {
-        let _ = p.bump();
         let variant = p.bump().ok_or_else(|| PipelineError::new_in("expected enum variant"))?;
         if matches!(
             variant.text,
@@ -1766,7 +1717,6 @@ fn eval_primary<H: PipelineHost>(
 
     // List literal `[a, b, ...]`.
     if tok.kind == TokKind::OpenDelim && tok.text == "[" {
-        let _ = p.bump();
         let mut items = CompactVec::new();
         while !p.peek().is_some_and(|t| t.text == "]") {
             let item = match eval_expr(p, ctx) {
@@ -1795,7 +1745,6 @@ fn eval_primary<H: PipelineHost>(
 
     // Literals.
     if tok.kind == TokKind::Literal {
-        let _ = p.bump();
         if tok.text.starts_with('"') {
             return unescape_str_literal(tok.text).map(PipelineValue::Text);
         }
@@ -1845,14 +1794,37 @@ fn eval_primary<H: PipelineHost>(
 
     // Identifiers, enum paths, top-level Datalog combinators, typed record constructors.
     if tok.kind == TokKind::Ident {
-        let _ = p.bump();
+        // Resolve local members before a bare crate becomes its name or a row is rejected.
+        if p.peek().is_some_and(|t| t.kind == TokKind::Punct && t.text == ".") {
+            match ctx.lookup_local(tok.text) {
+                Some(LocalValue::CrateIdx(idx)) => {
+                    let crate_idx = *idx;
+                    p.expect_delim(".")?;
+                    let Some(member) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
+                        return Err(PipelineError::new_in("expected field or method name after `.`"));
+                    };
+                    return if p.peek().is_some_and(|t| t.text == "(") {
+                        eval_crate_method(crate_idx, member.text, p, ctx)
+                    } else {
+                        eval_crate_field(crate_idx, member.text, ctx.catalog)
+                    };
+                }
+                Some(LocalValue::TableRow { columns, cells }) => {
+                    p.expect_delim(".")?;
+                    let Some(member) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
+                        return Err(PipelineError::new_in("expected column name after `.`"));
+                    };
+                    return eval_row_field(columns.as_slice(), cells.as_slice(), member.text);
+                }
+                Some(LocalValue::Pipeline(_)) | None => {}
+            }
+        }
         match tok.text {
             "true" => return Ok(PipelineValue::Bool(true)),
             "false" => return Ok(PipelineValue::Bool(false)),
             "null" | "None" => return Ok(PipelineValue::Null),
             "crates" => return Ok(PipelineValue::CrateSet(CrateSet::all(ctx.catalog))),
-            "store" if p.peek().is_some_and(|t| t.kind == TokKind::Punct && t.text == ".") => {
-                let _ = p.bump(); // '.'
+            "store" if p.eat_punct(".") => {
                 let Some(method) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
                     return Err(PipelineError::new_in(
                         "expected method name after `store.` (known: `store.usage(...)`)",
@@ -1868,8 +1840,7 @@ fn eval_primary<H: PipelineHost>(
                 );
                 return Err(PipelineError { message: msg });
             }
-            "runs" if p.peek().is_some_and(|t| t.kind == TokKind::Punct && t.text == ".") => {
-                let _ = p.bump(); // '.'
+            "runs" if p.eat_punct(".") => {
                 let Some(method) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
                     return Err(PipelineError::new_in(
                         "expected method name after `runs.` (known: `runs.last()`, `runs.spans()`, `runs.kpis(...)`, `runs.ab(...)`)",
@@ -2111,7 +2082,6 @@ fn parse_closure_literal<H: PipelineHost>(
     p: &mut Parser<'_, '_>,
     ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
-    p.expect_delim("|")?;
     let mut params = CompactVec::new();
     while !p.peek().is_some_and(|t| t.kind == TokKind::Punct && t.text == "|") {
         let Some(id) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
@@ -2138,27 +2108,14 @@ fn parse_closure_literal<H: PipelineHost>(
     let mut depth = 0usize;
     while let Some(tok) = p.peek() {
         match tok.kind {
-            TokKind::OpenDelim => {
-                depth += 1;
-                end_byte = tok.start + tok.text.len();
-                let _ = p.bump();
-            }
-            TokKind::CloseDelim => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-                end_byte = tok.start + tok.text.len();
-                let _ = p.bump();
-            }
-            TokKind::Punct if depth == 0 && matches!(tok.text, "," | ";") => {
-                break;
-            }
-            TokKind::Ident | TokKind::Literal | TokKind::Punct => {
-                end_byte = tok.start + tok.text.len();
-                let _ = p.bump();
-            }
+            TokKind::OpenDelim => depth += 1,
+            TokKind::CloseDelim if depth == 0 => break,
+            TokKind::CloseDelim => depth -= 1,
+            TokKind::Punct if depth == 0 && matches!(tok.text, "," | ";") => break,
+            TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
         }
+        end_byte = tok.start + tok.text.len();
+        p.pos += 1;
     }
     let body_slice = p.src.get(start_byte..end_byte).unwrap_or("").trim();
     if body_slice.is_empty() {
@@ -2224,7 +2181,6 @@ fn eval_dot_step<H: PipelineHost>(
         recv.free();
         return Err(PipelineError::new_in("pipeline intermediate value limit exceeded"));
     }
-    let _ = p.bump(); // '.'
     let Some(name_tok) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
         recv.free();
         return Err(PipelineError::new_in("expected method or field name after `.`"));
@@ -2352,21 +2308,18 @@ fn eval_crate_method<H: PipelineHost>(
     res
 }
 
-fn eval_row_field<H: PipelineHost>(
-    var_name: &str,
+fn eval_row_field(
+    columns: &[CompactString],
+    cells: &[CellValue],
     col_name: &str,
-    ctx: &EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
-    let Some(LocalValue::TableRow { columns, cells }) = ctx.lookup_local(var_name) else {
-        return Err(PipelineError::new_in("internal error: missing table row binding"));
-    };
     let Some(pos) = columns.iter().position(|c| c.as_str() == col_name) else {
         let mut msg = CompactString::from_str("unknown table column `");
         msg.push_str(col_name);
         msg.push('`');
         return Err(PipelineError { message: msg });
     };
-    let cell = cells.as_slice().get(pos);
+    let cell = cells.get(pos);
     Ok(match cell {
         None | Some(CellValue::Null) => PipelineValue::Null,
         Some(CellValue::Bool(b)) => PipelineValue::Bool(*b),

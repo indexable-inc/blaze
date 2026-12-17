@@ -100,6 +100,7 @@
     "H267 verified sorted JSON keys, fixed tool order and validation before initialization or eval dispatch. Cancellation retains no pending work in the core. No targeted Stage-0 traps found.",
     "H302 replaced unchecked diagnostic truncation with checked byte and UTF-8 ranges.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
-    "H342 static audit retained DataVec for wire lists and DataString for blaze-data and blaze-json boundaries. Public signatures are unchanged."
+    "H342 static audit retained DataVec for wire lists and DataString for blaze-data and blaze-json boundaries. Public signatures are unchanged.",
+    "H361 static audit. JSON-RPC dispatch and response encoding contain no macro definitions, allow attributes or ignored let bindings. Retained the public request ID ownership API."
   ]
 }

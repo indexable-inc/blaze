@@ -466,8 +466,7 @@ where
     let start = clock.now_ns().map_err(BenchError::Clock)?;
     let mut i = 0u64;
     while i < batch_iters {
-        let out = f(clock);
-        let _ = black_box(out);
+        drop(black_box(f(clock)));
         i += 1;
     }
     let end = clock.now_ns().map_err(BenchError::Clock)?;

@@ -402,6 +402,28 @@
         "crates/blaze-shell/src/sysmon_driver.rs",
         "crates/blaze-shell/src/term_server.rs"
       ]
+    },
+    {
+      "lane": "H361",
+      "severity": "P2",
+      "summary": "Replace ten shell macros and handle I/O and worker failures.",
+      "mechanism": "Use typed drawing functions, shared clipping, workspace overlay state and scoped resize callbacks. Disable headless stdout on a broken pipe while continuing commands. Propagate other stream errors, report failed signals and worker failures, handle poisoned waits and share bounded avatar cache writes.",
+      "files": [
+        "crates/blaze-shell/src/avif_dav1d.rs",
+        "crates/blaze-shell/src/editor.rs",
+        "crates/blaze-shell/src/font.rs",
+        "crates/blaze-shell/src/git_meta_driver.rs",
+        "crates/blaze-shell/src/host.rs",
+        "crates/blaze-shell/src/image_atlas.rs",
+        "crates/blaze-shell/src/layout.rs",
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/prompt.rs",
+        "crates/blaze-shell/src/remote_driver.rs",
+        "crates/blaze-shell/src/sysmon_driver.rs",
+        "crates/blaze-shell/src/term_server.rs",
+        "crates/blaze-shell/src/view.rs",
+        "crates/blaze-shell/src/zoxide.rs"
+      ]
     }
   ],
   "open": [],
@@ -419,6 +441,7 @@
     "H267 static audit fixed ordering ties, pane traversal, cancellation and PTY cleanup, and cache publication and retry paths. No targeted Stage-0 traps found.",
     "H302 static audit across all 36 production files removed production panic sites, unchecked indexing/slicing, and narrowing numeric casts, bounded allocations, cache borrows, and recursion depths, and verified deterministic ordering, exhaustive enum matches, and Stage-0 compatibility.",
     "H335 removed 54 production casts. A multiline source scan found only test-module casts remaining. Static verification only.",
-    "H342 static audit found no remaining stored-allocator vector or string constructors. Public APIs and wire values are unchanged."
+    "H342 static audit found no remaining stored-allocator vector or string constructors. Public APIs and wire values are unchanged.",
+    "H361 static audit. Kept four private macros. content_actions and non_shortcut_keys supply exhaustive match patterns, styled_text generates eight public methods and intellij_dark builds literal paths for include_str!. No allow attributes. Remaining discards include diagnostic writes, formatting, prefetch, teardown and UI return values."
   ]
 }

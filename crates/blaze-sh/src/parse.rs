@@ -2614,7 +2614,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                     // Optional `: TypeAnn` inside closure params `{|x: int| ...}`
                     if matches!(p.peek(), Some(Token { kind: TokKind::Colon, .. })) {
                         p.pos += 1;
-                        let _ = p.parse_type_ann()?;
+                        p.parse_type_ann()?;
                     }
                     params.push(pname);
                     if matches!(p.peek(), Some(Token { kind: TokKind::Comma, .. })) {
@@ -2958,7 +2958,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                         let name = p.parse_binding_name("expected error variable name in `catch {|e| ...}`")?;
                         if matches!(p.peek(), Some(Token { kind: TokKind::Colon, .. })) {
                             p.pos += 1;
-                            let _ = p.parse_type_ann()?;
+                            p.parse_type_ann()?;
                         }
                         var = Some(name);
                     }

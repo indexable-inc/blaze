@@ -69,6 +69,16 @@
         "crates/blaze-cli-spec/src/help_doc.rs",
         "crates/blaze-cli-spec/src/remote.rs"
       ]
+    },
+    {
+      "lane": "H361",
+      "severity": "P2",
+      "summary": "Share case-insensitive help matching.",
+      "mechanism": "Use one guarded byte-window comparison for both help parsers, preserving the empty-needle rule.",
+      "files": [
+        "crates/blaze-cli-spec/src/help_doc.rs",
+        "crates/blaze-cli-spec/src/help_parser.rs"
+      ]
     }
   ],
   "open": [],
@@ -85,6 +95,7 @@
     "H267 verified declaration and input order for help, flags and completions, all-or-error response parsing and H244 Stage-0 compatibility. No source changes were needed.",
     "H302 static review verified bounds checks on token and help slices, fallible cache formatting and bounded preallocation.",
     "H335 static scan found no remaining production numeric, char or raw-pointer casts with `as`. Ready for blaze_edition_as_cast = Deny.",
-    "H342 reviewed all nine source files. Vectors, strings and tree indexes already use blaze_own::cap. No legacy container wrappers, allow attributes or lossy map_err calls were found."
+    "H342 reviewed all nine source files. Vectors, strings and tree indexes already use blaze_own::cap. No legacy container wrappers, allow attributes or lossy map_err calls were found.",
+    "H361 static audit. No macro definitions or allow attributes. Compact counts fit the 20-byte FixedString and the writer records overflow. The scanner discard appears only in a regression comment."
   ]
 }

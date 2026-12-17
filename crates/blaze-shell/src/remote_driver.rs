@@ -27,7 +27,6 @@ static REVISION: AtomicU64 = AtomicU64::new(0);
 static LATEST_QUERY_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_QUERY_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_AVATAR_WORKERS: AtomicUsize = AtomicUsize::new(0);
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const MAX_CONCURRENT_QUERY_WORKERS: usize = 3;
 const MAX_CONCURRENT_AVATAR_WORKERS: usize = 4;
@@ -635,27 +634,28 @@ pub fn lookup_or_fetch_org_avatar(owner_login: &str, avatar_url: Option<&str>) -
     None
 }
 
-fn fetch_org_avatar_bg(sanitized: &str, url: &str, dir: &Path) -> bool {
-    let _ = fs::create_dir_all(dir);
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp_path = dir.join(format!("org_{sanitized}.{pid}.{seq}.tmp"));
-    let final_path = dir.join(format!("org_{sanitized}.img"));
+/// Both avatar sources publish only complete, validated downloads.
+pub(crate) fn cache_avatar(mut cmd: Command, url: &str, path: &Path, valid: fn(&[u8]) -> bool) -> bool {
+    cmd.args(["-fsSL", "--connect-timeout", "3", "--max-filesize"]).arg(MAX_IMAGE_BYTES.to_string());
+    let Some(bytes) = curl_body(cmd, url, MAX_IMAGE_BYTES) else {
+        return false;
+    };
+    if !valid(&bytes) {
+        return false;
+    }
+    if let Err(error) = crate::config::replace_cache(path, &bytes) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "blaze-shell: cannot cache avatar at {}: {error}", path.display());
+        return false;
+    }
+    true
+}
 
+fn fetch_org_avatar_bg(sanitized: &str, url: &str, dir: &Path) -> bool {
+    let final_path = dir.join(format!("org_{sanitized}.img"));
     let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "4",
-        "--connect-timeout",
-        "3",
-        "-H",
-        "User-Agent: blaze-shell/0.1",
-    ]);
-    let valid = curl_body(cmd, url, MAX_IMAGE_BYTES).is_some_and(|bytes| {
-        is_valid_image_bytes(&bytes) && fs::write(&tmp_path, bytes).is_ok()
-    });
-    if valid && fs::rename(&tmp_path, &final_path).is_ok() {
+    cmd.args(["--max-time", "4", "-H", "User-Agent: blaze-shell/0.1"]);
+    if cache_avatar(cmd, url, &final_path, is_valid_image_bytes) {
         record_org_avatar_mem(
             sanitized.to_owned(),
             OrgAvatarState::Ready {
@@ -666,7 +666,6 @@ fn fetch_org_avatar_bg(sanitized: &str, url: &str, dir: &Path) -> bool {
         return true;
     }
 
-    let _ = fs::remove_file(&tmp_path);
     record_org_avatar_mem(
         sanitized.to_owned(),
         OrgAvatarState::Failed {

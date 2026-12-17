@@ -1232,15 +1232,14 @@ impl<A: Allocator + Clone> FromValue<A> for Request<A> {
 impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Request<A> {
     fn to_value(&self, alloc: B) -> Value<B> {
         let mut map = Map::new_in(alloc.clone());
+        put(&mut map, "cmd", self.cmd_str(), &alloc);
         match self {
-            Self::Check { target, safety, debug } => {
-                put(&mut map, "cmd", "check", &alloc);
+            Self::Check { target, safety, debug } | Self::Test { target, safety, debug } => {
                 put(&mut map, "target", target, &alloc);
                 put(&mut map, "safety", safety, &alloc);
                 put(&mut map, "debug", debug, &alloc);
             }
             Self::Build { target, mode, out, safety, debug } => {
-                put(&mut map, "cmd", "build", &alloc);
                 put(&mut map, "target", target, &alloc);
                 put(&mut map, "mode", mode, &alloc);
                 if let Some(out_path) = out {
@@ -1250,20 +1249,12 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Request<A> {
                 put(&mut map, "debug", debug, &alloc);
             }
             Self::Run { target, args, safety, debug } => {
-                put(&mut map, "cmd", "run", &alloc);
                 put(&mut map, "target", target, &alloc);
                 put(&mut map, "args", args, &alloc);
                 put(&mut map, "safety", safety, &alloc);
                 put(&mut map, "debug", debug, &alloc);
             }
-            Self::Test { target, safety, debug } => {
-                put(&mut map, "cmd", "test", &alloc);
-                put(&mut map, "target", target, &alloc);
-                put(&mut map, "safety", safety, &alloc);
-                put(&mut map, "debug", debug, &alloc);
-            }
             Self::Why { query } => {
-                put(&mut map, "cmd", "why", &alloc);
                 put(&mut map, "query", query, &alloc);
             }
         }

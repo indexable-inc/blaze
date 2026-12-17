@@ -861,112 +861,61 @@ pub struct Scene {
     pub clear_color: [f32; 3],
 }
 
-macro_rules! rect_methods {
-    ($layer:ident, $round_rect:ident, $shadow:ident) => {
-        pub fn $round_rect(
-            &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, fill: [f32; 4], border_w: f32,
-            border_color: [f32; 4], clip_id: u32,
-        ) {
-            self.$layer.push(RectInst {
-                rect: [x0, y0, x1, y1],
-                color: fill,
-                border_color,
-                params: [radius, border_w, 0.0, prim_kind::ROUND_RECT],
-                clip_info: [clip_id, 0, 0, 0],
-            });
-        }
-
-        pub fn $shadow(
-            &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, blur: f32, color: [f32; 4],
-            clip_id: u32,
-        ) {
-            self.$layer.push(RectInst {
-                rect: [x0, y0, x1, y1],
-                color,
-                border_color: [0.0; 4],
-                params: [radius, 0.0, blur, prim_kind::SHADOW],
-                clip_info: [clip_id, 0, 0, 0],
-            });
-        }
-    };
+fn round_rect_inst(
+    rect: [f32; 4], radius: f32, color: [f32; 4], border_w: f32, border_color: [f32; 4], clip_id: u32,
+) -> RectInst {
+    RectInst {
+        rect, color, border_color,
+        params: [radius, border_w, 0.0, prim_kind::ROUND_RECT],
+        clip_info: [clip_id, 0, 0, 0],
+    }
 }
 
-macro_rules! line_method {
-    ($layer:ident, $line:ident) => {
-        pub fn $line(
-            &mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4],
-            clip_id: u32,
-        ) {
-            self.$layer.push(RectInst {
-                rect: [x0, y0, x1, y1],
-                color,
-                border_color: [0.0; 4],
-                params: [thickness, 0.0, 0.0, prim_kind::LINE],
-                clip_info: [clip_id, 0, 0, 0],
-            });
-        }
-    };
+fn shadow_inst(rect: [f32; 4], radius: f32, blur: f32, color: [f32; 4], clip_id: u32) -> RectInst {
+    RectInst {
+        rect, color, border_color: [0.0; 4],
+        params: [radius, 0.0, blur, prim_kind::SHADOW],
+        clip_info: [clip_id, 0, 0, 0],
+    }
 }
 
-macro_rules! circle_method {
-    ($layer:ident, $circle:ident) => {
-        pub fn $circle(
-            &mut self, cx: f32, cy: f32, radius: f32, fill: [f32; 4], clip_id: u32,
-        ) {
-            self.$layer.push(RectInst {
-                rect: [cx - radius, cy - radius, cx + radius, cy + radius],
-                color: fill,
-                border_color: [0.0; 4],
-                params: [radius, 0.0, 0.0, prim_kind::CIRCLE],
-                clip_info: [clip_id, 0, 0, 0],
-            });
-        }
-    };
+fn line_inst(rect: [f32; 4], thickness: f32, color: [f32; 4], clip_id: u32) -> RectInst {
+    RectInst {
+        rect,
+        color,
+        border_color: [0.0; 4],
+        params: [thickness, 0.0, 0.0, prim_kind::LINE],
+        clip_info: [clip_id, 0, 0, 0],
+    }
 }
 
-macro_rules! image_methods {
-    ($layer:ident, $image:ident, $avatar_image:ident) => {
-        pub fn $image(&mut self, x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) {
-            self.$layer.push(ImageQuad { x, y, w, h, path, alpha: 1.0, circle: false, clip_id });
-        }
-
-        pub fn $avatar_image(&mut self, x: f32, y: f32, size: f32, path: String, clip_id: u32) {
-            self.$layer.push(ImageQuad {
-                x,
-                y,
-                w: size,
-                h: size,
-                path,
-                alpha: 1.0,
-                circle: true,
-                clip_id,
-            });
-        }
-    };
+fn circle_inst(cx: f32, cy: f32, radius: f32, ring_width: f32, color: [f32; 4], clip_id: u32) -> RectInst {
+    RectInst {
+        rect: [cx - radius, cy - radius, cx + radius, cy + radius],
+        color,
+        border_color: [0.0; 4],
+        params: [radius, ring_width, 0.0, prim_kind::CIRCLE],
+        clip_info: [clip_id, 0, 0, 0],
+    }
 }
 
-macro_rules! icon_method {
-    ($layer:ident, $svg_icon:ident) => {
-        pub fn $svg_icon(
-            &mut self, x: f32, y: f32, size: f32, name: &'static str, clip_id: u32,
-        ) {
-            self.$layer.push(IconQuad { x, y, w: size, h: size, name, alpha: 1.0, clip_id });
-        }
-    };
+impl ImageQuad {
+    fn image(x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) -> Self {
+        Self { x, y, w, h, path, alpha: 1.0, circle: false, clip_id }
+    }
+
+    fn avatar(x: f32, y: f32, size: f32, path: String, clip_id: u32) -> Self {
+        Self { x, y, w: size, h: size, path, alpha: 1.0, circle: true, clip_id }
+    }
 }
 
-macro_rules! text_method {
-    ($layer:ident, $text_with_face:ident) => {
-        pub fn $text_with_face(
-            &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-            italic: bool, face: TextFace, clip_id: u32,
-        ) {
-            let s = text.into();
-            if !s.is_empty() {
-                self.$layer.push(TextRun { font: FontSetId::WINDOW, x, y, text: s, color, bold, italic, face, clip_id });
-            }
-        }
-    };
+fn push_text_run(
+    runs: &mut Vec<TextRun>, x: f32, y: f32, text: String, color: [f32; 4], bold: bool, italic: bool,
+    face: TextFace, clip_id: u32,
+) {
+    if !text.is_empty() {
+        runs.push(TextRun { font: FontSetId::WINDOW, x, y, text, color, bold, italic, face, clip_id });
+    }
 }
 
 macro_rules! styled_text {
@@ -1043,18 +992,62 @@ impl Scene {
         }
     }
 
-    rect_methods!(rects, round_rect, shadow);
-    rect_methods!(overlay_rects, overlay_round_rect, overlay_shadow);
-    line_method!(over_rects, line);
-    line_method!(overlay_rects, overlay_line);
-    circle_method!(rects, circle);
-    circle_method!(over_rects, over_circle);
-    image_methods!(image_quads, image, avatar_image);
-    image_methods!(overlay_images, overlay_image, overlay_avatar_image);
-    icon_method!(icon_quads, svg_icon);
-    icon_method!(overlay_icons, overlay_svg_icon);
-    text_method!(text_runs, text_with_face);
-    text_method!(overlay_text, overlay_text_with_face);
+    pub fn round_rect(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, fill: [f32; 4], border_w: f32,
+        border_color: [f32; 4], clip_id: u32,
+    ) {
+        self.rects.push(round_rect_inst([x0, y0, x1, y1], radius, fill, border_w, border_color, clip_id));
+    }
+
+    pub fn shadow(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, blur: f32, color: [f32; 4], clip_id: u32,
+    ) {
+        self.rects.push(shadow_inst([x0, y0, x1, y1], radius, blur, color, clip_id));
+    }
+
+    pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) {
+        self.image_quads.push(ImageQuad::image(x, y, w, h, path, clip_id));
+    }
+
+    pub fn avatar_image(&mut self, x: f32, y: f32, size: f32, path: String, clip_id: u32) {
+        self.image_quads.push(ImageQuad::avatar(x, y, size, path, clip_id));
+    }
+
+    pub fn text_with_face(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, face: TextFace, clip_id: u32,
+    ) {
+        push_text_run(&mut self.text_runs, x, y, text.into(), color, bold, italic, face, clip_id);
+    }
+
+    pub fn overlay_round_rect(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, fill: [f32; 4], border_w: f32,
+        border_color: [f32; 4], clip_id: u32,
+    ) {
+        self.overlay_rects.push(round_rect_inst([x0, y0, x1, y1], radius, fill, border_w, border_color, clip_id));
+    }
+
+    pub fn overlay_shadow(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, blur: f32, color: [f32; 4], clip_id: u32,
+    ) {
+        self.overlay_rects.push(shadow_inst([x0, y0, x1, y1], radius, blur, color, clip_id));
+    }
+
+    pub fn overlay_image(&mut self, x: f32, y: f32, w: f32, h: f32, path: String, clip_id: u32) {
+        self.overlay_images.push(ImageQuad::image(x, y, w, h, path, clip_id));
+    }
+
+    pub fn overlay_avatar_image(&mut self, x: f32, y: f32, size: f32, path: String, clip_id: u32) {
+        self.overlay_images.push(ImageQuad::avatar(x, y, size, path, clip_id));
+    }
+
+    pub fn overlay_text_with_face(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, face: TextFace, clip_id: u32,
+    ) {
+        push_text_run(&mut self.overlay_text, x, y, text.into(), color, bold, italic, face, clip_id);
+    }
+
     styled_text!(text_with_face, text, Mono);
     styled_text!(text_with_face, mono_small, MonoSmall);
     styled_text!(text_with_face, ui_text, Ui);
@@ -1074,13 +1067,27 @@ impl Scene {
         fill: [f32; 4],
         clip_id: u32,
     ) {
-        self.over_rects.push(RectInst {
-            rect: [x0, y0, x1, y1],
-            color: fill,
-            border_color: [0.0; 4],
-            params: [radius, 0.0, 0.0, prim_kind::ROUND_RECT],
-            clip_info: [clip_id, 0, 0, 0],
-        });
+        self.over_rects.push(round_rect_inst([x0, y0, x1, y1], radius, fill, 0.0, [0.0; 4], clip_id));
+    }
+
+    pub fn line(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4], clip_id: u32,
+    ) {
+        self.over_rects.push(line_inst([x0, y0, x1, y1], thickness, color, clip_id));
+    }
+
+    pub fn overlay_line(
+        &mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4], clip_id: u32,
+    ) {
+        self.overlay_rects.push(line_inst([x0, y0, x1, y1], thickness, color, clip_id));
+    }
+
+    pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, fill: [f32; 4], clip_id: u32) {
+        self.rects.push(circle_inst(cx, cy, radius, 0.0, fill, clip_id));
+    }
+
+    pub fn over_circle(&mut self, cx: f32, cy: f32, radius: f32, fill: [f32; 4], clip_id: u32) {
+        self.over_ring(cx, cy, radius, 0.0, fill, clip_id);
     }
 
     pub fn over_ring(
@@ -1092,13 +1099,15 @@ impl Scene {
         color: [f32; 4],
         clip_id: u32,
     ) {
-        self.over_rects.push(RectInst {
-            rect: [cx - radius, cy - radius, cx + radius, cy + radius],
-            color,
-            border_color: [0.0; 4],
-            params: [radius, ring_width, 0.0, prim_kind::CIRCLE],
-            clip_info: [clip_id, 0, 0, 0],
-        });
+        self.over_rects.push(circle_inst(cx, cy, radius, ring_width, color, clip_id));
+    }
+
+    pub fn svg_icon(&mut self, x: f32, y: f32, size: f32, name: &'static str, clip_id: u32) {
+        self.svg_icon_alpha(x, y, size, name, 1.0, clip_id);
+    }
+
+    pub fn overlay_svg_icon(&mut self, x: f32, y: f32, size: f32, name: &'static str, clip_id: u32) {
+        self.overlay_icons.push(IconQuad { x, y, w: size, h: size, name, alpha: 1.0, clip_id });
     }
 
     pub fn svg_icon_alpha(
@@ -1322,46 +1331,33 @@ impl Scene {
         };
         let translate = |r: HitRect| HitRect::new(r.x0 + dx, r.y0 + dy, r.x1 + dx, r.y1 + dy);
 
-        for r in sub.rects {
-            self.rects.push(xlat_rect(r, false));
-        }
-        for mut t in sub.text_runs {
-            t.font = font;
-            t.x += dx;
-            t.y += dy;
-            t.clip_id = map_clip(t.clip_id);
-            self.text_runs.push(t);
-        }
-        macro_rules! translate_quads {
-            ($map:ident, $($layer:ident),+) => {
-                $(
-                    for mut quad in sub.$layer {
-                        quad.x += dx;
-                        quad.y += dy;
-                        quad.clip_id = $map(quad.clip_id);
-                        self.$layer.push(quad);
-                    }
-                )+
-            };
-        }
-        translate_quads!(map_clip, icon_quads, emoji_quads, custom_symbols, image_quads);
-        for r in sub.over_rects {
-            self.over_rects.push(xlat_rect(r, false));
-        }
+        let text = |clip_id, t: TextRun| TextRun { x: t.x + dx, y: t.y + dy, font, clip_id, ..t };
+        let icon = |clip_id, q: IconQuad| IconQuad { x: q.x + dx, y: q.y + dy, clip_id, ..q };
+        let image = |clip_id, q: ImageQuad| ImageQuad { x: q.x + dx, y: q.y + dy, clip_id, ..q };
+        self.rects.extend(sub.rects.into_iter().map(|r| xlat_rect(r, false)));
+        self.text_runs.extend(sub.text_runs.into_iter().map(|t| text(map_clip(t.clip_id), t)));
+        self.icon_quads.extend(sub.icon_quads.into_iter().map(|q| icon(map_clip(q.clip_id), q)));
+        self.emoji_quads.extend(sub.emoji_quads.into_iter().map(|q| EmojiQuad {
+            x: q.x + dx, y: q.y + dy, clip_id: map_clip(q.clip_id), ..q
+        }));
+        self.custom_symbols.extend(sub.custom_symbols.into_iter().map(|q| CustomSymbolQuad {
+            x: q.x + dx, y: q.y + dy, clip_id: map_clip(q.clip_id), ..q
+        }));
+        self.image_quads.extend(sub.image_quads.into_iter().map(|q| image(map_clip(q.clip_id), q)));
+        self.over_rects.extend(sub.over_rects.into_iter().map(|r| xlat_rect(r, false)));
 
-        macro_rules! translate_regions {
-            ($($layer:ident),+) => {
-                $(
-                    for mut region in sub.$layer {
-                        if let Some(rect) = self.clipped_rect(translate(region.rect), pane_clip) {
-                            region.rect = rect;
-                            self.$layer.push(region);
-                        }
-                    }
-                )+
-            };
+        for r in sub.hit_regions {
+            self.push_hit_clipped(translate(r.rect), pane_clip, r.action);
         }
-        translate_regions!(hit_regions, hover_regions, scroll_regions, drag_sources);
+        for r in sub.hover_regions {
+            self.push_hover_clipped(translate(r.rect), pane_clip, r.kind);
+        }
+        for r in sub.scroll_regions {
+            self.push_scroll_region(translate(r.rect), pane_clip, r.block, r.max_scroll_y, r.max_scroll_x);
+        }
+        for r in sub.drag_sources {
+            self.push_drag_source_clipped(translate(r.rect), pane_clip, r.payload);
+        }
 
         if is_focused {
             for (slug, ay) in sub.anchors {
@@ -1370,14 +1366,9 @@ impl Scene {
             for r in sub.overlay_rects {
                 self.overlay_rects.push(xlat_rect(r, true));
             }
-            translate_quads!(map_ov_clip, overlay_icons, overlay_images);
-            for mut t in sub.overlay_text {
-                t.font = font;
-                t.x += dx;
-                t.y += dy;
-                t.clip_id = map_ov_clip(t.clip_id);
-                self.overlay_text.push(t);
-            }
+            self.overlay_icons.extend(sub.overlay_icons.into_iter().map(|q| icon(map_ov_clip(q.clip_id), q)));
+            self.overlay_images.extend(sub.overlay_images.into_iter().map(|q| image(map_ov_clip(q.clip_id), q)));
+            self.overlay_text.extend(sub.overlay_text.into_iter().map(|t| text(map_ov_clip(t.clip_id), t)));
             self.composer_rect = translate(sub.composer_rect);
             self.inline_pty_rect = sub.inline_pty_rect.map(translate);
             let [x, y] = sub.composer_text_origin;
@@ -1410,20 +1401,15 @@ pub fn format_value_cell_at(val: &Value<'_>, now_ns: Option<i64>) -> String {
         Value::Record(r) => format!("{{record {}}}", r.len()),
         Value::Table(t) => format!("[table {}x{}]", t.nrows(), t.ncols()),
         Value::Nothing => "—".to_owned(),
-        Value::Date(dt) => {
+        Value::Date(_) | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
+        | Value::Size(_) | Value::Duration(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+        | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
             let mut out = String::new();
-            if let Some(now) = now_ns {
+            if let (Value::Date(dt), Some(now)) = (val, now_ns) {
                 let _ = blaze_sh::format_relative_time(*dt, now, &mut out);
             } else {
                 let _ = val.format_cell(&mut out);
             }
-            out
-        }
-        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Path { .. }
-        | Value::Size(_) | Value::Duration(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
-        | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
-            let mut out = String::new();
-            let _ = val.format_cell(&mut out);
             out
         }
     }
