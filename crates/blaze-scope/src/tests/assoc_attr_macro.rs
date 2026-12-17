@@ -168,9 +168,9 @@ impl S {
     pub fn dead();
 
     #[inline]
-    #[allow(dead_code)]
+    #[warn(dead_code)]
     #[doc = "kept"]
-    #[expect(unused)]
+    #[deny(unused)]
     #[cold]
     #[must_use]
     #[track_caller]

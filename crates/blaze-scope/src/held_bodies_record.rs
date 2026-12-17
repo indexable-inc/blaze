@@ -63,7 +63,7 @@ pub const MAGIC: [u8; 4] = *b"BZHB";
 /// Current format version of `HeldBodiesRecord`.
 pub const VERSION: u32 = 2;
 /// Required byte alignment of every section and the record buffer itself.
-pub const ALIGN: usize = 16;
+pub const ALIGN: usize = blaze_format::ALIGN;
 /// Fixed header size in bytes.
 pub const HEADER: usize = 64;
 /// Fixed row width in bytes (11 × 16-byte aligned).
@@ -348,7 +348,7 @@ impl Head {
         }
         let rows_bytes = row_count.checked_mul(ROW_WIDTH).ok_or(HeldBodiesError::Past { what: "rows", at: 40 })?;
         let rows_end = rows_off.checked_add(rows_bytes).filter(|&e| e <= bytes.len()).ok_or(HeldBodiesError::Past { what: "rows", at: 40 })?;
-        if rows_end.checked_next_multiple_of(ALIGN) != Some(strings_off) {
+        if crate::names_record::padded_end(rows_end) != Some(strings_off) {
             return Err(HeldBodiesError::Layout { what: "strings_off", at: 52 });
         }
         check_zeros(bytes, rows_end, strings_off, "rows section pad")?;
@@ -360,18 +360,12 @@ impl Head {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum CheckMode {
-    Full,
-    HeaderOnly,
-}
-
 /// Proof that a 16-aligned byte slice is a valid `BZHB` v2 `HeldBodiesRecord` (Rule 74).
 #[derive(Clone, Copy, Debug)]
 pub struct VerifiedHeldBodies<'a> {
     bytes: &'a [u8],
     head: Head,
-    mode: CheckMode,
+    strings: Option<&'a str>,
 }
 
 impl<'a> VerifiedHeldBodies<'a> {
@@ -379,6 +373,8 @@ impl<'a> VerifiedHeldBodies<'a> {
     /// bounds, zero pads, strictly increasing `key` order, valid flags, and UTF-8 strings.
     pub fn check(bytes: &'a [u8]) -> Result<VerifiedHeldBodies<'a>, HeldBodiesError> {
         let head = Head::read(bytes)?;
+        let strings = core::str::from_utf8(&bytes[head.strings_off..])
+            .map_err(|error| HeldBodiesError::Utf8 { what: "strings", at: head.strings_off + error.valid_up_to() })?;
         let mut strings_end = 0usize;
         for i in 0..head.row_count {
             let row = head.rows_off + i * ROW_WIDTH;
@@ -411,10 +407,9 @@ impl<'a> VerifiedHeldBodies<'a> {
                 .checked_add(written_len)
                 .filter(|&e| e <= head.strings_len)
                 .ok_or(HeldBodiesError::Past { what: "written", at: row + 164 })?;
-            let Some(w_slice) = bytes.get(head.strings_off + written_at..head.strings_off + w_end) else {
-                return Err(HeldBodiesError::Past { what: "written", at: row + 164 });
-            };
-            core::str::from_utf8(w_slice).map_err(|_| HeldBodiesError::Utf8 { what: "written", at: row + 160 })?;
+            if !strings.is_char_boundary(w_end) {
+                return Err(HeldBodiesError::Utf8 { what: "written", at: row + 160 });
+            }
             strings_end = w_end;
 
             let dir_at = usize::try_from(le32(bytes, row + 168)).map_err(|_| HeldBodiesError::TooLarge { what: "dir_at" })?;
@@ -427,10 +422,9 @@ impl<'a> VerifiedHeldBodies<'a> {
                     .checked_add(dir_len)
                     .filter(|&e| e <= head.strings_len)
                     .ok_or(HeldBodiesError::Past { what: "included_dir", at: row + 172 })?;
-                let Some(d_slice) = bytes.get(head.strings_off + dir_at..head.strings_off + d_end) else {
-                    return Err(HeldBodiesError::Past { what: "included_dir", at: row + 172 });
-                };
-                core::str::from_utf8(d_slice).map_err(|_| HeldBodiesError::Utf8 { what: "included_dir", at: row + 168 })?;
+                if !strings.is_char_boundary(d_end) {
+                    return Err(HeldBodiesError::Utf8 { what: "included_dir", at: row + 168 });
+                }
                 strings_end = d_end;
             } else if dir_at != 0 || dir_len != 0 {
                 return Err(HeldBodiesError::BadByte { what: "unused included_dir range", at: row + 168 });
@@ -439,7 +433,7 @@ impl<'a> VerifiedHeldBodies<'a> {
         if strings_end != head.strings_len {
             return Err(HeldBodiesError::Layout { what: "strings coverage", at: 48 });
         }
-        Ok(VerifiedHeldBodies { bytes, head, mode: CheckMode::Full })
+        Ok(VerifiedHeldBodies { bytes, head, strings: Some(strings) })
     }
 
     /// Checks only the header, alignment, and section bounds in O(1) without faulting row pages
@@ -447,7 +441,7 @@ impl<'a> VerifiedHeldBodies<'a> {
     /// lazily when read.
     pub fn check_header(bytes: &'a [u8]) -> Result<VerifiedHeldBodies<'a>, HeldBodiesError> {
         let head = Head::read(bytes)?;
-        Ok(VerifiedHeldBodies { bytes, head, mode: CheckMode::HeaderOnly })
+        Ok(VerifiedHeldBodies { bytes, head, strings: None })
     }
 
     pub fn crate_key(self) -> CrateItemKey {
@@ -472,13 +466,13 @@ impl<'a> VerifiedHeldBodies<'a> {
 pub struct HeldBodiesRecord<'a> {
     bytes: &'a [u8],
     head: Head,
-    mode: CheckMode,
+    strings: Option<&'a str>,
 }
 
 impl<'a> HeldBodiesRecord<'a> {
     /// Opens a verified record in O(1) with zero allocation.
     pub fn open(proof: VerifiedHeldBodies<'a>) -> HeldBodiesRecord<'a> {
-        HeldBodiesRecord { bytes: proof.bytes, head: proof.head, mode: proof.mode }
+        HeldBodiesRecord { bytes: proof.bytes, head: proof.head, strings: proof.strings }
     }
 
     pub fn crate_key(&self) -> CrateItemKey {
@@ -501,20 +495,15 @@ impl<'a> HeldBodiesRecord<'a> {
         let at = usize::try_from(at).ok()?;
         let len = usize::try_from(len).ok()?;
         let end = at.checked_add(len)?;
+        if let Some(strings) = self.strings {
+            return strings.get(at..end);
+        }
         if end > self.head.strings_len {
             return None;
         }
         let start = self.head.strings_off.checked_add(at)?;
         let slice = self.bytes.get(start..start.checked_add(len)?)?;
-        match self.mode {
-            CheckMode::Full => {
-                // SAFETY: at passes exactly the written range or a flagged
-                // included_dir range from an in-bounds row. Full checked each
-                // of those ranges with from_utf8 on the same immutable bytes.
-                Some(unsafe { core::str::from_utf8_unchecked(slice) })
-            }
-            CheckMode::HeaderOnly => core::str::from_utf8(slice).ok(),
-        }
+        core::str::from_utf8(slice).ok()
     }
 
     /// Reads row `i` (`0 <= i < self.len()`).
@@ -657,6 +646,17 @@ mod tests {
         let hdr_rec = HeldBodiesRecord::open(hdr_proof);
         assert_eq!(hdr_rec.get(row_a.key), Some(row_a));
         assert_eq!(hdr_rec.get(row_b.key), Some(row_b));
+
+        // A valid UTF-8 pool can still have a field boundary inside a code point.
+        let unicode = HeldBodyRow { written: "é", included_dir: Some("d"), ..row_b };
+        let mut split = write_rows(krate, &[unicode], alloc).expect("write unicode path");
+        split[HEADER + 164..HEADER + 168].copy_from_slice(&1u32.to_le_bytes());
+        split[HEADER + 168..HEADER + 172].copy_from_slice(&1u32.to_le_bytes());
+        split[HEADER + 172..HEADER + 176].copy_from_slice(&2u32.to_le_bytes());
+        let split = aligned_buf(&split, bump);
+        assert!(matches!(VerifiedHeldBodies::check(split), Err(HeldBodiesError::Utf8 { what: "written", .. })));
+        let lazy = VerifiedHeldBodies::check_header(split).expect("valid header");
+        assert_eq!(HeldBodiesRecord::open(lazy).at(0), None);
 
         // Duplicate key rejected.
         assert_eq!(write_rows(krate, &[row_a, row_a], alloc).err(), Some(HeldBodiesError::DuplicateKey { key: row_a.key }));

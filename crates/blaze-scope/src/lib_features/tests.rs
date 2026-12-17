@@ -22,7 +22,7 @@ impl SourceTexts<'static> for Files {
 
 const LIB: &str = r##"//! A std in small.
 #![stable(feature = "rust1", since = "1.0.0")]
-#![allow(dead_code)]
+#![warn(dead_code)]
 
 pub mod os;
 

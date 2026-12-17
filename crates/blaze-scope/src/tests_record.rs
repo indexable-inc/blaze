@@ -46,7 +46,7 @@ use crate::task::{SplitTop, args, head, prelude_attr, skip_attr_trivia, strip_at
 
 pub const MAGIC: [u8; 4] = *b"BZTS";
 const VERSION: u32 = 1;
-const ALIGN: usize = 16;
+const ALIGN: usize = blaze_format::ALIGN;
 const HEADER: usize = 64;
 const KEY_AT: usize = 32;
 const ROW: usize = 64;
@@ -322,8 +322,8 @@ fn encode_in<'b>(names: &CrateNames<'_>) -> Result<TestsSection<'b>, TestsRecord
     let strings_len = u32_of(strings.len(), "the strings")?;
     let rows_end = found.0.len().checked_mul(ROW).and_then(|n| n.checked_add(HEADER))
         .ok_or(TestsRecordError::TooBig { what: "the rows" })?;
-    let padded = rows_end.checked_add(strings.len()).and_then(|n| n.checked_add(ALIGN - 1))
-        .map(|n| n & !(ALIGN - 1)).filter(|&n| n <= isize::MAX as usize)
+    let padded = rows_end.checked_add(strings.len()).and_then(crate::names_record::padded_end)
+        .filter(|&n| n <= isize::MAX as usize)
         .ok_or(TestsRecordError::TooBig { what: "the padded record" })?;
     let of = |s: (u32, u32)| &strings[s.0 as usize..s.0 as usize + s.1 as usize];
     found.0.sort_unstable_by(|a, b| of(a.path).cmp(of(b.path)).then(a.key.cmp(&b.key)));

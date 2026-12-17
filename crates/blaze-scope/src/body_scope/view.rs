@@ -179,7 +179,7 @@ impl<'a> BodyScopeView<'a> {
                 c.take(1)?;
             }
             let len = c.count()?;
-            let aligned = c.at.checked_next_multiple_of(blaze_format::ALIGN)
+            let aligned = crate::names_record::padded_end(c.at)
                 .ok_or(BodyScopeReadError::Short { at: c.at })?;
             c.take(aligned - c.at)?;
             let scope = ScopeView::read(c.take(len)?).map_err(|error| BodyScopeReadError::Scope { module, error })?;

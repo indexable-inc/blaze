@@ -98,7 +98,7 @@ pub const MAGIC: [u8; 4] = *b"BZCS";
 // 14: generated block modules are anonymous by origin and never bind a name in their parent.
 // Textual marks also retain body boundaries.
 pub const VERSION: u32 = 14;
-pub(crate) const ALIGN: usize = 16;
+pub(crate) const ALIGN: usize = blaze_format::ALIGN;
 /// The errored flag of an error crate's record (crate_scope.rs `error_record`); 0 in any other.
 pub(crate) const ERRORED: u8 = 1;
 /// Where the errored flag sits: magic, version, crate key, root key, edition, has-proc.
@@ -348,7 +348,7 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
         module_rows.extend_from_slice(&m.key.0.0);
         word(&mut module_rows, blob_len, "CrateScope blob")?;
         word(&mut module_rows, m.scope.len(), "a module scope")?;
-        blob_len = blob_len.checked_add(m.scope.len()).and_then(|end| end.checked_next_multiple_of(ALIGN))
+        blob_len = blob_len.checked_add(m.scope.len()).and_then(crate::names_record::padded_end)
             .ok_or(BuildError::TooLarge { table: "CrateScope blob" })?;
         match m.chain {
             Some(chain) => {
@@ -442,10 +442,10 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
     let mut at = [0usize; SECTION_COUNT];
     let mut end = HEADER;
     for (i, (bytes, _)) in sections.iter().enumerate() {
-        at[i] = end.checked_next_multiple_of(ALIGN).ok_or(offsets)?;
+        at[i] = crate::names_record::padded_end(end).ok_or(offsets)?;
         end = at[i].checked_add(bytes.len()).ok_or(offsets)?;
     }
-    at[BLOB] = end.checked_next_multiple_of(ALIGN).ok_or(offsets)?;
+    at[BLOB] = crate::names_record::padded_end(end).ok_or(offsets)?;
     let blob_count = u32_of(blob_len, SECTIONS[BLOB].0)?;
     at[DECLARATIONS] = at[BLOB].checked_add(blob_len).ok_or(offsets)?;
     end = record_end(at[DECLARATIONS], declarations.len(), 1).ok_or(offsets)?;
@@ -474,7 +474,7 @@ fn assemble<'b>(parts: &Parts<'_>, mut bloom: impl FnMut(usize) -> u128, declara
     out.resize(at[BLOB], 0);
     for ordinal in 0..modules.len() {
         out.extend_from_slice(modules[module_at(ordinal)].scope);
-        out.resize(out.len().checked_next_multiple_of(ALIGN).ok_or(offsets)?, 0);
+        out.resize(crate::names_record::padded_end(out.len()).ok_or(offsets)?, 0);
     }
     debug_assert_eq!(out.len(), at[DECLARATIONS]);
     out.extend_from_slice(declarations);
@@ -585,7 +585,7 @@ impl Head {
         for (i, &(table, width)) in SECTIONS.iter().enumerate() {
             let field = field_of(i);
             let (count, at) = (le32(bytes, field) as usize, le32(bytes, field + 4) as usize);
-            if end.checked_next_multiple_of(ALIGN) != Some(at) {
+            if crate::names_record::padded_end(end) != Some(at) {
                 // The section before ends elsewhere: its count (or this offset) is not the
                 // writer's. Named by the section whose rows end there, at its count's field.
                 return Err(match i {
@@ -649,7 +649,7 @@ fn increasing(bytes: &[u8], head: &Head, section: usize) -> Result<(), RecordRea
 /// increasing; every module's `ModuleScope` record reads by its own check ([`ScopeView::read`])
 /// and is that module's; each run (scopes, chains, variants) starts where the one before ends;
 /// every flag, tag and pad byte is the writer's.
-fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
+fn check(bytes: &[u8], holds: Holds) -> Result<(Head, &str), RecordRead> {
     let head = Head::read(bytes, holds)?;
     if holds == Holds::Inner && head.sections[DECLARATIONS].0 != 0 {
         return Err(RecordRead::BadByte { at: field_of(DECLARATIONS), what: "declarations in an inner record" });
@@ -658,6 +658,8 @@ fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
     // The texts in the writer's order (the name, each enum's variants, each macro's name and
     // texts), each where the one before ends, so the strings are covered exactly once: a
     // strings count a byte long too many is refused, not read as a zero nothing names.
+    let strings = core::str::from_utf8(&bytes[strings_at..strings_at + strings_len])
+        .map_err(|error| RecordRead::Utf8 { table: "strings", at: strings_at + error.valid_up_to() })?;
     let strings_end = core::cell::Cell::new(0usize);
     let text = |table: &'static str, field: usize, at: usize, len: usize| -> Result<(), RecordRead> {
         if at != strings_end.get() {
@@ -665,7 +667,7 @@ fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
         }
         let end = at.checked_add(len).filter(|e| *e <= strings_len).ok_or(RecordRead::Past { table, at: field + 4 })?;
         strings_end.set(end);
-        core::str::from_utf8(&bytes[strings_at + at..strings_at + end]).map(|_| ()).map_err(|_| RecordRead::Utf8 { table, at: field })
+        strings.get(at..end).map(|_| ()).ok_or(RecordRead::Utf8 { table, at: field })
     };
     text("crate name", NAME_AT, head.name.0, head.name.1)?;
     for section in [REACHES, MODULES, ENUMS, MACROS] {
@@ -684,7 +686,7 @@ fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
             return Err(RecordRead::Misplaced { table: "module scope", at: row + 32 });
         }
         let end = at.checked_add(len).filter(|e| *e <= blob_len).ok_or(RecordRead::Past { table: "module scope", at: row + 36 })?;
-        scope_end = end.checked_next_multiple_of(ALIGN).ok_or(RecordRead::Past { table: "module scope", at: row + 36 })?;
+        scope_end = crate::names_record::padded_end(end).ok_or(RecordRead::Past { table: "module scope", at: row + 36 })?;
         if scope_end > blob_len {
             return Err(RecordRead::Past { table: "module scope", at: row + 36 });
         }
@@ -792,7 +794,7 @@ fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
     }
     let base = head.sections[DECLARATIONS].1;
     crate::public_api::validate(&bytes[base..], base)?;
-    Ok(head)
+    Ok((head, strings))
 }
 
 /// Checks only the header, alignment, section bounds, and crate name UTF-8 in O(1) without
@@ -812,7 +814,7 @@ fn check_header_only(bytes: &[u8]) -> Result<Head, RecordRead> {
 /// [`Verified::check_header`] / [`Verified::check_header_with_bitmap`]).
 #[derive(Clone, Copy, Debug)]
 enum CheckMode<'a> {
-    Full,
+    Full(&'a str),
     Lazy(&'a [AtomicU64]),
 }
 
@@ -864,8 +866,8 @@ impl<'a> Verified<'a> {
     /// `bytes` (16-aligned) checked whole as a crate's exports record: O(the record), with no
     /// allocation. A refusal names the table and the byte offset that broke it.
     pub fn check(bytes: &'a [u8]) -> Result<Verified<'a>, RecordRead> {
-        let head = check(bytes, Holds::Exports)?;
-        Ok(Verified { bytes, head, mode: CheckMode::Full })
+        let (head, strings) = check(bytes, Holds::Exports)?;
+        Ok(Verified { bytes, head, mode: CheckMode::Full(strings) })
     }
 
     /// Checks only the header, alignment, section bounds, and crate name UTF-8 in O(1) without
@@ -888,7 +890,7 @@ impl<'a> Verified<'a> {
     /// the fixed-size bitmap used by stack readers.
     pub fn new_module_cache<A: core::alloc::Allocator>(self, alloc: A) -> VerifiedModules<'a, A> {
         let modules = match self.mode {
-            CheckMode::Full => 0,
+            CheckMode::Full(_) => 0,
             CheckMode::Lazy(_) => self.head.sections[MODULES].0,
         };
         VerifiedModules::new(self.bytes, self.head.key, modules, alloc)
@@ -941,7 +943,7 @@ impl CheckedHead {
     /// Checks `bytes` whole once as a crate's exports record and records its checked header and
     /// slice identity `(addr, len)`.
     pub fn check(bytes: &[u8]) -> Result<CheckedHead, RecordRead> {
-        let head = check(bytes, Holds::Exports)?;
+        let (head, _) = check(bytes, Holds::Exports)?;
         Ok(CheckedHead { head, addr: bytes.as_ptr().addr(), len: bytes.len(), full: true })
     }
 
@@ -977,8 +979,8 @@ impl CheckedHead {
 /// any namespace: the record checked whole (an inner record's scopes may hold textual scopes),
 /// then one module row found and its scope searched in place. No allocation.
 pub(crate) fn inner_binds(inner: &[u8], module: ItemKey, name: &str) -> Result<bool, RecordRead> {
-    let head = check(inner, Holds::Inner)?;
-    let record = DepRecord { bytes: inner, head, mode: CheckMode::Full };
+    let (head, strings) = check(inner, Holds::Inner)?;
+    let record = DepRecord { bytes: inner, head, mode: CheckMode::Full(strings) };
     Ok(record.view(module, false).is_some_and(|v| v.bindings().any(|e| e.name == name)))
 }
 
@@ -1024,30 +1026,21 @@ impl<'a> DepRecord<'a> {
 
     /// A range of the strings, bounds- and UTF-8-checked when opened lazily.
     fn checked_text(&self, at: usize, len: usize) -> Option<&'a str> {
+        if let CheckMode::Full(strings) = self.mode {
+            return strings.get(at..at.checked_add(len)?);
+        }
         let (strings_len, strings_at) = self.head.sections[STRINGS];
         if at.checked_add(len).is_none_or(|end| end > strings_len) {
             return None;
         }
         let start = strings_at.checked_add(at)?;
         let slice = self.bytes.get(start..start.checked_add(len)?)?;
-        match self.mode {
-            CheckMode::Full => {
-                // SAFETY: macro_at passes only the name and used text fields of
-                // a bounded macro row. check validated each of those exact byte
-                // ranges with from_utf8 on this immutable record.
-                Some(unsafe { core::str::from_utf8_unchecked(slice) })
-            }
-            CheckMode::Lazy(_) => core::str::from_utf8(slice).ok(),
-        }
+        core::str::from_utf8(slice).ok()
     }
 
     /// The crate's own name.
     pub fn name(&self) -> &'a str {
-        let bytes: &'a [u8] = self.bytes;
-        let start = self.head.sections[STRINGS].1 + self.head.name.0;
-        // SAFETY: both `check` and `check_header_only`, the only makers of a proof, bounds-checked
-        // `head.name` and ran `str::from_utf8` on exactly this range of the immutable `'a` bytes.
-        unsafe { core::str::from_utf8_unchecked(&bytes[start..start + self.head.name.1]) }
+        self.checked_text(self.head.name.0, self.head.name.1).expect("verified crate name")
     }
 
     /// Every other crate its scopes name an item of, sorted: a slice of the bytes.
@@ -1081,7 +1074,7 @@ impl<'a> DepRecord<'a> {
         // after acquiring the bit published by a successful exports check of this row.
         let reopen = || unsafe { ScopeView::trusted(part) };
         match self.mode {
-            CheckMode::Full => Some(reopen()),
+            CheckMode::Full(_) => Some(reopen()),
             CheckMode::Lazy(words) => verify_module(words, idx, || {
                 ScopeView::read(part).ok().filter(|view| {
                     view.module() == module && (!exports_only || (view.textual().next().is_none() && view.marks().next().is_none()))
@@ -1161,10 +1154,7 @@ impl<'a> DepRecord<'a> {
                 core::str::from_utf8(name_slice).ok()?;
             }
         }
-        // SAFETY: Either `Verified::check` checked this enum's run of variant rows and each name
-        // range's bounds and UTF-8 validity, or `CheckMode::Lazy` ran those exact checks above
-        // on the same immutable `'a` bytes.
-        Some(unsafe { Variants::trusted(bytes, strings_at, rows_at, count) })
+        Some(Variants::from_rows(bytes, strings_at, rows_at, count))
     }
 
     /// A macro's source, made from its row: its texts slices of the bytes.

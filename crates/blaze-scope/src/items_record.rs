@@ -121,7 +121,7 @@ const MAGIC: [u8; 4] = *b"BZIT";
 /// 26: module rows carry block origin. WASM_IMPORT and export flags use parsed attributes.
 pub const VERSION: u32 = 26;
 const KEY_TAIL: usize = 24;
-const ALIGN: usize = 16;
+const ALIGN: usize = blaze_format::ALIGN;
 const HEADER: usize = 256;
 const KEYS_AT: usize = 160;
 const NONE: u32 = u32::MAX;
@@ -379,7 +379,7 @@ fn u32_of(n: usize, what: &'static str) -> Result<u32, ItemsRecordError> {
 }
 
 fn aligned_len(len: usize) -> Result<usize, ItemsRecordError> {
-    len.checked_next_multiple_of(ALIGN)
+    crate::names_record::padded_end(len)
         .filter(|&n| n <= isize::MAX as usize)
         .ok_or(ItemsRecordError::TooBig { what: "aligned items section" })
 }
@@ -892,11 +892,14 @@ fn linkage_flags(
     item: &blaze_surface::Item,
     krate: CrateItemKey,
     cfg: &crate::task::Cfg<'_, '_>,
-    alloc: Alloc<'_>,
 ) -> Result<u8, ItemsRecordError> {
     use crate::task::{SplitTop, args, head, prelude_attr, skip_attr_trivia, strip_attr, unraw};
     let mut flags = 0;
-    let mut pending = GuardedVec::new_in(alloc);
+    // Section and native-link workers borrow names but must never allocate
+    // through their source frame. Keep one iterator per nested predicate,
+    // independent of the number of siblings in each cfg_attr.
+    let mut pending: [Option<SplitTop<'_>>; crate::task::MOST_CFG_DEPTH] = [const { None }; crate::task::MOST_CFG_DEPTH];
+    let mut depth = 0;
     let range = || ItemsRecordError::Range { krate, start: item.range.start, len: item.range.end.saturating_sub(item.range.start) };
     let written = item.range.get(text).ok_or_else(range)?;
     for attr in outline.attrs(item) {
@@ -915,7 +918,11 @@ fn linkage_flags(
                         krate, start: item.range.start.saturating_add(attr.range.start),
                     })?;
                     if active {
-                        pending.extend(parts);
+                        let frame = pending.get_mut(depth).ok_or(ItemsRecordError::LinkageCfg {
+                            krate, start: item.range.start.saturating_add(attr.range.start),
+                        })?;
+                        *frame = Some(parts);
+                        depth += 1;
                     }
                 }
                 "unsafe" if tail.starts_with('(') => {
@@ -927,7 +934,16 @@ fn linkage_flags(
                 "export_name" if tail.starts_with('=') => flags |= EXPORT_NAME,
                 _ => {}
             }
-            next = pending.pop();
+            next = None;
+            while depth != 0 {
+                let frame = &mut pending[depth - 1];
+                next = frame.as_mut().and_then(Iterator::next);
+                if next.is_some() {
+                    break;
+                }
+                *frame = None;
+                depth -= 1;
+            }
         }
     }
     Ok(flags)
@@ -940,7 +956,7 @@ type ForeignBlocks<'t, 'b> = HashMap<(At, ItemIndex), ForeignBlock<'t>, Alloc<'b
 /// while a malformed or unsupported spelling yields a typed error.
 fn read_foreign_block<'t>(text: &'t str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item, abi: Option<blaze_surface::Range>, item: ItemKey, names: &CrateNames<'_>) -> Result<ForeignBlock<'t>, ItemsRecordError> {
     let krate = names.key;
-    let flags = linkage_flags(text, outline, block, krate, &names.cfg, *names.decls.allocator())?;
+    let flags = linkage_flags(text, outline, block, krate, &names.cfg)?;
     let wasm_import = flags & WASM_IMPORT != 0;
     let Some(r) = abi else { return Ok(("C", wasm_import)) };
     let written = block.range.get(text).and_then(|block| r.get(block)).ok_or(ItemsRecordError::Range {
@@ -1927,7 +1943,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
                     None
                 };
                 if entry.detail.kind() == ItemKind::Function && foreign.is_none() {
-                    let linkage = linkage_flags(whole, outline, entry, names.key, &names.cfg, alloc)?;
+                    let linkage = linkage_flags(whole, outline, entry, names.key, &names.cfg)?;
                     flags |= linkage & (EXPORT_NO_MANGLE | EXPORT_NAME);
                 }
                 work.0.push(ItemWork {
@@ -3203,7 +3219,7 @@ impl<'a> VerifiedItems<'a> {
                 return Err(ItemsRecordError::Short { what: WHAT[i], at: offsets[i] });
             }
             if WIDTHS[i] > 0 {
-                let size = counts[i].checked_mul(WIDTHS[i]).and_then(|n| n.checked_next_multiple_of(ALIGN));
+                let size = counts[i].checked_mul(WIDTHS[i]).and_then(crate::names_record::padded_end);
                 if size != Some(offsets[i + 1] - offsets[i]) {
                     return Err(ItemsRecordError::Short { what: WHAT[i], at: offsets[i] });
                 }
@@ -3223,7 +3239,7 @@ impl<'a> VerifiedItems<'a> {
         let impl_cols = ImplsCols::open(&bytes[..offsets[T_IMPLS + 1]], offsets[T_IMPLS], counts[T_IMPLS])?;
         let owners_at = f(owners::F_OWNED_AT);
         let grain_at = f(grain::F_GRAIN_AT);
-        let strings_end = (strings_at + strings_len).checked_next_multiple_of(ALIGN)
+        let strings_end = strings_at.checked_add(strings_len).and_then(crate::names_record::padded_end)
             .ok_or(ItemsRecordError::TooBig { what: "items strings" })?;
         if grain_at == 0 {
             if owners_at != strings_end {
@@ -3231,7 +3247,7 @@ impl<'a> VerifiedItems<'a> {
             }
         } else {
             let rows_end = counts[T_ITEMS].checked_mul(grain::GRAIN_ROW)
-                .and_then(|len| grain_at.checked_add(len)).and_then(|end| end.checked_next_multiple_of(ALIGN));
+                .and_then(|len| grain_at.checked_add(len)).and_then(crate::names_record::padded_end);
             if grain_at != strings_end || rows_end.and_then(|end| owners_at.checked_sub(end))
                 .is_none_or(|len| !len.is_multiple_of(32) || len / 32 > counts[T_ITEMS])
             {
@@ -3242,7 +3258,7 @@ impl<'a> VerifiedItems<'a> {
         let buckets_at = f(buckets::F_BUCKETS_AT);
         let unfiled_at = f(buckets::F_UNFILED_AT);
         let owned_len = f(owners::F_OWNED_COUNT).checked_mul(owners::OWNED_ROW);
-        if owned_len.and_then(|len| owners_at.checked_add(len)).and_then(|end| end.checked_next_multiple_of(ALIGN)) != Some(variants_at)
+        if owned_len.and_then(|len| owners_at.checked_add(len)).and_then(crate::names_record::padded_end) != Some(variants_at)
             || variants_at > buckets_at || buckets_at > unfiled_at
             || !buckets_at.is_multiple_of(ALIGN) || !unfiled_at.is_multiple_of(ALIGN)
         {
@@ -4587,16 +4603,17 @@ mod twins {
             (r#"#[cfg_attr(on, cfg_attr(on, link(wasm_import_module = "x")))] extern {}"#, WASM_IMPORT),
             (r#"#[doc = "export_name"] fn no_mangle() {}"#, 0),
             ("#[cfg_attr(on, unsafe(no_mangle))] fn f() {}", EXPORT_NO_MANGLE),
+            (r#"#[cfg_attr(on, cfg_attr(on, no_mangle), export_name = "x")] fn f() {}"#, EXPORT_NO_MANGLE | EXPORT_NAME),
             (r#"#[unsafe(export_name = concat!("x"))] fn f() {}"#, EXPORT_NAME),
         ] {
             let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2021, alloc);
             let (_, item) = outline.children(None).next().expect("an item");
-            assert_eq!(linkage_flags(source, &outline, item, krate, &cfg, alloc).expect("read linkage"), flags, "{source}");
+            assert_eq!(linkage_flags(source, &outline, item, krate, &cfg).expect("read linkage"), flags, "{source}");
         }
         let source = r#"#[cfg_attr(not(on, off), link(wasm_import_module = "x"))] extern {}"#;
         let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2021, alloc);
         let (_, item) = outline.children(None).next().expect("an item");
-        assert!(matches!(linkage_flags(source, &outline, item, krate, &cfg, alloc), Err(ItemsRecordError::LinkageCfg { .. })));
+        assert!(matches!(linkage_flags(source, &outline, item, krate, &cfg), Err(ItemsRecordError::LinkageCfg { .. })));
     }
 
     #[test]

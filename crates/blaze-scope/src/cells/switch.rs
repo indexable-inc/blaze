@@ -195,7 +195,8 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         keys.sort_unstable();
         let extra_recorded = records.as_ref().map_or(0, |r| r.recorded.borrow().len());
         let mut done: HashMap<ItemKey, Resolved<'a, &'a str>, Alloc<'a>> = HashMap::with_capacity_in(keys.len() + extra_recorded, out_alloc);
-        if let Some(shared_alloc) = par_alloc.filter(|_| par_workers > 1 && keys.len() >= 16) {
+        let batch_scopes = par_workers > 1 && keys.len() >= 16;
+        if let Some(shared_alloc) = par_alloc.filter(|_| batch_scopes) {
             // `&Cells` and `&WriteIndex` are read-only during `Cells::scope`; swapping `c.alloc`
             // temporarily to the thread-safe `shared_alloc` ensures the ephemeral `seen`/`stack`
             // scratch inside `scope()` never touches the single-threaded `solver_alloc` frame.

@@ -77,7 +77,7 @@ pub const VERSION: u32 = 9;
 /// implicit, byte 1 shape, byte 2 kind), file at and length, then the length of the name of the
 /// item a derive is on (0: none; its text follows the file's in the texts).
 const FAILED_ROW: usize = 64;
-const ALIGN: usize = 16;
+const ALIGN: usize = blaze_format::ALIGN;
 const HEADER: usize = 128;
 const ROW: usize = 48;
 const ENUM_ROW: usize = 40;
@@ -254,9 +254,16 @@ pub(crate) fn record_end(at: usize, count: usize, width: usize) -> Option<usize>
     (u32::try_from(end).is_ok() && isize::try_from(end).is_ok()).then_some(end)
 }
 
+/// All scope records use the format's power-of-two alignment. An overflow
+/// means no representable section end, just as for checked row arithmetic.
+pub(crate) fn padded_end(end: usize) -> Option<usize> {
+    const _: () = assert!(ALIGN.is_power_of_two());
+    end.checked_add(ALIGN - 1).map(|n| n & !(ALIGN - 1))
+}
+
 fn aligned_end(at: usize, count: usize, width: usize) -> Result<usize, NamesRecordError> {
     record_end(at, count, width)
-        .and_then(|end| end.checked_next_multiple_of(ALIGN))
+        .and_then(padded_end)
         .and_then(|end| record_end(end, 0, 1))
         .ok_or(NamesRecordError::TooBig { what: "names offsets" })
 }
@@ -586,7 +593,7 @@ pub(crate) fn find_row(bytes: &[u8], at: usize, width: usize, count: usize, key:
 }
 
 /// A variant row's width: key, name at u32 and length u32 into the strings, record u8, pad. The
-/// `CrateScope` exports record holds the same rows ([`Variants::trusted`]).
+/// `CrateScope` exports record holds the same rows ([`Variants::from_rows`]).
 pub(crate) const VARIANT_ROW_WIDTH: usize = VARIANT_ROW;
 
 /// What a record's header says: the sections' places and counts, checked to lie inside it.
@@ -1193,13 +1200,7 @@ impl<'m> Variants<'m> {
     /// `count` variant rows ([`VARIANT_ROW_WIDTH`] each) at `rows_at` of `bytes`, their names
     /// ranges of the strings at `strings_at`: another record's run of the same rows (the
     /// `CrateScope` exports record, crate::scope_record). O(1), nothing read.
-    ///
-    /// # Safety
-    ///
-    /// The maker of the caller's proof checked, in these same immutable `'m` bytes, that every
-    /// one of the rows lies inside `bytes` and that each name's range lies inside `bytes` and is
-    /// UTF-8 (`str::from_utf8` returned `Ok`): what [`Variants::at`]'s unchecked read relies on.
-    pub(crate) unsafe fn trusted(bytes: &'m [u8], strings_at: usize, rows_at: usize, count: usize) -> Variants<'m> {
+    pub(crate) fn from_rows(bytes: &'m [u8], strings_at: usize, rows_at: usize, count: usize) -> Variants<'m> {
         Variants { bytes, strings_at, rows_at, count }
     }
 
@@ -1227,10 +1228,7 @@ impl<'m> Variants<'m> {
         // Bound the index to the verified run even if a future internal caller
         // passes an index outside it. An adjacent row may be unverified.
         let row = &self.rows()[i];
-        // SAFETY: Full and lazy readers (including the caller of trusted)
-        // checked every row in this run, including this exact name range,
-        // with from_utf8 on the same immutable record.
-        let name = unsafe { core::str::from_utf8_unchecked(self.name_bytes(row)) };
+        let name = core::str::from_utf8(self.name_bytes(row)).expect("verified variant name");
         Variant { name, key: key_at(row, 0), record: row[40] != 0 }
     }
 

@@ -2,7 +2,7 @@
   "crate": "blaze-scope",
   "status": "dirty",
   "wave": 3,
-  "last_pr": 4006,
+  "last_pr": 4052,
   "fixed": [
     {
       "pr": 3876,
@@ -109,7 +109,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4052,
       "lane": "H191",
       "severity": "P1",
       "summary": "Bound module and scope walks, reject malformed records and harden parallel work distribution",
@@ -178,6 +178,40 @@
         "crates/blaze-scope/src/units/macro_side.rs",
         "crates/blaze-scope/src/waits_on.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H219",
+      "severity": "P0",
+      "summary": "Bound shared preparation handles, keep unconstrained map inputs and results on the caller, and remove source-frame allocation from linkage scans",
+      "mechanism": "Store Prepares before its boxed bump for automatic ordered destruction. Tie alloc, bump, get and keep outputs to the cache borrow, rebuild foreign token streams in the cache and lex resolver inputs there directly. Replace unsafe map Send/Sync with a copyable completion token carrying only a cursor and length. Initialize slots on the caller before dispatch, replacing each Option before dropping its previous value. Remove FrozenCrateNames Sync and restrict the get borrow. Walk cfg_attr with local iterators, collect Asked questions under a lock, use checked record padding, safe aligned copies and checked UTF-8, and replace custom test arenas with SharedBump. Update Stage-0 fixtures while preserving generated harness and oracle text. Add coverage for cache ownership, map unwind, cursor resets, nested linkage and UTF-8 boundaries.",
+      "files": [
+        "crates/blaze-scope/src/asked.rs",
+        "crates/blaze-scope/src/body_macros.rs",
+        "crates/blaze-scope/src/body_scope.rs",
+        "crates/blaze-scope/src/body_scope/view.rs",
+        "crates/blaze-scope/src/cells/switch.rs",
+        "crates/blaze-scope/src/crate_env.rs",
+        "crates/blaze-scope/src/held_bodies_record.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/items_record/values.rs",
+        "crates/blaze-scope/src/lib_features/tests.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/prepares.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/scope_record.rs",
+        "crates/blaze-scope/src/task/fill.rs",
+        "crates/blaze-scope/src/task/lower.rs",
+        "crates/blaze-scope/src/task/tool_attr_spaced.rs",
+        "crates/blaze-scope/src/tests/assoc_attr_macro.rs",
+        "crates/blaze-scope/src/tests/blocks.rs",
+        "crates/blaze-scope/src/tests/mod.rs",
+        "crates/blaze-scope/src/tests/nested_input_tokens.rs",
+        "crates/blaze-scope/src/tests/oracle.rs",
+        "crates/blaze-scope/src/tests/scope_record.rs",
+        "crates/blaze-scope/src/tests_record.rs",
+        "crates/blaze-scope/src/tree_record.rs"
+      ]
     }
   ],
   "open": [
@@ -202,13 +236,9 @@
     },
     {
       "severity": "P0",
-      "summary": "Tie handles from SharedPrepares::prepares to the owning stage so the erased static lifetime cannot outlive the last owner. Migrate ParMapWork and CLI callers to enforce thread-safe closures and results and exclusive control of each slot array and cursor. Restrict FrozenCrateNames::get so worker threads cannot extract allocator handles that lack thread-safety guarantees.",
+      "summary": "Migrate scope_record_with_scratch off FrozenCrateNames::get in all four section jobs. The tests and links helpers still take &CrateNames. Keep these calls on the owner or pass allocator-free inputs so the remaining unsafe Send bridge can be removed. The shortened borrow alone cannot prevent extracting a source allocator.",
       "files": [
-        "crates/blaze-scope/src/resolve.rs",
-        "crates/blaze-scope/src/prepares.rs",
-        "crates/blaze-scope/src/task/fill.rs",
-        "crates/blaze-cli/src/names/scope.rs",
-        "crates/blaze-cli/src/native_sysroot.rs"
+        "crates/blaze-cli/src/names.rs"
       ],
       "blocked_by": null
     }
@@ -225,7 +255,9 @@
     "Additive surface::BodyAt placement APIs, nested include!/include_str!/include_bytes! path/coordinate/hygiene fidelity, and blaze-lib-features cut-line isolation landed in H96 (#4006).",
     "H172 removed names::traits_exported and Names::traits_exported after confirming zero callers. Bootstrap uses traits_exported_for and ladder owns a separate NamesSource method.",
     "H172 extracted the scanner and its input-independent tests into blaze-lib-features. The scope adapter preserves scan, scan_by, scan_with and the GuardedVec listing fields.",
-    "H191 reviewed unsafe sites in source and tests. Production record readers, arena-backed storage and parallel workers still require unsafe code, so a crate-wide ban would fail. The public parallel APIs still rely on caller obligations. Compilation, tests and Miri were outside this lane.",
-    "CrateGraph::get, wave and externs require a valid CrateId from the same graph. Names::krate, edition and root require an in-range index from that resolution. These infallible accessors can panic on invalid indices."
+    "H191 (#4052) bounded graph walks and record arithmetic and audited unsafe sites. H219 supersedes its shared cache and map handling.",
+    "CrateGraph::get, wave and externs require a valid CrateId from the same graph. Names::krate, edition and root require an in-range index from that resolution. These infallible accessors can panic on invalid indices.",
+    "H219 retains the CLI signature &Prepares<'static> but bounds each returned allocator and definition by the live owner. The generic Par::map drivers have no Send or Sync bounds, so ParMapWork now evaluates on the caller. Helpers publish completion only. Restoring parallel evaluation needs typed driver inputs and exclusively owned slots in blaze-cli/src/names/scope.rs and blaze-cli/src/native_sysroot.rs.",
+    "The remaining FrozenCrateNames Send implementation under parallel + records cannot be justified for arbitrary safe callers. The known linkage allocation is fixed, but get still exposes &CrateNames until the CLI section jobs migrate. Unsafe code remains, so a crate-wide ban is not enabled. H219 verification was static only. No builds, tests or Miri ran."
   ]
 }

@@ -28,7 +28,6 @@ use crate::task::{Variant, WalkRow};
 
 const MAGIC: [u8; 4] = *b"BZMT";
 const VERSION: u32 = 6;
-const ALIGN: usize = 16;
 const NONE: u32 = u32::MAX;
 
 /// One module of the tree, root first, each after its parent (the walk's order).
@@ -199,7 +198,7 @@ impl<'r> TreeRecord<'r> {
             out.str(t, "tool")?;
         }
         out.u32(self.crate_root.len(), "crate root")?;
-        let aligned = out.bytes.len().checked_next_multiple_of(ALIGN)
+        let aligned = crate::names_record::padded_end(out.bytes.len())
             .filter(|&at| at <= isize::MAX as usize - self.crate_root.len())
             .ok_or(TreeRecordError::TooLong { what: "aligned crate root" })?;
         out.bytes.resize(aligned, 0);
@@ -271,7 +270,7 @@ impl<'r> TreeRecord<'r> {
             tools.push(text(&mut r)?);
         }
         let len = count(&mut r)?;
-        let pad = r.at().checked_next_multiple_of(ALIGN)
+        let pad = crate::names_record::padded_end(r.at())
             .ok_or(TreeRecordError::Malformed { what: "crate root alignment" })? - r.at();
         if r.take(pad).map_err(TreeRecordError::Short)?.iter().any(|&b| b != 0) {
             return Err(TreeRecordError::Malformed { what: "crate root alignment pad" });

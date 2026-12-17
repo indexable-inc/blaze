@@ -16,9 +16,6 @@
 //! crate's `reaches` as a sorted set. Never the answer's `Debug` text (version 1): how a type
 //! prints is no stable form, and the text cost a buffer per question.
 
-use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
-
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::{Domain, Hasher};
@@ -31,7 +28,7 @@ use crate::guarded::{GuardedVec, dedup_sorted, guard};
 use crate::scope_record::Reaches;
 use crate::read::{NameAnswer, Read};
 use crate::resolve::{Built, DepFailure};
-use crate::sync_shim::ReadLock;
+use crate::sync_shim::{Lock, ReadLock};
 use crate::task::{Held, Lack, MacroBody, MacroSrc, Own, Records, answer};
 
 const MAGIC: [u8; 4] = *b"BZRL";
@@ -129,29 +126,18 @@ pub(crate) mod plant {
     }
 }
 
-/// One question in [`Asked`]'s list, in the solve's arena.
-struct AskedNode<'a> {
-    question: Question<'a>,
-    next: *mut AskedNode<'a>,
-}
-
-/// The questions one solve asks, from every worker of its fill: a push-only list with no lock.
-/// A worker writes its node in the arena, then publishes it with one compare-exchange on the
-/// head; nothing is ever removed while workers push, so the head can only grow (no ABA). The
-/// order of the list is the order of the exchanges, which is a worker's: the record boundary
-/// ([`encode`]) sorts and dedups it, so the bytes are a function of the questions alone.
-/// Keep the arena's auto traits. Only the solver's parallel capability permits worker use.
+/// Workers append completed questions directly to the vector the solve will take.
+/// Only `ask_macro` takes both locks, always macros first. The record boundary
+/// ([`encode`]) sorts and deduplicates questions independently of worker order.
 pub(crate) struct Asked<'a> {
-    head: AtomicPtr<AskedNode<'a>>,
-    alloc: Bump<'a>,
+    questions: Lock<GuardedVec<'a, Question<'a>>>,
     macros: ReadLock<HashMap<ItemKey, ContentId, Alloc<'a>>>,
 }
 
 impl<'a> Asked<'a> {
     pub(crate) fn new_in(alloc: Bump<'a>) -> Asked<'a> {
         Asked {
-            head: AtomicPtr::new(ptr::null_mut()),
-            alloc,
+            questions: Lock::new("names.asked.questions", GuardedVec::new_in(alloc.alloc())),
             macros: ReadLock::new("names.asked.macros", HashMap::new_in(alloc.alloc())),
         }
     }
@@ -170,31 +156,12 @@ impl<'a> Asked<'a> {
     }
 
     pub(crate) fn push(&self, question: Question<'a>) {
-        let node = self.alloc.alloc_val(AskedNode { question, next: ptr::null_mut() });
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            // Only a successful exchange publishes the node. Never touch it again then.
-            node.next = head;
-            match self.head.compare_exchange_weak(head, ptr::from_mut(node), Ordering::Release, Ordering::Acquire) {
-                Ok(_) => return,
-                Err(now) => head = now,
-            }
-        }
+        self.questions.lock().push(question);
     }
 
     /// Every question pushed, in no particular order ([`encode`] sorts them).
     pub(crate) fn take(self) -> GuardedVec<'a, Question<'a>> {
-        let mut out = GuardedVec::new_in(self.alloc.alloc());
-        let mut at = self.head.into_inner();
-        while !at.is_null() {
-            // SAFETY: every non-null pointer in the list is a published node of the arena `'a`,
-            // written before its `Release` publish. The arena keeps each node aligned and live
-            // without reuse, and consuming `self` requires all worker borrows to have ended.
-            let node = unsafe { &*at };
-            out.push(node.question);
-            at = node.next;
-        }
-        out
+        self.questions.into_inner()
     }
 }
 

@@ -609,25 +609,21 @@ fn rebind_refuses_invalid_utf8_at_the_same_address() {
 #[test]
 fn an_in_place_record_opens_and_answers_with_no_allocation() {
     struct CountingBump<'a>(Counting<&'a blaze_mem::Frame>);
-    // SAFETY: delegates every call to the inner `Counting<&Frame>`.
+    // SAFETY: every block comes from this one counter and frame. Keep the default
+    // resize methods so each new block goes through the same allocation counter.
     unsafe impl core::alloc::Allocator for CountingBump<'_> {
         fn allocate(&self, layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
             self.0.allocate(layout)
         }
         unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: core::alloc::Layout) {
-            // SAFETY: caller's contract passed through.
+            // SAFETY: the caller returns a live block from this counter with a
+            // fitting layout. Both the pointer and layout pass through unchanged.
             unsafe { self.0.deallocate(ptr, layout) }
         }
-        unsafe fn grow(&self, ptr: core::ptr::NonNull<u8>, old: core::alloc::Layout, new: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-            // SAFETY: caller's contract passed through.
-            unsafe { self.0.grow(ptr, old, new) }
-        }
-        unsafe fn shrink(&self, ptr: core::ptr::NonNull<u8>, old: core::alloc::Layout, new: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
-            // SAFETY: caller's contract passed through.
-            unsafe { self.0.shrink(ptr, old, new) }
-        }
     }
-    // SAFETY: backed by `blaze_mem::Frame`, which implements `BumpAlloc`.
+    // SAFETY: Counting tracks the blocks without recycling them on its own.
+    // Its shared Frame borrow excludes reset and drop for the entire bump
+    // lifetime. Only an owner's explicit allocator calls retire live blocks.
     unsafe impl blaze_own::BumpAlloc for CountingBump<'_> {}
 
     let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("test frame");
