@@ -214,7 +214,7 @@ impl<'g> Run<'g> {
         let speculative = self.owners.values().filter(|(_, spec)| *spec).count();
         oracle(speculative < self.pool.opts.workers, || format!("{speculative} speculative builds in flight"))?;
         let pending_hints = self.pool.rows.iter().filter(|r| !r.demanded && matches!(
-            r.state, State::Lookup | State::Building(_) | State::Queued | State::WaitingForProducer(_)
+            r.state, State::Lookup | State::Building(_) | State::Queued(_) | State::WaitingForProducer(_)
         )).count();
         for row in self.pool.rows.iter() {
             oracle(row.demanded == self.model.results.contains_key(&row.key), || format!("speculation counted as entered: {:?}", row.key))?;
@@ -467,6 +467,50 @@ fn a_producer_wait_keeps_the_request_deadline() {
     out.clear();
     assert_eq!(pool.step(deadline, Event::Tick, &mut out), Err(Error::Deadline { waiting: Wait::Producer { key: k, producer }, deadline }));
     assert!(out.is_empty());
+}
+
+#[test]
+fn producer_retries_and_new_demands_preserve_queue_order() {
+    let mut pool = CodePool::new(Options {
+        alloc: alloc(), hash_seed: 3, children: 2, workers: 1, frontier: 0, demands: 4, deadline: Time(10),
+    }).unwrap();
+    let mut out = SVec::new_in(alloc());
+    let worker = Worker(0);
+    let retry = key(GOOD_INPUT);
+    let waiting = key(ROOT);
+    for event in [
+        Event::Free(worker),
+        Event::Demand { child: Child(0), thread: Thread(0), key: retry, affinity: Affinity(0) },
+        Event::Looked { key: retry, result: Ok(None) },
+        Event::Demand { child: Child(1), thread: Thread(0), key: waiting, affinity: Affinity(0) },
+        Event::Looked { key: waiting, result: Ok(None) },
+    ] {
+        out.clear();
+        pool.step(Time(1), event, &mut out).unwrap();
+    }
+    for (running, next, key, thread) in [
+        (retry, waiting, key(LEFT), Thread(1)),
+        (waiting, retry, key(RIGHT), Thread(2)),
+    ] {
+        let producer = Graph::producer(running);
+        out.clear();
+        pool.step(Time(2), Event::Finished { worker, key: running, result: Finished::Need(producer) }, &mut out).unwrap();
+        assert_eq!(out.as_slice(), &[Action::AwaitProducer { key: running, producer }]);
+        out.clear();
+        pool.step(Time(2), Event::Produced { key: running, producer, result: Ok(()) }, &mut out).unwrap();
+
+        // Each release sees a fresh higher row id. A rotating cursor would
+        // choose LEFT on the second release instead of wrapping to the retry.
+        for event in [
+            Event::Demand { child: Child(0), thread, key, affinity: Affinity(0) },
+            Event::Looked { key, result: Ok(None) },
+            Event::Free(worker),
+        ] {
+            out.clear();
+            pool.step(Time(2), event, &mut out).unwrap();
+        }
+        assert_eq!(out.as_slice(), &[Action::Build { worker, key: next, speculative: false }]);
+    }
 }
 
 #[test]

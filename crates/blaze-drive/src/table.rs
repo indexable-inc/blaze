@@ -369,7 +369,9 @@ mod tests {
     use blaze_own::Alloc;
     use blaze_sim::{Broke, Config as SimConfig, check};
 
-    use super::{Table, TableIndices};
+    use super::Table;
+    #[cfg(target_pointer_width = "64")]
+    use super::TableIndices;
 
     #[test]
     #[cfg(target_pointer_width = "64")]

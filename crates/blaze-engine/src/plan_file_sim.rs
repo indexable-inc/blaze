@@ -370,7 +370,7 @@ fn a_found_file_no_names_read_is_dropped() {
     };
     let rows = seen(&dropped.answer);
     assert!(!rows.contains_key(&B) && !rows.contains_key(&BB), "no row of the dropped file: {:?}", rows.keys().collect::<StdVec<_>>());
-    assert!(plan_of(&dropped.answer, B).is_none_or(|plan| plan.is_empty()), "no plan of the dropped file");
+    assert!(plan_of(&dropped.answer, B).map_or(true, |plan| plan.is_empty()), "no plan of the dropped file");
     assert!(dropped.entered.contains(&C), "the names were entered: {:?}", dropped.entered);
 }
 

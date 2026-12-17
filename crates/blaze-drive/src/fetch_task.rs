@@ -3,7 +3,7 @@
 //! commit once however many of the lock's packages it holds.
 //!
 //! - **Name and source.** Both are the unit's record key, from the entry's text alone (a
-//!   crate's name, version and SHA-256; a commit's URL and id) and the record's form. They are
+//!   crate's name, version and SHA-256, or a git commit's id) and the record's form. They are
 //!   known before any work, so a repeat stands on its record and asks nothing (rules 65, 77). A
 //!   lock edit that adds one dependency adds one name.
 //! - **Run.** The task wants its unit of the command's one fetch machine

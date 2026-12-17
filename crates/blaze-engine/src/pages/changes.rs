@@ -1038,7 +1038,7 @@ impl<'a> Root<'a> {
             match encode_radix_shard(self.bits, shard_u32, chunk, alloc)? {
                 Some((key, bytes)) => {
                     page_shards.push(key);
-                    if same_paging.is_none_or(|r| r.page_shards.get(shard_idx) != Some(&key)) {
+                    if same_paging.and_then(|r| r.page_shards.get(shard_idx)) != Some(&key) {
                         puts.push((key, bytes));
                     }
                 }
@@ -1050,7 +1050,7 @@ impl<'a> Root<'a> {
             match encode_file_shard(s, &self.files, alloc)? {
                 Some((key, bytes)) => {
                     *slot = key;
-                    if same_paging.is_none_or(|r| r.file_shards.get(s) != Some(&key)) {
+                    if same_paging.and_then(|r| r.file_shards.get(s)) != Some(&key) {
                         puts.push((key, bytes));
                     }
                 }
@@ -1060,7 +1060,7 @@ impl<'a> Root<'a> {
         match encode_places(&self.places, alloc)? {
             Some((key, bytes)) => {
                 self.places_key = key;
-                if same_paging.is_none_or(|r| r.places_key != key) {
+                if same_paging.map(|r| r.places_key) != Some(key) {
                     puts.push((key, bytes));
                 }
             }
@@ -1069,7 +1069,7 @@ impl<'a> Root<'a> {
         match encode_summary(&self.units, &self.findings, alloc)? {
             Some((key, bytes)) => {
                 self.summary_key = key;
-                if same_paging.is_none_or(|r| r.summary_key != key) {
+                if same_paging.map(|r| r.summary_key) != Some(key) {
                     puts.push((key, bytes));
                 }
             }

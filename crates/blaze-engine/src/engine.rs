@@ -352,11 +352,8 @@ pub struct CellId {
 /// Fold the task hash and both selector words. Probes still compare the full id.
 impl blaze_hash::DigestKey for CellId {
     fn digest_word(&self) -> u64 {
-        let (cell, _) = self.cell.0.as_chunks::<8>();
-        let low = u64::from_le_bytes(cell[0]);
-        let high = u64::from_le_bytes(cell[1]);
         let word = blaze_hash::DigestKey::digest_word(&NameKey(self.of));
-        blaze_hash::fold_part(blaze_hash::fold_part(word, low), high)
+        crate::cell_table::fold_words(word, &self.cell.0)
     }
 }
 
@@ -790,7 +787,7 @@ impl<'a> Readers<'a> {
             // pre-sizing `items` to `edits.len()` avoids reallocating the 33-byte `Name`
             // column.
             let total = edits.len();
-            let est_cells = total.div_ceil(4);
+            let est_cells = total / 4 + usize::from(total % 4 != 0);
             let mut keys = Vec::with_capacity_in(est_cells, alloc);
             let mut items = Vec::with_capacity_in(total, alloc);
             let mut ends = IndexVec::compact(est_cells, alloc);
@@ -2034,8 +2031,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     /// Whether a pending task of `stage` satisfies a driver's producer predicate.
     pub fn has_pending_ready(&self, stage: Stage, ready: &mut dyn FnMut(Name) -> bool) -> bool {
-        self.pending.range(Phase::new(stage, 0)..=Phase::new(stage, u16::MAX)).next()
-            .is_some_and(|(_, names)| names.iter().any(|name| ready(*name)))
+        self.pending.range(Phase::new(stage, 0)..=Phase::new(stage, u16::MAX))
+            .any(|(_, names)| names.iter().any(|name| ready(*name)))
     }
 
     /// Puts the candidate `name` in `phase`, being opened, when it is to be entered: a candidate
@@ -2058,7 +2055,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             // Owed when its row is not under today's key; an owed task stays owed, its plan
             // made today's (invariant 13: an owed row whose key moved and moved back is owed
             // under today's plan, never under the one it was owed with).
-            if self.view.owed(name).is_some() || self.view.row(name)?.is_none_or(|row| row.key != key) {
+            if self.view.owed(name).is_some() || !self.view.row(name)?.is_some_and(|row| row.key == key) {
                 self.view.owe(planned);
             }
             return Ok(None);
@@ -2223,7 +2220,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             Judged::NoPlan | Judged::Stands => Decision::Stands,
             Judged::NotRun { planned, key } => {
                 self.report.not_run = self.report.not_run.saturating_add(1);
-                if self.view.owed(name).is_some() || self.view.row(name)?.is_none_or(|row| row.key != key) {
+                if self.view.owed(name).is_some() || !self.view.row(name)?.is_some_and(|row| row.key == key) {
                     self.view.owe(planned);
                 }
                 Decision::OutOfScope
@@ -3483,7 +3480,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
             canonicalize(&mut sorted_orphans, Alloc::from(alloc), |&name| name_order(name))?;
             for &definer in sorted_orphans.iter() {
-                if detached.as_ref().is_none_or(|rows| !rows.contains(&NameKey(definer)))
+                if !detached.as_ref().is_some_and(|rows| rows.contains(&NameKey(definer)))
                     && self.view.row(definer)?.is_some_and(|row| row.inline)
                 {
                     self.orphans.insert(definer);
@@ -3937,6 +3934,23 @@ mod readers_csr_tests {
 
     fn reader(id: u32) -> Name {
         Name::new(Kind::BodyCheck, ContentId::of("readers test body", &id.to_le_bytes()))
+    }
+
+    #[test]
+    fn pending_ready_sees_past_a_blocked_wave() {
+        let alloc = crate::sim::alloc();
+        let tools = Tools([crate::sim::TOOL; key::KINDS]);
+        let file = Name::new(Kind::FileItems, ContentId([1; 32]));
+        let blocked = Planned { name: reader(1), file, phase: Phase::new(Stage::Bodies, 0), source: ContentId([2; 32]) };
+        let ready = Planned { name: reader(2), phase: Phase::new(Stage::Bodies, 1), ..blocked };
+        let plan = [blocked, ready];
+        let files = [(file, &plan[..])];
+        let mut engine = Engine::new_in(tools, Answer::new_in(alloc), &Edit { files: &files }, Everything, Plant::None, alloc)
+            .expect("two body waves");
+        assert!(engine.has_pending_ready(Stage::Bodies, &mut |name| name == ready.name));
+        assert_eq!(engine.next_phase_in(Stage::Bodies, &mut |name, _| name == ready.name), Ok(Some(ready.phase)));
+        assert!(!engine.has_pending_ready(Stage::Bodies, &mut |name| name == ready.name));
+        assert!(engine.has_pending_ready(Stage::Bodies, &mut |name| name == blocked.name));
     }
 
     #[test]

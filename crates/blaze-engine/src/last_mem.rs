@@ -726,8 +726,12 @@ impl<'a> LastAnswer for Answer<'a> {
                 if page.is_compact() {
                     let tasks = self.task_table()?;
                     for raw_id in page.readers_ids(&cell, Some(tasks)) {
-                        if let Some(name) = tasks.name_of(crate::TaskId(raw_id)) {
+                        let id = crate::TaskId(raw_id);
+                        // Untouched pages may still list retired readers, whose raw names remain.
+                        if let Some(name) = tasks.name_of(id) {
                             out.push(name);
+                        } else if tasks.raw_name_of(id).is_none() {
+                            return Err(LastError::NoName { what: "a reader", id: raw_id });
                         }
                     }
                 } else {

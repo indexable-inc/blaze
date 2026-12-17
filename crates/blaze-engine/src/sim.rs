@@ -269,7 +269,7 @@ impl Crates {
 
 impl Scope for Crates {
     fn runs(&self, task: &Planned) -> bool {
-        task.phase.stage != Stage::Bodies || self.crate_of.get(&task.file).is_none_or(|c| self.asked.contains(c))
+        task.phase.stage != Stage::Bodies || self.crate_of.get(&task.file).map_or(true, |c| self.asked.contains(c))
     }
 }
 

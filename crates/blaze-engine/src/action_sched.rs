@@ -1765,6 +1765,11 @@ using alloc: Alloc<'_> {
 
 fn empty_run_output(workers: usize, wall_ns: u64) -> Result<RunOutput, SchedError>
 using alloc: Alloc<'_> {
+    // Empty graphs bypass init_run_state. Reject unrepresentable worker counts
+    // before reserving or touching a slab for each worker.
+    if workers >= u32::MAX as usize {
+        return Err(SchedError::TooManyNodes);
+    }
     let mut slabs = Vec::try_with_capacity(workers).map_err(|_| SchedError::AllocFailed)?;
     for w in 0..workers {
         let Ok(w_u32) = u32::try_from(w) else {
@@ -1799,7 +1804,7 @@ fn init_run_state(
 ) -> Result<(SharedState, Vec<WorkerSlot>), SchedError>
 using alloc: Alloc<'_> {
     let p = cfg.workers;
-    if u32::try_from(p).is_err() || p == u32::MAX as usize {
+    if p >= u32::MAX as usize {
         return Err(SchedError::TooManyNodes);
     }
     let n = graph.len();
@@ -2038,7 +2043,8 @@ fn try_steal_heaviest_first(
         let second_victim = pick_other_worker(worker_id, p, rng);
         let w1 = deques[first_victim].peek_top_weight(nodes);
         let w2 = deques[second_victim].peek_top_weight(nodes);
-        if w2.is_some_and(|b| w1.is_none_or(|a| b > a)) {
+        // Option orders an empty deque below every weight, including zero.
+        if w2 > w1 {
             second_victim
         } else {
             first_victim

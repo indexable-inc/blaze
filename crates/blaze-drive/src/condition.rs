@@ -334,7 +334,7 @@ mod model {
     }
 
     fn mix(h: u64, x: u64) -> u64 {
-        blaze_hash::Fnv1a64::from_state(h).word(x + 1).get()
+        blaze_hash::Fnv1a64::from_state(h).word(x.wrapping_add(1)).get()
     }
 
     fn draw(tape: &Tape) -> World {

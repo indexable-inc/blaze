@@ -168,11 +168,11 @@ pub const PAGE_MAGIC: &[u8; 4] = b"BEP9";
 /// page and never any content page.
 pub fn readers_slot(id: &CellId) -> Name {
     let mut subject = id.of.subject.0;
-    let (words, _) = subject.as_chunks::<8>();
-    let (cells, _) = id.cell.0.as_chunks::<8>();
-    let mut h = u64::from_le_bytes(words[0]) ^ u64::from(id.of.kind.wire_byte()).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-    h ^= u64::from_le_bytes(cells[0]).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= u64::from_le_bytes(cells[1]).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    let mut high = [0; 8];
+    high.copy_from_slice(&id.cell.0[8..]);
+    let mut h = blaze_hash::digest_word(&subject) ^ u64::from(id.of.kind.wire_byte()).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h ^= blaze_hash::digest_word(&id.cell.0).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= u64::from_le_bytes(high).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h ^= h >> 30;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= h >> 27;

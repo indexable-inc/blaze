@@ -433,7 +433,7 @@ impl<'a> ReadAudit<'a> {
     fn ordinary_membership(&mut self, reader: Name, id: CellId, missing: bool) {
         let changed = if missing { self.missing.insert((reader, id)) } else { self.missing.remove(&(reader, id)) };
         // A failure after all eight reported readers cannot change their examples.
-        self.examples_changed |= changed && self.examples[7].is_none_or(|(last, _)| reader <= last);
+        self.examples_changed |= changed && !matches!(self.examples[7], Some((last, _)) if reader > last);
     }
 
     /// First reclassify standing memberships whose definer or cell changed presence.
@@ -1485,9 +1485,10 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             }
             BatchRow::Missing => Ok(None),
             BatchRow::Made { generation, matches, .. } => {
-                let current = generation.is_none_or(|serial| {
-                    cell.last_cell.is_some() && !cell.moved_now && cell.last_moved <= serial
-                });
+                let current = match generation {
+                    None => true,
+                    Some(serial) => cell.last_cell.is_some() && !cell.moved_now && cell.last_moved <= *serial,
+                };
                 Ok(Some(current && matches.contains(&cell.id)))
             }
         }

@@ -1248,7 +1248,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         for name in self.waiting_set.iter() {
             let Some(entry) = self.tasks.get(name) else { continue };
             let TaskState::Waiting(_, mark) = &entry.state else { continue };
-            if longest.is_none_or(|held| mark.parked.0 < held.since.0) {
+            if !matches!(longest, Some(held) if held.since.0 <= mark.parked.0) {
                 longest = Some(Parked { name: *name, need: mark.need, since: mark.parked });
             }
         }
@@ -1270,7 +1270,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             acc.parks = acc.parks.saturating_add(1);
         }
         // The largest run, by name on a tie, so the report does not depend on the feed order.
-        if acc.largest.is_none_or(|(most, time)| took.0 > time || (took.0 == time && name < most)) {
+        let largest = match acc.largest {
+            None => true,
+            Some((most, time)) => took.0 > time || (took.0 == time && name < most),
+        };
+        if largest {
             acc.largest = Some((name, took.0));
         }
     }
