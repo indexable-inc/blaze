@@ -55,7 +55,7 @@ pub(crate) const TABLE_SLOTS: u32 = blaze_code::tls::TABLE_SLOTS.cast_unsigned()
 /// Windows ARM64 reserves x18 for the thread environment block. Its TLS array is at
 /// byte 0x58 (LLVM AArch64ISelLowering.cpp, LowerWindowsGlobalTLSAddress).
 const WINDOWS_TEB: enc::Reg = 18;
-pub(crate) const TEB_TLS_ARRAY_OFFSET: i32 = 0x58;
+pub(crate) use blaze_ra::mfunc::TEB_TLS_ARRAY_OFFSET;
 const TEB_TLS_ARRAY_WORDS: u32 = TEB_TLS_ARRAY_OFFSET as u32 / 8;
 
 impl<A: Allocator> Pass<'_, '_, A> {

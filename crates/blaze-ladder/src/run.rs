@@ -1622,14 +1622,20 @@ fn isa() -> Isa {
         blaze_sys::host::HostArch::X86_64 => blaze_emit::Arch::X86_64,
         blaze_sys::host::HostArch::Aarch64 | blaze_sys::host::HostArch::Other => blaze_emit::Arch::Arm64,
     };
-    Isa {
-        arch,
-        lse: arch == blaze_emit::Arch::Arm64,
-        os: match blaze_sys::host::OS {
-            blaze_sys::host::HostOs::MacOs => Os::MacOs,
-            blaze_sys::host::HostOs::Linux | blaze_sys::host::HostOs::Windows | blaze_sys::host::HostOs::Other => Os::Linux,
-        },
-    }
+    let os = match blaze_sys::host::OS {
+        blaze_sys::host::HostOs::MacOs => Os::MacOs,
+        blaze_sys::host::HostOs::Windows => Os::Windows,
+        blaze_sys::host::HostOs::Linux | blaze_sys::host::HostOs::Other => Os::Linux,
+    };
+    Isa { arch, lse: arch == blaze_emit::Arch::Arm64 && os != Os::Windows, os }
+}
+
+#[cfg(all(test, target_os = "windows", target_arch = "aarch64"))]
+#[test]
+fn host_isa_matches_windows_arm64_toolchain() {
+    let host = isa();
+    assert_eq!(crate::code_records::triple(host), blaze_sys::host::TRIPLE);
+    assert!(!host.lse);
 }
 
 /// The thread-locals' descriptor static: not an item of the program, so a key of its own,
