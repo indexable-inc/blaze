@@ -35,7 +35,7 @@ use blaze_lir::{
     lto::tarjan_sccs,
     ty::Form,
 };
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, cap};
 use blaze_tier::{CallClobbers, Reg, RegSet};
 
 /// AAPCS64 C-ABI argument GPR cap (`x0..x7`).
@@ -161,14 +161,23 @@ pub struct PinnedReg {
 
 /// Per-function calling convention and register-avoidance plan emitted by [`plan_module_abi`].
 #[derive(Debug)]
-pub struct CustomCallPlan<A: Allocator> {
+pub struct CustomCallPlan {
     pub conv: CallConvKind,
-    pub param_slots: Vec<ArgSlot, A>,
-    pub return_slots: Vec<ArgSlot, A>,
+    pub param_slots: cap::Vec<ArgSlot>,
+    pub return_slots: cap::Vec<ArgSlot>,
     pub scratch_gpr_order: [u8; 16],
     pub scratch_fp_order: [u8; 24],
     pub preserved_regs: RegSet,
-    pub pinned_globals: Vec<PinnedReg, A>,
+    pub pinned_globals: cap::Vec<PinnedReg>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for CustomCallPlan {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.param_slots.drop_with(alloc);
+        self.return_slots.drop_with(alloc);
+        self.pinned_globals.drop_with(alloc);
+    }
 }
 
 /// Aggregate telemetry produced by [`plan_module_abi`].
@@ -185,9 +194,17 @@ pub struct ZeroAbiStats {
 
 /// Whole-module Zero-ABI plan indexed 1:1 with the input function slice.
 #[derive(Debug)]
-pub struct ModuleAbiPlan<A: Allocator> {
-    pub plans: Vec<CustomCallPlan<A>, A>,
+pub struct ModuleAbiPlan<'a> {
+    alloc: Alloc<'a>,
+    pub plans: cap::Vec<CustomCallPlan>,
     pub stats: ZeroAbiStats,
+}
+
+impl Drop for ModuleAbiPlan<'_> {
+    fn drop(&mut self) {
+        let plans = blaze_own::replace_linear(&mut self.plans, cap::Vec::new());
+        with alloc = self.alloc { plans.free_with_each(self.alloc); }
+    }
 }
 
 /// Configuration for [`plan_module_abi`] (Rule 83: one options struct).
@@ -233,8 +250,8 @@ pub struct AbiFnInput<'a> {
 /// Computes the exact caller-visible [`CallClobbers`] mask for a callee governed by `plan`,
 /// given the registers `actual_touched` that the callee body actually writes.
 #[inline]
-pub fn plan_call_clobbers<A: Allocator>(
-    plan: &CustomCallPlan<A>,
+pub fn plan_call_clobbers(
+    plan: &CustomCallPlan,
     actual_touched: RegSet,
 ) -> CallClobbers {
     CallClobbers { clobbered: actual_touched.minus(plan.preserved_regs) }
@@ -243,8 +260,8 @@ pub fn plan_call_clobbers<A: Allocator>(
 /// Computes the minimal set of registers a callee's prologue/epilogue must save and restore to
 /// uphold `plan.preserved_regs` (specifically minimizing spill overhead in `ColdPreserveAll`).
 #[inline]
-pub fn cold_preserve_save_set<A: Allocator>(
-    plan: &CustomCallPlan<A>,
+pub fn cold_preserve_save_set(
+    plan: &CustomCallPlan,
     actual_touched: RegSet,
 ) -> RegSet {
     RegSet(actual_touched.0 & plan.preserved_regs.0)
@@ -293,32 +310,28 @@ pub fn is_internal_fast_eligible(input: &AbiFnInput<'_>, gpr_args: u8, fp_args: 
 /// Single-slab SoA backing per-function ABI planning state in [`plan_module_abi`].
 ///
 /// Length is `n + 1`: indices `0..n` hold per-function data, and index `n` holds the trailing
-/// CSR sentinel offsets for `adj_offset` / `rev_offset` (with an empty `Vec` for `pinned`).
-type FnAbiRow<A> = (
-    CallConvKind,      // 0: base_conv
-    u32,               // 1: adj_offset (CSR, len n + 1)
-    usize,             // 2: rev_offset (CSR, len n + 1)
-    usize,             // 3: rev_cursor (holds caller_count during Phase 2a, write cursor in 2b)
-    usize,             // 4: fn_scc
-    Vec<PinnedReg, A>, // 5: pinned_per_fn
-    [u8; 16],          // 6: scratch_gpr
-    [u8; 24],          // 7: scratch_fp
+/// CSR sentinel offsets for `adj_offset` / `rev_offset`.
+type FnAbiRow = (
+    u32,   // adj_offset
+    usize, // rev_offset
+    usize, // rev_cursor (holds caller_count during Phase 2a, write cursor in 2b)
+    usize, // fn_scc
 );
 
 /// Plans whole-module AArch64 calling conventions, interprocedural register-avoidance ordering,
 /// global SCC pointer pinning, and cold `preserve_all` preservation sets.
 /// Slot estimates use standard AAPCS64. Only the selector has the target OS
 /// needed for Darwin's packed stack arguments and odd-start register pairs.
-pub fn plan_module_abi<A: Allocator + Copy>(
+pub fn plan_module_abi<'a>(
     fns: &[AbiFnInput<'_>],
     opts: ZeroAbiOpts,
-    output_alloc: A,
-) -> ModuleAbiPlan<A> {
-    let alloc = output_alloc;
+    alloc: Alloc<'a>,
+) -> ModuleAbiPlan<'a> {
     let n = fns.len();
     if n == 0 {
         return ModuleAbiPlan {
-            plans: Vec::new_in(alloc),
+            alloc,
+            plans: cap::Vec::new(),
             stats: ZeroAbiStats::default(),
         };
     }
@@ -327,10 +340,11 @@ pub fn plan_module_abi<A: Allocator + Copy>(
     let max_fast_fp = opts.max_fast_fp_args.min(MAX_HW_FAST_FP_ARGS);
     let max_fast_ret = opts.max_fast_returns.min(MAX_HW_FAST_RETS);
 
-    // Single-slab per-function table (`n + 1` rows so CSR offset columns have length `n + 1`).
-    let allocator = Erased::new(&alloc);
-    let scratch = allocator.handle();
-    let mut fn_abi = with alloc = scratch { cap::Soa::<FnAbiRow<A>>::with_capacity(n + 1) };
+    // Own each row before populating any of its three buffers.
+    let mut plans = LinearGuard::new(
+        with alloc = alloc { cap::Vec::<CustomCallPlan>::with_capacity(n) },
+        |rows| rows.drop_with_alloc_elems(alloc),
+    );
 
     // Phase 1: Classify baseline convention per function (Rule 1 ABI safety + Rule 2 ColdPreserveAll).
     for input in fns {
@@ -348,36 +362,29 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         } else {
             CallConvKind::InternalFast
         };
-        with alloc = scratch {
-            fn_abi.push((
+        with alloc = alloc {
+            plans.push(CustomCallPlan {
                 conv,
-                0,
-                0,
-                0,
-                0,
-                Vec::new_in(output_alloc),
-                DEFAULT_SCRATCH_GPR_ORDER,
-                DEFAULT_SCRATCH_FP_ORDER,
-            ));
+                param_slots: cap::Vec::new(),
+                return_slots: cap::Vec::new(),
+                scratch_gpr_order: DEFAULT_SCRATCH_GPR_ORDER,
+                scratch_fp_order: DEFAULT_SCRATCH_FP_ORDER,
+                preserved_regs: RegSet::EMPTY,
+                pinned_globals: cap::Vec::new(),
+            });
         };
     }
-    with alloc = scratch {
-        fn_abi.push((
-            CallConvKind::CAbi,
-            0,
-            0,
-            0,
-            0,
-            Vec::new_in(output_alloc),
-            DEFAULT_SCRATCH_GPR_ORDER,
-            DEFAULT_SCRATCH_FP_ORDER,
-        ));
-    };
 
     // Phase 2: Build deterministic CSR forward call graph, reverse caller lists, and Tarjan SCCs.
-    let mut adj = with alloc = scratch { cap::Vec::with_capacity(n.saturating_mul(2)) };
-    let (base_convs, adj_offsets, rev_offsets, rev_cursor, fn_scc, pinned_per_fn, scratch_gprs, scratch_fps) =
-        fn_abi.columns_mut();
+    let mut fn_abi = LinearGuard::new(
+        with alloc = alloc { cap::Soa::<FnAbiRow>::from_elem((0, 0, 0, 0), n + 1) },
+        |rows| rows.drop_with(alloc),
+    );
+    let mut adj = LinearGuard::new(
+        with alloc = alloc { cap::Vec::with_capacity(n.saturating_mul(2)) },
+        |v| v.drop_with(alloc),
+    );
+    let (adj_offsets, rev_offsets, rev_cursor, fn_scc) = fn_abi.columns_mut();
 
     for (caller_idx, input) in fns.iter().enumerate() {
         let edge_start = adj.len();
@@ -386,7 +393,7 @@ pub fn plan_module_abi<A: Allocator + Copy>(
                 continue;
             }
             if let Ok(callee_u32) = u32::try_from(callee) {
-                with alloc = scratch { adj.push(callee_u32); };
+                with alloc = alloc { adj.push(callee_u32); };
             }
         }
         dedup_sorted_tail(&mut adj, edge_start);
@@ -416,7 +423,10 @@ pub fn plan_module_abi<A: Allocator + Copy>(
             *off = total_edges;
         }
     }
-    let mut rev_adj = with alloc = scratch { cap::Vec::from_elem(0usize, total_edges) };
+    let mut rev_adj = LinearGuard::new(
+        with alloc = alloc { cap::Vec::from_elem(0usize, total_edges) },
+        |v| v.drop_with(alloc),
+    );
     for caller in 0..n {
         let start = adj_offsets.get(caller).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
         let end = adj_offsets.get(caller + 1).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(start);
@@ -434,7 +444,7 @@ pub fn plan_module_abi<A: Allocator + Copy>(
 
     // Compute Tarjan SCC ID per function (deterministic reverse topological order).
     let sccs = tarjan_sccs(n, adj_offsets, &adj, alloc);
-    adj.drop_with(scratch);
+    drop(adj);
     let scc_count = sccs.offsets.len().saturating_sub(1);
     for scc_id in 0..scc_count {
         let start = sccs.offsets.get(scc_id).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
@@ -450,58 +460,33 @@ pub fn plan_module_abi<A: Allocator + Copy>(
     // Phase 3: Rule 5 — Global SCC / call-chain pass-through pointer pinning.
     let mut stats = ZeroAbiStats::default();
     if opts.enable_scc_pinning {
-        let base_convs_n = base_convs.get(..n).unwrap_or(&[]);
-        let fn_scc_n = fn_scc.get(..n).unwrap_or(&[]);
-        let pinned_n = pinned_per_fn.get_mut(..n).unwrap_or(&mut []);
-        stats.pinned_scc_params = compute_scc_pinned_params(
-            fns,
-            base_convs_n,
-            fn_scc_n,
-            pinned_n,
-            alloc,
-        );
+        stats.pinned_scc_params = compute_scc_pinned_params(fns, fn_scc, &mut plans, alloc);
     }
 
     // Phase 4: Rule 4 — Interprocedural register-avoidance ordering per callee.
-    for callee in 0..n {
+    for (callee, plan) in plans.iter_mut().enumerate() {
         let rev_start = rev_offsets.get(callee).copied().unwrap_or(0);
         let rev_end = rev_offsets.get(callee + 1).copied().unwrap_or(rev_start);
         let callers = rev_adj.get(rev_start..rev_end).unwrap_or(&[]);
         let (gpr_order, avoided_gpr) = compute_gpr_avoidance_order(fns, callers);
         let (fp_order, avoided_fp) = compute_fp_avoidance_order(fns, callers);
         stats.avoided_clobber_regs += avoided_gpr + avoided_fp;
-        if let Some(slot) = scratch_gprs.get_mut(callee) {
-            *slot = gpr_order;
-        }
-        if let Some(slot) = scratch_fps.get_mut(callee) {
-            *slot = fp_order;
-        }
+        plan.scratch_gpr_order = gpr_order;
+        plan.scratch_fp_order = fp_order;
     }
 
-    rev_adj.drop_with(scratch);
+    drop(rev_adj);
 
     // Phase 5: Rule 1/2/3 — Assemble parameter slots, return slots, preserved sets, and stats.
-    let mut plans: Vec<CustomCallPlan<A>, A> = Vec::with_capacity_in(n, alloc);
-    for idx in 0..n {
-        let Some(input) = fns.get(idx) else {
-            break;
-        };
-        let base_conv = base_convs.get(idx).copied().unwrap_or(CallConvKind::CAbi);
-        let pinned_list = if let Some(slot) = pinned_per_fn.get_mut(idx) {
-            core::mem::replace(slot, Vec::new_in(alloc))
-        } else {
-            Vec::new_in(alloc)
-        };
-        let conv = if base_conv == CallConvKind::InternalFast && !pinned_list.is_empty() {
-            CallConvKind::PinnedScc
-        } else {
-            base_conv
-        };
+    for (idx, (input, plan)) in fns.iter().zip(plans.iter_mut()).enumerate() {
+        if plan.conv == CallConvKind::InternalFast && !plan.pinned_globals.is_empty() {
+            plan.conv = CallConvKind::PinnedScc;
+        }
 
         let (gpr_args, fp_args) = count_sig_arg_classes(input.view);
         let has_internal_caller =
             rev_offsets.get(idx + 1).copied().unwrap_or(0) > rev_offsets.get(idx).copied().unwrap_or(0);
-        match conv {
+        match plan.conv {
             CallConvKind::CAbi => {}
             CallConvKind::InternalFast | CallConvKind::PinnedScc => {
                 stats.internal_fast_fns += 1;
@@ -514,35 +499,16 @@ pub fn plan_module_abi<A: Allocator + Copy>(
             }
         }
 
-        let (param_slots, return_slots, stack_saved, sret_saved) = assign_slots(
-            input.view,
-            conv,
-            &pinned_list,
-            max_fast_gpr,
-            max_fast_fp,
-            max_fast_ret,
-            alloc,
-        );
+        let (stack_saved, sret_saved) = with alloc = alloc {
+            assign_slots(input.view, plan, max_fast_gpr, max_fast_fp, max_fast_ret)
+        };
         stats.stack_args_eliminated += stack_saved;
         stats.sret_eliminated += sret_saved;
 
-        let preserved_regs = compute_preserved_regs(conv, &return_slots);
-        let scratch_gpr_order = scratch_gprs.get(idx).copied().unwrap_or(DEFAULT_SCRATCH_GPR_ORDER);
-        let scratch_fp_order = scratch_fps.get(idx).copied().unwrap_or(DEFAULT_SCRATCH_FP_ORDER);
-
-        plans.push(CustomCallPlan {
-            conv,
-            param_slots,
-            return_slots,
-            scratch_gpr_order,
-            scratch_fp_order,
-            preserved_regs,
-            pinned_globals: pinned_list,
-        });
+        plan.preserved_regs = compute_preserved_regs(plan.conv, &plan.return_slots);
     }
 
-    fn_abi.drop_with(scratch);
-    ModuleAbiPlan { plans, stats }
+    ModuleAbiPlan { alloc, plans: LinearGuard::dismiss(plans), stats }
 }
 
 /// Deduplicates `adj[edge_start..]` in ascending order in place.
@@ -808,17 +774,16 @@ pub(super) fn take_arg_gpr(
     Some((lo, hi))
 }
 
-/// Assigns parameter and return [`ArgSlot`]s for `view` under `conv`, returning
-/// `(param_slots, return_slots, stack_args_eliminated, sret_eliminated)`.
-fn assign_slots<A: Allocator + Copy>(
+/// Fills the plan's parameter and return slots, returning the stack and sret savings.
+fn assign_slots(
     view: View<'_>,
-    conv: CallConvKind,
-    pinned: &[PinnedReg],
+    plan: &mut CustomCallPlan,
     max_fast_gpr: u8,
     max_fast_fp: u8,
     max_fast_ret: u8,
-    alloc: A,
-) -> (Vec<ArgSlot, A>, Vec<ArgSlot, A>, usize, usize) {
+) -> (usize, usize) using alloc: Alloc<'_> {
+    let conv = plan.conv;
+    let pinned = &plan.pinned_globals;
     let (params, rets) = sig_slices(view, view.head.sig);
 
     // Cold preservation changes the save set only. Callers use C locations.
@@ -845,7 +810,8 @@ fn assign_slots<A: Allocator + Copy>(
         None
     };
 
-    let mut param_slots: Vec<ArgSlot, A> = Vec::with_capacity_in(params.len(), alloc);
+    let param_slots = &mut plan.param_slots;
+    param_slots.reserve_exact(params.len());
     let mut next_gpr = 0u8;
     let mut next_fp = 0u8;
     let mut stack_off = 0u32;
@@ -903,7 +869,8 @@ fn assign_slots<A: Allocator + Copy>(
     };
 
     // Assign return slots (expanding compound return types into their scalar/vector members).
-    let mut return_slots: Vec<ArgSlot, A> = Vec::with_capacity_in(rets.len().max(4), alloc);
+    let return_slots = &mut plan.return_slots;
+    return_slots.reserve_exact(rets.len().max(usize::from(promoted_sret_words.unwrap_or(0))));
     let mut sret_eliminated = 0usize;
 
     if let Some(words) = promoted_sret_words {
@@ -933,7 +900,7 @@ fn assign_slots<A: Allocator + Copy>(
                         &mut total_ret_gprs,
                         &mut total_ret_fps,
                         &mut custom_ret_spilled,
-                        &mut return_slots,
+                        return_slots,
                     );
                 }
             } else {
@@ -947,7 +914,7 @@ fn assign_slots<A: Allocator + Copy>(
                     &mut total_ret_gprs,
                     &mut total_ret_fps,
                     &mut custom_ret_spilled,
-                    &mut return_slots,
+                    return_slots,
                 );
             }
         }
@@ -959,7 +926,7 @@ fn assign_slots<A: Allocator + Copy>(
         }
     }
 
-    (param_slots, return_slots, stack_saved, sret_eliminated)
+    (stack_saved, sret_eliminated)
 }
 
 /// Counts how many parameters in `params` spill to the stack under AAPCS64 C ABI.
@@ -1008,7 +975,7 @@ fn find_promotable_sret_words(view: View<'_>, params: &[ParamRec], ret_gpr_cap: 
 }
 
 /// Appends one scalar/vector return value's [`ArgSlot`] and updates return counters.
-fn push_return_slot<A: Allocator>(
+fn push_return_slot(
     ty: Ty,
     ret_gpr_cap: u8,
     ret_fp_cap: u8,
@@ -1018,8 +985,8 @@ fn push_return_slot<A: Allocator>(
     total_ret_gprs: &mut u8,
     total_ret_fps: &mut u8,
     spilled: &mut bool,
-    out: &mut Vec<ArgSlot, A>,
-) {
+    out: &mut cap::Vec<ArgSlot>,
+) using alloc: Alloc<'_> {
     if is_fp_or_vec(ty) {
         *total_ret_fps = total_ret_fps.saturating_add(1);
         if *ret_fp < ret_fp_cap {
@@ -1431,12 +1398,11 @@ blaze_own::soa! {
 /// chains and assigns dedicated callee-preserved registers (`x28`, `x27`, `x26`, `x25`).
 ///
 /// Returns the total number of `(function, param)` pairs pinned.
-fn compute_scc_pinned_params<A: Allocator + Copy>(
+fn compute_scc_pinned_params(
     fns: &[AbiFnInput<'_>],
-    base_convs: &[CallConvKind],
     fn_scc: &[usize],
-    pinned_per_fn: &mut [Vec<PinnedReg, A>],
-    alloc: A,
+    plans: &mut [CustomCallPlan],
+    alloc: Alloc<'_>,
 ) -> usize {
     let n = fns.len();
     BrandedAlloc::scope(alloc, |balloc| {
@@ -1449,7 +1415,7 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
     fn_node_base.push(balloc, 0usize);
 
     for (fn_idx, input) in fns.iter().enumerate() {
-        let eligible = base_convs.get(fn_idx).copied() == Some(CallConvKind::InternalFast);
+        let eligible = plans.get(fn_idx).is_some_and(|plan| plan.conv == CallConvKind::InternalFast);
         if eligible {
             let (params, _) = sig_slices(input.view, input.view.head.sig);
             for (p_idx, param) in params.iter().enumerate() {
@@ -1708,16 +1674,18 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
                 if let Some(used) = fn_used_mask.get_mut(node.fn_idx) {
                     *used |= bit;
                 }
-                if let Some(out) = pinned_per_fn.get_mut(node.fn_idx) {
-                    out.push(PinnedReg { param_index: node.param_index, reg });
+                if let Some(plan) = plans.get_mut(node.fn_idx) {
+                    with alloc = alloc {
+                        plan.pinned_globals.push(PinnedReg { param_index: node.param_index, reg });
+                    }
                     total_pinned += 1;
                 }
             }
         }
     }
 
-    for list in pinned_per_fn.iter_mut() {
-        list.sort_unstable_by_key(|p| p.param_index);
+    for plan in plans.iter_mut() {
+        plan.pinned_globals.sort_unstable_by_key(|p| p.param_index);
     }
 
     total_pinned
@@ -1731,7 +1699,7 @@ mod tests {
         builder::{Builder, Facts, Full, MemAttrs, Param, Variadic},
         func::{BlockKind, Conv, Ext, FnAttrs, Func, ParamKind, RefKind},
     };
-    use blaze_own::{Alloc, Vec};
+    use blaze_own::{Alloc, DropWith, LinearGuard, cap};
     use blaze_tier::{CallClobbers, Reg, RegSet};
 
     use super::{
@@ -1754,28 +1722,31 @@ mod tests {
     ) -> Func<Alloc<'static>> {
         let alloc = test_alloc();
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
-        let mut params = Vec::with_capacity_in(n_params, alloc);
-        for _ in 0..n_params {
-            params.push(Param::of(Ty::I64));
-        }
-        let mut rets = Vec::with_capacity_in(n_rets, alloc);
-        for _ in 0..n_rets {
-            rets.push(Param::of(Ty::I64));
-        }
+        let params = LinearGuard::new(
+            with alloc = alloc { cap::Vec::from_elem(Param::of(Ty::I64), n_params) },
+            |v| v.drop_with(alloc),
+        );
+        let rets = LinearGuard::new(
+            with alloc = alloc { cap::Vec::from_elem(Param::of(Ty::I64), n_rets) },
+            |v| v.drop_with(alloc),
+        );
         let sig = b.sig(conv, variadic, &params, &rets);
         b.set_signature(sig);
         b.set_attrs(attrs);
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
-        let mut vals = Vec::with_capacity_in(n_params, alloc);
-        for _ in 0..n_params {
-            vals.push(b.param(Ty::I64));
-        }
-        let mut ret_vals = Vec::with_capacity_in(n_rets, alloc);
-        for i in 0..n_rets {
-            if let Some(&v) = vals.get(i) {
-                ret_vals.push(v);
-            } else {
+        let mut ret_vals = LinearGuard::new(
+            with alloc = alloc { cap::Vec::with_capacity(n_rets) },
+            |v| v.drop_with(alloc),
+        );
+        with alloc = alloc {
+            for i in 0..n_params {
+                let value = b.param(Ty::I64);
+                if i < n_rets {
+                    ret_vals.push(value);
+                }
+            }
+            for i in n_params..n_rets {
                 ret_vals.push(b.iconst(Ty::I64, u128::try_from(i).unwrap_or(0)));
             }
         }
@@ -1790,10 +1761,10 @@ mod tests {
     fn build_f64_fn(n_params: usize) -> Func<Alloc<'static>> {
         let alloc = test_alloc();
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
-        let mut params = Vec::with_capacity_in(n_params, alloc);
-        for _ in 0..n_params {
-            params.push(Param::of(Ty::F64));
-        }
+        let params = LinearGuard::new(
+            with alloc = alloc { cap::Vec::from_elem(Param::of(Ty::F64), n_params) },
+            |v| v.drop_with(alloc),
+        );
         let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::F64)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
@@ -1819,10 +1790,15 @@ mod tests {
             kind: ParamKind::Sret,
             facts: Facts { size: size_bytes, align: 3, ..Facts::default() },
         };
-        let mut params = Vec::with_capacity_in(1 + n_i64_params, alloc);
-        params.push(sret);
-        for _ in 0..n_i64_params {
-            params.push(Param::of(Ty::I64));
+        let mut params = LinearGuard::new(
+            with alloc = alloc { cap::Vec::with_capacity(1 + n_i64_params) },
+            |v| v.drop_with(alloc),
+        );
+        with alloc = alloc {
+            params.push(sret);
+            for _ in 0..n_i64_params {
+                params.push(Param::of(Ty::I64));
+            }
         }
         let sig = b.sig(Conv::C, Variadic::No, &params, &[]);
         b.set_signature(sig);
@@ -2239,14 +2215,24 @@ mod tests {
         const N: usize = 256;
         let alloc = test_alloc();
         let leaf = pointer_calls(&[]);
-        let mut callers = Vec::with_capacity_in(N / 2, alloc);
-        for target in (1..N).step_by(2) {
-            callers.push((pointer_calls(&[(u32::try_from(target).unwrap(), [1, 0])]), [target]));
+        let mut callers = LinearGuard::new(
+            with alloc = alloc { cap::Vec::with_capacity(N / 2) },
+            |v| v.drop_with(alloc),
+        );
+        with alloc = alloc {
+            for target in (1..N).step_by(2) {
+                callers.push((pointer_calls(&[(u32::try_from(target).unwrap(), [1, 0])]), [target]));
+            }
         }
-        let mut inputs = Vec::with_capacity_in(N, alloc);
-        for (caller, targets) in callers.iter() {
-            inputs.push(pin_input(caller, targets));
-            inputs.push(pin_input(&leaf, &[]));
+        let mut inputs = LinearGuard::new(
+            with alloc = alloc { cap::Vec::with_capacity(N) },
+            |v| v.drop_with(alloc),
+        );
+        with alloc = alloc {
+            for (caller, targets) in callers.iter() {
+                inputs.push(pin_input(caller, targets));
+                inputs.push(pin_input(&leaf, &[]));
+            }
         }
         let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), alloc);
         assert_eq!(out.stats.pinned_scc_params, 2 * N);

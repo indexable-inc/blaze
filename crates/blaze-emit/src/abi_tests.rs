@@ -45,7 +45,7 @@ extern "C" fn sum_four(mut four: Four) -> u64 {
 }
 
 extern "C" fn sum_wide(mut wide: Wide) -> u64 {
-    let sum = wide.0.iter().enumerate().map(|(i, &it)| it * (i as u64 + 1)).sum();
+    let sum = wide.0.iter().zip(1u64..).map(|(&it, weight)| it * weight).sum();
     wide.0[31] = 0xdead;
     std::hint::black_box(&mut wide);
     sum
@@ -69,16 +69,13 @@ const fn by_value(size: u32, align: u8) -> Param {
 
 const SRET: Param = Param { kind: ParamKind::Sret, ..Param::of(Ty::PTR) };
 
-fn begin(params: &[Param], rets: &[Param]) -> (Builder<Global, Full>, Vec<Value>) {
+fn begin<const N: usize>(params: &[Param; N], rets: &[Param]) -> (Builder<Global, Full>, [Value; N]) {
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let sig = b.sig(Conv::C, Variadic::No, params, rets);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let mut values = Vec::new();
-    for it in params {
-        with alloc = blaze_own::testing::heap().alloc() { values.push(b.param(it.ty)); }
-    }
+    let values = params.map(|it| b.param(it.ty));
     (b, values)
 }
 
@@ -104,7 +101,7 @@ fn memcpy_at() -> u64 {
     unsafe extern "C" {
         fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
     }
-    memcpy as usize as u64
+    crate::tests::addr_u64(memcpy as *const ())
 }
 
 /// The emitted caller makes room, passes it in x8, and reads the callee's answer from it.
@@ -116,13 +113,12 @@ fn an_sret_call_passes_x8() {
     let slot = b.slot(32, 3, SlotKind::Temp);
     let room = b.slot_addr(slot);
     b.call(Flags::NONE, callee, callee_sig, &[room, v[0]]);
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     let third = b.load(Ty::I64, Flags::NONE, room, 16, MemAttrs::aligned(3));
     let fourth = b.load(Ty::I64, Flags::NONE, room, 24, MemAttrs::aligned(3));
     let both = b.binary(Op::Add, Flags::NONE, third, fourth);
     b.ret(&[both]);
     let func = b.finish_checked().expect("builds");
-    let exec = placed(&func, make_four as usize as u64);
+    let exec = placed(&func, crate::tests::addr_u64(make_four as *const ()));
     assert_eq!(run::call(&exec, [100, 0, 0, 0]), 102 + 103);
 }
 
@@ -131,11 +127,10 @@ fn an_sret_call_passes_x8() {
 fn an_sret_parameter_arrives_in_x8() {
     let (mut b, v) = begin(&[SRET, Param::of(Ty::I64)], &[]);
     for k in 0..4 {
-        let add = b.iconst(Ty::I64, 10 * k as u128);
+        let add = b.iconst(Ty::I64, 10 * u128::try_from(k).unwrap());
         let field = b.binary(Op::Add, Flags::NONE, v[1], add);
         b.store(Flags::NONE, field, v[0], 8 * k, MemAttrs::aligned(3));
     }
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[]);
     let func = b.finish_checked().expect("builds");
     let exec = run::place(&emitted(func.view(), &[]).expect("emits"), |_| unreachable!());
@@ -149,31 +144,36 @@ fn an_sret_parameter_arrives_in_x8() {
 /// the copy: the callee's write to its copy leaves the caller's memory as it was.
 #[test]
 fn a_byval_call_passes_a_copy() {
-    for (size, callee) in [(32u32, sum_four as usize as u64), (256, sum_wide as usize as u64)] {
+    for (size, callee) in [
+        (32u32, crate::tests::addr_u64(sum_four as *const ())),
+        (256, crate::tests::addr_u64(sum_wide as *const ())),
+    ] {
         let (mut b, v) = begin(&[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
         let callee_sig = sig(&mut b, &[by_value(size, 3)], &[Param::of(Ty::I64)]);
         let callee_ref = b.reference(RefKind::Func, 0);
         let sum = b.call(Flags::NONE, callee_ref, callee_sig, &[v[0]]);
-        with alloc = blaze_own::testing::heap().alloc() { v.free(); }
         b.ret(&[sum]);
         let func = b.finish_checked().expect("builds");
         let code = emitted(func.view(), &[Via::Address]).expect("emits");
         let called = code.relocs.iter().any(|r| r.to == RelocTo::Routine(Routine::Memcpy));
         assert_eq!(called, u64::from(size) > crate::BULK_INLINE_MOST, "{size} bytes: copied by memcpy");
         let exec = placed(&func, callee);
-        let mut value = Vec::new();
-        let mut before = Vec::new();
-        for i in 1..=u64::from(size) / 8 {
-            with alloc = blaze_own::testing::heap().alloc() { value.push(i); before.push(i); }
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut value = crate::guard_scratch(Vec::new(), alloc);
+        let mut before = crate::guard_scratch(Vec::new(), alloc);
+        with alloc = alloc {
+            for i in 1..=u64::from(size) / 8 {
+                value.0.push(i);
+                before.0.push(i);
+            }
         }
-        let got = run::call(&exec, [value.as_mut_ptr() as u64, 0, 0, 0]);
+        let got = run::call(&exec, [crate::tests::addr_u64(value.as_mut_slice().as_mut_ptr()), 0, 0, 0]);
         let want: u64 = match size {
-            32 => value.iter().sum(),
-            _ => value.iter().enumerate().map(|(i, &it)| it * (i as u64 + 1)).sum(),
+            32 => value.as_slice().iter().sum(),
+            _ => value.as_slice().iter().zip(1u64..).map(|(&it, weight)| it * weight).sum(),
         };
         assert_eq!(got, want, "{size} bytes");
         assert_eq!(value.as_slice(), before.as_slice(), "{size} bytes: the callee wrote only its copy");
-        with alloc = blaze_own::testing::heap().alloc() { value.free(); before.free(); }
     }
 }
 
@@ -186,7 +186,6 @@ fn a_byval_parameter_arrives_as_a_pointer() {
         let field = b.load(Ty::I64, Flags::NONE, v[1], 8 * k, MemAttrs::aligned(3));
         acc = b.binary(Op::Add, Flags::NONE, acc, field);
     }
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[acc]);
     let func = b.finish_checked().expect("builds");
     let exec = run::place(&emitted(func.view(), &[]).expect("emits"), |_| unreachable!());
@@ -202,14 +201,13 @@ fn call_indirect_calls_its_pointer() {
     let (mut b, v) = begin(&[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     let callee_sig = sig(&mut b, &[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     let out = b.call_indirect(Flags::NONE, v[0], callee_sig, &[v[1], v[2]]);
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[out]);
     let func = b.finish_checked().expect("builds");
     let code = emitted(func.view(), &[]).expect("emits");
     assert!(code.fixups.is_empty() && code.relocs.is_empty(), "no literal word: the callee is a value");
     let exec = run::place(&code, |_| unreachable!());
-    assert_eq!(run::call(&exec, [sub as usize as u64, 50, 8, 0]), 42);
-    assert_eq!(run::call(&exec, [sub as usize as u64, 0, 1, 0]), u64::MAX);
+    assert_eq!(run::call(&exec, [crate::tests::addr_u64(sub as *const ()), 50, 8, 0]), 42);
+    assert_eq!(run::call(&exec, [crate::tests::addr_u64(sub as *const ()), 0, 1, 0]), u64::MAX);
 }
 
 /// A call's two results are a pair; an emitted function returns two values in x0 and x1, each
@@ -220,20 +218,18 @@ fn two_returns_go_in_x0_and_x1_both_ways() {
     let callee_sig = sig(&mut b, &[Param::of(Ty::I64)], &[Param::of(Ty::I64), Param::of(Ty::I64)]);
     let callee = b.reference(RefKind::Func, 0);
     let pair = b.call(Flags::NONE, callee, callee_sig, &[v[0]]);
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     let (hi, lo) = (b.project(pair, 0), b.project(pair, 1));
     let k = b.iconst(Ty::I64, 1000);
     let hi = b.binary(Op::Mul, Flags::NONE, hi, k);
     let out = b.binary(Op::Add, Flags::NONE, hi, lo);
     b.ret(&[out]);
     let func = b.finish_checked().expect("builds");
-    let exec = placed(&func, split as usize as u64);
+    let exec = placed(&func, crate::tests::addr_u64(split as *const ()));
     assert_eq!(run::call(&exec, [(7 << 32) | 9, 0, 0, 0]), 7009);
 
     let (mut b, v) = begin(&[Param::of(Ty::I64), Param::of(Ty::I64)], &[Param::of(Ty::I32), Param::of(Ty::I8)]);
     let sum = b.binary(Op::Add, Flags::NONE, v[0], v[1]);
     let (wide, narrow) = (b.convert(Op::Trunc, Flags::NONE, Ty::I32, sum), b.convert(Op::Trunc, Flags::NONE, Ty::I8, v[1]));
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[wide, narrow]);
     let func = b.finish_checked().expect("builds");
     let exec = run::place(&emitted(func.view(), &[]).expect("emits"), |_| unreachable!());
@@ -260,7 +256,6 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     let callee_sig = sig(&mut b, &nine, &[Param::of(Ty::I64)]);
     let callee = b.reference(RefKind::Func, 0);
     let out = b.call(Flags::NONE, callee, callee_sig, &[v[0]; 9]);
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[out]);
     let func = b.finish_checked().expect("builds");
     let built = emitted(func.view(), &[Via::Address]);
@@ -272,7 +267,6 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     let callee_sig = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
     let callee = b.reference(RefKind::Func, 0);
     let out = b.call(Flags::NONE, callee, callee_sig, &[v[0]]);
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[out]);
     let func = b.finish_checked().expect("builds");
     let built = emitted(func.view(), &[Via::Address]);
@@ -456,16 +450,15 @@ fn hfa_returns_and_args_go_in_v0_to_v3_both_ways() {
         let lane = b.project(rect, k);
         b.store(Flags::NONE, lane, v[2], i32::try_from(k * 8).unwrap(), MemAttrs::aligned(3));
     }
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[]);
     let func = b.finish_checked().expect("CGRect indirect-call LIR verifies");
     let exec = run::place(&emitted(func.view(), &[]).expect("Reference tier emits 4-f64 HFA call_indirect"), |_| unreachable!());
     let src = [1.25f64, -2.5, 3.75, 4096.125];
     let mut dst = [0.0f64; 4];
     let _ = run::call(&exec, [
-        ret4_f64_stub.code_address() as u64,
-        src.as_ptr() as u64,
-        dst.as_mut_ptr() as u64,
+        ret4_f64_stub.code_address(),
+        crate::tests::addr_u64(src.as_ptr()),
+        crate::tests::addr_u64(dst.as_mut_ptr()),
         0,
     ]);
     assert_eq!(dst, src, "Reference tier 4-f64 HFA call_indirect lane mismatch");
@@ -482,7 +475,6 @@ fn hfa_returns_and_args_go_in_v0_to_v3_both_ways() {
     let r1 = cb.binary(Op::Fadd, Flags::NONE, cv[1], k2);
     let r2 = cb.binary(Op::Fmul, Flags::NONE, cv[2], k3);
     let r3 = cb.binary(Op::Fmul, Flags::NONE, cv[3], k4);
-    with alloc = blaze_own::testing::heap().alloc() { cv.free(); }
     cb.ret(&[r0, r1, r2, r3]);
     let callee_func = cb.finish_checked().expect("4-f64 HFA callee LIR verifies");
     let callee_exec = run::place(&emitted(callee_func.view(), &[]).expect("Reference tier emits 4-f64 HFA callee"), |_| unreachable!());
@@ -501,16 +493,15 @@ fn hfa_returns_and_args_go_in_v0_to_v3_both_ways() {
     let p3 = b.project(res, 3);
     let cap_sig = sig(&mut b, &[Param::of(Ty::PTR), Param::of(Ty::F64), Param::of(Ty::F64), Param::of(Ty::F64), Param::of(Ty::F64)], &[]);
     b.call_indirect(Flags::NONE, v[2], cap_sig, &[v[1], p0, p1, p2, p3]);
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[]);
     let caller_func = b.finish_checked().expect("4-f64 HFA caller LIR verifies");
-    let caller_exec = placed(&caller_func, callee_exec.code_address() as u64);
+    let caller_exec = placed(&caller_func, callee_exec.code_address());
     let input = [1.0f64, 2.0, 3.0, 4.0];
     let mut captured = [0.0f64; 4];
     let _ = run::call(&caller_exec, [
-        input.as_ptr() as u64,
-        captured.as_mut_ptr() as u64,
-        cap4_f64_stub.code_address() as u64,
+        crate::tests::addr_u64(input.as_ptr()),
+        crate::tests::addr_u64(captured.as_mut_ptr()),
+        cap4_f64_stub.code_address(),
         0,
     ]);
     assert_eq!(captured, [11.0, 22.0, 6.0, 12.0], "4-f64 HFA direct call + outgoing HFA args mismatch");
@@ -525,17 +516,16 @@ fn hfa_returns_and_args_go_in_v0_to_v3_both_ways() {
     let sum = b.binary(Op::Fadd, Flags::NONE, a, d);
     let cap_sig = sig(&mut b, &[Param::of(Ty::PTR), Param::of(Ty::F32), Param::of(Ty::F32), Param::of(Ty::F32), Param::of(Ty::F32)], &[]);
     b.call_indirect(Flags::NONE, v[3], cap_sig, &[v[2], a, c, d, sum]);
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[]);
     let f32_func = b.finish_checked().expect("f32 HFA LIR verifies");
     let f32_exec = run::place(&emitted(f32_func.view(), &[]).expect("Reference tier emits f32 HFA"), |_| unreachable!());
     let src32 = [1.5f32, -2.25, 7.75];
     let mut dst32 = [0.0f32; 4];
     let _ = run::call(&f32_exec, [
-        ret3_f32_stub.code_address() as u64,
-        src32.as_ptr() as u64,
-        dst32.as_mut_ptr() as u64,
-        cap4_f32_stub.code_address() as u64,
+        ret3_f32_stub.code_address(),
+        crate::tests::addr_u64(src32.as_ptr()),
+        crate::tests::addr_u64(dst32.as_mut_ptr()),
+        cap4_f32_stub.code_address(),
     ]);
     assert_eq!(dst32, [1.5, -2.25, 7.75, 9.25], "3/4-f32 HFA s0..s3 mismatch");
 
@@ -547,7 +537,6 @@ fn hfa_returns_and_args_go_in_v0_to_v3_both_ways() {
         let lane = b.project(q4, k);
         b.store(Flags::NONE, lane, v[2], i32::try_from(k * 16).unwrap(), MemAttrs::aligned(4));
     }
-    with alloc = blaze_own::testing::heap().alloc() { v.free(); }
     b.ret(&[]);
     let f128_func = b.finish_checked().expect("f128 HFA LIR verifies");
     let f128_exec = run::place(&emitted(f128_func.view(), &[]).expect("Reference tier emits 4-f128 HFA"), |_| unreachable!());
@@ -559,9 +548,9 @@ fn hfa_returns_and_args_go_in_v0_to_v3_both_ways() {
     ];
     let mut dst128 = [0u128; 4];
     let _ = run::call(&f128_exec, [
-        ret4_f128_stub.code_address() as u64,
-        src128.as_ptr() as u64,
-        dst128.as_mut_ptr() as u64,
+        ret4_f128_stub.code_address(),
+        crate::tests::addr_u64(src128.as_ptr()),
+        crate::tests::addr_u64(dst128.as_mut_ptr()),
         0,
     ]);
     assert_eq!(dst128, src128, "4-f128 HFA q0..q3 mismatch");

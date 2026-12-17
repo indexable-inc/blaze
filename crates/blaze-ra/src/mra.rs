@@ -45,7 +45,7 @@ pub use super::mra_chordal::ChordalRaStats;
 
 use core::fmt;
 
-use blaze_own::{Alloc, BrandedAlloc, Int, LinearGuard, Vec, cap::{self, BrandedVec}};
+use blaze_own::{Alloc, BrandedAlloc, Int, LinearGuard, cap::{self, BrandedVec}};
 use crate::{ScratchVecGuard, scratch_vec};
 use blaze_tier::{CallClobbers, Reg, RegSet};
 
@@ -360,7 +360,7 @@ fn subslice<T>(s: &[T], start: usize, end: usize) -> &[T] {
 
 #[inline]
 fn swap_remove_fast<T>(v: &mut ScratchVecGuard<'_, T>, idx: usize) {
-    if let (Some(last_val), Some(slot)) = (v.pop(), v.get_mut(idx)) {
+    if let (Some(last_val), Some(slot)) = (v.0.pop(), v.as_mut_slice().get_mut(idx)) {
         *slot = last_val;
     }
 }
@@ -378,9 +378,9 @@ impl<'t, 'a> BoundCallClobbers<'t, 'a> {
         let mut rows = crate::guard_scratch(cap::Vec::new(), alloc);
         if table.len() > 8 {
             u32_of(table.len()).ok_or(MRaError::FunctionTooLarge)?;
-            with alloc = alloc { rows.resize(func.ops.len(), NONE_U32); }
+            with alloc = alloc { rows.0.resize(func.ops.len(), NONE_U32); }
             for (i, &(orig, _)) in table.iter().enumerate() {
-                slice_set(&mut rows, to_idx(orig), u32_of(i).ok_or(MRaError::FunctionTooLarge)?);
+                slice_set(rows.as_mut_slice(), to_idx(orig), u32_of(i).ok_or(MRaError::FunctionTooLarge)?);
             }
         }
         Ok(Self { table, rows, n_insts: func.ops.len() })
@@ -399,7 +399,7 @@ impl<'t, 'a> BoundCallClobbers<'t, 'a> {
             }
             return None;
         }
-        let row = *self.rows.get(to_idx(orig))?;
+        let row = *self.rows.as_slice().get(to_idx(orig))?;
         self.table.get(to_idx(row)).map(|&(_, c)| c)
     }
 
@@ -914,9 +914,9 @@ fn exclude_physical(
     for (vi, &m) in meta.iter().enumerate() {
         let v = u32_of(vi).ok_or(MRaError::FunctionTooLarge)?;
         for &(start, end) in meta_ranges(ranges, m) {
-            let head = heads.get_mut(to_idx(end)).ok_or(MRaError::FunctionTooLarge)?;
+            let head = heads.as_mut_slice().get_mut(to_idx(end)).ok_or(MRaError::FunctionTooLarge)?;
             let index = u32_of(links.len()).filter(|&i| i != NONE_U32).ok_or(MRaError::FunctionTooLarge)?;
-            with alloc = alloc { links.push((v, start, *head)); }
+            with alloc = alloc { links.0.push((v, start, *head)); }
             *head = index;
         }
     }
@@ -926,7 +926,7 @@ fn exclude_physical(
     let mut touched = 0u64;
     let mut last_call = 0;
     let mut sites = calls.iter().peekable();
-    for (i, (&mask, &head)) in busy.iter().zip(heads.iter()).enumerate() {
+    for (i, (&mask, &head)) in busy.iter().zip(heads.as_slice().iter()).enumerate() {
         let point = u32_of(i).ok_or(MRaError::FunctionTooLarge)?;
         let mut clobbers = 0;
         if let Some(site) = sites.next_if(|site| site.def_pt == point) {
@@ -953,7 +953,7 @@ fn exclude_physical(
         }
         let mut link = head;
         while link != NONE_U32 {
-            let (v, start, next) = *links.get(to_idx(link)).ok_or(MRaError::FunctionTooLarge)?;
+            let (v, start, next) = *links.as_slice().get(to_idx(link)).ok_or(MRaError::FunctionTooLarge)?;
             link = next;
             let m = meta.get_mut(to_idx(v)).ok_or(MRaError::FunctionTooLarge)?;
             let bank = match m.bank {
@@ -1669,11 +1669,11 @@ fn build_u32_csr<'a>(
         if i >= n_keys {
             return Err(MRaError::FunctionTooLarge);
         }
-        let count = off.get_mut(i).ok_or(MRaError::FunctionTooLarge)?;
+        let count = off.as_mut_slice().get_mut(i).ok_or(MRaError::FunctionTooLarge)?;
         *count = count.checked_add(1).ok_or(MRaError::FunctionTooLarge)?;
     }
     let mut running = 0u32;
-    for slot in off.iter_mut() {
+    for slot in off.as_mut_slice().iter_mut() {
         running = running.checked_add(*slot).ok_or(MRaError::FunctionTooLarge)?;
         *slot = running;
     }
@@ -1681,9 +1681,9 @@ fn build_u32_csr<'a>(
     let mut data = with alloc = alloc { scratch_vec(cap::Vec::from_elem(0u32, to_idx(running))) };
     for &(k, v) in pairs.iter().rev() {
         let i = to_idx(k);
-        let cursor = off.get_mut(i).ok_or(MRaError::FunctionTooLarge)?;
+        let cursor = off.as_mut_slice().get_mut(i).ok_or(MRaError::FunctionTooLarge)?;
         *cursor = cursor.checked_sub(1).ok_or(MRaError::FunctionTooLarge)?;
-        *data.get_mut(to_idx(*cursor)).ok_or(MRaError::FunctionTooLarge)? = v;
+        *data.as_mut_slice().get_mut(to_idx(*cursor)).ok_or(MRaError::FunctionTooLarge)? = v;
     }
     Ok((off, data))
 }
@@ -1721,7 +1721,7 @@ fn validate_live_ins(
     stack: &mut ScratchVecGuard<'_, MBlock>,
     in_order: impl Fn(usize) -> bool,
 ) -> Result<(), MRaError> {
-    while let Some(blk) = stack.pop() {
+    while let Some(blk) = stack.0.pop() {
         if blk == entry {
             return Err(MRaError::UndefinedVReg { vreg });
         }
@@ -1733,7 +1733,7 @@ fn validate_live_ins(
                 && live_in_epoch.get(pb) != Some(&epoch)
             {
                 *live_in_epoch.get_mut(pb).ok_or(MRaError::FunctionTooLarge)? = epoch;
-                with alloc = stack.allocator() { stack.push(pred); }
+                with alloc = stack.allocator() { stack.0.push(pred); }
             }
         }
     }
@@ -1815,46 +1815,46 @@ fn compute_sparse_vreg_liveness_with<'a>(
             None
         };
 
-        let ds = to_idx(slice_at(&def_off, g, 0));
-        let de = to_idx(slice_at(&def_off, g + 1, 0));
-        for &db in subslice(&def_blocks, ds, de) {
-            slice_set(&mut def_epoch, to_idx(db), epoch);
+        let ds = to_idx(slice_at(def_off.as_slice(), g, 0));
+        let de = to_idx(slice_at(def_off.as_slice(), g + 1, 0));
+        for &db in subslice(def_blocks.as_slice(), ds, de) {
+            slice_set(def_epoch.as_mut_slice(), to_idx(db), epoch);
         }
 
         let mut crosses_hot = false;
-        let us = to_idx(slice_at(&use_off, g, 0));
-        let ue = to_idx(slice_at(&use_off, g + 1, 0));
-        for &ub in subslice(&use_blocks, us, ue) {
+        let us = to_idx(slice_at(use_off.as_slice(), g, 0));
+        let ue = to_idx(slice_at(use_off.as_slice(), g + 1, 0));
+        for &ub in subslice(use_blocks.as_slice(), us, ue) {
             let bi = to_idx(ub);
             if bi < n_blocks
                 && slice_at(block_ord_pos, bi, NONE_U32) != NONE_U32
-                && slice_at(&live_in_epoch, bi, 0) != epoch
+                && slice_at(live_in_epoch.as_slice(), bi, 0) != epoch
             {
-                slice_set(&mut live_in_epoch, bi, epoch);
+                slice_set(live_in_epoch.as_mut_slice(), bi, epoch);
                 observe_live(g_u32, ub, false);
                 if track_hot && slice_at(block_is_hot, bi, false) {
                     crosses_hot = true;
                 }
-                with alloc = bfs_stack.allocator() { bfs_stack.push(MBlock(ub)); }
+                with alloc = bfs_stack.allocator() { bfs_stack.0.push(MBlock(ub)); }
             }
         }
 
         let pass_start = pass_blocks.len();
         let def_start = def_and_live_out_pairs.len();
         // Charge candidate expansion before reading any incoming edges.
-        while let Some(blk) = bfs_stack.pop() {
+        while let Some(blk) = bfs_stack.0.pop() {
             if let Some((bank, credits)) = limit {
-                let count = expansions.get_mut(to_idx(blk.0))
+                let count = expansions.as_mut_slice().get_mut(to_idx(blk.0))
                     .and_then(|counts| counts.get_mut(bank)).ok_or(MRaError::FunctionTooLarge)?;
                 if usize::from(*count) == credits {
-                    *forced_spill.get_mut(g).ok_or(MRaError::FunctionTooLarge)? = true;
+                    *forced_spill.as_mut_slice().get_mut(g).ok_or(MRaError::FunctionTooLarge)? = true;
                     // Local ranges still describe every explicit operand.
                     // Discard incomplete propagation before transposition.
-                    pass_blocks.truncate(pass_start);
-                    def_and_live_out_pairs.truncate(def_start);
+                    pass_blocks.0.truncate(pass_start);
+                    def_and_live_out_pairs.0.truncate(def_start);
                     // Keep the unexpanded frontier, including this block, for
                     // the definition check. Already expanded blocks stay marked.
-                    with alloc = bfs_stack.allocator() { bfs_stack.push(blk); }
+                    with alloc = bfs_stack.allocator() { bfs_stack.0.push(blk); }
                     break;
                 }
                 // Each bank has at most 32 architectural registers (2K <= 64).
@@ -1865,32 +1865,32 @@ fn compute_sparse_vreg_liveness_with<'a>(
                 if pb >= n_blocks || slice_at(block_ord_pos, pb, NONE_U32) == NONE_U32 {
                     continue;
                 }
-                if slice_at(&live_out_epoch, pb, 0) != epoch {
-                    slice_set(&mut live_out_epoch, pb, epoch);
+                if slice_at(live_out_epoch.as_slice(), pb, 0) != epoch {
+                    slice_set(live_out_epoch.as_mut_slice(), pb, epoch);
                     observe_live(g_u32, pred.0, true);
                     if track_hot && slice_at(block_is_hot, pb, false) {
                         crosses_hot = true;
                     }
                     let (ls, le) = slice_at(block_lin_range, pb, (0, 0));
                     if ls < le {
-                        if slice_at(&def_epoch, pb, 0) == epoch {
+                        if slice_at(def_epoch.as_slice(), pb, 0) == epoch {
                             if v_u32 != NONE_U32 {
-                                with alloc = alloc { def_and_live_out_pairs.push((pred.0, v_u32)); }
+                                with alloc = alloc { def_and_live_out_pairs.0.push((pred.0, v_u32)); }
                             }
                         } else {
-                            with alloc = alloc { pass_blocks.push((pred.0, g_u32)); }
+                            with alloc = alloc { pass_blocks.0.push((pred.0, g_u32)); }
                         }
                     }
                 }
-                if slice_at(&def_epoch, pb, 0) != epoch
-                    && slice_at(&live_in_epoch, pb, 0) != epoch
+                if slice_at(def_epoch.as_slice(), pb, 0) != epoch
+                    && slice_at(live_in_epoch.as_slice(), pb, 0) != epoch
                 {
-                    slice_set(&mut live_in_epoch, pb, epoch);
+                    slice_set(live_in_epoch.as_mut_slice(), pb, epoch);
                     observe_live(g_u32, pred.0, false);
                     if track_hot && slice_at(block_is_hot, pb, false) {
                         crosses_hot = true;
                     }
-                    with alloc = bfs_stack.allocator() { bfs_stack.push(pred); }
+                    with alloc = bfs_stack.allocator() { bfs_stack.0.push(pred); }
                 }
             }
         }
@@ -1899,49 +1899,49 @@ fn compute_sparse_vreg_liveness_with<'a>(
         // use reaching entry lacks a definition on at least one path, even
         // if a backedge or another branch defines the same virtual register.
         // Entry may have already been popped before the budget ran out.
-        if budget.is_some() && entry.is_some_and(|b| live_in_epoch.get(to_idx(b.0)) == Some(&epoch)) {
+        if budget.is_some() && entry.is_some_and(|b| live_in_epoch.as_slice().get(to_idx(b.0)) == Some(&epoch)) {
             return Err(MRaError::UndefinedVReg { vreg: VReg(v_u32) });
         }
-        if *forced_spill.get(g).ok_or(MRaError::FunctionTooLarge)? {
+        if *forced_spill.as_slice().get(g).ok_or(MRaError::FunctionTooLarge)? {
             let root = entry.ok_or(MRaError::UndefinedVReg { vreg: VReg(v_u32) })?;
             validate_live_ins(
                 func,
                 root,
                 VReg(v_u32),
                 epoch,
-                &def_epoch,
-                &mut live_in_epoch,
+                def_epoch.as_slice(),
+                live_in_epoch.as_mut_slice(),
                 &mut bfs_stack,
                 |b| slice_at(block_ord_pos, b, NONE_U32) != NONE_U32,
             )?;
         }
         if track_hot && crosses_hot {
-            slice_set(&mut vreg_crosses_hot, g, true);
+            slice_set(vreg_crosses_hot.as_mut_slice(), g, true);
         }
     }
 
     // Bucket by block, then transpose in linearization order. Stable CSR insertion
     // gives each global a sorted row without comparison sorting its segments.
-    let (by_block, globals) = build_u32_csr(n_blocks, &pass_blocks, alloc)?;
-    pass_blocks.clear();
+    let (by_block, globals) = build_u32_csr(n_blocks, pass_blocks.as_slice(), alloc)?;
+    pass_blocks.0.clear();
     for &blk in preorder {
         let b = to_idx(blk.0);
-        let start = to_idx(*by_block.get(b).ok_or(MRaError::FunctionTooLarge)?);
-        let end = to_idx(*by_block.get(b + 1).ok_or(MRaError::FunctionTooLarge)?);
-        for &g in globals.get(start..end).ok_or(MRaError::FunctionTooLarge)? {
-            with alloc = alloc { pass_blocks.push((g, blk.0)); }
+        let start = to_idx(*by_block.as_slice().get(b).ok_or(MRaError::FunctionTooLarge)?);
+        let end = to_idx(*by_block.as_slice().get(b + 1).ok_or(MRaError::FunctionTooLarge)?);
+        for &g in globals.as_slice().get(start..end).ok_or(MRaError::FunctionTooLarge)? {
+            with alloc = alloc { pass_blocks.0.push((g, blk.0)); }
         }
     }
     drop(by_block);
     drop(globals);
-    let (mut pass_through_off, blocks) = build_u32_csr(n_global, &pass_blocks, alloc)?;
-    pass_blocks.clear();
+    let (mut pass_through_off, blocks) = build_u32_csr(n_global, pass_blocks.as_slice(), alloc)?;
+    pass_blocks.0.clear();
     for g in 0..n_global {
-        let start = to_idx(*pass_through_off.get(g).ok_or(MRaError::FunctionTooLarge)?);
-        let end = to_idx(*pass_through_off.get(g + 1).ok_or(MRaError::FunctionTooLarge)?);
-        *pass_through_off.get_mut(g).ok_or(MRaError::FunctionTooLarge)? = u32_of(pass_blocks.len()).ok_or(MRaError::FunctionTooLarge)?;
+        let start = to_idx(*pass_through_off.as_slice().get(g).ok_or(MRaError::FunctionTooLarge)?);
+        let end = to_idx(*pass_through_off.as_slice().get(g + 1).ok_or(MRaError::FunctionTooLarge)?);
+        *pass_through_off.as_mut_slice().get_mut(g).ok_or(MRaError::FunctionTooLarge)? = u32_of(pass_blocks.len()).ok_or(MRaError::FunctionTooLarge)?;
         let mut span: Option<(u32, u32)> = None;
-        for &b in subslice(&blocks, start, end) {
+        for &b in subslice(blocks.as_slice(), start, end) {
             let (ls, le) = *block_lin_range.get(to_idx(b)).ok_or(MRaError::FunctionTooLarge)?;
             let lo = ls * 2;
             let hi = le * 2 - 1;
@@ -1950,16 +1950,16 @@ fn compute_sparse_vreg_liveness_with<'a>(
                     span = Some((first, hi));
                     continue;
                 }
-                with alloc = alloc { pass_blocks.push((first, last)); }
+                with alloc = alloc { pass_blocks.0.push((first, last)); }
             }
             span = Some((lo, hi));
         }
         if let Some(range) = span {
-            with alloc = alloc { pass_blocks.push(range); }
+            with alloc = alloc { pass_blocks.0.push(range); }
         }
     }
-    *pass_through_off.get_mut(n_global).ok_or(MRaError::FunctionTooLarge)? = u32_of(pass_blocks.len()).ok_or(MRaError::FunctionTooLarge)?;
-    let (def_lo_off, def_lo_vregs) = build_u32_csr(n_blocks, &def_and_live_out_pairs, alloc)?;
+    *pass_through_off.as_mut_slice().get_mut(n_global).ok_or(MRaError::FunctionTooLarge)? = u32_of(pass_blocks.len()).ok_or(MRaError::FunctionTooLarge)?;
+    let (def_lo_off, def_lo_vregs) = build_u32_csr(n_blocks, def_and_live_out_pairs.as_slice(), alloc)?;
 
     Ok(SparseVRegLiveness {
         forced_spill,
@@ -1980,7 +1980,7 @@ fn range_list_add(
     s: u32,
     e: u32,
 ) {
-    if let Some(front) = nodes.get_mut(to_idx(*head)) {
+    if let Some(front) = nodes.as_mut_slice().get_mut(to_idx(*head)) {
         if e.saturating_add(1) >= front.start {
             front.start = front.start.min(s);
             front.end = front.end.max(e);
@@ -1988,7 +1988,7 @@ fn range_list_add(
         }
     }
     let idx = u32_of(nodes.len()).unwrap_or(NONE_U32);
-    with alloc = nodes.allocator() { nodes.push(RangeNode { start: s, end: e, next: *head }); }
+    with alloc = nodes.allocator() { nodes.0.push(RangeNode { start: s, end: e, next: *head }); }
     *head = idx;
 }
 
@@ -2000,7 +2000,7 @@ fn range_list_shorten_def(
     block_start: u32,
     def_pt: u32,
 ) {
-    if let Some(h_node) = nodes.get_mut(to_idx(*head)) {
+    if let Some(h_node) = nodes.as_mut_slice().get_mut(to_idx(*head)) {
         if h_node.start == block_start && def_pt <= h_node.end {
             h_node.start = def_pt;
             return;
@@ -2131,12 +2131,12 @@ impl RegWrites {
                 let op = func.ops.get(i).ok_or(MRaError::FunctionTooLarge)?;
                 if is_sp_write(op, &func.copy_pairs) {
                     if let MOp::MovSp { dst: MReg::SP, src: MReg::V(saved) } = *op {
-                        with alloc = alloc { pending.push(saved.0); }
+                        with alloc = alloc { pending.0.push(saved.0); }
                     } else if !is_redundant_self_move(*op) {
                         return Err(invalid);
                     }
                 } else if let MOp::Mov { dst: MReg::V(dst), src: MReg::V(src), wide: true } = *op {
-                    with alloc = alloc { sources.push((dst.0, src.0)); }
+                    with alloc = alloc { sources.0.push((dst.0, src.0)); }
                 } else if let MOp::ParallelCopy { start, len } = *op {
                     let inst = MInst(u32_of(i).ok_or(MRaError::FunctionTooLarge)?);
                     for &(dst, src) in parallel_copy_pairs(&func.copy_pairs, start, len, inst)? {
@@ -2145,14 +2145,14 @@ impl RegWrites {
                                 MReg::V(s) => s.0,
                                 MReg::P(_) => NONE_U32,
                             };
-                            with alloc = alloc { sources.push((v.0, from)); }
+                            with alloc = alloc { sources.0.push((v.0, from)); }
                         }
                     }
                 } else if !matches!(*op, MOp::MovSp { src: MReg::SP, .. }) {
                     // Only StackSave ends a chain of copies successfully.
                     visit_op_defs(op, &func.copy_pairs, |dst| {
                         if let MReg::V(v) = dst {
-                            with alloc = alloc { sources.push((v.0, NONE_U32)); }
+                            with alloc = alloc { sources.0.push((v.0, NONE_U32)); }
                         }
                     });
                 }
@@ -2162,27 +2162,27 @@ impl RegWrites {
         // paths. Follow every copy input once. A non-save producer (NONE_U32)
         // or a truncating register class invalidates the fixed-base invariant.
         let n = func.vreg_class().len();
-        let (off, inputs) = build_u32_csr(n, &sources, alloc)?;
+        let (off, inputs) = build_u32_csr(n, sources.as_slice(), alloc)?;
         let mut seen = with alloc = alloc { scratch_vec(cap::Vec::from_elem(false, n)) };
-        while let Some(v) = pending.pop() {
+        while let Some(v) = pending.0.pop() {
             let i = to_idx(v);
             if func.vreg_class().get(i) != Some(&VRegClass::Gpr64) {
                 return Err(invalid);
             }
-            let visited = seen.get_mut(i).ok_or(invalid)?;
+            let visited = seen.as_mut_slice().get_mut(i).ok_or(invalid)?;
             if !*visited {
                 *visited = true;
-                let start = to_idx(*off.get(i).ok_or(invalid)?);
-                let end = to_idx(*off.get(i + 1).ok_or(invalid)?);
-                let row = inputs.get(start..end).ok_or(invalid)?;
-                with alloc = alloc { pending.extend_from_slice(row); }
+                let start = to_idx(*off.as_slice().get(i).ok_or(invalid)?);
+                let end = to_idx(*off.as_slice().get(i + 1).ok_or(invalid)?);
+                let row = inputs.as_slice().get(start..end).ok_or(invalid)?;
+                with alloc = alloc { pending.0.extend_from_slice(row); }
             }
         }
         Ok(())
     }
 
     fn finish(
-        self,
+        &self,
         func: &MFunc<'_>,
         opts: MRaOpts<'_>,
         has_calls: bool,
@@ -2225,11 +2225,11 @@ impl RegWrites {
 
 struct RewriteOut<'a> {
     writes: RegWrites,
-    ops: Vec<MOp, Alloc<'a>>,
-    flags: Vec<MInstFlags, Alloc<'a>>,
-    vflag_def: Vec<u32, Alloc<'a>>,
-    vflag_use: Vec<u32, Alloc<'a>>,
-    note_idx: Vec<u32, Alloc<'a>>,
+    ops: cap::Vec<MOp>,
+    flags: cap::Vec<MInstFlags>,
+    vflag_def: cap::Vec<u32>,
+    vflag_use: cap::Vec<u32>,
+    note_idx: cap::Vec<u32>,
     spill_base_off: u32,
     spill_base_reg: PReg,
     spill_flags: ScratchVecGuard<'a, SpillFlags>,
@@ -2254,27 +2254,47 @@ fn copy_fp_scratch(inst: MInst, live: u64) -> Result<PReg, MRaError> {
     Err(MRaError::SpillScratchExhausted { inst })
 }
 
+impl Drop for RewriteOut<'_> {
+    fn drop(&mut self) {
+        with alloc = self.spill_flags.allocator() {
+            self.ops.clear_and_free();
+            self.flags.clear_and_free();
+            self.vflag_def.clear_and_free();
+            self.vflag_use.clear_and_free();
+            self.note_idx.clear_and_free();
+        }
+    }
+}
+
 impl<'a> RewriteOut<'a> {
     fn new(cap: usize, spill_base_off: u32, spill_base_reg: PReg, spill_bytes: u32, alloc: Alloc<'a>) -> Self {
         let n_slots = to_idx(spill_bytes / 8);
         let spill_flags = with alloc = alloc { scratch_vec(cap::Vec::from_elem(SpillFlags::NONE, n_slots)) };
-        Self {
+        let mut out = Self {
             writes: RegWrites::default(),
-            ops: Vec::with_capacity_in(cap, alloc),
-            flags: Vec::with_capacity_in(cap, alloc),
-            vflag_def: Vec::with_capacity_in(cap, alloc),
-            vflag_use: Vec::with_capacity_in(cap, alloc),
-            note_idx: Vec::with_capacity_in(cap, alloc),
+            ops: cap::Vec::new(),
+            flags: cap::Vec::new(),
+            vflag_def: cap::Vec::new(),
+            vflag_use: cap::Vec::new(),
+            note_idx: cap::Vec::new(),
             spill_base_off,
             spill_base_reg,
             spill_flags,
+        };
+        with alloc = alloc {
+            out.ops.reserve(cap);
+            out.flags.reserve(cap);
+            out.vflag_def.reserve(cap);
+            out.vflag_use.reserve(cap);
+            out.note_idx.reserve(cap);
         }
+        out
     }
 
     #[inline]
     fn mark_spill(&mut self, off: u32, flag: u8) -> Result<(), MRaError> {
         let rel = off.checked_sub(self.spill_base_off).ok_or(MRaError::InvalidSpillOffset { off })?;
-        let slot = self.spill_flags.get_mut(to_idx(rel / 8)).ok_or(MRaError::InvalidSpillOffset { off })?;
+        let slot = self.spill_flags.as_mut_slice().get_mut(to_idx(rel / 8)).ok_or(MRaError::InvalidSpillOffset { off })?;
         slot.set(flag);
         Ok(())
     }
@@ -2283,11 +2303,13 @@ impl<'a> RewriteOut<'a> {
     fn push(&mut self, op: MOp, flags: MInstFlags, vdef: u32, vuse: u32, note: u32) {
         // The checked block end rejects oversized output before it is published.
         self.writes.record(&op);
-        self.ops.push(op);
-        self.flags.push(flags);
-        self.vflag_def.push(vdef);
-        self.vflag_use.push(vuse);
-        self.note_idx.push(note);
+        with alloc = self.spill_flags.allocator() {
+            self.ops.push(op);
+            self.flags.push(flags);
+            self.vflag_def.push(vdef);
+            self.vflag_use.push(vuse);
+            self.note_idx.push(note);
+        }
     }
 }
 
@@ -2550,7 +2572,7 @@ fn lower_parallel_copy(
     pending: &mut ScratchVecGuard<'_, (CopyLoc, CopyLoc)>,
     workspace: &mut mra_fast::CopyWorkspace<'_>,
 ) -> Result<(), MRaError> {
-    pending.clear();
+    pending.0.clear();
     for &(dst_reg, src_reg) in pairs {
         let dst = resolve_copy_loc(dst_reg, alloc_loc, vreg_meta, inst)?;
         let src = resolve_copy_loc(src_reg, alloc_loc, vreg_meta, inst)?;
@@ -2560,7 +2582,7 @@ fn lower_parallel_copy(
             return Err(MRaError::InvalidParallelCopy { inst });
         }
         // Keep identities until the scheduler checks for duplicate destinations.
-        with alloc = pending.allocator() { pending.push((dst, src)); }
+        with alloc = pending.allocator() { pending.0.push((dst, src)); }
     }
 
     mra_fast::lower_parallel_copy_locs(inst, pending, workspace, protected, |dst, src, live| {
@@ -2860,17 +2882,17 @@ fn propagate_phys(
             f.set(BlockRaFlags::IN_ORDER);
             if slice_at(send, b, 0) != 0 && !f.has(BlockRaFlags::IN_WORKLIST) {
                 f.set(BlockRaFlags::IN_WORKLIST);
-                with alloc = worklist.allocator() { worklist.push(blk); }
+                with alloc = worklist.allocator() { worklist.0.push(blk); }
             }
         }
     }
     // Pop forward seeds in layout order and backward seeds in reverse layout order.
     if phase == LivenessPhase::PhysDefReach {
-        worklist.reverse();
+        worklist.as_mut_slice().reverse();
     }
     let bound = worklist_bound(func.block_order.len());
     let mut steps = 0u64;
-    while let Some(blk) = worklist.pop() {
+    while let Some(blk) = worklist.0.pop() {
         if steps >= bound {
             return Err(MRaError::LivenessDidNotConverge { phase, steps, bound });
         }
@@ -2902,7 +2924,7 @@ fn propagate_phys(
                 slice_set(send, i, sent | fresh);
                 if !f.has(BlockRaFlags::IN_WORKLIST) {
                     f.set(BlockRaFlags::IN_WORKLIST);
-                    with alloc = worklist.allocator() { worklist.push(next); }
+                    with alloc = worklist.allocator() { worklist.0.push(next); }
                 }
             }
         }
@@ -3362,9 +3384,9 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         // Seed `[blk_start_pt, blk_end_pt]` for every `VReg` that is both `live_out[b]` AND
         // defined in `b` so `range_list_shorten_def` shortens it accurately. Pass-through
         // `live_out` blocks (no defs of `v`) merge directly during CSR compaction below.
-        let dlo_s = to_idx(slice_at(&sparse_liveness.def_lo_off, b, 0));
-        let dlo_e = to_idx(slice_at(&sparse_liveness.def_lo_off, b + 1, 0));
-        for &v_u32 in subslice(&sparse_liveness.def_lo_vregs, dlo_s, dlo_e) {
+        let dlo_s = to_idx(slice_at(sparse_liveness.def_lo_off.as_slice(), b, 0));
+        let dlo_e = to_idx(slice_at(sparse_liveness.def_lo_off.as_slice(), b + 1, 0));
+        for &v_u32 in subslice(sparse_liveness.def_lo_vregs.as_slice(), dlo_s, dlo_e) {
             if let Some(head) = vreg_range_heads.get_mut(to_idx(v_u32)) {
                 range_list_add(head, &mut vreg_range_nodes, blk_start_pt, blk_end_pt);
             }
@@ -3488,7 +3510,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                     && smeta.bank == meta.bank)
                 {
                     let w = block_eff_weight(opts.block_weights, MBlock(meta.def_block));
-                    with alloc = raw_copy_edges.allocator() { raw_copy_edges.push((vd.0, vs.0, w)); }
+                    with alloc = raw_copy_edges.allocator() { raw_copy_edges.0.push((vd.0, vs.0, w)); }
                 }
             }
         }
@@ -3507,9 +3529,9 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
             NONE_U32 => &[],
             g => {
                 let gi = to_idx(g);
-                let ps = to_idx(slice_at(&sparse_liveness.pass_through_off, gi, 0));
-                let pe = to_idx(slice_at(&sparse_liveness.pass_through_off, gi + 1, 0));
-                subslice(&sparse_liveness.pass_through_ranges, ps, pe)
+                let ps = to_idx(slice_at(sparse_liveness.pass_through_off.as_slice(), gi, 0));
+                let pe = to_idx(slice_at(sparse_liveness.pass_through_off.as_slice(), gi + 1, 0));
+                subslice(sparse_liveness.pass_through_ranges.as_slice(), ps, pe)
             }
         };
         let mut cur_a = slice_at(vreg_range_heads, vi, NONE_U32);
@@ -3519,7 +3541,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         while (cur_a != NONE_U32 || pt_idx < pt_slice.len()) && steps <= max_steps {
             steps += 1;
             let node_a = if cur_a != NONE_U32 {
-                vreg_range_nodes.get(to_idx(cur_a)).copied()
+                vreg_range_nodes.as_slice().get(to_idx(cur_a)).copied()
             } else {
                 None
             };
@@ -3649,7 +3671,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 continue;
             }
             let crosses_hot_block =
-                slice_at(&sparse_liveness.vreg_crosses_hot, to_idx(g_u32), false);
+                slice_at(sparse_liveness.vreg_crosses_hot.as_slice(), to_idx(g_u32), false);
             if crosses_hot_block {
                 meta.flags |= VRegMeta::COLD_SPLIT;
                 stats.vregs_cold_split = stats.vregs_cold_split.saturating_add(1);
@@ -3662,7 +3684,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
 
     // Walks stopped at a saturated boundary have incomplete live-through
     // information. Their whole-function home must be independent of it.
-    for (g, &forced) in sparse_liveness.forced_spill.iter().enumerate() {
+    for (g, &forced) in sparse_liveness.forced_spill.as_slice().iter().enumerate() {
         if forced {
             let vi = to_idx(*global_to_vreg.get(g).ok_or(MRaError::FunctionTooLarge)?);
             let loc = alloc_loc.get_mut(vi).ok_or(MRaError::FunctionTooLarge)?;
@@ -3687,9 +3709,9 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     let (use_offsets, use_points) = build_u32_csr(n_vregs, &uses, alloc)?;
     drop(uses);
     super::mra_chordal::allocate::<PLANT_SKIP_CONFLICT_EDGE>(
-        &use_offsets,
-        &use_points,
-        &raw_copy_edges,
+        use_offsets.as_slice(),
+        use_points.as_slice(),
+        raw_copy_edges.as_slice(),
         vreg_meta,
         &vreg_ranges,
         max_half_pt,
@@ -3765,12 +3787,11 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         opts.spill_base_off,
         opts.spill_base_reg,
         spills.cur_rel_off,
-        alloc,
+        func.allocator(),
     );
-    let mut new_block_insts: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    for _ in 0..n_blocks {
-        new_block_insts.push((0, 0));
-    }
+    let mut new_block_insts = with alloc = func.allocator() {
+        scratch_vec(cap::Vec::from_elem((0u32, 0u32), n_blocks))
+    };
 
     let mut pending = crate::guard_scratch(blaze_own::cap::Vec::new(), alloc);
     let mut copy_workspace = mra_fast::CopyWorkspace::new(opts.spill_base_off, alloc);
@@ -3836,12 +3857,12 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         }
 
         let new_e = u32_of(out.ops.len()).ok_or(MRaError::FunctionTooLarge)?;
-        slice_set(&mut new_block_insts, b, (new_s, new_e));
+        slice_set(new_block_insts.as_mut_slice(), b, (new_s, new_e));
     }
 
     // Soundness invariant (Rule 53): every spill slot loaded anywhere in the function MUST have
     // at least one spill store writing it.
-    for (slot_idx, &flags) in out.spill_flags.iter().enumerate() {
+    for (slot_idx, &flags) in out.spill_flags.as_slice().iter().enumerate() {
         if flags.has(SpillFlags::READ) && !flags.has(SpillFlags::WRITTEN) {
             let rel = u32_of(slot_idx).unwrap_or(0).saturating_mul(8);
             return Err(MRaError::UninitializedSpillSlot {
@@ -3854,13 +3875,16 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     // Phase 6: Finalize `MFunc` (`is_ssa = false`) & Compute Exact `CallClobbers`
     // -------------------------------------------------------------------------
     out.writes.check_sp_base(func, opts, &spills, alloc)?;
-    func.ops = out.ops;
-    func.flags = out.flags;
-    func.vflag_def = out.vflag_def;
-    func.vflag_use = out.vflag_use;
-    func.note_idx = out.note_idx;
-    func.block_insts = new_block_insts;
-    func.copy_pairs.clear();
+    // Both owners use the function allocator. The rewrite buffers now free the old columns.
+    with alloc = func.allocator() {
+        blaze_own::swap_linear(&mut func.ops, &mut out.ops);
+        blaze_own::swap_linear(&mut func.flags, &mut out.flags);
+        blaze_own::swap_linear(&mut func.vflag_def, &mut out.vflag_def);
+        blaze_own::swap_linear(&mut func.vflag_use, &mut out.vflag_use);
+        blaze_own::swap_linear(&mut func.note_idx, &mut out.note_idx);
+        blaze_own::swap_linear(&mut func.block_insts, &mut new_block_insts.0);
+        func.copy_pairs.clear();
+    }
     func.is_ssa = false;
 
     out.writes.finish(func, opts, has_calls, RegSet(all_call_clobbers), &spills, stats)
@@ -3885,7 +3909,7 @@ fn collect_copy_hints(
             let di = to_idx(vd.0);
             let si = to_idx(vs.0);
             if matches!((vreg_meta.get(di), vreg_meta.get(si)), (Some(dm), Some(sm)) if dm.bank == sm.bank) {
-                with alloc = raw_copy_edges.allocator() { raw_copy_edges.push((vd.0, vs.0, v_w)); }
+                with alloc = raw_copy_edges.allocator() { raw_copy_edges.0.push((vd.0, vs.0, v_w)); }
             }
         }
         (MReg::V(v), MReg::P(p)) | (MReg::P(p), MReg::V(v)) => {
@@ -4171,14 +4195,14 @@ mod tests {
         for i in 0..17u32 {
             let call = f.push_inst(MOp::Bl, MInstFlags::CALL);
             let clobbers = CallClobbers { clobbered: RegSet(1u64 << i) };
-            with alloc = alloc { rows.push((call.0, clobbers)); }
-            with alloc = alloc { sites.push(CallSite { def_pt: 2 * i + 1, clobbers, cold: false }); }
+            with alloc = alloc { rows.0.push((call.0, clobbers)); }
+            with alloc = alloc { sites.0.push(CallSite { def_pt: 2 * i + 1, clobbers, cold: false }); }
         }
         f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f.end_block(block);
-        rows.reverse();
-        let bound = BoundCallClobbers::bind(&f, &rows, alloc).unwrap();
-        for &(i, mask) in rows.iter() {
+        rows.as_mut_slice().reverse();
+        let bound = BoundCallClobbers::bind(&f, rows.as_slice(), alloc).unwrap();
+        for &(i, mask) in rows.as_slice().iter() {
             assert_eq!(bound.checked(i, block), Ok(mask));
         }
         assert_eq!(bound.checked(17, block), Err(super::MRaError::MissingCallClobbers {
@@ -4191,17 +4215,17 @@ mod tests {
                 let mut m = VRegMeta::new(VRegClass::Gpr64);
                 m.range_start_idx = u32::try_from(ranges.len()).unwrap();
                 m.range_len = 1;
-                with alloc = alloc { meta.push(m); }
-                with alloc = alloc { ranges.push((start, end)); }
+                with alloc = alloc { meta.0.push(m); }
+                with alloc = alloc { ranges.0.push((start, end)); }
             }
         }
         for n in [0, 1, 8, 9, 16, 17] {
-            let calls = &sites[..n];
-            for m in meta.iter_mut() {
+            let calls = &sites.as_slice()[..n];
+            for m in meta.as_mut_slice().iter_mut() {
                 m.forbidden_phys = RegSet::EMPTY;
             }
-            exclude_physical(&mut meta, &ranges, &[0; 35], calls, alloc).unwrap();
-            for (m, &(start, end)) in meta.iter().zip(ranges.iter()) {
+            exclude_physical(meta.as_mut_slice(), ranges.as_slice(), &[0; 35], calls, alloc).unwrap();
+            for (m, &(start, end)) in meta.as_slice().iter().zip(ranges.as_slice().iter()) {
                 let mut expected = 0;
                 for c in calls {
                     if start < c.def_pt && c.def_pt <= end {
@@ -4235,15 +4259,15 @@ mod tests {
                 let mut values = with alloc = alloc { scratch_vec(Vec::with_capacity(usize::from(count))) };
                 for imm12 in 1..=count {
                     let dst = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
-                    with alloc = alloc { values.push(dst); }
+                    with alloc = alloc { values.0.push(dst); }
                     f.push_inst(
                         MOp::AddImm { dst, rn: MReg::gpr(0), imm12, shift12: false, wide: true, sets_flags: false },
                         MInstFlags::NONE,
                     );
                 }
                 let call = f.push_inst(MOp::Bl, MInstFlags::CALL);
-                let mut rn = values[0];
-                for &rm in values.iter().skip(1) {
+                let mut rn = values.as_slice()[0];
+                for &rm in values.as_slice().iter().skip(1) {
                     let dst = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
                     f.push_inst(
                         MOp::AddReg { dst, rn, rm, shift: None, wide: true, sets_flags: false },
@@ -4379,15 +4403,15 @@ mod tests {
         let v_in = f_leaf.alloc_vreg(VRegClass::Gpr64);
         let mut gprs = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(27)) };
         for _ in 0..27 {
-            with alloc = alloc { gprs.push(f_leaf.alloc_vreg(VRegClass::Gpr64)); }
+            with alloc = alloc { gprs.0.push(f_leaf.alloc_vreg(VRegClass::Gpr64)); }
         }
         f_leaf.begin_block(lb0);
         f_leaf.push_inst(MOp::Mov { dst: MReg::V(v_in), src: MReg::p(PReg::X0), wide: true }, MInstFlags::NONE);
         for k in 0..27 {
-            let prev = if k == 0 { v_in } else { gprs[k - 1] };
+            let prev = if k == 0 { v_in } else { gprs.as_slice()[k - 1] };
             f_leaf.push_inst(
                 MOp::AddImm {
-                    dst: MReg::V(gprs[k]),
+                    dst: MReg::V(gprs.as_slice()[k]),
                     rn: MReg::V(prev),
                     imm12: 1,
                     shift12: false,
@@ -4397,8 +4421,8 @@ mod tests {
                 MInstFlags::NONE,
             );
         }
-        let mut acc = gprs[0];
-        for &v in &gprs[1..] {
+        let mut acc = gprs.as_slice()[0];
+        for &v in &gprs.as_slice()[1..] {
             let next = f_leaf.alloc_vreg(VRegClass::Gpr64);
             f_leaf.push_inst(
                 MOp::AddReg {
@@ -4745,28 +4769,28 @@ mod tests {
         // plus 4 rematerializable `MovImm` constants (31 total live VRegs!).
         let mut live = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(27)) };
         for _ in 0..27 {
-            with alloc = alloc { live.push(func.alloc_vreg(VRegClass::Gpr64)); }
+            with alloc = alloc { live.0.push(func.alloc_vreg(VRegClass::Gpr64)); }
         }
         let mut remats = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(4)) };
         for _ in 0..4 {
-            with alloc = alloc { remats.push(func.alloc_vreg(VRegClass::Gpr64)); }
+            with alloc = alloc { remats.0.push(func.alloc_vreg(VRegClass::Gpr64)); }
         }
 
         func.begin_block(b0);
         func.push_parallel_copy(
             &[
-                (MReg::V(live[0]), MReg::p(PReg::X0)),
-                (MReg::V(live[1]), MReg::p(PReg::X1)),
-                (MReg::V(live[2]), MReg::p(PReg::X2)),
-                (MReg::V(live[3]), MReg::p(PReg::X3)),
-                (MReg::V(live[4]), MReg::p(PReg::X4)),
-                (MReg::V(live[5]), MReg::p(PReg::X5)),
-                (MReg::V(live[6]), MReg::p(PReg::X6)),
-                (MReg::V(live[7]), MReg::p(PReg::X7)),
+                (MReg::V(live.as_slice()[0]), MReg::p(PReg::X0)),
+                (MReg::V(live.as_slice()[1]), MReg::p(PReg::X1)),
+                (MReg::V(live.as_slice()[2]), MReg::p(PReg::X2)),
+                (MReg::V(live.as_slice()[3]), MReg::p(PReg::X3)),
+                (MReg::V(live.as_slice()[4]), MReg::p(PReg::X4)),
+                (MReg::V(live.as_slice()[5]), MReg::p(PReg::X5)),
+                (MReg::V(live.as_slice()[6]), MReg::p(PReg::X6)),
+                (MReg::V(live.as_slice()[7]), MReg::p(PReg::X7)),
             ],
             MInstFlags::NONE,
         );
-        for (i, &rv) in remats.iter().enumerate() {
+        for (i, &rv) in remats.as_slice().iter().enumerate() {
             let imm = u64::try_from(100 + i).expect("imm fits u64");
             func.push_inst(
                 MOp::MovImm { dst: MReg::V(rv), imm, wide: true },
@@ -4774,11 +4798,11 @@ mod tests {
             );
         }
         for k in 8..27 {
-            let src = live[k - 8];
+            let src = live.as_slice()[k - 8];
             let imm12 = u16::try_from(k).expect("k fits imm12");
             func.push_inst(
                 MOp::AddImm {
-                    dst: MReg::V(live[k]),
+                    dst: MReg::V(live.as_slice()[k]),
                     rn: MReg::V(src),
                     imm12,
                     shift12: false,
@@ -4788,8 +4812,8 @@ mod tests {
                 MInstFlags::NONE,
             );
         }
-        let mut acc = live[0];
-        for &v in &live[1..] {
+        let mut acc = live.as_slice()[0];
+        for &v in &live.as_slice()[1..] {
             let next = func.alloc_vreg(VRegClass::Gpr64);
             func.push_inst(
                 MOp::AddReg {
@@ -4804,7 +4828,7 @@ mod tests {
             );
             acc = next;
         }
-        for &rv in remats.iter() {
+        for &rv in remats.as_slice().iter() {
             let next = func.alloc_vreg(VRegClass::Gpr64);
             func.push_inst(
                 MOp::AddReg {
@@ -4864,11 +4888,11 @@ mod tests {
         // => 30 simultaneously live non-remat GPRs across `b_loop` (> 27 GPRs!).
         let mut hot_invs = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(24)) };
         for _ in 0..24 {
-            with alloc = alloc { hot_invs.push(func.alloc_vreg(VRegClass::Gpr64)); }
+            with alloc = alloc { hot_invs.0.push(func.alloc_vreg(VRegClass::Gpr64)); }
         }
         let mut sparse_invs = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(3)) };
         for _ in 0..3 {
-            with alloc = alloc { sparse_invs.push(func.alloc_vreg(VRegClass::Gpr64)); }
+            with alloc = alloc { sparse_invs.0.push(func.alloc_vreg(VRegClass::Gpr64)); }
         }
 
         func.begin_block(b_entry);
@@ -4883,7 +4907,7 @@ mod tests {
             let imm12 = u16::try_from((k + 1) * 8).expect("imm12");
             func.push_inst(
                 MOp::AddImm {
-                    dst: MReg::V(hot_invs[k]),
+                    dst: MReg::V(hot_invs.as_slice()[k]),
                     rn: MReg::V(v_base),
                     imm12,
                     shift12: false,
@@ -4897,7 +4921,7 @@ mod tests {
             let imm12 = u16::try_from(512 + k * 64).expect("imm12");
             func.push_inst(
                 MOp::AddImm {
-                    dst: MReg::V(sparse_invs[k]),
+                    dst: MReg::V(sparse_invs.as_slice()[k]),
                     rn: MReg::V(v_base),
                     imm12,
                     shift12: false,
@@ -4921,7 +4945,7 @@ mod tests {
         func.begin_block(b_loop);
         let mut cur = v_acc;
         // Each `hot_invs[k]` is used TWICE inside `b_loop` (high spill density).
-        for &hv in hot_invs.iter() {
+        for &hv in hot_invs.as_slice().iter() {
             let t1 = func.alloc_vreg(VRegClass::Gpr64);
             func.push_inst(
                 MOp::AddReg {
@@ -4949,8 +4973,8 @@ mod tests {
             cur = t2;
         }
         // Each `sparse_invs[k]` is used ONLY ONCE inside `b_loop` (lowest spill density!).
-        func.push_inst(MOp::Prfm { base: MReg::V(sparse_invs[0]), imm12: 0 }, MInstFlags::NONE);
-        for &sv in &sparse_invs[1..] {
+        func.push_inst(MOp::Prfm { base: MReg::V(sparse_invs.as_slice()[0]), imm12: 0 }, MInstFlags::NONE);
+        for &sv in &sparse_invs.as_slice()[1..] {
             let next = func.alloc_vreg(VRegClass::Gpr64);
             func.push_inst(
                 MOp::AddReg {
@@ -5086,11 +5110,11 @@ mod tests {
 
         let mut cold_vals = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(6)) };
         for _ in 0..6 {
-            with alloc = alloc { cold_vals.push(func.alloc_vreg(VRegClass::Gpr64)); }
+            with alloc = alloc { cold_vals.0.push(func.alloc_vreg(VRegClass::Gpr64)); }
         }
         let mut hot_vals = with alloc = alloc { scratch_vec(Vec::<VReg>::with_capacity(22)) };
         for _ in 0..22 {
-            with alloc = alloc { hot_vals.push(func.alloc_vreg(VRegClass::Gpr64)); }
+            with alloc = alloc { hot_vals.0.push(func.alloc_vreg(VRegClass::Gpr64)); }
         }
 
         // Entry (weight 2): define 4-inst hash constant, 1-inst cheap constant, 6 entry/exit-only
@@ -5112,7 +5136,7 @@ mod tests {
             MOp::MovImm { dst: MReg::V(v_cheap), imm: CHEAP_IMM, wide: true },
             MInstFlags::REMATERIALIZABLE,
         );
-        for (k, &cv) in cold_vals.iter().enumerate() {
+        for (k, &cv) in cold_vals.as_slice().iter().enumerate() {
             let imm12 = u16::try_from((k + 1) * 16).expect("imm12");
             func.push_inst(
                 MOp::AddImm {
@@ -5126,7 +5150,7 @@ mod tests {
                 MInstFlags::NONE,
             );
         }
-        for (k, &hv) in hot_vals.iter().enumerate() {
+        for (k, &hv) in hot_vals.as_slice().iter().enumerate() {
             let imm12 = u16::try_from((k + 1) * 8).expect("imm12");
             func.push_inst(
                 MOp::AddImm {
@@ -5157,7 +5181,7 @@ mod tests {
         // Hot loop (weight 64): uses `v_hash` (4-inst), `v_cheap` (1-inst), and all 22 `hot_vals`.
         func.begin_block(b_loop);
         let mut cur = v_acc;
-        for &hv in hot_vals.iter() {
+        for &hv in hot_vals.as_slice().iter() {
             let next = func.alloc_vreg(VRegClass::Gpr64);
             func.push_inst(
                 MOp::AddReg {
@@ -5220,7 +5244,7 @@ mod tests {
         // Exit (weight 2): uses `cold_vals`.
         func.begin_block(b_exit);
         let mut exit_acc = v_acc;
-        for &cv in cold_vals.iter() {
+        for &cv in cold_vals.as_slice().iter() {
             let next = func.alloc_vreg(VRegClass::Gpr64);
             func.push_inst(
                 MOp::AddReg {
@@ -5401,20 +5425,20 @@ mod tests {
             let mut block_lin_range = with alloc = alloc { scratch_vec(Vec::<(u32, u32)>::with_capacity(n_blocks)) };
             let mut block_ord_pos = with alloc = alloc { scratch_vec(Vec::<u32>::with_capacity(n_blocks)) };
             for _ in 0..n_blocks {
-                with alloc = alloc { block_lin_range.push((0, 0)); }
-                with alloc = alloc { block_ord_pos.push(NONE_U32); }
+                with alloc = alloc { block_lin_range.0.push((0, 0)); }
+                with alloc = alloc { block_ord_pos.0.push(NONE_U32); }
             }
             let mut lin_to_orig = with alloc = alloc { scratch_vec(Vec::<u32>::with_capacity(func.ops.len())) };
             for (ord_pos, &blk) in func.block_order.iter().enumerate() {
                 let b = to_idx(blk.0);
-                slice_set(&mut block_ord_pos, b, u32_of(ord_pos).unwrap_or(NONE_U32));
+                slice_set(block_ord_pos.as_mut_slice(), b, u32_of(ord_pos).unwrap_or(NONE_U32));
                 let lin_s = u32_of(lin_to_orig.len()).expect("lin_s");
                 let (orig_s, orig_e) = slice_at(&func.block_insts, b, (0, 0));
                 for orig in to_idx(orig_s)..to_idx(orig_e) {
-                    with alloc = alloc { lin_to_orig.push(u32_of(orig).expect("orig")); }
+                    with alloc = alloc { lin_to_orig.0.push(u32_of(orig).expect("orig")); }
                 }
                 let lin_e = u32_of(lin_to_orig.len()).expect("lin_e");
-                slice_set(&mut block_lin_range, b, (lin_s, lin_e));
+                slice_set(block_lin_range.as_mut_slice(), b, (lin_s, lin_e));
             }
 
             // Collect upward uses & global defs identically to Phase 2.
@@ -5422,60 +5446,60 @@ mod tests {
             let mut use_stamp = with alloc = alloc { scratch_vec(Vec::<u32>::with_capacity(n_vregs)) };
             let mut vreg_to_global = with alloc = alloc { scratch_vec(Vec::<u32>::with_capacity(n_vregs)) };
             for _ in 0..n_vregs {
-                with alloc = alloc { def_stamp.push(0); }
-                with alloc = alloc { use_stamp.push(0); }
-                with alloc = alloc { vreg_to_global.push(NONE_U32); }
+                with alloc = alloc { def_stamp.0.push(0); }
+                with alloc = alloc { use_stamp.0.push(0); }
+                with alloc = alloc { vreg_to_global.0.push(NONE_U32); }
             }
             let mut global_to_vreg = guard_scratch(Vec::<u32>::new(), alloc);
             let mut upward_uses = guard_scratch(Vec::<(u32, u32)>::new(), alloc);
             for (ord_idx, &blk) in func.block_order.iter().enumerate() {
                 let b = to_idx(blk.0);
                 let stamp = u32_of(ord_idx + 1).expect("stamp");
-                let (ls, le) = slice_at(&block_lin_range, b, (0, 0));
+                let (ls, le) = slice_at(block_lin_range.as_slice(), b, (0, 0));
                 for p in to_idx(ls)..to_idx(le) {
-                    let orig = to_idx(slice_at(&lin_to_orig, p, 0));
+                    let orig = to_idx(slice_at(lin_to_orig.as_slice(), p, 0));
                     let op = &func.ops[orig];
                     visit_op_uses(op, &func.copy_pairs, |r| {
                         if let MReg::V(v) = r {
                             let vi = to_idx(v.0);
-                            if vi < n_vregs && def_stamp[vi] != stamp && use_stamp[vi] != stamp {
-                                use_stamp[vi] = stamp;
-                                let g = match vreg_to_global[vi] {
+                            if vi < n_vregs && def_stamp.as_slice()[vi] != stamp && use_stamp.as_slice()[vi] != stamp {
+                                use_stamp.as_mut_slice()[vi] = stamp;
+                                let g = match vreg_to_global.as_slice()[vi] {
                                     NONE_U32 => {
                                         let ng = u32_of(global_to_vreg.len()).expect("ng");
-                                        vreg_to_global[vi] = ng;
-                                        with alloc = alloc { global_to_vreg.push(v.0); }
+                                        vreg_to_global.as_mut_slice()[vi] = ng;
+                                        with alloc = alloc { global_to_vreg.0.push(v.0); }
                                         ng
                                     }
                                     existing => existing,
                                 };
-                                with alloc = alloc { upward_uses.push((g, blk.0)); }
+                                with alloc = alloc { upward_uses.0.push((g, blk.0)); }
                             }
                         }
                     });
                     visit_op_defs(op, &func.copy_pairs, |r| {
                         if let MReg::V(v) = r {
-                            def_stamp[to_idx(v.0)] = stamp;
+                            def_stamp.as_mut_slice()[to_idx(v.0)] = stamp;
                         }
                     });
                 }
             }
             let mut global_defs = guard_scratch(Vec::<(u32, u32)>::new(), alloc);
-            def_stamp.fill(0);
+            def_stamp.as_mut_slice().fill(0);
             for (ord_idx, &blk) in func.block_order.iter().enumerate() {
                 let b = to_idx(blk.0);
                 let stamp = u32_of(ord_idx + 1).expect("stamp");
-                let (ls, le) = slice_at(&block_lin_range, b, (0, 0));
+                let (ls, le) = slice_at(block_lin_range.as_slice(), b, (0, 0));
                 for p in to_idx(ls)..to_idx(le) {
-                    let orig = to_idx(slice_at(&lin_to_orig, p, 0));
+                    let orig = to_idx(slice_at(lin_to_orig.as_slice(), p, 0));
                     let op = &func.ops[orig];
                     visit_op_defs(op, &func.copy_pairs, |r| {
                         if let MReg::V(v) = r {
                             let vi = to_idx(v.0);
-                            let g = vreg_to_global[vi];
-                            if g != NONE_U32 && def_stamp[vi] != stamp {
-                                def_stamp[vi] = stamp;
-                                with alloc = alloc { global_defs.push((g, blk.0)); }
+                            let g = vreg_to_global.as_slice()[vi];
+                            if g != NONE_U32 && def_stamp.as_slice()[vi] != stamp {
+                                def_stamp.as_mut_slice()[vi] = stamp;
+                                with alloc = alloc { global_defs.0.push((g, blk.0)); }
                             }
                         }
                     });
@@ -5485,11 +5509,11 @@ mod tests {
             let mut block_is_hot = guard_scratch(Vec::<bool>::new(), alloc);
             if !block_weights.is_empty() {
                 for _ in 0..n_blocks {
-                    with alloc = alloc { block_is_hot.push(false); }
+                    with alloc = alloc { block_is_hot.0.push(false); }
                 }
                 for &blk in func.block_order.iter() {
                     if block_raw_weight(block_weights, blk) >= HOT_BLOCK_WEIGHT_MIN {
-                        block_is_hot[to_idx(blk.0)] = true;
+                        block_is_hot.as_mut_slice()[to_idx(blk.0)] = true;
                     }
                 }
             }
@@ -5504,11 +5528,11 @@ mod tests {
             let mut dense_live_in = empty_bits();
             let mut dense_live_out = empty_bits();
             if words_per_block > 0 {
-                for &(g, b_u32) in upward_uses.iter() {
-                    dense_bitset_set(&mut v_use, to_idx(b_u32) * words_per_block, g);
+                for &(g, b_u32) in upward_uses.as_slice().iter() {
+                    dense_bitset_set(v_use.as_mut_slice(), to_idx(b_u32) * words_per_block, g);
                 }
-                for &(g, b_u32) in global_defs.iter() {
-                    dense_bitset_set(&mut v_def, to_idx(b_u32) * words_per_block, g);
+                for &(g, b_u32) in global_defs.as_slice().iter() {
+                    dense_bitset_set(v_def.as_mut_slice(), to_idx(b_u32) * words_per_block, g);
                 }
                 // The oracle runs to its fixed point: a round that changes nothing ends it, and
                 // every other round grows a bit of `total_words` words of `in` and `out`.
@@ -5521,13 +5545,13 @@ mod tests {
                         for w in 0..words_per_block {
                             let mut new_out = 0u64;
                             for &succ in func.block_succs(blk) {
-                                new_out |= dense_live_in[to_idx(succ.0) * words_per_block + w];
+                                new_out |= dense_live_in.as_slice()[to_idx(succ.0) * words_per_block + w];
                             }
                             let idx = base + w;
-                            let new_in = v_use[idx] | (new_out & !v_def[idx]);
-                            if new_out != dense_live_out[idx] || new_in != dense_live_in[idx] {
-                                dense_live_out[idx] = new_out;
-                                dense_live_in[idx] = new_in;
+                            let new_in = v_use.as_slice()[idx] | (new_out & !v_def.as_slice()[idx]);
+                            if new_out != dense_live_out.as_slice()[idx] || new_in != dense_live_in.as_slice()[idx] {
+                                dense_live_out.as_mut_slice()[idx] = new_out;
+                                dense_live_in.as_mut_slice()[idx] = new_in;
                                 changed = true;
                             }
                         }
@@ -5545,21 +5569,21 @@ mod tests {
             let mut sparse_live_out = empty_bits();
             let sparse = compute_sparse_vreg_liveness_with(
                 func,
-                &block_lin_range,
-                &block_ord_pos,
+                block_lin_range.as_slice(),
+                block_ord_pos.as_slice(),
                 &func.block_order,
-                &block_is_hot,
-                &global_to_vreg,
-                &upward_uses,
-                &global_defs,
+                block_is_hot.as_slice(),
+                global_to_vreg.as_slice(),
+                upward_uses.as_slice(),
+                global_defs.as_slice(),
                 None,
                 alloc,
                 |g, b_u32, is_live_out| {
                     let base = to_idx(b_u32) * words_per_block;
                     if is_live_out {
-                        dense_bitset_set(&mut sparse_live_out, base, g);
+                        dense_bitset_set(sparse_live_out.as_mut_slice(), base, g);
                     } else {
-                        dense_bitset_set(&mut sparse_live_in, base, g);
+                        dense_bitset_set(sparse_live_in.as_mut_slice(), base, g);
                     }
                 },
             )
@@ -5577,8 +5601,8 @@ mod tests {
                     for &blk in func.block_order.iter() {
                         if block_raw_weight(block_weights, blk) >= HOT_BLOCK_WEIGHT_MIN {
                             let base = to_idx(blk.0) * words_per_block;
-                            if dense_bitset_test(&dense_live_in, base, g_u32)
-                                || dense_bitset_test(&dense_live_out, base, g_u32)
+                            if dense_bitset_test(dense_live_in.as_slice(), base, g_u32)
+                                || dense_bitset_test(dense_live_out.as_slice(), base, g_u32)
                             {
                                 dense_hot = true;
                                 break;
@@ -5586,9 +5610,9 @@ mod tests {
                         }
                     }
                     assert_eq!(
-                        sparse.vreg_crosses_hot[g], dense_hot,
+                        sparse.vreg_crosses_hot.as_slice()[g], dense_hot,
                         "{name}: vreg_crosses_hot mismatch for g={g} (v={})",
-                        global_to_vreg[g]
+                        global_to_vreg.as_slice()[g]
                     );
                 }
             }
@@ -5597,14 +5621,14 @@ mod tests {
             let mut dense_heads = with alloc = alloc { scratch_vec(Vec::<u32>::with_capacity(n_vregs)) };
             let mut sparse_heads = with alloc = alloc { scratch_vec(Vec::<u32>::with_capacity(n_vregs)) };
             for _ in 0..n_vregs {
-                with alloc = alloc { dense_heads.push(NONE_U32); }
-                with alloc = alloc { sparse_heads.push(NONE_U32); }
+                with alloc = alloc { dense_heads.0.push(NONE_U32); }
+                with alloc = alloc { sparse_heads.0.push(NONE_U32); }
             }
             let mut dense_nodes = guard_scratch(Vec::<RangeNode>::new(), alloc);
             let mut sparse_nodes = guard_scratch(Vec::<RangeNode>::new(), alloc);
             for &blk in func.block_order.iter().rev() {
                 let b = to_idx(blk.0);
-                let (ls, le) = slice_at(&block_lin_range, b, (0, 0));
+                let (ls, le) = slice_at(block_lin_range.as_slice(), b, (0, 0));
                 if ls >= le {
                     continue;
                 }
@@ -5612,14 +5636,14 @@ mod tests {
                 let blk_end_pt = (le - 1) * 2 + 1;
                 // Dense seeding
                 for w in 0..words_per_block {
-                    let mut bits = dense_live_out[b * words_per_block + w];
+                    let mut bits = dense_live_out.as_slice()[b * words_per_block + w];
                     while bits != 0 {
                         let tz = bits.trailing_zeros();
                         bits &= bits - 1;
                         let g_idx = (w << 6) + to_idx(tz);
-                        let v_u32 = global_to_vreg[g_idx];
+                        let v_u32 = global_to_vreg.as_slice()[g_idx];
                         range_list_add(
-                            &mut dense_heads[to_idx(v_u32)],
+                            &mut dense_heads.as_mut_slice()[to_idx(v_u32)],
                             &mut dense_nodes,
                             blk_start_pt,
                             blk_end_pt,
@@ -5627,11 +5651,11 @@ mod tests {
                     }
                 }
                 // Sparse seeding (`def_and_live_out` only)
-                let dlo_s = to_idx(slice_at(&sparse.def_lo_off, b, 0));
-                let dlo_e = to_idx(slice_at(&sparse.def_lo_off, b + 1, 0));
-                for &v_u32 in subslice(&sparse.def_lo_vregs, dlo_s, dlo_e) {
+                let dlo_s = to_idx(slice_at(sparse.def_lo_off.as_slice(), b, 0));
+                let dlo_e = to_idx(slice_at(sparse.def_lo_off.as_slice(), b + 1, 0));
+                for &v_u32 in subslice(sparse.def_lo_vregs.as_slice(), dlo_s, dlo_e) {
                     range_list_add(
-                        &mut sparse_heads[to_idx(v_u32)],
+                        &mut sparse_heads.as_mut_slice()[to_idx(v_u32)],
                         &mut sparse_nodes,
                         blk_start_pt,
                         blk_end_pt,
@@ -5641,20 +5665,20 @@ mod tests {
                 let mut p = to_idx(le);
                 while p > to_idx(ls) {
                     p -= 1;
-                    let orig = to_idx(lin_to_orig[p]);
+                    let orig = to_idx(lin_to_orig.as_slice()[p]);
                     let op = &func.ops[orig];
                     let use_pt = u32_of(p).expect("p") * 2;
                     let def_pt = use_pt + 1;
                     visit_op_defs(op, &func.copy_pairs, |r| {
                         if let MReg::V(v) = r {
                             range_list_shorten_def(
-                                &mut dense_heads[to_idx(v.0)],
+                                &mut dense_heads.as_mut_slice()[to_idx(v.0)],
                                 &mut dense_nodes,
                                 blk_start_pt,
                                 def_pt,
                             );
                             range_list_shorten_def(
-                                &mut sparse_heads[to_idx(v.0)],
+                                &mut sparse_heads.as_mut_slice()[to_idx(v.0)],
                                 &mut sparse_nodes,
                                 blk_start_pt,
                                 def_pt,
@@ -5664,13 +5688,13 @@ mod tests {
                     visit_op_uses(op, &func.copy_pairs, |r| {
                         if let MReg::V(v) = r {
                             range_list_add(
-                                &mut dense_heads[to_idx(v.0)],
+                                &mut dense_heads.as_mut_slice()[to_idx(v.0)],
                                 &mut dense_nodes,
                                 blk_start_pt,
                                 use_pt,
                             );
                             range_list_add(
-                                &mut sparse_heads[to_idx(v.0)],
+                                &mut sparse_heads.as_mut_slice()[to_idx(v.0)],
                                 &mut sparse_nodes,
                                 blk_start_pt,
                                 use_pt,
@@ -5681,26 +5705,26 @@ mod tests {
             }
             for vi in 0..n_vregs {
                 let mut dense_vec = guard_scratch(Vec::new(), alloc);
-                let mut cur = dense_heads[vi];
+                let mut cur = dense_heads.as_slice()[vi];
                 while cur != NONE_U32 {
-                    let n = dense_nodes[to_idx(cur)];
-                    with alloc = alloc { dense_vec.push((n.start, n.end)); }
+                    let n = dense_nodes.as_slice()[to_idx(cur)];
+                    with alloc = alloc { dense_vec.0.push((n.start, n.end)); }
                     cur = n.next;
                 }
-                let pt_slice = match vreg_to_global[vi] {
+                let pt_slice = match vreg_to_global.as_slice()[vi] {
                     NONE_U32 => &[],
                     g => {
                         let gi = to_idx(g);
-                        let ps = to_idx(slice_at(&sparse.pass_through_off, gi, 0));
-                        let pe = to_idx(slice_at(&sparse.pass_through_off, gi + 1, 0));
-                        subslice(&sparse.pass_through_ranges, ps, pe)
+                        let ps = to_idx(slice_at(sparse.pass_through_off.as_slice(), gi, 0));
+                        let pe = to_idx(slice_at(sparse.pass_through_off.as_slice(), gi + 1, 0));
+                        subslice(sparse.pass_through_ranges.as_slice(), ps, pe)
                     }
                 };
                 let mut sparse_vec = guard_scratch(Vec::<(u32, u32)>::new(), alloc);
-                let mut cur_a = sparse_heads[vi];
+                let mut cur_a = sparse_heads.as_slice()[vi];
                 let mut pt_idx = 0usize;
                 while cur_a != NONE_U32 || pt_idx < pt_slice.len() {
-                    let na = (cur_a != NONE_U32).then(|| sparse_nodes[to_idx(cur_a)]);
+                    let na = (cur_a != NONE_U32).then(|| sparse_nodes.as_slice()[to_idx(cur_a)]);
                     let nb = pt_slice.get(pt_idx).copied();
                     let (s, e) = match (na, nb) {
                         (Some(a), Some((bs, _be))) if a.start <= bs => {
@@ -5721,11 +5745,11 @@ mod tests {
                         }
                         (None, None) => break,
                     };
-                    if let Some(last) = sparse_vec.last_mut().filter(|last| s <= last.1.saturating_add(1))
+                    if let Some(last) = sparse_vec.as_mut_slice().last_mut().filter(|last| s <= last.1.saturating_add(1))
                     {
                         last.1 = last.1.max(e);
                     } else {
-                        with alloc = alloc { sparse_vec.push((s, e)); }
+                        with alloc = alloc { sparse_vec.0.push((s, e)); }
                     }
                 }
                 assert_eq!(sparse_vec.as_slice(), dense_vec.as_slice(), "{name}: live range mismatch for vreg {vi}");
@@ -6075,14 +6099,14 @@ mod tests {
             func.begin_block(b_detached);
             func.push_inst(MOp::B { target: b_b }, MInstFlags::TERMINATOR);
             func.end_block(b_detached);
-            assert_eq!(func.block_order.pop(), Some(b_detached));
+            with alloc = func.allocator() { assert_eq!(func.block_order.pop(), Some(b_detached)); }
 
             let weights = [2u32, 32, 32, 1, 1, 64];
             func.rebuild_cfg(alloc);
             assert_sparse_matches_dense_oracle("irreducible_and_detached", &func, &weights, alloc);
 
             // Restore `b_detached` in `block_order` so `mverify` accepts the full function for `allocate_mfunc`.
-            func.block_order.push(b_detached);
+            with alloc = func.allocator() { func.block_order.push(b_detached); }
             func.rebuild_cfg(alloc);
             assert_sparse_matches_dense_oracle("irreducible_all_in_order", &func, &weights, alloc);
             allocate_mfunc(
@@ -6395,12 +6419,12 @@ mod tests {
                     for dst in 0u8..4 {
                         let src = u8::try_from(code % 5).unwrap();
                         code /= 5;
-                        with alloc = pending.allocator() { pending.push((reg(dst), reg(src))); }
+                        with alloc = pending.allocator() { pending.0.push((reg(dst), reg(src))); }
                         expected[usize::from(dst)] = usize::from(src);
                     }
                     if padded {
                         for r in (5u8..=15).chain([19, 20]) {
-                            with alloc = pending.allocator() { pending.push((reg(r), reg(r))); }
+                            with alloc = pending.allocator() { pending.0.push((reg(r), reg(r))); }
                         }
                     }
                     lower_parallel_copy_locs(MInst(0), &mut pending, &mut workspace, 0, |d, s, _| {
@@ -6412,15 +6436,15 @@ mod tests {
                     assert!(pending.is_empty());
                 }
             }
-            with alloc = pending.allocator() { pending.push((reg(0), reg(1))); }
-            with alloc = pending.allocator() { pending.push((reg(1), reg(0))); }
+            with alloc = pending.allocator() { pending.0.push((reg(0), reg(1))); }
+            with alloc = pending.allocator() { pending.0.push((reg(1), reg(0))); }
             assert_eq!(
                 lower_parallel_copy_locs(MInst(1), &mut pending, &mut workspace, u64::MAX, |_, _, _| {
                     panic!("no scratch can be overwritten")
                 }),
                 Err(MRaError::SpillScratchExhausted { inst: MInst(1) }),
             );
-            pending.clear();
+            pending.0.clear();
         }
     }
 
@@ -6444,9 +6468,9 @@ mod tests {
             let mut values = [0u32; 20];
             for i in 0..swaps {
                 values[to_idx(i)] = i + 1;
-                with alloc = pending.allocator() { pending.push((slot(i), slot(i ^ 1))); }
+                with alloc = pending.allocator() { pending.0.push((slot(i), slot(i ^ 1))); }
             }
-            with alloc = pending.allocator() { pending.push((slot(swaps), slot(0))); }
+            with alloc = pending.allocator() { pending.0.push((slot(swaps), slot(0))); }
             lower_parallel_copy_locs(MInst(7), &mut pending, &mut workspace, 1 << 16, |d, s, _| {
                 values[index(d)] = values[index(s)];
                 Ok(())
@@ -6458,9 +6482,9 @@ mod tests {
             assert_eq!(values[to_idx(swaps)], 1);
         }
         for i in 0..17 {
-            with alloc = pending.allocator() { pending.push((slot(i), slot(i + 1))); }
+            with alloc = pending.allocator() { pending.0.push((slot(i), slot(i + 1))); }
         }
-        with alloc = pending.allocator() { pending.push((slot(0), slot(2))); }
+        with alloc = pending.allocator() { pending.0.push((slot(0), slot(2))); }
         assert_eq!(
             lower_parallel_copy_locs(MInst(8), &mut pending, &mut workspace, 0, |_, _, _| {
                 panic!("duplicate destination must fail before emission")
@@ -6482,19 +6506,19 @@ mod tests {
         let slot = CopyLoc::Spill { off: 8, size: MemSize::X64 };
         for padding in [0u8, 15] {
             let mut pending = guard_scratch(Vec::new(), alloc);
-            with alloc = pending.allocator() { pending.push((sp, x0)); }
-            with alloc = pending.allocator() { pending.push((x0, slot)); }
+            with alloc = pending.allocator() { pending.0.push((sp, x0)); }
+            with alloc = pending.allocator() { pending.0.push((x0, slot)); }
             // Exercise both scheduler paths with the same dependencies.
             for r in 1..=padding {
                 let reg = CopyLoc::Reg(PReg::Gpr(r));
-                with alloc = pending.allocator() { pending.push((reg, reg)); }
+                with alloc = pending.allocator() { pending.0.push((reg, reg)); }
             }
             let mut trace = guard_scratch(Vec::new(), alloc);
             lower_parallel_copy_locs(MInst(0), &mut pending, &mut workspace, 0, |dst, src, live| {
                 if src == slot {
                     assert_ne!(live & (1 << 16), 0, "saved X0 must survive the reload");
                 }
-                with alloc = alloc { trace.push((dst, src)); }
+                with alloc = alloc { trace.0.push((dst, src)); }
                 Ok(())
             }).unwrap();
             assert_eq!(trace.as_slice(), &[(tmp, x0), (x0, slot), (sp, tmp)]);

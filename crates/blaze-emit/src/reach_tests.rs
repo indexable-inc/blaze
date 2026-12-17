@@ -45,7 +45,7 @@ fn refused_short_only<A: Allocator + Clone>(name: &str, view: View<'_>, via: &[V
     let (far_len, short_len) = (far.bytes.len(), short.bytes.len());
     println!(
         "{name}: {far_len} bytes with islands, {short_len} short-only (refused), ratio {:.5}",
-        far_len as f64 / short_len as f64
+        f64::from(u32::try_from(far_len).unwrap()) / f64::from(u32::try_from(short_len).unwrap())
     );
     // Deterministic (rule 25).
     let (again, twice) = emit_with(view, via, Reach::Islands, far);
@@ -95,7 +95,7 @@ fn a_cond_branch_over_2_mib_runs_both_ways() {
     });
     let code = emitted(func.view(), &[]).unwrap_or_else(|e| panic!("{e}"));
     assert!(code.bytes.len() > 2 << 20, "the stretch is past 2 MiB: {} bytes", code.bytes.len());
-    assert_eq!(run_plain(&code, 0), FAR as u64, "not taken: the stretch runs");
+    assert_eq!(run_plain(&code, 0), u64::try_from(FAR).unwrap(), "not taken: the stretch runs");
     assert_eq!(run_plain(&code, 5), 0xfa7, "taken: 2 MiB forward through the veneer");
     refused_short_only("cbnz over 2 MiB", func.view(), &[], &code);
 }
@@ -127,8 +127,8 @@ fn a_far_back_edge_is_long_at_once() {
     });
     let code = emitted(func.view(), &[]).unwrap_or_else(|e| panic!("{e}"));
     assert!(code.bytes.len() > 1 << 20, "the loop's body is past 1 MiB: {} bytes", code.bytes.len());
-    assert_eq!(run_plain(&code, 1), BODY as u64, "once round");
-    assert_eq!(run_plain(&code, 3), 3 * BODY as u64, "three times round the far back edge");
+    assert_eq!(run_plain(&code, 1), u64::try_from(BODY).unwrap(), "once round");
+    assert_eq!(run_plain(&code, 3), 3 * u64::try_from(BODY).unwrap(), "three times round the far back edge");
     refused_short_only("a back edge over 1.4 MiB", func.view(), &[], &code);
 }
 
@@ -147,7 +147,7 @@ fn an_adr_of_far_data_goes_through_a_veneer() {
     });
     let code = emitted(func.view(), &[]).unwrap_or_else(|e| panic!("{e}"));
     let word = u64::from_le_bytes([9, 10, 11, 12, 13, 14, 15, 16]);
-    assert_eq!(run_plain(&code, 7), (7 + FAR as u64).wrapping_add(word), "the row's second word, 2 MiB on");
+    assert_eq!(run_plain(&code, 7), (7 + u64::try_from(FAR).unwrap()).wrapping_add(word), "the row's second word, 2 MiB on");
     refused_short_only("adr over 2 MiB", func.view(), &[], &code);
 }
 
@@ -172,7 +172,7 @@ fn a_large_row_is_reached_at_both_ends() {
         let row = b.data(&BIG, 3, &[]);
         let at = b.data_addr(row);
         let first = b.load(Ty::I64, Flags::NONE, at, 0, MemAttrs::default());
-        let last = b.load(Ty::I64, Flags::NONE, at, (BIG_LEN - 8) as i32, MemAttrs::default());
+        let last = b.load(Ty::I64, Flags::NONE, at, i32::try_from(BIG_LEN - 8).unwrap(), MemAttrs::default());
         let both = b.binary(Op::Xor, Flags::NONE, first, last);
         b.binary(Op::Add, Flags::NONE, both, v[0])
     });
@@ -196,11 +196,11 @@ fn a_switch_of_3000_cases_reaches_every_case() {
         let blocks: [_; CASES] = core::array::from_fn(|_| b.create_block(BlockKind::Normal));
         let default = b.create_block(BlockKind::Normal);
         let step = b.iconst(Ty::I64, 1);
-        let cases: [(u128, To<'_>); CASES] = core::array::from_fn(|i| (i as u128, (blocks[i], &[][..])));
+        let cases: [(u128, To<'_>); CASES] = core::array::from_fn(|i| (u128::try_from(i).unwrap(), (blocks[i], &[][..])));
         b.switch(v[0], (default, &[]), &cases);
         for (i, &block) in blocks.iter().enumerate() {
             b.begin(block);
-            let base = b.iconst(Ty::I64, i as u128 * 1000);
+            let base = b.iconst(Ty::I64, u128::try_from(i).unwrap() * 1000);
             let got = fill(b, base, step, EACH);
             b.ret(&[got]);
         }
@@ -210,7 +210,7 @@ fn a_switch_of_3000_cases_reaches_every_case() {
     let code = emitted(func.view(), &[]).unwrap_or_else(|e| panic!("{e}"));
     assert!(code.bytes.len() > 1 << 20, "the cases' blocks are past 1 MiB: {} bytes", code.bytes.len());
     for x in [0u64, 1, 1500, 2998, 2999] {
-        assert_eq!(run_plain(&code, x), x * 1000 + EACH as u64, "case {x}");
+        assert_eq!(run_plain(&code, x), x * 1000 + u64::try_from(EACH).unwrap(), "case {x}");
     }
     assert_eq!(run_plain(&code, 3000), 0xdead, "past the last case: the default");
     refused_short_only("a switch of 3,000 cases", func.view(), &[], &code);
@@ -225,9 +225,9 @@ fn a_1_mib_frame_is_written_at_both_ends() {
         let at = b.slot_addr(slot);
         let thousand = b.iconst(Ty::I64, 1000);
         b.store(Flags::NONE, v[0], at, 0, MemAttrs::default());
-        b.store(Flags::NONE, thousand, at, (SIZE - 8) as i32, MemAttrs::default());
+        b.store(Flags::NONE, thousand, at, i32::try_from(SIZE - 8).unwrap(), MemAttrs::default());
         let first = b.load(Ty::I64, Flags::NONE, at, 0, MemAttrs::default());
-        let last = b.load(Ty::I64, Flags::NONE, at, (SIZE - 8) as i32, MemAttrs::default());
+        let last = b.load(Ty::I64, Flags::NONE, at, i32::try_from(SIZE - 8).unwrap(), MemAttrs::default());
         b.binary(Op::Add, Flags::NONE, first, last)
     });
     let code = emitted(func.view(), &[]).unwrap_or_else(|e| panic!("{e}"));
@@ -246,7 +246,7 @@ fn sixty_four_unrolled_checks_reach_their_shared_failure() {
         let step = b.iconst(Ty::I64, 1);
         let mut acc = b.iconst(Ty::I64, 0);
         for (i, &block) in next.iter().enumerate() {
-            let bad = b.iconst(Ty::I64, 1000 + i as u128);
+            let bad = b.iconst(Ty::I64, 1000 + u128::try_from(i).unwrap());
             let failed = b.icmp(IntCond::Eq, v[0], bad);
             b.br(Flags::NONE, failed, (fail, &[]), (block, &[]));
             b.begin(block);
@@ -258,7 +258,7 @@ fn sixty_four_unrolled_checks_reach_their_shared_failure() {
     });
     let code = emitted(func.view(), &[]).unwrap_or_else(|e| panic!("{e}"));
     assert!(code.bytes.len() > 2 << 20, "the checks span past 2 MiB: {} bytes", code.bytes.len());
-    assert_eq!(run_plain(&code, 0), (CHECKS * EACH) as u64, "every check passes");
+    assert_eq!(run_plain(&code, 0), u64::try_from(CHECKS * EACH).unwrap(), "every check passes");
     for x in [1000u64, 1001, 1031, 1062, 1063] {
         assert_eq!(run_plain(&code, x), 0xdead, "check {} fails", x - 1000);
     }
@@ -284,10 +284,10 @@ fn a_far_literal_word_is_copied_into_an_island() {
     assert_eq!(code.fixups.len(), 2, "the pool's word and the island's copy: {:?}", &code.fixups[..]);
     assert!(code.fixups.iter().all(|it| it.place == 0), "both name the one callee");
     let got = on_big_stack(|| {
-        let exec = run::place(&code, |_| plus_three as usize as u64);
+        let exec = run::place(&code, |_| crate::tests::addr_u64(plus_three as *const ()));
         run::call(&exec, [10, 0, 0, 0])
     });
-    assert_eq!(got, 13 + FAR as u64, "the call through the copied word");
+    assert_eq!(got, 13 + u64::try_from(FAR).unwrap(), "the call through the copied word");
     refused_short_only("a literal word 2 MiB on", func.view(), &[Via::Address], &code);
 }
 
@@ -319,13 +319,13 @@ fn a_far_routine_word_is_copied_into_an_island() {
             &code,
             |_| unreachable!("no literal word"),
             |to| match to {
-                RelocTo::Routine(Routine::Memset) => memset as usize as u64,
+                RelocTo::Routine(Routine::Memset) => crate::tests::addr_u64(memset as *const ()),
                 other => panic!("an unexpected relocation {other:?}"),
             },
         );
         run::call(&exec, [8, 0, 0, 0])
     });
-    assert_eq!(got, (8 + FAR as u64).wrapping_add(0x5a5a_5a5a_5a5a_5a5a), "memset through the copied word");
+    assert_eq!(got, (8 + u64::try_from(FAR).unwrap()).wrapping_add(0x5a5a_5a5a_5a5a_5a5a), "memset through the copied word");
     refused_short_only("a routine word 2 MiB on", func.view(), &[], &code);
 }
 
@@ -351,11 +351,11 @@ fn a_small_function_is_byte_equal() {
         one(&[Ty::I64], Ty::I64, |b, v| {
             let blocks: [_; 8] = core::array::from_fn(|_| b.create_block(BlockKind::Normal));
             let default = b.create_block(BlockKind::Normal);
-            let cases: [(u128, To<'_>); 8] = core::array::from_fn(|i| (i as u128 * 5000, (blocks[i], &[][..])));
+            let cases: [(u128, To<'_>); 8] = core::array::from_fn(|i| (u128::try_from(i).unwrap() * 5000, (blocks[i], &[][..])));
             b.switch(v[0], (default, &[]), &cases);
             for (i, &block) in blocks.iter().enumerate() {
                 b.begin(block);
-                let got = b.iconst(Ty::I64, i as u128);
+                let got = b.iconst(Ty::I64, u128::try_from(i).unwrap());
                 b.ret(&[got]);
             }
             b.begin(default);

@@ -33,9 +33,9 @@ use crate::{
 /// The 64 bytes of the aligned row: `0..64`.
 const ROW: [u8; 64] = {
     let mut row = [0u8; 64];
-    let mut i = 0;
+    let mut i = 0usize;
     while i < 64 {
-        row[i] = i as u8;
+        row[i] = i.to_le_bytes()[0];
         i += 1;
     }
     row
@@ -79,11 +79,12 @@ fn an_align_64_row_runs_on_64() {
     // remains live until after the row comparison.
     let get = unsafe { exec.as_fn::<extern "C" fn(u64) -> *const u8>() };
     let row = get(0);
-    let at = row as usize as u64;
+    let at = crate::tests::addr_u64(row);
     assert_eq!(at % 64, 0, "the row at {at:#x}");
     let offset = at.checked_sub(exec.code_address()).expect("row starts inside the code");
     assert_eq!(offset % 64, 0, "a multiple of 64 from the code's first byte");
-    assert!(offset.checked_add(ROW.len() as u64).is_some_and(|end| end <= code.bytes.len() as u64));
+    let code_len = u64::try_from(code.bytes.len()).unwrap();
+    assert!(offset.checked_add(u64::try_from(ROW.len()).unwrap()).is_some_and(|end| end <= code_len));
     // SAFETY: the full row was checked inside the initialized, immutable RX mapping.
     // Use the returned pointer directly, without reconstructing it from its address.
     let bytes = unsafe { core::slice::from_raw_parts(row, ROW.len()) };
@@ -108,7 +109,7 @@ fn record_bytes<'a>(
 /// The offset of `ROW` in `code`, which holds it once.
 fn row_in(code: &[u8]) -> u64 {
     let at = code.windows(64).position(|w| w == ROW).expect("the row is in the code");
-    at as u64
+    u64::try_from(at).unwrap()
 }
 
 struct NoWords;
@@ -134,17 +135,16 @@ fn the_record_asks_its_alignment_and_lay_out_gives_it() {
     assert_eq!(view.code_align(), 6, "the record asks 64 of its code's placement");
     let offset = row_in(view.code());
     assert_eq!(offset % 64, 0, "the row at code offset {offset}");
-    let mut code = with alloc = alloc { CapVec::from_elem(0u8, view.code().len()) };
-    let mut relro = with alloc = alloc { CapVec::from_elem(0u8, view.relro().len()) };
+    let mut code = with alloc = alloc { crate::scratch_vec(CapVec::from_elem(0u8, view.code().len())) };
+    let mut relro = with alloc = alloc { crate::scratch_vec(CapVec::from_elem(0u8, view.relro().len())) };
     // Placing at 0x10010 (16-aligned, not 64-aligned) must be refused when `code_align == 6`.
-    assert!(place(&view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).is_err());
-    place(&view, Symbol([2; 32]), At { code: 0x10040, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).expect("64-aligned placement succeeds");
+    assert!(place(&view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, code.as_mut_slice(), relro.as_mut_slice()).is_err());
+    place(&view, Symbol([2; 32]), At { code: 0x10040, relro: 0x20000 }, &mut NoWords, code.as_mut_slice(), relro.as_mut_slice()).expect("64-aligned placement succeeds");
     // The control: forced to code_align=4 accepts 16-aligned address and lands the row off 64.
     let forced_bytes = record_bytes(func.view(), Some(4), alloc);
     let forced_view = read(forced_bytes.as_slice()).expect("reads");
-    place(&forced_view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, &mut code, &mut relro).expect("16-aligned accepted under control");
+    place(&forced_view, Symbol([2; 32]), At { code: 0x10010, relro: 0x20000 }, &mut NoWords, code.as_mut_slice(), relro.as_mut_slice()).expect("16-aligned accepted under control");
     assert_ne!((0x10010 + offset) % 64, 0, "control lands off 64");
-    with alloc = alloc { code.free(); relro.free(); }
 }
 
 /// A 64-aligned row holding an address goes to the relro part, which then asks 64.

@@ -1422,7 +1422,7 @@ fn analyze_indexed_ops(
     is_loop: bool,
     target: FacileTarget,
 ) -> FacileCostVector {
-    BrandedAlloc::scope(*func.copy_pairs.allocator(), |alloc| {
+    BrandedAlloc::scope(func.allocator(), |alloc| {
         analyze_graph(func, inst_indices, is_loop, target, alloc)
     }).unwrap_or(FacileCostVector {
         // Reserve saturated costs for an inconsistent internal graph. The

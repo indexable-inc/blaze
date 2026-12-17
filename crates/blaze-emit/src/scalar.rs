@@ -1,6 +1,8 @@
 //! Shared scalar conversions and bounds-checked table access for the emitters.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, cap};
+
+use crate::{ScratchVecGuard, scratch_vec};
 
 pub(crate) use blaze_cfg_layout::scalar::{
     at, at_bool, at_u8, at_u32, at_usize, ceil_usize, has_flag, set_at, set_flag, to_idx, trunc_u32,
@@ -46,12 +48,9 @@ pub(crate) fn u8_of(v: u32) -> Option<u8> {
     u8::try_from(v).ok()
 }
 
-pub(crate) fn vec_filled<'a, T: Copy>(len: usize, val: T, alloc: Alloc<'a>) -> Vec<T, Alloc<'a>> {
-    let mut v = Vec::with_capacity_in(len, alloc);
-    for _ in 0..len {
-        v.push(val);
-    }
-    v
+pub(crate) fn vec_filled<'a, T: Copy>(len: usize, val: T) -> ScratchVecGuard<'a, T>
+using alloc: Alloc<'a> {
+    scratch_vec(cap::Vec::from_elem(val, len))
 }
 
 #[inline]

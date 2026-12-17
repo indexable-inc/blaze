@@ -124,7 +124,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             return Ok(());
         }
         let too_far = EmitError::TooLarge { what: "the stack-probe tail past a `b`'s reach (128 MiB)" };
-        if self.code.len() % 4 != 0 {
+        if self.out.bytes.len() % 4 != 0 {
             return Err(EmitError::Record { why: "the instructions do not end on a whole word before the stack-probe tail" });
         }
         let tail = self.here();

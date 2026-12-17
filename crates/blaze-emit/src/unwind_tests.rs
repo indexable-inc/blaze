@@ -57,7 +57,7 @@ fn with_cleanup() -> Func<Global> {
 }
 
 fn inst(code: &[u8], at: u32) -> u32 {
-    let a = at as usize;
+    let a = usize::try_from(at).unwrap();
     u32::from_le_bytes([code[a], code[a + 1], code[a + 2], code[a + 3]])
 }
 
@@ -78,7 +78,7 @@ fn an_invoke_gets_a_cleanup_row_and_a_call_in_the_cleanup_none() {
     let rows = view.unwind().expect("the rows are well formed");
     assert_eq!(rows.frame(), Some(Frame::PLAIN));
     let code = view.code();
-    let blrs = (0..code.len() as u32 / 4).filter(|&i| inst(code, 4 * i) == BLR_X16).count();
+    let blrs = (0..u32::try_from(code.len() / 4).unwrap()).filter(|&i| inst(code, 4 * i) == BLR_X16).count();
     assert_eq!(blrs, 4, "plain, may_panic, dropper, _Unwind_Resume");
     assert_eq!(rows.rows(), 3, "plain's, may_panic's and _Unwind_Resume's");
     let (first, second, third) = (rows.row(0), rows.row(1), rows.row(2));
@@ -88,7 +88,7 @@ fn an_invoke_gets_a_cleanup_row_and_a_call_in_the_cleanup_none() {
     assert_eq!(inst(code, second.start), BLR_X16);
     // `_Unwind_Resume`'s `blr`, the last, continues though it is in the cleanup: phase 2 asks
     // this frame of it, and with no row the process aborts ("_Unwind_Resume() can't return").
-    let last = (0..code.len() as u32 / 4).rev().find(|&i| inst(code, 4 * i) == BLR_X16).unwrap();
+    let last = (0..u32::try_from(code.len() / 4).unwrap()).rev().find(|&i| inst(code, 4 * i) == BLR_X16).unwrap();
     assert_eq!((third.action, third.landing, third.len, third.start), (Action::Continue, 0, 4, 4 * last), "resume's row");
     // `sp` put back from `x29` first (pass/stack.rs: an `invoke` with stacked arguments lands
     // with `sp` lowered): `sub x16, x29, #hi, lsl #12; sub x16, x16, #lo; mov sp, x16`.
@@ -98,7 +98,7 @@ fn an_invoke_gets_a_cleanup_row_and_a_call_in_the_cleanup_none() {
     // Then `str x0, [sp, #imm]`: the exception pointer to the landing block's parameter cell.
     assert_eq!(inst(code, second.landing + 12) & 0xffc0_03ff, 0xf900_03e0, "the landing's fourth instruction");
     // The dropper's `blr`, inside the cleanup, has no row: an unwind out of it ends the program.
-    let in_cleanup = (second.landing / 4..code.len() as u32 / 4).find(|&i| inst(code, 4 * i) == BLR_X16).unwrap();
+    let in_cleanup = (second.landing / 4..u32::try_from(code.len() / 4).unwrap()).find(|&i| inst(code, 4 * i) == BLR_X16).unwrap();
     assert_ne!(in_cleanup, last, "the dropper's call is before resume's");
     assert!((0..rows.rows()).all(|i| rows.row(i).start != 4 * in_cleanup));
     println!("unwind rows: {} rows (continue, cleanup, continue) for {blrs} calls; the landing stores x0 first", rows.rows());

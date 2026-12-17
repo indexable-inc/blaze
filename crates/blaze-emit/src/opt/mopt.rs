@@ -239,7 +239,7 @@ pub fn optimize_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> MOptStats {
     compact_nops(func, alloc);
 
     // Pass 1m:
-    // - SSA: global cross-block pure `Mov { wide: true }` copy elimination (folds `u32 as usize`
+    // - SSA: global cross-block pure `Mov { wide: true }` copy elimination (folds `u32` to `usize`
     //   copies upgraded by `peephole_known_zero_upper32` across all basic blocks).
     // - Post-RA: cross-block known-`MovImm` elision over CFG predecessors.
     if func.is_ssa {
@@ -485,7 +485,7 @@ fn compute_vreg_counts<'a>(func: &MFunc<'_>, alloc: Alloc<'a>, role: VRegRole) -
     }
     let mut counts = with alloc = alloc { scratch_vec(Vec::from_elem(0u32, func.vreg_class().len())) };
     for op in func.ops.iter() {
-        inc_op_vreg_counts(op, &func.copy_pairs, &mut counts, role);
+        inc_op_vreg_counts(op, &func.copy_pairs, counts.as_mut_slice(), role);
     }
     counts
 }
@@ -934,7 +934,7 @@ fn nzcv_live_out<'a>(func: &mut MFunc<'_>, alloc: Alloc<'a>) -> ScratchVecGuard<
         for i in func.block_inst_range(blk) {
             let op = op_at(func, i);
             if op.reads_flags() {
-                with alloc = alloc { pending.push(blk); }
+                with alloc = alloc { pending.0.push(blk); }
                 break;
             }
             if op.writes_flags() {
@@ -953,20 +953,20 @@ fn nzcv_live_out<'a>(func: &mut MFunc<'_>, alloc: Alloc<'a>) -> ScratchVecGuard<
         func.rebuild_cfg(alloc);
     }
     let mut live = with alloc = alloc { scratch_vec(Vec::from_elem(false, n)) };
-    while let Some(blk) = pending.pop() {
+    while let Some(blk) = pending.0.pop() {
         for &pred in func.block_preds(blk) {
             let p = to_idx(pred.0);
-            if at(&live, p, true) {
+            if at(live.as_slice(), p, true) {
                 continue;
             }
-            set(&mut live, p, true);
+            set(live.as_mut_slice(), p, true);
             // A tail call after a conditional exit only clobbers the untaken path.
             let killed = func.block_inst_range(pred)
                 .map(|i| op_at(func, i))
                 .take_while(|op| !op.is_conditional_branch())
                 .any(|op| op.writes_flags());
             if !killed {
-                with alloc = alloc { pending.push(pred); }
+                with alloc = alloc { pending.0.push(pred); }
             }
         }
     }
@@ -1098,12 +1098,12 @@ fn cse_global_multi_inst_mov_imm<'a>(
     let mut block_pos = with alloc = alloc { scratch_vec(Vec::from_elem(u32::MAX, num_blocks)) };
     let mut in_loop = with alloc = alloc { scratch_vec(Vec::with_capacity(num_blocks)) };
     for b in 0..num_blocks {
-        with alloc = alloc { in_loop.push(func.block_align16.get(b).copied().unwrap_or(false)); }
+        with alloc = alloc { in_loop.0.push(func.block_align16.get(b).copied().unwrap_or(false)); }
     }
     for (ord_pos, &blk) in func.block_order.iter().enumerate() {
         let bi = to_idx(blk.0);
         if bi < num_blocks {
-            set(&mut block_pos, bi, u32_of(ord_pos).unwrap_or(u32::MAX));
+            set(block_pos.as_mut_slice(), bi, u32_of(ord_pos).unwrap_or(u32::MAX));
         }
     }
     // A position lies in a loop interval iff an edge at or after that
@@ -1118,13 +1118,13 @@ fn cse_global_multi_inst_mov_imm<'a>(
             if target == entry_blk {
                 return;
             }
-            let pos = at(&block_pos, to_idx(target.0), u32::MAX);
+            let pos = at(block_pos.as_slice(), to_idx(target.0), u32::MAX);
             if pos != u32::MAX && to_idx(pos) <= ord_pos {
                 earliest_header = earliest_header.min(to_idx(pos));
             }
         }
         if earliest_header <= ord_pos {
-            set(&mut in_loop, to_idx(blk.0), true);
+            set(in_loop.as_mut_slice(), to_idx(blk.0), true);
         }
     }
 
@@ -1134,10 +1134,10 @@ fn cse_global_multi_inst_mov_imm<'a>(
     // Count multi-instruction `MovImm` candidates in deterministic encounter order (no HashMap).
     let mut table = [GlobalImmEntry::EMPTY; GLOBAL_IMM_TABLE_CAP];
     for &blk in func.block_order.iter() {
-        let blk_in_loop = at(&in_loop, to_idx(blk.0), false);
+        let blk_in_loop = at(in_loop.as_slice(), to_idx(blk.0), false);
         let (start, end) = block_range(func, blk);
         for i in start..end {
-            let Some((_, imm, wide)) = global_imm_candidate(func, i, &def_counts, &use_counts) else {
+            let Some((_, imm, wide)) = global_imm_candidate(func, i, def_counts.as_slice(), use_counts.as_slice()) else {
                 continue;
             };
             // One logical immediate or at most four 16-bit move-wide chunks.
@@ -1235,13 +1235,13 @@ fn cse_global_multi_inst_mov_imm<'a>(
         };
         let (start, end) = block_range(func, blk);
         for i in start..end {
-            let Some((vi, imm_norm, wide)) = global_imm_candidate(func, i, &def_counts, &use_counts)
+            let Some((vi, imm_norm, wide)) = global_imm_candidate(func, i, def_counts.as_slice(), use_counts.as_slice())
             else {
                 continue;
             };
             for &(s_imm, s_wide, hoisted_v) in selected_info.iter().take(n_selected) {
                 if s_imm == imm_norm && s_wide == wide {
-                    set(&mut remap, vi, hoisted_v.0);
+                    set(remap.as_mut_slice(), vi, hoisted_v.0);
                     mark_deleted(func, i);
                     stats.peepholes = stats.peepholes.saturating_add(1);
                     break;
@@ -1278,7 +1278,7 @@ fn cse_global_multi_inst_mov_imm<'a>(
         }
     }
 
-    rewrite_vreg_uses(func, &remap);
+    rewrite_vreg_uses(func, remap.as_slice());
 }
 
 /// Pass 0b (SSA only): globally elides unpinned, noteless `Mov { dst: V(d), src: V(s), wide: false }`
@@ -1339,8 +1339,8 @@ fn elide_ssa_moves<'a>(
     let def_counts = compute_vreg_counts(func, alloc, VRegRole::Def);
     let mut eligible = with alloc = alloc { scratch_vec(Vec::from_elem(true, n_vregs)) };
     match kind {
-        CopyKind::Narrow32 => mark_narrow_move_eligibility(func, &mut eligible),
-        CopyKind::Wide => exclude_phi_destinations(func, &mut eligible),
+        CopyKind::Narrow32 => mark_narrow_move_eligibility(func, eligible.as_mut_slice()),
+        CopyKind::Wide => exclude_phi_destinations(func, eligible.as_mut_slice()),
     }
     let want_wide = kind == CopyKind::Wide;
 
@@ -1359,26 +1359,26 @@ fn elide_ssa_moves<'a>(
         let di = to_idx(d.0);
         let si = to_idx(s.0);
         // Narrow checks only the destination's uses. Wide excludes phi nodes on both ends.
-        if !single_def_gpr(func, &def_counts, di)
-            || !single_def_gpr(func, &def_counts, si)
-            || !at(&eligible, di, false)
-            || (wide && !at(&eligible, si, false))
+        if !single_def_gpr(func, def_counts.as_slice(), di)
+            || !single_def_gpr(func, def_counts.as_slice(), si)
+            || !at(eligible.as_slice(), di, false)
+            || (wide && !at(eligible.as_slice(), si, false))
         {
             continue;
         }
-        let root = find_root_vreg(&mut remap, s);
+        let root = find_root_vreg(remap.as_mut_slice(), s);
         if root == d {
             continue;
         }
-        set(&mut remap, di, root.0);
+        set(remap.as_mut_slice(), di, root.0);
         mark_deleted(func, i);
         stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
         elided_any = true;
     }
 
     if elided_any {
-        flatten_vreg_remap(&mut remap);
-        rewrite_vreg_uses(func, &remap);
+        flatten_vreg_remap(remap.as_mut_slice());
+        rewrite_vreg_uses(func, remap.as_slice());
     }
 }
 
@@ -1458,7 +1458,7 @@ impl<'a> ZeroUpper32<'a> {
         self.phys_mask = 0;
         let next = self.cur_gen.wrapping_add(1);
         if next == 0 {
-            for slot in self.vreg_gen.iter_mut() {
+            for slot in self.vreg_gen.as_mut_slice().iter_mut() {
                 *slot = 0;
             }
             self.cur_gen = 1;
@@ -1470,7 +1470,7 @@ impl<'a> ZeroUpper32<'a> {
     #[inline]
     fn is_zero_hi(&self, reg: MReg) -> bool {
         match reg {
-            MReg::V(v) => self.vreg_gen.get(to_idx(v.0)).copied().unwrap_or(0) == self.cur_gen,
+            MReg::V(v) => self.vreg_gen.as_slice().get(to_idx(v.0)).copied().unwrap_or(0) == self.cur_gen,
             MReg::P(_) => reg == MReg::XZR || self.phys_mask & gpr_bit(reg) != 0,
         }
     }
@@ -1479,7 +1479,7 @@ impl<'a> ZeroUpper32<'a> {
     fn update(&mut self, reg: MReg, zero_hi: bool) {
         match reg {
             MReg::V(v) => {
-                if let Some(slot) = self.vreg_gen.get_mut(to_idx(v.0)) {
+                if let Some(slot) = self.vreg_gen.as_mut_slice().get_mut(to_idx(v.0)) {
                     *slot = if zero_hi { self.cur_gen } else { 0 };
                 }
             }
@@ -1515,7 +1515,7 @@ fn mopt_peepholes_and_cse<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mu
         };
         let live_out_mask = live_out_gprs
             .as_ref()
-            .and_then(|v| v.get(to_idx(blk.0)).copied());
+            .and_then(|v| v.as_slice().get(to_idx(blk.0)).copied());
 
         // 1a. Full-width self-move removal (scalar FMOV clears upper SIMD lanes) +
         //     known-zero-upper-32 tracking & redundant `mov wR, wR` elimination (pre- & post-RA).
@@ -1525,64 +1525,64 @@ fn mopt_peepholes_and_cse<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mu
             }
             let op_i = op_at(func, i);
             if super::mra::is_redundant_self_move(op_i) {
-                dec_op_vreg_uses(&op_i, &func.copy_pairs, &mut vreg_uses);
+                dec_op_vreg_uses(&op_i, &func.copy_pairs, vreg_uses.as_mut_slice());
                 mark_deleted(func, i);
                 stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
             }
         }
-        peephole_known_zero_upper32(func, start, end, &mut zero_hi, &mut vreg_uses, stats);
+        peephole_known_zero_upper32(func, start, end, &mut zero_hi, vreg_uses.as_mut_slice(), stats);
 
         // 1b. Intra-MBB `MovImm` CSE (reuses an unmodified register holding `(imm, wide)`).
-        peephole_mov_imm_cse(func, start, end, &mut vreg_uses, stats);
+        peephole_mov_imm_cse(func, start, end, vreg_uses.as_mut_slice(), stats);
 
         // 1c. Local wide (`Mov { wide: true }`/`MovSp`) and narrow-32 (`Mov { wide: false }` into
         //     32-bit-only consumers) copy propagation (<= 24 insts) and dead-`Mov` removal.
         let copy_before_peep = stats.peepholes;
         let copy_before_mov = stats.movs_eliminated;
-        peephole_local_copy_prop(func, start, end, &mut vreg_uses, stats);
+        peephole_local_copy_prop(func, start, end, vreg_uses.as_mut_slice(), stats);
         if stats.peepholes != copy_before_peep || stats.movs_eliminated != copy_before_mov {
             // Re-sweep known-zero-upper-32 & post-RA dead `mov wR, wR` to catch any narrow
             // truncation newly exposed by copy propagation.
-            peephole_known_zero_upper32(func, start, end, &mut zero_hi, &mut vreg_uses, stats);
+            peephole_known_zero_upper32(func, start, end, &mut zero_hi, vreg_uses.as_mut_slice(), stats);
         }
 
         // 1c-2. SSA `cset` (`Csinc(Xzr, Xzr)`) + `AddReg` -> `Csinc(other, other)` (`cinc`).
-        peephole_fuse_cset_add(func, start, end, &mut vreg_uses, stats);
+        peephole_fuse_cset_add(func, start, end, vreg_uses.as_mut_slice(), stats);
 
         // Local consumer checks can only justify changing NZCV if it cannot escape.
-        let flags_local = !at(&flags_out, to_idx(blk.0), false);
-        peephole_commute_sub1_csinc(func, start, end, flags_local, &mut vreg_uses, stats);
+        let flags_local = !at(flags_out.as_slice(), to_idx(blk.0), false);
+        peephole_commute_sub1_csinc(func, start, end, flags_local, vreg_uses.as_mut_slice(), stats);
 
         // 1e. `SubImm` + `CmpImm` fusion (ONLY when `dst != rn`!).
-        peephole_sink_sub_into_cmp(func, start, end, &mut vreg_uses, stats);
+        peephole_sink_sub_into_cmp(func, start, end, vreg_uses.as_mut_slice(), stats);
 
         // 1f. Flag fusion (`AddImm`/`SubImm`/`AddReg`/`SubReg` + `CmpImm(rn, 0)`, N/Z-only).
         if flags_local {
-            peephole_fuse_addsub_cmp_zero(func, start, end, &mut vreg_uses, stats);
+            peephole_fuse_addsub_cmp_zero(func, start, end, vreg_uses.as_mut_slice(), stats);
         }
 
         // 1g. `Ubfm` LSR + `Ubfm` UBFX fusion (`sh + lsb + w <= width`).
-        peephole_fuse_lsr_ubfx(func, start, end, &mut vreg_uses, stats);
+        peephole_fuse_lsr_ubfx(func, start, end, vreg_uses.as_mut_slice(), stats);
 
         // 1h. Single-use `Ubfm`/`Sbfm` shift-into-ALU/`Mvn` fusion (`AddReg`/`SubReg`/`LogicalReg`/`Mvn`),
         //     including zero-upper-32 narrow `LSR` into 64-bit ALU.
         peephole_fuse_shift_into_alu(
-            func, start, end, &zero_hi, &vreg_defs, live_out_mask, &mut vreg_uses, stats,
+            func, start, end, &zero_hi, vreg_defs.as_slice(), live_out_mask, vreg_uses.as_mut_slice(), stats,
         );
 
         // 1h-2. Single-use `uxtb`/`uxth`/`uxtw` (`Ubfm` or `And #0xff/#0xffff`) + 64-bit `AddReg`/`SubReg`
         //       -> `AddExt`/`SubExt` (`add/sub xD, xN, wM, uxtb/uxth/uxtw`).
-        peephole_fuse_uxt_into_addsub(func, start, end, live_out_mask, &mut vreg_uses, stats);
+        peephole_fuse_uxt_into_addsub(func, start, end, live_out_mask, vreg_uses.as_mut_slice(), stats);
 
         // 1i. SSA `neg` (optional shift) + `AddReg` -> `SubReg` fusion.
-        peephole_fuse_neg_add(func, start, end, flags_local, &mut vreg_uses, stats);
+        peephole_fuse_neg_add(func, start, end, flags_local, vreg_uses.as_mut_slice(), stats);
         if flags_local {
             // 1j. CMP + B.cond -> CBZ/CBNZ removes the flag definition.
-            peephole_fuse_cmp_zero_branch(func, start, end, &mut vreg_uses, stats);
+            peephole_fuse_cmp_zero_branch(func, start, end, vreg_uses.as_mut_slice(), stats);
         }
 
         // 1k. `MovImm(0|1) + Csel` -> `Csel(..., Xzr)` / `Csinc(..., Xzr)`.
-        peephole_fold_const_csel(func, start, end, live_out_mask, &mut vreg_uses, stats);
+        peephole_fold_const_csel(func, start, end, live_out_mask, vreg_uses.as_mut_slice(), stats);
 
         // 1l. Post-RA liveness-backed constant-copy propagation, backward single-def copy folding,
         //     and redundant `uxtb`/`uxth` before `strb`/`strh` elimination.
@@ -1660,8 +1660,8 @@ fn mopt_post_load_forward_cleanup<'a>(
         let Some((_, start, end)) = ordered_block_range(func, bi) else {
             continue;
         };
-        peephole_known_zero_upper32(func, start, end, &mut zero_hi, &mut vreg_uses, stats);
-        peephole_local_copy_prop(func, start, end, &mut vreg_uses, stats);
+        peephole_known_zero_upper32(func, start, end, &mut zero_hi, vreg_uses.as_mut_slice(), stats);
+        peephole_local_copy_prop(func, start, end, vreg_uses.as_mut_slice(), stats);
         peephole_dead_narrow32_mov_post_ra(func, start, end, stats);
     }
 }
@@ -2773,20 +2773,20 @@ fn compute_post_ra_live_out_gprs<'a>(
             let b = to_idx(blk.0);
             let mut out_m: u32 = 0;
             for &succ in func.block_succs(blk) {
-                out_m |= at(&live_in, to_idx(succ.0), 0);
+                out_m |= at(live_in.as_slice(), to_idx(succ.0), 0);
             }
-            if out_m != at(&live_out, b, 0) {
-                set(&mut live_out, b, out_m);
+            if out_m != at(live_out.as_slice(), b, 0) {
+                set(live_out.as_mut_slice(), b, out_m);
                 changed = true;
             }
 
             let (start, end) = block_range(func, blk);
             let mut live = out_m;
             for idx in (start..end).rev() {
-                live = live_before_gprs(&op_at(func, idx), &live_in, ret_mask, live);
+                live = live_before_gprs(&op_at(func, idx), live_in.as_slice(), ret_mask, live);
             }
-            if live != at(&live_in, b, 0) {
-                set(&mut live_in, b, live);
+            if live != at(live_in.as_slice(), b, 0) {
+                set(live_in.as_mut_slice(), b, live);
                 changed = true;
             }
         }
@@ -3178,9 +3178,9 @@ fn peephole_post_ra_backward_copy_fold(
 ) {
     let live_out_bits: u32 = live_out_mask.unwrap_or(ALL_GPRS_MASK);
     let mut live: u32 = live_out_bits;
-    with alloc = live_after.allocator() { live_after.resize(end.saturating_sub(start), ALL_GPRS_MASK); }
+    with alloc = live_after.allocator() { live_after.0.resize(end.saturating_sub(start), ALL_GPRS_MASK); }
     for i in (start..end).rev() {
-        set(live_after, i - start, live);
+        set(live_after.as_mut_slice(), i - start, live);
         live = step_gpr_liveness_backward(func, i, live, live_out_bits);
     }
     // A fold changes only the producer and copy at or before j. Later suffixes
@@ -3188,7 +3188,7 @@ fn peephole_post_ra_backward_copy_fold(
     for j in start..end {
         if let MOp::Mov { dst, src, wide: true } = op_at(func, j) {
             if dst != src && gpr_bit(src) != 0 && gpr_bit(dst) != 0
-                && at(live_after, j - start, ALL_GPRS_MASK) & gpr_bit(src) == 0
+                && at(live_after.as_slice(), j - start, ALL_GPRS_MASK) & gpr_bit(src) == 0
                 && !is_protected(func, j)
             {
                 fold_dead_source_copy(func, start, j, src, dst, stats);
@@ -3324,7 +3324,7 @@ fn mopt_cross_block_mov_imm_post_ra<'a>(
 
     let mut ord_pos = with alloc = alloc { scratch_vec(Vec::from_elem(u32::MAX, num_blocks)) };
     for (pos, &blk) in func.block_order.iter().enumerate() {
-        set(&mut ord_pos, to_idx(blk.0), u32_of(pos).unwrap_or(u32::MAX));
+        set(ord_pos.as_mut_slice(), to_idx(blk.0), u32_of(pos).unwrap_or(u32::MAX));
     }
 
     const EMPTY_TABLE: [ImmCseSlot; CROSS_BLOCK_IMM_SLOTS] =
@@ -3337,18 +3337,18 @@ fn mopt_cross_block_mov_imm_post_ra<'a>(
             continue;
         };
         let b = to_idx(blk.0);
-        let my_pos = at(&ord_pos, b, u32::MAX);
+        let my_pos = at(ord_pos.as_slice(), b, u32::MAX);
         let mut table = EMPTY_TABLE;
         let preds = func.block_preds(blk);
         if let Some((&first, rest)) = preds.split_first().filter(|_| {
-            bi > 0 && preds.iter().all(|&p| at(&ord_pos, to_idx(p.0), u32::MAX) < my_pos)
+            bi > 0 && preds.iter().all(|&p| at(ord_pos.as_slice(), to_idx(p.0), u32::MAX) < my_pos)
         }) {
             // Compact in the first predecessor's slot order to preserve eviction choices.
             let mut out_k = 0;
-            for cand in at(&exit_tables, to_idx(first.0), EMPTY_TABLE) {
+            for cand in at(exit_tables.as_slice(), to_idx(first.0), EMPTY_TABLE) {
                 if cand.valid
                     && rest.iter().all(|&p| {
-                        exit_tables.get(to_idx(p.0))
+                        exit_tables.as_slice().get(to_idx(p.0))
                             .is_some_and(|slots| known_imm(slots, cand.reg) == Some(cand))
                     })
                 {
@@ -3396,7 +3396,7 @@ fn mopt_cross_block_mov_imm_post_ra<'a>(
             ImmCseSlot::clobber(&mut table, func, i, clear_all);
             ImmCseSlot::clobber(&mut exit_table, func, i, clear_all);
         }
-        set(&mut exit_tables, b, exit_table);
+        set(exit_tables.as_mut_slice(), b, exit_table);
     }
 }
 
@@ -4241,19 +4241,19 @@ fn prune_unreachable_empty_blocks<'a>(
         let b = to_idx(blk.0);
         if b < num_blocks
             && (ord_pos == 0 || pass_through(func, blk).is_none())
-            && !at(&keep, b, true)
+            && !at(keep.as_slice(), b, true)
         {
-            set(&mut keep, b, true);
-            with alloc = alloc { worklist.push(blk); }
+            set(keep.as_mut_slice(), b, true);
+            with alloc = alloc { worklist.0.push(blk); }
         }
     }
 
-    while let Some(cur) = worklist.pop() {
+    while let Some(cur) = worklist.0.pop() {
         for &succ in func.block_succs(cur) {
             let s = to_idx(succ.0);
-            if s < num_blocks && !at(&keep, s, true) {
-                set(&mut keep, s, true);
-                with alloc = alloc { worklist.push(succ); }
+            if s < num_blocks && !at(keep.as_slice(), s, true) {
+                set(keep.as_mut_slice(), s, true);
+                with alloc = alloc { worklist.0.push(succ); }
             }
         }
     }
@@ -4265,7 +4265,7 @@ fn prune_unreachable_empty_blocks<'a>(
             continue;
         };
         let b = to_idx(blk.0);
-        if read_pos == 0 || keep.get(b).copied().unwrap_or(true) {
+        if read_pos == 0 || keep.as_slice().get(b).copied().unwrap_or(true) {
             set(&mut func.block_order, write_pos, blk);
             write_pos += 1;
         } else {
@@ -4286,7 +4286,7 @@ fn prune_unreachable_empty_blocks<'a>(
     }
 
     if write_pos < orig_len {
-        func.block_order.truncate(write_pos);
+        with alloc = func.allocator() { func.block_order.truncate(write_pos); }
         compact_nops(func, alloc);
         refresh_order_maps(func, next_in_order, block_ord_pos);
         if mopt_branch_fold_fallthrough(func, next_in_order, block_ord_pos, stats) {
@@ -4365,7 +4365,7 @@ fn mopt_branch_tail_merge_post_ra<'a>(
     for i in 0..func.ops.len() {
         if is_protected(func, i) {
             if let Some(target) = op_at(func, i).branch_target() {
-                set(&mut has_protected_ref, to_idx(target.0), true);
+                set(has_protected_ref.as_mut_slice(), to_idx(target.0), true);
             }
         }
     }
@@ -4436,7 +4436,7 @@ fn mopt_branch_tail_merge_post_ra<'a>(
             continue;
         };
         with alloc = alloc {
-            cands.push(TailMergeCand {
+            cands.0.push(TailMergeCand {
                 blk,
                 ord_pos: ord_pos_u,
                 target,
@@ -4455,14 +4455,14 @@ fn mopt_branch_tail_merge_post_ra<'a>(
     let mut first_for_target = with alloc = alloc { scratch_vec(Vec::from_elem(u32::MAX, num_blocks)) };
     let mut next_in_bucket = with alloc = alloc { scratch_vec(Vec::from_elem(u32::MAX, cands.len())) };
     for ci in (0..cands.len()).rev() {
-        let Some(cand) = cands.get(ci) else {
+        let Some(cand) = cands.as_slice().get(ci) else {
             continue;
         };
         let ti = to_idx(cand.target.0);
-        let prev_head = at(&first_for_target, ti, u32::MAX);
-        set(&mut next_in_bucket, ci, prev_head);
+        let prev_head = at(first_for_target.as_slice(), ti, u32::MAX);
+        set(next_in_bucket.as_mut_slice(), ci, prev_head);
         if let Some(ci_u) = u32_of(ci) {
-            set(&mut first_for_target, ti, ci_u);
+            set(first_for_target.as_mut_slice(), ti, ci_u);
         }
     }
 
@@ -4470,7 +4470,7 @@ fn mopt_branch_tail_merge_post_ra<'a>(
     let mut merged_any = false;
 
     for t in 0..num_blocks {
-        let mut cur = at(&first_for_target, t, u32::MAX);
+        let mut cur = at(first_for_target.as_slice(), t, u32::MAX);
         if cur == u32::MAX {
             continue;
         }
@@ -4480,7 +4480,7 @@ fn mopt_branch_tail_merge_post_ra<'a>(
             let ci = to_idx(cur);
             set(&mut bucket_idxs, bucket_len, ci);
             bucket_len += 1;
-            cur = at(&next_in_bucket, ci, u32::MAX);
+            cur = at(next_in_bucket.as_slice(), ci, u32::MAX);
         }
         if bucket_len < 2 {
             continue;
@@ -4493,7 +4493,7 @@ fn mopt_branch_tail_merge_post_ra<'a>(
                 continue;
             }
             let ci_a = at(&bucket_idxs, a, 0);
-            let Some(&cand_a) = cands.get(ci_a) else {
+            let Some(&cand_a) = cands.as_slice().get(ci_a) else {
                 continue;
             };
             let mut group = [0usize; MAX_TAIL_MERGE_BUCKET];
@@ -4503,7 +4503,7 @@ fn mopt_branch_tail_merge_post_ra<'a>(
                     continue;
                 }
                 let ci_b = at(&bucket_idxs, b, 0);
-                let Some(&cand_b) = cands.get(ci_b) else {
+                let Some(&cand_b) = cands.as_slice().get(ci_b) else {
                     continue;
                 };
                 if tail_merge_prefix_eq(func, &cand_a, &cand_b) {
@@ -4520,7 +4520,7 @@ fn mopt_branch_tail_merge_post_ra<'a>(
             let mut best_rank = tail_merge_canon_rank(&cand_a, target_pos);
             for g in 1..group_len {
                 let ci_g = at(&group, g, 0);
-                if let Some(&cand_g) = cands.get(ci_g) {
+                if let Some(&cand_g) = cands.as_slice().get(ci_g) {
                     let rank_g = tail_merge_canon_rank(&cand_g, target_pos);
                     if rank_g < best_rank {
                         best_rank = rank_g;
@@ -4531,17 +4531,17 @@ fn mopt_branch_tail_merge_post_ra<'a>(
 
             for g in 0..group_len {
                 let ci_g = at(&group, g, 0);
-                let Some(&dup) = cands.get(ci_g) else {
+                let Some(&dup) = cands.as_slice().get(ci_g) else {
                     continue;
                 };
                 if dup.blk == canon.blk
                     || dup.has_ft_pred
                     || dup.is_ft_to_target
-                    || at(&has_protected_ref, to_idx(dup.blk.0), true)
+                    || at(has_protected_ref.as_slice(), to_idx(dup.blk.0), true)
                 {
                     continue;
                 }
-                set(&mut redirect, to_idx(dup.blk.0), canon.blk.0);
+                set(redirect.as_mut_slice(), to_idx(dup.blk.0), canon.blk.0);
                 merged_any = true;
             }
         }
@@ -4553,13 +4553,13 @@ fn mopt_branch_tail_merge_post_ra<'a>(
 
     // Redirect every non-protected branch targeting a merged duplicate to its canonical block.
     redirect_branches(func, stats, |_, target| {
-        let dest = at(&redirect, to_idx(target.0), u32::MAX);
+        let dest = at(redirect.as_slice(), to_idx(target.0), u32::MAX);
         if dest == u32::MAX { target } else { MBlock(dest) }
     });
 
     // Clear duplicate blocks to empty so Pass 4c prunes them cleanly.
     for b in 0..num_blocks {
-        let canon_id = at(&redirect, b, u32::MAX);
+        let canon_id = at(redirect.as_slice(), b, u32::MAX);
         if canon_id == u32::MAX {
             continue;
         }
@@ -4946,15 +4946,15 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
 
     let mut next_in_order = with alloc = alloc { scratch_vec(Vec::from_elem(u32::MAX, num_blocks)) };
     let mut block_ord_pos = with alloc = alloc { scratch_vec(Vec::from_elem(u32::MAX, num_blocks)) };
-    refresh_order_maps(func, &mut next_in_order, &mut block_ord_pos);
+    refresh_order_maps(func, next_in_order.as_mut_slice(), block_ord_pos.as_mut_slice());
 
     // 4a. Thread branches targeting empty pass-through blocks (bounded hops <= 16).
     let mut cfg_changed = redirect_branches(func, stats, |current, target| {
-        thread_branch_target(current, &next_in_order, target)
+        thread_branch_target(current, next_in_order.as_slice(), target)
     });
 
     // 4b. Conditional-branch inversion over trailing `B` + redundant fallthrough `B` elision.
-    if mopt_branch_fold_fallthrough(func, &next_in_order, &block_ord_pos, stats) {
+    if mopt_branch_fold_fallthrough(func, next_in_order.as_slice(), block_ord_pos.as_slice(), stats) {
         cfg_changed = true;
     }
 
@@ -4975,8 +4975,8 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
         let _ = prune_unreachable_empty_blocks(
             func,
             alloc,
-            &mut next_in_order,
-            &mut block_ord_pos,
+            next_in_order.as_mut_slice(),
+            block_ord_pos.as_mut_slice(),
             stats,
         );
     }
@@ -4986,20 +4986,20 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
     //     immediately preceding `target`), redirects branches, and prunes the unreachable copies.
     if !func.is_ssa
         && !has_indirect_or_unwind
-        && mopt_branch_tail_merge_post_ra(func, alloc, &next_in_order, &block_ord_pos, stats)
+        && mopt_branch_tail_merge_post_ra(func, alloc, next_in_order.as_slice(), block_ord_pos.as_slice(), stats)
     {
         compact_nops(func, alloc);
         func.rebuild_cfg(alloc);
         let pruned = prune_unreachable_empty_blocks(
             func,
             alloc,
-            &mut next_in_order,
-            &mut block_ord_pos,
+            next_in_order.as_mut_slice(),
+            block_ord_pos.as_mut_slice(),
             stats,
         );
         if !pruned {
-            refresh_order_maps(func, &mut next_in_order, &mut block_ord_pos);
-            if mopt_branch_fold_fallthrough(func, &next_in_order, &block_ord_pos, stats) {
+            refresh_order_maps(func, next_in_order.as_mut_slice(), block_ord_pos.as_mut_slice());
+            if mopt_branch_fold_fallthrough(func, next_in_order.as_slice(), block_ord_pos.as_slice(), stats) {
                 compact_nops(func, alloc);
                 func.rebuild_cfg(alloc);
             }
@@ -5016,8 +5016,8 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
         && mopt_branch_hoist_copy_trampoline_post_ra(
             func,
             entry_blk,
-            &mut next_in_order,
-            &mut block_ord_pos,
+            next_in_order.as_mut_slice(),
+            block_ord_pos.as_mut_slice(),
             stats,
         )
     {
@@ -5046,7 +5046,7 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
             let n_ord = func.block_order.len();
             for s_pos in 1..n_ord {
                 let Some((blk_s, last, t_pos, blk_p)) =
-                    relocation_candidate(func, &block_ord_pos, entry_blk, s_pos, Relocation::Edge)
+                    relocation_candidate(func, block_ord_pos.as_slice(), entry_blk, s_pos, Relocation::Edge)
                 else {
                     continue;
                 };
@@ -5083,7 +5083,7 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
                     mark_deleted(func, last);
                     stats.branches_folded = stats.branches_folded.saturating_add(1);
                 }
-                refresh_order_maps(func, &mut next_in_order, &mut block_ord_pos);
+                refresh_order_maps(func, next_in_order.as_mut_slice(), block_ord_pos.as_mut_slice());
                 relocations += 1;
                 relocated_any = true;
                 did_move = true;
@@ -5104,7 +5104,7 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
         if relocated_any || func.block_preds_off.len() != num_blocks + 1 {
             compact_nops(func, alloc);
             func.rebuild_cfg(alloc);
-            refresh_order_maps(func, &mut next_in_order, &mut block_ord_pos);
+            refresh_order_maps(func, next_in_order.as_mut_slice(), block_ord_pos.as_mut_slice());
         }
 
         let mut inverted_p = with alloc = alloc { scratch_vec(Vec::from_elem(false, num_blocks)) };
@@ -5116,7 +5116,7 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
                 let Some(&blk_p) = func.block_order.get(p_pos) else {
                     continue;
                 };
-                if at(&inverted_p, to_idx(blk_p.0), true) {
+                if at(inverted_p.as_slice(), to_idx(blk_p.0), true) {
                     continue;
                 }
                 let Some(&blk_f) = func.block_order.get(p_pos + 1) else {
@@ -5147,7 +5147,7 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
                 if blk_s == blk_p || blk_s == blk_f || blk_s == entry_blk {
                     continue;
                 }
-                let Some((s_pos, prev_s)) = layout_predecessor(func, &block_ord_pos, blk_s) else {
+                let Some((s_pos, prev_s)) = layout_predecessor(func, block_ord_pos.as_slice(), blk_s) else {
                     continue;
                 };
                 if s_pos == p_pos + 1 {
@@ -5159,21 +5159,21 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
                 if !block_ends_with_uncond_term(func, prev_s) {
                     continue;
                 }
-                let Some(blk_t) = is_short_backedge_trampoline(func, &block_ord_pos, blk_s, p_pos)
+                let Some(blk_t) = is_short_backedge_trampoline(func, block_ord_pos.as_slice(), blk_s, p_pos)
                 else {
                     continue;
                 };
                 if blk_f == blk_t
-                    || is_short_backedge_trampoline(func, &block_ord_pos, blk_f, p_pos).is_some()
+                    || is_short_backedge_trampoline(func, block_ord_pos.as_slice(), blk_f, p_pos).is_some()
                 {
                     continue;
                 }
 
                 set(&mut func.ops, p_last, inv_op);
                 move_block_slice_before(&mut func.block_order, s_pos, 1, p_pos + 1);
-                set(&mut inverted_p, to_idx(blk_p.0), true);
+                set(inverted_p.as_mut_slice(), to_idx(blk_p.0), true);
                 stats.branches_folded = stats.branches_folded.saturating_add(1);
-                refresh_order_maps(func, &mut next_in_order, &mut block_ord_pos);
+                refresh_order_maps(func, next_in_order.as_mut_slice(), block_ord_pos.as_mut_slice());
                 relocations += 1;
                 relocated_any = true;
                 did_move = true;
@@ -5192,8 +5192,8 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
         && mopt_branch_relocate_hot_loop_header_post_ra(
             func,
             entry_blk,
-            &mut next_in_order,
-            &mut block_ord_pos,
+            next_in_order.as_mut_slice(),
+            block_ord_pos.as_mut_slice(),
             stats,
         )
     {
@@ -5201,7 +5201,7 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
     }
 
     if relocated_any {
-        let _ = mopt_branch_fold_fallthrough(func, &next_in_order, &block_ord_pos, stats);
+        let _ = mopt_branch_fold_fallthrough(func, next_in_order.as_slice(), block_ord_pos.as_slice(), stats);
         compact_nops(func, alloc);
         func.rebuild_cfg(alloc);
     }
@@ -5239,17 +5239,17 @@ fn mopt_fuse_addsub_cbz_post_ra(
             continue;
         };
         let (start, end) = block_range(func, blk);
-        if end.saturating_sub(start) < 2 || at(&flags_out, to_idx(blk.0), false) {
+        if end.saturating_sub(start) < 2 || at(flags_out.as_slice(), to_idx(blk.0), false) {
             continue;
         }
 
         // For each instruction, capture flag reads and returns up to the
         // next write. Earlier fusions cannot change a later suffix.
-        suffix.clear();
+        suffix.0.clear();
         let mut flag_live = false;
         let mut reaches_ret = false;
         for k in (start..end).rev() {
-            with alloc = alloc { suffix.push((flag_live, reaches_ret)); }
+            with alloc = alloc { suffix.0.push((flag_live, reaches_ret)); }
             let op = op_at(func, k);
             if matches!(op, MOp::Nop) {
                 continue;
@@ -5281,7 +5281,7 @@ fn mopt_fuse_addsub_cbz_post_ra(
             let Some(i) = previous.replace(next) else {
                 continue;
             };
-            let (flag_live_after, saw_ret_after) = at(&suffix, end - 1 - next, (true, true));
+            let (flag_live_after, saw_ret_after) = at(suffix.as_slice(), end - 1 - next, (true, true));
             if flag_live_after || (saw_ret_after && unconsumed_flag) {
                 continue;
             }
@@ -5341,7 +5341,7 @@ fn compact_nops<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) {
     let mut old_to_new = with alloc = alloc { scratch_vec(Vec::with_capacity(old_len.saturating_add(1))) };
     let mut dst: usize = 0;
     for src in 0..old_len {
-        with alloc = alloc { old_to_new.push(u32_of(dst).unwrap_or(u32::MAX)); }
+        with alloc = alloc { old_to_new.0.push(u32_of(dst).unwrap_or(u32::MAX)); }
         if !matches!(op_at(func, src), MOp::Nop) || is_protected(func, src) {
             if dst != src {
                 copy_inst_slot(func, dst, src);
@@ -5349,21 +5349,23 @@ fn compact_nops<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) {
             dst += 1;
         }
     }
-    with alloc = alloc { old_to_new.push(u32_of(dst).unwrap_or(u32::MAX)); }
+    with alloc = alloc { old_to_new.0.push(u32_of(dst).unwrap_or(u32::MAX)); }
 
-    func.ops.truncate(dst);
-    func.flags.truncate(dst);
-    func.vflag_def.truncate(dst);
-    func.vflag_use.truncate(dst);
-    func.note_idx.truncate(dst);
+    with alloc = func.allocator() {
+        func.ops.truncate(dst);
+        func.flags.truncate(dst);
+        func.vflag_def.truncate(dst);
+        func.vflag_use.truncate(dst);
+        func.note_idx.truncate(dst);
+    }
 
     for (s, e) in func.block_insts.iter_mut() {
         let si = to_idx(*s);
         let ei = to_idx(*e);
-        if let Some(&new_s) = old_to_new.get(si) {
+        if let Some(&new_s) = old_to_new.as_slice().get(si) {
             *s = new_s;
         }
-        if let Some(&new_e) = old_to_new.get(ei) {
+        if let Some(&new_e) = old_to_new.as_slice().get(ei) {
             *e = new_e;
         }
     }
@@ -5574,7 +5576,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`/`X1`.
@@ -5584,7 +5586,7 @@ mod tests {
                 assert_eq!(f_pos(x), expected);
             }
 
-            let neg_bytes = words_to_bytes(&neg_enc.words, alloc);
+            let neg_bytes = words_to_bytes(neg_enc.words.as_slice(), alloc);
             let neg_exec =
                 blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
@@ -5766,7 +5768,7 @@ mod tests {
         let enc_out = mencode(&func, alloc).expect("mencode must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&enc_out.words, alloc);
+            let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
                 blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function reading/writing valid 2-element `*mut u64` buffers.
@@ -5969,7 +5971,7 @@ mod tests {
         let enc_out = mencode(&func, alloc).expect("mencode must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&enc_out.words, alloc);
+            let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
                 blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X5`.
@@ -6066,7 +6068,7 @@ mod tests {
         let enc_out = mencode(&func, alloc).expect("mencode must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&enc_out.words, alloc);
+            let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
                 blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
@@ -6189,7 +6191,7 @@ mod tests {
         let enc_out = mencode(&func, alloc).expect("mencode must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&enc_out.words, alloc);
+            let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
                 blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X5`.
@@ -6488,7 +6490,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function reading a valid `*const u32` and caller-saved regs.
@@ -6496,7 +6498,7 @@ mod tests {
             let mem_u32: u32 = 10;
             assert_eq!(f_pos(0x0000_0005_0000_0123u64, &mem_u32), 191);
 
-            let neg_bytes = words_to_bytes(&neg_enc.words, alloc);
+            let neg_bytes = words_to_bytes(neg_enc.words.as_slice(), alloc);
             let neg_exec =
                 blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function reading a valid `*const i32` and caller-saved regs.
@@ -6734,7 +6736,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9, X10`.
@@ -6746,14 +6748,14 @@ mod tests {
             );
             assert_eq!(slot, 7);
 
-            let wide_bytes = words_to_bytes(&neg_wide_enc.words, alloc);
+            let wide_bytes = words_to_bytes(neg_wide_enc.words.as_slice(), alloc);
             let wide_exec =
                 blaze_launch_rt::exec::Executable::new(&wide_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X1, X9`.
             let f_wide: extern "C" fn(u64, u64) -> u64 = unsafe { wide_exec.as_fn() };
             assert_eq!(f_wide(0x0000_0001_0000_0005u64, 10), 15);
 
-            let redef_bytes = words_to_bytes(&neg_redef_enc.words, alloc);
+            let redef_bytes = words_to_bytes(neg_redef_enc.words.as_slice(), alloc);
             let redef_exec = blaze_launch_rt::exec::Executable::new(&redef_bytes, 0)
                 .expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X9`.
@@ -7109,28 +7111,28 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9, X10`.
             let f_pos: extern "C" fn(u64, u64) -> u64 = unsafe { pos_exec.as_fn() };
             assert_eq!(f_pos(640, 10), 60);
 
-            let multi_bytes = words_to_bytes(&neg_multi_enc.words, alloc);
+            let multi_bytes = words_to_bytes(neg_multi_enc.words.as_slice(), alloc);
             let multi_exec = blaze_launch_rt::exec::Executable::new(&multi_bytes, 0)
                 .expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9`.
             let f_multi: extern "C" fn(u64, u64) -> u64 = unsafe { multi_exec.as_fn() };
             assert_eq!(f_multi(640, 10), 30);
 
-            let nc_bytes = words_to_bytes(&neg_noncomm_enc.words, alloc);
+            let nc_bytes = words_to_bytes(neg_noncomm_enc.words.as_slice(), alloc);
             let nc_exec =
                 blaze_launch_rt::exec::Executable::new(&nc_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X9, X10`.
             let f_nc: extern "C" fn(u64, u64) -> u64 = unsafe { nc_exec.as_fn() };
             assert_eq!(f_nc(640, 3), 80);
 
-            let rd_bytes = words_to_bytes(&neg_redef_enc.words, alloc);
+            let rd_bytes = words_to_bytes(neg_redef_enc.words.as_slice(), alloc);
             let rd_exec =
                 blaze_launch_rt::exec::Executable::new(&rd_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X9`.
@@ -7287,7 +7289,7 @@ mod tests {
         let post_enc = mencode(&post, alloc).expect("mencode inverted branch loop must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&post_enc.words, alloc);
+            let bytes = words_to_bytes(post_enc.words.as_slice(), alloc);
             let exec =
                 blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X2`.
@@ -7508,7 +7510,7 @@ mod tests {
         );
         // Both `ParallelCopy` sources for `v_phi` must have been remapped to `hoisted_hash_reg`.
         let mut remapped_copies: usize = 0;
-        for &(dst, src) in &ssa.copy_pairs {
+        for &(dst, src) in ssa.copy_pairs.as_slice() {
             if dst == MReg::V(v_phi) {
                 assert_eq!(src, hoisted_hash_reg);
                 remapped_copies += 1;
@@ -7919,7 +7921,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X3, X5, X9`.
@@ -7928,7 +7930,7 @@ mod tests {
             assert_eq!(f_pos(0xdead_beef_0000_0050u64, 4, 10, &mut out), 0xf000_000fu64);
             assert_eq!(out, 0xf000_0005u32);
 
-            let n64_bytes = words_to_bytes(&neg64_enc.words, alloc);
+            let n64_bytes = words_to_bytes(neg64_enc.words.as_slice(), alloc);
             let n64_exec =
                 blaze_launch_rt::exec::Executable::new(&n64_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X5`.
@@ -8139,7 +8141,7 @@ mod tests {
         let enc_out = mencode(&func, alloc).expect("mencode [sp, #off] spill elim must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&enc_out.words, alloc);
+            let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
                 blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function with balanced 64-byte SP frame touching only
@@ -8347,7 +8349,7 @@ mod tests {
         let e_enc = mencode(&exec_fn, alloc).expect("mencode executable inverted loop must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&e_enc.words, alloc);
+            let bytes = words_to_bytes(e_enc.words.as_slice(), alloc);
             let exec =
                 blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`, `X1`.
@@ -8837,7 +8839,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X1, X9, X10`.
@@ -8846,7 +8848,7 @@ mod tests {
             let b = 0x1234u64;
             assert_eq!(f_pos(a, b), (!(a >> 56)).wrapping_add(!(b << 3)));
 
-            let neg_bytes = words_to_bytes(&neg_enc.words, alloc);
+            let neg_bytes = words_to_bytes(neg_enc.words.as_slice(), alloc);
             let neg_exec =
                 blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X9, X10`.
@@ -9162,7 +9164,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&enc_out.words, alloc);
+            let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
                 blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X2`.
@@ -9596,7 +9598,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
@@ -9604,7 +9606,7 @@ mod tests {
             assert_eq!(f_pos(0), 49);
             assert_eq!(f_pos(10), 11);
 
-            let neg_bytes = words_to_bytes(&neg_ft_enc.words, alloc);
+            let neg_bytes = words_to_bytes(neg_ft_enc.words.as_slice(), alloc);
             let neg_exec =
                 blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
@@ -9855,7 +9857,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0`.
@@ -9864,7 +9866,7 @@ mod tests {
             assert_eq!(f_pos(1), 207);
             assert_eq!(f_pos(5), 25);
 
-            let neg_bytes = words_to_bytes(&neg_enc.words, alloc);
+            let neg_bytes = words_to_bytes(neg_enc.words.as_slice(), alloc);
             let neg_exec =
                 blaze_launch_rt::exec::Executable::new(&neg_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0` and `X1`.
@@ -10088,7 +10090,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X2`.
@@ -10349,7 +10351,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X7`.
@@ -10472,7 +10474,7 @@ mod tests {
         let enc_out = mencode(&func, alloc).expect("mencode co-located back-edge split must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&enc_out.words, alloc);
+            let bytes = words_to_bytes(enc_out.words.as_slice(), alloc);
             let exec =
                 blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0, X13, X14`.
@@ -10767,7 +10769,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..X2, X14, V16`.
@@ -11101,7 +11103,7 @@ mod tests {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let pos_bytes = words_to_bytes(&pos_enc.words, alloc);
+            let pos_bytes = words_to_bytes(pos_enc.words.as_slice(), alloc);
             let pos_exec =
                 blaze_launch_rt::exec::Executable::new(&pos_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X7`.
@@ -11110,7 +11112,7 @@ mod tests {
             assert_eq!(f_pos(1, 5, 7), 72);
             assert_eq!(f_pos(2, 5, 7), 99);
 
-            let dist_bytes = words_to_bytes(&dist_enc.words, alloc);
+            let dist_bytes = words_to_bytes(dist_enc.words.as_slice(), alloc);
             let dist_exec =
                 blaze_launch_rt::exec::Executable::new(&dist_bytes, 0).expect("exec map must succeed");
             // SAFETY: Valid AAPCS64 leaf function touching only caller-saved `X0..=X9`.
@@ -11205,7 +11207,7 @@ mod tests {
         let enc = mencode(&f, alloc).expect("mencode must succeed");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&enc.words, alloc);
+            let bytes = words_to_bytes(enc.words.as_slice(), alloc);
             let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 leaf function touching only X0..X2.
             let func: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -11511,7 +11513,7 @@ mod tests {
         let g_enc = mencode(&g, alloc).expect("mencode g");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&g_enc.words, alloc);
+            let bytes = words_to_bytes(g_enc.words.as_slice(), alloc);
             let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 leaf function touching only X0..X2.
             let gf: extern "C" fn(u64, u64, u64) -> u64 = unsafe { exec.as_fn() };
@@ -11574,7 +11576,7 @@ mod tests {
         let enc = mencode(&f, alloc).expect("mencode AddExt");
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            let bytes = words_to_bytes(&enc.words, alloc);
+            let bytes = words_to_bytes(enc.words.as_slice(), alloc);
             let exec = blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("exec map");
             // SAFETY: Valid AAPCS64 leaf function touching only X0..X1.
             let ff: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };

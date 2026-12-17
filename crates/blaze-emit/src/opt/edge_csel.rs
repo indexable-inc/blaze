@@ -1,10 +1,11 @@
 //! Post-allocation AArch64 edge-move hoisting and diamond lowering.
 
 use blaze_lir::cfg::CfgAnalysis;
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, cap::BrandedVec};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, cap::BrandedVec};
 use blaze_tier::CallClobbers;
 
-use crate::scalar::{at, set_at};
+use crate::ScratchVecGuard;
+use crate::scalar::{at, set_at, vec_filled};
 use super::mfunc::{
     MBlock, MCond, MFunc, MInstFlags, MNoteKind, MOp, MReg, NO_NOTE, NO_VFLAG, PReg,
     a64_abi,
@@ -65,14 +66,14 @@ fn call_clobbers(func: &MFunc<'_>, i: usize) -> u64 {
     CALL_CLOBBERS
 }
 
-fn live_in<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> Vec<(u64, u64), Alloc<'a>> {
+fn live_in<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> ScratchVecGuard<'a, (u64, u64)> {
     let n_blocks = func.block_insts.len();
     BrandedAlloc::scope(alloc, |cx| {
         let mut gen_kill = LinearGuard::new(BrandedVec::from_elem_in(cx, (0u64, 0u64), n_blocks), |v| v.free(cx));
         let mut worklist = LinearGuard::new(BrandedVec::with_capacity_in(cx, n_blocks), |v| v.free(cx));
         let mut in_queue = LinearGuard::new(BrandedVec::from_elem_in(cx, false, n_blocks), |v| v.free(cx));
-        let mut live = Vec::from_elem_in((0u64, 0u64), n_blocks, alloc);
-        for &block in &func.block_order {
+        let mut live = with alloc = alloc { vec_filled(n_blocks, (0u64, 0u64)) };
+        for &block in func.block_order.as_slice() {
             let mut incoming = 0;
             let mut kill = 0;
             for i in func.block_inst_range(block).rev() {
@@ -101,12 +102,12 @@ fn live_in<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> Vec<(u64, u64), Alloc<'a>>
             let id = to_idx(block.0);
             set_at(&mut in_queue, id, false);
             let out = func.block_succs(block).iter().fold(0, |mask, succ| {
-                mask | live.get(to_idx(succ.0)).map_or(u64::MAX, |&(ins, _)| ins)
+                mask | live.as_slice().get(to_idx(succ.0)).map_or(u64::MAX, |&(ins, _)| ins)
             });
             let (incoming, kill): (u64, u64) = at(&gen_kill, id, (u64::MAX, 0));
             let ins = incoming | (out & !kill);
-            let prev_in: u64 = at(&live, id, (u64::MAX, 0)).0;
-            set_at(&mut live, id, (ins, out));
+            let prev_in: u64 = at(live.as_slice(), id, (u64::MAX, 0)).0;
+            set_at(live.as_mut_slice(), id, (ins, out));
             if ins != prev_in {
                 for &pred in func.block_preds(block) {
                     if let Some(queued) = in_queue.get_mut(to_idx(pred.0)) {
@@ -356,7 +357,7 @@ fn diamond(func: &MFunc<'_>, br: &Branch) -> Option<Replacement> {
 
 fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, alloc: Alloc<'a>) -> Option<()> {
     let mut out = MFunc::with_rebuild_capacity(func, false, 8, 0, alloc);
-    for &align in &func.block_align16 {
+    for &align in func.block_align16.as_slice() {
         out.new_block(align);
     }
     out.copy_metadata_from(func);
@@ -367,7 +368,7 @@ fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, all
         .skip(1)
         .copied()
         .find(|&block| !replacement.removes(block));
-    for &block in &func.block_order {
+    for &block in func.block_order.as_slice() {
         if replacement.removes(block) {
             continue;
         }
@@ -478,7 +479,7 @@ pub fn optimize_edge_csel_post_ra<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) ->
             func.block_order.iter().enumerate().find_map(|(i, &block)| {
                 let br = branch(func, block, func.block_order.get(i + 1).copied())?;
                 let replacement =
-                    if phase_a { hoist(func, &br, &live) } else { diamond(func, &br) }?;
+                    if phase_a { hoist(func, &br, live.as_slice()) } else { diamond(func, &br) }?;
                 if let Replacement::Select { join, .. } = &replacement {
                     // A select feeding the loop header makes the next iteration
                     // wait on this comparison.
@@ -542,7 +543,7 @@ pub(super) fn test_executable<'a>(
     assert_eq!(mverify(func), Ok(()));
     let encoded = mencode_preverified(func, alloc).expect("encode verified fixture");
     Executable::written(encoded.words.len() * 4, 0, |code, _| {
-        for (out, word) in code.chunks_exact_mut(4).zip(encoded.words.iter()) {
+        for (out, word) in code.chunks_exact_mut(4).zip(encoded.words.as_slice()) {
             out.copy_from_slice(&word.to_le_bytes());
         }
     })
@@ -857,7 +858,7 @@ mod tests {
                 panic!("unexpected register {r:?}")
             }
         };
-        for _ in &func.block_order {
+        for _ in func.block_order.as_slice() {
             let mut target = None;
             for i in func.block_inst_range(block) {
                 match func.ops[i] {

@@ -28,7 +28,7 @@ use blaze_tier::{Emitted, TierName};
 use super::{Nameless, POLL_PAGE_ROOM, PollOnly, TierFn, carve_poll_page, emit_fast, host_arm64};
 use crate::{EmitError, RecordEmitError};
 use crate::pass::DATA_ALIGN_PAST;
-use crate::tests::one;
+use crate::tests::{addr_u64, one};
 
 /// Tiers, by name.
 const TIERS: [(TierName, TierFn); 1] = [(TierName::Fast, emit_fast)];
@@ -36,9 +36,9 @@ const TIERS: [(TierName, TierFn); 1] = [(TierName::Fast, emit_fast)];
 /// The 64 bytes of the aligned row: `0..64`.
 const ROW: [u8; 64] = {
     let mut row = [0u8; 64];
-    let mut i = 0;
+    let mut i = 0usize;
     while i < 64 {
-        row[i] = i as u8;
+        row[i] = i.to_le_bytes()[0];
         i += 1;
     }
     row
@@ -99,11 +99,11 @@ fn placed(record: &[u8], tier: TierName, values: &[u8], shift: usize) -> Result<
     let mut done = None;
     let exec = Executable::written(code_len + code_align + shift, POLL_PAGE_ROOM + relro_len + relro_align + shift, |code, data| {
         let (page, rest) = carve_poll_page(data);
-        let c = (code_align - code.as_ptr() as usize % code_align) % code_align + shift;
-        let r = (relro_align - rest.as_ptr() as usize % relro_align) % relro_align + shift;
+        let c = (code_align - code.as_ptr().addr() % code_align) % code_align + shift;
+        let r = (relro_align - rest.as_ptr().addr() % relro_align) % relro_align + shift;
         let code = &mut code[c..c + code_len];
         let relro = &mut rest[r..r + relro_len];
-        let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
+        let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
         let mut words = PollOnly { page };
         done = Some(place_resolved(&view, symbol, at, &mut words, code, relro, values).map(|()| code.as_ptr()));
     })
@@ -116,11 +116,11 @@ fn placed(record: &[u8], tier: TierName, values: &[u8], shift: usize) -> Result<
 /// # Safety
 /// `entry` must be the start of a placed returns_row body in `exec`.
 unsafe fn call_row(exec: &Executable, entry: *const u8) -> u64 {
-    assert!((exec.code_address()..exec.data_address()).contains(&(entry as u64)));
+    assert!((exec.code_address()..exec.data_address()).contains(&addr_u64(entry)));
     // SAFETY: returns_row emits (i64) -> ptr at this entry, including the shifted control.
     // The owner keeps the sealed code and its data alive across the call.
     let f = unsafe { core::mem::transmute::<*const u8, extern "C" fn(u64) -> *const u8>(entry) };
-    f(0) as u64
+    addr_u64(f(0))
 }
 
 /// ALIGNMENT, RUN, the bound and THE CONTROLS (the module's documentation).
@@ -143,10 +143,10 @@ fn fast_places_an_aligned_row_where_its_record_asks() {
             // Treat the JIT result only as an address. Read through the mapping owner's
             // data slice or the original placed code pointer, never an unchecked JIT pointer.
             let bytes = if at >= exec.data_address() {
-                let offset = (at - exec.data_address()) as usize;
+                let offset = usize::try_from(at - exec.data_address()).unwrap();
                 &exec.data()[offset..][..ROW.len()]
             } else {
-                let offset = at.checked_sub(entry as u64).expect("row precedes placed code") as usize;
+                let offset = usize::try_from(at.checked_sub(addr_u64(entry)).expect("row precedes placed code")).unwrap();
                 // SAFETY: placement captured entry from this exact initialized code slice,
                 // sealed read-only for the lifetime of exec. Indexing checks the row bounds.
                 let code = unsafe { core::slice::from_raw_parts(entry, view.code().len()) };
@@ -203,10 +203,11 @@ fn fast_leaves_a_source_position_to_the_placer() {
             let slot = view.position_slot(0);
             assert_eq!((slot.item, slot.site, slot.field), (ITEM, SITE, field), "the {name} tier's slot names the item, the site and the field");
             assert_eq!(slot.part, PositionPart::Relro, "the {name} tier: a {field:?} row's part");
-            assert_eq!(&view.relro()[slot.at as usize..slot.at as usize + 4], &[0; 4], "the {name} tier's record holds zero where the position goes, not the row's bytes");
+            let start = usize::try_from(slot.at).unwrap();
+            assert_eq!(&view.relro()[start..start + 4], &[0; 4], "the {name} tier's record holds zero where the position goes, not the row's bytes");
             for number in [42u32, 1000] {
                 let (exec, entry) = placed(record.as_slice(), tier, &number.to_le_bytes(), 0).unwrap_or_else(|error| panic!("the {name} tier's record does not place: {error}"));
-                assert_eq!(entry as u64, exec.code_address());
+                assert_eq!(addr_u64(entry), exec.code_address());
                 // SAFETY: returns_position emits () -> i32 at the unshifted mapping start.
                 let f: extern "C" fn() -> u32 = unsafe { exec.as_fn() };
                 let got = f();

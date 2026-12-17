@@ -39,30 +39,25 @@ fn function(
     let mut b = Builder::<Global, Full>::new_in(64, Global);
     let test_alloc = blaze_own::testing::heap().alloc();
     let sig = with alloc = test_alloc {
-        let mut sig_params = blaze_own::cap::Vec::with_capacity(params.len());
+        let mut sig_params = crate::scratch_vec(blaze_own::cap::Vec::with_capacity(params.len()));
         for &ty in params {
-            sig_params.push(Param::of(ty));
+            sig_params.0.push(Param::of(ty));
         }
-        let mut sig_rets = blaze_own::cap::Vec::with_capacity(rets.len());
+        let mut sig_rets = crate::scratch_vec(blaze_own::cap::Vec::with_capacity(rets.len()));
         for &ty in rets {
-            sig_rets.push(Param::of(ty));
+            sig_rets.0.push(Param::of(ty));
         }
-        let sig = b.sig(Conv::C, Variadic::No, &sig_params, &sig_rets);
-        sig_rets.free();
-        sig_params.free();
-        sig
+        b.sig(Conv::C, Variadic::No, sig_params.as_slice(), sig_rets.as_slice())
     };
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
     let out = with alloc = test_alloc {
-        let mut values = blaze_own::cap::Vec::with_capacity(params.len());
+        let mut values = crate::scratch_vec(blaze_own::cap::Vec::with_capacity(params.len()));
         for &ty in params {
-            values.push(b.param(ty));
+            values.0.push(b.param(ty));
         }
-        let out = body(&mut b, &values);
-        values.free();
-        out
+        body(&mut b, values.as_slice())
     };
     b.ret(&out);
     b.finish_checked().expect("a hand-built function builds")
@@ -71,12 +66,12 @@ fn function(
 fn attrs(ty: Ty) -> MemAttrs {
     let bits = ty.bits(64);
     let bytes = bits / 8 + u32::from(bits % 8 != 0);
-    MemAttrs::aligned(bytes.trailing_zeros() as u8)
+    MemAttrs::aligned(u8::try_from(bytes.trailing_zeros()).unwrap())
 }
 
 /// What `rmw` stores, of `old` and `v` at `width` bits (both zero-extended).
 fn apply(rmw: AtomicRmw, width: u32, old: u64, v: u64) -> u64 {
-    let signed = |x: u64| ((x << (64 - width)) as i64) >> (64 - width);
+    let signed = |x: u64| (x << (64 - width)).cast_signed() >> (64 - width);
     let out = match rmw {
         AtomicRmw::Xchg => v,
         AtomicRmw::Add => old.wrapping_add(v),
@@ -85,8 +80,8 @@ fn apply(rmw: AtomicRmw, width: u32, old: u64, v: u64) -> u64 {
         AtomicRmw::Nand => !(old & v),
         AtomicRmw::Or => old | v,
         AtomicRmw::Xor => old ^ v,
-        AtomicRmw::Max => signed(old).max(signed(v)) as u64,
-        AtomicRmw::Min => signed(old).min(signed(v)) as u64,
+        AtomicRmw::Max => signed(old).max(signed(v)).cast_unsigned(),
+        AtomicRmw::Min => signed(old).min(signed(v)).cast_unsigned(),
         AtomicRmw::Umax => old.max(v),
         AtomicRmw::Umin => old.min(v),
     };
@@ -114,10 +109,10 @@ fn every_rmw_kind_stores_what_rust_computes() {
                     let exec = run::place(&code, |_| unreachable!());
                     for &old in &values {
                         for &v in &values {
-                            let (old, v) = (old as u64, v as u64);
+                            let (old, v) = (u64::try_from(old).unwrap(), u64::try_from(v).unwrap());
                             let sentinel = 0xa5a5_a5a5_a5a5_a5a5 & !mask(width);
                             let mut cell = Box::new(old | sentinel);
-                            let at = &mut *cell as *mut u64 as u64;
+                            let at = crate::tests::addr_u64(&raw mut *cell);
                             let got = run::call(&exec, [at, v, 0, 0]);
                             let what = format!("{rmw:?} {ordering:?} i{width} lse {lse}: old {old:#x}, operand {v:#x}");
                             assert_eq!(got, old, "{what}: the returned old value");
@@ -259,7 +254,7 @@ fn ordered_loads_stores_and_fences_run() {
             });
             let exec = run::place(&emitted_for(load.view(), &[], isa(lse)).expect("emits"), |_| unreachable!());
             let cell = Box::new(0x0102_0304_0506_0708u64);
-            let got = run::call(&exec, [&*cell as *const u64 as u64, 0, 0, 0]);
+            let got = run::call(&exec, [crate::tests::addr_u64(&raw const *cell), 0, 0, 0]);
             assert_eq!(got, *cell & mask(width), "a {ordering:?} load of i{width}");
         }
         for ordering in [Ordering::Relaxed, Ordering::Release, Ordering::SeqCst] {
@@ -269,7 +264,7 @@ fn ordered_loads_stores_and_fences_run() {
             });
             let exec = run::place(&emitted_for(store.view(), &[], isa(lse)).expect("emits"), |_| unreachable!());
             let mut cell = Box::new(u64::MAX);
-            run::call(&exec, [&mut *cell as *mut u64 as u64, 0x1122_3344_5566_7788, 0, 0]);
+            run::call(&exec, [crate::tests::addr_u64(&raw mut *cell), 0x1122_3344_5566_7788, 0, 0]);
             assert_eq!(*cell, (0x1122_3344_5566_7788 & mask(width)) | !mask(width.max(8)), "a {ordering:?} store of i{width}");
         }
     }

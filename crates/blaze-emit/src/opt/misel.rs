@@ -30,9 +30,8 @@ use blaze_lir::{
     func::{Conv, DataId, Ext, ParamRec, RefId, RefKind, SigId, SigRec},
     ty::{Form, Scalar},
 };
-use blaze_own::{Alloc, Vec};
 use crate::{ScratchVecGuard, guard_scratch, scratch_vec};
-use blaze_own::{LinearGuard, cap};
+use blaze_own::{Alloc, LinearGuard, cap};
 use blaze_tier::{
     Arch, CallClobbers, Emitted, Live, LoopHeader, Machine, Named, Names, Os, Outside, Place,
     Poll, RegSet, Reloc, RelocKind, TierError, TierName,
@@ -40,7 +39,7 @@ use blaze_tier::{
 
 use crate::enc::{self, Barrier};
 use crate::enc_tls;
-use crate::scalar::{at, set_at as set, to_idx, trunc_u32, u8_of, u16_of, u32_of, vec_filled};
+use crate::scalar::{at, set_at as set, to_idx, trunc_u32, u8_of, u16_of, u32_of};
 use crate::pass::variadic::{self, VarLoc};
 use crate::pass::{A64MemOperands, BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE, Loc, Regs};
 use crate::tpde_a64::{
@@ -454,7 +453,7 @@ pub fn emit_tpde_stream_a64<'a>(
     let block_loop_depth = copy_plan_column(plan.block_loop_depth.as_slice());
     let use_count = copy_plan_column(plan.use_count.as_slice());
     let align_block = |b: usize| {
-        b != 0 && at(&block_loop_depth, b, 0) > 0 && at(&block_preds, b, 0) > 1
+        b != 0 && at(block_loop_depth.as_slice(), b, 0) > 0 && at(block_preds.as_slice(), b, 0) > 1
     };
 
     // 3. Linear pre-scan of inline constants (`Iconst`/`IconstWide`/`Null`/`Uninit`) and
@@ -475,9 +474,9 @@ pub fn emit_tpde_stream_a64<'a>(
             let pair = o.value().index();
             if o.imm() == 1 {
                 if overflow_flags.is_empty() {
-                    with alloc = alloc { overflow_flags.resize(n_insts, (0, None)); }
+                    with alloc = alloc { overflow_flags.0.resize(n_insts, (0, None)); }
                 }
-                let (flags, _) = overflow_flags.get_mut(pair)
+                let (flags, _) = overflow_flags.as_mut_slice().get_mut(pair)
                     .ok_or_else(|| refuse_fast(inst, "missing overflow pair"))?;
                 *flags = flags.checked_add(1).ok_or_else(|| refuse_fast(inst, "overflow projection count exceeds u32"))?;
                 let uses = plan.use_count.get_mut(pair)
@@ -488,9 +487,9 @@ pub fn emit_tpde_stream_a64<'a>(
         }
         if op == Op::Unreachable {
             if unreach_ords.is_empty() {
-                with alloc = alloc { unreach_ords.resize(n_insts, NONE_U32); }
+                with alloc = alloc { unreach_ords.0.resize(n_insts, NONE_U32); }
             }
-            set(&mut unreach_ords, inst, next_unreach);
+            set(unreach_ords.as_mut_slice(), inst, next_unreach);
             next_unreach += 1;
             continue;
         }
@@ -503,23 +502,23 @@ pub fn emit_tpde_stream_a64<'a>(
         } else {
             continue;
         };
-        set(&mut const_u64, inst, Some(val));
+        set(const_u64.as_mut_slice(), inst, Some(val));
     }
     // A trap on the sole default edge reports the discriminant in X9. Keep
     // that extra read live across the switch, including the last comparison.
     let switch_defaults = if unreach_ords.is_empty() {
-        Vec::new_in(alloc)
+        guard_scratch(cap::Vec::new(), alloc)
     } else {
         crate::pass::frame::sole_switch_defaults(view, alloc)
     };
     let trap_discriminant = |block: usize| {
-        let term = at(&switch_defaults, block, NONE_U32);
+        let term = at(switch_defaults.as_slice(), block, NONE_U32);
         if block == 0 || term == NONE_U32 {
             return None;
         }
         Some(view.operands(to_idx(term)).value())
     };
-    for &b_u32 in rpo_order.iter() {
+    for &b_u32 in rpo_order.as_slice().iter() {
         let range = view.block(Block(b_u32));
         if range.is_empty() {
             continue;
@@ -538,9 +537,9 @@ pub fn emit_tpde_stream_a64<'a>(
             if ci >= range.start
                 && ci < last
                 && view.op(ci) == Op::Icmp
-                && at(&use_count, ci, 0) == 1
+                && at(use_count.as_slice(), ci, 0) == 1
             {
-                set(&mut fused_cmp, ci, 1);
+                set(fused_cmp.as_mut_slice(), ci, 1);
             }
         }
     }
@@ -556,7 +555,7 @@ pub fn emit_tpde_stream_a64<'a>(
     let n_blocks = view.blocks();
     let mut mblocks = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(n_blocks)) };
     for b in 0..n_blocks {
-        with alloc = alloc { mblocks.push(sink.new_block(align_block(b))); }
+        with alloc = alloc { mblocks.0.push(sink.new_block(align_block(b))); }
     }
 
     // Helper closure: resolve a LIR `Value` to `MReg` (folding `0` to `XZR` when allowed and
@@ -566,7 +565,7 @@ pub fn emit_tpde_stream_a64<'a>(
                    allow_xzr: bool|
      -> Result<MReg, TierError> {
         let idx = val.index();
-        if let Some(c) = at(&const_u64, idx, None) {
+        if let Some(c) = at(const_u64.as_slice(), idx, None) {
             if allow_xzr && c == 0 {
                 return Ok(MReg::XZR);
             }
@@ -601,9 +600,9 @@ pub fn emit_tpde_stream_a64<'a>(
                      branch: Option<MBlock>,
                      out: &mut ScratchVecGuard<'a, (MReg, MReg)>|
      -> Result<(), TierError> {
-        out.clear();
+        out.0.clear();
         for (param_inst, arg_val) in view.params(target_blk).zip(args.iter()) {
-            if at(&use_count, param_inst, 0) == 0 {
+            if at(use_count.as_slice(), param_inst, 0) == 0 {
                 continue;
             }
             let Some(p_u32) = u32_of(param_inst) else {
@@ -612,11 +611,11 @@ pub fn emit_tpde_stream_a64<'a>(
             let dst = MReg::V(VReg(p_u32));
             let src = get_val(sink, arg_val, true)?;
             if dst != src {
-                with alloc = out.allocator() { out.push((dst, src)); }
+                with alloc = out.allocator() { out.0.push((dst, src)); }
             }
         }
         if !out.is_empty() {
-            sink.emit_parallel_copy(out, MInstFlags::NONE)?;
+            sink.emit_parallel_copy(out.as_slice(), MInstFlags::NONE)?;
         }
         if let Some(target) = branch {
             sink.emit_inst(MOp::B { target }, MInstFlags::TERMINATOR, &[])?;
@@ -627,7 +626,7 @@ pub fn emit_tpde_stream_a64<'a>(
     // 5. Bind ABI entry parameters (`X0..X7`, sret in `X8`) before opening block 0 so back-edges jumping to
     //    block 0 never re-execute parameter moves. Narrow params (`I1`/`I8`/`I16`/`I32`) are
     //    zero-extended immediately to establish the SSA narrow invariant.
-    let entry_loops = at(&block_preds, 0, 0) > 0;
+    let entry_loops = at(block_preds.as_slice(), 0, 0) > 0;
     let entry_sig = view.sig(SigId(view.head.sig));
     let mut entry_abi = AbiWalk::new(machine.os, false);
     for (param_inst, param) in view.params(Block(0)).zip(entry_sig.params) {
@@ -636,7 +635,7 @@ pub fn emit_tpde_stream_a64<'a>(
         let AbiLoc::Gpr(r) = plan.loc() else {
             return Err(refuse_fast(param_inst, "TPDE entry argument outside GPR bank"));
         };
-        if at(&use_count, param_inst, 0) == 0 {
+        if at(use_count.as_slice(), param_inst, 0) == 0 {
             continue;
         }
         let p_u32 = u32_of(param_inst)
@@ -667,31 +666,31 @@ pub fn emit_tpde_stream_a64<'a>(
     let mut div_zero_trap: Option<MBlock> = None;
     let mut div_ovf_trap: Option<MBlock> = None;
 
-    for (rpo_i, &b_u32) in rpo_order.iter().enumerate() {
+    for (rpo_i, &b_u32) in rpo_order.as_slice().iter().enumerate() {
         let bi = to_idx(b_u32);
-        let next_lir_blk = rpo_order.get(rpo_i + 1).copied();
+        let next_lir_blk = rpo_order.as_slice().get(rpo_i + 1).copied();
         let branch_to = |block: Block| {
-            (next_lir_blk != Some(block.0)).then(|| at(&mblocks, block.index(), MBlock(0)))
+            (next_lir_blk != Some(block.0)).then(|| at(mblocks.as_slice(), block.index(), MBlock(0)))
         };
         // Keep a borrowed argument slice for each split. Re-decoding a switch
         // to find each case again would cost quadratic time.
         let mut resolve_edge = |sink: &mut DirectEncodeSink<'a>, target| {
             let tgt: blaze_lir::op::Target<'_> = target;
-            let target_mblk = at(&mblocks, tgt.block.index(), MBlock(0));
+            let target_mblk = at(mblocks.as_slice(), tgt.block.index(), MBlock(0));
             let needs_copy = view.params(tgt.block).zip(tgt.args.iter()).any(|(param, arg)| {
-                at(&use_count, param, 0) > 0 && u32_of(param) != Some(arg.0)
+                at(use_count.as_slice(), param, 0) > 0 && u32_of(param) != Some(arg.0)
             });
             if !needs_copy {
                 return (target_mblk, next_lir_blk == Some(tgt.block.0));
             }
             let split_blk = sink.new_block(false);
-            with alloc = alloc { deferred_splits.push(DeferredTpdeSplit { split_blk, target: tgt, target_mblk }); }
+            with alloc = alloc { deferred_splits.0.push(DeferredTpdeSplit { split_blk, target: tgt, target_mblk }); }
             (split_blk, false)
         };
-        sink.begin_block(at(&mblocks, bi, MBlock(0)), align_block(bi))?;
+        sink.begin_block(at(mblocks.as_slice(), bi, MBlock(0)), align_block(bi))?;
 
         for inst in view.block(Block(b_u32)) {
-            if at(&fused_cmp, inst, 0) != 0 {
+            if at(fused_cmp.as_slice(), inst, 0) != 0 {
                 continue;
             }
             let op = view.op(inst);
@@ -740,7 +739,7 @@ pub fn emit_tpde_stream_a64<'a>(
                 }
 
                 Op::SlotAddr => {
-                    let off = at(&slot_off, o.slot().index(), 0);
+                    let off = at(slot_off.as_slice(), o.slot().index(), 0);
                     emit_sp_plus_off_sink(&mut sink, MReg::V(dst), off)?;
                 }
 
@@ -753,10 +752,10 @@ pub fn emit_tpde_stream_a64<'a>(
                         Some(RefKind::Vtable) => (Outside::Vtable(place), Space::Vtable, false),
                         Some(RefKind::Data) => {
                             if data_offsets.is_empty() {
-                                with alloc = alloc { data_offsets.resize(view.datas.len(), None); }
+                                with alloc = alloc { data_offsets.0.resize(view.datas.len(), None); }
                             }
                             let off = super::lir_helpers::place_data_row(
-                                place, &view, names, &mut data_offsets, sink.emitted_mut(), inst, alloc,
+                                place, &view, names, data_offsets.as_mut_slice(), sink.emitted_mut(), inst, alloc,
                             ).map_err(fast_error)?;
                             emit_relro_addr_sink(&mut sink, dst, off)?;
                             continue;
@@ -775,7 +774,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     let by = o.value();
                     let base = get_val(&mut sink, p, false)?;
                     let by_bits = int_bits(view.ty(by));
-                    if let Some(c) = at(&const_u64, by.index(), None) {
+                    if let Some(c) = at(const_u64.as_slice(), by.index(), None) {
                         emit_ptr_add_const_sink(
                             &mut sink,
                             MReg::V(dst),
@@ -809,13 +808,13 @@ pub fn emit_tpde_stream_a64<'a>(
                     let mut a = o.value();
                     let mut b = o.value();
                     if op != Op::Sub
-                        && at(&const_u64, a.index(), None).is_some()
-                        && at(&const_u64, b.index(), None).is_none()
+                        && at(const_u64.as_slice(), a.index(), None).is_some()
+                        && at(const_u64.as_slice(), b.index(), None).is_none()
                     {
                         core::mem::swap(&mut a, &mut b);
                     }
                     let bits = int_bits(res_ty);
-                    let rhs = at(&const_u64, b.index(), None);
+                    let rhs = at(const_u64.as_slice(), b.index(), None);
                     if matches!(op, Op::Add | Op::Sub) {
                         let sub = op == Op::Sub;
                         let imm = rhs.filter(|&c| scalar_add_sub_imm(c, bits, sub).is_some());
@@ -838,7 +837,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     let sub = matches!(op, Op::UsubOverflow | Op::SsubOverflow);
                     let arith = scalar_add_sub_op(MReg::V(dst), (ar, br), None, wide, sub, true);
                     let vf = emit_scalar_flag_def(&mut sink, &mut dummy_vflag, arith)?;
-                    if let Some((uses, flag)) = overflow_flags.get_mut(inst).filter(|pair| pair.0 != 0) {
+                    if let Some((uses, flag)) = overflow_flags.as_mut_slice().get_mut(inst).filter(|pair| pair.0 != 0) {
                         let cond = if op == Op::UaddOverflow {
                             MCond::Hs
                         } else if op == Op::UsubOverflow {
@@ -857,7 +856,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     let src = if o.imm() == 0 {
                         VReg(pair.0)
                     } else {
-                        overflow_flags.get(pair.index()).and_then(|row| row.1)
+                        overflow_flags.as_slice().get(pair.index()).and_then(|row| row.1)
                             .ok_or_else(|| refuse_fast(inst, "missing TPDE overflow flag"))?
                     };
                     emit_plain(&mut sink, MOp::Mov { dst: MReg::V(dst), src: MReg::V(src), wide: true })?;
@@ -931,7 +930,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     let amount = if bits == 1 {
                         Some(0)
                     } else {
-                        at(&const_u64, b.index(), None).map(|c| scalar_shift_amount(op, c, bits))
+                        at(const_u64.as_slice(), b.index(), None).map(|c| scalar_shift_amount(op, c, bits))
                     };
                     if let Some(k) = amount {
                         if k == 0 {
@@ -985,7 +984,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     let imm_ok = matches!(op, Op::UsubSat)
                         || (op == Op::UaddSat && (bits == 32 || bits == 64));
                     let b_const = if imm_ok {
-                        at(&const_u64, b.index(), None)
+                        at(const_u64.as_slice(), b.index(), None)
                             .filter(|&c| encode_add_sub_imm12(c & bit_mask(bits)).is_some())
                     } else {
                         None
@@ -1007,7 +1006,7 @@ pub fn emit_tpde_stream_a64<'a>(
                 Op::Icmp => {
                     let ic = o.int_cond();
                     let a = o.value();
-                    let (ic, a, b, rhs) = canonical_icmp(ic, a, o.value(), &const_u64);
+                    let (ic, a, b, rhs) = canonical_icmp(ic, a, o.value(), const_u64.as_slice());
                     let bits = int_bits(view.ty(a));
                     let (vf, mc) = emit_cmp(&mut sink, &mut dummy_vflag, ic, a, b, rhs, bits)?;
                     emit_cset_sink(&mut sink, dst, vf, mc)?;
@@ -1081,7 +1080,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     let sig = view.sig(o.sig());
                     let args = o.values();
 
-                    scratch_pairs.clear();
+                    scratch_pairs.0.clear();
                     let mut abi = AbiWalk::new(machine.os, false);
                     for (arg_val, param) in args.iter().zip(sig.params) {
                         let plan = abi.next_param(param, view.param_facts)
@@ -1093,17 +1092,17 @@ pub fn emit_tpde_stream_a64<'a>(
                             return Err(refuse_fast(inst, "TPDE call argument outside GPR bank"));
                         };
                         let sr = outgoing(&mut sink, arg_val, param)?;
-                        with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::gpr(reg), sr)); }
+                        with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::gpr(reg), sr)); }
                     }
                     // Copy the indirect target simultaneously with the arguments. It may
                     // live in an argument register, and no reload may clobber staged args.
                     let indirect = MReg::gpr(14);
                     if let CallCallee::Indirect(value) = callee {
                         let target = get_val(&mut sink, value, false)?;
-                        with alloc = scratch_pairs.allocator() { scratch_pairs.push((indirect, target)); }
+                        with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((indirect, target)); }
                     }
                     if !scratch_pairs.is_empty() {
-                        sink.emit_parallel_copy(&scratch_pairs, MInstFlags::NONE)?;
+                        sink.emit_parallel_copy(scratch_pairs.as_slice(), MInstFlags::NONE)?;
                     }
 
                     match callee {
@@ -1154,7 +1153,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     let then_tgt = o.target();
                     let else_tgt = o.target();
 
-                    if let Some(c) = at(&const_u64, cond_val.index(), None) {
+                    if let Some(c) = at(const_u64.as_slice(), cond_val.index(), None) {
                         let taken = if (c & 1) != 0 { then_tgt } else { else_tgt };
                         let branch = branch_to(taken.block);
                         emit_edge(&mut sink, taken.block, taken.args, branch, &mut scratch_pairs)?;
@@ -1174,12 +1173,12 @@ pub fn emit_tpde_stream_a64<'a>(
                             (false, then_eff, Some(else_eff))
                         };
 
-                    if at(&fused_cmp, cond_val.index(), 0) != 0 {
+                    if at(fused_cmp.as_slice(), cond_val.index(), 0) != 0 {
                         let mut co = view.operands(cond_val.index());
                         let ic = co.int_cond();
                         let ic = if invert_dir { ic.invert() } else { ic };
                         let a = co.value();
-                        let (ic, a, b, rhs) = canonical_icmp(ic, a, co.value(), &const_u64);
+                        let (ic, a, b, rhs) = canonical_icmp(ic, a, co.value(), const_u64.as_slice());
                         let bits = int_bits(view.ty(a));
                         if matches!(ic, IntCond::Eq | IntCond::Ne) && rhs == Some(0) {
                             let ar = get_val(&mut sink, a, true)?;
@@ -1218,7 +1217,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     let default = o.target();
                     let cases = o.cases(scrut);
                     let bits = int_bits(view.ty(scrut));
-                    if let Some(c) = at(&const_u64, scrut.index(), None) {
+                    if let Some(c) = at(const_u64.as_slice(), scrut.index(), None) {
                         let mut taken = default;
                         for (words, target) in cases {
                             if iconst_word_pair(words, 0) == (c & bit_mask(bits)) {
@@ -1284,7 +1283,7 @@ pub fn emit_tpde_stream_a64<'a>(
                             out.traps.push(TrapRow {
                                 at: offset,
                                 kind: TrapKind::Intrinsic,
-                                site: Some((0, at(&unreach_ords, inst, NONE_U32))),
+                                site: Some((0, at(unreach_ords.as_slice(), inst, NONE_U32))),
                                 held,
                                 subject: None,
                             });
@@ -1333,7 +1332,7 @@ pub fn emit_tpde_stream_a64<'a>(
     }
 
     // 7. Emit deferred conditional-branch edge split blocks & lazy div-trap cold blocks.
-    for split in deferred_splits.iter().copied() {
+    for split in deferred_splits.as_slice().iter().copied() {
         sink.begin_block(split.split_blk, false)?;
         emit_edge(&mut sink, split.target.block, split.target.args, Some(split.target_mblk), &mut scratch_pairs)?;
         sink.end_block()?;
@@ -1361,7 +1360,7 @@ fn layout_local_slots<'a>(
     limit: u64,
     tier: TierName,
     alloc: Alloc<'a>,
-) -> Result<(Vec<u32, Alloc<'a>>, u32, u64), TierError> {
+) -> Result<(ScratchVecGuard<'a, u32>, u32, u64), TierError> {
     let too_large = || TierError::TooLarge { tier, what: "local stack slots" };
     let raw_slot_bytes: u64 = view.slots.iter().map(|s| u64::from(s.size)).sum();
     if view.slots.len() > 1 && raw_slot_bytes > 1024 {
@@ -1378,14 +1377,14 @@ fn layout_local_slots<'a>(
         };
         return Ok((packed.slot_at, end, packed.most_align));
     }
-    let mut offsets = Vec::with_capacity_in(view.slots.len(), alloc);
+    let mut offsets = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(view.slots.len())) };
     let mut cursor = start;
     let mut most_align = 16u32;
     for slot in view.slots {
         let align = 1u32 << u32::from(slot.align);
         most_align = most_align.max(align);
         let off = align_up_u32(cursor, align).ok_or_else(too_large)?;
-        offsets.push(off);
+        with alloc = alloc { offsets.0.push(off); }
         cursor = off.checked_add(slot.size).ok_or_else(too_large)?;
     }
     Ok((offsets, cursor, u64::from(most_align)))
@@ -1474,7 +1473,7 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     // unwind CFG edges are still wired before `allocate_mfunc`).
     let (mopt_pre, msched_pre) = if fast_or_sfi {
         if !sel.unwind_entries.is_empty() {
-            add_unwind_cfg_edges(&mut sel.mfunc, &sel.unwind_entries, alloc);
+            add_unwind_cfg_edges(&mut sel.mfunc, sel.unwind_entries.as_slice(), alloc);
         }
         (MOptStats::default(), MSchedStats::default())
     } else {
@@ -1485,7 +1484,7 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         let target_model = TargetModel::from_machine(opts.machine);
         let mopt_pre = optimize_mfunc(&mut sel.mfunc, alloc);
         if !sel.unwind_entries.is_empty() {
-            add_unwind_cfg_edges(&mut sel.mfunc, &sel.unwind_entries, alloc);
+            add_unwind_cfg_edges(&mut sel.mfunc, sel.unwind_entries.as_slice(), alloc);
         }
         // `mopt` renumbers instructions: from here an `MInst` names no LIR instruction.
         if verify_intermediate {
@@ -1509,8 +1508,8 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     let mra_opts = MRaOpts {
         allow_x29_leaf: opts.sfi.is_none() && !sel.has_calls && !sel.uses_fp && !has_osr_loops && !sel.has_dyn_alloca,
         scratch_gpr_order: opts.scratch_gpr_order,
-        block_weights: if fast_or_sfi { &[] } else { &sel.block_weights },
-        call_clobbers: &mfunc_call_clobbers,
+        block_weights: if fast_or_sfi { &[] } else { sel.block_weights.as_slice() },
+        call_clobbers: mfunc_call_clobbers.as_slice(),
         spill_base_off: sel.spill_base_off,
         spill_base_reg: if sel.has_dyn_alloca { PReg::X28 } else { PReg::Sp },
         fast_mode: fast_or_sfi,
@@ -1549,7 +1548,7 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         opts.preserve_all_cold && !sel.has_landing_blocks && opts.sfi.is_none(),
         sel.ret_gpr_mask,
         sel.ret_fp_mask,
-        &sel.incoming_stack_params,
+        sel.incoming_stack_params.as_slice(),
         alloc,
     )?;
 
@@ -1623,12 +1622,12 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         layout,
         sel.targets,
         sel.relro,
-        &sel.trap_kinds,
-        &sel.unwind_entries,
-        &sel.osr_headers,
-        &sel.osr_live_keys,
-        &sel.osr_cell_off,
-        &sel.slot_off,
+        sel.trap_kinds.as_slice(),
+        sel.unwind_entries.as_slice(),
+        sel.osr_headers.as_slice(),
+        sel.osr_live_keys.as_slice(),
+        sel.osr_cell_off.as_slice(),
+        sel.slot_off.as_slice(),
         sel.osr_poll_target,
         view.len(),
         alloc,
@@ -1671,13 +1670,13 @@ impl LirOrigin<'_> {
     /// Code from machine instruction `at` on was selected for LIR instruction `lir` (or for none:
     /// `NONE_U32`).
     fn mark(&mut self, at: usize, lir: u32) {
-        with alloc = self.rows.allocator() { self.rows.push((u32_of(at).unwrap_or(u32::MAX), lir)); }
+        with alloc = self.rows.allocator() { self.rows.0.push((u32_of(at).unwrap_or(u32::MAX), lir)); }
     }
 
     /// The LIR instruction machine instruction `m` was selected for, where one was.
     fn lir_inst_of(&self, m: MInst) -> Option<u32> {
-        let after = self.rows.partition_point(|&(start, _)| start <= m.0);
-        let &(_, lir) = self.rows.get(after.checked_sub(1)?)?;
+        let after = self.rows.as_slice().partition_point(|&(start, _)| start <= m.0);
+        let &(_, lir) = self.rows.as_slice().get(after.checked_sub(1)?)?;
         (lir != NONE_U32).then_some(lir)
     }
 }
@@ -3468,14 +3467,14 @@ impl<'a> TargetTable<'a> {
     }
 
     pub(super) fn intern_target(&mut self, target: Target) -> Result<u32, TierError> {
-        for (i, &existing) in self.targets.iter().enumerate() {
+        for (i, &existing) in self.targets.as_slice().iter().enumerate() {
             if existing == target {
                 return u32_of(i).ok_or(TierError::TooLarge { tier: TIER, what: "targets" });
             }
         }
         let idx = u32_of(self.targets.len())
             .ok_or(TierError::TooLarge { tier: TIER, what: "targets" })?;
-        with alloc = self.targets.allocator() { self.targets.push(target); }
+        with alloc = self.targets.allocator() { self.targets.0.push(target); }
         Ok(idx)
     }
 
@@ -3486,7 +3485,7 @@ impl<'a> TargetTable<'a> {
     fn intern_c_name_in_space(&mut self, c_name: &str, space: Space) -> Result<u32, TierError> {
         let sym = Symbol::of_name(c_name);
         let mut have_name = false;
-        for &(existing_sym, _, _) in self.names.iter() {
+        for &(existing_sym, _, _) in self.names.as_slice().iter() {
             if existing_sym == sym {
                 have_name = true;
                 break;
@@ -3498,8 +3497,8 @@ impl<'a> TargetTable<'a> {
             let len = u32_of(c_name.len())
                 .ok_or(TierError::TooLarge { tier: TIER, what: "outside name text" })?;
             with alloc = self.text.allocator() {
-                self.text.extend_from_slice(c_name.as_bytes());
-                self.names.push((sym, start, len));
+                self.text.0.extend_from_slice(c_name.as_bytes());
+                self.names.0.push((sym, start, len));
             }
         }
         self.intern_target(Target { space, symbol: sym })
@@ -3937,7 +3936,7 @@ struct SelectOut<'a> {
     unwind_entries: ScratchVecGuard<'a, Option<(MBlock, blaze_code::unwind::Action)>>,
     block_weights: ScratchVecGuard<'a, u32>,
     incoming_stack_params: ScratchVecGuard<'a, IncomingStackParam>,
-    slot_off: Vec<u32, Alloc<'a>>,
+    slot_off: ScratchVecGuard<'a, u32>,
     osr_headers: ScratchVecGuard<'a, OsrHeaderSpec>,
     osr_live_keys: ScratchVecGuard<'a, u32>,
     osr_cell_off: ScratchVecGuard<'a, u32>,
@@ -6445,7 +6444,7 @@ fn materialize_vec16_bytes_cached<'a>(
     block: MBlock,
     bytes: [u8; 16],
 ) -> VReg {
-    if let Some(&(_, _, cached)) = cache
+    if let Some(&(_, _, cached)) = cache.as_slice()
         .iter()
         .rev()
         .take(8)
@@ -6454,11 +6453,11 @@ fn materialize_vec16_bytes_cached<'a>(
         return cached;
     }
     let v = materialize_vec16_bytes_raw(mfunc, bytes);
-    if cache.last().is_some_and(|&(_, blk, _)| blk != block) {
-        cache.clear();
+    if cache.as_slice().last().is_some_and(|&(_, blk, _)| blk != block) {
+        cache.0.clear();
     }
     if cache.len() < 16 {
-        with alloc = cache.allocator() { cache.push((bytes, block, v)); }
+        with alloc = cache.allocator() { cache.0.push((bytes, block, v)); }
     }
     v
 }
@@ -7350,7 +7349,7 @@ struct Selector<'a, 'v, 's, 'id> {
     data_relro_off: &'s mut [Option<u32>],
     trap_kinds: ScratchVecGuard<'a, (TrapKind, u32, Held)>,
     unwind_entries: ScratchVecGuard<'a, Option<(MBlock, blaze_code::unwind::Action)>>,
-    sole_switch_default: Vec<u32, Alloc<'a>>,
+    sole_switch_default: ScratchVecGuard<'a, u32>,
     block_weights: ScratchVecGuard<'a, u32>,
     incoming_stack_params: ScratchVecGuard<'a, IncomingStackParam>,
     /// Per LIR block: entry `MBlock` and cleanup-reachability flag.
@@ -7362,7 +7361,7 @@ struct Selector<'a, 'v, 's, 'id> {
     /// Flat SSA `VReg` ids for multi-return call/invoke results (indexed by `site_index[inst] + field`).
     call_ret_vregs: &'s mut cap::BrandedVec<'id, u32>,
     /// Per LIR stack slot: byte offset from `SP` (final before `mra`).
-    slot_off: Vec<u32, Alloc<'a>>,
+    slot_off: ScratchVecGuard<'a, u32>,
     /// Base `SP`-relative byte offset of the outgoing `ParamKind::Byval` copy area.
     byval_base_off: u32,
     /// Outgoing stacked call-argument area at `[SP + 0..outgoing_args_bytes)`.
@@ -7428,7 +7427,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     #[inline]
     fn is_osr_back_edge(&self, target_lir_blk: Block) -> bool {
         let tgt = target_lir_blk.index();
-        if !at(&self.is_osr_hdr, tgt, false) {
+        if !at(self.is_osr_hdr.as_slice(), tgt, false) {
             return false;
         }
         let cur_p = at(self.ord_pos, to_idx(self.cur_lir_blk), NONE_U32);
@@ -7464,15 +7463,15 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         args: blaze_lir::op::Values<'_>,
         out: &mut ScratchVecGuard<'a, DeferredOsrStore>,
     ) {
-        out.clear();
+        out.0.clear();
         for (param_inst, arg_val) in self.view.params(target_lir_blk).zip(args.iter()) {
-            let cell_off = at(&self.osr_cell_off, param_inst, NONE_U32);
+            let cell_off = at(self.osr_cell_off.as_slice(), param_inst, NONE_U32);
             if cell_off == NONE_U32 {
                 continue;
             }
             let ty = ty_at(self.view, param_inst);
             let src = self.get_val(arg_val, !is_scalar_fp(ty));
-            with alloc = out.allocator() { out.push(DeferredOsrStore { cell_off, src, ty }); }
+            with alloc = out.allocator() { out.0.push(DeferredOsrStore { cell_off, src, ty }); }
         }
     }
 
@@ -7801,7 +7800,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             tier: TIER,
             what: "unwind table rows",
         })?;
-        with alloc = self.alloc { self.unwind_entries.push(entry); }
+        with alloc = self.alloc { self.unwind_entries.0.push(entry); }
         self.mfunc.attach_note(call_inst, MNoteKind::Unwind { unwind_idx });
         Ok(())
     }
@@ -8286,13 +8285,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         if is_poll {
             let mut osr_stores = guard_scratch(cap::Vec::new(), self.alloc);
             self.collect_osr_edge_stores(tgt.block, tgt.args, &mut osr_stores);
-            for &st in osr_stores.iter() {
+            for &st in osr_stores.as_slice().iter() {
                 self.emit_store_osr_cell(st.cell_off, st.src, st.ty);
             }
         }
         self.build_edge_copy_pairs(tgt.block, tgt.args, scratch_pairs)?;
         if !scratch_pairs.is_empty() {
-            emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
+            emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
         }
         if is_poll {
             self.emit_osr_poll()?;
@@ -8323,14 +8322,14 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             let lo = iconst_word_pair(words, 0);
             let hi = iconst_word_pair(words, 2);
             let mblk = self.resolve_deferred_edge(tgt.block, tgt.args, scratch_pairs)?;
-            with alloc = self.alloc { resolved.push(((lo, hi), mblk)); }
+            with alloc = self.alloc { resolved.0.push(((lo, hi), mblk)); }
         }
         if resolved.is_empty() {
             return self.emit_switch_target(default_tgt, scratch_pairs);
         }
         let def_mblk = self.resolve_deferred_edge(default_tgt.block, default_tgt.args, scratch_pairs)?;
         let n = resolved.len();
-        for (k, &((c_lo, c_hi), ctgt)) in resolved.iter().enumerate() {
+        for (k, &((c_lo, c_hi), ctgt)) in resolved.as_slice().iter().enumerate() {
             let is_last = k + 1 == n;
             let fall_blk = if is_last {
                 def_mblk
@@ -8356,7 +8355,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         args: blaze_lir::op::Values<'_>,
         out_pairs: &mut ScratchVecGuard<'a, (MReg, MReg)>,
     ) -> Result<(), TierError> {
-        out_pairs.clear();
+        out_pairs.0.clear();
         let param_range = self.view.params(target_lir_blk);
         for (param_inst, arg_val) in param_range.zip(args.iter()) {
             if self.inst_sel.use_counts().get(param_inst).copied().unwrap_or(0) == 0 {
@@ -8371,10 +8370,10 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let d_lo = MReg::V(VReg(dst_lo));
                 let d_hi = MReg::V(VReg(dst_hi));
                 if d_lo != src_lo {
-                    with alloc = out_pairs.allocator() { out_pairs.push((d_lo, src_lo)); }
+                    with alloc = out_pairs.allocator() { out_pairs.0.push((d_lo, src_lo)); }
                 }
                 if d_hi != src_hi {
-                    with alloc = out_pairs.allocator() { out_pairs.push((d_hi, src_hi)); }
+                    with alloc = out_pairs.allocator() { out_pairs.0.push((d_hi, src_hi)); }
                 }
                 continue;
             }
@@ -8385,7 +8384,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             let src_reg = self.get_val(arg_val, true);
             let dst_reg = MReg::V(VReg(dst_v));
             if dst_reg != src_reg {
-                with alloc = out_pairs.allocator() { out_pairs.push((dst_reg, src_reg)); }
+                with alloc = out_pairs.allocator() { out_pairs.0.push((dst_reg, src_reg)); }
             }
         }
         // An i128 argument can require two copies. ParallelCopy has a u16
@@ -8674,7 +8673,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             if next_lir_blk == Some(block.index()) && inline_split.is_none() {
                 inline_split = Some((split, target, pairs, stores, poll));
             } else {
-                self.defer_split(split, target, &pairs, &stores, poll)?;
+                self.defer_split(split, target, pairs.as_slice(), stores.as_slice(), poll)?;
             }
             *effective = split;
         }
@@ -8687,11 +8686,11 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             self.mfunc.begin_block(split_blk);
             self.cur_blk = split_blk;
             self.live_cmp = None;
-            for &st in stores.iter() {
+            for &st in stores.as_slice().iter() {
                 self.emit_store_osr_cell(st.cell_off, st.src, st.ty);
             }
             if !pairs.is_empty() {
-                emit_parallel_copy(&mut self.mfunc, &pairs)?;
+                emit_parallel_copy(&mut self.mfunc, pairs.as_slice())?;
             }
             if do_poll {
                 self.emit_osr_poll()?;
@@ -9115,7 +9114,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
             Op::SlotAddr => {
                 let slot = o.slot();
-                let off = at(&self.slot_off, slot.index(), 0);
+                let off = at(self.slot_off.as_slice(), slot.index(), 0);
                 let dst = self.alloc_res_vreg(inst, Ty::PTR);
                 self.emit_sp_plus_off(MReg::V(dst), off);
             }
@@ -9908,13 +9907,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 if is_poll {
                     let mut osr_stores = guard_scratch(cap::Vec::new(), self.alloc);
                     self.collect_osr_edge_stores(tgt.block, tgt.args, &mut osr_stores);
-                    for &st in osr_stores.iter() {
+                    for &st in osr_stores.as_slice().iter() {
                         self.emit_store_osr_cell(st.cell_off, st.src, st.ty);
                     }
                 }
                 self.build_edge_copy_pairs(tgt.block, tgt.args, scratch_pairs)?;
                 if !scratch_pairs.is_empty() {
-                    emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
+                    emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
                 }
                 if is_poll {
                     self.emit_osr_poll()?;
@@ -9938,7 +9937,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
             Op::Return => {
                 let vals = o.values();
-                scratch_pairs.clear();
+                scratch_pairs.0.clear();
                 let mut gpr_r: u8 = 0;
                 let mut fp_r: u8 = 0;
                 let rets = self.view.sig(SigId(self.view.head.sig)).rets;
@@ -9947,23 +9946,23 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     if ty == Ty::I128 {
                         let (lo, hi) = self.get_i128_pair(rv, true);
                         with alloc = scratch_pairs.allocator() {
-                            scratch_pairs.push((MReg::gpr(gpr_r), lo));
-                            scratch_pairs.push((MReg::gpr(gpr_r + 1), hi));
+                            scratch_pairs.0.push((MReg::gpr(gpr_r), lo));
+                            scratch_pairs.0.push((MReg::gpr(gpr_r + 1), hi));
                         }
                         gpr_r += 2;
                     } else if is_scalar_fp(ty) || ty.is_vector() {
                         let sr = self.get_val(rv, false);
-                        with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::vec(fp_r), sr)); }
+                        with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::vec(fp_r), sr)); }
                         fp_r += 1;
                     } else {
                         let src = self.get_val(rv, true);
                         let sr = emit_abi_value_raw(&mut self.mfunc, src, ret);
-                        with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::gpr(gpr_r), sr)); }
+                        with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::gpr(gpr_r), sr)); }
                         gpr_r += 1;
                     }
                 }
                 if !scratch_pairs.is_empty() {
-                    emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
+                    emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
                 }
                 self.push_op(MOp::Ret, MInstFlags::TERMINATOR);
             }
@@ -9978,18 +9977,18 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let mut held = Held::Unknown;
                 let blk = Block(*self.inst_sel.inst_blocks().get(inst)
                     .ok_or_else(|| refuse(Some(inst), "missing unreachable block"))?);
-                let switch_term = at(&self.sole_switch_default, to_idx(blk.0), NONE_U32);
+                let switch_term = at(self.sole_switch_default.as_slice(), to_idx(blk.0), NONE_U32);
                 if self.view.block(blk).start == inst && switch_term != NONE_U32 {
                     let scrut = self.view.operands(to_idx(switch_term)).value();
                     if self.view.ty(scrut) != Ty::I128 {
                         let sr = self.get_val(scrut, false);
-                        scratch_pairs.clear();
-                        with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::gpr(9), sr)); }
-                        emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
+                        scratch_pairs.0.clear();
+                        with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::gpr(9), sr)); }
+                        emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
                         held = Held::Reg(9);
                     }
                 }
-                with alloc = self.alloc { self.trap_kinds.push((TrapKind::Intrinsic, ord, held)); }
+                with alloc = self.alloc { self.trap_kinds.0.push((TrapKind::Intrinsic, ord, held)); }
                 let mi = self.push_op(
                     MOp::Brk { imm },
                     MInstFlags::TERMINATOR.union(MInstFlags::MAY_TRAP),
@@ -10430,7 +10429,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             return Ok(orig);
         }
         let split = self.new_mblock(false, self.cur_weight);
-        self.defer_split(split, orig, scratch_pairs, &osr_stores, is_poll)?;
+        self.defer_split(split, orig, scratch_pairs.as_slice(), osr_stores.as_slice(), is_poll)?;
         Ok(split)
     }
 
@@ -10501,14 +10500,14 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         for (words, tgt) in cases {
             let val = iconst_word_pair(words, 0);
             let mblk = self.resolve_deferred_edge(tgt.block, tgt.args, scratch_pairs)?;
-            with alloc = self.alloc { resolved.push((val, mblk)); }
+            with alloc = self.alloc { resolved.0.push((val, mblk)); }
         }
         if resolved.is_empty() {
             return self.emit_switch_target(default_tgt, scratch_pairs);
         }
 
         let def_mblk = self.resolve_deferred_edge(default_tgt.block, default_tgt.args, scratch_pairs)?;
-        resolved.sort_unstable_by_key(|&(v, _)| v);
+        resolved.as_mut_slice().sort_unstable_by_key(|&(v, _)| v);
 
         // Iterative worklist `(blk, lo, hi)` for binary search (`hi - lo > 4`) + linear leaf (`<= 4`).
         // The first item runs in the already-open `self.cur_blk`; the last emitted block stays open
@@ -10519,7 +10518,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         loop {
             if cur_hi - cur_lo <= 4 {
                 for k in cur_lo..cur_hi {
-                    let Some(&(cv, ctgt)) = resolved.get(k) else {
+                    let Some(&(cv, ctgt)) = resolved.as_slice().get(k) else {
                         continue;
                     };
                     let is_last = k + 1 == cur_hi;
@@ -10535,17 +10534,17 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             } else {
                 let mid = cur_lo + (cur_hi - cur_lo) / 2;
-                let pivot = resolved.get(mid).map_or(0, |&(v, _)| v);
+                let pivot = resolved.as_slice().get(mid).map_or(0, |&(v, _)| v);
                 let lo_blk = self.new_mblock(false, self.cur_weight);
                 let hi_blk = self.new_mblock(false, self.cur_weight);
                 self.emit_switch_branch(scrut_reg, wide, pivot, MCond::Lo, lo_blk, hi_blk);
                 with alloc = self.alloc {
-                    work.push((hi_blk, mid, cur_hi));
-                    work.push((lo_blk, cur_lo, mid));
+                    work.0.push((hi_blk, mid, cur_hi));
+                    work.0.push((lo_blk, cur_lo, mid));
                 }
             }
 
-            let Some((next_blk, next_lo, next_hi)) = work.pop() else {
+            let Some((next_blk, next_lo, next_hi)) = work.0.pop() else {
                 break;
             };
             self.begin_switch_block(next_blk);
@@ -10791,7 +10790,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         weight: u32,
     ) -> MBlock {
         let block = mfunc.new_block(align16);
-        with alloc = weights.allocator() { weights.push(weight); }
+        with alloc = weights.allocator() { weights.0.push(weight); }
         block
     }
 
@@ -10882,12 +10881,12 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let ar = self.get_val(a, false);
         let br = self.get_val(b, false);
         let target_id = self.targets.intern_c_name(if double { "fmod" } else { "fmodf" })?;
-        scratch_pairs.clear();
+        scratch_pairs.0.clear();
         with alloc = scratch_pairs.allocator() {
-            scratch_pairs.push((MReg::vec(0), ar));
-            scratch_pairs.push((MReg::vec(1), br));
+            scratch_pairs.0.push((MReg::vec(0), ar));
+            scratch_pairs.0.push((MReg::vec(1), br));
         }
-        emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
+        emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
         let _ = self.emit_direct_call_site(target_id, CallClobbers::C_ABI_ARM64);
         let dst = self.alloc_res_vreg(inst, res_ty);
         self.push_fp_alu(FpAluOp::Mov, dst, MReg::vec(0), None, None, double);
@@ -11128,15 +11127,15 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             return Ok(());
         }
         if let Some(stub_kind) = sme2_gemm_stub(name) {
-            scratch_pairs.clear();
+            scratch_pairs.0.clear();
             for k in 0..7u8 {
                 let Some(arg_val) = it.next() else {
                     return Err(refuse(Some(inst), "sme2 gemm missing args"));
                 };
                 let sr = self.get_val(arg_val, true);
-                with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::gpr(k), sr)); }
+                with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::gpr(k), sr)); }
             }
-            self.call_local_stub(scratch_pairs, stub_kind)?;
+            self.call_local_stub(scratch_pairs.as_slice(), stub_kind)?;
             return Ok(());
         }
         if matches!(name, b"blaze.sme2.epilogue_f32" | b"blaze.sme2.epilogue_f32_relu") {
@@ -11168,15 +11167,15 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             } else {
                 self.get_val(scale_v, true)
             };
-            scratch_pairs.clear();
+            scratch_pairs.0.clear();
             with alloc = scratch_pairs.allocator() {
-                scratch_pairs.push((MReg::gpr(0), self.get_val(out_v, true)));
-                scratch_pairs.push((MReg::gpr(1), self.get_val(src_v, true)));
-                scratch_pairs.push((MReg::gpr(2), self.get_val(bias_v, true)));
-                scratch_pairs.push((MReg::gpr(3), self.get_val(len_v, true)));
-                scratch_pairs.push((MReg::gpr(4), scale_reg));
+                scratch_pairs.0.push((MReg::gpr(0), self.get_val(out_v, true)));
+                scratch_pairs.0.push((MReg::gpr(1), self.get_val(src_v, true)));
+                scratch_pairs.0.push((MReg::gpr(2), self.get_val(bias_v, true)));
+                scratch_pairs.0.push((MReg::gpr(3), self.get_val(len_v, true)));
+                scratch_pairs.0.push((MReg::gpr(4), scale_reg));
             }
-            self.call_local_stub(scratch_pairs, stub_kind)?;
+            self.call_local_stub(scratch_pairs.as_slice(), stub_kind)?;
             return Ok(());
         }
 
@@ -11202,15 +11201,15 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let r2 = self.get_val(v2, false);
                 let r3 = self.get_val(v3, false);
                 let ri = self.get_val(vi, false);
-                scratch_pairs.clear();
+                scratch_pairs.0.clear();
                 with alloc = scratch_pairs.allocator() {
-                    scratch_pairs.push((MReg::vec(16), r0));
-                    scratch_pairs.push((MReg::vec(17), r1));
-                    scratch_pairs.push((MReg::vec(18), r2));
-                    scratch_pairs.push((MReg::vec(19), r3));
-                    scratch_pairs.push((MReg::vec(20), ri));
+                    scratch_pairs.0.push((MReg::vec(16), r0));
+                    scratch_pairs.0.push((MReg::vec(17), r1));
+                    scratch_pairs.0.push((MReg::vec(18), r2));
+                    scratch_pairs.0.push((MReg::vec(19), r3));
+                    scratch_pairs.0.push((MReg::vec(20), ri));
                 }
-                emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
+                emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
                 self.push_op(
                     MOp::RawWord {
                         word: super::sme2::tbl4_16b(21, 16, 20),
@@ -11295,18 +11294,18 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         match loc {
             AbiLoc::Gpr(r) => {
                 let sr = scalar(self, true);
-                with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::gpr(r), sr)); }
+                with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::gpr(r), sr)); }
             }
             AbiLoc::GprPair(r0, r1) => {
                 let (lo, hi) = self.get_i128_pair(arg_val, true);
                 with alloc = scratch_pairs.allocator() {
-                    scratch_pairs.push((MReg::gpr(r0), lo));
-                    scratch_pairs.push((MReg::gpr(r1), hi));
+                    scratch_pairs.0.push((MReg::gpr(r0), lo));
+                    scratch_pairs.0.push((MReg::gpr(r1), hi));
                 }
             }
             AbiLoc::Fp(v) => {
                 let sr = self.get_val(arg_val, false);
-                with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::vec(v), sr)); }
+                with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::vec(v), sr)); }
             }
             AbiLoc::Stack { off, access } => {
                 let size = mem_size_for_ty(access).ok_or_else(|| refuse(None, "invalid ABI stack access width"))?;
@@ -11342,7 +11341,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         scratch_pairs: &mut ScratchVecGuard<'a, (MReg, MReg)>,
     ) -> Result<(), TierError> {
         let sig = self.view.sig(sig_id);
-        scratch_pairs.clear();
+        scratch_pairs.0.clear();
         let mut walk = AbiWalk::new(self.opts.machine.os, false);
         for (param, arg_val) in sig.params.iter().zip(args.iter()) {
             let loc = plan_argument(&mut walk, self.view, param, Some(inst))?
@@ -11352,7 +11351,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let (direct_target, clobbers) = match callee {
             CallCallee::Indirect(callee_val) => {
                 let target = self.get_val(callee_val, false);
-                with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::p(PReg::X9), target)); }
+                with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::p(PReg::X9), target)); }
                 (None, CallClobbers::C_ABI_ARM64)
             }
             CallCallee::Direct(ref_id) => {
@@ -11362,7 +11361,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
         };
         if !scratch_pairs.is_empty() {
-            emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
+            emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
         }
         self.live_cmp = None;
         emit_tail_call_site_raw(&mut self.mfunc, self.opts.call_mode, direct_target, clobbers);
@@ -11409,14 +11408,14 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             self.emit_sp_plus_off(MReg::V(dst_v), copy_off);
             let src_r = self.get_val(arg_val, false);
             self.emit_const_memcpy_regs(MReg::V(dst_v), src_r, u64::from(spec.size))?;
-            with alloc = self.alloc { byval_ptrs.push(MReg::V(dst_v)); }
+            with alloc = self.alloc { byval_ptrs.0.push(MReg::V(dst_v)); }
         }
 
         let mut walk = AbiWalk::new(self.opts.machine.os, call_fast);
-        scratch_pairs.clear();
+        scratch_pairs.0.clear();
 
         // Both walks visit the same byval parameters in signature order.
-        let mut copies = byval_ptrs.iter().copied();
+        let mut copies = byval_ptrs.as_slice().iter().copied();
         // 1. Store stack arguments first (at `[SP + out_off]`), collect register args for ParallelCopy.
         for (arg_val, param) in args.iter().zip(sig.params.iter()) {
             let plan = plan_argument(&mut walk, self.view, param, Some(inst))?;
@@ -11456,7 +11455,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
         // 2. Simultaneous register argument setup via `ParallelCopy`.
         if !scratch_pairs.is_empty() {
-            emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
+            emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
         }
 
         // 3. Emit `Bl` / `GotSlot` / indirect `Blr` with exact `CallClobbers`.
@@ -11497,7 +11496,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
         // 5. Copy return value(s) from `X0..X7` / `V0..V7` into SSA destination `VReg`(s).
         if sig.rets.len() >= 2 {
-            scratch_pairs.clear();
+            scratch_pairs.0.clear();
             let mut post_narrow: [(VReg, VReg, u32); 8] = [(VReg(0), VReg(0), 64); 8];
             let mut n_narrow = 0usize;
             let mut gpr_r: u8 = 0;
@@ -11509,15 +11508,15 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 };
                 let dst_v = VReg(dst_id);
                 if is_scalar_fp(ty) || is_vec128(ty) {
-                    with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::V(dst_v), MReg::vec(fp_r))); }
+                    with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::V(dst_v), MReg::vec(fp_r))); }
                     fp_r += 1;
                 } else {
                     let bits = int_bits(ty);
                     if bits == 64 {
-                        with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::V(dst_v), MReg::gpr(gpr_r))); }
+                        with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::V(dst_v), MReg::gpr(gpr_r))); }
                     } else {
                         let raw_v = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                        with alloc = scratch_pairs.allocator() { scratch_pairs.push((MReg::V(raw_v), MReg::gpr(gpr_r))); }
+                        with alloc = scratch_pairs.allocator() { scratch_pairs.0.push((MReg::V(raw_v), MReg::gpr(gpr_r))); }
                         if n_narrow < post_narrow.len() {
                             set(&mut post_narrow, n_narrow, (dst_v, raw_v, bits));
                             n_narrow += 1;
@@ -11527,7 +11526,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 }
             }
             if !scratch_pairs.is_empty() {
-                emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
+                emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
             }
             for &(dst_v, raw_v, bits) in post_narrow.iter().take(n_narrow) {
                 if bits == 32 {
@@ -11541,12 +11540,12 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             }
         } else if res_ty == Ty::I128 {
             let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
-            scratch_pairs.clear();
+            scratch_pairs.0.clear();
             with alloc = scratch_pairs.allocator() {
-                scratch_pairs.push((MReg::V(dst_lo), MReg::gpr(0)));
-                scratch_pairs.push((MReg::V(dst_hi), MReg::gpr(1)));
+                scratch_pairs.0.push((MReg::V(dst_lo), MReg::gpr(0)));
+                scratch_pairs.0.push((MReg::V(dst_hi), MReg::gpr(1)));
             }
-            emit_parallel_copy(&mut self.mfunc, scratch_pairs)?;
+            emit_parallel_copy(&mut self.mfunc, scratch_pairs.as_slice())?;
         } else if is_vec128(res_ty) {
             self.bind_alias_vreg(inst, MReg::vec(0), res_ty);
         } else if res_ty != Ty::NONE {
@@ -11570,7 +11569,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         //    Any OSR live-cell store for the invoke's return value (and any back-edge poll) MUST
         //    be emitted here on the normal-return path BEFORE the terminating `B normal_mblk`.
         if let Some((normal_blk, _)) = invoke {
-            let cell_off = at(&self.osr_cell_off, inst, NONE_U32);
+            let cell_off = at(self.osr_cell_off.as_slice(), inst, NONE_U32);
             if cell_off != NONE_U32 && res_ty != Ty::NONE {
                 let sr = self.get_val(Value(u32_of(inst).unwrap_or(0)), !is_scalar_fp(res_ty));
                 self.emit_store_osr_cell(cell_off, sr, res_ty);
@@ -12432,7 +12431,7 @@ fn plan_osr_loops<'a>(
         for_each_succ(view, src_b, |db| {
             let dst_p = at(ord_pos, db, NONE_U32);
             if db != 0 && src_p != NONE_U32 && dst_p != NONE_U32 && dst_p <= src_p {
-                set(&mut has_back_edge, db, true);
+                set(has_back_edge.as_mut_slice(), db, true);
             }
         });
     }
@@ -12445,34 +12444,34 @@ fn plan_osr_loops<'a>(
     };
 
     for &hdr_b in reachable_order.iter() {
-        if !at(&has_back_edge, hdr_b, false) {
+        if !at(has_back_edge.as_slice(), hdr_b, false) {
             continue;
         }
-        in_loop.fill(false);
-        work.clear();
-        set(&mut in_loop, hdr_b, true);
-        with alloc = alloc { work.push(hdr_b); }
-        while let Some(b) = work.pop() {
+        in_loop.as_mut_slice().fill(false);
+        work.0.clear();
+        set(in_loop.as_mut_slice(), hdr_b, true);
+        with alloc = alloc { work.0.push(hdr_b); }
+        while let Some(b) = work.0.pop() {
             for_each_succ(view, b, |db| {
-                if !at(&in_loop, db, true) {
-                    set(&mut in_loop, db, true);
-                    with alloc = alloc { work.push(db); }
+                if !at(in_loop.as_slice(), db, true) {
+                    set(in_loop.as_mut_slice(), db, true);
+                    with alloc = alloc { work.0.push(db); }
                 }
             });
         }
         // Entry block 0 reachable from header is refused by `loop_entry::entry_variant`.
-        if at(&in_loop, 0, false) {
+        if at(in_loop.as_slice(), 0, false) {
             continue;
         }
 
-        keys.clear();
+        keys.0.clear();
         let hdr_u32 = u32_of(hdr_b).unwrap_or(0);
         let hdr_pos = at(ord_pos, hdr_b, NONE_U32);
         let hdr_params = view.params(Block(hdr_u32));
         let mut eligible = true;
 
         for b in 0..n_blocks {
-            if !at(&in_loop, b, false) {
+            if !at(in_loop.as_slice(), b, false) {
                 continue;
             }
             let blk = Block(u32_of(b).unwrap_or(0));
@@ -12480,7 +12479,7 @@ fn plan_osr_loops<'a>(
                 if view.op(inst) == Op::SlotAddr {
                     let slot = view.operands(inst).slot();
                     if let Some(sk) = n_insts_u32.checked_add(slot.0) {
-                        with alloc = alloc { keys.push(sk); }
+                        with alloc = alloc { keys.0.push(sk); }
                     } else {
                         eligible = false;
                     }
@@ -12495,9 +12494,9 @@ fn plan_osr_loops<'a>(
                     let is_hdr_param = def_b == hdr_b && hdr_params.contains(&vi);
                     let def_pos = at(ord_pos, def_b, NONE_U32);
                     let outside_or_enclosing =
-                        !at(&in_loop, def_b, false) || (def_b != hdr_b && def_b != b && def_pos < hdr_pos);
+                        !at(in_loop.as_slice(), def_b, false) || (def_b != hdr_b && def_b != b && def_pos < hdr_pos);
                     if is_hdr_param || outside_or_enclosing {
-                        with alloc = alloc { keys.push(v); }
+                        with alloc = alloc { keys.0.push(v); }
                     }
                 });
             }
@@ -12506,12 +12505,12 @@ fn plan_osr_loops<'a>(
             continue;
         }
 
-        keys.sort_unstable();
-        keys.dedup();
+        keys.as_mut_slice().sort_unstable();
+        keys.0.dedup();
         if keys.len() > OSR_MAX_LIVE {
             continue;
         }
-        for &k in keys.iter() {
+        for &k in keys.as_slice().iter() {
             if k < n_insts_u32 && !is_osr_passable_ty(ty_at(view, to_idx(k))) {
                 eligible = false;
                 break;
@@ -12524,8 +12523,8 @@ fn plan_osr_loops<'a>(
         // Allocate 8-byte aligned OSR cells for every live value key of this eligible header.
         let mut next_cursor = *cursor;
         let mut cell_ok = true;
-        for &k in keys.iter() {
-            if k < n_insts_u32 && at(&osr_cell_off, to_idx(k), NONE_U32) == NONE_U32 {
+        for &k in keys.as_slice().iter() {
+            if k < n_insts_u32 && at(osr_cell_off.as_slice(), to_idx(k), NONE_U32) == NONE_U32 {
                 let Some(aligned) = align_up_u32(next_cursor, 8) else {
                     cell_ok = false;
                     break;
@@ -12534,7 +12533,7 @@ fn plan_osr_loops<'a>(
                     cell_ok = false;
                     break;
                 };
-                set(&mut osr_cell_off, to_idx(k), aligned);
+                set(osr_cell_off.as_mut_slice(), to_idx(k), aligned);
                 next_cursor = end;
             }
         }
@@ -12551,10 +12550,10 @@ fn plan_osr_loops<'a>(
             tier: TIER,
             what: "osr live map",
         })?;
-        set(&mut is_osr_hdr, hdr_b, true);
+        set(is_osr_hdr.as_mut_slice(), hdr_b, true);
         with alloc = alloc {
-            osr_live_keys.extend_from_slice(&keys);
-            osr_headers.push(OsrHeaderSpec {
+            osr_live_keys.0.extend_from_slice(keys.as_slice());
+            osr_headers.0.push(OsrHeaderSpec {
                 lir_blk: hdr_u32,
                 mblk: MBlock(0),
                 live_start,
@@ -12723,7 +12722,7 @@ fn select_mfunc_ssa<'a>(
     if n_blocks > 0 {
         let mut work = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(n_blocks.min(256))) };
         set(&mut reachable_blk, 0, true);
-        with alloc = alloc { work.push(Block(0)); }
+        with alloc = alloc { work.0.push(Block(0)); }
         let (_, constants, _, flags, _) = inst_sel.columns_mut();
         // Verified SSA definitions dominate their uses. Every discovery path
         // passes through the defining block first, and instructions within a
@@ -12794,7 +12793,7 @@ fn select_mfunc_ssa<'a>(
     // cells use the original values and keep their defining chain live. SFI's software guards
     // also use canonical addresses.
     let addresses = if opts.machine.arch == Arch::Arm64 && opts.sfi.is_none() {
-        A64MemOperands::new(*view, &osr_live_keys, alloc)
+        A64MemOperands::new(*view, osr_live_keys.as_slice(), alloc)
     } else {
         None
     };
@@ -12820,7 +12819,7 @@ fn select_mfunc_ssa<'a>(
     if !osr_headers.is_empty() {
         let (_, const_u64, use_count, _, _) = inst_sel.columns_mut();
         for inst in 0..n_insts {
-            if at(&osr_cell_off, inst, NONE_U32) != NONE_U32
+            if at(osr_cell_off.as_slice(), inst, NONE_U32) != NONE_U32
                 && at(const_u64, inst, None).is_none()
                 && !matches!(view.op(inst), Op::Fconst | Op::FconstWide | Op::Uninit)
             {
@@ -12829,7 +12828,7 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
-    match_patterns(view, &mut *inst_sel, &slot_off, opts.machine.features & Machine::DOTPROD != 0, balloc);
+    match_patterns(view, &mut *inst_sel, slot_off.as_slice(), opts.machine.features & Machine::DOTPROD != 0, balloc);
 
     // 4. Create `MFunc`, pre-allocate entry `MBlock`s and block-parameter `VReg`s.
     let fn_sig = view.sig(SigId(view.head.sig));
@@ -12901,7 +12900,7 @@ fn select_mfunc_ssa<'a>(
         );
         let flags = inst_sel.flags_mut();
         for inst in 0..n_insts {
-            if !tail_calls.get(inst).copied().unwrap_or(false) {
+            if !tail_calls.as_slice().get(inst).copied().unwrap_or(false) {
                 continue;
             }
             if !matches!(view.op(inst), Op::Call | Op::CallIndirect) {
@@ -12912,7 +12911,7 @@ fn select_mfunc_ssa<'a>(
             }
             if inst + 1 < n_insts
                 && view.op(inst + 1) == Op::Return
-                && at(&osr_cell_off, inst, NONE_U32) == NONE_U32
+                && at(osr_cell_off.as_slice(), inst, NONE_U32) == NONE_U32
             {
                 set_flag(flags, inst, SelInstFlags::IMPLICIT_TAIL_CALL);
                 set_flag(flags, inst + 1, SelInstFlags::SKIP);
@@ -12985,7 +12984,7 @@ fn select_mfunc_ssa<'a>(
             continue;
         }
         let align16 = layout.is_loop_hdr().get(b).copied().unwrap_or(false)
-            || at(&sel.is_osr_hdr, b, false);
+            || at(sel.is_osr_hdr.as_slice(), b, false);
         let weight = mra_weight_for_lir_block(layout, b);
         let mblk = sel.new_mblock(align16, weight);
         set(sel.block_sel.mblocks_mut(), b, mblk);
@@ -13002,7 +13001,7 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
-    for hdr in osr_headers.iter_mut() {
+    for hdr in osr_headers.as_mut_slice().iter_mut() {
         hdr.mblk = at(sel.block_sel.mblocks(), to_idx(hdr.lir_blk), MBlock(0));
     }
 
@@ -13091,7 +13090,7 @@ fn select_mfunc_ssa<'a>(
                 );
             }
             for &(dst_v, caller_off, size, bits) in stack_loads.iter() {
-                with alloc = alloc { sel.incoming_stack_params.push(IncomingStackParam { caller_off, size }); }
+                with alloc = alloc { sel.incoming_stack_params.0.push(IncomingStackParam { caller_off, size }); }
                 let needs_mask = !size.is_fp_or_vec() && bits < 64 && (bits < 32 || size == MemSize::X64);
                 let load_dst = if needs_mask {
                     sel.mfunc.alloc_vreg(VRegClass::Gpr32)
@@ -13134,7 +13133,7 @@ fn select_mfunc_ssa<'a>(
         // header params live into inner loops).
         if !osr_headers.is_empty() {
             for p_inst in view.params(Block(b_u32)) {
-                let cell_off = at(&sel.osr_cell_off, p_inst, NONE_U32);
+                let cell_off = at(sel.osr_cell_off.as_slice(), p_inst, NONE_U32);
                 if cell_off != NONE_U32 {
                     let v = at(sel.inst_lower.val_vregs(), p_inst, NONE_U32);
                     if v != NONE_U32 && at(sel.inst_sel.use_counts(), p_inst, 0) > 0 {
@@ -13153,7 +13152,7 @@ fn select_mfunc_ssa<'a>(
             // `Op::Invoke` / `Op::InvokeIndirect` terminate `cur_blk` with `B normal_mblk`, so
             // `lower_call` already emitted their OSR cell store before that terminator.
             if !osr_headers.is_empty() && !matches!(view.op(inst), Op::Invoke | Op::InvokeIndirect) {
-                let cell_off = at(&sel.osr_cell_off, inst, NONE_U32);
+                let cell_off = at(sel.osr_cell_off.as_slice(), inst, NONE_U32);
                 if cell_off != NONE_U32 {
                     let ty = ty_at(view, inst);
                     let sr = sel.get_val(Value(u32_of(inst).unwrap_or(0)), !is_scalar_fp(ty));
@@ -13169,8 +13168,10 @@ fn select_mfunc_ssa<'a>(
             let lp_range = sel.mfunc.block_inst_range(entry_mblk);
             for mi in lp_range {
                 if sel.mfunc.ops.get(mi).is_some_and(|op| !matches!(op, MOp::ParallelCopy { .. })) {
-                    if let Some(fl) = sel.mfunc.flags.get_mut(mi) {
-                        *fl = fl.union(MInstFlags::PINNED);
+                    with alloc = sel.mfunc.allocator() {
+                        if let Some(fl) = sel.mfunc.flags.get_mut_at(mi) {
+                            *fl = fl.union(MInstFlags::PINNED);
+                        }
                     }
                     break;
                 }
@@ -13227,7 +13228,7 @@ fn select_mfunc_ssa<'a>(
     if sel.unwind_entries.is_empty() {
         sel.mfunc.rebuild_cfg(alloc);
     } else {
-        add_unwind_cfg_edges(&mut sel.mfunc, &sel.unwind_entries, alloc);
+        add_unwind_cfg_edges(&mut sel.mfunc, sel.unwind_entries.as_slice(), alloc);
     }
 
     Ok(SelectOut {
@@ -13281,7 +13282,7 @@ pub(super) fn mark_cleanup_blocks(
             has_landing |= kind.is_landing();
             if matches!(kind, BlockKind::Cleanup | BlockKind::Terminate) {
                 *mark = true;
-                with alloc = alloc { work.push(block); }
+                with alloc = alloc { work.0.push(block); }
             }
         }
     }
@@ -13296,7 +13297,7 @@ fn mark_selection_blocks(
     walk: SelectionWalk<'_>,
     mut visit_block: impl FnMut(Block),
 ) {
-    while let Some(blk) = work.pop() {
+    while let Some(blk) = work.0.pop() {
         visit_block(blk);
         let term = view.terminator(blk);
         let op = view.op(term);
@@ -13304,7 +13305,7 @@ fn mark_selection_blocks(
         let mut visit = |next: Block| {
             if !at(marked, next.index(), true) {
                 set(marked, next.index(), true);
-                with alloc = work.allocator() { work.push(next); }
+                with alloc = work.allocator() { work.0.push(next); }
             }
         };
         if op == Op::Jump {
@@ -13379,7 +13380,7 @@ fn add_unwind_cfg_edges<'a>(
             continue;
         }
         for &succ in func.block_succs(blk) {
-            set(&mut last_source, to_idx(succ.0), blk.0);
+            set(last_source.as_mut_slice(), to_idx(succ.0), blk.0);
         }
         let range = func.block_inst_range(blk);
         for i in range {
@@ -13398,9 +13399,9 @@ fn add_unwind_cfg_edges<'a>(
                     continue;
                 };
                 let di = to_idx(lp_blk.0);
-                if di < n_blocks && at(&last_source, di, NONE_U32) != blk.0 {
-                    set(&mut last_source, di, blk.0);
-                    with alloc = alloc { extra_edges.push((blk.0, lp_blk.0)); }
+                if di < n_blocks && at(last_source.as_slice(), di, NONE_U32) != blk.0 {
+                    set(last_source.as_mut_slice(), di, blk.0);
+                    with alloc = alloc { extra_edges.0.push((blk.0, lp_blk.0)); }
                 }
             }
         }
@@ -13411,7 +13412,7 @@ fn add_unwind_cfg_edges<'a>(
     }
 
     let mut succ_counts = last_source;
-    succ_counts.fill(0);
+    succ_counts.as_mut_slice().fill(0);
     let mut pred_counts = with alloc = alloc { scratch_vec(cap::Vec::from_elem(0u32, n_blocks)) };
     for b in 0..n_blocks {
         let Some(b_u32) = u32_of(b) else {
@@ -13420,42 +13421,47 @@ fn add_unwind_cfg_edges<'a>(
         for &s in func.block_succs(MBlock(b_u32)) {
             let si = to_idx(s.0);
             if si < n_blocks {
-                sat_inc_u32(&mut succ_counts, b, 1);
-                sat_inc_u32(&mut pred_counts, si, 1);
+                sat_inc_u32(succ_counts.as_mut_slice(), b, 1);
+                sat_inc_u32(pred_counts.as_mut_slice(), si, 1);
             }
         }
     }
-    for &(src, dst) in extra_edges.iter() {
+    for &(src, dst) in extra_edges.as_slice().iter() {
         let bi = to_idx(src);
         let di = to_idx(dst);
         if bi < n_blocks && di < n_blocks {
-            sat_inc_u32(&mut succ_counts, bi, 1);
-            sat_inc_u32(&mut pred_counts, di, 1);
+            sat_inc_u32(succ_counts.as_mut_slice(), bi, 1);
+            sat_inc_u32(pred_counts.as_mut_slice(), di, 1);
         }
     }
 
-    let mut succ_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks + 1, alloc);
-    let mut pred_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks + 1, alloc);
+    let owner = func.allocator();
+    let mut succ_off = with alloc = owner { scratch_vec(cap::Vec::with_capacity(n_blocks + 1)) };
+    let mut pred_off = with alloc = owner { scratch_vec(cap::Vec::with_capacity(n_blocks + 1)) };
     let mut s_total: u32 = 0;
     let mut p_total: u32 = 0;
     for b in 0..n_blocks {
-        succ_off.push(s_total);
-        pred_off.push(p_total);
-        s_total = s_total.saturating_add(at(&succ_counts, b, 0));
-        p_total = p_total.saturating_add(at(&pred_counts, b, 0));
+        with alloc = owner {
+            succ_off.0.push(s_total);
+            pred_off.0.push(p_total);
+        }
+        s_total = s_total.saturating_add(at(succ_counts.as_slice(), b, 0));
+        p_total = p_total.saturating_add(at(pred_counts.as_slice(), b, 0));
     }
-    succ_off.push(s_total);
-    pred_off.push(p_total);
+    with alloc = owner {
+        succ_off.0.push(s_total);
+        pred_off.0.push(p_total);
+    }
 
     let mut succ_cur = with alloc = alloc { scratch_vec(cap::Vec::from_elem(0u32, n_blocks)) };
     let mut pred_cur = with alloc = alloc { scratch_vec(cap::Vec::from_elem(0u32, n_blocks)) };
     for b in 0..n_blocks {
-        set(&mut succ_cur, b, at(&succ_off, b, 0));
-        set(&mut pred_cur, b, at(&pred_off, b, 0));
+        set(succ_cur.as_mut_slice(), b, at(succ_off.as_slice(), b, 0));
+        set(pred_cur.as_mut_slice(), b, at(pred_off.as_slice(), b, 0));
     }
 
-    let mut succ_data = vec_filled(to_idx(s_total), MBlock(0), alloc);
-    let mut pred_data = vec_filled(to_idx(p_total), MBlock(0), alloc);
+    let mut succ_data = with alloc = owner { scratch_vec(cap::Vec::from_elem(MBlock(0), to_idx(s_total))) };
+    let mut pred_data = with alloc = owner { scratch_vec(cap::Vec::from_elem(MBlock(0), to_idx(p_total))) };
 
     for b in 0..n_blocks {
         let Some(b_u32) = u32_of(b) else {
@@ -13465,40 +13471,43 @@ fn add_unwind_cfg_edges<'a>(
         for &dst_blk in func.block_succs(src_blk) {
             let di = to_idx(dst_blk.0);
             if di < n_blocks {
-                let sp = to_idx(at(&succ_cur, b, 0));
+                let sp = to_idx(at(succ_cur.as_slice(), b, 0));
                 if sp < succ_data.len() {
-                    set(&mut succ_data, sp, dst_blk);
-                    sat_inc_u32(&mut succ_cur, b, 1);
+                    set(succ_data.as_mut_slice(), sp, dst_blk);
+                    sat_inc_u32(succ_cur.as_mut_slice(), b, 1);
                 }
-                let pp = to_idx(at(&pred_cur, di, 0));
+                let pp = to_idx(at(pred_cur.as_slice(), di, 0));
                 if pp < pred_data.len() {
-                    set(&mut pred_data, pp, src_blk);
-                    sat_inc_u32(&mut pred_cur, di, 1);
+                    set(pred_data.as_mut_slice(), pp, src_blk);
+                    sat_inc_u32(pred_cur.as_mut_slice(), di, 1);
                 }
             }
         }
     }
-    for &(src, dst) in extra_edges.iter() {
+    for &(src, dst) in extra_edges.as_slice().iter() {
         let bi = to_idx(src);
         let di = to_idx(dst);
         if bi < n_blocks && di < n_blocks {
-            let sp = to_idx(at(&succ_cur, bi, 0));
+            let sp = to_idx(at(succ_cur.as_slice(), bi, 0));
             if sp < succ_data.len() {
-                set(&mut succ_data, sp, MBlock(dst));
-                sat_inc_u32(&mut succ_cur, bi, 1);
+                set(succ_data.as_mut_slice(), sp, MBlock(dst));
+                sat_inc_u32(succ_cur.as_mut_slice(), bi, 1);
             }
-            let pp = to_idx(at(&pred_cur, di, 0));
+            let pp = to_idx(at(pred_cur.as_slice(), di, 0));
             if pp < pred_data.len() {
-                set(&mut pred_data, pp, MBlock(src));
-                sat_inc_u32(&mut pred_cur, di, 1);
+                set(pred_data.as_mut_slice(), pp, MBlock(src));
+                sat_inc_u32(pred_cur.as_mut_slice(), di, 1);
             }
         }
     }
 
-    func.block_succs_off = succ_off;
-    func.block_succs_data = succ_data;
-    func.block_preds_off = pred_off;
-    func.block_preds_data = pred_data;
+    // The guards now own and release the previous CFG buffers.
+    with alloc = owner {
+        blaze_own::swap_linear(&mut func.block_succs_off, &mut succ_off.0);
+        blaze_own::swap_linear(&mut func.block_succs_data, &mut succ_data.0);
+        blaze_own::swap_linear(&mut func.block_preds_off, &mut pred_off.0);
+        blaze_own::swap_linear(&mut func.block_preds_data, &mut pred_data.0);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -13544,11 +13553,11 @@ pub(super) fn bind_call_clobbers<'a>(
                 };
                 let idx_u32 = u32_of(i)
                     .ok_or(TierError::TooLarge { tier: TIER, what: "instruction count" })?;
-                with alloc = alloc { bound.push((idx_u32, clob)); }
+                with alloc = alloc { bound.0.push((idx_u32, clob)); }
             }
         }
     }
-    bound.sort_unstable_by_key(|&(idx, _)| idx);
+    bound.as_mut_slice().sort_unstable_by_key(|&(idx, _)| idx);
     Ok(bound)
 }
 
@@ -13591,7 +13600,7 @@ fn layout_saves(
         while let Some(r) = remaining.next() {
             let second = remaining.next().map(|n| save_reg(size, n));
             with alloc = entries.allocator() {
-                entries.push(SaveEntry { first: save_reg(size, r), second, off: cursor, size });
+                entries.0.push(SaveEntry { first: save_reg(size, r), second, off: cursor, size });
             }
             cursor = cursor
                 .checked_add(if second.is_some() { step.saturating_mul(2) } else { step })
@@ -13872,24 +13881,24 @@ pub(super) fn insert_prologue_epilogue<'a>(
             }
             let bit = 1u32 << u32::from(r);
             if (touched_gprs & bit) != 0 && (ret_gpr_mask & bit) == 0 {
-                with alloc = alloc { gprs_to_save.push(r); }
+                with alloc = alloc { gprs_to_save.0.push(r); }
                 saved_gpr_mask |= bit;
             }
         }
         if !has_calls {
             if (touched_gprs & (1u32 << 29)) != 0 {
-                with alloc = alloc { gprs_to_save.push(29); }
+                with alloc = alloc { gprs_to_save.0.push(29); }
                 saved_gpr_mask |= 1u32 << 29;
             }
             if (touched_gprs & (1u32 << 30)) != 0 {
-                with alloc = alloc { gprs_to_save.push(30); }
+                with alloc = alloc { gprs_to_save.0.push(30); }
                 saved_gpr_mask |= 1u32 << 30;
             }
         }
         for v in 0u8..=31u8 {
             let bit = 1u32 << u32::from(v);
             if (touched_fps & bit) != 0 && (ret_fp_mask & bit) == 0 {
-                with alloc = alloc { fps_to_save.push(v); }
+                with alloc = alloc { fps_to_save.0.push(v); }
                 saved_fp_mask |= bit;
             }
         }
@@ -13897,7 +13906,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
         for &r in &a64_abi::CALLEE_SAVED_GPRS {
             let bit = 1u32 << u32::from(r);
             if (mra_out.used_callee_saved_gprs & bit) != 0 {
-                with alloc = alloc { gprs_to_save.push(r); }
+                with alloc = alloc { gprs_to_save.0.push(r); }
                 saved_gpr_mask |= bit;
             }
         }
@@ -13905,7 +13914,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
             for r in [29u8, 30u8] {
                 let bit = 1u32 << u32::from(r);
                 if (mra_out.used_callee_saved_gprs & bit) != 0 {
-                    with alloc = alloc { gprs_to_save.push(r); }
+                    with alloc = alloc { gprs_to_save.0.push(r); }
                     saved_gpr_mask |= bit;
                 }
             }
@@ -13913,7 +13922,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
         for &v in &a64_abi::CALLEE_SAVED_FPS {
             let bit = 1u32 << u32::from(v);
             if (mra_out.used_callee_saved_fps & bit) != 0 {
-                with alloc = alloc { fps_to_save.push(v); }
+                with alloc = alloc { fps_to_save.0.push(v); }
                 saved_fp_mask |= bit;
             }
         }
@@ -13949,13 +13958,13 @@ pub(super) fn insert_prologue_epilogue<'a>(
         let mut canonical_saved_gpr_mask = fp_lr_bits | x_regs;
         let local_bytes = if preserve_all_cold {
             let mut extra_gprs = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(gprs_to_save.len())) };
-            for &r in gprs_to_save.iter() {
+            for &r in gprs_to_save.as_slice().iter() {
                 if (canonical_saved_gpr_mask & (1u32 << u32::from(r))) == 0 {
-                    with alloc = alloc { extra_gprs.push(r); }
+                    with alloc = alloc { extra_gprs.0.push(r); }
                     canonical_saved_gpr_mask |= 1u32 << u32::from(r);
                 }
             }
-            layout_saves(&mut save_entries, saved_base, &extra_gprs, &fps_to_save, MemSize::Q128)?
+            layout_saves(&mut save_entries, saved_base, extra_gprs.as_slice(), fps_to_save.as_slice(), MemSize::Q128)?
         } else {
             align_up_u32(saved_base, 16)
                 .ok_or(TierError::TooLarge { tier: TIER, what: "stack frame" })?
@@ -13967,7 +13976,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
         (layout, local_bytes, final_clobbers)
     } else {
         let fp_save_size = if preserve_all_cold { MemSize::Q128 } else { MemSize::D64 };
-        let local_bytes = layout_saves(&mut save_entries, saved_base, &gprs_to_save, &fps_to_save, fp_save_size)?;
+        let local_bytes = layout_saves(&mut save_entries, saved_base, gprs_to_save.as_slice(), fps_to_save.as_slice(), fp_save_size)?;
         let final_clobbers = clobbers(saved_gpr_mask, saved_fp_mask);
         if local_bytes == 0 && incoming_stack_params.is_empty() {
             return Ok(FrameOut { layout: FrameLayout::frameless(), final_clobbers });
@@ -14050,7 +14059,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     MInstFlags::PINNED,
                 );
             }
-            emit_save_entries(&mut framed, &save_entries, false);
+            emit_save_entries(&mut framed, save_entries.as_slice(), false);
         }
 
         let range = func.block_inst_range(blk);
@@ -14085,7 +14094,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                         MInstFlags::PINNED,
                     );
                 }
-                emit_save_entries(&mut framed, &save_entries, true);
+                emit_save_entries(&mut framed, save_entries.as_slice(), true);
                 if fp_anchored_sp {
                     if saved_below_fp == 0 {
                         framed.push_inst(
@@ -14436,13 +14445,13 @@ fn lower_sfi_mfunc<'a>(
     let n_blocks = func.block_insts.len();
     let mut ord_pos = with alloc = alloc { scratch_vec(cap::Vec::from_elem(u32::MAX, n_blocks)) };
     for (pos, &blk) in func.block_order.iter().enumerate() {
-        if let Some(slot) = ord_pos.get_mut(to_idx(blk.0)) {
+        if let Some(slot) = ord_pos.as_mut_slice().get_mut(to_idx(blk.0)) {
             *slot = u32_of(pos).unwrap_or(u32::MAX);
         }
     }
 
     let is_backedge = |target: MBlock, pos: u32| {
-        !sfi.instruction_metering && ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX) <= pos
+        !sfi.instruction_metering && ord_pos.as_slice().get(to_idx(target.0)).copied().unwrap_or(u32::MAX) <= pos
     };
     let is_sp_stack_addr = |addr: AddrMode, size: MemSize| {
         matches!(addr, AddrMode::BaseOff { base: MReg::SP, off } if off >= 0
@@ -14516,10 +14525,13 @@ fn lower_sfi_mfunc<'a>(
     // Pending conditional backward-branch trampolines: `(trampoline_blk, orig_target, fuel_weight)`.
     let mut pending_backedges = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(pending_backedge_cap)) };
 
-    let mut entry_bytes: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
-    let _ = crate::aarch64_spectre::emit_tenant_entry_barrier(&mut entry_bytes, sfi.policy);
-    let mut exit_bytes: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
-    let _ = crate::aarch64_spectre::emit_tenant_exit_barrier(&mut exit_bytes, sfi.policy);
+    let (entry_bytes, exit_bytes) = with alloc = alloc {
+        let mut entry = scratch_vec(cap::Vec::with_capacity(12));
+        let mut exit = scratch_vec(cap::Vec::new());
+        crate::aarch64_spectre::emit_tenant_entry_barrier(&mut entry.0, sfi.policy);
+        crate::aarch64_spectre::emit_tenant_exit_barrier(&mut exit.0, sfi.policy);
+        (entry, exit)
+    };
 
     for (pos, &blk) in func.block_order.iter().enumerate() {
         let cur_p = u32_of(pos).unwrap_or(u32::MAX);
@@ -14531,13 +14543,13 @@ fn lower_sfi_mfunc<'a>(
 
         // 1. Entry hardening barrier at word 0 of entry block (`ord_pos == 0`).
         if pos == 0 {
-            push_sfi_barriers(&mut framed, &entry_bytes);
+            push_sfi_barriers(&mut framed, entry_bytes.as_slice());
         }
 
         let mut branch_target = |out: &mut MFunc<'_>, target: MBlock| {
             if is_backedge(target, cur_p) {
                 let trampoline = out.new_block(false);
-                with alloc = alloc { pending_backedges.push((trampoline, target, blk_weight)); }
+                with alloc = alloc { pending_backedges.0.push((trampoline, target, blk_weight)); }
                 trampoline
             } else {
                 target
@@ -14558,7 +14570,7 @@ fn lower_sfi_mfunc<'a>(
             let tmp = MReg::p(PReg::X17);
             let replacement = match op {
                 MOp::Ret => {
-                    push_sfi_barriers(&mut framed, &exit_bytes);
+                    push_sfi_barriers(&mut framed, exit_bytes.as_slice());
                     op
                 }
                 MOp::MovImm { dst, imm, wide } => {
@@ -14759,7 +14771,9 @@ fn lower_sfi_mfunc<'a>(
             };
             let mi = framed.push_inst(replacement, fl);
             if note != NO_NOTE {
-                set(&mut framed.note_idx, to_idx(mi.0), note);
+                with alloc = framed.allocator() {
+                    set(framed.note_idx.as_mut_slice(), to_idx(mi.0), note);
+                }
             }
         }
 
@@ -14768,7 +14782,7 @@ fn lower_sfi_mfunc<'a>(
 
     // Emit conditional backward-branch fuel trampolines before the shared cold trap block.
     if let Some(tblk) = trap_blk {
-        for &(be_blk, orig_target, weight) in pending_backedges.iter() {
+        for &(be_blk, orig_target, weight) in pending_backedges.as_slice().iter() {
             framed.begin_block(be_blk);
             push_sfi_fuel_guard(&mut framed, MReg::gpr(sfi.fuel_reg), weight, tblk);
             framed.push_inst(
@@ -14829,13 +14843,13 @@ pub(super) fn build_emitted<'a>(
     // The record stores bytes below FP separately from the compact unwind descriptor.
     out.frame = layout.below_fp.bytes();
     out.unwind_frame = layout.unwind_frame;
-    blaze_own::swap_linear(&mut out.targets, &mut *targets.targets);
-    blaze_own::swap_linear(&mut out.names, &mut *targets.names);
-    blaze_own::swap_linear(&mut out.text, &mut *targets.text);
-    blaze_own::swap_linear(&mut out.relro, &mut *relro.relro);
+    blaze_own::swap_linear(&mut out.targets, &mut targets.targets.0);
+    blaze_own::swap_linear(&mut out.names, &mut targets.names.0);
+    blaze_own::swap_linear(&mut out.text, &mut targets.text.0);
+    blaze_own::swap_linear(&mut out.relro, &mut relro.relro.0);
     out.relro_align = out.relro_align.max(relro.relro_align);
-    blaze_own::swap_linear(&mut out.words, &mut *relro.words);
-    blaze_own::swap_linear(&mut out.position_slots, &mut *relro.position_slots);
+    blaze_own::swap_linear(&mut out.words, &mut relro.words.0);
+    blaze_own::swap_linear(&mut out.position_slots, &mut relro.position_slots.0);
 
     with alloc = alloc {
         out.code.reserve(encoded.words.len().saturating_mul(4));
@@ -14937,15 +14951,15 @@ pub(super) fn build_emitted<'a>(
         let mut resolved_hdrs = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(osr_headers.len())) };
         for (idx, hdr) in osr_headers.iter().enumerate() {
             if let Some(byte_off) = block_offset(hdr.mblk).filter(|&off| off < code_len) {
-                with alloc = alloc { resolved_hdrs.push((byte_off, idx)); }
+                with alloc = alloc { resolved_hdrs.0.push((byte_off, idx)); }
             }
         }
         // Co-located headers share one record. Keep the first in OSR discovery order.
-        resolved_hdrs.sort_unstable();
+        resolved_hdrs.as_mut_slice().sort_unstable();
 
         let mut hdr_mblks = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(resolved_hdrs.len())) };
         let mut prev_at: Option<u32> = None;
-        for &(at_off, orig_idx) in resolved_hdrs.iter() {
+        for &(at_off, orig_idx) in resolved_hdrs.as_slice().iter() {
             if prev_at == Some(at_off) {
                 continue;
             }
@@ -14976,28 +14990,28 @@ pub(super) fn build_emitted<'a>(
                 what: "osr loop headers",
             })?;
             with alloc = alloc { out.loops.push(LoopHeader { at: at_off, first, count }); }
-            with alloc = alloc { hdr_mblks.push((hdr.mblk, loop_idx)); }
+            with alloc = alloc { hdr_mblks.0.push((hdr.mblk, loop_idx)); }
         }
 
         // Duplicate headers retain the first loop emitted for that block.
-        hdr_mblks.sort_unstable_by_key(|&(block, index)| (block.0, index));
+        hdr_mblks.as_mut_slice().sort_unstable_by_key(|&(block, index)| (block.0, index));
 
         // 2. Map each `RelocKind::Page21` targeting `blaze_poll_page` back to its containing
         //    `MBlock`'s branch target header index (`Poll { at, header }`).
         let mut block_spans = with alloc = alloc { scratch_vec(cap::Vec::with_capacity(mfunc.block_order.len())) };
         for (ord_i, &blk) in mfunc.block_order.iter().enumerate() {
             if let Some(byte_off) = block_offset(blk) {
-                with alloc = alloc { block_spans.push((byte_off, ord_i, blk)); }
+                with alloc = alloc { block_spans.0.push((byte_off, ord_i, blk)); }
             }
         }
-        block_spans.sort_unstable_by_key(|&(start, ord_i, _)| (start, ord_i));
+        block_spans.as_mut_slice().sort_unstable_by_key(|&(start, ord_i, _)| (start, ord_i));
 
         for &r in encoded.reloc_byte_offs.iter() {
             if r.kind != RelocKind::Page21 || r.target != poll_tid || r.byte_off + 8 > code_len {
                 continue;
             }
-            let pos = block_spans.partition_point(|&(start, _, _)| start <= r.byte_off);
-            let Some(&(_, ord_i, blk)) = pos.checked_sub(1).and_then(|i| block_spans.get(i)) else {
+            let pos = block_spans.as_slice().partition_point(|&(start, _, _)| start <= r.byte_off);
+            let Some(&(_, ord_i, blk)) = pos.checked_sub(1).and_then(|i| block_spans.as_slice().get(i)) else {
                 continue;
             };
             let range = mfunc.block_inst_range(blk);
@@ -15012,8 +15026,8 @@ pub(super) fn build_emitted<'a>(
                 target_mblk = mfunc.block_order.get(ord_i + 1).copied();
             }
             let Some(target) = target_mblk else { continue };
-            let index = hdr_mblks.partition_point(|&(block, _)| block.0 < target.0);
-            if let Some(&(_, header)) = hdr_mblks.get(index).filter(|&&(block, _)| block == target) {
+            let index = hdr_mblks.as_slice().partition_point(|&(block, _)| block.0 < target.0);
+            if let Some(&(_, header)) = hdr_mblks.as_slice().get(index).filter(|&&(block, _)| block == target) {
                 with alloc = alloc { out.polls.push(Poll { at: r.byte_off, header }); }
             }
         }
@@ -16544,7 +16558,7 @@ mod tests {
             super::MRaOpts {
                 allow_x29_leaf: !sel.has_calls && !sel.uses_fp,
                 scratch_gpr_order: None,
-                block_weights: &sel.block_weights,
+                block_weights: sel.block_weights.as_slice(),
                 call_clobbers: &[],
                 spill_base_off: sel.spill_base_off,
                 spill_base_reg: super::PReg::Sp,
@@ -16567,7 +16581,7 @@ mod tests {
             false,
             sel.ret_gpr_mask,
             sel.ret_fp_mask,
-            &sel.incoming_stack_params,
+            sel.incoming_stack_params.as_slice(),
             alloc,
         )
         .expect("prologue/epilogue insertion must succeed");
@@ -16582,8 +16596,8 @@ mod tests {
             frame_info.layout,
             sel.targets,
             sel.relro,
-            &sel.trap_kinds,
-            &sel.unwind_entries,
+            sel.trap_kinds.as_slice(),
+            sel.unwind_entries.as_slice(),
             &[],
             &[],
             &[],

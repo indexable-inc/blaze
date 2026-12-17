@@ -20,15 +20,12 @@ use crate::{
 /// The resolved words of one template, or its source diagnostic.
 pub(crate) fn assembled(dialect: Dialect, text: &str) -> Result<Vec<u32>, crate::asm::AsmError> {
     let heap = blaze_own::testing::heap();
-    let mut code = Vec::new();
+    let mut code = crate::Code::new_in(heap.alloc());
     let mut reader = Assembler::new(dialect, &mut code, &[], heap.alloc());
     reader.feed(text.as_bytes())?;
-    let sym_sites = reader.finish()?;
-    with alloc = heap.alloc() {
-        sym_sites.free();
-    };
-    assert_eq!(code.len() % 4, 0, "A64 instructions are whole words");
-    Ok(code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+    drop(reader.finish()?);
+    assert_eq!(code.bytes.len() % 4, 0, "A64 instructions are whole words");
+    Ok(code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
 }
 
 fn words(dialect: Dialect, text: &str) -> Result<usize, crate::asm::AsmError> {

@@ -32,7 +32,7 @@ use blaze_tier::{
 };
 
 use crate::POLL_PAGE;
-use crate::tests::{FUEL, mask, run, sum_func};
+use crate::tests::{FUEL, addr_u64, low_u64, mask, run, sum_func};
 use crate::{EmitError, EmitProfile, RecordEmitError, emit_opt_record_with_profile};
 
 /// The routine table feeds both emitters and an `f128` add runs through `__addtf3`.
@@ -116,11 +116,11 @@ impl Words for PollOnly {
 const POLL_PAGE_ROOM: usize = 8192;
 
 fn carve_poll_page(data: &mut [u8]) -> (u64, &mut [u8]) {
-    let skip = (4096 - data.as_ptr() as usize % 4096) % 4096;
+    let skip = (4096 - data.as_ptr().addr() % 4096) % 4096;
     let (poll_and_pad, rest) = data.split_at_mut(skip + 4096);
     let poll = &mut poll_and_pad[skip..];
     poll.fill(0);
-    (poll.as_ptr() as u64, rest)
+    (addr_u64(poll.as_ptr()), rest)
 }
 
 fn import_word_offset(skip: usize, relro_len: usize) -> usize {
@@ -142,9 +142,9 @@ fn placed(e: Emitted<'static>, tier: TierName) -> Result<Executable, Broke> {
     let mut done: Result<(), PlaceError> = Ok(());
     let exec = Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align, |code, data| {
         let (page, rest) = carve_poll_page(data);
-        let skip = (align - rest.as_ptr() as usize % align) % align;
+        let skip = (align - rest.as_ptr().addr() % align) % align;
         let relro = &mut rest[skip..skip + relro_len];
-        let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
+        let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
         let mut words = PollOnly { page };
         done = place(&view, symbol, at, &mut words, code, relro);
     })
@@ -293,7 +293,7 @@ fn evaluated(view: View<'_>, args: &[Val]) -> Result<u64, String> {
     match eval::run_in(view, args, FUEL, Alloc::global()) {
         Err(why) => Err(reason_text(format_args!("refused: {why}"))),
         Ok(Outcome::Returned(values)) => match values.first() {
-            Some(Val::Int(it)) => Ok(*it as u64),
+            Some(Val::Int(it)) => Ok(low_u64(*it)),
             None | Some(Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. }) =>
                 Err(with alloc = Alloc::global() { String::from_str("a return other than one integer") }),
         },
@@ -323,8 +323,8 @@ fn tiers_agree(tape: &Tape, machine: Machine, tally: &RefCell<GuardedTally>) -> 
     let mut regs = [0u64; 4];
     for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
         let Val::Int(bits) = *arg else { return Err(Broke::Harness("a pointer argument".to_owned())) };
-        let width = view.ty(Value(inst as u32)).bits(64);
-        regs[at] = bits as u64 | (garbage & !mask(width));
+        let width = view.ty(Value(u32::try_from(inst).unwrap())).bits(64);
+        regs[at] = low_u64(bits) | (garbage & !mask(width));
     }
     for row in TIERS.iter() {
         let name = row.name.as_str();

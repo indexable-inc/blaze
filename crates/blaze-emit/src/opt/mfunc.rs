@@ -8,7 +8,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 pub use blaze_ra::mfunc::*;
 use blaze_tier::RelocKind;
 
@@ -66,13 +66,34 @@ pub struct TableAdrAt {
 
 /// Binary output of [`mencode`].
 pub struct EncodedMFunc<'a> {
-    pub words: Vec<u32, Alloc<'a>>,
-    pub block_word_off: Vec<u32, Alloc<'a>>,
-    pub reloc_byte_offs: Vec<RelocAt, Alloc<'a>>,
-    pub trap_byte_offs: Vec<TrapAt, Alloc<'a>>,
-    pub unwind_byte_offs: Vec<UnwindAt, Alloc<'a>>,
-    pub table_adr_word_idxs: Vec<TableAdrAt, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    pub words: cap::Vec<u32>,
+    pub block_word_off: cap::Vec<u32>,
+    pub reloc_byte_offs: cap::Vec<RelocAt>,
+    pub trap_byte_offs: cap::Vec<TrapAt>,
+    pub unwind_byte_offs: cap::Vec<UnwindAt>,
+    pub table_adr_word_idxs: cap::Vec<TableAdrAt>,
     pub relaxed_branches: u32,
+}
+
+#[cfg(feature = "sfi")]
+impl<'a> EncodedMFunc<'a> {
+    pub(super) fn allocator(&self) -> Alloc<'a> {
+        self.alloc
+    }
+}
+
+impl Drop for EncodedMFunc<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.words.clear_and_free();
+            self.block_word_off.clear_and_free();
+            self.reloc_byte_offs.clear_and_free();
+            self.trap_byte_offs.clear_and_free();
+            self.unwind_byte_offs.clear_and_free();
+            self.table_adr_word_idxs.clear_and_free();
+        }
+    }
 }
 
 /// Typed encoding error returned by [`mencode`].
@@ -197,10 +218,17 @@ pub(super) fn mencode_preverified_with_metering<'a>(
         move |v| v.drop_with(alloc),
     );
     let (relaxed, inst_word_off) = inst_enc.columns_mut();
-    let mut block_word_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    for _ in 0..n_blocks {
-        block_word_off.push(0);
-    }
+    let mut encoded = EncodedMFunc {
+        alloc,
+        words: cap::Vec::new(),
+        block_word_off: with alloc = alloc { cap::Vec::from_elem(0, n_blocks) },
+        reloc_byte_offs: cap::Vec::new(),
+        trap_byte_offs: cap::Vec::new(),
+        unwind_byte_offs: cap::Vec::new(),
+        table_adr_word_idxs: cap::Vec::new(),
+        relaxed_branches: 0,
+    };
+    let block_word_off = encoded.block_word_off.as_mut_slice();
     let mut blk_enc = LinearGuard::new(
         with alloc = alloc { cap::Soa::<(u32, bool)>::from_elem((u32::MAX, false), n_blocks) },
         move |v| v.drop_with(alloc),
@@ -413,15 +441,17 @@ pub(super) fn mencode_preverified_with_metering<'a>(
         }
     }
 
-    let mut words: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(to_idx(total_words), alloc);
-    let mut reloc_byte_offs: Vec<RelocAt, Alloc<'a>> = Vec::with_capacity_in(n_relocs, alloc);
-    let mut trap_byte_offs: Vec<TrapAt, Alloc<'a>> = Vec::with_capacity_in(n_traps, alloc);
-    let mut unwind_byte_offs: Vec<UnwindAt, Alloc<'a>> = Vec::with_capacity_in(n_unwinds, alloc);
-    let mut table_adr_word_idxs: Vec<TableAdrAt, Alloc<'a>> = Vec::with_capacity_in(n_tables, alloc);
+    let words = &mut encoded.words;
+    with alloc = alloc {
+        words.reserve_exact(to_idx(total_words));
+        encoded.reloc_byte_offs.reserve_exact(n_relocs);
+        encoded.trap_byte_offs.reserve_exact(n_traps);
+        encoded.unwind_byte_offs.reserve_exact(n_unwinds);
+        encoded.table_adr_word_idxs.reserve_exact(n_tables);
+    }
     let mut local_stub_sites = with alloc = alloc {
         crate::scratch_vec(cap::Vec::with_capacity(n_stubs))
     };
-    let mut relaxed_branches: u32 = 0;
 
     // Final 1-pass emission: every block offset & displacement is exact!
     for &blk in func.block_order.iter() {
@@ -430,7 +460,7 @@ pub(super) fn mencode_preverified_with_metering<'a>(
             let cur = u32_of(words.len()).ok_or(MEncodeError::CodeTooLarge)?;
             let pad = (4 - (cur & 3)) & 3;
             for _ in 0..pad {
-                words.push(enc::nop());
+                with alloc = alloc { words.push(enc::nop()); }
             }
         }
 
@@ -449,46 +479,43 @@ pub(super) fn mencode_preverified_with_metering<'a>(
             // each instruction's byte offset is exact!).
             let is_adr_table = matches!(op, MOp::AdrTable { .. });
             if let MOp::AdrTable { table_id, .. } = *op {
-                table_adr_word_idxs.push(TableAdrAt { table_id, word_idx });
+                with alloc = alloc { encoded.table_adr_word_idxs.push(TableAdrAt { table_id, word_idx }); }
             }
             let mut cur_note = func.note_idx.get(i).copied().unwrap_or(NO_NOTE);
             while cur_note != NO_NOTE {
                 let Some(&note) = func.notes().get(to_idx(cur_note)) else {
                     break;
                 };
-                match note.kind {
-                    MNoteKind::Reloc { kind, target, addend } => {
-                        reloc_byte_offs.push(RelocAt {
-                            byte_off,
-                            kind,
-                            target,
-                            addend,
-                        });
-                    }
-                    MNoteKind::Trap { trap_idx } => {
-                        trap_byte_offs.push(TrapAt { byte_off, trap_idx });
-                    }
-                    MNoteKind::Unwind { unwind_idx } => {
-                        unwind_byte_offs.push(UnwindAt { byte_off, unwind_idx });
-                    }
-                    MNoteKind::JumpTableAnchor { table_id } => {
-                        if !is_adr_table {
-                            table_adr_word_idxs.push(TableAdrAt { table_id, word_idx });
+                with alloc = alloc {
+                    match note.kind {
+                        MNoteKind::Reloc { kind, target, addend } => {
+                            encoded.reloc_byte_offs.push(RelocAt { byte_off, kind, target, addend });
                         }
+                        MNoteKind::Trap { trap_idx } => {
+                            encoded.trap_byte_offs.push(TrapAt { byte_off, trap_idx });
+                        }
+                        MNoteKind::Unwind { unwind_idx } => {
+                            encoded.unwind_byte_offs.push(UnwindAt { byte_off, unwind_idx });
+                        }
+                        MNoteKind::JumpTableAnchor { table_id } => {
+                            if !is_adr_table {
+                                encoded.table_adr_word_idxs.push(TableAdrAt { table_id, word_idx });
+                            }
+                        }
+                        MNoteKind::LocalStub { kind } => {
+                            local_stub_sites.0.push((kind, word_idx));
+                        }
+                        MNoteKind::Volatile | MNoteKind::CallClobbers { .. } => {}
                     }
-                    MNoteKind::LocalStub { kind } => {
-                        with alloc = alloc { local_stub_sites.push((kind, word_idx)); }
-                    }
-                    MNoteKind::Volatile | MNoteKind::CallClobbers { .. } => {}
                 }
                 cur_note = note.next;
             }
 
             let is_relaxed = relaxed.get(i).copied().unwrap_or(false);
             if is_relaxed {
-                relaxed_branches = relaxed_branches.saturating_add(1);
+                encoded.relaxed_branches = encoded.relaxed_branches.saturating_add(1);
             }
-            encode_inst(op, inst, word_idx, is_relaxed, &block_word_off, &mut words)?;
+            with alloc = alloc { encode_inst(op, inst, word_idx, is_relaxed, block_word_off, words)?; }
         }
     }
 
@@ -504,32 +531,35 @@ pub(super) fn mencode_preverified_with_metering<'a>(
             LocalStubKind::Sme2EpilogueF32,
             LocalStubKind::Sme2EpilogueF32Relu,
         ] {
-            if !local_stub_sites.iter().any(|&(k, _)| k == kind) {
+            if !local_stub_sites.as_slice().iter().any(|&(k, _)| k == kind) {
                 continue;
             }
             while words.len() % 4 != 0 {
-                words.push(enc::nop());
+                with alloc = alloc { words.push(enc::nop()); }
             }
             let stub_w = u32_of(words.len()).ok_or(MEncodeError::CodeTooLarge)?;
-            let stub_words = match kind {
-                LocalStubKind::Sme2GemmF32 => super::sme2::emit_sme2_gemm_f32_words(alloc),
-                LocalStubKind::Sme2GemmF64 => super::sme2::emit_sme2_gemm_f64_words(alloc),
-                LocalStubKind::Sme2GemmI8I32 => super::sme2::emit_sme2_gemm_i8_i32_words(alloc),
-                LocalStubKind::Sme2GemmU8U32 => super::sme2::emit_sme2_gemm_u8_u32_words(alloc),
-                LocalStubKind::Sme2GemmBf16F32 => super::sme2::emit_sme2_gemm_bf16_f32_words(alloc),
-                LocalStubKind::Sme2GemmF16F32 => super::sme2::emit_sme2_gemm_f16_f32_words(alloc),
-                LocalStubKind::Sme2EpilogueF32 => {
-                    super::sme2::emit_sme2_epilogue_f32_kernel_words(false, alloc)
+            with alloc = alloc {
+                let stub_words = match kind {
+                    LocalStubKind::Sme2GemmF32 => super::sme2::emit_sme2_gemm_f32_words(),
+                    LocalStubKind::Sme2GemmF64 => super::sme2::emit_sme2_gemm_f64_words(),
+                    LocalStubKind::Sme2GemmI8I32 => super::sme2::emit_sme2_gemm_i8_i32_words(),
+                    LocalStubKind::Sme2GemmU8U32 => super::sme2::emit_sme2_gemm_u8_u32_words(),
+                    LocalStubKind::Sme2GemmBf16F32 => super::sme2::emit_sme2_gemm_bf16_f32_words(),
+                    LocalStubKind::Sme2GemmF16F32 => super::sme2::emit_sme2_gemm_f16_f32_words(),
+                    LocalStubKind::Sme2EpilogueF32 => {
+                        super::sme2::emit_sme2_epilogue_f32_kernel_words(false)
+                    }
+                    LocalStubKind::Sme2EpilogueF32Relu => {
+                        super::sme2::emit_sme2_epilogue_f32_kernel_words(true)
+                    }
+                };
+                let stub_words = LinearGuard::new(stub_words, |v| v.drop_with(alloc));
+                if stub_words.is_empty() {
+                    return Err(MEncodeError::CodeTooLarge);
                 }
-                LocalStubKind::Sme2EpilogueF32Relu => {
-                    super::sme2::emit_sme2_epilogue_f32_kernel_words(true, alloc)
-                }
-            };
-            if stub_words.is_empty() {
-                return Err(MEncodeError::CodeTooLarge);
+                words.extend_from_slice(stub_words.as_slice());
             }
-            words.extend_from_slice(&stub_words);
-            for &(site_kind, bl_w) in local_stub_sites.iter() {
+            for &(site_kind, bl_w) in local_stub_sites.as_slice() {
                 if site_kind == kind {
                     let delta64 = i64::from(stub_w) - i64::from(bl_w);
                     if !(IMM26_MIN_WORDS..=IMM26_MAX_WORDS).contains(&delta64) {
@@ -542,20 +572,9 @@ pub(super) fn mencode_preverified_with_metering<'a>(
         }
     }
 
-    let encoded = EncodedMFunc {
-        words,
-        block_word_off,
-        reloc_byte_offs,
-        trap_byte_offs,
-        unwind_byte_offs,
-        table_adr_word_idxs,
-        relaxed_branches,
-    };
     #[cfg(feature = "sfi")]
     if let Some(metering) = metering {
-        let mut encoded = encoded;
-        super::sfi_meter::insert(&mut encoded, &func.ops, inst_word_off, metering, alloc)?;
-        return Ok(encoded);
+        super::sfi_meter::insert(&mut encoded, &func.ops, inst_word_off, metering)?;
     }
     Ok(encoded)
 }
@@ -1232,8 +1251,8 @@ fn encode_inst(
     word_idx: u32,
     is_relaxed: bool,
     block_word_off: &[u32],
-    out: &mut Vec<u32, Alloc<'_>>,
-) -> Result<(), MEncodeError> {
+    out: &mut cap::Vec<u32>,
+) -> Result<(), MEncodeError> using alloc: Alloc<'_> {
     match *op {
         MOp::Mov { dst, src, wide } => {
             let rd = req_gpr_or_zr(inst, dst)?;

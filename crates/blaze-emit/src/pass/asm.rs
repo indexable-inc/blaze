@@ -294,7 +294,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
 
         // 4. The template.
-        let mut reader = Assembler::new(Dialect::of(self.isa.os), self.code, &syms, self.scratch);
+        let mut reader = Assembler::new(Dialect::of(self.isa.os), self.out, &syms, self.scratch);
         let refused = |e: crate::asm::AsmError| EmitError::Asm { inst: inst_id, line: e.line, why: e.why, token: e.token };
         for piece in view.asm_pieces_of(id) {
             match piece.kind {
@@ -334,8 +334,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
         }
         let sym_sites = reader.finish().map_err(refused)?;
-        let sym_sites = with alloc = scratch { super::scratch_vec(sym_sites) };
-        for s in sym_sites.iter() {
+        for s in sym_sites.as_slice().iter() {
             let sym = idx(s.sym);
             let &target = syms.get(sym).ok_or(unsupported(inst, op, "an assembler site past its `sym` operands"))?;
             match target {

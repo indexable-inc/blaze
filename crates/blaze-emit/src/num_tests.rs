@@ -1,5 +1,5 @@
 //! Floats (pass/float.rs) and `i128` (pass/wide.rs) run natively, each result compared with
-//! the same operation in Rust (the Reference's semantics, which the host's own code follows),
+//! the same operation in Rust or explicit rounding and saturation cases from the Reference,
 //! the arguments and returns crossing in the registers AAPCS64 names: a float in `v0..v7`, an
 //! `i128` in an even pair of `x` registers. The test binary's `extern "C"` call is the witness.
 
@@ -15,16 +15,21 @@ fn place(func: &blaze_lir::Func<std::alloc::Global>) -> blaze_launch_rt::exec::E
 }
 
 const SAMPLES: [f64; 12] = [0.0, -0.0, 1.5, -2.75, 1e300, -1e300, 3.0e9, -3.0e9, 255.9, -128.5, f64::INFINITY, f64::NAN];
+// The same inputs rounded to binary32. Both finite 1e300 magnitudes overflow.
+const SAMPLES32: [f32; SAMPLES.len()] = [
+    0.0, -0.0, 1.5, -2.75, f32::INFINITY, f32::NEG_INFINITY, 3.0e9, -3.0e9, 255.9, -128.5, f32::INFINITY, f32::NAN,
+];
 
 /// `fadd`, `fsub`, `fmul`, `fdiv` and `fneg` of `f64` and `f32` parameters, returned in `v0`.
 #[test]
 fn float_arithmetic_crosses_in_vector_registers() {
-    for (op, rust) in [
-        (Op::Fadd, (|a, b| a + b) as fn(f64, f64) -> f64),
-        (Op::Fsub, |a, b| a - b),
-        (Op::Fmul, |a, b| a * b),
-        (Op::Fdiv, |a, b| a / b),
-    ] {
+    let ops: [(Op, fn(f64, f64) -> f64, fn(f32, f32) -> f32); 4] = [
+        (Op::Fadd, |a, b| a + b, |a, b| a + b),
+        (Op::Fsub, |a, b| a - b, |a, b| a - b),
+        (Op::Fmul, |a, b| a * b, |a, b| a * b),
+        (Op::Fdiv, |a, b| a / b, |a, b| a / b),
+    ];
+    for (op, rust, rust32) in ops {
         let d = place(&one(&[Ty::F64, Ty::F64], Ty::F64, |b, v| b.binary(op, Flags::NONE, v[0], v[1])));
         let s = place(&one(&[Ty::F32, Ty::F32], Ty::F32, |b, v| b.binary(op, Flags::NONE, v[0], v[1])));
         // SAFETY: emitted C functions of these signatures, mapped while `d` and `s` live.
@@ -34,12 +39,10 @@ fn float_arithmetic_crosses_in_vector_registers() {
                 s.as_fn::<extern "C" fn(f32, f32) -> f32>(),
             )
         };
-        for a in SAMPLES {
-            for b in SAMPLES {
+        for (a, x) in SAMPLES.into_iter().zip(SAMPLES32) {
+            for (b, y) in SAMPLES.into_iter().zip(SAMPLES32) {
                 assert_eq!(fd(a, b).to_bits(), rust(a, b).to_bits(), "{op:?} {a} {b}");
-                let (x, y) = (a as f32, b as f32);
-                let want = rust(f64::from(x), f64::from(y)) as f32;
-                assert_eq!(fs(x, y).to_bits(), want.to_bits(), "{op:?} f32 {x} {y}");
+                assert_eq!(fs(x, y).to_bits(), rust32(x, y).to_bits(), "{op:?} f32 {x} {y}");
             }
         }
     }
@@ -83,25 +86,36 @@ fn float_casts_saturate_and_round() {
     use blaze_lir::func::Ext;
 
     // T must have the C return convention selected by ty and ext.
-    unsafe fn to_int<T: Eq + core::fmt::Debug>(ty: Ty, op: Op, ext: Ext, cast: fn(f64) -> T) {
+    unsafe fn to_int<T: Eq + core::fmt::Debug>(ty: Ty, op: Op, ext: Ext, expected: [T; SAMPLES.len()]) {
         let ret = blaze_lir::builder::Param { ext, ..blaze_lir::builder::Param::of(ty) };
         let f = place(&one(&[Ty::F64], ret, |b, v| b.convert(op, Flags::NONE, ty, v[0])));
         // SAFETY: the caller supplies the return type and f lives through every call.
         let g = unsafe { f.as_fn::<extern "C" fn(f64) -> T>() };
-        for a in SAMPLES {
-            assert_eq!(g(a), cast(a), "{a} as {}", core::any::type_name::<T>());
+        for (a, want) in SAMPLES.into_iter().zip(expected) {
+            assert_eq!(g(a), want, "{a} as {}", core::any::type_name::<T>());
         }
     }
-    // SAFETY: each Rust cast witnesses the result width and signedness of its LIR conversion.
+    // SAFETY: each row has the result width and signedness of its LIR conversion.
+    // In SAMPLES order, truncate toward zero and clamp each overflow independently.
     unsafe {
-        to_int(Ty::I8, Op::FptoSi, Ext::Sext, |a| a as i8);
-        to_int(Ty::I8, Op::FptoUi, Ext::Zext, |a| a as u8);
-        to_int(Ty::I16, Op::FptoSi, Ext::Sext, |a| a as i16);
-        to_int(Ty::I16, Op::FptoUi, Ext::Zext, |a| a as u16);
-        to_int(Ty::I32, Op::FptoSi, Ext::None, |a| a as i32);
-        to_int(Ty::I32, Op::FptoUi, Ext::None, |a| a as u32);
-        to_int(Ty::I64, Op::FptoSi, Ext::None, |a| a as i64);
-        to_int(Ty::I64, Op::FptoUi, Ext::None, |a| a as u64);
+        to_int::<i8>(Ty::I8, Op::FptoSi, Ext::Sext, [0, 0, 1, -2, 127, -128, 127, -128, 127, -128, 127, 0]);
+        to_int::<u8>(Ty::I8, Op::FptoUi, Ext::Zext, [0, 0, 1, 0, 255, 0, 255, 0, 255, 0, 255, 0]);
+        to_int::<i16>(Ty::I16, Op::FptoSi, Ext::Sext, [
+            0, 0, 1, -2, i16::MAX, i16::MIN, i16::MAX, i16::MIN, 255, -128, i16::MAX, 0,
+        ]);
+        to_int::<u16>(Ty::I16, Op::FptoUi, Ext::Zext, [0, 0, 1, 0, u16::MAX, 0, u16::MAX, 0, 255, 0, u16::MAX, 0]);
+        to_int::<i32>(Ty::I32, Op::FptoSi, Ext::None, [
+            0, 0, 1, -2, i32::MAX, i32::MIN, i32::MAX, i32::MIN, 255, -128, i32::MAX, 0,
+        ]);
+        to_int::<u32>(Ty::I32, Op::FptoUi, Ext::None, [
+            0, 0, 1, 0, u32::MAX, 0, 3_000_000_000, 0, 255, 0, u32::MAX, 0,
+        ]);
+        to_int::<i64>(Ty::I64, Op::FptoSi, Ext::None, [
+            0, 0, 1, -2, i64::MAX, i64::MIN, 3_000_000_000, -3_000_000_000, 255, -128, i64::MAX, 0,
+        ]);
+        to_int::<u64>(Ty::I64, Op::FptoUi, Ext::None, [
+            0, 0, 1, 0, u64::MAX, 0, 3_000_000_000, 0, 255, 0, u64::MAX, 0,
+        ]);
     }
     let from = place(&one(&[Ty::I64], Ty::F64, |b, v| b.convert(Op::SitoFp, Flags::NONE, Ty::F64, v[0])));
     let ufrom = place(&one(&[Ty::I32], Ty::F32, |b, v| b.convert(Op::UitoFp, Flags::NONE, Ty::F32, v[0])));
@@ -114,14 +128,19 @@ fn float_casts_saturate_and_round() {
             narrow.as_fn::<extern "C" fn(f64) -> f32>(),
         )
     };
-    for x in [0i64, -1, i64::MAX, i64::MIN, (1 << 53) + 1, -(1 << 60) - 3] {
-        assert_eq!(from(x).to_bits(), (x as f64).to_bits(), "{x} as f64");
+    for (x, want) in [
+        (0i64, 0.0f64), (-1, -1.0), (i64::MAX, 9_223_372_036_854_775_808.0), (i64::MIN, -9_223_372_036_854_775_808.0),
+        ((1 << 53) + 1, 9_007_199_254_740_992.0), (-(1 << 60) - 3, -1_152_921_504_606_846_976.0),
+    ] {
+        assert_eq!(from(x).to_bits(), want.to_bits(), "{x} as f64");
     }
-    for x in [0u32, u32::MAX, 16_777_217, 3_000_000_001] {
-        assert_eq!(ufrom(x).to_bits(), (x as f32).to_bits(), "{x} as f32");
+    for (x, want) in [
+        (0u32, 0.0f32), (u32::MAX, 4_294_967_296.0), (16_777_217, 16_777_216.0), (3_000_000_001, 3_000_000_000.0),
+    ] {
+        assert_eq!(ufrom(x).to_bits(), want.to_bits(), "{x} as f32");
     }
-    for a in SAMPLES {
-        assert_eq!(narrow(a).to_bits(), (a as f32).to_bits(), "{a} as f32");
+    for (a, want) in SAMPLES.into_iter().zip(SAMPLES32) {
+        assert_eq!(narrow(a).to_bits(), want.to_bits(), "{a} as f32");
     }
 }
 

@@ -8,7 +8,9 @@ use blaze_lir::{
     Block, Op, Ty, View,
     func::{Conv, ParamKind, Sig, SigId},
 };
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, cap::BrandedVec};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, cap::{BrandedVec, Vec}};
+
+use crate::{ScratchVecGuard, scalar::vec_filled, scratch_vec};
 
 use super::{
     lir_helpers::{for_each_edge, for_each_succ},
@@ -46,7 +48,7 @@ fn flood_blocks<'id>(
 /// Mark where a frame pointer may have escaped by the end of a block. Implicit candidates
 /// are immediately followed by a return of just the call result (or nothing), so this includes
 /// escapes in the call itself and cannot include an unrelated later use in the same block.
-fn frame_escape_blocks<'a>(view: &View<'_>, alloc: Alloc<'a>) -> Vec<bool, Alloc<'a>> {
+fn frame_escape_blocks<'a>(view: &View<'_>, alloc: Alloc<'a>) -> ScratchVecGuard<'a, bool> {
     // Any incomplete traversal disables implicit tail calls for the entire function.
     BrandedAlloc::scope(alloc, |cx| {
         let mut reachable = LinearGuard::new(BrandedVec::from_elem_in(cx, false, view.blocks()), |v| v.free(cx));
@@ -67,8 +69,8 @@ fn frame_escape_blocks<'a>(view: &View<'_>, alloc: Alloc<'a>) -> Vec<bool, Alloc
             *slot = next;
             Some(())
         };
-        let mut escaped = Vec::from_elem_in(false, view.blocks(), alloc);
-        for (b, (&reach, escape)) in reachable.iter().zip(escaped.iter_mut()).enumerate() {
+        let mut escaped = with alloc = alloc { vec_filled(view.blocks(), false) };
+        for (b, (&reach, escape)) in reachable.iter().zip(escaped.as_mut_slice()).enumerate() {
             if !reach {
                 continue;
             }
@@ -126,15 +128,15 @@ fn frame_escape_blocks<'a>(view: &View<'_>, alloc: Alloc<'a>) -> Vec<bool, Alloc
         }
 
         // Seed the flood at the escaping use, not the address definition or phi edge.
-        for (b, (&reach, escape)) in reachable.iter().zip(escaped.iter_mut()).enumerate() {
+        for (b, (&reach, escape)) in reachable.iter().zip(escaped.as_mut_slice()).enumerate() {
             if reach && (*escape || view.block(Block(u32_of(b))).any(|i| escapes_frame(view, i, &taint))) {
                 *escape = true;
                 work.push(cx, b);
             }
         }
-        flood_blocks(view, &mut escaped, &mut work, cx)?;
+        flood_blocks(view, escaped.as_mut_slice(), &mut work, cx)?;
         Some(escaped)
-    }).unwrap_or_else(|| Vec::from_elem_in(true, view.blocks(), alloc))
+    }).unwrap_or_else(|| with alloc = alloc { vec_filled(view.blocks(), true) })
 }
 
 fn escapes_frame(view: &View<'_>, inst: usize, taint: &[bool]) -> bool {
@@ -265,7 +267,7 @@ pub(crate) fn detect_tail_calls<'a>(
     allow_direct_tco: bool,
     os: crate::Os,
     alloc: Alloc<'a>,
-) -> Vec<bool, Alloc<'a>> {
+) -> ScratchVecGuard<'a, bool> {
     tail_call_sites(view, allow_direct_tco, TailTarget::Aarch64(os), alloc)
 }
 
@@ -280,7 +282,7 @@ pub(crate) fn detect_tail_calls_x64<'a>(
     view: &View<'_>,
     allow_direct_tco: bool,
     alloc: Alloc<'a>,
-) -> Vec<bool, Alloc<'a>> {
+) -> ScratchVecGuard<'a, bool> {
     tail_call_sites(view, allow_direct_tco, TailTarget::X64, alloc)
 }
 
@@ -337,13 +339,13 @@ fn tail_call_sites<'a>(
     allow_direct_tco: bool,
     target: TailTarget,
     alloc: Alloc<'a>,
-) -> Vec<bool, Alloc<'a>> {
+) -> ScratchVecGuard<'a, bool> {
     let len = view.len();
-    let mut is_tail: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(len, alloc);
+    let mut is_tail = with alloc = alloc { scratch_vec(Vec::with_capacity(len)) };
     let mut may_escape = false;
     for inst in 0..len {
         let op = view.op(inst);
-        is_tail.push(matches!(op, Op::TailCall | Op::TailCallIndirect));
+        with alloc = alloc { is_tail.0.push(matches!(op, Op::TailCall | Op::TailCallIndirect)); }
         may_escape |= frame_address(op) || matches!(op, Op::TargetIntrinsic | Op::Asm | Op::AsmBr);
     }
     let func_sig = view.sig(SigId(view.head.sig));
@@ -409,10 +411,12 @@ fn tail_call_sites<'a>(
         if !returns_call {
             continue;
         }
-        if may_escape && escaped.get_or_insert_with(|| frame_escape_blocks(view, alloc)).get(b).copied().unwrap_or(true) {
+        if may_escape && escaped.get_or_insert_with(|| frame_escape_blocks(view, alloc))
+            .as_slice().get(b).copied().unwrap_or(true)
+        {
             continue;
         }
-        if let Some(site) = is_tail.get_mut(prev) {
+        if let Some(site) = is_tail.as_mut_slice().get_mut(prev) {
             *site = true;
         }
     }
@@ -421,7 +425,7 @@ fn tail_call_sites<'a>(
 
 /// Checks if a switch terminator qualifies for a dense PC-relative jump table (`O(1)` dispatch).
 ///
-/// Returns `Some((min_val, span))` where `span = (max_val - min_val) as usize + 1` when:
+/// Returns `Some((min_val, span))` where `span = max_val - min_val + 1` when:
 /// - `num_cases >= 4`
 /// - `max_val - min_val <= 255` and `span <= num_cases * 2 + 4` (dense enough to be compact).
 pub(crate) fn dense_switch_plan(view: &View<'_>, inst: usize) -> Option<(u64, usize)> {

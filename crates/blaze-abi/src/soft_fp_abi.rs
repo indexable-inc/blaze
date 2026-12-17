@@ -557,8 +557,8 @@ mod tests {
             let mut sig = LinearGuard::new(sig, |sig| sig.drop_with(heap));
             assert_eq!(sig.params[0], AbiLocation::Gpr(gprs[0]));
             assert_eq!(sig.params[3], AbiLocation::Gpr(gprs[1]));
-            for (index, (&arg, width)) in [1, 2, 4, 5, 6, 7, 8, 9].iter().zip(widths).enumerate() {
-                assert_eq!(sig.params[arg], AbiLocation::Fp { index: index as u8, width });
+            for (index, (&arg, width)) in (0u8..).zip([1, 2, 4, 5, 6, 7, 8, 9].iter().zip(widths)) {
+                assert_eq!(sig.params[arg], AbiLocation::Fp { index, width });
             }
             assert_eq!(sig.params[10], AbiLocation::Stack { offset: 0, bytes: half_slot, align: half_slot });
             assert_eq!(sig.params[11], AbiLocation::Stack { offset: half_slot, bytes: half_slot, align: half_slot });

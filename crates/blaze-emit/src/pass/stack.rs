@@ -235,7 +235,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let fixes = with alloc = scratch {
             super::scratch_vec(blaze_own::replace_linear(&mut self.sp_fixes, blaze_own::cap::Vec::new()))
         };
-        for &at in fixes.iter() {
+        for &at in fixes.as_slice().iter() {
             self.set(at, enc::sub_imm(X16, FP, frame >> 12, true))?;
             let second = at.checked_add(4)
                 .ok_or(EmitError::TooLarge { what: "the second stack restore instruction's offset" })?;

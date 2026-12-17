@@ -12,6 +12,15 @@
       "files": [
         "crates/blaze-enc-x64/src/enc_x64.rs"
       ]
+    },
+    {
+      "lane": "H427",
+      "severity": "P2",
+      "summary": "Use capability buffers for x86-64 instruction output.",
+      "mechanism": "113 public encoder functions borrow cap::Vec<u8> and 36 accept impl ByteSink.",
+      "files": [
+        "crates/blaze-enc-x64/src/enc_x64.rs"
+      ]
     }
   ],
   "open": [],
@@ -24,6 +33,7 @@
     "H318 moved enc_x64 and its byte-level unit tests. Instruction selection and native execution stay in blaze-emit.",
     "Production dependencies include only blaze-code and blaze-own. Static review only.",
     "H359 found no internally owned Vec to migrate. Public functions still borrow caller-provided vectors. Existing operand assertions remain in place.",
-    "H384 static review of x86-64 encoder sources found no macro_rules!, lossy map_err, ignored fallibles or allow attributes. No source changes were needed."
+    "H384 static review of x86-64 encoder sources found no macro_rules!, lossy map_err, ignored fallibles or allow attributes. No source changes were needed.",
+    "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Already on blaze-2026.11."
   ]
 }

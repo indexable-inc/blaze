@@ -733,7 +733,7 @@ fn analyze_loop_recurrences<'a>(
             // 2a. Classify each block once. Block indices double as sparse VReg stamps.
             // Nested loops reuse both the summaries and the per-instruction register effects.
             for &b in loop_blocks.iter() {
-                if at(&summary_ready, b, false) {
+                if at(summary_ready.as_slice(), b, false) {
                     continue;
                 }
                 let up_start: usize = blk_up_v_data.len();
@@ -761,7 +761,7 @@ fn analyze_loop_recurrences<'a>(
                 set(&mut blk_masks, b, masks);
                 set(&mut blk_up_v_range, b, (up_start, blk_up_v_data.len()));
                 set(&mut blk_def_v_range, b, (def_start, blk_def_v_data.len()));
-                set(&mut summary_ready, b, true);
+                set(summary_ready.as_mut_slice(), b, true);
             }
             let k_len: usize = loop_blocks.len();
 
@@ -968,7 +968,7 @@ fn analyze_loop_recurrences<'a>(
                     if !is_sched_barrier(func, i)
                         && needed.hits_unexcluded(&consumed_later, regs.phys_gpr_defs, regs.phys_fp_defs, vdefs)
                     {
-                        set(&mut is_recurrence, i, true);
+                        set(is_recurrence.as_mut_slice(), i, true);
                     }
 
                     // Kill defined registers from `needed` (earlier defs of the same reg are overwritten).
@@ -1051,9 +1051,9 @@ impl<'a> SsaLiveness<'a> {
             let w = vi >> 6;
             let bit = 1u64 << (vi & 63);
             if cls.is_gpr() {
-                bitor_at(&mut gpr_mask, w, bit);
+                bitor_at(gpr_mask.as_mut_slice(), w, bit);
             } else if cls.is_fp_or_vec() {
-                bitor_at(&mut fp_mask, w, bit);
+                bitor_at(fp_mask.as_mut_slice(), w, bit);
             }
         }
 
@@ -1076,9 +1076,9 @@ impl<'a> SsaLiveness<'a> {
                             let idx = b * num_vwords + word;
                             let bit = 1u64 << (v & 63);
                             if is_def {
-                                bitor_at(&mut def_v, idx, bit);
-                            } else if at(&def_v, idx, 0u64) & bit == 0 {
-                                bitor_at(&mut up_v, idx, bit);
+                                bitor_at(def_v.as_mut_slice(), idx, bit);
+                            } else if at(def_v.as_slice(), idx, 0u64) & bit == 0 {
+                                bitor_at(up_v.as_mut_slice(), idx, bit);
                             }
                         }
                     },
@@ -1088,7 +1088,7 @@ impl<'a> SsaLiveness<'a> {
 
             let mut live_in_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, total_vwords)) };
             let mut live_out_v = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, total_vwords)) };
-            live_in_v.copy_from_slice(&up_v);
+            live_in_v.as_mut_slice().copy_from_slice(up_v.as_slice());
 
             for _ in 0..MAX_LOOP_LIVENESS_ITERS {
                 let mut changed = false;
@@ -1103,17 +1103,17 @@ impl<'a> SsaLiveness<'a> {
                         if s < n_blocks {
                             let svbase = s * num_vwords;
                             for w in 0..num_vwords {
-                                let succ_in = at(&live_in_v, svbase + w, 0u64);
-                                let out_prev = at(&live_out_v, vbase + w, 0u64);
+                                let succ_in = at(live_in_v.as_slice(), svbase + w, 0u64);
+                                let out_prev = at(live_out_v.as_slice(), vbase + w, 0u64);
                                 let out_next = out_prev | succ_in;
                                 if out_next != out_prev {
-                                    set(&mut live_out_v, vbase + w, out_next);
+                                    set(live_out_v.as_mut_slice(), vbase + w, out_next);
                                     changed = true;
                                 }
-                                let in_prev = at(&live_in_v, vbase + w, 0u64);
-                                let in_next = in_prev | (out_next & !at(&def_v, vbase + w, 0u64));
+                                let in_prev = at(live_in_v.as_slice(), vbase + w, 0u64);
+                                let in_next = in_prev | (out_next & !at(def_v.as_slice(), vbase + w, 0u64));
                                 if in_next != in_prev {
-                                    set(&mut live_in_v, vbase + w, in_next);
+                                    set(live_in_v.as_mut_slice(), vbase + w, in_next);
                                     changed = true;
                                 }
                             }
@@ -2760,7 +2760,7 @@ pub fn schedule_mfunc<'a>(
     // scheduling the longer block can move a definition across the shorter
     // block's entry. Ordered ranges prove disjointness without scratch.
     let mut end = 0;
-    for &block in &func.block_order {
+    for &block in func.block_order.as_slice() {
         let range = func.block_inst_range(block);
         if range.is_empty() {
             continue;
@@ -2768,9 +2768,9 @@ pub fn schedule_mfunc<'a>(
         if range.start < end {
             // Layout order can differ from storage order.
             let mut occupied = with alloc = alloc { scratch_vec(Vec::from_elem(0u64, ceil_usize(n_ops, 64))) };
-            for &blk in &func.block_order {
+            for &blk in func.block_order.as_slice() {
                 for i in func.block_inst_range(blk) {
-                    let Some(word) = occupied.get_mut(i >> 6) else { return stats };
+                    let Some(word) = occupied.as_mut_slice().get_mut(i >> 6) else { return stats };
                     let bit = 1u64 << (i & 63);
                     if *word & bit != 0 {
                         return stats;
@@ -2792,7 +2792,7 @@ pub fn schedule_mfunc<'a>(
 
     // 1. Exact loop-carried recurrence & natural-loop analysis across all backedges `b -> h`.
     let loop_analysis = analyze_loop_recurrences(func, target, alloc);
-    for &boosted in loop_analysis.is_recurrence.iter() {
+    for &boosted in loop_analysis.is_recurrence.as_slice() {
         if boosted {
             stats.recurrences_boosted = stats.recurrences_boosted.saturating_add(1);
         }
@@ -2810,10 +2810,10 @@ pub fn schedule_mfunc<'a>(
             continue;
         };
         let b = to_idx(blk.0);
-        if b >= n_blocks || at(&visited_block, b, true) {
+        if b >= n_blocks || at(visited_block.as_slice(), b, true) {
             continue;
         }
-        set(&mut visited_block, b, true);
+        set(visited_block.as_mut_slice(), b, true);
 
         let range = func.block_inst_range(blk);
         let b_start = range.start.min(n_ops);
@@ -2825,7 +2825,7 @@ pub fn schedule_mfunc<'a>(
         if let Some(ssa) = ssa_live.as_mut() {
             ssa.init_block(b);
         }
-        let in_loop = loop_analysis.in_loop_block.get(b).copied().unwrap_or(false);
+        let in_loop = loop_analysis.in_loop_block.as_slice().get(b).copied().unwrap_or(false);
 
         let mut pos = b_end;
         while pos > b_start {
@@ -2878,7 +2878,7 @@ pub fn schedule_mfunc<'a>(
                     is_last_window && followed_by_flag_branch,
                     if is_last_window { followed_by_cbz_rt } else { None },
                     in_loop,
-                    &loop_analysis.is_recurrence,
+                    loop_analysis.is_recurrence.as_slice(),
                     ssa_live.as_mut(),
                     target,
                     &mut stats,

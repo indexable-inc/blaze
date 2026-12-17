@@ -34,8 +34,6 @@ use crate::{
     tests::{ISA, emitted, one},
 };
 
-const STEP: u64 = PROBE_STEP as u64;
-
 /// The prologue's frame words: `stp`, `add fp`, then the two at this offset (pass.rs, `run`).
 const FRAME_AT: u64 = 8;
 
@@ -67,7 +65,7 @@ fn framed(slot: u32, align: u8) -> Func<Global> {
 }
 
 fn word(code: &[u8], at: u64) -> u32 {
-    let at = at as usize;
+    let at = usize::try_from(at).unwrap();
     u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]])
 }
 
@@ -94,7 +92,7 @@ fn walk(code: &[u8], end: u64, entry: u64) -> Walk {
         let w = word(code, pc);
         let mut next = pc + 4;
         if w & 0xfc00_0000 == 0x1400_0000 {
-            let to = pc.wrapping_add_signed(i64::from(((w << 6) as i32) >> 6) * 4);
+            let to = pc.wrapping_add_signed(i64::from((w << 6).cast_signed() >> 6) * 4);
             if to == FRAME_AT + 8 {
                 return Walk { touched, sp, reached };
             }
@@ -113,7 +111,7 @@ fn walk(code: &[u8], end: u64, entry: u64) -> Walk {
             hs = x17 >= u64::from((w >> 10) & 0xfff) << 12;
         } else if w & 0xff00_001f == 0x5400_0002 {
             if hs {
-                next = pc.wrapping_add_signed(i64::from(((w << 8) as i32) >> 13) * 4);
+                next = pc.wrapping_add_signed(i64::from((w << 8).cast_signed() >> 13) * 4);
             }
         } else if w == 0xcb31_63ff {
             sp -= x17;
@@ -132,11 +130,11 @@ fn under_a_step(what: &str, walk: &Walk, lowest: u64) {
         let (above, below) = (pair[0], pair[1]);
         assert!(below < above, "{what}: the writes go down");
         let gap = above - (below + 8);
-        assert!(gap < STEP, "{what}: {gap} bytes untouched between writes at {above:#x} and {below:#x}");
+        assert!(gap < u64::from(PROBE_STEP), "{what}: {gap} bytes untouched between writes at {above:#x} and {below:#x}");
     }
     let last = *walk.touched.last().expect("the `stp` wrote");
     let rest = last - lowest;
-    assert!(rest < STEP, "{what}: {rest} bytes untouched under the last write");
+    assert!(rest < u64::from(PROBE_STEP), "{what}: {rest} bytes untouched under the last write");
 }
 
 /// The record's invariant: its first `insts` bytes are the instructions and only data rows
@@ -160,8 +158,9 @@ fn the_probe_tail_is_inside_the_record_instructions() {
             .unwrap_or_else(|why| panic!("a {slot}-byte slot's function emits as a record: {why}"));
         let code = &record.code[..];
         let insts = u64::from(insts);
-        assert!(insts % 4 == 0 && insts as usize <= code.len(), "{insts} bytes of instructions in {}", code.len());
-        let after = code.len() as u64 - insts;
+        let code_len = u64::try_from(code.len()).unwrap();
+        assert!(insts % 4 == 0 && insts <= code_len, "{insts} bytes of instructions in {}", code.len());
+        let after = code_len - insts;
         assert!(after <= 3 + 15, "a {slot}-byte slot: {after} bytes follow the instructions, more than the 3-byte row with padding");
         let first = word(code, FRAME_AT);
         assert_eq!(first & 0xfc00_0000, 0x1400_0000, "a {slot}-byte slot's prologue word is a `b`: {first:#010x}");
@@ -194,7 +193,7 @@ fn an_over_aligned_frame_counts_its_rounding() {
     let bytes = &code.bytes;
     let first = word(bytes, FRAME_AT);
     assert_eq!(first & 0xfc00_0000, 0x1400_0000, "a 4080-byte frame aligned to 1 KiB is probed: {first:#010x}");
-    let walk = walk(bytes, bytes.len() as u64, entry);
+    let walk = walk(bytes, u64::try_from(bytes.len()).unwrap(), entry);
     assert_eq!(walk.sp, entry - 16 - 4080, "the tail moves `sp` by the frame");
     // The rounding to 1 KiB drops at most 1008 bytes more, untouched.
     under_a_step("a 4080-byte frame aligned to 1 KiB", &walk, walk.sp - (1024 - 16));

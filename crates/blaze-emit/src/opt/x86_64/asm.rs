@@ -42,7 +42,7 @@ use blaze_lir::{
     Op, Ty, View,
     func::{AsmOperandKind, AsmPieceRec, AsmRec, RefId, RefKind},
 };
-use blaze_own::{Alloc, Vec, cap};
+use blaze_own::{Alloc, cap};
 use crate::pass::scratch_vec;
 use blaze_tier::{Emitted, Names, Outside, Reloc, RelocKind, TierError};
 
@@ -373,7 +373,7 @@ fn render_and_assemble<'a>(
     names: &dyn Names,
     call_mode: CallMode,
     out: &mut Emitted<'a>,
-    code: &mut Vec<u8, Alloc<'a>>,
+    code: &mut cap::Vec<u8>,
     inst: usize,
     block: &Block,
 ) -> Result<AsmEffects, TierError> using alloc: Alloc<'a> {
@@ -381,7 +381,7 @@ fn render_and_assemble<'a>(
     let id = view.operands(inst).asm();
     for piece in view.asm_pieces_of(id) {
         match piece.kind {
-            AsmPieceRec::TEXT => text.extend_from_slice(view.asm_str(piece.a, piece.b)),
+            AsmPieceRec::TEXT => text.0.extend_from_slice(view.asm_str(piece.a, piece.b)),
             AsmPieceRec::OPERAND => {
                 let p = block
                     .placed
@@ -393,7 +393,7 @@ fn render_and_assemble<'a>(
                     if piece.b != 0 {
                         return Err(refused(inst, "a template modifier on a `sym` operand of an x86-64 `asm!`"));
                     }
-                    text.extend_from_slice(b"$sym");
+                    text.0.extend_from_slice(b"$sym");
                     let mut digits = [0u8; 10];
                     let mut nd = 0usize;
                     let mut v = sym_idx;
@@ -409,25 +409,26 @@ fn render_and_assemble<'a>(
                     }
                     if let Some(written) = digits.get(..nd) {
                         for &d in written.iter().rev() {
-                            text.push(d);
+                            text.0.push(d);
                         }
                     }
                     continue;
                 }
-                text.extend_from_slice(render(p, piece.b).map_err(|why| refused(inst, why))?.as_bytes());
+                text.0.extend_from_slice(render(p, piece.b).map_err(|why| refused(inst, why))?.as_bytes());
             }
             _ => return Err(refused(inst, "an `asm!` template piece of no known kind")),
         }
     }
     let got_mode = call_mode == CallMode::GotSlot;
     let mut sym_sites = scratch_vec(cap::Vec::new());
-    let mut effects = assemble::assemble(&text, got_mode, code, &mut sym_sites).map_err(|why| refused(inst, why))?;
+    let mut effects = assemble::assemble(text.as_slice(), got_mode, &mut (code, alloc), &mut sym_sites.0)
+        .map_err(|why| refused(inst, why))?;
     // A specific reason takes precedence even when the author claimed purity.
     if !block.pure && effects.0 == 0 {
         effects.0 = AsmEffects::OPAQUE;
     }
     let reloc_kind = if got_mode { RelocKind::GotPc32 } else { RelocKind::Pc32 };
-    for site in sym_sites.iter() {
+    for site in sym_sites.as_slice() {
         let ref_id = block
             .syms
             .get(to_idx(site.sym))
@@ -453,21 +454,20 @@ pub(super) fn emit_naked<'a>(
     names: &dyn Names,
     call_mode: CallMode,
     out: &mut Emitted<'a>,
-    code: &mut Vec<u8, Alloc<'a>>,
+    code: &mut cap::Vec<u8>,
     inst: usize,
-    alloc: Alloc<'a>,
-) -> Result<AsmEffects, TierError> {
+) -> Result<AsmEffects, TierError> using alloc: Alloc<'a> {
     let block = place(view, inst, true).map_err(|why| refused(inst, why))?;
-    with alloc = alloc { render_and_assemble(view, names, call_mode, out, code, inst, &block) }
+    render_and_assemble(view, names, call_mode, out, code, inst, &block)
 }
 
 /// Emits `asm` instruction `inst`, or a `project` of one: `true` when `inst` was one of them.
 pub(super) fn emit<'a>(
     ctx: &mut X64EmitCtx<'_, 'a>,
     out: &mut Emitted<'a>,
-    code: &mut Vec<u8, Alloc<'a>>,
+    code: &mut cap::Vec<u8>,
     inst: usize,
-) -> Result<bool, TierError> {
+) -> Result<bool, TierError> using alloc: Alloc<'a> {
     let view = &ctx.view;
     if view.op(inst) != Op::Asm {
         let Some((src, member)) = projection(view, inst) else { return Ok(false) };
@@ -487,12 +487,14 @@ pub(super) fn emit<'a>(
         }
     }
     let inputs = moves.get_mut(..n).ok_or(refused(inst, "invalid x86-64 input move count"))?;
-    parallel_move(code, inputs);
+    parallel_move(&mut (&mut *code, alloc), inputs);
     for p in block.placed.iter().flatten() {
         let Some(v) = p.input else { continue };
         match at_loc(ctx.loc_of, to_idx(v)) {
             X64Loc::Gpr(_) => {}
-            X64Loc::GprSpill(s) | X64Loc::XmmSpill(s) => x64::load_disp(code, 8, p.reg, RSP, spill_off(ctx.spill_base, s)),
+            X64Loc::GprSpill(s) | X64Loc::XmmSpill(s) => {
+                x64::load_disp(&mut (&mut *code, alloc), 8, p.reg, RSP, spill_off(ctx.spill_base, s));
+            }
             X64Loc::Xmm(x) => x64::mov_xmm_to_gpr(code, is_fp_ty(ty_at(view.tys, to_idx(v))) == Some(true), p.reg, x),
             X64Loc::None => ctx.remat_gpr(code, v, p.reg)?,
             X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_)
@@ -504,7 +506,7 @@ pub(super) fn emit<'a>(
     }
 
     // 3. The template.
-    let effects = with alloc = ctx.alloc { render_and_assemble(view, ctx.names, ctx.call_mode, out, code, inst, &block) }?;
+    let effects = render_and_assemble(view, ctx.names, ctx.call_mode, out, code, inst, &block)?;
     ctx.asm_effects.merge(effects);
 
     // 4. Outputs.
@@ -518,10 +520,12 @@ pub(super) fn emit<'a>(
         }
         match (loc, fp) {
             (X64Loc::None, _) => {}
-            (X64Loc::AsmSpill(s), _) => x64::store_disp(code, 8, p.reg, RSP, spill_off(ctx.spill_base, s + k)),
-            (X64Loc::Gpr(r), None) if r != p.reg => x64::mov_rr(code, true, r, p.reg),
+            (X64Loc::AsmSpill(s), _) => x64::store_disp(&mut (&mut *code, alloc), 8, p.reg, RSP, spill_off(ctx.spill_base, s + k)),
+            (X64Loc::Gpr(r), None) if r != p.reg => x64::mov_rr(&mut (&mut *code, alloc), true, r, p.reg),
             (X64Loc::Gpr(_), None) => {}
-            (X64Loc::GprSpill(s) | X64Loc::XmmSpill(s), _) => x64::store_disp(code, 8, p.reg, RSP, spill_off(ctx.spill_base, s)),
+            (X64Loc::GprSpill(s) | X64Loc::XmmSpill(s), _) => {
+                x64::store_disp(&mut (&mut *code, alloc), 8, p.reg, RSP, spill_off(ctx.spill_base, s));
+            }
             (X64Loc::Xmm(x), Some(double)) => x64::mov_gpr_to_xmm(code, double, x, p.reg),
             (X64Loc::Gpr(_), Some(_)) | (X64Loc::Xmm(_), None)
             | (X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_)
@@ -534,7 +538,8 @@ pub(super) fn emit<'a>(
 }
 
 /// Member `k` of `asm` result `src` (its `AsmSpill` slots), into `project` `inst`'s location.
-fn project<'a>(ctx: &X64EmitCtx<'_, 'a>, code: &mut Vec<u8, Alloc<'a>>, inst: usize, src: usize, k: u32) -> Result<(), TierError> {
+fn project(ctx: &X64EmitCtx<'_, '_>, code: &mut cap::Vec<u8>, inst: usize, src: usize, k: u32)
+    -> Result<(), TierError> using alloc: Alloc<'_> {
     let dst = at_loc(ctx.loc_of, inst);
     if dst == X64Loc::None {
         return Ok(());
@@ -553,9 +558,10 @@ fn project<'a>(ctx: &X64EmitCtx<'_, 'a>, code: &mut Vec<u8, Alloc<'a>>, inst: us
         }
         None => {
             let (r, spill) = ctx.dst_gpr(inst)?;
-            x64::load_disp(code, 8, r, RSP, from);
+            let sink = &mut (code, alloc);
+            x64::load_disp(sink, 8, r, RSP, from);
             if let Some(sl) = spill {
-                x64::store_disp(code, 8, r, RSP, spill_off(ctx.spill_base, sl));
+                x64::store_disp(sink, 8, r, RSP, spill_off(ctx.spill_base, sl));
             }
         }
     }
@@ -564,7 +570,7 @@ fn project<'a>(ctx: &X64EmitCtx<'_, 'a>, code: &mut Vec<u8, Alloc<'a>>, inst: us
 
 /// The moves `(dst, src)` of general registers at once (distinct destinations): each one whose
 /// destination no other move reads, then each cycle left by `xchg`.
-fn parallel_move(code: &mut Vec<u8, Alloc<'_>>, mut moves: &mut [(XReg, XReg)]) {
+fn parallel_move(code: &mut impl blaze_code::ByteSink, mut moves: &mut [(XReg, XReg)]) {
     while !moves.is_empty() {
         // Remove identities before identifying cycles. Preserve swap-removal order.
         let mut i = 0;

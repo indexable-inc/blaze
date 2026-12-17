@@ -177,7 +177,7 @@ fn variadic_stores_precede_the_record_call_site() {
             .map(|r| r.at / 4)
             .collect();
         assert_eq!(calls.len(), 1, "{isa:?}: one call site");
-        let at = calls[0] as usize;
+        let at = usize::try_from(calls[0]).unwrap();
         assert_eq!(code[at], enc::adrp(X16, 0), "{isa:?}: the site starts with `adrp x16, 0`");
         assert_eq!(code[at + 1], enc::ldr(Size::X, X16, X16, 0), "{isa:?}: then `ldr x16, [x16]`");
         assert_eq!(code[at + 2], enc::blr(X16), "{isa:?}: then `blr x16`, nothing between");
@@ -214,11 +214,20 @@ fn variadic_call_runs_snprintf_on_this_mac() {
     }
     let func = caller();
     let code = emitted_for(func.view(), &[Via::Address], APPLE).unwrap_or_else(|why| panic!("{why}"));
-    let exec = run::place_all(&code, |_: Fixup| snprintf as usize as u64, |to: RelocTo| panic!("no routine is called: {to:?}"));
+    let exec = run::place_all(
+        &code,
+        |_: Fixup| crate::tests::addr_u64(snprintf as *const ()),
+        |to: RelocTo| panic!("no routine is called: {to:?}"),
+    );
     let mut buf = [0xffu8; 16];
     let fmt = c"%d %.1f";
     let double = 2.5f64;
-    let got = run::call(&exec, [buf.as_mut_ptr() as u64, fmt.as_ptr() as u64, &double as *const f64 as u64, 0]);
-    assert_eq!(got as u32 as i32, 6, "snprintf returns the characters written, NUL excluded");
+    let got = run::call(&exec, [
+        crate::tests::addr_u64(buf.as_mut_ptr()),
+        crate::tests::addr_u64(fmt.as_ptr()),
+        crate::tests::addr_u64(&raw const double),
+        0,
+    ]);
+    assert_eq!(blaze_own::low_u32(got).cast_signed(), 6, "snprintf returns the characters written, NUL excluded");
     assert_eq!(&buf[..7], b"42 2.5\0", "C's `%d %.1f` of 42 and 2.5");
 }

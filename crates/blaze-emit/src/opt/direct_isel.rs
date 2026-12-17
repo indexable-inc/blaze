@@ -2530,7 +2530,7 @@ impl<'a> DirectFastIselSink<'a> {
                 return Err(too_large("packed local slot end exceeds u32"));
             };
             self.columns.slot_rel_offs.clear();
-            with alloc = self.columns.alloc { self.columns.slot_rel_offs.extend_from_slice(&packed.slot_at); }
+            with alloc = self.columns.alloc { self.columns.slot_rel_offs.extend_from_slice(packed.slot_at.as_slice()); }
             self.slots_cursor = packed_end;
             Ok(())
         })
@@ -2628,7 +2628,11 @@ impl<'a> DirectFastIselSink<'a> {
                     }
                 }
             }
-            self.mfunc.block_order.retain(|blk| reachable.get(to_idx(blk.0)).copied().unwrap_or(false));
+            with alloc = self.mfunc.allocator() {
+                self.mfunc.block_order.retain_mut(|blk| {
+                    reachable.get(to_idx(blk.0)).copied().unwrap_or(false)
+                });
+            }
         });
     }
     fn begin_block_inner(&mut self, block: Block) {
@@ -4886,7 +4890,7 @@ impl<'a> DirectFastIselSink<'a> {
             allow_x29_leaf: !self.has_calls && !self.uses_fp && self.most_slot_align <= 16,
             scratch_gpr_order: self.opts.scratch_gpr_order,
             block_weights: &[],
-            call_clobbers: &mfunc_call_clobbers,
+            call_clobbers: mfunc_call_clobbers.as_slice(),
             spill_base_off,
             spill_base_reg: PReg::Sp,
             fast_mode: true,
@@ -5002,7 +5006,7 @@ mod tests {
         builder::{MemAttrs, Param, Variadic},
         func::{Conv, Head, LirTables, ParamFactsRec, ParamKind, ParamRec, RefKind, Sig, SlotId, SlotKind, SlotRec},
     };
-    use blaze_own::{Alloc, DropWith, LinearGuard, cap, testing::heap};
+    use blaze_own::{Alloc, DropWith, Int, LinearGuard, cap, testing::heap};
     use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
 
     use super::{
@@ -5113,10 +5117,14 @@ mod tests {
             ParamRec { ty: Ty::I64.0, ..ParamRec::default() },
             ParamRec { ty: Ty::I128.0, ..ParamRec::default() },
         ];
+        let byval_kind = 2;
+        let c_conv = 0;
+        assert_eq!(ParamKind::from_byte(byval_kind), Some(ParamKind::Byval));
+        assert_eq!(Conv::from_byte(c_conv), Some(Conv::C));
         let byval = [ParamRec {
-            ty: Ty::PTR.0, kind: ParamKind::Byval as u8, facts: 1, ..ParamRec::default()
+            ty: Ty::PTR.0, kind: byval_kind, facts: 1, ..ParamRec::default()
         }];
-        let entry = Sig { conv: Conv::C as u8, bits: 0, params: &[], rets: &returns };
+        let entry = Sig { conv: c_conv, bits: 0, params: &[], rets: &returns };
         let mut tables = LirTables::new_in(Head::default(), heap().alloc());
         assert_eq!(direct_entry_admission(entry, &tables.view(), false), Ok((0b111, 0)));
         let excess_returns = [returns[1]; 5];
@@ -5152,10 +5160,14 @@ mod tests {
             Err("too many GPR return lanes"),
         );
 
-        let slot = SlotRec { size: 16, align: 12, kind: SlotKind::Temp as u8, pad: [0; 2] };
+        let temp = 0;
+        let shared = 3;
+        assert_eq!(SlotKind::from_byte(temp), Some(SlotKind::Temp));
+        assert_eq!(SlotKind::from_byte(shared), Some(SlotKind::WorkgroupShared));
+        let slot = SlotRec { size: 16, align: 12, kind: temp, pad: [0; 2] };
         assert!(direct_slot_admitted(slot));
         assert!(!direct_slot_admitted(SlotRec { align: 13, ..slot }));
-        assert!(!direct_slot_admitted(SlotRec { kind: SlotKind::WorkgroupShared as u8, ..slot }));
+        assert!(!direct_slot_admitted(SlotRec { kind: shared, ..slot }));
         assert!(direct_op_admission(Op::TlsAddr, Ty::I64, 0, &[], |_| Ty::NONE, true).is_err());
         for has_tls in [false, true] {
             assert_eq!(
@@ -5265,7 +5277,7 @@ mod tests {
                 let entry = b.create_block(BlockKind::Normal);
                 b.begin(entry);
                 let x = b.param(ty);
-                let k = b.iconst(Ty::I32, u128::from(power as u32));
+                let k = b.iconst(Ty::I32, u128::from(power.cast_unsigned()));
                 let target = b.reference(RefKind::Func, place);
                 let result = b.call(Flags::NONE, target, callee, &[x, k]);
                 b.ret(&[result]);
@@ -5487,7 +5499,7 @@ mod tests {
 
         let mut args = [Value(0); 10];
         for (idx, dst) in args.iter_mut().enumerate() {
-            let k = b.iconst(Ty::I64, (idx as u128) + 1);
+            let k = b.iconst(Ty::I64, idx.widen_to::<u128>() + 1);
             *dst = b.binary(Op::Add, Flags::NONE, x, k);
         }
         let call_res = b.call_indirect(Flags::NONE, fn_ptr, callee_sig, &args);
@@ -5561,9 +5573,9 @@ mod tests {
         let callee_off = caller.code.len().checked_add(15).expect("callee alignment overflow") & !15;
         let code_len = callee_off.checked_add(callee.len()).expect("combined code length overflow");
         Executable::written(code_len, 8, |code, data| {
-            let base = code.as_ptr() as u64;
-            let callee_addr = base + callee_off as u64;
-            let slot = data.as_ptr() as u64;
+            let base = crate::tests::addr_u64(code.as_ptr());
+            let callee_addr = base + callee_off.widen_to::<u64>();
+            let slot = crate::tests::addr_u64(data.as_ptr());
             code[..caller.code.len()].copy_from_slice(&caller.code);
             code[callee_off..].copy_from_slice(callee);
             data.copy_from_slice(&callee_addr.to_le_bytes());
@@ -5827,7 +5839,7 @@ mod tests {
     #[test]
     fn direct_wave2a_high_multiply_all_widths() {
         let alloc = heap().alloc();
-        for (ty, bits) in [(Ty::I1, 1), (Ty::I8, 8), (Ty::I16, 16), (Ty::I32, 32), (Ty::I64, 64)] {
+        for (ty, bits) in [(Ty::I1, 1u32), (Ty::I8, 8), (Ty::I16, 16), (Ty::I32, 32), (Ty::I64, 64)] {
             for op in [Op::Umulhi, Op::Smulhi] {
                 let out = compile_via_direct_sink(|b| {
                     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 2], &[Param::of(Ty::I64)]);
@@ -5851,12 +5863,12 @@ mod tests {
                     let exec = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map high multiply");
                     let run: extern "C" fn(u64, u64) -> u64 = exec.as_fn();
                     let mask = (1u128 << bits) - 1;
-                    let sign_extend = |x: u128| ((x << (128 - bits)) as i128) >> (128 - bits);
+                    let sign_extend = |x: u128| (x << (128 - bits)).cast_signed() >> (128 - bits);
                     for (x, y) in [(0, 0), (1, 1), (u64::MAX, u64::MAX - 1), (1 << (bits - 1), u64::MAX >> 1)] {
                         let lhs = u128::from(x) & mask;
                         let rhs = u128::from(y) & mask;
                         let upper = if op == Op::Smulhi {
-                            ((sign_extend(lhs) * sign_extend(rhs)) >> bits) as u128
+                            ((sign_extend(lhs) * sign_extend(rhs)) >> bits).cast_unsigned()
                         } else {
                             (lhs * rhs) >> bits
                         };
@@ -6098,7 +6110,7 @@ mod tests {
                     0 => {
                         let disp = b.iconst(Ty::I64, 24);
                         let first = b.ptr_add(Flags::NONE, base, disp);
-                        let disp = b.iconst(Ty::I64, (-16i64) as u64 as u128);
+                        let disp = b.iconst(Ty::I64, u128::from((-16i64).cast_unsigned()));
                         (b.ptr_add(Flags::NONE, first, disp), 8)
                     }
                     1 => (b.ptr_add(Flags::NONE, base, index), 0),
@@ -6162,7 +6174,7 @@ mod tests {
             let prod = b.binary(Op::Mul, Flags::NONE, eight, input);
             let zero = b.iconst(Ty::I64, 0);
             let neg = b.binary(Op::Sub, Flags::NONE, zero, prod);
-            let all = b.iconst(Ty::I64, u64::MAX as u128);
+            let all = b.iconst(Ty::I64, u128::from(u64::MAX));
             let identity = b.binary(Op::And, Flags::NONE, neg, all);
             b.store(Flags::NONE, identity, address, 8, MemAttrs::aligned(3));
             let result = b.load(Ty::I64, Flags::NONE, address, 8, MemAttrs::aligned(3));
@@ -6213,12 +6225,12 @@ mod tests {
             let mut retained = None;
             for peak in 0..3 {
                 let fp_values: [Value; 40] = core::array::from_fn(|i| {
-                    let k = b.iconst(Ty::I64, (peak * 40 + i + 1) as u128);
+                    let k = b.iconst(Ty::I64, (peak * 40 + i + 1).widen_to::<u128>());
                     let bits = b.binary(Op::Add, Flags::NONE, input, k);
                     b.convert(Op::Bitcast, Flags::NONE, Ty::F64, bits)
                 });
                 let values: [Value; 40] = core::array::from_fn(|i| {
-                    let k = b.iconst(Ty::I64, (peak * 40 + i + 1) as u128);
+                    let k = b.iconst(Ty::I64, (peak * 40 + i + 1).widen_to::<u128>());
                     b.binary(Op::Add, Flags::NONE, input, k)
                 });
                 if peak == 0 && keep_first_peak_live {
@@ -6377,7 +6389,7 @@ mod tests {
                 let entry = b.create_block(BlockKind::Normal);
                 b.begin(entry);
                 let base = b.param(Ty::PTR);
-                let disp = b.iconst(Ty::I64, (disp as u64) as u128);
+                let disp = b.iconst(Ty::I64, u128::from(disp.cast_unsigned()));
                 let ptr = b.ptr_add(Flags::NONE, base, disp);
                 let value = b.load(Ty::I64, Flags::NONE, ptr, mem_offset, MemAttrs::aligned(0));
                 b.ret(&[value]);
@@ -6389,7 +6401,7 @@ mod tests {
             #[expect(unsafe_code, reason = "execute verified C-ABI AArch64 code against a local buffer")]
             unsafe {
                 let mut bytes = [0u8; 33_040];
-                let at = (257 + offset) as usize;
+                let at = usize::try_from(257 + offset).unwrap();
                 let expected = 0x1234_5678_9abc_def0u64;
                 bytes[at..at + 8].copy_from_slice(&expected.to_le_bytes());
                 let executable =
@@ -6489,7 +6501,7 @@ mod tests {
         unsafe {
             let executable = blaze_launch_rt::exec::Executable::new(&out.emitted.code, 0).expect("map code");
             let run: extern "C" fn(u64, *mut u128) -> u8 = executable.as_fn();
-            let extended = [0x81, (-127i128) as u128];
+            let extended = [0x81, (-127i128).cast_unsigned()];
             for count in [0u64, 1, 2, 99, 100] {
                 let mut actual = [0u128; 2];
                 assert_eq!(run(count, actual.as_mut_ptr()), 0x81);
@@ -6530,7 +6542,7 @@ mod tests {
                 for a in [
                     0u128, 1, 17, u128::from(u64::MAX), 1 << 64,
                     (1 << 100) | 0x1234, (1 << 127) - 1, 1 << 127,
-                    (-17i128) as u128, u128::MAX,
+                    (-17i128).cast_unsigned(), u128::MAX,
                 ] {
                     for rhs in [1u128, 2, 3, 17, u128::from(u64::MAX), 1 << 64, (1 << 100) | 3, 1 << 127, u128::MAX] {
                         if op == Op::Sdiv && a == 1 << 127 && rhs == u128::MAX {
@@ -6538,8 +6550,8 @@ mod tests {
                         }
                         let expected = if op == Op::Udiv { a / rhs }
                             else if op == Op::Urem { a % rhs }
-                            else if op == Op::Sdiv { ((a as i128) / (rhs as i128)) as u128 }
-                            else { (a as i128).wrapping_rem(rhs as i128) as u128 };
+                            else if op == Op::Sdiv { (a.cast_signed() / rhs.cast_signed()).cast_unsigned() }
+                            else { a.cast_signed().wrapping_rem(rhs.cast_signed()).cast_unsigned() };
                         let mut actual = [0u128; 2];
                         run(&a, &rhs, actual.as_mut_ptr());
                         assert_eq!(actual, [expected, a.wrapping_add(rhs)], "{op:?} a={a:#x} rhs={rhs:#x}");
@@ -6588,11 +6600,11 @@ mod tests {
                         else if op == Op::UsubOverflow { a.overflowing_sub(rhs) }
                         else if op == Op::UmulOverflow { a.overflowing_mul(rhs) }
                         else {
-                            let (a, rhs) = (a as i128, rhs as i128);
+                            let (a, rhs) = (a.cast_signed(), rhs.cast_signed());
                             let (value, flag) = if op == Op::SaddOverflow { a.overflowing_add(rhs) }
                                 else if op == Op::SsubOverflow { a.overflowing_sub(rhs) }
                                 else { a.overflowing_mul(rhs) };
-                            (value as u128, flag)
+                            (value.cast_unsigned(), flag)
                         };
                         let mut actual = 0u128;
                         assert_eq!(run(&a, &rhs, &mut actual), u32::from(overflow), "{op:?} flag a={a:#x} rhs={rhs:#x}");
@@ -6716,7 +6728,7 @@ mod tests {
 
             let floats = Ty::vector(Scalar::F32, 2).unwrap();
             let pair = b.vconst(floats, &[3f32.to_bits(), 5f32.to_bits()]);
-            let init = b.fconst(Ty::F32, 2f32.to_bits() as u128);
+            let init = b.fconst(Ty::F32, u128::from(2f32.to_bits()));
             let product = b.reduce_ordered(Op::ReduceFmul, Flags::NONE, init, pair);
             b.store(Flags::NONE, product, dst, 4, mem);
 
@@ -6770,8 +6782,8 @@ mod tests {
                 let a = [0u8; 16];
                 for i in 0..count {
                     let mut rhs = [1u8; 16];
-                    let stride = 16 / count as usize;
-                    let start = i as usize * stride;
+                    let stride = 16 / count.widen_to::<usize>();
+                    let start = i.widen_to::<usize>() * stride;
                     rhs[start..start + stride].fill(0);
                     assert_eq!(run(a.as_ptr(), rhs.as_ptr()), 1 << i, "{count} lanes, lane {i}");
                 }
@@ -6803,7 +6815,7 @@ mod tests {
                 } else {
                     b.binary(op, Flags::NONE, a, rhs)
                 };
-                b.store(Flags::NONE, result, output, i as i32 * 16, MemAttrs::aligned(0));
+                b.store(Flags::NONE, result, output, i32::try_from(i).unwrap() * 16, MemAttrs::aligned(0));
             }
             b.ret(&[]);
         }, heap().alloc());
@@ -6821,8 +6833,9 @@ mod tests {
             for (lane, (x, y)) in a.into_iter().zip(rhs).enumerate() {
                 let expected = [
                     x.wrapping_add(y), x.wrapping_sub(y), x.wrapping_mul(y), x & y, x | y, x ^ y, !x,
-                    x.wrapping_neg(), (x as i32).min(y as i32) as u32, (x as i32).max(y as i32) as u32,
-                    x.min(y), x.max(y), x << y, x >> y, ((x as i32) >> y) as u32,
+                    x.wrapping_neg(), x.cast_signed().min(y.cast_signed()).cast_unsigned(),
+                    x.cast_signed().max(y.cast_signed()).cast_unsigned(),
+                    x.min(y), x.max(y), x << y, x >> y, (x.cast_signed() >> y).cast_unsigned(),
                 ];
                 for ((op, got), want) in OPS.into_iter().zip(actual).zip(expected) {
                     assert_eq!(got[lane], want, "{op:?} lane {lane}");
@@ -6907,7 +6920,7 @@ mod tests {
                 } else {
                     b.binary(op, Flags::NONE, a, rhs)
                 };
-                b.store(Flags::NONE, result, output, i as i32 * 16, MemAttrs::aligned(0));
+                b.store(Flags::NONE, result, output, i32::try_from(i).unwrap() * 16, MemAttrs::aligned(0));
             }
             b.ret(&[]);
         }, heap().alloc());
@@ -6979,7 +6992,7 @@ mod tests {
                 let value = (0x1234_5678_9abc_def0u128 << 64) | u128::from(u64::MAX);
                 let sum = value.wrapping_add((0xfedc_ba98_7654_3210u128 << 64) | 9);
                 src.0[at..at + 16].copy_from_slice(&value.to_le_bytes());
-                assert_eq!(run(src.0.as_ptr(), dst.0.as_mut_ptr()), sum as u64);
+                assert_eq!(run(src.0.as_ptr(), dst.0.as_mut_ptr()), sum.truncate_to::<u64>());
                 assert_eq!(&dst.0[at..at + 16], &value.to_le_bytes());
                 assert_eq!(&dst.0[at + 16..at + 32], &sum.to_le_bytes());
                 assert_eq!(&dst.0[at + 32..at + 48], &sum.to_le_bytes());
@@ -7026,7 +7039,7 @@ mod tests {
                     let run: extern "C" fn(*const u128, *const u128, *mut u128) = exec.as_fn();
                     for a in [0u128, 1, u128::from(u64::MAX), 1 << 64, (1 << 127) - 1, 1 << 127, u128::MAX] {
                         for rhs in [0u128, 1, 63, 64, 65, 127, 128, 255, 1 << 127, u128::MAX] {
-                            let k = shift.unwrap_or(rhs) as u32;
+                            let k = shift.unwrap_or(rhs).truncate_to::<u32>();
                             let expected = if op == Op::Add { a.wrapping_add(rhs) }
                             else if op == Op::Sub { a.wrapping_sub(rhs) }
                             else if op == Op::Mul { a.wrapping_mul(rhs) }
@@ -7037,18 +7050,18 @@ mod tests {
                             else if op == Op::Not { !a }
                             else if op == Op::Shl { a.wrapping_shl(k) }
                             else if op == Op::Lshr { a.wrapping_shr(k) }
-                            else if op == Op::Ashr { (a as i128).wrapping_shr(k) as u128 }
+                            else if op == Op::Ashr { a.cast_signed().wrapping_shr(k).cast_unsigned() }
                             else if op == Op::Clz { u128::from(a.leading_zeros()) }
                             else if op == Op::Ctz { u128::from(a.trailing_zeros()) }
                             else if op == Op::Popcnt { u128::from(a.count_ones()) }
                             else if op == Op::Bswap { a.swap_bytes() }
                             else if op == Op::Bitrev { a.reverse_bits() }
-                            else if op == Op::SaddSat { (a as i128).saturating_add(rhs as i128) as u128 }
+                            else if op == Op::SaddSat { a.cast_signed().saturating_add(rhs.cast_signed()).cast_unsigned() }
                             else if op == Op::UaddSat { a.saturating_add(rhs) }
-                            else if op == Op::SsubSat { (a as i128).saturating_sub(rhs as i128) as u128 }
+                            else if op == Op::SsubSat { a.cast_signed().saturating_sub(rhs.cast_signed()).cast_unsigned() }
                             else if op == Op::UsubSat { a.saturating_sub(rhs) }
-                            else if op == Op::Smin { (a as i128).min(rhs as i128) as u128 }
-                            else if op == Op::Smax { (a as i128).max(rhs as i128) as u128 }
+                            else if op == Op::Smin { a.cast_signed().min(rhs.cast_signed()).cast_unsigned() }
+                            else if op == Op::Smax { a.cast_signed().max(rhs.cast_signed()).cast_unsigned() }
                             else if op == Op::Umin { a.min(rhs) }
                             else if op == Op::Umax { a.max(rhs) }
                             else {
@@ -7093,7 +7106,7 @@ mod tests {
                 let run: extern "C" fn(*const u128, *const u128, *mut u128) -> u32 = exec.as_fn();
                 for a in [0u128, 1, u128::from(u64::MAX), 1 << 64, 1 << 127, u128::MAX] {
                     for rhs in [0u128, 1, u128::from(u64::MAX), 1 << 64, 1 << 127, u128::MAX] {
-                        let (sa, sb) = (a as i128, rhs as i128);
+                        let (sa, sb) = (a.cast_signed(), rhs.cast_signed());
                         let expected = match cond {
                             IntCond::Eq => a == rhs, IntCond::Ne => a != rhs,
                             IntCond::Ult => a < rhs, IntCond::Ule => a <= rhs,
@@ -7268,7 +7281,7 @@ mod tests {
                 let mut ref_buf = [0u8; 64];
                 let mut dir_buf = [0u8; 64];
                 for i in 0..64 {
-                    ref_buf[i] = (i as u8).wrapping_mul(7).wrapping_add(3);
+                    ref_buf[i] = u8::try_from(i).unwrap().wrapping_mul(7).wrapping_add(3);
                     dir_buf[i] = ref_buf[i];
                 }
                 // SAFETY: each pair shares one mutable base, with both 37-byte ranges
@@ -7420,7 +7433,10 @@ mod tests {
             let e_dir = blaze_launch_rt::exec::Executable::new(&dir_ovf.emitted.code, 0).expect("map dir ovf");
             let f_ref: extern "C" fn(u64, u64) -> u64 = e_ref.as_fn();
             let f_dir: extern "C" fn(u64, u64) -> u64 = e_dir.as_fn();
-            let vals = [0u64, 1, 127, 128, 255, i32::MAX as u64, u32::MAX as u64, i64::MAX as u64, i64::MIN as u64, u64::MAX];
+            let vals = [
+                0u64, 1, 127, 128, 255, u64::from(i32::MAX.cast_unsigned()), u64::from(u32::MAX),
+                i64::MAX.cast_unsigned(), i64::MIN.cast_unsigned(), u64::MAX,
+            ];
             for &x in &vals {
                 for &y in &vals {
                     assert_eq!(f_dir(x, y), f_ref(x, y), "overflow mismatch for ({x:#x}, {y:#x})");
@@ -7434,7 +7450,7 @@ mod tests {
             for &(x, y, r) in &[
                 (0u64, 0u64, 0u64),
                 (u64::MAX, 1, 7),
-                (i64::MIN as u64, 1, 19),
+                (i64::MIN.cast_unsigned(), 1, 19),
                 (0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210, 63),
                 (200, 100, 3),
             ] {
@@ -7868,7 +7884,7 @@ mod tests {
         let alloc = heap().alloc();
 
         // Exact `core::convert::num::<const impl From<u32> for f64>::from` pattern:
-        // checks `f64::MIN as i128 <= 0` and `u32::MAX as u128 <= f64::MAX as u128`, then `u32 -> f64`.
+        // checks the signed lower and unsigned upper bounds before converting `u32 -> f64`.
         let from_u32_out = compile_via_direct_sink_with_machine(MAC_A64, CallMode::GotSlot, |b| {
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::F64)]);
             b.set_signature(sig);
@@ -7955,89 +7971,90 @@ mod tests {
 
             let (ex, _) = load_exec_with_syms(i64_to_f64.emitted, &[]);
             let f: extern "C" fn(i64) -> f64 = ex.as_fn();
-            for v in [i64::MIN, -42, 0, 42, i64::MAX] {
-                assert_eq!(f(v).to_bits(), (v as f64).to_bits());
+            for (v, expected) in [
+                (i64::MIN, -2.0f64.powi(63)), (-42, -42.0), (0, 0.0), (42, 42.0), (i64::MAX, 2.0f64.powi(63)),
+            ] {
+                assert_eq!(f(v).to_bits(), expected.to_bits());
             }
 
             let (ex, _) = load_exec_with_syms(i128_to_f64.emitted, &[]);
             let f: extern "C" fn(*const i128) -> f64 = ex.as_fn();
-            for v in [i128::MIN, -42, 0, 42, i128::MAX] {
-                assert_eq!(f(&v).to_bits(), (v as f64).to_bits());
+            for (v, expected) in [
+                (i128::MIN, -2.0f64.powi(127)), (-42, -42.0), (0, 0.0), (42, 42.0), (i128::MAX, 2.0f64.powi(127)),
+            ] {
+                assert_eq!(f(&v).to_bits(), expected.to_bits());
             }
 
             let (ex, _) = load_exec_with_syms(u128_to_f64.emitted, &[]);
             let f: extern "C" fn(*const u128) -> f64 = ex.as_fn();
-            for v in [0u128, 42, 1u128 << 100, u128::MAX] {
-                assert_eq!(f(&v).to_bits(), (v as f64).to_bits());
+            for (v, expected) in [
+                (0u128, 0.0), (42, 42.0), (1u128 << 100, 2.0f64.powi(100)), (u128::MAX, 2.0f64.powi(128)),
+            ] {
+                assert_eq!(f(&v).to_bits(), expected.to_bits());
             }
 
             let (ex, _) = load_exec_with_syms(f64_to_i64.emitted, &[]);
             let f: extern "C" fn(f64) -> i64 = ex.as_fn();
-            for v in [f64::NAN, f64::NEG_INFINITY, f64::MIN, -42.9, 0.0, 42.9, f64::MAX, f64::INFINITY] {
-                assert_eq!(f(v), v as i64);
+            for (v, expected) in [
+                (f64::NAN, 0), (f64::NEG_INFINITY, i64::MIN), (f64::MIN, i64::MIN),
+                (-42.9, -42), (0.0, 0), (42.9, 42), (f64::MAX, i64::MAX), (f64::INFINITY, i64::MAX),
+            ] {
+                assert_eq!(f(v), expected);
             }
 
             let (ex, _) = load_exec_with_syms(f64_to_u64.emitted, &[]);
             let f: extern "C" fn(f64) -> u64 = ex.as_fn();
-            for v in [f64::NAN, f64::NEG_INFINITY, -1.0, -0.5, 0.0, 42.9, f64::MAX, f64::INFINITY] {
-                assert_eq!(f(v), v as u64);
+            for (v, expected) in [
+                (f64::NAN, 0), (f64::NEG_INFINITY, 0), (-1.0, 0), (-0.5, 0),
+                (0.0, 0), (42.9, 42), (f64::MAX, u64::MAX), (f64::INFINITY, u64::MAX),
+            ] {
+                assert_eq!(f(v), expected);
             }
 
             let (ex, _) = load_exec_with_syms(f64_to_i128.emitted, &[]);
             let f: extern "C" fn(f64, *mut i128) = ex.as_fn();
-            for v in [
-                f64::NAN,
-                f64::NEG_INFINITY,
-                f64::MIN,
-                -170141183460469231731687303715884105728.0,
-                -42.9,
-                -0.0,
-                0.0,
-                42.9,
-                170141183460469231731687303715884105728.0,
-                f64::MAX,
-                f64::INFINITY,
+            for (v, expected) in [
+                (f64::NAN, 0), (f64::NEG_INFINITY, i128::MIN), (f64::MIN, i128::MIN),
+                (-2.0f64.powi(127), i128::MIN), (-42.9, -42), (-0.0, 0), (0.0, 0), (42.9, 42),
+                (2.0f64.powi(127), i128::MAX), (f64::MAX, i128::MAX), (f64::INFINITY, i128::MAX),
             ] {
                 let mut got = 0i128;
                 f(v, &mut got);
-                assert_eq!(got, v as i128, "direct_isel f64->i128 mismatch on {v:?}");
+                assert_eq!(got, expected, "direct_isel f64->i128 mismatch on {v:?}");
             }
 
             let (ex, _) = load_exec_with_syms(f64_to_u128.emitted, &[]);
             let f: extern "C" fn(f64, *mut u128) = ex.as_fn();
-            for v in [
-                f64::NAN,
-                f64::NEG_INFINITY,
-                -1.0,
-                -0.5,
-                -0.0,
-                0.0,
-                0.9999,
-                1.0,
-                42.9,
-                340282366920938463463374607431768211456.0,
-                f64::MAX,
-                f64::INFINITY,
+            for (v, expected) in [
+                (f64::NAN, 0), (f64::NEG_INFINITY, 0), (-1.0, 0), (-0.5, 0), (-0.0, 0),
+                (0.0, 0), (0.9999, 0), (1.0, 1), (42.9, 42), (2.0f64.powi(128), u128::MAX),
+                (f64::MAX, u128::MAX), (f64::INFINITY, u128::MAX),
             ] {
                 let mut got = 0u128;
                 f(v, &mut got);
-                assert_eq!(got, v as u128, "direct_isel f64->u128 mismatch on {v:?}");
+                assert_eq!(got, expected, "direct_isel f64->u128 mismatch on {v:?}");
             }
 
             let (ex, _) = load_exec_with_syms(f32_to_i128.emitted, &[]);
             let f: extern "C" fn(f32, *mut i128) = ex.as_fn();
-            for v in [f32::NAN, f32::NEG_INFINITY, f32::MIN, -42.9, 0.0, 42.9, f32::MAX, f32::INFINITY] {
+            for (v, expected) in [
+                (f32::NAN, 0), (f32::NEG_INFINITY, i128::MIN), (f32::MIN, i128::MIN),
+                (-42.9, -42), (0.0, 0), (42.9, 42), (f32::MAX, i128::MAX), (f32::INFINITY, i128::MAX),
+            ] {
                 let mut got = 0i128;
                 f(v, &mut got);
-                assert_eq!(got, v as i128, "direct_isel f32->i128 mismatch on {v:?}");
+                assert_eq!(got, expected, "direct_isel f32->i128 mismatch on {v:?}");
             }
 
             let (ex, _) = load_exec_with_syms(f32_to_u128.emitted, &[]);
             let f: extern "C" fn(f32, *mut u128) = ex.as_fn();
-            for v in [f32::NAN, f32::NEG_INFINITY, -1.0, -0.5, 0.0, 0.5, 1.0, 42.9, f32::MAX, f32::INFINITY] {
+            for (v, expected) in [
+                (f32::NAN, 0), (f32::NEG_INFINITY, 0), (-1.0, 0), (-0.5, 0), (0.0, 0), (0.5, 0),
+                (1.0, 1), (42.9, 42), (f32::MAX, u128::MAX << 104), (f32::INFINITY, u128::MAX),
+            ] {
                 let mut got = 0u128;
                 f(v, &mut got);
-                assert_eq!(got, v as u128, "direct_isel f32->u128 mismatch on {v:?}");
+                assert_eq!(got, expected, "direct_isel f32->u128 mismatch on {v:?}");
             }
 
             let (ex, _) = load_exec_with_syms(f32_to_f64.emitted, &[]);
@@ -8048,8 +8065,8 @@ mod tests {
 
             let (ex, _) = load_exec_with_syms(f64_to_f32.emitted, &[]);
             let f: extern "C" fn(f64) -> f32 = ex.as_fn();
-            for v in [-1.5f64, -0.0, 0.0, 1.5, f64::INFINITY] {
-                assert_eq!(f(v).to_bits(), (v as f32).to_bits());
+            for expected in [-1.5f32, -0.0, 0.0, 1.5, f32::INFINITY] {
+                assert_eq!(f(f64::from(expected)).to_bits(), expected.to_bits());
             }
         }
         #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
@@ -8246,15 +8263,20 @@ mod tests {
                     let signed = conversion(Op::SitoFp, src, dst);
                     let unsigned = conversion(Op::UitoFp, src, dst);
                     let sign = 1u128 << (src.bits(64) - 1);
-                    for bits in [0, sign - 1, sign, sign * 2 - 1] {
-                        let value = ((bits ^ sign) as i128) - sign as i128;
-                        if dst == Ty::F32 {
-                            assert_eq!(signed(bits), u128::from((value as f32).to_bits()));
-                            assert_eq!(unsigned(bits), u128::from((bits as f32).to_bits()));
-                        } else {
-                            assert_eq!(signed(bits), u128::from((value as f64).to_bits()));
-                            assert_eq!(unsigned(bits), u128::from((bits as f64).to_bits()));
-                        }
+                    let exponent = i32::try_from(src.bits(64) - 1).unwrap();
+                    let half = 2.0f32.powi(exponent);
+                    let wide = 2.0f64.powi(exponent);
+                    let fp = |small: f32, large: f64| {
+                        if dst == Ty::F32 { u128::from(small.to_bits()) } else { u128::from(large.to_bits()) }
+                    };
+                    for (bits, s, u) in [
+                        (0, 0, 0),
+                        (sign - 1, fp(half - 1.0, wide - 1.0), fp(half - 1.0, wide - 1.0)),
+                        (sign, fp(-half, -wide), fp(half, wide)),
+                        (sign * 2 - 1, fp(-1.0, -1.0), fp(half * 2.0 - 1.0, wide * 2.0 - 1.0)),
+                    ] {
+                        assert_eq!(signed(bits), s);
+                        assert_eq!(unsigned(bits), u);
                     }
                 }
             }
@@ -8267,19 +8289,30 @@ mod tests {
                     let signed = conversion(Op::FptoSi, src, dst);
                     let unsigned = conversion(Op::FptoUi, src, dst);
                     let mask = (1u128 << dst.bits(64)) - 1;
-                    let max = (mask >> 1) as i128;
-                    for x in [
-                        f64::NAN, f64::NEG_INFINITY, f64::MIN, -65537.5, -129.0, -1.5, -0.9,
-                        -0.0, 0.9, 1.5, 127.9, 255.9, 65536.0, 4294967296.0,
-                        9223372036854775808.0, 18446744073709551616.0, f64::MAX, f64::INFINITY,
+                    let max = (mask >> 1u32).cast_signed();
+                    // Both input precisions truncate to the same integer, bounded here
+                    // by the widest signed minimum and unsigned maximum under test.
+                    let low = i128::from(i64::MIN);
+                    let high = i128::from(u64::MAX);
+                    for (value, rounded, truncated) in [
+                        (f64::NAN, f32::NAN, 0),
+                        (f64::NEG_INFINITY, f32::NEG_INFINITY, low),
+                        (f64::MIN, f32::NEG_INFINITY, low),
+                        (-65537.5, -65537.5, -65537), (-129.0, -129.0, -129),
+                        (-1.5, -1.5, -1), (-0.9, -0.9, 0), (-0.0, -0.0, 0), (0.9, 0.9, 0),
+                        (1.5, 1.5, 1), (127.9, 127.9, 127), (255.9, 255.9, 255),
+                        (65536.0, 65536.0, 65536), (2.0f64.powi(32), 2.0f32.powi(32), 1i128 << 32),
+                        (2.0f64.powi(63), 2.0f32.powi(63), 1i128 << 63),
+                        (2.0f64.powi(64), 2.0f32.powi(64), high),
+                        (f64::MAX, f32::INFINITY, high), (f64::INFINITY, f32::INFINITY, high),
                     ] {
-                        let (bits, value) = if src == Ty::F32 {
-                            (u128::from((x as f32).to_bits()), f64::from(x as f32))
+                        let bits = if src == Ty::F32 {
+                            u128::from(rounded.to_bits())
                         } else {
-                            (u128::from(x.to_bits()), x)
+                            u128::from(value.to_bits())
                         };
-                        let s = (value as i128).clamp(-max - 1, max) as u128 & mask;
-                        let u = (value as u128).min(mask);
+                        let s = truncated.clamp(-max - 1, max).cast_unsigned() & mask;
+                        let u = truncated.max(0).cast_unsigned().min(mask);
                         assert_eq!(signed(bits), s, "signed {src:?} {value} -> {dst:?}");
                         assert_eq!(unsigned(bits), u, "unsigned {src:?} {value} -> {dst:?}");
                     }
@@ -8306,20 +8339,44 @@ mod tests {
             ] {
                 let raw = [u64::MAX, 42, 0x8000_0000, 0x0100_0003];
                 let input = pack(&raw[..lanes], width);
-                let fp = |x: f64| if width == 32 { u64::from((x as f32).to_bits()) } else { x.to_bits() };
-                let signed = raw.map(|x| if width == 32 { fp(x as i32 as f64) } else { fp(x as i64 as f64) });
-                let unsigned = raw.map(|x| if width == 32 { fp(x as u32 as f64) } else { fp(x as f64) });
-                assert_eq!(conversion(Op::SitoFp, src, dst)(input), pack(&signed[..lanes], width));
-                assert_eq!(conversion(Op::UitoFp, src, dst)(input), pack(&unsigned[..lanes], width));
+                let fp = |x: f32| u64::from(x.to_bits());
+                // The last 32-bit lane, 16_777_219, rounds to even at the midpoint.
+                let (signed, unsigned) = if width == 32 {
+                    (
+                        pack(&[-1.0, 42.0, -2.0f32.powi(31), 16_777_220.0].map(fp)[..lanes], width),
+                        pack(&[2.0f32.powi(32), 42.0, 2.0f32.powi(31), 16_777_220.0].map(fp)[..lanes], width),
+                    )
+                } else {
+                    (
+                        pack(&[-1.0, 42.0].map(f64::to_bits), width),
+                        pack(&[2.0f64.powi(64), 42.0].map(f64::to_bits), width),
+                    )
+                };
+                assert_eq!(conversion(Op::SitoFp, src, dst)(input), signed);
+                assert_eq!(conversion(Op::UitoFp, src, dst)(input), unsigned);
                 let to_signed = conversion(Op::FptoSi, dst, src);
                 let to_unsigned = conversion(Op::FptoUi, dst, src);
-                for values in [
-                    [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -42.9],
-                    [-123.5, 123.5, 0.0, 4294967296.0],
+                let max = (1u64 << (width - 1)) - 1;
+                let mask = u64::MAX >> (64 - width);
+                for (small, large, signed, unsigned) in [
+                    (
+                        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -42.9],
+                        [f64::NAN, f64::INFINITY],
+                        [0, max, max + 1, (-42i64).cast_unsigned()],
+                        [0, mask, 0, 0],
+                    ),
+                    (
+                        [-123.5, 123.5, 0.0, 4294967296.0],
+                        [-123.5, 123.5],
+                        [(-123i64).cast_unsigned(), 123, 0, max],
+                        [0, 123, 0, mask],
+                    ),
                 ] {
-                    let input = pack(&values.map(fp)[..lanes], width);
-                    let signed = values.map(|x| if width == 32 { x as i32 as u64 } else { x as i64 as u64 });
-                    let unsigned = values.map(|x| if width == 32 { x as u32 as u64 } else { x as u64 });
+                    let input = if width == 32 {
+                        pack(&small.map(fp)[..lanes], width)
+                    } else {
+                        pack(&large.map(f64::to_bits), width)
+                    };
                     assert_eq!(to_signed(input), pack(&signed[..lanes], width));
                     assert_eq!(to_unsigned(input), pack(&unsigned[..lanes], width));
                 }
@@ -8329,11 +8386,12 @@ mod tests {
                 let float = Ty::vector(Scalar::F32, 4).unwrap();
                 let limit = 1u64 << (width - 1);
                 let raw = [0, limit - 1, limit, 2 * limit - 1];
-                let signed = [0.0, (limit - 1) as f32, -(limit as f32), -1.0];
+                let boundary = f32::from(u16::try_from(limit).unwrap());
+                let signed = [0.0, boundary - 1.0, -boundary, -1.0];
                 let fp = |x: f32| u64::from(x.to_bits());
                 let input = pack(&raw, width);
                 assert_eq!(conversion(Op::SitoFp, narrow, float)(input), pack(&signed.map(fp), 32));
-                assert_eq!(conversion(Op::UitoFp, narrow, float)(input), pack(&raw.map(|x| fp(x as f32)), 32));
+                assert_eq!(conversion(Op::UitoFp, narrow, float)(input), pack(&raw.map(|x| fp(f32::from(u16::try_from(x).unwrap()))), 32));
                 let extremes = pack(&[f32::NEG_INFINITY, f32::NAN, f32::INFINITY, 4.9].map(fp), 32);
                 assert_eq!(conversion(Op::FptoSi, float, narrow)(extremes), pack(&[limit, 0, limit - 1, 4], width));
                 assert_eq!(conversion(Op::FptoUi, float, narrow)(extremes), pack(&[0, 0, 2 * limit - 1, 4], width));

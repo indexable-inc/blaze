@@ -8,9 +8,7 @@
 //! - [`SpectreMitigationMode::Uxtw4GiB`]: LFI / LFI-XL (ASPLOS '24) zero-instruction
 //!   `ldr/str [x26, wN, uxtw]` (`S = 0`) 4 GiB hardware-guarded register-offset addressing.
 
-use core::alloc::Allocator;
-
-use blaze_own::Vec;
+use blaze_own::{Alloc, cap};
 
 /// ARM64 `CSDB` — Consumption of Speculative Data Barrier (`HINT #20`, ARM ARM C6.2.67).
 ///
@@ -285,29 +283,29 @@ pub const fn encode_csel_x(rd: u8, rn: u8, rm: u8, cond: u8) -> u32 {
 
 /// Appends one 32-bit ARM64 instruction word in little-endian order into `code`.
 #[inline]
-pub fn push_word<A: Allocator>(code: &mut Vec<u8, A>, word: u32) {
+pub fn push_word(code: &mut cap::Vec<u8>, word: u32) using alloc: Alloc<'_> {
     code.extend_from_slice(&word.to_le_bytes());
 }
 
 /// Emits a zero-instruction `Uxtw4GiB` 64-bit load `ldr Xt, [x26, Wm, uxtw]` (4 bytes).
-pub fn emit_uxtw_load<A: Allocator>(code: &mut Vec<u8, A>, rt: u8, rm: u8) -> usize {
+pub fn emit_uxtw_load(code: &mut cap::Vec<u8>, rt: u8, rm: u8) -> usize using alloc: Alloc<'_> {
     push_word(code, encode_ldr_uxtw_base(rt, rm));
     4
 }
 
 /// Emits a zero-instruction `Uxtw4GiB` 64-bit store `str Xt, [x26, Wm, uxtw]` (4 bytes).
-pub fn emit_uxtw_store<A: Allocator>(code: &mut Vec<u8, A>, rt: u8, rm: u8) -> usize {
+pub fn emit_uxtw_store(code: &mut cap::Vec<u8>, rt: u8, rm: u8) -> usize using alloc: Alloc<'_> {
     push_word(code, encode_str_uxtw_base(rt, rm));
     4
 }
 
 /// Emits a Monocle `AndMaskPht` 64-bit masked load (`and; ldr`, 8 bytes).
-pub fn emit_and_mask_pht_load<A: Allocator>(
-    code: &mut Vec<u8, A>,
+pub fn emit_and_mask_pht_load(
+    code: &mut cap::Vec<u8>,
     rt: u8,
     masked_reg: u8,
     idx_reg: u8,
-) -> usize {
+) -> usize using alloc: Alloc<'_> {
     let [and_w, ldr_w] = encode_and_mask_pht_load(rt, masked_reg, idx_reg);
     push_word(code, and_w);
     push_word(code, ldr_w);
@@ -315,12 +313,12 @@ pub fn emit_and_mask_pht_load<A: Allocator>(
 }
 
 /// Emits a Monocle `AndMaskPht` 64-bit masked store (`and; str`, 8 bytes).
-pub fn emit_and_mask_pht_store<A: Allocator>(
-    code: &mut Vec<u8, A>,
+pub fn emit_and_mask_pht_store(
+    code: &mut cap::Vec<u8>,
     rt: u8,
     masked_reg: u8,
     idx_reg: u8,
-) -> usize {
+) -> usize using alloc: Alloc<'_> {
     let [and_w, str_w] = encode_and_mask_pht_store(rt, masked_reg, idx_reg);
     push_word(code, and_w);
     push_word(code, str_w);
@@ -332,14 +330,14 @@ enum TenantAccess {
     Store(u8),
 }
 
-fn emit_tenant_access<A: Allocator>(
-    code: &mut Vec<u8, A>,
+fn emit_tenant_access(
+    code: &mut cap::Vec<u8>,
     mode: SpectreMitigationMode,
     access: TenantAccess,
     masked_reg: u8,
     idx_reg: u8,
     oob_trap_rel_words: i32,
-) -> usize {
+) -> usize using alloc: Alloc<'_> {
     match mode {
         SpectreMitigationMode::Uxtw4GiB => match access {
             TenantAccess::Load(rt) => emit_uxtw_load(code, rt, idx_reg),
@@ -370,14 +368,14 @@ fn emit_tenant_access<A: Allocator>(
 /// - [`SpectreMitigationMode::Uxtw4GiB`]: 4 bytes (`ldr Xt, [x26, W<idx_reg>, uxtw]`).
 /// - [`SpectreMitigationMode::AndMaskPht`]: 8 bytes (`and X<masked_reg>, X<idx_reg>, x25; ldr`).
 /// - [`SpectreMitigationMode::CselSlh`]: 20 bytes (`cmp X<masked_reg>, x24; b.hs #oob; csel; csdb; ldr`).
-pub fn emit_tenant_load<A: Allocator>(
-    code: &mut Vec<u8, A>,
+pub fn emit_tenant_load(
+    code: &mut cap::Vec<u8>,
     mode: SpectreMitigationMode,
     rt: u8,
     masked_reg: u8,
     idx_reg: u8,
     oob_trap_rel_words: i32,
-) -> usize {
+) -> usize using alloc: Alloc<'_> {
     emit_tenant_access(code, mode, TenantAccess::Load(rt), masked_reg, idx_reg, oob_trap_rel_words)
 }
 
@@ -386,13 +384,13 @@ pub fn emit_tenant_load<A: Allocator>(
 /// - [`SpectreMitigationMode::Uxtw4GiB`]: 4 bytes (`str Xt, [x26, W<idx_reg>, uxtw]`).
 /// - [`SpectreMitigationMode::AndMaskPht`]: 8 bytes (`and X<masked_reg>, X<idx_reg>, x25; str`).
 /// - [`SpectreMitigationMode::CselSlh`]: 20 bytes (`cmp X<masked_reg>, x24; b.hs #oob; csel; csdb; str`).
-pub fn emit_tenant_store<A: Allocator>(
-    code: &mut Vec<u8, A>,
+pub fn emit_tenant_store(
+    code: &mut cap::Vec<u8>,
     mode: SpectreMitigationMode,
     rt: u8,
     masked_reg: u8,
     idx_reg: u8,
     oob_trap_rel_words: i32,
-) -> usize {
+) -> usize using alloc: Alloc<'_> {
     emit_tenant_access(code, mode, TenantAccess::Store(rt), masked_reg, idx_reg, oob_trap_rel_words)
 }

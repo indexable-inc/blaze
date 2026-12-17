@@ -536,7 +536,7 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
     let masked = b.binary(Op::And, Flags::NONE, raw, mask);
     let ptr = b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, masked);
     let value = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
-    let offset = b.iconst(Ty::I64, u128::from(-8i64 as u64));
+    let offset = b.iconst(Ty::I64, u128::from((-8i64).cast_unsigned()));
     let next = b.ptr_add(Flags::NONE, ptr, offset);
     b.store(Flags::NONE, tag, next, 16, MemAttrs::aligned(3));
     b.ret(&[value]);
@@ -608,12 +608,12 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
         let compare: unsafe extern "C" fn(*const u64, *const u64, *mut *const u64) -> u64 = unsafe { compare.as_fn() };
         let mut words = [42u64, 0];
         let base = words.as_mut_ptr();
-        let tagged = (base as u64) | (17 << 56);
+        let tagged = addr_u64(base) | (17 << 56);
         // SAFETY: clearing the tag recovers the exposed address of two live writable words.
         assert_eq!(unsafe { deref(tagged) }, 42);
         assert_eq!(words, [42, 17]);
         let mut out = core::ptr::null();
-        let tag_offset = (tagged as usize).wrapping_sub(base as usize);
+        let tag_offset = usize::try_from(tagged).unwrap().wrapping_sub(base.addr());
         let tagged_ptr = base.cast::<u8>().wrapping_add(tag_offset).cast::<u64>().cast_const();
         // SAFETY: the untagged first word is readable and out is writable. The second
         // argument is only compared, so the null control is valid.
@@ -715,6 +715,16 @@ pub(crate) fn one(
     b.finish_checked().expect("a hand-built function builds")
 }
 
+/// Expose a live address for a JIT argument or relocation.
+pub(crate) fn addr_u64<T>(ptr: *const T) -> u64 {
+    u64::try_from(ptr.expose_provenance()).expect("64-bit address")
+}
+
+/// The low machine word of an evaluator integer, including negative bit patterns.
+pub(crate) fn low_u64(v: u128) -> u64 {
+    u64::try_from(v & u128::from(u64::MAX)).unwrap()
+}
+
 pub(crate) const fn mask(bits: u32) -> u64 {
     match bits {
         64.. => u64::MAX,
@@ -743,10 +753,10 @@ pub(crate) mod run {
         reloc: impl Fn(RelocTo) -> u64,
     ) -> Executable {
         Executable::written(code.bytes.len(), 0, |out, _| {
-            let base = out.as_ptr() as u64;
+            let base = crate::tests::addr_u64(out.as_ptr());
             out.copy_from_slice(&code.bytes);
             for &fixup in code.fixups.iter() {
-                let at = fixup.at as usize;
+                let at = usize::try_from(fixup.at).unwrap();
                 out[at..at + 8].copy_from_slice(&fill(fixup).to_le_bytes());
             }
             for r in code.relocs.iter() {
@@ -754,7 +764,7 @@ pub(crate) mod run {
                     RelocTo::Code(off) => base + u64::from(off),
                     other => reloc(other),
                 };
-                let at = r.at as usize;
+                let at = usize::try_from(r.at).unwrap();
                 out[at..at + 8].copy_from_slice(&to.wrapping_add_signed(r.addend).to_le_bytes());
             }
         })
@@ -801,7 +811,7 @@ pub(crate) fn both(func: &Func<Global>, args: &[u128], garbage: u64) -> Option<(
     let reference = eval::run_in(view, &vals, FUEL, Global).expect("the evaluator runs it");
     let want = match reference {
         Outcome::Returned(values) => match values.first() {
-            Some(Val::Int(it)) => *it as u64,
+            Some(Val::Int(it)) => low_u64(*it),
             other => panic!("a return the tests do not compare: {other:?}"),
         },
         Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel => return None,
@@ -811,8 +821,8 @@ pub(crate) fn both(func: &Func<Global>, args: &[u128], garbage: u64) -> Option<(
     let entry = view.params(Block(0));
     let mut machine = [0u64; 4];
     for (at, (inst, &arg)) in entry.zip(args).enumerate() {
-        let bits = view.ty(Value(inst as u32)).bits(64);
-        machine[at] = arg as u64 | (garbage & !mask(bits));
+        let bits = view.ty(Value(u32::try_from(inst).unwrap())).bits(64);
+        machine[at] = low_u64(arg) | (garbage & !mask(bits));
     }
     let ret_bits = view.sig(blaze_lir::func::SigId(view.head.sig)).rets[0].ty;
     let got = run::call(&exec, machine) & mask(Ty(ret_bits).bits(64));
@@ -969,25 +979,26 @@ fn the_cell_baseline_against_registers() {
         acc
     };
     let time = |f: &dyn Fn() -> u64| {
-        let mut best = u128::MAX;
+        let mut best = std::time::Duration::MAX;
         let mut out = 0;
         for _ in 0..3 {
             let start = std::time::Instant::now();
             out = core::hint::black_box(f());
-            best = best.min(start.elapsed().as_nanos());
+            best = best.min(start.elapsed());
         }
-        (out, best)
+        (out, best.as_secs_f64() * 1e9)
     };
     let (cells, cells_ns) = time(&|| run::call(&exec, [core::hint::black_box(n), 0, 0, 0]));
     let (regs, regs_ns) = time(&|| floor(core::hint::black_box(n)));
     assert_eq!(cells, regs);
+    let iterations = f64::from(u32::try_from(n).unwrap());
     println!(
         "cell baseline: sum({n}) code {} bytes ({} instructions); cells {:.3} ns/iter, registers {:.3} ns/iter, ratio {:.2}",
         code.bytes.len(),
         code.bytes.len() / 4,
-        cells_ns as f64 / n as f64,
-        regs_ns as f64 / n as f64,
-        cells_ns as f64 / regs_ns as f64,
+        cells_ns / iterations,
+        regs_ns / iterations,
+        cells_ns / regs_ns,
     );
 }
 
@@ -1244,7 +1255,7 @@ fn calls_through_an_address_and_a_slot() {
     let callee_exec = run::place(&callee_code, |_| unreachable!());
     let callee_at = callee_exec.code_address();
     let (caller, ()) = caller_of(Ty::I32);
-    let want = |x: u32, y: u8| (x.wrapping_mul(3).wrapping_add(y as i8 as i32 as u32)).wrapping_add(1);
+    let want = |x: u32, y: u8| (x.wrapping_mul(3).wrapping_add(i32::from(y.cast_signed()).cast_unsigned())).wrapping_add(1);
     let cases = [(5u32, 2u8), (5, 0xfe), (0xffff_ffff, 0x80), (1000, 0x7f)];
 
     let direct = emitted(caller.view(), &[Via::Address]).expect("the caller emits");
@@ -1253,16 +1264,16 @@ fn calls_through_an_address_and_a_slot() {
     assert_eq!(direct.fixups[0].at % 8, 0);
     let exec = run::place(&direct, |_| callee_at);
     for (x, y) in cases {
-        let got = run::call(&exec, [u64::from(x) | 0xabcd << 40, u64::from(y) | 0xff00, 0, 0]) as u32;
+        let got = blaze_own::low_u32(run::call(&exec, [u64::from(x) | 0xabcd << 40, u64::from(y) | 0xff00, 0, 0]));
         assert_eq!(got, want(x, y), "direct: {x:#x}, {y:#x}");
     }
 
     let slot_word = Box::new_in(callee_at, Global);
-    let slot_at = &*slot_word as *const u64 as u64;
+    let slot_at = addr_u64(&raw const *slot_word);
     let through_slot = emitted(caller.view(), &[Via::Slot]).expect("the caller emits");
     let exec = run::place(&through_slot, |_| slot_at);
     for (x, y) in cases {
-        let got = run::call(&exec, [u64::from(x), u64::from(y), 0, 0]) as u32;
+        let got = blaze_own::low_u32(run::call(&exec, [u64::from(x), u64::from(y), 0, 0]));
         assert_eq!(got, want(x, y), "through a slot: {x:#x}, {y:#x}");
     }
     drop(slot_word);
@@ -1330,7 +1341,7 @@ fn traps_stop_with_sigtrap() {
         let vals: Vec<Val> = view
             .params(Block(0))
             .zip(args)
-            .map(|(inst, it)| Val::Int(u128::from(it & mask(view.ty(Value(inst as u32)).bits(64)))))
+            .map(|(inst, it)| Val::Int(u128::from(it & mask(view.ty(Value(u32::try_from(inst).unwrap())).bits(64)))))
             .collect();
         let reference = eval::run_in(func.view(), &vals, FUEL, Global).expect("the evaluator runs it");
         assert!(matches!(reference, Outcome::Trapped(_)), "{which}: the evaluator says {reference:?}");
@@ -1374,7 +1385,7 @@ fn machine_agrees(tape: &blaze_sim::Tape) -> Result<(), blaze_sim::Broke> {
         .map_err(|why| Broke::Oracle(format!("the emitter refused a program of its subset: {why}\n{}", blaze_lir::print(view))))?;
     let want = match reference {
         Outcome::Returned(values) => match values.first() {
-            Some(Val::Int(it)) => *it as u64,
+            Some(Val::Int(it)) => low_u64(*it),
             other => return Err(Broke::Harness(format!("a return of other than an integer: {other:?}"))),
         },
         // A trap stops this process; traps are run in a child (`traps_stop_with_sigtrap`).
@@ -1384,8 +1395,8 @@ fn machine_agrees(tape: &blaze_sim::Tape) -> Result<(), blaze_sim::Broke> {
     let mut machine = [0u64; 4];
     for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
         let Val::Int(bits) = *arg else { return Err(Broke::Harness("a pointer argument".to_owned())) };
-        let width = view.ty(Value(inst as u32)).bits(64);
-        machine[at] = bits as u64 | (garbage & !mask(width));
+        let width = view.ty(Value(u32::try_from(inst).unwrap())).bits(64);
+        machine[at] = low_u64(bits) | (garbage & !mask(width));
     }
     let exec = run::place(&code, |_| unreachable!("no literal words"));
     let got = run::call(&exec, machine);

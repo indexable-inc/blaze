@@ -14,7 +14,7 @@ use blaze_tier::{Emitted, Machine, Named, Names, Outside, RoutinePlaces};
 
 use super::{POLL_PAGE_ROOM, carve_poll_page, host_arm64};
 use crate::POLL_PAGE;
-use crate::tests::one;
+use crate::tests::{addr_u64, one};
 use crate::{EmitProfile, Isa, Os, RecordEmitError, emit_opt_record_with_profile, emit_record};
 
 // SAFETY: compiler_builtins passes binary128 in q0 and q1, returning q0 on AArch64.
@@ -34,11 +34,11 @@ struct Quad {
 }
 
 impl Quad {
-    /// Every routine bound at place `r as u32`.
+    /// Bind each routine at its index in the routine mask.
     fn all() -> Quad {
         let mut routines = RoutinePlaces::NONE;
         for r in SoftFloat::ALL {
-            routines.bind(r, r as u32);
+            routines.bind(r, r.bit().trailing_zeros());
         }
         Quad { routines }
     }
@@ -108,7 +108,7 @@ impl Words for Bound {
             return Ok(self.page);
         }
         match is_c(target, SoftFloat::AddTf3.symbol()) {
-            true => Ok(__addtf3 as usize as u64),
+            true => Ok(addr_u64(__addtf3 as *const ())),
             false => Err(ImageError::Unbound { target }),
         }
     }
@@ -124,12 +124,12 @@ fn placed(record: &[u8], name: &str) -> Executable {
     let mut done: Result<(), PlaceError> = Ok(());
     let exec = Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align + 16, |code, data| {
         let (page, rest) = carve_poll_page(data);
-        let skip = (align - rest.as_ptr() as usize % align) % align;
+        let skip = (align - rest.as_ptr().addr() % align) % align;
         let word_at = super::import_word_offset(skip, relro_len);
-        rest[word_at..word_at + 8].copy_from_slice(&(__addtf3 as usize as u64).to_le_bytes());
-        let word = rest[word_at..].as_ptr() as u64;
+        rest[word_at..word_at + 8].copy_from_slice(&addr_u64(__addtf3 as *const ()).to_le_bytes());
+        let word = addr_u64(rest[word_at..].as_ptr());
         let relro = &mut rest[skip..skip + relro_len];
-        let at = At { code: code.as_ptr() as u64, relro: relro.as_ptr() as u64 };
+        let at = At { code: addr_u64(code.as_ptr()), relro: addr_u64(relro.as_ptr()) };
         let mut words = Bound { page, word };
         done = place(&view, symbol, at, &mut words, code, relro);
     })

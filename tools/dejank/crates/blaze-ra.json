@@ -3,7 +3,21 @@
   "status": "clean",
   "wave": 3,
   "last_pr": null,
-  "fixed": [],
+  "fixed": [
+    {
+      "lane": "H427",
+      "severity": "P2",
+      "summary": "Migrate the 25 legacy Vec constructor sites remaining at H387.",
+      "mechanism": "MFunc drops its 13 public cap::Vec columns. ScratchVecGuard provides explicit slice access without Deref or DerefMut.",
+      "files": [
+        "crates/blaze-ra/src/lib.rs",
+        "crates/blaze-ra/src/mfunc.rs",
+        "crates/blaze-ra/src/mra.rs",
+        "crates/blaze-ra/src/mra_fast.rs",
+        "crates/blaze-ra/src/mra_chordal.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -13,6 +27,7 @@
   "conclusions": [
     "H340 moved the full, chordal and fast allocators with their pure tests. The test-support feature shares fixtures with the emitter's native and allocation harnesses.",
     "Production dependencies include only blaze-cfg-layout, blaze-enc-a64, blaze-own and blaze-tier. Static review only.",
-    "H387 moved metadata, allocator scratch and test vectors to capability storage. Builders record exhausted IDs and propagate BuilderLimit to verification and allocation. Casts fell from 13 to 0 and production expect calls from 7 to 0. Of 105 production legacy Vec constructor sites, 25 remain for mutable MFunc columns and output transferred into them. ScratchVecGuard implements Deref and DerefMut, so the workspace edition remains. Source inspection only, without builds or tests."
+    "H387 moved metadata, allocator scratch and test vectors to capability storage. Builders record exhausted IDs and propagate BuilderLimit to verification and allocation. Casts fell from 13 to 0 and production expect calls from 7 to 0. Of 105 production legacy Vec constructor sites, 25 remain for mutable MFunc columns and output transferred into them. ScratchVecGuard implements Deref and DerefMut, so the workspace edition remains. Source inspection only, without builds or tests.",
+    "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Workspace edition 2024. No scanned blocker to blaze-2026.11. Separately, 2 expect(clippy::too_many_arguments) attributes in mra.rs match the repository lint blaze::no_expect_too_many_args."
   ]
 }

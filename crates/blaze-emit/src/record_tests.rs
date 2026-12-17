@@ -139,14 +139,15 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
     let sites = crate::no_address_word(&view, insts).unwrap_or_else(|why| panic!("no_address_word failed: {why}\n{}", text()));
     let code = view.code();
     assert_eq!(code.len() % 4, 0, "fixed ARM64 slots require whole words after data placement");
-    let insts = insts as usize;
+    let insts = usize::try_from(insts).unwrap();
 
     let mut most = 0;
-    for row in 0..func.datas.len() as u32 {
+    for (index, data) in func.datas.iter().enumerate() {
+        let row = u32::try_from(index).unwrap();
         if func.data_relocs_of(DataId(row)).is_empty() {
             // A row is padded to its own alignment (pass/sites.rs: `8.max(1 << align)`), 16 at
             // the least here.
-            most += func.data_bytes_of(DataId(row)).len() + 15.max((1usize << func.datas[row as usize].align) - 1);
+            most += func.data_bytes_of(DataId(row)).len() + 15.max((1usize << data.align) - 1);
         }
     }
     assert!(
@@ -198,20 +199,20 @@ impl blaze_code::place::Words for Tracked {
 fn moving_the_untracked_caller_preserves_the_record() {
     let coordinates = |source: &str, at: usize| {
         let before = &source[..at];
-        let line = 1 + before.bytes().filter(|&b| b == b'\n').count() as u32;
-        let col = 1 + before.rsplit('\n').next().unwrap().chars().count() as u32;
+        let line = 1 + u32::try_from(before.bytes().filter(|&b| b == b'\n').count()).unwrap();
+        let col = 1 + u32::try_from(before.rsplit('\n').next().unwrap().chars().count()).unwrap();
         (line, col)
     };
     let build = |source: &str| {
         let start = source.find("fn caller").unwrap();
         let call = source.find("tracked()").unwrap();
-        let site = (call - start) as u32;
+        let site = u32::try_from(call - start).unwrap();
         let (line, col) = coordinates(source, call);
         let func = one(&[], Ty::I32, |b, _| {
             let filename = b"src/main.rs\0";
             let path = b.data(filename, 0, &[]);
             let mut bytes = [0u8; 24];
-            bytes[8..16].copy_from_slice(&((filename.len() - 1) as u64).to_le_bytes());
+            bytes[8..16].copy_from_slice(&u64::try_from(filename.len() - 1).unwrap().to_le_bytes());
             bytes[16..20].copy_from_slice(&line.to_le_bytes());
             bytes[20..24].copy_from_slice(&col.to_le_bytes());
             let fields = [
@@ -227,12 +228,18 @@ fn moving_the_untracked_caller_preserves_the_record() {
         let (sealed, _) = sealed_of(func.view(), &ByPlace, ISA).expect("the untracked caller emits a record");
         encode(&sealed)
     };
-    let mut moved = with alloc = Alloc::global() { String::from_str("\n\n\n") };
-    with alloc = Alloc::global() { moved.push_str(CALLER); }
+    let alloc = Alloc::global();
+    let mut moved = blaze_own::LinearGuard::new(String::new(), |text| {
+        with alloc = alloc { text.free(); }
+    });
+    with alloc = alloc {
+        moved.push_str("\n\n\n");
+        moved.push_str(CALLER);
+    }
     let bytes = build(CALLER);
     assert_eq!(bytes.as_slice(), build(&moved).as_slice(), "adding three lines above the caller preserves every stored byte");
     let view = read_record(bytes.as_slice()).expect("the stored caller reads");
-    let site = CALLER.find("tracked()").unwrap() as u32;
+    let site = u32::try_from(CALLER.find("tracked()").unwrap()).unwrap();
     assert_eq!(view.position_slots(), 2);
     assert_eq!(view.position_slot(0), PositionRow { part: PositionPart::Relro, at: 16, item: ITEM, site, field: PositionField::Line });
     assert_eq!(view.position_slot(1), PositionRow { part: PositionPart::Relro, at: 20, item: ITEM, site, field: PositionField::Col });
@@ -240,25 +247,23 @@ fn moving_the_untracked_caller_preserves_the_record() {
 
     let placed = |source: &str| {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut code = with alloc = alloc { Vec::from_elem(0, view.code().len()) };
-        let mut relro = with alloc = alloc { Vec::from_elem(0, view.relro().len()) };
-        let mut values = Vec::new();
+        let mut code = with alloc = alloc { crate::scratch_vec(Vec::from_elem(0, view.code().len())) };
+        let mut relro = with alloc = alloc { crate::scratch_vec(Vec::from_elem(0, view.relro().len())) };
+        let mut values = crate::guard_scratch(Vec::new(), alloc);
         for i in 0..view.position_slots() {
             let row = view.position_slot(i);
             assert_eq!(row.item, ITEM);
-            let call = source.find("fn caller").unwrap() + row.site as usize;
-            with alloc = alloc { values.extend_from_slice(&row.field.value(coordinates(source, call)).to_le_bytes()); }
+            let call = source.find("fn caller").unwrap() + usize::try_from(row.site).unwrap();
+            with alloc = alloc { values.0.extend_from_slice(&row.field.value(coordinates(source, call)).to_le_bytes()); }
         }
         let at = At { code: 0x1000, relro: 0x2000 };
-        blaze_tier::record::place_resolved(&view, Symbol::of_name("caller"), at, &mut Tracked, &mut code, &mut relro, &values)
+        blaze_tier::record::place_resolved(&view, Symbol::of_name("caller"), at, &mut Tracked,
+            code.as_mut_slice(), relro.as_mut_slice(), values.as_slice())
             .expect("the caller places against the current text");
-        let result = (inst(&relro, 16), inst(&relro, 20));
-        with alloc = alloc { code.free(); relro.free(); values.free(); }
-        result
+        (inst(relro.as_slice(), 16), inst(relro.as_slice(), 20))
     };
     assert_eq!(placed(CALLER), (2, 5));
     assert_eq!(placed(&moved), (5, 5));
-    with alloc = Alloc::global() { moved.free(); }
     println!("tracked call: equal record bytes, caller placed at 2:5 then 5:5");
 }
 
@@ -300,8 +305,8 @@ fn no_literal_word_is_left_in_a_record() {
     assert_eq!(record.relro.len(), 8, "the table row is the relro part");
     assert_eq!(&record.relro[..], &[0u8; 8], "its word is zero until the image binds it");
     assert_eq!(record.words[0].target, OWN_CODE);
-    let text_at = record.words[0].addend as usize - 1;
-    assert!(text_at >= insts as usize, "the text row follows the instructions");
+    let text_at = usize::try_from(record.words[0].addend).unwrap() - 1;
+    assert!(text_at >= usize::try_from(insts).unwrap(), "the text row follows the instructions");
     assert_eq!(&record.code[text_at..text_at + 3], b"hi!", "the word names the text row plus 1");
     assert_eq!(record.targets[..], [Target { space: Space::Static, symbol: symbol(Outside::Static(0)) }]);
     let kinds = [record.relocs[0].kind, record.relocs[2].kind];
@@ -390,7 +395,7 @@ mod runs {
         let pairs = crate::scalar::ceil_usize(targets, 2);
         let relro_at = pairs.checked_mul(16).expect("aligned target words fit");
         Executable::written(view.code().len(), relro_at + view.relro().len(), |code, data| {
-            let (code_at, data_at) = (code.as_ptr() as u64, data.as_ptr() as u64);
+            let (code_at, data_at) = (crate::tests::addr_u64(code.as_ptr()), crate::tests::addr_u64(data.as_ptr()));
             assert!(data.is_empty() || data_at % 16 == 0, "the data is 16-aligned");
             for i in 0..targets {
                 let target = view.target(i);
@@ -406,7 +411,7 @@ mod runs {
                 fn word(&mut self, target: Target, _call: bool) -> Result<u64, ImageError> {
                     for i in 0..self.view.targets() {
                         if self.view.target(i) == target {
-                            return Ok(self.data_at + 8 * i as u64);
+                            return Ok(self.data_at + 8 * u64::try_from(i).unwrap());
                         }
                     }
                     Err(ImageError::Unbound { target })
@@ -416,7 +421,7 @@ mod runs {
                 }
             }
             let mut words = TestWords { view: &view, data_at, home };
-            let at = At { code: code_at, relro: data_at + relro_at as u64 };
+            let at = At { code: code_at, relro: data_at + u64::try_from(relro_at).unwrap() };
             place(&view, Symbol::of_name("test"), at, &mut words, code, &mut data[relro_at..])
                 .expect("bzcode10 record places");
         })
@@ -444,12 +449,12 @@ mod runs {
         let reads = reader();
         let (old_cell, new_cell) = (AtomicU64::new(40), AtomicU64::new(40));
         let old = run::place_all(&emitted(reads.view(), &[]).expect("emits"), |_| unreachable!(), |to| match to {
-            RelocTo::Static(0) => old_cell.as_ptr() as u64,
+            RelocTo::Static(0) => crate::tests::addr_u64(old_cell.as_ptr()),
             other => panic!("an unexpected relocation {other:?}"),
         });
         let new = bound(reads.view(), &|target, _| {
             assert_eq!(target, of(Space::Static, Outside::Static(0)));
-            new_cell.as_ptr() as u64
+            crate::tests::addr_u64(new_cell.as_ptr())
         });
         for want in [147, 149] {
             assert_eq!((run::call(&old, [0; 4]), run::call(&new, [0; 4])), (want, want), "`i` plus the static after += 2");
@@ -469,8 +474,8 @@ mod runs {
         let cases = [(5u32, 2u8), (5, 0xfe), (0xffff_ffff, 0x80), (1000, 0x7f)];
         for (x, y) in cases {
             let args = [u64::from(x) | 0xabcd << 40, u64::from(y) | 0xff00, 0, 0];
-            let want = x.wrapping_mul(3).wrapping_add(y as i8 as i32 as u32).wrapping_add(1);
-            assert_eq!((run::call(&old, args) as u32, run::call(&new, args) as u32), (want, want), "{x:#x}, {y:#x}");
+            let want = x.wrapping_mul(3).wrapping_add(i32::from(y.cast_signed()).cast_unsigned()).wrapping_add(1);
+            assert_eq!((blaze_own::low_u32(run::call(&old, args)), blaze_own::low_u32(run::call(&new, args))), (want, want), "{x:#x}, {y:#x}");
         }
 
         // A function's address as a value.
@@ -485,17 +490,17 @@ mod runs {
         // A system routine: bound by its C name.
         let copy = bulk(Op::Memcpy, Some(200));
         let old = run::place_all(&emitted(copy.view(), &[]).expect("emits"), |_| unreachable!(), |to| match to {
-            RelocTo::Routine(Routine::Memcpy) => memcpy as usize as u64,
+            RelocTo::Routine(Routine::Memcpy) => crate::tests::addr_u64(memcpy as *const ()),
             other => panic!("an unexpected relocation {other:?}"),
         });
         let new = bound(copy.view(), &|target, name| {
             assert_eq!((target.space, name), (Space::Outside, Some("memcpy")));
-            memcpy as usize as u64
+            crate::tests::addr_u64(memcpy as *const ())
         });
-        let from: [u8; 256] = core::array::from_fn(|i| (i * 7 + 3) as u8);
+        let from: [u8; 256] = core::array::from_fn(|i| (i * 7 + 3).to_le_bytes()[0]);
         let (mut by_old, mut by_new) = ([0u8; 256], [0u8; 256]);
-        run::call(&old, [by_old.as_mut_ptr() as u64, from.as_ptr() as u64, 0, 0]);
-        run::call(&new, [by_new.as_mut_ptr() as u64, from.as_ptr() as u64, 0, 0]);
+        run::call(&old, [crate::tests::addr_u64(by_old.as_mut_ptr()), crate::tests::addr_u64(from.as_ptr()), 0, 0]);
+        run::call(&new, [crate::tests::addr_u64(by_new.as_mut_ptr()), crate::tests::addr_u64(from.as_ptr()), 0, 0]);
         assert_eq!(by_old, by_new);
         assert_eq!(by_new[..200], from[..200]);
         assert!(by_new[200..].iter().all(|&byte| byte == 0), "exactly 200 bytes are written");

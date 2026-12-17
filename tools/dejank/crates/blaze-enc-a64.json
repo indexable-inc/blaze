@@ -23,6 +23,16 @@
       "files": [
         "crates/blaze-enc-a64/src/sme2.rs"
       ]
+    },
+    {
+      "lane": "H427",
+      "severity": "P2",
+      "summary": "Move 14 public SME2 word and byte outputs to cap::Vec.",
+      "mechanism": "Seven kernel pairs receive the allocator through using alloc. Spectre helpers write to caller-owned cap::Vec buffers.",
+      "files": [
+        "crates/blaze-enc-a64/src/sme2.rs",
+        "crates/blaze-enc-a64/src/aarch64_spectre.rs"
+      ]
     }
   ],
   "open": [],
@@ -35,6 +45,7 @@
     "H318 moved instruction encoders and encoding tests. Spectre policy, SFI verification and native SME2 execution stay in blaze-emit.",
     "Production dependencies include only blaze-own. Static review only.",
     "H359 eliminated intermediate stored-allocator word vectors on byte output paths. Public return types and caller-owned output buffers remain unchanged. Static review only.",
-    "H384 static review of AArch64 encoder sources found no macro_rules!, lossy map_err, ignored fallibles or allow attributes. No source changes were needed."
+    "H384 static review of AArch64 encoder sources found no macro_rules!, lossy map_err, ignored fallibles or allow attributes. No source changes were needed.",
+    "H427 static audit only. Found 0 production stored-allocator Vec sites, 0 numeric as casts, 0 Deref or DerefMut implementations and 0 allow attributes. Already on blaze-2026.11."
   ]
 }

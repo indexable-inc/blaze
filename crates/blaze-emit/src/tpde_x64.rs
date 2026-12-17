@@ -4,7 +4,7 @@
 use blaze_code::unwind::Frame;
 use blaze_lir::{Block, FloatCond, IntCond, Op, Ty, View, Verified};
 use blaze_lir::func::{Conv, Ext, FnAttrs, ParamKind, ParamRec, RefId, Sig, SigId, SigRec};
-use blaze_own::{Alloc, Int, Vec, cap};
+use blaze_own::{Alloc, Int, cap};
 use blaze_tier::{Emitted, Machine, Names, Reloc, RelocKind, TierError};
 use crate::{ScratchVecGuard, guard_scratch};
 use crate::opt::CallMode;
@@ -25,7 +25,10 @@ pub(crate) enum TpdeX64Bail {
 }
 
 type Bail = TpdeX64Bail;
-type Code<'a> = Vec<u8, Alloc<'a>>;
+
+// Stay below a guard page including the frame record. Larger bodies need
+// the full selector's frame layout and spill-slot reuse.
+const MAX_FRAME: u32 = 4064;
 
 fn home(v: u32) -> i32 {
     // Verified SSA references satisfy v < view.len(). The MAX_FRAME gate in
@@ -59,18 +62,18 @@ fn signature(sig: Sig<'_>) -> Result<X64Abi, Bail> {
 
 // The ABI can leave high bits undefined. Every frame home, including a float
 // passed in a stack slot, holds a zero-extended bit pattern.
-fn receive(code: &mut Code<'_>, ty: Ty, reg: XReg, dst: i32) {
+fn receive(code: &mut cap::Vec<u8>, ty: Ty, reg: XReg, dst: i32) using alloc: Alloc<'_> {
     if matches!(ty, Ty::F32 | Ty::F64) {
         x64::mov_xmm_to_gpr(code, ty == Ty::F64, R10, reg);
-        x64::store_disp(code, 8, R10, RBP, dst);
+        x64::store_disp(&mut (&mut *code, alloc), 8, R10, RBP, dst);
     } else {
         X64EmitCtx::narrow_x64(code, reg, ty.bits(64));
-        x64::store_disp(code, 8, reg, RBP, dst);
+        x64::store_disp(&mut (&mut *code, alloc), 8, reg, RBP, dst);
     }
 }
 
-fn send_gpr(code: &mut Code<'_>, p: &ParamRec, reg: XReg, src: i32) {
-    x64::load_disp(code, 8, reg, RBP, src);
+fn send_gpr(code: &mut cap::Vec<u8>, p: &ParamRec, reg: XReg, src: i32) using alloc: Alloc<'_> {
+    x64::load_disp(&mut (&mut *code, alloc), 8, reg, RBP, src);
     if Ext::from_byte(p.ext) == Some(Ext::Sext) && Ty(p.ty).bits(64) < 64 {
         X64EmitCtx::extend_x64(code, reg, reg, Ty(p.ty).bits(64), true);
     }
@@ -80,8 +83,8 @@ fn send_gpr(code: &mut Code<'_>, p: &ParamRec, reg: XReg, src: i32) {
 /// move can destroy another source, since either all sources or all destinations
 /// are frame homes. R10 is outside both argument banks.
 fn arguments(
-    code: &mut Code<'_>, view: &View<'_>, sig: Sig<'_>, abi: X64Abi, outgoing: Option<&[u32]>,
-) -> Result<u32, Bail> {
+    code: &mut cap::Vec<u8>, view: &View<'_>, sig: Sig<'_>, abi: X64Abi, outgoing: Option<&[u32]>,
+) -> Result<u32, Bail> using alloc: Alloc<'_> {
     let (mut gp, mut fp, mut stack) = (0, 0, 0);
     for (k, p) in sig.params.iter().enumerate() {
         let loc = next_x64_arg(view, abi, k, p, &mut gp, &mut fp, &mut stack);
@@ -112,11 +115,11 @@ fn arguments(
                 }))?;
                 if outgoing.is_some() {
                     send_gpr(code, p, R10, slot);
-                    x64::store_disp(code, 8, R10, RSP, disp);
+                    x64::store_disp(&mut (&mut *code, alloc), 8, R10, RSP, disp);
                 } else {
-                    x64::load_disp(code, 8, R10, RBP, disp);
+                    x64::load_disp(&mut (&mut *code, alloc), 8, R10, RBP, disp);
                     X64EmitCtx::narrow_x64(code, R10, ty.bits(64));
-                    x64::store_disp(code, 8, R10, RBP, slot);
+                    x64::store_disp(&mut (&mut *code, alloc), 8, R10, RBP, slot);
                 }
             }
             X64ArgLoc::GprPair(..) | X64ArgLoc::StackPair(_) | X64ArgLoc::SysVByval { .. }
@@ -126,7 +129,7 @@ fn arguments(
     stack.checked_add_signed(abi.shadow_bytes()).ok_or(Bail::Limit)
 }
 
-fn results(code: &mut Code<'_>, sig: Sig<'_>, homes: &[i32], returning: bool) {
+fn results(code: &mut cap::Vec<u8>, sig: Sig<'_>, homes: &[i32], returning: bool) using alloc: Alloc<'_> {
     let (mut gp, mut fp) = (0, 0);
     for (p, &slot) in sig.rets.iter().zip(homes) {
         let ty = Ty(p.ty);
@@ -151,9 +154,9 @@ fn results(code: &mut Code<'_>, sig: Sig<'_>, homes: &[i32], returning: bool) {
 /// Reuse the outgoing area for phi copies. All reads precede every write,
 /// including on self edges that permute their own block parameters.
 fn edge(
-    code: &mut Code<'_>, view: View<'_>, at: usize, patches: &mut cap::Vec<(usize, u32)>,
+    code: &mut cap::Vec<u8>, view: View<'_>, at: usize, patches: &mut cap::Vec<(usize, u32)>,
     outgoing: &mut u32, next_block: Option<u32>,
-) -> Result<(), Bail> {
+) -> Result<(), Bail> using alloc: Alloc<'_> {
     let target = *view.extra.get(at).ok_or(Bail::Abi)?;
     let n = *view.extra.get(at + 1).ok_or(Bail::Abi)?;
     if n > 64 {
@@ -165,22 +168,22 @@ fn edge(
     }
     for k in 0..n {
         let src = *view.extra.get(at + 2 + to_idx(k)).ok_or(Bail::Abi)?;
-        x64::load_disp(code, 8, R10, RBP, home(src));
+        x64::load_disp(&mut (&mut *code, alloc), 8, R10, RBP, home(src));
         if n == 1 {
-            x64::store_disp(code, 8, R10, RBP, home(first));
+            x64::store_disp(&mut (&mut *code, alloc), 8, R10, RBP, home(first));
         } else {
-            x64::store_disp(code, 8, R10, RSP, k.cast_signed() * 8);
+            x64::store_disp(&mut (&mut *code, alloc), 8, R10, RSP, k.cast_signed() * 8);
         }
     }
     if n > 1 {
         for k in 0..n {
-            x64::load_disp(code, 8, R10, RSP, k.cast_signed() * 8);
-            x64::store_disp(code, 8, R10, RBP, home(first + k));
+            x64::load_disp(&mut (&mut *code, alloc), 8, R10, RSP, k.cast_signed() * 8);
+            x64::store_disp(&mut (&mut *code, alloc), 8, R10, RBP, home(first + k));
         }
     }
     if Some(target) != next_block {
-        let disp = x64::jmp_rel32(code);
-        with alloc = *code.allocator() { patches.push((disp, target)); }
+        let disp = x64::jmp_rel32(&mut (&mut *code, alloc));
+        patches.push((disp, target));
     }
     Ok(())
 }
@@ -191,14 +194,14 @@ fn postorder<'a>(view: View<'_>, alloc: Alloc<'a>) -> Result<ScratchVecGuard<'a,
     let mut seen = with alloc = alloc { guard_scratch(cap::Vec::from_elem(false, view.blocks()), alloc) };
     let mut order = with alloc = alloc { guard_scratch(cap::Vec::with_capacity(view.blocks()), alloc) };
     let mut work = with alloc = alloc { guard_scratch(cap::Vec::with_capacity(view.blocks()), alloc) };
-    with alloc = alloc { work.push((0u32, false)); }
-    while let Some((b, exit)) = work.pop() {
+    with alloc = alloc { work.0.push((0u32, false)); }
+    while let Some((b, exit)) = work.0.pop() {
         if exit {
-            with alloc = alloc { order.push(b); }
-        } else if !core::mem::replace(seen.get_mut(to_idx(b)).ok_or(Bail::Abi)?, true) {
-            with alloc = alloc { work.push((b, true)); }
+            with alloc = alloc { order.0.push(b); }
+        } else if !core::mem::replace(seen.as_mut_slice().get_mut(to_idx(b)).ok_or(Bail::Abi)?, true) {
+            with alloc = alloc { work.0.push((b, true)); }
             blaze_lir::cfg::for_each_succ(&view, b, |succ| {
-                with alloc = alloc { work.push((succ, false)); }
+                with alloc = alloc { work.0.push((succ, false)); }
             });
         }
     }
@@ -212,49 +215,52 @@ pub(crate) fn emit<'a>(
     if view.head.ptr_bits != 64 || view.head.attrs & FnAttrs::NAKED != 0 || view.blocks() == 0 {
         return Err(Bail::Abi);
     }
-    // Stay below a guard page, including the frame record. Larger bodies
-    // need the full selector's frame layout and spill-slot reuse.
-    const MAX_FRAME: u32 = 4064;
     if view.len() > to_idx(MAX_FRAME / 8) || view.slots.len() > 128
         || view.blocks() > 256 || view.extra.len() > 16_384
     {
         return Err(Bail::Limit);
     }
+    with alloc = alloc { emit_body(view, names, machine, call_mode) }
+}
+
+fn emit_body<'a>(
+    view: View<'_>, names: &dyn Names, machine: Machine, call_mode: CallMode,
+) -> Result<Emitted<'a>, Bail> using alloc: Alloc<'a> {
     let sig = view.sig(SigId(view.head.sig));
     let abi = signature(sig)?;
     let mut locals = u32_of(view.len()) * 8;
-    let mut slots = with alloc = alloc { guard_scratch(cap::Vec::<i32>::with_capacity(view.slots.len()), alloc) };
+    let mut slots = guard_scratch(cap::Vec::<i32>::with_capacity(view.slots.len()), alloc);
     for slot in view.slots {
         if slot.align > 4 || slot.size > MAX_FRAME {
             return Err(Bail::Limit);
         }
         // The low address of a downward-growing allocation must be aligned.
         locals = align_u32(locals + slot.size, 1 << slot.align).ok_or(Bail::Limit)?;
-        with alloc = alloc { slots.push(-locals.cast_signed()); }
+        slots.0.push(-locals.cast_signed());
     }
     if locals > MAX_FRAME {
         return Err(Bail::Limit);
     }
-    let mut code = Vec::with_capacity_in(32 + view.len() * 16, alloc);
+    let mut code = guard_scratch(cap::Vec::<u8>::with_capacity(32 + view.len() * 16), alloc);
     let mut out = Emitted::new_in(alloc);
     out.is_x86_64 = true;
-    x64::push_r64(&mut code, RBP);
-    x64::mov_rr(&mut code, true, RBP, RSP);
+    x64::push_r64(&mut (&mut code.0, alloc), RBP);
+    x64::mov_rr(&mut (&mut code.0, alloc), true, RBP, RSP);
     // Force imm32. The largest outgoing area becomes known as calls and
     // edges stream past, so there is no call-site discovery pass.
-    x64::alu_ri(&mut code, true, 5, RSP, i32::MAX);
+    x64::alu_ri(&mut (&mut code.0, alloc), true, 5, RSP, i32::MAX);
     let frame_at = code.len().checked_sub(4).ok_or(Bail::Limit)?;
-    arguments(&mut code, &view, sig, abi, None)?;
+    arguments(&mut code.0, &view, sig, abi, None)?;
     let mut outgoing = 0;
     let mut second = guard_scratch(cap::Vec::<i32>::new(), alloc);
     let mut patches = guard_scratch(cap::Vec::<(usize, u32)>::new(), alloc);
-    let mut offsets = with alloc = alloc { guard_scratch(cap::Vec::<(usize, u32)>::with_capacity(view.blocks()), alloc) };
-    let mut rows = Vec::new_in(alloc);
+    let mut offsets = guard_scratch(cap::Vec::<(usize, u32)>::with_capacity(view.blocks()), alloc);
+    let mut rows = guard_scratch(cap::Vec::new(), alloc);
     // #3710: source ordinals count original Unreachable terminators, including
     // dead blocks. The DFS and the machine layout can both differ from this order.
     let mut ordinal = 0u32;
     for b in 0..view.blocks() {
-        with alloc = alloc { offsets.push((0usize, ordinal)); }
+        offsets.0.push((0usize, ordinal));
         ordinal += u32::from(view.op(view.terminator(Block(u32_of(b)))) == Op::Unreachable);
     }
     let order = if view.blocks() == 1 { guard_scratch(cap::Vec::new(), alloc) } else { postorder(view, alloc)? };
@@ -264,7 +270,7 @@ pub(crate) fn emit<'a>(
         if view.block_kind(Block(b)).is_landing() {
             return Err(Bail::Abi);
         }
-        offsets.get_mut(to_idx(b)).ok_or(Bail::Abi)?.0 = code.len();
+        offsets.as_mut_slice().get_mut(to_idx(b)).ok_or(Bail::Abi)?.0 = code.len();
         for i in view.block(Block(b)) {
             let op = view.op(i);
             let ty = Ty(*view.tys.get(i).ok_or(Bail::Abi)?);
@@ -279,29 +285,27 @@ pub(crate) fn emit<'a>(
                     return Err(Bail::Abi);
                 }
                 let args = view.extra.get(at + 3..at + 3 + callee.params.len()).ok_or(Bail::Abi)?;
-                outgoing = outgoing.max(arguments(&mut code, &view, callee, callee_abi, Some(args))?);
+                outgoing = outgoing.max(arguments(&mut code.0, &view, callee, callee_abi, Some(args))?);
                 if op == Op::Call {
                     let rec = view.reference(RefId(*view.extra.get(at).ok_or(Bail::Abi)?));
                     let target = resolve_x64_func(names, rec.place, &mut out, i).map_err(Bail::Error)?;
                     let (disp, kind) = match call_mode {
-                        CallMode::GotSlot => (x64::call_rip_got(&mut code), RelocKind::GotPc32),
-                        CallMode::DirectBl => (x64::call_rel32(&mut code), RelocKind::Pc32),
+                        CallMode::GotSlot => (x64::call_rip_got(&mut (&mut code.0, alloc)), RelocKind::GotPc32),
+                        CallMode::DirectBl => (x64::call_rel32(&mut (&mut code.0, alloc)), RelocKind::Pc32),
                     };
-                    with alloc = alloc {
-                        out.relocs.push(Reloc { at: u32_of(disp), in_relro: false, kind, target, addend: -4 });
-                    }
+                    out.relocs.push(Reloc { at: u32_of(disp), in_relro: false, kind, target, addend: -4 });
                 } else {
-                    x64::load_disp(&mut code, 8, R11, RBP, home(*view.extra.get(at).ok_or(Bail::Abi)?));
-                    x64::call_r64(&mut code, R11);
+                    x64::load_disp(&mut (&mut code.0, alloc), 8, R11, RBP, home(*view.extra.get(at).ok_or(Bail::Abi)?));
+                    x64::call_r64(&mut (&mut code.0, alloc), R11);
                 }
                 if callee.rets.len() == 2 {
                     if second.is_empty() {
-                        with alloc = alloc { second.resize(view.len(), 0); }
+                        second.0.resize(view.len(), 0);
                     }
                     locals = align_u32(locals, 8).ok_or(Bail::Limit)? + 8;
-                    *second.get_mut(i).ok_or(Bail::Abi)? = -locals.cast_signed();
+                    *second.as_mut_slice().get_mut(i).ok_or(Bail::Abi)? = -locals.cast_signed();
                 }
-                results(&mut code, callee, &[dst, -locals.cast_signed()], false);
+                results(&mut code.0, callee, &[dst, -locals.cast_signed()], false);
                 continue;
             }
             if ty != Ty::NONE && !scalar_ty(ty) {
@@ -311,12 +315,12 @@ pub(crate) fn emit<'a>(
                 continue;
             }
             if op == Op::SlotAddr {
-                x64::lea_base_disp(&mut code, true, R10, RBP, *slots.get(at).ok_or(Bail::Abi)?);
-                x64::store_disp(&mut code, 8, R10, RBP, dst);
+                x64::lea_base_disp(&mut (&mut code.0, alloc), true, R10, RBP, *slots.as_slice().get(at).ok_or(Bail::Abi)?);
+                x64::store_disp(&mut (&mut code.0, alloc), 8, R10, RBP, dst);
             } else if matches!(op, Op::DataAddr | Op::FuncAddr) {
-                crate::opt::x86_64::emit_symbol_addr(&mut code, &mut out, &view, names, i, R10, &mut rows, alloc)
+                crate::opt::x86_64::emit_symbol_addr(&mut code.0, &mut out, &view, names, i, R10, &mut rows.0)
                     .map_err(Bail::Error)?;
-                x64::store_disp(&mut code, 8, R10, RBP, dst);
+                x64::store_disp(&mut (&mut code.0, alloc), 8, R10, RBP, dst);
             } else if op == Op::Project {
                 let src = *view.extra.get(at).ok_or(Bail::Abi)?;
                 if !matches!(view.op(to_idx(src)), Op::Call | Op::CallIndirect) {
@@ -325,21 +329,21 @@ pub(crate) fn emit<'a>(
                 let from = if *view.extra.get(at + 1).ok_or(Bail::Abi)? == 0 {
                     home(src)
                 } else {
-                    *second.get(to_idx(src)).ok_or(Bail::Abi)?
+                    *second.as_slice().get(to_idx(src)).ok_or(Bail::Abi)?
                 };
-                x64::load_disp(&mut code, 8, R10, RBP, from);
-                x64::store_disp(&mut code, 8, R10, RBP, dst);
+                x64::load_disp(&mut (&mut code.0, alloc), 8, R10, RBP, from);
+                x64::store_disp(&mut (&mut code.0, alloc), 8, R10, RBP, dst);
             } else if op == Op::Jump {
-                edge(&mut code, view, at, &mut patches, &mut outgoing, next_block)?;
+                edge(&mut code.0, view, at, &mut patches.0, &mut outgoing, next_block)?;
             } else if op == Op::Br {
-                x64::load_disp(&mut code, 8, R10, RBP, home(*view.extra.get(at).ok_or(Bail::Abi)?));
-                x64::test_rr(&mut code, false, R10, R10);
-                let otherwise = x64::jcc_rel32(&mut code, Cc::E);
-                edge(&mut code, view, at + 1, &mut patches, &mut outgoing, None)?;
+                x64::load_disp(&mut (&mut code.0, alloc), 8, R10, RBP, home(*view.extra.get(at).ok_or(Bail::Abi)?));
+                x64::test_rr(&mut (&mut code.0, alloc), false, R10, R10);
+                let otherwise = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::E);
+                edge(&mut code.0, view, at + 1, &mut patches.0, &mut outgoing, None)?;
                 let here = code.len();
-                patch_rel32(&mut code, otherwise, here).map_err(Bail::Error)?;
+                patch_rel32(code.as_mut_slice(), otherwise, here).map_err(Bail::Error)?;
                 let else_at = at + 3 + to_idx(*view.extra.get(at + 2).ok_or(Bail::Abi)?);
-                edge(&mut code, view, else_at, &mut patches, &mut outgoing, next_block)?;
+                edge(&mut code.0, view, else_at, &mut patches.0, &mut outgoing, next_block)?;
             } else if op == Op::Switch {
                 let v = *view.extra.get(at).ok_or(Bail::Abi)?;
                 let words = to_idx(Ty(*view.tys.get(to_idx(v)).ok_or(Bail::Abi)?).const_words());
@@ -348,7 +352,7 @@ pub(crate) fn emit<'a>(
                 if count > 8 || !(1..=2).contains(&words) {
                     return Err(Bail::Unsupported(op));
                 }
-                x64::load_disp(&mut code, 8, RAX, RBP, home(v));
+                x64::load_disp(&mut (&mut code.0, alloc), 8, RAX, RBP, home(v));
                 let mut pos = cases + 1;
                 for _ in 0..count {
                     let mut key = u64::from(*view.extra.get(pos).ok_or(Bail::Abi)?);
@@ -356,38 +360,38 @@ pub(crate) fn emit<'a>(
                         key |= u64::from(*view.extra.get(pos + 1).ok_or(Bail::Abi)?) << 32;
                     }
                     pos += words;
-                    x64::mov_imm64(&mut code, R11, key);
-                    x64::alu_rr(&mut code, true, 0x39, RAX, R11);
-                    let miss = x64::jcc_rel32(&mut code, Cc::Ne);
-                    edge(&mut code, view, pos, &mut patches, &mut outgoing, None)?;
+                    x64::mov_imm64(&mut code.0, R11, key);
+                    x64::alu_rr(&mut (&mut code.0, alloc), true, 0x39, RAX, R11);
+                    let miss = x64::jcc_rel32(&mut (&mut code.0, alloc), Cc::Ne);
+                    edge(&mut code.0, view, pos, &mut patches.0, &mut outgoing, None)?;
                     let next = code.len();
-                    patch_rel32(&mut code, miss, next).map_err(Bail::Error)?;
+                    patch_rel32(code.as_mut_slice(), miss, next).map_err(Bail::Error)?;
                     pos += 2 + to_idx(*view.extra.get(pos + 1).ok_or(Bail::Abi)?);
                 }
-                edge(&mut code, view, at + 1, &mut patches, &mut outgoing, next_block)?;
+                edge(&mut code.0, view, at + 1, &mut patches.0, &mut outgoing, next_block)?;
             } else if op == Op::Return {
                 let mut homes = [0; 2];
                 for (k, slot) in homes.iter_mut().take(sig.rets.len()).enumerate() {
                     *slot = home(*view.extra.get(at + 1 + k).ok_or(Bail::Abi)?);
                 }
-                results(&mut code, sig, &homes, true);
+                results(&mut code.0, sig, &homes, true);
                 if sig.params.first().is_some_and(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Sret)) {
-                    x64::load_disp(&mut code, 8, RAX, RBP, home(0));
+                    x64::load_disp(&mut (&mut code.0, alloc), 8, RAX, RBP, home(0));
                 }
                 if abi == X64Abi::Win64 {
                     // Win64 epilogue scanning recognizes LEA from the frame register.
-                    x64::lea_base_disp(&mut code, true, RSP, RBP, 0);
+                    x64::lea_base_disp(&mut (&mut code.0, alloc), true, RSP, RBP, 0);
                 } else {
-                    x64::mov_rr(&mut code, true, RSP, RBP);
+                    x64::mov_rr(&mut (&mut code.0, alloc), true, RSP, RBP);
                 }
-                x64::pop_r64(&mut code, RBP);
-                x64::ret(&mut code);
+                x64::pop_r64(&mut (&mut code.0, alloc), RBP);
+                x64::ret(&mut (&mut code.0, alloc));
             } else if op == Op::Unreachable {
-                emit_x64_intrinsic_trap(&mut code, &mut out, Some(offsets.get(to_idx(b)).ok_or(Bail::Abi)?.1)).map_err(Bail::Error)?;
+                emit_x64_intrinsic_trap(&mut code.0, &mut out, Some(offsets.as_slice().get(to_idx(b)).ok_or(Bail::Abi)?.1)).map_err(Bail::Error)?;
             } else if op == Op::Trap {
-                x64::ud2(&mut code);
+                x64::ud2(&mut (&mut code.0, alloc));
             } else {
-                scalar(&mut code, view, i, machine.features, &mut out)?;
+                scalar(&mut code.0, view, i, machine.features, &mut out)?;
             }
         }
     }
@@ -395,21 +399,23 @@ pub(crate) fn emit<'a>(
     if frame > MAX_FRAME {
         return Err(Bail::Limit);
     }
-    code.get_mut(frame_at..frame_at + 4).ok_or(Bail::Limit)?.copy_from_slice(&frame.to_le_bytes());
-    for &(at, target) in patches.iter() {
-        patch_rel32(&mut code, at, offsets.get(to_idx(target)).ok_or(Bail::Abi)?.0).map_err(Bail::Error)?;
+    code.as_mut_slice().get_mut(frame_at..frame_at + 4).ok_or(Bail::Limit)?.copy_from_slice(&frame.to_le_bytes());
+    for &(at, target) in patches.as_slice() {
+        patch_rel32(code.as_mut_slice(), at, offsets.as_slice().get(to_idx(target)).ok_or(Bail::Abi)?.0).map_err(Bail::Error)?;
     }
     out.frame = frame;
     out.unwind_frame = Some(Frame::PLAIN);
-    with alloc = alloc { out.code.extend_from_slice(&code); }
+    blaze_own::swap_linear(&mut out.code, &mut code.0);
     Ok(out)
 }
 
 
 /// Convert xmm0 to R10. The common store masks the result to the destination
 /// width. Compare against exact powers of two, since MAX may round up in FP.
-fn float_to_integer(code: &mut Code<'_>, double: bool, signed: bool, bits: u32, in_range: bool) -> Result<(), Bail> {
-    let load_limit = |code: &mut Code<'_>, exponent: u32| {
+fn float_to_integer(
+    code: &mut cap::Vec<u8>, double: bool, signed: bool, bits: u32, in_range: bool,
+) -> Result<(), Bail> using alloc: Alloc<'_> {
+    let load_limit = |code: &mut cap::Vec<u8>, exponent: u32| {
         let limit = if double {
             u64::from(1023 + exponent) << 52
         } else {
@@ -423,17 +429,17 @@ fn float_to_integer(code: &mut Code<'_>, double: bool, signed: bool, bits: u32, 
         // Subtraction is exact in [2^63, 2^64). Restore bit 63 after truncation.
         load_limit(code, 63);
         x64::ucomis(code, double, 0, 1);
-        let low = x64::jcc_rel32(code, Cc::B);
+        let low = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::B);
         x64::fp_bin(code, double, 0x5c, 0, 1);
         x64::cvtts2si(code, double, true, R10, 0);
         x64::mov_imm64(code, R11, 1u64 << 63);
-        x64::alu_rr(code, true, 0x09, R10, R11);
+        x64::alu_rr(&mut (&mut *code, alloc), true, 0x09, R10, R11);
         if !in_range {
             x64::mov_imm64(code, R11, u64::MAX);
             x64::ucomis(code, double, 0, 1);
             x64::cmovcc(code, true, Cc::Ae, R10, R11);
         }
-        let done = x64::jmp_rel32(code);
+        let done = x64::jmp_rel32(&mut (&mut *code, alloc));
         let start = code.len();
         patch_rel32(code, low, start).map_err(Bail::Error)?;
         Some(done)
@@ -446,7 +452,7 @@ fn float_to_integer(code: &mut Code<'_>, double: bool, signed: bool, bits: u32, 
         // overflow here and fix positive overflow with the upper bound below.
         if signed && bits < 64 {
             x64::mov_imm64(code, R11, u64::MAX << (bits - 1));
-            x64::alu_rr(code, true, 0x39, R10, R11);
+            x64::alu_rr(&mut (&mut *code, alloc), true, 0x39, R10, R11);
             x64::cmovcc(code, true, Cc::L, R10, R11);
         }
         x64::mov_imm64(code, R11, 0);
@@ -476,8 +482,8 @@ fn float_to_integer(code: &mut Code<'_>, double: bool, signed: bool, bits: u32, 
 /// The result is always deposited from R10, so bitcasts and selects do not
 /// cross register classes. Only xmm0..2 are used, volatile on both ABIs.
 fn scalar<'a>(
-    code: &mut Code<'a>, view: View<'_>, i: usize, features: u64, out: &mut Emitted<'a>,
-) -> Result<(), Bail> {
+    code: &mut cap::Vec<u8>, view: View<'_>, i: usize, features: u64, out: &mut Emitted<'a>,
+) -> Result<(), Bail> using alloc: Alloc<'a> {
     let op = view.op(i);
     let ty = Ty(*view.tys.get(i).ok_or(Bail::Abi)?);
     let bits = ty.bits(64);
@@ -495,29 +501,29 @@ fn scalar<'a>(
             mem_bytes_of(ty).map(|(bytes, _)| bytes).ok_or(Bail::Unsupported(op))
         }
     };
-    let get = |code: &mut Code<'_>, reg: XReg, v: u32| x64::load_disp(code, 8, reg, RBP, home(v));
-    let binary = |code: &mut Code<'_>| -> Result<(), Bail> {
+    let get = |code: &mut cap::Vec<u8>, reg: XReg, v: u32| x64::load_disp(&mut (&mut *code, alloc), 8, reg, RBP, home(v));
+    let binary = |code: &mut cap::Vec<u8>| -> Result<(), Bail> {
         get(code, R10, arg(0)?);
         get(code, R11, arg(1)?);
         Ok(())
     };
-    let sign_extend = |code: &mut Code<'_>, reg: XReg, n: u32| {
+    let sign_extend = |code: &mut cap::Vec<u8>, reg: XReg, n: u32| {
         if n < 64 {
             X64EmitCtx::extend_x64(code, reg, reg, n, true);
         }
     };
-    let alu = |code: &mut Code<'_>, opcode: u8| -> Result<(), Bail> {
+    let alu = |code: &mut cap::Vec<u8>, opcode: u8| -> Result<(), Bail> {
         binary(code)?;
-        x64::alu_rr(code, wide, opcode, R10, R11);
+        x64::alu_rr(&mut (&mut *code, alloc), wide, opcode, R10, R11);
         Ok(())
     };
-    let shift = |code: &mut Code<'_>, ext: u8| -> Result<(), Bail> {
+    let shift = |code: &mut cap::Vec<u8>, ext: u8| -> Result<(), Bail> {
         get(code, R10, arg(0)?);
         get(code, RCX, arg(1)?);
         if bits < 32 {
             // x86 masks CL modulo 32 or 64. Replicate a narrow rotate
             // operand across the word before applying the register shift.
-            x64::alu_ri(code, false, 4, RCX, i32::from(width) - 1);
+            x64::alu_ri(&mut (&mut *code, alloc), false, 4, RCX, i32::from(width) - 1);
             if matches!(op, Op::Rotl | Op::Rotr) {
                 x64::mov_imm64(code, R11, u64::MAX / ((1u64 << bits) - 1));
                 x64::imul_rr(code, false, R10, R11);
@@ -528,7 +534,7 @@ fn scalar<'a>(
         x64::shift_cl(code, wide, ext, R10);
         Ok(())
     };
-    let fp_binary = |code: &mut Code<'_>, opcode: u8| -> Result<(), Bail> {
+    let fp_binary = |code: &mut cap::Vec<u8>, opcode: u8| -> Result<(), Bail> {
         x64::load_fp_disp(code, wide, 0, RBP, home(arg(0)?));
         x64::load_fp_disp(code, wide, 1, RBP, home(arg(1)?));
         x64::fp_bin(code, wide, opcode, 0, 1);
@@ -552,7 +558,7 @@ fn scalar<'a>(
         Op::Load => {
             let bytes = memory_width(ty)?;
             get(code, R11, arg(0)?);
-            x64::load_disp(code, bytes, R10, R11, arg(1)?.cast_signed());
+            x64::load_disp(&mut (&mut *code, alloc), bytes, R10, R11, arg(1)?.cast_signed());
             if ty == Ty::I1 {
                 X64EmitCtx::narrow_x64(code, R10, 1);
             }
@@ -560,7 +566,7 @@ fn scalar<'a>(
         Op::Store => {
             let bytes = memory_width(ty_of(arg(0)?)?)?;
             binary(code)?;
-            x64::store_disp(code, bytes, R10, R11, arg(2)?.cast_signed());
+            x64::store_disp(&mut (&mut *code, alloc), bytes, R10, R11, arg(2)?.cast_signed());
             return Ok(());
         }
         Op::Memcpy | Op::Memset => {
@@ -581,9 +587,9 @@ fn scalar<'a>(
             for width in [8u8, 4, 2, 1] {
                 while off + i32::from(width) <= len {
                     if op == Op::Memcpy {
-                        x64::load_disp(code, width, RAX, R11, off);
+                        x64::load_disp(&mut (&mut *code, alloc), width, RAX, R11, off);
                     }
-                    x64::store_disp(code, width, RAX, R10, off);
+                    x64::store_disp(&mut (&mut *code, alloc), width, RAX, R10, off);
                     off += i32::from(width);
                 }
             }
@@ -594,7 +600,7 @@ fn scalar<'a>(
             // LIR byte offsets are signed even when narrower than a pointer.
             binary(code)?;
             sign_extend(code, R11, ty_of(arg(1)?)?.bits(64));
-            x64::alu_rr(code, true, 0x01, R10, R11);
+            x64::alu_rr(&mut (&mut *code, alloc), true, 0x01, R10, R11);
         }
         Op::Sub => alu(code, 0x29)?,
         Op::And => alu(code, 0x21)?,
@@ -622,7 +628,7 @@ fn scalar<'a>(
                 } else {
                     x64::mul_r64(code, R11);
                 }
-                x64::mov_rr(code, true, R10, RDX);
+                x64::mov_rr(&mut (&mut *code, alloc), true, R10, RDX);
             } else {
                 if signed {
                     sign_extend(code, RAX, bits);
@@ -630,7 +636,7 @@ fn scalar<'a>(
                 }
                 x64::imul_rr(code, true, RAX, R11);
                 x64::shift_ri(code, true, 5, RAX, width);
-                x64::mov_rr(code, false, R10, RAX);
+                x64::mov_rr(&mut (&mut *code, alloc), false, R10, RAX);
             }
         }
         Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
@@ -646,7 +652,7 @@ fn scalar<'a>(
                 (false, true) => Cc::A,
                 (false, false) => Cc::B,
             };
-            x64::alu_rr(code, wide, 0x39, R10, R11);
+            x64::alu_rr(&mut (&mut *code, alloc), wide, 0x39, R10, R11);
             x64::cmovcc(code, wide, replace, R10, R11);
         }
         Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat => {
@@ -661,14 +667,14 @@ fn scalar<'a>(
             }
             if signed {
                 // Overflow saturates toward the sign of the first operand.
-                x64::mov_rr(code, true, RAX, R10);
+                x64::mov_rr(&mut (&mut *code, alloc), true, RAX, R10);
                 x64::shift_ri(code, true, 7, RAX, 63);
                 x64::mov_imm64(code, RDX, i64::MAX.cast_unsigned());
-                x64::alu_rr(code, true, 0x31, RAX, RDX);
+                x64::alu_rr(&mut (&mut *code, alloc), true, 0x31, RAX, RDX);
             } else {
                 x64::mov_imm64(code, RAX, if add { u64::MAX } else { 0 });
             }
-            x64::alu_rr(code, true, if add { 0x01 } else { 0x29 }, R10, R11);
+            x64::alu_rr(&mut (&mut *code, alloc), true, if add { 0x01 } else { 0x29 }, R10, R11);
             x64::cmovcc(code, true, if signed { Cc::O } else { Cc::B }, R10, RAX);
             if !wide {
                 x64::shift_ri(code, true, 5, R10, shift);
@@ -693,7 +699,7 @@ fn scalar<'a>(
                 sign_extend(code, R10, n);
                 sign_extend(code, R11, n);
             }
-            x64::alu_rr(code, true, 0x39, R10, R11);
+            x64::alu_rr(&mut (&mut *code, alloc), true, 0x39, R10, R11);
             x64::setcc_zext(code, cc_of(cond), R10);
         }
         Op::Fcmp => {
@@ -707,7 +713,7 @@ fn scalar<'a>(
             get(code, RAX, arg(0)?);
             get(code, R11, arg(1)?);
             get(code, R10, arg(2)?);
-            x64::test_rr(code, false, RAX, RAX);
+            x64::test_rr(&mut (&mut *code, alloc), false, RAX, RAX);
             x64::cmovcc(code, wide, Cc::Ne, R10, R11);
         }
         Op::Clz | Op::Ctz | Op::Popcnt => {
@@ -718,7 +724,7 @@ fn scalar<'a>(
             get(code, reg, data);
             emit_scalar_count(code, op, bits, reg, reg, v3);
             if reg != R10 {
-                x64::mov_rr(code, false, R10, reg);
+                x64::mov_rr(&mut (&mut *code, alloc), false, R10, reg);
             }
         }
         Op::Bswap | Op::Bitrev => {
@@ -731,12 +737,12 @@ fn scalar<'a>(
                     (0x0f0f_0f0f_0f0f_0f0f, 4),
                 ] {
                     x64::mov_imm64(code, RAX, mask);
-                    x64::mov_rr(code, true, R11, R10);
+                    x64::mov_rr(&mut (&mut *code, alloc), true, R11, R10);
                     x64::shift_ri(code, true, 5, R11, n);
-                    x64::alu_rr(code, true, 0x21, R11, RAX);
-                    x64::alu_rr(code, true, 0x21, R10, RAX);
+                    x64::alu_rr(&mut (&mut *code, alloc), true, 0x21, R11, RAX);
+                    x64::alu_rr(&mut (&mut *code, alloc), true, 0x21, R10, RAX);
                     x64::shift_ri(code, true, 4, R10, n);
-                    x64::alu_rr(code, true, 0x09, R10, R11);
+                    x64::alu_rr(&mut (&mut *code, alloc), true, 0x09, R10, R11);
                 }
             }
             if bits > 8 || op == Op::Bitrev {
@@ -775,18 +781,18 @@ fn scalar<'a>(
             let sign = 1u64 << (bits - 1);
             if op == Op::Fneg {
                 x64::mov_imm64(code, R11, sign);
-                x64::alu_rr(code, wide, 0x31, R10, R11);
+                x64::alu_rr(&mut (&mut *code, alloc), wide, 0x31, R10, R11);
             } else {
                 x64::mov_imm64(code, R11, sign - 1);
-                x64::alu_rr(code, wide, 0x21, R10, R11);
+                x64::alu_rr(&mut (&mut *code, alloc), wide, 0x21, R10, R11);
             }
         }
         Op::Fcopysign => {
             binary(code)?;
-            x64::alu_rr(code, wide, 0x31, R11, R10);
+            x64::alu_rr(&mut (&mut *code, alloc), wide, 0x31, R11, R10);
             x64::mov_imm64(code, RAX, 1u64 << (bits - 1));
-            x64::alu_rr(code, wide, 0x21, R11, RAX);
-            x64::alu_rr(code, wide, 0x31, R10, R11);
+            x64::alu_rr(&mut (&mut *code, alloc), wide, 0x21, R11, RAX);
+            x64::alu_rr(&mut (&mut *code, alloc), wide, 0x31, R10, R11);
         }
         Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround => {
             x64::load_fp_disp(code, wide, 0, RBP, home(data));
@@ -811,18 +817,18 @@ fn scalar<'a>(
             let n = ty_of(data)?.bits(64);
             get(code, R10, data);
             if op == Op::UitoFp && n == 64 {
-                x64::test_rr(code, true, R10, R10);
-                let high = x64::jcc_rel32(code, Cc::S);
+                x64::test_rr(&mut (&mut *code, alloc), true, R10, R10);
+                let high = x64::jcc_rel32(&mut (&mut *code, alloc), Cc::S);
                 x64::cvtsi2s(code, wide, true, 0, R10);
-                let done = x64::jmp_rel32(code);
+                let done = x64::jmp_rel32(&mut (&mut *code, alloc));
                 let start = code.len();
                 patch_rel32(code, high, start).map_err(Bail::Error)?;
                 // Preserve the sticky bit when halving to fit a signed i64.
                 // The final doubling is exact in both precisions.
-                x64::mov_rr(code, false, R11, R10);
-                x64::alu_ri(code, false, 4, R11, 1);
+                x64::mov_rr(&mut (&mut *code, alloc), false, R11, R10);
+                x64::alu_ri(&mut (&mut *code, alloc), false, 4, R11, 1);
                 x64::shift_ri(code, true, 5, R10, 1);
-                x64::alu_rr(code, true, 0x09, R10, R11);
+                x64::alu_rr(&mut (&mut *code, alloc), true, 0x09, R10, R11);
                 x64::cvtsi2s(code, wide, true, 0, R10);
                 x64::fp_bin(code, wide, 0x58, 0, 0);
                 let end = code.len();
@@ -861,7 +867,7 @@ fn scalar<'a>(
     if ty.is_int() && bits < 64 && !matches!(op, Op::Icmp | Op::Fcmp | Op::Load | Op::Select) {
         X64EmitCtx::narrow_x64(code, R10, bits);
     }
-    x64::store_disp(code, 8, R10, RBP, home(u32_of(i)));
+    x64::store_disp(&mut (&mut *code, alloc), 8, R10, RBP, home(u32_of(i)));
     Ok(())
 }
 
