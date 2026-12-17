@@ -32,7 +32,7 @@ compilation target (the runtime ABI) of one-shot lexical algebraic effects**:
 - **Workflows & orchestration** (`bgit`'s 207 IO sites, `blaze-cli`, `dir walk`, `tree copy`,
   `blaze-fetch`, `scripts`) use **direct-style one-shot lexical algebraic effects** with explicit
   suspension markers at every yield site, effect rows reusing `A | B` unions (`EffectSet::SUSPEND`),
-  and the no-local-borrow rule—compiled by `blaze-lir/coroutine.rs` into the **exact same
+  and the no-local-borrow rule—compiled by `crates/blaze-lir/src/coroutine.rs` into the **exact same
   zero-`Pin` sans-IO Machine ABI**.
 
 Every tradeoff below is weighed for a model writing and reading the code, hardware-floor execution

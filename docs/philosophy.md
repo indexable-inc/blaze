@@ -63,7 +63,7 @@ Formal verification must be **incremental, compositional, and native to the lang
 - **SOTA LIR & state-machine optimization:**
   - **GVN-PRE** (`crates/blaze-lir/src/pre.rs`) unifying global value numbering with partial redundancy elimination.
   - **Defunctionalization** (`crates/blaze-lir/src/defunc.rs`) converting higher-order closures and indirect calls into direct, statically analyzable tagged dispatch.
-  - **Myhill-Nerode FSM Minimization** (`crates/blaze-machine/src/myhill_nerode.rs`) collapsing observationally equivalent `machine` states to the unique canonical minimal automaton.
+  - **Myhill-Nerode FSM Minimization** (`crates/blaze-machine/src/myhill_nerode/mod.rs`) collapsing observationally equivalent `machine` states to the unique canonical minimal automaton.
 
 ## 4. Item Records, Unified `bzcode10`, Persistent `WarmCodeImage` & Join-Semilattice `.blzpgo`
 

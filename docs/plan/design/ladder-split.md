@@ -17,6 +17,8 @@ Paths are relative to the repository root (counted on branch dedup-1127, 2026-11
 
 ## Today
 
+The fixtures still live in `crates/blaze-cli/tests/ladder`. References below to existing `blaze-rungs` and `blaze-facts` crates describe the November inventory. Both crates are absent from the current tree.
+
 - **Built:** the existing join-target crates (`crates/blaze-borrow`, `crates/blaze-export`, `crates/blaze-lir`, `crates/blaze-native`) live alongside `crates/blaze-ladder`.
 - **Not built:** extracting the four new target crates (`crates/blaze-symbols`, `crates/blaze-poly-canon`, `crates/blaze-body-checker`, `crates/blaze-code-builder`), adding `crates/blaze-facts/src/front_end.rs`, moving ladder fixtures to `crates/blaze-rungs/rungs`, and closing the two open `tools/switches.txt` deletions (`tabled.rs` and `place.rs`).
 

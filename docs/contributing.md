@@ -51,7 +51,7 @@ The crates to know first:
     crates/syntax-tree/             rowan 0.17.0 with a flat kind of tree behind its cursor (flat-syntax.md)
     vendor/source.rev         the commit of the old development branch this tree last took from
 
-`blaze_build::lower_lir` lowers verified bodies from `blaze_typeck::typed_body`
+`crates/blaze-air` defines the verified bodies that `blaze_build::lower_lir` lowers
 to LIR. `blaze_lir::simplify` optimizes LIR and `blaze-emit` emits machine code.
 The front end's crates depend on none of blaze's machinery
 (the code generator, the store).
