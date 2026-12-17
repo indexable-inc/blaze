@@ -311,6 +311,7 @@ static void buf_put_c_escaped_str(MbDmBuf *buf, const char *s, size_t len) {
     for (i = 0u; i < len; i += 1u) {
         unsigned char c = (unsigned char)s[i];
         switch (c) {
+            case (unsigned char)'?':  mb_dm_buf_puts(buf, "\\?"); break;
             case (unsigned char)'\\': mb_dm_buf_puts(buf, "\\\\"); break;
             case (unsigned char)'"':  mb_dm_buf_puts(buf, "\\\""); break;
             case (unsigned char)'\n': mb_dm_buf_puts(buf, "\\n"); break;
@@ -3723,20 +3724,25 @@ static void emit_bindings(DmEmitState *es, const MbDmBinding *bindings,
         const char *cty = (b->c_type != NULL && b->c_type[0] != '\0') ? b->c_type : "int64_t";
         mb_dm_buf_put_indent(es->out, indent);
         if (b->is_subslice) {
-            if (b->mode == MB_DM_BIND_REF || b->mode == MB_DM_BIND_REF_MUT) {
-                /* Materialize subslice lvalue first so we can take its address */
-                mb_dm_buf_puts(es->out, cty);
-                mb_dm_buf_puts(es->out, " __mb_ss_");
-                mb_dm_buf_puts(es->out, b->name);
-                mb_dm_buf_puts(es->out, " = { (");
-                mb_dm_buf_puts(es->out, b->access_expr);
-                mb_dm_buf_puts(es->out, ").ptr + (size_t)");
+            bool by_ref = b->mode == MB_DM_BIND_REF || b->mode == MB_DM_BIND_REF_MUT;
+            /* Empty slices can have a null pointer. Even adding zero would be undefined. */
+            mb_dm_buf_puts(es->out, cty);
+            mb_dm_buf_puts(es->out, by_ref ? " __mb_ss_" : " ");
+            mb_dm_buf_puts(es->out, b->name);
+            mb_dm_buf_puts(es->out, " = { (");
+            mb_dm_buf_puts(es->out, b->access_expr);
+            mb_dm_buf_puts(es->out, ").ptr");
+            if (b->subslice_prefix != 0u) {
+                mb_dm_buf_puts(es->out, " + (size_t)");
                 mb_dm_buf_put_u64(es->out, (uint64_t)b->subslice_prefix);
-                mb_dm_buf_puts(es->out, "u, (");
-                mb_dm_buf_puts(es->out, b->access_expr);
-                mb_dm_buf_puts(es->out, ").len - (size_t)");
-                mb_dm_buf_put_u64(es->out, (uint64_t)(b->subslice_prefix + b->subslice_suffix));
-                mb_dm_buf_puts(es->out, "u };\n");
+                mb_dm_buf_putc(es->out, 'u');
+            }
+            mb_dm_buf_puts(es->out, ", (");
+            mb_dm_buf_puts(es->out, b->access_expr);
+            mb_dm_buf_puts(es->out, ").len - (size_t)");
+            mb_dm_buf_put_u64(es->out, (uint64_t)(b->subslice_prefix + b->subslice_suffix));
+            mb_dm_buf_puts(es->out, "u };\n");
+            if (by_ref) {
                 mb_dm_buf_put_indent(es->out, indent);
                 if (b->mode == MB_DM_BIND_REF) {
                     mb_dm_buf_puts(es->out, "const ");
@@ -3747,19 +3753,6 @@ static void emit_bindings(DmEmitState *es, const MbDmBinding *bindings,
                 mb_dm_buf_puts(es->out, " = &__mb_ss_");
                 mb_dm_buf_puts(es->out, b->name);
                 mb_dm_buf_puts(es->out, ";\n");
-            } else {
-                mb_dm_buf_puts(es->out, cty);
-                mb_dm_buf_putc(es->out, ' ');
-                mb_dm_buf_puts(es->out, b->name);
-                mb_dm_buf_puts(es->out, " = { (");
-                mb_dm_buf_puts(es->out, b->access_expr);
-                mb_dm_buf_puts(es->out, ").ptr + (size_t)");
-                mb_dm_buf_put_u64(es->out, (uint64_t)b->subslice_prefix);
-                mb_dm_buf_puts(es->out, "u, (");
-                mb_dm_buf_puts(es->out, b->access_expr);
-                mb_dm_buf_puts(es->out, ").len - (size_t)");
-                mb_dm_buf_put_u64(es->out, (uint64_t)(b->subslice_prefix + b->subslice_suffix));
-                mb_dm_buf_puts(es->out, "u };\n");
             }
         } else {
             if (b->mode == MB_DM_BIND_REF) {

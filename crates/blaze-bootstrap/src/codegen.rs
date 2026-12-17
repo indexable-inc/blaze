@@ -1393,7 +1393,7 @@ pub fn emit_one_record<'a>(
         hasher: FixedState, alloc: scratch, capacity: Some(body.items.len()),
     });
     for &(symbol, item) in body.items.iter() {
-        if items.insert(symbol, item).is_some_and(|old| old != item) {
+        if items.insert(symbol, item).map_or(false, |old| old != item) {
             return Err(BootstrapError::Emit(fmt_msg(
                 format_args!("conflicting declarations for {symbol:?} in `{}`", body.function.display_name), alloc,
             )));
@@ -1698,11 +1698,15 @@ mod cache_tests {
         let key = FnCacheKey([7; 32]);
         let mut frame = encode_cache_entry(&key, record.as_slice(), alloc).unwrap();
         assert_eq!(decode_cache_entry(&key, &frame, alloc).unwrap().as_slice(), record.as_slice());
-        assert!(decode_cache_entry(&FnCacheKey([8; 32]), &frame, alloc).is_none());
+        let other = FnCacheKey([8; 32]);
+        assert!(decode_cache_entry(&other, &frame, alloc).is_none());
+        frame[8..40].copy_from_slice(&other.0);
+        assert!(decode_cache_entry(&other, &frame, alloc).is_none());
+        frame[8..40].copy_from_slice(&key.0);
         for end in 0..frame.len() {
             assert!(decode_cache_entry(&key, &frame[..end], alloc).is_none());
         }
-        for i in [0, 8, 40, 44, 60, frame.len() - 1] {
+        for i in [0, 8, 40, 44, 75, frame.len() - record.len(), frame.len() - 1] {
             frame[i] ^= 1;
             assert!(decode_cache_entry(&key, &frame, alloc).is_none());
             frame[i] ^= 1;

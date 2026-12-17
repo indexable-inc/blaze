@@ -1546,22 +1546,13 @@ static void mb_choose_c_enum_tag(const MbAbiTarget *target,
                                  int64_t min_d, int64_t max_d,
                                  uint64_t *out_size, uint64_t *out_align,
                                  bool *out_signed) {
-    bool fits_i32 = (min_d >= INT32_MIN &&
-                     max_d <= INT64_C(2147483647));
-    bool fits_u32 = (min_d >= INT64_C(0) && max_d <= INT64_C(4294967295));
-    if (fits_i32) {
-        *out_size = target->c_enum_min_size;
-        *out_align = mb_min_u64(target->c_enum_min_size, target->max_align);
-        *out_signed = true;
-    } else if (fits_u32) {
-        *out_size = target->c_enum_min_size;
-        *out_align = mb_min_u64(target->c_enum_min_size, target->max_align);
-        *out_signed = false;
-    } else {
-        *out_size = UINT64_C(8);
-        *out_align = mb_min_u64(target->i64_align, target->max_align);
-        *out_signed = (min_d < INT64_C(0));
-    }
+    /* The ABI minimum is a floor. A short C enum must still fit every
+     * discriminant, and widening a tag can change its alignment. */
+    mb_choose_min_disc_tag(target, min_d, max_d, out_size, out_align, out_signed);
+    *out_size = mb_max_u64(*out_size, target->c_enum_min_size);
+    *out_align = mb_min_u64(*out_size == UINT64_C(8) ? target->i64_align : *out_size,
+                            target->max_align);
+    *out_signed = min_d < 0 || (max_d <= INT32_MAX && (uint64_t)max_d <= mb_scalar_max(*out_size) / 2u);
 }
 
 static MbLayErr mb_compute_enum(MbAbiCtx *ctx, const MbAbiTypeEntry *entry,

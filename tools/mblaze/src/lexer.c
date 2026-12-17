@@ -361,9 +361,9 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
                         c1 != (unsigned char)'.' &&
                         c1 != (unsigned char)'$' &&
                         !mb_is_ident_start(c1));
-        bool has_exp = ((c0 == (unsigned char)'e' || c0 == (unsigned char)'E') &&
-                        (mb_is_digit(c1) || c1 == (unsigned char)'_' ||
-                         c1 == (unsigned char)'+' || c1 == (unsigned char)'-'));
+        /* A bare exponent marker must reach the missing-digit diagnostic
+         * instead of being consumed as an integer suffix. */
+        bool has_exp = c0 == (unsigned char)'e' || c0 == (unsigned char)'E';
         bool has_fsuf = (c0 == (unsigned char)'f' &&
                          ((c1 == (unsigned char)'3' && lex_peek(lx, 2u) == (unsigned char)'2') ||
                           (c1 == (unsigned char)'6' && lex_peek(lx, 2u) == (unsigned char)'4')));
@@ -400,6 +400,7 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
             }
             if (!lex_eof(lx) && (lex_peek(lx, 0u) == (unsigned char)'e' ||
                                  lex_peek(lx, 0u) == (unsigned char)'E')) {
+                bool has_exp_digit = false;
                 (void)lex_advance(lx);
                 mb_strbuf_push_char(&fb, 'e');
                 if (!lex_eof(lx) && (lex_peek(lx, 0u) == (unsigned char)'+' ||
@@ -418,6 +419,13 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
                     }
                     (void)lex_advance(lx);
                     mb_strbuf_push_char(&fb, (char)dc);
+                    has_exp_digit = true;
+                }
+                if (!has_exp_digit) {
+                    mb_strbuf_free(&fb);
+                    lex_error(lx, start_line, start_col, "float exponent has no digits");
+                    tok.kind = MB_TOK_ERROR;
+                    return tok;
                 }
             }
             /* Optional float suffix: f32 / f64 */
@@ -1072,7 +1080,11 @@ bool mb_lex_all(
     size_t len = 0u;
     size_t cap = 0u;
 
-    if (arena == NULL || out == NULL || (src == NULL && src_len > 0u)) {
+    if (out == NULL) {
+        return false;
+    }
+    *out = (MbTokenList){0};
+    if (arena == NULL || (src == NULL && src_len > 0u)) {
         return false;
     }
 
@@ -1090,8 +1102,6 @@ bool mb_lex_all(
         MbToken tok = lex_next(&lx);
         if (tok.kind == MB_TOK_ERROR || lx.had_error) {
             free(buf);
-            out->items = NULL;
-            out->len = 0u;
             return false;
         }
         if (len == cap) {

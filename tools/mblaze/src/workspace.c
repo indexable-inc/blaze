@@ -91,14 +91,14 @@ static char *mb_ws_strdup(const char *s) {
     return mb_ws_strndup(s, strlen(s));
 }
 
-static bool mb_str_is_eq(const char *a, const char *b) {
+static int mb_ws_strcmp(const char *a, const char *b) {
     if (!a) {
         a = "";
     }
     if (!b) {
         b = "";
     }
-    return strcmp(a, b) == 0;
+    return strcmp(a, b);
 }
 
 typedef struct MbBuf {
@@ -850,10 +850,26 @@ MbTargetCfg mb_target_cfg_host(void) {
     return cfg;
 }
 
+bool mb_target_has_atomic(const MbTargetCfg *cfg, const char *width, size_t len) {
+    /* mblaze_atomics.h supplies these operations even when they use a lock.
+     * Do not infer 128-bit CAS from a host's integer or SIMD support. */
+    const char *arch = cfg != NULL ? cfg->target_arch : NULL;
+    if (arch == NULL || width == NULL ||
+        (strcmp(arch, "aarch64") != 0 && strcmp(arch, "x86_64") != 0 &&
+         strcmp(arch, "riscv64") != 0 && strcmp(arch, "x86") != 0)) {
+        return false;
+    }
+    return (len == 1u && width[0] == '8') ||
+           (len == 2u && (memcmp(width, "16", 2u) == 0 || memcmp(width, "32", 2u) == 0 ||
+                          memcmp(width, "64", 2u) == 0)) ||
+           (len == 3u && memcmp(width, "ptr", 3u) == 0);
+}
+
 typedef struct MbCfgParser {
     const char *src;
     size_t pos;
     const MbTargetCfg *cfg;
+    const MbGraphNode *node;
     MbWsError *err;
     unsigned depth;
 } MbCfgParser;
@@ -987,7 +1003,8 @@ static bool mb_cfg_eval_bare(const MbTargetCfg *cfg, const char *ident) {
     return false;
 }
 
-static bool mb_cfg_eval_kv(const MbTargetCfg *cfg, const char *key, const char *val) {
+static bool mb_cfg_eval_kv(const MbCfgParser *p, const char *key, const char *val) {
+    const MbTargetCfg *cfg = p->cfg;
     size_t i;
     if (strcmp(key, "target_os") == 0) {
         return cfg->target_os != NULL && strcmp(cfg->target_os, val) == 0;
@@ -1001,6 +1018,9 @@ static bool mb_cfg_eval_kv(const MbTargetCfg *cfg, const char *key, const char *
     if (strcmp(key, "target_pointer_width") == 0) {
         return cfg->target_pointer_width != NULL && strcmp(cfg->target_pointer_width, val) == 0;
     }
+    if (strcmp(key, "target_has_atomic") == 0) {
+        return mb_target_has_atomic(cfg, val, strlen(val));
+    }
     if (strcmp(key, "target_endian") == 0) {
         return cfg->target_endian != NULL && strcmp(cfg->target_endian, val) == 0;
     }
@@ -1008,6 +1028,10 @@ static bool mb_cfg_eval_kv(const MbTargetCfg *cfg, const char *key, const char *
         return cfg->target_env != NULL && strcmp(cfg->target_env, val) == 0;
     }
     if (strcmp(key, "feature") == 0) {
+        /* Graph storage has char * elements, unlike the public cfg's const char *. */
+        if (p->node) {
+            return mb_strlist_contains(p->node->active_features, p->node->active_feature_count, val);
+        }
         for (i = 0u; i < cfg->feature_count; ++i) {
             if (cfg->features[i] != NULL && strcmp(cfg->features[i], val) == 0) {
                 return true;
@@ -1140,7 +1164,7 @@ static bool mb_cfg_parse_pred(MbCfgParser *p, bool *out_val) {
         if (!mb_cfg_read_string(p, val, sizeof(val))) {
             return false;
         }
-        *out_val = mb_cfg_eval_kv(p->cfg, ident, val);
+        *out_val = mb_cfg_eval_kv(p, ident, val);
         return true;
     }
 
@@ -1148,14 +1172,16 @@ static bool mb_cfg_parse_pred(MbCfgParser *p, bool *out_val) {
     return true;
 }
 
-bool mb_cfg_eval(const char *expr, const MbTargetCfg *cfg, bool *out_result, MbWsError *err) {
+static bool mb_cfg_eval_for_node(const char *expr, const MbTargetCfg *cfg, const MbGraphNode *node,
+                                 bool *out_result, MbWsError *err) {
     MbCfgParser p;
     bool wrapped_attr = false;
     bool wrapped_cfg = false;
     bool res = false;
 
     mb_ws_error_clear(err);
-    if (!expr || !cfg || !out_result || (cfg->feature_count && !cfg->features) ||
+    if (!expr || !cfg || !out_result || (!node && cfg->feature_count && !cfg->features) ||
+        (node && node->active_feature_count && !node->active_features) ||
         (cfg->extra_flag_count && !cfg->extra_flags)) {
         mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "NULL argument to mb_cfg_eval");
         return false;
@@ -1164,6 +1190,7 @@ bool mb_cfg_eval(const char *expr, const MbTargetCfg *cfg, bool *out_result, MbW
     p.src = expr;
     p.pos = 0u;
     p.cfg = cfg;
+    p.node = node;
     p.err = err;
     p.depth = 0u;
 
@@ -1238,6 +1265,10 @@ bool mb_cfg_eval(const char *expr, const MbTargetCfg *cfg, bool *out_result, MbW
 
     *out_result = res;
     return true;
+}
+
+bool mb_cfg_eval(const char *expr, const MbTargetCfg *cfg, bool *out_result, MbWsError *err) {
+    return mb_cfg_eval_for_node(expr, cfg, NULL, out_result, err);
 }
 
 /* =========================================================================
@@ -2104,7 +2135,7 @@ static MbDepSpec *mb_find_or_add_dep(
     MbDepSpec *next;
     for (i = 0u; i < *dep_count; ++i) {
         if (strcmp((*deps)[i].dep_key, dep_key) == 0 &&
-            mb_str_is_eq((*deps)[i].cfg_expr, cfg_expr)) {
+            mb_ws_strcmp((*deps)[i].cfg_expr, cfg_expr) == 0) {
             return &(*deps)[i];
         }
     }
@@ -3066,11 +3097,7 @@ static bool mb_eval_target_spec(
     bool *out_match,
     MbWsError *err
 ) {
-    MbTargetCfg cfg = *base_cfg;
     const char *p = spec;
-
-    cfg.features = (const char *const *)node->active_features;
-    cfg.feature_count = node->active_feature_count;
 
     while (*p != '\0' && isspace((unsigned char)*p)) {
         ++p;
@@ -3081,16 +3108,16 @@ static bool mb_eval_target_spec(
             ++q;
         }
         if (*q == '(') {
-            return mb_cfg_eval(spec, &cfg, out_match, err);
+            return mb_cfg_eval_for_node(spec, base_cfg, node, out_match, err);
         }
     }
 
     /* Target triple fallback (e.g. aarch64-apple-darwin, x86_64-unknown-linux-gnu). */
     *out_match = false;
-    if (cfg.target_arch != NULL && cfg.target_os != NULL) {
-        bool arch_ok = (strstr(spec, cfg.target_arch) != NULL);
-        bool os_ok = (strstr(spec, cfg.target_os) != NULL) ||
-                     (strcmp(cfg.target_os, "macos") == 0 && strstr(spec, "darwin") != NULL);
+    if (base_cfg->target_arch != NULL && base_cfg->target_os != NULL) {
+        bool arch_ok = (strstr(spec, base_cfg->target_arch) != NULL);
+        bool os_ok = (strstr(spec, base_cfg->target_os) != NULL) ||
+                     (strcmp(base_cfg->target_os, "macos") == 0 && strstr(spec, "darwin") != NULL);
         *out_match = (arch_ok && os_ok);
     }
     return true;
@@ -3275,43 +3302,6 @@ static size_t mb_heap_pop(MbMinHeap *h, const MbWorkspaceGraph *g) {
     return top;
 }
 
-static bool mb_trace_cycle_dfs(
-    const MbWorkspaceGraph *g,
-    size_t u,
-    uint8_t *color,
-    size_t *stack,
-    size_t *stack_len,
-    size_t *cycle_start_pos
-) {
-    size_t i;
-    color[u] = 1u;
-    stack[*stack_len] = u;
-    *stack_len += 1u;
-
-    for (i = 0u; i < g->nodes[u].dep_count; ++i) {
-        size_t v = g->nodes[u].dep_indices[i];
-        if (color[v] == 1u) {
-            size_t k;
-            for (k = 0u; k < *stack_len; ++k) {
-                if (stack[k] == v) {
-                    *cycle_start_pos = k;
-                    return true;
-                }
-            }
-            return true;
-        }
-        if (color[v] == 0u) {
-            if (mb_trace_cycle_dfs(g, v, color, stack, stack_len, cycle_start_pos)) {
-                return true;
-            }
-        }
-    }
-
-    *stack_len -= 1u;
-    color[u] = 2u;
-    return false;
-}
-
 static bool mb_kahn_topo_sort(MbWorkspaceGraph *g, MbWsError *err) {
     size_t n = g->node_count;
     size_t *in_deg = NULL;
@@ -3373,45 +3363,45 @@ static bool mb_kahn_topo_sort(MbWorkspaceGraph *g, MbWsError *err) {
     }
 
     if (g->topo_count < n) {
-        uint8_t *color = (uint8_t *)calloc(n, sizeof(uint8_t));
-        size_t *stack = (size_t *)malloc(n * sizeof(size_t));
+        /* Every vertex left by Kahn has a remaining dependency. Follow
+         * one per vertex until we revisit a vertex, reusing the empty
+         * heap for the path and the reverse edge counts for positions. */
+        size_t *stack = heap.data;
         size_t stack_len = 0u;
-        size_t cyc_start = 0u;
-        bool found_cyc = false;
-
-        if (color && stack) {
-            for (i = 0u; i < n && !found_cyc; ++i) {
-                if (in_deg[i] > 0u && color[i] == 0u) {
-                    found_cyc = mb_trace_cycle_dfs(g, i, color, stack, &stack_len, &cyc_start);
+        size_t u = 0u;
+        size_t cyc_start;
+        MbBuf desc;
+        bool complete = true;
+        memset(dep_counts, 0, n * sizeof(*dep_counts));
+        while (in_deg[u] == 0u) {
+            ++u;
+        }
+        while (dep_counts[u] == 0u) {
+            const MbGraphNode *node = &g->nodes[u];
+            stack[stack_len++] = u;
+            dep_counts[u] = stack_len;
+            for (j = 0u; j < node->dep_count; ++j) {
+                size_t dep = node->dep_indices[j];
+                if (in_deg[dep] != 0u) {
+                    u = dep;
+                    break;
                 }
             }
         }
-        if (found_cyc && stack_len > cyc_start) {
-            MbBuf desc;
-            size_t k;
-            mb_buf_init(&desc);
-            for (k = cyc_start; k < stack_len; ++k) {
-                if (k > cyc_start) {
-                    (void)mb_buf_push_cstr(&desc, " -> ");
-                }
-                (void)mb_buf_push_cstr(&desc, g->nodes[stack[k]].manifest.name);
-            }
-            (void)mb_buf_push_cstr(&desc, " -> ");
-            (void)mb_buf_push_cstr(&desc, g->nodes[stack[cyc_start]].manifest.name);
-            mb_ws_set_err(
-                err,
-                MB_WS_ERR_CYCLE,
-                g->nodes[stack[cyc_start]].manifest.manifest_path,
-                0u,
-                "dependency cycle detected: %s",
-                desc.data ? desc.data : "<cycle>"
-            );
-            mb_buf_free(&desc);
+        cyc_start = dep_counts[u] - 1u;
+        mb_buf_init(&desc);
+        for (i = cyc_start; complete && i < stack_len; ++i) {
+            complete = mb_buf_push_cstr(&desc, g->nodes[stack[i]].manifest.name) &&
+                       mb_buf_push_cstr(&desc, " -> ");
+        }
+        if (complete && mb_buf_push_cstr(&desc, g->nodes[u].manifest.name)) {
+            mb_ws_set_err(err, MB_WS_ERR_CYCLE, g->nodes[u].manifest.manifest_path,
+                          0u, "dependency cycle detected: %s", desc.data);
         } else {
-            mb_ws_set_err(err, MB_WS_ERR_CYCLE, NULL, 0u, "dependency cycle detected in workspace graph");
+            mb_ws_set_err(err, MB_WS_ERR_CYCLE, g->nodes[u].manifest.manifest_path,
+                          0u, "dependency cycle detected (out of memory formatting cycle)");
         }
-        free(color);
-        free(stack);
+        mb_buf_free(&desc);
         goto cleanup;
     }
 
@@ -3825,11 +3815,16 @@ bool mb_ws_select_subgraph(
         }
         if (reachable[idx]) {
             out_order[order_count++] = idx;
+            reachable[idx] = false;
         }
     }
 
     free(queue);
     free(reachable);
+    if (order_count != reachable_count) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "incomplete subgraph in topological order");
+        return false;
+    }
     *out_root_idx = root_idx;
     *out_count = order_count;
     return true;
@@ -4041,6 +4036,9 @@ static const char *mb_sym_kind_to_str(MbSymKind k) {
         case MB_SYM_TYPE_ALIAS: return "type";
         case MB_SYM_REEXPORT: return "reexport";
         case MB_SYM_MACRO: return "macro";
+        case MB_SYM_UNION: return "union";
+        case MB_SYM_MOD: return "mod";
+        case MB_SYM_VARIANT: return "variant";
     }
     return "unknown";
 }
@@ -4055,13 +4053,16 @@ static bool mb_sym_kind_from_str(const char *s, MbSymKind *out) {
     if (strcmp(s, "type") == 0) { *out = MB_SYM_TYPE_ALIAS; return true; }
     if (strcmp(s, "reexport") == 0) { *out = MB_SYM_REEXPORT; return true; }
     if (strcmp(s, "macro") == 0) { *out = MB_SYM_MACRO; return true; }
+    if (strcmp(s, "union") == 0) { *out = MB_SYM_UNION; return true; }
+    if (strcmp(s, "mod") == 0) { *out = MB_SYM_MOD; return true; }
+    if (strcmp(s, "variant") == 0) { *out = MB_SYM_VARIANT; return true; }
     return false;
 }
 
 static int mb_export_sym_cmp(const void *pa, const void *pb) {
     const MbExportSym *const *a = (const MbExportSym *const *)pa;
     const MbExportSym *const *b = (const MbExportSym *const *)pb;
-    int c = strcmp((*a)->module_path, (*b)->module_path);
+    int c = mb_ws_strcmp((*a)->module_path, (*b)->module_path);
     if (c != 0) {
         return c;
     }
@@ -4072,11 +4073,22 @@ static int mb_export_sym_cmp(const void *pa, const void *pb) {
     if ((*a)->kind != (*b)->kind) {
         return ((*a)->kind < (*b)->kind) ? -1 : 1;
     }
-    c = strcmp((*a)->c_symbol, (*b)->c_symbol);
+    c = mb_ws_strcmp((*a)->c_symbol, (*b)->c_symbol);
     if (c != 0) {
         return c;
     }
-    return strcmp((*a)->signature, (*b)->signature);
+    c = mb_ws_strcmp((*a)->signature, (*b)->signature);
+    if (c != 0) { return c; }
+    c = mb_ws_strcmp((*a)->reexport_target, (*b)->reexport_target);
+    if (c != 0) { return c; }
+    c = mb_ws_strcmp((*a)->generics, (*b)->generics);
+    if (c != 0) { return c; }
+    c = mb_ws_strcmp((*a)->detail, (*b)->detail);
+    if (c != 0) { return c; }
+    if ((*a)->is_unsafe != (*b)->is_unsafe) {
+        return (*a)->is_unsafe ? 1 : -1;
+    }
+    return (int)(*a)->is_const - (int)(*b)->is_const;
 }
 
 static bool mb_mbi_push_lpstr(MbBuf *b, const char *s) {
@@ -4111,6 +4123,7 @@ bool mb_mbi_serialize(const MbCrateIface *iface, char **out_buf, size_t *out_len
 
     mb_buf_init(&b);
     if (!iface->crate_name || !iface->edition || (iface->symbol_count && !iface->symbols) ||
+        iface->symbol_count > SIZE_MAX / sizeof(*iface->symbols) ||
         iface->symbol_count > SIZE_MAX / sizeof(*sorted)) {
         mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "invalid mbi metadata or symbol table");
         return false;
@@ -4122,7 +4135,13 @@ bool mb_mbi_serialize(const MbCrateIface *iface, char **out_buf, size_t *out_len
             return false;
         }
         for (i = 0u; i < iface->symbol_count; ++i) {
-            sorted[i] = &iface->symbols[i];
+            const MbExportSym *s = &iface->symbols[i];
+            if (!s->name || !s->name[0]) {
+                free(sorted);
+                mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "invalid mbi symbol at index %zu", i);
+                return false;
+            }
+            sorted[i] = s;
         }
         if (iface->symbol_count > 1u) {
             qsort(sorted, iface->symbol_count, sizeof(const MbExportSym *), mb_export_sym_cmp);
@@ -4284,7 +4303,7 @@ static bool mb_mbi_read_token(MbMbiReader *r, char *out, size_t cap) {
         ++r->pos;
     }
     n = r->pos - start;
-    if (n == 0u || n >= cap) {
+    if (n == 0u || n >= cap || memchr(r->buf + start, '\0', n) != NULL) {
         mb_ws_set_err(r->err, MB_WS_ERR_MBI_FORMAT, NULL, 0u, "invalid token in .mbi");
         return false;
     }

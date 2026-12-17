@@ -107,7 +107,7 @@ impl<'n> BootstrapWorld<'_, 'n> {
             if let Err(BuildError::OpaqueOwnerUnchecked { owner: other, .. }
                 | BuildError::CoroutineOwnerUnchecked { owner: other, .. }) = &result {
                 if self.checked_bodies.get(other).is_none()
-                    && self.fn_sigs.get(other).is_some_and(|sig| sig.has_body) {
+                    && self.fn_sigs.get(other).map_or(false, |sig| sig.has_body) {
                     self.ensure_body_checked(*other, ground, layouts, codes)?;
                     stack.push(request);
                     continue;

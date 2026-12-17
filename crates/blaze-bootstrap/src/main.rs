@@ -35,7 +35,7 @@ use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
 use blaze_bootstrap::graph::{
     ExtraCrateEnvs, StageEnvTable, WorkspaceFs, bin_name_of, bootstrap_crates, build_ask, compute_cli_stage_envs,
     find_path_lock_id, format_closure, format_missing_packages, join_script, script_directory,
-    select_target_bin, topo_sort, unique_bin_owner,
+    select_target_bin, topo_sort, unique_bin_owner, unit_kind_label,
 };
 use blaze_bootstrap::guarded::Buffer;
 use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_workspace_scopes};
@@ -117,6 +117,12 @@ fn drive<'a>(
 
     let host = TargetSpec::host_default();
     if guest.is_some() {
+        if TargetSpec::host().is_none() {
+            return Err(BootstrapError::Target(fmt_msg(
+                format_args!("run requires a supported native host, cannot execute the default {} target", host.triple()),
+                alloc,
+            )));
+        }
         if let Some(triple) = args.target.as_deref() {
             if triple != host.triple() {
                 return Err(BootstrapError::Target(fmt_msg(
@@ -625,8 +631,8 @@ struct ScriptInputs<'a> {
 
 fn overlaps_output(path: &str, output: &str) -> bool {
     path == "." || path == output
-        || path.strip_prefix(output).is_some_and(|rest| rest.starts_with("/"))
-        || output.strip_prefix(path).is_some_and(|rest| rest.starts_with("/"))
+        || path.strip_prefix(output).map_or(false, |rest| rest.starts_with("/"))
+        || output.strip_prefix(path).map_or(false, |rest| rest.starts_with("/"))
 }
 
 // Stage 0 compares slice prefixes as raw bytes. Compare each string by content.
@@ -847,10 +853,19 @@ fn script_inputs<'a, R: Records<'a>>(
             *tree = Some(source);
             source
         };
-        let mut key = Hasher::new("blaze-bootstrap script unit 1");
+        // V2 requires recapturing output and out/. Identical source trees at
+        // different workspace paths can observe different CARGO_MANIFEST_DIR.
+        // Preserve resolved unit identity without hashing graph-local IDs.
+        let mut key = Hasher::new("blaze-bootstrap script unit 2");
         key.id(&source.digest).id(&manifest).part(&PINNED.0).part(unit.name.as_bytes()).part(unit.version.as_bytes())
             .part(package.source_text.as_bytes()).part(unit.crate_name.as_bytes())
-            .part(unit.root.as_bytes()).part(&[u8::from(unit.for_host)]);
+            .part(unit.root.as_bytes()).opt_part(member.map(|dir| dir.as_bytes()))
+            .part(unit_kind_label(unit).as_bytes())
+            .part(&[u8::from(unit.for_host), u8::from(unit.feature_side == blaze_unit_graph::HostFeatureSide::Host)])
+            .part(&(unit.edition.syntax.number() as u64).to_le_bytes())
+            .opt_part(unit.edition.blaze.map(|edition| edition.manifest().as_bytes()))
+            .opt_part(unit.links.as_ref().map(|links| links.as_bytes()))
+            .part(&(unit.features.len() as u64).to_le_bytes());
         for feature in unit.features.iter() {
             key.part(b"feature").part(feature.as_bytes());
         }
@@ -881,9 +896,11 @@ fn script_inputs<'a, R: Records<'a>>(
                 key.id(&entry.blake3.id());
             }
         }
+        key.part(&(unit.cfg.len() as u64).to_le_bytes());
         for atom in unit.cfg.iter() {
             key.part(b"cfg").part(atom.name.as_bytes()).opt_part(atom.value.as_ref().map(|s| s.as_bytes()));
         }
+        key.part(&(unit.deps.len() as u64).to_le_bytes());
         for dep in unit.deps.iter() {
             let input = units.get(dep.unit.index()).copied().flatten().ok_or_else(|| BootstrapError::Units(fmt_msg(
                 format_args!("missing script input for {}", dep.name.as_str()), alloc,
@@ -1233,7 +1250,12 @@ fn read_workspace_layout<'a>(
                         let entry = entry.map_err(|err| BootstrapError::Io(fmt_msg(
                             format_args!("directory entry in {}: {err}", path.display()), alloc,
                         )))?;
+                        #[cfg(mblaze)]
                         let name = entry.file_name().to_string_lossy().into_owned();
+                        #[cfg(not(mblaze))]
+                        let name = entry.file_name().into_string().map_err(|name| BootstrapError::Io(fmt_msg(
+                            format_args!("non-UTF-8 workspace entry in {}: {name:?}", path.display()), alloc,
+                        )))?;
                         let kind = entry.file_type().map_err(|err| BootstrapError::Io(fmt_msg(
                             format_args!("{}: {err}", path.join(name.as_str()).display()), alloc,
                         )))?;
@@ -1388,12 +1410,18 @@ impl DiskFnCache {
 impl FnCodeCache for DiskFnCache {
     fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
         let path = self.path(key);
-        if let Ok(raw) = fs::read(path.as_str()) {
-            if let Some(record) = decode_cache_entry(key, &raw, alloc) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(record);
+        match fs::read(path.as_str()) {
+            Ok(raw) => {
+                if let Some(record) = decode_cache_entry(key, &raw, alloc) {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(record);
+                }
+                self.corrupt.fetch_add(1, Ordering::Relaxed);
             }
-            self.corrupt.fetch_add(1, Ordering::Relaxed);
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                drop(write_err(&format!("blaze-bootstrap: cache read {path}: {err}\n")));
+            }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         None

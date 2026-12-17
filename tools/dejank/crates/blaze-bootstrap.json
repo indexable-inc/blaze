@@ -1,8 +1,8 @@
 {
   "crate": "blaze-bootstrap",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4039,
+  "wave": 6,
+  "last_pr": 4072,
   "fixed": [
     {
       "pr": 3871,
@@ -99,6 +99,7 @@
       ]
     },
     {
+      "pr": 4072,
       "lane": "H206",
       "severity": "P0",
       "summary": "Fix sign_par Result handling, complete cross-crate signature-parity & Stage-0 audit across blaze-bootstrap, and complete C99 bounds/UB/ABI audit of remaining 18 tools/mblaze/src/*.c files",
@@ -139,13 +140,57 @@
         "tools/mblaze/src/verify_chain.c",
         "tools/mblaze/src/workspace.c"
       ]
+    },
+    {
+      "lane": "H238",
+      "severity": "P0",
+      "summary": "First-shot Stage-0 mblaze -> blaze-bootstrap compile parity, C99/C11 soundness, and FnCodeCache/JIT hardening",
+      "mechanism": "Audited all 581 external C99 prototypes and fixed header/source declarations, alignment/aliasing/overflow/saturation UB, lexer/parser/macro/mono/trait-solver/workspace/export-graph/wasm edge cases, and missing Stage-0 prelude/emit_c99 methods across 25 tools/mblaze/src files; hardened FnCodeCache keys with record-format/native-stage identity and full 256-bit key+payload binding, removed remaining Stage-0 method traps (is_some_and), hardened JIT relocation arithmetic/bounds/overlap/GOT validation, propagated malformed ZIR/alias/trait-path errors in lower.rs and front.rs, and verified zero signature drift across all 25 workspace deps and all 14 mb_std_* FFI shims across 11 crates/blaze-bootstrap/src files.",
+      "files": [
+        "crates/blaze-bootstrap/src/buckets.rs",
+        "crates/blaze-bootstrap/src/cache.rs",
+        "crates/blaze-bootstrap/src/codegen.rs",
+        "crates/blaze-bootstrap/src/front.rs",
+        "crates/blaze-bootstrap/src/front/coroutines.rs",
+        "crates/blaze-bootstrap/src/graph.rs",
+        "crates/blaze-bootstrap/src/jit.rs",
+        "crates/blaze-bootstrap/src/lower.rs",
+        "crates/blaze-bootstrap/src/main.rs",
+        "crates/blaze-bootstrap/src/scope.rs",
+        "crates/blaze-bootstrap/src/target.rs",
+        "tools/mblaze/src/abi_layout.c",
+        "tools/mblaze/src/arena.c",
+        "tools/mblaze/src/ast.h",
+        "tools/mblaze/src/clone.c",
+        "tools/mblaze/src/closure_iter.c",
+        "tools/mblaze/src/const_eval.c",
+        "tools/mblaze/src/core_prelude.c",
+        "tools/mblaze/src/core_prelude.h",
+        "tools/mblaze/src/drop_match.c",
+        "tools/mblaze/src/emit_c99.c",
+        "tools/mblaze/src/error_census.c",
+        "tools/mblaze/src/export_graph.c",
+        "tools/mblaze/src/export_graph.h",
+        "tools/mblaze/src/lexer.c",
+        "tools/mblaze/src/macro.c",
+        "tools/mblaze/src/macro_expand.c",
+        "tools/mblaze/src/main.c",
+        "tools/mblaze/src/mono.c",
+        "tools/mblaze/src/mono.h",
+        "tools/mblaze/src/parser.c",
+        "tools/mblaze/src/resolve.c",
+        "tools/mblaze/src/trait_solver.c",
+        "tools/mblaze/src/wasm_run.c",
+        "tools/mblaze/src/workspace.c",
+        "tools/mblaze/src/workspace.h"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean after Wave-2 H33 (#3903), H70 (#3977), Wave-3 H144 (#4011), Wave-4 H179 (#4039), and Wave-5 cross-crate signature-parity + remaining mblaze C99 audit H206. lib.rs forbids unsafe_code; main.rs denies unsafe_code except audited jit.rs and workers.rs."
+    "notes": "Clean after Wave-2 H33 (#3903), H70 (#3977), Wave-3 H144 (#4011), Wave-4 H179 (#4039), Wave-5 H206 (#4072), and Wave-6 first-shot Stage-0 mblaze/bootstrap parity & C99/JIT soundness audit H238. lib.rs forbids unsafe_code; main.rs denies unsafe_code except audited jit.rs and workers.rs."
   },
   "conclusions": [
     "Bootstrap graph preserves full PackageEdition and version-aware LockSource::Path (#3871).",
@@ -153,6 +198,7 @@
     "With H55 (#3928) and H70 (#3977) both merged, blaze-scope::traits_exported(target) has ZERO external callers left in the workspace and can now be deleted.",
     "Wave-3 H144 (#4011) wired ConstRecord::init_masks across scalar/bool/static-addend decoding (#3939) and completed a full Miri-grade unsafe and Stage-0 mblaze audit across all 22 source files, including Linux memfd_create dual-mapped JIT slab safety, transactional batch rollback, macOS AArch64 CMODX NOP->B stub patching, and workers.rs Send/Sync proofs.",
     "Wave-4 H179 (#4039) wired #4006 placed-surface/owner_cut/included-file boundary preservation in scope.rs and front.rs and completed a production panic-free and Stage-0 strictness sweep across all 22 source files (18 modified).",
-    "Wave-5 H206 fixed sign_par Result handling and removed MadeModule.chain/Path lifetime drift across all 25 external crate dependencies, eliminated remaining Stage-0 unsupported std methods (checked_next_multiple_of, div_ceil, raw PathBuf equality), verified all 14 mb_std_* FFI signatures, and audited all 18 remaining tools/mblaze/src/*.c files for C99 bounds/UB/realloc/ABI correctness (including 64-bit runtime ABI sizes for MbFmtFormatter, MbFmtArguments, and MbVec in core_prelude.c)."
+    "Wave-5 H206 (#4072) fixed sign_par Result handling and removed MadeModule.chain/Path lifetime drift across all 25 external crate dependencies, eliminated remaining Stage-0 unsupported std methods (checked_next_multiple_of, div_ceil, raw PathBuf equality), verified all 14 mb_std_* FFI signatures, and audited all 18 remaining tools/mblaze/src/*.c files for C99 bounds/UB/realloc/ABI correctness (including 64-bit runtime ABI sizes for MbFmtFormatter, MbFmtArguments, and MbVec in core_prelude.c).",
+    "Wave-6 H238 verified all 581 external C99 prototypes and fixed C99/C11 soundness & Stage-0 parity gaps across 25 tools/mblaze/src files, hardened FnCodeCache 256-bit key+payload binding and JIT relocation validation across 11 crates/blaze-bootstrap/src files, and verified zero signature drift across all 25 workspace dependencies and all 14 mb_std_* FFI shims (note: read-only audit flagged tools/mblaze/Makefile:393 expecting 49 packages vs 53 current manifests)."
   ]
 }

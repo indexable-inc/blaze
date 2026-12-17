@@ -15,12 +15,12 @@ use blaze_tier::{Named, Names, Outside, RoutinePlaces};
 use crate::guarded::Buffer;
 use crate::target::TargetSpec;
 
-pub const CACHE_KEY_DOMAIN: &str = "blaze-bootstrap-fn-v1";
+pub const CACHE_KEY_DOMAIN: &str = "blaze-bootstrap-fn-v2";
 /// Bump whenever emission, optimization, sealing or position patching changes.
 pub const COMPILER_CODEGEN_VERSION: &str = "blaze-bootstrap-codegen-v3";
-pub const ENTRY_MAGIC: [u8; 8] = *b"BZFN01\0\0";
-const ENTRY_DOMAIN: &str = "blaze-bootstrap-fn-entry-v1";
-const HEADER: usize = 60;
+pub const ENTRY_MAGIC: [u8; 8] = *b"BZFN02\0\0";
+const ENTRY_DOMAIN: &str = "blaze-bootstrap-fn-entry-v2";
+const HEADER: usize = 8 + 32 + 4 + 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FnCacheKey(pub [u8; 32]);
@@ -101,14 +101,16 @@ where
 {
     let mut h = Hasher::new(CACHE_KEY_DOMAIN);
     let machine = target.machine();
-    h.part(compiler_codegen_version.as_bytes());
+    h.part(compiler_codegen_version.as_bytes()).part(&blaze_tier::record::MAGIC);
     // Stage builds can invalidate emission and lowering independently of the version.
-    let digests: [Option<&str>; 4] = [
+    let digests: [Option<&str>; 5] = [
         option_env!("BLAZE_STAGE_CODEGEN_DIGEST"),
         option_env!("BLAZE_STAGE_LOWER_DIGEST"),
         // The Blaze CLI supplies stage digests under these names.
         option_env!("BLAZE_STAGE_CODE_BUILDER_DIGEST"),
         option_env!("BLAZE_STAGE_LOWERING_DIGEST"),
+        // blaze-export materializes source positions before the record is cached.
+        option_env!("BLAZE_STAGE_NATIVE_DIGEST"),
     ];
     for digest in digests {
         match digest {
@@ -190,6 +192,11 @@ pub enum CacheFrameError {
     Allocation(blaze_own::AllocFailure),
 }
 
+// A torn write can pair one key with another record and its intact checksum.
+fn entry_digest(key: &FnCacheKey, payload: &[u8]) -> ContentId {
+    Hasher::new(ENTRY_DOMAIN).part(&key.0).part(payload).finish()
+}
+
 pub fn encode_cache_entry<'a>(
     key: &FnCacheKey,
     record_bytes: &[u8],
@@ -202,7 +209,7 @@ pub fn encode_cache_entry<'a>(
     frame.extend_from_slice(&ENTRY_MAGIC);
     frame.extend_from_slice(&key.0);
     frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(&ContentId::of(ENTRY_DOMAIN, record_bytes).fingerprint().0.to_le_bytes());
+    frame.extend_from_slice(&entry_digest(key, record_bytes).0);
     frame.extend_from_slice(record_bytes);
     Ok(frame)
 }
@@ -219,7 +226,7 @@ pub fn decode_cache_entry<'a>(
     }
     let len = u32::from_le_bytes(frame.get(40..44)?.try_into().ok()?);
     if payload.len() != len as usize
-        || frame.get(44..HEADER)? != &ContentId::of(ENTRY_DOMAIN, payload).fingerprint().0.to_le_bytes()
+        || frame.get(44..HEADER)? != &entry_digest(expected_key, payload).0
     {
         return None;
     }

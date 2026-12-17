@@ -4012,7 +4012,24 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
             case 0x92u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH((uint64_t)f32_canon(f32_to_bits(f32_from_bits((uint32_t)a) + f32_from_bits((uint32_t)b)))); break; }
             case 0x93u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH((uint64_t)f32_canon(f32_to_bits(f32_from_bits((uint32_t)a) - f32_from_bits((uint32_t)b)))); break; }
             case 0x94u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH((uint64_t)f32_canon(f32_to_bits(f32_from_bits((uint32_t)a) * f32_from_bits((uint32_t)b)))); break; }
-            case 0x95u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH((uint64_t)f32_canon(f32_to_bits(f32_from_bits((uint32_t)a) / f32_from_bits((uint32_t)b)))); break; }
+            case 0x95u: { /* f32.div */
+                uint64_t b = 0ULL, a = 0ULL;
+                uint32_t x, y;
+                POP(b); POP(a);
+                x = (uint32_t)a;
+                y = (uint32_t)b;
+                /* C99 without Annex F does not define division by signed zero. */
+                if (f32_is_nan(x) || f32_is_nan(y)
+                    || ((x & 0x7FFFFFFFu) == 0x7F800000u && (y & 0x7FFFFFFFu) == 0x7F800000u)) {
+                    PUSH(MB_F32_CANON_NAN);
+                } else if ((y & 0x7FFFFFFFu) == 0u) {
+                    PUSH((x & 0x7FFFFFFFu) == 0u ? MB_F32_CANON_NAN
+                         : ((x ^ y) & 0x80000000u) | 0x7F800000u);
+                } else {
+                    PUSH(f32_canon(f32_to_bits(f32_from_bits(x) / f32_from_bits(y))));
+                }
+                break;
+            }
             case 0x96u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH((uint64_t)f32_min_bits((uint32_t)a, (uint32_t)b)); break; }
             case 0x97u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH((uint64_t)f32_max_bits((uint32_t)a, (uint32_t)b)); break; }
             case 0x98u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH((uint64_t)(((uint32_t)a & 0x7FFFFFFFu) | ((uint32_t)b & 0x80000000u))); break; }
@@ -4028,7 +4045,21 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
             case 0xA0u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH(f64_canon(f64_to_bits(f64_from_bits(a) + f64_from_bits(b)))); break; }
             case 0xA1u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH(f64_canon(f64_to_bits(f64_from_bits(a) - f64_from_bits(b)))); break; }
             case 0xA2u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH(f64_canon(f64_to_bits(f64_from_bits(a) * f64_from_bits(b)))); break; }
-            case 0xA3u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH(f64_canon(f64_to_bits(f64_from_bits(a) / f64_from_bits(b)))); break; }
+            case 0xA3u: { /* f64.div */
+                uint64_t b = 0ULL, a = 0ULL;
+                POP(b); POP(a);
+                if (f64_is_nan(a) || f64_is_nan(b)
+                    || ((a & 0x7FFFFFFFFFFFFFFFULL) == 0x7FF0000000000000ULL
+                        && (b & 0x7FFFFFFFFFFFFFFFULL) == 0x7FF0000000000000ULL)) {
+                    PUSH(MB_F64_CANON_NAN);
+                } else if ((b & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) {
+                    PUSH((a & 0x7FFFFFFFFFFFFFFFULL) == 0ULL ? MB_F64_CANON_NAN
+                         : ((a ^ b) & 0x8000000000000000ULL) | 0x7FF0000000000000ULL);
+                } else {
+                    PUSH(f64_canon(f64_to_bits(f64_from_bits(a) / f64_from_bits(b))));
+                }
+                break;
+            }
             case 0xA4u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH(f64_min_bits(a, b)); break; }
             case 0xA5u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH(f64_max_bits(a, b)); break; }
             case 0xA6u: { uint64_t b = 0ULL, a = 0ULL; POP(b); POP(a); PUSH((a & 0x7FFFFFFFFFFFFFFFULL) | (b & 0x8000000000000000ULL)); break; }
@@ -4144,7 +4175,23 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
             case 0xB3u: { uint64_t a = 0ULL; POP(a); PUSH((uint64_t)f32_to_bits((float)(uint32_t)a)); break; }
             case 0xB4u: { uint64_t a = 0ULL; POP(a); PUSH((uint64_t)f32_to_bits((float)u64_to_i64(a))); break; }
             case 0xB5u: { uint64_t a = 0ULL; POP(a); PUSH((uint64_t)f32_to_bits((float)a)); break; }
-            case 0xB6u: { uint64_t a = 0ULL; POP(a); PUSH((uint64_t)f32_canon(f32_to_bits((float)f64_from_bits(a)))); break; }
+            case 0xB6u: { /* f32.demote_f64 */
+                uint64_t a = 0ULL, magnitude;
+                POP(a);
+                magnitude = a & 0x7FFFFFFFFFFFFFFFULL;
+                if (f64_is_nan(a)) {
+                    PUSH(MB_F32_CANON_NAN);
+                } else if (magnitude > 0x47EFFFFFE0000000ULL) {
+                    /* Above FLT_MAX, round at the midpoint to 2^128 without
+                     * an out-of-range C conversion. The tie rounds to infinity. */
+                    uint32_t sign = (uint32_t)(a >> 32u) & 0x80000000u;
+                    PUSH(sign | (magnitude >= 0x47EFFFFFF0000000ULL
+                                 ? 0x7F800000u : 0x7F7FFFFFu));
+                } else {
+                    PUSH(f32_to_bits((float)f64_from_bits(a)));
+                }
+                break;
+            }
             case 0xB7u: { uint64_t a = 0ULL; POP(a); PUSH(f64_to_bits((double)u32_to_i32((uint32_t)a))); break; }
             case 0xB8u: { uint64_t a = 0ULL; POP(a); PUSH(f64_to_bits((double)(uint32_t)a)); break; }
             case 0xB9u: { uint64_t a = 0ULL; POP(a); PUSH(f64_to_bits((double)u64_to_i64(a))); break; }

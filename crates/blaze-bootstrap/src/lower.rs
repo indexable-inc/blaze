@@ -329,7 +329,7 @@ impl<'a> ParamScope<'a> {
     pub(crate) fn identity_param(&self, index: u32) -> PNode {
         // Anonymous impl Trait parameters can leave gaps in declaration order.
         if self.entries.binary_search_by_key(&index, |entry| entry.index)
-            .is_ok_and(|i| self.entries.get(i).is_some_and(|entry| entry.is_const))
+            .map_or(false, |i| self.entries.get(i).map_or(false, |entry| entry.is_const))
         {
             PNode::ConstParam(index)
         } else {
@@ -449,7 +449,7 @@ impl<'a> ParamScope<'a> {
         let Some(id) = head.name else { return Ok(None) };
         let name = view.name_text(id)?;
         Ok(self.type_param(Name::of(name)).filter(|_: &ParamEntry| {
-            !self.body_owner.zip(path.scope).is_some_and(
+            !self.body_owner.zip(path.scope).map_or(false,
                 |(owner, block): (ItemKey, ScopeId)| ctx.block_shadows_type(owner, block, name),
             )
         }))
@@ -511,17 +511,13 @@ pub fn collect_generic_params<'n>(
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
-    let Ok(rows) = view.rows(view.list(head::GENERICS)) else {
-        return Ok(());
-    };
+    let rows = view.rows(view.list(head::GENERICS))?;
     for &node in rows {
-        let Ok(gp) = GenericParam::decode(node) else {
-            continue;
-        };
+        let gp = GenericParam::decode(node)?;
         match gp {
             GenericParam::Lifetime { .. } => {}
             GenericParam::Type { name, .. } => {
-                let text = view.name_text(name).unwrap_or("");
+                let text = view.name_text(name)?;
                 let idx = scope.reserve_declared();
                 scope.push_entry(ParamEntry {
                     name: Name::of(text),
@@ -531,7 +527,7 @@ pub fn collect_generic_params<'n>(
                 });
             }
             GenericParam::Const { name, ty, .. } => {
-                let text = view.name_text(name).unwrap_or("");
+                let text = view.name_text(name)?;
                 let idx = scope.reserve_declared();
                 let cty = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
                 scope.push_entry(ParamEntry {
@@ -557,13 +553,9 @@ pub fn lower_generic_defaults<'n>(
     alloc: Alloc<'n>,
 ) -> Result<Buffer<'n, Option<PTy>>, Refused> {
     let mut defaults = Buffer::new_in(alloc);
-    let Ok(rows) = view.rows(view.list(head::GENERICS)) else {
-        return Ok(defaults);
-    };
+    let rows = view.rows(view.list(head::GENERICS))?;
     for &node in rows {
-        let Ok(gp) = GenericParam::decode(node) else {
-            continue;
-        };
+        let gp = GenericParam::decode(node)?;
         match gp {
             GenericParam::Lifetime { .. } => {}
             GenericParam::Type { default, .. } => {
@@ -605,7 +597,7 @@ pub fn lower_predicates<'n>(
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
     // A trait alias adds only the bounds as written.
-    let sized_trait = if ctx.items().get(&owner).is_some_and(|info| info.detail == ItemDetail::TraitAlias) {
+    let sized_trait = if ctx.items().get(&owner).map_or(false, |info| info.detail == ItemDetail::TraitAlias) {
         None
     } else {
         ctx.lang_item(LangItem::Sized)
@@ -613,12 +605,13 @@ pub fn lower_predicates<'n>(
     let mut param_sizes: Buffer<'n, Sizing> = Buffer::new_in(alloc);
 
     // 1. Collect `?Sized` relaxations from `where` clauses first so implicit `Sized` is accurate.
-    if let Ok(where_rows) = view.rows(view.list(head::WHERE)) {
+    {
+        let where_rows = view.rows(view.list(head::WHERE))?;
         for &node in where_rows {
-            if let Ok(WherePred::Type { ty, bounds, .. }) = WherePred::decode(node) {
+            if let WherePred::Type { ty, bounds, .. } = WherePred::decode(node)? {
                 // Leave unrelated subjects (including projections that need
                 // inline bounds) for the full predicate pass below.
-                let sizing = written_size(view, bounds, module, ctx, alloc);
+                let sizing = written_size(view, bounds, module, ctx, alloc)?;
                 if sizing == Sizing::Default {
                     continue;
                 }
@@ -659,16 +652,15 @@ pub fn lower_predicates<'n>(
     if scope.self_trait.is_some() && own_param_idx == 0 {
         own_param_idx = 1;
     }
-    if let Ok(rows) = view.rows(view.list(head::GENERICS)) {
+    {
+        let rows = view.rows(view.list(head::GENERICS))?;
         for &node in rows {
-            let Ok(gp) = GenericParam::decode(node) else {
-                continue;
-            };
+            let gp = GenericParam::decode(node)?;
             match gp {
                 GenericParam::Lifetime { .. } => {}
                 GenericParam::Type { bounds, .. } => {
                     let param_ty = tys.intern(PNode::Param(own_param_idx))?;
-                    let inline_size = written_size(view, bounds, module, ctx, alloc);
+                    let inline_size = written_size(view, bounds, module, ctx, alloc)?;
                     let slot = (own_param_idx - scope.parent_count) as usize;
                     let sizing = inline_size.merge(param_sizes.get(slot).copied().unwrap_or(Sizing::Default));
                     if let Some(sized) = sizing.implied(ctx, sized_trait) {
@@ -697,11 +689,10 @@ pub fn lower_predicates<'n>(
 
     // 3. Explicit `where` predicates.
     let mut const_pred_ord = 0u32;
-    if let Ok(where_rows) = view.rows(view.list(head::WHERE)) {
+    {
+        let where_rows = view.rows(view.list(head::WHERE))?;
         for &node in where_rows {
-            let Ok(pred) = WherePred::decode(node) else {
-                continue;
-            };
+            let pred = WherePred::decode(node)?;
             match pred {
                 WherePred::Type { ty, bounds, .. } => {
                     let subj = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
@@ -851,7 +842,7 @@ pub(crate) fn lower_assoc_bounds<'n>(
     let mut clauses = Buffer::new_in(alloc);
     let bounds = view.list(head::BOUNDS);
     lower_bound_list(view, projection, bounds, module, ctx, scope, tys, &mut clauses, alloc)?;
-    let sizing = written_size(view, bounds, module, ctx, alloc);
+    let sizing = written_size(view, bounds, module, ctx, alloc)?;
     if let Some(sized) = sizing.implied(ctx, ctx.lang_item(LangItem::Sized)) {
         let args = tys.intern_list(&[projection])?;
         // A nested bound such as `type A: Trait<B: Sized>` only sizes B.
@@ -901,15 +892,13 @@ fn written_size<'n>(
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     alloc: Alloc<'n>,
-) -> Sizing {
-    let Ok(rows) = view.rows(bounds) else {
-        return Sizing::Default;
-    };
+) -> Result<Sizing, Refused> {
+    let rows = view.rows(bounds)?;
     let mut sizing = Sizing::Default;
     for &node in rows {
-        let Ok(Bound::Trait { ty, mods, .. }) = Bound::decode(node) else { continue };
-        let Ok(TypeRef::Path(pid)) = view.ty(ty) else { continue };
-        let Some((tr_key, _)) = resolve_trait_path_key(view, pid, None, module, ctx, alloc) else { continue };
+        let Bound::Trait { ty, mods, .. } = Bound::decode(node)? else { continue };
+        let TypeRef::Path(pid) = view.ty(ty)? else { continue };
+        let Some((tr_key, _)) = resolve_trait_path_key(view, pid, None, module, ctx, alloc)? else { continue };
         if mods.negative {
             continue;
         }
@@ -921,10 +910,10 @@ fn written_size<'n>(
             || ctx.lang_item(LangItem::PointeeSized) == Some(tr_key)
             || ctx.lang_item(LangItem::MetaSized) == Some(tr_key)
         {
-            return Sizing::Explicit;
+            return Ok(Sizing::Explicit);
         }
     }
-    sizing
+    Ok(sizing)
 }
 
 /// Lowers a list of `Bound` rows applied to `subject`, emitting `PClause::Trait` and
@@ -940,20 +929,16 @@ pub fn lower_bound_list<'n>(
     out_clauses: &mut Buffer<'n, PClause>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
-    let Ok(rows) = view.rows(bounds) else {
-        return Ok(());
-    };
+    let rows = view.rows(bounds)?;
     for &node in rows {
-        let Ok(bound) = Bound::decode(node) else {
-            continue;
-        };
+        let bound = Bound::decode(node)?;
         let Bound::Trait { ty, mods, .. } = bound else {
             continue;
         };
         if mods.maybe || mods.negative {
             continue;
         }
-        let Ok(TypeRef::Path(pid)) = view.ty(ty) else {
+        let TypeRef::Path(pid) = view.ty(ty)? else {
             continue;
         };
         lower_trait_bound_path(view, subject, pid, module, ctx, scope, tys, out_clauses, alloc)?;
@@ -972,20 +957,18 @@ fn lower_for_fields_bounds<'n>(
     out_clauses: &mut Buffer<'n, PClause>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
-    let Ok(rows) = view.rows(bounds) else {
-        return Ok(());
-    };
+    let rows = view.rows(bounds)?;
     for &node in rows {
-        let Ok(Bound::Trait { ty, mods, .. }) = Bound::decode(node) else {
+        let Bound::Trait { ty, mods, .. } = Bound::decode(node)? else {
             continue;
         };
         if mods.maybe || mods.negative {
             continue;
         }
-        let Ok(TypeRef::Path(pid)) = view.ty(ty) else {
+        let TypeRef::Path(pid) = view.ty(ty)? else {
             continue;
         };
-        let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc) else {
+        let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc)? else {
             continue;
         };
         let mut after_self = Buffer::new_in(alloc);
@@ -1020,7 +1003,7 @@ fn lower_trait_bound_path<'n>(
     out_clauses: &mut Buffer<'n, PClause>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
-    let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc) else {
+    let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc)? else {
         return Ok(());
     };
     let mut full_args = Buffer::new_in(alloc);
@@ -1029,9 +1012,10 @@ fn lower_trait_bound_path<'n>(
     if last_seg.parenthesized {
         // `Fn(A, B) -> C` sugar: trait arg 1 is tuple `(A, B)`, associated `Output = C`.
         let mut inputs = Buffer::new_in(alloc);
-        if let Ok(arg_rows) = view.rows(last_seg.args) {
+        {
+            let arg_rows = view.rows(last_seg.args)?;
             for &an in arg_rows {
-                if let Ok(GenericArg::Type(t)) = GenericArg::decode(an) {
+                if let GenericArg::Type(t) = GenericArg::decode(an)? {
                     inputs.push(lower_type_ref(view, t, module, ctx, scope, None, tys, alloc)?);
                 }
             }
@@ -1092,11 +1076,12 @@ fn lower_trait_bound_path<'n>(
     push_bound(trait_, trait_args, ctx, scope, tys, out_clauses, range)?;
 
     // Lower associated type bindings (`Trait<Item = T>`) and associated bounds (`Trait<Item: B>`).
-    if let Ok(arg_rows) = view.rows(last_seg.args) {
+    {
+        let arg_rows = view.rows(last_seg.args)?;
         for &an in arg_rows {
             match GenericArg::decode(an)? {
                 GenericArg::AssocType { name, args: gat_args, ty } => {
-                    let assoc_name = Name::of(view.name_text(name).unwrap_or(""));
+                    let assoc_name = Name::of(view.name_text(name)?);
                     let term = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
                     let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, range)?
                         .unwrap_or((trait_, trait_args));
@@ -1121,7 +1106,7 @@ fn lower_trait_bound_path<'n>(
                     });
                 }
                 GenericArg::AssocBound { name, args: gat_args, bounds } => {
-                    let assoc_name = Name::of(view.name_text(name).unwrap_or(""));
+                    let assoc_name = Name::of(view.name_text(name)?);
                     let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, range)?
                         .unwrap_or((trait_, trait_args));
                     let proj_args = append_gat_args(
@@ -1397,34 +1382,38 @@ pub fn resolve_trait_path_key<'n>(
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     alloc: Alloc<'n>,
-) -> Option<(ItemKey, Segment)> {
-    let pr = view.path(pid).ok()?;
-    let seg_nodes = view.segments(pr).ok()?;
+) -> Result<Option<(ItemKey, Segment)>, Refused> {
+    let pr = view.path(pid)?;
+    let seg_nodes = view.segments(pr)?;
     let mut seg_texts: Buffer<'_, &str> = Buffer::with_capacity_in(seg_nodes.len(), alloc);
     let mut last_seg = None;
     for &sn in seg_nodes {
-        let Ok(seg) = Segment::decode(sn) else {
-            continue;
-        };
+        let seg = Segment::decode(sn)?;
         if seg.kind == SegKind::Ident {
-            if let Some(text) = seg.name.and_then(|idx| view.name_text(idx).ok()).filter(|s| *s != "$crate") {
+            let Some(name) = seg.name else {
+                return Err(Refused::Form {
+                    what: "trait path segment without a name", range: view.site(view.path_range(pid)?)?,
+                });
+            };
+            let text = view.name_text(name)?;
+            if text != "$crate" {
                 seg_texts.push(text);
             }
         }
         last_seg = Some(seg);
     }
-    let last_seg = last_seg?;
+    let Some(last_seg) = last_seg else { return Ok(None) };
     if seg_texts.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let (site, kind) = type_path_site(ctx, module, view, pid, pr)?;
+    let Some((site, kind)) = type_path_site(ctx, module, view, pid, pr) else { return Ok(None) };
     let written = Written { kind, segments: &seg_texts };
-    let resolved = ctx.path(owner.zip(pr.scope), site, Namespace::Types, written, alloc).ok()?;
-    let def = resolved.whole(seg_texts.len())?;
+    let Ok(resolved) = ctx.path(owner.zip(pr.scope), site, Namespace::Types, written, alloc) else { return Ok(None) };
+    let Some(def) = resolved.whole(seg_texts.len()) else { return Ok(None) };
     let key = to_tc_key(def.key);
     let is_trait = matches!(def.kind, DefKind::Trait)
         || matches!(ctx.items().get(&key).map(|i| i.detail), Some(ItemDetail::Trait | ItemDetail::TraitAlias));
-    is_trait.then_some((key, last_seg))
+    Ok(is_trait.then_some((key, last_seg)))
 }
 
 /// Collects positional `Type` and `Const` generic arguments from a `Segment` into `out`.
@@ -1442,7 +1431,8 @@ pub fn collect_positional_generic_args<'n>(
     out: &mut Buffer<'n, PTy>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
-    if let Ok(arg_rows) = view.rows(args) {
+    {
+        let arg_rows = view.rows(args)?;
         for &an in arg_rows {
             // Lifetimes do not occupy slots. Object and for-fields bounds
             // omit Self from their stored arguments but not the declaration.
@@ -1464,7 +1454,7 @@ pub fn collect_positional_generic_args<'n>(
                 GenericArg::Const(c) => {
                     out.push(match expected {
                         Some(ty) => lower_const_argument(view, c, ty, block, module, ctx, scope, tys, alloc)?,
-                        None if declaration.is_some_and(|item| ctx.defer_const_param(item, index)) =>
+                        None if declaration.map_or(false, |item| ctx.defer_const_param(item, index)) =>
                             tys.intern(PNode::Error)?,
                         None => return Err(Refused::Form {
                             what: "const argument without a declared const parameter",
@@ -1506,7 +1496,7 @@ fn lower_const_argument<'n>(
     if local.is_none() {
         if let Some(entry) = scope.lookup(Name::of(inner)).filter(|entry| entry.is_const) {
             let source = entry.const_ty.or_else(|| scope.body_owner.and_then(|owner| ctx.const_param_ty(owner, entry.index)));
-            if source.is_some_and(|t| t != expected) {
+            if source.map_or(false, |t| t != expected) {
                 return Err(Refused::Form { what: "const parameter type mismatch", range: view.site(range)? });
             }
             return Ok(tys.intern(PNode::ConstParam(entry.index))?);
@@ -1517,7 +1507,7 @@ fn lower_const_argument<'n>(
         // A head may need a literal before bodies can be evaluated. Preserve
         // explicit suffixes and leave mismatches and overflow to the checker.
         if let Some((bits, suffix)) = integer_literal(inner) {
-            let ptr = if suffix.is_none_or(|prim| pnode_of_prim(prim) == node) {
+            let ptr = if suffix.map_or(true, |prim| pnode_of_prim(prim) == node) {
                 ctx.names().crate_of(module).and_then(|krate| {
                     ctx.names().krate(krate).cfg.atoms().iter()
                         .find(|(name, _)| *name == "target_pointer_width")
@@ -1538,7 +1528,7 @@ fn lower_const_argument<'n>(
                     | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::Dynamic(..) | PNode::ExTrait(..)
                     | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => None,
                 };
-                if width.is_some_and(|w| w == 128 || bits < (1u128 << w)) {
+                if width.map_or(false, |w| w == 128 || bits < (1u128 << w)) {
                     return Ok(tys.intern(PNode::ConstValue { ty, bits })?);
                 }
             }
@@ -1573,7 +1563,7 @@ fn lower_usize_expr<'n>(
         if parse_int_literal(name).is_none() {
             block = view.type_scope(array)?;
             if let Some(key) = block.and_then(|id| ctx.local_value(owner, id, Name::of(blaze_scope::task::unraw(name)))) {
-                if !ctx.items().get(&key).is_some_and(|item| matches!(item.detail, ItemDetail::Const { .. })) {
+                if !ctx.items().get(&key).map_or(false, |item| matches!(item.detail, ItemDetail::Const { .. })) {
                     return Err(Refused::Form { what: "array length names a non-constant item", range: view.site(range)? });
                 }
                 if let Some(value) = ctx.eval_const_u64(key) {
@@ -2005,11 +1995,16 @@ pub fn lower_type_ref<'n>(
         }
         TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic, .. } => {
             let mut list = Buffer::new_in(alloc);
-            if let Ok(prows) = view.rows(params) {
-                for &pnode in prows {
-                    if let Some(pt) = Param::decode(pnode).ok().and_then(|p| p.ty) {
-                        list.push(lower_type_ref(view, pt, module, ctx, scope, None, tys, alloc)?);
-                    }
+            for &pnode in view.rows(params)? {
+                let param = Param::decode(pnode)?;
+                if !param.variadic {
+                    let Some(pt) = param.ty else {
+                        return Err(Refused::Form {
+                            what: "function pointer parameter without a type",
+                            range: view.site(view.type_range(tid)?)?,
+                        });
+                    };
+                    list.push(lower_type_ref(view, pt, module, ctx, scope, None, tys, alloc)?);
                 }
             }
             let ret_ty = match ret {
@@ -2038,7 +2033,7 @@ pub fn lower_type_ref<'n>(
             if let Some(clauses) = impl_trait_clauses {
                 let idx = scope.reserve_param();
                 let param_ty = tys.intern(PNode::Param(idx))?;
-                let sizing = written_size(view, bounds, module, ctx, alloc);
+                let sizing = written_size(view, bounds, module, ctx, alloc)?;
                 if let Some(sized) = sizing.implied(ctx, ctx.lang_item(LangItem::Sized)) {
                     let args = tys.intern_list(&[param_ty])?;
                     clauses.push(PClause::Trait { trait_: sized, args });
@@ -2055,7 +2050,7 @@ pub fn lower_type_ref<'n>(
             let (slot, opaque) = reserve_return_opaque(owner, scope, tys, alloc)?;
             let mut clauses = Buffer::new_in(alloc);
             lower_bound_list(view, opaque, bounds, module, ctx, scope, tys, &mut clauses, alloc)?;
-            let sizing = written_size(view, bounds, module, ctx, alloc);
+            let sizing = written_size(view, bounds, module, ctx, alloc)?;
             if let Some(sized) = sizing.implied(ctx, ctx.lang_item(LangItem::Sized)) {
                 let args = tys.intern_list(&[opaque])?;
                 clauses.push(PClause::Trait { trait_: sized, args });
@@ -2226,18 +2221,19 @@ fn lower_dyn_type<'n>(
 ) -> Result<PTy, Refused> {
     let mut preds = Buffer::new_in(alloc);
     let mut has_principal = false;
-    if let Ok(rows) = view.rows(bounds) {
+    {
+        let rows = view.rows(bounds)?;
         for &node in rows {
-            let Ok(Bound::Trait { ty, mods, .. }) = Bound::decode(node) else {
+            let Bound::Trait { ty, mods, .. } = Bound::decode(node)? else {
                 continue;
             };
             if mods.maybe || mods.negative {
                 continue;
             }
-            let Ok(TypeRef::Path(pid)) = view.ty(ty) else {
+            let TypeRef::Path(pid) = view.ty(ty)? else {
                 continue;
             };
-            let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc)
+            let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc)?
             else {
                 continue;
             };
@@ -2250,9 +2246,10 @@ fn lower_dyn_type<'n>(
                 let mut after_self = Buffer::new_in(alloc);
                 if last_seg.parenthesized {
                     let mut inputs = Buffer::new_in(alloc);
-                    if let Ok(arg_rows) = view.rows(last_seg.args) {
+                    {
+                        let arg_rows = view.rows(last_seg.args)?;
                         for &an in arg_rows {
-                            if let Ok(GenericArg::Type(t)) = GenericArg::decode(an) {
+                            if let GenericArg::Type(t) = GenericArg::decode(an)? {
                                 inputs.push(lower_type_ref(
                                     view, t, module, ctx, scope, None, tys, alloc,
                                 )?);
@@ -2295,12 +2292,12 @@ fn lower_dyn_type<'n>(
                     )?;
                     let list = tys.intern_list(&after_self)?;
                     preds.push(tys.intern(PNode::ExTrait(trait_, list))?);
-                    if let Ok(arg_rows) = view.rows(last_seg.args) {
+                    {
+                        let arg_rows = view.rows(last_seg.args)?;
                         for &an in arg_rows {
-                            if let Ok(GenericArg::AssocType { name, args: gat_args, ty }) =
-                                GenericArg::decode(an)
+                            if let GenericArg::AssocType { name, args: gat_args, ty } = GenericArg::decode(an)?
                             {
-                                let assoc_name = Name::of(view.name_text(name).unwrap_or(""));
+                                let assoc_name = Name::of(view.name_text(name)?);
                                 let term =
                                     lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
                                 let proj_args = append_gat_args(
@@ -2363,7 +2360,7 @@ fn lower_projections<'n>(
             let TypeRef::Path(tr_pid) = view.ty(tr_ty)? else {
                 return Err(Refused::Form { what: "expected trait path in projection", range });
             };
-            let (trait_, tr_seg) = resolve_trait_path_key(view, tr_pid, scope.body_owner, module, ctx, alloc)
+            let (trait_, tr_seg) = resolve_trait_path_key(view, tr_pid, scope.body_owner, module, ctx, alloc)?
                 .ok_or(Refused::Form { what: "unresolved trait in projection", range })?;
             all_args.push(subject);
             collect_positional_generic_args(
@@ -2486,11 +2483,15 @@ fn lower_path_type<'n>(
     let mut seg_texts: Buffer<'_, &str> = Buffer::with_capacity_in(seg_nodes.len(), alloc);
     let mut decoded_segs: Buffer<'_, Segment> = Buffer::with_capacity_in(seg_nodes.len(), alloc);
     for &sn in seg_nodes {
-        let Ok(seg) = Segment::decode(sn) else {
-            continue;
-        };
+        let seg = Segment::decode(sn)?;
         if seg.kind == SegKind::Ident {
-            if let Some(text) = seg.name.and_then(|idx| view.name_text(idx).ok()).filter(|s| *s != "$crate") {
+            let Some(name) = seg.name else {
+                return Err(Refused::Form {
+                    what: "type path segment without a name", range: view.site(view.path_range(pid)?)?,
+                });
+            };
+            let text = view.name_text(name)?;
+            if text != "$crate" {
                 seg_texts.push(text);
             }
         }
@@ -2551,7 +2552,7 @@ fn lower_path_type<'n>(
             let def = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Values, written, alloc)
                 .ok().and_then(|value| value.whole(1));
             if let Some(def) = def {
-                let expects_usize = expected_const.is_some_and(|ty: PTy| {
+                let expects_usize = expected_const.map_or(false, |ty: PTy| {
                     matches!(ctx.body_types().unwrap_or_else(|| tys.view()).node(ty), Ok(PNode::Uint(UintTy::Usize)))
                 });
                 let pending = if expects_usize || scope.body_owner.is_some() {
@@ -2619,9 +2620,7 @@ fn lower_path_type<'n>(
                 Some(src_tys) => tys.copy_from(src_tys, alias_ty, Some(args_slice)),
                 None => tys.subst(alias_ty, args_slice),
             };
-            if let Ok(ty) = expanded {
-                return Ok(ty);
-            }
+            return Ok(expanded?);
         }
     }
 
@@ -2733,11 +2732,10 @@ pub fn lower_fn_params<'n>(
     let mut self_param = false;
     let mut receiver = Receiver::Absent;
 
-    if let Ok(param_rows) = view.rows(view.list(head::PARAMS)) {
+    {
+        let param_rows = view.rows(view.list(head::PARAMS))?;
         for (pi, &node) in param_rows.iter().enumerate() {
-            let Ok(param) = Param::decode(node) else {
-                continue;
-            };
+            let param = Param::decode(node)?;
             if param.variadic {
                 continue;
             }
@@ -2794,10 +2792,10 @@ pub fn lower_fn_params<'n>(
             })?;
             inputs.push(ty);
             if param.is_using {
-                let uname = param
-                    .using_name
-                    .and_then(|n| view.name_text(n).ok())
-                    .map_or(UsingParam::ALLOC_NAME, Name::of);
+                let uname = match param.using_name {
+                    Some(n) => Name::of(view.name_text(n)?),
+                    None => UsingParam::ALLOC_NAME,
+                };
                 let mutbl = if param.using_mut { Mutbl::Mut } else { Mutbl::Not };
                 using_params.push(UsingParam { name: uname, mutbl, param_index });
             }
@@ -2933,7 +2931,7 @@ pub fn trait_fn_member_facts(
             };
         }
     };
-    let where_self_sized = sized_trait.is_some_and(|sized: ItemKey| {
+    let where_self_sized = sized_trait.map_or(false, |sized: ItemKey| {
         clauses.iter().any(|c: &PClause| match *c {
             PClause::Trait { trait_, args } if trait_ == sized => {
                 tys.list(args).ok().and_then(|a| a.first().copied())

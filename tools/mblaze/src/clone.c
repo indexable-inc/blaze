@@ -484,6 +484,10 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
             if (rep->const_is_bool) {
                 out->kind = MB_EXPR_BOOL;
                 out->bool_val = (rep->array_len != 0u);
+            } else if (rep->prim == MB_PRIM_CHAR) {
+                out->kind = MB_EXPR_CHAR;
+                out->char_val = (uint32_t)rep->array_len;
+                out->int_suffix = MB_PRIM_CHAR;
             } else {
                 out->kind = MB_EXPR_INT;
                 out->int_val = rep->array_len;

@@ -29,23 +29,29 @@ void mb_arena_init(MbArena *arena, size_t default_cap) {
     arena->default_cap = (default_cap >= 1024u) ? default_cap : 65536u;
 }
 
+#define MB_ARENA_MAX_ALIGN 16u
+
 static MbArenaChunk *mb_arena_new_chunk(size_t cap) {
     MbArenaChunk *chunk;
     uint8_t *data;
+    const size_t mask = MB_ARENA_MAX_ALIGN - 1u;
+    size_t misalignment;
     if (cap == 0u) {
         cap = 65536u;
     }
-    chunk = (MbArenaChunk *)malloc(sizeof(MbArenaChunk));
+    /* Offsets are aligned relative to data. Some 32-bit allocators only
+     * guarantee eight-byte alignment, so align the payload itself too. */
+    if (cap > SIZE_MAX - sizeof(*chunk) - mask) {
+        mb_arena_fatal("arena chunk size overflow");
+    }
+    chunk = (MbArenaChunk *)malloc(sizeof(*chunk) + mask + cap);
     if (chunk == NULL) {
-        mb_oom("arena chunk header");
+        mb_oom("arena chunk");
     }
-    data = (uint8_t *)malloc(cap);
-    if (data == NULL) {
-        free(chunk);
-        mb_oom("arena chunk payload");
-    }
+    data = (uint8_t *)chunk + sizeof(*chunk);
+    misalignment = (size_t)((uintptr_t)data & mask);
     chunk->next = NULL;
-    chunk->data = data;
+    chunk->data = data + ((MB_ARENA_MAX_ALIGN - misalignment) & mask);
     chunk->cap = cap;
     chunk->used = 0u;
     return chunk;
@@ -61,7 +67,7 @@ static void *mb_arena_alloc_raw(MbArena *arena, size_t size, size_t align) {
         mb_arena_fatal("null arena in mb_arena_alloc");
     }
     eff_align = (align == 0u) ? 8u : align;
-    if ((eff_align & (eff_align - 1u)) != 0u || eff_align > 16u) {
+    if ((eff_align & (eff_align - 1u)) != 0u || eff_align > MB_ARENA_MAX_ALIGN) {
         mb_arena_fatal("invalid arena alignment (must be power of 2 <= 16)");
     }
     if (size == 0u) {
@@ -155,7 +161,6 @@ void mb_arena_free_all(MbArena *arena) {
     cur = arena->head;
     while (cur != NULL) {
         MbArenaChunk *next = cur->next;
-        free(cur->data);
         free(cur);
         cur = next;
     }

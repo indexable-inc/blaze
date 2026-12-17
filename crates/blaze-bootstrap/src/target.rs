@@ -33,19 +33,19 @@ impl TargetSpec {
         }
     }
 
-    /// Host default target selected at compile time when `--target` is omitted.
-    pub const fn host_default() -> Self {
+    /// Only a matching native platform can execute a JIT image.
+    pub const fn host() -> Option<Self> {
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         {
-            Self::MacosArm64
+            Some(Self::MacosArm64)
         }
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         {
-            Self::LinuxArm64
+            Some(Self::LinuxArm64)
         }
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         {
-            Self::LinuxX86_64
+            Some(Self::LinuxX86_64)
         }
         #[cfg(not(any(
             all(target_arch = "aarch64", target_os = "macos"),
@@ -53,7 +53,15 @@ impl TargetSpec {
             all(target_arch = "x86_64", target_os = "linux"),
         )))]
         {
-            Self::LinuxX86_64
+            None
+        }
+    }
+
+    /// Keep the offline build default available to cross-compiling hosts.
+    pub const fn host_default() -> Self {
+        match Self::host() {
+            Some(host) => host,
+            None => Self::LinuxX86_64,
         }
     }
 

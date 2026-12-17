@@ -870,7 +870,7 @@ impl ValueNames for ModuleValues<'_, '_> {
                     if import.name.is_some() {
                         return Some(self.shape(hit.def.key));
                     }
-                    ambiguous |= glob.is_some_and(|key| key != hit.def.key);
+                    ambiguous |= glob.map_or(false, |key| key != hit.def.key);
                     glob = Some(hit.def.key);
                 }
             }
@@ -1148,7 +1148,7 @@ fn imported_path(
     let segments = written.segments;
     let first = Name::of(*segments.first()?);
     for import in imports.iter() {
-        if import.name.is_some_and(|name| name != first) { continue; }
+        if import.name.map_or(false, |name| name != first) { continue; }
         if import.types_only && ns == Namespace::Values && segments.len() == 1 { continue; }
         let skip = usize::from(import.name.is_some());
         let mut expanded = Buffer::with_capacity_in(import.segments.len().checked_add(segments.len())?, alloc);
@@ -1415,7 +1415,7 @@ impl<'n> LowerContext<'n> for HeadLowerCtx<'_, 'n> {
     fn type_alias_body(&self, item: ItemKey) -> Option<(u32, PTy, Option<PTys<'_>>)> {
         let Some(a) = self.type_aliases.get(&item) else {
             if self.missing_alias.get().is_none()
-                && self.items.get(&item).is_some_and(|i| i.container.is_none())
+                && self.items.get(&item).map_or(false, |i| i.container.is_none())
             {
                 self.missing_alias.set(Some(item));
             }
@@ -1820,7 +1820,7 @@ fn crate_code_inputs<'n>(
                 }
                 // Recorder::include in blaze-expand records exactly this digest.
                 let digest = ContentId::of("blaze v2 expand included file 1", bytes);
-                if code.data.insert(local, digest).is_some_and(|old| old != digest) {
+                if code.data.insert(local, digest).map_or(false, |old| old != digest) {
                     return None;
                 }
                 digest
@@ -1900,7 +1900,7 @@ fn linked_crates<'a>(
             .and_then(|env| crate_code_inputs(c, env, extra_envs, k, sources, locations, current));
         // std requests a panic runtime implicitly. Match Adts::panic and
         // include the selected runtime's own dependency closure as well.
-        if crates.sysroot.std.is_some_and(|id| id.index() == k) {
+        if crates.sysroot.std.map_or(false, |id| id.index() == k) {
             let toolchain = crates.crates.get(..crates.toolchain).ok_or_else(|| BootstrapError::Front(fmt_msg(
                 format_args!("invalid toolchain crate count {}", crates.toolchain), alloc,
             )))?;
@@ -3621,6 +3621,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 };
                 let Some((tr, tr_seg)) =
                     resolve_trait_path_key(&view, tr_pid, None, info.module, &ctx, self.alloc)
+                        .map_err(|why| BootstrapError::Front(fmt_msg(
+                            format_args!("impl trait path {tc_key:?}: {why:?}"), self.alloc,
+                        )))?
                 else {
                     // Never downgrade an unresolved explicit trait impl into an inherent impl.
                     return Ok(());
@@ -3945,15 +3948,15 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         };
         let meta = parse_fn_meta(&view, flags);
         if let Some(name) = info.name.filter(|name| name.starts_with("__")).filter(|_| {
-            view.rows(view.list(head::ATTRS)).is_ok_and(|attrs| attrs.iter().any(|&node| {
+            view.rows(view.list(head::ATTRS)).map_or(false, |attrs| attrs.iter().any(|&node| {
                 view.attr(node).ok().and_then(|attr| view.text_at(attr.path).ok())
-                    .is_some_and(|path| path.trim() == "rustc_std_internal_symbol")
+                    .map_or(false, |path| path.trim() == "rustc_std_internal_symbol")
             }))
         }) {
             if has_body {
                 let panic_entry = matches!(name, "__rust_start_panic" | "__rust_panic_cleanup");
                 if (!panic_entry || self.names.krate(info.krate).name == "panic_abort")
-                    && self.runtime_definitions.insert(name, tc_key).is_some_and(|previous| previous != tc_key)
+                    && self.runtime_definitions.insert(name, tc_key).map_or(false, |previous| previous != tc_key)
                 {
                     return Err(BootstrapError::Front(fmt_msg(
                         format_args!("duplicate Rust runtime definition for {name}"), self.alloc,
@@ -4070,7 +4073,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 // example is_val_statically_known). Use that body when there
                 // is no table entry. Declarations still require an intrinsic.
                 is_intrinsic: meta.is_intrinsic
-                    && (!has_body || info.name.is_some_and(|n| BuiltinIntrinsic::named(n).is_ok())),
+                    && (!has_body || info.name.map_or(false, |n| BuiltinIntrinsic::named(n).is_ok())),
                 is_nounwind: meta.is_nounwind || abi == blaze_typeck::Abi::LlvmIntrinsic,
                 is_track_caller: meta.is_track_caller,
                 symbol,
@@ -4399,7 +4402,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 if let Ok(path) = view.text_at(attr.path) {
                     if path == "thread_local" {
                         thread_local = true;
-                    } else if path == "linkage" && view.text_at(attr.args).is_ok_and(|args| args.contains("extern_weak")) {
+                    } else if path == "linkage" && view.text_at(attr.args).map_or(false, |args| args.contains("extern_weak")) {
                         extern_weak = true;
                     }
                 }
@@ -4967,7 +4970,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let Some(info) = self.items.get(&key) else { return false };
         matches!(info.detail, ItemDetail::Fn { .. })
             && to_tc_key(info.scope_key) == key
-            && self.fn_sigs.get(&key).is_some_and(|sig| sig.has_body)
+            && self.fn_sigs.get(&key).map_or(false, |sig| sig.has_body)
     }
 
     /// Lazily lowers and type-checks `item` once, caching its `CheckedBodyEntry`, closure facts,
@@ -5006,7 +5009,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             | BuildError::CoroutineOwnerUnchecked { owner, .. }) = result
         {
             if self.checked_bodies.get(owner).is_none()
-                && self.fn_sigs.get(owner).is_some_and(|sig| sig.has_body)
+                && self.fn_sigs.get(owner).map_or(false, |sig| sig.has_body)
             {
                 return Some(*owner);
             }
@@ -5143,7 +5146,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         for (start, mark) in marks.as_mut_slice().iter_mut() {
             let at = *start as usize;
             let rest = source.get(at..).ok_or_else(|| invalid("mark offset"))?;
-            if rest.strip_prefix("$crate").is_some_and(|after| after.trim_start().starts_with("::")) {
+            if rest.strip_prefix("$crate").map_or(false, |after| after.trim_start().starts_with("::")) {
                 rendered.push_str(source.get(from..at).ok_or_else(|| invalid("mark order"))?);
                 rendered.push_str("crate ");
                 from = at + 6;
@@ -5277,7 +5280,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         || *macro_users.get(info.krate).ok_or_else(|| BootstrapError::Front(fmt_msg(
                             format_args!("missing macro usage for crate {} in {item:?}", info.krate), self.alloc,
                         )))?)))
-                && self.fn_sigs.get(&item).is_some_and(|sig| sig.has_body)
+                && self.fn_sigs.get(&item).map_or(false, |sig| sig.has_body)
             {
                 pending.push(item);
             }
@@ -5964,7 +5967,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
         // A function returning an opaque alias need not be its defining function.
         for &(op_key, hidden_ty) in checked.hidden.iter() {
-            if self.opaque_hidden.get(&op_key).is_some_and(|&(owner, _)| owner == item) {
+            if self.opaque_hidden.get(&op_key).map_or(false, |&(owner, _)| owner == item) {
                 self.advance_lowering_revision()?;
                 self.opaque_hidden.insert(op_key, (item, Some(hidden_ty)));
             }
@@ -5975,7 +5978,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         for &node in checked.types.view().nodes() {
             let PNode::Opaque(key, _) = node else { continue };
             let Some(&(definer, None)) = self.opaque_hidden.get(&key) else { continue };
-            if self.fn_sigs.get(&definer).is_some_and(|sig| sig.has_body)
+            if self.fn_sigs.get(&definer).map_or(false, |sig| sig.has_body)
                 && self.checked_bodies.get(&definer).is_none()
                 && self.active_checking.get(&definer).is_none()
             {
@@ -6064,7 +6067,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     step_arena.reset();
                     let scratch = step_arena.alloc();
                     if ConstStore::key_of(need.item, need.args, ground, scratch)
-                        .is_some_and(|k| self.const_store.records.get(&k).is_some())
+                        .map_or(false, |k| self.const_store.records.get(&k).is_some())
                     {
                         settle.done();
                         continue;
@@ -6190,10 +6193,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let pending = self.pending_signatures.borrow();
         for &key in self.items.keys() {
             if pending.get(&key).is_some() { continue; }
-            if self.adts.get(&key).is_some_and(|a| a.fields.iter().any(|f| hit(f.ty)))
-                || self.type_aliases.get(&key).is_some_and(|a| hit(a.ty))
-                || self.buckets.impls.get(&key).is_some_and(|i| hit(i.self_ty))
-                || self.fn_sigs.get(&key).is_some_and(|s| hit(s.output) || s.inputs.iter().any(|&t| hit(t)))
+            if self.adts.get(&key).map_or(false, |a| a.fields.iter().any(|f| hit(f.ty)))
+                || self.type_aliases.get(&key).map_or(false, |a| hit(a.ty))
+                || self.buckets.impls.get(&key).map_or(false, |i| hit(i.self_ty))
+                || self.fn_sigs.get(&key).map_or(false, |s| hit(s.output) || s.inputs.iter().any(|&t| hit(t)))
             {
                 owners.push(key);
             }
@@ -6474,7 +6477,7 @@ impl World for BootstrapWorld<'_, '_> {
             Some(ItemDetail::Fn { .. }) => Def::Fn(tc_key),
             Some(ItemDetail::Const { .. }) => Def::Const(tc_key),
             Some(ItemDetail::Static { .. }) => {
-                let mutbl = if self.statics.get(&tc_key).is_some_and(|s| s.mutable) {
+                let mutbl = if self.statics.get(&tc_key).map_or(false, |s| s.mutable) {
                     Mutbl::Mut
                 } else {
                     Mutbl::Not
@@ -6531,7 +6534,7 @@ impl World for BootstrapWorld<'_, '_> {
                 Err(_) => Ok(None),
             };
         }
-        if self.items.get(&item).is_some_and(|i| matches!(i.detail, ItemDetail::Const { .. }))
+        if self.items.get(&item).map_or(false, |i| matches!(i.detail, ItemDetail::Const { .. }))
             || self.anon_consts.get(&item).is_some()
         {
             return Err(Missing);
@@ -6545,7 +6548,7 @@ impl World for BootstrapWorld<'_, '_> {
         };
         // A required trait method declares bounds, but only its implementations
         // define hidden return types. Missing would request a nonexistent body.
-        if self.fn_sigs.get(&owner).is_some_and(|sig| !sig.has_body) {
+        if self.fn_sigs.get(&owner).map_or(false, |sig| !sig.has_body) {
             return Ok(None);
         }
         let Some(entry) = self.checked_bodies.get(&owner) else {
@@ -6759,7 +6762,7 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
         } else {
             None
         };
-        if let Some(key) = local.filter(|key| self.ctx.items.get(key).is_some_and(|info| matches!(info.detail, ItemDetail::Const { .. }))) {
+        if let Some(key) = local.filter(|key| self.ctx.items.get(key).map_or(false, |info| matches!(info.detail, ItemDetail::Const { .. }))) {
             // The block item hides a module constant of the same name.
             self.scope.pending_bound = previous_bound;
             let Some(bits) = self.ctx.eval_const_bits(key) else {
@@ -6822,7 +6825,7 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
             return Ok(None);
         }
         let first = *texts.first().ok_or_else(invalid)?;
-        if prefix == 0 && self.scope.lookup(Name::of(first)).is_some_and(|param| {
+        if prefix == 0 && self.scope.lookup(Name::of(first)).map_or(false, |param| {
             param.is_const || !self.ctx.block_shadows_type(self.owner, scope, first)
         }) {
             return Ok(None);
@@ -6932,7 +6935,7 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
         if let Some(key) = scope.and_then(|scope| {
             self.ctx.block_value(self.owner, scope, Name::of(blaze_scope::task::unraw(text)))
         }) {
-            if !self.ctx.items.get(&key).is_some_and(|info| matches!(info.detail, ItemDetail::Const { .. })) {
+            if !self.ctx.items.get(&key).map_or(false, |info| matches!(info.detail, ItemDetail::Const { .. })) {
                 return Err(Refused::Form { what: "array length names a non-constant item", range: view.site(range)? });
             }
             if let Some(v) = self.ctx.eval_const_u64(key) {
@@ -6949,7 +6952,7 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
             if let Some(v) = self.ctx.eval_const_u64(key) {
                 return Ok(v);
             }
-            if self.ctx.items.get(&key).is_some_and(|info| matches!(info.detail, ItemDetail::Const { .. })) {
+            if self.ctx.items.get(&key).map_or(false, |info| matches!(info.detail, ItemDetail::Const { .. })) {
                 self.pending = Some(PendingConst::Item(key));
                 return Err(Refused::Form { what: "unevaluated array length", range: view.site(range)? });
             }
@@ -7122,7 +7125,7 @@ impl LayoutFacts for WorldLayoutFacts<'_, '_, '_> {
         // call, then substitute its impl arguments into the matching return
         // position. An inherited default still uses its own checked body.
         if self.world.buckets.assoc_parents.get(&owner)
-            .is_some_and(|parent| self.world.buckets.traits.get(&parent.container).is_some())
+            .map_or(false, |parent| self.world.buckets.traits.get(&parent.container).is_some())
         {
             let params = ground.intern_list(args).map_err(|_| BuildError::Malformed {
                 what: "cannot intern trait method arguments for opaque return",
@@ -7334,7 +7337,7 @@ impl ConstWorld for WorldLayoutFacts<'_, '_, '_> {
         let Some(entry) = self.world.checked_bodies.get(&owner) else {
             // A foreign address can be relocated, but its value is never
             // available to consteval. Missing would request a body check.
-            if self.world.items.get(&owner).is_some_and(|info| info.foreign_abi.is_some()) {
+            if self.world.items.get(&owner).map_or(false, |info| info.foreign_abi.is_some()) {
                 return Ok(None);
             }
             return Err(Missing);
@@ -7391,7 +7394,7 @@ impl ConstWorld for WorldLayoutFacts<'_, '_, '_> {
         scratch: Alloc<'_>,
     ) -> Option<(ItemKey, List)> {
         if self.world.buckets.assoc_parents.get(&item)
-            .is_some_and(|parent| self.world.buckets.traits.get(&parent.container).is_some())
+            .map_or(false, |parent| self.world.buckets.traits.get(&parent.container).is_some())
         {
             return match resolve_method(self.world, item, args, ground, scratch) {
                 Ok(resolved) => Some((resolved.item, resolved.args)),
@@ -8034,7 +8037,7 @@ fn const_target<'n>(
     // Resolve trait associated consts to their concrete impl const before evaluating.
     let (target_item, target_args) =
         if world.buckets.assoc_parents.get(&c_item)
-            .is_some_and(|parent| world.buckets.traits.get(&parent.container).is_some())
+            .map_or(false, |parent| world.buckets.traits.get(&parent.container).is_some())
         {
             let resolved = resolve_instance(world, c_item, args_list, ground, scratch)
                 .map_err(|err| BootstrapError::Build(fmt_msg(
@@ -8466,6 +8469,13 @@ impl<'s, 'a> Reachability<'s, 'a> {
         alloc: Alloc<'a>,
     ) -> Result<usize, BootstrapError<'a>> {
         if let Some(&row) = self.by_key.get(&key) {
+            // The ground table interns argument lists. A digest hit must still
+            // identify the same instance before we reuse its code and edges.
+            if self.queue.get(row) != Some(&(key, instance)) {
+                return Err(BootstrapError::Build(fmt_msg(
+                    format_args!("conflicting instance {instance:?} for {key:?} at row {row}"), alloc,
+                )));
+            }
             return Ok(row);
         }
         // Rediscovery above leaves the first parent intact. Even a short
@@ -8645,7 +8655,7 @@ impl<'a> ChangedFile<'a> {
         let Some(end) = offset.checked_add(len) else { return false };
         let past = self.starts.partition_point(|&at| at < end);
         let after = self.edits.partition_point(|edit| edit.0 < past);
-        if !after.checked_sub(1).and_then(|i| self.edits.get(i)).is_some_and(|edit| edit.1 > first) {
+        if !after.checked_sub(1).and_then(|i| self.edits.get(i)).map_or(false, |edit| edit.1 > first) {
             return false;
         }
         self.bodies.push((first, past));
@@ -9322,6 +9332,9 @@ fn prepare_lowering<'s, 'a>(
             pending_discrs.push((adt, vi));
         }
     }
+    // Evaluation interns types and constants. Keep that order independent
+    // of the discriminant table's capacity and insertion history.
+    pending_discrs.sort_unstable();
     for &(adt, vi) in pending_discrs.iter() {
         world.eval_enum_discriminant(adt, vi, &mut ground_tys, &mut layouts, &mut codes)?;
     }
@@ -9946,7 +9959,7 @@ fn walk<'a>(
             // 4. Special case: builtin `Clone::clone` for tuples / closures / fn items / fn pointers.
             if clone_fn == Some(instance.item)
                 && args_buf.len() == 1
-                && args_buf.first().is_some_and(|&arg| matches!(
+                && args_buf.first().map_or(false, |&arg| matches!(
                     ground_tys.view().node(arg),
                     Ok(PNode::Tuple(_) | PNode::Closure { .. } | PNode::FnDef(_, _) | PNode::FnPtr(_, _))
                 ))
@@ -10106,7 +10119,7 @@ fn walk<'a>(
                                     | blaze_scope::resolve::NamesNote::Made { .. }
                                     | blaze_scope::resolve::NamesNote::ExternDropped { .. } => return false,
                                 };
-                                c.files.get(loc.file as usize).is_some_and(|f| f.path.ends_with("panicking.rs"))
+                                c.files.get(loc.file as usize).map_or(false, |f| f.path.ends_with("panicking.rs"))
                             });
                             let error = c.done.values().find_map(|done| {
                                 let scope = done.scope.as_ref();
@@ -10215,7 +10228,7 @@ fn walk<'a>(
         rec.data.check().map_err(|err| BootstrapError::Build(fmt_msg(
             format_args!("invalid data for static {st_item:?}: {err}"), alloc,
         )))?;
-        let root_space = if world.statics.get(&st_item).is_some_and(|s| s.thread_local) {
+        let root_space = if world.statics.get(&st_item).map_or(false, |s| s.thread_local) {
             Space::Tls
         } else {
             Space::Static
@@ -10242,7 +10255,7 @@ fn walk<'a>(
             }
             let align = 1u32 << data_alloc.align;
             let mutable = (alloc_idx == 0
-                && world.statics.get(&st_item).is_some_and(|s| s.mutable))
+                && world.statics.get(&st_item).map_or(false, |s| s.mutable))
                 || data_alloc.mutable;
             let mut words = Buffer::with_capacity_in(data_alloc.relocs.len(), alloc);
             let mut outside = Buffer::new_in(alloc);
@@ -10349,7 +10362,7 @@ fn resolve_callee(
         })?;
         return Ok(Instance { item: *handler, args: List::EMPTY });
     }
-    if world.items.get(&callee.item).is_some_and(|info| info.foreign_abi.is_some()) {
+    if world.items.get(&callee.item).map_or(false, |info| info.foreign_abi.is_some()) {
         let sig = world.fn_sigs.get(&callee.item).ok_or(BuildError::MissingRecord { item: callee.item })?;
         // Failed attributes have their original diagnostic at the import sink.
         if let Ok(Some(name)) = &sig.symbol {

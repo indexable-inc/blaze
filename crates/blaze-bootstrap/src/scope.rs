@@ -165,7 +165,7 @@ impl<'a> BodyLocations<'a> {
                 // A held body's verified physical range survives that rewrite.
                 if let Ok(i) = c.bodies.binary_search_by_key(&key, |body| body.src.key) {
                     let held = c.bodies.get(i)?;
-                    if held.writer.is_some_and(|writer| writer.call == call) && held.src.included_dir.is_some() {
+                    if held.writer.map_or(false, |writer| writer.call == call) && held.src.included_dir.is_some() {
                         let loc = held.src.loc;
                         let source = c.files.get(loc.file as usize)?;
                         let start = loc.offset as usize;
@@ -240,7 +240,7 @@ pub(crate) fn held_scope<'d, 'p: 'd>(
             // An inner block has its own bindings. Never lose a missing cut
             // by switching to an unrelated or unmarked module.
             if body.cut.is_none() || !c.chains.get(&scope.module)
-                .is_some_and(|chain| chain.contains(&body.src.module))
+                .map_or(false, |chain| chain.contains(&body.src.module))
             {
                 return Err(missing);
             }
@@ -281,7 +281,7 @@ pub(crate) fn named_module_parts(
     let mut parts = names.path_of(module)?.split("::");
     for key in names.chains.get(&module)?.iter().rev() {
         let part = parts.next()?;
-        if !names.made.get(key).is_some_and(|made| made.origin.is_block()) {
+        if !names.made.get(key).map_or(false, |made| made.origin.is_block()) {
             emit(part);
         }
     }

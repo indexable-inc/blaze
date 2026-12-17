@@ -161,7 +161,7 @@ pub fn build_ask<'a>(
 ) -> Result<Ask<'a>, BootstrapError<'a>> {
     let mut roots = with alloc = alloc { Scratch::from_iter(core::iter::empty()) };
     for m in ws.members.iter() {
-        if package.is_some_and(|wanted| m.name.as_str() != wanted) {
+        if package.map_or(false, |wanted| m.name.as_str() != wanted) {
             continue;
         }
         roots.push(find_path_lock_id(
@@ -326,10 +326,10 @@ pub fn select_target_bin<'a>(
         let UnitKind::Bin(ref bin_name) = unit.kind else {
             continue;
         };
-        if package.is_some_and(|pkg| unit.name.as_str() != pkg) {
+        if package.map_or(false, |pkg| unit.name.as_str() != pkg) {
             continue;
         }
-        if bin.is_some_and(|wanted_bin| bin_name.as_str() != wanted_bin) {
+        if bin.map_or(false, |wanted_bin| bin_name.as_str() != wanted_bin) {
             continue;
         }
         let id = u32::try_from(idx).map_err(|_| {
@@ -473,7 +473,8 @@ pub fn format_missing_packages<'a>(
     Ok(out)
 }
 
-fn unit_kind_label(unit: &Unit<'_>) -> &'static str {
+/// Stable unit category shared by closure diagnostics and script input keys.
+pub fn unit_kind_label(unit: &Unit<'_>) -> &'static str {
     match unit.kind {
         UnitKind::Lib => "lib",
         UnitKind::ProcMacro => "proc-macro",
@@ -1171,7 +1172,7 @@ fn stage_crates<'a>(
             return Err(invalid_manifest("Cargo.toml", bump));
         }
         if indexed.insert(name, local)
-            .is_some_and(|other| !stage_components_eq(other, local))
+            .map_or(false, |other| !stage_components_eq(other, local))
         {
             return Err(invalid_manifest("Cargo.toml", bump));
         }
