@@ -7,10 +7,10 @@ pub use blaze_surface::Range;
 use crate::{Guarded, scratch::guard};
 use crate::body::form::{
     Attr, AttrMeta, BadRow, CallArgLabel, CfgRead, ConstIdx, Diag, EffectEntry, EffectRowRef, Expr,
-    ExprId, FmtPiece, FnMode, FormatArgs, LangItem, List, LocalItem, MachineItem, MachineState,
+    ExprId, FmtPiece, FnMode, FormatArgs, GenericArg, LangItem, List, LocalItem, MachineItem, MachineState,
     MachineTransition, MacroCall, NONE, Name, NameIdx, Node, Pat, PatId, PathIdx, PathRef,
-    RefinementPred, RowIdx, Scope, ScopeId, Stmt, StmtId, TypeId, TypeRef, Unhandled, Variant,
-    ViewClause, ViewField, Vis, unopt,
+    RefinementPred, RowIdx, Scope, ScopeId, SegKind, Segment, Stmt, StmtId, TypeId, TypeRef,
+    Unhandled, Variant, ViewClause, ViewField, Vis, unopt,
 };
 
 /// The number of words in the in-memory item head.
@@ -404,6 +404,42 @@ impl From<BadRow> for TextAt {
     fn from(b: BadRow) -> TextAt {
         TextAt::Row(b)
     }
+}
+
+/// The outer error argument of a syntactic `Result<T, E>` return type, before resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnResultError {
+    NotResult,
+    /// `Result<T, _>`.
+    Inferred { ok: TypeId, err: TypeId },
+    /// `Result<T, A | B>`.
+    ExplicitUnion { ok: TypeId, err: TypeId },
+    /// Any other error type, including nested inference in `Vec<_>`.
+    Explicit { ok: TypeId, err: TypeId },
+}
+
+impl FnResultError {
+    pub const fn is_inferred(self) -> bool {
+        match self {
+            Self::Inferred { .. } => true,
+            Self::NotResult | Self::ExplicitUnion { .. } | Self::Explicit { .. } => false,
+        }
+    }
+
+    pub const fn is_explicit_union(self) -> bool {
+        match self {
+            Self::ExplicitUnion { .. } => true,
+            Self::NotResult | Self::Inferred { .. } | Self::Explicit { .. } => false,
+        }
+    }
+}
+
+fn type_argument(node: Node) -> Result<Option<TypeId>, BadRow> {
+    Ok(match GenericArg::decode(node)? {
+        GenericArg::Type(ty) => Some(ty),
+        GenericArg::Lifetime(_) | GenericArg::Const(_) | GenericArg::AssocType { .. }
+        | GenericArg::AssocConst { .. } | GenericArg::AssocBound { .. } => None,
+    })
 }
 
 /// A lowering read from its in-memory columns, with the item's text
@@ -820,6 +856,111 @@ impl<'b> ZirBodyView<'b> {
         }
     }
 
+    /// Classify the written return type of a function signature without resolving aliases.
+    /// Recognizes bare `Result`, `bstd::Result`, and the `result::Result` paths in core, std and bstd.
+    pub fn fn_result_error(&self) -> Result<FnResultError, TextAt> {
+        if self.head_opt(head::MODE) != Some(0)
+            || self.head_opt(head::SYNTAX) != Some(u32::from(u16::from(parser::SyntaxKind::FN)))
+        {
+            return Ok(FnResultError::NotResult);
+        }
+        let Some(ret) = self.head_opt(head::TY) else { return Ok(FnResultError::NotResult) };
+        let path = match self.ty(TypeId(ret))? {
+            TypeRef::Path(idx) => self.path(idx)?,
+            TypeRef::Ref { .. } | TypeRef::OutRef { .. } | TypeRef::Ptr { .. }
+            | TypeRef::Tuple(_) | TypeRef::Array { .. } | TypeRef::Slice(_) | TypeRef::FnPtr { .. }
+            | TypeRef::Dyn(_) | TypeRef::Impl(_) | TypeRef::Never | TypeRef::Infer
+            | TypeRef::Macro(_) | TypeRef::For { .. } | TypeRef::Pat { .. } | TypeRef::Record(_)
+            | TypeRef::Union(_) | TypeRef::InRegion { .. } | TypeRef::Refined { .. }
+            | TypeRef::Error => return Ok(FnResultError::NotResult),
+        };
+        if path.lang.is_some() {
+            return Ok(FnResultError::NotResult);
+        }
+        let Some((&last, prefix)) = self.rows(path.segments)?.split_last() else {
+            return Ok(FnResultError::NotResult);
+        };
+        let result = Segment::decode(last)?;
+        if !result.has_args || self.result_ident(result)? != Some("Result") {
+            return Ok(FnResultError::NotResult);
+        }
+        let valid_prefix = match prefix {
+            [] => !path.absolute,
+            [root] => self.result_prefix_name(Segment::decode(*root)?, result)? == Some("bstd"),
+            [root, module] => {
+                let root = Segment::decode(*root)?;
+                let module = Segment::decode(*module)?;
+                matches!(self.result_prefix_name(root, module)?, Some("core" | "std" | "bstd"))
+                    && self.result_prefix_name(module, result)? == Some("result")
+            }
+            [_, _, _, ..] => false,
+        };
+        if !valid_prefix {
+            return Ok(FnResultError::NotResult);
+        }
+        let &[first, second] = self.rows(result.args)? else {
+            return Ok(FnResultError::NotResult);
+        };
+        let (Some(ok), Some(err)) = (type_argument(first)?, type_argument(second)?) else {
+            return Ok(FnResultError::NotResult);
+        };
+        let _ = self.ty(ok)?;
+        Ok(match self.ty(err)? {
+            TypeRef::Infer => FnResultError::Inferred { ok, err },
+            TypeRef::Union(_) => FnResultError::ExplicitUnion { ok, err },
+            TypeRef::Path(_) | TypeRef::Ref { .. } | TypeRef::OutRef { .. } | TypeRef::Ptr { .. }
+            | TypeRef::Tuple(_) | TypeRef::Array { .. } | TypeRef::Slice(_) | TypeRef::FnPtr { .. }
+            | TypeRef::Dyn(_) | TypeRef::Impl(_) | TypeRef::Never | TypeRef::Macro(_)
+            | TypeRef::For { .. } | TypeRef::Pat { .. } | TypeRef::Record(_)
+            | TypeRef::InRegion { .. } | TypeRef::Refined { .. } | TypeRef::Error => {
+                FnResultError::Explicit { ok, err }
+            }
+        })
+    }
+
+    fn result_prefix_name(&self, segment: Segment, next: Segment) -> Result<Option<&'b str>, TextAt> {
+        use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+
+        if segment.has_args || segment.args.len != 0 {
+            return Ok(None);
+        }
+        // Lowering flattens both `.` and `::`. Synthetic names have empty ranges
+        // and no written separator. Expanded names use the view's expansion text.
+        let (Some(left), Some(right)) = (segment.name, next.name) else { return Ok(None) };
+        let left = self.name_range(left)?;
+        let right = self.name_range(right)?;
+        if !left.is_empty() && !right.is_empty() {
+            let gap = self.text_at(self.range(Range::new(left.end, right.start)))?;
+            if gap != "::" {
+                let trivia = |kind| matches!(kind,
+                    TokenKind::Whitespace | TokenKind::LineComment { .. }
+                    | TokenKind::BlockComment { terminated: true, .. }
+                );
+                let mut kinds = tokenize(gap, FrontmatterAllowed::No, Cpu::BASELINE).map(|t| t.kind);
+                if kinds.find(|&kind| !trivia(kind)) != Some(TokenKind::Colon)
+                    || kinds.next() != Some(TokenKind::Colon) || !kinds.all(trivia)
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        self.result_ident(segment)
+    }
+
+    fn result_ident(&self, segment: Segment) -> Result<Option<&'b str>, TextAt> {
+        match segment.kind {
+            SegKind::Ident => {}
+            SegKind::SelfMod | SegKind::Super | SegKind::Crate | SegKind::SelfTy
+            | SegKind::DollarCrate | SegKind::Anchor => return Ok(None),
+        }
+        if segment.parenthesized || segment.return_notation {
+            return Ok(None);
+        }
+        let Some(name) = segment.name else { return Ok(None) };
+        let text = self.name_text(name)?;
+        Ok(Some(text.strip_prefix("r#").unwrap_or(text)))
+    }
+
     pub fn refinement_pred(&self, r: RowIdx) -> Result<RefinementPred, BadRow> {
         RefinementPred::decode(self.row(r)?, self.lens)
     }
@@ -1111,8 +1252,28 @@ impl<'b> ZirBodyView<'b> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Columns, TypeId, head, idx};
-    use crate::body::{Edition, NoModule, TestCfg, lower_body};
+    use super::{BadRow, Columns, FnResultError, GenericArg, TextAt, TypeId, head, idx};
+    use crate::body::{Edition, NoModule, TestCfg, lower_body, lower_signature};
+
+    #[test]
+    fn result_error_rejects_invalid_ok_type_id() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn f() -> Result<u8, _> { todo!() }";
+        let mut sig = lower_signature(src, Edition::E2024, &mut TestCfg, alloc)
+            .map_err(|_| "lower signature")?;
+        let Ok(FnResultError::Inferred { ok, .. }) = sig.view().fn_result_error() else {
+            return Err("expected inferred error");
+        };
+        let valid = GenericArg::Type(ok).encode();
+        let rows = &mut sig.columns.buffers.0.rows;
+        let first = rows.iter_mut().find(|row| **row == valid).ok_or("missing ok argument")?;
+        *first = GenericArg::Type(TypeId(u32::MAX)).encode();
+        assert_eq!(
+            sig.view().fn_result_error(),
+            Err(TextAt::Row(BadRow { column: "types", tag: u16::MAX })),
+        );
+        Ok(())
+    }
 
     #[test]
     fn delegation_reads_only_valid_view_ranges() {
